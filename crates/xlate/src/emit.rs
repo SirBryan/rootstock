@@ -116,6 +116,7 @@ struct Before {
     now: Held,
     gains: Set,
     relocs: usize,
+    exits: usize,
     cold: usize,
     rows: usize,
 }
@@ -610,6 +611,7 @@ impl<'a> Emitter<'a> {
             now: self.now,
             gains: self.gains,
             relocs: self.out.relocs.len(),
+            exits: self.out.exits.len(),
             cold: self.cold.len(),
             rows: self.out.side.len(),
         }
@@ -624,6 +626,7 @@ impl<'a> Emitter<'a> {
         (self.now, self.gains) = (before.now, before.gains);
         self.displaced = None;
         self.out.relocs.truncate(before.relocs);
+        self.out.exits.truncate(before.exits);
         self.cold.truncate(before.cold);
         self.out.side.truncate(before.rows);
         let end = self.asm.position();
@@ -700,11 +703,22 @@ impl<'a> Emitter<'a> {
     }
 
     fn exit(&mut self, word: i64) {
-        let host = self.asm.exit();
+        let jump = self.asm.exit();
+        self.exit_from(jump, word);
+    }
+
+    /// Has the cache let a branch, whose displacement is aligned for it, lead to the code of an ARM word.
+    pub(crate) fn exit_from(&mut self, from: Near, word: i64) {
+        debug_assert!(self.is_ready_to_leave(), "{:?}", self.steps[self.at]);
         self.out.exits.push(Exit {
-            host,
+            host: Asm::displacement(from) - 1,
             target: word * 4,
         });
+    }
+
+    /// Whether other units can be entered from here as things are.
+    fn is_ready_to_leave(&self) -> bool {
+        self.is_at(&self.maps.plan()) && self.flags.are_saved() && !self.open
     }
 
     fn finish(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
@@ -1216,31 +1230,35 @@ impl<'a> Emitter<'a> {
 
     /// Goes to an ARM word if `test` holds. Flags are where that word expects them.
     pub(crate) fn go_if(&mut self, test: Test, word: i64) {
-        let direct = self.is_at(&self.maps.plan()) && self.flags.are_saved() && !self.open;
-        if test == Test::Always && direct && !self.is_inside(word) {
-            return self.exit(word);
-        }
         self.go_with(test, word, None);
     }
 
     /// The same, where the way there brings this NZCV to the instruction at a word, which is a branch.
     pub(crate) fn go_with(&mut self, test: Test, word: i64, brings: Option<(u8, u32)>) {
-        for jump in self.jumps_if(test).into_iter().flatten() {
-            self.go(jump, word, brings);
+        let links = brings.is_none() && self.is_ready_to_leave() && !self.is_inside(word);
+        for jump in self.jumps_if(test, links).into_iter().flatten() {
+            if links {
+                self.exit_from(jump, word);
+            } else {
+                self.go(jump, word, brings);
+            }
         }
     }
 
-    /// Jumps that are taken if the test holds.
-    fn jumps_if(&mut self, test: Test) -> [Option<Near>; 2] {
+    /// Jumps that are taken if the test holds. `links`: the cache is to link them.
+    fn jumps_if(&mut self, test: Test, links: bool) -> [Option<Near>; 2] {
+        let asm = &mut self.asm;
+        let jump_if = if links { Asm::exit_if } else { Asm::jump_if };
         match test {
             Test::Never => [None, None],
-            Test::Always => [Some(self.asm.jump()), None],
-            Test::One(cc) => [Some(self.asm.jump_if(cc)), None],
-            Test::Either(a, b) => [a, b].map(|cc| Some(self.asm.jump_if(cc))),
+            Test::Always if links => [Some(asm.exit()), None],
+            Test::Always => [Some(asm.jump()), None],
+            Test::One(cc) => [Some(jump_if(asm, cc)), None],
+            Test::Either(a, b) => [a, b].map(|cc| Some(jump_if(asm, cc))),
             Test::Both(a, b) => {
-                let not = self.asm.skip_if(a.not());
-                let jump = self.asm.jump_if(b);
-                self.asm.land(not);
+                let not = asm.skip_if(a.not());
+                let jump = jump_if(asm, b);
+                asm.land(not);
                 [Some(jump), None]
             }
         }
@@ -1249,7 +1267,7 @@ impl<'a> Emitter<'a> {
     /// Goes with this NZCV to where [`Emitter::land_with_flags`] comes next in this instruction, if the test
     /// holds.
     pub(crate) fn skip_with(&mut self, test: Test, nzcv: u8) {
-        for jump in self.jumps_if(test).into_iter().flatten() {
+        for jump in self.jumps_if(test, false).into_iter().flatten() {
             self.leave(jump, Away::Flags(nzcv, 0), false);
         }
     }

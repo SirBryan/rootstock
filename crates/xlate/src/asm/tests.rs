@@ -788,10 +788,9 @@ fn an_exits_displacement_is_aligned_wherever_it_starts() {
     for before in 0..8 {
         let mut asm = Asm::new(SCRATCH, Vec::new());
         asm.pad(before);
-        let at = asm.exit();
-        assert_eq!((at + 1) % 4, 0);
-        assert_eq!(asm.code[at as usize], unit::JMP);
-        assert_eq!(asm.position(), at + 5);
+        for near in [asm.exit(), asm.exit_if(Cc::Ne)] {
+            assert_eq!(Asm::displacement(near) % 4, 0);
+        }
     }
 }
 

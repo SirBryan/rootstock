@@ -233,11 +233,14 @@ pub struct EntryPoint {
     pub host: u32,
 }
 
-/// A direct branch that leaves the unit: a `jmp rel32` whose displacement the cache writes, while
-/// other CPUs may be running it. So the displacement, at `host + 1`, is 4-aligned.
+/// A direct branch that leaves the unit: a `jmp`, a `call` or a conditional jump with a displacement of 4 bytes,
+/// which the cache writes while other CPUs may be running it. So the displacement, at `host + 1`, is 4-aligned.
+///
+/// The code it goes to is entered in the plan with the flags saved, so a branch where something is to be done on
+/// the way goes to a `jmp` behind that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exit {
-    /// The jump's first byte.
+    /// The last byte of the opcode.
     pub host: u32,
     /// The ARM address it goes to, in bytes from the request's first word.
     pub target: i64,
@@ -315,7 +318,7 @@ pub enum Malformed {
     Entries,
     /// A row is out of order, outside the code, of a word not used, or names no map.
     Side,
-    /// An exit is outside the code, misaligned, or not a `jmp rel32`.
+    /// An exit is outside the code, misaligned, or not a branch by 4 bytes.
     Exits,
     /// A relocation is outside the code.
     Relocs,
@@ -323,6 +326,10 @@ pub enum Malformed {
 
 /// The first byte of `jmp rel32`.
 pub const JMP: u8 = 0xe9;
+/// The first byte of `call rel32`.
+pub const CALL: u8 = 0xe8;
+/// The first byte of a conditional jump by 4 bytes. The second one is `0x80` with the condition.
+pub const JCC: u8 = 0x0f;
 
 impl Unit {
     /// Checks everything that placing and reading the unit rely on. It says nothing about whether the
@@ -358,7 +365,7 @@ impl Unit {
         require(self.side.iter().all(good), Malformed::Side)?;
 
         let good = |exit: &Exit| {
-            inside(exit.host, 5) && exit.host % 4 == 3 && self.code[exit.host as usize] == JMP
+            inside(exit.host, 5) && exit.host % 4 == 3 && self.branches_at(exit.host as usize)
         };
         require(self.exits.iter().all(good), Malformed::Exits)?;
 
@@ -367,6 +374,15 @@ impl Unit {
             Reloc::Stub { at, .. } | Reloc::Known { at, .. } => inside(at, 4),
         };
         require(self.relocs.iter().all(good), Malformed::Relocs)
+    }
+
+    /// Whether the last byte of an exit's opcode is at `host`.
+    fn branches_at(&self, host: usize) -> bool {
+        match self.code[host] {
+            JMP | CALL => true,
+            0x80..=0x8f => host > 0 && self.code[host - 1] == JCC,
+            _ => false,
+        }
     }
 
     /// Whether the unit was made from `word`.
@@ -452,6 +468,21 @@ mod tests {
     fn only_the_words_in_its_ranges_are_used() {
         let used: Vec<u32> = (0..10).filter(|&word| good().uses(word)).collect();
         assert_eq!(used, [2, 3, 6]);
+    }
+
+    #[test]
+    fn an_exit_is_a_jump_a_call_or_a_conditional_jump() {
+        for (opcode, checked) in [
+            ([0x90, JMP], Ok(())),
+            ([0x90, CALL], Ok(())),
+            ([JCC, 0x84], Ok(())),
+            ([0x90, 0x84], Err(Malformed::Exits)),
+            ([JCC, 0x90], Err(Malformed::Exits)),
+        ] {
+            let mut unit = good();
+            unit.code[2..4].copy_from_slice(&opcode);
+            assert_eq!(unit.check(), checked, "{opcode:x?}");
+        }
     }
 
     #[test]

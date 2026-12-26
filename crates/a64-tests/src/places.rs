@@ -350,20 +350,26 @@ impl Check<'_> {
             self.access(at, &row, &inst, memory, &mut places);
         }
         let target = |distance: i32| next.wrapping_add_signed(distance);
+        let is_exit = |unit: &Unit| unit.exits.iter().any(|exit| exit.host + 5 == next);
         match inst.goes {
             Goes::On => {}
+            Goes::Either(_) if is_exit(self.unit) => self.go_out(&row, at, places),
             Goes::Either(distance) => self.come(Some(row), target(distance), places),
             Goes::To(distance) => {
-                let is_exit = self.unit.exits.iter().any(|exit| exit.host == at);
-                if is_exit || self.calls.contains_key(&(next - 4)) {
+                if is_exit(self.unit) || self.calls.contains_key(&(next - 4)) {
                     self.go_out(&row, at, places);
                 } else {
                     self.come(Some(row), target(distance), places);
                 }
                 return;
             }
+            // An ARM call. It comes back as units are entered.
+            Goes::Call(_) if is_exit(self.unit) => {
+                self.go_out(&row, at, places);
+                return self.come(None, next, Places::at_entry(self.plan));
+            }
             Goes::Call(distance) => match self.calls.get(&(next - 4)) {
-                // An ARM call, by way of a jump off the main way. It comes back as units are entered.
+                // The same by way of a jump off the main way.
                 None => {
                     self.come(Some(row), target(distance), places);
                     return self.come(None, next, Places::at_entry(self.plan));
@@ -514,7 +520,8 @@ impl Host {
             match byte(at)? {
                 0x66 => half = true,
                 prefix @ (0xf2 | 0xf3) => repeat = prefix,
-                0xf0 => {}
+                // LOCK, and padding.
+                0xf0 | 0x2e => {}
                 _ => break,
             }
             at += 1;

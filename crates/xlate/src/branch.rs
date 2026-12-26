@@ -10,7 +10,7 @@ use a64::{Auth, BarrierOp, BranchOp, ExcOp, HintOp, Inst, Reg, SysOp, SysReg};
 use state::{Cpu, Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
-use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, RSP, Rm, Shift, Width};
+use crate::asm::{Alu, Cc, Mem, Near, RAX, RCX, RDX, RSP, Rm, Shift, Width};
 use crate::emit::{Away, Done, Emitter, Test, Uncovered};
 use crate::system::DC_ZVA;
 
@@ -24,7 +24,11 @@ impl Emitter<'_> {
             }
             Inst::Bl { off } => {
                 let to = self.target(off);
-                self.call(Away::Word(to));
+                // Before all of it: the address, the push, the move to X30's register and the opcode.
+                self.asm.align_displacement(10 + 1 + 3 + 1);
+                let call = self.call();
+                self.exit_from(call, to);
+                self.come_back();
             }
             Inst::BCond { cond, off, .. } => {
                 let test = self.test(cond);
@@ -65,7 +69,9 @@ impl Emitter<'_> {
                 BranchOp::Br => self.branch_to(rn),
                 BranchOp::Blr => {
                     self.copy(Width::B64, RAX, rn);
-                    self.call(Away::Address(RAX));
+                    let call = self.call();
+                    self.leave(call, Away::Address(RAX), true);
+                    self.come_back();
                 }
                 BranchOp::Ret => {
                     let to = self.read(rn, RAX);
@@ -146,15 +152,13 @@ impl Emitter<'_> {
         i64::from(self.word()) + i64::from(off / 4)
     }
 
-    /// `to` is `rax` if it is in a register.
-    fn call(&mut self, to: Away) {
+    /// A call, whose target is still to be said, and [`Emitter::come_back`] after it.
+    fn call(&mut self) -> Near {
         self.guest_address(RDX, (i64::from(self.word()) + 1) * 4);
         // First, as it may find the stack full, and then all of this starts again.
         self.asm.push(RDX);
         self.write(Reg::LR, RDX);
-        let call = self.asm.call();
-        self.leave(call, to, true);
-        self.come_back();
+        self.asm.call()
     }
 
     fn read_system(&mut self, rt: Reg, register: SysReg) -> Done {
@@ -330,28 +334,62 @@ fn maintenance(op: SysOp) -> Option<Stub> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use state::{Features, Plan};
     use unit::{Ctx, Reloc, Unit};
 
     use super::*;
     use crate::{Request, translate};
 
-    /// The first stub that the unit of one word calls.
-    fn first_stub(ctx: Ctx, word: u32) -> Option<Stub> {
+    fn unit(ctx: Ctx, words: &[u32]) -> Unit {
         let mut unit = Unit::default();
         let request = Request {
-            words: &[word],
+            words,
             entry: 0,
             ctx,
             tagged: &[],
             plan: &Plan::new(Features::default()),
-            limit: 1,
+            limit: words.len() as u32,
         };
         translate(&request, &mut |_, _| false, &mut unit);
-        unit.relocs.iter().find_map(|reloc| match reloc {
-            Reloc::Stub { id, .. } => Some(*id),
-            _ => None,
-        })
+        unit
+    }
+
+    #[test]
+    fn a_branch_out_goes_straight_to_the_other_unit() {
+        // CBZ X0, TBZ W1 #3, BL and B, each 256 bytes ahead.
+        let unit = unit(
+            Ctx::default(),
+            &[0xb400_0800, 0x3618_0801, 0x9400_0040, 0x1400_0040],
+        );
+        assert_eq!(unit.check(), Ok(()));
+        let exits: Vec<_> = unit
+            .exits
+            .iter()
+            .map(|exit| (unit.code[exit.host as usize], exit.target))
+            .collect();
+        let equal = 0x80 | Cc::E as u8;
+        let there = [
+            (equal, 256),
+            (equal, 260),
+            (unit::CALL, 264),
+            (unit::JMP, 268),
+        ];
+        assert_eq!(exits, there);
+        let last = unit.exits[3].host as usize;
+        assert_eq!(unit.code.len(), last + 5, "nothing is off the way");
+    }
+
+    /// The first stub that the unit of one word calls.
+    fn first_stub(ctx: Ctx, word: u32) -> Option<Stub> {
+        unit(ctx, &[word])
+            .relocs
+            .iter()
+            .find_map(|reloc| match reloc {
+                Reloc::Stub { id, .. } => Some(*id),
+                _ => None,
+            })
     }
 
     #[test]
