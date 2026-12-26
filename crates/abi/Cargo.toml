@@ -1,0 +1,10 @@
+[package]
+name = "abi"
+description = "What the monitor and the program that starts its virtual machine share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

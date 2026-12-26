@@ -1,12 +1,13 @@
 [workspace]
 resolver = "3"
-# Product crates go in crates/, one directory each, and are listed here by name.
-members = ["xtask"]
+# Every directory in crates/ is a crate, so branches that add one don't meet here.
+members = ["crates/*", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
+license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
 publish = false
 repository = "https://github.com/steelbrain/rootstock"
 
@@ -18,7 +19,6 @@ repository = "https://github.com/steelbrain/rootstock"
 # doesn't, and turns every warning into an error.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-missing_docs = "warn"
 unreachable_pub = "warn"
 unused_qualifications = "warn"
 

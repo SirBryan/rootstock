@@ -1,0 +1,92 @@
+//! The C header says what the Rust file says: the same numbers, and the same fields in the same order.
+#![expect(clippy::panic, reason = "a helper's failure is the test's")]
+
+const RUST: &str = include_str!("../src/lib.rs");
+const C: &str = include_str!("../include/monitor_abi.h");
+
+/// The names of the fields between `open` and the next line that starts with a closing brace.
+fn fields(text: &str, open: &str, name: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let body = text
+        .split_once(open)
+        .unwrap_or_else(|| panic!("no {open}"))
+        .1;
+    body.lines()
+        .take_while(|l| !l.starts_with('}'))
+        .filter_map(|l| name(l.trim()))
+        .collect()
+}
+
+fn same(rust: &str, c: &str) {
+    let r = fields(RUST, rust, |l| {
+        Some(l.strip_prefix("pub ")?.split(':').next()?.to_string())
+    });
+    let c = fields(C, c, |l| {
+        Some(
+            l.strip_suffix(';')?
+                .rsplit(' ')
+                .next()?
+                .split('[')
+                .next()?
+                .to_string(),
+        )
+    });
+    assert!(r.len() > 1);
+    assert_eq!(r, c);
+}
+
+#[test]
+fn the_header_has_the_same_fields() {
+    same(
+        "pub struct ImageHeader {",
+        "typedef struct MonitorImageHeader {",
+    );
+    same("pub struct Span {", "typedef struct MonitorSpan {");
+    same("pub struct Boot {", "typedef struct MonitorBoot {");
+    same("pub struct Shared {", "typedef struct MonitorShared {");
+}
+
+#[test]
+fn the_header_has_the_same_numbers() {
+    let number = |name: &str| {
+        let line = C
+            .lines()
+            .map(str::trim)
+            .find(|l| l.split_whitespace().any(|w| w == name));
+        let text = line
+            .unwrap_or_else(|| panic!("no {name}"))
+            .rsplit(name)
+            .next()
+            .unwrap();
+        let text = text.trim_matches([' ', '=', ',']).trim_end_matches("ULL");
+        text.strip_prefix("0x")
+            .map_or_else(|| text.parse(), |h| u64::from_str_radix(h, 16))
+            .unwrap()
+    };
+    assert_eq!(number("MONITOR_MAGIC"), abi::MAGIC);
+    assert_eq!(number("MONITOR_VERSION"), abi::VERSION as u64);
+    assert_eq!(number("MONITOR_LOW_END"), abi::LOW_END);
+    assert_eq!(number("MONITOR_VECTOR"), abi::VECTOR as u64);
+    assert_eq!(number("MONITOR_PORT"), abi::PORT as u64);
+    assert_eq!(number("MONITOR_MAX_CPUS"), abi::MAX_CPUS as u64);
+    assert!(C.contains("#define MONITOR_LOG_LEN (16384 - 288)") && abi::LOG_LEN == 16384 - 288);
+    for (name, call) in [
+        ("MONITOR_CALL_OFF", abi::Call::Off),
+        ("MONITOR_CALL_RESET", abi::Call::Reset),
+        ("MONITOR_CALL_CRASH", abi::Call::Crash),
+        ("MONITOR_CALL_LOG", abi::Call::Log),
+        ("MONITOR_CALL_PARKED", abi::Call::Parked),
+        ("MONITOR_CALL_READY", abi::Call::Ready),
+    ] {
+        assert_eq!(number(name), call as u64);
+    }
+}
+
+#[test]
+fn devices_are_moved_out_of_the_low_addresses() {
+    let b = abi::Boot {
+        low_base: 1 << 38,
+        ..Default::default()
+    };
+    assert_eq!(b.guest_physical(0x1000_0000), (1 << 38) + 0x1000_0000);
+    assert_eq!(b.guest_physical(0x1_0000_0000), 0x1_0000_0000);
+}

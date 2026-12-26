@@ -6,62 +6,97 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::manifests;
+use crate::manifests::{self, Library};
 
 /// One Cargo command. Cargo locks its target directory while it builds, so each step that builds
 /// has a directory of its own and none waits for another.
 struct Step {
     name: &'static str,
     args: &'static [&'static str],
+    /// The packages it is for, as `-p` arguments; every one if `None`.
+    packages: Packages,
+    /// What follows `--`.
+    rest: &'static [&'static str],
     target_dir: &'static str,
     env: &'static [(&'static str, &'static str)],
+}
+
+/// Which packages a step is for. A step for none is left out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Packages {
+    Workspace,
+    Libraries,
+    NoStd,
 }
 
 const STEPS: &[Step] = &[
     Step {
         name: "format",
-        args: &["fmt", "--all", "--check"],
+        args: &["fmt", "--check"],
+        packages: Packages::Workspace,
+        rest: &[],
         target_dir: "target",
         env: &[],
     },
     Step {
         name: "clippy",
+        args: &["clippy", "--all-targets", "--locked"],
+        packages: Packages::Workspace,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-clippy",
+        env: &[],
+    },
+    // Code for Linux on x86-64, where the translator's code runs, checked from any host.
+    Step {
+        name: "linux",
         args: &[
             "clippy",
-            "--workspace",
             "--all-targets",
             "--locked",
-            "--",
-            "-Dwarnings",
+            "--target=x86_64-unknown-linux-gnu",
         ],
-        target_dir: "target/check-clippy",
+        packages: Packages::Workspace,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-linux",
+        env: &[],
+    },
+    // The crates that go into the monitor, for the bare CPU it runs on.
+    Step {
+        name: "bare",
+        args: &["clippy", "--locked", "--target=x86_64-unknown-none"],
+        packages: Packages::NoStd,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-bare",
         env: &[],
     },
     Step {
         name: "tests",
-        args: &["nextest", "run", "--workspace", "--locked"],
+        args: &["nextest", "run", "--locked"],
+        packages: Packages::Workspace,
+        rest: &[],
         target_dir: "target/check-tests",
         env: &[],
     },
+    // Cargo fails a doctest run that finds no library.
     Step {
         name: "doctests",
-        args: &["test", "--doc", "--workspace", "--locked"],
+        args: &["test", "--doc", "--locked"],
+        packages: Packages::Libraries,
+        rest: &[],
         target_dir: "target/check-doctests",
         env: &[],
     },
     Step {
         name: "docs",
-        args: &[
-            "doc",
-            "--workspace",
-            "--no-deps",
-            "--document-private-items",
-            "--locked",
-        ],
+        args: &["doc", "--no-deps", "--document-private-items", "--locked"],
+        packages: Packages::Workspace,
+        rest: &[],
         target_dir: "target/check-docs",
         env: &[("RUSTDOCFLAGS", "-Dwarnings")],
     },
 ];
+
+const DENY_WARNINGS: &[&str] = &["--", "-Dwarnings"];
 
 struct Outcome {
     name: &'static str,
@@ -73,16 +108,22 @@ struct Outcome {
 /// Runs every check, prints each one's result as it ends, and fails if any failed.
 pub(crate) fn run(root: &Path) -> ExitCode {
     let start = Instant::now();
+    let libraries = match manifests::libraries(root) {
+        Ok(libraries) => libraries,
+        Err(error) => {
+            eprintln!("xtask: listing the crates: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut failed = Vec::new();
     thread::scope(|scope| {
         let (sender, outcomes) = mpsc::channel();
-        let has_library = manifests::has_library(root);
-        for step in STEPS
-            .iter()
-            .filter(|step| has_library || step.name != "doctests")
-        {
+        for step in STEPS {
+            let Some(packages) = package_args(step.packages, &libraries) else {
+                continue;
+            };
             let sender = sender.clone();
-            scope.spawn(move || sender.send(run_step(root, step)));
+            scope.spawn(move || sender.send(run_step(root, step, &packages)));
         }
         scope.spawn(move || sender.send(check_manifests(root)));
         for outcome in outcomes {
@@ -106,10 +147,31 @@ pub(crate) fn run(root: &Path) -> ExitCode {
     }
 }
 
-fn run_step(root: &Path, step: &Step) -> Outcome {
+/// Cargo's arguments that choose `packages`, or `None` where the workspace has none of them.
+fn package_args(packages: Packages, libraries: &[Library]) -> Option<Vec<String>> {
+    if packages == Packages::Workspace {
+        return Some(vec!["--workspace".to_owned()]);
+    }
+    let args: Vec<String> = libraries
+        .iter()
+        .filter(|library| packages == Packages::Libraries || library.no_std)
+        .map(|library| format!("--package={}", library.name))
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+fn run_step(root: &Path, step: &Step, packages: &[String]) -> Outcome {
     let start = Instant::now();
+    // `cargo fmt` alone calls the workspace `--all`.
+    let fmt = step.args.first() == Some(&"fmt");
     let output = Command::new("cargo")
         .args(step.args)
+        .args(
+            packages
+                .iter()
+                .map(|arg| if fmt { "--all" } else { arg.as_str() }),
+        )
+        .args(step.rest)
         .current_dir(root)
         .env("CARGO_TARGET_DIR", root.join(step.target_dir))
         .envs(step.env.iter().copied())

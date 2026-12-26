@@ -3,3 +3,4 @@
 /.claude/worktrees/
 /.claude/*.lock
 /.claude/settings.local.json
+._*

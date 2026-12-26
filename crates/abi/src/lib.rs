@@ -1,0 +1,198 @@
+//! What the monitor and the VMM (QEMU, or `run-vm`) share. `include/monitor_abi.h` says the same in C; both files check every offset, and the
+//! test below holds their numbers together.
+//!
+//! **Guest-physical memory** is laid out by the VMM:
+//!
+//! | From | To | What |
+//! |---|---|---|
+//! | 0 | [`LOW_END`] | The monitor's own memory: first page tables, [`Boot`], [`Shared`], image, heap, code cache |
+//! | 0xfec00000 | 4 GiB | Nothing: the x86 interrupt controllers' addresses |
+//! | 4 GiB | `Boot::low_base` | ARM physical addresses 4 GiB and up, at the same numbers |
+//! | `Boot::low_base` | + 4 GiB | ARM physical addresses 0 to 4 GiB: firmware and devices |
+//!
+//! [`Boot::guest_physical`] is that rule. It never changes while the machine runs, and holds for addresses with nothing behind them. What is
+//! behind an address (memory, a device, nothing) is the VMM's to change, and the monitor does not ask: an access to a device leaves the virtual
+//! machine by itself, and is a plain one of 1, 2, 4 or 8 bytes with `mov`, the only form every VMM can be relied on to understand.
+//!
+//! **Start.** Every vCPU starts at once, in 64-bit mode at ring 0, interrupts off, at the image's first byte, with `rdi` = the guest-physical address
+//! of `Boot`, `rsi` = its number from 0, and no stack. Its page tables map guest-physical 0 to 4 GiB at the same addresses, writable and
+//! executable. CR4 has PAE, OSFXSR and OSXMMEXCPT, EFER has LME, LMA and NXE; all else is the monitor's to turn on. The local
+//! APIC has the vCPU's number as its id, in xAPIC mode, as after an x86 reset; the monitor turns x2APIC on itself. There is no other x86
+//! interrupt controller. After a machine reset the image, `Boot` and `Shared` are as at the first
+//! start, and the heap and the cache hold whatever they held.
+#![no_std]
+use core::mem::offset_of;
+use core::sync::atomic::{AtomicU32, AtomicU64};
+
+/// "monitor\0"
+pub const MAGIC: u64 = u64::from_le_bytes(*b"monitor\0");
+/// Counted up by any change of this file that the other side can notice.
+pub const VERSION: u32 = 1;
+/// The monitor's own memory ends here at the latest.
+pub const LOW_END: u64 = 0xfec0_0000;
+
+/// vCPUs at most.
+pub const MAX_CPUS: u32 = 64;
+
+/// The image's first 32 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageHeader {
+    /// A jump over this header: the entry is the image's first byte.
+    pub jump: [u8; 8],
+    pub magic: u64,
+    pub version: u32,
+    pub reserved: u32,
+    /// Bytes of memory the image takes, its zeroed data included: a multiple of 4096.
+    pub memory: u64,
+}
+
+/// A range of guest-physical memory.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub at: u64,
+    pub len: u64,
+}
+
+/// Written by the VMM before the start, only read after it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Boot {
+    pub magic: u64,
+    pub version: u32,
+    /// How many vCPUs run; each has a number below this.
+    pub cpus: u32,
+    /// The image as loaded with its zeroed data: `ImageHeader::memory` bytes.
+    pub image: Span,
+    /// The monitor's to use: page tables, stacks, tables.
+    pub heap: Span,
+    /// Translated code, within 2 GiB of the image.
+    pub cache: Span,
+    /// [`Shared`].
+    pub shared: Span,
+    /// The guest's memory, in ARM physical addresses.
+    pub ram: Span,
+    /// Where ARM physical address 0 is.
+    pub low_base: u64,
+    /// The first ARM instruction, a physical address, and x0 there.
+    pub arm_entry: u64,
+    pub arm_x0: u64,
+    /// What `CNTFRQ_EL0` reads, and the time-stamp counter's rate.
+    pub counter_hz: u64,
+    pub tsc_hz: u64,
+    /// The width of ARM physical addresses the machine uses.
+    pub pa_bits: u32,
+    /// SPIs, from interrupt 32 on.
+    pub spis: u32,
+    /// The GIC's distributor, its redistributors (0x20000 for each vCPU) in ARM physical addresses. The monitor answers there itself.
+    pub gicd: u64,
+    pub gicr: u64,
+}
+
+impl Boot {
+    /// Where the VM has an ARM physical address.
+    pub const fn guest_physical(&self, arm: u64) -> u64 {
+        if arm < 1 << 32 {
+            self.low_base + arm
+        } else {
+            arm
+        }
+    }
+}
+
+/// Written by both while the machine runs. All zero at the start.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct Shared {
+    /// The level of each SPI, bit 0 of the first word being interrupt 32. Written by the VMM.
+    pub level: [AtomicU64; 16],
+    /// An SPI's line has gone up. Set by the VMM after `level`, cleared by the monitor with an exchange.
+    pub raised: [AtomicU64; 16],
+    /// The vCPU that gets the VMM's interrupts, [`VECTOR`] on its local APIC. Written by the monitor; the VMM reads it for each one.
+    pub irq_cpu: AtomicU32,
+    /// 1: the VMM wants every vCPU to stop with exact state in its `Cpu`, report [`Call::Parked`] and wait for 0.
+    pub park: AtomicU32,
+    /// The monitor's `Cpu` structures, one after the other, and the size of each. Written by the monitor before its first `Ready`.
+    pub state_at: AtomicU64,
+    pub state_size: AtomicU64,
+    /// Bytes ever written to the log; the next goes to this modulo its length. The VMM prints what is new at [`Call::Log`].
+    pub log_end: AtomicU64,
+    pub log: Log,
+}
+
+pub const LOG_LEN: usize = 16384 - 288;
+#[repr(transparent)]
+pub struct Log(pub [core::cell::UnsafeCell<u8>; LOG_LEN]);
+/// SAFETY: one writer at a time, under the monitor's own lock; the VMM is outside of Rust's view.
+unsafe impl Sync for Log {}
+impl Default for Log {
+    fn default() -> Log {
+        Log([const { core::cell::UnsafeCell::new(0) }; LOG_LEN])
+    }
+}
+impl core::fmt::Debug for Log {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.write_str("Log")
+    }
+}
+
+/// The interrupt vector of a changed SPI line or `park`.
+pub const VECTOR: u8 = 0xe0;
+/// What the monitor writes to with `out dx, eax` to call the VMM: a [`Call`].
+pub const PORT: u16 = 0x5e00;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// The guest has switched itself off.
+    Off = 1,
+    /// The guest asks for a reset.
+    Reset = 2,
+    /// The monitor has given up. The log says why. It does not return.
+    Crash = 3,
+    /// The log has something new.
+    Log = 4,
+    /// This vCPU has stopped for `park`. Returns once `park` is 0.
+    Parked = 5,
+    /// The monitor has set itself up, from the first vCPU, before the first ARM instruction.
+    Ready = 6,
+}
+
+const _: () = {
+    assert!(
+        size_of::<Boot>() == 160 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
+    );
+    assert!(
+        offset_of!(Boot, image) == 16
+            && offset_of!(Boot, heap) == 32
+            && offset_of!(Boot, cache) == 48
+    );
+    assert!(
+        offset_of!(Boot, shared) == 64
+            && offset_of!(Boot, ram) == 80
+            && offset_of!(Boot, low_base) == 96
+    );
+    assert!(
+        offset_of!(Boot, arm_entry) == 104
+            && offset_of!(Boot, arm_x0) == 112
+            && offset_of!(Boot, counter_hz) == 120
+    );
+    assert!(
+        offset_of!(Boot, tsc_hz) == 128
+            && offset_of!(Boot, pa_bits) == 136
+            && offset_of!(Boot, spis) == 140
+    );
+    assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
+    assert!(
+        offset_of!(Shared, raised) == 128
+            && offset_of!(Shared, irq_cpu) == 256
+            && offset_of!(Shared, park) == 260
+    );
+    assert!(
+        offset_of!(Shared, state_at) == 264
+            && offset_of!(Shared, state_size) == 272
+            && offset_of!(Shared, log_end) == 280
+    );
+    assert!(offset_of!(Shared, log) == 288);
+};
