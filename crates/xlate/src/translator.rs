@@ -8,7 +8,7 @@ use unit::{Ctx, Unit};
 use crate::{Request, by_hand, soft, translate};
 
 /// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
-const LIMIT: u32 = 512;
+pub(crate) const LIMIT: u32 = 512;
 
 /// Translates for one machine's plan.
 #[derive(Clone, Debug)]

@@ -284,4 +284,85 @@ mod tests {
         assert!(targets(&[RET, BR_X16], 1, &mut { none }).is_empty());
         assert!(targets(&[0xf940_0010, BR_X16], 1, &mut { none }).is_empty());
     }
+
+    /// The blocks that `tests/blocks.rs` runs on the CPU have to meet each limit of a unit from both sides.
+    #[test]
+    fn large_blocks_go_beyond_every_limit() {
+        extern crate std;
+        use std::sync::OnceLock;
+
+        use a64_tests::block::{Kind, LARGE, Maker};
+        use a64_tests::table::Table;
+        use a64_tests::{CODE_AT, WINDOW_AT};
+
+        use crate::region::{MOST_PLACES, MOST_WORDS, region};
+        use crate::translator::LIMIT;
+
+        static TABLE: OnceLock<Table> = OnceLock::new();
+        let maker = Maker::new(TABLE.get_or_init(Table::new));
+        // Of each limit, how many are within it and how many beyond.
+        let [mut words, mut steps, mut wide, mut near, mut far, mut bound] = [[0u32; 2]; 6];
+        for number in LARGE..LARGE + 1000 {
+            let block = maker.block(Kind::Memory, number);
+            words[usize::from(block.words.len() > MOST_WORDS)] += 1;
+            let page = &block.words[..block.words.len().min(MOST_WORDS)];
+            let mut peek = |offset: i64, to: &mut [u8]| {
+                let at = CODE_AT.wrapping_add_signed(offset).wrapping_sub(WINDOW_AT);
+                let from = usize::try_from(at).ok().and_then(|at| {
+                    let memory: &[u8] = &*block.memory;
+                    memory.get(at..at.checked_add(to.len())?)
+                });
+                from.inspect(|from| to.copy_from_slice(from)).is_some()
+            };
+            let taken = region(page, 0, LIMIT, unit::Ctx::TBI, &mut peek);
+            steps[usize::from(taken.steps.len() == LIMIT as usize)] += 1;
+            let code = Code { words: page };
+            for step in &taken.steps {
+                let at = step.word as usize;
+                let to = targets(page, step.word, &mut peek);
+                if let (Some(first), Some(last)) = (to.first(), to.last()) {
+                    wide[usize::from(last - first >= MOST_PLACES)] += 1;
+                }
+                let Inst::Load {
+                    addr: Addr::Reg { rn, rm, .. },
+                    ..
+                } = step.inst
+                else {
+                    continue;
+                };
+                let branch = page[at..]
+                    .iter()
+                    .take(4)
+                    .position(|&word| matches!(decode(word).flow(), Flow::JumpReg));
+                if branch.is_none() {
+                    continue;
+                }
+                // A table's entry is loaded: where its address and its index come from.
+                if let Some((from, _)) = code.last(rn, at, at) {
+                    far[usize::from(at - from > FAR)] += 1;
+                }
+                let compared = page[..at].iter().rposition(|&word| {
+                    matches!(decode(word), Inst::AddSubImm { s: true, rd: Reg::ZR, rn, .. } if rn == rm)
+                });
+                if let Some(from) = compared {
+                    near[usize::from(at - from > NEAR)] += 1;
+                    if let Inst::AddSubImm { imm, .. } = decode(page[from]) {
+                        bound[usize::from(imm as usize + 1 > MOST)] += 1;
+                    }
+                }
+            }
+        }
+        let limits = [
+            ("MOST_WORDS", words),
+            ("LIMIT", steps),
+            ("MOST_PLACES", wide),
+            ("NEAR", near),
+            ("FAR", far),
+            ("MOST", bound),
+        ];
+        std::println!("{limits:?}");
+        for (name, [within, beyond]) in limits {
+            assert!(within > 2 && beyond > 2, "{name}: {within}, {beyond}");
+        }
+    }
 }

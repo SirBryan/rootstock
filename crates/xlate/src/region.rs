@@ -13,7 +13,7 @@ use crate::system::DC_ZVA;
 pub(crate) const MOST_WORDS: usize = 4096;
 /// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
 /// target to its last.
-const MOST_PLACES: u32 = 1024;
+pub(crate) const MOST_PLACES: u32 = 1024;
 
 /// A set of words.
 #[derive(Clone)]

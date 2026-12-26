@@ -746,14 +746,14 @@ impl Block<'_> {
             ADD | (at as u32 % 4096) << 10 | table << 5 | table,
         ];
         // Some have the table's address long before, as compilers do in front of a loop.
-        let early = self.one_in(4);
+        let early = self.one_in(if self.far { 2 } else { 4 });
         if early {
             self.words.extend(address);
-            if self.far && self.one_in(2) {
-                let words = 900 + self.random.below(300) as usize;
+            if self.far {
+                let words = 800 + self.random.below(400) as usize;
                 self.jump(B, To::Word(self.words.len() + words));
                 for _ in 1..words {
-                    self.plain(|_| true);
+                    self.plain(|inst| inst.defs().x >> table & 1 == 0);
                 }
             }
         }
@@ -944,6 +944,10 @@ impl Block<'_> {
         } else {
             4 + self.random.below(26) as usize
         };
+        if self.far && self.kind != Kind::Integer {
+            // What a unit takes in begins here, and ends long before the block does.
+            self.switch();
+        }
         while self.words.len() < length {
             self.piece(0);
         }
@@ -1393,7 +1397,7 @@ mod tests {
         for kind in Kind::ALL {
             for number in (0..300).chain(LARGE..LARGE + 300) {
                 let words = MAKER.block(kind, number).words;
-                let lengths = if number < LARGE { 4..80 } else { 10..12_000 };
+                let lengths = if number < LARGE { 4..80 } else { 10..20_000 };
                 assert!(lengths.contains(&words.len()), "{} words", words.len());
                 for (at, &word) in (0..).zip(&words) {
                     let inst = decode(word);
