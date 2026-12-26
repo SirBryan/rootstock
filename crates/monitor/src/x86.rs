@@ -114,6 +114,36 @@ pub(crate) unsafe fn store(at: *mut u8, bytes: usize, value: u64) {
     }
 }
 
+/// Reads 16 bytes at once, as a CPU with AVX does by the makers' word. The monitor uses no vector register,
+/// so what is in this one is the ARM program's.
+///
+/// # Safety
+/// They can be read, `at` is a multiple of 16, and the CPU has AVX.
+pub(crate) unsafe fn load_16(at: *const u8) -> u128 {
+    let (mut kept, mut value) = (0_u128, 0_u128);
+    // SAFETY: the caller's, and two places here. The register is as it was.
+    unsafe {
+        asm!("movups [{kept}], xmm0", "movdqa xmm0, [{at}]", "movups [{value}], xmm0", "movups xmm0, [{kept}]",
+            kept = in(reg) &raw mut kept, value = in(reg) &raw mut value, at = in(reg) at,
+            options(nostack, preserves_flags))
+    };
+    value
+}
+
+/// Writes 16 bytes in the same way.
+///
+/// # Safety
+/// They can be written, `at` is a multiple of 16, they are no reference's, and the CPU has AVX.
+pub(crate) unsafe fn store_16(at: *mut u8, value: u128) {
+    let mut kept = 0_u128;
+    // SAFETY: as in `load_16`.
+    unsafe {
+        asm!("movups [{kept}], xmm0", "movups xmm0, [{value}]", "movdqa [{at}], xmm0", "movups xmm0, [{kept}]",
+            kept = in(reg) &raw mut kept, value = in(reg) &raw const value, at = in(reg) at,
+            options(nostack, preserves_flags))
+    };
+}
+
 /// Copies bytes that may change meanwhile: each is what it is at some moment.
 ///
 /// # Safety

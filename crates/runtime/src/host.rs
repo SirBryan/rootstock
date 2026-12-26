@@ -178,7 +178,8 @@ pub trait Memory {
     /// Reads guest memory as the vCPU would, with the rights of the instruction at [`Cpu::pc`]: of LDTR
     /// and STTR these are EL0's. The error is the first address that failed; then nothing
     /// was read. Every call that [`Translate::access`] makes is one access of the ARM instruction, of 1,
-    /// 2, 4 or 8 bytes, which a device sees as such.
+    /// 2, 4 or 8 bytes, which a device sees as such, or of 16 at a multiple of 16, which a device sees as
+    /// two. In memory each is one step for other vCPUs, wherever in 16 aligned bytes it lies.
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;
 
     /// Writes it, likewise.

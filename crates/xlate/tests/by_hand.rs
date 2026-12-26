@@ -6,7 +6,7 @@ use state::Vcpu;
 const DEVICE: u64 = 0x1000;
 
 /// An access: the address, the bytes, and what is written.
-type Seen = (u64, usize, Option<u64>);
+type Seen = (u64, usize, Option<u128>);
 
 /// A device of a page: it notes every access, and each byte reads as the low one of its address.
 #[derive(Default)]
@@ -36,9 +36,9 @@ impl Memory for Device {
 
     fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
         inside(va, from.len())?;
-        let mut value = [0; 8];
+        let mut value = [0; 16];
         value[..from.len()].copy_from_slice(from);
-        let value = u64::from_le_bytes(value);
+        let value = u128::from_le_bytes(value);
         self.seen.push((va, from.len(), Some(value)));
         Ok(())
     }
@@ -54,7 +54,7 @@ impl Memory for Device {
         if self.found.is_empty() {
             return Err(Undone::Unknown);
         }
-        self.seen.push((va, bytes, Some(new as u64)));
+        self.seen.push((va, bytes, Some(new)));
         Ok(self.found.remove(0))
     }
 }
@@ -99,10 +99,12 @@ fn a_device_sees_one_access_of_its_size_for_each_element() {
         (0xf900_005f, &[write(0, 8, 0)]),
         (0x889f_fc41, &[write(0, 4, 0x101)]),
         // ldp x0, x1, [sp], #16; stp w1, w3, [x2]
-        (0xa8c1_07e0, &[read(0, 8), read(8, 8)]),
+        (0xa8c1_07e0, &[read(0, 16)]),
         (0x2900_0c41, &[write(0, 4, 0x101), write(4, 4, 0x303)]),
+        // stp x1, x3, [x2]
+        (0xa900_0c41, &[write(0, 16, 0x303 << 64 | 0x101)]),
         // ldr q0, [x2]
-        (0x3dc0_0040, &[read(0, 8), read(8, 8)]),
+        (0x3dc0_0040, &[read(0, 16)]),
         // ld2 {v31.2s, v0.2s}, [x2]
         (
             0x0c40_885f,
@@ -113,6 +115,22 @@ fn a_device_sees_one_access_of_its_size_for_each_element() {
     ] {
         let (_, saw, done) = done(word, DEVICE);
         assert_eq!((done, &saw[..]), (Ok(()), seen), "{word:08x}");
+    }
+}
+
+#[test]
+fn sixteen_bytes_that_are_not_aligned_are_two_accesses() {
+    // ldp x0, x1, [x2]; stp x1, x3, [x2]
+    for (word, values) in [(0xa940_0440, None), (0xa900_0c41, Some([0x101, 0x303]))] {
+        let (_, saw, done) = done(word, DEVICE + 8);
+        let half = |n: u64| {
+            (
+                DEVICE + 8 + 8 * n,
+                8,
+                values.map(|values| values[n as usize]),
+            )
+        };
+        assert_eq!((done, saw), (Ok(()), vec![half(0), half(1)]), "{word:08x}");
     }
 }
 

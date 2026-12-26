@@ -31,7 +31,7 @@ pub(crate) fn ram(at: u64) -> Option<*mut u8> {
     (holds(b.ram) || holds(b.firmware)).then(|| (layout::get().ram + at) as *mut u8)
 }
 
-/// One aligned piece of 1, 2, 4 or 8 bytes, which is read or written at once.
+/// Where a piece of 1, 2, 4, 8 or 16 bytes is, which is read or written at once.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Piece {
     /// In the RAM: where the monitor has it.
@@ -53,31 +53,50 @@ impl Piece {
         }
     }
 
-    pub(crate) fn load(self, bytes: usize) -> u64 {
+    /// How many of the next `left` bytes, up to 16 and all on this page, are the next piece. In the RAM an
+    /// access that x86 has is one, wherever it is, as other vCPUs may see no half of it: that is how
+    /// units do it. A device gets aligned ones of up to 8 bytes.
+    pub(crate) fn reach(self, left: usize) -> usize {
+        let (at, most) = match self {
+            Piece::Ram(at) if left == 16 => (at.addr() as u64, 16),
+            Piece::Ram(_) if left <= 8 && left.is_power_of_two() => return left,
+            Piece::Ram(at) => (at.addr() as u64, 8),
+            Piece::Device(pa) => (pa, 8),
+        };
+        most.min(1 << at.trailing_zeros().min(left.ilog2()))
+    }
+
+    pub(crate) fn load(self, bytes: usize) -> u128 {
         if let Piece::Device(pa) = self
             && let Some(value) = system::load(pa, bytes)
         {
-            return value;
+            return value.into();
         }
         match self {
+            // SAFETY: the RAM is mapped for good, `reach` says 16 only at a multiple of 16, and a CPU that
+            // runs units has AVX.
+            Piece::Ram(at) if bytes == 16 => unsafe { x86::load_16(at) },
             // SAFETY: the RAM is mapped for good.
-            Piece::Ram(at) => unsafe { x86::load(at, bytes) },
+            Piece::Ram(at) => unsafe { x86::load(at, bytes) }.into(),
             // SAFETY: the window has the page, and what a device does is the ARM system's affair.
-            Piece::Device(pa) => unsafe { x86::load(window(pa), bytes) },
+            Piece::Device(pa) => unsafe { x86::load(window(pa), bytes) }.into(),
         }
     }
 
-    pub(crate) fn store(self, bytes: usize, value: u64) {
+    pub(crate) fn store(self, bytes: usize, value: u128) {
+        let low = value as u64;
         if let Piece::Device(pa) = self
-            && system::store(pa, bytes, value).is_some()
+            && system::store(pa, bytes, low).is_some()
         {
             return;
         }
         match self {
             // SAFETY: as in `load`. The memory is the ARM system's, and no reference of ours is to it.
-            Piece::Ram(at) => unsafe { x86::store(at, bytes, value) },
+            Piece::Ram(at) if bytes == 16 => unsafe { x86::store_16(at, value) },
+            // SAFETY: likewise.
+            Piece::Ram(at) => unsafe { x86::store(at, bytes, low) },
             // SAFETY: as in `load`.
-            Piece::Device(pa) => unsafe { x86::store(window(pa), bytes, value) },
+            Piece::Device(pa) => unsafe { x86::store(window(pa), bytes, low) },
         }
     }
 }

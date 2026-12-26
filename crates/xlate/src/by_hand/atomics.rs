@@ -4,7 +4,7 @@
 use a64::{AtomicOp, Fill, Inst, Reg, Size};
 use runtime::Undone;
 
-use super::{Done, Hand, aligned, filled, nth};
+use super::{Done, Hand, aligned, filled};
 use crate::translator::register;
 
 /// Does one of these instructions, whose first address is `va`.
@@ -18,10 +18,15 @@ pub(super) fn access(hand: &mut Hand<'_>, inst: &Inst, va: u64) -> Done {
         }
         Inst::LoadExPair { size, rt, rt2, .. } => {
             aligned(2 * size.bytes(), va, false)?;
-            let first = hand.read(va, size)?;
-            let second = hand.read(nth(va, size, 1), size)?;
-            let both = join(size, first, second);
-            hand.note(va, [both as u64, (both >> 64) as u64]);
+            // Both at once, whether or not a store follows that would tell.
+            let (both, [first, second]) = if size == Size::D {
+                let both = hand.read_16(va)?;
+                (both, both)
+            } else {
+                let both = hand.read(va, Size::D)?;
+                ([both, 0], [both & u64::from(u32::MAX), both >> 32])
+            };
+            hand.note(va, both);
             hand.set(rt, first);
             hand.set(rt2, second);
         }

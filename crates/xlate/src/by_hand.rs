@@ -3,7 +3,7 @@
 //! (docs/interfaces.md, section 6).
 //!
 //! A device sees every one of these calls, so each is one element of the instruction, in the
-//! architecture's order. All accesses come first, then the registers: one that fails changes none.
+//! architecture's order, but for 16 aligned bytes, which are one call, as ARM has them in memory. All accesses come first, then the registers: one that fails changes none.
 //!
 //! What is here is what `memory`, `vector::memory`, `atomics` and DC ZVA of `system` translate, with the
 //! forms that have EL0's rights. Anything else is [`Undone::Unknown`].
@@ -85,8 +85,11 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
             off,
             ..
         } => {
-            let first = hand.read(va, size)?;
-            let second = hand.read(nth(va, size, 1), size)?;
+            let [first, second] = if size == Size::D {
+                hand.read_16(va)?
+            } else {
+                [hand.read(va, size)?, hand.read(nth(va, size, 1), size)?]
+            };
             let back = hand.back(Addr::Imm { rn, wb, off });
             hand.set(rt, filled(first, size, fill));
             hand.set(rt2, filled(second, size, fill));
@@ -101,8 +104,13 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
             off,
             ..
         } => {
-            for (n, from) in (0..).zip([rt, rt2]) {
-                hand.write(nth(va, size, n), size, register(&hand.vcpu.cpu, from))?;
+            let values = [rt, rt2].map(|from| register(&hand.vcpu.cpu, from));
+            if size == Size::D {
+                hand.write_16(va, values)?;
+            } else {
+                for (n, value) in (0..).zip(values) {
+                    hand.write(nth(va, size, n), size, value)?;
+                }
             }
             let back = hand.back(Addr::Imm { rn, wb, off });
             hand.write_back(back);
@@ -301,13 +309,12 @@ impl Hand<'_> {
             .map_err(|va| Undone::Fault(Access { va, write: true }))
     }
 
-    /// The same with a register of 16 bytes as two accesses.
+    /// The same with a register of 16 bytes.
     fn read_whole(&mut self, va: u64, size: Size) -> Done<u128> {
         if size != Size::Q {
             return self.read(va, size).map(u128::from);
         }
-        let low = self.read(va, Size::D)?;
-        let high = self.read(nth(va, Size::D, 1), Size::D)?;
+        let [low, high] = self.read_16(va)?;
         Ok(u128::from(high) << 64 | u128::from(low))
     }
 
@@ -315,8 +322,34 @@ impl Hand<'_> {
         if size != Size::Q {
             return self.write(va, size, value as u64);
         }
-        self.write(va, Size::D, value as u64)?;
-        self.write(nth(va, Size::D, 1), Size::D, (value >> 64) as u64)
+        self.write_16(va, [value as u64, (value >> 64) as u64])
+    }
+
+    /// 16 bytes: one access where they are aligned, by FEAT_LSE2, and two elsewhere.
+    fn read_16(&mut self, va: u64) -> Done<[u64; 2]> {
+        if !va.is_multiple_of(16) {
+            return Ok([
+                self.read(va, Size::D)?,
+                self.read(nth(va, Size::D, 1), Size::D)?,
+            ]);
+        }
+        let mut bytes = [0; 16];
+        self.memory
+            .read(self.vcpu, va, &mut bytes)
+            .map_err(|va| Undone::Fault(Access { va, write: false }))?;
+        let both = u128::from_le_bytes(bytes);
+        Ok([both as u64, (both >> 64) as u64])
+    }
+
+    fn write_16(&mut self, va: u64, [low, high]: [u64; 2]) -> Done {
+        if !va.is_multiple_of(16) {
+            self.write(va, Size::D, low)?;
+            return self.write(nth(va, Size::D, 1), Size::D, high);
+        }
+        let both = u128::from(high) << 64 | u128::from(low);
+        self.memory
+            .write(self.vcpu, va, &both.to_le_bytes())
+            .map_err(|va| Undone::Fault(Access { va, write: true }))
     }
 
     /// The elements of a structure, one after the other from `va` on, between memory and `registers`.

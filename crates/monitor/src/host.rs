@@ -383,8 +383,9 @@ impl Monitor {
         self.parts(vcpu, va, len, access, |start, from, to| {
             let mut done = from;
             while done < to {
-                let size = piece(va.wrapping_add(done as u64), to - done);
-                each(start.on(done - from), done, size);
+                let piece = start.on(done - from);
+                let size = piece.reach(to - done);
+                each(piece, done, size);
                 done += size;
             }
         })
@@ -850,9 +851,9 @@ impl Memory for Monitor {
 
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
         self.pieces(vcpu, va, from.len(), Access::Write, |piece, at, len| {
-            let mut value = [0; 8];
+            let mut value = [0; 16];
             value[..len].copy_from_slice(&from[at..][..len]);
-            piece.store(len, u64::from_le_bytes(value));
+            piece.store(len, u128::from_le_bytes(value));
         })
     }
 
@@ -876,11 +877,6 @@ impl Memory for Monitor {
         .map_err(|va| Undone::Fault(runtime::Access { va, write: true }))?;
         found
     }
-}
-
-/// The size of the piece at `at` when `left` bytes are to go.
-fn piece(at: u64, left: usize) -> usize {
-    1 << at.trailing_zeros().min(left.ilog2()).min(3)
 }
 
 /// Finds the mapping of `va` for an access with the rights of EL0 (`user`) or EL1.
