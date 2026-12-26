@@ -5,7 +5,7 @@
 //! `NAME CPUS WHAT IT DOES`.
 //!
 //! `FILE --whole LINES DATA PROGRAMS OUT` runs whole programs as [`whole`] says, and prints a line
-//! `time NAME NANOSECONDS STATUS` for each.
+//! `time NAME NANOSECONDS STATUS CHECKSUM` for each, the last of its output.
 //!
 //! As the first process of a machine it runs each program it is given the name of in a process of its own,
 //! prints `NAME RESULT NANOSECONDS` for the first kind too, and switches the machine off. `--whole` alone is
@@ -111,8 +111,8 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
 }
 
 fn all_whole(places: Places<'_>) {
-    whole::run(places, |name, nanoseconds, status| {
-        print(format_args!("time {name} {nanoseconds} {status}\n"));
+    whole::run(places, |name, nanoseconds, status, sum| {
+        print(format_args!("time {name} {nanoseconds} {status} {sum:x}\n"));
     });
 }
 

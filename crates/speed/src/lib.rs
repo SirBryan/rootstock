@@ -9,6 +9,7 @@
 pub mod kernel;
 mod programs;
 mod room;
+pub mod sum;
 #[cfg(target_os = "none")]
 pub mod sys;
 #[cfg(target_os = "none")]

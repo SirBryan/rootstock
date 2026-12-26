@@ -3,6 +3,7 @@
 
 use core::ffi::CStr;
 
+use crate::sum::Sum;
 use crate::sys::{self, done, exit};
 
 const VARIABLES: [&CStr; 6] = [
@@ -33,8 +34,8 @@ pub struct Places<'a> {
 }
 
 /// Runs each load, and calls `each` with its name, the nanoseconds from just before the fork to the end of
-/// the wait, and its status.
-pub fn run(places: Places<'_>, mut each: impl FnMut(&str, u64, u32)) {
+/// the wait, its status, and the checksum of its output.
+pub fn run(places: Places<'_>, mut each: impl FnMut(&str, u64, u32, u64)) {
     static mut TEXT: [u8; FILE] = [0; FILE];
     let text = &raw mut TEXT;
     // SAFETY: the only use, as this runs once.
@@ -80,8 +81,29 @@ pub fn run(places: Places<'_>, mut each: impl FnMut(&str, u64, u32)) {
         }
         let status = sys::wait(child);
         let nanoseconds = sys::now() - start;
-        each(name.to_str().unwrap_or("?"), nanoseconds, status);
+        let sum = checksum(places.out);
+        each(name.to_str().unwrap_or("?"), nanoseconds, status, sum);
     }
+}
+
+fn checksum(path: &CStr) -> u64 {
+    let Ok(file) = sys::open(path, 0) else {
+        return 0;
+    };
+    let mut sum = Sum::default();
+    let mut bytes = [0_u8; 16 << 10];
+    loop {
+        let to = bytes.as_mut_ptr() as u64;
+        // SAFETY: it writes the bytes.
+        let len = unsafe { done(sys::READ, [file, to, bytes.len() as u64, 0, 0, 0]) };
+        if len == 0 {
+            break;
+        }
+        sum.add(&bytes[..len as usize]);
+    }
+    // SAFETY: nobody else has the file.
+    unsafe { done(sys::CLOSE, [file, 0, 0, 0, 0, 0]) };
+    sum.finish()
 }
 
 /// This process goes on as another program: `command`, its name and its arguments.

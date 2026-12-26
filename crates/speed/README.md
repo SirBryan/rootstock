@@ -57,5 +57,6 @@ small static program for either CPU, without a C library.
   `src/names.rs`: the names of their functions.
 - `src/vm.rs`: the virtual machines, and the tables with them.
 - `src/kernel.rs` and `src/kernel/`: the programs of `--kernel`; `src/sys.rs`: Linux's calls.
-- `src/whole.rs`: runs whole programs, for `--whole`.
+- `src/whole.rs`: runs whole programs, for `--whole`; `src/sum.rs`: the checksum by which what they write in a
+  machine is held against what they write in this one.
 - `src/small.rs`: the start and end of the small static program, as a process and as the first one of a machine.

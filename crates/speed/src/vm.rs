@@ -180,6 +180,7 @@ pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<
     let out = format!("{small}.out");
     let (lines, here) = (full(lines)?, format!("{HERE}/"));
     let mut best: BTreeMap<String, Best> = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
     println!("load before: {}", load());
     for _ in 0..TURNS {
         let here = run_here(small, &["--whole", &lines, data, &here, &out])?;
@@ -190,7 +191,16 @@ pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<
         let places = [here, ordinary, ours.run(&["--whole"])?];
         for (place, text) in places.iter().enumerate() {
             let place_of = ["here", "in the ordinary machine", "on the monitor"][place];
-            for (name, nanoseconds) in times(text).map_err(|why| format!("{why}, {place_of}"))? {
+            for (name, nanoseconds, output) in
+                times(text).map_err(|why| format!("{why}, {place_of}"))?
+            {
+                // The first is from here.
+                let right = outputs
+                    .entry(name.clone())
+                    .or_insert_with(|| output.clone());
+                if *right != output {
+                    return Err(format!("WRONG: {name} wrote something else {place_of}"));
+                }
                 let least = best.entry(name).or_insert([u64::MAX; 3]);
                 least[place] = least[place].min(nanoseconds);
             }
@@ -198,7 +208,11 @@ pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<
     }
     println!("load after:  {}", load());
     println!("least of {TURNS}, ms:      here    KVM guest         VM   of here   of guest");
+    let mut shares = [Vec::new(), Vec::new()];
     for (name, [here, guest, vm]) in best {
+        for (all, n) in shares.iter_mut().zip([here, guest]) {
+            all.push(n as f64 / vm as f64);
+        }
         let number = |n: u64| shown(n, |n| format!("{:.0}", n as f64 / 1e6));
         let share = |n: u64| shown(n, |n| format!("{:.1} %", n as f64 / vm as f64 * 100.0));
         println!(
@@ -210,11 +224,17 @@ pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<
             share(guest)
         );
     }
+    let [of_here, of_guest] = shares.each_ref().map(|shares| mean(shares));
+    print!("geometric mean {:35} {of_here:9.1} %", "");
+    if other.is_some() {
+        print!(" {of_guest:8.1} %");
+    }
+    println!("\nEvery output was the same in all places, but for times.");
     Ok(())
 }
 
-/// The lines `time NAME NANOSECONDS STATUS`.
-fn times(text: &str) -> Result<Vec<(String, u64)>, String> {
+/// The lines `time NAME NANOSECONDS STATUS CHECKSUM`, but for the status, which is to be 0.
+fn times(text: &str) -> Result<Vec<(String, u64, String)>, String> {
     let mut times = Vec::new();
     for line in text
         .lines()
@@ -222,11 +242,11 @@ fn times(text: &str) -> Result<Vec<(String, u64)>, String> {
     {
         let words: Vec<&str> = line.split(' ').collect();
         match words[..] {
-            [name, nanoseconds, "0"] => {
+            [name, nanoseconds, "0", output] => {
                 let nanoseconds = nanoseconds.parse().map_err(|_| line.to_owned())?;
-                times.push((name.to_owned(), nanoseconds));
+                times.push((name.to_owned(), nanoseconds, output.to_owned()));
             }
-            _ => return Err(format!("a load failed: {line}")),
+            _ => return Err(format!("a load failed: {line}\n{text}")),
         }
     }
     Ok(times)
