@@ -304,6 +304,18 @@ impl Codes {
         self.queued.is_some()
     }
 
+    /// [`Codes::finish`] if there is nobody to wait for. Whether it is done.
+    pub(crate) fn finish_alone(&mut self, shared: &Shared) -> bool {
+        if let Some(moment) = self.queued {
+            shared.cache.quiet(self.number);
+            if !shared.cache.passed(moment) {
+                return false;
+            }
+            self.queued = None;
+        }
+        true
+    }
+
     /// At a `dsb`: waits until every vCPU has let go of what this one has dropped. This one is out of
     /// translated code. It goes on answering, so two that wait for each other both get on.
     pub(crate) fn finish(&mut self, shared: &Shared, around: &mut impl Around) {

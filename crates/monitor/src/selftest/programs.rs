@@ -448,7 +448,9 @@ fn stripped(b: &mut Bench) {
 /// A DSB finishes what waits for it, and the flags outlive it either way.
 fn barriers(b: &mut Bench) {
     let at = own(b.number);
-    for maintenance in [TLBI_VAAE1IS | 2, ic_ivau(6)] {
+    // No other vCPU may be using what a TLBI drops, or one may be. An IC always leaves its DSB something.
+    let others = u64::from(start::boot().cpus > 1);
+    for (maintenance, left) in [(TLBI_VAAE1IS | 2, 0..=others), (ic_ivau(6), 1..=1)] {
         let mut waits = |program: &[u32]| {
             load(at, program);
             b.run(at, &[(0, 5), (1, 5), (2, 0), (6, at)]);
@@ -456,7 +458,9 @@ fn barriers(b: &mut Bench) {
             (x[3], x[4], b.vcpu.private.unfinished)
         };
         waits(&[movz(3, 0, 0), movz(4, 0, 0), maintenance, svc(WELL)]);
-        assert_eq!(waits(&[svc(WELL)]), (0, 0, 1));
+        let (x3, x4, unfinished) = waits(&[svc(WELL)]);
+        assert_eq!((x3, x4), (0, 0));
+        assert!(left.contains(&unfinished), "{unfinished}, not {left:?}");
         let compares = [
             CMP_X0_X1,
             DSB_ISH,

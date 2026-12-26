@@ -860,6 +860,24 @@ impl Shadow {
         self.waiting_count = 0;
     }
 
+    /// [`Shadow::finish`] if there is nobody to wait for. Whether it is done.
+    pub fn finish_alone<H: Hardware>(&mut self, h: &H) -> bool {
+        if self.waiting_count == 0 {
+            return true;
+        }
+        h.fence();
+        let others = || (0..self.shape.cpus).filter(|&cpu| cpu != self.cpu);
+        if others().any(|cpu| {
+            h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for && self.may_use(h, cpu)
+        }) || others().any(|cpu| h.load(self.shape.cpu(cpu, BY_HAND)) & 1 != 0)
+        {
+            return false;
+        }
+        self.answer(h);
+        self.waiting_count = 0;
+        true
+    }
+
     /// Whether vCPU `cpu` may be using a mapping that this vCPU's unfinished `TLBI`s drop.
     fn may_use<H: Hardware>(&self, h: &H, cpu: usize) -> bool {
         let in_use = h.load(self.shape.cpu(cpu, IN_USE));

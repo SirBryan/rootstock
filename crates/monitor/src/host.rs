@@ -505,6 +505,19 @@ impl Monitor {
         })
     }
 
+    /// Whether a DSB has something to wait for.
+    fn unfinished(&self) -> bool {
+        self.codes.unfinished() || self.shadow.unfinished()
+    }
+
+    /// What the DSB behind a TLBI does, if there is nobody to wait for, so that it needn't come here. Whether that
+    /// is done. An IC leaves the DSB more to do.
+    fn finish_alone(&mut self, vcpu: &Vcpu) -> bool {
+        vcpu.private.recalled == Private::NO_PAGE
+            && self.codes.finish_alone(shared())
+            && self.shadow.finish_alone(&self.here)
+    }
+
     /// The machine is about to stop; until it does, this vCPU must do nothing more.
     fn end(&mut self, call: abi::Call) -> ! {
         self.shadow.sleep(&self.here);
@@ -866,8 +879,10 @@ impl Host for Monitor {
     }
 
     fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next {
+        let had = self.unfinished();
         let next = self.maintenance(vcpu, word, value);
-        let unfinished = self.codes.unfinished() || self.shadow.unfinished();
+        // Of many in a row, the second one is a sign that the DSB has to wait anyway.
+        let unfinished = self.unfinished() && (had || !self.finish_alone(vcpu));
         vcpu.private.unfinished = unfinished.into();
         next
     }

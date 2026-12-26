@@ -263,6 +263,11 @@ mod tests {
                 if self.below(8) == 0 {
                     self.access();
                 }
+                if self.below(4) == 0 {
+                    let had = self.shadow.unfinished();
+                    let done = self.shadow.finish_alone(&self.on);
+                    self.on.step().guest.counts.alone += u64::from(had && done);
+                }
             }
             if self.below(20) == 0 {
                 for _ in 0..self.below(40) {
@@ -279,7 +284,9 @@ mod tests {
         /// The `dsb`, and what the ARM system does once it has returned. Of each change: whether another
         /// vCPU began it.
         fn finish(&mut self, changes: &[(usize, bool)]) {
-            self.shadow.finish(&self.on);
+            if self.below(2) != 0 || !self.shadow.finish_alone(&self.on) {
+                self.shadow.finish(&self.on);
+            }
             assert!(!self.shadow.unfinished());
             for &(change, joined) in changes {
                 let stores = {
