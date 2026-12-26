@@ -121,7 +121,35 @@ pub(crate) struct Zeros {
     same: Option<(V, V)>,
     /// The state of SHA-256 in these two, abcd and efgh, is in the second and the third scratch register as
     /// x86 wants it, while [`crate::asm::Asm::scratch_writes`] is this.
-    rounds: Option<([V; 2], u32)>,
+    rounds: Option<([V; 2], [u32; 2])>,
+    /// The second scratch register has this lane of a register in these lanes, while the first number of
+    /// [`crate::asm::Asm::scratch_writes`] is this.
+    spread: Option<(Spread, u32)>,
+    /// For each register, which of its lanes are known to be no NaN: a bit for each S, and above them one
+    /// for each D. Known from a comparison for less, which traps for a quiet NaN as for a signaling one, and
+    /// from there on for a result whose operands are all known: only an invalid operation makes a NaN of
+    /// numbers, and that traps. After a trap the runtime goes on in a new unit, which knows nothing.
+    numbers: [u8; 32],
+}
+
+/// A lane of a register in all of some lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Spread {
+    pub(crate) from: V,
+    pub(crate) lane: u8,
+    pub(crate) esz: Size,
+    pub(crate) lanes: Lanes,
+}
+
+/// The bits of [`Zeros::numbers`] for these lanes, S or D.
+pub(crate) const fn number_bits(lanes: Lanes, esz: Size) -> u8 {
+    match (lanes, esz) {
+        (Lanes::One, Size::S) => 1,
+        (Lanes::Low, Size::S) => 3,
+        (Lanes::Full, Size::S) => 15,
+        (Lanes::Full, _) => 0x30,
+        _ => 0x10,
+    }
 }
 
 impl Emitter<'_> {
@@ -171,6 +199,7 @@ impl Emitter<'_> {
 
     /// From here on `to`, which was just written, has all that `from` has.
     pub(crate) fn vector_is_copy(&mut self, to: V, from: V) {
+        self.zeros.numbers[usize::from(to.0)] = self.zeros.numbers[usize::from(from.0)];
         self.zeros.same = Some((to, from));
     }
 
@@ -181,13 +210,34 @@ impl Emitter<'_> {
     }
 
     /// Other code may run in between that uses the scratch registers.
-    pub(crate) fn vector_rounds_are_gone(&mut self) {
+    pub(crate) fn vector_scratch_is_gone(&mut self) {
         self.zeros.rounds = None;
+        self.zeros.spread = None;
+    }
+
+    /// From here on the second scratch register has this.
+    pub(crate) fn vector_spread_is(&mut self, spread: Spread) {
+        self.zeros.spread = Some((spread, self.asm.scratch_writes()[0]));
+    }
+
+    /// Whether it still has it.
+    pub(crate) fn vector_has_spread(&self, spread: Spread) -> bool {
+        self.zeros.spread == Some((spread, self.asm.scratch_writes()[0]))
     }
 
     /// Whether they still have it.
     pub(crate) fn vector_has_rounds(&self, state: [V; 2]) -> bool {
         self.zeros.rounds == Some((state, self.asm.scratch_writes()))
+    }
+
+    /// Whether these lanes, of [`number_bits`], are known to be no NaN.
+    pub(crate) fn vector_has_numbers(&self, register: V, bits: u8) -> bool {
+        self.zeros.numbers[usize::from(register.0)] & bits == bits
+    }
+
+    /// From here on they are.
+    pub(crate) fn vector_numbers_are(&mut self, register: V, bits: u8) {
+        self.zeros.numbers[usize::from(register.0)] |= bits;
     }
 
     /// Whether two registers are known to be equal.
@@ -223,8 +273,11 @@ impl Emitter<'_> {
         let bit = 1 << register.0;
         let same = |(a, b): &(V, V)| register != *a && register != *b;
         self.zeros.same = self.zeros.same.filter(same);
-        let kept = |(state, _): &([V; 2], u32)| !state.contains(&register);
+        let kept = |(state, _): &([V; 2], [u32; 2])| !state.contains(&register);
         self.zeros.rounds = self.zeros.rounds.filter(kept);
+        let kept = |(spread, _): &(Spread, u32)| spread.from != register;
+        self.zeros.spread = self.zeros.spread.filter(kept);
+        self.zeros.numbers[usize::from(register.0)] = 0;
         self.zeros.from_32 &= !bit;
         self.zeros.from_64 &= !bit;
         if size <= Size::S {

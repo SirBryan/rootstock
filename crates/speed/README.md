@@ -45,6 +45,7 @@ for one CPU helps it.
 | `json` | A parser |
 | `library` | Copies, fills, lengths and comparisons of bytes with vector registers, as C libraries have them |
 | `lz` | A compressor of bytes |
+| `matrix` | The product of two matrices of `f32`, by fused multiply-adds on vector registers |
 | `msort` | A merge sort with a comparison called through a pointer |
 | `nbody` | Bodies that attract each other, in `f64` |
 | `objc` | Methods found by name, and counts of references |

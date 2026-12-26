@@ -277,12 +277,13 @@ struct Program {
     shortened: bool,
 }
 
-fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
+/// `most` words, or fewer.
+fn program(random: &mut Random, forms: &[&Vec<u32>], most: u64) -> Program {
     let (mut packed, mut integers, mut brain, mut shortened) = (false, false, false, false);
     let vectors = [(); 4].map(|()| random.below(32) as u8);
     let generals = [random.below(31) as u8, random.below(31) as u8, 31];
     let mut size = Size::D;
-    let words = (0..=random.below(3))
+    let words = (0..=random.below(most))
         .map(|_| {
             let form = forms[random.below(forms.len() as u64) as usize];
             let word = form[random.below(form.len() as u64) as usize];
@@ -489,7 +490,7 @@ fn programs_give_what_arm_arithmetic_gives() {
     let forms = forms();
     let all: Vec<&Vec<u32>> = forms.values().collect();
     assert!(all.len() > 50, "{:?}", forms.keys());
-    run(&mut tester(Features::default()).unwrap(), &all, 30_000);
+    run(&mut tester(Features::default()).unwrap(), &all, 30_000, 3);
 }
 
 #[test]
@@ -497,7 +498,34 @@ fn programs_on_vectors_give_what_arm_arithmetic_gives() {
     let (scalar, vector) = (forms(), vector_forms());
     assert!(vector.len() > 200, "{:?}", vector.keys());
     let all: Vec<&Vec<u32>> = scalar.values().chain(vector.values()).collect();
-    run(&mut tester(Features::default()).unwrap(), &all, 60_000);
+    run(&mut tester(Features::default()).unwrap(), &all, 60_000, 3);
+}
+
+/// What is known of an operand from the instructions before spares a look for a NaN.
+#[test]
+fn sums_of_products_in_a_row_take_the_nan_that_arm_takes() {
+    let names = [
+        "fmadd", "fmsub", "fnmadd", "fnmsub", "fmla", "fmls", "fmul", "fadd",
+    ];
+    let (scalar, vector) = (forms(), vector_forms());
+    let of = |esz: Size| -> Vec<&Vec<u32>> {
+        let kind = |name: &str| names.contains(&name.split(' ').next().unwrap_or_default());
+        let vector = vector
+            .iter()
+            .filter(|(name, _)| kind(name) && name.split(' ').nth(1) == Some(&format!("{esz:?}")));
+        let scalar = scalar
+            .iter()
+            .filter(|(name, _)| esz == Size::D && kind(name));
+        scalar.chain(vector).map(|(_, words)| words).collect()
+    };
+    for features in [Features::default(), run_user::features()] {
+        let mut tester = tester(features).unwrap();
+        for esz in [Size::S, Size::D] {
+            let all = of(esz);
+            assert!(all.len() > 10, "{}", all.len());
+            run(&mut tester, &all, 6_000, 7);
+        }
+    }
 }
 
 #[test]
@@ -510,9 +538,9 @@ fn sums_of_products_of_short_numbers_are_rounded_as_on_arm() {
         .map(|name| &forms[name])
         .collect();
     assert_eq!(all.len(), 5);
-    run(&mut tester(Features::default()).unwrap(), &all, 10_000);
+    run(&mut tester(Features::default()).unwrap(), &all, 10_000, 3);
     if is_x86_feature_detected!("avx512vl") {
-        run(&mut tester(Features::AVX512).unwrap(), &all, 10_000);
+        run(&mut tester(Features::AVX512).unwrap(), &all, 10_000, 3);
     }
 }
 
@@ -527,9 +555,9 @@ fn numbers_are_shortened_to_16_bits_as_on_arm() {
     assert_eq!((one.len(), more.len()), (1, 2));
     for forms in [&one, &more] {
         let forms: Vec<&Vec<u32>> = forms.iter().collect();
-        run(&mut tester(Features::default()).unwrap(), &forms, 10_000);
+        run(&mut tester(Features::default()).unwrap(), &forms, 10_000, 3);
         if is_x86_feature_detected!("avx512vl") {
-            run(&mut tester(Features::AVX512).unwrap(), &forms, 10_000);
+            run(&mut tester(Features::AVX512).unwrap(), &forms, 10_000, 3);
         }
     }
 }
@@ -546,7 +574,7 @@ fn programs_on_vectors_with_this_cpus_features_give_the_same() {
     } else {
         Features::default()
     };
-    run(&mut tester(features).unwrap(), &all, 30_000);
+    run(&mut tester(features).unwrap(), &all, 30_000, 3);
 }
 
 /// x86's estimates, which this starts from, differ between CPUs. ARM's depend on the sign, the exponent and
@@ -594,12 +622,12 @@ fn tester(features: Features) -> Result<Tester<Translator>, Error> {
 }
 
 /// Runs random programs of the `forms`.
-fn run(tester: &mut Tester<Translator>, all: &[&Vec<u32>], programs: usize) {
+fn run(tester: &mut Tester<Translator>, all: &[&Vec<u32>], programs: usize, most: u64) {
     let mut random = Random(1);
     let mut window = Box::new([0; WINDOW_BYTES]);
     let mut failed = BTreeMap::new();
     for _ in 0..programs {
-        let program = program(&mut random, all);
+        let program = program(&mut random, all, most);
         for _ in 0..6 {
             let before = start(&mut random, &program);
             let (after, loose) = expected(&before, &program.words);

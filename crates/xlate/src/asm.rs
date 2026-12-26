@@ -277,7 +277,7 @@ pub(crate) struct Asm {
     vector_scratch: u32,
     /// The second and the third of them, and how often they were written.
     kept: [Xmm; 2],
-    scratch_writes: u32,
+    scratch_writes: [u32; 2],
     /// The end of the first instruction that overwrote EFLAGS, and of the first that changed the ARM
     /// state.
     flags_lost: Option<u32>,
@@ -389,7 +389,7 @@ impl Asm {
             scratch: SCRATCH,
             vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
             kept: [Xmm(vector_scratch[1]), Xmm(vector_scratch[2])],
-            scratch_writes: 0,
+            scratch_writes: [0; 2],
             flags_lost: None,
             changed: None,
             halves: 0,
@@ -502,17 +502,17 @@ impl Asm {
     }
 
     fn wrote_vector(&mut self, register: Xmm) {
-        if self.kept.contains(&register) {
-            self.scratch_writes += 1;
+        for (kept, writes) in self.kept.iter().zip(&mut self.scratch_writes) {
+            *writes += u32::from(*kept == register);
         }
         if self.vector_scratch & 1 << register.0 == 0 {
             self.change();
         }
     }
 
-    /// Grows with every write to the second or the third vector scratch register by what is emitted. While
-    /// it stays, and nothing else runs in between, they hold what they held.
-    pub(crate) fn scratch_writes(&self) -> u32 {
+    /// For the second and the third vector scratch register, what grows with every write to it by what is
+    /// emitted. While it stays, and nothing else runs in between, the register holds what it held.
+    pub(crate) fn scratch_writes(&self) -> [u32; 2] {
         self.scratch_writes
     }
 

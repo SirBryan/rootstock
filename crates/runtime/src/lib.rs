@@ -458,7 +458,9 @@ impl<'a> Runtime<'a> {
                     self.take(vcpu, &origin);
                     self.float_traps += 1;
                     translator.operate(0, &mut vcpu.cpu, origin.instruction);
-                    self.past(vcpu, &origin)
+                    // Not behind it in the same unit: the code there may count on it that this did not trap,
+                    // and so that none of its registers was a NaN. A new unit knows nothing of them.
+                    Some(Way::To(origin.pc.wrapping_add(4), None))
                 }
                 Left::Interrupted => match self.cache.origin(rip) {
                     // Rule 2: nothing of the instruction has been done that cannot be done again. A row

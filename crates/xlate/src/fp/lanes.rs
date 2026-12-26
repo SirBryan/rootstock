@@ -10,7 +10,7 @@ use unit::Ctx;
 use super::{AS_MXCSR, DOWN, QUIET, TO_EVEN, TO_ZERO, UP, power, width};
 use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, Rm, Vm, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
-use crate::vector::{SRLD, SRLDQ, SRLQ, sign, splat};
+use crate::vector::{SRLD, SRLDQ, SRLQ, Spread, number_bits, sign, splat};
 use crate::vop::*;
 
 /// The predicates of `VCMPPS`. Of these only the first and the last two let a quiet NaN pass.
@@ -110,7 +110,8 @@ impl Emitter<'_> {
                     V3Op::Fmla | V3Op::Fmls => {
                         let [_, u, _] = self.vector_scratch();
                         let m = self.source(vm, shape, u);
-                        self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, m);
+                        let from = (m, vm, number_bits(lanes, esz));
+                        self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, from);
                     }
                     V3Op::Fcmeq => self.compare_floats(Order::Equal, false, shape, vd, vn, vm),
                     V3Op::Fcmge => {
@@ -147,14 +148,18 @@ impl Emitter<'_> {
                 idx,
             } => {
                 let shape = Shape { lanes, esz };
-                let [t, u, _] = self.vector_scratch();
-                let m = self.element(shape, vm, idx, u);
+                let [t, ..] = self.vector_scratch();
+                let m = self.element(shape, vm, idx);
                 if matches!(op, V3Op::Fmla | V3Op::Fmls) {
-                    self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, m);
+                    let lane = number_bits(Lanes::One, esz) << idx;
+                    self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, (m, vm, lane));
                 } else {
                     let clean = self.is_clear(vn, shape);
                     let n = self.source(vn, shape, t);
+                    let known = self.vector_has_numbers(vn, number_bits(lanes, esz))
+                        && self.vector_has_numbers(vm, number_bits(Lanes::One, esz) << idx);
                     self.calculate(MUL, shape, vd, n, m.into(), clean);
+                    self.numbers_from(known, shape, vd);
                 }
             }
             Inst::V2 {
@@ -363,18 +368,29 @@ impl Emitter<'_> {
         }
     }
 
-    /// One lane of a register, in all lanes.
-    fn element(&mut self, shape: Shape, register: V, lane: u8, scratch: Xmm) -> Xmm {
-        match shape.lanes {
-            Lanes::One if lane == 0 => self.vector_read_low(register, shape.esz, scratch),
-            _ => {
-                self.spread_lane(shape.esz, scratch, register, lane);
-                if shape.lanes == Lanes::Low {
-                    self.vector1(VMOVQ, scratch, scratch);
-                }
-                scratch
-            }
+    /// One lane of a register, in all lanes: in a register not to be written, which is the second scratch
+    /// register or the lane's own.
+    fn element(&mut self, shape: Shape, from: V, lane: u8) -> Xmm {
+        let [_, u, _] = self.vector_scratch();
+        let Shape { lanes, esz } = shape;
+        if lanes == Lanes::One && lane == 0 {
+            return self.vector_read_low(from, esz, u);
         }
+        // Mostly several instructions in a row have the same factor.
+        let spread = Spread {
+            from,
+            lane,
+            esz,
+            lanes,
+        };
+        if !self.vector_has_spread(spread) {
+            self.spread_lane(esz, u, from, lane);
+            if lanes == Lanes::Low {
+                self.vector1(VMOVQ, u, u);
+            }
+            self.vector_spread_is(spread);
+        }
+        u
     }
 
     /// Where a result can go: to its register, if it is `direct`, or a scratch register.
@@ -501,7 +517,10 @@ impl Emitter<'_> {
         let clear = self.is_clear(vn, shape);
         let n = self.source(vn, shape, t);
         let m = self.second(vm, shape, u);
+        let bits = number_bits(shape.lanes, shape.esz);
+        let known = self.vector_has_numbers(vn, bits) && self.vector_has_numbers(vm, bits);
         self.calculate(op, shape, vd, n, m, clear);
+        self.numbers_from(known, shape, vd);
     }
 
     /// FABD.
@@ -571,18 +590,93 @@ impl Emitter<'_> {
         w.into()
     }
 
-    /// FMLA and FMLS. `m` is not the first or the last scratch register.
-    fn accumulate_lanes(&mut self, minus: bool, shape: Shape, vd: V, vn: V, m: Xmm) {
-        let [t, ..] = self.vector_scratch();
+    /// FMLA and FMLS. `m` is not the first or the last scratch register, and has these lanes of a register.
+    ///
+    /// ARM takes the addend's NaN first, and makes one of its own of zero times infinity whatever the addend
+    /// is; x86 takes the addend's last, and before it would make one. So the addend has to be none, and of
+    /// the factors ARM's first has to be x86's, or one of them no NaN either. ARM also changes the sign of
+    /// `n` in FMLS. A comparison sees to that where the instructions before don't. It has room for the
+    /// addend of the next instruction, which then needs none.
+    fn accumulate_lanes(&mut self, minus: bool, shape: Shape, vd: V, vn: V, m: (Xmm, V, u8)) {
+        let [t, _, w] = self.vector_scratch();
+        let bits = number_bits(shape.lanes, shape.esz);
+        let (m, vm, lanes) = m;
         let clear = self.is_clear(vd, shape);
-        let a = self.source(vd, shape, t);
-        self.asm.vector_copy(t, a);
-        let n = self.first_factor(shape, t, vn);
-        let op = if minus { NMADD } else { MADD };
-        self.asm.vector(shape.of(op), t, m, n);
-        self.check_lanes(shape, t, true);
         let clear = clear && !(minus && shape.lanes == Lanes::Low);
-        self.write_lanes(vd, shape, t, clear);
+        let a = self.source(vd, shape, t);
+        // If it traps, it has written nothing.
+        let sum = if clear && !self.is_checked() { a } else { t };
+        self.asm.vector_copy(sum, a);
+        let direct = shape.lanes != Lanes::Low
+            || self.vector_home(vn).is_some() && self.vector_is_low(vn, Size::D);
+        let from = self.vector_operand(vn);
+        let n = if direct { from } else { w.into() };
+        let first = matches!(n, Vm::Reg(_));
+
+        let [known_a, known_n] = [vd, vn].map(|v| self.vector_has_numbers(v, bits));
+        let known_m = self.vector_has_numbers(vm, lanes);
+        let factor = known_n || first && !minus;
+        let enough = known_a && factor;
+        if !direct {
+            self.vector1(VMOVQ, w, from);
+        }
+        // The checks see any NaN.
+        if !self.is_checked() && !enough {
+            let next = self.next_addend(shape, vd).filter(|_| factor);
+            let other = next.map_or(n, |(_, home)| home.into());
+            self.trap_nans(shape, w, sum, other);
+            self.vector_numbers_are(vd, bits);
+            self.vector_numbers_are(next.map_or(vn, |(next, _)| next), bits);
+            if !direct {
+                self.vector1(VMOVQ, w, from);
+            }
+        }
+        let all = known_m && self.vector_has_numbers(vn, bits);
+        let op = shape.of(if minus { NMADD } else { MADD });
+        match n {
+            Vm::Reg(n) => self.asm.vector(op, sum, n, m),
+            n => self.asm.vector(op, sum, m, n),
+        }
+        self.check_lanes(shape, sum, true);
+        self.write_lanes(vd, shape, sum, clear);
+        self.numbers_from(all, shape, vd);
+    }
+
+    /// What the next instruction adds to, if that is another of the kind on as many lanes, and nothing is
+    /// known of it.
+    fn next_addend(&self, shape: Shape, vd: V) -> Option<(V, Xmm)> {
+        let (next, lanes, esz) = match self.next()? {
+            Inst::V3 {
+                op: V3Op::Fmla | V3Op::Fmls,
+                esz,
+                lanes,
+                vd,
+                ..
+            }
+            | Inst::VElem {
+                op: V3Op::Fmla | V3Op::Fmls,
+                esz,
+                lanes,
+                vd,
+                ..
+            } => (vd, lanes, esz),
+            _ => return None,
+        };
+        let same = lanes == Lanes::Full && shape.lanes == lanes && shape.esz == esz;
+        let bits = number_bits(lanes, esz);
+        let home = self.vector_home(next)?;
+        (same && next != vd && !self.vector_has_numbers(next, bits)).then_some((next, home))
+    }
+
+    /// An instruction for numbers has written `vd`, of which all operands were known to be no NaN, or not.
+    /// Then the result is none, as making one traps.
+    fn numbers_from(&mut self, known: bool, shape: Shape, vd: V) {
+        if known && !self.is_checked() {
+            // Above are zeros.
+            let above =
+                !number_bits(shape.lanes, shape.esz) & if shape.esz == Size::S { 15 } else { 0x30 };
+            self.vector_numbers_are(vd, number_bits(shape.lanes, shape.esz) | above);
+        }
     }
 
     /// The constant for each lane that counts, and zeros elsewhere.

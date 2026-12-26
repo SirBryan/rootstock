@@ -20,12 +20,13 @@ mod halves;
 mod lanes;
 mod products;
 
-use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Reg, Round, Size, V};
+use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Lanes, Reg, Round, Size, V};
 use state::Flags;
 use unit::Ctx;
 
 use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Form, Test, Uncovered};
+use crate::vector::number_bits;
 use crate::vop::*;
 
 /// The immediates of `VROUNDSD`: the first three tell of an inexact result.
@@ -424,7 +425,9 @@ impl Emitter<'_> {
         let to = self.result(vd, clean && !self.one_nan());
         self.asm.vector(by(size, single, double), to, n, m);
         self.check_nan(size, to);
+        let known = [vn, vm].map(|v| self.vector_has_numbers(v, number_bits(Lanes::One, size)));
         self.write_float(vd, size, to, clean);
+        self.numbers_from_one(known == [true; 2], size, vd);
     }
 
     fn multiply(&mut self, negate: bool, size: Size, vd: V, vn: V, vm: V) {
@@ -455,7 +458,9 @@ impl Emitter<'_> {
             let sign = self.asm.constant(sign(size));
             self.asm.vector(VXORPS, to, to, sign);
         }
+        let known = [vn, vm].map(|v| self.vector_has_numbers(v, number_bits(Lanes::One, size)));
         self.write_float(vd, size, to, clean);
+        self.numbers_from_one(known == [true; 2], size, vd);
     }
 
     /// x86 gives its second operand for two zeros, so it is asked both ways round.
@@ -510,20 +515,44 @@ impl Emitter<'_> {
         let a = self.vector_read_low(va, size, t);
         let n = self.vector_read_low(vn, size, u);
         let m = self.vector_operand(vm);
-        // Of two quiet NaNs, ARM takes the addend first and x86 last. A comparison traps for any NaN; if
-        // only the last factor is one, both take that.
+        // ARM takes the addend's NaN first, and makes one of its own of zero times infinity whatever the
+        // addend is; x86 takes the addend's last, and before it would make one. ARM also changes the signs of
+        // those it negates. A comparison traps for a NaN in the addend or the first factor, unless enough is
+        // known from the instructions before. If only the last factor is one, both take that.
+        let bits = number_bits(Lanes::One, size);
+        let [known_a, known_n, known_m] = [va, vn, vm].map(|v| self.vector_has_numbers(v, bits));
+        let enough = known_a && (known_n || op == Fp3Op::Madd);
         if self.one_nan() || self.flushes() {
             // The check covers it.
-        } else if a.0 < 16 && n.0 < 16 {
-            const LESS: u8 = 1;
-            self.asm.vector_imm(by(size, VCMPSS, VCMPSD), w, a, n, LESS);
-        } else {
-            self.asm.vector_flags(by(size, VCOMISS, VCOMISD), a, n);
+        } else if !enough {
+            if a.0 < 16 && n.0 < 16 {
+                const LESS: u8 = 1;
+                self.asm.vector_imm(by(size, VCMPSS, VCMPSD), w, a, n, LESS);
+            } else {
+                self.asm.vector_flags(by(size, VCOMISS, VCOMISD), a, n);
+            }
+            self.vector_numbers_are(va, bits);
+            self.vector_numbers_are(vn, bits);
         }
-        self.asm.vector_copy(t, a);
-        self.asm.vector(by(size, single, double), t, n, m);
-        self.check_result(size, t);
-        self.write_float(vd, size, t, clean);
+        let numbers = known_m && (known_n || !enough);
+        // If it traps, it has written nothing.
+        let direct = va == vd && clean && !self.one_nan() && !self.flushes();
+        let to = if direct { a } else { t };
+        self.asm.vector_copy(to, a);
+        self.asm.vector(by(size, single, double), to, n, m);
+        self.check_result(size, to);
+        self.write_float(vd, size, to, clean);
+        self.numbers_from_one(numbers, size, vd);
+    }
+
+    /// An instruction has written the number `vd`, of which all operands were known to be no NaN, or not.
+    /// Then the result is none, as making one traps.
+    fn numbers_from_one(&mut self, known: bool, size: Size, vd: V) {
+        if known && !self.one_nan() && !self.flushes() {
+            // Above are zeros.
+            let above = number_bits(Lanes::Full, size);
+            self.vector_numbers_are(vd, above);
+        }
     }
 
     /// `t` = the double there as a single, with a last bit that is set if anything was lost: so rounding
