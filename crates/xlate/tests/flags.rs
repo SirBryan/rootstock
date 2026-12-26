@@ -56,3 +56,48 @@ fn the_carry_of_a_floating_point_comparison_is_added() {
         }
     }
 }
+
+/// A comparison that traps for a NaN is begun with the flags that decide whether it is done.
+#[test]
+fn a_comparison_that_traps_is_done_if_its_condition_holds() {
+    // x2 = x3 + x4, x3 - x4 and x3 & x4, and FCMP of d2 and d3.
+    const BEFORE: [u32; 4] = [0xab04_0062, 0xeb04_0062, 0xea04_0062, 0x1e63_2040];
+    // fccmp and fccmpe d0, d1, #7
+    const FCCMP: [u32; 2] = [0x1e61_0407, 0x1e61_0417];
+    const SIGNALING: u64 = 0x7ff0_0000_0000_0001;
+
+    let plan = Plan::new(Features::default());
+    let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+    let integers = [(0, 0), (1, u64::MAX), (2, u64::MAX), (u64::MAX, 1), (1, 2)];
+    let floats: [(f64, f64); 4] = [(1.0, 2.0), (2.0, 1.0), (1.0, 1.0), (f64::NAN, 1.0)];
+    for (before, fccmp) in BEFORE.iter().flat_map(|a| FCCMP.map(|b| (*a, b))) {
+        for (cond, at) in (0..14).flat_map(|cond| (0..20).map(move |at| (cond, at))) {
+            let words = [before, fccmp | cond << 12];
+            let ((x3, x4), (d2, d3)) = (integers[at % 5], floats[at % 4]);
+            let mut from = State {
+                x: [0; 31],
+                sp: 0,
+                pc: CODE_AT,
+                nzcv: 0,
+                v: [0; 32],
+                fpcr: 0,
+                fpsr: 0,
+            };
+            (from.x[3], from.x[4]) = (x3, x4);
+            from.v[1] = SIGNALING.into();
+            (from.v[2], from.v[3]) = (d2.to_bits().into(), d3.to_bits().into());
+            let mut run = |words: &[u32], mut state: State| {
+                let mut window = Window {
+                    at: WINDOW_AT,
+                    bytes: &mut Box::new([0; WINDOW_BYTES]),
+                };
+                let outcome = tester.run(words, &mut state, &mut window);
+                assert_eq!(outcome, Outcome::Done);
+                state
+            };
+            let alone = run(&words[..1], from);
+            let alone = run(&words[1..], alone);
+            assert_eq!(run(&words, from), alone, "{words:08x?} from {from:x?}");
+        }
+    }
+}

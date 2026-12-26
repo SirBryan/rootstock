@@ -968,13 +968,19 @@ impl<'a> Emitter<'a> {
         self.flags.saved
     }
 
+    /// Whether [`Emitter::test`] of this condition changes the flags in EFLAGS.
+    pub(crate) fn inverts_carry(&self, cond: Cond) -> bool {
+        self.flags.host == Some(Form::Carry) && matches!(cond, Cond::Hi | Cond::Ls)
+    }
+
     /// The test for a condition. Before any use of `rax`, which it may overwrite, and of EFLAGS.
     pub(crate) fn test(&mut self, cond: Cond) -> Test {
         if matches!(cond, Cond::Al | Cond::Nv) {
             return Test::Always;
         }
+        let invert = self.inverts_carry(cond);
         let mut form = self.host_flags();
-        if form == Form::Carry && matches!(cond, Cond::Hi | Cond::Ls) {
+        if invert {
             self.asm.invert_carry();
             self.set_flags_from(Form::Borrow);
             form = Form::Borrow;

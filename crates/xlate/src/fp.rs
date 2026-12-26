@@ -703,6 +703,10 @@ impl Emitter<'_> {
     }
 
     fn compare_float_if(&mut self, cond: Cond, nzcv: u8, signal: bool, size: Size, vn: V, vm: V) {
+        // If the comparison traps, the runtime reads the flags where the row says they were at its start.
+        if self.inverts_carry(cond) && !self.have_saved() {
+            return;
+        }
         let test = self.test(cond);
         let otherwise = Flags::from_arm(u32::from(nzcv) << 28).0;
         self.asm.mov_imm(RAX, otherwise.into());
