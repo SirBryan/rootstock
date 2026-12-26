@@ -85,7 +85,7 @@ pub(crate) fn compare(file: &str, names: &[&str]) -> Result<(), String> {
 }
 
 /// How many processes wanted a CPU, over 1, 5 and 15 minutes.
-fn load() -> String {
+pub(crate) fn load() -> String {
     fs::read_to_string("/proc/loadavg")
         .map_or_else(|_| "unknown".to_owned(), |text| text.trim().to_owned())
 }
@@ -453,19 +453,88 @@ fn full(path: &str) -> Result<String, String> {
 
 /// What a program says in this machine.
 fn run_here(small: &str, arguments: &[&str]) -> Result<String, String> {
-    let output = Command::new(small)
-        .args(arguments)
+    heard(Command::new(small).args(arguments), |_, _| ())
+}
+
+/// What a process writes. `hear` gets each line as it comes, and the number of the process.
+fn heard(command: &mut Command, mut hear: impl FnMut(&str, u32)) -> Result<String, String> {
+    let program = command.get_program().display().to_string();
+    let failed = |error| format!("{program}: {error}");
+    let mut process = command
         .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("{small}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} in this machine: {}",
-            arguments.join(" "),
-            output.status
-        ));
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    let mut text = String::new();
+    let lines = process.stdout.take().into_iter();
+    for line in lines.flat_map(|out| BufReader::new(out).split(b'\n')) {
+        let line = line.map_err(failed)?;
+        let line = String::from_utf8_lossy(&line);
+        hear(line.trim_end(), process.id());
+        text.push_str(line.trim_end());
+        text.push('\n');
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let status = process.wait().map_err(failed)?;
+    if status.success() {
+        Ok(text)
+    } else {
+        Err(format!("{program}: {status}\n{text}"))
+    }
+}
+
+/// Whole programs in three places: this machine, an ordinary one, and that on the monitor without a translation file.
+pub(crate) struct Whole<'a> {
+    small: &'a str,
+    data: &'a str,
+    lines: String,
+    pub(crate) names: Vec<String>,
+    other: Option<Ordinary>,
+    ours: Files,
+}
+
+impl<'a> Whole<'a> {
+    pub(crate) fn new(
+        file: &str,
+        small: &'a str,
+        [lines, data]: [&'a str; 2],
+        wanted: &[&str],
+    ) -> Result<Whole<'a>, String> {
+        let mut names = names_in(lines)?;
+        names.retain(|name| wanted.is_empty() || wanted.contains(&name.as_str()));
+        let mut other = Ordinary::find(small, |archive| add_whole(archive, lines, data, HERE))?;
+        if let Some(other) = &mut other {
+            other.mib = WHOLE_MEMORY;
+        }
+        Ok(Whole {
+            small,
+            data,
+            lines: full(lines)?,
+            names,
+            other,
+            ours: with_whole(file, lines, data)?,
+        })
+    }
+
+    /// What it says, with `hear` for each line as it comes. `None` if there is no such place here.
+    pub(crate) fn run(
+        &self,
+        name: &str,
+        place: usize,
+        mut hear: impl FnMut(&str) + Send,
+    ) -> Result<Option<String>, String> {
+        let named = ["--whole", name];
+        match (place, &self.other) {
+            (0, _) => {
+                let (here, out) = (format!("{HERE}/"), format!("{}.out", self.small));
+                let arguments = ["--whole", &self.lines, self.data, &here, &out, name];
+                let mut small = Command::new(self.small);
+                heard(small.args(arguments), |line, _| hear(line)).map(Some)
+            }
+            (1, None) => Ok(None),
+            (1, Some(other)) => other.run(&named, 1, |line, _| hear(line)).map(Some),
+            _ => Ok(Some(self.ours.start(&named, None, hear)?.console)),
+        }
+    }
 }
 
 /// An ordinary virtual machine: this CPU's Linux under QEMU, on KVM.
@@ -503,10 +572,10 @@ impl Ordinary {
         &self,
         names: &[&str],
         cpus: u32,
-        mut hear: impl FnMut(&str, u32),
+        hear: impl FnMut(&str, u32),
     ) -> Result<String, String> {
-        let failed = |error| format!("qemu-system-x86_64: {error}");
-        let mut qemu = Command::new("qemu-system-x86_64")
+        let mut qemu = Command::new("qemu-system-x86_64");
+        let qemu = qemu
             .args([
                 "-accel",
                 "kvm",
@@ -533,25 +602,9 @@ impl Ordinary {
             .args([
                 "-append",
                 &format!("console=ttyS0 quiet panic=-1 -- {}", names.join(" ")),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(failed)?;
-        let mut text = String::new();
-        for line in qemu
-            .stdout
-            .take()
-            .into_iter()
-            .flat_map(|out| BufReader::new(out).split(b'\n'))
-        {
-            let line = line.map_err(failed)?;
-            let line = String::from_utf8_lossy(&line);
-            hear(line.trim_end(), qemu.id());
-            text.push_str(line.trim_end());
-            text.push('\n');
-        }
-        if !qemu.wait().map_err(failed)?.success() || text.lines().count() < names.len() {
+            ]);
+        let text = heard(qemu, hear)?;
+        if text.lines().count() < names.len() {
             return Err(format!("the ordinary machine said\n{text}"));
         }
         Ok(text)

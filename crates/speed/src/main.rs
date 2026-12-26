@@ -15,6 +15,8 @@ mod cost;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod count;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod counted;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod host;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod hot;

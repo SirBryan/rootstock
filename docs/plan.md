@@ -125,6 +125,20 @@ The floor is native speed: ARM code has about as many instructions as x86-64 cod
 instructions. An ARM instruction's own work takes 1.0 to 1.1 of x86. What is above that is ours: registers that have no place in the CPU, 19 to 27 % of all in ordinary programs, then flags, and calls and returns.
 Behind them are single instructions: shifted operands and bit fields in `gzip` and `sha256`, and SHA256H, which makes 26 % of what the program with the CPU's own SHA-256 executes.
 
+No single kind of waiting stands out beside them. Of the places for operations that a 13th-generation Core has in each cycle, by its own count in three of these programs (`cargo xtask speed --whole --slots`,
+2026-12-26, the program's own code on the monitor against the native build, middle of two runs):
+
+| Per cent of the places | awk, native | awk, ours | python, native | python, ours | sort, native | sort, ours |
+|---|--:|--:|--:|--:|--:|--:|
+| An operation that counts | 48 | 54 | 55 | 59 | 40 | 60 |
+| One behind a wrong guess | 9.5 | 6.8 | 8.0 | 5.6 | 14 | 9.4 |
+| None from the front end | 38 | 32 | 33 | 31 | 36 | 16 |
+| None taken by the back end | 2.4 | 2.2 | 4.1 | 5.1 | 7.4 | 12 |
+| Operations from the decoders, not the op cache | 27 | 57 | 40 | 66 | 12 | 14 |
+
+So fewer instructions come first, those for registers in the vCPU among them: loads are 2.1 to 2.7 times the native build's and stores 2.3 to 4.1 times, but they hardly wait. The last row is open: why the op cache
+holds less of our code. Other programs ran on the machine meanwhile, which moves both columns of a program, so only the difference between the two says something.
+
 ### What macOS's kernel asks of the CPU, for M4
 
 From Apple's published kernel source and a count of the registers in macOS 27's kernel for virtual machines (`kernel.release.vmapple`), beside what Linux already uses. **Not in that kernel at all**, though
@@ -207,3 +221,4 @@ FPCR's bits that trap exceptions read as zero, as the architecture allows, thoug
 - **QEMU's translator gets its cheap repairs now** (16 KiB page entries, no SVE, a cheap signature). They help users before M6, and it is the referee for this one.
 - **The research report's options E, F and G** build on M6. F's first step, macOS 27's x86-64 kernel in one of our VMs, needs none of this and can be tried any time.
 - **Pairs of NEON operations are not joined into operations of 256 bits.** A loop that does nothing but vector arithmetic stays near half of a native build that uses 256 bits: 49 % for the bench's `simd`, 27 % for its `matrix`, on Zen 4. Joining needs ARM registers that live in upper halves, and frames and maps that know of them. The estimate, not measured, is 85 % and 60 %. The real programs measured spend at most 0.1 % of their time in vector arithmetic, and copies already go by 32 bytes. What would change it: a profile of macOS with much time in such loops.
+- **No 2 MiB pages, neither in the shadow tables nor for translated code, to make programs faster.** Page walks take 0.2 to 3.7 % of a program's cycles on the monitor (awk 0.2, python 0.8, sort 3.7, SQLite 0.5, a C compiler 0.9), against 0.2 to 4.6 % for the same programs natively (0.2, 1.1, 4.6, 0.5, 0.7) and 0.3 to 5.6 % in an x86-64 guest. Those for code alone are at most 0.2 %. Counted by a 13th-generation Core on 2026-12-26 with `cargo xtask speed --whole --memory`: loads, stores and code together, of the program's own code. What would change it: the same count above 5 % for a program under macOS, whose working sets are larger.

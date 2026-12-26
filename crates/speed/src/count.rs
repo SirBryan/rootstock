@@ -1,7 +1,7 @@
 //! The CPU's counters, by Linux's `perf_event_open`: this process's own instructions and cycles, and the
 //! places where cycles went. A system that forbids them gives none.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr;
@@ -36,20 +36,26 @@ const INHERIT: u64 = 1 << 1;
 const SAMPLE_ADDRESS: u64 = 1;
 
 fn open(process: u32, config: u64, period: u64, flags: u64) -> io::Result<File> {
-    let attributes = Attributes {
-        size: size_of::<Attributes>() as u32,
-        config,
-        period,
-        sample: if period == 0 { 0 } else { SAMPLE_ADDRESS },
-        flags: EXCLUDE_KERNEL | flags,
-        ..Attributes::default()
-    };
+    open_as(
+        &Attributes {
+            size: size_of::<Attributes>() as u32,
+            config,
+            period,
+            sample: if period == 0 { 0 } else { SAMPLE_ADDRESS },
+            flags: EXCLUDE_KERNEL | flags,
+            ..Attributes::default()
+        },
+        process,
+    )
+}
+
+fn open_as(attributes: &Attributes, process: u32) -> io::Result<File> {
     // One thread, on any CPU, in no group, without flags.
     // SAFETY: the structure says its own size, and is only read.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_perf_event_open,
-            &raw const attributes,
+            ptr::from_ref(attributes),
             process,
             -1,
             -1,
@@ -80,6 +86,53 @@ impl Counter {
         let mut value = [0; 8];
         self.0.as_mut()?.read_exact(&mut value).ok()?;
         Some(u64::from_ne_bytes(value))
+    }
+}
+
+/// Counts by the numbers of the CPU's maker, of this process and of the threads and processes that it starts from then
+/// on. A virtual machine's ring 3 is one of them, its ring 0 is not.
+pub(crate) struct Counters(Vec<File>);
+
+impl Counters {
+    pub(crate) fn of_children(events: &[u64]) -> io::Result<Counters> {
+        /// `PERF_TYPE_RAW`.
+        const RAW: u32 = 4;
+        /// `PERF_FORMAT_TOTAL_TIME_ENABLED` and `PERF_FORMAT_TOTAL_TIME_RUNNING`.
+        const TIMES: u64 = 3;
+        // A CPU with two kinds of cores has a kind of counters for each: those of the large ones.
+        let large = fs::read_to_string("/sys/bus/event_source/devices/cpu_core/type");
+        let kind = large.ok().and_then(|kind| kind.trim().parse().ok());
+        let open = |&config: &u64| {
+            let attributes = Attributes {
+                kind: kind.unwrap_or(RAW),
+                size: size_of::<Attributes>() as u32,
+                config,
+                read: TIMES,
+                flags: EXCLUDE_KERNEL | INHERIT,
+                ..Attributes::default()
+            };
+            open_as(&attributes, THIS)
+        };
+        events
+            .iter()
+            .map(open)
+            .collect::<Result<_, _>>()
+            .map(Counters)
+    }
+
+    /// No number for one that the CPU did not count all the time, as it had other things to count.
+    pub(crate) fn read(&self) -> io::Result<Vec<f64>> {
+        let read = |mut file: &File| {
+            let mut bytes = [[0; 8]; 3];
+            file.read_exact(bytes.as_flattened_mut())?;
+            let [count, enabled, running] = bytes.map(u64::from_ne_bytes);
+            Ok(if enabled == running {
+                count as f64
+            } else {
+                f64::NAN
+            })
+        };
+        self.0.iter().map(read).collect()
     }
 }
 

@@ -21,7 +21,7 @@ use xlate::Translator;
 
 use crate::cost;
 use crate::count::{CYCLES, Counter, INSTRUCTIONS};
-use crate::{hot, loads, vm};
+use crate::{counted, hot, loads, vm};
 
 /// Runs of each side.
 const TURNS: u32 = 7;
@@ -68,6 +68,12 @@ pub(crate) fn main() -> ExitCode {
             .try_for_each(|name| vm::account(file, small, name)),
         [file, "--whole", small, "--one-file", lines, data] => {
             vm::one_file(file, small, lines, data)
+        }
+        [file, "--whole", small, "--memory", lines, data, names @ ..] => {
+            counted::whole(&counted::MEMORY, file, small, [lines, data], names)
+        }
+        [file, "--whole", small, "--slots", lines, data, names @ ..] => {
+            counted::whole(&counted::SLOTS, file, small, [lines, data], names)
         }
         [file, "--whole", small, lines, data, names @ ..] => {
             vm::whole(file, small, [lines, data], names)
