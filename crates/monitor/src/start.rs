@@ -10,7 +10,7 @@
 )]
 use crate::layout::{LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
-use crate::{code, guest, heap, layout, log, percpu, traps, vcpus, x86};
+use crate::{code, guest, heap, host, layout, log, percpu, traps, vcpus, x86};
 use abi::Boot;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -319,25 +319,9 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
         );
         x86::call_vmm(abi::Call::Ready);
     }
-    run(number as u32)
-}
-
-#[cfg(feature = "selftest")]
-fn run(number: u32) -> ! {
+    #[cfg(feature = "selftest")]
     if boot().arm_entry == crate::selftest::ENTRY {
-        crate::selftest::run(number, boot().arm_x0)
+        crate::selftest::run(number as u32, boot().arm_x0)
     }
-    nothing(number)
-}
-
-#[cfg(not(feature = "selftest"))]
-fn run(number: u32) -> ! {
-    nothing(number)
-}
-
-fn nothing(number: u32) -> ! {
-    if number == 0 {
-        log::crash(format_args!("this monitor has no translator yet"));
-    }
-    x86::halt()
+    host::boot(number as u32)
 }

@@ -101,10 +101,42 @@ mod tests {
     fn code_of_both_rings_is_entered_and_left_with_exact_state() {
         for cpus in [1, 2, 4, 16] {
             let mut machine = selftest(7, cpus);
-            machine.limit = Duration::from_secs(60);
+            machine.limit = Duration::from_secs(30);
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn small_arm_programs_run_and_see_code_changed_under_them() {
+        for cpus in [1, 2, 4, 16] {
+            let mut machine = selftest(9, cpus);
+            machine.limit = Duration::from_secs(30);
+            let outcome = machine.run().unwrap();
+            ends(&outcome, &End::Off);
+            println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn an_arm_system_starts_where_it_is_loaded_and_switches_itself_off() {
+        // add x0, x0, #8; hvc #0: SYSTEM_OFF, if X0 is what the machine was given. Then a word that
+        // is no instruction.
+        let words = [0x9100_2000u32, 0xd400_0002, 0];
+        let program: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        for (x0, end) in [(0x8400_0000, End::Off), (5, End::Crash)] {
+            let mut machine = Machine::new(monitor());
+            machine.cpus = 2;
+            machine.arm_entry = machine.ram.at + 0x8000;
+            machine.load.push((machine.arm_entry, program.clone()));
+            machine.arm_x0 = x0;
+            let outcome = machine.run().unwrap();
+            ends(&outcome, &end);
+            let stopped = outcome.log.contains("Undefined(0) in El1 at 0x40008008");
+            assert_eq!(stopped, end == End::Crash, "{}", outcome.log);
         }
     }
 

@@ -226,6 +226,10 @@ pub(crate) fn features() -> Features {
 }
 
 /// How often this vCPU has taken `vector`.
+#[cfg_attr(
+    not(feature = "selftest"),
+    expect(dead_code, reason = "only the self-tests count")
+)]
 pub(crate) fn taken(vector: u8) -> u64 {
     me().taken[usize::from(vector - 0xe0)].load(Relaxed)
 }

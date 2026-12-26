@@ -5,9 +5,10 @@
 //! hold the RAM and the monitor's slot. EL1's pages are ring 0's, as PAN means nothing without the
 //! MMU, and it could not reach ring 3's while PAN is set.
 use crate::heap::{reach, zeroed};
-use crate::layout::{GIB, Layout};
+use crate::layout::{self, GIB, Layout};
 use crate::lock::Once;
 use crate::paging::{DATA, Error, GLOBAL, USER, map};
+use crate::start;
 use crate::vcpus::El;
 
 /// The top-level tables, EL0's and EL1's.
@@ -40,6 +41,12 @@ pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
     }
     FLAT.set(flat);
     Ok(())
+}
+
+/// Where the monitor has the byte at an ARM-physical address, if it is one of the RAM.
+pub(crate) fn ram(at: u64) -> Option<*mut u8> {
+    let ram = start::boot().ram;
+    (at.wrapping_sub(ram.at) < ram.len).then(|| (layout::get().ram + at) as *mut u8)
 }
 
 /// The table for code of `el`.

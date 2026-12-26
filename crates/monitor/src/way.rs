@@ -99,6 +99,11 @@ impl Way {
         // SAFETY: as above.
         unsafe { wrmsr(MSR_EFER, efer | EFER_SCE) };
     }
+
+    /// Whether an interrupt came that [`enter`] has not told of yet.
+    pub(crate) fn noted(&self) -> bool {
+        self.noted.get()
+    }
 }
 
 /// The code of an EL0 stub.
@@ -379,6 +384,7 @@ pub(crate) fn exception(f: &mut traps::Frame) -> bool {
     const DEBUG: u64 = 1;
     const PROTECTION: u64 = 13;
     const PAGE_FAULT: u64 = 14;
+    const FLOAT: u64 = 19;
     let me = percpu::me();
     let way = &me.way;
     let inside = in_code(way, f);
@@ -387,6 +393,7 @@ pub(crate) fn exception(f: &mut traps::Frame) -> bool {
         // The one instruction went to a stub, whose way out needs no more of it.
         (DEBUG, None) if way.trap.get() && f.flags & TRAP != 0 => f.flags &= !TRAP,
         (PROTECTION, Some(_)) => leave(way, f, Left::Fault(None)),
+        (FLOAT, Some(_)) => leave(way, f, Left::Float),
         (PAGE_FAULT, Some(el)) => page_fault(me.number, way, f, el),
         // A program broke its own return stack, and went to where nothing is.
         (PAGE_FAULT, None) if f.cs == u64::from(USER_CODE) => {

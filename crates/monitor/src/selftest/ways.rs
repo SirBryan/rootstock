@@ -115,6 +115,7 @@ pub(super) fn run(number: u32) -> ! {
             ("registers", registers as fn(&mut Bench)),
             ("stubs", stubs),
             ("faults", faults),
+            ("floating point", float),
             ("steps", steps),
             ("return stack", return_stack),
             ("interruptions", interruptions),
@@ -253,6 +254,29 @@ fn faults(b: &mut Bench) {
         assert_eq!(b.enter(&mut frame), Left::Fault(None));
         same(&frame, &expected);
     }
+}
+
+/// An instruction whose floating-point exception is not masked is not done, and MXCSR says why.
+fn float(b: &mut Bench) {
+    const INVALID: u64 = 1;
+    // divsd xmm0, xmm1, of zeros
+    let mut frame = b.frame(
+        Bytes::of(&[NOP])
+            .then(&[0xf2, 0x0f, 0x5e, 0xc1])
+            .call(Stub::Op(0)),
+    );
+    (frame.v[0], frame.v[1]) = ([0, 5], [0, 6]);
+    frame.mxcsr = Frame::RESET.mxcsr & !(INVALID << 7);
+    let mut expected = frame.clone();
+    expected.rip += 1;
+    expected.mxcsr |= INVALID;
+    for _ in 0..2 {
+        assert_eq!(b.enter(&mut frame), Left::Float);
+        same(&frame, &expected);
+    }
+    frame.mxcsr = Frame::RESET.mxcsr;
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Op(0)));
+    assert_eq!(frame.v[0], [0xfff8 << 48, 5], "x86's own answer");
 }
 
 /// The trap flag lets one instruction run, in a unit and in a stub.

@@ -16,8 +16,10 @@ workspace = true
 selftest = []
 
 [target.'cfg(target_os = "none")'.dependencies]
+a64.workspace = true
 abi.workspace = true
 cache.workspace = true
 runtime.workspace = true
 state.workspace = true
 unit.workspace = true
+xlate.workspace = true

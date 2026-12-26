@@ -39,15 +39,41 @@ pub(crate) fn end() {
 }
 
 /// Interrupts vCPU `cpu` with `vector`. What was written before is seen by its handler.
+#[cfg_attr(
+    not(feature = "selftest"),
+    expect(
+        dead_code,
+        reason = "for the ARM timers and the interrupt controller, which come next"
+    )
+)]
 pub(crate) fn send(cpu: u32, vector: u8) {
-    // A write to an x2APIC register serializes nothing, and MFENCE alone lets it overtake.
-    // SAFETY: every x86-64 CPU has both, and they only order memory accesses.
-    unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+    order();
     // SAFETY: a fixed interrupt on a vector of ours; a vCPU that isn't there gets none.
     unsafe { wrmsr(COMMAND, u64::from(cpu) << 32 | 1 << 14 | u64::from(vector)) };
 }
 
+/// The same for every other vCPU.
+pub(crate) fn send_others(vector: u8) {
+    const ALL_BUT_SELF: u64 = 3 << 18;
+    order();
+    // SAFETY: as in `send`.
+    unsafe { wrmsr(COMMAND, ALL_BUT_SELF | 1 << 14 | u64::from(vector)) };
+}
+
+/// A write to an x2APIC register serializes nothing, and MFENCE alone lets it overtake.
+fn order() {
+    // SAFETY: every x86-64 CPU has both, and they only order memory accesses.
+    unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+}
+
 /// Asks for [`TIMER`] when the time-stamp counter reaches `at`; 0 takes the wish back.
+#[cfg_attr(
+    not(feature = "selftest"),
+    expect(
+        dead_code,
+        reason = "for the ARM timers and the interrupt controller, which come next"
+    )
+)]
 pub(crate) fn deadline(at: u64) {
     // SAFETY: the register takes any value.
     unsafe { wrmsr(MSR_TSC_DEADLINE, at) };

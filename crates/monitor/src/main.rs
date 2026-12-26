@@ -6,6 +6,7 @@
 //! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it.
+//! - `host`: what the runtime asks of the machine around translated code.
 //! - `guest`: the ARM system's memory, as its code and the monitor reach it.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
@@ -14,13 +15,6 @@
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
 //! `frames` is tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
-#![cfg_attr(
-    all(target_os = "none", not(feature = "selftest")),
-    expect(
-        dead_code,
-        reason = "without a translator only the self-tests use interrupts and the timer"
-    )
-)]
 
 #[cfg(target_os = "none")]
 extern crate alloc;
@@ -36,6 +30,8 @@ mod code;
 mod guest;
 #[cfg(target_os = "none")]
 mod heap;
+#[cfg(target_os = "none")]
+mod host;
 #[cfg(target_os = "none")]
 mod layout;
 #[cfg(target_os = "none")]
