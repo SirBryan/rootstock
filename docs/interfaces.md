@@ -84,6 +84,7 @@ pub struct Private {
     pub pending: u32,                     // work for the next runtime entry
     pub lookup: u64, pub lookup_mask: u64,
     pub tpidr_el1: u64,
+    pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
     pub regs: [u64; 256],                 // all other system registers, by `el1::Place`
 }
 /// Read by one aligned 16-byte `vmovdqa` into a scratch register, and written by `lock cmpxchg16b`: two loads could pair one entry's
@@ -277,7 +278,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
 - **FPCR and FPSR are the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
-- **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 (section 8). Neither is ever in the CPU's tables, so both
+- **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 once units do `LDTR` there (section 8). Neither is in the CPU's tables then, so both
   arrive as `data_fault`, and the host answers `ByHand`. The runtime then has `Translate::access(0, ...)` do the whole ARM instruction of that row, and goes on at the next row, with the flags
   where that one expects them. **Each element is one call of `read` or `write`**, of 1, 2, 4 or 8 bytes, in the architecture's order: a 4-byte LDR is one read of 4 bytes, an LDP two calls, a Q
   register two of 8 bytes. A prefetch is none.
@@ -387,16 +388,20 @@ multiple of 4096:
 **Rings and permissions.** EL0 is ring 3, EL1 is ring 0, in one set of x86 tables per address space, both halves in it. ARM's four access forms are x86's U and W bits exactly.
 Execute permission is checked when code is looked up: guest pages are never executable in the x86 tables.
 
-With the ARM MMU on, **a page of the low half with AP[1] = 0** (the kernel's own, or execute-only for programs) **is never put into the x86 tables**: ring 0 with AC set would
-reach it, and so a kernel copy from user memory could read what the program itself may not. An EL1 access to one faults, and the monitor does it through its own walk and counts it in the log.
+With the ARM MMU on, **a page of the low half with AP[1] = 0** (the kernel's own, or execute-only for programs) is a supervisor page of the x86 tables, but **never in tables in which units do `LDTR`
+and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could read what the program itself may not. So a vCPU's tables of one address space are open or closed:
+- They start open. Such pages are mapped like any other, and `Private.low_end` is 0, by which every `LDTR` and `STTR` goes by hand. Firmware, and a kernel that runs in the low half, stay there.
+- The first `LDTR` or `STTR` of the low half that is done by hand closes them, for as long as they exist: the monitor takes out what they have of the low half, if any such page is there, and
+  `low_end` is 2^47 from then on. An EL1 access to such a page faults now, and the monitor does it through its own walk.
+- `low_end` goes with the tables in use: the host sets it at every entry into units. The tables are this vCPU's alone, and it writes them outside of units, so nobody else is told.
 
 **PAN is SMAP**, and no part of `Ctx`: plain loads and stores are the same code either way.
 - `Private.pan` is the truth and AC follows it. Every entry into EL1 code (from a stub, after a fault, after an interrupt) sets AC from that field, never from a saved EFLAGS.
 - An exception to EL1 saves the field into SPSR, then sets it and clears AC when SCTLR_EL1.SPAN is 0. ERET sets both from SPSR.
 - `MSR PAN` is an inline `stac` or `clac` and one store to the field.
-- **`LDTR` and `STTR` at EL1 have EL0's rights without a walk**: a page of the low half that is in the x86 tables is one that EL0 may read, and AP[2] forbids a write to both levels or to none. So a unit
-  tests that the address is in the low half, does `stac` and the access, then loads the field into `rcx` and does `clac` unless it is 0 (`jrcxz`). That is 6 host instructions beside the access and
-  what computes the address. An address in the high half goes to `Mem(0)`, by hand and with the rights of the instruction at `pc`.
+- **`LDTR` and `STTR` at EL1 have EL0's rights without a walk**: a page of the low half that closed tables have is one that EL0 may read, and AP[2] forbids a write to both levels or to none. So a unit
+  compares the address with `Private.low_end`, unsigned, does `stac` and the access, then loads the field `pan` into `rcx` and does `clac` unless it is 0 (`jrcxz`). That is 6 host instructions beside
+  the access and what computes the address. An address from `low_end` on, and so any of the high half, goes to `Mem(0)`, by hand and with the rights of the instruction at `pc`.
 - A fault of the access leaves AC as the field says, so the runtime goes on at the start of the row, unless the row's `commit` is past.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
