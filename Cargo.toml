@@ -19,8 +19,8 @@ cache = { path = "crates/cache" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
 unit = { path = "crates/unit" }
-# KVM's calls, mappings and signals, for run-vm on Linux.
-libc = "0.2"
+# KVM's calls, mappings and signals, for run-vm and run-user.
+libc = { version = "0.2", default-features = false }
 
 # Every crate takes these with `[lints] workspace = true`; `cargo xtask check` fails one that
 # doesn't, and turns every warning into an error.

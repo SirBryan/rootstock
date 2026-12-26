@@ -35,6 +35,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "run-user"
+version = "0.1.0"
+dependencies = [
+ "cache",
+ "libc",
+ "runtime",
+ "state",
+ "unit",
+]
+
+[[package]]
 name = "run-vm"
 version = "0.1.0"
 dependencies = [

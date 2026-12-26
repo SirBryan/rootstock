@@ -1,0 +1,647 @@
+//! Hand-written x86 code, entered and left.
+
+use std::arch::asm;
+use std::sync::atomic::AtomicU32;
+use std::thread;
+
+use cache::{Cache, ExitId, Found, Key};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Unit};
+
+use super::*;
+use crate::memory::{Region, tests::nowhere};
+
+/// Flags that programs can set: CF, PF, AF, ZF, SF, DF and OF.
+const FLAGS: [u32; 7] = [0, 2, 4, 6, 7, 10, 11];
+const ZF: u64 = 1 << 6;
+
+const NOP: u8 = 0x90;
+/// `mov eax, 7`
+const MOV_EAX_7: [u8; 5] = [0xb8, 7, 0, 0, 0];
+/// `mov rax, [rdi]`
+const LOAD: [u8; 3] = [0x48, 0x8b, 0x07];
+
+struct Bench {
+    thread: Thread,
+    code: Code,
+    cache: Cache,
+    vcpu: Box<Vcpu>,
+    /// The frame, as an ARM physical address, of the next unit.
+    next: u64,
+}
+
+/// A unit's code, piece by piece.
+#[derive(Default)]
+struct Bytes(Unit);
+
+impl Bytes {
+    fn of(bytes: &[u8]) -> Bytes {
+        Bytes::default().then(bytes)
+    }
+
+    fn then(mut self, bytes: &[u8]) -> Bytes {
+        self.0.code.extend(bytes);
+        self
+    }
+
+    fn call(self, stub: Stub) -> Bytes {
+        self.stub(0xe8, stub)
+    }
+
+    fn jump(self, stub: Stub) -> Bytes {
+        self.stub(JMP, stub)
+    }
+
+    fn stub(self, instruction: u8, id: Stub) -> Bytes {
+        let mut this = self.then(&[instruction]);
+        let at = this.0.code.len() as u32;
+        this.0.relocs.push(Reloc::Stub { at, id });
+        this.then(&[0; 4])
+    }
+
+    /// A jump to the first word of the page `pages` after this one.
+    fn exit(mut self, pages: i64) -> Bytes {
+        while self.0.code.len() % 4 != 3 {
+            self.0.code.push(NOP);
+        }
+        self.0.exits.push(Exit {
+            host: self.0.code.len() as u32,
+            target: pages * cache::PAGE as i64,
+        });
+        self.then(&[JMP, 0, 0, 0, 0])
+    }
+}
+
+impl Bench {
+    fn new() -> Bench {
+        let (code, [user, kernel]) = Code::new(1 << 16, 1 << 16).unwrap();
+        Bench {
+            thread: Thread::new(code).unwrap(),
+            code,
+            cache: Cache::new(user, kernel, 1, 16),
+            vcpu: Box::new(Vcpu::RESET),
+            next: 0,
+        }
+    }
+
+    /// Each unit is of a page of its own, one after the other.
+    fn place(&mut self, bytes: Bytes) -> Found {
+        let mut unit = bytes.0;
+        unit.entries.push(EntryPoint { word: 0, host: 0 });
+        unit.used.push(0..1);
+        unit.side.push(Row {
+            host: 0,
+            word: 0,
+            len: 1,
+            flags: FlagsAt::Saved,
+            map: MapId::PLAN,
+            commit: 0,
+        });
+        let key = Key {
+            frame: self.next,
+            va_page: self.next,
+            ctx: Ctx(0),
+            space: SpaceId(0),
+        };
+        self.next += cache::PAGE;
+        let since = self.cache.now();
+        self.cache
+            .place(key, since, &[0], &unit, &self.code)
+            .unwrap();
+        self.cache.find(&key, 0).unwrap()
+    }
+
+    /// A frame with a value of its own in every register, for the unit made of `bytes`.
+    fn frame(&mut self, bytes: Bytes) -> Frame {
+        let mut frame = Frame::RESET;
+        for (at, v) in (0..16).zip(&mut frame.v) {
+            *v = [0x1111_0000_1111_0000 + at, 0xfedc_ba98_7654_3210 ^ at << 32];
+        }
+        for (at, gpr) in (0..).zip(&mut frame.gpr) {
+            *gpr = 0x8000_7fff_0000_0100 + at;
+        }
+        frame.gpr[4] = self.thread.empty_returns();
+        frame.gpr[5] = way::state(&mut self.vcpu) as u64;
+        frame.eflags = flags(0b10_1010);
+        // Towards zero, flushing, with all exceptions noted.
+        frame.mxcsr = 0xffff;
+        frame.rip = self.place(bytes).host;
+        frame
+    }
+
+    fn enter(&mut self, frame: &mut Frame) -> Left {
+        // SAFETY: the unit is a test's, with the memory it uses.
+        unsafe { self.thread.enter(&mut self.vcpu, frame) }
+    }
+}
+
+/// EFLAGS with those of [`FLAGS`] whose bits are set, and what a process always has: IF and bit 1.
+fn flags(set: u32) -> u64 {
+    (0..)
+        .zip(FLAGS)
+        .filter(|(at, _)| set >> at & 1 != 0)
+        .fold(1 << 9 | 1 << 1, |flags, (_, bit)| flags | 1 << bit)
+}
+
+#[track_caller]
+fn same(now: &Frame, before: &Frame) {
+    assert_eq!(now.gpr, before.gpr, "general registers");
+    assert_eq!(now.v, before.v, "vector registers");
+    assert_eq!(now.eflags, before.eflags, "EFLAGS");
+    assert_eq!(now.mxcsr, before.mxcsr, "MXCSR");
+    assert_eq!(now.rip, before.rip, "rip");
+}
+
+fn mxcsr() -> u32 {
+    let mut value = 0;
+    // SAFETY: it stores 4 bytes to `value`.
+    unsafe { asm!("stmxcsr [{}]", in(reg) &raw mut value, options(nostack)) };
+    value
+}
+
+#[test]
+fn every_register_and_flag_goes_in_and_comes_out_of_a_call() {
+    let mut b = Bench::new();
+    let host = mxcsr();
+    let mut frame = b.frame(Bytes::default().call(Stub::Svc));
+    for set in 0..1 << FLAGS.len() {
+        for control in [0x1f80, 0x3f80, 0x5fbf, 0xffff] {
+            (frame.eflags, frame.mxcsr) = (flags(set), control);
+            let mut after = frame.clone();
+            assert_eq!(b.enter(&mut after), Left::Stub(Stub::Svc));
+            assert_eq!(after.rip, frame.rip + 5, "behind the call");
+            after.rip = frame.rip;
+            same(&after, &frame);
+            assert_eq!(mxcsr(), host);
+        }
+    }
+}
+
+#[test]
+fn every_register_and_flag_comes_out_of_a_jump() {
+    let mut b = Bench::new();
+    for stub in [Stub::Lookup, Stub::Link] {
+        let mut frame = b.frame(Bytes::default().jump(stub));
+        for set in 0..1 << FLAGS.len() {
+            frame.eflags = flags(set);
+            let mut after = frame.clone();
+            assert_eq!(b.enter(&mut after), Left::Stub(stub));
+            after.rip = frame.rip;
+            same(&after, &frame);
+        }
+    }
+}
+
+#[test]
+fn each_register_is_the_one_its_number_says() {
+    let mut b = Bench::new();
+    // xchg rax, rcx; add rdx, rbx; mov r8, r15; movaps xmm1, xmm9
+    let mut frame = b.frame(
+        Bytes::of(&[0x48, 0x91])
+            .then(&[0x48, 0x01, 0xda])
+            .then(&[0x4d, 0x89, 0xf8])
+            .then(&[0x41, 0x0f, 0x28, 0xc9])
+            .call(Stub::Brk),
+    );
+    let before = frame.clone();
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Brk));
+    assert_eq!(frame.gpr[..2], [before.gpr[1], before.gpr[0]]);
+    assert_eq!(frame.gpr[2], before.gpr[2].wrapping_add(before.gpr[3]));
+    assert_eq!(frame.gpr[8], before.gpr[15]);
+    assert_eq!(frame.v[1], before.v[9]);
+}
+
+#[test]
+fn rust_gets_back_the_registers_it_was_promised() {
+    let mut b = Bench::new();
+    let mut frame = b.frame(Bytes::default().call(Stub::Svc));
+    let state = way::state(&mut b.vcpu);
+    // SAFETY: the vCPU is not used otherwise until the end of the test.
+    let _way = unsafe { Way::prepare(state, &mut frame, way::selectors()) };
+    let mut kept: [u64; 5] = [1, 2, 3, 4, 5];
+    // SAFETY: `prepare` was called. The registers Rust keeps for itself are put back by hand.
+    unsafe {
+        asm!(
+            "push rbx", "push rbp",
+            "mov rbx, [rsi]", "mov r12, [rsi + 8]", "mov r13, [rsi + 16]", "mov r14, [rsi + 24]",
+            "mov r15, [rsi + 32]",
+            "push rsi", "mov rbp, rsp", "sub rsp, 8", "and rsp, -16",
+            "call {enter}",
+            "mov rsp, rbp", "pop rsi",
+            "add [rsi], rbx", "add [rsi + 8], r12", "add [rsi + 16], r13", "add [rsi + 24], r14",
+            "add [rsi + 32], r15",
+            "pop rbp", "pop rbx",
+            enter = sym way::enter,
+            in("rdi") state,
+            inout("rsi") kept.as_mut_ptr() => _,
+            out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+            clobber_abi("sysv64"),
+        );
+    }
+    assert_eq!(kept, [2, 4, 6, 8, 10]);
+}
+
+#[test]
+fn a_stub_says_which_one_it_is() {
+    let mut b = Bench::new();
+    for stub in [
+        Stub::Svc,
+        Stub::Yield,
+        Stub::Op(0),
+        Stub::Op(u16::MAX),
+        Stub::Mem(0),
+        Stub::Mem(300),
+        Stub::Mem(u16::MAX),
+    ] {
+        let mut frame = b.frame(Bytes::default().call(stub));
+        let start = frame.rip;
+        for _ in 0..2 {
+            frame.rip = start;
+            assert_eq!(b.enter(&mut frame), Left::Stub(stub));
+        }
+    }
+}
+
+#[test]
+fn a_fault_has_the_state_from_before_its_instruction_and_can_go_on_from_there() {
+    let data = nowhere();
+    let mut b = Bench::new();
+    // cmp rcx, rcx; mov eax, 7; mov rax, [rdi]; mov ecx, 7
+    let mut frame = b.frame(
+        Bytes::of(&[0x48, 0x39, 0xc9])
+            .then(&MOV_EAX_7)
+            .then(&LOAD)
+            .then(&[0xb9, 7, 0, 0, 0])
+            .call(Stub::Isb),
+    );
+    frame.gpr[7] = data + 8;
+    let mut expected = frame.clone();
+    expected.gpr[0] = 7;
+    // The comparison of equal numbers: ZF and PF. DF stays.
+    expected.eflags = flags(0b101010 & 1 << 5 | 0b1010);
+    expected.rip += 8;
+    let host = mxcsr();
+    let fault = Left::Fault {
+        va: data + 8,
+        write: false,
+    };
+    for _ in 0..3 {
+        assert_eq!(b.enter(&mut frame), fault);
+        same(&frame, &expected);
+        assert_eq!(mxcsr(), host);
+    }
+    let mut region = Region::new(data, 4096).unwrap();
+    region.write(data + 8, &99u64.to_le_bytes()).unwrap();
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(frame.gpr[..2], [99, 7]);
+}
+
+#[test]
+fn a_fault_says_where_it_was_and_whether_it_was_a_write() {
+    let data = nowhere();
+    let mut b = Bench::new();
+    let mut region = Region::new(data, 4096).unwrap();
+    region.write(data + 4095, &[5]).unwrap();
+    // Load, store and `lock xadd [rdi], rax`; `movups` from and to xmm3.
+    let accesses: [(&[u8], bool); 5] = [
+        (&LOAD, false),
+        (&[0x48, 0x89, 0x07], true),
+        (&[0xf0, 0x48, 0x0f, 0xc1, 0x07], true),
+        (&[0x0f, 0x10, 0x1f], false),
+        (&[0x0f, 0x11, 0x1f], true),
+    ];
+    for (bytes, write) in accesses {
+        let mut frame = b.frame(Bytes::of(&[NOP]).then(bytes));
+        let start = frame.rip;
+        // Outside, and across both ends: the first byte that is not there.
+        for (at, va) in [
+            (data + 4096, data + 4096),
+            (data + 4095, data + 4096),
+            (data - 1, data - 1),
+        ] {
+            (frame.gpr[7], frame.rip) = (at, start);
+            let mut expected = frame.clone();
+            expected.rip += 1;
+            assert_eq!(b.enter(&mut frame), Left::Fault { va, write });
+            same(&frame, &expected);
+        }
+    }
+}
+
+#[test]
+fn a_fault_without_an_address_says_so() {
+    let data = nowhere();
+    let mut b = Bench::new();
+    let _region = Region::new(data, 4096).unwrap();
+    // An address that is not canonical, and `movaps xmm3, [rdi]` from one that is not aligned.
+    let accesses: [(&[u8], u64); 2] = [
+        (&LOAD, 0x8000_0000_0000_1234),
+        (&[0x0f, 0x28, 0x1f], data + 8),
+    ];
+    for (bytes, at) in accesses {
+        let mut frame = b.frame(Bytes::of(bytes));
+        frame.gpr[7] = at;
+        let expected = frame.clone();
+        let left = b.enter(&mut frame);
+        // Rosetta is no CPU, and knows the first one's address.
+        let known = if cfg!(target_os = "macos") {
+            at
+        } else {
+            u64::MAX
+        };
+        let fault = |va| Left::Fault { va, write: false };
+        assert!(left == fault(u64::MAX) || left == fault(known), "{left:x?}");
+        same(&frame, &expected);
+    }
+}
+
+#[test]
+fn the_trap_flag_lets_one_instruction_run() {
+    let data = nowhere();
+    let mut b = Bench::new();
+    // mov eax, 7; test eax, eax; jmp +1; nop; mov rax, [rdi]; call
+    let mut frame = b.frame(
+        Bytes::of(&MOV_EAX_7)
+            .then(&[0x85, 0xc0])
+            .then(&[0xeb, 1, NOP])
+            .then(&LOAD)
+            .call(Stub::Op(3)),
+    );
+    frame.gpr[7] = data;
+    let start = frame.rip;
+    let mut step = |frame: &mut Frame| {
+        frame.eflags |= Frame::TRAP;
+        let left = b.enter(frame);
+        assert_eq!(frame.eflags & Frame::TRAP, 0);
+        (left, frame.rip - start)
+    };
+    let mut expected = frame.clone();
+    expected.gpr[0] = 7;
+    assert_eq!(step(&mut frame), (Left::Interrupted, 5));
+    expected.rip += 5;
+    same(&frame, &expected);
+    assert_eq!(step(&mut frame), (Left::Interrupted, 7));
+    assert_eq!(frame.eflags & ZF, 0);
+    assert_eq!(step(&mut frame), (Left::Interrupted, 10));
+    let fault = Left::Fault {
+        va: data,
+        write: false,
+    };
+    assert_eq!(step(&mut frame), (fault, 10));
+    let _region = Region::new(data, 4096).unwrap();
+    assert_eq!(step(&mut frame), (Left::Interrupted, 13));
+    assert_eq!(step(&mut frame), (Left::Stub(Stub::Op(3)), 18));
+}
+
+/// Two counters, one after the other, for ever.
+fn endless() -> Bytes {
+    // inc r8; inc r9; jmp back
+    Bytes::of(&[0x49, 0xff, 0xc0])
+        .then(&[0x49, 0xff, 0xc1])
+        .then(&[0xeb, 0xf8])
+}
+
+#[test]
+fn an_interruption_from_another_thread_is_never_lost_and_finds_an_exact_state() {
+    const TIMES: u32 = 5000;
+    let mut b = Bench::new();
+    let mut frame = b.frame(endless());
+    (frame.gpr[8], frame.gpr[9]) = (0, 0);
+    let start = frame.rip;
+    let interrupter = b.thread.interrupter();
+    let seen = AtomicU32::new(0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for time in 0..TIMES {
+                // At once, or a little later, so that it comes on the way in and out as well.
+                (0..time % 64).for_each(|_| std::hint::spin_loop());
+                interrupter.interrupt();
+                while seen.load(Ordering::Acquire) == time {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        for time in 0..TIMES {
+            let (other, mut steps) = (frame.clone(), frame.gpr[8]);
+            assert_eq!(b.enter(&mut frame), Left::Interrupted);
+            assert!(frame.gpr[8] >= steps);
+            steps = frame.gpr[8] - u64::from(frame.rip == start + 3);
+            assert_eq!(frame.gpr[9], steps, "at {}", frame.rip - start);
+            assert_eq!(frame.gpr[10..], other.gpr[10..]);
+            assert_eq!((frame.v, frame.mxcsr), (other.v, other.mxcsr));
+            seen.store(time + 1, Ordering::Release);
+        }
+    });
+}
+
+#[test]
+fn an_interruption_before_the_entry_lets_nothing_run() {
+    let mut b = Bench::new();
+    let mut frame = b.frame(Bytes::of(&MOV_EAX_7).call(Stub::Sev));
+    let before = frame.clone();
+    let interrupter = b.thread.interrupter();
+    interrupter.interrupt();
+    interrupter.interrupt();
+    assert_eq!(b.enter(&mut frame), Left::Interrupted);
+    same(&frame, &before);
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Sev));
+}
+
+#[test]
+fn a_thread_that_is_gone_is_not_interrupted() {
+    let interrupter = thread::spawn(|| Bench::new().thread.interrupter())
+        .join()
+        .unwrap();
+    interrupter.interrupt();
+}
+
+#[test]
+fn a_way_in_that_is_turned_back_changes_nothing() {
+    let mut b = Bench::new();
+    let mut frame = b.frame(Bytes::of(&MOV_EAX_7).call(Stub::Sev));
+    let before = frame.clone();
+    let state = way::state(&mut b.vcpu);
+    // SAFETY: the vCPU is not used otherwise until the end of the test.
+    let way = unsafe { Way::prepare(state, &mut frame, way::selectors()) };
+    // SAFETY: it is this entry's.
+    unsafe { Way::turn_back(way) };
+    // SAFETY: `prepare` was called.
+    unsafe { way::enter(state) };
+    same(&frame, &before);
+    // SAFETY: `prepare` filled it.
+    assert_eq!(code::stub(unsafe { (*way).left } as u32), None);
+}
+
+#[test]
+fn an_empty_return_stack_has_a_pair_that_leads_to_lookup() {
+    let mut b = Bench::new();
+    // pop rax; ret
+    let mut frame = b.frame(Bytes::of(&[0x58, 0xc3]));
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Lookup));
+    assert_eq!(frame.gpr[0], 1, "no instruction is there");
+
+    // pop rax; pop rcx; pop rdx; pop rbx: the second pair is the first one again.
+    frame = b.frame(Bytes::of(&[0x58, 0x59, 0x5a, 0x5b]).call(Stub::Wfi));
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Wfi));
+    let lookup = b.code.address(Stub::Lookup).unwrap();
+    assert_eq!(frame.gpr[..4], [1, lookup, 1, lookup]);
+}
+
+#[test]
+fn a_full_return_stack_is_emptied_and_the_push_done_again() {
+    let mut b = Bench::new();
+    // Each pushes the pair (rdi, rsi).
+    let pushes: [&[u8]; 2] = [
+        // push rsi; push rdi
+        &[0x56, 0x57],
+        // sub rsp, 16; mov [rsp], rdi; mov [rsp + 8], rsi
+        &[
+            0x48, 0x83, 0xec, 16, 0x48, 0x89, 0x3c, 0x24, 0x48, 0x89, 0x74, 0x24, 8,
+        ],
+    ];
+    let pairs = RETURNS as u64 / 16;
+    for push in pushes {
+        // dec rcx; jnz back; pop rax; pop rdx
+        let back = -(push.len() as i8 + 5);
+        let mut frame = b.frame(
+            Bytes::of(push)
+                .then(&[0x48, 0xff, 0xc9])
+                .then(&[0x75, back.cast_unsigned()])
+                .call(Stub::Dc),
+        );
+        let start = frame.rip;
+        // The sentinel takes the room of one.
+        for (count, left) in [(1, 1), (pairs - 1, pairs - 1), (pairs, 1), (2 * pairs, 2)] {
+            (frame.gpr[1], frame.rip) = (count, start);
+            frame.gpr[4] = b.thread.empty_returns();
+            let (rdi, rsi) = (frame.gpr[7], frame.gpr[6]);
+            // The stub's own call, too, may find the stack full.
+            assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Dc));
+            if count == pairs - 1 {
+                assert_eq!(
+                    frame.gpr[4],
+                    b.thread.empty_returns(),
+                    "emptied for the call"
+                );
+                continue;
+            }
+            assert_eq!(b.thread.empty_returns() - frame.gpr[4], left * 16);
+            // SAFETY: the last pair pushed, in the return stack.
+            let pair = unsafe { (frame.gpr[4] as *const [u64; 2]).read() };
+            assert_eq!(pair, [rdi, rsi]);
+        }
+    }
+}
+
+#[test]
+fn a_wild_access_next_to_the_return_stack_is_a_fault() {
+    let mut b = Bench::new();
+    let mut frame = b.frame(Bytes::of(&LOAD));
+    let below = b.thread.returns.inside().start - 8;
+    frame.gpr[7] = below;
+    let fault = Left::Fault {
+        va: below,
+        write: false,
+    };
+    assert_eq!(b.enter(&mut frame), fault);
+}
+
+#[test]
+fn code_that_is_written_over_or_linked_runs_as_it_is_now() {
+    let mut b = Bench::new();
+    let mut last = 0;
+    for number in 0..20 {
+        let mut frame = b.frame(Bytes::default().exit(1));
+        let (page, start) = (b.next - cache::PAGE, frame.rip);
+        assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Link));
+        let exit = ExitId(frame.gpr[0] as u32);
+        let to = b.place(Bytes::default().call(Stub::Op(number)));
+        assert!(b.cache.link(exit, to));
+        frame.rip = start;
+        assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Op(number)));
+
+        b.cache.drop_frame(page + cache::PAGE);
+        frame.rip = start;
+        assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Link), "cut again");
+        b.cache.drop_frame(page);
+        b.cache.quiet(0);
+        assert!(last == 0 || last == start, "the memory is used again");
+        last = start;
+    }
+}
+
+#[test]
+fn threads_run_the_same_code_side_by_side() {
+    let data = nowhere();
+    let (code, _) = Code::new(4096, 4096).unwrap();
+    let mut b = Bench::new();
+    let found = b.place(Bytes::of(&LOAD).call(Stub::At));
+    b.thread = Thread::new(code).unwrap();
+    let units = b.code;
+    thread::scope(|scope| {
+        for number in 1..5 {
+            scope.spawn(move || {
+                let mut thread = Thread::new(units).unwrap();
+                let mut vcpu = Box::new(Vcpu::RESET);
+                let mut frame = Frame::RESET;
+                frame.gpr[5] = way::state(&mut vcpu) as u64;
+                let at = data + number * (1 << 20);
+                for _ in 0..200 {
+                    frame.rip = found.host;
+                    (frame.gpr[4], frame.gpr[7]) = (thread.empty_returns(), at);
+                    // SAFETY: the unit reads one address.
+                    let left = unsafe { thread.enter(&mut vcpu, &mut frame) };
+                    let fault = Left::Fault {
+                        va: at,
+                        write: false,
+                    };
+                    assert_eq!(left, fault);
+                }
+            });
+        }
+    });
+}
+
+/// Whether `run` in a child process ends it as such a signal does without this crate: by the handler
+/// from before, or by the signal itself if this process had a [`Thread`] first, and so its own
+/// handlers when the child was made.
+fn ends_as_before(run: fn(&mut Bench)) -> bool {
+    unsafe extern "C" fn seen(_: libc::c_int) {
+        // SAFETY: it ends the process at once.
+        unsafe { libc::_exit(42) };
+    }
+    // SAFETY: the child uses only what it makes itself.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGTRAP] {
+            let handler: unsafe extern "C" fn(libc::c_int) = seen;
+            // SAFETY: `seen` does what a handler may.
+            unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+        }
+        run(&mut Bench::new());
+        // SAFETY: as above.
+        unsafe { libc::_exit(0) };
+    }
+    let mut status = 0;
+    // SAFETY: the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+    libc::WIFSIGNALED(status) || libc::WEXITSTATUS(status) == 42
+}
+
+fn load_from_nowhere() {
+    // SAFETY: none; that is the test. It ends the process.
+    unsafe { asm!("mov {0}, [{0}]", inout(reg) 8u64 => _) };
+}
+
+#[test]
+fn a_fault_or_a_trap_elsewhere_ends_as_it_always_did() {
+    assert!(ends_as_before(|_| load_from_nowhere()));
+    // SAFETY: the signal ends the process.
+    assert!(ends_as_before(|_| unsafe { asm!("int3") }));
+    assert!(ends_as_before(|b| {
+        let mut frame = b.frame(Bytes::of(&LOAD));
+        frame.gpr[7] = nowhere();
+        assert!(matches!(b.enter(&mut frame), Left::Fault { .. }));
+        load_from_nowhere();
+    }));
+    assert!(!ends_as_before(|_| {}));
+}
