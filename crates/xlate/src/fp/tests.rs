@@ -545,7 +545,7 @@ fn every_form_has_code_for_every_register_and_mode() {
                         plan: &plan,
                         limit: 1,
                     };
-                    crate::translate(&request, &mut unit);
+                    crate::translate(&request, &mut |_, _| false, &mut unit);
                     let undefined = |reloc: &unit::Reloc| {
                         matches!(
                             reloc,
@@ -588,7 +588,7 @@ fn moves_and_signs_never_ask_the_runtime() {
                 plan: &plan,
                 limit: 1,
             };
-            crate::translate(&request, &mut unit);
+            crate::translate(&request, &mut |_, _| false, &mut unit);
             assert!(unit.relocs.is_empty(), "{inst}");
         }
     }

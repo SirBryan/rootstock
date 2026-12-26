@@ -256,6 +256,8 @@ impl Near {
 pub(crate) struct Asm {
     code: Vec<u8>,
     constants: Vec<u128>,
+    /// Tables of places in the code, with the displacement that leads to each: see [`Asm::table`].
+    tables: Vec<(Near, Vec<u32>)>,
     /// Displacements to constants: where they are, which constant, and the bytes between the
     /// displacement and the instruction's end.
     to_constants: Vec<(u32, u16, u8)>,
@@ -362,6 +364,7 @@ impl Asm {
         Asm {
             code: Vec::with_capacity(1024),
             constants: Vec::new(),
+            tables: Vec::new(),
             to_constants: Vec::new(),
             scratch: SCRATCH,
             vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
@@ -1282,6 +1285,27 @@ impl Asm {
         Vm::Constant(index as u16)
     }
 
+    /// `to` = an address behind the unit's code, which [`Asm::table`] says.
+    pub(crate) fn lea_here(&mut self, to: Gpr) -> Near {
+        self.bytes(&[
+            0x48 | (to.0 >> 3) << 2,
+            0x8d,
+            (to.0 & 7) << 3 | 5,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        self.wrote(to);
+        Near(self.code.len())
+    }
+
+    /// A table behind the unit's code: for each of these places its distance from the table, in 32 bits
+    /// with a sign.
+    pub(crate) fn table(&mut self, from: Near, places: Vec<u32>) {
+        self.tables.push((from, places));
+    }
+
     /// `ldmxcsr` and `stmxcsr`.
     pub(crate) fn load_mxcsr(&mut self, from: Mem) {
         self.legacy(Form::default(), &[ESCAPE, 0xae], 2, from.into());
@@ -1407,6 +1431,15 @@ impl Asm {
                 let end = at + 4 + usize::from(immediate);
                 let distance = (start + usize::from(index) * 16 - end) as u32;
                 self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
+            }
+        }
+        for (from, places) in core::mem::take(&mut self.tables) {
+            self.code.resize(self.code.len().next_multiple_of(4), 0xcc);
+            let start = self.position();
+            self.aim(from, start);
+            for place in places {
+                let distance = place.wrapping_sub(start);
+                self.code.extend_from_slice(&distance.to_le_bytes());
             }
         }
         self.code

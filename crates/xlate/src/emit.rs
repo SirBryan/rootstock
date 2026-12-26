@@ -14,13 +14,13 @@ use alloc::vec::Vec;
 use core::mem::offset_of;
 use core::sync::atomic::AtomicU64;
 
-use a64::{Cond, Flow, Inst, Reg, V};
+use a64::{Cond, Flow, Inst, Reg, Shift, V};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, Unit};
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::maps::{Maps, PLAN, Set, choose, members};
-use crate::region::{Step, find};
+use crate::region::{Region, Step, find};
 use crate::soft;
 use crate::vector::Zeros;
 
@@ -114,6 +114,28 @@ struct Before {
     rows: usize,
 }
 
+/// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
+/// target to its last.
+const MOST_PLACES: u32 = 1024;
+
+/// A branch to one of several places in the unit.
+#[derive(Debug)]
+struct Switch {
+    /// Its number in [`Region::switches`].
+    number: usize,
+    /// The number of the map there.
+    map: u16,
+    word: u32,
+    /// The ARM register that says where to.
+    register: Reg,
+    /// The first word in its table.
+    first: u32,
+    /// The jump for an address that is not in the table.
+    other: Near,
+    /// Where the distance to the table goes.
+    table: Near,
+}
+
 /// Code for the end of the unit, off the way that is taken most.
 #[derive(Clone, Copy, Debug)]
 struct Cold {
@@ -181,6 +203,9 @@ pub(crate) struct Emitter<'a> {
     doors: Vec<(usize, u32)>,
     /// Jumps to steps.
     jumps: Vec<(Near, usize)>,
+    /// For each branch through a register whose targets are known, the places of their steps.
+    targets: &'a [Vec<u32>],
+    switches: Vec<Switch>,
     cold: Vec<Cold>,
     rows: Vec<Row>,
     relocs: Vec<Reloc>,
@@ -188,9 +213,10 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    pub(crate) fn new(plan: &'a Plan, ctx: Ctx, steps: &'a [Step], entry: u32) -> Emitter<'a> {
+    pub(crate) fn new(plan: &'a Plan, ctx: Ctx, region: &'a Region, entry: u32) -> Emitter<'a> {
+        let steps = &region.steps[..];
         let entry = find(steps, entry.into()).unwrap_or_default();
-        let maps = choose(steps, entry, &plan.map);
+        let maps = choose(region, entry, &plan.map);
         Emitter {
             asm: Asm::new(plan.vector_scratch()),
             plan,
@@ -213,6 +239,8 @@ impl<'a> Emitter<'a> {
             places: alloc::vec![None; steps.len()],
             doors: Vec::new(),
             jumps: Vec::new(),
+            targets: &region.switches,
+            switches: Vec::new(),
             cold: Vec::new(),
             rows: Vec::new(),
             relocs: Vec::new(),
@@ -299,10 +327,11 @@ impl<'a> Emitter<'a> {
                 if kept != 0 {
                     self.save(step.word, 1);
                 }
-                if matches!(
+                let leaves = matches!(
                     step.inst.flow(),
                     Flow::Call(_) | Flow::CallReg | Flow::JumpReg | Flow::Ret
-                ) {
+                );
+                if leaves && step.switch.is_none() {
                     self.rearrange(PLAN, step.word, NEVER);
                 }
             }
@@ -561,6 +590,9 @@ impl<'a> Emitter<'a> {
                 }
             }
             self.asm.aim(cold.from, start);
+        }
+        for switch in core::mem::take(&mut self.switches) {
+            self.finish_switch(&switch);
         }
         for (jump, step) in core::mem::take(&mut self.jumps) {
             let place = self.places[step];
@@ -1030,6 +1062,130 @@ impl<'a> Emitter<'a> {
             at: Asm::displacement(miss),
             id: Stub::Lookup,
         });
+    }
+
+    /// Goes to the address in `register`: to one of the places the region knows for this branch, without
+    /// leaving the unit, or else by [`Emitter::look_up`].
+    pub(crate) fn branch_to(&mut self, register: Reg) {
+        let number = self.steps[self.at].switch.map(usize::from);
+        let words = number.and_then(|number| {
+            let targets = &self.targets[number];
+            // They are sorted.
+            let (first, last) = (targets.first()?, targets.last()?);
+            let word = |&at: &u32| self.steps[at as usize].word;
+            Some((number, word(first), word(last)))
+        });
+        let words = words.filter(|(_, first, last)| last - first < MOST_PLACES);
+        let Some((number, first, last)) = words else {
+            let to = self.read(register, RAX);
+            return self.look_up(to);
+        };
+        // How many words behind the first one it goes. An address between two words, or before the first,
+        // becomes a large number.
+        let mut index = RAX;
+        match self.sum_of_place(register) {
+            Some((place, entry, 2)) if place % 4 == 0 => {
+                let entry = self.read(entry, RAX);
+                match place / 4 - i64::from(first) {
+                    0 => index = entry,
+                    words => {
+                        self.asm.lea(Width::B64, RAX, Mem::at(entry, words as i32));
+                    }
+                }
+            }
+            Some((place, entry, 0)) => {
+                let entry = self.read(entry, RAX);
+                let bytes = place - i64::from(first) * 4;
+                self.asm.lea(Width::B64, RAX, Mem::at(entry, bytes as i32));
+                self.asm.rorx(Width::B64, RAX, RAX, 2);
+            }
+            _ => {
+                self.copy(Width::B64, RAX, register);
+                self.guest_address(RCX, i64::from(first) * 4);
+                self.asm.alu(Width::B64, Alu::Sub, RAX, RCX);
+                self.asm.rorx(Width::B64, RAX, RAX, 2);
+            }
+        }
+        self.asm
+            .alu_imm(Width::B64, Alu::Cmp, index, (last - first) as i32);
+        let other = self.asm.jump_if(Cc::A);
+        let table = self.asm.lea_here(RCX);
+        let place = Mem::indexed(RCX, index, 2, 0);
+        self.asm.sign_extend(Width::B64, Width::B32, RAX, place);
+        self.asm.alu(Width::B64, Alu::Add, RAX, RCX);
+        self.asm.jump_to(RAX);
+        self.switches.push(Switch {
+            number,
+            map: self.now,
+            word: self.word(),
+            register,
+            first,
+            other,
+            table,
+        });
+    }
+
+    /// The place, a register and a shift whose sum the instruction right before put in `register`, if the
+    /// other register still has what was added. Compilers go to a case so.
+    fn sum_of_place(&self, register: Reg) -> Option<(i64, Reg, u8)> {
+        // What every way to here goes through, last first.
+        let step = self.steps[self.at];
+        let before = self.steps[..self.at].iter().rev();
+        let mut run = before.scan((step.word, step.leader), |(word, joined), step| {
+            let goes_on = !*joined && step.word + 1 == *word;
+            (*word, *joined) = (step.word, step.leader);
+            goes_on.then_some(step)
+        });
+        let Inst::AddSubReg {
+            sf: true,
+            sub: false,
+            rd,
+            rn,
+            rm,
+            shift: Shift::Lsl,
+            amount,
+            ..
+        } = run.next()?.inst
+        else {
+            return None;
+        };
+        let place = run.find(|step| step.inst.defs().x >> rn.0 & 1 != 0)?;
+        match place.inst {
+            Inst::Adr { off, .. } if rd == register && rm != rd && rm != Reg::ZR => {
+                Some((i64::from(place.word) * 4 + i64::from(off), rm, amount))
+            }
+            _ => None,
+        }
+    }
+
+    /// The rest of a switch, off the main way: what leaves the unit, the ways to places with another
+    /// map, and the table.
+    fn finish_switch(&mut self, switch: &Switch) {
+        let other = self.asm.position();
+        self.asm.aim(switch.other, other);
+        (self.now, self.flags) = (switch.map, Flags::SAVED);
+        self.rearrange(PLAN, switch.word, NEVER);
+        self.push_row(self.asm.position(), switch.word, FlagsAt::Saved, NEVER);
+        let to = self.read(switch.register, RAX);
+        self.look_up(to);
+
+        let targets = &self.targets[switch.number];
+        let mut places = Vec::new();
+        for &at in targets {
+            let (at, word) = (at as usize, self.steps[at as usize].word);
+            let place = if self.maps.of[at] == switch.map {
+                self.places[at].unwrap_or(other)
+            } else {
+                let place = self.asm.position();
+                (self.now, self.flags) = (switch.map, Flags::SAVED);
+                self.go_on_in(at, switch.word);
+                place
+            };
+            let index = (word - switch.first) as usize;
+            places.resize(index, other);
+            places.push(place);
+        }
+        self.asm.table(switch.table, places);
     }
 
     /// Calls the runtime.

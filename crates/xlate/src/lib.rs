@@ -1,6 +1,7 @@
 //! The translator: ARM instructions in, a unit of x86-64 code out (docs/interfaces.md, section 5).
 //!
 //! - `region`: which instructions a unit is made of, and which flags are still read.
+//! - `switch`: where a branch through a compiler's table goes.
 //! - `maps`: which host registers hold which ARM registers, in each part of it.
 //! - `maps`: which registers each part of a unit has in the host's.
 //! - `emit`: what every emitter works with: registers, flags, the side table, the ways out.
@@ -33,6 +34,7 @@ mod maps;
 mod memory;
 mod region;
 mod soft;
+mod switch;
 mod system;
 mod translator;
 mod vector;
@@ -43,6 +45,7 @@ mod vector;
 mod vop;
 
 use a64::Inst;
+use runtime::Peek;
 use state::Plan;
 use unit::{Ctx, Stub, Unit};
 
@@ -66,9 +69,11 @@ pub struct Request<'a> {
 /// Makes the unit entered at `request.entry`, which is one of the words. `out` is empty.
 ///
 /// The words' address is not asked for, as no unit has an address in it but by a relocation.
-pub fn translate(request: &Request<'_>, out: &mut Unit) {
-    let steps = region::region(request.words, request.entry, request.limit.max(1));
-    Emitter::new(request.plan, request.ctx, &steps, request.entry).run(emit, out);
+///
+/// `peek` reads the tables of the code's switches. The unit is right whatever it gives.
+pub fn translate(request: &Request<'_>, peek: &mut Peek<'_>, out: &mut Unit) {
+    let region = region::region(request.words, request.entry, request.limit.max(1), peek);
+    Emitter::new(request.plan, request.ctx, &region, request.entry).run(emit, out);
 }
 
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
@@ -124,7 +129,7 @@ mod tests {
                     plan: &plan,
                     limit: 1,
                 };
-                translate(&request, &mut unit);
+                translate(&request, &mut |_, _| false, &mut unit);
                 let has = |bytes: [u8; 3]| unit.code.windows(3).any(|three| three == bytes);
                 (has(CLAC), has(STAC), unit)
             };
@@ -164,7 +169,7 @@ mod tests {
                 limit: 5,
             };
             let mut unit = Unit::default();
-            translate(&request, &mut unit);
+            translate(&request, &mut |_, _| false, &mut unit);
             let calls = unit.relocs.iter().filter_map(|reloc| match reloc {
                 Reloc::Stub {
                     at,

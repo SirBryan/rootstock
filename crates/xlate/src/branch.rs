@@ -62,10 +62,7 @@ impl Emitter<'_> {
                 rn,
                 auth: Auth::No | Auth::With { .. },
             } => match op {
-                BranchOp::Br => {
-                    let to = self.read(rn, RAX);
-                    self.look_up(to);
-                }
+                BranchOp::Br => self.branch_to(rn),
                 BranchOp::Blr => {
                     self.copy(Width::B64, RAX, rn);
                     self.call(Away::Address(RAX));
@@ -255,7 +252,7 @@ mod tests {
             plan: &Plan::new(Features::default()),
             limit: 1,
         };
-        translate(&request, &mut unit);
+        translate(&request, &mut |_, _| false, &mut unit);
         unit.relocs.iter().find_map(|reloc| match reloc {
             Reloc::Stub { id, .. } => Some(*id),
             _ => None,

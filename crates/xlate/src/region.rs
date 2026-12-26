@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 
 use a64::{Flow, HintOp, Inst, Mask, Reg, Wb, decode};
+use runtime::Peek;
 
+use crate::switch::targets;
 use crate::system::DC_ZVA;
 
 /// The most words a request has: a page of 16 KiB.
@@ -42,6 +44,17 @@ pub(crate) struct Step {
     pub(crate) after: After,
     /// The place in the region of the word it jumps to, if that is one of the region's.
     pub(crate) to: Option<u32>,
+    /// For a branch through a register whose targets are known, their number in [`Region::switches`].
+    pub(crate) switch: Option<u16>,
+}
+
+/// Everything reached from an entry.
+#[derive(Debug, Default)]
+pub(crate) struct Region {
+    /// In the order of their addresses.
+    pub(crate) steps: Vec<Step>,
+    /// The places of the steps that a branch through a register may go to. Never empty.
+    pub(crate) switches: Vec<Vec<u32>>,
 }
 
 /// Where control goes after an instruction, as far as the region is concerned.
@@ -115,9 +128,8 @@ fn begins_function(inst: &Inst) -> bool {
     )
 }
 
-/// Everything reached from `entry` without leaving `words`, up to `limit` instructions, in the order of
-/// their addresses.
-pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
+/// Everything reached from `entry` without leaving `words`, up to `limit` instructions.
+pub(crate) fn region(words: &[u32], entry: u32, limit: u32, peek: &mut Peek<'_>) -> Region {
     let inside = |word: i64| {
         u32::try_from(word)
             .ok()
@@ -127,6 +139,7 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
     let mut leaders = seen.clone();
     leaders.add(entry);
     let mut steps = Vec::new();
+    let mut switches = Vec::new();
     let mut open = Vec::from([entry]);
     while let Some(start) = open.pop() {
         let mut word = start;
@@ -134,6 +147,16 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
             seen.add(word);
             let inst = decode(words[word as usize]);
             let after = after(word, &inst);
+            let mut switch = None;
+            if inst.flow() == Flow::JumpReg {
+                let targets = targets(words, word, peek);
+                if !targets.is_empty() {
+                    targets.iter().for_each(|&to| leaders.add(to));
+                    open.extend(&targets);
+                    switch = Some(switches.len() as u16);
+                    switches.push(targets);
+                }
+            }
             steps.push(Step {
                 word,
                 inst,
@@ -144,6 +167,7 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
                 defs: inst.defs(),
                 after,
                 to: None,
+                switch,
             });
             if let Some(target) = after.jump.and_then(inside) {
                 leaders.add(target);
@@ -168,8 +192,19 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
         steps[at].to = to.map(|to| to as u32);
         steps[at].leader = leaders.has(steps[at].word);
     }
+    for targets in &mut switches {
+        // Some may have been too many for the limit.
+        let places = targets.iter().filter_map(|&to| find(&steps, to.into()));
+        *targets = places.map(|place| place as u32).collect();
+    }
+    for step in &mut steps {
+        let targets = step.switch.and_then(|at| switches.get(usize::from(at)));
+        if targets.is_none_or(Vec::is_empty) {
+            step.switch = None;
+        }
+    }
     flags(&mut steps);
-    steps
+    Region { steps, switches }
 }
 
 /// The place of `word` in the region.
@@ -216,6 +251,10 @@ fn flags(steps: &mut [Step]) {
 mod tests {
     use super::*;
 
+    fn reach(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
+        region(words, entry, limit, &mut |_, _| false).steps
+    }
+
     const RET: u32 = 0xd65f_03c0;
     const NOP: u32 = 0xd503_201f;
     /// `cmp x0, x1`
@@ -243,10 +282,10 @@ mod tests {
     fn a_region_is_what_the_entry_reaches_without_calls() {
         //            0    1        2    3        4    5    6
         let code = [RET, b_eq(3), NOP, bl(-3), RET, NOP, RET];
-        let steps = region(&code, 1, 100);
+        let steps = reach(&code, 1, 100);
         assert_eq!(words(&steps), [1, 2, 3, 4]);
         assert_eq!(leaders(&steps), [1, 4]);
-        let steps = region(&code, 5, 100);
+        let steps = reach(&code, 5, 100);
         assert_eq!(words(&steps), [5, 6]);
     }
 
@@ -254,28 +293,28 @@ mod tests {
     fn a_function_behind_a_call_is_not_part_of_the_region() {
         // PACIBSP; SUB SP, SP, #64; STP X29, X30, [SP, #-16]!
         for begins in [0xd503_237f, 0xd101_03ff, 0xa9bf_7bfd] {
-            assert_eq!(words(&region(&[NOP, bl(9), begins, RET], 0, 100)), [0, 1]);
-            assert_eq!(words(&region(&[NOP, begins, RET], 0, 100)), [0, 1, 2]);
+            assert_eq!(words(&reach(&[NOP, bl(9), begins, RET], 0, 100)), [0, 1]);
+            assert_eq!(words(&reach(&[NOP, begins, RET], 0, 100)), [0, 1, 2]);
         }
     }
 
     #[test]
     fn a_branch_out_of_the_words_ends_the_region() {
-        let steps = region(&[NOP, b_eq(100), b(-5)], 0, 100);
+        let steps = reach(&[NOP, b_eq(100), b(-5)], 0, 100);
         assert_eq!(words(&steps), [0, 1, 2]);
         assert_eq!(leaders(&steps), [0]);
-        assert_eq!(words(&region(&[NOP, NOP], 1, 100)), [1]);
+        assert_eq!(words(&reach(&[NOP, NOP], 1, 100)), [1]);
     }
 
     #[test]
     fn the_limit_holds_however_long_the_code_is() {
-        assert_eq!(words(&region(&[NOP; 50], 3, 4)), [3, 4, 5, 6]);
+        assert_eq!(words(&reach(&[NOP; 50], 3, 4)), [3, 4, 5, 6]);
     }
 
     #[test]
     fn flags_live_from_their_writing_to_their_last_reading() {
         let live = |code: &[u32]| -> Vec<u8> {
-            let steps = region(code, 0, 100);
+            let steps = reach(code, 0, 100);
             steps.iter().map(|step| step.live).collect()
         };
         const Z: u8 = Mask::Z;

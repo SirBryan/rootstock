@@ -16,6 +16,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 ## Where things are
 
 - `src/region.rs`: which instructions become one unit, and which flags are still read.
+- `src/switch.rs`: where a branch through a compiler's table goes, so that the cases of a `switch` are in the unit.
 - `src/maps.rs`: which ARM registers each loop has in host registers.
 - `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
@@ -34,7 +35,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `tests/integer.rs` runs the instructions of `src/integer.rs` against a plain model of them, with every combination of
   registers that have a home, that have none, and that are the same one, and interrupts them at every host instruction.
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
-- `tests/maps.rs` runs random programs of loops and calls against the same ones translated one instruction at a time,
+- `tests/maps.rs` runs random programs of loops, calls and switches against the same ones translated one instruction at a time,
   and interrupts them at every host instruction.
 - `src/fp/tests.rs` runs short random programs of floating point, scalar and on vectors, in every mode of FPCR, and
   compares them with `src/soft/`, which `src/soft/lanes/tests.rs` compares with an ARM chip.

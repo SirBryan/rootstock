@@ -14,11 +14,12 @@
 
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+use core::ops::Range;
 
 use a64::{ExcOp, Flow, Inst};
 use unit::{Home, MapId, RegisterMap};
 
-use crate::region::Step;
+use crate::region::{Region, Step};
 
 /// How often a loop is taken to go round.
 const TURNS: u32 = 8;
@@ -135,8 +136,8 @@ impl Part {
 struct Block {
     start: usize,
     end: usize,
-    /// The numbers of those it leads to: the next one, and the target of its branch.
-    to: [Option<u16>; 2],
+    /// Those it leads to, in [`Blocks::ways`]: the next one, and the targets of its branch.
+    to: Range<u32>,
     /// How many ways out of it lead out of the region.
     out: u32,
     /// It ends the program, or leads only to what does, so it hardly ever runs.
@@ -145,8 +146,23 @@ struct Block {
     often: u32,
 }
 
+struct Blocks {
+    /// By their addresses.
+    all: Vec<Block>,
+    ways: Vec<u16>,
+}
+
+impl Blocks {
+    /// The numbers of the blocks that one leads to.
+    fn to(&self, block: usize) -> &[u16] {
+        let Range { start, end } = self.all[block].to;
+        &self.ways[start as usize..end as usize]
+    }
+}
+
 /// Chooses the maps of a region that is entered at the step `entry`.
-pub(crate) fn choose(steps: &[Step], entry: usize, plan: &RegisterMap) -> Maps {
+pub(crate) fn choose(region: &Region, entry: usize, plan: &RegisterMap) -> Maps {
+    let steps = &region.steps[..];
     let mut maps = Maps {
         kept: Vec::from([Kept {
             map: plan.clone(),
@@ -160,11 +176,11 @@ pub(crate) fn choose(steps: &[Step], entry: usize, plan: &RegisterMap) -> Maps {
     if steps.len() < SMALL && !steps.iter().enumerate().any(branches_back) {
         return maps;
     }
-    let (mut blocks, first) = blocks(steps, entry);
+    let (mut blocks, first) = blocks(region, entry);
     let (order, back) = order(&blocks, first);
-    let mut parts = parts(&blocks, &back, steps.len());
+    let mut parts = parts(&blocks.all, &back, steps.len());
     frequencies(&mut blocks, &order, first, &mut parts);
-    count(steps, &blocks, &mut parts, &mut maps.of);
+    count(steps, &blocks.all, &mut parts, &mut maps.of);
     for at in 0..parts.len() {
         let around = parts[parts[at].parent].map;
         parts[at].map = own(&parts[at], around, &mut maps.kept);
@@ -175,8 +191,9 @@ pub(crate) fn choose(steps: &[Step], entry: usize, plan: &RegisterMap) -> Maps {
     maps
 }
 
-/// The blocks by their addresses, and the number of the one that begins at `entry`.
-fn blocks(steps: &[Step], entry: usize) -> (Vec<Block>, usize) {
+/// The blocks, and the number of the one that begins at `entry`.
+fn blocks(region: &Region, entry: usize) -> (Blocks, usize) {
+    let steps = &region.steps[..];
     let mut blocks: Vec<Block> = Vec::new();
     let mut starts = true;
     // The number of the last block that has begun, for each step.
@@ -186,7 +203,7 @@ fn blocks(steps: &[Step], entry: usize) -> (Vec<Block>, usize) {
             blocks.push(Block {
                 start: at,
                 end: at,
-                to: [None; 2],
+                to: 0..0,
                 out: 0,
                 dies: false,
                 often: 0,
@@ -200,15 +217,22 @@ fn blocks(steps: &[Step], entry: usize) -> (Vec<Block>, usize) {
         starts = step.after.jump.is_some() || next.is_none_or(|next| next.word != step.word + 1);
         starts |= !step.after.next;
     }
+    let mut all_ways = Vec::with_capacity(blocks.len() * 2);
     for block in &mut blocks {
+        let first = all_ways.len() as u32;
         let last = &steps[block.end - 1];
         let next = steps
             .get(block.end)
             .filter(|next| next.word == last.word + 1);
         if last.after.next && next.is_some() {
-            block.to[0] = Some(number[block.end]);
+            all_ways.push(number[block.end]);
         }
-        block.to[1] = last.to.map(|to| number[to as usize]);
+        all_ways.extend(last.to.map(|to| number[to as usize]));
+        if let Some(switch) = last.switch {
+            let targets = region.switches[usize::from(switch)].iter();
+            all_ways.extend(targets.map(|&to| number[to as usize]));
+        }
+        block.to = first..all_ways.len() as u32;
         let ways = u32::from(last.after.next) + u32::from(last.after.jump.is_some());
         // What goes to a register's address, returns or raises an exception leaves in one way too.
         let brk = matches!(
@@ -217,9 +241,14 @@ fn blocks(steps: &[Step], entry: usize) -> (Vec<Block>, usize) {
         );
         // A call that nothing comes behind doesn't come back.
         block.dies = brk || calls(last) && next.is_none();
-        block.out = ways.max(1) - block.to.iter().flatten().count() as u32;
+        // Where a branch with known targets goes to another one is not worth a guess.
+        block.out = ways.max(1).saturating_sub(block.to.end - first);
     }
     let first = usize::from(number[entry]);
+    let blocks = Blocks {
+        all: blocks,
+        ways: all_ways,
+    };
     (blocks, first)
 }
 
@@ -229,31 +258,29 @@ fn calls(step: &Step) -> bool {
 
 /// The blocks that `first` leads to, each behind those that lead to it, but for the ways back: from a
 /// block to one that the way to it went through. Those come second.
-fn order(blocks: &[Block], first: usize) -> (Vec<usize>, Vec<(usize, usize)>) {
+fn order(blocks: &Blocks, first: usize) -> (Vec<usize>, Vec<(usize, usize)>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Seen {
         No,
         Open,
         Done,
     }
-    let mut seen = alloc::vec![Seen::No; blocks.len()];
-    let mut order = Vec::with_capacity(blocks.len());
+    let mut seen = alloc::vec![Seen::No; blocks.all.len()];
+    let mut order = Vec::with_capacity(blocks.all.len());
     let mut back = Vec::new();
     // The way to where it is, each with how many of its ways on have been taken.
     let mut way = Vec::from([(first, 0)]);
     seen[first] = Seen::Open;
     while let Some((at, taken)) = way.last_mut() {
         let at = *at;
-        let Some(to) = blocks[at].to.get(*taken) else {
+        let Some(to) = blocks.to(at).get(*taken) else {
             seen[at] = Seen::Done;
             order.push(at);
             way.pop();
             continue;
         };
         *taken += 1;
-        let Some(to) = to.map(usize::from) else {
-            continue;
-        };
+        let to = usize::from(*to);
         match seen[to] {
             Seen::No => {
                 seen[to] = Seen::Open;
@@ -297,11 +324,11 @@ fn parts(blocks: &[Block], back: &[(usize, usize)], len: usize) -> Vec<Part> {
 }
 
 /// Fills in how often each block runs, and each part's ways in and out.
-fn frequencies(blocks: &mut [Block], order: &[usize], first: usize, parts: &mut [Part]) {
+fn frequencies(blocks: &mut Blocks, order: &[usize], first: usize, parts: &mut [Part]) {
     // The innermost part of each block.
-    let mut inner = alloc::vec![0; blocks.len()];
+    let mut inner = alloc::vec![0; blocks.all.len()];
     let (mut part, mut next) = (0, 1);
-    for (at, block) in blocks.iter().enumerate() {
+    for (at, block) in blocks.all.iter().enumerate() {
         while parts[part].end <= block.start {
             part = parts[part].parent;
         }
@@ -315,31 +342,32 @@ fn frequencies(blocks: &mut [Block], order: &[usize], first: usize, parts: &mut 
         inner[at] = part;
     }
     for &at in order.iter().rev() {
-        let Block { to, out, dies, .. } = blocks[at];
-        let mut to = to.into_iter().flatten().map(usize::from);
-        blocks[at].dies = dies || out == 0 && to.all(|to| blocks[to].dies);
+        let Block { out, dies, .. } = blocks.all[at];
+        let dies_on = |&to: &u16| blocks.all[usize::from(to)].dies;
+        blocks.all[at].dies = dies || out == 0 && blocks.to(at).iter().all(dies_on);
     }
-    let mut done = alloc::vec![false; blocks.len()];
-    blocks[first].often = ONCE;
+    let mut done = alloc::vec![false; blocks.all.len()];
+    blocks.all[first].often = ONCE;
     parts[0].plan = ONCE;
     for &at in order {
         done[at] = true;
-        let Block { start, to, out, .. } = blocks[at];
+        let Block { start, out, .. } = blocks.all[at];
         let mut part = inner[at];
         if part != 0 && parts[part].start == start {
-            blocks[at].often *= TURNS;
+            blocks.all[at].often *= TURNS;
         }
-        let often = blocks[at].often.clamp(1, MOST);
-        blocks[at].often = often;
+        let often = blocks.all[at].often.clamp(1, MOST);
+        blocks.all[at].often = often;
         parts[part].plan += out * often;
-        let dies = |to: &usize| blocks[*to].dies;
-        let dying = to.into_iter().flatten().map(usize::from).filter(dies);
-        let ways = (out + to.iter().flatten().count() as u32 - dying.count() as u32).max(1);
-        for to in to.into_iter().flatten().map(usize::from) {
+        let to = blocks.to(at).iter().map(|&to| usize::from(to));
+        let lives = to.filter(|&to| !blocks.all[to].dies).count() as u32;
+        let ways = (out + lives).max(1);
+        for way in 0..blocks.to(at).len() {
+            let to = usize::from(blocks.to(at)[way]);
             // Each time round takes one of the ways, but a way out only the last.
-            let mut share = if blocks[to].dies { 0 } else { often / ways };
+            let mut share = if blocks.all[to].dies { 0 } else { often / ways };
             part = inner[at];
-            while !parts[part].has(blocks[to].start) {
+            while !parts[part].has(blocks.all[to].start) {
                 share = (often / TURNS).min(share);
                 parts[part].ways += share;
                 part = parts[part].parent;
@@ -350,7 +378,7 @@ fn frequencies(blocks: &mut [Block], order: &[usize], first: usize, parts: &mut 
                 into = parts[into].parent;
             }
             if !done[to] {
-                blocks[to].often += share;
+                blocks.all[to].often += share;
             }
         }
     }
@@ -493,12 +521,16 @@ mod tests {
         0x1400_0000 | words as u32 & 0x03ff_ffff
     }
 
+    fn reach(code: &[u32]) -> Region {
+        region(code, 0, 100, &mut |_, _| false)
+    }
+
     /// The blocks and the parts.
-    fn parted(code: &[u32]) -> (Vec<Block>, Vec<Part>) {
-        let steps = region(code, 0, 100);
-        let (mut blocks, first) = blocks(&steps, 0);
+    fn parted(code: &[u32]) -> (Blocks, Vec<Part>) {
+        let region = reach(code);
+        let (mut blocks, first) = blocks(&region, 0);
         let (order, back) = order(&blocks, first);
-        let mut parts = parts(&blocks, &back, steps.len());
+        let mut parts = parts(&blocks.all, &back, region.steps.len());
         frequencies(&mut blocks, &order, first, &mut parts);
         (blocks, parts)
     }
@@ -510,14 +542,14 @@ mod tests {
 
     fn often(code: &[u32]) -> Vec<(usize, u32)> {
         let (blocks, _) = parted(code);
-        blocks.iter().map(|b| (b.start, b.often)).collect()
+        blocks.all.iter().map(|b| (b.start, b.often)).collect()
     }
 
     #[test]
     fn a_loop_keeps_what_it_uses_in_host_registers() {
         let code = [ADD, ADD, ADD, ADD, cbnz(-3), RET];
         let plan = Plan::new(Features::default()).map;
-        let maps = choose(&region(&code, 0, 100), 0, &plan);
+        let maps = choose(&reach(&code), 0, &plan);
         let own = &maps.kept[usize::from(maps.of[1])];
         for used in [4, 5, 6] {
             assert_ne!(own.map.x[used], Home::Slot, "x{used}");

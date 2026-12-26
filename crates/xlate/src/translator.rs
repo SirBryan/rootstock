@@ -29,7 +29,7 @@ impl Translate for Translator {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        _: &mut Peek<'_>,
+        peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
         let request = Request {
@@ -39,7 +39,7 @@ impl Translate for Translator {
             plan: &self.plan,
             limit: LIMIT,
         };
-        translate(&request, out);
+        translate(&request, peek, out);
         true
     }
 

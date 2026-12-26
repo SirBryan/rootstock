@@ -1,4 +1,4 @@
-//! Loops and calls that keep registers elsewhere than the plan does, against the same code translated one
+//! Loops, calls and switches that keep registers elsewhere than the plan does, against the same code translated one
 //! instruction at a time, which never does. Each is also interrupted after every host instruction.
 #![cfg(target_arch = "x86_64")]
 
@@ -22,6 +22,8 @@ const MARK: u32 = 0xdead;
 
 /// How many units had maps of their own, and not only one to free registers for an instruction.
 static MAPPED: AtomicU32 = AtomicU32::new(0);
+/// How many tables of switches were read.
+static SWITCHES: AtomicU32 = AtomicU32::new(0);
 
 impl Translate for Either {
     fn translate(
@@ -29,7 +31,7 @@ impl Translate for Either {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        peek: &mut Peek<'_>,
+        _: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
         if words.contains(&MARK) {
@@ -40,9 +42,21 @@ impl Translate for Either {
                 plan: &self.plan,
                 limit: 1,
             };
-            translate(&request, out);
+            translate(&request, &mut |_, _| false, out);
         } else {
-            self.translator.translate(words, entry, ctx, peek, out);
+            // The tables are in the code. Some are read wrong.
+            let mut peek = |offset: i64, into: &mut [u8]| {
+                for (at, byte) in (offset..).zip(into) {
+                    let word = words.get(at as usize / 4).copied().unwrap_or_default();
+                    *byte = word.to_le_bytes()[at as usize % 4];
+                    if word % 5 == 0 {
+                        *byte ^= 3;
+                    }
+                }
+                SWITCHES.fetch_add(1, Ordering::Relaxed);
+                offset % 16 != 0
+            };
+            self.translator.translate(words, entry, ctx, &mut peek, out);
             MAPPED.fetch_add(u32::from(out.maps.len() > 1), Ordering::Relaxed);
         }
         assert_eq!(out.check(), Ok(()));
@@ -96,6 +110,8 @@ struct Program {
     words: Vec<u32>,
     /// Calls, whose target comes last.
     calls: Vec<usize>,
+    /// Tables of switches, which come behind the code: where their address is taken, and the entries.
+    tables: Vec<(usize, Vec<u32>)>,
     random: Random,
 }
 
@@ -143,16 +159,61 @@ impl Program {
             for _ in 0..self.random.below(8) {
                 self.plain();
             }
-            match self.random.below(6) {
+            match self.random.below(7) {
                 0 | 1 if depth < COUNTERS.len() => self.repeat(depth),
                 2 => self.skip(depth),
                 3 => {
                     self.calls.push(self.words.len());
                     self.words.push(0);
                 }
+                4 if depth < COUNTERS.len() && self.words.len() < 600 => self.switch(depth),
                 _ => {}
             }
         }
+    }
+
+    /// One of four blocks, by a register, as compilers do it: with a check that a table has it, or
+    /// without.
+    fn switch(&mut self, depth: usize) {
+        let index = self.register();
+        self.words.push(0x9240_0400 | index << 5 | 23); // and x23, index, #3
+        if self.random.below(2) == 0 {
+            self.words.push(0xf100_0eff); // cmp x23, #3
+            self.words.push(0x5400_0008); // b.hi, to itself, which it never does
+        }
+        let table = self.words.len();
+        self.words.push(24); // adr x24, table
+        // Bytes that count words, or words that count bytes.
+        let form = self.random.below(3);
+        self.words.extend(match form {
+            // ldrb w24, [x24, x23]; adr x25, behind the br; add x24, x25, x24, lsl #2; br x24
+            0 => [0x3877_6b18, 0x1000_0079, 0x8b18_0b38, 0xd61f_0300],
+            // The same, but add x25, ..; br x25.
+            1 => [0x3877_6b18, 0x1000_0079, 0x8b18_0b39, 0xd61f_0320],
+            // ldrsw x24, [x24, x23, lsl #2]; adr x25, ..; add x25, x25, x24; br x25
+            _ => [0xb8b7_7b18, 0x1000_0079, 0x8b18_0339, 0xd61f_0320],
+        });
+        let base = self.words.len();
+        let mut entries = [0_u8; 4];
+        let mut ends = Vec::new();
+        for entry in &mut entries {
+            // A table of bytes reaches 255 words.
+            if self.words.len() - base < 250 {
+                *entry = (self.words.len() - base) as u8;
+                self.block(depth + 1);
+                ends.push(self.words.len());
+                self.words.push(0);
+            }
+        }
+        for end in ends {
+            self.words[end] = 0x1400_0000 | (self.words.len() - end) as u32;
+        }
+        let entries = if form == 2 {
+            entries.map(|words| u32::from(words) * 4).to_vec()
+        } else {
+            vec![u32::from_le_bytes(entries)]
+        };
+        self.tables.push((table, entries));
     }
 
     /// A loop: its counter goes down to 0.
@@ -192,11 +253,17 @@ impl Program {
         let mut this = Program {
             words: Vec::new(),
             calls: Vec::new(),
+            tables: Vec::new(),
             random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
         };
         this.block(0);
         let end = this.words.len();
         this.words.push(0);
+        for (at, entries) in core::mem::take(&mut this.tables) {
+            let words = (this.words.len() - at) as u32;
+            this.words[at] |= 0x1000_0000 | words << 5;
+            this.words.extend(entries);
+        }
         let function = this.words.len();
         for _ in 0..3 {
             this.plain();
@@ -300,8 +367,11 @@ fn registers_kept_elsewhere_are_the_same_registers() {
         }
     }
     let mapped = MAPPED.load(Ordering::Relaxed);
+    let switches = SWITCHES.load(Ordering::Relaxed);
     println!(
-        "{faults} faults, {done} done, {interruptions} interruptions, {mapped} units with maps"
+        "{faults} faults, {done} done, {interruptions} interruptions, {mapped} units with maps, \
+         {switches} tables"
     );
+    assert!(switches > 200);
     assert!(faults > 20 && done > 200 && mapped > 200 && interruptions > 2000);
 }
