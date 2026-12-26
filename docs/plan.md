@@ -189,6 +189,19 @@ monitor. In M4 the log has a line for each register, word and call that nothing 
 | TLBI by range, by address and by ASID, IS, OS and of one vCPU; AT S1E0 and S1E1; DC CISW, CIVAC and ZVA; IC IALLUIS and IVAU | As Arm's manual says | Done |
 | DBGBVR, DBGBCR, DBGWVR, DBGWCR | As many as ID_AA64DFR0_EL1 says, for each thread that a debugger has set one in | Kept, without effect: section 6 |
 
+**What has to be changed in Apple's kernel: nothing.** The firmware asks whether the calls for the keys of signatures are answered, and
+then leaves the kernel as it is: in a start of macOS 26.6.2 with 2 vCPUs, each word of the kernel's code in memory was that of its file, and
+the monitor answered such calls on both. What else changes it does so for somebody else's sake. Only Intel programs in the guest would need one of
+these here too:
+
+| Who changes it | What | Why, and why not here |
+|---|---|---|
+| Ambrosia, the firmware, where `hvc` with 0xC1000000 is refused | The kernel waits for ever where the hypervisor refuses a call for the keys of signatures: 19 places in the kernels from 14.6 to 27.2 become NOPs | Apple's Hypervisor framework and QEMU's translator refuse them. The monitor answers 0 |
+| Ambrosia, in the same case | Code in the padding of the reset vector, which gives each vCPU the first one's keys | On those two a vCPU starts without them. In the monitor no signature depends on a key |
+| A disk that the project's own tool restored | The certificates that the start's policy is checked against, six places, all data. And one branch, so that macOS can't replace that policy | Only Apple can sign the policy with Apple's key. A disk that Apple's Virtualization framework restored needs neither |
+| The bundle for the desktop | The path of Rosetta's runtime, so that an Intel program is refused | The kernel uses a register of Apple's for such a program without asking whether it is there: section 7. This one the monitor would need as well, as it lacks the register |
+| The bundle for KVM on an arm64 host | A store with write-back to the interrupt controller becomes a plain one | KVM can't do such a store for its guest. The monitor's own controller takes it |
+
 **Beside them, on an arm64 host** (its own lane, which holds up nothing above):
 
 | | Done when | Where it stands, 2026-12-26 |
@@ -241,5 +254,9 @@ FPCR's bits that trap exceptions read as zero, as the architecture allows, thoug
 
 - **QEMU's translator gets its cheap repairs now** (16 KiB page entries, no SVE, a cheap signature). They help users before M6, and it is the referee for this one.
 - **The research report's options E, F and G** build on M6. F's first step, macOS 27's x86-64 kernel in one of our VMs, needs none of this and can be tried any time.
+- **Intel programs in the guest, by Rosetta, need Apple's register S3_6_C15_C8_3.** The macOS kernel saves and loads it for each thread of
+  such a program and does not ask first, so on a CPU without it the first one stops the kernel. Apple's published source doesn't name it. By
+  measurement it holds two of Intel's flags that ARM has no place for, one of them parity: with the accesses taken out, parity reads 0 and a
+  NaN compares equal to everything. To be done: find out how arithmetic sets it, then keep it and set it.
 - **Pairs of NEON operations are not joined into operations of 256 bits.** A loop that does nothing but vector arithmetic stays near half of a native build that uses 256 bits: 49 % for the bench's `simd`, 27 % for its `matrix`, on Zen 4. Joining needs ARM registers that live in upper halves, and frames and maps that know of them. The estimate, not measured, is 85 % and 60 %. The real programs measured spend at most 0.1 % of their time in vector arithmetic, and copies already go by 32 bytes. What would change it: a profile of macOS with much time in such loops.
 - **No 2 MiB pages, neither in the shadow tables nor for translated code, to make programs faster.** Page walks take 0.2 to 3.7 % of a program's cycles on the monitor (awk 0.2, python 0.8, sort 3.7, SQLite 0.5, a C compiler 0.9), against 0.2 to 4.6 % for the same programs natively (0.2, 1.1, 4.6, 0.5, 0.7) and 0.3 to 5.6 % in an x86-64 guest. Those for code alone are at most 0.2 %. Counted by a 13th-generation Core on 2026-12-26 with `cargo xtask speed --whole --memory`: loads, stores and code together, of the program's own code. What would change it: the same count above 5 % for a program under macOS, whose working sets are larger.
