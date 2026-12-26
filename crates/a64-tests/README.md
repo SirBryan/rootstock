@@ -26,6 +26,7 @@ Two more kinds of recording have a hash of each answer, and no more:
 |---|---|
 | `cargo run --release -p a64-tests --bin record NUMBERS [GROUP...]` | Records the answers again. Needs an ARM Mac |
 | `cargo run --release -p a64-tests --bin record show NAME NUMBER` | Tells what the chip does with a form, such as `ADD_64_addsub_imm 7`, or in a block, such as `Memory 7` |
+| `replay [EVERY [FIRST]]` | Holds the ARM CPU it runs on to all recordings: a guest's, under Linux or macOS. Its source says how to build it |
 | `cargo run --release -p a64-tests --bin against-llvm` | Compares the decoder with LLVM's on every word outside SVE and SME. Needs LLVM's headers and a C++ compiler |
 | `cargo run --release -p a64-tests --bin arm-table DIRECTORY` | Makes `spec/a64.tsv` and `a64`'s names from Arm's machine-readable architecture |
 | `cargo run --profile dist -p a64-tests --bin decode-speed [FILE]` | Measures the decoder |
@@ -39,4 +40,4 @@ A change to the cases makes the old recordings useless, and the reader refuses t
 - `src/case.rs`, `src/values.rs`, `src/random.rs`: the cases, made from a seed and never stored.
 - `src/answers.rs`: the recordings' form. `src/compare.rs`: the comparison.
 - `src/forms.rs`, `src/block.rs`: the forms and the blocks, with their recordings' forms.
-- `src/chip.rs`: running a case on the chip. `src/table.rs`: the encodings in `spec/a64.tsv`.
+- `src/chip.rs`: running a case on the CPU, on macOS and Linux. `src/table.rs`: the encodings in `spec/a64.tsv`.

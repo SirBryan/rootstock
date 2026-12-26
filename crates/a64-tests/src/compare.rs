@@ -308,6 +308,15 @@ fn whole(machine: &mut dyn Machine, block: &Case) -> Option<String> {
         bytes: &mut memory,
     };
     let outcome = machine.run(&block.words, &mut state, &mut window);
+    let last = (state.pc.wrapping_sub(block.state.pc) / 4) as usize;
+    if let (Outcome::Fault { write: false, .. }, Some(&word)) = (outcome, block.words.get(last))
+        && machine.loads_in_part()
+    {
+        let loaded = decode(word).defs().v;
+        for n in (0..32).filter(|&n| loaded >> n & 1 != 0) {
+            state.v[n] = trace.state.v[n];
+        }
+    }
     let end = (state, memory);
     unlike(block, &trace, outcome, &end)
 }

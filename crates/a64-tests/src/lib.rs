@@ -9,7 +9,7 @@
 pub mod answers;
 pub mod block;
 pub mod case;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
 #[allow(unsafe_code, reason = "it runs words as they are")]
 pub mod chip;
 pub mod compare;
@@ -88,6 +88,12 @@ pub trait Machine {
     ///
     /// The run ends as soon as the next instruction is not one of `words`.
     fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome;
+
+    /// Whether a vector load that faults behind other instructions may have changed the registers it
+    /// loads, as ARM allows and a real chip does.
+    fn loads_in_part(&self) -> bool {
+        false
+    }
 }
 
 /// What happens to a run from outside.

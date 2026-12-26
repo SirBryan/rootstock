@@ -1,4 +1,4 @@
-//! The CPU this process runs on, as a [`Machine`]: an ARM Mac.
+//! The CPU this process runs on, as a [`Machine`]: an ARM Mac, or a Linux on ARM, which may be a guest.
 //!
 //! A case has every register for itself, so there is none left to come and go by. Signals do it
 //! instead: a handler gets all registers of what it interrupted and may change them. The first
@@ -12,6 +12,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use a64::decode;
+
+#[cfg(target_os = "linux")]
+#[path = "chip/linux.rs"]
+mod system;
+#[cfg(target_os = "macos")]
+#[path = "chip/macos.rs"]
+mod system;
+
+use system::Registers;
 
 use crate::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 
@@ -31,13 +40,13 @@ const ENDS: [c_int; 5] = [
 const LIMIT: u32 = 2;
 const STACK_BYTES: usize = 64 * 1024;
 
-unsafe extern "C" {
-    fn sys_icache_invalidate(start: *mut c_void, bytes: usize);
-}
-
 /// The process's CPU. There is one at a time: signals are the whole process's.
 #[derive(Debug)]
-pub struct Chip(());
+pub struct Chip {
+    /// Whether the system changes the window's rights before each case, and back. In a guest the first
+    /// access then finds no translation of its address.
+    pub cold: bool,
+}
 
 /// What the handler works on while a case runs.
 struct Running {
@@ -48,12 +57,6 @@ struct Running {
     /// The address and syndrome of a fault.
     far: u64,
     esr: u32,
-}
-
-#[derive(Clone, Copy)]
-struct Registers {
-    general: libc::__darwin_arm_thread_state64,
-    vector: libc::__darwin_arm_neon_state64,
 }
 
 /// The case being run, or null.
@@ -113,7 +116,16 @@ impl Chip {
             let result = unsafe { libc::sigaction(signal, &action, ptr::null_mut()) };
             check(result, "a signal's handler")?;
         }
-        Ok(Chip(()))
+        Ok(Chip { cold: false })
+    }
+}
+
+/// Takes the window's rights and gives them back.
+fn chill() {
+    for access in [libc::PROT_NONE, libc::PROT_READ | libc::PROT_WRITE] {
+        // SAFETY: this is the window `Chip::new` mapped; nothing uses it now.
+        let result = unsafe { libc::mprotect(WINDOW_AT as *mut c_void, WINDOW_BYTES, access) };
+        assert_eq!(result, 0, "the window: {}", io::Error::last_os_error());
     }
 }
 
@@ -147,10 +159,14 @@ fn place(words: &[u32], at: u64) {
     unsafe { ptr::copy_nonoverlapping(words.as_ptr(), at as *mut u32, words.len()) };
     protect(false);
     // SAFETY: the page is mapped.
-    unsafe { sys_icache_invalidate(at as *mut c_void, 4 * words.len()) };
+    unsafe { system::written(at as *mut c_void, 4 * words.len()) };
 }
 
 impl Machine for Chip {
+    fn loads_in_part(&self) -> bool {
+        true
+    }
+
     fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome {
         assert_eq!(memory.at, WINDOW_AT, "a window at another address");
         let at = state.pc;
@@ -159,6 +175,9 @@ impl Machine for Chip {
         unsafe {
             ptr::copy_nonoverlapping(memory.bytes.as_ptr(), WINDOW_AT as *mut u8, WINDOW_BYTES)
         };
+        if self.cold {
+            chill();
+        }
         let mut running = Running {
             case: *state,
             own: None,
@@ -220,11 +239,6 @@ impl Machine for Chip {
 }
 
 extern "C" fn on_signal(signal: c_int, _: *mut libc::siginfo_t, context: *mut c_void) {
-    let context: *mut libc::ucontext_t = context.cast();
-    // SAFETY: the system passes a valid context.
-    let registers = unsafe { (*context).uc_mcontext };
-    // SAFETY: it points at the registers, which this handler has for itself.
-    let registers = unsafe { &mut *registers };
     // SAFETY: null, or the `Running` on the stack of the `run` that raised the first signal, which
     // does nothing until the handler has put it back.
     let Some(running) = (unsafe { RUNNING.load(Ordering::SeqCst).as_mut() }) else {
@@ -237,35 +251,21 @@ extern "C" fn on_signal(signal: c_int, _: *mut libc::siginfo_t, context: *mut c_
         unsafe { libc::signal(signal, libc::SIG_DFL) };
         return;
     };
-    let current = Registers {
-        general: registers.__ss,
-        vector: registers.__ns,
-    };
-    match running.own.take() {
+    // SAFETY: the system passes a valid context.
+    let current = unsafe { Registers::read(context) };
+    let next = match running.own.take() {
         None => {
             running.own = Some(current);
-            let case = &running.case;
-            let general = &mut registers.__ss;
-            general.__x.copy_from_slice(&case.x[..29]);
-            (general.__fp, general.__lr) = (case.x[29], case.x[30]);
-            (general.__sp, general.__pc) = (case.sp, case.pc);
-            general.__cpsr = general.__cpsr & 0x0fff_ffff | case.nzcv;
-            let vector = &mut registers.__ns;
-            vector.__v = case.v;
-            (vector.__fpcr, vector.__fpsr) = (case.fpcr, case.fpsr);
+            current.with(&running.case)
         }
         Some(own) => {
-            let Registers { general, vector } = current;
-            let case = &mut running.case;
-            case.x[..29].copy_from_slice(&general.__x);
-            (case.x[29], case.x[30]) = (general.__fp, general.__lr);
-            (case.sp, case.pc) = (general.__sp, general.__pc);
-            case.nzcv = general.__cpsr & 0xf000_0000;
-            case.v = vector.__v;
-            (case.fpcr, case.fpsr) = (vector.__fpcr, vector.__fpsr);
+            running.case = current.state();
             running.signal = signal;
-            (running.far, running.esr) = (registers.__es.__far, registers.__es.__esr);
-            (registers.__ss, registers.__ns) = (own.general, own.vector);
+            // SAFETY: as above.
+            (running.far, running.esr) = unsafe { system::exception(signal, context) };
+            own
         }
-    }
+    };
+    // SAFETY: as above; the case's words are at its PC, and the process's own at the other.
+    unsafe { next.write(context) };
 }
