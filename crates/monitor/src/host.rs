@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use a64::SysOp;
 use cache::{Cache, Moment};
 use el1::psci::{self, Call};
-use el1::{Effect, Trap};
+use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
@@ -55,9 +55,11 @@ pub(crate) fn make() {
     let cpus = start::boot().cpus as usize;
     tables::make(cpus);
     system::make();
+    let plan = Plan::new(percpu::features());
+    assert!(plan.map.x[31] == way::SP_HOME, "SP is not in r11");
     MACHINE.set(Machine {
         cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES),
-        plan: Plan::new(percpu::features()),
+        plan,
         blocks: Blocks::new(),
     });
 }
@@ -75,6 +77,7 @@ pub(crate) fn translator() -> Translator {
 pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Translate) -> Stopped {
     let (number, machine) = (host.here.number, MACHINE.get());
     host.shadow.wake(&host.here);
+    percpu::me().way.take_short(!host.is_alone());
     let mut runtime = Runtime::new(&machine.cache, code::get(), &machine.plan, number);
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
@@ -832,6 +835,11 @@ fn walk(
 /// Whether PAN keeps EL1 from what EL0 may touch. Without the MMU nothing is EL0's.
 fn pan(regime: &Regime, vcpu: &Vcpu) -> bool {
     vcpu.private.pan != 0 && regime.on
+}
+
+/// The same by the registers alone.
+pub(crate) fn closed(vcpu: &Vcpu) -> bool {
+    vcpu.private.pan != 0 && vcpu.private.regs[Place::Sctlr as usize] & 1 != 0
 }
 
 /// A word of the ARM system's memory, at a multiple of 4.

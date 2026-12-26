@@ -961,9 +961,26 @@ fn a_legal_return_asks_for_no_instruction() {
 }
 
 #[test]
+fn whoever_asks_first_knows_which_return_needs_the_fetch() {
+    for spsr in (0..32).flat_map(|mode| [mode, mode | psr::IL, mode | psr::NZCV | psr::PAN]) {
+        let mut fixture = Fixture::new();
+        fixture.set(SysReg::SPSR_EL1, spsr);
+        fixture.set(SysReg::ELR_EL1, 0x2000);
+        let returns = returns(&fixture.vcpu);
+        let mut asked = false;
+        eret(&mut fixture.vcpu, |_, _| {
+            asked = true;
+            Ok(())
+        });
+        assert_eq!(returns, !asked, "{spsr:#x}");
+    }
+}
+
+#[test]
 fn a_return_of_a_program_is_undefined() {
     let mut fixture = Fixture::new();
     fixture.drop_to_el0(0x1000, 0);
+    assert!(!returns(&fixture.vcpu));
     assert_eq!(fixture.eret(), VECTORS + 0x400);
     assert_eq!(fixture.syndrome(), (0, 0));
 }

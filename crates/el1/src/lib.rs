@@ -75,7 +75,7 @@ mod registers;
 mod tests;
 pub mod timer;
 
-pub use exception::{Trap, allows, at, eret, pstate, raise, reset, set_par};
+pub use exception::{Trap, allows, at, eret, pstate, raise, reset, returns, set_par};
 pub use identity::Identity;
 pub use interrupt::{LOOK, due, interrupt, wakes};
 pub use place::{Place, stack_pointers};

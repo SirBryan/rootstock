@@ -76,8 +76,28 @@ pub struct Private {
     pub tpidr_el1: u64,
     /// Units do LDTR and STTR of addresses below it: 0, or the end of the low half. The others go by hand.
     pub low_end: u64,
+    /// For EL0 and EL1: whether code of that level can be entered without the runtime.
+    pub ready: [Ready; 2],
     /// The host's own, numbered as it likes.
     pub regs: [u64; HOST_REGS],
+}
+
+/// What a host needs to go to code of a level by itself: its lookup table is current, and this is its return
+/// stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Ready {
+    /// What the table's code depends on.
+    pub ctx: Ctx,
+    /// `rsp`, or 0: only the runtime may enter code of this level.
+    pub returns: u64,
+}
+
+impl Ready {
+    pub const NOT: Ready = Ready {
+        ctx: Ctx(0),
+        returns: 0,
+    };
 }
 
 impl Vcpu {
@@ -99,6 +119,7 @@ impl Vcpu {
             lookup_mask: 0,
             tpidr_el1: 0,
             low_end: 0,
+            ready: [Ready::NOT; 2],
             regs: [0; HOST_REGS],
         },
     };

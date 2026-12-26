@@ -45,6 +45,9 @@ const RARE: u32 = 1024;
 /// The numbers of `Op(0)` and `Mem(0)`.
 const OP: u32 = 32;
 const MEM: u32 = OP + RARE;
+/// In EL0's range, what [`way::land`] says has the place of this stub, which nothing else has.
+const LAND: u32 = OP - 1;
+const _: () = assert!(NAMED.len() <= LAND as usize);
 
 /// Bytes of one stub, and of all.
 const STUB: usize = 32;
@@ -126,8 +129,16 @@ pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error
             unsafe { to.cast::<[u8; STUB]>().write(bytes(number, called(stub))) };
         }
     }
+    let land = reach(code.0[El::El0 as usize].at + u64::from(LAND) * STUB as u64);
+    // SAFETY: as above.
+    unsafe { land.cast::<[u8; STUB]>().write(way::land()) };
     CODE.set(code);
     Ok(())
+}
+
+/// Where EL0 has [`way::land`].
+pub(crate) fn land() -> u64 {
+    range(El::El0).start + u64::from(LAND) * STUB as u64
 }
 
 /// Whether the stub is called, and not jumped to.

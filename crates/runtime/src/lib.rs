@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 
 use cache::store::{Digest, Kept};
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
-use state::{Plan, Vcpu, host::RETURNS};
+use state::{Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
 
 #[cfg(target_arch = "x86_64")]
@@ -48,9 +48,9 @@ pub struct Runtime<'a> {
     frame: Box<Frame>,
     words: Box<[u32; PAGE_WORDS]>,
     unit: Unit,
-    /// `rsp` in EL0 and EL1, while the return stacks hold something, and what the code depends on that
-    /// they lead to.
-    returns: [Option<(Ctx, u64)>; 2],
+    /// What the return stacks of the vCPU hold and [`Private::ready`](state::Private::ready) says is from
+    /// before the last `quiet`.
+    stale: bool,
     /// The moment of the last `quiet`, and what was current then.
     seen: Option<(Moment, SpaceId)>,
     /// The lookup tables of the current space last used in EL0 and EL1: nearly every system call goes
@@ -90,7 +90,7 @@ impl<'a> Runtime<'a> {
             frame: Box::new(Frame::RESET),
             words: Box::new([0; PAGE_WORDS]),
             unit: Unit::default(),
-            returns: [None; 2],
+            stale: true,
             seen: None,
             tables: [None; 2],
             interrupted: false,
@@ -136,7 +136,7 @@ impl<'a> Runtime<'a> {
                 Way::Stop(stopped) => break stopped,
             };
         };
-        self.returns = [None; 2];
+        self.stale = true;
         self.seen = None;
         self.tables = [None; 2];
         self.cache.away(self.number);
@@ -201,12 +201,17 @@ impl<'a> Runtime<'a> {
             (vcpu.shown.lookup, vcpu.shown.lookup_mask) = (table.at, table.mask);
         }
         registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, start);
-        let returns = self.returns[usize::from(el1)].filter(|&(its_ctx, _)| its_ctx == ctx);
-        self.frame.gpr[usize::from(RETURNS)] =
-            returns.map_or_else(|| host.empty_returns(el1), |(_, returns)| returns);
-        let way = self.inside(vcpu, host, translator);
-        self.returns[usize::from(el1)] = Some((ctx, self.frame.gpr[usize::from(RETURNS)]));
-        way
+        if core::mem::take(&mut self.stale) {
+            vcpu.private.ready = [Ready::NOT; 2];
+        }
+        let ready = &mut vcpu.private.ready[usize::from(el1)];
+        if ready.ctx != ctx || ready.returns == 0 {
+            // Code of another context is on it.
+            let returns = host.empty_returns(el1);
+            *ready = Ready { ctx, returns };
+        }
+        self.frame.gpr[usize::from(RETURNS)] = ready.returns;
+        self.inside(vcpu, host, translator)
     }
 
     /// Lets go of everything dropped, if anything was since the last time or the space changed. True
@@ -216,7 +221,7 @@ impl<'a> Runtime<'a> {
         if self.seen == Some(now) {
             return false;
         }
-        self.returns = [None; 2];
+        self.stale = true;
         self.tables = [None; 2];
         self.cache.quiet(self.number);
         self.seen = Some(now);
@@ -385,6 +390,9 @@ impl<'a> Runtime<'a> {
             // SAFETY: `go` made the frame for an entry of a unit just found, and set the table and `rsp`.
             // After that only what a stub or a fault was to change did, and this vCPU has not been quiet.
             let left = unsafe { host.enter(vcpu, &mut self.frame) };
+            // Of the level that it is at now: the host may have gone from one to the other.
+            let level = usize::from(vcpu.private.ctx.has(Ctx::EL1));
+            vcpu.private.ready[level].returns = self.frame.gpr[usize::from(RETURNS)];
             let rip = self.frame.rip;
             let way = match left {
                 Left::Stub(Stub::Lookup) => {

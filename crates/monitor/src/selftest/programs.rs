@@ -13,7 +13,7 @@ use xlate::Translator;
 use super::arm::*;
 use super::{meet, rounds};
 use crate::vcpus::{self, El};
-use crate::{apic, guest, host, log, start, x86};
+use crate::{apic, guest, host, log, percpu, start, way, x86};
 
 /// How a program says that all was well, and that it was not.
 pub(super) const WELL: u32 = 7;
@@ -113,6 +113,7 @@ pub(super) fn run(number: u32) -> ! {
     }
     kernel_state(&mut b);
     kernel_registers(&mut b);
+    noted(&mut b);
     meet();
     if number != 0 {
         x86::halt();
@@ -268,6 +269,21 @@ fn kernel_registers(b: &mut Bench) {
     assert_eq!([x[18], x[19]], [0x3c0, 0x340]);
     assert_eq!([x[20], x[21], x[22]], [NUMBER & 0x3c0, 0, NUMBER]);
     assert_eq!([x[23], x[24]], [1 << 24, 0]);
+}
+
+/// An interrupt that came on the way out of EL1's code is told of before a program runs on.
+fn noted(b: &mut Bench) {
+    let way = &percpu::me().way;
+    // The programs after this go on with the vCPU as it is.
+    let mut vcpu = Box::new(b.vcpu.clone());
+    vcpu.private.ctx = Ctx::EL1;
+    vcpu.private.regs[el1::Place::Spsr as usize] = 0;
+    way.note();
+    assert!(way::eret_leaves(&mut vcpu));
+    assert!(way.take_noted(), "nobody has been told");
+    assert_eq!(El::of(vcpu.private.ctx), El::El1);
+    assert!(!way::eret_leaves(&mut vcpu));
+    assert_eq!(El::of(vcpu.private.ctx), El::El0);
 }
 
 /// A loop over a call and a return, in one unit or several.

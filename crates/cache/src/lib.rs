@@ -448,9 +448,15 @@ impl Cache {
     /// good for as long as that code's own finds are: until this vCPU's next `quiet`.
     #[must_use]
     pub fn look_up(&self, table: Table, pc: u64) -> Option<u64> {
-        let at = table.at.wrapping_add(pc << 2 & table.mask);
+        self.look_up_at(table.ctx, table.at, table.mask, pc)
+    }
+
+    /// The same by `lookup` and `lookup_mask`, for whoever has no [`Table`] at hand.
+    #[must_use]
+    pub fn look_up_at(&self, ctx: Ctx, at: u64, mask: u64, pc: u64) -> Option<u64> {
+        let at = at.wrapping_add(pc << 2 & mask);
         // SAFETY: the area is this cache's, and lives as long.
-        let entry = unsafe { self.entries[level(table.ctx)].load(at) }?;
+        let entry = unsafe { self.entries[level(ctx)].load(at) }?;
         (entry.pc == pc).then_some(entry.host)
     }
 

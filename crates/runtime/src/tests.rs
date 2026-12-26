@@ -412,6 +412,10 @@ struct Machine<'a> {
     written: Option<u64>,
     /// A unit was dropped since the last entry, so no return address may be left.
     dropped: bool,
+    /// The vCPU has let go of everything since then, so neither level's table and return stack are good.
+    let_go: bool,
+    /// Both were good at some entry.
+    both_ready: bool,
     ctx: Ctx,
 }
 
@@ -530,6 +534,14 @@ impl Host for Machine<'_> {
             frame.mxcsr >> 13 & 3,
             u64::from(vcpu.cpu.fpcr >> 22 & 3) * 2
         );
+        let [mine, other] = &mut vcpu.private.ready;
+        let returns = frame.gpr[usize::from(RETURNS)];
+        assert_eq!(*mine, Ready { ctx, returns }, "the level entered");
+        let let_go = core::mem::take(&mut self.let_go);
+        assert!(!let_go || other.returns == 0, "the other level");
+        self.both_ready |= other.returns != 0;
+        // As if this stay had been at the other level as well.
+        *other = Ready { ctx, returns: 8 };
         let left = self.execute(frame);
         frame.eflags &= !Frame::TRAP;
         left
@@ -632,7 +644,7 @@ impl Host for Machine<'_> {
         let moment = self.cache.drop_frame(FRAME);
         assert!(!self.cache.passed(moment));
         self.cache.quiet(0);
-        self.dropped = true;
+        (self.dropped, self.let_go) = (true, true);
         assert!(self.cache.passed(moment));
         Next::Resume
     }
@@ -724,6 +736,7 @@ fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32) {
     start(setup, kept, |machine, vcpu, float_traps, made| {
         let expected = &machine.expected;
         assert_eq!(Some(&seen(&vcpu.cpu)), expected.last());
+        assert!(machine.both_ready);
         assert_eq!(machine.written, Some(vcpu.cpu.x[0] - 1));
         assert_eq!(machine.faults, 5, "each address once");
         assert_eq!(float_traps, 3);
@@ -815,6 +828,8 @@ fn ready<T>(
         interrupts: 0,
         written: None,
         dropped: false,
+        let_go: true,
+        both_ready: false,
         ctx: Ctx(0),
     };
     let mut vcpu = Vcpu::RESET;

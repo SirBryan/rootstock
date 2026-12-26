@@ -85,8 +85,11 @@ pub struct Private {
     pub lookup: u64, pub lookup_mask: u64,
     pub tpidr_el1: u64,
     pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
+    pub ready: [Ready; 2],                // of EL0 and EL1: what a host needs to go there by itself (section 6)
     pub regs: [u64; 256],                 // all other system registers, by `el1::Place`
 }
+/// `ctx`: what the level's current lookup table is for. `returns`: its `rsp`, or 0: only the runtime may enter code of that level.
+#[repr(C)] pub struct Ready { pub ctx: Ctx, pub returns: u64 }
 /// Read by one aligned 16-byte `vmovdqa` into a scratch register, and written by `lock cmpxchg16b`: two loads could pair one entry's
 /// address with the next one's code.
 #[repr(C, align(16))] pub struct Entry { pub pc: u64, pub host: u64 }  // an empty one holds an address of another entry: a branch may go to any address, odd ones too
@@ -215,7 +218,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 |---|---|
 | `Lookup` | `rax` = ARM address: find or make code, jump there |
 | `Link(exit)` | A direct branch not yet linked |
-| `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state |
+| `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
 | `SysRead`, `SysWrite` | A system register that is more than a word of `Vcpu`; also FPSR, a write of FPCR, and `MSR` of an immediate |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
@@ -278,6 +281,10 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
   one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits, in the runtime or in a host's `dsb`, calls its own `quiet` again and again
   meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
+- **`enter` may do `Svc` and `Eret` by itself** and stay in translated code, as `exception` and the runtime would: at both stubs every register is where the plan has it, and NZCV is saved. Code of the
+  other level may be entered if `Private::ready` has its `Ctx` as it is now, with the fields for floating point, and `returns` is not 0: then the level's lookup table is current and nothing in it or on that return
+  stack was dropped before the vCPU was last let go. The host keeps the `rsp` of the level it leaves in that one's `returns`. Where there is no code yet, `enter` ends at the new level with
+  `Left::Stub(Lookup)`, the ARM address in `rax`, and that level's `rsp`, or 0 if it is not ready. An interrupt that comes meanwhile must still end `enter` before a unit runs on.
 - **FPCR and FPSR are the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
 - **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 once units do `LDTR` there (section 8). Neither is in the CPU's tables then, so both
@@ -297,7 +304,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   the ARM registers that `Vcpu` then has, as SP may be another one. `MSR` of an immediate comes with a `SysReg` of the word's bits 20 to 5, so with the immediate in CRm, and no value.
 - **What EL1's units do themselves**: the registers that are a word (`el1::plain`), SP_EL0, SPSel, DAIF, DIT and PAN. A unit unmasks interrupts only if `Private.pending` has no `el1::LOOK`, and asks the
   host otherwise. So a host sets that bit before the vCPU goes on in translated code, whenever an interrupt may be waiting, masked or not.
-- **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
+- **The runtime needs no operands of stubs.** It takes the ARM word from the unit: those of `Svc` are for a host that does it by itself, and `SysRead` and `SysWrite` have only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
 - **The host sets `rbp`** in `enter`, as the vCPU has one address for each ring (rule 11). The runtime leaves it alone.

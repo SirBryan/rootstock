@@ -206,6 +206,12 @@ pub trait Host: Memory {
     /// The host sets `rbp` itself, to the vCPU's address plus [`state::BIAS`]: which address that is
     /// depends on the exception level. What the frame says about it means nothing.
     ///
+    /// It may do [`Stub::Svc`] and [`Stub::Eret`] by itself and go on, as [`Host::exception`] and the
+    /// runtime would. At these calls every register is in the plan. The other level's
+    /// [`Ready`](state::Ready) says whether its lookup table is good, and what `rsp` is there. It keeps
+    /// `rsp` of the level it comes from in that one's. If there is no code yet, it comes back at the new
+    /// level with [`Stub::Lookup`], and that level's `rsp`, or 0 if it is not ready.
+    ///
     /// # Safety
     ///
     /// - `frame.rip` is in a unit the [`cache::Cache`] placed, whose memory it has not used again, and

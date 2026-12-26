@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::mem::offset_of;
 use core::sync::atomic::AtomicU64;
 
-use a64::{Cond, Flow, Inst, Reg, Shift, V};
+use a64::{Cond, ExcOp, Flow, Inst, Reg, Shift, V};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, Unit};
 
@@ -331,7 +331,12 @@ impl<'a> Emitter<'a> {
                     step.inst.flow(),
                     Flow::Call(_) | Flow::CallReg | Flow::JumpReg | Flow::Ret
                 );
-                if leaves && step.switch.is_none() {
+                // From these a host may go on in another unit without a look at this one's rows.
+                let system = matches!(
+                    step.inst,
+                    Inst::Exc { op: ExcOp::Svc, .. } | Inst::Eret { .. }
+                );
+                if system || leaves && step.switch.is_none() {
                     self.rearrange(PLAN, step.word, NEVER);
                 }
             }

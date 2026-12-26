@@ -75,8 +75,15 @@ impl Emitter<'_> {
                     self.leave(other, Away::Address(to), false);
                 }
             },
+            Inst::Exc {
+                op: ExcOp::Svc,
+                imm,
+            } => {
+                self.guest_address(RAX, i64::from(self.word()) * 4 + 4);
+                self.asm.mov_imm(RDX, imm.into());
+                self.stub(Stub::Svc);
+            }
             Inst::Exc { op, .. } => self.stub(match op {
-                ExcOp::Svc => Stub::Svc,
                 ExcOp::Hvc => Stub::Hvc,
                 ExcOp::Brk => Stub::Brk,
                 _ => return Err(Uncovered),

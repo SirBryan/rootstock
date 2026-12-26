@@ -165,6 +165,15 @@ pub fn pstate(vcpu: &Vcpu) -> u64 {
     Place::Pstate.get(vcpu) | level | nzcv | pan
 }
 
+/// Whether an `ERET` here goes to a state that this CPU has, so that [`eret`] doesn't ask for the fetch.
+#[must_use]
+pub fn returns(vcpu: &Vcpu) -> bool {
+    let spsr = Place::Spsr.get(vcpu);
+    at_el1(vcpu)
+        && spsr & psr::IL == 0
+        && matches!(spsr & psr::MODE, 0b0_0000 | 0b0_0100 | 0b0_0101)
+}
+
 /// `ERET`: gives the address to go on at, in the state that SPSR_EL1 says. It is in `cpu.pc` too.
 ///
 /// If SPSR_EL1 asks for what this CPU doesn't have, that ends in an exception at the new address, and so

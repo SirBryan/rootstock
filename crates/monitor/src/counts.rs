@@ -58,6 +58,7 @@ mod off {
 
     pub(crate) fn enter() {}
     pub(crate) fn left(_: bool, _: &Left) {}
+    pub(crate) fn short(_: bool, _: What) {}
     pub(crate) fn about(_: What) {}
     pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
         run()
@@ -274,6 +275,12 @@ mod on {
             Left::Float => What::FloatFault,
             Left::Interrupted => What::Interrupted,
         });
+    }
+
+    /// The same where code goes on without an end of [`Host::enter`].
+    pub(crate) fn short(el1: bool, what: What) {
+        about(What::Units(el1));
+        mine().turn(what);
     }
 
     /// What is going on is this.

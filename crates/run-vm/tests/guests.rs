@@ -126,6 +126,116 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
+    /// Runs a program given by its words, each part at its place behind the first instruction.
+    fn runs_to_its_end(parts: &[(u64, &[u32])]) {
+        let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
+        machine.arm_entry = machine.ram.at + 0x8000;
+        for (at, words) in parts {
+            let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            machine.load.push((machine.arm_entry + at, bytes));
+        }
+        let outcome = machine.run().unwrap();
+        assert_eq!(outcome.end, End::Off, "{}\n{}", outcome.log, outcome.cpus);
+    }
+
+    /// After a system call that the monitor did without leaving translated code, an exception whose handler
+    /// returns straight into EL0 finds the CPU as it was: here the one of a full return stack.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_program_that_calls_deeper_than_its_return_stack_goes_on_after_a_system_call() {
+        // To EL0, with a vector table at 0x800.
+        let entry = [
+            0x1000_4001_u32, // adr x1, #0x800
+            0xd518_c001,     // msr vbar_el1, x1
+            0x9120_0022,     // add x2, x1, #0x800
+            0xd518_4022,     // msr elr_el1, x2
+            0xd518_401f,     // msr spsr_el1, xzr
+            0xd280_0060,     // mov x0, #3
+            0xd69f_03e0,     // eret
+        ];
+        // An exception from EL0: SYSTEM_OFF once x0 is 0.
+        let vector = [
+            0xb400_0040_u32, // cbz x0, 1f
+            0xd69f_03e0,     // eret
+            0xd2b0_8000,     // 1: mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8
+            0xd400_0002,     // hvc #0
+        ];
+        let program = [
+            0xd400_0001_u32, // 1: svc #0
+            0xd284_0001,     // mov x1, #0x2000
+            0xd100_0421,     // 2: sub x1, x1, #1
+            0xb400_0041,     // cbz x1, 3f
+            0x97ff_fffe,     // bl 2b
+            0xd100_0400,     // 3: sub x0, x0, #1
+            0xb5ff_ff40,     // cbnz x0, 1b
+            0xd400_0021,     // svc #1
+        ];
+        runs_to_its_end(&[(0, &entry), (0xc00, &vector), (0x1000, &program)]);
+    }
+
+    /// The handler of a system call sends its own vCPU an interrupt, which is masked there. It comes before
+    /// the first instruction behind the system call, although 99 returns before it took none.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn an_interrupt_masked_in_a_system_call_is_taken_at_its_return() {
+        // To EL0, with a vector table at 0x800 and the interrupt controller on.
+        let entry = [
+            0x1000_4001_u32, // adr x1, #0x800
+            0xd518_c001,     // msr vbar_el1, x1
+            0xd2a1_0002,     // mov x2, #0x8000000: the distributor
+            0x5280_0243,     // mov w3, #0x12
+            0xb900_0043,     // str w3, [x2]: GICD_CTLR
+            0x9142_8042,     // add x2, x2, #0xa0000: the redistributor
+            0xb900_145f,     // str wzr, [x2, #0x14]: GICR_WAKER
+            0x9140_4042,     // add x2, x2, #0x10000
+            0x1280_0003,     // mov w3, #-1
+            0xb900_8043,     // str w3, [x2, #0x80]: GICR_IGROUPR0
+            0x5280_0023,     // mov w3, #1
+            0xb901_0043,     // str w3, [x2, #0x100]: GICR_ISENABLER0
+            0xd280_1fe3,     // mov x3, #0xff
+            0xd518_4603,     // msr icc_pmr_el1, x3
+            0xd280_0026,     // mov x6, #1
+            0xd518_cce6,     // msr icc_igrpen1_el1, x6
+            0x9120_0027,     // add x7, x1, #0x800
+            0xd518_4027,     // msr elr_el1, x7
+            0x9100_10e7,     // add x7, x7, #4
+            0xd518_401f,     // msr spsr_el1, xzr
+            0xd280_0c80,     // mov x0, #100
+            0xd280_0005,     // mov x5, #0
+            0xd69f_03e0,     // eret
+        ];
+        let system_call = [
+            0xd100_0400_u32, // sub x0, x0, #1
+            0xb500_0060,     // cbnz x0, 1f
+            0xd518_cba6,     // msr icc_sgi1r_el1, x6
+            0xd503_3fdf,     // isb
+            0xd69f_03e0,     // 1: eret
+        ];
+        // SYSTEM_OFF if it is where and when it should be, or else SYSTEM_RESET.
+        let interrupt = [
+            0xd538_402a_u32, // mrs x10, elr_el1
+            0xeb07_015f,     // cmp x10, x7
+            0xd101_8ca5,     // sub x5, x5, #99
+            0xfa40_08a0,     // ccmp x5, #0, #0, eq
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8
+            0x9a80_0400,     // cinc x0, x0, ne
+            0xd400_0002,     // hvc #0
+        ];
+        let program = [
+            0xd400_0001_u32, // 1: svc #0
+            0x9100_04a5,     // add x5, x5, #1
+            0x17ff_fffe,     // b 1b
+        ];
+        runs_to_its_end(&[
+            (0, &entry),
+            (0xc00, &system_call),
+            (0xc80, &interrupt),
+            (0x1000, &program),
+        ]);
+    }
+
     /// The kernels (`Image-*`) of the directory `ROOTSTOCK_LINUX`, which is not part of the repository, and
     /// its `initramfs.cpio`. `None` if the variable names none, which `cargo xtask vm` says at its end.
     fn linux() -> Option<(Vec<PathBuf>, Vec<u8>)> {

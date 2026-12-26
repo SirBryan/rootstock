@@ -7,19 +7,27 @@
 //! - an exception or an interrupt, from the vectors in [`traps`](crate::traps): it copies the
 //!   registers into the frame and returns to `way_out` instead.
 //!
+//! `SVC` and `ERET` mostly need none of that: `short` goes from a unit of one level to one of the other,
+//! with every register but the few that change where it is. Rust code of the monitor has no vector
+//! registers, so these stay as they are.
+//!
 //! An interrupt that arrives while the vCPU is in the monitor, or on one of these ways, is noted, and
 //! the next [`enter`] comes back at once to report it. [`enter`] is a hot path.
 use core::arch::naked_asm;
 use core::cell::Cell;
 use core::mem::{offset_of, size_of};
 
+use cache::Addresses;
+use el1::Trap;
 use runtime::{Access, Frame, Left};
 use state::{BIAS, Cpu, Vcpu, host::RETURNS, host::STATE};
+use unit::{Ctx, Home, Stub};
 
+use crate::counts::{self, What};
 use crate::percpu::{self, GS_WAY, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
 use crate::vcpus::{self, El};
 use crate::x86::*;
-use crate::{code, layout, log, traps};
+use crate::{code, host, layout, log, traps};
 
 /// What a vCPU keeps for its way back, at a fixed distance from `gs`.
 #[repr(C)]
@@ -36,8 +44,20 @@ pub(crate) struct Way {
     behind: Cell<u64>,
     /// Where EL1's stubs go: they are too far from the monitor's text for a direct jump.
     leave: Cell<u64>,
+    /// Where EL1's `Stub::Eret` goes: [`short_eret`], or the same. And the address behind the `syscall`
+    /// of EL0's `Stub::Svc`, or 0 if it goes no other way than the others.
+    leave_eret: Cell<u64>,
+    svc: Cell<u64>,
+    /// Where EL0's [`land`] is.
+    land: Cell<u64>,
+    /// Where [`short`] goes on, and with which `rsp` and `rbp`; in EL1, whether AC is to be set.
+    to: Cell<u64>,
+    to_rsp: Cell<u64>,
+    to_rbp: Cell<u64>,
+    to_open: Cell<u64>,
     /// The CPU has the vector registers from 16 on.
     wide: Cell<u64>,
+    vcpu: Cell<*mut Vcpu>,
     /// The level whose code runs, from [`enter`] until it is back.
     inside: Cell<Option<El>>,
     /// One instruction is to run.
@@ -56,6 +76,13 @@ const NUMBER: usize = GS_WAY + offset_of!(Way, number);
 const BEHIND: usize = GS_WAY + offset_of!(Way, behind);
 const LEAVE: usize = GS_WAY + offset_of!(Way, leave);
 const WIDE: usize = GS_WAY + offset_of!(Way, wide);
+const LEAVE_ERET: usize = GS_WAY + offset_of!(Way, leave_eret);
+const SVC: usize = GS_WAY + offset_of!(Way, svc);
+const LAND: usize = GS_WAY + offset_of!(Way, land);
+const TO: usize = GS_WAY + offset_of!(Way, to);
+const TO_RSP: usize = GS_WAY + offset_of!(Way, to_rsp);
+const TO_RBP: usize = GS_WAY + offset_of!(Way, to_rbp);
+const TO_OPEN: usize = GS_WAY + offset_of!(Way, to_open);
 
 /// What EL0's stubs save at the end of the `Cpu` page, from its start: `rcx`, `r11`, and the address
 /// after the call.
@@ -82,9 +109,11 @@ impl Way {
         self.left.set(None);
         self.wide.set(u64::from(wide));
         self.leave.set(leave_el1 as *const () as u64);
-        // `syscall` loads the kernel's selectors. The way back is `iretq`, so what `sysret` would load
-        // doesn't matter.
-        let star = u64::from(KERNEL_CODE) << 32;
+        self.leave_eret.set(leave_el1 as *const () as u64);
+        // `syscall` loads the kernel's selectors; `sysret` this one plus 8 and 16, for ring 3's.
+        const { assert!(USER_DATA == (KERNEL_DATA + 8) | 3 && USER_CODE == (KERNEL_DATA + 16) | 3) };
+        // AMD's takes the ring from there as well, and Intel's is always 3.
+        let star = u64::from(KERNEL_CODE) << 32 | u64::from(KERNEL_DATA | 3) << 48;
         let mask = TRAP | INTERRUPTS | DIRECTION | NESTED | ACCESS;
         for (register, value) in [
             (MSR_STAR, star),
@@ -100,6 +129,21 @@ impl Way {
         unsafe { wrmsr(MSR_EFER, efer | EFER_SCE) };
     }
 
+    /// Whether `SVC` and `ERET` take the short way. That is for an ARM system with a kernel, whose
+    /// exceptions go to its vectors.
+    pub(crate) fn take_short(&self, on: bool) {
+        let (svc, eret) = if on {
+            let stub = code::get().stub(Stub::Svc, Ctx(0));
+            let behind = el0_stub(true).len as u64;
+            (stub.map_or(0, |at| at + behind), short_eret as *const ())
+        } else {
+            (0, leave_el1 as *const ())
+        };
+        self.svc.set(svc);
+        self.land.set(code::land());
+        self.leave_eret.set(eret as u64);
+    }
+
     /// Has the next [`enter`] come back at once, as if an interrupt had come.
     pub(crate) fn note(&self) {
         self.noted.set(true);
@@ -113,6 +157,10 @@ impl Way {
 
 /// The code of an EL0 stub.
 pub(crate) fn stub_el0(_: u32, called: bool) -> [u8; 32] {
+    el0_stub(called).bytes
+}
+
+fn el0_stub(called: bool) -> Bytes {
     let at = |field: usize| (SAVED + field * 8 - BIAS) as u32;
     let mut code = Bytes::new();
     if called {
@@ -121,6 +169,16 @@ pub(crate) fn stub_el0(_: u32, called: bool) -> [u8; 32] {
     code.put(&[0x48, 0x89, 0x8d]).word(at(0)); // mov [rbp + at], rcx
     code.put(&[0x4c, 0x89, 0x9d]).word(at(1)); // mov [rbp + at], r11
     code.put(&[0x0f, 0x05]); // syscall
+    code
+}
+
+/// Where `sysret` goes, which leaves its own values in `rcx` and `r11`: loads SP, whose home `r11` is, and
+/// goes to the unit in `rdx`.
+pub(crate) fn land() -> [u8; 32] {
+    let mut code = Bytes::new();
+    code.put(&[0x4c, 0x8b, 0x9d])
+        .word((offset_of!(Cpu, sp) - BIAS) as u32); // mov r11, [rbp + at]
+    code.put(&[0xff, 0xe2]); // jmp rdx
     code.bytes
 }
 
@@ -133,7 +191,12 @@ pub(crate) fn stub_el1(number: u32, called: bool) -> [u8; 32] {
     // mov qword gs:[at], number
     code.put(&[0x65, 0x48, 0xc7, 0x04, 0x25]);
     code.word(NUMBER as u32).word(number);
-    code.put(&[0x65, 0xff, 0x24, 0x25]).word(LEAVE as u32); // jmp gs:[at]
+    let leave = if code::stub(number) == Some(Stub::Eret) {
+        LEAVE_ERET
+    } else {
+        LEAVE
+    };
+    code.put(&[0x65, 0xff, 0x24, 0x25]).word(leave as u32); // jmp gs:[at]
     code.bytes
 }
 
@@ -199,18 +262,18 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
         u64::from(ss),
     ];
     way.trap.set(trap);
+    way.vcpu.set(vcpu);
     way.inside.set(Some(el));
     // SAFETY: the caller's word. `vcpu` goes along because the code changes it, by an address that
     // the compiler does not know is one of it.
     unsafe { go(frame, &interrupted, vcpu) };
-    way.inside.set(None);
+    // Not always the level it was entered at: `short` goes from one to the other.
+    let el = way.inside.replace(None).unwrap_or(el);
     let left = way.left.take().unwrap_or_else(|| {
         let stub = match el {
             El::El0 => {
-                let saved = (&raw mut *vcpu).cast::<u8>().wrapping_add(SAVED);
-                // SAFETY: the last words of the `Cpu` page, which are no field's and which the stub has
-                // just written.
-                let [rcx, r11, behind] = unsafe { saved.cast::<[u64; 3]>().read() };
+                // SAFETY: the stub has just written them.
+                let [rcx, r11, behind] = unsafe { saved(vcpu).read() };
                 (frame.gpr[1], frame.gpr[11], frame.rip) = (rcx, r11, behind);
                 code::stub_at(way.from.get())
             }
@@ -287,13 +350,230 @@ unsafe extern "sysv64" fn leave_el0() {
         "mov gs:[{RSP}], rsp",
         "mov gs:[{FROM}], rcx",
         "mov rsp, gs:[{HOST_RSP}]",
+        "cmp rcx, gs:[{SVC}]",
+        "je {short_svc}",
         "push r11",
         "jmp {save}",
         RSP = const RSP,
         FROM = const FROM,
         HOST_RSP = const HOST_RSP,
+        SVC = const SVC,
+        short_svc = sym short_svc,
         save = sym save,
     )
+}
+
+/// EL0's `SVC`: `rax` is the ARM address behind it, `edx` its immediate. What `r11` was, the stub has saved.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn short_svc() {
+    naked_asm!(
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r11",
+        "mov rdi, rsp",
+        "mov rsi, rax",
+        "call {svc}",
+        "jmp {short}",
+        svc = sym svc,
+        short = sym short,
+    )
+}
+
+/// EL1's `ERET`.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn short_eret() {
+    naked_asm!(
+        "cli",
+        "mov gs:[{RSP}], rsp",
+        "mov rsp, gs:[{HOST_RSP}]",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "pushfq",
+        "clac",
+        "cld",
+        "mov rdi, rsp",
+        "call {eret}",
+        "jmp {short}",
+        RSP = const RSP,
+        HOST_RSP = const HOST_RSP,
+        eret = sym eret,
+        short = sym short,
+    )
+}
+
+/// The registers that a Rust function may change, but for the scratch ones, as [`short_svc`] and
+/// [`short_eret`] push them.
+#[repr(C)]
+struct Pushed {
+    /// Only the long way is told these.
+    eflags: u64,
+    /// SP's home.
+    r11: u64,
+    others: [u64; 5],
+}
+
+/// What [`short`] is to do.
+#[repr(u32)]
+enum Short {
+    /// Nothing has happened: it is [`enter`]'s caller's to do.
+    Leave = 0,
+    /// To a unit.
+    ToEl1 = 1,
+    ToEl0 = 2,
+    /// The exception is done, but where it leads there is no unit yet.
+    Lookup = 3,
+}
+
+/// Goes on as `eax`, a [`Short`], says.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn short() {
+    naked_asm!(
+        "pop rcx",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "cmp eax, 1",
+        "jb 4f",
+        "je 1f",
+        "cmp eax, 3",
+        "je 3f",
+        // To EL0.
+        "mov rcx, gs:[{LAND}]",
+        "mov rdx, gs:[{TO}]",
+        "mov rbp, gs:[{TO_RBP}]",
+        "mov rsp, gs:[{TO_RSP}]",
+        "mov r11d, {FLAGS}",
+        "sysretq",
+        // To EL1. An interrupt can come behind the jump, not before.
+        "1:",
+        "cmp qword ptr gs:[{TO_OPEN}], 0",
+        "je 2f",
+        "stac",
+        "2:",
+        "mov rbp, gs:[{TO_RBP}]",
+        "mov rsp, gs:[{TO_RSP}]",
+        "sti",
+        "jmp gs:[{TO}]",
+        "3:",
+        "mov rax, gs:[{TO}]",
+        "4:",
+        "push rcx",
+        "jmp {save}",
+        LAND = const LAND,
+        TO = const TO,
+        TO_RBP = const TO_RBP,
+        TO_RSP = const TO_RSP,
+        TO_OPEN = const TO_OPEN,
+        FLAGS = const ALWAYS | INTERRUPTS,
+        save = sym save,
+    )
+}
+
+/// `SVC` with the immediate `immediate`, whose next instruction is at `behind`.
+unsafe extern "sysv64" fn svc(pushed: &mut Pushed, behind: u64, immediate: u64) -> Short {
+    let way = &percpu::me().way;
+    // SAFETY: that of the `enter` that this is in, which does nothing until it is back.
+    let vcpu = unsafe { &mut *way.vcpu.get() };
+    if way.trap.get() {
+        return Short::Leave;
+    }
+    // SAFETY: as in `enter`: the stub has just written it.
+    pushed.r11 = unsafe { saved(vcpu).read() }[1];
+    vcpu.cpu.pc = behind.wrapping_sub(4);
+    go_on(way, vcpu, pushed, What::Svc, |vcpu| {
+        el1::raise(vcpu, Trap::Svc(immediate as u16))
+    })
+}
+
+unsafe extern "sysv64" fn eret(pushed: &mut Pushed) -> Short {
+    let way = &percpu::me().way;
+    // SAFETY: as in `svc`.
+    let vcpu = unsafe { &mut *way.vcpu.get() };
+    // One of the host's interrupts came between the stub and its `cli`: `enter` has to tell. One that comes
+    // from here on waits until the unit runs.
+    let noted = way.noted.get();
+    // An ARM interrupt that waits may be let in now, and only the long way can try a fetch.
+    if noted || way.trap.get() || vcpu.private.pending != 0 || !el1::returns(vcpu) {
+        return Short::Leave;
+    }
+    go_on(way, vcpu, pushed, What::Eret, |vcpu| {
+        el1::eret(vcpu, |_, _| Ok(()))
+    })
+}
+
+/// Whether an `ERET` here goes the long way. If not, it is done.
+#[cfg(feature = "selftest")]
+pub(crate) fn eret_leaves(vcpu: &mut Vcpu) -> bool {
+    let way = &percpu::me().way;
+    way.vcpu.set(vcpu);
+    let mut pushed = Pushed {
+        eflags: ALWAYS,
+        r11: 0,
+        others: [0; 5],
+    };
+    // SAFETY: the vCPU is the caller's, who does nothing with it meanwhile.
+    let short = unsafe { eret(&mut pushed) };
+    // It is for the `enter` around it, which there is none of here.
+    way.left.set(None);
+    matches!(short, Short::Leave)
+}
+
+/// Has the ARM CPU `take` an exception or come back from one, and looks for the unit where that leads.
+fn go_on(
+    way: &Way,
+    vcpu: &mut Vcpu,
+    pushed: &mut Pushed,
+    what: What,
+    take: impl FnOnce(&mut Vcpu) -> u64,
+) -> Short {
+    let level = |vcpu: &Vcpu| El::of(vcpu.private.ctx);
+    counts::short(level(vcpu) == El::El1, what);
+    vcpu.private.ready[level(vcpu) as usize].returns = way.rsp.get();
+    vcpu.cpu.sp = pushed.r11;
+    let pc = take(vcpu);
+    pushed.r11 = vcpu.cpu.sp;
+    let (el, ctx) = (level(vcpu), vcpu.private.ctx.with(vcpu.cpu.float_ctx()));
+    let ready = vcpu.private.ready[el as usize];
+    let good = ready.ctx == ctx && ready.returns != 0;
+    let (at, mask) = match el {
+        El::El0 => (vcpu.shown.lookup, vcpu.shown.lookup_mask),
+        El::El1 => (vcpu.private.lookup, vcpu.private.lookup_mask),
+    };
+    let unit = good.then(|| host::cache().look_up_at(ctx, at, mask, pc));
+    counts::enter();
+    let Some(unit) = unit.flatten() else {
+        way.left.set(Some(Left::Stub(Stub::Lookup)));
+        way.to.set(pc);
+        way.rsp.set(if good { ready.returns } else { 0 });
+        return Short::Lookup;
+    };
+    way.inside.set(Some(el));
+    way.to.set(unit);
+    way.to_rsp.set(ready.returns);
+    let number = percpu::me().number;
+    way.to_rbp.set(vcpus::vcpu(number, el) as u64 + BIAS as u64);
+    way.to_open.set(u64::from(!host::closed(vcpu)));
+    match el {
+        El::El0 => Short::ToEl0,
+        El::El1 => Short::ToEl1,
+    }
+}
+
+/// `rcx`, `r11` and the address after the call, where EL0's stubs save them: the last words of the `Cpu`
+/// page, which are no field's.
+fn saved(vcpu: &mut Vcpu) -> *const [u64; 3] {
+    (&raw mut *vcpu).cast::<u8>().wrapping_add(SAVED).cast()
 }
 
 /// Where EL1's stubs go. `cli` leaves the flags that matter as they are.
@@ -462,5 +742,7 @@ fn leave(way: &Way, f: &mut traps::Frame, left: Left) {
     f.ss = u64::from(KERNEL_DATA);
 }
 
+/// As [`Pushed`] and [`land`] have it.
+pub(crate) const SP_HOME: Home = Home::Reg(11);
 const _: () = assert!(STATE == 5 && RETURNS == 4, "the assembly says rbp and rsp");
 const _: () = assert!(offset_of!(Frame, v) == 0, "movaps needs it aligned");
