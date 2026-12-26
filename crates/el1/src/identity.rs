@@ -35,6 +35,26 @@
 //! by the CPU, 52-bit addresses, 64 KiB pages, RNDR, RAS, AArch32 at any level. Virtual addresses have
 //! 47 bits, one fewer than these registers can say. `mmu` refuses a kernel that uses 48.
 //!
+//! **Beside an M3 under Apple's hypervisor**, whose registers `crates/bare` has recorded: ID_AA64ISAR0_EL1,
+//! with all of cryptography and atomics, is the same. These fields are not:
+//!
+//! | Field | Here | There | Why |
+//! |---|---|---|---|
+//! | ISAR1.BF16, ISAR1.I8MM | 0 | 1 | Offered once all of their instructions are done in units |
+//! | ISAR1.API | 1 | 4 | There a wrong signature is an exception; here none is wrong |
+//! | ISAR1.SPECRES | 0 | 1 | Nothing does CFP RCTX and its like |
+//! | ISAR2.RPRES, MMFR1.AFP | 0 | 1 | Apple's floating point for x86 programs, which is not done |
+//! | PFR0.RAS, MMFR1.SpecSEI, MMFR2.IESB | 0 | 1 | There are no errors to report |
+//! | PFR0.CSV2, PFR1.CSV2_frac | 0 | 1 | Not promised of every host |
+//! | PFR1.BT | 0 | 1 | Branch targets are not checked, and nothing needs that |
+//! | PFR1.SSBS | 2 | 0 | macOS sets the bit in either case |
+//! | DFR0.BRPs, DFR0.WRPs, DFR0.CTX_CMPs, DFR0.DoubleLock | 1, 1, 0, 15 | 5, 3, 1, 0 | None of them works yet (docs/plan.md, section 6) |
+//! | MMFR0.ASIDBits | 2 | 0 | `mmu` has all 16 bits |
+//! | MMFR0.ExS, MMFR1.LO, MMFR2.NV | 0, 0, 0 | 1, 1, 2 | No kernel that runs here uses them |
+//! | MMFR1.HPDS, MMFR1.XNX | 1, 0 | 2, 1 | The rest is of EL2's tables |
+//! | MMFR1.PAN | 2 | 3 | SCTLR_EL1.EPAN: x86 lets the kernel read pages that a program may only run |
+//! | MMFR2.CnP, MMFR2.TTL | 0 | 1 | Hints to a TLB, of no use here |
+//!
 //! **MIDR_EL1** is the machine's to choose; [`MIDR`] is what it is without a wish. Its implementer 0 is
 //! the number Arm keeps for software. macOS 26 starts to its desktop on such a CPU. Linux names it by
 //! its numbers, and applies none of the workarounds that it has for faults of particular chips.
@@ -313,6 +333,65 @@ mod tests {
         assert_eq!(read(SysReg::CTR_EL0), 0x9444_c004);
         assert_eq!(read(SysReg::CLIDR_EL1), 0x0200_0023);
         assert_eq!(read(SysReg::MIDR_EL1), 0x000f_0000);
+    }
+
+    /// Field by field, against the recording.
+    #[test]
+    fn the_docs_name_every_field_that_differs_from_apples_hypervisor() {
+        const FIELDS: &[(&str, SysReg, &str)] = &[
+            ("id_aa64pfr0_el1", PFR0, "28 PFR0.RAS, 56 PFR0.CSV2"),
+            (
+                "id_aa64pfr1_el1",
+                PFR1,
+                "0 PFR1.BT, 4 PFR1.SSBS, 32 PFR1.CSV2_frac",
+            ),
+            (
+                "id_aa64dfr0_el1",
+                DFR0,
+                "12 DFR0.BRPs, 20 DFR0.WRPs, 28 DFR0.CTX_CMPs, 36 DFR0.DoubleLock",
+            ),
+            ("id_aa64isar0_el1", ISAR0, ""),
+            (
+                "id_aa64isar1_el1",
+                ISAR1,
+                "8 ISAR1.API, 40 ISAR1.SPECRES, 44 ISAR1.BF16, 52 ISAR1.I8MM",
+            ),
+            (
+                "id_aa64isar2_el1",
+                SysReg::ID_AA64ISAR2_EL1,
+                "4 ISAR2.RPRES",
+            ),
+            ("id_aa64mmfr0_el1", MMFR0, "4 MMFR0.ASIDBits, 44 MMFR0.ExS"),
+            (
+                "id_aa64mmfr1_el1",
+                MMFR1,
+                "12 MMFR1.HPDS, 16 MMFR1.LO, 20 MMFR1.PAN, 24 MMFR1.SpecSEI, 28 MMFR1.XNX, 44 MMFR1.AFP",
+            ),
+            (
+                "id_aa64mmfr2_el1",
+                MMFR2,
+                "0 MMFR2.CnP, 12 MMFR2.IESB, 24 MMFR2.NV, 48 MMFR2.TTL",
+            ),
+        ];
+        let recorded = include_str!("../../bare/answers/registers.txt");
+        let docs = include_str!("identity.rs");
+        let table = docs.split("Beside an M3").nth(1).unwrap();
+        let table = table.split("MIDR_EL1").next().unwrap();
+        for &(name, register, named) in FIELDS {
+            let start = std::format!("# {name} ");
+            let line = recorded.lines().find_map(|line| line.strip_prefix(&start));
+            let theirs = u64::from_str_radix(line.unwrap(), 16).unwrap();
+            let differ = IDENTITY.read(register, 0).unwrap() ^ theirs;
+            let fields = (0..64).step_by(4).filter(|at| differ >> at & 15 != 0);
+            let named: std::vec::Vec<_> = named.split(", ").filter(|n| !n.is_empty()).collect();
+            let at = named.iter().map(|n| n.split(' ').next().unwrap());
+            let at: std::vec::Vec<u32> = at.map(|at| at.parse().unwrap()).collect();
+            assert_eq!(fields.collect::<std::vec::Vec<_>>(), at, "{name}");
+            for field in named {
+                let field = field.split(' ').nth(1).unwrap();
+                assert!(table.contains(field), "{field}");
+            }
+        }
     }
 
     #[test]
