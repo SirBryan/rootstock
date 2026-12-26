@@ -32,6 +32,15 @@ struct Bench {
     next: u64,
 }
 
+/// With 32 vector registers where this process has them: then every test is about them too.
+fn plan() -> Plan {
+    Plan::new(if upper_vectors().is_some() {
+        Features::AVX512
+    } else {
+        Features::default()
+    })
+}
+
 /// A unit's code, piece by piece.
 #[derive(Default)]
 struct Bytes(Unit);
@@ -78,7 +87,7 @@ impl Bench {
     fn new() -> Bench {
         let (code, [user, kernel]) = Code::new(1 << 16, 1 << 16).unwrap();
         Bench {
-            thread: Thread::new(code).unwrap(),
+            thread: Thread::new(code, &plan()).unwrap(),
             code,
             cache: Cache::new(user, kernel, 1, 16),
             vcpu: Box::new(Vcpu::RESET),
@@ -116,7 +125,8 @@ impl Bench {
     /// A frame with a value of its own in every register, for the unit made of `bytes`.
     fn frame(&mut self, bytes: Bytes) -> Frame {
         let mut frame = Frame::RESET;
-        for (at, v) in (0..16).zip(&mut frame.v) {
+        let vectors = if upper_vectors().is_some() { 32 } else { 16 };
+        for (at, v) in (0..vectors).zip(&mut frame.v) {
             *v = [0x1111_0000_1111_0000 + at, 0xfedc_ba98_7654_3210 ^ at << 32];
         }
         for (at, gpr) in (0..).zip(&mut frame.gpr) {
@@ -219,7 +229,7 @@ fn rust_gets_back_the_registers_it_was_promised() {
     let mut frame = b.frame(Bytes::default().call(Stub::Svc));
     let state = way::state(&mut b.vcpu);
     // SAFETY: the vCPU is not used otherwise until the end of the test.
-    let _way = unsafe { Way::prepare(state, &mut frame, way::selectors()) };
+    let _way = unsafe { Way::prepare(state, &mut frame, way::selectors(), false) };
     let mut kept: [u64; 5] = [1, 2, 3, 4, 5];
     // SAFETY: `prepare` was called. The registers Rust keeps for itself are put back by hand.
     unsafe {
@@ -497,7 +507,7 @@ fn a_way_in_that_is_turned_back_changes_nothing() {
     let before = frame.clone();
     let state = way::state(&mut b.vcpu);
     // SAFETY: the vCPU is not used otherwise until the end of the test.
-    let way = unsafe { Way::prepare(state, &mut frame, way::selectors()) };
+    let way = unsafe { Way::prepare(state, &mut frame, way::selectors(), false) };
     // SAFETY: it is this entry's.
     unsafe { Way::turn_back(way) };
     // SAFETY: `prepare` was called.
@@ -613,12 +623,12 @@ fn threads_run_the_same_code_side_by_side() {
     let (code, _) = Code::new(4096, 4096).unwrap();
     let mut b = Bench::new();
     let found = b.place(Bytes::of(&LOAD).call(Stub::At));
-    b.thread = Thread::new(code).unwrap();
+    b.thread = Thread::new(code, &plan()).unwrap();
     let units = b.code;
     thread::scope(|scope| {
         for number in 1..5 {
             scope.spawn(move || {
-                let mut thread = Thread::new(units).unwrap();
+                let mut thread = Thread::new(units, &plan()).unwrap();
                 let mut vcpu = Box::new(Vcpu::RESET);
                 let mut frame = Frame::RESET;
                 frame.gpr[5] = way::state(&mut vcpu) as u64;

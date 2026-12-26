@@ -68,7 +68,7 @@ struct Case<'a> {
 }
 
 impl<T: Translate> Tester<T> {
-    /// `plan` is the one `translator` keeps to, with 16 vector registers: a [`Thread`] moves no more.
+    /// `plan` is the one `translator` keeps to, for this host.
     ///
     /// # Errors
     /// [`Error::Taken`] if there is another one in this process, or what the system says.
@@ -89,11 +89,10 @@ impl<T: Translate> Tester<T> {
     }
 
     fn with_limit(translator: T, plan: Plan, limit: Duration) -> Result<Tester<T>, Error> {
-        Thread::fits(&plan);
         let mut window = Guest::new(WINDOW)?;
         window.map(WINDOW, Rights::READ_WRITE)?;
         let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
-        let thread = Thread::new(code)?;
+        let thread = Thread::new(code, &plan)?;
         Ok(Tester {
             translator,
             plan,
@@ -696,7 +695,7 @@ mod tests {
             let (sender, receiver) = mpsc::channel();
             thread::scope(|scope| {
                 let looping = scope.spawn(|| {
-                    let mut thread = Thread::new(shared.0).unwrap();
+                    let mut thread = Thread::new(shared.0, &small().0).unwrap();
                     sender.send(thread.interrupter()).unwrap();
                     // Back: mov rax, [rbx]; jmp back. It ends when there is nothing to load any more. A
                     // loop through an exit would end by itself, as a dropped unit's links are cut.
@@ -705,7 +704,7 @@ mod tests {
                     run_beside(&shared, 1, (&mut thread, &[]), from, &mut inside)
                 });
                 let others = [receiver.recv().unwrap()];
-                let mut thread = Thread::new(shared.0).unwrap();
+                let mut thread = Thread::new(shared.0, &small().0).unwrap();
                 for _ in 0..5 {
                     let this = (&mut thread, &others[..]);
                     let outcome = run_beside(&shared, 0, this, (&MANY, 0), &mut small());
@@ -731,7 +730,7 @@ mod tests {
             for (number, others) in receivers.into_iter().enumerate() {
                 let to = senders[1 - number].clone();
                 scope.spawn(move || {
-                    let mut thread = Thread::new(shared.0).unwrap();
+                    let mut thread = Thread::new(shared.0, &small().0).unwrap();
                     to.send(thread.interrupter()).unwrap();
                     let others = [others.recv().unwrap()];
                     for _ in 0..30 {

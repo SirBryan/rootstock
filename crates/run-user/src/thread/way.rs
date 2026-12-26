@@ -25,6 +25,8 @@ pub(crate) struct Way {
     host_rsp: u64,
     /// Where `rax` waits while it holds `frame`.
     rax: u64,
+    /// Not 0 if units use `xmm16` to `xmm31`.
+    wide: u64,
     /// The number of the stub that was reached.
     pub(super) left: u64,
 }
@@ -65,6 +67,7 @@ impl Way {
         state: *mut u8,
         frame: &mut Frame,
         [cs, ss]: [u64; 2],
+        wide: bool,
     ) -> *mut Way {
         let way = state.wrapping_add(AT).cast::<Way>();
         let filled = Way {
@@ -76,6 +79,7 @@ impl Way {
             frame,
             host_rsp: 0,
             rax: 0,
+            wide: wide.into(),
             left: NOWHERE,
         };
         // SAFETY: the last of the vCPU's `regs`, aligned to 8.
@@ -135,6 +139,12 @@ pub(crate) unsafe extern "sysv64" fn enter(state: *mut u8) {
         "movaps xmm13, [rsi + {v} + 208]",
         "movaps xmm14, [rsi + {v} + 224]",
         "movaps xmm15, [rsi + {v} + 240]",
+        "cmp qword ptr [rbp + {wide}], 0",
+        "je 2f",
+        ".irp n, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31",
+        "vmovdqa64 xmm\\n, [rsi + {v} + \\n * 16]",
+        ".endr",
+        "2:",
         "mov rax, [rsi + {gpr}]",
         "mov rcx, [rsi + {gpr} + 8]",
         "mov rdx, [rsi + {gpr} + 16]",
@@ -154,6 +164,7 @@ pub(crate) unsafe extern "sysv64" fn enter(state: *mut u8) {
         "iretq",
         host_rsp = const AT + offset_of!(Way, host_rsp),
         frame = const AT + offset_of!(Way, frame),
+        wide = const AT + offset_of!(Way, wide),
         way = const AT,
         v = const offset_of!(Frame, v),
         gpr = const offset_of!(Frame, gpr),
@@ -231,9 +242,16 @@ unsafe extern "sysv64" fn save() {
         "movaps [rax + {v} + 208], xmm13",
         "movaps [rax + {v} + 224], xmm14",
         "movaps [rax + {v} + 240], xmm15",
+        "cmp qword ptr [rbp + {wide}], 0",
+        "je 2f",
+        ".irp n, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31",
+        "vmovdqa64 [rax + {v} + \\n * 16], xmm\\n",
+        ".endr",
+        "2:",
         "jmp {leave}",
         host_rsp = const AT + offset_of!(Way, host_rsp),
         rax = const AT + offset_of!(Way, rax),
+        wide = const AT + offset_of!(Way, wide),
         v = const offset_of!(Frame, v),
         gpr = const offset_of!(Frame, gpr),
         eflags = const offset_of!(Frame, eflags),

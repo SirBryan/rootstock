@@ -20,6 +20,7 @@ use unit::Stub;
 
 use crate::code::{self, Code};
 use crate::memory::{Error, Mapping};
+use context::upper_vectors;
 use signals::Inside;
 use way::Way;
 pub(crate) use way::{LEFT, way_from_call, way_from_jump};
@@ -37,6 +38,8 @@ pub struct Thread {
     shared: Arc<Shared>,
     /// See [`Thread::interrupt_after`].
     interrupt_after: u32,
+    /// [`upper_vectors`], if units use them.
+    upper: Option<usize>,
     /// The signals' stack, and the thread to interrupt, are the current thread's.
     this_thread_only: PhantomData<*const ()>,
 }
@@ -68,23 +71,24 @@ impl Thread {
     /// How many of a vCPU's [`state::Private::regs`] this takes, from the end.
     pub const REGS: usize = way::REGS;
 
-    /// # Panics
-    /// If a unit could hold something in a register that [`Thread::enter`] doesn't move.
-    pub(crate) fn fits(plan: &Plan) {
-        assert!(
-            !plan.features.has(Features::AVX512),
-            "a plan with 32 vector registers"
-        );
-    }
-
-    /// For the current thread and the units in `code`.
+    /// For the current thread and the units in `code`, which keep to `plan`.
     ///
     /// The first call in a process takes over SIGSEGV, SIGBUS, SIGTRAP, SIGFPE and SIGURG. What does not come
     /// from translated code still goes to who had them before.
     ///
     /// # Errors
     /// What the system says.
-    pub fn new(code: Code) -> Result<Thread, Error> {
+    ///
+    /// # Panics
+    /// If the plan has 32 vector registers, and this process has not.
+    pub fn new(code: Code, plan: &Plan) -> Result<Thread, Error> {
+        let upper = if plan.features.has(Features::AVX512) {
+            let upper = upper_vectors();
+            assert!(upper.is_some(), "a plan with 32 vector registers");
+            upper
+        } else {
+            None
+        };
         let returns = Mapping::guarded(RETURNS)?;
         let lookup = code.address(Stub::Lookup).unwrap_or_default();
         let empty = empty_returns(&returns) as *mut [u64; 2];
@@ -102,6 +106,7 @@ impl Thread {
                 thread: Mutex::new(Some(this)),
             }),
             interrupt_after: 0,
+            upper,
             this_thread_only: PhantomData,
         })
     }
@@ -123,7 +128,8 @@ impl Thread {
         empty_returns(&self.returns)
     }
 
-    /// [`runtime::Host::enter`]. It leaves [`Frame::v`] alone from `xmm16` on.
+    /// [`runtime::Host::enter`]. It leaves [`Frame::v`] alone from `xmm16` on if the
+    /// plan has 16 vector registers.
     ///
     /// # Safety
     ///
@@ -141,7 +147,7 @@ impl Thread {
             }
         };
         // SAFETY: the vCPU is borrowed for the whole of this call.
-        let way = unsafe { Way::prepare(state, frame, self.selectors) };
+        let way = unsafe { Way::prepare(state, frame, self.selectors, self.upper.is_some()) };
         let inside = Inside::new(self, way, traps);
         inside.publish();
         // An interruption that comes later finds `inside`, and turns the thread back on its way in.

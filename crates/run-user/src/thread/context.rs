@@ -103,8 +103,8 @@ mod system {
             (self.get(REG_TRAPNO), self.get(REG_ERR), self.get(REG_CR2))
         }
 
-        /// All registers, as they were.
-        pub(crate) fn store(&self, frame: &mut Frame) {
+        /// All registers, as they were. `upper` is [`upper_vectors`] if units use those registers.
+        pub(crate) fn store(&self, frame: &mut Frame, upper: Option<usize>) {
             frame.gpr = GENERAL.map(|register| self.get(register));
             frame.rip = self.rip();
             frame.eflags = self.get(REG_EFL);
@@ -115,6 +115,42 @@ mod system {
                 *to = [a | b << 32, c | d << 32];
             }
             frame.mxcsr = vectors.mxcsr.into();
+            if let Some(upper) = upper {
+                store_upper(&raw const *vectors, upper, frame);
+            }
+        }
+    }
+
+    /// Where the CPU's extended state has `xmm16` to `xmm31`, as the system lays it out for a handler.
+    /// None if this process has no such registers.
+    pub(crate) fn upper_vectors() -> Option<usize> {
+        // The part has a number, which is its bit too.
+        const PART: u32 = 7;
+        // CPUID says where the parts are. That the system saves this one is a part of what the standard
+        // library looks for.
+        is_x86_feature_detected!("avx512vl")
+            .then(|| std::arch::x86_64::__cpuid_count(0xd, PART).ebx as usize)
+    }
+
+    /// `state` is what the CPU's XSAVE wrote, and starts with the legacy area.
+    fn store_upper(state: *const libc::_libc_fpstate, upper: usize, frame: &mut Frame) {
+        /// From the start to the bits of the parts that were written. The others are all zero.
+        const WRITTEN: usize = 512;
+        const PART: u64 = 1 << 7;
+        /// The registers have 512 bits.
+        const BYTES: usize = 64;
+        let state = state.cast::<u8>();
+        // SAFETY: the header follows the legacy area, and is aligned to 64 like all of it. It is there, as
+        // the system saves the registers behind it.
+        let written = unsafe { state.wrapping_add(WRITTEN).cast::<u64>().read() };
+        for (index, to) in frame.v[16..].iter_mut().enumerate() {
+            let from = state.wrapping_add(upper + index * BYTES).cast::<[u64; 2]>();
+            *to = if written & PART == 0 {
+                [0; 2]
+            } else {
+                // SAFETY: the register's place in its part, which was written.
+                unsafe { from.read() }
+            };
         }
     }
 }
@@ -165,7 +201,7 @@ mod system {
         }
 
         /// All registers, as they were.
-        pub(crate) fn store(&self, frame: &mut Frame) {
+        pub(crate) fn store(&self, frame: &mut Frame, _: Option<usize>) {
             let cpu = self.cpu();
             let g = &cpu.__ss;
             frame.gpr = [
@@ -200,4 +236,11 @@ mod system {
             frame.mxcsr = v.__fpu_mxcsr.into();
         }
     }
+
+    /// No Intel Mac with the instructions for them is asked for.
+    pub(crate) fn upper_vectors() -> Option<usize> {
+        None
+    }
 }
+
+pub(crate) use system::upper_vectors;

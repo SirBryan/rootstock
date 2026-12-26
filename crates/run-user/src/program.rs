@@ -109,7 +109,7 @@ impl From<Error> for RunError {
 
 /// Runs a program to its end.
 ///
-/// `plan` is the one `translator` keeps to, with 16 vector registers. `hwcap` is AT_HWCAP and
+/// `plan` is the one `translator` keeps to. `hwcap` is AT_HWCAP and
 /// AT_HWCAP2: what it can translate. `kept` is where units of earlier runs are, if any are kept. A
 /// process runs one program at a time, as the addresses are fixed.
 ///
@@ -123,7 +123,6 @@ pub fn run(
     plan: &Plan,
     kept: Option<&Kept<'_>>,
 ) -> Result<End, RunError> {
-    Thread::fits(plan);
     let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
     let cache = Cache::new(user, kernel, 1, TABLE_ENTRIES);
     let mut memory = Translated {
@@ -144,7 +143,7 @@ pub fn run(
     vcpu.shown.cntvct_mul = 1 << 32;
     vcpu.private.ctx = Ctx::TBI;
     let mut running = Running {
-        thread: Thread::new(code)?,
+        thread: Thread::new(code, plan)?,
         memory,
         process,
         os,

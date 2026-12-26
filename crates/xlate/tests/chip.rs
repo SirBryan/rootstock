@@ -11,8 +11,7 @@ use a64_tests::table::Table;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::{Error, Tester};
 use state::{Features, Plan};
-use unit::{Ctx, Unit};
-use xlate::{Request, Translator, translate};
+use xlate::Translator;
 
 /// What is known to end otherwise than on the chip, and in how many cases.
 ///
@@ -81,33 +80,10 @@ fn features() -> Features {
     Features::of(leaf.ebx, leaf.ecx, registers as u32)
 }
 
-/// Translates each case for 32 vector registers too, for the assembler to object to an instruction that
-/// has no form for them, and runs it with 16.
-struct Wide(Tester<Translator>);
-
-impl Machine for Wide {
-    fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome {
-        let plan = Plan::new(Features::AVX512.with(Features::SHA).with(Features::GFNI));
-        let request = Request {
-            words,
-            entry: 0,
-            ctx: Ctx::default(),
-            plan: &plan,
-            limit: words.len() as u32,
-        };
-        translate(&request, &mut Unit::default());
-        self.0.run(words, state, memory)
-    }
-}
-
-/// With 16 vector registers, and what the host's features allow inside one ARM instruction.
+/// For a host with these features: with AVX-512, 32 vector registers instead of 16.
 fn tester(features: Features) -> Result<Tester<Translator>, Error> {
-    let plan = Plan::new(Features::default());
-    let inside = Plan {
-        features,
-        ..plan.clone()
-    };
-    Tester::new(Translator::new(inside), plan)
+    let plan = Plan::new(features);
+    Tester::new(Translator::new(plan.clone()), plan)
 }
 
 /// The same with every access done by hand, as those to a device are.
@@ -169,9 +145,8 @@ fn every_case_ends_as_on_the_chip_or_is_undefined() {
         "see above"
     );
     println!("With {:?}:", features());
-    let wide = |features| Wide(tester(features).unwrap());
     assert!(
-        judge(&mut wide(features()), &vectors, &ACCEPTED).unwrap(),
+        judge(&mut tester(features()).unwrap(), &vectors, &ACCEPTED).unwrap(),
         "see above"
     );
     println!("Interrupted after each host instruction:");

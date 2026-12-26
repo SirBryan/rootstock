@@ -34,6 +34,8 @@ pub(crate) struct Inside {
     returns: Range<u64>,
     /// `rsp` when it is empty.
     empty: u64,
+    /// [`upper_vectors`](super::context::upper_vectors), if units use them.
+    upper: Option<usize>,
     /// How many instructions are still to run, each with a trap behind it. 0: no trap was asked for.
     traps: Cell<u32>,
     /// Why it ended, if it was a signal.
@@ -57,6 +59,7 @@ impl Inside {
             units: thread.code.units(),
             returns: thread.returns.inside(),
             empty: empty_returns(&thread.returns),
+            upper: thread.upper,
             left: Cell::new(None),
         }
     }
@@ -80,7 +83,7 @@ impl Inside {
         let frame = unsafe { (*self.way).frame };
         // SAFETY: that entry has it alone, and is waiting for this handler.
         let frame = unsafe { &mut *frame };
-        cpu.store(frame);
+        cpu.store(frame, self.upper);
         // The CPU sets it in the copy it saves, so that a fault's instruction does not stop at a
         // breakpoint twice. The code never had it set.
         frame.eflags &= !RESUME_FLAG;

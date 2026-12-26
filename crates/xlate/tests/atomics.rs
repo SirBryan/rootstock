@@ -284,7 +284,7 @@ impl Machine {
         vcpu.cpu.pc = CODE_AT;
         let mut vm = Vm {
             machine: self,
-            thread: Thread::new(self.code).unwrap(),
+            thread: Thread::new(self.code, &self.plan).unwrap(),
             interrupt_in,
             interrupted: false,
             check,
