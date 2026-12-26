@@ -67,8 +67,7 @@ const SMCCC_FEATURES: u32 = 0x8000_0001;
 
 /// The calls by which a macOS kernel sets its keys: to what they are at the start, the two pairs of
 /// both levels, what EL0's differ by (two forms), PACGA's, and one that does nothing. The answer is 0, and
-/// the kernel counts on its arguments staying as they are. The one missing number, 1, asks for keys and
-/// not for a change: that kernel doesn't call it.
+/// the kernel counts on its arguments staying as they are.
 const KEYS: [u32; 7] = [
     0xc100_0000,
     0xc100_0002,
@@ -78,6 +77,9 @@ const KEYS: [u32; 7] = [
     0xc100_0006,
     0xc100_00f0,
 ];
+/// Asks which keys there are at the start: in X1 to X3 that of the A pair, of the B pair, and of EL0. The
+/// kernel gives them to its own first task and to programs that have no keys of their own.
+const DEFAULT_KEYS: u32 = 0xc100_0001;
 
 /// Whether a vCPU runs, for all of them to see, and where it is to start.
 #[derive(Debug)]
@@ -228,6 +230,11 @@ pub fn hvc(vcpu: &mut Vcpu, immediate: u16, power: &[Power]) -> Call {
             }
         }
         _ if KEYS.contains(&function) => SUCCESS,
+        _ if function == DEFAULT_KEYS => {
+            // Any will do.
+            vcpu.cpu.x[1..=3].fill(0);
+            SUCCESS
+        }
         _ => {
             call = Call::Unknown(function);
             NOT_SUPPORTED

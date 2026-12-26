@@ -1692,7 +1692,11 @@ fn a_kernel_may_set_the_keys_of_signatures() {
             (Call::Done, 0)
         );
     }
-    for number in [1, 7, 0xff] {
+    // The one that asks for keys.
+    fixture.vcpu.cpu.x[..5].copy_from_slice(&[0xc100_0001, 1, 2, 3, 4]);
+    assert_eq!(hvc(&mut fixture.vcpu, 0, &[]), Call::Done);
+    assert_eq!(fixture.vcpu.cpu.x[..5], [0, 0, 0, 0, 4]);
+    for number in [7, 0xff] {
         let function = 0xc100_0000 | number;
         assert_eq!(
             call(&mut fixture, &[], [function, 1, 2, 3]),

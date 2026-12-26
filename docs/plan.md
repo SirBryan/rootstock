@@ -107,7 +107,7 @@ monitor. In M4 the log has a line for each register, word and call that nothing 
 
 | Register or call | What it must do | State |
 |---|---|---|
-| `hvc` 0xC1000000 to 0xC1000006 and 0xC10000F0: the keys of signatures | Answer 0 and keep X1 to X3, or the kernel stops for good. About 30 000 calls in a billion instructions | Done. Number 1, which asks for keys, is refused: that kernel doesn't call it |
+| `hvc` 0xC1000000 to 0xC1000006 and 0xC10000F0: the keys of signatures | Answer 0 and keep X1 to X3, or the kernel stops for good. About 30 000 calls in a billion instructions. Number 1 gives the first keys in X1 to X3 | Done. The keys are 0 |
 | `hvc` 0x84000002 (CPU_OFF), 0xC4000003 (CPU_ON) | Switch vCPUs. At sleep each vCPU but the first goes off | Done |
 | `hvc` 0xC400000E (SYSTEM_SUSPEND) | Sleep, then start at the address given. The kernel stops for good if refused | Done. QEMU is not told, so to it the machine is idle |
 | `hvc` 0x8300FF01, 0x8300FF03, 0x8300FEFF | Name the hypervisor and what it offers: the time since the host's start, its session, and a lock's waiter that sleeps until it is woken | Refused, and the kernel does without. The last one is worth measuring at M6 |
