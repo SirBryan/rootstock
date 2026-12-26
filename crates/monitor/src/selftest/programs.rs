@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use a64::SysReg;
 use cache::PAGE as ARM_PAGE;
+use el1::Absent;
 use runtime::{Memory, Stopped};
 use state::Vcpu;
 use unit::Ctx;
@@ -120,6 +121,7 @@ pub(super) fn run(number: u32) -> ! {
     kernel_state(&mut b);
     kernel_registers(&mut b);
     barriers(&mut b);
+    stripped(&mut b);
     noted(&mut b);
     meet();
     if number != 0 {
@@ -276,6 +278,74 @@ fn kernel_registers(b: &mut Bench) {
     assert_eq!([x[18], x[19]], [0x3c0, 0x340]);
     assert_eq!([x[20], x[21], x[22]], [NUMBER & 0x3c0, 0, NUMBER]);
     assert_eq!([x[23], x[24]], [1 << 24, 0]);
+    let program = [
+        mrs(1, SysReg::SPSEL),
+        msr_spsel(0),
+        mrs(2, SysReg::SPSEL),
+        msr_spsel(1),
+        mrs(3, SysReg::CURRENTEL),
+        PAN_ON,
+        mrs(4, SysReg::PAN),
+        PAN_OFF,
+        mrs(5, SysReg::PAN),
+        msr_ssbs(1),
+        mrs(6, SysReg::SSBS),
+        msr_ssbs(0),
+        mrs(7, SysReg::SSBS),
+        msr(SysReg::SSBS, 10),
+        mrs(8, SysReg::SSBS),
+        msr(SysReg::SSBS, SP),
+        mrs(9, SysReg::SSBS),
+        // To set UAO is the host's to do, to clear it is not.
+        msr(SysReg::UAO, 10),
+        mrs(11, SysReg::UAO),
+        mrs(12, SysReg::PAN),
+        msr(SysReg::UAO, SP),
+        mrs(13, SysReg::UAO),
+        svc(WELL),
+    ];
+    load(at, &program);
+    b.run(at, &[(10, !0)]);
+    let x = &b.vcpu.cpu.x;
+    assert_eq!([x[1], x[2], x[3]], [1, 0, 1 << 2]);
+    assert_eq!([x[4], x[5], x[12]], [1 << 22, 0, 0]);
+    assert_eq!([x[6], x[7], x[8], x[9]], [1 << 12, 0, 1 << 12, 0]);
+    assert_eq!([x[11], x[13]], [1 << 23, 0]);
+    // A CPU without them.
+    for (absent, register) in [(Absent::PAN, SysReg::PAN), (Absent::UAO, SysReg::UAO)] {
+        for word in [mrs(1, register), msr(register, SP)] {
+            b.vcpu.private.regs[el1::Place::Absent as usize] = absent.into();
+            load(at, &[word, svc(WRONG)]);
+            assert_eq!(b.start(at, &[]), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, at, "{word:#x}");
+        }
+    }
+    b.vcpu.private.regs[el1::Place::Absent as usize] = 0;
+}
+
+/// XPACI and XPACD of anything, signed or not.
+fn stripped(b: &mut Bench) {
+    const ADDRESS: u64 = (1 << 47) - 1;
+    let at = own(b.number);
+    load(at, &[xpaci(1), xpacd(2), svc(WELL)]);
+    let mut value: u64 = 0x9e37_79b9_7f4a_7c15;
+    for round in 0..256 {
+        value = value.wrapping_mul(0xd134_2543_de82_ef95).wrapping_add(1);
+        let from = match round % 4 {
+            // Those that are pointers already, and one bit away from it.
+            0 => value & ADDRESS,
+            1 => value | !ADDRESS,
+            2 => value & ADDRESS | 1 << (47 + round / 4 % 17),
+            _ => value,
+        };
+        b.run(at, &[(1, from), (2, from)]);
+        let to = if from >> 55 & 1 != 0 {
+            from | !ADDRESS
+        } else {
+            from & ADDRESS
+        };
+        assert_eq!(b.vcpu.cpu.x[1..3], [to, to], "{from:#x}");
+    }
 }
 
 /// A DSB finishes what waits for it, and the flags outlive it either way.

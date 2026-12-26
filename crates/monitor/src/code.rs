@@ -18,7 +18,7 @@ use crate::vcpus::El;
 use crate::way;
 
 /// The stubs with a name, by their number.
-const NAMED: [Stub; 20] = [
+const NAMED: [Stub; 19] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -33,7 +33,6 @@ const NAMED: [Stub; 20] = [
     Stub::Dc,
     Stub::At,
     Stub::DsbIsh,
-    Stub::Isb,
     Stub::Wfi,
     Stub::Wfe,
     Stub::Sev,

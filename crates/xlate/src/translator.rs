@@ -5,6 +5,7 @@ use runtime::{Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
 
+use crate::system::cleans_address;
 use crate::{Request, by_hand, soft, translate};
 
 /// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
@@ -69,6 +70,18 @@ impl Translate for Translator {
 
     fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
         let inst = decode(word);
+        if let Inst::Sys { op, rt } = inst
+            && cleans_address(op)
+        {
+            // Its code reads a byte there.
+            return Some(Reach {
+                va: register(&vcpu.cpu, rt),
+                bytes: 1,
+                read: true,
+                write: false,
+                user: false,
+            });
+        }
         let access = inst.access()?;
         Some(Reach {
             va: address(&vcpu.cpu, &inst)?,

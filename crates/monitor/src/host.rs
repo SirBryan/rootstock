@@ -4,7 +4,7 @@
 //! [`system`](crate::system)'s.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use a64::SysOp;
+use a64::{Inst, SysOp};
 use cache::store::Kept;
 use cache::{Cache, Moment};
 use el1::psci::{self, Call};
@@ -240,7 +240,7 @@ impl Monitor {
     }
 
     /// What the vCPU is at. `None`: it has gone meanwhile.
-    fn instruction(&mut self, vcpu: &Vcpu) -> Option<a64::Inst> {
+    fn instruction(&mut self, vcpu: &Vcpu) -> Option<Inst> {
         let user = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let word = self.shadow.by_hand(&self.here, |here| {
@@ -558,13 +558,16 @@ impl Monitor {
         Next::Resume
     }
 
-    /// Where the memory at `va` is, for the maintenance of a cache, which needs the right to read it.
+    /// Where the memory at `va` is, for the maintenance of a cache, which needs the right to read it. PAN has no
+    /// say in that.
     fn maintained(&mut self, vcpu: &mut Vcpu, va: u64) -> Result<u64, Next> {
         let user = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let found = self.shadow.by_hand(&self.here, |here| {
             let at = regime.untag(va, false);
-            walk(here, regime, vcpu, at, Access::Read, user).map(|leaf| leaf.at(at))
+            let leaf = mmu::walk(here, regime, at, user)?;
+            leaf.check(Access::Read, user, false)?;
+            Ok(leaf.at(at))
         });
         found.map_err(|fault| self.raise(vcpu, Trap::Maintenance { va, fault }))
     }
@@ -725,8 +728,16 @@ impl Host for Monitor {
                 AfterFault::ByHand
             }
             Err(Failed::Arm(fault)) => {
+                let done = self.instruction(vcpu).and_then(|inst| inst.access());
+                if done.is_some_and(|access| access.bytes == 0) {
+                    // A DC, which asks for less than a load and has a syndrome of its own.
+                    return match self.maintained(vcpu, va) {
+                        Ok(_) => AfterFault::ByHand,
+                        Err(next) => next.into(),
+                    };
+                }
                 // An atomic that could not even read fails as a load.
-                let (write, fault) = match self.instruction(vcpu).and_then(|inst| inst.access()) {
+                let (write, fault) = match done {
                     Some(access) if write && access.load => {
                         let regime = &self.regime;
                         let read = self.shadow.by_hand(&self.here, |here| {
@@ -782,13 +793,7 @@ impl Host for Monitor {
         next
     }
 
-    fn synchronize(&mut self, vcpu: &mut Vcpu, word: u32) -> Next {
-        // An ISB has nothing to wait for: leaving translated code was all it takes.
-        const ISB: u32 = 6;
-        if word >> 5 & 7 == ISB {
-            counts::about(What::Isb);
-            return Next::Resume;
-        }
+    fn synchronize(&mut self, vcpu: &mut Vcpu, _: u32) -> Next {
         counts::about(What::Dsb);
         // Whoever this waits for may itself wait for this vCPU to let go of translated code.
         let here = Here {

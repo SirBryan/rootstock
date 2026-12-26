@@ -284,7 +284,7 @@ fn a_fault_has_the_state_from_before_its_instruction_and_can_go_on_from_there() 
             .then(&MOV_EAX_7)
             .then(&LOAD)
             .then(&[0xb9, 7, 0, 0, 0])
-            .call(Stub::Isb),
+            .call(Stub::DsbIsh),
     );
     frame.gpr[7] = data + 8;
     let mut expected = frame.clone();
@@ -304,7 +304,7 @@ fn a_fault_has_the_state_from_before_its_instruction_and_can_go_on_from_there() 
     }
     let mut region = mapped(data, 4096);
     region.write(data + 8, &99u64.to_le_bytes()).unwrap();
-    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::DsbIsh));
     assert_eq!(frame.gpr[..2], [99, 7]);
 }
 
@@ -375,7 +375,7 @@ fn a_floating_point_exception_leaves_the_instruction_undone() {
     const DIVISION_BY_ZERO: u64 = 1 << 2;
     let mut b = Bench::new();
     // divsd xmm1, xmm2
-    let mut frame = b.frame(Bytes::of(&[NOP, 0xf2, 0x0f, 0x5e, 0xca]).call(Stub::Isb));
+    let mut frame = b.frame(Bytes::of(&[NOP, 0xf2, 0x0f, 0x5e, 0xca]).call(Stub::DsbIsh));
     let start = frame.rip;
     for (mask, flag, x) in [
         (INVALID, INVALID, 0),
@@ -393,7 +393,7 @@ fn a_floating_point_exception_leaves_the_instruction_undone() {
     }
     // Masked, it goes on.
     frame.mxcsr = 0x1f80;
-    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::DsbIsh));
     assert_eq!(
         (frame.v[1], frame.mxcsr),
         ([f64::INFINITY.to_bits(), 5], 0x1f84)
@@ -461,7 +461,7 @@ fn a_stop_keeps_the_scratch_registers_whatever_runs_meanwhile() {
             .then(&[0x41, 0x0f, 0x28, 0xce])
             .then(&[0x41, 0x0f, 0x28, 0xd7])
             .then(&[0x0f, 0x28, 0xd8])
-            .call(Stub::Isb),
+            .call(Stub::DsbIsh),
     );
     frame.gpr[7] = data;
     let mut expected = frame.v;
@@ -476,7 +476,7 @@ fn a_stop_keeps_the_scratch_registers_whatever_runs_meanwhile() {
         assert_eq!(b.enter(&mut frame), Left::Interrupted);
         spoil_scratch();
     }
-    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::DsbIsh));
     assert_eq!(frame.v, expected);
 }
 

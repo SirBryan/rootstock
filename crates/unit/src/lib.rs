@@ -184,7 +184,6 @@ pub enum Stub {
     At,
     /// Where queued maintenance must be finished.
     DsbIsh,
-    Isb,
     Wfi,
     Wfe,
     Sev,

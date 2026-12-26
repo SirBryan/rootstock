@@ -14,7 +14,7 @@ use a64::{Addr, Fill, Inst, Order, Post, Reg, Size, V, Wb, ZVA_BYTES, decode};
 use runtime::{Access, Memory, Undone};
 use state::Vcpu;
 
-use crate::system::DC_ZVA;
+use crate::system::{DC_ZVA, cleans_address};
 use crate::translator::{address, register};
 
 type Done<T = ()> = Result<T, Undone>;
@@ -32,6 +32,8 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
             hand.vcpu.cpu.pc.wrapping_add_signed(off.into())
         }
         Inst::Prefetch { .. } | Inst::PrefetchLit { .. } => return Ok(()),
+        // The host has seen to the address, and there is no more to it: also on a device.
+        Inst::Sys { op, .. } if cleans_address(op) => return Ok(()),
         _ => address(&hand.vcpu.cpu, &inst).ok_or(Undone::Unknown)?,
     };
     match inst {

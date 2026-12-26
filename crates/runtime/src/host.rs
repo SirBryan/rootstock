@@ -290,7 +290,7 @@ pub trait Host: Memory {
     /// nothing of the cache, so the host may call [`cache::Cache::quiet`] for it and wait for others.
     fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next;
 
-    /// `DSB` or `ISB`, by its word: what was queued is finished on return.
+    /// `DSB`, by its word: what was queued is finished on return.
     fn synchronize(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;
 
     /// `WFI`, `WFE`, `SEV` or `YIELD`, by its word.

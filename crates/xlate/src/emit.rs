@@ -21,7 +21,6 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::maps::{Maps, PLAN, Set, choose, members};
 use crate::region::{Region, Step, find, is_users};
-use crate::soft;
 use crate::translator;
 use crate::vector::Zeros;
 
@@ -1123,7 +1122,7 @@ impl<'a> Emitter<'a> {
     /// destination gets the same zeros from it as from the code here.
     pub(crate) fn rare_if(&mut self, cc: Cc) {
         let jump = self.asm.jump_if(cc);
-        self.leave(jump, Away::Through(self.operation(), 0), false);
+        self.leave(jump, Away::Through(Stub::Op(0), 0), false);
     }
 
     /// The same for an instruction that accesses memory: all of it is done by hand.
@@ -1147,12 +1146,7 @@ impl<'a> Emitter<'a> {
 
     /// Has the runtime do the instruction. The flags it sets, if it does, are then in `Cpu.flags`.
     pub(crate) fn operate(&mut self) {
-        self.stub(self.operation());
-    }
-
-    fn operation(&self) -> Stub {
-        let tags = self.ctx.has(Ctx::TBI);
-        Stub::Op(if tags { soft::TAGS } else { 0 })
+        self.stub(Stub::Op(0));
     }
 
     /// Goes to the code of the ARM address in `register`, or to the runtime for it.

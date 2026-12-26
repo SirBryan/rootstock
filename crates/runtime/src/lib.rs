@@ -586,7 +586,7 @@ impl<'a> Runtime<'a> {
                 return way;
             }
             Stub::Tlbi | Stub::Ic | Stub::Dc | Stub::At => host.maintain(vcpu, word, value),
-            Stub::DsbIsh | Stub::Isb => host.synchronize(vcpu, word),
+            Stub::DsbIsh => host.synchronize(vcpu, word),
             Stub::Wfi | Stub::Wfe | Stub::Sev | Stub::Yield => host.wait(vcpu, word),
             Stub::Lookup | Stub::Link => return Some(Way::Stop(Stopped::Lost(self.frame.rip))),
         };

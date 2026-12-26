@@ -231,7 +231,7 @@ fn faults(b: &mut Bench) {
             .then(&MOV_EAX_7)
             .then(&LOAD)
             .then(&[0xb9, 7, 0, 0, 0])
-            .call(Stub::Isb),
+            .call(Stub::DsbIsh),
     );
     frame.gpr[7] = NOWHERE + 8;
     let mut expected = frame.clone();
@@ -244,7 +244,7 @@ fn faults(b: &mut Bench) {
         same(&frame, &expected);
     }
     frame.gpr[7] = b.ram();
-    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::DsbIsh));
     assert_eq!(frame.gpr[1], 7);
 
     let ram = start::boot().ram;
@@ -324,7 +324,7 @@ fn scratch(b: &mut Bench) {
             .then(&[0x41, 0x0f, 0x28, 0xce])
             .then(&[0x41, 0x0f, 0x28, 0xd7])
             .then(&[0x0f, 0x28, 0xd8])
-            .call(Stub::Isb),
+            .call(Stub::DsbIsh),
     );
     frame.gpr[7] = NOWHERE;
     let mut expected = frame.v;
@@ -339,7 +339,7 @@ fn scratch(b: &mut Bench) {
         assert_eq!(b.enter(&mut frame), Left::Interrupted);
         spoil();
     }
-    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::DsbIsh));
     assert_eq!(frame.v, expected);
 }
 

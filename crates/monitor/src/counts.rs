@@ -31,7 +31,6 @@ pub(crate) enum What {
     /// `TLBI`, `IC`, `DC` or `AT`, by its number.
     Maintain(u16),
     Dsb,
-    Isb,
     Wfi,
     Pause,
     /// An instruction, or a part of it, that Rust does: on registers, and with memory. The first is also what
@@ -150,7 +149,6 @@ mod on {
             What::Write(register) => (8, register),
             What::Maintain(op) => (9, op),
             What::Dsb => (10, 0),
-            What::Isb => (11, 0),
             What::Wfi => (12, 0),
             What::Pause => (13, 0),
             What::Operate => (14, 0),
@@ -211,7 +209,6 @@ mod on {
                 op.name().map_or_else(|| format!("{op:?}"), String::from)
             }
             10 => "dsb".into(),
-            11 => "isb".into(),
             12 => "wfi".into(),
             13 => "wfe, sev or yield".into(),
             14 => "an instruction's work on registers".into(),

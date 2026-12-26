@@ -119,6 +119,17 @@ pub(super) const fn msr_daifset(imm: u32) -> u32 {
 pub(super) const fn msr_daifclr(imm: u32) -> u32 {
     0xd503_40ff | imm << 8
 }
+pub(super) const fn msr_ssbs(imm: u32) -> u32 {
+    0xd503_403f | imm << 8
+}
+pub(super) const DC_CISW: u32 = 0xd508_7e40;
+pub(super) const DC_IVAC: u32 = 0xd508_7620;
+pub(super) const DC_CIVAC: u32 = 0xd50b_7e20;
+pub(super) const DC_CVAC: u32 = 0xd50b_7a20;
+pub(super) const DC_CVAU: u32 = 0xd50b_7b20;
+pub(super) const fn xpacd(d: u32) -> u32 {
+    0xdac1_47e0 | d
+}
 pub(super) const fn xpaci(d: u32) -> u32 {
     0xdac1_43e0 | d
 }

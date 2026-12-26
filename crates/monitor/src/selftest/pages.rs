@@ -233,6 +233,7 @@ pub(super) fn run(number: u32) -> ! {
             for (name, test) in [
                 ("refusals", refusals as fn(&Test, &mut Bench)),
                 ("a kernel's copies", copies),
+                ("cleaning", cleaning),
                 ("tags", tags),
                 ("spaces", spaces),
                 ("two spaces", two_spaces),
@@ -470,6 +471,40 @@ fn refusals(t: &Test, b: &mut Bench) {
         }
         b.vcpu.private.pan = 0;
     }
+}
+
+/// DC does nothing, but only where there is something to do it to: it needs a mapping that EL1 may read, and
+/// neither PAN nor a device is in its way.
+fn cleaning(t: &Test, b: &mut Bench) {
+    if b.el == El::El0 {
+        return;
+    }
+    let (form, size) = (t.form, t.form.size());
+    let mut low = Tables::new(form, own_tables(b.number));
+    low.map(LOW, form.page(0), size, form.page, USER | NOT_GLOBAL);
+    low.map(LOW + size, form.page(4), size, form.page, NOT_GLOBAL);
+    low.map(LOW + 2 * size, SERIAL, size, form.page, NOT_GLOBAL | DEVICE);
+    t.space(b, t.asid(b, 240), low.root);
+    for pan in [0, 1] {
+        for (va, there) in [
+            (LOW, true),
+            (LOW + size, true),
+            (LOW + 2 * size, true),
+            (LOW + 3 * size, false),
+            (1 << 47, false),
+            (form.all(form.page(3)), true),
+            (form.all(0), false),
+        ] {
+            for word in [DC_CIVAC, DC_CVAC, DC_CVAU, DC_IVAC] {
+                b.vcpu.private.pan = pan;
+                let pc = t.program(b, 0, &[word, DC_CISW, word, svc(WELL)]);
+                assert_eq!(b.start(pc, &[(0, va + 40)]), Stopped::Left);
+                let at = if there { 12 } else { 0 };
+                assert_eq!(b.vcpu.cpu.pc, pc + at, "{word:#x} of {va:#x}, PAN {pan}");
+            }
+        }
+    }
+    b.vcpu.private.pan = 0;
 }
 
 /// EL1 copies to and from programs by STTR and LDTR while the timer interrupts it, and between two of them

@@ -89,14 +89,20 @@ pub struct Absent {
 }
 
 impl Absent {
+    /// The bits of [`Absent::pan`] and [`Absent::uao`] in `Place::Absent`.
+    pub const PAN: u32 = 1 << 0;
+    pub const UAO: u32 = 1 << 1;
+
     /// What a vCPU keeps of it, in `Place::Absent`. FEAT_LSE2 has no instruction or register.
     pub(crate) fn word(self) -> u64 {
-        u64::from(self.pan) | u64::from(self.uao) << 1
+        let [pan, uao] = [(self.pan, Absent::PAN), (self.uao, Absent::UAO)]
+            .map(|(absent, bit)| if absent { u64::from(bit) } else { 0 });
+        pan | uao
     }
 
     pub(crate) fn of(vcpu: &Vcpu) -> Absent {
         let word = Place::Absent.get(vcpu);
-        let [pan, uao] = [0, 1].map(|bit| word >> bit & 1 != 0);
+        let [pan, uao] = [Absent::PAN, Absent::UAO].map(|bit| word & u64::from(bit) != 0);
         Absent {
             pan,
             uao,

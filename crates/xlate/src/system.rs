@@ -7,11 +7,11 @@
 use core::mem::offset_of;
 
 use a64::{FlagOp, Inst, PstateField, Reg, Size, SysOp, SysReg};
-use el1::Place;
+use el1::{Absent, Place};
 use state::{Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
-use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, Shift, Wide, Width};
+use crate::asm::{Alu, Cc, Mem, Near, RAX, RCX, RDX, Shift, Wide, Width};
 use crate::emit::{Away, Done, Emitter, Uncovered};
 use crate::memory::above;
 use crate::vop::{VMOVUPS_STORE, VPCLMULQDQ, VPXOR};
@@ -30,13 +30,36 @@ const fn place(place: Place) -> Mem {
 }
 
 const PSTATE: Mem = place(Place::Pstate);
-/// Its bits, where SPSR_EL1 has them: SPSel, DAIF and DIT.
+/// Its bits, where SPSR_EL1 has them: SPSel, DAIF, SSBS, UAO and DIT.
 const OWN_STACK: i32 = 1;
 const DAIF: i32 = 0xf << 6;
+const SSBS: i32 = 1 << 12;
+const UAO: i32 = 1 << 23;
 const DIT: i32 = 1 << 24;
+/// PAN's, which has a field of its own.
+const PAN: u8 = 22;
+/// What CurrentEL says at EL1.
+const AT_EL1: u64 = 1 << 2;
 
 /// What a register of 32 bits keeps.
 const LOW: u64 = 0xffff_ffff;
+
+/// Whether it is a DC of the line at an address that writes it back, drops it, or both. All of this machine
+/// sees one memory, so nothing is done about the line; but the address is translated, and may fault.
+pub(crate) fn cleans_address(op: SysOp) -> bool {
+    matches!(
+        (op.op1(), op.crn(), op.crm(), op.op2()),
+        (0, 7, 6, 1) | (3, 7, 10..=14, 1)
+    )
+}
+
+/// The same for the lines of a set.
+pub(crate) fn cleans_set(op: SysOp) -> bool {
+    matches!(
+        (op.op1(), op.crn(), op.crm(), op.op2()),
+        (0, 7, 6 | 10 | 14, 2)
+    )
+}
 
 /// The operation that zeroes a block, of 64 bytes here.
 pub(crate) const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
@@ -73,13 +96,14 @@ impl Emitter<'_> {
                 self.asm.alu_imm(Width::B32, Alu::And, PSTATE, !bits);
             }
             Inst::MsrImm {
-                field: PstateField::Dit,
+                field: field @ (PstateField::Dit | PstateField::Ssbs),
                 imm,
             } if el1 => {
+                let bit = if field == PstateField::Dit { DIT } else { SSBS };
                 let (op, bits) = if imm & 1 != 0 {
-                    (Alu::Or, DIT)
+                    (Alu::Or, bit)
                 } else {
-                    (Alu::And, !DIT)
+                    (Alu::And, !bit)
                 };
                 self.asm.alu_imm(Width::B32, op, PSTATE, bits);
             }
@@ -112,6 +136,12 @@ impl Emitter<'_> {
                 self.asm.vector_store_all(at(32), zero);
                 self.asm.vector_store_all(at(48), zero);
             }
+            // Programs may use them where SCTLR_EL1 lets them, which only the host can see for those.
+            Inst::Sys { op, rt } if el1 && cleans_address(op) => {
+                let at = self.base(rt, RAX);
+                self.asm.zero_extend(Width::B8, RAX, Mem::at(at, 0));
+            }
+            Inst::Sys { op, .. } if el1 && cleans_set(op) => {}
             Inst::Flag { op: FlagOp::Cfinv } => self.invert_c(),
             // `soft` has them.
             Inst::Flag { .. } | Inst::Rmif { .. } | Inst::Setf { .. } => {
@@ -125,7 +155,7 @@ impl Emitter<'_> {
                 rn,
                 rm,
             } => self.crc32(size, rd, rn, rm),
-            Inst::Xpac { rd, .. } if rd != Reg::ZR => self.strip(rd),
+            Inst::Xpac { data, rd, .. } if rd != Reg::ZR => self.strip(data, rd),
             Inst::Xpac { .. } => {}
             Inst::Pacga { rd, rn, rm } => {
                 // Any function will do that tells its operands apart. The low half is zero.
@@ -155,8 +185,37 @@ impl Emitter<'_> {
                 self.write(rt, RAX);
                 return Ok(());
             }
-            SysReg::DAIF | SysReg::DIT => {
-                let bits = if register == SysReg::DIT { DIT } else { DAIF };
+            SysReg::CURRENTEL => {
+                self.asm.mov_imm(RAX, AT_EL1);
+                self.write(rt, RAX);
+                return Ok(());
+            }
+            SysReg::PAN => {
+                let absent = self.unless_absent(Absent::PAN);
+                self.asm
+                    .mov(Width::B64, RAX, private(offset_of!(Private, pan)));
+                self.asm.shift(Width::B32, Shift::Shl, RAX, PAN);
+                let back = self.asm.position();
+                self.leave(absent, Away::Through(Stub::SysRead, back), false);
+                self.write(rt, RAX);
+                return Ok(());
+            }
+            SysReg::UAO => {
+                let absent = self.unless_absent(Absent::UAO);
+                self.asm.mov(Width::B32, RAX, PSTATE);
+                self.asm.alu_imm(Width::B32, Alu::And, RAX, UAO);
+                let back = self.asm.position();
+                self.leave(absent, Away::Through(Stub::SysRead, back), false);
+                self.write(rt, RAX);
+                return Ok(());
+            }
+            SysReg::DAIF | SysReg::DIT | SysReg::SSBS | SysReg::SPSEL => {
+                let bits = match register {
+                    SysReg::DAIF => DAIF,
+                    SysReg::DIT => DIT,
+                    SysReg::SSBS => SSBS,
+                    _ => OWN_STACK,
+                };
                 self.asm.mov(Width::B32, RAX, PSTATE);
                 self.asm.alu_imm(Width::B32, Alu::And, RAX, bits);
                 self.write(rt, RAX);
@@ -180,13 +239,25 @@ impl Emitter<'_> {
                 self.leave(used, Away::Through(Stub::SysWrite, 0), false);
                 self.asm.store(Width::B64, place(Place::SpEl0), RAX);
             }
-            SysReg::DAIF | SysReg::DIT => {
+            SysReg::UAO => {
                 self.copy(Width::B64, RAX, rt);
-                let bits = if register == SysReg::DIT {
-                    DIT
-                } else {
-                    self.unless_pending();
-                    DAIF
+                let absent = self.unless_absent(Absent::UAO);
+                self.leave(absent, Away::Through(Stub::SysWrite, 0), false);
+                // To set it asks for something that nobody does, and the host tells of it.
+                self.asm.test_imm(Width::B32, RAX, UAO);
+                let sets = self.asm.jump_if(Cc::Ne);
+                self.leave(sets, Away::Through(Stub::SysWrite, 0), false);
+                self.asm.alu_imm(Width::B32, Alu::And, PSTATE, !UAO);
+            }
+            SysReg::DAIF | SysReg::DIT | SysReg::SSBS => {
+                self.copy(Width::B64, RAX, rt);
+                let bits = match register {
+                    SysReg::DIT => DIT,
+                    SysReg::SSBS => SSBS,
+                    _ => {
+                        self.unless_pending();
+                        DAIF
+                    }
                 };
                 self.asm.mov(Width::B32, RCX, PSTATE);
                 // The bits of the one, but for those of the other that differ and count.
@@ -218,6 +289,13 @@ impl Emitter<'_> {
         self.asm.test_imm(Width::B32, pending, el1::LOOK as i32);
         let waits = self.asm.jump_if(Cc::Ne);
         self.leave(waits, Away::Through(Stub::SysWrite, 0), false);
+    }
+
+    /// The jump that is taken if this CPU doesn't have what the bit is for. The host knows what follows.
+    fn unless_absent(&mut self, bit: u32) -> Near {
+        self.asm
+            .test_imm(Width::B32, place(Place::Absent), bit as i32);
+        self.asm.jump_if(Cc::Ne)
     }
 
     /// `MSR SPSel`: SP is another register from here on.
@@ -252,9 +330,27 @@ impl Emitter<'_> {
         self.write(rt, RAX);
     }
 
-    /// XPACI and XPACD: bits 63 to 47 become bit 55, or some of them; the runtime does that. As no
-    /// pointer gets a signature, they are all the same already, and nothing is to be done.
-    fn strip(&mut self, rd: Reg) {
+    /// XPACI and XPACD: bits 63 to 47 become bit 55, but for a tag of data in the low half, which stays.
+    ///
+    /// As no pointer gets a signature, most have them all the same already, and nothing is to be done. A
+    /// kernel also asks it of what it has packed into a pointer.
+    fn strip(&mut self, data: bool, rd: Reg) {
+        if self.is_again() {
+            const ADDRESS: u64 = (1 << 47) - 1;
+            const TAG: u64 = 0xff << 56;
+            let tag = data && self.ctx.has(Ctx::TBI);
+            let from = self.read(rd, RAX);
+            self.asm.mov(Width::B64, RCX, from);
+            self.asm.shift(Width::B64, Shift::Shl, RCX, 8);
+            self.asm.shift(Width::B64, Shift::Sar, RCX, 63);
+            self.asm.shift(Width::B64, Shift::Shl, RCX, 47);
+            // In the high half all of them get set, those of a tag too.
+            self.asm
+                .mov_imm(RDX, if tag { ADDRESS | TAG } else { ADDRESS });
+            self.asm.alu(Width::B64, Alu::And, RDX, from);
+            self.asm.alu(Width::B64, Alu::Or, RDX, RCX);
+            return self.write(rd, RDX);
+        }
         let from = self.operand(rd, RAX);
         self.asm.mov(Width::B64, RAX, from);
         if self.ctx.has(Ctx::EL1) {
@@ -262,10 +358,10 @@ impl Emitter<'_> {
             self.asm.shift(Width::B64, Shift::Sar, RAX, 47);
             self.asm.alu_imm(Width::B32, Alu::Add, RAX, 1);
             self.asm.alu_imm(Width::B32, Alu::Cmp, RAX, 1);
-            self.rare_if(Cc::A);
+            self.again_if(Cc::A);
         } else {
             self.asm.shift(Width::B64, Shift::Shr, RAX, 47);
-            self.rare_if(Cc::Ne);
+            self.again_if(Cc::Ne);
         }
     }
 

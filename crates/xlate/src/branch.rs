@@ -268,12 +268,12 @@ mod tests {
     use crate::{Request, translate};
 
     /// The first stub that the unit of one word calls.
-    fn first_stub(word: u32) -> Option<Stub> {
+    fn first_stub(ctx: Ctx, word: u32) -> Option<Stub> {
         let mut unit = Unit::default();
         let request = Request {
             words: &[word],
             entry: 0,
-            ctx: Ctx::EL1,
+            ctx,
             tagged: &[],
             plan: &Plan::new(Features::default()),
             limit: 1,
@@ -290,15 +290,20 @@ mod tests {
         for (word, stub) in [
             (0xd50b_7523, Stub::Ic),   // ic ivau, x3
             (0xd508_751f, Stub::Ic),   // ic iallu
-            (0xd50b_7b23, Stub::Dc),   // dc cvau, x3
-            (0xd50b_7e23, Stub::Dc),   // dc civac, x3
             (0xd508_7803, Stub::At),   // at s1e1r, x3
             (0xd508_831f, Stub::Tlbi), // tlbi vmalle1is
             (0xd508_8323, Stub::Tlbi), // tlbi vae1is, x3
         ] {
-            assert_eq!(first_stub(word), Some(stub), "{word:#x}");
+            assert_eq!(first_stub(Ctx::EL1, word), Some(stub), "{word:#x}");
         }
-        // dc zva, x3
-        assert_eq!(first_stub(0xd50b_7423), None);
+        // Whether a program may, the host says.
+        for (word, stub) in [
+            (0xd50b_7b23, Some(Stub::Dc)), // dc cvau, x3
+            (0xd50b_7e23, Some(Stub::Dc)), // dc civac, x3
+            (0xd50b_7423, None),           // dc zva, x3
+        ] {
+            assert_eq!(first_stub(Ctx::default(), word), stub, "{word:#x}");
+            assert_eq!(first_stub(Ctx::EL1, word), None, "{word:#x}");
+        }
     }
 }
