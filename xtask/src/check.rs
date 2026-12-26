@@ -152,9 +152,11 @@ const STEPS: &[Step] = &[
         args: &[
             "clippy",
             "--locked",
+            "--all-targets",
             "--target=x86_64-unknown-linux-gnu",
             "--package=speed",
-            "--features=count",
+            "--package=xlate",
+            "--features=speed/count,xlate/count",
         ],
         packages: Packages::Named,
         rest: DENY_WARNINGS,

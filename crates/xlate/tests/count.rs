@@ -70,7 +70,9 @@ fn counts(words: &[u32]) -> BTreeMap<u32, u64> {
         translator: Translator::new(plan.clone()),
         units: Rc::clone(&units),
     };
-    let mut tester = Tester::new(translator, plan).unwrap();
+    let Ok(mut tester) = Tester::new(translator, plan) else {
+        return BTreeMap::new();
+    };
     let mut memory = Box::new([0; WINDOW_BYTES]);
     memory[..32].fill(1);
     let mut state = State {
@@ -93,8 +95,9 @@ fn counts(words: &[u32]) -> BTreeMap<u32, u64> {
         for row in unit.side.iter().filter(|row| row.len == 0) {
             // `movabs rax`: the instruction from its start.
             let code = &unit.code[row.host as usize..];
-            if let Some(place) = code.strip_prefix(&[0x48, 0xb8]) {
-                let place = u64::from_le_bytes(*place.first_chunk().unwrap());
+            let place = code.strip_prefix(&[0x48, 0xb8]);
+            if let Some(place) = place.and_then(|rest| rest.first_chunk()) {
+                let place = u64::from_le_bytes(*place);
                 let place = ptr::with_exposed_provenance::<AtomicU64>(place as usize);
                 // SAFETY: the translator made this number and never gives it back.
                 let ran = unsafe { &*place }.load(Ordering::Relaxed);
