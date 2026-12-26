@@ -79,7 +79,7 @@ monitor and debugger.
 
 ### 2.4 The guest and `reims-ctl`
 
-- **Ambrosia** runs translated and needs no change. It counts on: a start in EL1 with paging off, the machine's memory map, `hvc` for PSCI, the counter's frequency register, an answer for the clock
+- **Ambrosia** runs translated and needs no change. It counts on: a start in EL1 with paging off, the machine's memory map, `hvc` for PSCI, the counter's frequency register, an answer for the clock Pinned until its next release: revision 46bcc124a6fcdbdfd18b0dfbd01be2f50f381c32, the first that leaves the kernel as it is here; its image's SHA-256 is bb819d31c861671b5ed2606c8b117ca8d8f511892b0f43371ffc8becf9f1ac18. 0.1.6 and earlier start macOS too, but change its kernel.
   device's identity register, and nothing at the addresses it tests for devices. A QEMU without our accelerator gives it all that today.
 - **Our GPU device, kexts and Metal bundle** see the same registers and rings. The one thing to look at: memory the device shares with the guest must be mapped with the host's own cache type.
 - **`reims-ctl`** picks the accelerator by itself where KVM is there and the CPU suffices, and TCG otherwise. The monitor's file ships beside QEMU, as Ambrosia's does. No setting.
