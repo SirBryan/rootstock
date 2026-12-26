@@ -22,6 +22,14 @@ It uses [`xlate`](../xlate). Where that does not know an instruction yet, the pr
 says which word it was. `Tester` takes any translator: xlate's own tests give it xlate, and the ones here a small
 one, in `src/small.rs`, whose units they know byte by byte.
 
+Real programs, busybox, Lua, SQLite's own tests, a C compiler and Python among them, are built in a container on an ARM
+host with Docker, where each also shows what is right. Any x86-64 host then compares, without a store and with one:
+
+```sh
+cargo xtask programs make DIR
+cargo xtask programs run DIR [NAME...]
+```
+
 What a unit costs from the file, and what to translate it:
 
 ```sh

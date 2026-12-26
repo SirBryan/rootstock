@@ -2,6 +2,7 @@
 
 mod check;
 mod manifests;
+mod programs;
 mod referee;
 mod speed;
 mod vm;
@@ -14,6 +15,7 @@ usage: cargo xtask <command>
 
 commands:
   check    format, lints, docs and every test, side by side: what a commit must pass
+  programs run real programs through run-user: `make DIR` on an ARM host, `run DIR` anywhere
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
   speed    how fast translated programs are beside this CPU's own, on x86-64 Linux: [NAME...] for some
            alone, --hot NAME for where one's time goes
@@ -29,6 +31,7 @@ fn main() -> ExitCode {
     };
     match args.as_slice() {
         ["check"] => check::run(root),
+        ["programs", args @ ..] => programs::run(root, args),
         ["referee", args @ ..] => referee::run(root, args),
         ["speed", rest @ ..] => speed::run(root, rest),
         ["vm", tests @ ..] => vm::run(root, tests),
