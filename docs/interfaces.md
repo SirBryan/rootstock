@@ -211,7 +211,7 @@ pub struct Unit {
     pub entries: Vec<EntryPoint>,     // { word: u32, host: u32 }, each entered in the plan with flags Saved
     pub side: Vec<Row>,               // sorted by host offset
     pub maps: Vec<RegisterMap>,       // the register maps that rows name, beside the plan
-    pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, a 5-byte `jmp` each, patchable: host + 1 is 4-aligned
+    pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
     pub relocs: Vec<Reloc>,
 }
 pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 } }
