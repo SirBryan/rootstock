@@ -5,6 +5,10 @@
 //! code was left, which [`about`] can say better than [`Left`] does, but for the parts that [`part`] was given.
 //! From `enter` to `left` it is translated code's own, with the way in and out.
 //!
+//! So a line of the log for a reason, such as `TLBI VMALLE1`, is without its parts, such as `- a TLBI's work on the
+//! units`, and all lines together are all of the time. What those reasons take that had parts, with these, is told in
+//! lines that say so.
+//!
 //! The log gets the sum of all vCPUs when the ARM system switches itself off, and when a program asks for it
 //! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing. For a system whose programs don't,
 //! it gets the sum since the start every 10 seconds, and with it the ARM instructions that Rust did the most for.
@@ -116,9 +120,15 @@ mod on {
     /// What it is for, how often that came, and its cycles.
     type Slot = (AtomicU64, AtomicU64, AtomicU64);
 
+    const fn empty() -> Slot {
+        (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0))
+    }
+
     /// One vCPU's. Only it writes, and any may read.
     struct Table {
         slots: [Slot; SLOTS],
+        /// The same with the parts, for what had any.
+        whole: [Slot; SLOTS],
         words: [Slot; WORDS],
         now: Cell<Now>,
     }
@@ -136,8 +146,9 @@ mod on {
 
     static TABLES: [Table; abi::MAX_CPUS as usize] = [const {
         Table {
-            slots: [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; SLOTS],
-            words: [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; WORDS],
+            slots: [const { empty() }; SLOTS],
+            whole: [const { empty() }; SLOTS],
+            words: [const { empty() }; WORDS],
             now: Cell::new(Now {
                 what: What::Interrupted,
                 since: 0,
@@ -280,7 +291,11 @@ mod on {
                 parts: 0,
             });
             if before.since != 0 {
-                self.add(before.what, now - before.since - before.parts);
+                let whole = now - before.since;
+                self.add(before.what, whole - before.parts);
+                if before.parts != 0 {
+                    add(&self.whole, number(before.what), whole);
+                }
             }
             let due = NEXT.load(Relaxed);
             if now >= due && !ASKED.load(Relaxed) {
@@ -348,7 +363,8 @@ mod on {
         ASKED.store(true, Relaxed);
         // Another vCPU may be adding to its own meanwhile, and then keeps a count that was to go.
         for table in &TABLES {
-            for slot in table.slots.iter().chain(&table.words) {
+            let of_reasons = table.slots.iter().chain(&table.whole);
+            for slot in of_reasons.chain(&table.words) {
                 slot.1.store(0, Relaxed);
                 slot.2.store(0, Relaxed);
             }
@@ -384,6 +400,16 @@ mod on {
         for (number, (times, cycles)) in all {
             log::log!(
                 "counts: {:6.2} % {times:>10} times {:>8} ns  {}",
+                cycles as f64 * 100.0 / total as f64,
+                cycles * 1000 / times / mhz.max(1),
+                name(number)
+            );
+        }
+        // The lines above are without their parts, which have lines of their own, one for all that they were parts of.
+        let whole = summed(TABLES.iter().flat_map(|table| &table.whole));
+        for (number, (times, cycles)) in whole.into_iter().take(TOLD) {
+            log::log!(
+                "counts: with its parts {:6.2} % {times:>10} times {:>8} ns  {}",
                 cycles as f64 * 100.0 / total as f64,
                 cycles * 1000 / times / mhz.max(1),
                 name(number)
