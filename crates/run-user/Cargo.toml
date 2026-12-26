@@ -17,6 +17,7 @@ linux-user.workspace = true
 runtime.workspace = true
 state.workspace = true
 unit.workspace = true
+xlate.workspace = true
 
 [lints]
 workspace = true

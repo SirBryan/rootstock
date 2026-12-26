@@ -41,6 +41,8 @@ pub enum End {
         pc: u64,
         /// The address that instruction could not access.
         va: Option<u64>,
+        /// It, if it is undefined or not translated yet.
+        undefined: Option<u32>,
     },
 }
 
@@ -54,9 +56,20 @@ impl fmt::Display for End {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             End::Status(status) => write!(f, "exited with status {status}"),
-            End::Signal { number, pc, va } => {
+            End::Signal {
+                number,
+                pc,
+                va,
+                undefined,
+            } => {
                 write!(f, "ended by signal {number} at {pc:#x}")?;
-                va.map_or(Ok(()), |va| write!(f, ", accessing {va:#x}"))
+                if let Some(va) = va {
+                    write!(f, ", accessing {va:#x}")?;
+                }
+                if let Some(word) = undefined {
+                    write!(f, ", where {word:#010x} is undefined")?;
+                }
+                Ok(())
             }
         }
     }
@@ -152,7 +165,12 @@ struct Running<'a, O> {
 impl<O> Running<'_, O> {
     fn signal(&mut self, vcpu: &Vcpu, number: u8, va: Option<u64>) -> Next {
         let pc = vcpu.cpu.pc;
-        self.end = Some(End::Signal { number, pc, va });
+        self.end = Some(End::Signal {
+            number,
+            pc,
+            va,
+            undefined: None,
+        });
         Next::Leave
     }
 }
@@ -235,7 +253,16 @@ impl<O: Os> Host for Running<'_, O> {
                 }
             }
             Exception::Brk(_) => (SIGTRAP, None),
-            Exception::Hvc(_) | Exception::Undefined(_) | Exception::Eret => (SIGILL, None),
+            Exception::Undefined(word) => {
+                self.end = Some(End::Signal {
+                    number: SIGILL,
+                    pc: vcpu.cpu.pc,
+                    va: None,
+                    undefined: Some(word),
+                });
+                return Next::Leave;
+            }
+            Exception::Hvc(_) | Exception::Eret => (SIGILL, None),
             Exception::Fetch(_) => (SIGSEGV, Some(vcpu.cpu.pc)),
             Exception::Misaligned => (SIGBUS, Some(vcpu.cpu.pc)),
             Exception::Unaligned(access) => (SIGBUS, Some(access.va)),

@@ -296,8 +296,8 @@ mod tests {
     use unit::{Ctx, EntryPoint, MapId, Row, Unit};
 
     use super::*;
-    use crate::Small;
     use crate::guest::tests::{data, nowhere};
+    use crate::small::Small;
     use crate::words::{add, b, ldr, ldrh, str, subs};
 
     struct Bench {

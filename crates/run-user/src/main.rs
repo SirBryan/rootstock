@@ -27,8 +27,9 @@ fn start() -> Result<u8, String> {
     use std::os::unix::ffi::OsStrExt;
 
     use linux_user::{Program, StdOs};
-    use run_user::{End, Small, run};
+    use run_user::{End, run};
     use state::{Features, Plan};
+    use xlate::Translator;
 
     /// FP and ASIMD, which every arm64 Linux has.
     const HWCAP: [u64; 2] = [0b11, 0];
@@ -57,8 +58,14 @@ fn start() -> Result<u8, String> {
 
     let mut os = StdOs::new().map_err(|error| format!("the standard streams: {error}"))?;
     let plan = Plan::new(Features::default());
-    let end = run(&program, HWCAP, &mut os, &mut Small(plan.clone()), &plan)
-        .map_err(|error| format!("{}: {error}", name.display()))?;
+    let end = run(
+        &program,
+        HWCAP,
+        &mut os,
+        &mut Translator::new(plan.clone()),
+        &plan,
+    )
+    .map_err(|error| format!("{}: {error}", name.display()))?;
     match end {
         End::Status(status) => Ok(status),
         End::Signal { number, .. } => {

@@ -1,21 +1,20 @@
-//! A translator of a few instructions. It stands in for the real one in this crate's tests and, until
-//! that is there, in the program.
+//! A translator of a few instructions, for the tests of this crate that need to know what the units
+//! are: which words make one, and which stub they call.
 
 use runtime::{Host, Reach, Translate};
-use state::{BIAS, Cpu, Flags, Plan, Vcpu};
+use state::{Cpu, Flags, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, JMP, MapId, Reloc, Row, Stub, Unit};
 
-/// Knows ADD of an immediate, MOVZ, LDR and STR of an X register without an offset, B, SVC, HVC, BRK,
-/// MRS, IC IVAU, DSB and ISB; LDRH, by `Stub::Mem`; and SUBS of 0, by `Stub::Op`. Only MOVZ takes the
-/// registers that the plan leaves in memory. All else is undefined.
-pub struct Small(pub Plan);
+/// Knows ADD of an immediate, LDR and STR of an X register without an offset, B, SVC, HVC and BRK; LDRH,
+/// by `Stub::Mem`; and SUBS of 0, by `Stub::Op`. All else is undefined, and so are registers that the
+/// plan leaves in memory. A branch ends its unit.
+pub(crate) struct Small(pub(crate) Plan);
 
 /// The host code of an instruction.
 #[derive(Default)]
 struct Piece {
     before: Vec<u8>,
     stub: Option<Stub>,
-    after: Vec<u8>,
     /// The unit ends here, and goes on at the word this far from it.
     to: Option<i32>,
 }
@@ -28,22 +27,11 @@ const LDR_WORD: u32 = 0x3e5;
 const STR_WORD: u32 = 0x3e4;
 
 const NOP: u8 = 0x90;
-const RAX: u8 = 0;
 
-/// `opcode` with `register`, and with the register `rm` or, for `memory`, what it points at.
-fn operation(memory: bool, opcode: u8, register: u8, rm: u8) -> Vec<u8> {
-    let rex = 0x48 | register >> 3 << 2 | rm >> 3;
-    let operands = (register & 7) << 3 | rm & 7;
-    if memory {
-        vec![rex, opcode, 0x40 | operands, 0]
-    } else {
-        vec![rex, opcode, 0xc0 | operands]
-    }
-}
-
-/// `mov to, from`
-fn mov(to: u8, from: u8) -> Vec<u8> {
-    operation(false, 0x89, from, to)
+/// `opcode` with `register` and what `base` points at.
+fn operation(opcode: u8, register: u8, base: u8) -> Vec<u8> {
+    let rex = 0x48 | register >> 3 << 2 | base >> 3;
+    vec![rex, opcode, 0x40 | (register & 7) << 3 | base & 7, 0]
 }
 
 impl Small {
@@ -83,25 +71,11 @@ impl Small {
             LDR_WORD | STR_WORD => {
                 let opcode = if word >> 22 == LDR_WORD { 0x8b } else { 0x89 };
                 let (t, n) = (self.home(word)?, self.home(word >> 5)?);
-                return before(operation(true, opcode, t, n));
+                return before(operation(opcode, t, n));
             }
             0x1e5 => return then(Stub::Mem(LDRH), None),
             0x3c4 => return then(Stub::Op(SUBS), None),
             _ => {}
-        }
-        if word >> 23 == 0x1a5 && word & 31 != 31 {
-            let value = u64::from(word >> 5 & 0xffff) << (16 * (word >> 21 & 3));
-            // mov rax, value; mov d, rax
-            let mut code = vec![0x48, 0xb8];
-            code.extend(value.to_le_bytes());
-            match self.0.map.x[(word & 31) as usize] {
-                Home::Reg(home) => code.extend(mov(home, RAX)),
-                Home::Slot => {
-                    code.extend([0x48, 0x89, 0x85]);
-                    code.extend(((word as i32 & 31) * 8 - BIAS as i32).to_le_bytes());
-                }
-            }
-            return before(code);
         }
         if word >> 26 == 5 {
             return Some(Piece {
@@ -109,27 +83,10 @@ impl Small {
                 ..Piece::default()
             });
         }
-        if word >> 20 == 0xd53 {
-            return Some(Piece {
-                stub: Some(Stub::SysRead),
-                after: mov(self.home(word)?, RAX),
-                ..Piece::default()
-            });
-        }
-        if word & !31 == 0xd50b_7520 {
-            return Some(Piece {
-                before: mov(RAX, self.home(word)?),
-                stub: Some(Stub::Ic),
-                to: Some(1),
-                ..Piece::default()
-            });
-        }
-        match (word, word & 0xffe0_001f) {
-            (0xd503_3b9f, _) => then(Stub::DsbIsh, Some(1)),
-            (0xd503_3fdf, _) => then(Stub::Isb, Some(1)),
-            (_, 0xd400_0001) => then(Stub::Svc, Some(1)),
-            (_, 0xd400_0002) => then(Stub::Hvc, Some(1)),
-            (_, 0xd420_0000) => then(Stub::Brk, Some(1)),
+        match word & 0xffe0_001f {
+            0xd400_0001 => then(Stub::Svc, Some(1)),
+            0xd400_0002 => then(Stub::Hvc, Some(1)),
+            0xd420_0000 => then(Stub::Brk, Some(1)),
             _ => None,
         }
     }
@@ -170,7 +127,6 @@ impl Translate for Small {
                 });
                 out.code.extend([0; 4]);
             }
-            out.code.extend(piece.after);
             // No row is empty.
             out.code.push(NOP);
             to = piece.to.map(|to| at as i32 + to);

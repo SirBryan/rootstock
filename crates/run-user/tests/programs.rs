@@ -162,7 +162,12 @@ fn a_program_of_fixed_addresses_runs_there() {
 fn a_program_that_does_wrong_ends_with_arm_linuxs_signal() {
     let store = [&address(9, DATA)[..], &[str(0, 9)]].concat();
     for (name, code, signal, says) in [
-        ("undefined", vec![0], 4, "signal 4 at 0x18000000200"),
+        (
+            "undefined",
+            vec![0],
+            4,
+            "signal 4 at 0x18000000200, where 0x00000000 is undefined",
+        ),
         ("brk", vec![0xd420_0000], 5, "signal 5 at 0x18000000200"),
         (
             "null",

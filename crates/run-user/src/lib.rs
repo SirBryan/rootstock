@@ -17,7 +17,7 @@ mod limit;
 mod memory;
 #[cfg(target_arch = "x86_64")]
 mod program;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod small;
 #[cfg(target_arch = "x86_64")]
 mod tester;
@@ -32,8 +32,6 @@ pub use code::Code;
 pub use memory::Error;
 #[cfg(target_arch = "x86_64")]
 pub use program::{End, RunError, run};
-#[cfg(target_arch = "x86_64")]
-pub use small::Small;
 #[cfg(target_arch = "x86_64")]
 pub use tester::Tester;
 #[cfg(target_arch = "x86_64")]
