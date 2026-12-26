@@ -9,7 +9,9 @@ On such a host guest code runs on the CPU itself, from copies of its pages in wh
 use inplace::{Fate, Guest, Tags, Thread, vet};
 
 let tagged = Tags { low: true, high: false };
-let guest = Guest { thread: Thread::Memory, code_tags: Tags::default(), data_tags: tagged, same_fpcr: true, kernel: None };
+let guest = Guest {
+    thread: Thread::Memory, code_tags: Tags::default(), data_tags: tagged, same_fpcr: true, has_other_view: true, kernel: None,
+};
 let retaa = vet(0xd65f_0bff, &guest);
 assert!(matches!(retaa, Fate::Word(0xd65f_03c0)));      // RET
 ```
@@ -24,6 +26,8 @@ assert!(matches!(retaa, Fate::Word(0xd65f_03c0)));      // RET
 A `Stub` borrows registers and gives them back. Where the CPU stops in the middle of one, `Stub::leave` says how to come
 to the state before the instruction or behind it, so the guest never sees one in between.
 
+A copy can't be read. `load_through` gives a load that has hit one a stub that reads the page itself at another address.
+
 The host's CPU has ARMv8.0 with CRC32, and nothing more is asked of it. Signing and checking a pointer leave it as it is.
 
 `operate` does the instructions on registers that trap, in Rust; most of them are `xlate`'s.
@@ -34,6 +38,7 @@ The crate is pure logic without memory or unsafe code, so it is tested on any ho
 
 - `src/fate.rs`: what becomes of each word. `src/bodies.rs`: the stubs, one kind of instruction each.
 - `src/kernel.rs`: the registers and accesses that only a kernel's code has.
+- `src/through.rs`: loads from pages whose copies run.
 - `src/loops.rs`: small loops that are done whole in one stub.
 - `src/stub.rs`: borrowed registers, and the way out of a stub. `src/asm.rs`: the encodings that stubs use.
 - `src/done.rs`: what traps and is done in Rust.

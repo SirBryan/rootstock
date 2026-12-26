@@ -52,6 +52,35 @@ fn a_stub_can_be_left_at_every_word() {
     assert_eq!(wrong, 0, "see above");
 }
 
+/// A load that has hit a copy of code reads the page itself, where bit 47 of the address is inverted, and nobody can
+/// tell: not by what it reads, by where it faults, nor when it is interrupted.
+#[test]
+#[ignore = "it needs /dev/kvm"]
+fn a_load_through_the_other_view_ends_as_on_the_chip() {
+    let mut tester = Tester::new().unwrap();
+    tester.load_through(true);
+    let table = Table::new();
+    let mut wrong = 0;
+    for stop in std::iter::once(None).chain((0..).map(Some)) {
+        tester.stop_in_stubs(stop);
+        for group in Group::ALL {
+            let is_load = |name: &str| name.starts_with("LD");
+            let scores = compare(&mut tester, recording(group), &table, is_load).unwrap();
+            for score in scores.iter().filter(|score| !accepted(score)) {
+                wrong += score.wrong;
+                let example = score.example.as_deref().unwrap_or_default();
+                println!("{stop:?}: {}: {} wrong\n{example}", score.name, score.wrong);
+            }
+        }
+        let stopped = tester.has_stopped();
+        assert!(stop != Some(0) || stopped, "no load has a stub");
+        if stop.is_some() && !stopped {
+            break;
+        }
+    }
+    assert_eq!(wrong, 0, "see above");
+}
+
 const NOP: u32 = 0xd503_201f;
 /// `ADR XZR, #0`, which has nothing to do either, but keeps the loop around it where it is.
 const BOUND: u32 = 0x1000_001f;

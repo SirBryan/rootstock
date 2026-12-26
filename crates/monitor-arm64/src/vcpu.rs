@@ -5,7 +5,9 @@ use core::sync::atomic::{AtomicU64, Ordering::*, fence};
 use a64::{ExcOp, HintOp, Inst, Reg, SysOp, decode};
 use el1::psci::{self, Call};
 use el1::{Effect, Trap};
-use inplace::{Fate, Guest, Kernel, Place, Restore, Tags, Thread, Way, save, vet};
+use inplace::{
+    Fate, Guest, Kernel, OTHER, Place, Restore, Tags, Thread, Way, load_through, save, vet,
+};
 use mmu::{Access, Fault, Leaf, Refused, Regime};
 use runtime::Undone;
 use state::{Flags, Vcpu};
@@ -129,6 +131,8 @@ enum Left {
     Inside,
     /// Before an instruction, for the reason that the CPU gives.
     Stopped,
+    /// The same, and if that is a fault, it was one of a load through the other view.
+    Through,
     /// Before an instruction, and the reason was the stub's own.
     Ready,
 }
@@ -145,6 +149,8 @@ fn guest_of(tcr: u64) -> Guest {
         data_tags: Tags { low, high },
         // Of all vCPUs together, so `copies` says.
         same_fpcr: false,
+        // The regime says.
+        has_other_view: false,
         kernel: None,
     }
 }
@@ -179,8 +185,11 @@ impl Runner {
             in_stub = left == Left::Inside;
             inside.fetch_add(1, AcqRel);
             match stop {
-                _ if left != Left::Stopped => {}
+                _ if matches!(left, Left::Inside | Left::Ready) => {}
                 Stop::Interrupt => self.system.attend(&mut self.vcpu),
+                Stop::Exception { esr, far } if left == Left::Through => {
+                    self.data(esr, far ^ OTHER, true);
+                }
                 Stop::Exception { esr, far } => self.exception(esr, far),
             }
         }
@@ -205,6 +214,8 @@ impl Runner {
         }
         let left = if lacks_page {
             Left::Ready
+        } else if inside.stub.goes_through(inside.index) {
+            Left::Through
         } else {
             Left::Stopped
         };
@@ -266,6 +277,9 @@ impl Runner {
         let cpu = &mut self.vcpu.cpu;
         if let Some(flags) = restore.flags() {
             cpu.flags = Flags::from_arm(cpu.x[usize::from(flags.0)] as u32);
+        }
+        if let Some(turned) = restore.turned() {
+            cpu.x[usize::from(turned.0)] ^= OTHER;
         }
         if let Some(first) = restore.first() {
             cpu.x[usize::from(first.0)] = way::lent(cpu);
@@ -378,7 +392,12 @@ impl Runner {
         let regime = regime_of(&registers);
         let before = core::mem::replace(&mut self.regime, regime);
         let mut drop = common(&before) != common(&regime);
+        let had_other_view = self.guest.has_other_view;
         self.guest = guest_of(registers.tcr);
+        let halves = [regime.low, regime.high];
+        let is_narrow = halves.iter().flatten().all(|half| 1 << half.bits <= OTHER);
+        self.guest.has_other_view = regime.on && is_narrow;
+        drop |= self.guest.has_other_view != had_other_view;
         let tags =
             u64::from(self.guest.data_tags.low) << 37 | u64::from(self.guest.data_tags.high) << 38;
         let tcr = start::TCR | tags;
@@ -406,7 +425,7 @@ impl Runner {
             class::MISALIGNED_PC => self.raise(Trap::MisalignedPc),
             class::MISALIGNED_SP => self.raise(Trap::MisalignedSp),
             class::FETCH => self.fetch(),
-            class::DATA => self.data(esr, far),
+            class::DATA => self.data(esr, far, false),
             class::UNKNOWN | class::WAIT | class::FP | class::SYSTEM => {
                 match instruction(&self.regime, &self.vcpu) {
                     Some(word) if self.wants_copy(word) => self.fetch(),
@@ -488,6 +507,7 @@ impl Runner {
                         Code::Itself => {
                             let loads = !leaf.allows.device
                                 && !self.is_others(&leaf, pc)
+                                && !(guest.has_other_view && tables::is_edge(pc))
                                 && leaf.check(Access::Read, rights.user, rights.pan).is_ok();
                             tables.map_code(va, &leaf, el0, loads);
                         }
@@ -506,8 +526,25 @@ impl Runner {
         }
     }
 
-    /// A load or a store did not go through.
-    fn data(&mut self, esr: u64, far: u64) {
+    /// The word at `pc`, a load, was done by hand as it has hit a copy of code. If it does so often it gets a stub.
+    fn has_hit_a_copy(&mut self, pc: u64, word: u32) {
+        let guest = self.guest();
+        let pc = self.regime.untag(pc, true);
+        if load_through(word, &guest, pc).is_none() {
+            return;
+        }
+        let rights = self.rights();
+        let leaf = tables::of(self.system.number, |_| {
+            walk(&self.regime, pc, Access::Fetch, rights)
+        });
+        if let Ok(leaf) = leaf {
+            let n = (pc % PAGE / 4) as usize;
+            copies::load(leaf.at(pc) & !(PAGE - 1), pc & !(PAGE - 1), &guest, n);
+        }
+    }
+
+    /// A load or a store did not go through. `in_other_view`: it was one of a stub that goes through the other view.
+    fn data(&mut self, esr: u64, far: u64, in_other_view: bool) {
         let Some(word) = instruction(&self.regime, &self.vcpu) else {
             return;
         };
@@ -520,14 +557,26 @@ impl Runner {
         let el0 = at_el0(&self.vcpu);
         let own = self.rights();
         let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
+        let is_edge = self.guest.has_other_view && tables::is_edge(at);
+        let mut has_hit_a_copy = false;
         let found = tables::of(self.system.number, |tables| {
             let leaf = walk(&self.regime, at, access, rights)?;
             let is_others =
                 self.is_others(&leaf, at) || leaf.check(access, own.user, own.pan).is_err();
-            if is_others || esr & 0x3f == UNALIGNED || tables.mapped(at) == Mapped::Copy {
+            if is_others || esr & 0x3f == UNALIGNED || is_edge {
                 return Ok((leaf, false));
             }
             let to = leaf.at(at);
+            if in_other_view {
+                let other = tables::other_view(at)
+                    .filter(|_| !leaf.allows.device && ram(to).is_some())
+                    .map(|other| tables.map_other(at, other, &leaf));
+                return Ok((leaf, other.is_some()));
+            }
+            has_hit_a_copy = tables.mapped(at) == Mapped::Copy;
+            if has_hit_a_copy {
+                return Ok((leaf, false));
+            }
             if memory::device(to).is_some() {
                 tables.map_device(at, &leaf, el0);
                 return Ok((leaf, true));
@@ -545,6 +594,8 @@ impl Runner {
         match found {
             Err(_) if maintains => self.instruct(word),
             Err(_) if unaligned && strict => self.raise(Trap::Unaligned { va: far, write }),
+            // The system's own load may fault elsewhere: see `inplace::EDGE`.
+            Err(_) if in_other_view => self.access(word),
             Err(fault) => self.refuse(word, far, write, Some(fault)),
             Ok((_, true)) => {}
             Ok(_) if maintains => self.instruct(word),
@@ -554,7 +605,13 @@ impl Runner {
             {
                 self.raise(Trap::Unaligned { va: far, write });
             }
-            Ok((leaf, false)) if memory::answers(leaf.at(at)) => self.access(word),
+            Ok((leaf, false)) if memory::answers(leaf.at(at)) => {
+                let pc = self.vcpu.cpu.pc;
+                self.access(word);
+                if has_hit_a_copy {
+                    self.has_hit_a_copy(pc, word);
+                }
+            }
             Ok(_) => self.raise(Trap::External { va: far, write }),
         }
     }

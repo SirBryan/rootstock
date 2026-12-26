@@ -7,6 +7,8 @@
 //! the state before the instruction, or the one behind it: the guest never sees one in between.
 //! [`loop_around`] puts a whole small loop into one stub.
 //!
+//! A load that finds a page of code whose copy runs gets a stub that reads the page itself ([`load_through`]).
+//!
 //! What is too long or too rare for a stub traps, and [`operate`] does it in Rust.
 //!
 //! Pointer authentication never refuses: signing and checking leave the pointer as it is.
@@ -24,6 +26,7 @@ mod loops;
 mod stub;
 #[cfg(test)]
 mod tests;
+mod through;
 
 pub use asm::branch;
 pub use done::operate;
@@ -31,3 +34,4 @@ pub use fate::{Fate, Guest, PAGE_WORDS, Tags, Thread, can_stay, is_check, silent
 pub use kernel::{Kernel, Register};
 pub use loops::{LOOP_WORDS, Loop, loop_around};
 pub use stub::{Place, Restore, Stub, Way, save};
+pub use through::{EDGE, OTHER, load_through};

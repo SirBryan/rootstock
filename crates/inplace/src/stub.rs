@@ -34,6 +34,12 @@ pub(crate) enum At {
     After,
     /// As `Before`, and this word asks the host whether an interrupt goes in.
     Asks,
+    /// As `Before`, and this word loads through the [other view](crate::OTHER).
+    Through,
+    /// The same, and bit [`OTHER`](crate::OTHER) of this register is inverted.
+    Turned(Reg),
+    /// The word's instruction is done, but for this register, which has the bit inverted still.
+    Behind(Reg),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +49,8 @@ pub(crate) enum Fixup {
     Save,
     /// The branch back.
     Back,
+    /// `ADRP` of what is so far from the guest's instruction: the distance in bytes is above the register.
+    Page,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +84,9 @@ impl PackedAt {
             At::Tried(register) => 2 << 5 | register.0,
             At::After => 3 << 5,
             At::Asks => 4 << 5,
+            At::Through => 5 << 5,
+            At::Turned(register) => 6 << 5 | register.0,
+            At::Behind(register) => 7 << 5 | register.0,
         })
     }
 
@@ -86,7 +97,10 @@ impl PackedAt {
             1 => At::BeforeFlags(register),
             2 => At::Tried(register),
             3 => At::After,
-            _ => At::Asks,
+            4 => At::Asks,
+            5 => At::Through,
+            6 => At::Turned(register),
+            _ => At::Behind(register),
         }
     }
 }
@@ -113,7 +127,8 @@ impl More {
         match self.0 >> 6 {
             0 => Fixup::None,
             1 => Fixup::Save,
-            _ => Fixup::Back,
+            2 => Fixup::Back,
+            _ => Fixup::Page,
         }
     }
 }
@@ -170,6 +185,7 @@ pub struct Restore {
     vector: [V; VECTOR],
     vectors: usize,
     flags: Option<Reg>,
+    turned: Option<Reg>,
 }
 
 impl Restore {
@@ -195,6 +211,12 @@ impl Restore {
     #[must_use]
     pub fn flags(&self) -> Option<Reg> {
         self.flags
+    }
+
+    /// The register that has bit [`OTHER`](crate::OTHER) inverted. It is none of the borrowed ones.
+    #[must_use]
+    pub fn turned(&self) -> Option<Reg> {
+        self.turned
     }
 
     fn general(&self) -> &[Reg] {
@@ -248,6 +270,14 @@ impl<const N: usize> Stub<N> {
                 let to = place.of.wrapping_add_signed(4 * i64::from(word.of));
                 asm::branch(to.wrapping_sub(at) as i64)
             }
+            Fixup::Page => {
+                let off = i64::from(word.word as i32 >> 5);
+                asm::adrp(
+                    Reg(word.word as u8 & 31),
+                    at,
+                    place.of.wrapping_add_signed(off),
+                )
+            }
         }
     }
 
@@ -259,6 +289,14 @@ impl<const N: usize> Stub<N> {
         of(from) != of(index)
     }
 
+    /// Whether the word `index` loads through the [other view](crate::OTHER): an address that it faults at is the guest's
+    /// with that bit inverted.
+    #[must_use]
+    pub fn goes_through(&self, index: usize) -> bool {
+        let word = self.words().get(index);
+        word.is_some_and(|word| matches!(word.at.at(), At::Through | At::Turned(_)))
+    }
+
     /// How to leave it when the CPU has stopped before the word `index`. `register` gives a general
     /// register's value there.
     ///
@@ -266,12 +304,14 @@ impl<const N: usize> Stub<N> {
     #[must_use]
     pub fn leave(&self, index: usize, register: impl FnOnce(Reg) -> u64) -> Option<Way> {
         let word = self.words().get(index)?;
-        let flags = match word.at.at() {
+        let (flags, turned, of) = match word.at.at() {
             At::After => return Some(Way::Finish),
             At::Asks => return Some(Way::Asks),
             At::Tried(status) if register(status) as u32 == 0 => return Some(Way::Finish),
-            At::Before | At::Tried(_) => None,
-            At::BeforeFlags(at) => Some(at),
+            At::Before | At::Tried(_) | At::Through => (None, None, word.of),
+            At::BeforeFlags(at) => (Some(at), None, word.of),
+            At::Turned(at) => (None, Some(at), word.of),
+            At::Behind(at) => (None, Some(at), word.of + 1),
         };
         let restore = Restore {
             general: self.general,
@@ -279,8 +319,9 @@ impl<const N: usize> Stub<N> {
             vector: self.vector,
             vectors: word.more.vector(),
             flags,
+            turned,
         };
-        Some(Way::Back(restore, word.of.into()))
+        Some(Way::Back(restore, of.into()))
     }
 
     /// The same one with room for more words, or `None` if they don't fit.
@@ -305,7 +346,11 @@ impl<const N: usize> Stub<N> {
     #[cfg(test)]
     pub(crate) fn untouched(&self, index: usize) -> bool {
         let word = self.words[index];
-        word.of == 0 && matches!(word.at.at(), At::Before | At::BeforeFlags(_))
+        word.of == 0
+            && !matches!(
+                word.at.at(),
+                At::Tried(_) | At::After | At::Asks | At::Behind(_)
+            )
     }
 }
 
@@ -414,6 +459,11 @@ impl<const N: usize> Builder<N> {
     /// `ADRP rd` of the save area.
     pub(crate) fn save_area(&mut self, at: At, rd: Reg) {
         self.put(at, rd.0.into(), Fixup::Save);
+    }
+
+    /// `ADRP rd` of what is `off` bytes from the guest's instruction, less than 1 MiB.
+    pub(crate) fn page_of(&mut self, at: At, rd: Reg, off: i32) {
+        self.put(at, (off << 5) as u32 | u32::from(rd.0), Fixup::Page);
     }
 
     fn put(&mut self, at: At, word: u32, fixup: Fixup) {

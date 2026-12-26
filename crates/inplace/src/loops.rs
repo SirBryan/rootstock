@@ -15,6 +15,7 @@ use a64::{Inst, Mask, decode};
 use crate::asm;
 use crate::fate::{Fate, Guest, is_check, vet_among};
 use crate::stub::{At, Builder, Stub, has_free};
+use crate::through::through;
 
 /// As many words as the stub of a loop may have.
 pub const LOOP_WORDS: usize = 128;
@@ -30,12 +31,19 @@ pub struct Loop {
 }
 
 /// The largest loop around the word number `at` of a page that can be done whole, and where that is worth it: `at` has a
-/// stub that borrows registers.
+/// stub that borrows registers, or is a load that goes through the other view, whose way to its stub and back takes longer than
+/// the rest of it.
 ///
 /// Its last word is a branch back to its first one. Inside it may branch as it likes, and leave by any branch. It has no
-/// call, nothing that depends on where it is, and nothing that traps.
+/// call, nothing that depends on where it is, and nothing that traps. The words that `through` is true of are loads that
+/// go [through the other view](crate::OTHER).
 #[must_use]
-pub fn loop_around(words: &[u32], at: usize, guest: &Guest) -> Option<Loop> {
+pub fn loop_around(
+    words: &[u32],
+    at: usize,
+    guest: &Guest,
+    through: impl Fn(usize) -> bool,
+) -> Option<Loop> {
     let mut found = [const { 0..0 }; MOST];
     let mut count = 0;
     for (last, &word) in words.iter().enumerate().skip(at).take(MOST) {
@@ -51,7 +59,7 @@ pub fn loop_around(words: &[u32], at: usize, guest: &Guest) -> Option<Loop> {
     let found = &mut found[..count];
     found.sort_unstable_by_key(|words| core::cmp::Reverse(words.len()));
     found.iter().find_map(|range| {
-        let stub = whole(words, range.clone(), guest)?;
+        let stub = whole(words, range.clone(), guest, &through)?;
         Some(Loop {
             words: range.clone(),
             stub,
@@ -104,7 +112,12 @@ pub(crate) fn back(word: u32) -> Option<usize> {
 }
 
 /// The stub for the loop at `range` of the page.
-fn whole(page: &[u32], range: Range<usize>, guest: &Guest) -> Option<Stub<LOOP_WORDS>> {
+fn whole(
+    page: &[u32],
+    range: Range<usize>,
+    guest: &Guest,
+    goes_through: impl Fn(usize) -> bool,
+) -> Option<Stub<LOOP_WORDS>> {
     let words = page.get(range.clone())?;
     if words.iter().any(|&word| matches!(flow(word), Flow::Bound)) {
         return None;
@@ -117,6 +130,9 @@ fn whole(page: &[u32], range: Range<usize>, guest: &Guest) -> Option<Stub<LOOP_W
     let fate = |n: usize, word: u32| {
         if is_check(page, range.start + n) {
             Fate::Word(asm::NOP)
+        } else if goes_through(range.start + n) {
+            // It has no literal, for which the address would count.
+            through(word, guest, 0, Some(taken)).map_or(Fate::Trap, Fate::Stub)
         } else {
             vet_among(word, guest, taken)
         }
@@ -132,7 +148,8 @@ fn whole(page: &[u32], range: Range<usize>, guest: &Guest) -> Option<Stub<LOOP_W
             _ => {}
         }
     }
-    if generals == 0 || !has_free(taken, generals, vectors) {
+    let has_load = range.clone().any(&goes_through);
+    if generals == 0 && !has_load || !has_free(taken, generals, vectors) {
         return None;
     }
 

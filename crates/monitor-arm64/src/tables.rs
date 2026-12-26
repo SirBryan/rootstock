@@ -5,8 +5,9 @@
 //! Everything here comes from the guest's own tables, at an access that faulted, and can be thrown away at
 //! any time.
 //!
-//! A page has one of two forms: the memory itself, which can't be run, or a copy of its code
-//! ([`copies`](crate::copies)), which can be run and not read.
+//! A page has one of two forms: the memory itself, or a copy of its code ([`copies`](crate::copies)), which can be
+//! run and not read. The stubs of loads that have hit a copy use another address, where the memory itself is
+//! ([`other_view`]).
 //!
 //! A vCPU looks into the guest's tables, and maps or accesses what it found, with its own tables locked
 //! ([`of`]). So a `TLBI` or an `IC` that takes the mappings out of every vCPU's tables ([`all`]) leaves nothing
@@ -19,6 +20,7 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+use inplace::{EDGE, OTHER};
 use mmu::{Leaf, Op, Regime};
 
 use crate::lock::Lock;
@@ -138,6 +140,21 @@ fn is_high(va: u64) -> bool {
     va >> 63 != 0
 }
 
+/// Where the page of `va` can be read whatever is at `va`, if the system's addresses have 47 bits at most. `None`: such loads
+/// are done by hand.
+pub(crate) fn other_view(va: u64) -> Option<u64> {
+    let at = va ^ OTHER;
+    let is_ours = is_high(at) && at >> 39 & 511 == SLOT as u64;
+    (!is_ours && !is_edge(va)).then_some(at)
+}
+
+/// Whether a stub's load that should fault or read elsewhere could end up here: see [`EDGE`]. With another view, these pages are
+/// mapped in neither.
+pub(crate) fn is_edge(va: u64) -> bool {
+    let at = va & (OTHER - 1);
+    !(EDGE..OTHER - EDGE).contains(&at)
+}
+
 struct Set {
     key: Key,
     low: Frame,
@@ -206,6 +223,8 @@ pub(crate) struct Tables {
     /// Some low half has had a mapping that is global for the guest.
     low_global: bool,
     large: Vec<(u64, u32)>,
+    /// Whether anything is mapped in the other view.
+    others: bool,
     number: usize,
 }
 
@@ -238,6 +257,7 @@ impl Tables {
             private: None,
             low_global: false,
             large: Vec::new(),
+            others: false,
             number,
         }
     }
@@ -311,7 +331,7 @@ impl Tables {
 
     fn drop_kernel(&mut self) {
         self.private = None;
-        for index in 256..512 {
+        for index in (0..512).filter(|&index| index != SLOT as u64) {
             let entry = self.kernel.entry(index);
             let before = entry.swap(0, Relaxed);
             if before & VALID != 0 {
@@ -438,7 +458,9 @@ impl Tables {
         flags |= global(leaf);
         let writes = flags & READ_ONLY == 0;
         let block = va & !((1 << BLOCK_BITS) - 1);
+        let has_edge = is_edge(block) || is_edge(block + (1 << BLOCK_BITS) - 1);
         if leaf.bits >= BLOCK_BITS
+            && !has_edge
             && !(writes && regions::any_watched(leaf.at(block), 1 << BLOCK_BITS))
             && crate::memory::ram(leaf.at(block) + (1 << BLOCK_BITS) - 1).is_some()
         {
@@ -456,7 +478,8 @@ impl Tables {
             let place = table.entry(page >> 12);
             let before = place.load(Relaxed);
             let is_wanted = page == va & !(PAGE - 1);
-            if before & VALID != 0 && before & NEVER_RUNS == 0 && !is_wanted {
+            let is_code = before & VALID != 0 && before & NEVER_RUNS == 0;
+            if !is_wanted && (is_code || is_edge(page)) {
                 continue;
             }
             let mut new = leaf.at(page) | flags | TABLE;
@@ -468,6 +491,24 @@ impl Tables {
                 way::forget(page);
             }
             place.store(new, Relaxed);
+        }
+        way::store_is_seen();
+    }
+
+    /// Maps the memory of `va`, whose mapping is `leaf`, in the other view, at `at`, to be read. Up to 16 KiB of it.
+    pub(crate) fn map_other(&mut self, va: u64, at: u64, leaf: &Leaf) {
+        self.note(leaf);
+        self.others = true;
+        let bits = leaf.bits.min(14);
+        let table = self.table(at, 1);
+        let first = va & !((1 << bits) - 1);
+        for page in (first..).step_by(PAGE as usize).take(1 << (bits - 12)) {
+            let place = table.entry(page >> 12);
+            // Only what the system maps elsewhere meanwhile, with a `TLBI` between, comes at the same address.
+            if place.load(Relaxed) & VALID == 0 && !is_edge(page) {
+                let rights = NEVER_RUNS | USER | READ_ONLY | global(leaf);
+                place.store(leaf.at(page) | VALID | TABLE | MEMORY | rights, Relaxed);
+            }
         }
         way::store_is_seen();
     }
@@ -570,6 +611,22 @@ impl Tables {
     }
 
     fn drop_range(&mut self, asid: Option<u16>, first: u64, last: u64) -> bool {
+        let code = self.drop_view(asid, first, last);
+        if self.others {
+            // Whatever goes beyond the 47 bits is half of everything.
+            let (first, last) = if (first ^ last) & (1 << 63 | OTHER) == 0 {
+                (first ^ OTHER, last ^ OTHER)
+            } else if is_high(first) {
+                (!0 << 48, u64::MAX)
+            } else {
+                (0, u64::MAX >> 16)
+            };
+            self.drop_view(asid, first, last);
+        }
+        code
+    }
+
+    fn drop_view(&mut self, asid: Option<u16>, first: u64, last: u64) -> bool {
         let (mut count, mut code) = (0, false);
         let mut forget = |va| {
             count += 1;

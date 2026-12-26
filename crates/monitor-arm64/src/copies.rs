@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
 use a64::decode;
-use inplace::{Fate, Guest, can_stay, loop_around, vet_page};
+use inplace::{Fate, Guest, can_stay, load_through, loop_around, vet_page};
 
 use crate::lock::Lock;
 use crate::memory::{self, PAGE};
@@ -43,13 +43,21 @@ type Key = (u64, u64, u8, u64);
 enum Held {
     /// So many words of it have been done by hand since.
     Itself(u8),
-    /// A copy is to be made, if there is none for the region.
-    Wanted,
+    /// A copy is to be made, if there is none for the region. True: the one before had a loop that is done whole, and a
+    /// vCPU may be in it still.
+    Wanted(bool),
     Copy {
         words: Box<Words>,
         /// One of its words leads to a loop that is done whole in its stub.
         has_loop: bool,
     },
+}
+
+impl Held {
+    /// Whether a vCPU may stay for long in a stub that the page's copy, or the one before, leads to.
+    fn has_loop(&self) -> bool {
+        matches!(self, Held::Copy { has_loop: true, .. } | Held::Wanted(true))
+    }
 }
 
 /// What to run for a page.
@@ -60,7 +68,30 @@ pub(crate) enum Code {
     Copy(u64),
 }
 
-static ALL: Lock<BTreeMap<Key, Held>> = Lock::new(BTreeMap::new());
+/// The loads of a page that have hit a copy, for which they were done by hand.
+#[derive(Default)]
+struct Loads {
+    /// A bit for each word.
+    words: [u64; PAGE as usize / 4 / 64],
+    /// Whether the page's copy lacks the stub for one of them, and how often one was done by hand since.
+    is_new: bool,
+    by_hand: u8,
+}
+
+struct All {
+    held: BTreeMap<Key, Held>,
+    /// By the frame, the address, and for whom.
+    loads: BTreeMap<(u64, u64, u8), Loads>,
+}
+
+static ALL: Lock<All> = Lock::new(All {
+    held: BTreeMap::new(),
+    loads: BTreeMap::new(),
+});
+
+/// So many words of a page are done by hand before it gets a copy, or another one, that does them faster. A word by hand
+/// takes about a microsecond, and a copy 30 to 60. Most code that starts a kernel runs once.
+const BY_HAND: u8 = 16;
 
 /// Whether any copy has ever had one.
 static HAS_LOOPS: AtomicBool = AtomicBool::new(false);
@@ -85,6 +116,7 @@ fn whose(guest: &Guest) -> u8 {
         code.high,
         data.low,
         data.high,
+        guest.has_other_view,
     ]
     .into_iter()
     .fold(0, |bits, bit| bits << 1 | u8::from(bit))
@@ -92,7 +124,7 @@ fn whose(guest: &Guest) -> u8 {
 
 /// Makes room for more copies, if there is none. No vCPU's tables are locked by this one.
 pub(crate) fn make_room() {
-    if ALL.lock().len() >= MOST {
+    if ALL.lock().held.len() >= MOST {
         forget_all();
     }
 }
@@ -127,12 +159,12 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Co
         Stubs::Nowhere => [0, 1],
     };
     let mut all = ALL.lock();
-    let mut is_wanted = false;
+    let (mut is_wanted, mut had_loop) = (false, false);
     for at in places {
-        match all.get(&(frame, va, whose, at)) {
+        match all.held.get(&(frame, va, whose, at)) {
             Some(Held::Itself(_)) => return Ok(Code::Itself),
             Some(Held::Copy { words, .. }) => return Ok(Code::Copy(words.physical())),
-            Some(Held::Wanted) => is_wanted = true,
+            Some(Held::Wanted(before)) => (is_wanted, had_loop) = (true, *before),
             None => {}
         }
     }
@@ -147,14 +179,15 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Co
     {
         // SAFETY: a page of the system's memory, which is mapped for good.
         unsafe { way::fetch_again(at, PAGE as usize) };
-        all.insert((frame, va, whose, 0), Held::Itself(0));
+        all.held.insert((frame, va, whose, 0), Held::Itself(0));
         return Ok(Code::Itself);
     }
     let page = memory::page(frame).unwrap_or_else(|| Box::new(Words([TRAP; PAGE as usize / 4])));
     let mut words = Box::new(Words(page.0));
     let mut has_stubs = false;
     let mut needed = None;
-    let mut borrow = Vec::new();
+    // Words that take longer than the rest of a small loop around them.
+    let mut in_loops = Vec::new();
     vet_page(&page.0, guest, |n, fate| {
         words.0[n] = match fate {
             Fate::Same => return true,
@@ -176,7 +209,7 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Co
                     Stubs::At(at) => {
                         // Those of a kernel are not worth the look: they wait, or are done after a round or two.
                         if stub.borrows() && guest.kernel.is_none() {
-                            borrow.push(n);
+                            in_loops.push(n);
                         }
                         let made = Made::One(word, *guest);
                         regions::add(at, va + 4 * n as u64, &stub, made).unwrap_or(TRAP)
@@ -186,12 +219,37 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Co
         };
         needed.is_none()
     });
+    let loads = all.loads.get(&(frame, va, whose));
+    let loads = loads.map_or([0; 16], |loads| loads.words);
+    let goes_through = |n: usize| loads[n / 64] >> (n % 64) & 1 != 0;
+    if loads != [0; 16] {
+        match stubs {
+            Stubs::Unasked => needed = needed.or(Some(Needed::Stubs)),
+            Stubs::Nowhere => {}
+            Stubs::At(at) => {
+                for n in (0..page.0.len()).filter(|&n| goes_through(n)) {
+                    let (word, pc) = (page.0[n], va + 4 * n as u64);
+                    let made = Made::Through(word, *guest);
+                    if let Some(stub) = load_through(word, guest, pc)
+                        && let Some(branch) = regions::add(at, pc, &stub, made)
+                    {
+                        words.0[n] = branch;
+                        has_stubs = true;
+                        if guest.kernel.is_none() {
+                            in_loops.push(n);
+                        }
+                    }
+                }
+                in_loops.sort_unstable();
+            }
+        }
+    }
     if let Some(needed) = needed {
         return Err(needed);
     }
-    let mut has_loop = false;
+    let mut has_loop = had_loop;
     if let (Stubs::At(at), true) = (stubs, has_stubs) {
-        has_loop = add_loops(&page, &borrow, at, va, guest, &mut words);
+        has_loop |= add_loops(&page, &in_loops, at, va, guest, goes_through, &mut words);
         regions::written(at);
     }
     if has_loop {
@@ -201,44 +259,72 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Co
     unsafe { way::fetch_again(words.0.as_ptr().cast(), PAGE as usize) };
     let at = words.physical();
     let key = (frame, va, whose, places[usize::from(has_stubs)]);
-    all.insert(key, Held::Copy { words, has_loop });
+    all.held.insert(key, Held::Copy { words, has_loop });
+    if let Some(loads) = all.loads.get_mut(&(frame, va, whose)) {
+        loads.is_new = false;
+    }
     Ok(Code::Copy(at))
 }
 
 /// The page at `frame`, which runs itself at `va`, has met a word that a copy would do faster, or with `can_wait` false
 /// one that needs it. True: it is time for one, and the page does not run any more.
 pub(crate) fn want(frame: u64, va: u64, guest: &Guest, can_wait: bool) -> bool {
-    /// A word by hand takes about a microsecond, and a copy 30 to 60. Most code that starts a kernel runs once.
-    const BY_HAND: u8 = 16;
-    if let Some(held) = ALL.lock().get_mut(&(frame, va, whose(guest), 0))
+    if let Some(held) = ALL.lock().held.get_mut(&(frame, va, whose(guest), 0))
         && let Held::Itself(count) = held
     {
         if can_wait && *count < BY_HAND {
             *count += 1;
             return false;
         }
-        *held = Held::Wanted;
+        *held = Held::Wanted(false);
     }
     tables::all(|tables| tables.drop_page(va));
     true
 }
 
-/// Has the first word of each loop around one of the words `borrow` lead to a stub of the whole loop, in the region at
+/// The load that is the word number `n` of the page at `frame`, which runs at `va`, was done by hand as it has hit a copy.
+/// After a few such, the page gets a copy in which they go through the other view. No vCPU's tables are locked by this one.
+pub(crate) fn load(frame: u64, va: u64, guest: &Guest, n: usize) {
+    let whose = whose(guest);
+    let gone: Vec<_> = {
+        let all = &mut *ALL.lock();
+        let loads = all.loads.entry((frame, va, whose)).or_default();
+        let (word, bit) = (&mut loads.words[n / 64], 1 << (n % 64));
+        loads.is_new |= *word & bit == 0;
+        *word |= bit;
+        loads.by_hand = loads.by_hand.saturating_add(1);
+        if !loads.is_new || loads.by_hand < BY_HAND {
+            return;
+        }
+        loads.by_hand = 0;
+        let of_it = (frame, va, whose, 0)..=(frame, va, whose, u64::MAX);
+        let gone: Vec<_> = all.held.extract_if(of_it, |_, _| true).collect();
+        let had_loop = gone.iter().any(|(_, held)| held.has_loop());
+        let wanted = Held::Wanted(had_loop);
+        all.held.insert((frame, va, whose, 0), wanted);
+        gone
+    };
+    tables::all(|tables| tables.drop_page(va));
+    drop(gone);
+}
+
+/// Has the first word of each loop around one of the words `slow` lead to a stub of the whole loop, in the region at
 /// `at`. False: there is none.
 fn add_loops(
     page: &Words,
-    borrow: &[usize],
+    slow: &[usize],
     at: u64,
     va: u64,
     guest: &Guest,
+    goes_through: impl Fn(usize) -> bool + Copy,
     to: &mut Words,
 ) -> bool {
     let mut done = 0;
-    for &n in borrow {
+    for &n in slow {
         if n < done {
             continue;
         }
-        let Some(found) = loop_around(&page.0, n, guest) else {
+        let Some(found) = loop_around(&page.0, n, guest, goes_through) else {
             continue;
         };
         let first = found.words.start;
@@ -260,7 +346,9 @@ pub(crate) fn has_loops() -> bool {
 pub(crate) fn forget(frame: u64) -> bool {
     let mut all = ALL.lock();
     let of_it = (frame, 0, 0, 0)..=(frame, u64::MAX, u8::MAX, u64::MAX);
-    let gone: Vec<_> = all.extract_if(of_it, |_, _| true).collect();
+    let gone: Vec<_> = all.held.extract_if(of_it, |_, _| true).collect();
+    let of_it = (frame, 0, 0)..=(frame, u64::MAX, u8::MAX);
+    all.loads.extract_if(of_it, |_, _| true).for_each(drop);
     drop(all);
     if !gone.is_empty() {
         tables::all(|tables| {
@@ -268,13 +356,16 @@ pub(crate) fn forget(frame: u64) -> bool {
                 .for_each(|((_, va, _, _), _)| tables.drop_page(*va))
         });
     }
-    let has_loop = |held: &Held| matches!(held, Held::Copy { has_loop: true, .. });
-    gone.iter().any(|(_, held)| has_loop(held))
+    gone.iter().any(|(_, held)| held.has_loop())
 }
 
 /// Forgets all copies. A vCPU may still be in a loop of one.
 pub(crate) fn forget_all() {
-    let gone = core::mem::take(&mut *ALL.lock());
+    let gone = {
+        let mut all = ALL.lock();
+        all.loads.clear();
+        core::mem::take(&mut all.held)
+    };
     tables::clear_all();
     drop(gone);
 }

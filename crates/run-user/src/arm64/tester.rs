@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use a64::{Inst, decode};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use inplace::OTHER;
 use runtime::{Access, Memory, Undone};
 use state::Vcpu;
 
@@ -40,6 +41,8 @@ pub struct Tester {
     /// See [`Tester::stop_in_stubs`].
     stop_at: Option<usize>,
     stopped: bool,
+    /// See [`Tester::load_through`].
+    loads_through: bool,
 }
 
 /// The machine's memory that code is in, as this process has it.
@@ -95,6 +98,8 @@ impl Tester {
         vm.give(CODE_AT..CODE_AT + CODE, Rights::Run);
         vm.give(area.start..run, Rights::ReadWrite);
         vm.give(run..area.end, Rights::Run);
+        vm.give_again(WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64, OTHER);
+        vm.give_again(CODE_AT..CODE_AT + CODE, OTHER);
         let parts = Parts {
             code: vm.place(CODE_AT, CODE as usize),
             // The parts lie one behind the other.
@@ -108,6 +113,7 @@ impl Tester {
             vm,
             stop_at: None,
             stopped: false,
+            loads_through: false,
         })
     }
 
@@ -119,6 +125,12 @@ impl Tester {
         self.stopped = false;
     }
 
+    /// Has every load that can have one go through a stub that reads the other view of the memory, as if it had
+    /// hit a copy of code.
+    pub fn load_through(&mut self, on: bool) {
+        self.loads_through = on;
+    }
+
     /// Whether any run was stopped so since [`Tester::stop_in_stubs`].
     #[must_use]
     pub fn has_stopped(&self) -> bool {
@@ -128,10 +140,21 @@ impl Tester {
     fn end(&mut self, words: &[u32]) -> Result<Outcome, Error> {
         let code = CODE_AT..CODE_AT + 4 * words.len() as u64;
         self.patches.changed(code.clone())?;
+        if self.loads_through {
+            self.patches.load_through(code.clone())?;
+        }
         let mut stop_at = self.stop_at;
         // The word of a stub that a trap stands for now, and its address.
         let mut trap: Option<(u64, u32)> = None;
         let mut hand = Hand::new();
+        // Such a stub is there from the start.
+        if let (true, Some(index), Some((at, len))) =
+            (self.loads_through, stop_at, self.patches.newest())
+            && index < len
+        {
+            trap = Some(self.stop_at(at + 4 * index as u64)?);
+            stop_at = None;
+        }
         loop {
             // SAFETY: a machine's guest reaches the machine's memory alone.
             let mut stop = unsafe { self.vm.run()? };
@@ -151,7 +174,7 @@ impl Tester {
                 stop = Stop::Interrupted;
             }
             // SAFETY: as above.
-            unsafe { self.patches.leave(&mut self.vm)? };
+            let goes_through = unsafe { self.patches.leave(&mut self.vm)? };
             let state = &mut self.vm.guest().state;
             if !code.contains(&state.pc) {
                 return Ok(Outcome::Done);
@@ -165,9 +188,7 @@ impl Tester {
                         if let (Some(index), Some((at, len))) = (stop_at, stub)
                             && index < len
                         {
-                            let at = at + 4 * index as u64;
-                            trap = Some((at, self.patches.code.word(at)));
-                            self.patches.code.write(at, &[BRK])?;
+                            trap = Some(self.stop_at(at + 4 * index as u64)?);
                             stop_at = None;
                         }
                     }
@@ -178,10 +199,16 @@ impl Tester {
                     return Ok(Outcome::Exception(BREAKPOINT | word >> 5 & 0xffff));
                 }
                 Stop::Call => return Ok(Outcome::Undefined),
-                Stop::Fault { syndrome, .. } if syndrome & 0x3f == UNALIGNED => {
-                    // The chip does an access inside 16 bytes. This CPU doesn't.
+                Stop::Fault { syndrome, .. } if goes_through || syndrome & 0x3f == UNALIGNED => {
+                    // The chip does an access inside 16 bytes. This CPU doesn't. And a stub that goes through the other view
+                    // faults at another address than its load, which is found by hand.
                     let window = &mut CaseWindow(self.window);
                     match hand.access(state, word, window) {
+                        Ok(()) if syndrome & 0x3f != UNALIGNED => {
+                            unreachable!(
+                                "{word:#010x} can't read the other view, but its memory is there"
+                            )
+                        }
                         Ok(()) if hand.has_exclusive() => self.patches.see_clrex()?,
                         Ok(()) => {}
                         Err(Undone::Fault(Access { va, write })) => {
@@ -203,6 +230,13 @@ impl Tester {
                 }
             }
         }
+    }
+
+    /// Puts a trap at this word of a stub, and gives its address and what was there.
+    fn stop_at(&self, at: u64) -> Result<(u64, u32), Error> {
+        let word = self.patches.code.word(at);
+        self.patches.code.write(at, &[BRK])?;
+        Ok((at, word))
     }
 
     /// Stops a guest that goes round and round: every word becomes a trap.

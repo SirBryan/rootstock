@@ -27,6 +27,7 @@ const PROGRAM: Guest = Guest {
         high: false,
     },
     same_fpcr: true,
+    has_other_view: true,
     kernel: None,
 };
 const KERNEL: Guest = Guest {
@@ -536,7 +537,7 @@ const DOTS: [u32; 4] = [0xacc1_0801, 0x4e82_9420, 0xf100_0421, 0x54ff_ffa1];
 
 #[test]
 fn a_loop_borrows_its_registers_once() {
-    let stub = loop_around(&DOTS, 1, &PROGRAM).unwrap().stub;
+    let stub = loop_around(&DOTS, 1, &PROGRAM, |_| false).unwrap().stub;
     let text: Vec<String> = (0..stub.len())
         .map(|i| decode(stub.word(i, &PLACE).unwrap()).to_string())
         .collect();
@@ -600,11 +601,14 @@ fn a_loop_is_left_where_it_branches_out() {
         0x3607_ff43,
         0x17ff_fffb,
     ];
-    let found = loop_around(&page, 1, &PROGRAM).unwrap();
+    let found = loop_around(&page, 1, &PROGRAM, |_| false).unwrap();
     assert_eq!(found.words, 0..6);
     // The same one from any of its words that borrow, and none from a word that no branch goes back over.
-    assert_eq!(loop_around(&page, 3, &PROGRAM).unwrap().words, 0..6);
-    assert!(loop_around(&page[..2], 1, &PROGRAM).is_none());
+    assert_eq!(
+        loop_around(&page, 3, &PROGRAM, |_| false).unwrap().words,
+        0..6
+    );
+    assert!(loop_around(&page[..2], 1, &PROGRAM, |_| false).is_none());
     // Where each branch goes by the guest's words.
     let stub = found.stub;
     let mut goes = Vec::new();
@@ -643,7 +647,7 @@ fn a_loop_is_left_where_it_branches_out() {
 #[test]
 fn a_loop_that_depends_on_its_place_stays_where_it_is() {
     let [load, dot, count, back] = DOTS;
-    let around = |page: &[u32], at| loop_around(page, at, &PROGRAM).is_some();
+    let around = |page: &[u32], at| loop_around(page, at, &PROGRAM, |_| false).is_some();
     // One round more to the front.
     let back = back - (1 << 5);
     assert!(around(&[0xd503_201f, load, dot, count, back], 2));
@@ -792,4 +796,160 @@ fn quick_looks_find_all_that_slow_ones_do() {
         }
     }
     assert!(passing > 0);
+}
+
+/// The words of the stub for this load, with the way back from each: how many borrowed registers it gives back, the register
+/// that is turned, and the instruction.
+fn through(word: u32) -> Vec<(String, usize, Option<u8>, i64)> {
+    let stub = load_through(word, &PROGRAM, PLACE.of).unwrap();
+    (0..stub.len())
+        .map(|i| {
+            let Some(Way::Back(restore, of)) = stub.leave(i, |_| 0) else {
+                panic!("{i} has no way back")
+            };
+            let text = decode(stub.word(i, &PLACE).unwrap()).to_string();
+            let general = usize::from(restore.first().is_some());
+            (
+                text,
+                general,
+                restore.turned().map(|register| register.0),
+                of,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_load_goes_through_the_other_view_without_a_register_of_its_own() {
+    let line = |text: &str, general, turned, of| (text.to_string(), general, turned, of);
+    // ldr x4, [x15], #8
+    assert_eq!(
+        through(0xf840_85e4),
+        [
+            line("eor x15, x15, #0x800000000000", 0, None, 0),
+            line("ldr x4, [x15], #8", 0, Some(15), 0),
+            line("eor x15, x15, #0x800000000000", 0, Some(15), 1),
+            line("b #1048568", 0, None, 1),
+        ]
+    );
+    // ldp x1, x2, [x1]: its base is gone.
+    assert_eq!(through(0xa940_0821).len(), 3);
+    // ldr w4, [x12, w3, uxtw #2]
+    assert_eq!(
+        through(0xb863_5984),
+        [
+            line("msr TPIDR_EL0, x4", 0, None, 0),
+            line("add x4, x12, w3, uxtw #2", 1, None, 0),
+            line("eor x4, x4, x12", 1, None, 0),
+            line("tbz x4, #47, #8", 1, None, 0),
+            line("undefined 0x00000000", 1, None, 0),
+            line("eor x12, x12, #0x800000000000", 1, None, 0),
+            line("ldr w4, [x12, w3, uxtw #2]", 1, Some(12), 0),
+            line("eor x12, x12, #0x800000000000", 0, Some(12), 1),
+            line("b #1048548", 0, None, 1),
+        ]
+    );
+    // ldrsw x8, [x9, x8, lsl #2]: a table of jumps.
+    assert_eq!(
+        through(0xb8a8_7928),
+        [
+            line("msr TPIDR_EL0, x8", 0, None, 0),
+            line("add x8, x9, x8, uxtx #2", 1, None, 0),
+            line("eor x8, x8, #0x800000000000", 1, None, 0),
+            line("ldrsw x8, [x8]", 1, None, 0),
+            line("b #1048564", 0, None, 1),
+        ]
+    );
+    // ldr x3, #-0x2000
+    assert_eq!(
+        through(0x58ff_0003),
+        [
+            line("msr TPIDR_EL0, x3", 0, None, 0),
+            line("adrp x3, #1040384", 1, None, 0),
+            line("add x3, x3, #0", 1, None, 0),
+            line("eor x3, x3, #0x800000000000", 1, None, 0),
+            line("ldr x3, [x3]", 1, None, 0),
+            line("b #1048560", 0, None, 1),
+        ]
+    );
+    // ldr q0, [x1, x2]
+    assert_eq!(through(0x3ce2_6820).len(), 6);
+}
+
+#[test]
+fn only_plain_loads_go_through_the_other_view() {
+    let table = Table::new();
+    let mut found = BTreeSet::new();
+    for leaf in &table.leaves {
+        for word in words(leaf, 300) {
+            let inst = decode(word);
+            let Some(stub) = load_through(word, &PROGRAM, PLACE.of) else {
+                continue;
+            };
+            found.insert(leaf.name);
+            let access = inst.access().unwrap();
+            assert!(access.load && !access.store && !access.user, "{inst}");
+            let loads = (0..stub.len()).filter(|&i| stub.goes_through(i));
+            let loads: Vec<Inst> = loads
+                .map(|i| decode(stub.word(i, &PLACE).unwrap()))
+                .collect();
+            let [load] = loads[..] else {
+                panic!("{inst}: {:?}", text(&stub))
+            };
+            let what = load.access().unwrap();
+            assert_eq!(
+                (what.bytes, what.load),
+                (access.bytes, true),
+                "{inst}: {load}"
+            );
+            assert_eq!(load.defs().v, inst.defs().v, "{inst}: {load}");
+            // Its registers are those that the guest's load writes.
+            let bases = load.uses().x & !inst.uses().x;
+            assert_eq!(
+                load.defs().x & !bases,
+                inst.defs().x & !bases,
+                "{inst}: {load}"
+            );
+        }
+    }
+    assert!(found.len() > 50, "{} encodings: {found:?}", found.len());
+    let without = Guest {
+        has_other_view: false,
+        ..PROGRAM
+    };
+    assert!(load_through(0xf840_85e4, &without, PLACE.of).is_none());
+    // ldr x4, [sp, #8]; ldr x1, [x1], #8; str x4, [x15]; ldaddal; ldxr; ld1 with a register added
+    for word in [
+        0xf940_07e4,
+        0xf840_8421,
+        0xf900_01e4,
+        0xf8e2_0023,
+        0xc85f_7c20,
+        0x4cc2_7020,
+    ] {
+        assert!(
+            load_through(word, &PROGRAM, PLACE.of).is_none(),
+            "{word:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_goes_through_the_other_view_with_registers_borrowed_once() {
+    // ldrb w2, [x0], #1; ldr w4, [x12, x2, lsl #2]; sdot v0.4s, v1.16b, v2.16b; cbnz w4, -3
+    let page = [0x3840_1402, 0xb862_7984, 0x4e82_9420, 0x35ff_ffa4];
+    let stub = loop_around(&page, 2, &PROGRAM, |n| n < 2).unwrap().stub;
+    let text: Vec<String> = (0..stub.len())
+        .map(|i| decode(stub.word(i, &PLACE).unwrap()).to_string())
+        .collect();
+    assert_eq!(
+        text.iter().filter(|text| text.contains("TPIDR")).count(),
+        2,
+        "{text:?}"
+    );
+    let behind = |i: &usize| {
+        matches!(stub.leave(*i, |_| 0), Some(Way::Back(restore, of))
+            if restore.turned() == Some(Reg(12)) && of == 2 && restore.first() == Some(Reg(16)))
+    };
+    assert_eq!((0..stub.len()).filter(behind).count(), 1, "{text:?}");
 }

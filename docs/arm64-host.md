@@ -42,7 +42,7 @@ Cycles on a Cortex-A72 at 1.8 GHz, the loop taken off, 2026-12-26. The first tab
 | The same, and TPIDR_EL0 restored for the guest | 41 |
 | `LDAR`; `LDR` and `DMB ISHLD` | 5; 3 |
 | A register to TPIDR_EL0 and back | 12 |
-| Load through the other view, in a stub (section 3) | 12 |
+| Load through the other view, in a stub (section 3): with a constant, a table of jumps, a literal; by a borrowed register | 0 to 1; 6 |
 | Read or write of FPSR | 30 for both |
 | SIGILL and return | 6460 |
 
@@ -75,9 +75,20 @@ Cycles on a Cortex-A72 at 1.8 GHz, the loop taken off, 2026-12-26. The first tab
 | tcc | 1.95 | 2.22 | 2.20 | 88 % |
 | Mean | | 93 % | 93 % | |
 
-So signed code costs nothing beside plain code in the same machine. The 7 % are the machine's: page faults, whose two exceptions and `TLBI` are a trap each. By clang with every pointer signed as arm64e does it
-(`aarch64-linux-pauthtest`, `apple-m1`, calls, returns and tables of functions), against clang's code for `cortex-a72` in the ordinary machine: lua 5.0 to 3.95 s (79 %), sqlite 5.86 to 5.37 (91 %), tcc
-2.36 to 2.04 (86 %). Much of that is the code's own, which has more instructions for each branch through a pointer.
+So signed code costs nothing beside plain code in the same machine. The 7 % are the machine's: page faults, whose two exceptions and `TLBI` are a trap each.
+
+**Every pointer signed**, as arm64e does it, costs next to nothing either. Programs built by clang 23 for `cortex-a72`, *plain* for `aarch64-linux-musl` and *signed* for `aarch64-linux-pauthtest`, with calls, returns and tables of
+functions signed; the same machines, day and CPU, the best of four. *Without us* is the signed program in the ordinary machine, with each signed instruction replaced in its file by the one that the monitor puts there.
+
+| | Plain, ordinary | Signed, without us | Plain, monitor | Signed, monitor |
+|---|---|---|---|---|
+| lua | 3.96 | 3.98 | 4.88 | 4.86 |
+| sqlite | 5.34 | 5.39 | 5.76 | 5.83 |
+| tcc | 2.05 | 2.11 | 2.30 | 2.32 |
+| Mean | | 98.6 % | 87.5 % | 87.0 % |
+
+So 1.4 % are the instructions that signing adds, and 0.6 % ours. The other 12 % any program pays that asks for new memory as often: this lua, with musl's allocator, takes about 60 000 new pages, and each costs
+two faults of the system's, two of ours to map what it did, and a `TLBI`, 15 µs together.
 
 ## 2. Stubs
 
@@ -140,12 +151,12 @@ given up. Any other `XPAC` is done exactly, tags included.
 
 ## 3. Pages
 
-**Two views**, of which the monitor has only the first so far, and does each load from a copied page by hand. The guest's addresses have 47 bits in each half and the CPU's 48, so everything the guest has mapped can be reached a second time, with bit 47 inverted.
+**Two views.** The guest's addresses have 47 bits in each half and the CPU's 48, so everything the guest has mapped can be reached a second time, with bit 47 inverted.
 
 | View | A page that has a copy | Any other page |
 |---|---|---|
 | The guest's address | The copy: EL0 may run it, nothing else | The page itself, with the guest's rights. It can be run only once it was looked at |
-| Bit 47 inverted, only once a stub asks for it | The page itself, with the guest's rights, not executable | The same, as an instruction that once read a copy reads other pages too |
+| Bit 47 inverted, only once a stub asks for it | The page itself, to be read, if the guest may | The same, as an instruction that once read a copy reads other pages too |
 
 - **A page runs itself at first**, 4 KiB at a time, after a walk that finds execute permission, if the CPU does each of its words as the guest's would, or traps by itself (section 4). Its constants are then read
   where they are, and the trapping words done by hand.
@@ -157,15 +168,35 @@ given up. Any other `XPAC` is done exactly, tags included.
   - After a write by another vCPU, that vCPU's `IC` is for all: the page goes out of every vCPU's tables before the instruction is done.
 
   The bare program `recode` tests it, with words that need a copy written over those that don't while three vCPUs run them.
-- **A load or store that hits a copy faults.** The monitor does it by hand once, and makes that instruction a stub that uses the other view: 12 cycles instead of about 500. Jump tables and constants
-  between functions are reached this way. What it reads is always the guest's own bytes.
-- **This is the price of being exact**: nothing for code that reads no code pages; 12 cycles for each load by an instruction that has done so. The cheaper way, copies that can be read, would save those 12
-  and give wrong bytes wherever a constant looks like an instruction that is replaced.
+- **A load or store that hits a copy faults.** The monitor does it by hand, in about 1 µs. After 16 such on a page, that page gets a new copy in which its loads that have hit a copy go through the other view, by a stub each
+  (`inplace::load_through`). What they read is always the guest's own bytes. Jump tables and constants between functions are reached this way. A store is done by hand each time.
+- **Such a stub borrows no register**, as to give one back takes longer than all the rest:
+
+  | Load | Stub |
+  |---|---|
+  | At a register and a constant | The base register's bit inverted, the load itself, the bit inverted again |
+  | At the sum of two registers | The same, after a look whether the sum has the bit from the base: the sum goes into the register that is loaded, whose old value waits in TPIDR_EL0. If not, it is done by hand |
+  | The same, where the register that is loaded is one of the two, as with tables of jumps | The sum with its bit inverted goes there, and the load is at that |
+  | A literal | The same with the literal's address |
+  | Vector registers at a sum, and any of these in the stub of a loop | One register is borrowed |
+
+  Loads based on SP, those that add a register to their base, exclusive ones and atomics have no such stub.
+- **A small loop with such a load is done whole**, as one that borrows registers is (section 2): the branches to the stub and back cost more than the stub. That is for programs alone.
+- **The ends of the halves.** A base register may be on the other side of address 0, or of an end, than what the load reads. With its bit inverted it then leads into 64 KiB at an end of another half. So the monitor
+  maps those in neither view, for data: what is there is done by hand.
+- **What it costs.** `signed` of `crates/bare` has two loops that read constants from the page of signed code they are in, 2026-12-26, a Cortex-A72 at 1.8 GHz, `dist`, ns for each constant, with
+  `ROOTSTOCK_ONLY=signed` and its test in `monitor-arm64`:
+
+  | | By hand | Through the other view | At EL1, where no loop is whole | The same loop in a page that runs itself |
+  |---|---|---|---|---|
+  | A checksum by a table | 991 | 4.5 | 6.1 | 4.9 |
+  | A hash's rounds | 979 | 3.9 | 5.9 | 3.9 |
+- **Where the guest's addresses have 48 bits** in either half there is no other view, and such loads are done by hand. macOS has 47.
 - **Changed code is seen by `ic`**, as in rule 8: `IC IVAU` traps, and the copies of that frame go, once they are out of every vCPU's tables.
 - **Copies are all vCPUs'**, and the page tables each vCPU's own. A vCPU looks into the guest's tables, and maps or does what it found, with its own tables locked; a `TLBI` for others goes through all of theirs. So
   nothing that was found before a `TLBI` is used behind it.
-- **A known difference from an ARM CPU.** A guest that uses an address with bit 47 inverted should get a translation fault. Where the other view of a page is mapped it reaches that page, with the rights it
-  has there anyway. The other view of a page is made only when a stub asks for it, and only instructions that have hit a copy get such a stub, so nearly all such addresses fault as they should.
+- **A known difference from an ARM CPU.** A guest that uses one of its addresses with bit 47 inverted should get a translation fault. Where the other view of that page is mapped it can read it, if it may anyway, and
+  a load that has such a stub reads the page itself. The other view of a page is made only when a stub asks for it, and only instructions that have hit a copy get such a stub, so nearly all such addresses fault as they should.
 - A copy belongs to a frame, an address and a level, as its branches to stubs are relative.
 
 **Levels.** The guest's EL0 and EL1 have a set of tables each per address space, since the CPU sees both as EL0: a program's has only what programs may touch. A switch writes TTBR0 and TTBR1.
@@ -240,6 +271,6 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 
 - The start of a Linux with 4 KiB pages takes 0.154 s to its first program, 1.53 times as long as the 0.101 s of an ordinary virtual machine. The mark was 1.3, and is missed. About 45 ms are the monitor's own part, 26
   of them the first run of about 1400 pages of code: 14 µs for one that runs itself, most of it for memory that nobody has touched before, and 30 to 60 for a copy. Many small steps would be needed for the rest.
-- The second view of section 3, for programs with constants among code that needs a copy.
+- A kernel's loops that read constants from pages of its code take 1.25 to 1.5 times as long as elsewhere, as they are not done whole.
 - Whether `LDP` and `Q` loads are ever torn on the CPUs we meet. A litmus test tells, but no manual promises it.
 - macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.

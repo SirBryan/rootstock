@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
-use inplace::{Fate, Guest, LOOP_WORDS, Place, Stub, vet};
+use inplace::{Fate, Guest, LOOP_WORDS, OTHER, Place, Stub, load_through, vet};
 use mmu::{Reason, Regime};
 
 use crate::copies::{TRAP, Words};
@@ -67,6 +67,8 @@ struct Entry {
 /// What a stub was made of, to make it again when a vCPU has stopped in it.
 pub(crate) enum Made {
     One(u32, Guest),
+    /// A load through the other view.
+    Through(u32, Guest),
     Loop(Box<Stub<LOOP_WORDS>>),
 }
 
@@ -212,7 +214,9 @@ pub(crate) fn near(regime: &Regime, owner: Owner, page: u64) -> Option<u64> {
     let usable = |&at: &u64| {
         // The CPU has 48 bits of each half, and one slot is the monitor's.
         let extended = (at << 16) as i64 >> 16 == at as i64;
-        extended && at >> 63 == page >> 63 && at != 0 && at >> 39 & 511 != SLOT as u64
+        // Where only 47 are the system's, the other view is behind the end.
+        let same_half = (at ^ page) & (1 << 63 | OTHER) == 0;
+        extended && same_half && at != 0 && at >> 39 & 511 != SLOT as u64
     };
     let mut candidates: Vec<u64> = candidates.filter(usable).collect();
     // One that somebody else's stubs are in already, then one far from the code, whose end is likelier to grow.
@@ -484,6 +488,7 @@ pub(crate) fn stub_at(owner: Owner, pc: u64) -> Option<Inside> {
     let entry = region.entries[..after].last()?;
     let stub = match &entry.made {
         Made::Loop(stub) => stub.clone(),
+        Made::Through(word, guest) => Box::new(load_through(*word, guest, entry.pc)?.widened()?),
         Made::One(word, guest) => match vet(*word, guest) {
             Fate::Stub(stub) => Box::new(stub.widened()?),
             _ => return None,

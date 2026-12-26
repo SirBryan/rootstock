@@ -445,6 +445,14 @@ impl Vm {
         self.parts.push((range, from));
     }
 
+    /// Lets the guest read what it was given at `range` once more, with this bit of its addresses set.
+    pub(crate) fn give_again(&mut self, range: std::ops::Range<u64>, bit: u64) {
+        for va in range.step_by(PAGE) {
+            let from = self.place(va, PAGE) as u64 - self.host(0) as u64;
+            self.map(va | bit, MEMORY + from, EL0 | READ_ONLY | NOT_EL0 | NOT_EL1);
+        }
+    }
+
     /// The place in this process of what the guest has at `va`, as long as `len` bytes are in one part.
     pub(crate) fn place(&self, va: u64, len: usize) -> *mut u8 {
         let (range, from) = self

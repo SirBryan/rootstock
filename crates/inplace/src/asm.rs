@@ -42,7 +42,12 @@ pub(crate) const fn tbnz_high(rt: Reg, bit: u32, words: i32) -> u32 {
     0xb700_0000 | (bit & 31) << 19 | (words as u32 & 0x3fff) << 5 | r(rt)
 }
 
-/// The same for a bit below 32.
+/// `TBZ` of such a bit.
+pub(crate) const fn tbz_high(rt: Reg, bit: u32, words: i32) -> u32 {
+    tbnz_high(rt, bit, words) & !(1 << 24)
+}
+
+/// The same as [`tbnz_high`] for a bit below 32.
 pub(crate) const fn tbnz_low(rt: Reg, bit: u32, words: i32) -> u32 {
     0x3700_0000 | (bit & 31) << 19 | (words as u32 & 0x3fff) << 5 | r(rt)
 }
@@ -176,6 +181,34 @@ pub(crate) const fn orr_47_to_54(rd: Reg, rn: Reg) -> u32 {
 /// `EOR` with bit 29, the carry in NZCV.
 pub(crate) const fn eor_carry(rd: Reg, rn: Reg) -> u32 {
     0xd240_0000 | 35 << 16 | r(rn) << 5 | r(rd)
+}
+
+/// `EOR` with the bit of the other view.
+pub(crate) const fn eor_other(rd: Reg, rn: Reg) -> u32 {
+    0xd240_0000 | (64 - crate::OTHER.ilog2()) << 16 | r(rn) << 5 | r(rd)
+}
+
+/// `ADD` that gives the address of `word`, a load at the sum of two registers, `shift` places apart.
+pub(crate) const fn add_as(rd: Reg, word: u32, shift: u8) -> u32 {
+    const OPERANDS: u32 = 0x1f << 16 | 7 << 13 | 0x1f << 5;
+    0x8b20_0000 | word & OPERANDS | (shift as u32) << 10 | r(rd)
+}
+/// The same load at `rn` alone.
+pub(crate) const fn load_at(word: u32, rn: Reg) -> u32 {
+    const KEPT: u32 = 0xffc0_001f;
+    word & KEPT | 1 << 24 | r(rn) << 5
+}
+/// For `word`, a load at a distance from itself, the same at `rn`.
+pub(crate) const fn literal_at(word: u32, rn: Reg) -> u32 {
+    let base = match (word >> 26 & 1, word >> 30) {
+        (0, 0) => 0xb940_0000,
+        (0, 1) => 0xf940_0000,
+        (0, _) => 0xb980_0000,
+        (_, 0) => 0xbd40_0000,
+        (_, 1) => 0xfd40_0000,
+        _ => 0x3dc0_0000,
+    };
+    base | r(rn) << 5 | word & 0x1f
 }
 
 pub(crate) const fn load_exclusive(size: Size, acquire: bool, rt: Reg, rn: Reg) -> u32 {

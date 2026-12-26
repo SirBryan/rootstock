@@ -10,8 +10,8 @@ use std::os::unix::fs::FileExt;
 use a64::{Inst, decode};
 use a64_tests::State;
 use inplace::{
-    Fate, Guest as Kind, LOOP_WORDS, Place, Restore, Stub, Tags, Thread, Way, is_check,
-    loop_around, save, silent, vet,
+    Fate, Guest as Kind, LOOP_WORDS, OTHER, Place, Restore, Stub, Tags, Thread, Way, is_check,
+    load_through, loop_around, save, silent, vet,
 };
 
 use super::by_other_means::clears;
@@ -37,6 +37,7 @@ const KIND: Kind = Kind {
         high: false,
     },
     same_fpcr: false,
+    has_other_view: false,
     kernel: None,
 };
 
@@ -244,6 +245,28 @@ impl<C: Code> Patches<C> {
         Ok(Met::Replaced)
     }
 
+    /// Has every load at `range` that can have one get a stub that goes through the other view of what it reads.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn load_through(&mut self, range: Range<u64>) -> Result<(), Error> {
+        let kind = Kind {
+            has_other_view: true,
+            ..KIND
+        };
+        for pc in range.step_by(4) {
+            let word = self.word(pc);
+            let stub = load_through(word, &kind, pc).and_then(|stub| stub.widened());
+            if let Some(stub) = stub.map(Box::new)
+                && let Some((at, new)) = self.place(pc, &stub)?
+            {
+                let stub = Some((stub, at));
+                self.replace(pc, Patch { word, new, stub })?;
+            }
+        }
+        Ok(())
+    }
+
     fn replace(&mut self, pc: u64, patch: Patch) -> Result<(), Error> {
         self.code.write(pc, &[patch.new])?;
         if let Some((_, at)) = &patch.stub {
@@ -257,7 +280,8 @@ impl<C: Code> Patches<C> {
     /// word had before is not used any more.
     fn take_loop(&mut self, pc: u64) -> Result<(), Error> {
         let page = pc & !(PAGE as u64 - 1);
-        let Some(found) = loop_around(&self.page(page), (pc - page) as usize / 4, &KIND) else {
+        let Some(found) = loop_around(&self.page(page), (pc - page) as usize / 4, &KIND, |_| false)
+        else {
             return Ok(());
         };
         let first = page + 4 * found.words.start as u64;
@@ -408,18 +432,19 @@ impl<C: Code> Patches<C> {
     }
 
     /// Brings the guest out of a stub, if that is where it stopped, to the state before the word or
-    /// behind it.
+    /// behind it. Whether it was at a load [through the other view](Patches::load_through).
     ///
     /// # Errors
     /// What the system says.
     ///
     /// # Safety
     /// That of [`Run::run`].
-    pub(crate) unsafe fn leave(&mut self, cpu: &mut impl Run) -> Result<(), Error> {
+    pub(crate) unsafe fn leave(&mut self, cpu: &mut impl Run) -> Result<bool, Error> {
         let guest = cpu.guest();
         let Some((stub, mut index, of)) = self.stub_at(guest.state.pc) else {
-            return Ok(());
+            return Ok(false);
         };
+        let goes_through = stub.goes_through(index);
         if let Some(Way::Finish) = way(&stub, index, guest) {
             let place = Place {
                 at: self.area.start + PAGE as u64,
@@ -446,7 +471,7 @@ impl<C: Code> Patches<C> {
             self.restore(guest, &restore);
             guest.state.pc = of.wrapping_add_signed(4 * words);
         }
-        Ok(())
+        Ok(goes_through)
     }
 
     /// Gives the guest back what a stub had borrowed.
@@ -454,6 +479,9 @@ impl<C: Code> Patches<C> {
         let State { x, v, nzcv, .. } = &mut guest.state;
         if let Some(flags) = restore.flags() {
             *nzcv = x[usize::from(flags.0)] as u32;
+        }
+        if let Some(turned) = restore.turned() {
+            x[usize::from(turned.0)] ^= OTHER;
         }
         if let Some(first) = restore.first() {
             x[usize::from(first.0)] = guest.lent;

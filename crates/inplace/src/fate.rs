@@ -41,6 +41,9 @@ pub struct Guest {
     /// Whether the CPU's FPCR is the guest's, so that it can be read there. It is not once the guest has set a bit for
     /// half precision, which an ARMv8.0 CPU doesn't have.
     pub same_fpcr: bool,
+    /// Whether both halves of the addresses have at most 47 bits, so that a load can have a stub that
+    /// goes [through the other view](crate::OTHER).
+    pub has_other_view: bool,
     /// For code of EL1: what it has beyond a program.
     pub kernel: Option<Kernel>,
 }
