@@ -91,8 +91,11 @@ fetch https://www.python.org/ftp/python/3.12.8/Python-3.12.8.tar.xz \
 tar xf archive && cd Python-*
 ./configure --disable-shared --disable-test-modules --without-ensurepip LDFLAGS=-static \
   LINKFORSHARED=" " MODULE_BUILDTYPE=static py_cv_module__ctypes=n/a > log 2>&1
-make -j"$(nproc)" LDFLAGS=-static LINKFORSHARED=" " python >> log 2>&1
+make -j"$(nproc)" LDFLAGS=-static LINKFORSHARED=" " python pybuilddir.txt >> log 2>&1
 cp python $bin
+# How it was built, which its own tests ask for.
+mkdir -p /made/python/lib/python3.12
+cp "$(cat pybuilddir.txt)"/_sysconfigdata_*.py /made/python/lib/python3.12
 cd Lib && python3 - << 'PYTHON'
 import os, zipfile
 

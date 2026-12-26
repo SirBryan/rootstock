@@ -30,8 +30,12 @@ cargo xtask programs make DIR
 cargo xtask programs run DIR [NAME...]
 ```
 
-`cargo xtask programs speed DIR` compares the time of nine loads with that of the same programs made for x86-64, and
-with `--hot NAME` it says where the time of one goes.
+`run` takes less than a minute and fails if one program ends or writes anything other than there: run it before a change to
+the translator lands. SQLite's larger fuzz files, `fuzzcheck-1` and so on, run only if they are named.
+
+`cargo xtask programs speed DIR` compares the time of ten loads with that of the same programs made for x86-64, and
+their output too. `--hot NAME` says where the time of one goes, and `--cost [NAME...]` which kinds of ARM instructions cost
+most, as `cargo xtask speed --cost` does for its programs.
 
 What a unit costs from the file, and what to translate it:
 

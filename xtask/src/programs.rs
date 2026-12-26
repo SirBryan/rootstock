@@ -130,6 +130,47 @@ const PROGRAMS: &[(&str, &[&str])] = &[
         &["fuzzcheck", "--limit-mem", "40M", "fuzz/fuzzdata8.db"],
     ),
     ("python", &["python", "src/script.py"]),
+    ("python-tests", PYTHON_TESTS),
+];
+
+/// Those that take longer than all the others together: they run only if they are asked for by name.
+const LONG: &[&str] = &[
+    "fuzzcheck-1",
+    "fuzzcheck-2",
+    "fuzzcheck-3",
+    "fuzzcheck-5",
+    "fuzzcheck-6",
+    "fuzzcheck-7",
+    "fuzzcheck-8",
+];
+
+/// Python's own tests, of those that need no other process and no thread.
+const PYTHON_TESTS: &[&str] = &[
+    "python",
+    "-m",
+    "unittest",
+    "test.test_binascii",
+    "test.test_bisect",
+    "test.test_class",
+    "test.test_collections",
+    "test.test_complex",
+    "test.test_deque",
+    "test.test_dict",
+    "test.test_generators",
+    "test.test_grammar",
+    "test.test_heapq",
+    "test.test_list",
+    "test.test_long",
+    "test.test_memoryview",
+    "test.test_pow",
+    "test.test_range",
+    "test.test_slice",
+    "test.test_string",
+    "test.test_strtod",
+    "test.test_syntax",
+    "test.test_textwrap",
+    "test.test_tuple",
+    "test.test_zlib",
 ];
 
 const AWK: &str = r#"BEGIN {
@@ -231,8 +272,18 @@ fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
     fs::create_dir_all(&made)?;
     let mut right = true;
     let mut out = io::stdout().lock();
+    for name in wanted {
+        if !PROGRAMS.iter().any(|(other, _)| other == name) {
+            writeln!(out, "{name}: no such program")?;
+            right = false;
+        }
+    }
     for (name, arguments) in PROGRAMS {
-        if !wanted.is_empty() && !wanted.contains(name) {
+        let runs = match wanted {
+            [] => !LONG.contains(name),
+            _ => wanted.contains(name),
+        };
+        if !runs {
             continue;
         }
         let expected = directory.join("expected").join(name);
