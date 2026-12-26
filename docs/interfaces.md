@@ -358,8 +358,7 @@ multiple of 4096:
 ## 8. Monitor, VM and QEMU (`mmu`, `gic`, `abi`)
 
 **Rings and permissions.** EL0 is ring 3, EL1 is ring 0, in one set of x86 tables per address space, both halves in it. ARM's four access forms are x86's U and W bits exactly.
-Execute permission is checked when code is looked up: guest pages are never executable in the x86 tables. `LDTR`/`STTR` check that the address is in the low half,
-then open AC for the one access.
+Execute permission is checked when code is looked up: guest pages are never executable in the x86 tables.
 
 With the ARM MMU on, **a page of the low half with AP[1] = 0** (the kernel's own, or execute-only for programs) **is never put into the x86 tables**: ring 0 with AC set would
 reach it, and so a kernel copy from user memory could read what the program itself may not. An EL1 access to one faults, and the monitor does it through its own walk and counts it in the log.
@@ -368,7 +367,10 @@ reach it, and so a kernel copy from user memory could read what the program itse
 - `Private.pan` is the truth and AC follows it. Every entry into EL1 code (from a stub, after a fault, after an interrupt) sets AC from that field, never from a saved EFLAGS.
 - An exception to EL1 saves the field into SPSR, then sets it and clears AC when SCTLR_EL1.SPAN is 0. ERET sets both from SPSR.
 - `MSR PAN` is an inline `stac` or `clac` and one store to the field.
-- `LDTR`/`STTR` put AC back as the field says. The test keeps the ARM flags that may be in EFLAGS: load the field into `rcx`, then `jrcxz`.
+- **`LDTR` and `STTR` at EL1 have EL0's rights without a walk**: a page of the low half that is in the x86 tables is one that EL0 may read, and AP[2] forbids a write to both levels or to none. So a unit
+  tests that the address is in the low half, does `stac` and the access, then loads the field into `rcx` and does `clac` unless it is 0 (`jrcxz`). That is 6 host instructions beside the access and
+  what computes the address. An address in the high half goes to `Mem(0)`, by hand and with the rights of the instruction at `pc`.
+- A fault of the access leaves AC as the field says, so the runtime goes on at the start of the row, unless the row's `commit` is past.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
 
