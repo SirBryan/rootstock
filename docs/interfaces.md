@@ -46,7 +46,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | the other 13 `xmm` (29 with AVX-512) | ARM V registers, as the `Plan` says |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
 | `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 (section 8) |
-| `MXCSR` | Follows FPCR; set by the FPCR write, all exceptions masked |
+| `MXCSR` | Follows FPCR; set by the FPCR write. Its flags are part of FPSR. Exceptions are masked, but for those after which x86's answer is not ARM's (section 6) |
 
 ```rust
 /// One vCPU: three parts at fixed distances, so `rbp` reaches all of them in ring 0. The vCPUs lie one after the other in guest-physical memory.
@@ -106,7 +106,7 @@ moves each vCPU's as it is scheduled, the vCPUs drift apart by microseconds, and
 pub enum FlagsAt { Saved, Borrow, Carry, Logic, FpCompare { swapped: bool }, SavedAnd(HostFlags) }
 ```
 `Borrow`: in EFLAGS as x86's `cmp` leaves them (CF is the inverse of C). `Carry`: as `add` leaves them. `Logic`: C and V are 0. `state` has
-`fn to_arm(at: FlagsAt, saved: u32, eflags: u64) -> u32` and `fn from_arm(nzcv: u32) -> u32`, and nobody else interprets the saved form.
+`fn to_arm(at: FlagsAt, saved: u32, eflags: u64) -> u32`, its inverse `to_eflags`, and `fn from_arm(nzcv: u32) -> u32`, and nobody else interprets the saved form.
 
 ## 4. Decoder (`a64`) and instruction tests (`a64-tests`)
 
@@ -196,7 +196,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
-| `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024 |
+| `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does |
 | `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write`. `n` is below 1024 |
 
 ## 6. What a host gives (`Host`)
@@ -208,7 +208,7 @@ something, with `pc` at the instruction in question.
 pub enum Next { Resume, Goto(u64), Leave }   // Resume: after the instruction, or for a fault the same again; Goto: at this ARM address, in the new context
 /// The CPU's registers, raw, as a host's assembly saves and loads them. What they mean is the runtime's to say.
 #[repr(C, align(64))] pub struct Frame { pub v: [[u64; 2]; 32], pub gpr: [u64; 16], pub rip: u64, pub eflags: u64, pub mxcsr: u64 }
-pub enum Left { Stub(Stub), Fault(Option<Access>), Interrupted }                       // why translated code stopped; None: the CPU told no address
+pub enum Left { Stub(Stub), Fault(Option<Access>), Float, Interrupted }                // why translated code stopped; None: the CPU told no address
 pub struct Access { pub va: u64, pub write: bool }                                      // the first address that failed
 pub trait Host {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;             // loads the frame, runs, saves it again
@@ -244,6 +244,13 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **A fault without an address.** x86 tells none (#GP) for an address that is not canonical, and for one that is not aligned for `cmpxchg16b` or `vmovdqa`. ARM needs it for FAR_EL1, so the
   runtime asks the translator what the ARM word accesses with the registers from before it (`Translate::reach`). If part of that is not canonical, it is a `data_fault` at the first such address;
   if not, it is `Exception::Unaligned`. So a unit uses an instruction that needs alignment only where ARM does too, or behind a test.
+- **Floating-point exceptions (#XM) are how x86 says that ARM's answer is another one.** MXCSR leaves unmasked what leads there: an invalid operation, as the NaN it makes differs in sign and the
+  one it takes over may be the other operand's; and with FPCR.FZ set also denormal operands, underflow and a division by zero, so x86's own modes for denormal numbers stay off. The CPU does
+  not do such an instruction, and the host says `Left::Float` with `rip` at it. The runtime then has `Translate::operate(0, ...)` do the ARM instruction of that row, forgets MXCSR's flags for
+  what is not masked, and goes on at the next row, with the flags where that one expects them. So ordinary numbers cost no check, and EFLAGS stay.
+  **What this asks of a host**: CR4.OSXMMEXCPT set, or `SIGFPE` taken; nothing else, as the frame has `mxcsr`. Ring 0 code raises #XM as well as ring 3's.
+  **What it asks of a unit**: an instruction that may raise one is not in code that lies apart from its row, and comes before any change of an ARM register.
+  `Runtime::float_traps` counts them. A program that raises them in a hot loop would need units that mask invalid operations and test each result.
 - The first form leaves translated code for each stub, saving every register. Shorter ways for the frequent ones come once they are measured.
 
 ## 7. Code cache (`cache`)
@@ -256,6 +263,8 @@ impl Cache {
     pub fn place(&self, k: Key, since: Moment, words: &[u32], u: &Unit, at: &dyn Addresses) -> Result<UnitId, PlaceError>;
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for
+    pub fn origin(&self, host: u64) -> Option<Origin>;                       // the row at a host address, and all of the ARM state's places there
+    pub fn behind(&self, o: &Origin) -> Option<Origin>;                      // the next row, where an instruction's code ends
     pub fn enter(&self, t: Table, pc: u64, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
     pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes changed: IC
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from

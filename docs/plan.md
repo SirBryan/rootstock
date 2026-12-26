@@ -131,7 +131,19 @@ a line there.
 
 **The order matters:** 1 and 2 decide whether we go on, and both are answered by the prototype within M1. 3 to 5 decide how long it takes.
 
-## 6. Beside the plan
+## 6. Known differences from an ARM CPU
+
+Accepted for now. All are bits of FPSR, which hardly any program reads, and none is a wrong number.
+
+| What | When | What a check would cost |
+|---|---|---|
+| Underflow (UFC) is not told of | A product, a multiply-add or a conversion to a narrower format is rounded up to exactly the least normal number. ARM looks before rounding, x86 after | In independent chains on Zen 4, 0.04 ns on 0.21 for a multiply-add and 0.07 ns on 0.20 for a multiplication with an addition; on a 13th-generation Intel Core 0.33 on 0.50 and 0.27 on 0.39. EFLAGS are overwritten |
+| Inexact (IXC) is told of too often | FPCR.FZ is set and a result is flushed to zero. x86 sets its flag before it traps | MXCSR saved before every operation |
+| Input Denormal (IDC) is not told of | FPCR.FZ is set and a denormal operand meets a quiet NaN | A comparison of each operand with itself |
+
+FPCR's bits that trap exceptions read as zero, as the architecture allows, though Apple's CPUs have them. FEAT_AFP is not offered.
+
+## 7. Beside the plan
 
 - **QEMU's translator gets its cheap repairs now** (16 KiB page entries, no SVE, a cheap signature). They help users before M6, and it is the referee for this one.
 - **The research report's options E, F and G** build on M6. F's first step, macOS 27's x86-64 kernel in one of our VMs, needs none of this and can be tried any time.

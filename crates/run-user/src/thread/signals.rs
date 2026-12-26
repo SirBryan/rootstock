@@ -7,7 +7,7 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, compiler_fence};
 
-use libc::{SIGBUS, SIGSEGV, SIGTRAP, c_int, c_void, siginfo_t};
+use libc::{SIGBUS, SIGFPE, SIGSEGV, SIGTRAP, c_int, c_void, siginfo_t};
 use runtime::Left;
 
 use super::context::Context;
@@ -17,7 +17,7 @@ use crate::memory::{Error, Mapping};
 
 /// Sent to a thread to interrupt it. Its usual effect is none, so one that comes late harms nobody.
 const INTERRUPT: c_int = libc::SIGURG;
-const SIGNALS: [c_int; 4] = [SIGSEGV, SIGBUS, SIGTRAP, INTERRUPT];
+const SIGNALS: [c_int; 5] = [SIGSEGV, SIGBUS, SIGTRAP, SIGFPE, INTERRUPT];
 
 /// EFLAGS' resume flag.
 const RESUME_FLAG: u64 = 1 << 16;
@@ -195,6 +195,7 @@ unsafe extern "C" fn handle(signal: c_int, _: *mut siginfo_t, context: *mut c_vo
                 None => inside.leave(&mut cpu, Left::Fault(access)),
             }
         }
+        SIGFPE if in_unit && cpu.is_float() => inside.leave(&mut cpu, Left::Float),
         _ => as_before(signal),
     }
 }

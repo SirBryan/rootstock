@@ -81,22 +81,39 @@ impl Side {
 
     /// The row that holds the host offset `host`: what [`unit::locate`] finds in the rows.
     pub(crate) fn locate(&self, host: u32) -> Option<Row> {
-        let block = self
-            .blocks
+        self.run(self.block(host)?)
+            .take_while(|row| row.host <= host)
+            .last()
+    }
+
+    /// The first row that starts behind `host`.
+    pub(crate) fn behind(&self, host: u32) -> Option<Row> {
+        let block = self.block(host);
+        block
+            .and_then(|block| self.run(block).find(|row| row.host > host))
+            .or_else(|| self.run(block.map_or(0, |block| block + 1)).next())
+    }
+
+    /// The last block that starts no later.
+    fn block(&self, host: u32) -> Option<usize> {
+        self.blocks
             .partition_point(|block| block.host <= host)
-            .checked_sub(1)?;
-        let Block {
-            host: mut at_host,
-            mut word,
-            at,
-        } = self.blocks[block];
+            .checked_sub(1)
+    }
+
+    /// The rows of a block; none if there is no such block.
+    fn run(&self, block: usize) -> impl Iterator<Item = Row> {
+        let start = self.blocks.get(block);
         let end = self
             .blocks
             .get(block + 1)
             .map_or(self.bytes.len(), |next| next.at as usize);
-        let mut bytes = &self.bytes[at as usize..end];
-        let mut found = None;
-        while let [step, kind, rest @ ..] = bytes {
+        let mut bytes = start.map_or(&[][..], |start| &self.bytes[start.at as usize..end]);
+        let (mut host, mut word) = start.map_or((0, 0), |start| (start.host, start.word));
+        core::iter::from_fn(move || {
+            let [step, kind, rest @ ..] = bytes else {
+                return None;
+            };
             let row = if *kind == WHOLE {
                 let (index, rest) = rest.split_first_chunk()?;
                 bytes = rest;
@@ -105,9 +122,8 @@ impl Side {
                 let (&commit, rest) = rest.split_first()?;
                 bytes = rest;
                 let (len, flags, map) = self.kinds[usize::from(*kind)];
-                let host = at_host + u32::from(*step);
                 Row {
-                    host,
+                    host: host + u32::from(*step),
                     word,
                     len,
                     flags,
@@ -115,13 +131,9 @@ impl Side {
                     commit: commit.into(),
                 }
             };
-            if row.host > host {
-                break;
-            }
-            (at_host, word) = (row.host, row.word.wrapping_add(row.len.into()));
-            found = Some(row);
-        }
-        found
+            (host, word) = (row.host, row.word.wrapping_add(row.len.into()));
+            Some(row)
+        })
     }
 }
 
@@ -195,6 +207,24 @@ mod tests {
                     "{host} of {count}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_row_behind_is_the_next_one() {
+        for (count, odd) in [(0, 0), (1, 0), (64, 0), (65, 9), (3000, 20)] {
+            let rows = rows(count, odd);
+            let side = Side::new(&rows);
+            let mut host = None;
+            for &row in &rows {
+                let before = host.replace(row.host);
+                let found = before.map_or_else(
+                    || (row.host > 0).then(|| side.behind(0)).flatten(),
+                    |before| side.behind(before),
+                );
+                assert!(found == Some(row) || before.is_none() && row.host == 0);
+            }
+            assert_eq!(side.behind(host.unwrap_or(u32::MAX)), None);
         }
     }
 

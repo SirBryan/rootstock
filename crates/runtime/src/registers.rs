@@ -1,6 +1,6 @@
 //! The ARM CPU's state between its place in memory and the host's registers.
 
-use state::{Cpu, Flags, Plan, to_arm};
+use state::{ARITHMETIC, Cpu, Flags, Plan, to_arm, to_eflags};
 use unit::{FlagsAt, Home, RegisterMap};
 
 use crate::Frame;
@@ -20,7 +20,8 @@ pub(crate) fn store(cpu: &mut Cpu, frame: &mut Frame, map: &RegisterMap, flags: 
     if flags != FlagsAt::Saved {
         cpu.flags = Flags::from_arm(to_arm(flags, cpu.flags, frame.eflags));
     }
-    cpu.fpsr |= fpsr(frame.mxcsr);
+    // One that is not masked did not happen to an instruction that was done.
+    cpu.fpsr |= fpsr(frame.mxcsr & frame.mxcsr >> MXCSR_MASKS);
     frame.mxcsr &= !MXCSR_FLAGS;
 }
 
@@ -39,6 +40,16 @@ pub(crate) fn load(frame: &mut Frame, cpu: &mut Cpu, map: &RegisterMap) {
     frame.mxcsr = mxcsr(cpu.fpcr);
 }
 
+/// EFLAGS from the ARM CPU's flags, as a row with `flags` expects them. False: that can't be told.
+pub(crate) fn load_flags(frame: &mut Frame, cpu: &Cpu, flags: FlagsAt) -> bool {
+    if matches!(flags, FlagsAt::SavedAnd(_)) {
+        return false;
+    }
+    let nzcv = to_arm(FlagsAt::Saved, cpu.flags, 0);
+    frame.eflags = frame.eflags & !ARITHMETIC | to_eflags(flags, nzcv);
+    true
+}
+
 /// The frame a unit is entered with.
 pub(crate) fn enter(frame: &mut Frame, cpu: &mut Cpu, plan: &Plan, host: u64) {
     load(frame, cpu, &plan.map);
@@ -53,8 +64,17 @@ fn general(cpu: &mut Cpu, at: usize) -> &mut u64 {
 
 /// The exceptions that happened.
 const MXCSR_FLAGS: u64 = 0x3f;
+/// How far above them the bits are that mask them.
+const MXCSR_MASKS: u32 = 7;
 
-/// MXCSR for an FPCR: its rounding and flushing, all exceptions masked and none noted.
+/// MXCSR for an FPCR: its rounding, no exception noted, and all masked but those after which x86's
+/// answer is not ARM's. These lead to [`crate::Left::Float`].
+///
+/// An invalid operation gives another NaN than ARM's. With FPCR.FZ set, ARM takes denormal operands
+/// and results for zero, as x86's own modes for that do; but they round a result before they look
+/// whether it is denormal, and tell of all this otherwise in their flags. So those modes stay off, and
+/// what they are for is trapped. That includes a division by zero, which x86 finds before the denormal
+/// number that is divided.
 fn mxcsr(fpcr: u32) -> u64 {
     let rounding = match fpcr >> 22 & 3 {
         0 => 0,
@@ -63,13 +83,13 @@ fn mxcsr(fpcr: u32) -> u64 {
         2 => 1,
         _ => 3,
     };
-    // Results and operands.
-    let flush = if fpcr & 1 << 24 != 0 {
-        1 << 15 | 1 << 6
+    // Invalid, denormal operand, division by zero, overflow, underflow, inexact.
+    let masked = if fpcr & 1 << 24 != 0 {
+        0b10_1000
     } else {
-        0
+        0b11_1110
     };
-    0x1f80 | rounding << 13 | flush
+    masked << MXCSR_MASKS | rounding << 13
 }
 
 /// FPSR's cumulative bits for the exceptions in MXCSR.
@@ -84,6 +104,7 @@ fn fpsr(mxcsr: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use state::Features;
+    use unit::HostFlags;
 
     use super::*;
 
@@ -115,12 +136,16 @@ mod tests {
     }
 
     #[test]
-    fn rounding_and_flushing_follow_fpcr() {
-        assert_eq!(mxcsr(0), 0x1f80);
+    fn rounding_and_what_is_masked_follow_fpcr() {
+        assert_eq!(mxcsr(0), 0x1f00, "invalid operations trap");
         assert_eq!(mxcsr(1 << 22) >> 13 & 3, 2, "towards plus infinity");
         assert_eq!(mxcsr(2 << 22) >> 13 & 3, 1, "towards minus infinity");
         assert_eq!(mxcsr(3 << 22) >> 13 & 3, 3, "towards zero");
-        assert_eq!(mxcsr(1 << 24), 0x1f80 | 0x8040);
+        assert_eq!(
+            mxcsr(1 << 24),
+            0x1400,
+            "all that denormal numbers can cause"
+        );
     }
 
     #[test]
@@ -142,6 +167,31 @@ mod tests {
         for (at, bit) in (0..).zip(bits) {
             assert_eq!(fpsr(0x1f80 | 1 << at), bit, "MXCSR's bit {at}");
         }
+    }
+
+    #[test]
+    fn an_exception_that_trapped_is_not_counted() {
+        let mut cpu = Cpu::RESET;
+        let plan = Plan::new(Features::default());
+        let mut frame = Frame::RESET;
+        frame.mxcsr = mxcsr(0) | 1 << 0 | 1 << 5;
+        store(&mut cpu, &mut frame, &plan.map, FlagsAt::Saved);
+        assert_eq!(cpu.fpsr, 1 << 4);
+    }
+
+    #[test]
+    fn flags_go_where_the_row_says() {
+        let mut frame = Frame::RESET;
+        frame.eflags |= 1 << 0 | 1 << 11;
+        let mut cpu = Cpu::RESET;
+        cpu.flags = Flags::from_arm(0b0110 << 28);
+        assert!(load_flags(&mut frame, &cpu, FlagsAt::Borrow));
+        assert_eq!(frame.eflags, Frame::RESET.eflags | 1 << 6);
+        assert!(!load_flags(
+            &mut frame,
+            &cpu,
+            FlagsAt::SavedAnd(HostFlags(1))
+        ));
     }
 
     #[test]

@@ -178,7 +178,7 @@ pub enum Stub {
     Wfe,
     Sev,
     Yield,
-    /// A rare operation without a memory access.
+    /// A rare operation without a memory access. 0: all that the instruction does.
     Op(u16),
     /// A rare form of a memory access.
     Mem(u16),

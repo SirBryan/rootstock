@@ -47,6 +47,9 @@ pub enum Left {
     /// `None` if the CPU told no address, as x86 does (#GP) for two reasons: the address is not
     /// canonical, or it is not aligned for an instruction that needs that.
     Fault(Option<Access>),
+    /// The instruction at [`Frame::rip`] raised a floating-point exception that MXCSR does not mask
+    /// (#XM), and did nothing but set MXCSR's flag for it. For that, the monitor sets CR4.OSXMMEXCPT.
+    Float,
     /// An interrupt, a request of another vCPU, or [`Frame::TRAP`]: the instruction at
     /// [`Frame::rip`] is the next one. A request may come before anything ran, with the trap flag too.
     Interrupted,
@@ -202,7 +205,8 @@ pub trait Translate {
     /// False: there is no room.
     fn translate(&mut self, words: &[u32], va: u64, entry: u32, ctx: Ctx, out: &mut Unit) -> bool;
 
-    /// [`Stub::Op`]: does the instruction `word` on the registers.
+    /// [`Stub::Op`]: does the instruction `word` on the registers, or the part of it that `number`
+    /// stands for. 0 is all of it, and what the runtime asks for after [`Left::Float`] too.
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32);
 
     /// [`Stub::Mem`]: does the instruction `word`, with its accesses through [`Host::read`] and

@@ -573,24 +573,15 @@ impl Cache {
     pub fn origin(&self, host: u64) -> Option<Origin> {
         let inner = self.inner.lock();
         let (id, row) = inner.find_host(host)?;
-        let unit = inner.placed(id)?;
-        let instruction = unit.source.ranges().find_map(|(start, words)| {
-            let index = row.word.checked_sub(start)?;
-            words.get(index as usize).copied()
-        });
-        Some(Origin {
-            unit: id,
-            key: unit.key,
-            row,
-            start: inner.code[level(unit.key.ctx)].area.run(unit.at + row.host),
-            map: row
-                .map
-                .index()
-                .and_then(|index| unit.maps.get(index))
-                .cloned(),
-            pc: unit.key.pc(row.word),
-            instruction: instruction?,
-        })
+        inner.origin(id, row)
+    }
+
+    /// The row behind one, where the code of an instruction ends that does not go elsewhere.
+    #[must_use]
+    pub fn behind(&self, origin: &Origin) -> Option<Origin> {
+        let inner = self.inner.lock();
+        let row = inner.placed(origin.unit)?.side.behind(origin.row.host)?;
+        inner.origin(origin.unit, row)
     }
 
     /// What a unit was made from.
@@ -606,6 +597,27 @@ impl Inner {
         slot.unit
             .as_ref()
             .filter(|_| slot.generation == id.generation)
+    }
+
+    fn origin(&self, id: UnitId, row: Row) -> Option<Origin> {
+        let unit = self.placed(id)?;
+        let instruction = unit.source.ranges().find_map(|(start, words)| {
+            let index = row.word.checked_sub(start)?;
+            words.get(index as usize).copied()
+        });
+        Some(Origin {
+            unit: id,
+            key: unit.key,
+            row,
+            start: self.code[level(unit.key.ctx)].area.run(unit.at + row.host),
+            map: row
+                .map
+                .index()
+                .and_then(|index| unit.maps.get(index))
+                .cloned(),
+            pc: unit.key.pc(row.word),
+            instruction: instruction?,
+        })
     }
 
     fn live(&self, id: UnitId) -> Option<&Placed> {

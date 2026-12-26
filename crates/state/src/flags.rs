@@ -91,6 +91,31 @@ pub const fn to_arm(at: FlagsAt, saved: Flags, eflags: u64) -> Nzcv {
     }
 }
 
+/// The flags among EFLAGS that instructions of arithmetic set.
+pub const ARITHMETIC: u64 = 1 << 0 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 11;
+
+/// [`to_arm`]'s inverse: those of [`ARITHMETIC`] that stand for `nzcv`, which the form `at` must be able
+/// to hold. Nothing is set where the flags are not in EFLAGS.
+#[must_use]
+pub const fn to_eflags(at: FlagsAt, nzcv: Nzcv) -> u64 {
+    let (n, z) = (nzcv & N != 0, nzcv & Z != 0);
+    let (c, v) = (nzcv & C != 0, nzcv & V != 0);
+    let (carry, unordered, zero, sign, overflow) = match at {
+        FlagsAt::Saved | FlagsAt::SavedAnd(_) => return 0,
+        FlagsAt::Borrow => (!c, false, z, n, v),
+        FlagsAt::Carry => (c, false, z, n, v),
+        FlagsAt::Logic => (false, false, z, n, false),
+        FlagsAt::FpCompare { .. } if v => (true, true, true, false, false),
+        FlagsAt::FpCompare { .. } if z => (false, false, true, false, false),
+        FlagsAt::FpCompare { swapped } => (n != swapped, false, false, false, false),
+    };
+    carry as u64
+        | (unordered as u64) << 2
+        | (zero as u64) << 6
+        | (sign as u64) << 7
+        | (overflow as u64) << 11
+}
+
 #[cfg(test)]
 mod tests {
     use unit::HostFlags;
@@ -159,5 +184,29 @@ mod tests {
         assert_eq!((at(false, 0), at(true, CF)), (C, C)); // greater
         let unordered = ZF | PF | CF;
         assert_eq!((at(false, unordered), at(true, unordered)), (C | V, C | V));
+    }
+
+    #[test]
+    fn every_form_gives_back_the_flags_it_can_hold() {
+        const LESS: Nzcv = N;
+        const EQUAL: Nzcv = Z | C;
+        const GREATER: Nzcv = C;
+        const UNORDERED: Nzcv = C | V;
+        let check = |at, nzcv| {
+            let eflags = to_eflags(at, nzcv);
+            assert_eq!(eflags & !ARITHMETIC, 0);
+            assert_eq!(to_arm(at, Flags::CLEAR, eflags | REST), nzcv, "{at:?}");
+        };
+        for nzcv in (0..16).map(|flags| flags << 28) {
+            check(FlagsAt::Borrow, nzcv);
+            check(FlagsAt::Carry, nzcv);
+            if nzcv & (C | V) == 0 {
+                check(FlagsAt::Logic, nzcv);
+            }
+        }
+        for nzcv in [LESS, EQUAL, GREATER, UNORDERED] {
+            check(FlagsAt::FpCompare { swapped: false }, nzcv);
+            check(FlagsAt::FpCompare { swapped: true }, nzcv);
+        }
     }
 }

@@ -6,6 +6,6 @@ mod flags;
 mod plan;
 mod vcpu;
 
-pub use flags::{Flags, Nzcv, to_arm};
+pub use flags::{ARITHMETIC, Flags, Nzcv, to_arm, to_eflags};
 pub use plan::{Features, Plan, host};
 pub use vcpu::{BIAS, Cpu, HOST_REGS, Private, Shown, Vcpu};

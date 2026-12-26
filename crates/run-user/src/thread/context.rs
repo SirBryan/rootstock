@@ -7,7 +7,10 @@ use super::way::way_back;
 
 /// x86's number for a page fault, the one exception that comes with an address.
 const PAGE_FAULT: u64 = 14;
-/// In its error code: the access was a write.
+/// The one for a floating-point exception that MXCSR does not mask. A division of integers by zero
+/// comes with the same signal.
+const FLOAT: u64 = 19;
+/// In a page fault's error code: the access was a write.
 const WRITE: u64 = 1 << 1;
 /// EFLAGS for Rust: nothing set but the bit that always is.
 const PLAIN: u64 = 1 << 1;
@@ -30,6 +33,11 @@ impl Context<'_> {
             va,
             write: error & WRITE != 0,
         })
+    }
+
+    /// Whether the CPU left a floating-point instruction undone.
+    pub(crate) fn is_float(&self) -> bool {
+        self.exception().0 == FLOAT
     }
 
     /// Goes to the end of the way out when the handler returns. `rbp` is the vCPU's already.

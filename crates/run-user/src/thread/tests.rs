@@ -356,6 +356,40 @@ fn a_fault_without_an_address_says_so() {
     }
 }
 
+/// Rosetta masks all of them.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_floating_point_exception_leaves_the_instruction_undone() {
+    const ONE: u64 = 0x3ff0_0000_0000_0000;
+    const INVALID: u64 = 1 << 0;
+    const DIVISION_BY_ZERO: u64 = 1 << 2;
+    let mut b = Bench::new();
+    // divsd xmm1, xmm2
+    let mut frame = b.frame(Bytes::of(&[NOP, 0xf2, 0x0f, 0x5e, 0xca]).call(Stub::Isb));
+    let start = frame.rip;
+    for (mask, flag, x) in [
+        (INVALID, INVALID, 0),
+        (DIVISION_BY_ZERO, DIVISION_BY_ZERO, ONE),
+    ] {
+        (frame.v[1], frame.v[2], frame.rip) = ([x, 5], [0, 6], start);
+        frame.mxcsr = 0x1f80 & !(mask << 7);
+        let mut expected = frame.clone();
+        expected.rip += 1;
+        expected.mxcsr |= flag;
+        let host = mxcsr();
+        assert_eq!(b.enter(&mut frame), Left::Float);
+        same(&frame, &expected);
+        assert_eq!(mxcsr(), host);
+    }
+    // Masked, it goes on.
+    frame.mxcsr = 0x1f80;
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(
+        (frame.v[1], frame.mxcsr),
+        ([f64::INFINITY.to_bits(), 5], 0x1f84)
+    );
+}
+
 #[test]
 fn the_trap_flag_lets_one_instruction_run() {
     let data = nowhere();
@@ -616,7 +650,7 @@ fn ends_as_before(run: fn(&mut Bench)) -> bool {
     // SAFETY: the child uses only what it makes itself.
     let child = unsafe { libc::fork() };
     if child == 0 {
-        for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGTRAP] {
+        for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGTRAP, libc::SIGFPE] {
             let handler: unsafe extern "C" fn(libc::c_int) = seen;
             // SAFETY: `seen` does what a handler may.
             unsafe { libc::signal(signal, handler as libc::sighandler_t) };
@@ -636,11 +670,23 @@ fn load_from_nowhere() {
     unsafe { asm!("mov {0}, [{0}]", inout(reg) 8u64 => _) };
 }
 
+fn divide_by_zero() {
+    // SAFETY: none here either.
+    unsafe { asm!("div ecx", inout("rax") 1 => _, in("rcx") 0, inout("rdx") 0 => _) };
+}
+
 #[test]
 fn a_fault_or_a_trap_elsewhere_ends_as_it_always_did() {
     assert!(ends_as_before(|_| load_from_nowhere()));
     // SAFETY: the signal ends the process.
     assert!(ends_as_before(|_| unsafe { asm!("int3") }));
+    assert!(ends_as_before(|_| divide_by_zero()));
+    assert!(ends_as_before(|b| {
+        // The same in a unit is no floating-point exception.
+        let mut frame = b.frame(Bytes::of(&[0xf7, 0xf1]));
+        frame.gpr[1] = 0;
+        b.enter(&mut frame);
+    }));
     assert!(ends_as_before(|b| {
         let mut frame = b.frame(Bytes::of(&LOAD));
         frame.gpr[7] = nowhere();

@@ -39,8 +39,12 @@ const LOOP: u32 = 9;
 /// `Stub::Mem`: a load from where X0 points, into a register that is in memory.
 const MEM: u32 = 10;
 const TLBI: u32 = 11;
+/// X3 += X0 again, by an instruction that the CPU does not do.
+const FLOAT: u32 = 12;
+/// The same, and in one row with the ADD behind it.
+const FLOAT_ADD: u32 = 13;
 
-const PROGRAM: [u32; 15] = [
+const PROGRAM: [u32; 19] = [
     word(ADD, 8, 0),
     word(ADD, 3, 1),
     word(LOAD, 0, 2),
@@ -51,8 +55,12 @@ const PROGRAM: [u32; 15] = [
     word(TLBI, 0, 0),
     word(LOOP, 2, 1),
     word(SVC, 1, 0),
+    word(FLOAT, 0, 0),
+    word(FLOAT, 0, 0),
+    word(FLOAT_ADD, 0, 0),
+    word(ADD, 2, 1),
     word(MSR, 9, 0),
-    word(BR, 13, 0),
+    word(BR, 17, 0),
     word(0, 0, 0),
     word(ADD, 1, 8),
     word(SVC, 2, 0),
@@ -83,7 +91,7 @@ fn expected() -> Vec<Seen> {
         match op {
             ADD => x[register] += operand,
             LOAD | MEM => x[register] = memory(x[0]),
-            OP => x[3] += x[0],
+            OP | FLOAT | FLOAT_ADD => x[3] += x[0],
             MRS => x[register] = 700 + operand,
             LOOP => {
                 x[register] -= 1;
@@ -137,6 +145,8 @@ const CALL: u8 = 0xe8;
 const JMP: u8 = unit::JMP;
 const NOP: u8 = 0x90;
 const MOV_EAX: u8 = 0xb8;
+/// What raises a floating-point exception.
+const RAISE: u8 = 6;
 const ZF: u64 = 1 << 6;
 
 /// Makes units of at most this many instructions.
@@ -186,8 +196,18 @@ impl Translate for Translator {
             let word = words[at as usize];
             let (op, operand, register) = (word >> 24, word >> 5 & 0xffff, word & 31);
             let host = out.code.len() as u32;
-            let mut commit = 0;
+            let (mut commit, mut len) = (0, 1);
             match op {
+                FLOAT => {
+                    out.code.push(RAISE);
+                    commit = 1;
+                }
+                FLOAT_ADD if at as usize + 1 < words.len() => {
+                    let (next, register) = (words[at as usize + 1], self.home(1));
+                    assert_eq!(next >> 24, ADD);
+                    out.code.extend([RAISE, ADDI, register, (next >> 5) as u8]);
+                    (commit, len) = (1, 2);
+                }
                 ADD => {
                     out.code.extend([ADDI, self.home(register), operand as u8]);
                     commit = 3;
@@ -251,12 +271,12 @@ impl Translate for Translator {
             out.side.push(Row {
                 host,
                 word: at,
-                len: 1,
+                len,
                 flags,
                 map,
                 commit,
             });
-            at += 1;
+            at += u32::from(len);
         }
         if open {
             exit(out, at);
@@ -266,7 +286,7 @@ impl Translate for Translator {
     }
 
     fn operate(&mut self, number: u16, cpu: &mut Cpu, _: u32) {
-        assert_eq!(number, 7);
+        assert!([0, 7].contains(&number));
         cpu.x[3] += cpu.x[0];
     }
 
@@ -340,6 +360,7 @@ impl Machine<'_> {
             let (a, b) = (usize::from(a), usize::from(b));
             match op {
                 NOP => frame.rip += 1,
+                RAISE => return Left::Float,
                 ADDI => {
                     gpr[a] += b as u64;
                     frame.rip += 3;
@@ -545,6 +566,7 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
     assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
     assert_eq!(machine.written, Some(vcpu.cpu.x[0]));
     assert_eq!(machine.faults, 4, "each address once");
+    assert_eq!(runtime.float_traps(), 3);
     if interrupt_at < machine.steps {
         assert_eq!(machine.interrupts, 1, "interrupted at {interrupt_at}");
     }
@@ -587,8 +609,8 @@ fn an_access_that_is_not_canonical_faults_at_the_first_such_address() {
 
 #[test]
 fn a_program_larger_than_its_room_still_runs() {
-    // Each unit takes 64 bytes at least, and there are up to 14 of them.
-    for lines in 2..14 {
+    // Each unit takes 64 bytes at least, and there are up to 18 of them.
+    for lines in 2..18 {
         run(1, 64 * lines, u64::MAX);
     }
 }

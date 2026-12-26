@@ -67,7 +67,7 @@ impl Thread {
 
     /// For the current thread and the units in `code`.
     ///
-    /// The first call in a process takes over SIGSEGV, SIGBUS, SIGTRAP and SIGURG. What does not come
+    /// The first call in a process takes over SIGSEGV, SIGBUS, SIGTRAP, SIGFPE and SIGURG. What does not come
     /// from translated code still goes to who had them before.
     ///
     /// # Errors

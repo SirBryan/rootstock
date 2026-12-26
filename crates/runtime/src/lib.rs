@@ -49,6 +49,7 @@ pub struct Runtime<'a> {
     table: Option<(Ctx, Table)>,
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
+    float_traps: u64,
 }
 
 /// Where translated code left for.
@@ -78,7 +79,15 @@ impl<'a> Runtime<'a> {
             seen: None,
             table: None,
             interrupted: false,
+            float_traps: 0,
         }
+    }
+
+    /// How often the CPU left a floating-point instruction to [`Translate::operate`]. Each time costs
+    /// hundreds of instructions, so a program that does it in a loop needs other code.
+    #[must_use]
+    pub const fn float_traps(&self) -> u64 {
+        self.float_traps
     }
 
     /// Runs from `vcpu.cpu.pc` until the host lets the vCPU leave. All ARM registers are in `vcpu`
@@ -297,6 +306,15 @@ impl<'a> Runtime<'a> {
                         without_address(vcpu, host, reach)
                     }
                 }
+                Left::Float => {
+                    let Some(origin) = self.cache.origin(rip) else {
+                        return Way::Stop(Stopped::Lost(rip));
+                    };
+                    self.take(vcpu, &origin);
+                    self.float_traps += 1;
+                    translator.operate(0, &mut vcpu.cpu, origin.instruction);
+                    self.past(vcpu, &origin)
+                }
                 Left::Interrupted => match self.cache.origin(rip) {
                     // Rule 2: nothing of the instruction has been done that cannot be done again.
                     Some(origin)
@@ -317,6 +335,22 @@ impl<'a> Runtime<'a> {
                 return way;
             }
         }
+    }
+
+    /// Goes on in the unit behind the instruction `origin`, which was done here and not by its code.
+    fn past(&mut self, vcpu: &mut Vcpu, origin: &Origin) -> Option<Way> {
+        let pc = origin.pc.wrapping_add(4);
+        // Others were done together with it, and they are still to do.
+        let alone = origin.row.len == 1;
+        let behind = alone.then(|| self.cache.behind(origin)).flatten();
+        let behind =
+            behind.filter(|to| registers::load_flags(&mut self.frame, &vcpu.cpu, to.row.flags));
+        let Some(behind) = behind else {
+            return Some(Way::To(pc, None));
+        };
+        self.load(vcpu, behind.map.as_ref());
+        self.frame.rip = behind.start;
+        None
     }
 
     /// Does what a stub is for. `None`: go on behind the call.
