@@ -19,7 +19,7 @@ use run_vm::{End, Linux, Machine, Outcome, flat};
 use speed::PROGRAMS;
 
 use crate::host::{child, mean};
-use crate::turns::{Stopwatch, Took, between, ended, in_turns, some};
+use crate::turns::{Stopwatch, Took, between, ended, in_turns, some, with_least};
 
 /// Turns of all places.
 const TURNS: usize = 5;
@@ -156,7 +156,7 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
     )?;
     println!("load after:  {}", load());
     println!(
-        "ns each, the middle one of the {TURNS} of up to {ALL_TURNS} turns in which others did the least, and how many times as long, with the least and the most"
+        "ns each, the middle one and the least of the {TURNS} of up to {ALL_TURNS} turns in which others did the least, and how many times as long, with the least and the most"
     );
     let shares = [
         ([0, 2], "VM/here"),
@@ -166,7 +166,7 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
     let shown = if before { 3 } else { 2 };
     print!("{:<10}", "");
     for place in &PLACES[..=shown] {
-        print!(" {place:>10}");
+        print!(" {place:>17}");
     }
     for (_, what) in &shares[..shown] {
         print!(" {what:>17}");
@@ -175,10 +175,7 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
     for (row, (_, what)) in rows.iter().zip(&programs) {
         print!("{:<10}", row.name);
         for place in 0..=shown {
-            print!(
-                " {:>10}",
-                some(row.time(place).middle, |ns| format!("{ns:.0}"))
-            );
+            print!(" {:>17}", with_least(row.time(place), 1.0));
         }
         for (places, _) in shares.into_iter().take(shown) {
             let times = row.times(places, |took| took.nanoseconds);
@@ -235,14 +232,14 @@ pub(crate) fn whole(
     [lines, data]: [&str; 2],
     wanted: &[&str],
 ) -> Result<(), String> {
-    const PLACES: [&str; 5] = ["here", "KVM guest", "VM", "VM, kept", "before"];
+    const PLACES: [&str; 5] = ["here", "KVM guest", "VM, first", "VM, again", "before"];
     /// Whose speed as a share of whose.
     const SHARES: [([usize; 2], &str); 5] = [
-        ([2, 0], "VM of here"),
-        ([2, 1], "VM of guest"),
-        ([3, 0], "kept of here"),
-        ([3, 1], "kept of guest"),
-        ([2, 4], "VM of before"),
+        ([2, 0], "first of here"),
+        ([2, 1], "first of guest"),
+        ([3, 0], "again of here"),
+        ([3, 1], "again of guest"),
+        ([2, 4], "first of before"),
     ];
     let ours = with_whole(file, lines, data)?;
     let before = match env::var_os(BEFORE) {
@@ -279,29 +276,29 @@ pub(crate) fn whole(
             let console = other.run(&["--whole", name], 1, hear)?;
             watch.of(&console).map(Some)
         }
-        (2, _) => ours.whole(name, None).map(Some),
+        // A new translation file each turn, which the next start then has.
+        (2, _) => {
+            let _ = fs::remove_file(store(name));
+            ours.whole(name, Some(&store(name))).map(Some)
+        }
         (3, _) => ours.whole(name, Some(&store(name))).map(Some),
-        _ => before
-            .as_ref()
-            .map(|files| files.whole(name, None))
-            .transpose(),
+        _ => {
+            let store = PathBuf::from(format!("{small}.before.store"));
+            let _ = fs::remove_file(&store);
+            let took = before.as_ref().map(|files| files.whole(name, Some(&store)));
+            took.transpose()
+        }
     };
     println!("load before: {}", load());
-    for name in &names {
-        // What another monitor left there is of no use.
-        let _ = fs::remove_file(store(name));
-        ours.whole(name, Some(&store(name)))
-            .map_err(|why| format!("{name}, to keep it: {why}"))?;
-    }
     let rows = in_turns(&names, &PLACES, [TURNS, all_turns], |_| 1, run)?;
     println!("load after:  {}", load());
     println!(
-        "ms on a CPU, the middle one of the {TURNS} of up to {all_turns} turns in which others did the least, and per cent of the speed, with the least and the most"
+        "ms on a CPU, the middle one and the least of the {TURNS} of up to {all_turns} turns in which others did the least, and per cent of the speed, with the least and the most"
     );
     print!("{:<12}", "");
     PLACES[..shown]
         .iter()
-        .for_each(|place| print!(" {place:>9}"));
+        .for_each(|place| print!(" {place:>13}"));
     SHARES[..shown]
         .iter()
         .for_each(|(_, what)| print!(" {what:>17}"));
@@ -311,8 +308,8 @@ pub(crate) fn whole(
     for row in &rows {
         print!("{:<12}", row.name);
         for place in 0..shown {
-            let time = row.time(place).middle;
-            print!(" {:>9}", some(time, |ns| format!("{:.0}", ns / 1e6)));
+            let time = with_least(row.time(place), 1e6);
+            print!(" {time:>13}");
         }
         for (n, (places, _)) in SHARES.into_iter().enumerate().take(shown) {
             let share = row.times(places, |took| took.nanoseconds);
@@ -326,7 +323,7 @@ pub(crate) fn whole(
         ("geometric mean", middles),
         ("the same by the clock", by_clock),
     ] {
-        print!("{what:<width$}", width = 12 + 10 * shown);
+        print!("{what:<width$}", width = 12 + 14 * shown);
         for shares in all.into_iter().take(shown) {
             let mean = some(mean(&shares), |share| format!("{share:.1}"));
             print!(" {mean:>17}");

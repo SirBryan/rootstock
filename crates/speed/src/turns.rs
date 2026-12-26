@@ -197,6 +197,13 @@ pub(crate) fn some(number: f64, how: impl FnOnce(f64) -> String) -> String {
     }
 }
 
+/// The middle time, and the least, in units of so many nanoseconds.
+pub(crate) fn with_least(time: Middle, unit: f64) -> String {
+    some(time.middle, |middle| {
+        format!("{:.0} ({:.0})", middle / unit, time.least / unit)
+    })
+}
+
 /// The middle one, and the least and the most.
 pub(crate) fn between(middle: Middle, digits: usize) -> String {
     some(middle.middle, |number| {
