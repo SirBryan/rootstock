@@ -192,9 +192,11 @@ monitor. In M4 the log has a line for each register, word and call that nothing 
 | DBGBVR, DBGBCR, DBGWVR, DBGWCR | As many as ID_AA64DFR0_EL1 says, for each thread that a debugger has set one in | Kept, without effect: section 6 |
 
 **What has to be changed in Apple's kernel: nothing.** The firmware asks whether the calls for the keys of signatures are answered, and
-then leaves the kernel as it is: in a start of macOS 26.6.2 with 2 vCPUs, each word of the kernel's code in memory was that of its file, and
-the monitor answered such calls on both. What else changes it does so for somebody else's sake. Only Intel programs in the guest would need one of
-these here too:
+then leaves the kernel as it is. Shown on 2026-12-26 by a start of macOS 26.6.2 with 2 vCPUs and no patches: after a login over ssh, all
+10,145,792 words of the kernel's executable segments in memory were those of the kernel file on that disk, and each vCPU had made at least
+65,536 such calls. Not covered: whether that file is as Apple shipped it, as a restore may have changed it (the third line below); the
+kernel's data; and other versions of macOS. What else changes the kernel does so for somebody else's sake. Only Intel programs in the
+guest would need one of these here too:
 
 | Who changes it | What | Why, and why not here |
 |---|---|---|
