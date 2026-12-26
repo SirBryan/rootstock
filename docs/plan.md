@@ -120,7 +120,34 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 | **M4 macOS 26 to SSH** | One vCPU, then again with 2. No unknown register or word in the log | Passed, on macOS 26.6.2: SSH answers 55 s after the start with 1 vCPU and 46 s with 2, on a disk that has started before; with 4, three logins are done after 62 to 72 s. On 2 and 4 a replay of 41,986 instruction cases inside macOS, six times over, has no wrong answer. It says that System Integrity Protection is on, and is shut down from inside. The log has no unknown register or word |
 | **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | Passed, on macOS 26.6.2 with 4 vCPUs and an AMD integrated GPU: 61 minutes in one piece at 10fbacc3, no new crash report, shut down from inside. Thirteen rounds of Safari with pages, a film and moving canvases, QuickTime with H.264, Finder, Settings, Notes, Preview, Calculator, TextEdit and Terminal, a window resized and moved; 594 rounds of checked work in Terminal (a script compiled, ruby, gzip and libcompression against a reference) without a wrong answer. Two starts before it, of 38 and 23 minutes, were shut down the same way. Open: the guest stood still for 139 s of the 22 minutes in which that was measured, up to 4.8 s at once, while units were dropped under the cache's lock; three mends have landed since and are not measured on the desktop yet |
 | **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | Seen on busy machines, one run each: with 8 vCPUs SSH answers after 20 s, TCG's after 140 s; with 4 after 57 s, TCG's after 118 s. Left: both on a machine alone, and macOS 27 |
-| **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 56 % in the middle for ten real programs on Linux, each started with nothing translated. The careful compiler is not begun |
+| **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 76 % in the middle for ten real programs on Linux with a translation file, 74 % with nothing translated, from 48 % (Python) to 108 % (SHA-256), on a Zen 4. The careful compiler is not begun |
+
+### How fast whole programs are, for M7
+
+Milliseconds on a CPU, the middle one of five turns with the least in brackets, by `cargo xtask speed --whole` at 1282a6b8 on a Ryzen 7 8745H (Zen 4) on which others had 1 % at most, 2026-12-26. The
+first start has an empty translation file, the second what the first one left. Cycles and instructions are those of the program's own code in the VM, in times of the native build's (`--whole
+--branches`, middle of three runs).
+
+| Program | On the host | x86-64 guest | First start | Second start | Second, of the host's speed | Cycles, times | Instructions, times |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| awk over a text | 1538 (1531) | 1517 (1512) | 2178 (2162) | 2215 (2179) | 69 % | 1.43 | 1.76 |
+| gzip of a text | 694 (690) | 684 (682) | 773 (773) | 771 (770) | 90 % | 1.11 | 1.81 |
+| A Lua program | 656 (651) | 626 (622) | 1045 (1041) | 1048 (1028) | 63 % | 1.59 | 1.83 |
+| A Python program | 445 (443) | 405 (403) | 1016 (1009) | 924 (917) | 48 % | 1.72 | 1.85 |
+| SHA-256 | 435 (434) | 413 (412) | 406 (405) | 401 (401) | 108 % | 0.95 | 1.02 |
+| SHA-256 by the CPU's own instructions | 130 (128) | 124 (124) | 150 (150) | 139 (138) | 93 % | 1.04 | 1.42 |
+| SHA-3 | 296 (294) | 286 (284) | 404 (400) | 399 (396) | 74 % | 1.36 | 1.45 |
+| sort of a text | 506 (490) | 374 (369) | 529 (522) | 533 (513) | 96 % | 1.25 | 2.15 |
+| SQLite's speed test | 1024 (1016) | 986 (980) | 1448 (1442) | 1418 (1414) | 72 % | 1.32 | 1.91 |
+| A C compiler on a large file | 391 (388) | 325 (325) | 597 (596) | 604 (597) | 65 % | 1.54 | 1.93 |
+
+In the middle (geometric mean) the second start has 76 % of the host's speed and 70 % of the guest's, the first one 74 and 69 %. The host has its CPU's mitigations on and neither guest's kernel has,
+so what a kernel does is dearer on the host. In `sort` and the C compiler the host and the guest differ by that part, as their own code takes as many cycles in both, to 3 %. Not in this commit yet:
+shorter returns, the libraries' code shared part by part (0fba213b), and calls to libraries linked past their stubs.
+
+**More instructions, and not worse ones, are what the programs' own code loses by.** In each program but the hashes the CPU does more of them in a cycle than natively, and it guesses about as many
+branches wrong: in all 29 to 38 million in awk, gzip and SQLite, 0.2 to 6 % away from native, and 7.2 million instead of 6.8 in Python, 12.8 instead of 11.6 in the C compiler. Lua's lost time is
+nearly all in its own code. Of what Python loses, about 40 % is outside its own code, in the monitor and the kernel.
 
 ### Where the instructions go, for M7
 
