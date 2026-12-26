@@ -230,8 +230,51 @@ extern "C" fn main() {
         switch(0, kind);
         end(&format_args!("{name}"));
     }
+    change_global_page(&lows, frames);
     leave_loops(&lows[0], frames);
     next(END);
+}
+
+/// A page that two programs share, as each has it as global in tables of its own, becomes another one. A `TLBI` for its
+/// address drops it for both, whatever ASID it names.
+fn change_global_page(lows: &[Tables; 2], frames: [u64; 2]) {
+    let looks_like = |number: u64| {
+        // SAFETY: the page of the code, which is mapped.
+        let word = unsafe { ((GLOBAL + AT) as *const u32).read_volatile() };
+        word == first(number) && call(GLOBAL + AT) == Some([number; 2])
+    };
+    let map = |frame| {
+        for low in lows {
+            low.map(GLOBAL, 3, frame, MEMORY);
+        }
+    };
+    for low in lows {
+        low.set(GLOBAL, 3, 0);
+    }
+    maintain!("tlbi vmalle1is");
+    map(frames[0]);
+    let mut old = 0;
+    for n in 1..=rounds() {
+        // Both have used the page, and one of them is there still.
+        for which in [n % 2, 1 - n % 2] {
+            enter_tables(which as usize, 1 + which);
+            old += u64::from(!looks_like(1 + (n - 1) % 2));
+        }
+        for low in lows {
+            low.set(GLOBAL, 3, 0);
+        }
+        // The ASID of the one, of the other, and of neither.
+        let page = GLOBAL >> 12 | (1 + n % 3) << 48;
+        maintain!("tlbi vae1is", page);
+        map(frames[n as usize % 2]);
+        for which in [1 - n % 2, n % 2] {
+            enter_tables(which as usize, 1 + which);
+            old += u64::from(!looks_like(1 + n % 2));
+        }
+    }
+    enter_tables(0, 0);
+    maintain!("tlbi vmalle1is");
+    say!("a global page becomes another by any ASID: {old} times the old one");
 }
 
 /// Has the others go into a loop, and ends it for them: its last word becomes another, or its page.
