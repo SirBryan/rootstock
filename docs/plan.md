@@ -218,7 +218,7 @@ No single kind of waiting stands out beside them. Of the places for operations t
 | Operations from the decoders, not the op cache | 27 | 57 | 40 | 66 | 12 | 14 |
 
 So fewer instructions come first, those for registers in the vCPU among them: loads are 2.1 to 2.7 times the native build's and stores 2.3 to 4.1 times, but they hardly wait. The last row is open: why the op cache
-holds less of our code. Other programs ran on the machine meanwhile, which moves both columns of a program, so only the difference between the two says something.
+holds less of our code. Other programs ran on the machine meanwhile, which moves both columns of a program, so only the difference between the two says something. Our column was taken before the mend named under "What programs pay in the kernel", and is to be taken again.
 
 **What is left of the flags.** A save is three instructions, there because something overwrites EFLAGS before the next comparison, or because a call or a return leaves the unit, and hardly anybody reads
 what it saves. Each executed save was followed to the next comparison through the whole program, and these are the points of all instructions that would go if nothing on the way overwrote EFLAGS. They are
@@ -280,7 +280,22 @@ the same version, or near it, but not the same code, and this machine's own has 
 
 The kernel's own work is the same: about as many instructions of ARM as of x86-64, and what runs without leaving translated code (`stat`, `open`, a byte of a file) takes 1.6 to 2.1 times as long, as other programs do.
 What takes longer leaves it: by `cargo xtask speed --where`, a first look at a page is three quarters the monitor's (the fault, the return to the program, and one TLBI for each page when it is unmapped).
-The kernel of these numbers was built without CONFIG_ARM64_TLB_RANGE, which distributions have on, as macOS does: with it one TLBI does for all pages of an unmapping, and that row and the build's are to be taken again.
+The kernel of these numbers was built without CONFIG_ARM64_TLB_RANGE, which distributions have on, as macOS does: with it one TLBI does for all pages of an unmapping. The test kernels have it on now, and these are the rows it moves: ns by the same command with pages of 16 KiB on a Zen 4,
+2026-12-26, the least of the turns that count in two runs each, in turns, with a load of 20 to 50 from other programs.
+
+| | Here | Ordinary VM | On the monitor, without ranges | With ranges |
+|---|--:|--:|--:|--:|
+| A page of zeros read for the first time | 578 | 263 | 2 109 | 1 461 |
+| 16 KiB mapped, written, unmapped | 3 434 | 1 301 | 4 775 | 4 699 |
+| 1 MiB mapped, touched every 4 KiB, unmapped | 249 770 | 97 274 | 174 256 | 128 584 |
+| `fork`, exit, wait | 37 940 | 9 453 | 32 507 | 31 467 |
+| `fork`, `exec`, wait | 79 900 | 16 772 | 80 399 | 88 521 |
+
+For `fork` and `exec` the difference is within what the turns differ by, and the monitor's counts for each are the same but for faults on mapped pages (1.3 and 3.1 for each `exec`).
+
+**What was measured on a 13th-generation Core is too slow by an unknown amount**, here, in the build's times below and in the places for operations above. On that CPU's large cores each change between the old forms
+of vector instructions and the VEX ones takes about 80 ns once a register's upper half has been written, and the monitor made two at each full way out of translated code and back, as did SHA by ARM's instructions. The
+numbers are to be taken again with the mend and the new test kernels. Those of a Zen 4 stand unless it turns out to pay the same.
 
 **A build runs at 24 % of native speed.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at all of them again, and links them: 111 ms on this machine, 90 ms
 in the ordinary VM, 508 ms on the monitor, and 478 ms with a translation file (`cargo xtask speed --whole`, a 13th-generation Core with 2 % of other work, 2026-12-26, middle of 5 turns). A compiler at another address in
@@ -295,7 +310,31 @@ each process, as distributions build it, takes as long. It was 6 % before a proc
 | Other ways to a page that the process has not come to yet | 6 % |
 | Page faults and returns from the kernel | 6 % |
 
-On 4 CPUs, with 4 compilers at a time, it takes 11 times the CPU time of this machine; why is open.
+On 4 CPUs, with 4 compilers at a time, it takes 11 times the CPU time of this machine. A third of that is waiting, for the monitor's lock and for other vCPUs (the table below).
+
+### What the monitor takes of the time, for M7
+
+The aim is a monitor that takes next to nothing. Per cent of the time awake, of all vCPUs together, that went to it and not to translated code: `cargo xtask speed --where --whole DIRECTORY` with its output in a file,
+and `cargo xtask budget FILE`, which makes a table of every line for each start. At dc97ed0c, with the test kernel that has TLBIs by range, on a Zen 4 with a load of 35 to 45 from other programs, 2026-12-26, one turn.
+Later changes are compared with this one.
+
+| | First start | Second start | Linking | Lookups | Translating, and reading the file | TLBIs on units | Waiting for locks and vCPUs | Beside it: the kernel's code |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| awk over a text | 3.1 | 2.1 | 0.2 | 0.1 | 0.5 | 0.0 | 0.0 | 1.3 |
+| gzip of a text | 2.8 | 1.7 | 0.3 | 0.1 | 0.4 | 0.0 | 0.0 | 0.9 |
+| A Lua program | 4.5 | 3.6 | 0.7 | 0.2 | 0.8 | 0.0 | 0.0 | 1.5 |
+| A Python program | 27.4 | 22.0 | 9.3 | 4.0 | 5.2 | 0.3 | 0.0 | 2.6 |
+| SHA-256 | 3.1 | 2.0 | 0.4 | 0.2 | 0.1 | 0.0 | 0.0 | 3.7 |
+| SHA-256 by the CPU's own instructions | 18.7 | 9.7 | 4.3 | 1.5 | 1.3 | 0.2 | 0.0 | 15.4 |
+| SHA-3 | 3.2 | 1.8 | 0.4 | 0.2 | 0.1 | 0.0 | 0.0 | 2.4 |
+| sort of a text | 3.7 | 2.7 | 0.5 | 0.1 | 0.5 | 0.0 | 0.0 | 3.0 |
+| SQLite's speed test | 9.2 | 8.3 | 3.3 | 1.0 | 1.6 | 0.2 | 0.0 | 2.4 |
+| A C compiler on a large file | 13.6 | 15.9 | 4.9 | 1.8 | 3.1 | 0.1 | 0.0 | 4.0 |
+| The build, on 1 vCPU | 60.6 | 56.5 | 23.2 | 7.1 | 1.6 | 10.1 | 0.0 | 18.5 |
+| The build, on 4 vCPUs | 74.8 | 78.4 | 16.0 | 5.2 | 2.2 | 3.8 | 34.9 | 11.8 |
+
+The columns from "Linking" on are parts of the second start. Counting is in them: 17 to 20 ns each time that the reason changes and 15 to 17 ns for each part, up to 0.4 % of a program, 1.9 % of the build on one vCPU
+and 0.8 % on 4. On 4 vCPUs a wait for the lock is 10 us long and one for other vCPUs 36 us, part of which is that others had the CPU.
 
 ### What macOS's kernel asks of the CPU, for M4
 
