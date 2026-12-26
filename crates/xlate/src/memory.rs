@@ -5,6 +5,7 @@
 //! which later acquiring loads don't pass.
 
 use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
+use unit::{Ctx, Stub};
 
 use crate::asm::{Mem, RAX, RCX, RDX, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
@@ -30,10 +31,15 @@ impl Emitter<'_> {
     /// The instructions of this module.
     pub(crate) fn memory(&mut self, inst: &Inst) -> Done {
         match *inst {
+            // These have EL0's rights, which the CPU does not know of in ring 0.
+            Inst::Load { user: true, .. } | Inst::Store { user: true, .. }
+                if self.ctx.has(Ctx::EL1) =>
+            {
+                self.stub(Stub::Mem(0));
+            }
             Inst::Load {
                 size,
                 fill,
-                user: false,
                 rt,
                 addr,
                 ..
@@ -63,9 +69,9 @@ impl Emitter<'_> {
             Inst::Store {
                 size,
                 order,
-                user: false,
                 rt,
                 addr,
+                ..
             } => {
                 let w = width(size)?;
                 let place = self.place(addr);
