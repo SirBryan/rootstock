@@ -1,0 +1,662 @@
+//! The machine: what `abi` asks of a VMM, and nothing more.
+use crate::Error;
+use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
+use abi::{Boot, Call, Shared, Span};
+use std::collections::BTreeMap;
+use std::ffi::c_ulong;
+use std::fmt::Write;
+use std::io;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+const MIB: u64 = 1 << 20;
+const PAGE: u64 = 4096;
+/// The first page tables: a top, one below it, and four with 2 MiB pages.
+const TABLES: u64 = 0x1000;
+const BOOT: u64 = 0x8000;
+const SHARED: u64 = 0xc000;
+const IMAGE: u64 = 2 * MIB;
+/// Where the ARM machine's first 4 GiB are.
+const LOW_BASE: u64 = 1 << 38;
+/// A serial port as ARM's PL011 has it: its data and flag registers.
+const SERIAL: u64 = 0x0900_0000;
+const SERIAL_IDLE: u64 = 0x90;
+/// The interrupt controller, which the monitor answers for.
+const GICD: u64 = 0x0800_0000;
+const GICR: u64 = 0x080a_0000;
+
+type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
+
+/// What to run. [`Machine::new`] has a default for all but the monitor.
+pub struct Machine<'a> {
+    pub cpus: u32,
+    /// Bytes for the monitor's heap and for translated code; multiples of 2 MiB.
+    pub heap: u64,
+    pub cache: u64,
+    /// The ARM system's memory, in ARM physical addresses.
+    pub ram: Span,
+    /// What is in it at the start: an ARM physical address and the bytes there.
+    pub load: Vec<(u64, Vec<u8>)>,
+    pub arm_entry: u64,
+    pub arm_x0: u64,
+    /// The machine is stopped after this long, however it is doing.
+    pub limit: Duration,
+    monitor: Vec<u8>,
+    watcher: Watcher<'a>,
+}
+
+/// How a run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Off,
+    Reset,
+    /// The monitor gave up; the log says why.
+    Crash,
+    /// The limit passed first.
+    Late,
+    /// Something no monitor should do, or KVM's own error.
+    Broken(String),
+}
+
+/// All that a run left.
+#[derive(Debug)]
+pub struct Outcome {
+    pub end: End,
+    /// The monitor's log.
+    pub log: String,
+    /// What the ARM system wrote to its serial port.
+    pub console: String,
+    /// Every vCPU's registers, where the end was neither off nor a reset.
+    pub cpus: String,
+    pub took: Duration,
+}
+
+/// What a watcher can do to the running machine.
+pub struct Control<'a> {
+    vm: &'a Fd,
+    shared: &'a Shared,
+}
+
+impl Control<'_> {
+    /// Sets the level of a shared peripheral interrupt, 0 being the ARM system's interrupt 32.
+    ///
+    /// # Errors
+    /// KVM refused the interrupt.
+    pub fn line(&self, spi: usize, up: bool) -> Result<(), Error> {
+        let (word, bit) = (spi / 64, 1u64 << (spi % 64));
+        if up {
+            self.shared.level[word].fetch_or(bit, SeqCst);
+            self.shared.raised[word].fetch_or(bit, SeqCst);
+        } else {
+            self.shared.level[word].fetch_and(!bit, SeqCst);
+        }
+        self.vm
+            .interrupt(self.shared.irq_cpu.load(SeqCst), abi::VECTOR)
+    }
+}
+
+/// Memory for the machine, unmapped at the end.
+struct Memory {
+    host: NonNull<u8>,
+    len: usize,
+}
+// SAFETY: it is plain memory, and every shared use of it goes through atomics or raw copies.
+unsafe impl Send for Memory {}
+// SAFETY: as above.
+unsafe impl Sync for Memory {}
+
+impl Memory {
+    fn new(len: u64) -> Result<Memory, Error> {
+        let len = len as usize;
+        let (access, flags) = (
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+        );
+        // SAFETY: a new mapping at an address of the kernel's choice.
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), len, access, flags, -1, 0) };
+        let host = (at != libc::MAP_FAILED)
+            .then(|| NonNull::new(at.cast()))
+            .flatten();
+        let Some(host) = host else {
+            return Err(Error::new(format!(
+                "mapping {len} bytes: {}",
+                io::Error::last_os_error()
+            )));
+        };
+        // Large pages make the tests quicker and change nothing else, so a refusal is no matter.
+        // SAFETY: the range is the mapping just made.
+        unsafe { libc::madvise(at, len, libc::MADV_HUGEPAGE) };
+        Ok(Memory { host, len })
+    }
+
+    fn put(&self, at: u64, bytes: &[u8]) -> Result<(), Error> {
+        let at = at as usize;
+        if at.checked_add(bytes.len()).is_none_or(|end| end > self.len) {
+            return Err(Error::new(format!(
+                "{} bytes don't fit at {at:#x}",
+                bytes.len()
+            )));
+        }
+        // SAFETY: `at` is inside the mapping.
+        let to = unsafe { self.host.add(at) };
+        // SAFETY: the range is inside the mapping, checked above, and `bytes` is not part of it.
+        unsafe { to.copy_from_nonoverlapping(NonNull::from(bytes).cast(), bytes.len()) };
+        Ok(())
+    }
+
+    fn shared(&self) -> &Shared {
+        // SAFETY: the page is inside the low mapping, which is longer than this.
+        let at = unsafe { self.host.add(SHARED as usize) };
+        // SAFETY: aligned, zeroed, and made of atomics and cells alone.
+        unsafe { at.cast::<Shared>().as_ref() }
+    }
+
+    fn region(&self, slot: u32, at: u64, offset: u64, size: u64) -> MemoryRegion {
+        let host = self.host.as_ptr() as u64 + offset;
+        MemoryRegion {
+            slot,
+            flags: 0,
+            at,
+            size,
+            host,
+        }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: the mapping is ours, and nothing refers to it any more.
+        unsafe { libc::munmap(self.host.as_ptr().cast(), self.len) };
+    }
+}
+
+/// What the vCPUs' threads share.
+struct Common<'a> {
+    vm: Fd,
+    low: Memory,
+    run_size: usize,
+    /// Set at the end; every vCPU then leaves.
+    stop: AtomicBool,
+    text: Mutex<Text<'a>>,
+    end: Mutex<Option<End>>,
+    ended: Condvar,
+    parked: AtomicU32,
+}
+
+struct Text<'a> {
+    log: Vec<u8>,
+    /// How much of the log's bytes, as `log_end` counts, is in `log`.
+    taken: u64,
+    /// How much of `log` the watcher has seen.
+    seen: usize,
+    console: Vec<u8>,
+    cpus: BTreeMap<u32, String>,
+    watcher: Watcher<'a>,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Common<'_> {
+    fn end(&self, how: End) {
+        lock(&self.end).get_or_insert(how);
+        self.ended.notify_all();
+    }
+
+    /// Takes what is new in the log and shows the watcher each whole line.
+    fn take_log(&self) {
+        let shared = self.low.shared();
+        let mut text = lock(&self.text);
+        let end = shared.log_end.load(SeqCst);
+        if end - text.taken > abi::LOG_LEN as u64 {
+            text.log.extend_from_slice(b"[some of the log was lost]\n");
+            text.taken = end - abi::LOG_LEN as u64;
+        }
+        for n in text.taken..end {
+            let at = shared.log.0[(n % abi::LOG_LEN as u64) as usize].get();
+            // SAFETY: the monitor writes no byte before `log_end` again until the log is taken.
+            text.log.push(unsafe { at.read_volatile() });
+        }
+        text.taken = end;
+        while let Some(len) = text.log[text.seen..].iter().position(|b| *b == b'\n') {
+            let line = String::from_utf8_lossy(&text.log[text.seen..text.seen + len]).into_owned();
+            text.seen += len + 1;
+            (text.watcher)(
+                &line,
+                &Control {
+                    vm: &self.vm,
+                    shared,
+                },
+            );
+        }
+    }
+}
+
+impl<'a> Machine<'a> {
+    /// A machine for the monitor in the flat file `monitor`: one vCPU, 256 MiB of RAM at 1 GiB, and
+    /// ten seconds.
+    pub fn new(monitor: Vec<u8>) -> Machine<'a> {
+        Machine {
+            cpus: 1,
+            heap: 64 * MIB,
+            cache: 64 * MIB,
+            ram: Span {
+                at: 1 << 30,
+                len: 256 * MIB,
+            },
+            load: Vec::new(),
+            arm_entry: 1 << 30,
+            arm_x0: 0,
+            limit: Duration::from_secs(10),
+            monitor,
+            watcher: Box::new(|_, _| ()),
+        }
+    }
+
+    /// Calls `watcher` with each line of the log while the vCPU that wrote it waits.
+    #[must_use]
+    pub fn watch(mut self, watcher: impl FnMut(&str, &Control) + Send + 'a) -> Machine<'a> {
+        self.watcher = Box::new(watcher);
+        self
+    }
+
+    /// Runs the machine to its end.
+    ///
+    /// # Errors
+    /// The host could not make the machine. Whatever happens in it is an [`Outcome`].
+    pub fn run(self) -> Result<Outcome, Error> {
+        let system = Fd::system()?;
+        let vm = system.make("KVM_CREATE_VM", kvm::CREATE_VM, 0)?;
+        vm.enable(kvm::CAP_SPLIT_IRQCHIP, 24)?;
+        let run_size = system.call("KVM_GET_VCPU_MMAP_SIZE", kvm::GET_VCPU_MMAP_SIZE, 0)? as usize;
+        let deadline = system.call(
+            "KVM_CHECK_EXTENSION",
+            kvm::CHECK_EXTENSION,
+            kvm::CAP_TSC_DEADLINE_TIMER,
+        )?;
+        if deadline == 0 {
+            return Err(Error::new("this KVM has no TSC deadline timer"));
+        }
+        let vcpus = (0..self.cpus)
+            .map(|n| vm.make("KVM_CREATE_VCPU", kvm::CREATE_VCPU, c_ulong::from(n)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(first) = vcpus.first() else {
+            return Err(Error::new("a machine of no vCPUs"));
+        };
+        let tsc_hz = first.call("KVM_GET_TSC_KHZ", kvm::GET_TSC_KHZ, 0)? as u64 * 1000;
+
+        let (low, ram) = self.memory(tsc_hz)?;
+        let low_len = low.len as u64;
+        let mut regions = vec![low.region(0, 0, 0, low_len)];
+        // ARM physical addresses below 4 GiB lie apart from those above.
+        let below = (4u64 << 30).saturating_sub(self.ram.at).min(self.ram.len);
+        if below > 0 {
+            regions.push(ram.region(1, LOW_BASE + self.ram.at, 0, below));
+        }
+        if below < self.ram.len {
+            let at = self.ram.at + below;
+            regions.push(ram.region(2, at, below, self.ram.len - below));
+        }
+        for region in regions {
+            // SAFETY: `low` and `ram` live until after the last vCPU has left.
+            unsafe { vm.add_memory(region)? };
+        }
+
+        let cpuid = system.supported_cpuid()?;
+        for (n, vcpu) in (0..).zip(&vcpus) {
+            let mut own = cpuid.clone();
+            let count = own.count as usize;
+            for entry in &mut own.entries[..count] {
+                own_cpuid(entry, n, self.cpus);
+            }
+            vcpu.set_cpuid(&mut own)?;
+            start_state(vcpu, n)?;
+        }
+
+        let text = Text {
+            log: Vec::new(),
+            taken: 0,
+            seen: 0,
+            console: Vec::new(),
+            cpus: BTreeMap::new(),
+            watcher: self.watcher,
+        };
+        let common = Common {
+            vm,
+            low,
+            run_size,
+            stop: AtomicBool::new(false),
+            text: Mutex::new(text),
+            end: Mutex::new(None),
+            ended: Condvar::new(),
+            parked: AtomicU32::new(0),
+        };
+        let started = Instant::now();
+        let how = run_all(&common, &vcpus, self.limit);
+        let took = started.elapsed();
+        common.take_log();
+        drop(ram);
+        let text = common
+            .text
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let string = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+        Ok(Outcome {
+            cpus: match how {
+                End::Off | End::Reset => String::new(),
+                _ => text.cpus.into_values().collect(),
+            },
+            end: how,
+            log: string(text.log),
+            console: string(text.console),
+            took,
+        })
+    }
+
+    /// The monitor's memory and the ARM system's, filled for the start.
+    fn memory(&self, tsc_hz: u64) -> Result<(Memory, Memory), Error> {
+        let at = |field: usize| self.monitor.get(field..field + 8)?.try_into().ok();
+        let magic = at(8).map(u64::from_le_bytes);
+        let (Some(abi::MAGIC), Some(size)) = (magic, at(24).map(u64::from_le_bytes)) else {
+            return Err(Error::new(
+                "the monitor's file has no header of this version",
+            ));
+        };
+        let heap = IMAGE + size.next_multiple_of(2 * MIB);
+        let cache = heap + self.heap;
+        let end = cache + self.cache;
+        if end > abi::LOW_END || self.monitor.len() as u64 > size {
+            return Err(Error::new("the monitor, its heap and the cache don't fit"));
+        }
+        let boot = Boot {
+            magic: abi::MAGIC,
+            version: abi::VERSION,
+            cpus: self.cpus,
+            image: Span {
+                at: IMAGE,
+                len: size,
+            },
+            heap: Span {
+                at: heap,
+                len: self.heap,
+            },
+            cache: Span {
+                at: cache,
+                len: self.cache,
+            },
+            shared: Span {
+                at: SHARED,
+                len: size_of::<Shared>() as u64,
+            },
+            ram: self.ram,
+            low_base: LOW_BASE,
+            arm_entry: self.arm_entry,
+            arm_x0: self.arm_x0,
+            counter_hz: 24_000_000,
+            tsc_hz,
+            pa_bits: 40,
+            spis: 512,
+            gicd: GICD,
+            gicr: GICR,
+        };
+        let low = Memory::new(end)?;
+        // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.
+        low.put(BOOT, unsafe {
+            std::slice::from_raw_parts((&raw const boot).cast(), size_of::<Boot>())
+        })?;
+        low.put(IMAGE, &self.monitor)?;
+        let tables = [(0, TABLES + PAGE)].into_iter();
+        let middle = (0..4).map(|n| (PAGE + n * 8, TABLES + (2 + n) * PAGE));
+        for (offset, to) in tables.chain(middle) {
+            low.put(TABLES + offset, &(to | 3).to_le_bytes())?;
+        }
+        for n in 0..2048 {
+            let entry = (n * 2 * MIB) | 0x83;
+            low.put(TABLES + 2 * PAGE + n * 8, &entry.to_le_bytes())?;
+        }
+        let ram = Memory::new(self.ram.len)?;
+        for (at, bytes) in &self.load {
+            let offset = at.checked_sub(self.ram.at);
+            ram.put(
+                offset.ok_or_else(|| Error::new(format!("no RAM at {at:#x}")))?,
+                bytes,
+            )?;
+        }
+        Ok((low, ram))
+    }
+}
+
+/// What this vCPU's CPUID says beyond KVM's own: its number, and the timer mode that KVM names
+/// apart.
+fn own_cpuid(entry: &mut CpuidEntry, number: u32, cpus: u32) {
+    match entry.function {
+        1 => {
+            entry.ebx = entry.ebx & 0xffff | number << 24 | cpus.next_power_of_two() << 16;
+            entry.ecx |= 1 << 21 | 1 << 24 | 1 << 31;
+        }
+        0xb | 0x1f => entry.edx = number,
+        _ => (),
+    }
+}
+
+/// The registers `abi` promises at the first instruction.
+fn start_state(vcpu: &Fd, number: u32) -> Result<(), Error> {
+    let mut s = vcpu.sregs()?;
+    let flat = Segment {
+        limit: u32::MAX,
+        present: 1,
+        s: 1,
+        g: 1,
+        ..Segment::default()
+    };
+    s.cs = Segment {
+        selector: 8,
+        kind: 0xb,
+        l: 1,
+        ..flat
+    };
+    for data in [&mut s.ds, &mut s.es, &mut s.fs, &mut s.gs, &mut s.ss] {
+        *data = Segment {
+            selector: 0x10,
+            kind: 3,
+            db: 1,
+            ..flat
+        };
+    }
+    s.tr = Segment {
+        limit: 0x67,
+        kind: 0xb,
+        present: 1,
+        ..Segment::default()
+    };
+    s.ldt = Segment {
+        unusable: 1,
+        ..Segment::default()
+    };
+    s.cr0 = 1 << 31 | 1 << 5 | 1 << 4 | 1;
+    s.cr3 = TABLES;
+    s.cr4 = 1 << 10 | 1 << 9 | 1 << 5;
+    s.efer = 1 << 11 | 1 << 10 | 1 << 8;
+    vcpu.set_sregs(&mut s)?;
+    let start = Regs {
+        rip: IMAGE,
+        rdi: BOOT,
+        rsi: u64::from(number),
+        rflags: 2,
+        ..Regs::default()
+    };
+    vcpu.set_regs(start)?;
+    vcpu.set_runnable()
+}
+
+/// Runs every vCPU on a thread of its own until something ends the machine or the limit passes.
+fn run_all(common: &Common, vcpus: &[Fd], limit: Duration) -> End {
+    extern "C" fn nothing(_: libc::c_int) {}
+    let signal = libc::SIGRTMIN();
+    // SAFETY: all zero is a valid value of this structure: no flags, so that a signal ends a call.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+    // SAFETY: the handler does nothing, which is safe at any point.
+    unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
+
+    std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for (n, vcpu) in (0..).zip(vcpus) {
+            let id = std::sync::Arc::new(AtomicU64::new(0));
+            let own = id.clone();
+            let thread = scope.spawn(move || {
+                // SAFETY: asks for this thread's own name.
+                own.store(unsafe { libc::pthread_self() } as u64, SeqCst);
+                if let Err(e) = run_one(common, n, vcpu) {
+                    common.end(End::Broken(format!("vCPU {n}: {e}")));
+                }
+                own.store(0, SeqCst);
+            });
+            threads.push((id, thread));
+        }
+        let end = lock(&common.end);
+        let waited = common
+            .ended
+            .wait_timeout_while(end, limit, |end| end.is_none());
+        let end = waited
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .clone()
+            .unwrap_or(End::Late);
+        common.stop.store(true, SeqCst);
+        // A signal that arrives between a thread's look at `stop` and its next KVM_RUN is lost, so
+        // it is sent until the thread has gone.
+        for (id, thread) in threads {
+            while !thread.is_finished() {
+                let to = id.load(SeqCst);
+                if to != 0 {
+                    // SAFETY: the thread is not joined yet, so its name is still good.
+                    unsafe { libc::pthread_kill(to as libc::pthread_t, signal) };
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        end
+    })
+}
+
+fn run_one(common: &Common, number: u32, vcpu: &Fd) -> Result<(), Error> {
+    let size = common.run_size;
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a new mapping of the vCPU's shared pages.
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            access,
+            libc::MAP_SHARED,
+            vcpu.raw(),
+            0,
+        )
+    };
+    if page == libc::MAP_FAILED {
+        return Err(Error::new(format!(
+            "mapping a vCPU: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let result = run_loop(common, vcpu, page.cast());
+    // SAFETY: the mapping is the one made above, and `run_loop` is done with it.
+    unsafe { libc::munmap(page, size) };
+    let state = registers(number, vcpu)?;
+    lock(&common.text).cpus.insert(number, state);
+    result
+}
+
+fn run_loop(common: &Common, vcpu: &Fd, page: *mut u8) -> Result<(), Error> {
+    let run = page.cast::<Run>();
+    while !common.stop.load(SeqCst) {
+        // SAFETY: a plain call on a vCPU that only this thread runs.
+        let answer = unsafe { libc::ioctl(vcpu.raw(), kvm::RUN, 0) };
+        if answer < 0 {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR | libc::EAGAIN) => continue,
+                _ => return Err(Error::new(format!("KVM_RUN: {error}"))),
+            }
+        }
+        // SAFETY: the kernel has written the page's head, and writes it no more until the next run.
+        let state = unsafe { run.read_volatile() };
+        match state.reason {
+            kvm::EXIT_IO => {
+                let io = state.io();
+                // SAFETY: KVM says where in its pages the value is.
+                let value = unsafe { page.add(io.offset) };
+                // SAFETY: as above; the value has at least as many bytes as `size`, and four are
+                // read only then.
+                let value = (io.size == 4).then(|| unsafe { value.cast::<u32>().read_unaligned() });
+                match (io.out && io.port == abi::PORT, value) {
+                    (true, Some(value)) => call(common, value),
+                    _ => common.end(End::Broken(format!("port {:#x} touched", io.port))),
+                }
+            }
+            kvm::EXIT_MMIO => {
+                let m = state.mmio();
+                let answer = device(common, m.at, m.write.then_some(m.data));
+                if !m.write {
+                    // SAFETY: the value's place in this kind of exit.
+                    let data = unsafe { page.add(40) };
+                    // SAFETY: the kernel reads the first `len` of these eight bytes.
+                    unsafe { data.cast::<u64>().write_volatile(answer) };
+                }
+            }
+            kvm::EXIT_INTR => (),
+            other => {
+                let words = &state.words[..4];
+                common.end(End::Broken(format!("KVM's exit {other}, {words:x?}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn call(common: &Common, value: u32) {
+    match value {
+        v if v == Call::Log as u32 => common.take_log(),
+        v if v == Call::Ready as u32 => (),
+        v if v == Call::Parked as u32 => {
+            common.parked.fetch_add(1, SeqCst);
+            while common.low.shared().park.load(SeqCst) != 0 && !common.stop.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            common.parked.fetch_sub(1, SeqCst);
+        }
+        v if v == Call::Off as u32 => common.end(End::Off),
+        v if v == Call::Reset as u32 => common.end(End::Reset),
+        v if v == Call::Crash as u32 => common.end(End::Crash),
+        _ => common.end(End::Broken(format!("the monitor called {value}"))),
+    }
+}
+
+/// An access outside of memory: `value` is what is written, the result what is read.
+fn device(common: &Common, at: u64, value: Option<u64>) -> u64 {
+    match (at.wrapping_sub(LOW_BASE + SERIAL), value) {
+        (0, Some(value)) => lock(&common.text).console.push(value as u8),
+        (0x18, None) => return SERIAL_IDLE,
+        (0..0x1000, _) => (),
+        _ => common.end(End::Broken(format!(
+            "nothing is at {at:#x} (written: {value:x?})"
+        ))),
+    }
+    0
+}
+
+fn registers(number: u32, vcpu: &Fd) -> Result<String, Error> {
+    let (r, s) = (vcpu.regs()?, vcpu.sregs()?);
+    let mut text = String::new();
+    // Writing to a string does not fail.
+    let _ = writeln!(
+        text,
+        "vCPU {number}: {r:x?} cs {:x} cr2 {:x} cr3 {:x}",
+        s.cs.selector, s.cr2, s.cr3
+    );
+    Ok(text)
+}

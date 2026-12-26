@@ -27,6 +27,8 @@ enum Packages {
     Workspace,
     Libraries,
     NoStd,
+    /// The step's own arguments name them.
+    Named,
 }
 
 const STEPS: &[Step] = &[
@@ -65,6 +67,35 @@ const STEPS: &[Step] = &[
         name: "bare",
         args: &["clippy", "--locked", "--target=x86_64-unknown-none"],
         packages: Packages::NoStd,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-bare",
+        env: &[],
+    },
+    // The monitor itself, which is a program and so not among the libraries above: as users get it, and
+    // with its self-tests.
+    Step {
+        name: "monitor",
+        args: &[
+            "clippy",
+            "--locked",
+            "--target=x86_64-unknown-none",
+            "--package=monitor",
+        ],
+        packages: Packages::Named,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-bare",
+        env: &[],
+    },
+    Step {
+        name: "selftest",
+        args: &[
+            "clippy",
+            "--locked",
+            "--target=x86_64-unknown-none",
+            "--package=monitor",
+            "--features=selftest",
+        ],
+        packages: Packages::Named,
         rest: DENY_WARNINGS,
         target_dir: "target/check-bare",
         env: &[],
@@ -151,6 +182,9 @@ pub(crate) fn run(root: &Path) -> ExitCode {
 fn package_args(packages: Packages, libraries: &[Library]) -> Option<Vec<String>> {
     if packages == Packages::Workspace {
         return Some(vec!["--workspace".to_owned()]);
+    }
+    if packages == Packages::Named {
+        return Some(Vec::new());
     }
     let args: Vec<String> = libraries
         .iter()

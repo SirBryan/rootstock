@@ -1,0 +1,58 @@
+//! The monitor: the one program of the virtual machine an ARM system runs in. It runs in ring 0, holds the x86 page
+//! tables, and answers what translated ARM code cannot do for itself.
+//!
+//! - `start`: from the VMM's first instruction to every vCPU on the monitor's own page tables.
+//! - `layout`: where things are in the one top-level slot of addresses the monitor keeps to itself.
+//! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables.
+//! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
+//! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
+//! - `log`: text for the VMM, and the end after a fault of our own.
+//!
+//! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
+//! `frames` is tested there.
+#![cfg_attr(target_os = "none", no_std, no_main)]
+#![cfg_attr(
+    all(target_os = "none", not(feature = "selftest")),
+    expect(
+        dead_code,
+        reason = "without a translator only the self-tests use interrupts and the timer"
+    )
+)]
+
+#[cfg(any(target_os = "none", test))]
+mod frames;
+
+#[cfg(target_os = "none")]
+mod apic;
+#[cfg(target_os = "none")]
+mod heap;
+#[cfg(target_os = "none")]
+mod layout;
+#[cfg(target_os = "none")]
+mod lock;
+#[cfg(target_os = "none")]
+mod log;
+#[cfg(target_os = "none")]
+mod paging;
+#[cfg(target_os = "none")]
+mod percpu;
+#[cfg(all(target_os = "none", feature = "selftest"))]
+mod selftest;
+#[cfg(target_os = "none")]
+mod start;
+#[cfg(target_os = "none")]
+mod traps;
+#[cfg(target_os = "none")]
+mod x86;
+
+#[cfg(not(target_os = "none"))]
+fn main() {
+    eprintln!("the monitor runs in a virtual machine: build it for x86_64-unknown-none");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "none")]
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    log::crash(format_args!("{info}"))
+}

@@ -35,6 +35,9 @@ fix the code, or change the rule in a commit that says why.
 
 While working, `cargo nextest run -p <crate>` is quicker.
 
+A change that reaches the monitor also passes `cargo xtask vm`, on a Linux host with `/dev/kvm`: it
+builds the monitor and runs its tests in virtual machines. The check can't, as few hosts allow it.
+
 ## Where things are
 
 | what | where |

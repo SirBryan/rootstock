@@ -1,0 +1,346 @@
+//! Linux's KVM interface, as much of it as this machine uses: the numbers and layouts of its public
+//! user-space API.
+use crate::Error;
+use libc::c_int;
+use std::ffi::c_ulong;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+pub(crate) const CREATE_VM: c_ulong = 0xae01;
+pub(crate) const CHECK_EXTENSION: c_ulong = 0xae03;
+pub(crate) const GET_VCPU_MMAP_SIZE: c_ulong = 0xae04;
+pub(crate) const CREATE_VCPU: c_ulong = 0xae41;
+pub(crate) const RUN: c_ulong = 0xae80;
+pub(crate) const GET_TSC_KHZ: c_ulong = 0xaea3;
+const GET_SUPPORTED_CPUID: c_ulong = 0xc008_ae05;
+const SET_USER_MEMORY_REGION: c_ulong = 0x4020_ae46;
+const GET_REGS: c_ulong = 0x8090_ae81;
+const SET_REGS: c_ulong = 0x4090_ae82;
+const GET_SREGS: c_ulong = 0x8138_ae83;
+const SET_SREGS: c_ulong = 0x4138_ae84;
+const SET_CPUID2: c_ulong = 0x4008_ae90;
+const SET_MP_STATE: c_ulong = 0x4004_ae99;
+const ENABLE_CAP: c_ulong = 0x4068_aea3;
+const SIGNAL_MSI: c_ulong = 0x4020_aea5;
+
+pub(crate) const CAP_TSC_DEADLINE_TIMER: c_ulong = 72;
+pub(crate) const CAP_SPLIT_IRQCHIP: u32 = 121;
+
+pub(crate) const EXIT_IO: u32 = 2;
+pub(crate) const EXIT_MMIO: u32 = 6;
+pub(crate) const EXIT_INTR: u32 = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Regs {
+    pub(crate) rax: u64,
+    pub(crate) rbx: u64,
+    pub(crate) rcx: u64,
+    pub(crate) rdx: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rdi: u64,
+    pub(crate) rsp: u64,
+    pub(crate) rbp: u64,
+    pub(crate) r: [u64; 8],
+    pub(crate) rip: u64,
+    pub(crate) rflags: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Segment {
+    pub(crate) base: u64,
+    pub(crate) limit: u32,
+    pub(crate) selector: u16,
+    pub(crate) kind: u8,
+    pub(crate) present: u8,
+    pub(crate) dpl: u8,
+    pub(crate) db: u8,
+    pub(crate) s: u8,
+    pub(crate) l: u8,
+    pub(crate) g: u8,
+    pub(crate) avl: u8,
+    pub(crate) unusable: u8,
+    pub(crate) pad: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Table {
+    pub(crate) base: u64,
+    pub(crate) limit: u16,
+    pub(crate) pad: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Sregs {
+    pub(crate) cs: Segment,
+    pub(crate) ds: Segment,
+    pub(crate) es: Segment,
+    pub(crate) fs: Segment,
+    pub(crate) gs: Segment,
+    pub(crate) ss: Segment,
+    pub(crate) tr: Segment,
+    pub(crate) ldt: Segment,
+    pub(crate) gdt: Table,
+    pub(crate) idt: Table,
+    pub(crate) cr0: u64,
+    pub(crate) cr2: u64,
+    pub(crate) cr3: u64,
+    pub(crate) cr4: u64,
+    pub(crate) cr8: u64,
+    pub(crate) efer: u64,
+    pub(crate) apic_base: u64,
+    pub(crate) interrupts: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MemoryRegion {
+    pub(crate) slot: u32,
+    pub(crate) flags: u32,
+    pub(crate) at: u64,
+    pub(crate) size: u64,
+    pub(crate) host: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CpuidEntry {
+    pub(crate) function: u32,
+    pub(crate) index: u32,
+    pub(crate) flags: u32,
+    pub(crate) eax: u32,
+    pub(crate) ebx: u32,
+    pub(crate) ecx: u32,
+    pub(crate) edx: u32,
+    pub(crate) pad: [u32; 3],
+}
+
+const CPUID_ENTRIES: usize = 256;
+#[repr(C)]
+#[derive(Clone)]
+pub(crate) struct Cpuid {
+    pub(crate) count: u32,
+    pad: u32,
+    pub(crate) entries: [CpuidEntry; CPUID_ENTRIES],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct EnableCap {
+    cap: u32,
+    flags: u32,
+    args: [u64; 4],
+    pad: [u8; 64],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Msi {
+    address_low: u32,
+    address_high: u32,
+    data: u32,
+    flags: u32,
+    device: u32,
+    pad: [u8; 12],
+}
+
+/// The head of the page a vCPU shares with us, with the largest of its unions we read.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Run {
+    pub(crate) request_window: u8,
+    pub(crate) immediate_exit: u8,
+    pad: [u8; 6],
+    pub(crate) reason: u32,
+    ready: u8,
+    if_flag: u8,
+    flags: u16,
+    cr8: u64,
+    apic_base: u64,
+    /// The exit's own words; [`Run::io`] and [`Run::mmio`] read two kinds.
+    pub(crate) words: [u64; 18],
+}
+
+pub(crate) struct Io {
+    pub(crate) out: bool,
+    pub(crate) size: u8,
+    pub(crate) port: u16,
+    /// Where in the shared page the value is.
+    pub(crate) offset: usize,
+}
+
+pub(crate) struct Mmio {
+    pub(crate) at: u64,
+    pub(crate) data: u64,
+    pub(crate) write: bool,
+}
+
+impl Run {
+    pub(crate) fn io(&self) -> Io {
+        let [direction, size, p0, p1, ..] = self.words[0].to_le_bytes();
+        let port = u16::from_le_bytes([p0, p1]);
+        Io {
+            out: direction == 1,
+            size,
+            port,
+            offset: self.words[1] as usize,
+        }
+    }
+
+    pub(crate) fn mmio(&self) -> Mmio {
+        let [at, data, more, ..] = self.words;
+        Mmio {
+            at,
+            data,
+            write: more >> 32 & 0xff != 0,
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Regs>() == 0x90 && size_of::<Sregs>() == 0x138);
+    assert!(size_of::<MemoryRegion>() == 0x20 && size_of::<EnableCap>() == 0x68);
+    assert!(size_of::<Msi>() == 0x20 && size_of::<CpuidEntry>() == 40);
+    assert!(std::mem::offset_of!(Run, words) == 32);
+};
+
+/// One of KVM's three kinds of file: the system, a machine, a vCPU.
+pub(crate) struct Fd(OwnedFd);
+
+fn failed(what: &str) -> Error {
+    Error::new(format!("{what}: {}", io::Error::last_os_error()))
+}
+
+impl Fd {
+    pub(crate) fn system() -> Result<Fd, Error> {
+        let file = File::options().read(true).write(true).open("/dev/kvm");
+        Ok(Fd(file
+            .map_err(|e| Error::new(format!("opening /dev/kvm: {e}")))?
+            .into()))
+    }
+
+    pub(crate) fn raw(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
+    /// A call whose argument is a number. Gives what the kernel answers.
+    pub(crate) fn call(&self, name: &str, request: c_ulong, n: c_ulong) -> Result<c_int, Error> {
+        // SAFETY: none of the requests that take a number touch our memory.
+        let answer = unsafe { libc::ioctl(self.raw(), request, n) };
+        if answer < 0 {
+            Err(failed(name))
+        } else {
+            Ok(answer)
+        }
+    }
+
+    /// A call that makes a new file.
+    pub(crate) fn make(&self, name: &str, request: c_ulong, n: c_ulong) -> Result<Fd, Error> {
+        let fd = self.call(name, request, n)?;
+        // SAFETY: the kernel just gave us this descriptor.
+        Ok(Fd(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// A call on a structure of ours.
+    ///
+    /// # Safety
+    /// `T` is what the request reads and writes.
+    unsafe fn with<T>(&self, name: &str, request: c_ulong, what: &mut T) -> Result<(), Error> {
+        // SAFETY: the caller's; the pointer is good for the call.
+        let answer = unsafe { libc::ioctl(self.raw(), request, &raw mut *what) };
+        if answer < 0 {
+            Err(failed(name))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn supported_cpuid(&self) -> Result<Box<Cpuid>, Error> {
+        let entries = [CpuidEntry::default(); CPUID_ENTRIES];
+        let mut all = Box::new(Cpuid {
+            count: CPUID_ENTRIES as u32,
+            pad: 0,
+            entries,
+        });
+        // SAFETY: the structure is KVM's, and `count` says how many entries it has room for.
+        unsafe { self.with("KVM_GET_SUPPORTED_CPUID", GET_SUPPORTED_CPUID, &mut *all)? };
+        Ok(all)
+    }
+
+    /// Puts our memory at `host` into the machine.
+    ///
+    /// # Safety
+    /// The memory stays mapped while the machine lives.
+    pub(crate) unsafe fn add_memory(&self, mut region: MemoryRegion) -> Result<(), Error> {
+        // SAFETY: the structure is the one the request reads.
+        unsafe {
+            self.with(
+                "KVM_SET_USER_MEMORY_REGION",
+                SET_USER_MEMORY_REGION,
+                &mut region,
+            )
+        }
+    }
+
+    pub(crate) fn enable(&self, cap: u32, value: u64) -> Result<(), Error> {
+        let mut cap = EnableCap {
+            cap,
+            flags: 0,
+            args: [value, 0, 0, 0],
+            pad: [0; 64],
+        };
+        // SAFETY: the structure is the one the request reads.
+        unsafe { self.with("KVM_ENABLE_CAP", ENABLE_CAP, &mut cap) }
+    }
+
+    pub(crate) fn interrupt(&self, cpu: u32, vector: u8) -> Result<(), Error> {
+        let address_low = 0xfee0_0000 | cpu << 12;
+        let mut msi = Msi {
+            address_low,
+            data: u32::from(vector),
+            ..Msi::default()
+        };
+        // SAFETY: the structure is the one the request reads.
+        unsafe { self.with("KVM_SIGNAL_MSI", SIGNAL_MSI, &mut msi) }
+    }
+
+    pub(crate) fn set_cpuid(&self, all: &mut Cpuid) -> Result<(), Error> {
+        // SAFETY: the structure is the one the request reads.
+        unsafe { self.with("KVM_SET_CPUID2", SET_CPUID2, all) }
+    }
+
+    pub(crate) fn regs(&self) -> Result<Regs, Error> {
+        let mut regs = Regs::default();
+        // SAFETY: the structure is the one the request fills.
+        unsafe { self.with("KVM_GET_REGS", GET_REGS, &mut regs)? };
+        Ok(regs)
+    }
+
+    pub(crate) fn set_regs(&self, mut regs: Regs) -> Result<(), Error> {
+        // SAFETY: the structure is the one the request reads.
+        unsafe { self.with("KVM_SET_REGS", SET_REGS, &mut regs) }
+    }
+
+    pub(crate) fn sregs(&self) -> Result<Sregs, Error> {
+        let mut sregs = Sregs::default();
+        // SAFETY: the structure is the one the request fills.
+        unsafe { self.with("KVM_GET_SREGS", GET_SREGS, &mut sregs)? };
+        Ok(sregs)
+    }
+
+    pub(crate) fn set_sregs(&self, sregs: &mut Sregs) -> Result<(), Error> {
+        // SAFETY: the structure is the one the request reads.
+        unsafe { self.with("KVM_SET_SREGS", SET_SREGS, sregs) }
+    }
+
+    /// The vCPU runs from the start, and waits for no other's start signal.
+    pub(crate) fn set_runnable(&self) -> Result<(), Error> {
+        let mut state = 0u32;
+        // SAFETY: the request reads one 32-bit number.
+        unsafe { self.with("KVM_SET_MP_STATE", SET_MP_STATE, &mut state) }
+    }
+}

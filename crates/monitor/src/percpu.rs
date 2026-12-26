@@ -1,0 +1,215 @@
+//! What each vCPU has to itself: data, descriptor tables, and stacks with an unmapped page before
+//! each.
+#![expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "loading descriptor tables is one step made of several instructions"
+)]
+use crate::layout::PAGE;
+use crate::paging::{self, DATA};
+use crate::x86::*;
+use crate::{apic, heap};
+use core::arch::asm;
+#[cfg(feature = "selftest")]
+use core::cell::Cell;
+use core::mem::offset_of;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Between one vCPU's area and the next.
+pub(crate) const STRIDE: u64 = 0x40000;
+const DATA_AT: (u64, u64) = (0x1000, 0x4000);
+/// Where the vCPU's start and its waiting run; ARM code runs on none of these.
+const RUN: (u64, u64) = (0x6000, 0x10000);
+/// Every exception while ARM code runs.
+const MAIN: (u64, u64) = (0x17000, 0x10000);
+const INTERRUPT: (u64, u64) = (0x28000, 0x8000);
+/// Every exception while an exception or interrupt is handled, which is a fault of the monitor.
+const CRASH: (u64, u64) = (0x31000, 0x4000);
+const NMI: (u64, u64) = (0x36000, 0x2000);
+const DOUBLE: (u64, u64) = (0x39000, 0x2000);
+const MACHINE: (u64, u64) = (0x3c000, 0x2000);
+const PARTS: [(u64, u64); 8] = [DATA_AT, RUN, MAIN, INTERRUPT, CRASH, NMI, DOUBLE, MACHINE];
+
+/// The gates' numbers for the stacks; 0 would mean none of its own.
+pub(crate) const IST_MAIN: u8 = 1;
+pub(crate) const IST_INTERRUPT: u8 = 2;
+pub(crate) const IST_NMI: u8 = 3;
+pub(crate) const IST_DOUBLE: u8 = 4;
+pub(crate) const IST_MACHINE: u8 = 5;
+
+pub(crate) const KERNEL_CODE: u16 = 0x08;
+const KERNEL_DATA: u16 = 0x10;
+const TASK: u16 = 0x28;
+
+/// x86's task-state segment, of which only the stacks matter.
+#[repr(C, packed(4))]
+struct Task {
+    _zero: u32,
+    rsp: [u64; 3],
+    _zero2: u64,
+    ist: [u64; 7],
+    _zero3: u64,
+    _zero4: u16,
+    io_map: u16,
+}
+
+/// Whether it has dealt with the exception.
+#[cfg(feature = "selftest")]
+pub(crate) type Hook = fn(&mut crate::traps::Frame) -> bool;
+
+#[repr(C, align(4096))]
+pub(crate) struct PerCpu {
+    /// Its own address: what `gs:0` reads.
+    me: *const PerCpu,
+    pub(crate) number: u32,
+    _zero: u32,
+    pub(crate) crash_top: u64,
+    task: Task,
+    descriptors: [u64; 7],
+    /// The interrupts this vCPU has taken, by vector from 0xe0 on.
+    pub(crate) taken: [AtomicU64; 32],
+    /// Who gets exceptions in place of the crash that they are otherwise.
+    #[cfg(feature = "selftest")]
+    pub(crate) hook: Cell<Option<Hook>>,
+}
+
+/// Offsets from `gs` for the vectors' code.
+pub(crate) const GS_IST_MAIN: usize = offset_of!(PerCpu, task) + offset_of!(Task, ist);
+pub(crate) const GS_CRASH_TOP: usize = offset_of!(PerCpu, crash_top);
+const _: () = assert!(size_of::<PerCpu>() as u64 <= DATA_AT.1 && size_of::<Task>() == 104);
+
+/// This vCPU's.
+pub(crate) fn me() -> &'static PerCpu {
+    let me: *const PerCpu;
+    // SAFETY: `load` set the segment's base before anything asks, and `me` is the first field.
+    unsafe {
+        asm!("mov {}, gs:[0]", out(reg) me, options(nostack, readonly, preserves_flags));
+        &*me
+    }
+}
+
+/// This vCPU's number, also before it has its own area.
+pub(crate) fn number() -> u32 {
+    // SAFETY: the base is 0 until `load`, by the reset state the VMM starts a vCPU in.
+    if unsafe { rdmsr(MSR_GS_BASE) } == 0 {
+        cpuid(1, 0).ebx >> 24
+    } else {
+        me().number
+    }
+}
+
+/// The top of the stack a vCPU starts on, from its area's start.
+pub(crate) const RUN_TOP: u64 = RUN.0 + RUN.1;
+
+/// Makes vCPU `number`'s area at `area`, under the table `root`.
+pub(crate) fn make(root: u64, area: u64, number: u32) -> Result<(), paging::Error> {
+    for (at, len) in PARTS {
+        for page in (0..len).step_by(PAGE as usize) {
+            let frame = heap::zeroed(0).ok_or(paging::Error::Memory)?;
+            // SAFETY: a fresh frame at an address of its own.
+            unsafe { paging::map(root, area + at + page, frame, PAGE, DATA)? };
+            if (at, page) == (DATA_AT.0, 0) {
+                let data = heap::reach(frame).cast::<PerCpu>();
+                // SAFETY: the frame is ours, zeroed, and large enough for the fields written here,
+                // which are all in the first page.
+                unsafe {
+                    (&raw mut (*data).me).write((area + at) as *const PerCpu);
+                    (&raw mut (*data).number).write(number);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Takes the area at `area` for the vCPU that calls, with every control register as the monitor
+/// wants it.
+///
+/// # Safety
+/// `make` made the area, no other vCPU has it, and `traps::init` has run.
+pub(crate) unsafe fn load(area: u64) {
+    let data = (area + DATA_AT.0) as *mut PerCpu;
+    let top = |s: (u64, u64)| area + s.0 + s.1;
+    let task = data as u64 + offset_of!(PerCpu, task) as u64;
+    let limit = size_of::<Task>() as u64 - 1;
+    // A task descriptor: the base in four pieces, the limit, type 9, present.
+    let low = limit | (task & 0xff_ffff) << 16 | 0x89 << 40 | (task >> 24 & 0xff) << 56;
+    // SAFETY: the area is this vCPU's alone and nothing refers to it yet. The selectors are those
+    // of the table loaded here, whose first entries are the flat code and data segments; `sysret`
+    // asks for this order.
+    unsafe {
+        (&raw mut (*data).crash_top).write(top(CRASH));
+        (&raw mut (*data).task.ist).write_unaligned([
+            top(MAIN),
+            top(INTERRUPT),
+            top(NMI),
+            top(DOUBLE),
+            top(MACHINE),
+            0,
+            0,
+        ]);
+        (&raw mut (*data).task.io_map).write_unaligned(size_of::<Task>() as u16);
+        (&raw mut (*data).descriptors).write([
+            0,
+            0x00af_9b00_0000_ffff,
+            0x00cf_9300_0000_ffff,
+            0x00cf_f300_0000_ffff,
+            0x00af_fb00_0000_ffff,
+            low,
+            task >> 32,
+        ]);
+        let table = Pointer {
+            limit: 7 * 8 - 1,
+            base: &raw const (*data).descriptors as u64,
+        };
+        asm!(
+            "lgdt [{table}]",
+            "push {code}",
+            "lea {t}, [rip + 2f]",
+            "push {t}",
+            "retfq",
+            "2:",
+            "mov ds, {data:e}",
+            "mov es, {data:e}",
+            "mov ss, {data:e}",
+            "mov fs, {zero:e}",
+            "mov gs, {zero:e}",
+            "ltr {task:x}",
+            table = in(reg) &raw const table,
+            code = in(reg) u64::from(KERNEL_CODE),
+            data = in(reg) u64::from(KERNEL_DATA),
+            zero = in(reg) 0u64,
+            task = in(reg) u64::from(TASK),
+            t = out(reg) _,
+        );
+        wrmsr(MSR_GS_BASE, data as u64);
+    }
+    crate::traps::load();
+    control();
+    apic::init();
+}
+
+/// What `lgdt` and `lidt` read.
+#[repr(C, packed(2))]
+pub(crate) struct Pointer {
+    pub(crate) limit: u16,
+    pub(crate) base: u64,
+}
+
+/// The control registers. The CPU has all of this: the start checked it.
+fn control() {
+    let sets = cpuid(0xd, 0).eax & 0xe7;
+    let tags = cpuid(1, 0).ecx & 1 << 17 != 0;
+    // SAFETY: the monitor's pages keep their meaning under each of these: its text is supervisor
+    // memory and mapped executable, and it writes no page that is mapped read-only.
+    unsafe {
+        write_cr0(read_cr0() & !(1 << 2 | 1 << 3 | 1 << 29 | 1 << 30) | CR0_WP | 1 << 1 | 1 << 5);
+        let more = CR4_PGE | CR4_FSGSBASE | CR4_OSXSAVE | CR4_SMEP | CR4_SMAP;
+        write_cr4(read_cr4() | more | if tags { CR4_PCIDE } else { 0 });
+        write_xcr0(u64::from(sets));
+    }
+}
+
+/// How often this vCPU has taken `vector`.
+pub(crate) fn taken(vector: u8) -> u64 {
+    me().taken[usize::from(vector - 0xe0)].load(Relaxed)
+}

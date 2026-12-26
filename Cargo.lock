@@ -18,8 +18,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
 name = "linux-user"
 version = "0.1.0"
+
+[[package]]
+name = "monitor"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "run-vm"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "libc",
+]
 
 [[package]]
 name = "runtime"

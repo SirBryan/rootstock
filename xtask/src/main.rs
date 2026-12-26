@@ -2,6 +2,7 @@
 
 mod check;
 mod manifests;
+mod vm;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -11,6 +12,7 @@ usage: cargo xtask <command>
 
 commands:
   check    format, lints, docs and every test, side by side: what a commit must pass
+  vm       build the monitor and run its tests on KVM, on a Linux host with /dev/kvm
 ";
 
 fn main() -> ExitCode {
@@ -22,6 +24,7 @@ fn main() -> ExitCode {
     };
     match args.as_slice() {
         ["check"] => check::run(root),
+        ["vm", tests @ ..] => vm::run(root, tests),
         ["help" | "-h" | "--help"] => {
             print!("{USAGE}");
             ExitCode::SUCCESS

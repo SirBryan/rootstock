@@ -14,10 +14,13 @@ repository = "https://github.com/steelbrain/rootstock"
 # Every external dependency is declared here once, with a comment saying what it is for. A crate
 # takes it with `workspace = true`.
 [workspace.dependencies]
+abi = { path = "crates/abi" }
 cache = { path = "crates/cache" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
 unit = { path = "crates/unit" }
+# KVM's calls, mappings and signals, for run-vm on Linux.
+libc = "0.2"
 
 # Every crate takes these with `[lints] workspace = true`; `cargo xtask check` fails one that
 # doesn't, and turns every warning into an error.

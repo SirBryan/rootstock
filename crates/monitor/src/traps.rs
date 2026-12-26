@@ -1,0 +1,193 @@
+//! Every exception and interrupt.
+//!
+//! While ARM code runs, `rsp` is its return stack: below it lie pairs that are still wanted. So no
+//! vector may push there, and each runs on a stack of the monitor's: exceptions on the main one,
+//! interrupts on theirs. While either is at work, exceptions go to the crash stack, for then the
+//! fault is the monitor's own.
+use crate::percpu::{self, GS_CRASH_TOP, GS_IST_MAIN, KERNEL_CODE, Pointer};
+use crate::{apic, log, x86};
+use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
+use core::sync::atomic::Ordering::Relaxed;
+
+/// What a vector's code leaves on the stack: the interrupted program's registers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Frame {
+    _pad: u64,
+    /// The stack for exceptions as it was before this one.
+    pub(crate) exceptions: u64,
+    pub(crate) r15: u64,
+    pub(crate) r14: u64,
+    pub(crate) r13: u64,
+    pub(crate) r12: u64,
+    pub(crate) r11: u64,
+    pub(crate) r10: u64,
+    pub(crate) r9: u64,
+    pub(crate) r8: u64,
+    pub(crate) rdi: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rbp: u64,
+    pub(crate) rbx: u64,
+    pub(crate) rdx: u64,
+    pub(crate) rcx: u64,
+    pub(crate) rax: u64,
+    pub(crate) vector: u64,
+    pub(crate) error: u64,
+    pub(crate) rip: u64,
+    pub(crate) cs: u64,
+    pub(crate) flags: u64,
+    pub(crate) rsp: u64,
+    pub(crate) ss: u64,
+}
+
+// 256 pieces of 16 bytes. Those vectors for which the CPU pushes no error code push a 0.
+global_asm!(
+    ".text",
+    ".balign 16",
+    "vectors:",
+    ".set n, 0",
+    ".rept 256",
+    ".balign 16",
+    ".if n >= 32 || ((0x60227d00 >> n) & 1) == 0",
+    ".byte 0x6a, 0",
+    ".endif",
+    ".byte 0x68",
+    ".long n",
+    "jmp vector_common",
+    ".set n, n + 1",
+    ".endr",
+    ".balign 16",
+    "vector_common:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push rbx",
+    "push rbp",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov rax, gs:[{ist}]",
+    "push rax",
+    "push rax",
+    "mov rax, gs:[{crash}]",
+    "mov gs:[{ist}], rax",
+    "cld",
+    "clac",
+    "xor ebp, ebp",
+    "mov rdi, rsp",
+    "call {trap}",
+    "pop rax",
+    "pop rax",
+    "mov gs:[{ist}], rax",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rbp",
+    "pop rbx",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "add rsp, 16",
+    "iretq",
+    ist = const GS_IST_MAIN,
+    crash = const GS_CRASH_TOP,
+    trap = sym trap,
+);
+
+unsafe extern "C" {
+    #[link_name = "vectors"]
+    static VECTORS: [[u8; 16]; 256];
+}
+
+/// The gates, two words each. Written once, before any vCPU loads them.
+struct Gates(UnsafeCell<[[u64; 2]; 256]>);
+// SAFETY: written by `init` alone, on the first vCPU before the others look.
+unsafe impl Sync for Gates {}
+static GATES: Gates = Gates(UnsafeCell::new([[0; 2]; 256]));
+
+/// Fills the gates.
+///
+/// # Safety
+/// Called once, at the addresses the monitor stays at, before any `load`.
+pub(crate) unsafe fn init() {
+    let vectors = &raw const VECTORS as u64;
+    let mut gates = [[0; 2]; 256];
+    for (n, gate) in gates.iter_mut().enumerate() {
+        let at = vectors + n as u64 * 16;
+        let stack = match n {
+            2 => percpu::IST_NMI,
+            8 => percpu::IST_DOUBLE,
+            18 => percpu::IST_MACHINE,
+            0..32 => percpu::IST_MAIN,
+            _ => percpu::IST_INTERRUPT,
+        };
+        // An interrupt gate, present, for ring 0: ring 3 has no `int` of its own to give.
+        let low = at & 0xffff
+            | u64::from(KERNEL_CODE) << 16
+            | u64::from(stack) << 32
+            | 0x8e << 40
+            | (at >> 16 & 0xffff) << 48;
+        *gate = [low, at >> 32];
+    }
+    // SAFETY: the caller's: nobody reads them yet.
+    unsafe { GATES.0.get().write(gates) };
+}
+
+/// Makes this vCPU use the gates.
+pub(crate) fn load() {
+    let table = Pointer {
+        limit: 4095,
+        base: GATES.0.get() as u64,
+    };
+    // SAFETY: the table is static, and filled before a vCPU comes here.
+    unsafe { asm!("lidt [{}]", in(reg) &raw const table, options(readonly, nostack)) };
+}
+
+/// What the vectors' code calls.
+extern "C" fn trap(f: &mut Frame) {
+    let me = percpu::me();
+    if f.exceptions == me.crash_top && f.vector < 32 {
+        broken(f, "while handling another");
+    }
+    match f.vector as u8 {
+        vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER) => {
+            me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
+            apic::end();
+        }
+        apic::SPURIOUS => {}
+        _ => {
+            #[cfg(feature = "selftest")]
+            if let Some(hook) = me.hook.get()
+                && hook(f)
+            {
+                return;
+            }
+            broken(f, "in the monitor");
+        }
+    }
+}
+
+fn broken(f: &Frame, when: &str) -> ! {
+    log::crash(format_args!(
+        "exception {} {when}: error {:#x}, address {:#x}, at image + {:#x}\n{f:#x?}",
+        f.vector,
+        f.error,
+        x86::read_cr2(),
+        f.rip.wrapping_sub(crate::start::image()),
+    ))
+}
