@@ -1,14 +1,15 @@
 //! The system calls of arm64 Linux, by the kernel's documented user interface.
 
-use std::collections::VecDeque;
+use std::collections::{VecDeque, btree_map};
 use std::fmt;
 use std::io::SeekFrom;
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::load::{Process, STACK_SIZE, USER};
 use crate::memory::{ADDRESS_LIMIT, Fault, Memory, Refused, Rights};
 use crate::os::{Clock, Errno, Os, Status};
-use crate::signals::{self, SIGKILL, SIGPIPE, SIGSTOP};
+use crate::signals::{self, SIGALRM, SIGKILL, SIGPIPE, SIGSTOP};
 
 /// The one process and its one thread.
 const PID: u64 = 1000;
@@ -28,6 +29,8 @@ const MOST_PATH: u64 = 4096;
 
 /// Stands for the working directory.
 const AT_FDCWD: i32 = -100;
+/// To close a descriptor when the program starts another, in arm64's numbers.
+const O_CLOEXEC: u32 = 0o2_000_000;
 /// The link by which a program finds its own file.
 const ITSELF: &[u8] = b"/proc/self/exe";
 
@@ -51,14 +54,21 @@ pub enum Ending {
 
 /// The numbers of the calls that are answered.
 mod number {
+    pub(super) const GETCWD: u32 = 17;
+    pub(super) const DUP: u32 = 23;
+    pub(super) const DUP3: u32 = 24;
+    pub(super) const FCNTL: u32 = 25;
     pub(super) const IOCTL: u32 = 29;
+    pub(super) const FACCESSAT: u32 = 48;
     pub(super) const OPENAT: u32 = 56;
     pub(super) const CLOSE: u32 = 57;
+    pub(super) const GETDENTS64: u32 = 61;
     pub(super) const LSEEK: u32 = 62;
     pub(super) const READ: u32 = 63;
     pub(super) const WRITE: u32 = 64;
     pub(super) const READV: u32 = 65;
     pub(super) const WRITEV: u32 = 66;
+    pub(super) const PREAD64: u32 = 67;
     pub(super) const PPOLL: u32 = 73;
     pub(super) const READLINKAT: u32 = 78;
     pub(super) const NEWFSTATAT: u32 = 79;
@@ -68,6 +78,7 @@ mod number {
     pub(super) const SET_TID_ADDRESS: u32 = 96;
     pub(super) const FUTEX: u32 = 98;
     pub(super) const SET_ROBUST_LIST: u32 = 99;
+    pub(super) const SETITIMER: u32 = 103;
     pub(super) const CLOCK_GETTIME: u32 = 113;
     pub(super) const SCHED_YIELD: u32 = 124;
     pub(super) const KILL: u32 = 129;
@@ -76,6 +87,8 @@ mod number {
     pub(super) const SIGALTSTACK: u32 = 132;
     pub(super) const RT_SIGACTION: u32 = 134;
     pub(super) const RT_SIGPROCMASK: u32 = 135;
+    pub(super) const SETGID: u32 = 144;
+    pub(super) const SETUID: u32 = 146;
     pub(super) const UNAME: u32 = 160;
     pub(super) const GETPID: u32 = 172;
     pub(super) const GETPPID: u32 = 173;
@@ -93,6 +106,7 @@ mod number {
     pub(super) const PRLIMIT64: u32 = 261;
     pub(super) const GETRANDOM: u32 = 278;
     pub(super) const RSEQ: u32 = 293;
+    pub(super) const FACCESSAT2: u32 = 439;
 }
 
 impl From<Fault> for Errno {
@@ -121,6 +135,7 @@ impl Process {
         if number == number::EXIT || number == number::EXIT_GROUP {
             return Outcome::Ended(Ending::Status(arguments[0] as u8));
         }
+        self.ring(os);
         let result = self.answer(memory, os, number, arguments);
         if let Some(signal) = self.signals.fatal() {
             return Outcome::Ended(Ending::Signal(signal as u8));
@@ -146,14 +161,30 @@ impl Process {
                 os.status(fd)?;
                 Err(Errno::ENOTTY)
             }
+            number::GETCWD => getcwd(memory, os, a, b),
+            number::DUP => Ok(os.duplicate(fd, 0)? as u64),
+            number::DUP3 => self.dup3(os, fd, b as i32, c as u32),
+            number::FCNTL => fcntl(memory, os, fd, b as u32, c),
+            number::FACCESSAT => self.faccessat(memory, os, fd, b, c as u32, 0),
+            number::FACCESSAT2 => self.faccessat(memory, os, fd, b, c as u32, d as u32),
+            number::GETDENTS64 => self.getdents64(memory, os, fd, b, c as u32),
             number::OPENAT => self.openat(memory, os, fd, b, c as u32),
-            number::CLOSE => os.close(fd).map(|()| 0),
-            number::LSEEK => lseek(os, fd, b as i64, c as u32),
-            number::READ => self.read(memory, os, fd, Buffers::one(b, c)),
+            number::CLOSE => {
+                self.listings.remove(&fd);
+                os.close(fd).map(|()| 0)
+            }
+            number::LSEEK => {
+                // `rewinddir`, or `seekdir`, of which nothing else is known here.
+                self.listings.remove(&fd);
+                lseek(os, fd, b as i64, c as u32)
+            }
+            number::READ => self.read(memory, os, fd, Buffers::one(b, c), None),
+            number::PREAD64 if d > i64::MAX as u64 => Err(Errno::EINVAL),
+            number::PREAD64 => self.read(memory, os, fd, Buffers::one(b, c), Some(d)),
             number::WRITE => self.write(memory, os, fd, Buffers::one(b, c)),
             number::READV => {
                 let buffers = Buffers::listed(memory, b, c)?;
-                self.read(memory, os, fd, buffers)
+                self.read(memory, os, fd, buffers, None)
             }
             number::WRITEV => {
                 let buffers = Buffers::listed(memory, b, c)?;
@@ -171,6 +202,7 @@ impl Process {
             number::SET_ROBUST_LIST if b == 24 => Ok(0),
             number::SET_ROBUST_LIST => Err(Errno::EINVAL),
             number::FUTEX => futex(memory, os, a, b as u32, c as u32),
+            number::SETITIMER => self.setitimer(memory, os, a as i32, b, c),
             number::CLOCK_GETTIME => clock_gettime(memory, os, a as i32, b),
             number::SCHED_YIELD => Ok(0),
             number::KILL => self.kill(os, a as i32, b as i32),
@@ -186,6 +218,9 @@ impl Process {
             number::GETPID | number::GETTID => Ok(PID),
             number::GETPPID => Ok(PARENT),
             number::GETUID | number::GETEUID | number::GETGID | number::GETEGID => Ok(USER),
+            // Being who one is already is allowed, and nobody else.
+            number::SETUID | number::SETGID if a as u32 as u64 == USER => Ok(0),
+            number::SETUID | number::SETGID => Err(Errno::EPERM),
             number::BRK => Ok(self.brk(memory, a)),
             number::MUNMAP => self.munmap(memory, a, b),
             number::MREMAP => self.mremap(memory, os, a, b, c, d),
@@ -224,19 +259,26 @@ impl Process {
         }
     }
 
+    /// Reads from the byte `at` of a file, or from where it is, which moves on then.
     fn read(
         &self,
         memory: &mut impl Memory,
         os: &mut impl Os,
         fd: i32,
         buffers: Buffers,
+        at: Option<u64>,
     ) -> Result<u64, Errno> {
         let mut buffers = self.usable(buffers, |r| r.write)?;
         let mut bytes = vec![0; buffers.total.min(CHUNK) as usize];
         let mut done = 0;
         loop {
             let want = buffers.total.min(CHUNK) as usize;
-            let got = match os.read(fd, &mut bytes[..want]) {
+            let bytes = &mut bytes[..want];
+            let got = match at {
+                Some(at) => os.read_at(fd, bytes, at.saturating_add(done)),
+                None => os.read(fd, bytes),
+            };
+            let got = match got {
                 Ok(got) => got,
                 Err(error) if done == 0 => return Err(error),
                 Err(_) => return Ok(done),
@@ -338,16 +380,118 @@ impl Process {
     ) -> Result<u64, Errno> {
         /// O_NOCTTY, O_LARGEFILE and O_CLOEXEC, in arm64's numbers: they change nothing for a program
         /// without a terminal of its own that starts no other.
-        const NO_EFFECT: u32 = 0o400 | 0o400_000 | 0o2_000_000;
+        const NO_EFFECT: u32 = 0o400 | 0o400_000 | O_CLOEXEC;
+        const DIRECTORY: u32 = 0o40_000;
+        const NO_LINK: u32 = 0o100_000;
         let path = self.path(memory, os, dir, path)?;
-        if flags & !NO_EFFECT != 0 {
+        if flags & !(NO_EFFECT | DIRECTORY | NO_LINK) != 0 {
             let path = path.escape_ascii();
             unsupported(os, format_args!("opening {path} with flags {flags:#o}"))?;
         }
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        Ok(os.open(self.behind(&path))? as u64)
+        let path = self.behind(&path);
+        if flags & NO_LINK != 0 && os.status_at(path, false)?.is_link() {
+            return Err(Errno::ELOOP);
+        }
+        let fd = os.open(path)?;
+        if flags & DIRECTORY != 0 && !os.status(fd)?.is_directory() {
+            os.close(fd)?;
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(fd as u64)
+    }
+
+    fn dup3(&mut self, os: &mut impl Os, fd: i32, to: i32, flags: u32) -> Result<u64, Errno> {
+        if fd == to || flags & !O_CLOEXEC != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if !(0..MOST_FILES as i32).contains(&to) {
+            return Err(Errno::EBADF);
+        }
+        os.duplicate_to(fd, to)?;
+        self.listings.remove(&to);
+        Ok(to as u64)
+    }
+
+    /// Whether the program could read, write or run a file. As it runs with the rights of the process
+    /// around it, trying is the one sure way to know whether it can read.
+    fn faccessat(
+        &self,
+        memory: &mut impl Memory,
+        os: &mut impl Os,
+        dir: i32,
+        path: u64,
+        wanted: u32,
+        flags: u32,
+    ) -> Result<u64, Errno> {
+        const EXECUTE: u32 = 1;
+        const WRITE: u32 = 2;
+        const READ: u32 = 4;
+        const SYMLINK_NOFOLLOW: u32 = 0x100;
+        /// The effective user is the real one.
+        const EFFECTIVE: u32 = 0x200;
+        if wanted & !(EXECUTE | WRITE | READ) != 0 || flags & !(SYMLINK_NOFOLLOW | EFFECTIVE) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let path = self.path(memory, os, dir, path)?;
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        let path = self.behind(&path);
+        let status = os.status_at(path, flags & SYMLINK_NOFOLLOW == 0)?;
+        if wanted & WRITE != 0 {
+            return Err(Errno::EROFS);
+        }
+        if wanted & EXECUTE != 0 && status.mode & 0o111 == 0 {
+            return Err(Errno::EACCES);
+        }
+        // Opening anything else, a pipe say, could wait or change something.
+        if wanted & READ != 0 && (status.is_regular() || status.is_directory()) {
+            let fd = os.open(path)?;
+            os.close(fd)?;
+        }
+        Ok(0)
+    }
+
+    fn getdents64(
+        &mut self,
+        memory: &mut impl Memory,
+        os: &mut impl Os,
+        fd: i32,
+        to: u64,
+        size: u32,
+    ) -> Result<u64, Errno> {
+        if !os.status(fd)?.is_directory() {
+            return Err(Errno::ENOTDIR);
+        }
+        let left = match self.listings.entry(fd) {
+            btree_map::Entry::Occupied(left) => left.into_mut(),
+            btree_map::Entry::Vacant(new) => new.insert(os.list(fd)?.into()),
+        };
+        let mut told = Vec::new();
+        while let Some(entry) = left.front() {
+            // `struct linux_dirent64`: the inode, where the next one is, this one's length, its kind
+            // and its name with a zero byte, up to a multiple of 8.
+            let length = (19 + entry.name.len() + 1).next_multiple_of(8);
+            if told.len() + length > size as usize {
+                break;
+            }
+            let end = told.len() + length;
+            told.extend(entry.ino.to_le_bytes());
+            told.extend((left.len() as u64 - 1).to_le_bytes());
+            told.extend((length as u16).to_le_bytes());
+            told.push(entry.kind);
+            told.extend(&entry.name);
+            told.resize(end, 0);
+            left.pop_front();
+        }
+        if told.is_empty() && !left.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        memory.write(to, &told)?;
+        Ok(told.len() as u64)
     }
 
     fn readlinkat(
@@ -400,6 +544,48 @@ impl Process {
             os.status(dir)?
         };
         Ok(memory.write(to, &stat(&status)).map(|()| 0)?)
+    }
+
+    /// Sets the timer behind `alarm`. As no code of the program can be interrupted here, what it asks
+    /// for comes with its first system call after that time.
+    fn setitimer(
+        &mut self,
+        memory: &mut impl Memory,
+        os: &mut impl Os,
+        which: i32,
+        new: u64,
+        old: u64,
+    ) -> Result<u64, Errno> {
+        const REAL: i32 = 0;
+        // Each of the two is the time between two signals and the time to the next one, in seconds
+        // and microseconds.
+        let [every, every_micros, seconds, micros] = words(memory, new)?;
+        if which != REAL || (every, every_micros) != (0, 0) {
+            return unsupported(os, format_args!("timer {which}, or one that repeats"));
+        }
+        if micros >= 1_000_000 || seconds > i64::MAX as u64 {
+            return Err(Errno::EINVAL);
+        }
+        let now = os.clock(Clock::Monotonic)?;
+        if old != 0 {
+            let left = self.alarm.map_or(Duration::ZERO, |due| due - now);
+            let left = [0, 0, left.as_secs(), left.subsec_micros().into()];
+            put_words(memory, old, &left)?;
+        }
+        let time = Duration::new(seconds, micros as u32 * 1000);
+        self.alarm = (!time.is_zero()).then(|| now.checked_add(time)).flatten();
+        Ok(0)
+    }
+
+    /// Sends the signal of the timer, if it is due. Where that is not supported it is reported, and the
+    /// call that the program makes is answered all the same.
+    fn ring(&mut self, os: &mut impl Os) {
+        if let Some(due) = self.alarm
+            && os.clock(Clock::Monotonic).is_ok_and(|now| now >= due)
+        {
+            self.alarm = None;
+            let _ = self.send(os, SIGALRM);
+        }
     }
 
     /// Sends a signal to a process or thread, which can only be this one.
@@ -802,7 +988,9 @@ fn ppoll(
     count: u32,
     timeout: u64,
 ) -> Result<u64, Errno> {
-    const NOT_OPEN: i16 = 0x20;
+    /// POLLIN, POLLOUT and their namesakes for data without priority: a file never keeps one waiting.
+    const FILE_HAS: u16 = 0x1 | 0x4 | 0x40 | 0x100;
+    const NOT_OPEN: u16 = 0x20;
     if u64::from(count) > MOST_FILES {
         return Err(Errno::EINVAL);
     }
@@ -811,20 +999,92 @@ fn ppoll(
     memory.read(address, &mut raw)?;
     let at_once = timeout != 0 && words(memory, timeout)? == [0, 0];
     let mut answers = 0;
-    let mut events = 0;
+    let mut waited_for = 0;
     for entry in raw.as_chunks_mut::<8>().0 {
         let [a, b, c, d, wanted @ .., _, _] = *entry;
         let fd = i32::from_le_bytes([a, b, c, d]);
-        events |= u16::from_le_bytes(wanted);
-        let missing = fd >= 0 && os.status(fd) == Err(Errno::EBADF);
-        answers += u64::from(missing);
-        entry[6..].copy_from_slice(&if missing { NOT_OPEN } else { 0 }.to_le_bytes());
+        let wanted = u16::from_le_bytes(wanted);
+        let answer = match os.status(fd) {
+            _ if fd < 0 => 0,
+            Err(Errno::EBADF) => NOT_OPEN,
+            Ok(status) if status.is_regular() => wanted & FILE_HAS,
+            _ => {
+                waited_for |= wanted;
+                0
+            }
+        };
+        answers += u64::from(answer != 0);
+        entry[6..].copy_from_slice(&answer.to_le_bytes());
     }
-    if events != 0 || (answers == 0 && !at_once) {
-        return unsupported(os, format_args!("ppoll that waits, for events {events:#x}"));
+    if waited_for != 0 || (answers == 0 && !at_once) {
+        return unsupported(
+            os,
+            format_args!("ppoll that waits, for events {waited_for:#x}"),
+        );
     }
     memory.write(address, &raw)?;
     Ok(answers)
+}
+
+fn getcwd(memory: &mut impl Memory, os: &mut impl Os, to: u64, size: u64) -> Result<u64, Errno> {
+    let mut path = os.directory()?;
+    path.push(0);
+    if path.len() as u64 > size {
+        return Err(Errno::ERANGE);
+    }
+    memory.write(to, &path)?;
+    Ok(path.len() as u64)
+}
+
+fn fcntl(
+    memory: &mut impl Memory,
+    os: &mut impl Os,
+    fd: i32,
+    command: u32,
+    argument: u64,
+) -> Result<u64, Errno> {
+    const DUPLICATE: u32 = 0;
+    const SET_FLAGS: u32 = 2;
+    const HOW_OPENED: u32 = 3;
+    const FIND_LOCK: u32 = 5;
+    const LOCK: u32 = 6;
+    const LOCK_AND_WAIT: u32 = 7;
+    const FOR_BOTH: u64 = 2;
+    const LARGE: u64 = 0o400_000;
+    const FOR_READERS: u16 = 0;
+    const FOR_WRITERS: u16 = 1;
+    const UNLOCKED: u16 = 2;
+    const DUPLICATE_CLOEXEC: u32 = 1030;
+    match command {
+        DUPLICATE | DUPLICATE_CLOEXEC if argument >= MOST_FILES => Err(Errno::EINVAL),
+        DUPLICATE | DUPLICATE_CLOEXEC => Ok(os.duplicate(fd, argument as i32)? as u64),
+        // The one flag is whether it closes when the program starts another, which it can't.
+        // For reading, or as a terminal is: for writing too.
+        HOW_OPENED if os.is_stream(fd)? => Ok(LARGE | FOR_BOTH),
+        HOW_OPENED => Ok(LARGE),
+        // No other process holds a lock, and `struct flock` begins with the kind of the lock.
+        FIND_LOCK => {
+            os.status(fd)?;
+            Ok(memory
+                .write(argument, &UNLOCKED.to_le_bytes())
+                .map(|()| 0)?)
+        }
+        LOCK | LOCK_AND_WAIT => {
+            let writable = os.is_stream(fd)?;
+            let mut kind = [0; 2];
+            memory.read(argument, &mut kind)?;
+            match u16::from_le_bytes(kind) {
+                FOR_WRITERS if !writable => Err(Errno::EBADF),
+                FOR_READERS | FOR_WRITERS | UNLOCKED => Ok(0),
+                _ => Err(Errno::EINVAL),
+            }
+        }
+        SET_FLAGS => os.status(fd).map(|_| 0),
+        _ => unsupported(
+            os,
+            format_args!("fcntl {command} of descriptor {fd} with {argument:#x}"),
+        ),
+    }
 }
 
 fn lseek(os: &mut impl Os, fd: i32, offset: i64, whence: u32) -> Result<u64, Errno> {

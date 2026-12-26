@@ -14,6 +14,12 @@ pub trait Os {
     /// The error to show the guest.
     fn read(&mut self, fd: i32, to: &mut [u8]) -> Result<usize, Errno>;
 
+    /// Reads once from the byte `at` of a file, whose position it leaves as it is.
+    ///
+    /// # Errors
+    /// The error to show the guest.
+    fn read_at(&mut self, fd: i32, to: &mut [u8], at: u64) -> Result<usize, Errno>;
+
     /// Writes once, and says how much of `from` was taken.
     ///
     /// # Errors
@@ -25,6 +31,19 @@ pub trait Os {
     /// # Errors
     /// The error to show the guest.
     fn open(&mut self, path: &[u8]) -> Result<i32, Errno>;
+
+    /// Makes a second descriptor for an open file, which shares its position: the lowest free one from
+    /// `least` on.
+    ///
+    /// # Errors
+    /// EBADF, if it isn't open.
+    fn duplicate(&mut self, fd: i32, least: i32) -> Result<i32, Errno>;
+
+    /// Makes `to` a second descriptor for the open file `fd`, and closes what it was before.
+    ///
+    /// # Errors
+    /// EBADF, if `fd` isn't open.
+    fn duplicate_to(&mut self, fd: i32, to: i32) -> Result<(), Errno>;
 
     /// Closes a descriptor.
     ///
@@ -38,6 +57,13 @@ pub trait Os {
     /// The error to show the guest.
     fn seek(&mut self, fd: i32, to: SeekFrom) -> Result<u64, Errno>;
 
+    /// Whether it is, or was made from, one of the three that are open from the start. Those can be
+    /// written to; files are open for reading only.
+    ///
+    /// # Errors
+    /// EBADF, if it isn't open.
+    fn is_stream(&mut self, fd: i32) -> Result<bool, Errno>;
+
     /// Describes an open file.
     ///
     /// # Errors
@@ -49,6 +75,18 @@ pub trait Os {
     /// # Errors
     /// The error to show the guest.
     fn status_at(&mut self, path: &[u8], follow: bool) -> Result<Status, Errno>;
+
+    /// What is in an open directory, itself and the one above it included.
+    ///
+    /// # Errors
+    /// ENOTDIR, if it isn't one, and any other the host has.
+    fn list(&mut self, fd: i32) -> Result<Vec<Entry>, Errno>;
+
+    /// The full path of the working directory.
+    ///
+    /// # Errors
+    /// The error to show the guest.
+    fn directory(&mut self) -> Result<Vec<u8>, Errno>;
 
     /// Where a symbolic link leads.
     ///
@@ -70,6 +108,15 @@ pub trait Os {
 
     /// Tells the user that the program asked for something this crate doesn't do.
     fn unsupported(&mut self, what: fmt::Arguments<'_>);
+}
+
+/// A name in a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub name: Vec<u8>,
+    pub ino: u64,
+    /// What it is, by the numbers of `d_type` in Linux's `struct dirent64`; 0 is unknown.
+    pub kind: u8,
 }
 
 /// A clock of the host.
@@ -102,6 +149,14 @@ pub struct Status {
 }
 
 impl Status {
+    pub(crate) fn is_directory(&self) -> bool {
+        self.mode & 0o170_000 == 0o040_000
+    }
+
+    pub(crate) fn is_link(&self) -> bool {
+        self.mode & 0o170_000 == 0o120_000
+    }
+
     /// Whether it is a regular file, and not a pipe, a terminal or the like.
     pub(crate) fn is_regular(&self) -> bool {
         self.mode & 0o170_000 == 0o100_000
@@ -113,17 +168,23 @@ impl Status {
 pub struct Errno(pub u16);
 
 impl Errno {
+    pub const EPERM: Errno = Errno(1);
     pub const ENOENT: Errno = Errno(2);
     pub const ESRCH: Errno = Errno(3);
     pub const EIO: Errno = Errno(5);
     pub const EBADF: Errno = Errno(9);
     pub const EAGAIN: Errno = Errno(11);
     pub const ENOMEM: Errno = Errno(12);
+    pub const EACCES: Errno = Errno(13);
     pub const EFAULT: Errno = Errno(14);
     pub const EEXIST: Errno = Errno(17);
+    pub const ENOTDIR: Errno = Errno(20);
     pub const EINVAL: Errno = Errno(22);
     pub const ENOTTY: Errno = Errno(25);
+    pub const EROFS: Errno = Errno(30);
     pub const EPIPE: Errno = Errno(32);
+    pub const ERANGE: Errno = Errno(34);
     pub const ENAMETOOLONG: Errno = Errno(36);
     pub const ENOSYS: Errno = Errno(38);
+    pub const ELOOP: Errno = Errno(40);
 }

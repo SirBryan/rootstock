@@ -1,4 +1,5 @@
 use super::*;
+use crate::Entry;
 use crate::fakes::{ARENA, DYN, Desk, PAGE, Ram, elf, machine, two_segments};
 use crate::load::Program;
 
@@ -190,6 +191,30 @@ fn a_large_transfer_is_whole_across_chunks() {
 
 /// A second read could wait for ever.
 #[test]
+fn reading_at_an_offset_leaves_the_position() {
+    let mut guest = Guest::new();
+    let content: Vec<u8> = (0..3 << 20).map(|i: u32| (i >> 7) as u8).collect();
+    guest.os.files.insert(b"/file".to_vec(), content.clone());
+    let fd = guest.open(b"/file") as u64;
+    let to = guest.map(3 << 20, 3);
+    let all = 3 << 20;
+    assert_eq!(
+        guest.call(number::PREAD64, &[fd, to, all, 1000]),
+        (3 << 20) - 1000
+    );
+    assert_eq!(
+        guest.ram.peek::<8>(to + (2 << 20)),
+        content[(2 << 20) + 1000..][..8]
+    );
+    assert_eq!(guest.call(number::PREAD64, &[fd, to, all, all + 1]), 0);
+    assert_eq!(
+        guest.call(number::PREAD64, &[fd, to, all, u64::MAX]),
+        EINVAL
+    );
+    assert_eq!(guest.call(number::LSEEK, &[fd, 0, 1]), 0);
+}
+
+#[test]
 fn a_pipe_is_read_once_even_when_it_fills_the_chunk() {
     let mut guest = Guest::new();
     guest.os.input = vec![1; CHUNK as usize];
@@ -299,6 +324,128 @@ fn a_path_relative_to_a_descriptor_is_reported_and_an_absolute_one_is_not() {
     assert_eq!(guest.report(), "the path file, relative to descriptor 5");
 }
 
+#[test]
+fn a_second_descriptor_is_for_the_same_file() {
+    let mut guest = Guest::new();
+    guest
+        .os
+        .files
+        .insert(b"/file".to_vec(), b"0123456789".to_vec());
+    let fd = guest.open(b"/file") as u64;
+    assert_eq!(guest.call(number::DUP, &[fd]), 4);
+    assert_eq!(guest.call(number::DUP3, &[fd, 7, 0]), 7);
+    assert_eq!(guest.call(number::FCNTL, &[fd, 0, 10]), 10);
+    assert_eq!(guest.call(number::FCNTL, &[fd, 1030, 10]), 11);
+    assert_eq!(guest.call(number::READ, &[11, guest.page, 100]), 10);
+    assert_eq!(guest.call(number::FCNTL, &[fd, 2, 1]), 0);
+
+    assert_eq!(guest.call(number::DUP3, &[fd, fd, 0]), EINVAL);
+    assert_eq!(guest.call(number::DUP3, &[fd, MOST_FILES, 0]), EBADF);
+    assert_eq!(guest.call(number::DUP3, &[99, 5, 0]), EBADF);
+    assert_eq!(guest.call(number::DUP, &[99]), EBADF);
+    assert_eq!(guest.call(number::FCNTL, &[99, 2, 1]), EBADF);
+    assert_eq!(guest.call(number::FCNTL, &[fd, 0, MOST_FILES]), EINVAL);
+    assert_eq!(guest.call(number::FCNTL, &[fd, 3, 0]), 0o400_000);
+    assert_eq!(guest.call(number::FCNTL, &[1, 3, 0]), 0o400_002);
+    assert_eq!(guest.call(number::FCNTL, &[fd, 4, 0]), ENOSYS);
+    assert_eq!(guest.report(), "fcntl 4 of descriptor 3 with 0x0");
+}
+
+#[test]
+fn a_file_can_be_locked_for_readers_and_nobody_else_has_it_locked() {
+    let mut guest = Guest::new();
+    guest.os.files.insert(b"/file".to_vec(), Vec::new());
+    let fd = guest.open(b"/file") as u64;
+    let mut lock = |command, kind: u64| {
+        let at = guest.put_words(0, &[0xabcd_0000 | kind, 0, 0, 0]);
+        let answer = guest.call(number::FCNTL, &[fd, command, at]);
+        (answer, guest.ram.word(at) - 0xabcd_0000)
+    };
+    assert_eq!(lock(6, 0), (0, 0));
+    assert_eq!(lock(7, 2), (0, 2));
+    assert_eq!(lock(6, 1), (EBADF, 1));
+    assert_eq!(lock(6, 3), (EINVAL, 3));
+    assert_eq!(lock(5, 1), (0, 2));
+}
+
+#[test]
+fn a_directory_is_told_in_as_many_calls_as_the_buffer_asks_for() {
+    const ENOTDIR: i64 = error(Errno::ENOTDIR);
+    const DIRECTORY: u64 = 0o40_000;
+    let mut guest = Guest::new();
+    guest.os.files.insert(Desk::DIRECTORY.to_vec(), Vec::new());
+    guest.os.files.insert(b"/file".to_vec(), Vec::new());
+    guest.os.listing = [(&b"first"[..], 7, 8), (b"longer-name", 9, 4)]
+        .map(|(name, ino, kind)| Entry {
+            name: name.to_vec(),
+            ino,
+            kind,
+        })
+        .to_vec();
+    let path = guest.put(0x3000, b"/directory\0");
+    let file = guest.put(0x3100, b"/file\0");
+    let here = AT_FDCWD as u64;
+    let fd = guest.call(number::OPENAT, &[here, path, DIRECTORY]) as u64;
+    assert_eq!(
+        guest.call(number::OPENAT, &[here, file, DIRECTORY]),
+        ENOTDIR
+    );
+    assert!(!guest.os.open.contains_key(&4), "it is closed again");
+
+    let to = guest.page;
+    let mut list = |size| guest.call(number::GETDENTS64, &[fd, to, size]);
+    assert_eq!(list(31), EINVAL, "too small for the first one");
+    assert_eq!(list(32), 32);
+    assert_eq!(list(32), 32);
+    assert_eq!(list(32), 0);
+    // Again from the start.
+    guest.call(number::LSEEK, &[fd, 0, 0]);
+    assert_eq!(guest.call(number::GETDENTS64, &[fd, to, 4096]), 64);
+    let told = guest.ram.peek::<64>(to);
+    assert_eq!(told[..8], 7u64.to_le_bytes());
+    assert_eq!(told[16..24], *b"\x20\0\x08first");
+    assert_eq!(told[32..40], 9u64.to_le_bytes());
+    assert_eq!(told[48..63], *b"\x20\0\x04longer-name\0");
+
+    let fd = guest.open(b"/file") as u64;
+    assert_eq!(guest.call(number::GETDENTS64, &[fd, to, 4096]), ENOTDIR);
+}
+
+#[test]
+fn a_program_may_read_and_run_but_not_write() {
+    let mut guest = Guest::new();
+    guest.os.files.insert(b"/file".to_vec(), Vec::new());
+    guest.os.files.insert(Desk::DIRECTORY.to_vec(), Vec::new());
+    let file = guest.put(0, b"/file\0");
+    let directory = guest.put(16, b"/directory\0");
+    let nothing = guest.put(32, b"/nothing\0");
+    let mut ask = |path, wanted| {
+        let answers = [
+            guest.call(number::FACCESSAT, &[AT_FDCWD as u64, path, wanted]),
+            guest.call(number::FACCESSAT2, &[AT_FDCWD as u64, path, wanted, 0x300]),
+        ];
+        assert_eq!(answers[0], answers[1]);
+        answers[0]
+    };
+    assert_eq!(ask(file, 0), 0);
+    assert_eq!(ask(file, 4), 0);
+    assert_eq!(ask(file, 6), error(Errno::EROFS));
+    assert_eq!(ask(file, 1), error(Errno::EACCES));
+    assert_eq!(ask(directory, 5), 0);
+    assert_eq!(ask(nothing, 0), ENOENT);
+    assert_eq!(ask(file, 8), EINVAL);
+    assert!(guest.os.open.is_empty());
+}
+
+#[test]
+fn the_working_directory_is_told_when_it_fits() {
+    let mut guest = Guest::new();
+    assert_eq!(guest.call(number::GETCWD, &[guest.page, 6]), 6);
+    assert_eq!(guest.ram.string(guest.page), b"/work");
+    let small = guest.call(number::GETCWD, &[guest.page, 5]);
+    assert_eq!(small, error(Errno::ERANGE));
+}
+
 /// Every field, at its offset in arm64's `struct stat`.
 #[test]
 fn a_status_has_the_layout_of_arm64() {
@@ -358,6 +505,8 @@ fn links_are_read_and_followed_when_asked() {
         assert_eq!(guest.call(number::NEWFSTATAT, &[here, path, to, flags]), 0);
         assert_eq!(u32::from_le_bytes(guest.ram.peek(to + 16)), mode);
     }
+    let no_link = guest.call(number::OPENAT, &[here, path, 0o100_000]);
+    assert_eq!(no_link, error(Errno::ELOOP));
 }
 
 /// The host's `/proc` tells of another program on another CPU.
@@ -557,6 +706,33 @@ fn a_signal_goes_to_this_process_or_nowhere() {
 }
 
 #[test]
+fn an_alarm_ends_the_program_when_it_is_due() {
+    let mut guest = Guest::new();
+    let (new, old) = (guest.page, guest.page + 0x100);
+    let set = |guest: &mut Guest, seconds, micros| {
+        guest.put_words(0, &[0, 0, seconds, micros]);
+        let result = guest.call(number::SETITIMER, &[0, new, old]);
+        (result, [0, 8, 16, 24].map(|at| guest.ram.word(old + at)))
+    };
+    assert_eq!(set(&mut guest, 100, 5), (0, [0; 4]));
+    guest.os.passed = Duration::from_secs(1);
+    assert_eq!(set(&mut guest, 0, 0), (0, [0, 0, 99, 5]));
+    guest.os.passed = Duration::from_secs(1000);
+    assert_eq!(set(&mut guest, 2, 0), (0, [0; 4]));
+    assert_eq!(set(&mut guest, 2, 1_000_000).0, EINVAL);
+    guest.os.passed += Duration::from_secs(1);
+    assert_eq!(guest.call(number::GETPID, &[]), PID as i64);
+    guest.os.passed += Duration::from_secs(1);
+    let outcome = guest.outcome(number::GETPID, &[]);
+    assert_eq!(outcome, Outcome::Ended(Ending::Signal(14)));
+
+    let mut guest = Guest::new();
+    guest.put_words(0, &[1, 0, 1, 0]);
+    assert_eq!(guest.call(number::SETITIMER, &[0, new, 0]), ENOSYS);
+    assert_eq!(guest.report(), "timer 0, or one that repeats");
+}
+
+#[test]
 fn a_signal_with_a_handler_is_reported() {
     let mut guest = Guest::new();
     let action = guest.put_words(0, &[0x1234, 0, 0, 0]);
@@ -700,6 +876,10 @@ fn a_starting_c_library_learns_who_it_is() {
     ] {
         assert_eq!(guest.call(number, &[]), USER as i64);
     }
+    for number in [number::SETUID, number::SETGID] {
+        assert_eq!(guest.call(number, &[USER]), 0);
+        assert_eq!(guest.call(number, &[0]), error(Errno::EPERM));
+    }
     assert!(guest.os.reports.is_empty(), "{:?}", guest.os.reports);
 }
 
@@ -724,6 +904,13 @@ fn a_poll_without_events_tells_which_descriptors_are_not_open() {
     guest.put_words(0, &[1 << 32]);
     assert_eq!(guest.call(number::PPOLL, &[list, 1, now, 0, 8]), ENOSYS);
     assert_eq!(guest.report(), "ppoll that waits, for events 0x1");
+
+    // A file always has something, if only its end.
+    guest.os.files.insert(b"/file".to_vec(), Vec::new());
+    let file = guest.open(b"/file") as u64;
+    guest.put_words(0, &[1 << 32 | file]);
+    assert_eq!(guest.call(number::PPOLL, &[list, 1, 0, 0, 8]), 1);
+    assert_eq!(guest.ram.word(list), 1 << 48 | 1 << 32 | file);
 }
 
 #[test]

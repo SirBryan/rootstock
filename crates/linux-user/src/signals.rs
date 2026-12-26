@@ -7,6 +7,7 @@ use crate::os::Errno;
 pub(crate) const COUNT: u32 = 64;
 pub(crate) const SIGKILL: u32 = 9;
 pub(crate) const SIGPIPE: u32 = 13;
+pub(crate) const SIGALRM: u32 = 14;
 pub(crate) const SIGSTOP: u32 = 19;
 
 const DEFAULT: u64 = 0;

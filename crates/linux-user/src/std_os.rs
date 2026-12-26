@@ -1,22 +1,30 @@
 //! The host's files, output, time and chance, through the standard library.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::os::{Clock, Errno, Os, Status};
+use crate::os::{Clock, Entry, Errno, Os, Status};
+
+/// Kinds of [`Entry`].
+const UNKNOWN: u8 = 0;
+const DIRECTORY: u8 = 4;
+const FILE: u8 = 8;
+const LINK: u8 = 10;
 
 /// The process this runs in: its three standard streams, its files, its clocks.
 #[derive(Debug)]
 pub struct StdOs {
-    files: BTreeMap<i32, File>,
+    /// With the path each was opened by, which the standard streams have none of.
+    files: BTreeMap<i32, (File, Option<PathBuf>)>,
     random: File,
     started: Instant,
 }
@@ -33,14 +41,32 @@ impl StdOs {
             io::stderr().as_fd().try_clone_to_owned()?,
         ];
         Ok(StdOs {
-            files: (0..).zip(streams.map(File::from)).collect(),
+            files: (0..)
+                .zip(streams.map(|stream| (stream.into(), None)))
+                .collect(),
             random: File::open("/dev/urandom")?,
             started: Instant::now(),
         })
     }
 
     fn file(&mut self, fd: i32) -> Result<&mut File, Errno> {
-        self.files.get_mut(&fd).ok_or(Errno::EBADF)
+        let (file, _) = self.files.get_mut(&fd).ok_or(Errno::EBADF)?;
+        Ok(file)
+    }
+
+    /// Puts a file on the lowest free descriptor from `least` on.
+    fn add(&mut self, file: File, path: Option<PathBuf>, least: i32) -> i32 {
+        let mut fd = least;
+        while self.files.contains_key(&fd) {
+            fd += 1;
+        }
+        self.files.insert(fd, (file, path));
+        fd
+    }
+
+    fn copy(&self, fd: i32) -> Result<(File, Option<PathBuf>), Errno> {
+        let (file, path) = self.files.get(&fd).ok_or(Errno::EBADF)?;
+        Ok((file.try_clone().map_err(|e| errno(&e))?, path.clone()))
     }
 }
 
@@ -49,18 +75,29 @@ impl Os for StdOs {
         self.file(fd)?.read(to).map_err(|e| errno(&e))
     }
 
+    fn read_at(&mut self, fd: i32, to: &mut [u8], at: u64) -> Result<usize, Errno> {
+        self.file(fd)?.read_at(to, at).map_err(|e| errno(&e))
+    }
+
     fn write(&mut self, fd: i32, from: &[u8]) -> Result<usize, Errno> {
         self.file(fd)?.write(from).map_err(|e| errno(&e))
     }
 
     fn open(&mut self, path: &[u8]) -> Result<i32, Errno> {
-        let file = File::open(host_path(path)).map_err(|e| errno(&e))?;
-        let mut fd = 0;
-        while self.files.contains_key(&fd) {
-            fd += 1;
-        }
-        self.files.insert(fd, file);
-        Ok(fd)
+        let path = host_path(path);
+        let file = File::open(path).map_err(|e| errno(&e))?;
+        Ok(self.add(file, Some(path.to_owned()), 0))
+    }
+
+    fn duplicate(&mut self, fd: i32, least: i32) -> Result<i32, Errno> {
+        let (file, path) = self.copy(fd)?;
+        Ok(self.add(file, path, least))
+    }
+
+    fn duplicate_to(&mut self, fd: i32, to: i32) -> Result<(), Errno> {
+        let copy = self.copy(fd)?;
+        self.files.insert(to, copy);
+        Ok(())
     }
 
     fn close(&mut self, fd: i32) -> Result<(), Errno> {
@@ -69,6 +106,11 @@ impl Os for StdOs {
 
     fn seek(&mut self, fd: i32, to: SeekFrom) -> Result<u64, Errno> {
         self.file(fd)?.seek(to).map_err(|e| errno(&e))
+    }
+
+    fn is_stream(&mut self, fd: i32) -> Result<bool, Errno> {
+        let (_, path) = self.files.get(&fd).ok_or(Errno::EBADF)?;
+        Ok(path.is_none())
     }
 
     fn status(&mut self, fd: i32) -> Result<Status, Errno> {
@@ -86,6 +128,40 @@ impl Os for StdOs {
             fs::symlink_metadata(path)
         };
         found.map(|m| status(&m)).map_err(|e| errno(&e))
+    }
+
+    fn list(&mut self, fd: i32) -> Result<Vec<Entry>, Errno> {
+        let (_, path) = self.files.get(&fd).ok_or(Errno::EBADF)?;
+        let path = path.as_ref().ok_or(Errno::ENOTDIR)?;
+        let mut entries = Vec::new();
+        for name in [".", ".."] {
+            let ino = fs::metadata(path.join(name)).map_err(|e| errno(&e))?.ino();
+            entries.push(Entry {
+                name: name.into(),
+                ino,
+                kind: DIRECTORY,
+            });
+        }
+        for entry in fs::read_dir(path).map_err(|e| errno(&e))? {
+            let entry = entry.map_err(|e| errno(&e))?;
+            let kind = match entry.file_type().map_err(|e| errno(&e))? {
+                kind if kind.is_dir() => DIRECTORY,
+                kind if kind.is_file() => FILE,
+                kind if kind.is_symlink() => LINK,
+                _ => UNKNOWN,
+            };
+            entries.push(Entry {
+                name: entry.file_name().into_vec(),
+                ino: entry.ino(),
+                kind,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn directory(&mut self) -> Result<Vec<u8>, Errno> {
+        let path = env::current_dir().map_err(|e| errno(&e))?;
+        Ok(path.into_os_string().into_vec())
     }
 
     fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -162,11 +238,11 @@ mod tests {
     use super::*;
 
     /// A directory that goes away with the test.
-    struct Directory(std::path::PathBuf);
+    struct Directory(PathBuf);
 
     impl Directory {
         fn new(name: &str) -> Directory {
-            let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            let path = env::temp_dir().join(format!("{name}-{}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Directory(path)
         }
@@ -194,6 +270,9 @@ mod tests {
         let mut bytes = [0; 4];
         assert_eq!(os.read(fd, &mut bytes), Ok(4));
         assert_eq!(&bytes, b"0123");
+        assert_eq!(os.read_at(fd, &mut bytes, 5), Ok(4));
+        assert_eq!(&bytes, b"5678");
+        assert_eq!(os.seek(fd, SeekFrom::Current(0)), Ok(4));
         assert_eq!(os.seek(fd, SeekFrom::End(-2)), Ok(8));
         assert_eq!(os.read(fd, &mut bytes), Ok(2));
         assert_eq!(os.seek(fd, SeekFrom::Current(-20)), Err(Errno::EINVAL));
@@ -213,6 +292,56 @@ mod tests {
         assert_eq!(os.close(fd), Err(Errno::EBADF));
         assert_eq!(os.read(fd, &mut bytes), Err(Errno::EBADF));
         assert_eq!(os.open(&path), Ok(3), "the lowest free one");
+    }
+
+    #[test]
+    fn a_second_descriptor_shares_the_position() {
+        let directory = Directory::new("linux-user-second");
+        let path = directory.path("file");
+        fs::write(host_path(&path), b"0123456789").unwrap();
+        let mut os = StdOs::new().unwrap();
+        let fd = os.open(&path).unwrap();
+        assert_eq!(os.duplicate(fd, 10), Ok(10));
+        assert_eq!(os.duplicate(fd, 0), Ok(4), "the lowest free one");
+        assert_eq!(os.duplicate_to(fd, 0), Ok(()));
+        let mut bytes = [0; 4];
+        os.read(fd, &mut bytes).unwrap();
+        os.close(fd).unwrap();
+        assert_eq!(os.read(10, &mut bytes), Ok(4));
+        assert_eq!(&bytes, b"4567");
+        assert_eq!(os.read(0, &mut bytes), Ok(2));
+        assert_eq!(os.duplicate(fd, 0), Err(Errno::EBADF));
+        os.duplicate_to(1, 20).unwrap();
+        assert_eq!([10, 20].map(|fd| os.is_stream(fd)), [Ok(false), Ok(true)]);
+        assert_eq!(os.duplicate_to(fd, 1), Err(Errno::EBADF));
+    }
+
+    #[test]
+    fn a_directory_is_listed_with_what_each_name_is() {
+        let directory = Directory::new("linux-user-list");
+        fs::write(host_path(&directory.path("file")), b"").unwrap();
+        fs::create_dir(host_path(&directory.path("inner"))).unwrap();
+        std::os::unix::fs::symlink("file", host_path(&directory.path("link"))).unwrap();
+        let mut os = StdOs::new().unwrap();
+        let fd = os.open(&directory.path("")).unwrap();
+        let mut listed: Vec<_> = os
+            .list(fd)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.name, entry.kind))
+            .collect();
+        listed.sort();
+        let wanted: [(&[u8], u8); 5] = [
+            (b".", 4),
+            (b"..", 4),
+            (b"file", 8),
+            (b"inner", 4),
+            (b"link", 10),
+        ];
+        assert_eq!(listed, wanted.map(|(name, kind)| (name.to_vec(), kind)));
+        let fd = os.open(&directory.path("file")).unwrap();
+        assert_eq!(os.list(fd), Err(Errno::ENOTDIR));
+        assert_eq!(os.list(99), Err(Errno::EBADF));
     }
 
     #[test]

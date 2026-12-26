@@ -1,11 +1,13 @@
 //! Putting a program into memory, and the stack it starts with.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::elf::{ElfError, Image, PROGRAM_HEADER_SIZE};
 use crate::memory::{Fault, Memory, PageSize, Refused, Rights};
-use crate::os::{Errno, Os};
+use crate::os::{Entry, Errno, Os};
 use crate::signals::Signals;
 use crate::space::Space;
 
@@ -103,6 +105,10 @@ pub struct Process {
     /// The end of the addresses for `mmap`, which gives out the highest free ones first.
     pub(crate) mappings_end: u64,
     pub(crate) signals: Signals,
+    /// When SIGALRM is due, by the monotonic clock.
+    pub(crate) alarm: Option<Duration>,
+    /// What is left to tell of each directory that is being read, by its descriptor.
+    pub(crate) listings: BTreeMap<i32, VecDeque<Entry>>,
 }
 
 impl Process {
@@ -150,6 +156,8 @@ impl Process {
             heap: heap..heap,
             mappings_end: stack - page.bytes(),
             signals: Signals::new(),
+            alarm: None,
+            listings: BTreeMap::new(),
         };
         for segment in &image.segments {
             let first = page.floor(segment.range.start);
@@ -371,7 +379,7 @@ mod tests {
             assert_eq!(ram.string(next()), b"B=2");
             assert_eq!(next(), 0);
 
-            let mut auxiliary = std::collections::BTreeMap::new();
+            let mut auxiliary = BTreeMap::new();
             loop {
                 let (kind, value) = (next(), next());
                 if kind == 0 {

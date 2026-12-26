@@ -6,7 +6,7 @@ use std::io::SeekFrom;
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::{Clock, Errno, Fault, Machine, Memory, Os, PageSize, Refused, Rights, Status};
+use crate::{Clock, Entry, Errno, Fault, Machine, Memory, Os, PageSize, Refused, Rights, Status};
 
 pub(crate) const PAGE: u64 = PageSize::K16.bytes();
 pub(crate) const ARENA: Range<u64> = 0x10_0000_0000..0x10_1000_0000;
@@ -122,6 +122,10 @@ pub(crate) struct Desk {
     pub(crate) files: BTreeMap<Vec<u8>, Vec<u8>>,
     pub(crate) links: BTreeMap<Vec<u8>, Vec<u8>>,
     pub(crate) open: BTreeMap<i32, (Vec<u8>, usize)>,
+    /// Time since it was started.
+    pub(crate) passed: Duration,
+    /// What is in the directory.
+    pub(crate) listing: Vec<Entry>,
     pub(crate) input: Vec<u8>,
     /// How often the pipe was read.
     pub(crate) input_reads: usize,
@@ -134,6 +138,21 @@ pub(crate) struct Desk {
 }
 
 impl Desk {
+    /// The one path that is a directory, if it is among `files`.
+    pub(crate) const DIRECTORY: &[u8] = b"/directory";
+
+    fn describe_at(path: &[u8], content: &[u8]) -> Status {
+        let status = Desk::describe(content);
+        if path == Desk::DIRECTORY {
+            Status {
+                mode: 0o040_755,
+                ..status
+            }
+        } else {
+            status
+        }
+    }
+
     fn describe(content: &[u8]) -> Status {
         Status {
             dev: 1,
@@ -170,6 +189,15 @@ impl Os for Desk {
         Ok(got)
     }
 
+    fn read_at(&mut self, fd: i32, to: &mut [u8], at: u64) -> Result<usize, Errno> {
+        let (path, _) = self.open.get(&fd).ok_or(Errno::EBADF)?;
+        let content = &self.files[path];
+        let rest = &content[content.len().min(at as usize)..];
+        let got = to.len().min(rest.len());
+        to[..got].copy_from_slice(&rest[..got]);
+        Ok(got)
+    }
+
     fn write(&mut self, fd: i32, from: &[u8]) -> Result<usize, Errno> {
         if fd != 1 && fd != 2 {
             return Err(Errno::EBADF);
@@ -191,6 +219,19 @@ impl Os for Desk {
         Ok(fd)
     }
 
+    fn duplicate(&mut self, fd: i32, least: i32) -> Result<i32, Errno> {
+        let file = self.open.get(&fd).ok_or(Errno::EBADF)?.clone();
+        let new = (least.max(3)..).find(|fd| !self.open.contains_key(fd));
+        self.open.insert(new.unwrap(), file);
+        Ok(new.unwrap())
+    }
+
+    fn duplicate_to(&mut self, fd: i32, to: i32) -> Result<(), Errno> {
+        let file = self.open.get(&fd).ok_or(Errno::EBADF)?.clone();
+        self.open.insert(to, file);
+        Ok(())
+    }
+
     fn close(&mut self, fd: i32) -> Result<(), Errno> {
         self.open.remove(&fd).map(drop).ok_or(Errno::EBADF)
     }
@@ -206,6 +247,13 @@ impl Os for Desk {
         Ok(*at as u64)
     }
 
+    fn is_stream(&mut self, fd: i32) -> Result<bool, Errno> {
+        if self.open.contains_key(&fd) {
+            return Ok(false);
+        }
+        (0..3).contains(&fd).then_some(true).ok_or(Errno::EBADF)
+    }
+
     fn status(&mut self, fd: i32) -> Result<Status, Errno> {
         if (0..3).contains(&fd) {
             return Ok(Status {
@@ -214,7 +262,7 @@ impl Os for Desk {
             });
         }
         let (path, _) = self.open.get(&fd).ok_or(Errno::EBADF)?;
-        Ok(Desk::describe(&self.files[path]))
+        Ok(Desk::describe_at(path, &self.files[path]))
     }
 
     fn status_at(&mut self, path: &[u8], follow: bool) -> Result<Status, Errno> {
@@ -225,10 +273,23 @@ impl Os for Desk {
                 ..Status::default()
             });
         }
-        let content = self.files.get(target.map_or(path, Vec::as_slice));
+        let path = target.map_or(path, Vec::as_slice);
+        let content = self.files.get(path);
         content
-            .map(|content| Desk::describe(content))
+            .map(|content| Desk::describe_at(path, content))
             .ok_or(Errno::ENOENT)
+    }
+
+    fn list(&mut self, fd: i32) -> Result<Vec<Entry>, Errno> {
+        let (path, _) = self.open.get(&fd).ok_or(Errno::EBADF)?;
+        if path != Desk::DIRECTORY {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(self.listing.clone())
+    }
+
+    fn directory(&mut self) -> Result<Vec<u8>, Errno> {
+        Ok(b"/work".to_vec())
     }
 
     fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -238,7 +299,7 @@ impl Os for Desk {
     fn clock(&mut self, clock: Clock) -> Result<Duration, Errno> {
         Ok(match clock {
             Clock::Real => Duration::new(1_700_000_000, 5),
-            Clock::Monotonic => Duration::new(77, 6),
+            Clock::Monotonic => Duration::new(77, 6) + self.passed,
         })
     }
 
