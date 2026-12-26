@@ -62,6 +62,7 @@ pub(crate) fn main() -> ExitCode {
             Path::new("/dev/null"),
         ),
         [file, "--vm", names @ ..] => vm::compare(file, names),
+        [file, "--where", _, "--whole", lines, data] => vm::account_whole(file, lines, data),
         [file, "--where", small, names @ ..] => names
             .iter()
             .try_for_each(|name| vm::account(file, small, name)),

@@ -95,12 +95,15 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
             .for_each(|k| print(format_args!("{} {} {}\n", k.name, k.cpus, k.each))),
         b"--whole" => {
             let mut next = || names.next().unwrap_or_else(|| exit(2));
-            all_whole(Places {
-                lines: next(),
-                data: next(),
-                programs: next(),
-                out: next(),
-            });
+            all_whole(
+                false,
+                Places {
+                    lines: next(),
+                    data: next(),
+                    programs: next(),
+                    out: next(),
+                },
+            );
         }
         // What `exec` starts.
         b"nothing" => {}
@@ -110,8 +113,14 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
     exit(0)
 }
 
-fn all_whole(places: Places<'_>) {
-    whole::run(places, |name, nanoseconds, status, sum| {
+/// `counted`: a monitor counts what each of them does, from its start to its end.
+fn all_whole(counted: bool, places: Places<'_>) {
+    let around = |begins| match (counted, begins) {
+        (true, true) => mark::<0x7a11>(),
+        (true, false) => mark::<0x7a12>(),
+        (false, _) => {}
+    };
+    whole::run(places, around, |name, nanoseconds, status, sum| {
         print(format_args!("time {name} {nanoseconds} {status} {sum:x}\n"));
     });
 }
@@ -170,18 +179,22 @@ fn first_process(path: &CStr, names: impl Iterator<Item = &'static CStr>) -> ! {
     for name in names {
         let child = sys::fork();
         if child == 0 {
-            if name == c"--whole" {
+            let counted = name == c"+--whole";
+            if counted || name == c"--whole" {
                 // One of them opens its standard output by name, through this.
                 const PROC: &CStr = c"proc";
                 let what = PROC.as_ptr() as u64;
                 // SAFETY: it reads the names.
                 unsafe { sys::done(sys::MOUNT, [what, c"/proc".as_ptr() as u64, what, 0, 0, 0]) };
-                all_whole(Places {
-                    lines: c"/loads",
-                    data: c"/data",
-                    programs: c"programs/",
-                    out: c"/out",
-                });
+                all_whole(
+                    counted,
+                    Places {
+                        lines: c"/loads",
+                        data: c"/data",
+                        programs: c"programs/",
+                        out: c"/out",
+                    },
+                );
             } else if !kernel(path, name) {
                 timed(name);
             }

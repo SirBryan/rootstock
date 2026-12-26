@@ -35,7 +35,8 @@ pub struct Places<'a> {
 
 /// Runs each load, and calls `each` with its name, the nanoseconds from just before the fork to the end of
 /// the wait, its status, and the checksum of its output.
-pub fn run(places: Places<'_>, mut each: impl FnMut(&str, u64, u32, u64)) {
+/// `around` is called with true before that time begins, and with false when it is over.
+pub fn run(places: Places<'_>, around: impl Fn(bool), mut each: impl FnMut(&str, u64, u32, u64)) {
     static mut TEXT: [u8; FILE] = [0; FILE];
     let text = &raw mut TEXT;
     // SAFETY: the only use, as this runs once.
@@ -74,6 +75,7 @@ pub fn run(places: Places<'_>, mut each: impl FnMut(&str, u64, u32, u64)) {
         let Some((name, command)) = words[..count].split_first() else {
             continue;
         };
+        around(true);
         let start = sys::now();
         let child = sys::fork();
         if child == 0 {
@@ -81,6 +83,7 @@ pub fn run(places: Places<'_>, mut each: impl FnMut(&str, u64, u32, u64)) {
         }
         let status = sys::wait(child);
         let nanoseconds = sys::now() - start;
+        around(false);
         let sum = checksum(places.out);
         each(name.to_str().unwrap_or("?"), nanoseconds, status, sum);
     }

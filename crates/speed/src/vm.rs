@@ -142,55 +142,78 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
     Ok(())
 }
 
+/// The CPUs' names in the directory of whole programs.
+const HERE: &str = "x86_64";
+const THERE: &str = "aarch64";
+/// Memory of the machines for them: the archive is in it twice while they start.
+const WHOLE_MEMORY: u64 = 1024;
+/// Turns of the four places with them: a minute each.
+const WHOLE_TURNS: u32 = 3;
+
+/// Puts whole programs, for the CPU `programs`, and what they need into the archive.
+fn add_whole(archive: &mut Archive, lines: &str, data: &str, programs: &str) -> Result<(), String> {
+    archive.file("loads", &read(lines.as_ref())?);
+    archive.directory("proc");
+    archive.link("dev/stdout", "/proc/self/fd/1");
+    archive.directory("data");
+    for part in ["src", "cc", "python", "text"] {
+        let from = Path::new(data).join(part);
+        if from.is_dir() {
+            archive.tree(&format!("data/{part}"), &from)?;
+        } else {
+            archive.file(&format!("data/{part}"), &read(&from)?);
+        }
+    }
+    archive.tree("data/programs", &Path::new(data).join(programs))
+}
+
+/// The machine on the monitor with them.
+fn with_whole(file: &str, lines: &str, data: &str) -> Result<Files, String> {
+    let mut archive = Archive::of(&read(file.as_ref())?);
+    add_whole(&mut archive, lines, data, THERE)?;
+    Ok(Files {
+        archive: archive.finish(),
+        mib: WHOLE_MEMORY,
+        ..Files::find(file, 1)?
+    })
+}
+
 /// Whole programs and what they are to do: `lines` is a file with a line for each, and `data` the directory
 /// that they run in, with those of this CPU in `x86_64` and those of the ARM system in `aarch64`.
 pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<(), String> {
-    const HERE: &str = "x86_64";
-    const THERE: &str = "aarch64";
-    /// Memory of the machines: the archive is in it twice while they start.
-    const MIB: u64 = 1024;
-    let more = |programs: &'static str| {
-        move |archive: &mut Archive| {
-            archive.file("loads", &read(lines.as_ref())?);
-            archive.directory("proc");
-            archive.link("dev/stdout", "/proc/self/fd/1");
-            archive.directory("data");
-            for part in ["src", "cc", "python", "text"] {
-                let from = Path::new(data).join(part);
-                if from.is_dir() {
-                    archive.tree(&format!("data/{part}"), &from)?;
-                } else {
-                    archive.file(&format!("data/{part}"), &read(&from)?);
-                }
-            }
-            archive.tree("data/programs", &Path::new(data).join(programs))
-        }
-    };
-    let mut ours = Files::find(file, 1)?;
-    ours.mib = MIB;
-    ours.archive = {
-        let mut archive = Archive::of(&read(file.as_ref())?);
-        more(THERE)(&mut archive)?;
-        archive.finish()
-    };
-    let mut other = Ordinary::find(small, more(HERE))?;
+    const PLACES: [&str; 4] = [
+        "here",
+        "in the ordinary machine",
+        "on the monitor",
+        "on the monitor with kept translations",
+    ];
+    let ours = with_whole(file, lines, data)?;
+    let mut other = Ordinary::find(small, |archive| add_whole(archive, lines, data, HERE))?;
     if let Some(other) = &mut other {
-        other.mib = MIB;
+        other.mib = WHOLE_MEMORY;
     }
-    let out = format!("{small}.out");
+    let (out, store) = (
+        format!("{small}.out"),
+        PathBuf::from(format!("{small}.store")),
+    );
+    // What another monitor left there is of no use.
+    let _ = fs::remove_file(&store);
+    ours.start(&["--whole"], Some(&store))?;
     let (lines, here) = (full(lines)?, format!("{HERE}/"));
-    let mut best: BTreeMap<String, Best> = BTreeMap::new();
+    let mut best: BTreeMap<String, [u64; 4]> = BTreeMap::new();
     let mut outputs = BTreeMap::new();
     println!("load before: {}", load());
-    for _ in 0..TURNS {
+    for _ in 0..WHOLE_TURNS {
         let here = run_here(small, &["--whole", &lines, data, &here, &out])?;
         let ordinary = match &other {
             Some(other) => other.run(&["--whole"], 1)?,
             None => String::new(),
         };
-        let places = [here, ordinary, ours.run(&["--whole"])?];
-        for (place, text) in places.iter().enumerate() {
-            let place_of = ["here", "in the ordinary machine", "on the monitor"][place];
+        let [first, again] = [None, Some(store.as_path())];
+        let first = ours.start(&["--whole"], first)?.console;
+        let again = ours.start(&["--whole"], again)?.console;
+        for (place, text) in [here, ordinary, first, again].iter().enumerate() {
+            let place_of = PLACES[place];
             for (name, nanoseconds, output) in
                 times(text).map_err(|why| format!("{why}, {place_of}"))?
             {
@@ -201,35 +224,67 @@ pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<
                 if *right != output {
                     return Err(format!("WRONG: {name} wrote something else {place_of}"));
                 }
-                let least = best.entry(name).or_insert([u64::MAX; 3]);
+                let least = best.entry(name).or_insert([u64::MAX; 4]);
                 least[place] = least[place].min(nanoseconds);
             }
         }
     }
     println!("load after:  {}", load());
-    println!("least of {TURNS}, ms:      here    KVM guest         VM   of here   of guest");
-    let mut shares = [Vec::new(), Vec::new()];
-    for (name, [here, guest, vm]) in best {
-        for (all, n) in shares.iter_mut().zip([here, guest]) {
+    println!(
+        "least of {WHOLE_TURNS}, ms:   here  KVM guest        VM   of here  of guest   VM, kept   of here  of guest"
+    );
+    let mut shares = [const { Vec::new() }; 4];
+    for (name, [here, guest, first, again]) in best {
+        let of = [(here, first), (guest, first), (here, again), (guest, again)];
+        for (all, (n, vm)) in shares.iter_mut().zip(of) {
             all.push(n as f64 / vm as f64);
         }
         let number = |n: u64| shown(n, |n| format!("{:.0}", n as f64 / 1e6));
-        let share = |n: u64| shown(n, |n| format!("{:.1} %", n as f64 / vm as f64 * 100.0));
+        let share =
+            |(n, vm): (u64, u64)| shown(n, |n| format!("{:.1} %", n as f64 / vm as f64 * 100.0));
         println!(
-            "{name:<10} {:>16} {:>12} {:>10} {:>9} {:>10}",
+            "{name:<10} {:>13} {:>10} {:>9} {:>9} {:>9} {:>10} {:>9} {:>9}",
             number(here),
             number(guest),
-            number(vm),
-            share(here),
-            share(guest)
+            number(first),
+            share(of[0]),
+            share(of[1]),
+            number(again),
+            share(of[2]),
+            share(of[3])
         );
     }
-    let [of_here, of_guest] = shares.each_ref().map(|shares| mean(shares));
-    print!("geometric mean {:35} {of_here:9.1} %", "");
-    if other.is_some() {
-        print!(" {of_guest:8.1} %");
+    let means = shares.each_ref().map(|shares| mean(shares));
+    let of_guest = |mean: f64| {
+        other
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), |_| format!("{mean:.1} %"))
+    };
+    println!(
+        "geometric mean {:29} {:7.1} % {:>9} {:18.1} % {:>9}",
+        "",
+        means[0],
+        of_guest(means[1]),
+        means[2],
+        of_guest(means[3])
+    );
+    println!("Every output was the same in all places, but for times.");
+    Ok(())
+}
+
+/// Says where the time of whole programs goes, from the start of each to its end.
+pub(crate) fn account_whole(file: &str, lines: &str, data: &str) -> Result<(), String> {
+    /// Of a program's lines, those with the most time.
+    const MOST: usize = 24;
+    let outcome = with_whole(file, lines, data)?.start(&["+--whole"], None)?;
+    // The log has a sum for each.
+    let mut sums = outcome.log.split("ms on all vCPUs together").skip(1);
+    for (name, nanoseconds, _) in times(&outcome.console)? {
+        println!("{name}: {} ms, load {}", nanoseconds / 1_000_000, load());
+        let sum = sums.next().unwrap_or_default().lines();
+        let counts = sum.filter(|line| line.contains("counts: ") && line.contains("times"));
+        counts.take(MOST).for_each(|line| println!("{line}"));
     }
-    println!("\nEvery output was the same in all places, but for times.");
     Ok(())
 }
 
@@ -269,7 +324,7 @@ pub(crate) fn account(file: &str, small: &str, name: &str) -> Result<(), String>
     let line = line.ok_or_else(|| format!("no program {name}; there are\n{list}"))?;
     let cpus = line.split(' ').nth(1).and_then(|cpus| cpus.parse().ok());
     let machine = Files::find(file, cpus.ok_or("how many CPUs?")?)?;
-    let outcome = machine.start(&[&format!("+{name}")])?;
+    let outcome = machine.start(&[&format!("+{name}")], None)?;
     let said = said(&outcome.console);
     let (times, nanoseconds) = said
         .get(name)
@@ -398,14 +453,16 @@ impl Files {
 
     /// What the programs of these names say.
     fn run(&self, names: &[&str]) -> Result<String, String> {
-        Ok(self.start(names)?.console)
+        Ok(self.start(names, None)?.console)
     }
 
-    fn start(&self, names: &[&str]) -> Result<Outcome, String> {
+    /// The same, with all else about it, and with the translations that `store` has from earlier runs.
+    fn start(&self, names: &[&str], store: Option<&Path>) -> Result<Outcome, String> {
         let mut machine = Machine::new(self.monitor.clone());
         machine.cpus = self.cpus;
         machine.ram.len = self.mib << 20;
         machine.limit = Duration::from_secs(300);
+        machine.store = store.map(Path::to_owned);
         let linux = Linux {
             kernel: self.kernel.clone(),
             initramfs: self.archive.clone(),

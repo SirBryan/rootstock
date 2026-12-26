@@ -23,7 +23,7 @@ commands:
            alone, --hot NAME for where one's time goes, --vm [NAME...] for Linux on the monitor as well,
            --kernel [NAME...] for what its kernel does beside that of an ordinary machine,
            --where NAME... for what one of these leaves translated code for,
-           --whole LINES DIRECTORY for whole programs
+           --whole LINES DIRECTORY for whole programs, or behind --where
   vm       build the monitor and run its tests on KVM, on a Linux host with /dev/kvm
 ";
 
