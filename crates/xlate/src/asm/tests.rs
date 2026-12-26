@@ -370,6 +370,7 @@ fn atomics_and_control(l: &mut Listing) {
     );
     l.add("pause", Asm::pause);
     l.add("rdtsc", Asm::rdtsc);
+    l.add("lfence", Asm::wait_for_all);
     l.add("stac", |a| a.user_access(true));
     l.add("clac", |a| a.user_access(false));
     l.add("ret", Asm::ret);

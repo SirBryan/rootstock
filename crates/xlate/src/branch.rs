@@ -97,7 +97,10 @@ impl Emitter<'_> {
                 BarrierOp::Dmb if matches!(option & 3, 1 | 2) => {}
                 BarrierOp::Dmb => self.asm.barrier(),
                 BarrierOp::Dsb | BarrierOp::DsbNxs => self.stub(Stub::DsbIsh),
-                BarrierOp::Isb | BarrierOp::Sb => self.stub(Stub::Isb),
+                // Nothing is left to do: a write of a register that changes how code runs leaves the unit,
+                // and so does a DSB that has waited for dropped code, on every vCPU that may be in it. A
+                // read of the counter keeps its place by itself.
+                BarrierOp::Isb | BarrierOp::Sb => {}
                 BarrierOp::Clrex => {
                     let address = Mem::state(offset_of!(Cpu, excl_addr));
                     self.asm.store_imm(Width::B64, address, -1);

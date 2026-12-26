@@ -984,6 +984,11 @@ impl Asm {
         self.bytes(&[0xf3, 0x90]);
     }
 
+    /// What comes next waits until all before it is done.
+    pub(crate) fn wait_for_all(&mut self) {
+        self.bytes(&[ESCAPE, 0xae, 0xe8]);
+    }
+
     /// `edx:eax` = the time stamp counter.
     pub(crate) fn rdtsc(&mut self) {
         self.bytes(&[ESCAPE, 0x31]);

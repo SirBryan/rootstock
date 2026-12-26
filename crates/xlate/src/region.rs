@@ -86,11 +86,11 @@ pub(crate) fn after(word: u32, inst: &Inst) -> After {
 
 /// Whether an instruction that branches nowhere is one the runtime goes on after by itself.
 fn comes_back(inst: &Inst) -> bool {
-    use a64::BarrierOp::{Clrex, Dmb};
+    use a64::BarrierOp::{Clrex, Dmb, Isb, Sb};
     match inst {
         Inst::Sys { op, .. } => *op == DC_ZVA,
         Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) | Inst::WaitUntil { .. } => false,
-        Inst::Barrier { op, .. } => matches!(op, Dmb | Clrex),
+        Inst::Barrier { op, .. } => matches!(op, Dmb | Clrex | Isb | Sb),
         Inst::Hint { op, .. } => !waits(*op),
         _ => true,
     }

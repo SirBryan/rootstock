@@ -235,6 +235,8 @@ impl Emitter<'_> {
 
     /// `(time stamp counter * cntvct_mul >> 32) + cntvct_offset`.
     fn virtual_counter(&mut self, rt: Reg) {
+        // An ISB before it is to keep the reading from coming too early, and does nothing itself.
+        self.asm.wait_for_all();
         self.asm.rdtsc();
         self.asm.shift(Width::B64, Shift::Shl, RDX, 32);
         self.asm.alu(Width::B64, Alu::Or, RAX, RDX);
