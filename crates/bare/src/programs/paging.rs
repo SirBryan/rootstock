@@ -1,5 +1,6 @@
 //! Page tables, with pages of 16 KiB and 47 bits of address, and with 4 KiB and 39: who may do what,
-//! blocks and contiguous runs, faults and their level, changes and TLBI, address spaces, SCTLR_EL1.WXN.
+//! blocks and contiguous runs, faults and their level, changes and TLBI, address spaces, SCTLR_EL1.WXN,
+//! code at an address with a tag.
 //!
 //! The program lives in the high half and tries things in the low one, or in another part of the high.
 //!
@@ -100,6 +101,7 @@ fn main(granule: Granule) {
     space.address_spaces();
     space.translate();
     space.strict();
+    space.tagged_code();
 }
 
 /// What an access came to: nothing, or its ESR_EL1.
@@ -763,13 +765,57 @@ impl Space {
             }
         }
     }
+
+    /// Branches and returns to an address with a tag: TCR_EL1.TBI says that data may be reached by one, and
+    /// TBID that code may not. macOS sets both, Linux only the first.
+    fn tagged_code(&self) {
+        say!("code at an address with a tag:");
+        let page = fresh(1);
+        // `br x0`, and further on `adr x1, .`, `svc #0xfff`; `adr x0, .`, `ret`.
+        mark(page, 0xd61f_0000);
+        mark(page + 16, u64::from(SVC_DONE) << 32 | 0x1000_0001);
+        mark(page + 32, u64::from(RET) << 32 | 0x1000_0000);
+        self.low.map(LOW, 3, page, MEMORY | USER | READ_ONLY);
+        self.high.map(HIGHER, 3, page, MEMORY | READ_ONLY);
+        maintain!("tlbi vmalle1is");
+        maintain!("ic ialluis");
+        let tcr = read!("tcr_el1");
+        for (tbi, tbid) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+            set!("tcr_el1", tcr | (tbi * (3 << 37)) | (tbid * (3 << 51)));
+            maintain!("tlbi vmalle1");
+            say!("  tbi {tbi}, tbid {tbid}:");
+            for tag in [0, 0x5a << 56, 0x80 << 56] {
+                let to = (LOW + 16) | tag;
+                for (what, mut frame) in [("br", user(LOW, to, 0)), ("eret", user(to, 0, 0))] {
+                    enter(&mut frame);
+                    let far = if frame.class() == SVC { 0 } else { frame.far };
+                    let Frame { esr, elr, x, .. } = frame;
+                    say!(
+                        "    {what} {to:x}: {esr:08x}, at {elr:x}, for {far:x}, x1 {:x}",
+                        x[1]
+                    );
+                }
+                let to = (HIGHER + 32) ^ tag;
+                forget();
+                let x0 = plainly(to);
+                match seen() {
+                    None => say!("    blr {to:x}: at {x0:x}"),
+                    Some(Frame { esr, elr, far, .. }) => {
+                        say!("    blr {to:x}: {esr:08x}, at {elr:x}, for {far:x}");
+                    }
+                }
+            }
+        }
+        set!("tcr_el1", tcr);
+        maintain!("tlbi vmalle1");
+    }
 }
 
 /// What the code at an address gives.
 fn plainly(code: u64) -> u64 {
     let value;
     // SAFETY: it writes x0 alone.
-    unsafe { asm!("blr {code}", code = in(reg) code, out("x0") value, clobber_abi("C")) };
+    unsafe { asm!("blr {code}", code = in(reg) code, inout("x0") 0u64 => value, clobber_abi("C")) };
     value
 }
 
