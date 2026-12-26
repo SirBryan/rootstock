@@ -696,6 +696,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 | Order of memory | `litmus`: several vCPUs store and load at once, in every way that ARM orders, and no round may end as ARM forbids. In a process, on Intel and AMD; in a VM through the bare program `order`, at both levels, inline and by hand |
 | `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped, one that a drop overtook between copy and `place` among them |
 | `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; `Shadow` on a simulated machine with store buffers and a TLB that fills by itself, at random and interrupted at every step |
+| Which code a vCPU runs | `monitor`'s [order model](../crates/monitor/src/orders.rs): the real cache, runtime, regions and spaces with a small guest, in every order of the vCPUs' steps that there is time for; no vCPU runs what an ARM CPU could not find there any more. A change to what `Codes`, or any other part of these, is asked for changes the model's guest in the same commit: otherwise the model goes on asking as before, passes, and shows nothing of the change |
 | Monitor | Bare ARM test programs in `run-vm`; the same ones run on real ARM hardware |
 | All | Traces against QEMU's translator, block by block |
 

@@ -522,6 +522,39 @@ fn code_that_is_written_twice_is_dropped_twice() {
     });
 }
 
+/// A drop leaves the lookup tables that no vCPU uses as they are, and who comes back to one is not to find there what
+/// went meanwhile: a page that programs share, in both levels.
+#[test]
+fn a_program_that_comes_back_finds_nothing_that_went_meanwhile() {
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let changes = [
+        [
+            Write(last(0), page(frame(9), GLOBAL)),
+            Dsb,
+            all_at(0, EVERYWHERE),
+            Dsb,
+        ],
+        [Code(frame(0)), Dsb, ic, Dsb],
+    ];
+    for (at, change) in [(Run as fn(u64) -> Do, changes[0]), (Call, changes[1])]
+        .into_iter()
+        .chain([(Run as fn(u64) -> Do, changes[1]), (Call, changes[0])])
+    {
+        let runs = [at(0), at(PAGE)];
+        let goes = [Do::Program(B), at(PART), at(0), Tell, Await(2)];
+        let comes = [Do::Program(A), at(0), at(PAGE)];
+        hold(&History {
+            words: tables(&[&[Some(0)], &[Some(0), Some(1)], &[None]], GLOBAL),
+            cpus: vec![
+                (A, [&runs[..], &goes, &comes, &goes[..2], &comes].concat()),
+                (C, [&[Await(1)][..], &change, &[Tell]].concat()),
+                (B, vec![Run(PART), Run(0), Run(PART), Run(0)]),
+            ],
+            room: (32, 6),
+        });
+    }
+}
+
 /// Two drops of a frame at once, and a vCPU that has read its old code between the writes.
 #[test]
 fn a_drop_that_ends_late_takes_back_nothing_that_a_later_one_said() {
