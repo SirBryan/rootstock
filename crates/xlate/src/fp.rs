@@ -633,6 +633,57 @@ impl Emitter<'_> {
         self.asm.vector_flags(op, first, second);
     }
 
+    /// FCMP and an FCSEL behind it that takes the smaller or the larger of the two, if nobody else reads the
+    /// flags: the CPU has an instruction for that. False, and nothing is done, if that is not what comes.
+    ///
+    /// Any other FCSEL goes by the flags. VCMPSD and VBLENDVPD do it without a jump, but where one choice
+    /// waits for the one before, that took 1.77 ns by the flags on Raptor Lake, and 2.32 so.
+    fn compare_and_choose(&mut self, size: Size, vn: V, vm: Option<V>) -> bool {
+        let Some((
+            Inst::Fcsel {
+                size: same,
+                vd,
+                vn: yes,
+                vm: no,
+                cond,
+            },
+            0,
+        )) = self.ahead(0)
+        else {
+            return false;
+        };
+        if size == Size::H || same != size || self.flushes() {
+            return false;
+        }
+        // x86 gives the second operand if they are equal, and traps for a NaN.
+        let (first, second, less) = match cond {
+            Cond::Mi => (yes, no, true),
+            Cond::Pl => (no, yes, true),
+            Cond::Gt => (yes, no, false),
+            Cond::Le => (no, yes, false),
+            _ => return false,
+        };
+        let least = match vm {
+            Some(vm) if (first, second) == (vn, vm) => less,
+            Some(vm) if (second, first) == (vn, vm) => !less,
+            _ => return false,
+        };
+        self.fuse();
+        let [t, ..] = self.vector_scratch();
+        let clean = self.is_clean(first, size);
+        let a = self.vector_read_low(first, size, t);
+        let b = self.vector_operand(second);
+        let to = self.result(vd, clean);
+        let op = if least {
+            by(size, VMINSS, VMINSD)
+        } else {
+            by(size, VMAXSS, VMAXSD)
+        };
+        self.asm.vector(op, to, a, b);
+        self.write_float(vd, size, to, clean);
+        true
+    }
+
     fn compare_float(&mut self, signal: bool, size: Size, vn: V, vm: Option<V>) {
         /// For these one test does with the operands exchanged, and two without. For GE and GT, and
         /// their inverses, it is the other way round.
@@ -642,6 +693,9 @@ impl Emitter<'_> {
             | 1 << Cond::Pl as u16
             | 1 << Cond::Hi as u16
             | 1 << Cond::Ls as u16;
+        if !signal && self.compare_and_choose(size, vn, vm) {
+            return;
+        }
         let read = self.next().map_or(0, |next| next.conditions());
         let swapped = read & SWAPPED != 0;
         self.float_flags(signal, swapped, size, vn, vm);

@@ -528,6 +528,32 @@ fn sums_of_products_in_a_row_take_the_nan_that_arm_takes() {
     }
 }
 
+/// A comparison that only a choice reads is done together with it.
+#[test]
+fn a_choice_behind_a_comparison_takes_the_number_that_arm_takes() {
+    let forms = forms();
+    for features in [Features::default(), run_user::features()] {
+        let mut tester = tester(features).unwrap();
+        for size in [Size::S, Size::D] {
+            let of = |inst: &Inst| match *inst {
+                Inst::Fcmp { size, .. }
+                | Inst::FcmpZero { size, .. }
+                | Inst::Fcsel { size, .. } => Some(size),
+                _ => None,
+            };
+            let words = |words: &Vec<u32>| -> Vec<u32> {
+                let same = |&word: &u32| of(&decode(word)) == Some(size);
+                words.iter().copied().filter(same).collect()
+            };
+            let kinds = forms.values().map(words).filter(|words| !words.is_empty());
+            let kinds: Vec<Vec<u32>> = kinds.collect();
+            let all: Vec<&Vec<u32>> = kinds.iter().collect();
+            assert!(all.len() > 2, "{}", all.len());
+            run(&mut tester, &all, 10_000, 7);
+        }
+    }
+}
+
 #[test]
 fn sums_of_products_of_short_numbers_are_rounded_as_on_arm() {
     let forms = vector_forms();
