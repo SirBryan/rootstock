@@ -7,35 +7,37 @@ use runtime::{Access, Host, Stopped, Undone};
 
 use super::arm::*;
 use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};
-use super::{end, meet, rounds};
+use super::{end, meet, rounds, sharing};
 use crate::vcpus::El;
 use crate::{apic, guest, host, log, start};
 
-const MIB: u64 = 1 << 20;
+pub(super) const MIB: u64 = 1 << 20;
 
 // An entry of the ARM tables: what is not said is that EL1 alone reads and writes, and anyone runs.
 const BLOCK: u64 = 1;
-const TABLE: u64 = 3;
+pub(super) const TABLE: u64 = 3;
 /// Of the memory attributes, those in MAIR_EL1's second byte: a device's.
 const DEVICE: u64 = 1 << 2;
-const USER: u64 = 1 << 6;
-const READ_ONLY: u64 = 1 << 7;
-const NOT_GLOBAL: u64 = 1 << 11;
+pub(super) const USER: u64 = 1 << 6;
+pub(super) const READ_ONLY: u64 = 1 << 7;
+pub(super) const NOT_GLOBAL: u64 = 1 << 11;
 const NO_RUN: u64 = 3 << 53;
+/// The access flag.
+pub(super) const FLAG: u64 = 1 << 10;
 /// Shared between CPUs, and touched before.
-const ALWAYS: u64 = 3 << 8 | 1 << 10;
+const ALWAYS: u64 = 3 << 8 | FLAG;
 
 /// How many pages there are to map in turn. Page `n` begins with a function that returns `n` in X1, and
 /// has `n` at [`DATA`].
-const PAGES: u64 = 200;
+pub(super) const PAGES: u64 = 200;
 const DATA: u32 = 64;
 /// Where the tests map them, in the low half.
-const LOW: u64 = 0x12_3400_0000;
+pub(super) const LOW: u64 = 0x12_3400_0000;
 
 /// A form of ARM page tables: bits of a page, and of the addresses of one half.
 #[derive(Clone, Copy, Debug)]
-struct Form {
-    page: u32,
+pub(super) struct Form {
+    pub(super) page: u32,
     width: u32,
 }
 
@@ -52,22 +54,22 @@ const FORMS: [Form; 2] = [
 ];
 
 impl Form {
-    fn size(self) -> u64 {
+    pub(super) fn size(self) -> u64 {
         1 << self.page
     }
 
     /// A mapping of the level above pages: 2 MiB or 32 MiB.
-    fn block(self) -> u32 {
+    pub(super) fn block(self) -> u32 {
         2 * self.page - 3
     }
 
     /// Where the high half has all of the RAM, for EL1.
-    fn all(self, pa: u64) -> u64 {
+    pub(super) fn all(self, pa: u64) -> u64 {
         (!0 << self.width) + pa
     }
 
     /// Where it has the first 72 MiB to run at both levels, and to read.
-    fn code(self, pa: u64) -> u64 {
+    pub(super) fn code(self, pa: u64) -> u64 {
         self.all(pa) + (64 << 30)
     }
 
@@ -77,36 +79,36 @@ impl Form {
     }
 
     /// What an entry holds.
-    fn value(self, pa: u64, bits: u32, rights: u64) -> u64 {
+    pub(super) fn value(self, pa: u64, bits: u32, rights: u64) -> u64 {
         let kind = if bits == self.page { TABLE } else { BLOCK };
         pa | kind | ALWAYS | rights
     }
 
     /// The physical address of page `n`.
-    fn page(self, n: u64) -> u64 {
+    pub(super) fn page(self, n: u64) -> u64 {
         shared() + MIB + n * self.size()
     }
 }
 
-fn ram(offset: u64) -> u64 {
+pub(super) fn ram(offset: u64) -> u64 {
     start::boot().ram.at + offset
 }
 
-fn at(pa: u64) -> &'static AtomicU64 {
+pub(super) fn at(pa: u64) -> &'static AtomicU64 {
     let at = guest::ram(pa).unwrap_or_else(|| log::crash(format_args!("{pa:#x} is no RAM")));
     // SAFETY: eight bytes of the ARM system's memory, which all accesses take at once.
     unsafe { AtomicU64::from_ptr(at.cast()) }
 }
 
 /// ARM tables under construction, in memory from `next` on.
-struct Tables {
+pub(super) struct Tables {
     form: Form,
-    root: u64,
+    pub(super) root: u64,
     next: u64,
 }
 
 impl Tables {
-    fn new(form: Form, start: u64) -> Tables {
+    pub(super) fn new(form: Form, start: u64) -> Tables {
         let mut tables = Tables {
             form,
             root: start,
@@ -116,7 +118,7 @@ impl Tables {
         tables
     }
 
-    fn table(&mut self) -> u64 {
+    pub(super) fn table(&mut self) -> u64 {
         let table = self.next;
         self.next += self.form.size();
         for word in (table..self.next).step_by(8) {
@@ -126,7 +128,7 @@ impl Tables {
     }
 
     /// The physical address of the entry for `va` that maps `1 << bits` bytes, with the tables above it.
-    fn entry(&mut self, va: u64, bits: u32) -> u64 {
+    pub(super) fn entry(&mut self, va: u64, bits: u32) -> u64 {
         let (page, stride) = (self.form.page, self.form.page - 3);
         let levels = (self.form.width - page).div_ceil(stride);
         let mut shift = page + (levels - 1) * stride;
@@ -146,7 +148,7 @@ impl Tables {
         }
     }
 
-    fn map(&mut self, va: u64, pa: u64, len: u64, bits: u32, rights: u64) {
+    pub(super) fn map(&mut self, va: u64, pa: u64, len: u64, bits: u32, rights: u64) {
         for offset in (0..len).step_by(1 << bits) {
             let entry = self.entry(va + offset, bits);
             at(entry).store(self.form.value(pa + offset, bits, rights), SeqCst);
@@ -198,12 +200,12 @@ fn make_high(form: Form) -> u64 {
 }
 
 /// 4 MiB for the tables of one vCPU's low half.
-fn own_tables(number: u32) -> u64 {
+pub(super) fn own_tables(number: u32) -> u64 {
     ram((256 + 4 * u64::from(number)) * MIB)
 }
 
-struct Test {
-    form: Form,
+pub(super) struct Test {
+    pub(super) form: Form,
     high: u64,
 }
 
@@ -236,6 +238,13 @@ pub(super) fn run(number: u32) -> ! {
                 ("blocks", blocks),
                 ("many tables", many_tables),
                 ("shared mappings", shared_mappings),
+                ("reused pages", sharing::reused_pages),
+                ("spaces changed by others", sharing::left_spaces),
+                ("a reused ASID", sharing::reused_asid),
+                ("contiguous runs", sharing::runs),
+                ("blocks and pages in turn", sharing::split_blocks),
+                ("rights", sharing::rights),
+                ("rights taken by others", sharing::rights_from_afar),
                 ("programs", the_programs),
             ] {
                 meet();
@@ -252,25 +261,35 @@ pub(super) fn run(number: u32) -> ! {
 
 impl Test {
     /// Uses the tables `low`, for the address space `asid`.
-    fn space(&self, b: &mut Bench, asid: u64, low: u64) {
+    pub(super) fn space(&self, b: &mut Bench, asid: u64, low: u64) {
         b.host
             .translate_at_rest(&registers(self.form, asid, low, self.high));
     }
 
     /// An ASID of this vCPU's own.
-    fn asid(&self, b: &Bench, n: u64) -> u64 {
+    pub(super) fn asid(&self, b: &Bench, n: u64) -> u64 {
         1 + u64::from(b.number) * 256 + n
     }
 
     /// Writes a program into one of a few places of this vCPU's own memory. Gives where to run it.
-    fn program(&self, b: &Bench, place: u64, words: &[u32]) -> u64 {
+    pub(super) fn program(&self, b: &Bench, place: u64, words: &[u32]) -> u64 {
         let pa = own(b.number) + place * cache::PAGE;
         load(pa, words);
         self.form.code(pa)
     }
 
+    /// The entry for a page of the high half at `va`, beyond what the tests here map.
+    pub(super) fn high_entry(&self, va: u64) -> u64 {
+        let mut high = Tables {
+            form: self.form,
+            root: self.high,
+            next: ram(73 * MIB) + MIB / 2,
+        };
+        high.entry(va, self.form.page)
+    }
+
     /// Runs code of EL1.
-    fn kernel(&self, b: &mut Bench, words: &[u32], registers: &[(usize, u64)]) {
+    pub(super) fn kernel(&self, b: &mut Bench, words: &[u32], registers: &[(usize, u64)]) {
         let el = core::mem::replace(&mut b.el, El::El1);
         let pc = self.program(b, 2, words);
         b.run(pc, registers);
@@ -279,12 +298,12 @@ impl Test {
 }
 
 /// What a TLBI by address has in its register.
-fn by_address(asid: u64, va: u64) -> u64 {
+pub(super) fn by_address(asid: u64, va: u64) -> u64 {
     asid << 48 | va >> 12 & ((1 << 44) - 1)
 }
 
 /// The same for a range of two pages.
-fn by_range(form: Form, asid: u64, va: u64) -> u64 {
+pub(super) fn by_range(form: Form, asid: u64, va: u64) -> u64 {
     let page = u64::from(form.page / 2 - 5);
     asid << 48 | page << 46 | va >> form.page & ((1 << 37) - 1)
 }
@@ -476,15 +495,15 @@ fn tags(t: &Test, b: &mut Bench) {
 }
 
 /// Changes an entry of the tables, says so with a TLBI, and waits for it.
-const fn change(tlbi: u32) -> [u32; 6] {
+pub(super) const fn change(tlbi: u32) -> [u32; 6] {
     [str(2, 4, 0), DSB_ISH, tlbi | 5, DSB_ISH, ISB, svc(WELL)]
 }
 
 /// What the page at X10 has for code and data, in X1 and X2.
-const LOOK: [u32; 3] = [blr(10), ldr(2, 10, DATA), svc(WELL)];
+pub(super) const LOOK: [u32; 3] = [blr(10), ldr(2, 10, DATA), svc(WELL)];
 
 /// Checks that the page at `va` is page `n`.
-fn look(b: &mut Bench, program: u64, va: u64, n: u64) {
+pub(super) fn look(b: &mut Bench, program: u64, va: u64, n: u64) {
     b.run(program, &[(10, va), (1, !0), (2, !0)]);
     assert_eq!((b.vcpu.cpu.x[1], b.vcpu.cpu.x[2]), (n, n), "at {va:#x}");
 }
@@ -649,7 +668,7 @@ fn blocks(t: &Test, b: &mut Bench) {
 }
 
 /// One of two blocks to map in turn, whose first, sixth and last page are alike.
-fn block(n: u64) -> u64 {
+pub(super) fn block(n: u64) -> u64 {
     ram((128 + 32 * n) * MIB)
 }
 

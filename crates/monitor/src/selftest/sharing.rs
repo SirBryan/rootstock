@@ -1,0 +1,415 @@
+//! Memory and address spaces that change hands: a page is used for something else as soon as the DSB
+//! after its TLBI is done, and no vCPU's load or store may reach it any more by the old address.
+use core::sync::atomic::Ordering::SeqCst;
+
+use runtime::Stopped;
+
+use super::arm::*;
+use super::pages::{
+    FLAG, Form, LOOK, LOW, MIB, NOT_GLOBAL, PAGES, READ_ONLY, TABLE, Tables, Test, USER, at, block,
+    by_address, by_range, change, look, own_tables, ram,
+};
+use super::programs::{Bench, WELL, own, shared};
+use super::{meet, rounds};
+use crate::vcpus::El;
+use crate::{start, x86};
+
+/// Several entries that say of themselves that they are one mapping.
+const CONTIGUOUS: u64 = 1 << 52;
+/// An address space of all vCPUs.
+const ASID: u64 = 0xfff1;
+
+/// Where the vCPUs' common tables for the low half are.
+fn common_tables(n: u64) -> u64 {
+    ram((76 + n) * MIB)
+}
+
+/// Each TLBI for all vCPUs, with its operand for the page at `va` of `asid`.
+fn for_all(form: Form, asid: u64, va: u64) -> [(u32, u64); 5] {
+    [
+        (TLBI_VAE1IS, by_address(asid, va)),
+        (TLBI_VAAE1IS, by_address(0, va)),
+        (TLBI_ASIDE1IS, asid << 48),
+        (TLBI_VMALLE1IS, 0),
+        (TLBI_RVAE1IS, by_range(form, asid, va)),
+    ]
+}
+
+/// Changes an entry of ARM's tables, with the TLBI for it.
+fn set(t: &Test, b: &mut Bench, entry: u64, value: u64, (tlbi, operand): (u32, u64)) {
+    let registers = [(2, value), (4, t.form.all(entry)), (5, operand)];
+    t.kernel(b, &change(tlbi), &registers);
+}
+
+/// Says that the `count` pages from `va` on have changed, by one TLBI for each.
+fn forget_pages(t: &Test, b: &mut Bench, asid: u64, va: u64, count: u64) {
+    let program = [
+        DSB_ISH,
+        TLBI_VAE1IS | 5,
+        add(5, 5, 1 << (t.form.page - 12)),
+        sub(0, 0, 1),
+        cbnz(0, -3),
+        DSB_ISH,
+        ISB,
+        svc(WELL),
+    ];
+    t.kernel(b, &program, &[(0, count), (5, by_address(asid, va))]);
+}
+
+/// One vCPU gives an address page after page. All others store to it without end, each to words of its
+/// own. A page that has been replaced belongs to the first vCPU again, which writes something else to
+/// it and looks for a while whether it stays.
+pub(super) fn reused_pages(t: &Test, b: &mut Bench) {
+    const MINE: u64 = 0x5ea1_5ea1_5ea1_5ea1;
+    /// Bytes for the stores of each vCPU.
+    const EACH: u64 = 64;
+    let form = t.form;
+    let cpus = u64::from(start::boot().cpus);
+    let stop = shared();
+    // Three, in turn: so each is looked at again before it is mapped again.
+    let page = |n: u64| ram(80 * MIB) + n % 3 * form.size();
+    let words = |n: u64| {
+        let cpus = (1..cpus).flat_map(|cpu| [cpu * EACH, cpu * EACH + 8]);
+        cpus.map(move |offset| at(page(n) + offset))
+    };
+    let still_mine = |n: u64| {
+        for word in words(n) {
+            let found = word.load(SeqCst);
+            assert!(found == MINE, "store {found} went to a page after its DSB");
+        }
+    };
+    assert!(cpus * EACH <= form.size());
+    let high_va = form.all(49 << 30);
+    let low = for_all(form, ASID, LOW).map(|tlbi| (LOW, tlbi));
+    let high = for_all(form, 0, high_va).map(|tlbi| (high_va, tlbi));
+    for (va, tlbi) in low.into_iter().chain(high) {
+        if va != LOW && tlbi.0 == TLBI_ASIDE1IS {
+            continue; // The high half's pages are no space's own.
+        }
+        meet();
+        let first = b.number == 0;
+        let root = common_tables(0);
+        let mut entry = 0;
+        if first {
+            let mut low = Tables::new(form, root);
+            entry = if va == LOW {
+                low.entry(va, form.page)
+            } else {
+                t.high_entry(va)
+            };
+            at(stop).store(0, SeqCst);
+            for n in 0..3 {
+                words(n).for_each(|word| word.store(MINE, SeqCst));
+            }
+        }
+        let asid = if va == LOW { ASID } else { t.asid(b, 2) };
+        t.space(b, asid, root);
+        let rights = if va == LOW { USER | NOT_GLOBAL } else { USER };
+        let value = |n| form.value(page(n), form.page, rights);
+        if first {
+            set(t, b, entry, value(0), (TLBI_VMALLE1IS, 0));
+        }
+        meet();
+        if !first {
+            let program = [
+                add(1, 1, 1),
+                str(1, 10, 0),
+                str(1, 10, 8),
+                ldr(7, 6, 0),
+                cbz(7, -4),
+                svc(WELL),
+            ];
+            let pc = t.program(b, 0, &program);
+            let own = va + u64::from(b.number) * EACH;
+            b.run(pc, &[(1, 0), (6, form.code(stop)), (10, own)]);
+            continue;
+        }
+        for n in 1..=rounds(40) {
+            // Someone uses the old page, if there is anyone.
+            while cpus > 1 && words(n - 1).all(|word| word.load(SeqCst) == MINE) {
+                core::hint::spin_loop();
+            }
+            still_mine(n);
+            // The page is written right behind the DSB: a store that comes later than it should stays.
+            let (tlbi, operand) = tlbi;
+            let program = [
+                str(2, 4, 0),
+                DSB_ISH,
+                tlbi | 5,
+                DSB_ISH,
+                str(9, 8, 0),
+                str(9, 8, 8),
+                add(8, 8, EACH as u32),
+                sub(0, 0, 1),
+                cbnz(0, -4),
+                svc(WELL),
+            ];
+            let registers = [
+                (0, cpus),
+                (2, value(n)),
+                (4, form.all(entry)),
+                (5, operand),
+                (8, form.all(page(n - 1))),
+                (9, MINE),
+            ];
+            t.kernel(b, &program, &registers);
+            let end = x86::rdtsc() + start::boot().tsc_hz / 100_000;
+            while x86::rdtsc() < end {
+                still_mine(n - 1);
+            }
+        }
+        at(stop).store(1, SeqCst);
+    }
+}
+
+/// A space that no other vCPU is in when one changes it is another when they enter it again: after one
+/// TLBI, or after more than anybody takes note of.
+pub(super) fn left_spaces(t: &Test, b: &mut Bench) {
+    let form = t.form;
+    let looks = t.program(b, 1, &LOOK);
+    let rights = USER | READ_ONLY | NOT_GLOBAL;
+    let value = |n| form.value(form.page(n), form.page, rights);
+    let mut own = Tables::new(form, own_tables(b.number));
+    own.map(LOW, form.page(9), form.size(), form.page, rights);
+    let once = for_all(form, ASID, LOW).map(|tlbi| (tlbi, 0));
+    let often = [((TLBI_VAE1IS, by_address(ASID, LOW)), 5000)];
+    for (tlbi, more) in once.into_iter().chain(often) {
+        meet();
+        let first = b.number == 0;
+        let mut entry = 0;
+        if first {
+            entry = Tables::new(form, common_tables(0)).entry(LOW, form.page);
+            set(t, b, entry, value(1), (TLBI_VMALLE1IS, 0));
+        }
+        meet();
+        t.space(b, ASID, common_tables(0));
+        look(b, looks, LOW, 1);
+        t.space(b, t.asid(b, 0), own.root);
+        look(b, looks, LOW, 9);
+        meet();
+        if first {
+            set(t, b, entry, value(2), tlbi);
+            if more > 0 {
+                let program = [
+                    TLBI_VAE1IS | 5,
+                    sub(0, 0, 1),
+                    cbnz(0, -2),
+                    DSB_ISH,
+                    svc(WELL),
+                ];
+                let elsewhere = by_address(ASID, LOW + 64 * MIB);
+                t.kernel(b, &program, &[(0, more), (5, elsewhere)]);
+            }
+        }
+        meet();
+        t.space(b, ASID, common_tables(0));
+        look(b, looks, LOW, 2);
+    }
+}
+
+/// An ASID is given to other tables once a TLBI has ended its old use, and later to the first ones.
+pub(super) fn reused_asid(t: &Test, b: &mut Bench) {
+    let form = t.form;
+    let looks = t.program(b, 1, &LOOK);
+    let value = |n| form.value(form.page(n), form.page, USER | READ_ONLY | NOT_GLOBAL);
+    let first = b.number == 0;
+    let end = (TLBI_ASIDE1IS, ASID << 48);
+    let mut entries = [0; 2];
+    meet();
+    if first {
+        for (n, entry) in (0..).zip(&mut entries) {
+            *entry = Tables::new(form, common_tables(n)).entry(LOW, form.page);
+        }
+        set(t, b, entries[0], value(0), (TLBI_VMALLE1IS, 0));
+    }
+    for n in 0..rounds(20) {
+        let [now, next] = [n % 2, (n + 1) % 2];
+        meet();
+        t.space(b, ASID, common_tables(now));
+        look(b, looks, LOW, n);
+        meet();
+        if first {
+            at(entries[next as usize]).store(value(n + 1), SeqCst);
+            set(t, b, entries[now as usize], 0, end);
+        }
+    }
+}
+
+/// A run of pages that say that they are one mapping, then pages by themselves in its place, and back.
+pub(super) fn runs(t: &Test, b: &mut Bench) {
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let looks = t.program(b, 1, &LOOK);
+    let count = if form.page == 12 { 16 } else { 128 };
+    let aligned = |n: &u64| form.page(*n).is_multiple_of(count * form.size());
+    let start = (0..PAGES).find(aligned).unwrap_or(PAGES);
+    assert!(start + count <= PAGES);
+    let mut low = Tables::new(form, own_tables(b.number));
+    let entry = low.entry(LOW, form.page);
+    t.space(b, asid, low.root);
+    let rights = USER | READ_ONLY | NOT_GLOBAL;
+    for round in 0..4 {
+        let run = round % 2 == 0;
+        let page = |n: u64| {
+            if run {
+                start + n
+            } else {
+                (n * 3 + round) % PAGES
+            }
+        };
+        for n in 0..count {
+            let one = if run { CONTIGUOUS } else { 0 };
+            let value = form.value(form.page(page(n)), form.page, rights | one);
+            at(entry + n * 8).store(value, SeqCst);
+        }
+        for n in (0..count).rev().step_by(5).chain(0..count) {
+            look(b, looks, LOW + n * form.size(), page(n));
+        }
+        for n in 0..count {
+            at(entry + n * 8).store(0, SeqCst);
+        }
+        forget_pages(t, b, asid, LOW, count);
+    }
+}
+
+/// A block becomes a table of pages and a block again, with nothing mapped in between or at once.
+pub(super) fn split_blocks(t: &Test, b: &mut Bench) {
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let looks = t.program(b, 1, &LOOK);
+    let size = 1 << form.block();
+    let start = LOW & !(size - 1);
+    let (other, last) = (5 * form.size(), size - form.size());
+    let rights = USER | READ_ONLY | NOT_GLOBAL;
+    let mut low = Tables::new(form, own_tables(b.number));
+    let link = low.entry(start, form.block());
+    let pages = low.table();
+    for n in 0..size / form.size() {
+        let offset = n * form.size();
+        let pa = if offset == other {
+            form.page(50)
+        } else {
+            block(0) + offset
+        };
+        at(pages + n * 8).store(form.value(pa, form.page, rights), SeqCst);
+    }
+    t.space(b, asid, low.root);
+    let as_block = form.value(block(1), form.block(), rights);
+    let everything = (TLBI_VMALLE1IS, 0);
+    for (named, at_once) in [
+        (0, false),
+        (other, false),
+        (last, false),
+        (0, true),
+        (last, true),
+    ] {
+        let one = (TLBI_VAE1IS, by_address(asid, start + named));
+        for (value, here) in [(as_block, [1, 1, 1]), (pages | TABLE, [0, 50, 0])] {
+            if at_once {
+                set(t, b, link, value, everything);
+            } else {
+                // From a table, each of its pages must go; of a block, any address will do.
+                set(
+                    t,
+                    b,
+                    link,
+                    0,
+                    if value == as_block { everything } else { one },
+                );
+                at(link).store(value, SeqCst);
+            }
+            for (offset, page) in [last, other, 0].into_iter().zip(here) {
+                look(b, looks, start + offset, page);
+            }
+        }
+    }
+}
+
+/// Whether an access of `word`, by X0, goes through.
+fn allowed(t: &Test, b: &mut Bench, word: u32, va: u64) -> bool {
+    let pc = t.program(b, 0, &[ISB, word, svc(WELL)]);
+    assert_eq!(b.start(pc, &[(0, va), (2, 0)]), Stopped::Left);
+    let stopped = b.vcpu.cpu.pc - pc;
+    assert!(stopped == 4 || stopped == 8, "stopped {stopped} bytes on");
+    stopped == 8
+}
+
+/// The access flag and rights go and come back, for the vCPU that changes them.
+pub(super) fn rights(t: &Test, b: &mut Bench) {
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let mut low = Tables::new(form, own_tables(b.number));
+    let entry = low.entry(LOW, form.page);
+    t.space(b, asid, low.root);
+    let open = form.value(
+        own(b.number) + 8 * cache::PAGE,
+        form.page,
+        USER | NOT_GLOBAL,
+    );
+    let el1 = b.el == El::El1;
+    for (value, tell, reads, writes) in [
+        (open, true, true, true),
+        (open & !FLAG, true, false, false),
+        // Whoever sets the flag need not say so.
+        (open, false, true, true),
+        (open | READ_ONLY, true, true, false),
+        (open, true, true, true),
+        // For EL1 alone, which the monitor does by hand.
+        (open & !USER, true, el1, el1),
+        (open, true, true, true),
+        (0, true, false, false),
+    ] {
+        if tell {
+            set(t, b, entry, value, (TLBI_VAE1IS, by_address(asid, LOW)));
+        } else {
+            at(entry).store(value, SeqCst);
+        }
+        assert_eq!(allowed(t, b, ldr(2, 0, 8), LOW), reads, "{value:#x}");
+        assert_eq!(allowed(t, b, str(2, 0, 8), LOW), writes, "{value:#x}");
+    }
+}
+
+/// One vCPU takes the right to write from a page that all others store to. After its DSB nothing there
+/// changes any more, and each of the others has been stopped at its store.
+pub(super) fn rights_from_afar(t: &Test, b: &mut Bench) {
+    let form = t.form;
+    let first = b.number == 0;
+    let cpus = u64::from(start::boot().cpus);
+    let page = ram(80 * MIB);
+    let words = || (1..cpus).map(|cpu| at(page + cpu * 64));
+    let open = form.value(page, form.page, USER | NOT_GLOBAL);
+    for (n, tlbi) in for_all(form, ASID, LOW).into_iter().enumerate() {
+        // Read only, or not even that by its access flag.
+        let taken = if n % 2 == 0 {
+            open | READ_ONLY
+        } else {
+            open & !FLAG
+        };
+        meet();
+        let mut entry = 0;
+        if first {
+            entry = Tables::new(form, common_tables(0)).entry(LOW, form.page);
+            words().for_each(|word| word.store(0, SeqCst));
+            set(t, b, entry, open, (TLBI_VMALLE1IS, 0));
+        }
+        meet();
+        t.space(b, ASID, common_tables(0));
+        if first {
+            for word in words() {
+                while word.load(SeqCst) == 0 {
+                    core::hint::spin_loop();
+                }
+            }
+            set(t, b, entry, taken, tlbi);
+            for word in words() {
+                let last = word.load(SeqCst);
+                let end = x86::rdtsc() + start::boot().tsc_hz / 100_000;
+                while x86::rdtsc() < end {
+                    assert_eq!(word.load(SeqCst), last, "a store after the DSB");
+                }
+            }
+        } else {
+            let pc = t.program(b, 0, &[ISB, add(1, 1, 1), str(1, 10, 0), cbnz(1, -2)]);
+            let own = LOW + u64::from(b.number) * 64;
+            assert_eq!(b.start(pc, &[(1, 0), (10, own)]), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + 8);
+        }
+    }
+}
