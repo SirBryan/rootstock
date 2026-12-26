@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 
 use cache::store::{File as _, Kept};
 use linux_user::{Program, StdOs};
-use run_user::{End, StoreFile, identity};
+use run_user::{End, HWCAP, StoreFile, identity};
 use state::{Features, Plan};
 use xlate::Translator;
 
@@ -377,12 +377,12 @@ fn units_made_for_other_features_of_the_host_are_not_taken_from_the_translation_
         let plan = Plan::new(features);
         let store = StoreFile::open(&path).unwrap();
         let before = store.size();
-        let kept = Kept::open(&store, identity(&plan, [0b11, 0]).unwrap());
+        let kept = Kept::open(&store, identity(&plan, HWCAP).unwrap());
         let mut translator = Translator::new(plan.clone());
         let mut os = StdOs::new().unwrap();
         let end = run_user::run(
             &program,
-            [0b11, 0],
+            HWCAP,
             &mut os,
             &mut translator,
             &plan,

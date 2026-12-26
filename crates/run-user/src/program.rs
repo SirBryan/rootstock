@@ -19,6 +19,31 @@ use unit::{Ctx, SpaceId};
 use crate::guest::{Guest, Translated};
 use crate::{Code, Error, Thread};
 
+/// What programs are told that they may use, as AT_HWCAP and AT_HWCAP2 say it: with each bit, by
+/// arm64 Linux's numbers, instructions that `xlate` has and that were compared with a real CPU's.
+pub const HWCAP: [u64; 2] = [
+    bits(&[
+        0, 1, // FP and ASIMD
+        3, 4, 5, 6, 7, // AES, PMULL, SHA1, SHA2 and CRC32
+        8, // ATOMICS
+        9, 10, // FPHP and ASIMDHP
+        12, 13, 14, // ASIMDRDM, JSCVT and FCMA
+        15, 26, // LRCPC and ILRCPC
+        17, 20, 21, 23, // SHA3, ASIMDDP, SHA512 and ASIMDFHM
+        27, // FLAGM
+    ]),
+    0,
+];
+
+const fn bits(numbers: &[u32]) -> u64 {
+    let (mut all, mut n) = (0, 0);
+    while n < numbers.len() {
+        all |= 1 << numbers[n];
+        n += 1;
+    }
+    all
+}
+
 /// Where a program's memory is, but for what its file puts elsewhere: 64 GiB where neither Linux nor
 /// macOS puts anything of a process. Lower down, macOS keeps addresses for itself.
 const ARENA: Range<u64> = 0x180_0000_0000..0x190_0000_0000;

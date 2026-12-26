@@ -30,12 +30,9 @@ fn start() -> Result<u8, String> {
 
     use cache::store::Kept;
     use linux_user::{Program, StdOs};
-    use run_user::{End, StoreFile, features, identity, run};
+    use run_user::{End, HWCAP, StoreFile, features, identity, run};
     use state::Plan;
     use xlate::Translator;
-
-    /// FP and ASIMD, which every arm64 Linux has.
-    const HWCAP: [u64; 2] = [0b11, 0];
 
     const USAGE: &str = "usage: run-user [--store FILE] PROGRAM [ARGS...]";
 
