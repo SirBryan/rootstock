@@ -214,17 +214,17 @@ impl Translate for Translator {
             let word = words[at as usize];
             let (op, operand, register) = (word >> 24, word >> 5 & 0xffff, word & 31);
             let host = out.code.len() as u32;
-            let (mut commit, mut len) = (0, 1);
+            // At the first byte, where the stubs' calls are, everything can be started again.
+            let (mut commit, mut len) = (1, 1);
             match op {
                 FLOAT => {
                     out.code.push(RAISE);
-                    commit = 1;
                 }
                 FLOAT_ADD if at as usize + 1 < words.len() => {
                     let (next, register) = (words[at as usize + 1], self.home(1));
                     assert_eq!(next >> 24, ADD);
                     out.code.extend([RAISE, ADDI, register, (next >> 5) as u8]);
-                    (commit, len) = (1, 2);
+                    len = 2;
                 }
                 ADD => {
                     out.code.extend([ADDI, self.home(register), operand as u8]);
@@ -285,15 +285,24 @@ impl Translate for Translator {
                     open = false;
                 }
             }
-            let (flags, map) = (FlagsAt::Saved, MapId::PLAN);
-            out.side.push(Row {
+            let row = Row {
                 host,
                 word: at,
                 len,
-                flags,
-                map,
+                flags: FlagsAt::Saved,
+                map: MapId::PLAN,
                 commit,
-            });
+            };
+            out.side.push(row);
+            if op == ADD {
+                // A row of its own for what comes after the addition, which must not be done again.
+                out.side.push(Row {
+                    host: out.code.len() as u32,
+                    commit: 0,
+                    ..row
+                });
+                out.code.push(NOP);
+            }
             at += u32::from(len);
         }
         if open {

@@ -327,10 +327,9 @@ impl<'a> Runtime<'a> {
                     self.past(vcpu, &origin)
                 }
                 Left::Interrupted => match self.cache.origin(rip) {
-                    // Rule 2: nothing of the instruction has been done that cannot be done again.
-                    Some(origin)
-                        if rip == origin.start || rip - origin.start < origin.row.commit.into() =>
-                    {
+                    // Rule 2: nothing of the instruction has been done that cannot be done again. A row
+                    // may begin behind something that has, with a `commit` of 0.
+                    Some(origin) if rip - origin.start < origin.row.commit.into() => {
                         self.interrupted = false;
                         self.take(vcpu, &origin);
                         Some(after(host.interrupted(vcpu), origin.pc))

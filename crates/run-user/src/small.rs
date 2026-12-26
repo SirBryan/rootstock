@@ -151,13 +151,15 @@ impl Translate for Small {
                 to: Some(1),
                 ..Piece::default()
             });
+            // What has a stub, or no code at all, can still be started again at the byte behind.
+            let calls = piece.stub.is_some() || piece.before.is_empty();
             out.side.push(Row {
                 host: out.code.len() as u32,
                 word: at,
                 len: 1,
                 flags: FlagsAt::Saved,
                 map: MapId::PLAN,
-                commit: piece.before.len() as u16,
+                commit: piece.before.len() as u16 + u16::from(calls),
             });
             out.code.extend(piece.before);
             if let Some(id) = piece.stub {
