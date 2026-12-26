@@ -25,6 +25,31 @@ impl Features {
     pub const SHA: Features = Features(1 << 1);
     pub const GFNI: Features = Features(1 << 2);
 
+    /// From EBX and ECX of CPUID's leaf 7, and the parts of the registers that can be used, as XCR0 has
+    /// them.
+    #[must_use]
+    pub const fn of(ebx: u32, ecx: u32, registers: u32) -> Features {
+        const SHA: u32 = 1 << 29;
+        const GFNI: u32 = 1 << 8;
+        // F, DQ, IFMA, CD, BW, VL.
+        const EBX: u32 = SHA | 1 << 16 | 1 << 17 | 1 << 21 | 1 << 28 | 1 << 30 | 1 << 31;
+        // VBMI, VBMI2, VAES, VPCLMULQDQ, VNNI, BITALG, VPOPCNTDQ.
+        const ECX: u32 = GFNI | 1 << 1 | 1 << 6 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 14;
+        // The mask registers, and both halves of what AVX-512 adds to the vector registers.
+        const REGISTERS: u32 = 0xe0;
+        let mut all = Features(0);
+        if ebx & SHA != 0 {
+            all = all.with(Features::SHA);
+        }
+        if ecx & GFNI != 0 {
+            all = all.with(Features::GFNI);
+        }
+        if ebx & EBX == EBX && ecx & ECX == ECX && registers & REGISTERS == REGISTERS {
+            all = all.with(Features::AVX512);
+        }
+        all
+    }
+
     /// Whether every feature of `other` is there.
     #[must_use]
     pub const fn has(self, other: Features) -> bool {
@@ -132,6 +157,17 @@ mod tests {
                 all
             );
         }
+    }
+
+    #[test]
+    fn avx512_takes_the_whole_set_and_the_registers() {
+        let all = Features::of(u32::MAX, u32::MAX, 0xe7);
+        assert!(all.has(Features::AVX512.with(Features::SHA).with(Features::GFNI)));
+        let few = Features::SHA.with(Features::GFNI);
+        // The system keeps the registers to itself; and a CPU before Ice Lake.
+        assert_eq!(Features::of(u32::MAX, u32::MAX, 0x7), few);
+        assert_eq!(Features::of(u32::MAX, 1 << 8, 0xe7), few);
+        assert_eq!(Features::of(0, 0, 0xe7), Features::default());
     }
 
     #[test]

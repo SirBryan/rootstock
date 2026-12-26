@@ -221,17 +221,8 @@ fn control() {
 /// What the CPU has beyond the least that the start checked, for the register plan.
 pub(crate) fn features() -> Features {
     let more = cpuid(7, 0);
-    let wide = 1 << 16 | 1 << 17 | 1 << 30 | 1 << 31;
-    // The CPU has the registers, and the VMM lets them be turned on.
-    let wide = more.ebx & wide == wide && cpuid(0xd, 0).eax & 0xe0 == 0xe0;
-    [
-        (wide, Features::AVX512),
-        (more.ebx & 1 << 29 != 0, Features::SHA),
-        (more.ecx & 1 << 8 != 0, Features::GFNI),
-    ]
-    .into_iter()
-    .filter(|(there, _)| *there)
-    .fold(Features::default(), |all, (_, one)| all.with(one))
+    // What the VMM lets be turned on of the registers.
+    Features::of(more.ebx, more.ecx, cpuid(0xd, 0).eax)
 }
 
 /// How often this vCPU has taken `vector`.
