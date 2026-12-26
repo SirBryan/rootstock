@@ -14,8 +14,9 @@ cargo run --release -p run-user -- FILE [ARGS...]
 It ends with the program's status, with 128 and the signal's number if a signal ended the program, or with 125 if
 `run-user` itself failed. The program sees one thread and a read-only file system.
 
-For now this command uses a small stand-in for the translator, which knows few instructions. `Tester` takes any
-translator, and [`xlate`'s tests](../xlate/tests) give it the real one.
+It uses [`xlate`](../xlate). Where that does not know an instruction yet, the program ends with signal 4, and the message
+says which word it was. `Tester` takes any translator: xlate's own tests give it xlate, and the ones here a small
+one, in `src/small.rs`, whose units they know byte by byte.
 
 ## Where things are
 
