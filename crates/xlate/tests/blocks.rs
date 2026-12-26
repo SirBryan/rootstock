@@ -4,7 +4,7 @@
 //! change to what crosses from one instruction to the next:
 //!
 //! ```sh
-//! BLOCKS_EVERY=1 cargo nextest run --release -p xlate --test blocks
+//! BLOCKS_EVERY=1 cargo nextest run --profile long --release -p xlate --test blocks
 //! ```
 #![cfg(target_arch = "x86_64")]
 
