@@ -36,7 +36,7 @@ fn translated(group: Group) -> usize {
         Group::Integer => 4303,
         Group::Memory => 10403,
         Group::Float => 6697,
-        Group::Vector => 3319,
+        Group::Vector => 4267,
     }
 }
 

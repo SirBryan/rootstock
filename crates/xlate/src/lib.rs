@@ -78,6 +78,7 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::vector_memory,
         Emitter::vector_arithmetic,
         Emitter::vector_lanes,
+        Emitter::vector_shifts,
     ];
     for module in modules {
         if module(emitter, inst).is_ok() {

@@ -7,6 +7,7 @@
 mod arithmetic;
 mod lanes;
 mod memory;
+mod shift;
 
 use a64::{Lanes, Size, V};
 
@@ -285,11 +286,11 @@ impl Emitter<'_> {
     }
 
     /// `to` = `b` where the top bit of `mask`'s element is set, and else `a`. `mask` is a scratch
-    /// register.
+    /// register. AVX2 has it for all sizes but H: there, `mask` is ones or zeros, and this is for B.
     pub(crate) fn vector_blend(&mut self, esz: Size, to: Xmm, a: Xmm, b: impl Into<Vm>, mask: Xmm) {
         let b = b.into();
         let high = matches!(b, Vm::Reg(b) if b.0 >= 16);
-        if to.0 | a.0 < 16 && !high {
+        if to.0 | a.0 < 16 && !high && esz != Size::H {
             let op = of([VPBLENDVB, VPBLENDVB, VBLENDVPS, VBLENDVPD], esz);
             return self.asm.vector_imm(op, to, a, b, mask.0 << 4);
         }
