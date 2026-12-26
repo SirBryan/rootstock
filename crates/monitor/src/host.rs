@@ -79,7 +79,7 @@ pub(crate) fn make() {
         codes: Shared::new(
             Cache::new(user, kernel, cpus, LOOKUP_ENTRIES)
                 .taking(shares.notes as usize)
-                .waiting_by(patience::pause_for_unknown),
+                .waiting_by(patience::pause_for_lock),
         ),
         kept: store::open(&plan, shares),
         plan,

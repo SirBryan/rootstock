@@ -7,7 +7,11 @@
 //!
 //! So a line of the log for a reason, such as `TLBI VMALLE1`, is without its parts, such as `- a TLBI's work on the
 //! units`, and all lines together are all of the time. What those reasons take that had parts, with these, is told in
-//! lines that say so.
+//! lines that say so. A part may have parts of its own, and its line is without them too.
+//!
+//! Counting takes time itself, which is in the lines that it is for: one line says how long one change of the reason
+//! takes and how long one part, and how many instructions were timed besides. `cargo xtask budget` makes of a log what
+//! share each thing has, and what of it is counting at most.
 //!
 //! The log gets the sum of all vCPUs when the ARM system switches itself off, and when a program asks for it
 //! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing. For a system whose programs don't,
@@ -59,6 +63,9 @@ pub(crate) enum What {
     Stored,
     Unmap,
     Uncache,
+    /// Waiting, in any of the above: for a lock, and for other vCPUs to answer. See [`waits`].
+    Locked,
+    Others,
 }
 
 /// Where an access that is done by hand goes: the GiB it is in, and above that the kind of memory that ARM's tables
@@ -86,6 +93,9 @@ mod off {
     pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
         run()
     }
+    pub(crate) fn waits(_: What, turn: impl FnOnce()) {
+        turn();
+    }
     pub(crate) fn asked(_: u32) -> bool {
         false
     }
@@ -105,6 +115,7 @@ mod on {
     use unit::{Ctx, Stub, Unit};
 
     use super::What;
+    use crate::lock::Lock;
     use crate::{heap, host, log, percpu, start, x86};
 
     /// Places for different things, more than there are.
@@ -131,9 +142,11 @@ mod on {
         whole: [Slot; SLOTS],
         words: [Slot; WORDS],
         now: Cell<Now>,
+        /// When the last turn of a wait was over.
+        waited: Cell<u64>,
     }
 
-    // SAFETY: `now` is its own vCPU's alone.
+    // SAFETY: `now` and `waited` are its own vCPU's alone.
     unsafe impl Sync for Table {}
 
     #[derive(Clone, Copy)]
@@ -144,8 +157,12 @@ mod on {
         parts: u64,
     }
 
-    static TABLES: [Table; abi::MAX_CPUS as usize] = [const {
-        Table {
+    impl Table {
+        #[expect(
+            clippy::declare_interior_mutable_const,
+            reason = "only statics begin with it"
+        )]
+        const EMPTY: Table = Table {
             slots: [const { empty() }; SLOTS],
             whole: [const { empty() }; SLOTS],
             words: [const { empty() }; WORDS],
@@ -154,8 +171,16 @@ mod on {
                 since: 0,
                 parts: 0,
             }),
-        }
-    }; abi::MAX_CPUS as usize];
+            waited: Cell::new(0),
+        };
+    }
+
+    static TABLES: [Table; abi::MAX_CPUS as usize] =
+        [const { Table::EMPTY }; abi::MAX_CPUS as usize];
+    /// Nobody's, for [`cost`]. It is of whoever holds [`TELLING`].
+    static TRIED: Table = Table::EMPTY;
+    /// One vCPU tells at a time.
+    static TELLING: Lock<()> = Lock::new(());
 
     /// When the log gets the next sum, in cycles, or 0 before the first is due.
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -197,6 +222,8 @@ mod on {
             What::Unmap => (27, 0),
             What::Uncache => (28, 0),
             What::Switch => (30, 0),
+            What::Locked => (25, 0),
+            What::Others => (31, 0),
         };
         kind << 16 | u64::from(detail)
     }
@@ -259,31 +286,33 @@ mod on {
             22 => "- finding a page of code".into(),
             23 => "- copying a page of code".into(),
             24 => "- translating".into(),
+            25 => "- waiting for a lock".into(),
             26 => "- reading the translation file".into(),
             27 => "- a TLBI's work on the mappings".into(),
             28 => "- a TLBI's work on the units".into(),
             29 => "- comparing the code programs share".into(),
+            31 => "- waiting for other vCPUs".into(),
             _ => "- changing the page tables behind a unit".into(),
         }
     }
 
-    fn add(slots: &[Slot], number: u64, cycles: u64) {
+    fn add(slots: &[Slot], number: u64, cycles: u64, times: u64) {
         let first = (number ^ number >> 7 ^ number >> 14) as usize;
         let mut at = (first..first + slots.len()).map(|at| &slots[at % slots.len()]);
         let found = at.find(|slot| [0, number].contains(&slot.0.load(Relaxed)));
         let Some(slot) = found else { return };
         slot.0.store(number, Relaxed);
-        slot.1.store(slot.1.load(Relaxed) + 1, Relaxed);
+        slot.1.store(slot.1.load(Relaxed) + times, Relaxed);
         slot.2.store(slot.2.load(Relaxed) + cycles, Relaxed);
     }
 
     impl Table {
         fn add(&self, what: What, cycles: u64) {
-            add(&self.slots, number(what), cycles);
+            add(&self.slots, number(what), cycles, 1);
         }
 
-        /// What was going on is over, and `next` begins.
-        fn turn(&self, next: What) {
+        /// What was going on is over, and `next` begins, at the time that this gives.
+        fn turn(&self, next: What) -> u64 {
             let now = x86::rdtsc();
             let before = self.now.replace(Now {
                 what: next,
@@ -294,27 +323,48 @@ mod on {
                 let whole = now - before.since;
                 self.add(before.what, whole - before.parts);
                 if before.parts != 0 {
-                    add(&self.whole, number(before.what), whole);
+                    add(&self.whole, number(before.what), whole, 1);
                 }
             }
-            let due = NEXT.load(Relaxed);
-            if now >= due && !ASKED.load(Relaxed) {
-                let next = now + SECONDS * start::boot().tsc_hz;
-                if NEXT.compare_exchange(due, next, Relaxed, Relaxed).is_ok() && due != 0 {
-                    tell();
-                }
+            now
+        }
+
+        /// Runs a part of what is going on, whose time is not to count as that.
+        fn part<T>(&self, what: What, run: impl FnOnce() -> T) -> T {
+            let around = self.now.get();
+            self.now.set(Now { parts: 0, ..around });
+            let from = x86::rdtsc();
+            let result = run();
+            let cycles = x86::rdtsc() - from;
+            let now = self.now.get();
+            self.add(what, cycles - now.parts);
+            self.now.set(Now {
+                parts: around.parts + cycles,
+                ..now
+            });
+            result
+        }
+    }
+
+    /// Tells the sum if it is time to.
+    fn tell_if_due(now: u64) {
+        let due = NEXT.load(Relaxed);
+        if now >= due && !ASKED.load(Relaxed) {
+            let next = now + SECONDS * start::boot().tsc_hz;
+            if NEXT.compare_exchange(due, next, Relaxed, Relaxed).is_ok() && due != 0 {
+                tell();
             }
         }
     }
 
     pub(crate) fn enter() {
         // `left` says which level's.
-        mine().turn(What::Units(false));
+        tell_if_due(mine().turn(What::Units(false)));
     }
 
     pub(crate) fn left(el1: bool, left: &Left) {
         about(What::Units(el1));
-        mine().turn(match left {
+        tell_if_due(mine().turn(match left {
             Left::Stub(Stub::Lookup) => What::Lookup,
             Left::Stub(Stub::Link) => What::Link,
             Left::Stub(Stub::Mem(_)) => What::Memory,
@@ -322,13 +372,13 @@ mod on {
             Left::Fault(_) => What::Filled,
             Left::Float => What::FloatFault,
             Left::Interrupted => What::Interrupted,
-        });
+        }));
     }
 
     /// The same where code goes on without an end of [`Host::enter`].
     pub(crate) fn short(el1: bool, what: What) {
         about(What::Units(el1));
-        mine().turn(what);
+        tell_if_due(mine().turn(what));
     }
 
     /// What is going on is this.
@@ -339,17 +389,43 @@ mod on {
 
     /// Runs a part of what is going on, whose time is not to count as that.
     pub(crate) fn part<T>(what: What, run: impl FnOnce() -> T) -> T {
-        let from = x86::rdtsc();
-        let result = run();
-        let cycles = x86::rdtsc() - from;
+        mine().part(what, run)
+    }
+
+    /// Runs one turn of a wait. What lies between two turns is waiting too, if it is short enough to be no more than
+    /// the look at what is waited for, and both are one wait.
+    pub(crate) fn waits(what: What, turn: impl FnOnce()) {
+        const SHORT: u64 = 500;
         let mine = mine();
-        mine.add(what, cycles);
+        let (from, last) = (x86::rdtsc(), mine.waited.get());
+        let goes_on = from - last < SHORT;
+        turn();
+        let to = x86::rdtsc();
+        let cycles = to - if goes_on { last } else { from };
+        mine.waited.set(to);
+        add(&mine.slots, number(what), cycles, (!goes_on).into());
         let now = mine.now.get();
         mine.now.set(Now {
             parts: now.parts + cycles,
             ..now
         });
-        result
+    }
+
+    /// What it takes to count, in cycles for each: a change of the reason, and a part.
+    fn cost() -> [u64; 2] {
+        const TIMES: u64 = 1000;
+        let each = |one: &dyn Fn()| {
+            let from = x86::rdtsc();
+            (0..TIMES).for_each(|_| one());
+            (x86::rdtsc() - from) / TIMES
+        };
+        // So that both find a line that is there, as they do later.
+        TRIED.turn(What::Lookup);
+        let turn = each(&|| {
+            TRIED.turn(What::Lookup);
+        });
+        let part = each(&|| TRIED.part(What::Translate, || ()));
+        [turn, part]
     }
 
     /// Whether the instruction `word`, which the ARM system does not know, was a program's wish for this.
@@ -389,6 +465,7 @@ mod on {
 
     /// Writes all counts to the log.
     pub(crate) fn tell() {
+        let _telling = TELLING.lock();
         let all = summed(TABLES.iter().flat_map(|table| &table.slots));
         let total: u64 = all.iter().map(|&(_, (_, cycles))| cycles).sum();
         let mhz = start::boot().tsc_hz / 1_000_000;
@@ -405,6 +482,15 @@ mod on {
                 name(number)
             );
         }
+        let words = summed(TABLES.iter().flat_map(|table| &table.words));
+        let timed: u64 = words.iter().map(|&(_, (times, _))| times).sum();
+        let picoseconds = cost().map(|cycles| cycles * 1_000_000 / mhz.max(1));
+        log::log!(
+            "counts: counting takes {} ps for each change of the reason and {} ps for each part, {timed} instructions timed, {} vCPUs",
+            picoseconds[0],
+            picoseconds[1],
+            start::boot().cpus
+        );
         // The lines above are without their parts, which have lines of their own, one for all that they were parts of.
         let whole = summed(TABLES.iter().flat_map(|table| &table.whole));
         for (number, (times, cycles)) in whole.into_iter().take(TOLD) {
@@ -418,7 +504,6 @@ mod on {
         log::log!("counts: units {:?}", host::kept().tally());
         log::log!("counts: cache {:?}", host::cache_tally());
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.
-        let words = summed(TABLES.iter().flat_map(|table| &table.words));
         for (word, (times, cycles)) in words.into_iter().take(TOLD) {
             log::log!(
                 "counts: of it {:6.2} % {times:>10} times {:>8} ns  {word:08x} {:?}",
@@ -433,7 +518,7 @@ mod on {
     fn for_word<T>(word: u32, run: impl FnOnce() -> T) -> T {
         let from = x86::rdtsc();
         let result = run();
-        add(&mine().words, word.into(), x86::rdtsc() - from);
+        add(&mine().words, word.into(), x86::rdtsc() - from, 1);
         result
     }
 

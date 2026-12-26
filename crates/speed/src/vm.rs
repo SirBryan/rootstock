@@ -406,7 +406,7 @@ fn longest_sum(log: &str) -> Vec<&str> {
         let Some(time) = milliseconds(first) else {
             continue;
         };
-        let mut sum = Vec::new();
+        let mut sum = vec![first];
         while let Some(line) = lines.next_if(|line| milliseconds(line).is_none()) {
             sum.push(line);
         }
@@ -425,8 +425,6 @@ pub(crate) fn account_whole(
     [lines, data]: [&str; 2],
     wanted: &[&str],
 ) -> Result<(), String> {
-    /// Of a program's lines, those with the most time.
-    const MOST: usize = 24;
     let machine = with_whole(file, lines, data)?;
     let store = PathBuf::from(format!("{small}.store"));
     for name in names_in(lines)? {
@@ -442,9 +440,9 @@ pub(crate) fn account_whole(
                 (took.passed / 1e6).round(),
                 load()
             );
-            let counts = longest_sum(&outcome.log).into_iter();
-            let counts = counts.filter(|line| line.contains("times"));
-            counts.take(MOST).for_each(|line| println!("{line}"));
+            for line in longest_sum(&outcome.log) {
+                println!("{line}");
+            }
         }
     }
     let _ = fs::remove_file(&store);
@@ -830,7 +828,11 @@ counts:  10 % and the rest
 counts: 16 ms on all vCPUs together, 60 MiB of heap left
 counts:  43 % switching off
 ";
-        let sum = ["counts:  90 % the program", "counts:  10 % and the rest"];
+        let sum = [
+            "counts: 11000 ms on all vCPUs together, 60 MiB of heap left",
+            "counts:  90 % the program",
+            "counts:  10 % and the rest",
+        ];
         assert_eq!(longest_sum(log), sum);
         assert!(longest_sum("nothing").is_empty());
     }

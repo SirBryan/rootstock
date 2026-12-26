@@ -13,6 +13,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use crate::apic;
+use crate::counts::{self, What};
 use crate::percpu::{me, taken_all};
 use crate::start::{boot, image};
 use crate::x86::{self, MSR_TSC_DEADLINE, cpuid, rdmsr, rdtsc, wrmsr};
@@ -94,10 +95,12 @@ pub(crate) fn all_there() {
 /// One turn of a loop that waits until those of the other vCPUs that are `wanted` have answered a request. The next
 /// [`done`] ends the wait.
 pub(crate) fn pause_for(wanted: impl Fn(u32) -> bool) {
-    if turn() {
-        own().waiting.store(true, Relaxed);
-        nap_for(|cpu, _| wanted(cpu));
-    }
+    counts::waits(What::Others, || {
+        if turn() {
+            own().waiting.store(true, Relaxed);
+            nap_for(|cpu, _| wanted(cpu));
+        }
+    });
 }
 
 /// Whatever this vCPU waited for, it goes on.
@@ -109,9 +112,16 @@ pub(crate) fn done() {
 
 /// One turn of a loop that waits for a lock, whose holder has that [`name`].
 pub(crate) fn pause_for_holder(holder: u32) {
-    if turn() {
-        nap_for(|cpu, _| cpu + 1 == holder);
-    }
+    counts::waits(What::Locked, || {
+        if turn() {
+            nap_for(|cpu, _| cpu + 1 == holder);
+        }
+    });
+}
+
+/// The same where nobody knows who holds it.
+pub(crate) fn pause_for_lock() {
+    counts::waits(What::Locked, pause_for_unknown);
 }
 
 /// One turn of a loop that waits for some vCPU, which does not wait itself.
