@@ -509,6 +509,16 @@ fn nothing_to_drop(b: &Bench) {
         || {},
         run,
     );
+    // All the addresses of programs, in a space that has no code there.
+    b.time(
+        "drop_mapping, only others have code there",
+        (THREADS, 20, 50),
+        || {},
+        |_, _| {
+            let space = Some(SpaceId(SPACES as u32));
+            b.cache.drop_mapping(space, 0x1_0000_0000..=0x1_7fff_ffff);
+        },
+    );
     // vCPUs do other things between two TLBIs. What the drop costs then is the difference.
     let work = |n| {
         core::hint::black_box((0..400).fold(n, |n, _| mix(n)));

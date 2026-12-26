@@ -523,6 +523,9 @@ impl Cache {
     /// Addresses mean something else now (`tlbi`): drops what was reached by them, in `space` and
     /// the global one, or in every space if `None`.
     pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment {
+        if let Some(space) = space {
+            return self.drop_in_space(space, va);
+        }
         let first = (va.start() & !(PAGE - 1), SpaceId(0), 0, Ctx(0));
         let last = (*va.end(), SpaceId::GLOBAL, u64::MAX, Ctx(u32::MAX));
         self.drop_pages(&Dropped::Mapping(space, va), |inner, after| {
@@ -531,14 +534,39 @@ impl Cache {
                 return None;
             }
             let mut keys = inner.by_va.range((from, Bound::Included(last)));
-            keys.find(|(_, its, ..)| {
-                space.is_none_or(|space| [space, SpaceId::GLOBAL].contains(its))
-            })
-            .map(|&(va_page, space, frame, ctx)| Key {
+            keys.next().map(|&(va_page, space, frame, ctx)| Key {
                 frame,
                 va_page,
                 ctx,
                 space,
+            })
+        })
+    }
+
+    /// The same for one space and the global one. It passes no page of another: programs have the same
+    /// libraries at the same addresses, so there may be very many.
+    fn drop_in_space(&self, space: SpaceId, va: RangeInclusive<u64>) -> Moment {
+        let (first, last) = (va.start() & !(PAGE - 1), *va.end());
+        let spaces = [space, SpaceId::GLOBAL];
+        self.drop_pages(&Dropped::Mapping(Some(space), va), |inner, after| {
+            if first > last {
+                return None;
+            }
+            let past = |its: &SpaceId| after.is_some_and(|key| key.space != *its);
+            spaces.into_iter().skip_while(past).find_map(|space| {
+                let from = after
+                    .filter(|key| key.space == space)
+                    .map_or(Bound::Included((space, first, 0, Ctx(0))), |key| {
+                        Bound::Excluded(by_space(&key))
+                    });
+                let last = Bound::Included((space, last, u64::MAX, Ctx(u32::MAX)));
+                let next = inner.by_space.range((from, last)).next();
+                next.map(|&(space, va_page, frame, ctx)| Key {
+                    frame,
+                    va_page,
+                    ctx,
+                    space,
+                })
             })
         })
     }
