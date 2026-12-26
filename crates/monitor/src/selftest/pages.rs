@@ -572,7 +572,9 @@ fn copies(t: &Test, b: &mut Bench) {
         );
     }
     apic::ticks(false);
-    // Which instruction the program stops at, with PAN off and on.
+    at(kernels + 64).store(LOW, SeqCst);
+    // Which instruction the program stops at, with PAN off and on. The pages of programs are open up to the
+    // last LDTR or STTR alone.
     let tables = &mut (130..);
     for (words, x1, off, on) in [
         // A plain access to the program's page.
@@ -646,14 +648,14 @@ fn copies(t: &Test, b: &mut Bench) {
             2,
         ),
         (
-            [ldtr(2, 0, 0), ldr(3, 1, 0), add(1, 0, 0), ldr(5, 1, 0)],
-            form.all(kernels),
+            [ldtr(2, 0, 0), ldr(1, 1, 0), ldr(5, 1, 0), ldtr(4, 0, 0)],
+            form.all(kernels) + 64,
             4,
-            3,
+            2,
         ),
-        // From the high half round to the low one.
+        // From the high half round to the low one, whose first page the unit has reached before.
         (
-            [ldtr(2, 0, 0), ldr(3, 1, 0), ldr(5, 1, 8), NOP],
+            [ldtr(2, 3, 0), ldr(4, 1, 0), ldr(5, 1, 8), ldtr(2, 3, 0)],
             8u64.wrapping_neg(),
             4,
             2,
