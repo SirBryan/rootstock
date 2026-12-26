@@ -57,28 +57,37 @@ fi
 cp sqlite3.c sqlite3.h /made/src
 
 # A small C compiler, twice: `tcc` compiles for ARM and runs what it made, `cc` compiles for x86-64 on
-# both CPUs, so that both have the same to do. It expects a signed `char`, which ARM's is not.
+# both CPUs, so that both have the same to do. It expects a signed `char`, which ARM's is not. `cc-pie` is
+# `cc` at another address in each process, as distributions build their programs.
 mkdir -p /build/tcc && cd /build/tcc
 fetch https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 \
   de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c
 tar xf archive && cd tcc-*
 # The option for musl is for the compiler of this CPU alone, hence the definition.
-./configure --config-musl --extra-cflags="-O2 -static -fsigned-char -DTCC_MUSL" \
-  --extra-ldflags=-static > log 2>&1
+configure() { # OPTIONS
+  ./configure --config-musl --extra-cflags="-O2 $1 -fsigned-char -DTCC_MUSL" \
+    --extra-ldflags="$1" > log 2>&1
+}
+[ "$(uname -m)" = aarch64 ] && cc=x86_64-tcc || cc=tcc
+configure "-static-pie -fPIE"
+make $cc >> log 2>&1
+cp $cc $bin/cc-pie
+make clean >> log 2>&1
+configure -static
 headers() { # DIRECTORY: the C library's, but for the one that only a compiler can have
   mkdir -p "$1"
   cp -r /usr/include/*.h /usr/include/bits /usr/include/sys "$1"
   cp include/stdarg.h "$1"
 }
 if [ "$(uname -m)" = aarch64 ]; then
-  make tcc libtcc1.a x86_64-tcc >> log 2>&1
+  make tcc libtcc1.a $cc >> log 2>&1
   cp tcc $bin
-  cp x86_64-tcc $bin/cc
+  cp $cc $bin/cc
   headers /made/tcc/include
   cp libtcc1.a /made/tcc
 else
-  make tcc >> log 2>&1
-  cp tcc $bin/cc
+  make $cc >> log 2>&1
+  cp $cc $bin/cc
   headers /made/cc/include
   $bin/cc -B/made/cc -nostdinc -I/made/cc/include -DLONGDOUBLE_TYPE=double -E /made/src/sqlite3.c |
     python3 /source/enlarge.py > /made/src/large.c

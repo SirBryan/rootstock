@@ -1,1 +1,3 @@
 build busybox sh src/build.sh
+build-pie busybox sh src/build.sh cc-pie
+build:4 busybox sh src/build.sh cc 4

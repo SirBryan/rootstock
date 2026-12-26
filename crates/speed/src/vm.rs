@@ -274,7 +274,7 @@ pub(crate) fn whole(
         (1, Some(other)) => {
             let mut watch = Stopwatch::default();
             let hear = |line: &str, process| watch.hear(line, Some(process));
-            let console = other.run(&["--whole", name], 1, hear)?;
+            let console = other.run(&["--whole", name], cpus_in(name), hear)?;
             watch.of(&console).map(Some)
         }
         // A new translation file each turn, which the next start then has.
@@ -291,7 +291,13 @@ pub(crate) fn whole(
         }
     };
     println!("load before: {}", load());
-    let rows = in_turns(&names, &PLACES, [TURNS, all_turns], |_| 1, run)?;
+    let rows = in_turns(
+        &names,
+        &PLACES,
+        [TURNS, all_turns],
+        |name| cpus_in(name) as usize,
+        run,
+    )?;
     println!("load after:  {}", load());
     println!(
         "ms on a CPU, the middle one and the least of the {TURNS} of up to {all_turns} turns in which others did the least, and per cent of the speed, with the least and the most"
@@ -366,6 +372,12 @@ pub(crate) fn one_file(file: &str, small: &str, lines: &str, data: &str) -> Resu
         }
     }
     Ok(())
+}
+
+/// How many CPUs a whole program is to have: `NAME:4` has four.
+fn cpus_in(name: &str) -> u32 {
+    let cpus = name.split_once(':').and_then(|(_, cpus)| cpus.parse().ok());
+    cpus.unwrap_or(1)
 }
 
 /// The names of the programs of a file as [`speed::whole`] reads it.
@@ -665,7 +677,8 @@ impl Files {
         mut hear: impl FnMut(&str) + Send,
     ) -> Result<Outcome, String> {
         let mut machine = Machine::new(self.monitor.clone());
-        machine.cpus = self.cpus;
+        let wants = names.iter().map(|name| cpus_in(name)).max();
+        machine.cpus = self.cpus.max(wants.unwrap_or(1));
         machine.ram.len = self.mib << 20;
         machine.limit = Duration::from_secs(300);
         machine.store = store.map(Path::to_owned);
