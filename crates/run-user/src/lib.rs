@@ -10,6 +10,8 @@
 #[cfg(target_arch = "x86_64")]
 mod code;
 #[cfg(target_arch = "x86_64")]
+mod features;
+#[cfg(target_arch = "x86_64")]
 mod guest;
 #[cfg(target_arch = "x86_64")]
 mod limit;
@@ -30,6 +32,8 @@ mod words;
 
 #[cfg(target_arch = "x86_64")]
 pub use code::Code;
+#[cfg(target_arch = "x86_64")]
+pub use features::features;
 #[cfg(target_arch = "x86_64")]
 pub use memory::Error;
 #[cfg(target_arch = "x86_64")]

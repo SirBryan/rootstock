@@ -30,8 +30,8 @@ fn start() -> Result<u8, String> {
 
     use cache::store::Kept;
     use linux_user::{Program, StdOs};
-    use run_user::{End, StoreFile, identity, run};
-    use state::{Features, Plan};
+    use run_user::{End, StoreFile, features, identity, run};
+    use state::Plan;
     use xlate::Translator;
 
     /// FP and ASIMD, which every arm64 Linux has.
@@ -69,7 +69,7 @@ fn start() -> Result<u8, String> {
     };
 
     let mut os = StdOs::new().map_err(|error| format!("the standard streams: {error}"))?;
-    let plan = Plan::new(Features::default());
+    let plan = Plan::new(features());
     let store = store
         .map(|path| Ok((StoreFile::open(Path::new(&path))?, identity(&plan, HWCAP)?)))
         .transpose()

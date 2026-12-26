@@ -462,14 +462,10 @@ fn programs_on_vectors_with_this_cpus_features_give_the_same() {
     run(&mut tester(features).unwrap(), &all, 30_000);
 }
 
-/// With 16 vector registers, and what the `features` allow inside one ARM instruction.
+/// For a host with these features: with AVX-512, 32 vector registers instead of 16.
 fn tester(features: Features) -> Result<Tester<Translator>, Error> {
-    let plan = Plan::new(Features::default());
-    let inside = Plan {
-        features,
-        ..plan.clone()
-    };
-    Tester::new(Translator::new(inside), plan)
+    let plan = Plan::new(features);
+    Tester::new(Translator::new(plan.clone()), plan)
 }
 
 /// Runs random programs of the `forms`.

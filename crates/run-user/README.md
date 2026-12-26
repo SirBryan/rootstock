@@ -12,7 +12,8 @@ cargo run --release -p run-user -- [--store FILE] PROGRAM [ARGS...]
 ```
 
 With a store, what is translated is kept in that file, and the next run takes it from there. It holds the program's code
-in another form, so treat it as you would the program.
+in another form, so treat it as you would the program. Units are only taken from it by the build of `run-user`, and on
+the kind of CPU, that they were made by and for.
 
 It ends with the program's status, with 128 and the signal's number if a signal ended the program, or with 125 if
 `run-user` itself failed. The program sees one thread and a read-only file system.
@@ -33,6 +34,7 @@ cargo bench -p run-user --profile dist --bench store
 - `src/thread.rs` and `src/thread/`: into translated code and out of it, by stubs and by signals.
 - `src/tester.rs`: one instruction case. `src/program.rs`, `src/main.rs`: one program.
 - `src/store.rs`: the translation file as an ordinary file.
+- `src/features.rs`: what the host's CPU has beyond the least. `run-user` translates for all of it.
 
 It takes over SIGSEGV, SIGBUS, SIGTRAP, SIGFPE and SIGURG of its process, and passes on what does not come from
 translated code. On a host that is not x86-64 the crate is empty.

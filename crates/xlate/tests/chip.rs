@@ -1,7 +1,6 @@
 //! Every instruction against what a real ARM chip did with it.
 #![cfg(target_arch = "x86_64")]
 
-use std::arch::x86_64::{__cpuid_count, _xgetbv};
 use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -9,7 +8,7 @@ use a64_tests::answers::{Group, recording};
 use a64_tests::compare::{Score, compare};
 use a64_tests::table::Table;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
-use run_user::{Error, Tester};
+use run_user::{Error, Tester, features};
 use state::{Features, Plan};
 use xlate::Translator;
 
@@ -72,14 +71,6 @@ impl Machine for Interrupted {
     }
 }
 
-/// What this host has beyond the least.
-fn features() -> Features {
-    let leaf = __cpuid_count(7, 0);
-    // SAFETY: every host with AVX has the instruction, and the translator asks for AVX2.
-    let registers = unsafe { _xgetbv(0) };
-    Features::of(leaf.ebx, leaf.ecx, registers as u32)
-}
-
 /// For a host with these features: with AVX-512, 32 vector registers instead of 16.
 fn tester(features: Features) -> Result<Tester<Translator>, Error> {
     let plan = Plan::new(features);
@@ -138,7 +129,7 @@ fn judge(
 #[test]
 fn every_case_ends_as_on_the_chip_or_is_undefined() {
     let _alone = alone();
-    let vectors = [Group::Memory, Group::Vector];
+    let vectors = [Group::Memory, Group::Float, Group::Vector];
     let plain = Features::default();
     assert!(
         judge(&mut tester(plain).unwrap(), &Group::ALL, &ACCEPTED).unwrap(),
@@ -146,7 +137,7 @@ fn every_case_ends_as_on_the_chip_or_is_undefined() {
     );
     println!("With {:?}:", features());
     assert!(
-        judge(&mut tester(features()).unwrap(), &vectors, &ACCEPTED).unwrap(),
+        judge(&mut tester(features()).unwrap(), &Group::ALL, &ACCEPTED).unwrap(),
         "see above"
     );
     println!("Interrupted after each host instruction:");

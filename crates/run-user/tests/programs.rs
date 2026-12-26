@@ -4,6 +4,12 @@
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
+use cache::store::{File as _, Kept};
+use linux_user::{Program, StdOs};
+use run_user::{End, StoreFile, identity};
+use state::{Features, Plan};
+use xlate::Translator;
+
 #[path = "../src/words.rs"]
 #[expect(dead_code, reason = "the tests inside the crate use the rest")]
 mod words;
@@ -344,6 +350,60 @@ fn a_second_run_takes_its_code_from_the_translation_file() {
         changed[at] ^= 0x10;
         std::fs::write(&store, &changed).unwrap();
         run(7);
+    }
+}
+
+/// The code for another CPU may be instructions that this one has not, or registers it does not move.
+#[test]
+fn units_made_for_other_features_of_the_host_are_not_taken_from_the_translation_file() {
+    let mut code = vec![movz(0, 7, 0)];
+    code.extend(call(EXIT));
+    let segment = Segment {
+        rights: READ | EXECUTE,
+        code,
+        data: Vec::new(),
+    };
+    let file = elf(3, 0, &[segment]);
+    let program = Program {
+        file: &file,
+        path: b"/program",
+        arguments: &[b"program"],
+        environment: &[],
+    };
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("features.store");
+    let _ = std::fs::remove_file(&path);
+    // How many bytes a run adds.
+    let run = |features| {
+        let plan = Plan::new(features);
+        let store = StoreFile::open(&path).unwrap();
+        let before = store.size();
+        let kept = Kept::open(&store, identity(&plan, [0b11, 0]).unwrap());
+        let mut translator = Translator::new(plan.clone());
+        let mut os = StdOs::new().unwrap();
+        let end = run_user::run(
+            &program,
+            [0b11, 0],
+            &mut os,
+            &mut translator,
+            &plan,
+            Some(&kept),
+        );
+        assert!(matches!(end, Ok(End::Status(7))), "{end:?}");
+        drop(kept);
+        std::fs::metadata(&path).unwrap().len() as usize - before
+    };
+    // The program uses none of them, so any host runs it with these.
+    let sets = [
+        Features::default(),
+        Features::SHA,
+        Features::GFNI,
+        Features::SHA.with(Features::GFNI),
+    ];
+    for features in sets {
+        assert!(run(features) > 0, "{features:?}: taken from another's");
+    }
+    for features in sets {
+        assert_eq!(run(features), 0, "{features:?}: not found again");
     }
 }
 
