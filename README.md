@@ -3,6 +3,8 @@
 Rootstock is to run original, unmodified arm64 macOS on x86-64 PCs. It translates ARM code to x86-64
 code inside a KVM virtual machine, using the CPU's own page tables, and leaves the devices to QEMU.
 
+A second goal is to run arm64e code on plain arm64 machines too, whose CPUs lack what Apple's have.
+
 It does not run macOS yet. [docs/plan.md](docs/plan.md) has the stages and what each must reach,
 [docs/interfaces.md](docs/interfaces.md) how the parts meet, and [AGENTS.md](AGENTS.md) the rules for
 changing the code. Each crate in [crates/](crates) has a README of its own.

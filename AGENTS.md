@@ -8,6 +8,9 @@ the monitor, is the only program in a KVM virtual machine: it runs in ring 0, ho
 and fills the CPU's real page tables from macOS's own. QEMU stays outside, for the devices. The
 target is 45 to 60 % of native speed for programs, and 25 to 40 % for the desktop and compiles.
 
+It is also to run arm64e code on plain arm64 hosts, whose CPUs lack what Apple's have: docs/plan.md,
+section 4.
+
 Read these before you change code:
 
 - [docs/interfaces.md](docs/interfaces.md): the contract between the crates, and the rules that keep

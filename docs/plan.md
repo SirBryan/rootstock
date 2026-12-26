@@ -6,6 +6,9 @@ What is built, in which order, and when each step counts as done. [INTERFACES.md
 would have as x86-64 code, the desktop and compiles at 25 to 40 %. Today, under QEMU's own translator, a start costs 15 times the CPU time of an x86-64 macOS's, and common programs run 8 to 87
 times slower.
 
+**The second goal**, since 2026-12-26: the same arm64e code on plain arm64 hosts, whose CPUs lack what Apple's have (pointer authentication, LSE atomics, 16 KiB pages and more), as close to those hosts'
+native speed as it goes. It is proved with a small Linux and arm64e programs under QEMU on a Cortex-A72; a full macOS there is not part of it.
+
 ## 1. Settled
 
 | Question | Answer | How we know |
@@ -95,6 +98,13 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 | **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | M4 |
 | **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | M5 |
 | **M7 Ahead of time** | Kernel and libraries translated on the user's computer. Programs at 45 % in the middle. First start of an app within a fifth of its second | M6, careful compiler |
+
+**Beside them, on an arm64 host** (its own lane, which holds up nothing above):
+
+| | Done when | Needs |
+|---|---|---|
+| **A1 Programs** | Static programs built for Apple's CPUs, with signed returns, function pointers and data, LSE atomics and the other extensions, run in a process on a plain ARMv8.0 CPU. The recorded cases it covers equal the real chip's. Speed is told against the same programs built for ARMv8.0 | `a64`, `a64-tests` |
+| **A2 A guest** | Under QEMU, in a virtual machine on that CPU, a Linux that needs 16 KiB pages, LSE and pointer authentication starts to a shell and runs those programs | `el1`, `gic`, `mmu`, QEMU side |
 
 Then, in any order: native versions of known hot functions, x86-64 apps run directly, Windows on Hyper-V. **Windows starts beside M4**, as only QEMU's side differs: its first step is the monitor printing
 a line there.
