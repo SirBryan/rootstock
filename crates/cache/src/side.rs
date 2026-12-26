@@ -1,5 +1,7 @@
-//! Side tables, packed: about 3 bytes for a row instead of 16. macOS runs some 22 million
-//! different instructions from its start to a desktop with a few apps, and each has a row.
+//! Side tables, packed: some 3 bytes for a row instead of 16. macOS runs some 22 million different
+//! instructions from its start to a desktop with a few apps, and each has a row.
+//!
+//! Rows are read where the CPU left a unit in the middle, so they may take a moment to unpack.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -9,14 +11,24 @@ use unit::{FlagsAt, MapId, Row};
 /// Rows in the order of their host offsets.
 pub(crate) struct Side {
     blocks: Box<[Block]>,
-    /// The (length, flags, map) that rows share, named by their index.
-    kinds: Box<[(u8, FlagsAt, MapId)]>,
-    /// Rows that do not fit the short form, whole.
-    whole: Box<[Row]>,
-    /// For each row [`SHORT`] bytes: host bytes since the row before, kind, commit. A kind of
-    /// [`WHOLE`] is followed by an index into `whole` in place of the commit, 4 bytes.
+    /// The (length, flags, map) that rows share, the most frequent first, named by their index.
+    kinds: Box<[Kind]>,
+    /// The rows. The first byte has the row's form in its low bits:
+    /// - 0 to [`LONG`] - 1: a row of the kind with that number, whose word is the one behind the row before. The
+    ///   other bits are the host bytes since that row, and a byte for `commit` follows.
+    /// - [`LONG`] with neither [`MOVED`] nor [`WIDE`]: the kind is in the upper 4 bits. A byte each for the host
+    ///   bytes and `commit` follow. With [`MOVED`], the word comes after them, in 2 bytes.
+    /// - [`LONG`] with [`WIDE`]: kind, `commit`, host bytes and word follow, in 4, 2, 4 and 4 bytes.
     bytes: Box<[u8]>,
 }
+
+type Kind = (u8, FlagsAt, MapId);
+
+const LONG: u8 = 3;
+const MOVED: u8 = 1 << 2;
+const WIDE: u8 = 1 << 3;
+/// Stands for `u16::MAX` in a byte for `commit`: the instruction may always be started again.
+const NEVER: u8 = u8::MAX;
 
 /// What an allocation takes, by an allocator that rounds up to a power of two.
 pub(crate) fn block<T: ?Sized>(of: &T) -> usize {
@@ -36,16 +48,13 @@ struct Block {
 }
 
 const BLOCK: usize = 64;
-const SHORT: usize = 3;
-const WHOLE: u8 = u8::MAX;
 
 impl Side {
     /// Packs rows sorted by host offset.
     pub(crate) fn new(rows: &[Row]) -> Side {
+        let kinds = kinds(rows);
         let mut blocks = Vec::with_capacity(rows.len().div_ceil(BLOCK));
-        let mut kinds = Vec::new();
-        let mut whole = Vec::new();
-        let mut bytes = Vec::with_capacity(rows.len() * SHORT);
+        let mut bytes = Vec::with_capacity(rows.len() * 4);
         for run in rows.chunks(BLOCK) {
             let (mut host, mut word) = (run[0].host, run[0].word);
             blocks.push(Block {
@@ -54,42 +63,21 @@ impl Side {
                 at: bytes.len() as u32,
             });
             for row in run {
-                let kind = (row.len, row.flags, row.map);
-                let known = kinds.iter().position(|&other| other == kind).or_else(|| {
-                    (kinds.len() < usize::from(WHOLE)).then(|| {
-                        kinds.push(kind);
-                        kinds.len() - 1
-                    })
-                });
-                let short = (
-                    u8::try_from(row.host - host),
-                    known,
-                    u8::try_from(row.commit),
-                );
-                match short {
-                    (Ok(step), Some(kind), Ok(commit)) if row.word == word => {
-                        bytes.extend([step, kind as u8, commit]);
-                    }
-                    _ => {
-                        bytes.extend([0, WHOLE]);
-                        bytes.extend((whole.len() as u32).to_le_bytes());
-                        whole.push(*row);
-                    }
-                }
+                let kind = kinds.iter().position(|&kind| kind == kind_of(row));
+                pack(&mut bytes, row, kind.unwrap_or_default(), host, word);
                 (host, word) = (row.host, row.word.wrapping_add(row.len.into()));
             }
         }
         Side {
             blocks: blocks.into(),
             kinds: kinds.into(),
-            whole: whole.into(),
             bytes: bytes.into(),
         }
     }
 
     /// The bytes of its allocations.
     pub(crate) fn bytes(&self) -> usize {
-        block(&*self.blocks) + block(&*self.kinds) + block(&*self.whole) + block(&*self.bytes)
+        block(&*self.blocks) + block(&*self.kinds) + block(&*self.bytes)
     }
 
     /// The row that holds the host offset `host`: what [`unit::locate`] finds in the rows.
@@ -124,29 +112,104 @@ impl Side {
         let mut bytes = start.map_or(&[][..], |start| &self.bytes[start.at as usize..end]);
         let (mut host, mut word) = start.map_or((0, 0), |start| (start.host, start.word));
         core::iter::from_fn(move || {
-            let [step, kind, rest @ ..] = bytes else {
-                return None;
-            };
-            let row = if *kind == WHOLE {
-                let (index, rest) = rest.split_first_chunk()?;
-                bytes = rest;
-                self.whole[u32::from_le_bytes(*index) as usize]
-            } else {
-                let (&commit, rest) = rest.split_first()?;
-                bytes = rest;
-                let (len, flags, map) = self.kinds[usize::from(*kind)];
-                Row {
-                    host: host + u32::from(*step),
-                    word,
-                    len,
-                    flags,
-                    map,
-                    commit: commit.into(),
-                }
-            };
+            let row = self.unpack(&mut bytes, host, word)?;
             (host, word) = (row.host, row.word.wrapping_add(row.len.into()));
             Some(row)
         })
+    }
+
+    /// Takes a row off `bytes`. The row before began at `host`, and its last word is the one before `word`.
+    fn unpack(&self, bytes: &mut &[u8], host: u32, word: u32) -> Option<Row> {
+        fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+            let (these, rest) = bytes.split_first_chunk()?;
+            *bytes = rest;
+            Some(*these)
+        }
+        let [form] = take(bytes)?;
+        let (kind, step, commit, word) = if form & LONG != LONG {
+            let [commit] = take(bytes)?;
+            (
+                (form & LONG).into(),
+                u32::from(form >> 2),
+                narrow(commit),
+                word,
+            )
+        } else if form & WIDE == 0 {
+            let [step, commit] = take(bytes)?;
+            let word = if form & MOVED == 0 {
+                word
+            } else {
+                u16::from_le_bytes(take(bytes)?).into()
+            };
+            ((form >> 4).into(), step.into(), narrow(commit), word)
+        } else {
+            let kind = u32::from_le_bytes(take(bytes)?) as usize;
+            let commit = u16::from_le_bytes(take(bytes)?);
+            let step = u32::from_le_bytes(take(bytes)?);
+            (kind, step, commit, u32::from_le_bytes(take(bytes)?))
+        };
+        let &(len, flags, map) = self.kinds.get::<usize>(kind)?;
+        Some(Row {
+            host: host + step,
+            word,
+            len,
+            flags,
+            map,
+            commit,
+        })
+    }
+}
+
+const fn kind_of(row: &Row) -> Kind {
+    (row.len, row.flags, row.map)
+}
+
+/// The kinds of the rows, the most frequent first.
+fn kinds(rows: &[Row]) -> Vec<Kind> {
+    let mut counts: Vec<(usize, Kind)> = Vec::new();
+    for row in rows {
+        match counts.iter_mut().find(|(_, kind)| *kind == kind_of(row)) {
+            Some((count, _)) => *count += 1,
+            None => counts.push((1, kind_of(row))),
+        }
+    }
+    counts.sort_by_key(|&(count, _)| core::cmp::Reverse(count));
+    counts.into_iter().map(|(_, kind)| kind).collect()
+}
+
+/// Adds a row to `bytes`: `host` and `word` are what [`Side::unpack`] will be given.
+fn pack(bytes: &mut Vec<u8>, row: &Row, kind: usize, host: u32, word: u32) {
+    let step = row.host - host;
+    let commit = match row.commit {
+        u16::MAX => Some(NEVER),
+        commit => u8::try_from(commit).ok().filter(|&commit| commit != NEVER),
+    };
+    let moved = row.word != word;
+    match (u8::try_from(step), commit, u16::try_from(row.word)) {
+        (Ok(step), Some(commit), _) if !moved && kind < LONG.into() && step < 64 => {
+            bytes.extend([step << 2 | kind as u8, commit]);
+        }
+        (Ok(step), Some(commit), Ok(word)) if kind < 16 => {
+            let form = LONG | if moved { MOVED } else { 0 };
+            bytes.extend([(kind as u8) << 4 | form, step, commit]);
+            if moved {
+                bytes.extend(word.to_le_bytes());
+            }
+        }
+        _ => {
+            bytes.push(LONG | WIDE);
+            bytes.extend((kind as u32).to_le_bytes());
+            bytes.extend(row.commit.to_le_bytes());
+            bytes.extend(step.to_le_bytes());
+            bytes.extend(row.word.to_le_bytes());
+        }
+    }
+}
+
+const fn narrow(commit: u8) -> u16 {
+    match commit {
+        NEVER => u16::MAX,
+        commit => commit as u16,
     }
 }
 
@@ -177,7 +240,11 @@ mod tests {
             };
             let len = 1 + below(2) as u8;
             let map = MapId(if strange { below(9) as u16 } else { 0 });
-            let commit = below(if strange { 65536 } else { 16 }) as u16;
+            let commit = match below(4) {
+                0 => u16::MAX,
+                1 => 250 + below(8) as u16,
+                _ => below(if strange { 65536 } else { 16 }) as u16,
+            };
             rows.push(Row {
                 host,
                 word,
@@ -186,8 +253,13 @@ mod tests {
                 map,
                 commit,
             });
-            host += 1 + below(if strange { 2000 } else { 24 });
-            word = if strange {
+            host += 1 + match below(16) {
+                0 => 60 + below(6),
+                1 if strange => 250 + below(10),
+                _ => below(if strange { 2000 } else { 24 }),
+            };
+            // Code that is put behind the rest is ordinary but for its place.
+            word = if strange || odd > 0 && below(8) == 0 {
                 below(4096)
             } else {
                 word + u32::from(len)
@@ -242,12 +314,13 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_row_takes_little_more_than_three_bytes() {
-        let side = Side::new(&rows(4096, 2));
-        let size = side.bytes.len()
-            + size_of_val(&*side.blocks)
-            + size_of_val(&*side.kinds)
-            + size_of_val(&*side.whole);
-        assert!(size < 4096 * 4, "{size} bytes");
+    fn an_ordinary_row_takes_less_than_three_bytes() {
+        let mut rows = rows(4096, 0);
+        for row in rows.iter_mut().filter(|row| row.commit != u16::MAX) {
+            row.commit %= 16;
+        }
+        let side = Side::new(&rows);
+        let size = side.bytes.len() + size_of_val(&*side.blocks) + size_of_val(&*side.kinds);
+        assert!(size < 4096 * 3, "{size} bytes");
     }
 }

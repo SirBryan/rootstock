@@ -6,14 +6,15 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
+use cache::sha256;
 use cache::store::{Digest, File, Identity, Kept, Sink};
-use state::{Features, Plan};
+use state::Plan;
 
 use crate::counts::{self, What};
 use crate::layout::{self, Layout, PAGE};
 use crate::lock::Lock;
 use crate::paging::{CONSTANTS, Error, map};
-use crate::{heap, log, percpu, sha256, start, x86};
+use crate::{heap, log, start, x86};
 
 struct Disk;
 
@@ -69,12 +70,8 @@ pub(crate) fn finish(kept: &Kept<'_>) {
 /// A number for this build of the monitor, and so of its translator: a digest of its code and constants, in
 /// which its place in memory changes nothing.
 fn build() -> u32 {
-    let [a, b, c, d, ..] = sha256::digest(start::text(), native());
+    let [a, b, c, d, ..] = sha256::digest(start::text());
     u32::from_le_bytes([a, b, c, d])
-}
-
-fn native() -> bool {
-    percpu::features().has(Features::SHA)
 }
 
 impl File for Disk {
@@ -95,7 +92,7 @@ impl File for Disk {
     }
 
     fn digest(&self, bytes: &[u8]) -> Digest {
-        counts::part(What::Digest, || sha256::digest(bytes, native()))
+        counts::part(What::Digest, || sha256::digest(bytes))
     }
 }
 

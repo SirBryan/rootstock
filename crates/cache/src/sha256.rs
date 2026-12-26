@@ -1,10 +1,15 @@
-//! SHA-256, by which the translation file knows pages and what it holds.
+//! SHA-256, by which the cache knows the words of a unit, and the translation file pages and what it holds.
 //!
 //! The CPU's own instructions for it do 16 KiB in some microseconds, and most CPUs that run the monitor have
-//! them. They need vector registers. Those hold nothing of the monitor's, and an ARM system's are in its
+//! them. They need vector registers. In the monitor those hold nothing of its own, and an ARM system's are in its
 //! vCPU's memory whenever the runtime works on units.
 #[cfg(target_arch = "x86_64")]
-use core::arch::naked_asm;
+use core::arch::{
+    naked_asm,
+    x86_64::{__cpuid, __cpuid_count},
+};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 /// The first 32 bits of the fractions of the cube roots of the first 64 primes.
 #[repr(align(16))]
@@ -88,28 +93,88 @@ const START: [u32; 8] = [
 ];
 const BLOCK: usize = 64;
 
-/// The digest of `bytes`. `native`: the CPU has SHA's instructions, and nobody needs its vector registers.
-pub(crate) fn digest(bytes: &[u8], native: bool) -> [u8; 32] {
-    let mut state = START;
-    let whole = bytes.len() / BLOCK * BLOCK;
-    blocks(&mut state, &bytes[..whole], native);
-    // The rest, a bit, zeros, and the length in bits.
-    let rest = &bytes[whole..];
-    let mut end = [0; 2 * BLOCK];
-    end[..rest.len()].copy_from_slice(rest);
-    end[rest.len()] = 0x80;
-    let len = if rest.len() + 9 > BLOCK {
-        2 * BLOCK
-    } else {
-        BLOCK
-    };
-    end[len - 8..len].copy_from_slice(&(bytes.len() as u64 * 8).to_be_bytes());
-    blocks(&mut state, &end[..len], native);
+/// The digest of `bytes`.
+#[must_use]
+pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    digest_by(bytes, native())
+}
+
+fn digest_by(bytes: &[u8], native: bool) -> [u8; 32] {
+    let (whole, rest) = bytes.split_at(bytes.len() / BLOCK * BLOCK);
+    let mut hash = Hash::by(native);
+    blocks(&mut hash.state, whole, native);
+    hash.block[..rest.len()].copy_from_slice(rest);
+    hash.bytes = bytes.len();
     let mut digest = [0; 32];
-    for (to, word) in digest.as_chunks_mut().0.iter_mut().zip(state) {
+    for (to, word) in digest.as_chunks_mut().0.iter_mut().zip(hash.end()) {
         *to = word.to_be_bytes();
     }
     digest
+}
+
+/// A digest of words that lie in several places, each with its low byte first.
+pub(crate) struct Hash {
+    state: [u32; 8],
+    block: [u8; BLOCK],
+    bytes: usize,
+    native: bool,
+}
+
+impl Hash {
+    pub(crate) fn new() -> Hash {
+        Hash::by(native())
+    }
+
+    const fn by(native: bool) -> Hash {
+        Hash {
+            state: START,
+            block: [0; BLOCK],
+            bytes: 0,
+            native,
+        }
+    }
+
+    pub(crate) fn add(&mut self, words: &[u32]) {
+        for word in words {
+            let at = self.bytes % BLOCK;
+            self.block[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            self.bytes += 4;
+            if at + 4 == BLOCK {
+                blocks(&mut self.state, &self.block, self.native);
+            }
+        }
+    }
+
+    pub(crate) fn end(mut self) -> [u32; 8] {
+        // The rest, a bit, zeros, and the length in bits.
+        let rest = self.bytes % BLOCK;
+        let mut end = [0; 2 * BLOCK];
+        end[..rest].copy_from_slice(&self.block[..rest]);
+        end[rest] = 0x80;
+        let len = if rest + 9 > BLOCK { 2 * BLOCK } else { BLOCK };
+        end[len - 8..len].copy_from_slice(&(self.bytes as u64 * 8).to_be_bytes());
+        blocks(&mut self.state, &end[..len], self.native);
+        self.state
+    }
+}
+
+/// Whether the CPU has SHA's instructions. Asked once, as a virtual machine is left for it.
+#[cfg(target_arch = "x86_64")]
+fn native() -> bool {
+    const UNKNOWN: u8 = 2;
+    static NATIVE: AtomicU8 = AtomicU8::new(UNKNOWN);
+    let known = NATIVE.load(Relaxed);
+    if known != UNKNOWN {
+        return known != 0;
+    }
+    let has = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx >> 29 & 1 != 0;
+    NATIVE.store(has.into(), Relaxed);
+    has
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+const fn native() -> bool {
+    false
 }
 
 fn blocks(state: &mut [u32; 8], bytes: &[u8], native: bool) {
@@ -246,6 +311,9 @@ static SWAP: u128 = 0x0c0d_0e0f_0809_0a0b_0405_0607_0001_0203;
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+    use std::{format, string::String, vec, vec::Vec};
+
     use super::*;
 
     fn hex(digest: [u8; 32]) -> String {
@@ -279,11 +347,11 @@ mod tests {
                     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
                 ),
             ] {
-                assert_eq!(hex(digest(message.as_bytes(), native)), digest_is);
+                assert_eq!(hex(digest_by(message.as_bytes(), native)), digest_is);
             }
             let million = vec![b'a'; 1_000_000];
             let is = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
-            assert_eq!(hex(digest(&million, native)), is);
+            assert_eq!(hex(digest_by(&million, native)), is);
         }
     }
 
@@ -291,11 +359,26 @@ mod tests {
     fn the_cpu_and_the_formula_agree_at_every_length() {
         let bytes: Vec<u8> = (0..300u32).map(|n| (n * 7 + n / 11) as u8).collect();
         for len in 0..bytes.len() {
-            let of = |native| digest(&bytes[..len], native);
+            let of = |native| digest_by(&bytes[..len], native);
             assert!(
                 natives().into_iter().all(|native| of(native) == of(false)),
                 "{len}"
             );
+        }
+    }
+
+    #[test]
+    fn words_in_pieces_have_the_digest_of_their_bytes() {
+        let words: Vec<u32> = (0..100u32).map(|n| n.wrapping_mul(0x9e37_79b9)).collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        for cut in 0..words.len() {
+            for native in natives() {
+                let mut hash = Hash::by(native);
+                hash.add(&words[..cut]);
+                hash.add(&words[cut..]);
+                let its: Vec<u8> = hash.end().iter().flat_map(|w| w.to_be_bytes()).collect();
+                assert_eq!(its, digest_by(&bytes, native), "{cut}");
+            }
         }
     }
 }

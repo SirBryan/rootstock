@@ -28,7 +28,9 @@ mod lock;
 #[cfg(test)]
 mod model;
 mod moments;
+pub mod sha256;
 mod side;
+mod source;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -36,6 +38,7 @@ mod x86;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
 
@@ -49,6 +52,7 @@ use lock::Lock;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use side::{Side, block};
+use source::Source;
 use store::Digest;
 use x86::{EXIT_STUB_LEN, displacement, relocate, write_exit};
 
@@ -101,9 +105,10 @@ pub struct Origin {
     pub start: u64,
     /// Where the registers are at the row's start; `None`: where the plan puts them.
     pub map: Option<RegisterMap>,
-    /// The ARM instruction's address, and its word.
+    /// The ARM instruction's address, and its word. `None` for integer arithmetic and branches: they are always
+    /// done by their code.
     pub pc: u64,
-    pub instruction: u32,
+    pub instruction: Option<u32>,
 }
 
 /// An exit of a placed unit, as its stub gets it in `rax`.
@@ -276,7 +281,7 @@ struct Start {
     word: u32,
     /// Offset of its code in the area.
     host: u32,
-    unit: UnitId,
+    slot: u32,
 }
 
 struct Slot {
@@ -304,13 +309,6 @@ struct Placed {
     source: Source,
 }
 
-/// The words a unit was made from.
-struct Source {
-    ranges: u32,
-    /// The start and end of each range, then the words of all of them.
-    data: Box<[u32]>,
-}
-
 /// Dropped, with memory that a vCPU may still be using.
 enum Retired {
     /// Of one key. None, if its page only fell asleep.
@@ -330,44 +328,13 @@ struct ExitRecord {
     displacement: u32,
     /// Offset of the stub that asks for the link.
     stub: u32,
-    /// The ARM address it goes to.
-    pc: u64,
+    /// The ARM address it goes to: words from its unit's page on. No branch reaches a quarter as far.
+    target: i32,
     /// The slot it is linked to, or [`NONE`]. The exits linked to one slot are a list, as thousands
     /// may be linked to one function: this one's neighbours in it, or [`NONE`].
     to: u32,
     before: u32,
     after: u32,
-}
-
-impl Source {
-    /// `words` is the page's, and holds all that the unit uses.
-    fn new(unit: &Unit, words: &[u32]) -> Source {
-        let mut data: Vec<u32> = unit.used.iter().flat_map(|r| [r.start, r.end]).collect();
-        for range in &unit.used {
-            data.extend(&words[range.start as usize..range.end as usize]);
-        }
-        Source {
-            ranges: unit.used.len() as u32,
-            data: data.into(),
-        }
-    }
-
-    /// Whether `page` has the same words where these are from.
-    fn is_of(&self, page: &[u32]) -> bool {
-        self.ranges().all(|(start, words)| {
-            page.get(start as usize..start as usize + words.len()) == Some(words)
-        })
-    }
-
-    /// The first word of each range, and what the words are.
-    fn ranges(&self) -> impl Iterator<Item = (u32, &[u32])> {
-        let (ranges, mut words) = self.data.split_at(self.ranges as usize * 2);
-        ranges.as_chunks::<2>().0.iter().map(move |[start, end]| {
-            let (these, rest) = words.split_at((end - start) as usize);
-            words = rest;
-            (*start, these)
-        })
-    }
 }
 
 /// The bytes that a unit takes besides its own allocations: in the trees of free ranges, and as it is dropped.
@@ -491,10 +458,7 @@ impl Cache {
             && key.frame == frame
         {
             last = Bound::Excluded(key);
-            let mut slots: Vec<u32> = page.starts.iter().map(|start| start.unit.slot).collect();
-            slots.sort_unstable();
-            slots.dedup();
-            for slot in slots {
+            for slot in slots_of(&page.starts) {
                 if inner.unit(slot).source.is_of(words) {
                     continue;
                 }
@@ -521,6 +485,10 @@ impl Cache {
             .is_some_and(|last| last.end as usize > words.len())
         {
             return Err(PlaceError::Malformed(Malformed::Used));
+        }
+        let fits = |target: i64| target % 4 == 0 && i32::try_from(target / 4).is_ok();
+        if !unit.exits.iter().all(|exit| fits(exit.target)) {
+            return Err(PlaceError::Malformed(Malformed::Exits));
         }
         let ready = Ready::new(unit, words).ok_or(PlaceError::Full)?;
         let mut inner = self.inner.lock();
@@ -625,7 +593,7 @@ impl Cache {
     /// Where an exit goes. It answers for a dropped unit too, until the vCPU's next `quiet`.
     #[must_use]
     pub fn target(&self, exit: ExitId) -> Option<u64> {
-        self.inner.lock().exits.get(exit.0).map(|exit| exit.pc)
+        self.inner.lock().target(exit.0)
     }
 
     /// Makes an exit jump straight to `to`. False, and nothing changes, if either unit is gone, `to`
@@ -688,10 +656,11 @@ impl Cache {
         })
     }
 
-    /// Bytes changed, nobody says where (`ic iallu`): drops each unit for which `same` says that the
-    /// words from the given one on no longer are the ones it was made from. Every page copied before
-    /// this has to be copied again.
-    pub fn drop_changed(&self, mut same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment {
+    /// Bytes changed, nobody says where (`ic iallu`): drops each unit whose words are no longer the ones it was
+    /// made from. `read` copies those of a page from the given one on, or says that it can't. Every page
+    /// copied before this has to be copied again.
+    pub fn drop_changed(&self, mut read: impl FnMut(&Key, u32, &mut [u32]) -> bool) -> Moment {
+        let mut page = vec![0; PAGE as usize / 4];
         let mut inner = self.inner.lock();
         // First, so that a unit placed from here on is made of a copy taken from here on.
         inner.recent.note(self.moments.next(), Dropped::Everything);
@@ -704,9 +673,11 @@ impl Cache {
             for slot in from as u32..to as u32 {
                 let changed = inner.slots[slot].unit.as_ref().filter(|unit| unit.live);
                 let changed = changed.and_then(|unit| {
-                    let mut ranges = unit.source.ranges();
-                    let changed = ranges.any(|(word, words)| !same(&unit.key, word, words));
-                    changed.then_some(unit.key)
+                    let read = unit.source.ranges().all(|(start, end)| {
+                        let words = page.get_mut(start as usize..end as usize);
+                        words.is_some_and(|words| read(&unit.key, start, words))
+                    });
+                    (!read || !unit.source.is_of(&page)).then_some(unit.key)
                 });
                 if let Some(key) = changed {
                     self.cut(&mut inner, key, Some(slot));
@@ -1005,10 +976,6 @@ impl Inner {
 
     fn origin(&self, id: UnitId, row: Row) -> Option<Origin> {
         let unit = self.placed(id)?;
-        let instruction = unit.source.ranges().find_map(|(start, words)| {
-            let index = row.word.checked_sub(start)?;
-            words.get(index as usize).copied()
-        });
         Some(Origin {
             unit: id,
             key: unit.key,
@@ -1020,7 +987,7 @@ impl Inner {
                 .and_then(|index| unit.maps.get(index))
                 .cloned(),
             pc: unit.key.pc(row.word),
-            instruction: instruction?,
+            instruction: unit.source.word(row.word),
         })
     }
 
@@ -1055,7 +1022,10 @@ impl Inner {
         let starts = &page.starts;
         let start = starts.get(starts.partition_point(|start| start.word < word))?;
         (start.word == word).then(|| Found {
-            unit: start.unit,
+            unit: UnitId {
+                slot: start.slot,
+                generation: self.slots[start.slot].generation,
+            },
             pc: key.pc(word),
             host: self.code[level(key.ctx)].area.run(start.host),
         })
@@ -1102,7 +1072,8 @@ impl Inner {
                 next: exits,
                 displacement: at + exit.host + 1,
                 stub: at + stub,
-                pc: key.va_page.wrapping_add_signed(exit.target),
+                // That it fits is known since the unit was checked.
+                target: (exit.target / 4) as i32,
                 to: NONE,
                 before: NONE,
                 after: NONE,
@@ -1140,11 +1111,15 @@ impl Inner {
             self.by_va.insert(by_va(&key));
             self.by_space.insert(by_space(&key));
         }
+        if starts.capacity() - starts.len() < unit.entries.len() {
+            // In small steps: a page has some hundred in the end, and is kept for long.
+            starts.reserve_exact(unit.entries.len().max(starts.len() / 8));
+        }
         for entry in &unit.entries {
             let start = Start {
                 word: entry.word,
                 host: at + entry.host,
-                unit: id,
+                slot,
             };
             // Behind what is there for the same word, which stays the one that is found.
             starts.insert(
@@ -1170,6 +1145,12 @@ impl Inner {
         id
     }
 
+    fn target(&self, exit: u32) -> Option<u64> {
+        let record = self.exits.get(exit)?;
+        let from = self.slots[record.slot].unit.as_ref()?.key.va_page;
+        Some(from.wrapping_add_signed(i64::from(record.target) * 4))
+    }
+
     fn link(&mut self, exit: ExitId, to: Found) -> bool {
         let Some(record) = self.exits.get(exit.0) else {
             return false;
@@ -1182,7 +1163,11 @@ impl Inner {
         };
         let reachable = target.key.space == from.key.space || target.key.space == SpaceId::GLOBAL;
         // One context is one level, so both are in one area.
-        if !from.live || record.pc != to.pc || from.key.ctx != target.key.ctx || !reachable {
+        if !from.live
+            || self.target(exit.0) != Some(to.pc)
+            || from.key.ctx != target.key.ctx
+            || !reachable
+        {
             return false;
         }
         let area = &self.code[level(from.key.ctx)].area;
@@ -1417,7 +1402,7 @@ impl Inner {
             None => core::mem::take(&mut page.starts),
             Some(slot) => page
                 .starts
-                .extract_if(.., |start| start.unit.slot == slot)
+                .extract_if(.., |start| start.slot == slot)
                 .collect(),
         };
         if page.starts.is_empty() {
@@ -1430,10 +1415,7 @@ impl Inner {
                 self.changed.remove(&key.frame);
             }
         }
-        let mut slots: Vec<u32> = cut.iter().map(|start| start.unit.slot).collect();
-        slots.sort_unstable();
-        slots.dedup();
-
+        let slots = slots_of(&cut);
         for &slot in &slots {
             self.cut_links(slot, None);
             let unit = self.unit(slot);
@@ -1457,15 +1439,16 @@ impl Inner {
         let Some(page) = self.pages.get_mut(key) else {
             return false;
         };
-        let mut starts = core::mem::take(&mut page.starts);
-        let next = |start: &Start| start.unit.generation.checked_add(1);
-        let can = starts.iter().all(|start| next(start).is_some());
+        let starts = core::mem::take(&mut page.starts);
+        let slots = slots_of(&starts);
+        let can = slots
+            .iter()
+            .all(|&slot| self.slots[slot].generation != u32::MAX);
         if can {
-            for start in &mut starts {
-                self.cut_links(start.unit.slot, Some(key));
+            for slot in slots {
+                self.cut_links(slot, Some(key));
                 // What was found by an older walk is not to be linked or entered any more.
-                start.unit.generation += 1;
-                self.slots[start.unit.slot].generation = start.unit.generation;
+                self.slots[slot].generation += 1;
             }
             self.clear_entries(key, &starts);
         }
@@ -1624,17 +1607,25 @@ impl Ready {
         let side = Side::new(&unit.side);
         let maps: Box<[RegisterMap]> = unit.maps.as_slice().into();
         let source = Source::new(unit, words);
-        // A vector that grows has up to twice what it needs.
+        // The block that a page's vector is in may be twice as large as what it needs.
         let starts = 2 * unit.entries.len() * size_of::<Start>();
         Some(Ready {
             code,
             len,
-            notes: UNIT_NOTES + side.bytes() + block(&*maps) + block(&*source.data) + starts,
+            notes: UNIT_NOTES + side.bytes() + block(&*maps) + block(source.data()) + starts,
             side,
             maps,
             source,
         })
     }
+}
+
+/// The slots of the units that are entered there.
+fn slots_of(starts: &[Start]) -> Vec<u32> {
+    let mut slots: Vec<u32> = starts.iter().map(|start| start.slot).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
 }
 
 /// The first key there can be of a frame.

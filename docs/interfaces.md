@@ -369,7 +369,7 @@ impl Cache {
     pub fn drop_frames(&self, frames: RangeInclusive<u64>) -> Moment;        // the same for all that begin in a range
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
     /// memory, a few at each taking of the lock.
-    pub fn drop_changed(&self, same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment;
+    pub fn drop_changed(&self, read: impl FnMut(&Key, u32, &mut [u32]) -> bool) -> Moment;
     pub fn drop_mapping(&self, spaces: Option<RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
     pub fn drop_spaces(&self, spaces: RangeInclusive<SpaceId>) -> Moment;    // the spaces' addresses mean something else now: their own units
     pub fn drop_tables(&self) -> Moment;                                     // an eighth of the lookup tables, those asked for longest ago, when there is no room for one more
@@ -394,6 +394,8 @@ the shared table is not for it: an address means itself there.
 **A TLBI or an `ic` drops no unit, it puts its page to sleep**: the links from other pages, the table entries and every `Found` of it are cut, and the vCPUs let go of it, as if it were dropped. After a TLBI
 a walk that finds the same frame at the same address finds the units again. After an `ic` the first to come there compares the words that each was made from with a new copy of the page, for all
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `drop_mapping` alone is for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.
+**Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: loads, stores, system and
+floating-point instructions, and any with a `Reloc::Stub` in its row; `None` for other arithmetic and branches. A host that shows code reads the memory for those.
 Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's

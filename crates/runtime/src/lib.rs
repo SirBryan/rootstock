@@ -422,7 +422,9 @@ impl<'a> Runtime<'a> {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
-                    let reach = translator.reach(vcpu, origin.instruction);
+                    let reach = origin
+                        .instruction
+                        .and_then(|word| translator.reach(vcpu, word));
                     let mut tag = false;
                     let answer = if let Some(access) = access {
                         let Access { va, write } = as_arm_has_it(access, reach);
@@ -445,7 +447,10 @@ impl<'a> Runtime<'a> {
                         }
                         AfterFault::Next(next) => onwards(next),
                         AfterFault::ByHand => {
-                            by_hand(vcpu, host, translator, 0, origin.instruction)
+                            let Some(word) = origin.instruction else {
+                                return Way::Stop(Stopped::Lost(rip));
+                            };
+                            by_hand(vcpu, host, translator, 0, word)
                                 .or_else(|| self.met(tag, &origin))
                                 .or_else(|| self.past(vcpu, &origin))
                         }
@@ -455,9 +460,12 @@ impl<'a> Runtime<'a> {
                     let Some(origin) = self.cache.origin(rip) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
+                    let Some(word) = origin.instruction else {
+                        return Way::Stop(Stopped::Lost(rip));
+                    };
                     self.take(vcpu, &origin);
                     self.float_traps += 1;
-                    translator.operate(0, &mut vcpu.cpu, origin.instruction);
+                    translator.operate(0, &mut vcpu.cpu, word);
                     // Not behind it in the same unit: the code there may count on it that this did not trap,
                     // and so that none of its registers was a NaN. A new unit knows nothing of them.
                     Some(Way::To(origin.pc.wrapping_add(4), None))
@@ -522,7 +530,9 @@ impl<'a> Runtime<'a> {
         stub: Stub,
         origin: &Origin,
     ) -> Option<Way> {
-        let word = origin.instruction;
+        let Some(word) = origin.instruction else {
+            return Some(Way::Stop(Stopped::Lost(self.frame.rip)));
+        };
         let immediate = (word >> 5) as u16;
         let value = self.frame.gpr[0];
         let raise = |vcpu: &mut Vcpu, host: &mut dyn Host, exception| {

@@ -66,6 +66,12 @@ const EL1: Ctx = Ctx::EL1;
 const EL0: Ctx = Ctx(0);
 const WORDS: [u32; 4096] = [7; 4096];
 
+/// What [`Cache::drop_changed`] reads where nothing has changed.
+fn same(_: &Key, _: u32, to: &mut [u32]) -> bool {
+    to.copy_from_slice(&WORDS[..to.len()]);
+    true
+}
+
 struct Bench {
     cache: Cache,
     at: At,
@@ -495,9 +501,10 @@ fn each_drop_takes_what_it_names() {
         (
             "changed",
             |c| {
-                c.drop_changed(|k, w, was| {
-                    assert_eq!((w, was), (0, &[7, 7][..]));
-                    k.frame != 2
+                c.drop_changed(|k, w, to| {
+                    assert_eq!((w, to.len()), (0, 2));
+                    to.copy_from_slice(&[7, if k.frame == 2 { 8 } else { 7 }]);
+                    true
                 })
             },
             [true, true, false, true, true],
@@ -574,7 +581,7 @@ fn a_translation_that_a_drop_overtook_is_refused() {
         (|c| c.drop_mapping(Some(only(6)), 0..=u64::MAX), false),
         (|c| c.drop_spaces(only(5)), true),
         (|c| c.drop_spaces(only(6)), false),
-        (|c| c.drop_changed(|_, _, _| true), true),
+        (|c| c.drop_changed(same), true),
     ];
     for (at, (act, refused)) in cases.iter().enumerate() {
         let b = bench();
@@ -683,7 +690,7 @@ fn the_pages_that_came_first_make_room() {
     b.change(1);
     assert_eq!((digest(0), digest(1)), (Some([0; 32]), None));
     assert_eq!(digest(2), Some([2; 32]));
-    b.cache.drop_changed(|_, _, _| true);
+    b.cache.drop_changed(same);
     assert_eq!((digest(0), digest(2)), (None, None));
 }
 
@@ -956,7 +963,7 @@ fn a_drop_waits_for_a_unit_that_was_dropped_for_another_reason() {
     // Dropped to make room, with vCPU 0 still in it; then its bytes change.
     let room = b.cache.make_room(EL0);
     assert_eq!(b.cache.drop_frame(1), room);
-    assert_eq!(b.cache.drop_changed(|_, _, _| true), room);
+    assert_eq!(b.cache.drop_changed(same), room);
     assert!(!b.cache.passed(room));
     assert!(
         b.cache.passed(b.cache.drop_frame(2)),
@@ -988,9 +995,9 @@ fn a_search_for_changed_units_waits_for_what_others_dropped_meanwhile() {
         while !ready.load(Ordering::Relaxed) {
             core::hint::spin_loop();
         }
-        b.cache.drop_changed(|key, _, _| {
+        b.cache.drop_changed(|key, word, to| {
             searching.store(true, Ordering::Relaxed);
-            key.frame != last
+            same(key, word, to) && key.frame != last
         })
     });
     assert!(b.find(&key(last, A, 5), 0).is_none());
@@ -1108,13 +1115,13 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
     let first = b.cache.origin(host + 2).unwrap();
     assert_eq!(
         (first.start, first.pc, first.instruction),
-        (host, A + 24, 7)
+        (host, A + 24, Some(7))
     );
     assert_eq!((first.key, first.map), (key, None));
     let second = b.cache.origin(host + 3).unwrap();
     assert_eq!(
         (second.start, second.pc, second.instruction),
-        (host + 3, A + 28, words[7])
+        (host + 3, A + 28, Some(words[7]))
     );
     assert_eq!(second.map.as_ref(), unit.maps.first());
 }

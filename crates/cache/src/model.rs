@@ -287,7 +287,10 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             let new = random.below(2) as u32;
             let version = guest.bytes[frame].fetch_add(new, Ordering::SeqCst) + new;
             if random.below(4) == 0 {
-                finish(cache.drop_changed(|key, _, _| key.frame != frame as u64));
+                finish(cache.drop_changed(|key, _, to| {
+                    to.fill(guest.bytes[key.frame as usize].load(Ordering::SeqCst));
+                    true
+                }));
             } else {
                 finish(cache.drop_frame(frame as u64));
             }

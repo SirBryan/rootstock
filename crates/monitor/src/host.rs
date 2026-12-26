@@ -630,10 +630,12 @@ impl Monitor {
             }
             // IC IALLUIS, IC IALLU
             (0, IC, 1 | 5, 0) => self.queue(cache().drop_changed(|key, first, words| {
-                (key.frame + u64::from(first) * 4..)
-                    .step_by(4)
-                    .zip(words)
-                    .all(|(at, was)| self::word(at) == Some(*was))
+                let from = key.frame + u64::from(first) * 4;
+                (from..).step_by(4).zip(words).all(|(at, to)| {
+                    let word = self::word(at);
+                    *to = word.unwrap_or_default();
+                    word.is_some()
+                })
             })),
             // DC by address, and by set and way: data and instructions are coherent, as they are on the
             // host.

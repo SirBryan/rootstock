@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::{env, process};
@@ -87,7 +88,8 @@ pub(crate) fn show(
             names.at(first).unwrap_or("?")
         );
         for (row, code) in unit.rows.iter().zip(disassembled(&unit.rows)?) {
-            let arm = a64::decode(row.instruction).to_string();
+            let word = row.instruction.or_else(|| word_at(row.pc));
+            let arm = word.map_or("?".into(), |word| a64::decode(word).to_string());
             let mut arm = Some(format!("{:8x} {arm:<38}", row.pc));
             for (address, text) in code {
                 // A sample names the instruction that was next.
@@ -99,6 +101,15 @@ pub(crate) fn show(
         }
     }
     Ok(())
+}
+
+/// The instruction at an address of the program, whose memory is this process's. The cache has only those that
+/// may be done by hand.
+fn word_at(pc: u64) -> Option<u32> {
+    let mut word = [0; 4];
+    let memory = File::open("/proc/self/mem").ok()?;
+    memory.read_exact_at(&mut word, pc).ok()?;
+    Some(u32::from_le_bytes(word))
 }
 
 /// The units the samples fell into, the one with most first, and the number of all samples.
