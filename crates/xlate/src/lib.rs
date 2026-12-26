@@ -52,7 +52,7 @@ use unit::{Ctx, Stub, Unit};
 pub use by_hand::access;
 use emit::{Done, Emitter, Uncovered};
 pub use soft::{TAGS, operate};
-pub use translator::Translator;
+pub use translator::{MOST_BYTES, Translator};
 
 /// What to translate.
 #[derive(Clone, Copy, Debug)]

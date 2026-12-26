@@ -50,7 +50,7 @@ use area::Entries;
 pub use area::{Area, Entry};
 use chunks::Chunks;
 use extents::{Extents, GRAIN};
-use lock::Lock;
+use lock::{Guard, Lock};
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
@@ -842,22 +842,38 @@ impl Cache {
     /// Drops the pages that came first, so that there is room for units of `ctx` once every vCPU has been
     /// quiet since the moment returned. What still waits for that counts as room.
     pub fn make_room(&self, ctx: Ctx) -> Moment {
-        let level = level(ctx);
-        let mut inner = self.inner.lock();
-        let enough = (inner.code[level].area.len() / ROOM).max(1);
-        let enough_notes = (inner.most_notes / ROOM as usize).max(1);
+        let inner = self.inner.lock();
         // Which of the two ran out. Notes are those of both levels.
-        let notes = inner.noted() - inner.waiting() > inner.most_notes - enough_notes;
-        let (levels, why) = if notes {
-            (0..2, Why::Notes)
-        } else {
-            (level..level + 1, Why::Code)
-        };
-        while if notes {
-            inner.waiting() < enough_notes
-        } else {
-            inner.unfreed[level] < enough
-        } && let Some(key) = inner.oldest(levels.clone())
+        if inner.noted() - inner.waiting() > inner.most_notes - inner.much() {
+            return self.drop_noted(inner);
+        }
+        let level = level(ctx);
+        let enough = (inner.code[level].area.len() / ROOM).max(1);
+        let lacks = |inner: &Inner| inner.unfreed[level] < enough;
+        self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
+    }
+
+    /// The same for the host: gives back an eighth of the bytes that notes may take, though there may be room for
+    /// more of them.
+    pub fn give_back(&self) -> Moment {
+        self.drop_noted(self.inner.lock())
+    }
+
+    fn drop_noted(&self, inner: Guard<'_, Inner>) -> Moment {
+        let enough = inner.much();
+        self.drop_oldest(inner, 0..2, Why::Notes, |inner| inner.waiting() < enough)
+    }
+
+    /// Drops the pages of these levels that came first, while `lacks` says that it isn't enough.
+    fn drop_oldest(
+        &self,
+        mut inner: Guard<'_, Inner>,
+        levels: core::ops::Range<usize>,
+        why: Why,
+        lacks: impl Fn(&Inner) -> bool,
+    ) -> Moment {
+        while lacks(&inner)
+            && let Some(key) = inner.oldest(levels.clone())
         {
             inner.remember(&key);
             self.cut(&mut inner, key, None, why);
@@ -1414,6 +1430,11 @@ impl Inner {
     /// Those of them that come free once every vCPU has been quiet.
     fn waiting(&self) -> usize {
         self.unfreed_notes + self.retired.bytes()
+    }
+
+    /// How many bytes of notes are made free at once.
+    fn much(&self) -> usize {
+        (self.most_notes / ROOM as usize).max(1)
     }
 
     fn most_remembered(&self) -> usize {

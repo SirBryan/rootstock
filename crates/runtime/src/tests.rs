@@ -1160,6 +1160,8 @@ struct Disk {
     start: Vec<u8>,
     added: Mutex<Vec<u8>>,
     reads: AtomicU32,
+    /// It says that there is no memory.
+    short: bool,
 }
 
 impl File for Disk {
@@ -1188,6 +1190,9 @@ impl Sink for Disk {
     fn append(&self, batch: Vec<u8>) {
         self.added.lock().unwrap().extend(batch);
     }
+    fn room(&self) -> bool {
+        !self.short
+    }
 }
 
 /// What one of several runs with one translation file did.
@@ -1202,7 +1207,7 @@ struct Did {
     copies: u32,
 }
 
-fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
+fn runs_in_a_row(limit: usize, code: usize, short: bool) -> [Did; 3] {
     let identity = Identity {
         translator: 0,
         plan: 0,
@@ -1213,6 +1218,7 @@ fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
         start: Vec::new(),
         added: Mutex::default(),
         reads: AtomicU32::new(0),
+        short,
     };
     [(); 3].map(|()| {
         let kept = Kept::open(&disk, identity, Room::of(8 << 20));
@@ -1241,7 +1247,7 @@ fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
 #[test]
 fn a_second_run_translates_nothing_again() {
     for limit in [1, 3, 15] {
-        let [first, rest @ ..] = runs_in_a_row(limit, 1 << 16);
+        let [first, rest @ ..] = runs_in_a_row(limit, 1 << 16, false);
         assert!(first.made > 0 && first.added > 0);
         for run in rest {
             assert_eq!((run.made, run.added), (0, 0), "{limit} in a unit");
@@ -1249,10 +1255,20 @@ fn a_second_run_translates_nothing_again() {
     }
 }
 
+/// Where memory is short all the time, each unit is made in what the ones before it leave.
+#[test]
+fn a_program_ends_though_there_is_never_memory_to_keep_anything() {
+    let [once, ..] = runs_in_a_row(1, 1 << 16, false);
+    for run in runs_in_a_row(1, 1 << 16, true) {
+        assert!(run.made > once.made, "nothing was given back");
+        assert_eq!(run.added, 0);
+    }
+}
+
 #[test]
 fn a_page_that_made_room_is_neither_translated_nor_read_again() {
-    let [once, with_room, _] = runs_in_a_row(1, 1 << 16);
-    let [first, rest @ ..] = runs_in_a_row(1, 64 * 4);
+    let [once, with_room, _] = runs_in_a_row(1, 1 << 16, false);
+    let [first, rest @ ..] = runs_in_a_row(1, 64 * 4, false);
     assert!(first.copies > once.copies, "there was room for all");
     assert_eq!((first.made, first.added), (once.made, once.added));
     for run in rest {

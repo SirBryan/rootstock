@@ -290,7 +290,7 @@ impl<'a> Runtime<'a> {
         translator: &mut impl Translate,
         exit: &mut Option<ExitId>,
     ) -> Result<Result<(Found, SpaceId), Fault>, Stopped> {
-        let mut tries = 0;
+        let (mut tries, mut gave) = (0, false);
         loop {
             let since = self.cache.now();
             let page = match host.code_page(vcpu, vcpu.cpu.pc) {
@@ -318,6 +318,15 @@ impl<'a> Runtime<'a> {
             self.cache.compare(frame, since, words);
             if let Some(found) = self.cache.find(&key, word, since) {
                 return Ok(Ok((found, space)));
+            }
+            // Nothing that follows can do with less than it asks for. Once is enough: what has gone by then is more
+            // than one unit takes.
+            if !gave && self.kept.is_some_and(|kept| !kept.has_room()) {
+                gave = true;
+                *exit = None;
+                let moment = self.cache.give_back();
+                self.wait_for(moment, vcpu, host);
+                continue;
             }
             let place = |unit: &Unit| {
                 let (cache, addresses) = (self.cache, self.addresses);

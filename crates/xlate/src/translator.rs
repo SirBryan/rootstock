@@ -10,6 +10,10 @@ use crate::{Request, by_hand, soft, translate};
 
 /// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
 pub(crate) const LIMIT: u32 = 512;
+/// The bytes that making a unit, placing it and keeping it ask of an allocator at most, which gives them in powers of
+/// two. Most of these requests can't be refused, so whoever has less makes room before it translates.
+/// `tests/memory.rs` holds it.
+pub const MOST_BYTES: usize = 5 << 19;
 
 /// Translates for one machine's plan.
 #[derive(Clone, Debug)]

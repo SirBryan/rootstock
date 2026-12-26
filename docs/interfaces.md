@@ -382,6 +382,7 @@ impl Cache {
     /// eighth of it, with what still waits to be freed. The pages that have been asleep for longest go first, then those awake for longest.
     /// Nothing they were made from has changed, so it overtakes no translation.
     pub fn make_room(&self, ctx: Ctx) -> Moment;
+    pub fn give_back(&self) -> Moment;                                       // the same of the bytes alone, though there is room: when the host's memory is short
     pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
                                                                              // from here on it uses no address, Found, ExitId or Table from before
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
@@ -430,7 +431,8 @@ multiple of 4096:
   with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
 - **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
-  not kept, nor is anything while `Sink::room` says that memory is short. No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
+  not kept, nor is anything while `Sink::room` says that memory is short. The runtime asks before it makes a unit (`Kept::has_room`), as no request for one can be refused: `xlate::MOST_BYTES` are what it takes at
+  most. If memory is short, the units at hand go, and then an eighth of what the cache notes (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
 - **A unit may be in the file more than once.** Which ones a run has added is forgotten for the pages asked for longest ago, once that is too much. One of them that is made again is added again: so the file grows by
   no more than what is made again, and it has its limit. A start takes one of those that are the same.
 - **A file whose index does not fit in memory serves as far as that goes, and gets nothing more**, or the rest would be added at every start.

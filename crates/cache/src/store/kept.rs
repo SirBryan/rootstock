@@ -288,13 +288,21 @@ impl<'a> Kept<'a> {
         Some(unit)
     }
 
+    /// Whether there is memory for what is allocated for a moment. If not, the units at hand go first, which can be
+    /// had again: ask before something is made, as it can't be refused then.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.file.room() || {
+            let mut gone = Vec::new();
+            self.new.lock().at_hand.clear(&mut gone);
+            drop(gone);
+            self.file.room()
+        }
+    }
+
     /// Has the units of a page at hand that the file has: none, if there is no memory for them.
     fn read(&self, key: (Digest, Ctx)) {
         let mut gone = Vec::new();
-        if !self.file.room() {
-            self.new.lock().at_hand.clear(&mut gone);
-            gone.clear();
-        }
         let places = self.places(&key);
         let counted = places.and_then(|places| Some((taken(&places)?, places)));
         let (bytes, mut places) = counted.unwrap_or_default();
