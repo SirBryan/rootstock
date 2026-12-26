@@ -10,7 +10,7 @@ use a64::{Auth, BarrierOp, BranchOp, ExcOp, HintOp, Inst, Reg, SysOp, SysReg};
 use state::{Cpu, Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
-use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, RSP, Rm, Width};
+use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, RSP, Rm, Shift, Width};
 use crate::emit::{Away, Done, Emitter, Test, Uncovered};
 use crate::system::DC_ZVA;
 
@@ -175,6 +175,11 @@ impl Emitter<'_> {
                 self.write(rt, to);
                 return Ok(());
             }
+            SysReg::FPSR => {
+                self.float_status();
+                self.write(rt, RAX);
+                return Ok(());
+            }
             SysReg::TPIDR_EL0 => offset_of!(Cpu, tpidr_el0),
             SysReg::TPIDRRO_EL0 => offset_of!(Vcpu, shown) + offset_of!(Shown, tpidrro_el0),
             _ => {
@@ -203,6 +208,18 @@ impl Emitter<'_> {
                 self.asm
                     .store(Width::B64, Mem::state(offset_of!(Cpu, tpidr_el0)), from);
             }
+            SysReg::FPSR => self.set_float_status(rt),
+            // Other modes are another unit's. Most writes put back what is there.
+            SysReg::FPCR => {
+                self.copy(Width::B64, RAX, rt);
+                self.asm.mov(Width::B32, RCX, RAX);
+                self.asm
+                    .alu_imm(Width::B32, Alu::And, RCX, Cpu::FPCR_BITS as i32);
+                let now = Mem::state(offset_of!(Cpu, fpcr));
+                self.asm.alu(Width::B32, Alu::Cmp, RCX, now);
+                let changes = self.asm.jump_if(Cc::Ne);
+                self.leave(changes, Away::Through(Stub::SysWrite, 0), false);
+            }
             _ => {
                 self.copy(Width::B64, RAX, rt);
                 self.stub(Stub::SysWrite);
@@ -211,10 +228,61 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    /// `rax` = FPSR, as [`Cpu::fpsr`] and the runtime have it: what MXCSR has noted since it was last cleared
+    /// belongs to it.
+    fn float_status(&mut self) {
+        let noted = Mem::state(offset_of!(Cpu, scratch));
+        self.asm.store_mxcsr(noted);
+        self.asm.mov(Width::B32, RAX, noted);
+        // One that is not masked did not happen to an instruction that was done.
+        self.asm.mov(Width::B32, RCX, RAX);
+        self.asm.shift(Width::B32, Shift::Shr, RCX, 7);
+        self.asm.alu(Width::B32, Alu::And, RAX, RCX);
+        // Invalid is bit 0 in both. The others are one lower, but for x86's own at bit 1.
+        self.asm.mov(Width::B32, RCX, RAX);
+        self.asm.alu_imm(Width::B32, Alu::And, RCX, 1);
+        self.asm.shift(Width::B32, Shift::Shr, RAX, 1);
+        self.asm.alu_imm(Width::B32, Alu::And, RAX, 0x1e);
+        self.asm.alu(Width::B32, Alu::Or, RAX, RCX);
+        let sum = Mem::state(offset_of!(Cpu, fpsr));
+        self.asm.alu(Width::B32, Alu::Or, RAX, sum);
+        let [low, high] = [0, 8].map(|half| Mem::state(offset_of!(Cpu, qc) + half));
+        self.asm.mov(Width::B64, RCX, low);
+        self.asm.alu(Width::B64, Alu::Or, RCX, high);
+        // The carry is whether that is not 0, and then it is -1.
+        self.asm.neg(Width::B64, RCX);
+        self.asm.alu(Width::B32, Alu::Sbb, RCX, RCX);
+        self.asm.alu_imm(Width::B32, Alu::And, RCX, Cpu::QC as i32);
+        self.asm.alu(Width::B32, Alu::Or, RAX, RCX);
+    }
+
+    /// The same for a write.
+    fn set_float_status(&mut self, rt: Reg) {
+        const NOTED: i32 = 0x3f;
+        let bits = (Cpu::FPSR_BITS & !Cpu::QC) as i32;
+        self.copy(Width::B32, RAX, rt);
+        self.asm.mov(Width::B32, RCX, RAX);
+        self.asm.alu_imm(Width::B32, Alu::And, RAX, bits);
+        self.asm.alu_imm(Width::B32, Alu::And, RCX, Cpu::QC as i32);
+        self.asm
+            .store(Width::B32, Mem::state(offset_of!(Cpu, fpsr)), RAX);
+        let [low, high] = [0, 8].map(|half| Mem::state(offset_of!(Cpu, qc) + half));
+        self.asm.store(Width::B64, low, RCX);
+        self.asm.store_imm(Width::B64, high, 0);
+        let noted = Mem::state(offset_of!(Cpu, scratch));
+        self.asm.store_mxcsr(noted);
+        self.asm.test_imm(Width::B32, noted, NOTED);
+        // To load it takes longer than all of the rest.
+        let none = self.asm.skip_if(Cc::E);
+        self.asm.alu_imm(Width::B32, Alu::And, noted, !NOTED);
+        self.asm.load_mxcsr(noted);
+        self.asm.land(none);
+    }
+
     /// `eax` = NZCV as ARM has it, from the saved form in `ecx`: N and Z are in bits 15 and 14, the
     /// inverse of C in bit 8, V in bit 0.
     fn saved_to_arm(&mut self) {
-        use crate::asm::Shift::Shl;
+        use Shift::Shl;
         self.asm.mov(Width::B32, RAX, RCX);
         self.asm.alu_imm(Width::B32, Alu::And, RAX, 0xc000);
         self.asm.shift(Width::B32, Shl, RAX, 16);
@@ -230,7 +298,7 @@ impl Emitter<'_> {
 
     /// The other way.
     fn arm_to_saved(&mut self) {
-        use crate::asm::Shift::Shr;
+        use Shift::Shr;
         self.asm.mov(Width::B32, RAX, RCX);
         self.asm.shift(Width::B32, Shr, RAX, 16);
         self.asm.alu_imm(Width::B32, Alu::And, RAX, 0xc000);
@@ -283,6 +351,20 @@ mod tests {
             Reloc::Stub { id, .. } => Some(*id),
             _ => None,
         })
+    }
+
+    #[test]
+    fn floating_points_registers_are_read_and_written_in_the_unit() {
+        // MRS and MSR of FPSR, then of FPCR, which leaves the unit if it changes.
+        for (word, stub) in [
+            (0xd53b_4423, None),
+            (0xd51b_4423, None),
+            (0xd53b_4403, None),
+            (0xd51b_4403, Some(Stub::SysWrite)),
+        ] {
+            assert_eq!(first_stub(Ctx::EL1, word), stub, "{word:#x}");
+            assert_eq!(first_stub(Ctx::default(), word), stub, "{word:#x}");
+        }
     }
 
     #[test]

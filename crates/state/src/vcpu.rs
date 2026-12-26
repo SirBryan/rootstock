@@ -145,10 +145,12 @@ impl Cpu {
         excl_val: [0; 2],
     };
 
-    const QC: u32 = 1 << 27;
-    const FPSR_BITS: u32 = Cpu::QC | 0x9f;
+    /// FPSR.QC: something saturated.
+    pub const QC: u32 = 1 << 27;
+    /// All that FPSR has.
+    pub const FPSR_BITS: u32 = Cpu::QC | 0x9f;
     /// All but those that trap exceptions, which read as 0, as the architecture allows.
-    const FPCR_BITS: u32 = 0x07ff_0000;
+    pub const FPCR_BITS: u32 = 0x07ff_0000;
 
     /// FPSR, as an ARM program reads it.
     #[must_use]
