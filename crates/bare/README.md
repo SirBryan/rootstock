@@ -8,6 +8,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `exceptions` | Entry and return of every kind of exception, with ESR, FAR, ELR and SPSR, at EL1 and EL0 |
 | `registers` | Which bits of each system register keep what is written |
 | `psci` | vCPUs switched on and off |
+| `floating` | Floating point switched off and on, and at its first use, as kernels do |
 | `paging-16k`, `paging-4k` | Page tables with either granule: rights with PAN, blocks and contiguous runs, faults and their addresses, memory types, TLBI, address spaces, AT |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it

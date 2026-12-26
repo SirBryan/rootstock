@@ -63,3 +63,8 @@ apgakeyhi_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876
 # id_aa64mmfr2_el1 1001001102001011
 el0 and el1: 1
 bytes of dc zva: 64
+# sctlr_el1 of fffffffffdf7fff4: ones 0203f018fcf5ffd4 zeros 0000000030100180
+# tcr_el1 of ffffffffffffffff: ones 019ffe67ffffffbf zeros 0000000000000000
+# cpacr_el1 of ffffffffffffffff: ones 0000000000300000 zeros 0000000000000000
+# spsr_el1 of ffffffffffffffff: ones 00000000f1f01fdf zeros 0000000000000000
+# mdscr_el1 of ffffffffffffffff: ones 000000000000b001 zeros 0000000000000000

@@ -4,8 +4,8 @@
 //! The program lives in the high half and tries things in the low one, or in another part of the high.
 //!
 //! **Choices.** A changed entry is only read after a TLBI, and a valid one is made invalid first, as
-//! the architecture asks. The hardware does not set access flags, as an M3 does not. In PAR_EL1 the
-//! memory's attributes are left out.
+//! the architecture asks. The hardware does not set access flags, as an M3 does not. PAR_EL1 is told
+//! without the page's address, with the attributes as MAIR_EL1 and the entry give them.
 use core::arch::asm;
 use core::fmt;
 
@@ -43,10 +43,33 @@ struct Space {
     high: Tables,
 }
 
-/// EL0's code: an instruction each, then a call to EL1.
+/// EL0's code: two instructions each, then a call to EL1.
 const LOAD: u64 = CODE;
-const STORE: u64 = CODE + 8;
-const WORDS: [u32; 4] = [0xf940_0000, 0xd401_ffe1, 0xf900_001f, 0xd401_ffe1];
+const STORE: u64 = CODE + 16;
+/// `svc #0xfff`, `ret` and `nop`.
+const SVC_DONE: u32 = 0xd401_ffe1;
+const RET: u32 = 0xd65f_03c0;
+const NOP: u32 = 0xd503_201f;
+/// What the pages of code hold: `ldr x0, [x0]`, `str xzr, [x0]`, and then the instructions of
+/// [`Space::by_instruction`].
+const WORDS: [(&str, [u32; 2]); 16] = [
+    ("ldr x0", [NOP, 0xf940_0000]),
+    ("str xzr", [NOP, 0xf900_001f]),
+    ("ldadd x1, x2", [NOP, 0xf821_0002]),
+    ("ldadd x1, xzr", [NOP, 0xf821_001f]),
+    ("swp x1, x2", [NOP, 0xf821_8002]),
+    ("cas x1, x2", [NOP, 0xc8a1_7c02]),
+    ("casp x2, x3, x4, x5", [NOP, 0x4822_7c04]),
+    ("ldxr x2", [NOP, 0xc85f_7c02]),
+    ("ldxr of x3, stxr w2, x1", [0xc85f_7c64, 0xc802_7c01]),
+    ("ldp x2, x4", [NOP, 0xa940_1002]),
+    ("dc zva", [NOP, 0xd50b_7420]),
+    ("dc civac", [NOP, 0xd50b_7e20]),
+    ("dc cvac", [NOP, 0xd50b_7a20]),
+    ("dc cvau", [NOP, 0xd50b_7b20]),
+    ("ic ivau", [NOP, 0xd50b_7520]),
+    ("prfm pldl1keep", [NOP, 0xf980_0000]),
+];
 
 fn main(granule: Granule) {
     let low = Tables::new(granule);
@@ -57,16 +80,21 @@ fn main(granule: Granule) {
     let space = Space { granule, low, high };
     use_low(low.root);
     let code = fresh(1);
-    for (n, word) in WORDS.into_iter().enumerate() {
-        // SAFETY: new memory.
-        unsafe { reach::<u32>(code + n as u64 * 4).write_volatile(word) };
+    for (at, (_, [first, second])) in (code..).step_by(16).zip(WORDS) {
+        // EL0's, and the same behind the next 1 KiB for EL1.
+        for (at, end) in [(at, SVC_DONE), (at + 1024, RET)] {
+            mark(at, u64::from(first) | u64::from(second) << 32);
+            mark(at + 8, u64::from(end));
+        }
     }
-    low.map(CODE, 3, code, MEMORY | USER | READ_ONLY | PXN);
+    low.map(CODE, 3, code, MEMORY | USER | READ_ONLY);
     maintain!("ic ialluis");
     space.rights();
     space.sizes();
     space.missing();
+    space.returns();
     space.crossing();
+    space.by_instruction();
     space.kinds();
     space.changes();
     space.address_spaces();
@@ -129,8 +157,8 @@ impl Space {
     fn rights(&self) {
         let page = fresh(1);
         // `svc #0xfff` for EL0's fetch, `ret` behind it for EL1's.
-        mark(page, 0xd401_ffe1);
-        mark(page + 8, 0xd65f_03c0);
+        mark(page, u64::from(SVC_DONE));
+        mark(page + 8, u64::from(RET));
         maintain!("ic ialluis");
         for va in [LOW, HIGHER] {
             for n in 0..16 {
@@ -277,7 +305,7 @@ impl Space {
         let tcr = read!("tcr_el1");
         set!("tcr_el1", tcr | 1 << 37);
         mark(page + 40, 0x1234);
-        mark(page, u64::from(WORDS[1]));
+        mark(page, u64::from(SVC_DONE));
         maintain!("ic ialluis");
         maintain!("tlbi vmalle1is");
         let tagged = LOW | 0xab << 56;
@@ -372,6 +400,108 @@ impl Space {
         }
         self.low.set(LOW, 3, 0);
         self.low.set(edge, 3, 0);
+        maintain!("tlbi vmalle1is");
+    }
+
+    /// Faults of instructions that are no plain load or store: whether each counts as a write.
+    fn by_instruction(&self) {
+        let (page, missing) = (fresh(1), LOW + self.granule.page());
+        let sctlr = read!("sctlr_el1");
+        // DZE, UCI: EL0 may do cache maintenance.
+        set!("sctlr_el1", sctlr | 1 << 14 | 1 << 26);
+        self.low.map(LOW, 3, page, MEMORY | USER | READ_ONLY);
+        // A place that both levels may write, for the first half of a pair.
+        let fine = CODE + 2 * self.granule.page();
+        self.low.map(fine, 3, fresh(1), MEMORY | USER);
+        for (at, (name, _)) in (CODE..).step_by(16).zip(WORDS) {
+            say!("{name}:");
+            for (what, va) in [("missing", missing), ("read-only", LOW)] {
+                let mut frame = user(at, va + 64, 1);
+                frame.x[3] = fine;
+                enter(&mut frame);
+                let came = Came((frame.class() != SVC).then_some(frame));
+                let far = |came: &Came| came.0.map_or(0, |frame| frame.far.wrapping_sub(va));
+                say!("  {what}: el0 {came} far +{:x}", far(&came));
+                let x0 = va + 64;
+                forget();
+                // SAFETY: the code is this program's and touches only its pages and the scratch
+                // registers.
+                unsafe {
+                    asm!("blr x9", in("x9") at + 1024, inout("x0") x0 => _, inout("x1") 1_u64 => _,
+                        inout("x3") fine => _, clobber_abi("C"))
+                };
+                let came = Came(seen());
+                say!("  {what}: el1 {came} far +{:x}", far(&came));
+            }
+        }
+        set!("sctlr_el1", sctlr);
+        self.low.set(LOW, 3, 0);
+        self.low.set(fine, 3, 0);
+        maintain!("tlbi vmalle1is");
+    }
+
+    /// `eret` to addresses that are none, or have a tag.
+    fn returns(&self) {
+        let page = fresh(1);
+        mark(page, u64::from(SVC_DONE));
+        mark(page + 8, u64::from(RET));
+        maintain!("ic ialluis");
+        self.low.map(LOW, 3, page, MEMORY | USER);
+        let (tcr, tagged) = (read!("tcr_el1"), LOW | 0xab << 56);
+        // TBI0, and TBID0, which leaves the tag to data alone.
+        for (what, bits) in [
+            ("no tags", 0),
+            ("tags", 1 << 37),
+            ("tags on data", 1 << 37 | 1 << 51),
+        ] {
+            set!("tcr_el1", tcr | bits);
+            maintain!("tlbi vmalle1is");
+            for (to, va) in [("there", tagged), ("missing", tagged + self.granule.page())] {
+                let mut frame = user(va, 0, 0);
+                enter(&mut frame);
+                say!(
+                    "{what}, eret to {to}: esr {:08x} elr {:x}",
+                    frame.esr,
+                    frame.elr
+                );
+                if frame.class() != SVC {
+                    say!("  far {:x}", frame.far);
+                }
+            }
+        }
+        set!("tcr_el1", tcr);
+        maintain!("tlbi vmalle1is");
+        for (what, pc) in [
+            ("a good address", LOW),
+            ("a misaligned one", LOW + 2),
+            ("a missing one", LOW + self.granule.page()),
+        ] {
+            let mut frame = user(pc, 0, 0);
+            enter(&mut frame);
+            say!(
+                "eret to el0 at {what}: esr {:08x} spsr {:x} elr {:x}",
+                frame.esr,
+                frame.spsr,
+                frame.elr
+            );
+            forget();
+            // To EL2, which is none: the exception comes at the target, still at EL1, and the handler
+            // goes on at x30.
+            // SAFETY: comes back behind the block.
+            unsafe {
+                asm!("msr elr_el1, {pc}", "msr spsr_el1, {spsr}", "adr x30, 2f", "isb", "eret", "2:",
+                    pc = in(reg) pc, spsr = in(reg) 0x3c9_u64, out("x30") _)
+            };
+            if let Some(frame) = seen() {
+                say!(
+                    "eret to el2 at {what}: esr {:08x} spsr {:x} elr {:x}",
+                    frame.esr,
+                    frame.spsr,
+                    frame.elr
+                );
+            }
+        }
+        self.low.set(LOW, 3, 0);
         maintain!("tlbi vmalle1is");
     }
 
@@ -567,6 +697,9 @@ impl Space {
             ("kernel read-only", MEMORY | READ_ONLY),
             ("user", MEMORY | USER),
             ("user read-only", MEMORY | USER | READ_ONLY),
+            ("not accessed yet", (MEMORY | USER) & !ACCESSED),
+            ("device", VALID | DEVICE | ACCESSED | USER),
+            ("not cached", VALID | UNCACHED | ACCESSED | USER),
         ] {
             self.low.set(LOW, 3, 0);
             maintain!("tlbi vaae1is", LOW >> 12);
@@ -577,13 +710,8 @@ impl Space {
                 ($($op:literal)*) => { $({
                     let none = probe!(concat!("at ", $op, ", x0"), LOW + 0x123).is_none();
                     let par = read!("par_el1");
-                    let good = par & 0xffff_ffff_f000 == page;
-                    if par & 1 == 0 {
-                        say!(concat!("  at ", $op, ": there {}, {}"), good, none);
-                    } else {
-                        // F, FST, PTW and S.
-                        say!(concat!("  at ", $op, ": {:x}, {}"), par & 0x37f, none);
-                    }
+                    let page = if par & 1 == 0 { page } else { 0 };
+                    say!(concat!("  at ", $op, ": {:016x}, {}"), par ^ page, none);
                 })* };
             }
             say!("{what}:");
@@ -596,10 +724,9 @@ impl Space {
                 } else {
                     probe!("sys #0, c7, c9, #0, x0", LOW).is_none()
                 };
-                say!(
-                    "  with pan, write {write}: {:x}, {none}",
-                    read!("par_el1") & 1
-                );
+                let par = read!("par_el1");
+                let page = if par & 1 == 0 { page } else { 0 };
+                say!("  with pan, write {write}: {:016x}, {none}", par ^ page);
             }
             set!("s3_0_c4_c2_3", 0);
         }

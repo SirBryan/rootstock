@@ -160,6 +160,23 @@ level 3 without its page bit: 96000007
 a block not accessed yet: 9600000a at el0 9200000a
 a page not accessed yet: 9600000b at el0 9200000b
   and with its flag: ok
+no tags, eret to there: esr 82000004 elr ab00001000000000
+  far ab00001000000000
+no tags, eret to missing: esr 82000004 elr ab00001000001000
+  far ab00001000001000
+tags, eret to there: esr 56000fff elr 1000000004
+tags, eret to missing: esr 82000007 elr 1000001000
+  far 1000001000
+tags on data, eret to there: esr 82000004 elr ab00001000000000
+  far ab00001000000000
+tags on data, eret to missing: esr 82000004 elr ab00001000001000
+  far ab00001000001000
+eret to el0 at a good address: esr 56000fff spsr 60000000 elr 1000000004
+eret to el2 at a good address: esr 8600000f spsr 1003c5 elr 1000000000
+eret to el0 at a misaligned one: esr 8a000000 spsr 60000000 elr 1000000002
+eret to el2 at a misaligned one: esr 8a000000 spsr 1003c5 elr 1000000002
+eret to el0 at a missing one: esr 82000007 spsr 60000000 elr 1000001000
+eret to el2 at a missing one: esr 86000007 spsr 1003c5 elr 1000001000
 over the edge, both:
   ldr x at -4: ok far edge +0
   str x at -4: ok far edge +0
@@ -205,6 +222,86 @@ over the edge, the second the kernel's:
   stp x at -8: ok far edge +0
   ldr x at -4, el0: 9200000f far edge +0
   str x at -4, el0: 9200004f far edge +0
+ldr x0:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
+str xzr:
+  missing: el0 92000047 far +40
+  missing: el1 96000047 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+ldadd x1, x2:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+ldadd x1, xzr:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+swp x1, x2:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+cas x1, x2:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+casp x2, x3, x4, x5:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+ldxr x2:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
+ldxr of x3, stxr w2, x1:
+  missing: el0 92000047 far +40
+  missing: el1 96000047 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+ldp x2, x4:
+  missing: el0 92000007 far +40
+  missing: el1 96000007 far +40
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
+dc zva:
+  missing: el0 92000047 far +40
+  missing: el1 96000047 far +40
+  read-only: el0 9200004f far +40
+  read-only: el1 9600004f far +40
+dc civac:
+  missing: el0 92000147 far +40
+  missing: el1 96000147 far +40
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
+dc cvac:
+  missing: el0 92000147 far +40
+  missing: el1 96000147 far +40
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
+dc cvau:
+  missing: el0 92000147 far +40
+  missing: el1 96000147 far +40
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
+ic ivau:
+  missing: el0 92000147 far +40
+  missing: el1 96000147 far +40
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
+prfm pldl1keep:
+  missing: el0 ok far +0
+  missing: el1 ok far +0
+  read-only: el0 ok far +0
+  read-only: el1 ok far +0
 normal: ldr ok ok str ok
   ldp x ok
   ldp x at 4 ok
@@ -261,37 +358,58 @@ space 0: 96000007 c
   another page: b
 an asid used again: d
 missing:
-  at s1e1r: f, true
-  at s1e1w: f, true
-  at s1e0r: f, true
-  at s1e0w: f, true
-  with pan, write false: 1, true
-  with pan, write true: 1, true
+  at s1e1r: 000000000000080f, true
+  at s1e1w: 000000000000080f, true
+  at s1e0r: 000000000000080f, true
+  at s1e0w: 000000000000080f, true
+  with pan, write false: 000000000000080f, true
+  with pan, write true: 000000000000080f, true
 kernel:
-  at s1e1r: there true, true
-  at s1e1w: there true, true
-  at s1e0r: 1f, true
-  at s1e0w: 1f, true
-  with pan, write false: 0, true
-  with pan, write true: 0, true
+  at s1e1r: ff00000000000b80, true
+  at s1e1w: ff00000000000b80, true
+  at s1e0r: 000000000000081f, true
+  at s1e0w: 000000000000081f, true
+  with pan, write false: ff00000000000b80, true
+  with pan, write true: ff00000000000b80, true
 kernel read-only:
-  at s1e1r: there true, true
-  at s1e1w: 1f, true
-  at s1e0r: 1f, true
-  at s1e0w: 1f, true
-  with pan, write false: 0, true
-  with pan, write true: 1, true
+  at s1e1r: ff00000000000b80, true
+  at s1e1w: 000000000000081f, true
+  at s1e0r: 000000000000081f, true
+  at s1e0w: 000000000000081f, true
+  with pan, write false: ff00000000000b80, true
+  with pan, write true: 000000000000081f, true
 user:
-  at s1e1r: there true, true
-  at s1e1w: there true, true
-  at s1e0r: there true, true
-  at s1e0w: there true, true
-  with pan, write false: 1, true
-  with pan, write true: 1, true
+  at s1e1r: ff00000000000b80, true
+  at s1e1w: ff00000000000b80, true
+  at s1e0r: ff00000000000b80, true
+  at s1e0w: ff00000000000b80, true
+  with pan, write false: 000000000000081f, true
+  with pan, write true: 000000000000081f, true
 user read-only:
-  at s1e1r: there true, true
-  at s1e1w: 1f, true
-  at s1e0r: there true, true
-  at s1e0w: 1f, true
-  with pan, write false: 1, true
-  with pan, write true: 1, true
+  at s1e1r: ff00000000000b80, true
+  at s1e1w: 000000000000081f, true
+  at s1e0r: ff00000000000b80, true
+  at s1e0w: 000000000000081f, true
+  with pan, write false: 000000000000081f, true
+  with pan, write true: 000000000000081f, true
+not accessed yet:
+  at s1e1r: 0000000000000817, true
+  at s1e1w: 0000000000000817, true
+  at s1e0r: 0000000000000817, true
+  at s1e0w: 0000000000000817, true
+  with pan, write false: 0000000000000817, true
+  with pan, write true: 0000000000000817, true
+device:
+  at s1e1r: 0000000000000b00, true
+  at s1e1w: 0000000000000b00, true
+  at s1e0r: 0000000000000b00, true
+  at s1e0w: 0000000000000b00, true
+  with pan, write false: 000000000000081f, true
+  with pan, write true: 000000000000081f, true
+not cached:
+  at s1e1r: 4400000000000b00, true
+  at s1e1w: 4400000000000b00, true
+  at s1e0r: 4400000000000b00, true
+  at s1e0w: 4400000000000b00, true
+  with pan, write false: 000000000000081f, true
+  with pan, write true: 000000000000081f, true

@@ -15,7 +15,10 @@ sp_el0, svc #1: vector 000 esr 56000001 spsr 600003c4 elr +4 then 000003c5
 sp_el0, brk #1: vector 000 esr f2000001 spsr 600003c4 elr +0 then 000003c5
 a misaligned sp_el0, ldr x0, [sp]: vector 000 esr 9a000000 spsr 600003c4 elr +0 then 000003c5
 a misaligned sp_el0, add x0, sp, #16: nothing, x0 0x0
+sp_el0, mrs x0, sp_el0: vector 000 esr 02000000 spsr 600003c4 elr +0 then 000003c5
+sp_el0, msr sp_el0, x0: vector 000 esr 02000000 spsr 600003c4 elr +0 then 000003c5
 a misaligned sp_el0 and no check, ldr x0, [sp]: nothing, x0 0x0
+spsel 0: sp 41000000, moved to 41000020; spsel 1: as before true, sp_el0 41000020
 el0 nop: nothing, x0 0x0
 el0 svc #0xffff: vector 400 esr 5600ffff spsr 60000000 elr +4 then 000003c5
 el0 hvc #0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5

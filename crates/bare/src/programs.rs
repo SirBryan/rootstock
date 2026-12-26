@@ -1,5 +1,6 @@
 //! The programs, one to a file.
 mod exceptions;
+mod floating;
 mod paging;
 mod psci;
 mod registers;
@@ -21,6 +22,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "exceptions" => exceptions::run(),
         "registers" => registers::run(),
         "psci" => psci::run(),
+        "floating" => floating::run(),
         "paging-16k" => paging::run(Granule::K16),
         "paging-4k" => paging::run(Granule::K4),
         _ => say!("{name} is listed and not there"),

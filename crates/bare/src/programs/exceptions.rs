@@ -79,9 +79,25 @@ fn el1_on_el0s_stack() {
     with_sp!("sp_el0", "brk #1", LINE);
     with_sp!("a misaligned sp_el0", "ldr x0, [sp]", LINE + 8);
     with_sp!("a misaligned sp_el0", "add x0, sp, #16", LINE + 8);
+    // The stack pointer in use has no name of its own.
+    with_sp!("sp_el0", "mrs x0, sp_el0", LINE);
+    with_sp!("sp_el0", "msr sp_el0, x0", LINE);
     set!("sctlr_el1", sctlr & !SA);
     with_sp!("a misaligned sp_el0 and no check", "ldr x0, [sp]", LINE + 8);
     set!("sctlr_el1", sctlr);
+    let (own, before, other, after): (u64, u64, u64, u64);
+    // SAFETY: SP_EL0 is nobody's, and EL1's own stack pointer is back in use behind the block.
+    unsafe {
+        asm!("msr sp_el0, {line}", "mov {own}, sp", "msr spsel, #0", "mov {before}, sp",
+            "add sp, sp, #32", "mov {other}, sp", "msr spsel, #1", "mov {after}, sp",
+            line = in(reg) LINE, own = out(reg) own, before = out(reg) before,
+            other = out(reg) other, after = out(reg) after)
+    };
+    let kept = own == after;
+    say!(
+        "spsel 0: sp {before:x}, moved to {other:x}; spsel 1: as before {kept}, sp_el0 {:x}",
+        read!("sp_el0")
+    );
 }
 
 fn el0() {

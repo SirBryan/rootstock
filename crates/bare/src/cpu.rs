@@ -193,7 +193,8 @@ impl fmt::Display for Told {
 macro_rules! tried {
     ($code:literal) => { tried!($code, 0) };
     ($code:literal, $a:expr) => { tried!($code, $a, 0) };
-    ($code:literal, $a:expr, $b:expr) => {{
+    ($code:literal, $a:expr, $b:expr) => { tried!($code => $code, $a, $b) };
+    ($name:expr => $code:literal, $a:expr, $b:expr) => {{
         crate::cpu::forget();
         let (a, b): (u64, u64) = ($a, $b);
         let (at, x0): (u64, u64);
@@ -204,7 +205,7 @@ macro_rules! tried {
                 in("x10") crate::cpu::FLAGS, inout("x0") a => x0, inout("x1") b => _,
                 clobber_abi("C"))
         };
-        crate::cpu::tell($code, at, x0);
+        crate::cpu::tell($name, at, x0);
         x0
     }};
 }
@@ -278,11 +279,14 @@ macro_rules! tried_el0 {
     ($code:literal, $a:expr) => {
         tried_el0!($code, $a, 0)
     };
-    ($code:literal, $a:expr, $b:expr) => {{
+    ($code:literal, $a:expr, $b:expr) => {
+        tried_el0!($code => $code, $a, $b)
+    };
+    ($name:expr => $code:literal, $a:expr, $b:expr) => {{
         let at = el0_code!($code);
         let mut frame = crate::cpu::user(at, $a, $b);
         crate::cpu::enter(&mut frame);
-        crate::cpu::tell_el0($code, at, &frame);
+        crate::cpu::tell_el0($name, at, &frame);
         frame.x[0]
     }};
 }

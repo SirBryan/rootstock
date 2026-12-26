@@ -1,0 +1,53 @@
+fpen 0
+fadd d0, d0, d0: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+ldr q0, [x0]: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+str d0, [x0]: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+dup v1.2d, x0: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+fmov x0, d1: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+mrs x0, fpcr: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+msr fpsr, x0: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+el0 fadd d0, d0, d0: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 ldr q0, [x0]: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 mrs x0, fpcr: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 msr fpsr, x0: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+fpen 1
+fadd d0, d0, d0: nothing, x0 0x0
+ldr q0, [x0]: nothing, x0 0x41000000
+str d0, [x0]: nothing, x0 0x41000000
+dup v1.2d, x0: nothing, x0 0x0
+fmov x0, d1: nothing, x0 0x0
+mrs x0, fpcr: nothing, x0 0x0
+msr fpsr, x0: nothing, x0 0x0
+el0 fadd d0, d0, d0: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 ldr q0, [x0]: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 mrs x0, fpcr: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 msr fpsr, x0: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+fpen 2
+fadd d0, d0, d0: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+ldr q0, [x0]: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+str d0, [x0]: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+dup v1.2d, x0: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+fmov x0, d1: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+mrs x0, fpcr: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+msr fpsr, x0: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+el0 fadd d0, d0, d0: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 ldr q0, [x0]: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 mrs x0, fpcr: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+el0 msr fpsr, x0: vector 400 esr 1fe00000 spsr 60000000 elr +0 then 000003c5
+fpen 3
+fadd d0, d0, d0: nothing, x0 0x0
+ldr q0, [x0]: nothing, x0 0x41000000
+str d0, [x0]: nothing, x0 0x41000000
+dup v1.2d, x0: nothing, x0 0x0
+fmov x0, d1: nothing, x0 0x0
+mrs x0, fpcr: nothing, x0 0x0
+msr fpsr, x0: nothing, x0 0x0
+el0 fadd d0, d0, d0: nothing, x0 0x0
+el0 ldr q0, [x0]: nothing, x0 0x41000000
+el0 mrs x0, fpcr: nothing, x0 0x0
+el0 msr fpsr, x0: nothing, x0 0x0
+ldr q0, [x0] at 8: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+ldr q0, [x0] at 8: vector 200 esr 96000021 spsr 600003c5 elr +0 far 41000008 then 000003c5
+traps 20: 4024000000000000 408f400000000000, 10 10
+the handler: vector 200 esr 1fe00000 spsr 600003c5 elr +0 then 000003c5
+behind it: 12345678, true

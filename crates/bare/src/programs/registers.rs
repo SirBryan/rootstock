@@ -38,6 +38,7 @@ pub(crate) fn run() {
     debug();
     keys();
     identity();
+    remarks();
 }
 
 fn plain() {
@@ -127,6 +128,34 @@ fn keys() {
     keeps!("apdbkeyhi_el1", u64::MAX, "s3_0_c2_c2_3");
     keeps!("apgakeylo_el1", u64::MAX, "s3_0_c2_c3_0");
     keeps!("apgakeyhi_el1", u64::MAX, "s3_0_c2_c3_1");
+}
+
+/// Which bits keep a one and which a zero, for those registers whose bits depend on the machine.
+fn remarks() {
+    macro_rules! remark {
+        ($name:literal, $try:expr) => {{
+            let before = read!($name);
+            let try_bits: u64 = $try;
+            set!($name, before | try_bits);
+            let ones = read!($name);
+            set!($name, before & !try_bits);
+            let zeros = read!($name);
+            set!($name, before);
+            say!(
+                concat!("# ", $name, " of {:016x}: ones {:016x} zeros {:016x}"),
+                try_bits,
+                ones & try_bits,
+                zeros & try_bits
+            );
+        }};
+    }
+    // Without the bits that would change this program: the MMU, endianness at EL1, WXN, and the
+    // checks of alignment and stack.
+    remark!("sctlr_el1", !(1 | 1 << 1 | 1 << 3 | 1 << 19 | 1 << 25));
+    remark!("tcr_el1", u64::MAX);
+    remark!("cpacr_el1", u64::MAX);
+    remark!("spsr_el1", u64::MAX);
+    remark!("mdscr_el1", u64::MAX);
 }
 
 fn identity() {

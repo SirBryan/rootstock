@@ -54,6 +54,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "psci" 4
     "paging-16k" 1
     "paging-4k" 1
+    "floating" 1
 };
 
 /// The first line in which two answers differ.
