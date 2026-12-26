@@ -17,6 +17,11 @@ pub(crate) fn reach(at: u64) -> *mut u8 {
     (OWN.load(Relaxed) + at) as *mut u8
 }
 
+/// The guest-physical address of something in our own memory.
+pub(crate) fn physical(at: *const u8) -> u64 {
+    at as u64 - OWN.load(Relaxed)
+}
+
 /// The page tables changed: our own memory is at `own` now.
 pub(crate) fn moved(own: u64) {
     OWN.store(own, Relaxed);

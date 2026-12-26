@@ -114,6 +114,18 @@ pub(crate) unsafe fn store(at: *mut u8, bytes: usize, value: u64) {
     }
 }
 
+/// Copies bytes that may change meanwhile: each is what it is at some moment.
+///
+/// # Safety
+/// All of `from` can be read, all of `to` written, and they are apart. Nobody else uses `to`.
+pub(crate) unsafe fn copy(from: *const u8, to: *mut u8, bytes: usize) {
+    // SAFETY: the caller's. The direction flag is always clear.
+    unsafe {
+        asm!("rep movsb", inout("rcx") bytes => _, inout("rsi") from => _, inout("rdi") to => _,
+            options(nostack, preserves_flags))
+    };
+}
+
 /// Forgets what the TLB has for one address.
 pub(crate) fn invlpg(va: u64) {
     // SAFETY: the page tables say the same as before, and the CPU asks them again.

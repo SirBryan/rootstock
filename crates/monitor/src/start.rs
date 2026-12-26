@@ -8,9 +8,9 @@
     clippy::multiple_unsafe_ops_per_block,
     reason = "the image's own bounds and relocations are read as one table"
 )]
-use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
+use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END, STORE_MAX};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
-use crate::{code, guest, heap, host, layout, log, percpu, traps, vcpus, x86};
+use crate::{code, guest, heap, host, layout, log, percpu, store, traps, vcpus, x86};
 use abi::Boot;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -130,6 +130,13 @@ pub(crate) fn image() -> u64 {
     &raw const IMAGE as u64
 }
 
+/// The image's code and constants, which nothing writes and in which no address is.
+pub(crate) fn text() -> &'static [u8] {
+    let len = &raw const DATA_START as u64 - image();
+    // SAFETY: the linker put them there, and they are mapped read-only for good.
+    unsafe { core::slice::from_raw_parts(&raw const IMAGE, len as usize) }
+}
+
 /// The top-level table with nothing but the monitor's slot, by its physical address.
 pub(crate) fn bare() -> u64 {
     BARE.load(Relaxed)
@@ -217,6 +224,9 @@ fn check(b: &Boot) {
     {
         log::crash(format_args!("the firmware's memory is {more:x?}"));
     }
+    if !b.store.at.is_multiple_of(PAGE) || b.store.len > STORE_MAX {
+        log::crash(format_args!("the translation file is {:x?}", b.store));
+    }
     let (basic, more, extended) = (
         x86::cpuid(1, 0),
         x86::cpuid(7, 0),
@@ -288,6 +298,7 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
     vcpus::make(bare, l, b.cpus)?;
     code::make(bare, l, b.cache)?;
     guest::make(b, l, bare)?;
+    store::make(b, l, bare)?;
     BARE.store(bare, Relaxed);
     let slot = l.slot as u64 * 8;
     // SAFETY: both tables are ours, and the VMM's own is where CR3 says.

@@ -36,6 +36,9 @@ kernel's command line it is to say `guest: shell`, give the console to a shell, 
 `ROOTSTOCK_LINUX_STARTS=100 cargo xtask vm to_a_shell --no-capture` starts each kernel so often, types a command every
 time, and tells how long the answer took and what a start that failed had said. nextest ends a test after 2 minutes.
 
+With `Machine::store`, or `ROOTSTOCK_STORE=DIRECTORY` for the tests of a kernel, translated code is kept in a file, and
+the next start with it takes its code from there.
+
 `cargo run -p run-vm --example device-tree 1 256 "console=ttyAMA0" > tree.dtb` writes the device tree, with which the
 same kernel starts in QEMU's `virt` machine.
 

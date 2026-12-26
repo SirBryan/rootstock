@@ -5,6 +5,7 @@
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use a64::SysOp;
+use cache::store::Kept;
 use cache::{Cache, Moment};
 use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
@@ -24,13 +25,15 @@ use crate::lock::Once;
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
-use crate::{apic, code, counts, guest, log, percpu, start, way, x86};
+use crate::{apic, code, counts, guest, log, percpu, start, store, way, x86};
 
 /// What all vCPUs share.
 struct Machine {
     cache: Cache,
     plan: Plan,
     blocks: Blocks,
+    /// The translation file, where the VMM keeps one.
+    kept: Option<Kept<'static>>,
 }
 
 static MACHINE: Once<Machine> = Once::new();
@@ -59,6 +62,7 @@ pub(crate) fn make() {
     assert!(plan.map.x[31] == way::SP_HOME, "SP is not in r11");
     MACHINE.set(Machine {
         cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES),
+        kept: store::open(&plan),
         plan,
         blocks: Blocks::new(),
     });
@@ -79,6 +83,11 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     host.shadow.wake(&host.here);
     percpu::me().way.take_short(!host.is_alone());
     let mut runtime = Runtime::new(&machine.cache, code::get(), &machine.plan, number);
+    if let Some(kept) = &machine.kept
+        && !host.is_alone()
+    {
+        runtime = runtime.keeping(kept);
+    }
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
     let stopped = runtime.run(vcpu, host, translator);
@@ -413,6 +422,9 @@ impl Monitor {
     fn end(&mut self, call: abi::Call) -> ! {
         self.shadow.sleep(&self.here);
         cache().away(self.here.number);
+        if let Some(kept) = &MACHINE.get().kept {
+            store::finish(kept);
+        }
         x86::call_vmm(call);
         x86::halt()
     }

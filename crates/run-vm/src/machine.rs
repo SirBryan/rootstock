@@ -8,8 +8,11 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::c_ulong;
 use std::fmt::Write;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -22,8 +25,9 @@ const TABLES: u64 = 0x1000;
 const BOOT: u64 = 0x8000;
 const SHARED: u64 = 0xc000;
 const IMAGE: u64 = 2 * MIB;
-/// Where the ARM machine's first 4 GiB are.
+/// Where the ARM machine's first 4 GiB are, and the translation file.
 const LOW_BASE: u64 = 1 << 38;
+const STORE: u64 = LOW_BASE + (4 << 30);
 
 pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
@@ -44,6 +48,13 @@ pub struct Machine<'a> {
     pub load: Vec<(u64, Vec<u8>)>,
     pub arm_entry: u64,
     pub arm_x0: u64,
+    /// The translation file: made if it isn't there, and new batches go to its end.
+    pub store: Option<PathBuf>,
+    /// The translation file gets no larger than this. One that nearly is at the start is begun anew: it may hold
+    /// little but what other builds of the monitor have made.
+    pub store_limit: u64,
+    /// The CPU says that it has no instructions for SHA.
+    pub without_sha: bool,
     /// The machine is stopped after this long, however it is doing.
     pub limit: Duration,
     pub(crate) linux: Option<Linux>,
@@ -194,6 +205,19 @@ impl Memory {
         Ok(())
     }
 
+    fn copy(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+        let (at, len) = (usize::try_from(at).ok()?, usize::try_from(len).ok()?);
+        if at.checked_add(len)? > self.len {
+            return None;
+        }
+        let mut bytes = vec![0; len];
+        // SAFETY: `at` is inside the mapping.
+        let from = unsafe { self.host.add(at) };
+        // SAFETY: the range is inside the mapping, checked above, and `bytes` is not part of it.
+        unsafe { from.copy_to_nonoverlapping(NonNull::from(&mut *bytes).cast(), len) };
+        Some(bytes)
+    }
+
     fn shared(&self) -> &Shared {
         // SAFETY: the page is inside the low mapping, which is longer than this.
         let at = unsafe { self.host.add(SHARED as usize) };
@@ -241,6 +265,9 @@ struct Common<'a> {
     stop: AtomicBool,
     serial: Mutex<Serial>,
     text: Mutex<Text<'a>>,
+    /// The translation file and its length. None once writing it has failed, too.
+    store: Mutex<Option<(File, u64)>>,
+    store_limit: u64,
     end: Mutex<Option<End>>,
     ended: Condvar,
     parked: AtomicU32,
@@ -350,6 +377,25 @@ impl Common<'_> {
         }
     }
 
+    /// Appends the batch that the monitor has ready to the translation file.
+    fn save(&self) {
+        let shared = self.low.shared();
+        let (at, len) = (shared.save_at.load(SeqCst), shared.save_len.load(SeqCst));
+        let mut store = lock(&self.store);
+        let written = store.as_ref().and_then(|(file, end)| {
+            let end = end.next_multiple_of(PAGE);
+            if end + len > self.store_limit {
+                return None;
+            }
+            file.write_all_at(&self.low.copy(at, len)?, end).ok()?;
+            Some(end + len)
+        });
+        match (&mut *store, written) {
+            (Some((_, end)), Some(now)) => *end = now,
+            (store, _) => *store = None,
+        }
+    }
+
     /// Takes what is new in the log and shows the watcher each whole line.
     fn take_log(&self) {
         let shared = self.low.shared();
@@ -389,6 +435,9 @@ impl<'a> Machine<'a> {
             load: Vec::new(),
             arm_entry: 1 << 30,
             arm_x0: 0,
+            store: None,
+            store_limit: 1 << 30,
+            without_sha: false,
             limit: Duration::from_secs(10),
             linux: None,
             monitor,
@@ -464,7 +513,10 @@ impl<'a> Machine<'a> {
         };
         let tsc_hz = first.call("KVM_GET_TSC_KHZ", kvm::GET_TSC_KHZ, 0)? as u64 * 1000;
 
-        let (low, ram) = self.memory(tsc_hz)?;
+        let store = self.store.as_deref();
+        let store = store.map(|path| open(path, self.store_limit)).transpose()?;
+        let stored = store.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
+        let (low, ram) = self.memory(tsc_hz, store.is_some().then_some(stored))?;
         let firmware = Memory::new(self.firmware().len.max(PAGE))?;
         firmware.put(0, &self.firmware.1)?;
         let low_len = low.len as u64;
@@ -482,8 +534,16 @@ impl<'a> Machine<'a> {
             let Span { at, len } = self.firmware();
             regions.push(firmware.region(3, LOW_BASE + at, 0, len));
         }
+        let shown = Memory::new(stored.next_multiple_of(PAGE).max(PAGE))?;
+        if let Some((_, bytes)) = &store {
+            shown.put(0, bytes)?;
+            regions.push(MemoryRegion {
+                flags: kvm::MEM_READONLY,
+                ..shown.region(4, STORE, 0, shown.len as u64)
+            });
+        }
         for region in regions {
-            // SAFETY: `low`, `ram` and `firmware` live until after the last vCPU has left.
+            // SAFETY: `low`, `ram`, `firmware` and `shown` live until after the last vCPU has left.
             unsafe { vm.add_memory(region)? };
         }
 
@@ -493,6 +553,9 @@ impl<'a> Machine<'a> {
             let count = own.count as usize;
             for entry in &mut own.entries[..count] {
                 own_cpuid(entry, n, self.cpus);
+                if self.without_sha && (entry.function, entry.index) == (7, 0) {
+                    entry.ebx &= !(1 << 29);
+                }
             }
             vcpu.set_cpuid(&mut own)?;
             start_state(vcpu, n)?;
@@ -515,6 +578,8 @@ impl<'a> Machine<'a> {
             stop: AtomicBool::new(false),
             serial: Mutex::new(Serial::new()),
             text: Mutex::new(text),
+            store: Mutex::new(store.map(|(file, _)| (file, stored))),
+            store_limit: self.store_limit,
             end: Mutex::new(None),
             ended: Condvar::new(),
             parked: AtomicU32::new(0),
@@ -523,7 +588,7 @@ impl<'a> Machine<'a> {
         let how = run_all(&common, &vcpus, self.limit, self.look);
         let took = started.elapsed();
         common.take_log();
-        drop((ram, firmware));
+        drop((ram, firmware, shown));
         let text = common
             .text
             .into_inner()
@@ -549,7 +614,8 @@ impl<'a> Machine<'a> {
     }
 
     /// The monitor's memory and the ARM system's, filled for the start.
-    fn memory(&self, tsc_hz: u64) -> Result<(Memory, Memory), Error> {
+    /// `stored` is the length of the translation file, if there is one.
+    fn memory(&self, tsc_hz: u64, stored: Option<u64>) -> Result<(Memory, Memory), Error> {
         let at = |field: usize| self.monitor.get(field..field + 8)?.try_into().ok();
         let magic = at(8).map(u64::from_le_bytes);
         let (Some(abi::MAGIC), Some(size)) = (magic, at(24).map(u64::from_le_bytes)) else {
@@ -593,7 +659,7 @@ impl<'a> Machine<'a> {
             spis: 512,
             gicd: GICD,
             gicr: GICR,
-            store: Span::default(),
+            store: stored.map_or(Span::default(), |len| Span { at: STORE, len }),
             firmware: self.firmware(),
         };
         let low = Memory::new(end)?;
@@ -621,6 +687,21 @@ impl<'a> Machine<'a> {
         }
         Ok((low, ram))
     }
+}
+
+/// The translation file, open to add to it, and what it has.
+fn open(path: &Path, limit: u64) -> Result<(File, Vec<u8>), Error> {
+    let told = |error| Error::new(format!("{}: {error}", path.display()));
+    let mut options = File::options();
+    // It holds the ARM system's code, translated, so it is the user's alone.
+    options.read(true).write(true).create(true).mode(0o600);
+    let mut file = options.open(path).map_err(told)?;
+    if file.metadata().map_err(told)?.len() > limit / 8 * 7 {
+        file.set_len(0).map_err(told)?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(told)?;
+    Ok((file, bytes))
 }
 
 /// What this vCPU's CPUID says beyond KVM's own: its number, and the timer mode that KVM names
@@ -839,8 +920,9 @@ fn call(common: &Common, value: u32) {
             common.parked.fetch_sub(1, SeqCst);
             common.changed();
         }
-        // There is no translation file, and a batch that was not written counts too.
         v if v == Call::Save as u32 => {
+            common.save();
+            // A batch that was not written counts too.
             common.low.shared().saved.fetch_add(1, SeqCst);
         }
         v if v == Call::Off as u32 => common.end(End::Off),

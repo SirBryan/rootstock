@@ -30,6 +30,7 @@ can ask for the same between two of its own instructions: see [`counts.rs`](src/
 The [crate's documentation](src/main.rs) lists the modules. Start with `start.rs` (from the first instruction to every
 vCPU on its own page tables), `way.rs` (into translated code and out of it), `host.rs` (what the runtime asks for),
 `system.rs` (what an ARM kernel sees of its CPU, by [`el1`](../el1) and [`gic`](../gic)) and
-`tables.rs` (the x86 page tables that ARM code runs on, filled by [`mmu`](../mmu)).
+`tables.rs` (the x86 page tables that ARM code runs on, filled by [`mmu`](../mmu)). `store.rs` is the translation file,
+if the VMM keeps one.
 
 When the monitor finds its own state wrong it writes why to the log, tells the VMM, and stops the machine.

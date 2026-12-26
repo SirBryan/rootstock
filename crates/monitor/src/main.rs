@@ -10,12 +10,13 @@
 //!   sees of its CPU, by the crate `el1`: system registers, interrupts, timers.
 //! - `guest`: the ARM system's memory, as the monitor reaches it. `tables`: each vCPU's shadow page tables, by which
 //!   ARM code does. `blocks`: how large the mappings were that code came from.
+//! - `store`: the translation file, as the VMM shows and keeps it. `sha256`: what it knows pages by.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames` and `blocks` are tested there.
+//! `frames`, `blocks` and `sha256` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]
@@ -25,6 +26,8 @@ extern crate alloc;
 mod blocks;
 #[cfg(any(target_os = "none", test))]
 mod frames;
+#[cfg(any(target_os = "none", test))]
+mod sha256;
 
 #[cfg(target_os = "none")]
 mod apic;
@@ -52,6 +55,8 @@ mod percpu;
 mod selftest;
 #[cfg(target_os = "none")]
 mod start;
+#[cfg(target_os = "none")]
+mod store;
 #[cfg(target_os = "none")]
 mod system;
 #[cfg(target_os = "none")]

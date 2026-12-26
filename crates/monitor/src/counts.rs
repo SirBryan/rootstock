@@ -44,11 +44,14 @@ pub(crate) enum What {
     DataAbort,
     FloatFault,
     Interrupted,
-    /// Parts of any of the above: asleep; finding a page of ARM code; copying it; translating.
+    /// Parts of any of the above: asleep; finding a page of ARM code; copying it; translating; the
+    /// translation file, digests and reads.
     Asleep,
     CodePage,
     CopyCode,
     Translate,
+    Digest,
+    Stored,
 }
 
 #[cfg(not(feature = "counts"))]
@@ -161,6 +164,8 @@ mod on {
             What::CodePage => (22, 0),
             What::CopyCode => (23, 0),
             What::Translate => (24, 0),
+            What::Digest => (25, 0),
+            What::Stored => (26, 0),
         };
         kind << 16 | u64::from(detail)
     }
@@ -219,7 +224,9 @@ mod on {
             21 => "- asleep".into(),
             22 => "- finding a page of code".into(),
             23 => "- copying a page of code".into(),
-            _ => "- translating".into(),
+            24 => "- translating".into(),
+            25 => "- digests for the translation file".into(),
+            _ => "- reading the translation file".into(),
         }
     }
 

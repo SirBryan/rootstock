@@ -7,7 +7,8 @@ mod tests {
     use run_vm::{End, Linux, Machine, flat};
     use std::fmt::Write;
     use std::iter::repeat;
-    use std::path::PathBuf;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     /// Programs of which the monitor cannot do everything yet. Where each stops is told, and is no failure.
@@ -72,7 +73,13 @@ mod tests {
     }
 
     /// Where a program's run is not what the chip's was, as text.
-    fn run(monitor: &[u8], programs: &[u8], number: usize, program: &Program) -> Option<String> {
+    fn run(
+        monitor: &[u8],
+        programs: &[u8],
+        number: usize,
+        program: &Program,
+        set: impl FnOnce(&mut Machine<'_>),
+    ) -> Option<String> {
         let mut machine = Machine::new(monitor.to_vec());
         machine.cpus = program.cpus;
         machine.ram = Span {
@@ -83,6 +90,7 @@ mod tests {
         machine.arm_entry = LOAD;
         machine.arm_x0 = number as u64;
         machine.limit = Duration::from_secs(60);
+        set(&mut machine);
         let outcome = machine.run().unwrap();
         let mut text = String::new();
         let given = compared(&outcome.console);
@@ -102,6 +110,102 @@ mod tests {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Runs one of the ARM programs with a translation file and returns what is in the file then.
+    fn kept(monitor: &[u8], path: &Path, set: impl FnOnce(&mut Machine<'_>)) -> Vec<u8> {
+        let programs = file("ROOTSTOCK_BARE");
+        let (number, program) = (0..)
+            .zip(PROGRAMS)
+            .find(|(_, program)| program.name == "exceptions")
+            .unwrap();
+        let set = |machine: &mut Machine<'_>| {
+            machine.store = Some(path.to_path_buf());
+            set(machine);
+        };
+        assert_eq!(run(monitor, &programs, number, program, set), None);
+        std::fs::read(path).unwrap()
+    }
+
+    fn new_path(name: &str) -> PathBuf {
+        let name = format!("rootstock-{name}-{}", std::process::id());
+        std::env::temp_dir().join(name)
+    }
+
+    /// Translations are kept in a file, and any part of one is as good as a whole one.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_second_start_takes_its_code_from_the_translation_file() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let path = new_path("kept");
+        let start = || kept(&monitor, &path, |_| ());
+        let first = start();
+        assert!(first.len() > 10_000, "{} bytes", first.len());
+        // What has been translated again would be added.
+        let second = start();
+        assert_eq!(second[..first.len()], first);
+        let added = second.len() - first.len();
+        assert!(added < first.len() / 10, "{added} added to {}", first.len());
+        for part in 1..8 {
+            std::fs::write(&path, &first[..first.len() * part / 8]).unwrap();
+            start();
+        }
+        // A bit here and there turned over.
+        let mut damaged = first;
+        damaged.iter_mut().step_by(1009).for_each(|byte| *byte ^= 1);
+        std::fs::write(&path, damaged).unwrap();
+        start();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Code that another build made, or for a CPU with other instructions, is not taken, and is still there for
+    /// those.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_translation_file_serves_each_build_and_cpu_with_its_own_code_alone() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        // One byte of a message is another.
+        let message = b"MiB of heap left";
+        let at = monitor.windows(message.len()).position(|w| w == message);
+        let mut other = monitor.clone();
+        other[at.unwrap()] = b'm';
+        let path = new_path("others");
+        let first = kept(&monitor, &path, |_| ()).len();
+        let mut len = first;
+        let mut added = |monitor: &[u8], without_sha| {
+            let now = kept(monitor, &path, |machine| machine.without_sha = without_sha).len();
+            now - std::mem::replace(&mut len, now)
+        };
+        let [all, few] = [first * 9 / 10, first / 10];
+        assert!(added(&other, false) > all, "another build");
+        assert!(added(&monitor, true) > all, "another CPU");
+        assert!(added(&monitor, false) < few);
+        assert!(added(&other, false) < few);
+        assert!(added(&monitor, true) < few);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_translation_file_is_the_users_alone_and_stays_below_its_limit() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let path = new_path("limit");
+        let first = kept(&monitor, &path, |_| ());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Room for a page and no more, so nothing is added. The file is not near its limit yet.
+        let limit = first.len() as u64 * 5 / 4;
+        let start = |len: usize| {
+            std::fs::write(&path, vec![0; len]).unwrap();
+            kept(&monitor, &path, |machine| machine.store_limit = limit)
+        };
+        let len = first.len() / 2;
+        assert_eq!(start(len), vec![0; len], "there is no room for it");
+        // It is now: at the next start it is empty, and all is kept again.
+        let anew = start(first.len() * 5 / 4);
+        assert_eq!(anew[..8], first[..8], "what every such file begins with");
+        assert!(anew.len() as u64 <= limit);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn bare_programs_see_what_they_see_on_a_real_chip() {
@@ -111,7 +215,7 @@ mod tests {
         for (number, program) in PROGRAMS.iter().enumerate() {
             let name = program.name;
             match (
-                run(&monitor, &programs, number, program),
+                run(&monitor, &programs, number, program, |_| ()),
                 NOT_YET.contains(&name),
             ) {
                 (None, false) => (),
@@ -280,7 +384,8 @@ mod tests {
         kernels.iter().flat_map(with).collect()
     }
 
-    /// A machine that starts `kernel`.
+    /// A machine that starts `kernel`. `ROOTSTOCK_STORE` names a directory for the translation files, one for each
+    /// kernel; without it there is none.
     fn start(
         monitor: &[u8],
         (kernel, cpus): &(PathBuf, u32),
@@ -290,12 +395,22 @@ mod tests {
         let mut machine = Machine::new(monitor.to_vec());
         machine.cpus = *cpus;
         machine.limit = Duration::from_secs(100);
+        machine.store = std::env::var_os("ROOTSTOCK_STORE").map(|directory| {
+            let name = kernel.file_name().unwrap();
+            Path::new(&directory).join(name).with_extension("store")
+        });
         let linux = Linux {
             kernel: std::fs::read(kernel).unwrap(),
             initramfs: initramfs.to_vec(),
             command_line: format!("console=ttyAMA0 earlycon panic=-1{more}"),
         };
         machine.boot(linux)
+    }
+
+    /// What a monitor with its feature `counts` tells.
+    fn show_counts(log: &str) {
+        let counts = log.lines().filter(|line| line.contains("counts: "));
+        counts.for_each(|line| println!("{line}"));
     }
 
     /// Waits for the line that the first programs of the initramfs end with.
@@ -317,9 +432,7 @@ mod tests {
                 outcome.end,
                 outcome.took
             );
-            // What a monitor with its feature `counts` tells.
-            let counts = outcome.log.lines().filter(|line| line.contains("counts: "));
-            counts.for_each(|line| println!("{line}"));
+            show_counts(&outcome.log);
             if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
                 println!("{}\n{}", outcome.log, outcome.cpus);
                 failed.push(guest);
@@ -361,6 +474,7 @@ mod tests {
                             "{name}, start {n}: a shell after {asked:.2?}, its answer after {time:.2?}"
                         );
                         times.push(time);
+                        show_counts(&outcome.log);
                     }
                     _ => {
                         failed += 1;

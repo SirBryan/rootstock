@@ -27,6 +27,8 @@ const SIGNAL_MSI: c_ulong = 0x4020_aea5;
 pub(crate) const CAP_TSC_DEADLINE_TIMER: c_ulong = 72;
 pub(crate) const CAP_SPLIT_IRQCHIP: u32 = 121;
 
+pub(crate) const MEM_READONLY: u32 = 1 << 1;
+
 pub(crate) const EXIT_IO: u32 = 2;
 pub(crate) const EXIT_MMIO: u32 = 6;
 pub(crate) const EXIT_INTR: u32 = 10;

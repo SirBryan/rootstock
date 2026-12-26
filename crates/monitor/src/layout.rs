@@ -11,6 +11,7 @@
 //! | 352 GiB | Ring 0's window: the same |
 //! | 384 GiB | EL0's stubs, translated code and lookup tables ([`code`](crate::code)) |
 //! | 416 GiB | EL1's |
+//! | 448 GiB | The translation file, as it was at the start ([`store`](crate::store)) |
 //!
 //! Each begins at a random distance from its place, and so does the slot, among those that Linux
 //! and macOS leave empty: Linux uses the high half's first slots for a map of memory and those from
@@ -28,6 +29,8 @@ const FIRST: u64 = 288;
 const SLOTS: u64 = 64;
 /// The ARM system's memory ends below this ARM-physical address.
 pub(crate) const RAM_END: u64 = 192 * GIB;
+/// The translation file is no longer than this.
+pub(crate) const STORE_MAX: u64 = 32 * GIB;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
@@ -41,6 +44,7 @@ pub(crate) struct Layout {
     pub(crate) windows: [u64; 2],
     /// Where EL0's and EL1's translated code runs.
     pub(crate) code: [u64; 2],
+    pub(crate) store: u64,
 }
 
 impl Layout {
@@ -57,6 +61,7 @@ impl Layout {
             percpu: start + 288 * GIB + page(),
             windows: [320, 352].map(|at| start + at * GIB + page()),
             code: [384, 416].map(|at| start + at * GIB + large()),
+            store: start + 448 * GIB + large(),
         }
     }
 
