@@ -467,20 +467,23 @@ Each vCPU has x86 tables of its own, a set for each address space (`Key`: the AS
   set may hold them, and only the set in use is looked at when one goes.
 - A process switch loads CR3; where the CPU has PCID it keeps entries, and the design needs none.
 - What a set misses of the `TLBI`s while it is not in use it reads from their log when it is used again. If the log has moved on too far, it starts empty.
+- **A `TLBI` for one vCPU** drops what ARM's tables no longer say, and leaves the rest: an ARM CPU may walk them again right behind it. The set in use is compared at once, the others when they are used
+  again. macOS does one over the whole shared region at most switches between programs, and as a rule nothing has changed.
 
 ```rust
 pub trait Tables { fn read(&self, pa: u64) -> Option<u64>; }                     // ARM page-table words
 pub fn walk<T: Tables>(t: &T, r: &Regime, va: u64, user: bool) -> Result<Leaf, Fault>;    // `Leaf::check` says whether an access is allowed
+impl Walker<'_, T> { pub fn walk(&mut self, va: u64, user: bool) -> Result<Leaf, Fault>; }    // the same for many addresses in order, with one read each
 pub trait Hardware: Tables { /* words that all vCPUs see, a full barrier, this vCPU's TLB and CR3, an interrupt for another vCPU */ }
 impl Shadow {                                                                    // one vCPU's tables, for that vCPU alone
-    pub fn enter(&mut self, h: &H, key: Key) -> Result<(), Failed>;              // use the tables of an address space
+    pub fn enter(&mut self, h: &H, r: &Regime, key: Key) -> Result<(), Failed>;  // use the tables of an address space
     pub fn fill(&mut self, h: &H, r: &Regime, va: u64, a: Access, user: bool, pan: bool) -> Result<Filled, Failed>;    // after a fault: mapped, to be done by hand, or ARM's fault
     pub fn by_hand<T>(&mut self, h: &H, access: impl FnOnce(&H) -> T) -> T;      // an access by a walk of its own, which a `dsb` waits for
     pub fn low_end(&self) -> u64;                                                // for `Private.low_end`
     pub fn close(&mut self, h: &H);                                              // units do `LDTR` and `STTR` here from now on
     pub fn invalidate(&mut self, h: &H, op: Op);                                 // a TLBI for all vCPUs, finished by
     pub fn finish(&mut self, h: &H);                                             // the `dsb`; `unfinished` says whether one has something to wait for
-    pub fn invalidate_here(&mut self, h: &H, op: Op);                            // a TLBI for this vCPU, done at once
+    pub fn invalidate_here(&mut self, h: &H, r: &Regime, op: Op);                // a TLBI for this vCPU, done at once
     pub fn drop_all(&mut self, h: &H);                                           // TCR, MAIR or SCTLR changed
     pub fn answer(&mut self, h: &H);                                             // what another vCPU's request asks for; right at any other time too
     pub fn sleep(&mut self, h: &H); pub fn wake(&mut self, h: &H);               // in between nobody waits for this vCPU
