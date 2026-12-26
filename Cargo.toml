@@ -14,8 +14,9 @@ repository = "https://github.com/steelbrain/rootstock"
 # Every external dependency is declared here once, with a comment saying what it is for. A crate
 # takes it with `workspace = true`.
 [workspace.dependencies]
-abi = { path = "crates/abi" }
+a64 = { path = "crates/a64" }
 a64-tests = { path = "crates/a64-tests" }
+abi = { path = "crates/abi" }
 cache = { path = "crates/cache" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
@@ -56,6 +57,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Its tests go through millions of instruction words.
+[profile.dev.package.a64]
+opt-level = 2
 
 # The optimized build for everyday work and profiling: quick to rebuild.
 [profile.release]

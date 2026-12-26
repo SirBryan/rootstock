@@ -18,3 +18,7 @@ It needs [rustup](https://rustup.rs), which installs the toolchain `rust-toolcha
 ## License
 
 GPL-2.0-or-later OR LGPL-3.0-or-later, at your choice: see [LICENSE](LICENSE).
+
+`spec/a64.tsv` and `crates/a64/src/names.rs` are made from Arm's machine-readable architecture, which
+is BSD-3-Clause. Its notice, [spec/LICENSE-ARM](spec/LICENSE-ARM), goes with every copy, compiled
+ones included.
