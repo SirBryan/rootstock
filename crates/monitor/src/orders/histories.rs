@@ -10,7 +10,7 @@ use std::vec::Vec;
 use super::guest::{All, Do, History, KERNEL_FRAME, run};
 use super::tlb::{Drop, PAGE, PAGES, PART, PARTS, Program, page, table};
 use super::turns::{Choice, Ran, every};
-use Do::{Await, Call, Code, Dsb, Loop, Run, Start, Tell, Tlbi, Write};
+use Do::{Await, Bl, Call, Code, Dsb, Loop, Ret, Run, Start, Tell, Tlbi, Write};
 
 const GLOBAL: bool = true;
 
@@ -782,6 +782,60 @@ fn code_that_changed_while_it_was_asleep_is_not_run_by_the_next_program() {
     });
 }
 
+/// The caller's code is another when the function returns, or its page is, or its program ended: by another vCPU, or by
+/// its own system call.
+#[test]
+fn a_return_goes_to_no_code_that_was_dropped_since_the_call() {
+    let changes = [
+        [
+            Code(frame(0)),
+            Dsb,
+            Tlbi(Drop::Code(frame(0)), EVERYWHERE),
+            Dsb,
+        ],
+        [
+            Write(last(0), page(frame(9), GLOBAL)),
+            Dsb,
+            all_at(0, EVERYWHERE),
+            Dsb,
+        ],
+    ];
+    // Others then get the memory of what was dropped.
+    let others = [Run(PART), Run(PART + PAGE), Run(2 * PAGE), Run(3 * PAGE)];
+    for change in changes {
+        let own = [&[Run(0), Bl(PAGE)], &change[..], &others, &[Ret(0)]].concat();
+        let its = [&[Await(1)], &change[..], &others].concat();
+        let waits = vec![Run(0), Bl(PAGE), Tell, Run(PAGE), Loop(PAGE), Ret(0)];
+        for (first, second) in [(waits, its), (own, vec![Run(0), Run(PAGE)])] {
+            for units in [4, 32] {
+                hold(&History {
+                    words: tables(&[&[Some(0), Some(1)]], GLOBAL),
+                    cpus: vec![(A, first.clone()), (A, second.clone())],
+                    room: (units, 4),
+                });
+            }
+        }
+    }
+}
+
+/// The caller's program changes its address space, and another one takes over its units, at another address.
+#[test]
+fn a_return_goes_to_no_code_that_another_program_took_over() {
+    let drop = [Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
+    let runs = [Run(PART), Run(PART + PAGE), Run(PART), Run(PART + PAGE)];
+    hold(&History {
+        words: frames_in_common(),
+        cpus: vec![
+            (
+                A,
+                vec![Run(0), Bl(PAGE), Tell, Run(PAGE), Loop(PAGE), Ret(0)],
+            ),
+            (B, [&[Await(1)], &drop[..], &runs, &runs].concat()),
+        ],
+        room: (32, 4),
+    });
+}
+
 #[test]
 fn el1_goes_on_with_its_own_programs_code() {
     hold(&History {
@@ -913,7 +967,7 @@ fn random(number: u64) -> History {
         let mut list = Vec::new();
         for _ in 0..3 + random.below(6) {
             let va = random.below(PARTS) * PART + random.below(2) * PAGE;
-            match random.below(12) {
+            match random.below(14) {
                 0..5 => list.push(Run(va)),
                 5 => {
                     let by = [PAGE, PART][random.below(2) as usize];
@@ -921,7 +975,9 @@ fn random(number: u64) -> History {
                 }
                 6 => list.push(Loop(va)),
                 7 => list.push(Call(va)),
-                8 | 9 => list.push(Do::Program(PROGRAMS[random.below(4) as usize])),
+                8 => list.extend([Run(va), Bl(va ^ PAGE)]),
+                9 => list.push(Ret(va)),
+                10 | 11 => list.push(Do::Program(PROGRAMS[random.below(4) as usize])),
                 _ => kernel_step(random, global, &mut list),
             }
         }

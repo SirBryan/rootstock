@@ -32,6 +32,10 @@ pub(crate) enum Do {
     Run(u64),
     /// The same again and again, until all others are done, or do the same.
     Loop(u64),
+    /// EL0 calls a function there. It comes back to the caller's own address, as a unit is one instruction.
+    Bl(u64),
+    /// EL0 returns to there, by the return stack if that is what the last pair on it says.
+    Ret(u64),
     /// EL1 does, for once.
     Call(u64),
     /// Goes to another program.
@@ -88,6 +92,10 @@ const ITS_PC: u32 = 24;
 /// A jump that is not linked goes to its stub, which is so near to the unit's start. No other unit is.
 const STUBS: u64 = 52;
 
+/// `rsp` of an empty return stack, and the bytes of a pair.
+const EMPTY: u64 = 1 << 16;
+const PAIR: u64 = 16;
+
 struct Guest {
     cpus: Mutex<Cpus>,
     each: Vec<Each>,
@@ -141,6 +149,8 @@ struct Own<'a> {
     list: VecDeque<Do>,
     /// Where an ERET goes.
     to: u64,
+    /// EL0's return stack from its end down: ARM addresses, each with the host's.
+    returns: Vec<(u64, u64)>,
 }
 
 struct Waits<'a> {
@@ -238,12 +248,44 @@ impl<'a> Own<'a> {
     /// Goes to the other level by itself, as `way` does, if its lookup table is current.
     fn goes_by_itself(&self, vcpu: &mut Vcpu, frame: &mut Frame, to: Ctx) -> bool {
         let to = to.with(vcpu.cpu.float_ctx());
+        let from = usize::from(vcpu.private.ctx.has(Ctx::EL1));
         let ready = vcpu.private.ready[usize::from(to.has(Ctx::EL1))];
         if ready.returns == 0 || ready.ctx != to {
             return false;
         }
         vcpu.private.ctx = to;
-        frame.gpr[usize::from(RETURNS)] = ready.returns;
+        let returns = &mut frame.gpr[usize::from(RETURNS)];
+        vcpu.private.ready[from].returns = core::mem::replace(returns, ready.returns);
+        true
+    }
+
+    /// A call puts the way back to the unit at `frame.rip` on the return stack.
+    fn push(&mut self, frame: &mut Frame, pc: u64) {
+        let returns = &mut frame.gpr[usize::from(RETURNS)];
+        self.returns.truncate(((EMPTY - *returns) / PAIR) as usize);
+        self.returns.push((pc, frame.rip));
+        *returns -= PAIR;
+    }
+
+    /// A return to `to` goes where the last pair says, if that is of this address. It passes no gate.
+    fn pop(&self, frame: &mut Frame, to: u64) -> bool {
+        let returns = &mut frame.gpr[usize::from(RETURNS)];
+        let last = ((EMPTY - *returns) / PAIR).checked_sub(1);
+        let Some(&(_, host)) = last
+            .and_then(|last| self.returns.get(last as usize))
+            .filter(|pair| pair.0 == to)
+        else {
+            return false;
+        };
+        step();
+        assert_eq!(
+            self.check(host).0,
+            to,
+            "vCPU {} returns to other code",
+            self.number
+        );
+        *returns += PAIR;
+        frame.rip = host;
         true
     }
 
@@ -350,6 +392,17 @@ impl<'a> Own<'a> {
                     continue;
                 }
                 Some(Do::Loop(to)) => to,
+                Some(Do::Bl(to)) if !el1 => {
+                    self.push(frame, pc);
+                    to
+                }
+                Some(Do::Ret(to)) if !el1 => {
+                    if self.pop(frame, to) {
+                        self.list.pop_front();
+                        continue;
+                    }
+                    to
+                }
                 _ if !el1 => {
                     if self.goes_by_itself(vcpu, frame, Ctx::EL1)
                         && let Some(to) = self.look_up(vcpu, KERNEL, false)
@@ -390,7 +443,7 @@ impl<'a> Own<'a> {
                     self.guest.told.fetch_add(1, SeqCst);
                     continue;
                 }
-                Some(Do::Call(to)) => to,
+                Some(Do::Bl(to) | Do::Ret(to) | Do::Call(to)) => to,
                 Some(Do::Program(_)) => return asks(frame, Stub::SysWrite),
                 Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
                 Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
@@ -446,7 +499,7 @@ impl Host for Own<'_> {
     }
 
     fn empty_returns(&self, _: bool) -> u64 {
-        16
+        EMPTY
     }
 
     fn space(&mut self, vcpu: &Vcpu) -> SpaceId {
@@ -748,6 +801,7 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
                 codes: Codes::new(number, parts),
                 list: cpu.1.iter().copied().collect(),
                 to: 0,
+                returns: Vec::new(),
             };
             vcpu.private.ctx = Ctx::EL1;
             vcpu.cpu.pc = KERNEL;
