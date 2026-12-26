@@ -469,6 +469,34 @@ fn only_a_units_own_code_has_rows() {
 }
 
 #[test]
+fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
+    let b = bench();
+    let mut unit = piece(6, 0);
+    let homes = [unit::Home::Reg(3); 32];
+    unit.maps = vec![unit::RegisterMap { x: homes, v: homes }];
+    unit.side[1].map = MapId(1);
+    let mut words = WORDS;
+    words[7] = 0xd503_201f;
+    let key = key(1, A, 5);
+    b.cache
+        .place(key, b.cache.now(), &words, &unit, &b.at)
+        .unwrap();
+    let host = b.cache.find(&key, 6).unwrap().host;
+    let first = b.cache.origin(host + 2).unwrap();
+    assert_eq!(
+        (first.start, first.pc, first.instruction),
+        (host, A + 24, 7)
+    );
+    assert_eq!((first.key, first.map), (key, None));
+    let second = b.cache.origin(host + 3).unwrap();
+    assert_eq!(
+        (second.start, second.pc, second.instruction),
+        (host + 3, A + 28, words[7])
+    );
+    assert_eq!(second.map.as_ref(), unit.maps.first());
+}
+
+#[test]
 fn a_space_that_ends_gives_its_tables_back() {
     let b = bench();
     // Room for 16 tables of 256 bytes.

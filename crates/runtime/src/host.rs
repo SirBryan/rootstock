@@ -104,9 +104,9 @@ pub trait Host {
     /// the CPU's registers in `frame`. `rbp` is already the vCPU's address plus [`state::BIAS`].
     fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;
 
-    /// What `rsp` is when the return stack of the current level is empty: it points at a pair whose
-    /// ARM address no instruction has.
-    fn empty_returns(&self, vcpu: &Vcpu) -> u64;
+    /// What `rsp` is when the return stack of EL0, or of EL1, is empty: it points at a pair whose ARM
+    /// address no instruction has.
+    fn empty_returns(&self, el1: bool) -> u64;
 
     /// The address space the vCPU is in.
     fn space(&self, vcpu: &Vcpu) -> SpaceId;
@@ -120,6 +120,7 @@ pub trait Host {
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<CodePage, Fault>;
 
+    /// [`Next::Resume`] goes on after the instruction; after [`Exception::Fetch`] it tries again.
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next;
 
     /// A load or store that the CPU refused. [`Next::Resume`] once it would work.
@@ -132,6 +133,9 @@ pub trait Host {
     fn sys_write(&mut self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<Next>;
 
     /// `TLBI`, `IC`, `DC` or `AT`, by its word, with the value of its register.
+    ///
+    /// Here and in every call below but `read` and `write`, the vCPU is out of translated code and uses
+    /// nothing of the cache, so the host may call [`cache::Cache::quiet`] for it and wait for others.
     fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next;
 
     /// `DSB` or `ISB`, by its word: what was queued is finished on return.

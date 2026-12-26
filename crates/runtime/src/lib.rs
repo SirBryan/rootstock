@@ -4,7 +4,420 @@
 extern crate alloc;
 
 mod host;
+mod registers;
+#[cfg(test)]
+mod tests;
+
+use alloc::boxed::Box;
+
+use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
+use state::{Plan, Vcpu, host::RETURNS};
+use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
 
 pub use host::{
     CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, SysReg, Translate,
 };
+
+/// Why a vCPU does not go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// The host said so ([`Next::Leave`]).
+    Left,
+    /// The code areas do not hold even one unit, or the tables' not one table.
+    NoRoom,
+    /// The translator made a unit that cannot be placed, or that has no entry where it was asked to.
+    Unit(Option<PlaceError>),
+    /// Translated code left at a host address that is in no unit.
+    Lost(u64),
+}
+
+/// One vCPU's way through translated code.
+pub struct Runtime<'a> {
+    cache: &'a Cache,
+    addresses: &'a dyn Addresses,
+    plan: &'a Plan,
+    /// The vCPU's number.
+    number: usize,
+    frame: Box<Frame>,
+    words: Box<[u32; PAGE_WORDS]>,
+    unit: Unit,
+    /// `rsp` in EL0 and EL1, while the return stacks hold something.
+    returns: [Option<u64>; 2],
+    /// The moment of the last `quiet`, and what was current then.
+    seen: Option<(Moment, SpaceId)>,
+    table: Option<(Ctx, Table)>,
+    /// An interruption came at a place where it could not be taken.
+    interrupted: bool,
+}
+
+/// Where translated code left for.
+enum Way {
+    /// An ARM address, through this exit if it is one that can be linked.
+    To(u64, Option<ExitId>),
+    Stop(Stopped),
+}
+
+impl<'a> Runtime<'a> {
+    #[must_use]
+    pub fn new(
+        cache: &'a Cache,
+        addresses: &'a dyn Addresses,
+        plan: &'a Plan,
+        number: usize,
+    ) -> Runtime<'a> {
+        Runtime {
+            cache,
+            addresses,
+            plan,
+            number,
+            frame: Box::new(Frame::RESET),
+            words: Box::new([0; PAGE_WORDS]),
+            unit: Unit::default(),
+            returns: [None; 2],
+            seen: None,
+            table: None,
+            interrupted: false,
+        }
+    }
+
+    /// Runs from `vcpu.cpu.pc` until the host lets the vCPU leave. All ARM registers are in `vcpu`
+    /// before and after.
+    pub fn run(
+        &mut self,
+        vcpu: &mut Vcpu,
+        host: &mut impl Host,
+        translator: &mut impl Translate,
+    ) -> Stopped {
+        let mut way = Way::To(vcpu.cpu.pc, None);
+        let stopped = loop {
+            way = match way {
+                Way::To(pc, exit) => {
+                    vcpu.cpu.pc = pc;
+                    if self.interrupted {
+                        self.interrupted = false;
+                        after(host.interrupted(vcpu), pc)
+                    } else {
+                        self.go(vcpu, host, translator, exit)
+                    }
+                }
+                Way::Stop(stopped) => break stopped,
+            };
+        };
+        self.returns = [None; 2];
+        self.seen = None;
+        self.table = None;
+        self.cache.away(self.number);
+        stopped
+    }
+
+    /// Runs from `pc` until translated code goes to an address it does not know the code of.
+    fn go(
+        &mut self,
+        vcpu: &mut Vcpu,
+        host: &mut impl Host,
+        translator: &mut impl Translate,
+        mut exit: Option<ExitId>,
+    ) -> Way {
+        let pc = vcpu.cpu.pc;
+        if !pc.is_multiple_of(4) {
+            return after(host.exception(vcpu, Exception::Misaligned), pc);
+        }
+        // An exit's number means nothing after a `quiet`.
+        if self.settle(host.space(vcpu)) {
+            exit = None;
+        }
+        let found = match self.code(vcpu, host, translator, &mut exit) {
+            Ok(Ok(found)) => found,
+            Ok(Err(fault)) => {
+                return after(host.exception(vcpu, Exception::Fetch(fault)), pc);
+            }
+            Err(stopped) => return Way::Stop(stopped),
+        };
+        let ctx = vcpu.private.ctx;
+        let Some(table) = self.table(host.space(vcpu), ctx) else {
+            return Way::Stop(Stopped::NoRoom);
+        };
+        match exit {
+            Some(exit) => drop(self.cache.link(exit, found)),
+            None => drop(self.cache.enter(table, found)),
+        }
+        let el1 = ctx.has(Ctx::EL1);
+        if el1 {
+            (vcpu.private.lookup, vcpu.private.lookup_mask) = (table.at, table.mask);
+        } else {
+            (vcpu.shown.lookup, vcpu.shown.lookup_mask) = (table.at, table.mask);
+        }
+        registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, found.host);
+        let returns = self.returns[usize::from(el1)].unwrap_or_else(|| host.empty_returns(el1));
+        self.frame.gpr[usize::from(RETURNS)] = returns;
+        let way = self.inside(vcpu, host, translator);
+        self.returns[usize::from(el1)] = Some(self.frame.gpr[usize::from(RETURNS)]);
+        way
+    }
+
+    /// Lets go of everything dropped, if anything was since the last time or the space changed. True
+    /// if so: nothing taken from the cache before means anything now.
+    fn settle(&mut self, space: SpaceId) -> bool {
+        let now = (self.cache.now(), space);
+        if self.seen == Some(now) {
+            return false;
+        }
+        self.returns = [None; 2];
+        self.table = None;
+        self.cache.quiet(self.number);
+        self.seen = Some(now);
+        true
+    }
+
+    /// The current lookup table.
+    fn table(&mut self, space: SpaceId, ctx: Ctx) -> Option<Table> {
+        if let Some((its_ctx, table)) = self.table
+            && its_ctx == ctx
+        {
+            return Some(table);
+        }
+        let table = self.cache.table(space, ctx)?;
+        self.table = Some((ctx, table));
+        Some(table)
+    }
+
+    /// Finds the code of `vcpu.cpu.pc`, or has it made. `exit` is forgotten if that took a `quiet`.
+    fn code(
+        &mut self,
+        vcpu: &Vcpu,
+        host: &mut impl Host,
+        translator: &mut impl Translate,
+        exit: &mut Option<ExitId>,
+    ) -> Result<Result<Found, Fault>, Stopped> {
+        let mut emptied = false;
+        loop {
+            let since = self.cache.now();
+            let page = match host.code_page(vcpu, vcpu.cpu.pc, &mut self.words) {
+                Ok(page) => page,
+                Err(fault) => return Ok(Err(fault)),
+            };
+            let words = &self.words[..page.words];
+            let offset = vcpu.cpu.pc % (page.words as u64 * 4);
+            let (va_page, word) = (vcpu.cpu.pc - offset, (offset / 4) as u32);
+            let (frame, space) = (page.frame, page.space);
+            let key = Key {
+                frame,
+                va_page,
+                ctx: vcpu.private.ctx,
+                space,
+            };
+            if let Some(found) = self.cache.find(&key, word) {
+                return Ok(Ok(found));
+            }
+            clear(&mut self.unit);
+            let made = translator.translate(words, va_page, word, key.ctx, &mut self.unit);
+            let placed = if made {
+                self.cache
+                    .place(key, since, words, &self.unit, self.addresses)
+            } else {
+                Err(PlaceError::Full)
+            };
+            match placed {
+                Ok(_) => {
+                    return self
+                        .cache
+                        .find(&key, word)
+                        .map(Ok)
+                        .ok_or(Stopped::Unit(None));
+                }
+                Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Full) if !emptied => {
+                    emptied = true;
+                    *exit = None;
+                    self.empty(host.space(vcpu));
+                }
+                Err(PlaceError::Full) => return Err(Stopped::NoRoom),
+                Err(error) => return Err(Stopped::Unit(Some(error))),
+            }
+        }
+    }
+
+    /// Drops every unit, and waits until their memory can be used again.
+    fn empty(&mut self, space: SpaceId) {
+        let moment = self.cache.drop_mapping(None, 0..=u64::MAX);
+        self.settle(space);
+        while !self.cache.passed(moment) {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Enters the frame, and does what units ask for as long as they go on where they were.
+    fn inside(
+        &mut self,
+        vcpu: &mut Vcpu,
+        host: &mut impl Host,
+        translator: &mut impl Translate,
+    ) -> Way {
+        loop {
+            if self.interrupted {
+                self.frame.eflags |= Frame::TRAP;
+            }
+            let left = host.enter(vcpu, &mut self.frame);
+            self.frame.eflags &= !Frame::TRAP;
+            let rip = self.frame.rip;
+            let way = match left {
+                Left::Stub(Stub::Lookup) => {
+                    self.store(vcpu, None, FlagsAt::Saved);
+                    Some(Way::To(self.frame.gpr[0], None))
+                }
+                Left::Stub(Stub::Link) => {
+                    self.store(vcpu, None, FlagsAt::Saved);
+                    let exit = ExitId(self.frame.gpr[0] as u32);
+                    let Some(pc) = self.cache.target(exit) else {
+                        return Way::Stop(Stopped::Lost(rip));
+                    };
+                    Some(Way::To(pc, Some(exit)))
+                }
+                Left::Stub(stub) => {
+                    // The call is in the instruction's row; what follows it may not be.
+                    let Some(origin) = self.cache.origin(rip.wrapping_sub(1)) else {
+                        return Way::Stop(Stopped::Lost(rip));
+                    };
+                    self.take(vcpu, &origin);
+                    self.stub(vcpu, host, translator, stub, &origin)
+                }
+                Left::Fault { va, write } => {
+                    let Some(origin) = self.cache.origin(rip) else {
+                        return Way::Stop(Stopped::Lost(rip));
+                    };
+                    self.take(vcpu, &origin);
+                    onwards(host.data_fault(vcpu, va, write))
+                }
+                Left::Interrupted => match self.cache.origin(rip) {
+                    // Rule 2: nothing of the instruction has been done that cannot be done again.
+                    Some(origin)
+                        if rip == origin.start || rip - origin.start < origin.row.commit.into() =>
+                    {
+                        self.interrupted = false;
+                        self.take(vcpu, &origin);
+                        Some(after(host.interrupted(vcpu), origin.pc))
+                    }
+                    // Inside an instruction, or in the stub of an exit: go on step by step.
+                    _ => {
+                        self.interrupted = true;
+                        None
+                    }
+                },
+            };
+            if let Some(way) = way {
+                return way;
+            }
+        }
+    }
+
+    /// Does what a stub is for. `None`: go on behind the call.
+    fn stub(
+        &mut self,
+        vcpu: &mut Vcpu,
+        host: &mut impl Host,
+        translator: &mut impl Translate,
+        stub: Stub,
+        origin: &Origin,
+    ) -> Option<Way> {
+        let word = origin.instruction;
+        let immediate = (word >> 5) as u16;
+        let value = self.frame.gpr[0];
+        let raise = |vcpu: &mut Vcpu, host: &mut dyn Host, exception| {
+            Some(after(
+                host.exception(vcpu, exception),
+                origin.pc.wrapping_add(4),
+            ))
+        };
+        let next = match stub {
+            Stub::Svc => return raise(vcpu, host, Exception::Svc(immediate)),
+            Stub::Hvc => return raise(vcpu, host, Exception::Hvc(immediate)),
+            Stub::Brk => return raise(vcpu, host, Exception::Brk(immediate)),
+            Stub::Undefined => return raise(vcpu, host, Exception::Undefined(word)),
+            Stub::Eret => return raise(vcpu, host, Exception::Eret),
+            Stub::SysRead => {
+                return match host.sys_read(vcpu, SysReg(immediate)) {
+                    Some(value) => {
+                        self.frame.gpr[0] = value;
+                        None
+                    }
+                    None => raise(vcpu, host, Exception::Undefined(word)),
+                };
+            }
+            Stub::SysWrite => {
+                return match host.sys_write(vcpu, SysReg(immediate), value) {
+                    Some(next) => onwards(next),
+                    None => raise(vcpu, host, Exception::Undefined(word)),
+                };
+            }
+            Stub::Op(number) => {
+                translator.operate(number, &mut vcpu.cpu, word);
+                self.load(vcpu, origin.map.as_ref());
+                return None;
+            }
+            Stub::Mem(number) => {
+                return loop {
+                    match translator.access(number, vcpu, word, host) {
+                        Ok(()) => {
+                            self.load(vcpu, origin.map.as_ref());
+                            break None;
+                        }
+                        Err((va, write)) => {
+                            if let Some(way) = onwards(host.data_fault(vcpu, va, write)) {
+                                break Some(way);
+                            }
+                        }
+                    }
+                };
+            }
+            Stub::Tlbi | Stub::Ic | Stub::Dc | Stub::At => host.maintain(vcpu, word, value),
+            Stub::DsbIsh | Stub::Isb => host.synchronize(vcpu, word),
+            Stub::Wfi | Stub::Wfe | Stub::Sev | Stub::Yield => host.wait(vcpu, word),
+            Stub::Lookup | Stub::Link => return Some(Way::Stop(Stopped::Lost(self.frame.rip))),
+        };
+        // These may have dropped the unit, and waited for this vCPU to let go of it.
+        Some(after(next, origin.pc.wrapping_add(4)))
+    }
+
+    /// The ARM CPU's state at the start of the instruction `origin`.
+    fn take(&mut self, vcpu: &mut Vcpu, origin: &Origin) {
+        self.store(vcpu, origin.map.as_ref(), origin.row.flags);
+        vcpu.cpu.pc = origin.pc;
+    }
+
+    fn store(&mut self, vcpu: &mut Vcpu, map: Option<&RegisterMap>, flags: FlagsAt) {
+        let map = map.unwrap_or(&self.plan.map);
+        registers::store(&mut vcpu.cpu, &mut self.frame, map, flags);
+    }
+
+    fn load(&mut self, vcpu: &mut Vcpu, map: Option<&RegisterMap>) {
+        registers::load(
+            &mut self.frame,
+            &mut vcpu.cpu,
+            map.unwrap_or(&self.plan.map),
+        );
+    }
+}
+
+/// Where to go after something that ended the stay in a unit.
+fn after(next: Next, resume: u64) -> Way {
+    match next {
+        Next::Resume => Way::To(resume, None),
+        Next::Goto(pc) => Way::To(pc, None),
+        Next::Leave => Way::Stop(Stopped::Left),
+    }
+}
+
+/// The same for what lets the unit go on: `None`.
+fn onwards(next: Next) -> Option<Way> {
+    (next != Next::Resume).then(|| after(next, 0))
+}
+
+fn clear(unit: &mut Unit) {
+    unit.code.clear();
+    unit.used.clear();
+    unit.entries.clear();
+    unit.side.clear();
+    unit.maps.clear();
+    unit.exits.clear();
+    unit.relocs.clear();
+}

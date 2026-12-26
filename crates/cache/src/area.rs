@@ -46,6 +46,12 @@ impl Area {
         (aligned && run.checked_add(u64::from(len)).is_some()).then_some(Area { write, run, len })
     }
 
+    /// The address handed out for its first byte.
+    #[must_use]
+    pub fn start(&self) -> u64 {
+        self.run
+    }
+
     pub(crate) fn extents(&self) -> Extents {
         Extents::new(self.len)
     }

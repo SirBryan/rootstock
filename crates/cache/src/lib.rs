@@ -34,7 +34,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use unit::{Ctx, EntryPoint, Malformed, Row, SpaceId, Stub, Unit};
+use unit::{Ctx, EntryPoint, Malformed, RegisterMap, Row, SpaceId, Stub, Unit};
 
 pub use area::{Area, Entry};
 use extents::Extents;
@@ -74,6 +74,21 @@ pub struct Found {
     pub pc: u64,
     /// Its code.
     pub host: u64,
+}
+
+/// What the code at a host address was made from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub unit: UnitId,
+    pub key: Key,
+    pub row: Row,
+    /// The host address of the row's first byte.
+    pub start: u64,
+    /// Where the registers are at the row's start; `None`: where the plan puts them.
+    pub map: Option<RegisterMap>,
+    /// The ARM instruction's address, and its word.
+    pub pc: u64,
+    pub instruction: u32,
 }
 
 /// An exit of a placed unit, as its stub gets it in `rax`.
@@ -172,6 +187,7 @@ struct Placed {
     code_len: u32,
     entries: Box<[EntryPoint]>,
     side: Side,
+    maps: Box<[RegisterMap]>,
     used: Box<[core::ops::Range<u32>]>,
     /// The words of `used`, one range after the other.
     words: Box<[u32]>,
@@ -462,6 +478,36 @@ impl Cache {
         self.inner.lock().find_host(host)
     }
 
+    /// [`Cache::find_host`], with all it takes to tell the ARM CPU's state there.
+    #[must_use]
+    pub fn origin(&self, host: u64) -> Option<Origin> {
+        let inner = self.inner.lock();
+        let (id, row) = inner.find_host(host)?;
+        let unit = inner.placed(id)?;
+        let mut words = &*unit.words;
+        let mut instruction = None;
+        for range in &unit.used {
+            let (these, rest) = words.split_at(range.len());
+            if range.contains(&row.word) {
+                instruction = these.get((row.word - range.start) as usize).copied();
+            }
+            words = rest;
+        }
+        Some(Origin {
+            unit: id,
+            key: unit.key,
+            row,
+            start: inner.code[level(unit.key.ctx)].area.run(unit.at + row.host),
+            map: row
+                .map
+                .index()
+                .and_then(|index| unit.maps.get(index))
+                .cloned(),
+            pc: unit.key.va_page.wrapping_add(u64::from(row.word) * 4),
+            instruction: instruction?,
+        })
+    }
+
     /// What a unit was made from.
     #[must_use]
     pub fn key(&self, id: UnitId) -> Option<Key> {
@@ -574,6 +620,7 @@ impl Inner {
             code_len,
             entries: unit.entries.as_slice().into(),
             side: Side::new(&unit.side),
+            maps: unit.maps.as_slice().into(),
             words: used_words.copied().collect(),
             used: unit.used.as_slice().into(),
             exits,
