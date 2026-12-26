@@ -60,6 +60,8 @@ const USER: u64 = 1 << 6;
 const READ_ONLY: u64 = 1 << 7;
 /// Normal memory, shared by all CPUs, accessed, of one address space, never run by EL1.
 const MEMORY: u64 = 3 << 8 | 1 << 10 | 1 << 11 | 1 << 53;
+/// In its place for what is no memory: accesses in order, each as it was asked for.
+const DEVICE: u64 = 1 << 2 | MEMORY;
 const NEVER_RUNS: u64 = 1 << 54;
 /// A bit that the CPU leaves to us: the system's own page, which can be run.
 const ITSELF: u64 = 1 << 55;
@@ -456,6 +458,21 @@ impl Tables {
             }
             place.store(new, Relaxed);
         }
+        way::store_is_seen();
+    }
+
+    /// Maps the page of a device at `va`, whose mapping is `leaf`, so that the machine sees the accesses to it. As with any
+    /// system under KVM, one that is not of a single general register ends the machine.
+    pub(crate) fn map_device(&mut self, va: u64, leaf: &Leaf, user: bool) {
+        self.note(leaf);
+        let writes = leaf.allows.write && (!user || leaf.allows.user);
+        let rights = if writes { USER } else { USER | READ_ONLY };
+        let page = leaf.at(va & !(PAGE - 1));
+        let place = self.table(va, 1).entry(va >> 12);
+        if place.swap(0, Relaxed) & VALID != 0 {
+            way::forget(va);
+        }
+        place.store(page | VALID | TABLE | DEVICE | NEVER_RUNS | rights, Relaxed);
         way::store_is_seen();
     }
 

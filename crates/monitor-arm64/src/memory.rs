@@ -22,7 +22,7 @@ pub(crate) fn ram(at: u64) -> Option<*mut u8> {
 }
 
 /// The devices that the machine has for the system: the serial port.
-fn device(at: u64) -> Option<*mut u8> {
+pub(crate) fn device(at: u64) -> Option<*mut u8> {
     const SERIAL: u64 = 0x0900_0000;
     (at.wrapping_sub(SERIAL) < PAGE).then(|| start::at(at))
 }

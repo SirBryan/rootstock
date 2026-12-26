@@ -528,6 +528,10 @@ impl Runner {
                 return Ok((leaf, false));
             }
             let to = leaf.at(at);
+            if memory::device(to).is_some() {
+                tables.map_device(at, &leaf, el0);
+                return Ok((leaf, true));
+            }
             let map =
                 !leaf.allows.device && ram(to).is_some() && !(write && regions::is_watched(to));
             if map {
