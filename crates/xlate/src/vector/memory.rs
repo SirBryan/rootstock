@@ -562,6 +562,7 @@ impl Emitter<'_> {
                 self.asm.zero_extend(general(esz), RAX, from);
                 let slot = above(Self::vector_slot(last), offset(esz, lane));
                 self.asm.store(general(esz), slot, RAX);
+                self.vector_is_now(last, Size::Q);
             }
         }
         for (n, wait) in (0..regs - 1).zip(scratch) {
@@ -574,6 +575,7 @@ impl Emitter<'_> {
                 None => {
                     let slot = above(Self::vector_slot(register), offset(esz, lane));
                     self.store_lowest(esz, slot, wait);
+                    self.vector_is_now(register, Size::Q);
                 }
             }
         }

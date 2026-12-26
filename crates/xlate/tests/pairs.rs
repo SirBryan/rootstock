@@ -207,3 +207,29 @@ fn halves_do_together_what_they_do_alone() {
         assert!(taken_in > 3_000, "{taken_in}");
     }
 }
+
+#[test]
+fn a_lane_loaded_into_a_register_makes_it_a_long_one() {
+    let plan = Plan::new(Features::default());
+    let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+    let mut state = State {
+        x: [7; 31],
+        sp: 0,
+        pc: CODE_AT,
+        nzcv: 0,
+        v: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    state.x[1] = WINDOW_AT;
+    let mut memory = Window {
+        at: WINDOW_AT,
+        bytes: &mut [1; WINDOW_BYTES],
+    };
+    // FMOV D30, X0; LD1 {V30.D}[1], [X1]; MOV V1.8B, V30.8B
+    let words = [0x9e67_001e, 0x4d40_843e, 0x0ebe_1fc1];
+    assert_eq!(tester.run(&words, &mut state, &mut memory), Outcome::Done);
+    assert_eq!(state.v[30] as u64, 7);
+    assert_ne!(state.v[30], 7);
+    assert_eq!(state.v[1], 7);
+}
