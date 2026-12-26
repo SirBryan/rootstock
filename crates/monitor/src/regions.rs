@@ -19,10 +19,11 @@
 //!   is so for all members. Each may go on with the old one until it does a `TLBI`. Then, before it next runs a
 //!   program, it looks at the tables, and at all entries that this was for, and the code of those that are others
 //!   is dropped. A vCPU that is there with a program for the first time looks at all entries.
-//! - Whoever does a `TLBI` for all vCPUs looks at once, for each member. If there is none, nobody says that the
-//!   tables are still in use, and another entry may be there any time from then on. So whoever comes first looks
-//!   at all entries that the `TLBI` was for. macOS does one whenever a program ends,
-//!   for the libraries too, though no page of theirs has changed.
+//! - Whoever does a `TLBI` for all vCPUs looks at once, for each member. If its own tables no longer lead to one
+//!   of the region's, it is no member from then on, and nothing is dropped for that: macOS takes a program's
+//!   tables apart when it ends, those of the libraries too, though no page of theirs has changed.
+//!   If there is no member, nobody says that the tables are still in use, and another entry may be there any
+//!   time from then on. So whoever comes first looks at all entries that the `TLBI` was for.
 //! - The `TLBI` is done when no vCPU runs code any more that the region has dropped, by then or before.
 use alloc::vec;
 use alloc::vec::Vec;
@@ -116,6 +117,11 @@ impl Member {
         self.region
     }
 
+    /// Whether it may run code of the region without a look at the tables first.
+    pub(crate) const fn is_in(&self) -> bool {
+        self.here.is_some()
+    }
+
     /// This vCPU, and maybe no other, has dropped its mappings of these addresses, for all ASIDs.
     pub(crate) fn dropped(&mut self, va: &RangeInclusive<u64>) {
         for range in &mut self.unchecked {
@@ -202,19 +208,26 @@ impl Regions {
         }
         self.leave(member);
         let mut walker = Walker::new(tables, regime);
-        // Most programs are in one region.
         let known = member.known[slot(space)].filter(|known| known.space == space);
-        let first = known.map_or(last, |known| known.region);
-        // One where it finds something, or else an empty one.
-        let found = [false, true].into_iter().find_map(|empty| {
-            (first..REGIONS).chain(0..first).find_map(|region| {
-                let inner = self.regions[region].inner.lock();
-                let mut parts = inner.parts.iter();
-                (inner.parts.is_empty() == empty
-                    && parts.all(|part| walker.last_table(part.table.va, true) == Some(part.table)))
-                .then_some((region, inner))
-            })
-        });
+        // The one that has the most tables, and none that the program has not. A program starts with a few, and
+        // while it is in a region that has only those, or in an empty one, it may get the rest. Two locks at once
+        // are taken in the order of the numbers.
+        let mut found: Option<(usize, Held<'_, Inner>)> = None;
+        for (n, region) in self.regions.iter().enumerate() {
+            let inner = region.inner.lock();
+            let worth = |n, inner: &Inner| {
+                let is_known = known.is_some_and(|known| known.region == n);
+                (inner.parts.len(), is_known)
+            };
+            let mut parts = inner.parts.iter();
+            if found
+                .as_ref()
+                .is_none_or(|(best, its)| worth(n, &inner) > worth(*best, its))
+                && parts.all(|part| walker.last_table(part.table.va, true) == Some(part.table))
+            {
+                found = Some((n, inner));
+            }
+        }
         let Some((region, mut inner)) = found.or_else(|| self.renew(drop)) else {
             member.region = 0;
             member.here = Some(space);
@@ -295,16 +308,19 @@ impl Regions {
         Ok((leaf, shared))
     }
 
-    /// At a `TLBI` for all vCPUs, whatever the ASIDs: drops the code at these addresses that some member would not
-    /// find any more. Returns when code of a region was last dropped, by whomever: the `TLBI` is to wait until nobody
-    /// runs that.
+    /// At a `TLBI` for all vCPUs, whatever the ASIDs, that `member` does: drops the code at these addresses that
+    /// some other member would not find any more. If it is this one alone, it is in no region from here on, as
+    /// when a kernel takes the tables of a program apart that ends: then the others keep the code.
+    /// Returns when the last code of a region was dropped, by whomever. The `TLBI` is to wait until nobody runs that.
     pub(crate) fn look(
         &self,
+        member: &mut Member,
         va: &RangeInclusive<u64>,
         tables: &impl Tables,
         drop: &impl Drops,
     ) -> Option<Moment> {
         let mut latest = None;
+        let own = member.here.map(|_| member.region);
         for (n, region) in self.regions.iter().enumerate() {
             let mut inner = region.inner.lock();
             let Inner {
@@ -315,6 +331,19 @@ impl Regions {
             } = &mut *inner;
             let drop = noting(last, number(n), drop);
             let within = within(parts, va);
+            let leads = |inside: &Inside, part: &Part| {
+                let mut walker = Walker::new(tables, &inside.regime);
+                walker.last_table(part.table.va, true) == Some(part.table)
+            };
+            if own == Some(number(n))
+                && let Some(at) = members.iter().position(|inside| inside.cpu == member.cpu)
+                && !parts[within.clone()]
+                    .iter()
+                    .all(|part| leads(&members[at], part))
+            {
+                members.swap_remove(at);
+                member.here = None;
+            }
             if members.is_empty() {
                 // Only where it has any: most are for addresses that are a program's own.
                 if let ([first, ..], [.., end]) = (&parts[within.clone()], &parts[within]) {
@@ -325,11 +354,7 @@ impl Regions {
                 continue;
             }
             for part in &mut parts[within.clone()] {
-                let mut all = members.iter();
-                if all.all(|inside| {
-                    let mut walker = Walker::new(tables, &inside.regime);
-                    walker.last_table(part.table.va, true) == Some(part.table)
-                }) {
+                if members.iter().all(|inside| leads(inside, part)) {
                     part.compare(va, tables, &drop);
                     continue;
                 }
@@ -624,9 +649,17 @@ mod tests {
             Some((leaf.pa, shared))
         }
 
-        /// A `TLBI` for all vCPUs.
-        fn look(&self, va: &RangeInclusive<u64>, memory: &Memory) -> Option<Moment> {
-            self.regions.look(va, memory, &self.drops())
+        /// A `TLBI` for all vCPUs, by this one.
+        fn look(
+            &mut self,
+            vcpu: usize,
+            va: &RangeInclusive<u64>,
+            memory: &Memory,
+        ) -> Option<Moment> {
+            let mut member = core::mem::replace(&mut self.members[vcpu], Member::new(99));
+            let last = self.regions.look(&mut member, va, memory, &self.drops());
+            self.members[vcpu] = member;
+            last
         }
 
         /// As at a switch between programs with other regions.
@@ -765,13 +798,13 @@ mod tests {
                 machine.run(vcpu, &memory, &programs[vcpu], n * PAGE);
             }
         }
-        machine.look(&ALL, &memory);
+        machine.look(0, &ALL, &memory);
         assert_eq!(machine.dropped.get(), 0);
         for n in [3, 4, 5] {
             memory.map(part, n, 5 << 30, GLOBAL);
         }
         let va = 4 * PAGE..=5 * PAGE;
-        machine.look(&va, &memory);
+        machine.look(0, &va, &memory);
         assert_eq!(machine.dropped.get(), 2);
         let at = |n: u64| machine.run(1, &memory, &programs[1], n * PAGE);
         assert_eq!(at(5), Some((5 << 30, true)));
@@ -794,7 +827,7 @@ mod tests {
             machine.regions.leave(&mut machine.members[vcpu]);
             programs[vcpu].set(&memory, 0, 0);
         }
-        machine.look(&(0..=PART - 1), &memory);
+        machine.look(0, &(0..=PART - 1), &memory);
         memory.map(table, 0, 2 << 30, GLOBAL);
         for vcpu in [0, 1] {
             programs[vcpu].set(&memory, 0, table);
@@ -830,7 +863,7 @@ mod tests {
         }
         // A `TLBI` for all: then nobody has the old one.
         programs[1].set(&memory, 0, new);
-        machine.look(&(0..=0), &memory);
+        machine.look(0, &(0..=0), &memory);
         assert_eq!(
             machine.run(1, &memory, &programs[1], 0),
             Some((2 << 30, true))
@@ -849,7 +882,7 @@ mod tests {
         for n in 0..10 {
             machine.run(0, &memory, &program, n * PAGE);
         }
-        assert_eq!(machine.look(&ALL, &memory), None);
+        assert_eq!(machine.look(0, &ALL, &memory), None);
         for n in [3, 5] {
             memory.map(part, n, 5 << 30, GLOBAL);
         }
@@ -858,7 +891,7 @@ mod tests {
         machine.enter(0, &memory, &program);
         assert_eq!(machine.dropped.get(), 1);
         assert_eq!(
-            machine.look(&(3 * PAGE..=3 * PAGE), &memory),
+            machine.look(0, &(3 * PAGE..=3 * PAGE), &memory),
             Some(Moment(1))
         );
         // The last of several has none to drop: its units had to make room.
@@ -867,8 +900,68 @@ mod tests {
             .borrow_mut()
             .remove(&(machine.members[0].region(), 9 * PAGE));
         memory.unmap(part, 9);
-        assert_eq!(machine.look(&ALL, &memory), Some(Moment(2)));
+        assert_eq!(machine.look(1, &ALL, &memory), Some(Moment(2)));
         assert_eq!(machine.dropped.get(), 2);
+    }
+
+    #[test]
+    fn a_program_that_ends_leaves_the_code_to_the_others() {
+        let memory = Memory::default();
+        let [part, other] = [1, 2].map(|n| memory.part(10, n << 30, GLOBAL));
+        let programs = [1, 2, 3].map(|asid| Program::new(&memory, asid, &[part, other]));
+        let mut machine = Machine::new(2);
+        let run = |machine: &Machine, vcpu, program: &Program| {
+            [0, PART].map(|va| machine.run(vcpu, &memory, program, va))
+        };
+        let found = [1, 2].map(|n| Some((n << 30, true)));
+        // Beside another vCPU in the region, and as the last one there.
+        for others in [true, false] {
+            if others {
+                machine.enter(1, &memory, &programs[1]);
+            } else {
+                machine.regions.leave(&mut machine.members[1]);
+            }
+            machine.enter(0, &memory, &programs[0]);
+            assert_eq!(run(&machine, 0, &programs[0]), found);
+            programs[0].set(&memory, 0, 0);
+            machine.look(0, &(0..=PART - 1), &memory);
+            assert!(!machine.members[0].is_in());
+            // It may come back all the same, and has nothing there.
+            machine.enter(0, &memory, &programs[0]);
+            assert_eq!(run(&machine, 0, &programs[0])[0], None);
+            machine.switch(0, &memory, &programs[2]);
+            assert_eq!(run(&machine, 0, &programs[2]), found);
+            programs[0].set(&memory, 0, part);
+        }
+        // Twice in the region, and once where the first was without its other table.
+        assert_eq!((machine.dropped.get(), machine.made.get()), (0, 3));
+    }
+
+    #[test]
+    fn a_program_comes_to_the_region_that_has_most_of_its_tables() {
+        let memory = Memory::default();
+        let [part, other] = [1, 2].map(|n| memory.part(10, n << 30, GLOBAL));
+        let early = Program::new(&memory, 1, &[0, other]);
+        let whole = Program::new(&memory, 2, &[part, other]);
+        let mut machine = Machine::new(1);
+        let run = |machine: &Machine, program: &Program| {
+            [0, PART].map(|va| machine.run(0, &memory, program, va))
+        };
+        let found = [1, 2].map(|n| Some((n << 30, true)));
+        machine.switch(0, &memory, &whole);
+        assert_eq!(run(&machine, &whole), found);
+        let first = machine.members[0].region();
+        machine.switch(0, &memory, &early);
+        assert_eq!(run(&machine, &early), [None, found[1]]);
+        assert_ne!(machine.members[0].region(), first);
+        // It gets the rest of its tables, and is no longer to go back where it was.
+        early.set(&memory, 0, part);
+        for program in [&whole, &early, &whole] {
+            machine.switch(0, &memory, program);
+            assert_eq!(run(&machine, program), found);
+            assert_eq!(machine.members[0].region(), first);
+        }
+        assert_eq!((machine.dropped.get(), machine.made.get()), (0, 3));
     }
 
     #[test]
@@ -884,7 +977,7 @@ mod tests {
         }
         // The second program's kernel tells everybody of one address only, and the page beside it stays noted.
         programs[1].set(&memory, 0, new);
-        machine.look(&(0..=0), &memory);
+        machine.look(0, &(0..=0), &memory);
         assert_eq!(machine.dropped.get(), 1);
         assert_eq!(
             machine.run(0, &memory, &programs[0], 0),

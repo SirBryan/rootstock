@@ -439,9 +439,13 @@ impl Monitor {
             vcpu.private.ready[0] = Ready::NOT;
             return;
         }
+        let member = &mut self.member;
         let regions = &MACHINE.get().regions;
-        let look = |here: &_| regions.look(va, here, &drop_shared);
+        let look = |here: &_| regions.look(member, va, here, &drop_shared);
         let dropped = self.shadow.by_hand(&self.here, look);
+        if !self.member.is_in() {
+            vcpu.private.ready[0] = Ready::NOT;
+        }
         if let Some(moment) = dropped {
             self.queue(moment);
         }
