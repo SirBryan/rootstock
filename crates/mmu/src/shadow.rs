@@ -30,6 +30,11 @@
 //!    for something else. What it says of an access, a fault above all, counts when a second walk says
 //!    the same.
 //!
+//! **`LDTR` and `STTR`** run in ring 0 with EL0's rights, and nothing but the tables keeps them from a page
+//! of the low half that is the kernel's alone. So a set starts open: it may have such pages, and units do
+//! neither, as [`Shadow::low_end`] tells them. The first one done by hand closes it, for as long as the set
+//! exists: such pages go, none comes, and units do the rest. All of it is this vCPU's own.
+//!
 //! `tests/race` runs all of this on a simulated machine.
 use crate::regime::Regime;
 use crate::walk::{Access, Fault, Leaf, Tables, walk};
@@ -159,8 +164,8 @@ pub enum Op {
 pub enum Filled {
     /// The access can be tried again.
     Mapped,
-    /// The access is allowed, but no x86 mapping may stand for this one: a device; a page of the
-    /// low half that EL0 has no access to, which `LDTR` in ring 0 could reach; or an address of the
+    /// The access is allowed, but no x86 mapping may stand for this one: a device; in closed tables, a page
+    /// of the low half that EL0 has no access to, which `LDTR` in ring 0 could reach; or an address of the
     /// low half that is not in x86's. The monitor does it with [`Shadow::by_hand`], which walks again: this
     /// answer may be out of date by then.
     ByHand(Leaf),
@@ -246,6 +251,10 @@ struct Set {
     stale: bool,
     /// The high half's entries in the root are those of this time.
     high: u64,
+    /// Units do `LDTR` here, so it has no page of the low half that EL0 has no access to.
+    closed: bool,
+    /// While it is open: it may have one.
+    kernels: bool,
 }
 
 /// One vCPU's tables, for that vCPU alone.
@@ -305,6 +314,8 @@ impl Shadow {
             used: 0,
             stale: false,
             high: 0,
+            closed: false,
+            kernels: false,
         };
         let mut s = Shadow {
             shape,
@@ -379,6 +390,7 @@ impl Shadow {
         h.clear(self.word(root, 0), WORDS / 2);
         let list = core::mem::replace(&mut self.sets[set].frames, NONE);
         self.release_all(h, list);
+        self.sets[set].kernels = false;
     }
 
     /// Empties the high half of all sets.
@@ -496,6 +508,7 @@ impl Shadow {
             };
             let new = &mut self.sets[place];
             (new.key, new.root, new.frames, new.high) = (Some(key), root, NONE, 0);
+            (new.closed, new.kernels) = (false, false);
             // It is empty, so it needs nothing of the log's past.
             new.followed = h.load(HEAD);
             place
@@ -526,6 +539,25 @@ impl Shadow {
         h.use_tables(self.physical(h, self.sets[set].root), set as u16 + 1, keep);
         self.answer(h);
         Ok(())
+    }
+
+    /// Units may do `LDTR` and `STTR` of addresses below this, and must leave the others to be done by hand:
+    /// 0, or in a closed address space the end of the low half. It changes with [`Shadow::enter`] and
+    /// [`Shadow::close`] alone.
+    pub fn low_end(&self) -> u64 {
+        if self.sets[self.now].closed {
+            1 << HALF_BITS
+        } else {
+            0
+        }
+    }
+
+    /// An `LDTR` or `STTR` of the low half is about to be done by hand. From now on units do them here.
+    pub fn close<H: Hardware>(&mut self, h: &H) {
+        self.sets[self.now].closed = true;
+        if self.sets[self.now].kernels {
+            self.drop_low(h);
+        }
     }
 
     /// Works through the log, for the tables in use. What a request asks for; also right at any
@@ -897,7 +929,8 @@ impl Shadow {
     ) -> Result<Found, Failed> {
         let leaf = walk(h, regime, va, user)?;
         leaf.check(access, user, pan)?;
-        let kernel_only = regime.on && !is_high(va) && !leaf.allows.user;
+        let closed = self.sets[self.now].closed;
+        let kernel_only = closed && regime.on && !is_high(va) && !leaf.allows.user;
         let nothing_there = !regime.on && !h.is_memory(leaf.pa);
         let beyond = !is_high(va) && va >> HALF_BITS != 0;
         if leaf.allows.device || kernel_only || nothing_there || beyond {
@@ -963,6 +996,7 @@ impl Shadow {
             let asid = self.sets[self.now].key.map_or(0, |k| k.asid);
             self.high_private = Some(asid);
         }
+        self.sets[self.now].kernels |= !high && !leaf.allows.user;
         let first = (leaf.va >> own & 511) as usize;
         // A part of a larger mapping, which the ARM system has replaced and not told yet. Its `TLBI`
         // may name any address of the larger one, so what is left must not lose touch with this.

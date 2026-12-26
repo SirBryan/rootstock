@@ -19,7 +19,7 @@ mod x86;
 mod tests {
     use crate::arm::{Counts, Guest, MEMORY_MOVED, Question, Use};
     use crate::x86::{Broken, Machine, On, Pending, RESERVED, Random, Rates};
-    use mmu::{Access, Failed, Filled, Hardware, Shadow, Shape, walk};
+    use mmu::{Access, Failed, Filled, Hardware, Regime, Shadow, Shape, walk};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -67,7 +67,8 @@ mod tests {
             let (regime, va, write, kind) = {
                 let w = &mut *on.step();
                 let va = w.guest.address_in(&mut w.random, space);
-                let kind = w.random.below(if va >> 63 == 0 { 4 } else { 3 });
+                let could_be = va >> 63 == 0 && w.random.one_in(w.rates.as_user);
+                let kind = w.random.below(if could_be { 4 } else { 3 });
                 (w.guest.spaces[space].regime, va, w.random.one_in(2), kind)
             };
             // A program's, the kernel's with PAN and without, and `LDTR` or `STTR`: the ring it is
@@ -88,39 +89,24 @@ mod tests {
             };
             for _ in 0..300 {
                 self.boundary();
-                let found = on.step().translate(cpu, va, write, ring3, ac);
-                if let Some(pa) = found {
-                    let pa = pa.wrapping_sub(MEMORY_MOVED);
-                    Self::reach(on, Use { pa, ..what });
-                    return;
+                let limited = on.step().broken != Broken::LowEnd;
+                if kind == 3 && limited && va >= self.shadow.low_end() {
+                    self.shadow.close(&on);
+                    if self.by_hand(&regime, what, false) {
+                        return;
+                    }
+                } else {
+                    let found = on.step().translate(cpu, va, write, ring3, ac);
+                    if let Some(pa) = found {
+                        let pa = pa.wrapping_sub(MEMORY_MOVED);
+                        Self::reach(on, Use { pa, ..what });
+                        return;
+                    }
                 }
                 match self.fill(va, write, user, kind == 1) {
                     Ok(Filled::Mapped) => {}
                     Ok(Filled::ByHand(_)) => {
-                        let access = if write { Access::Write } else { Access::Read };
-                        let by_hand = |on: &On<'_>| {
-                            let leaf = walk(on, &regime, va, user)
-                                .and_then(|l| l.check(access, user, kind == 1).map(|()| l));
-                            if let Ok(leaf) = leaf {
-                                let (pa, by_hand) = (leaf.at(va), true);
-                                Self::reach(
-                                    *on,
-                                    Use {
-                                        pa,
-                                        by_hand,
-                                        ..what
-                                    },
-                                );
-                            }
-                            leaf.is_ok()
-                        };
-                        let announced = on.step().broken != Broken::ByHand;
-                        let done = if announced {
-                            self.shadow.by_hand(&on, by_hand)
-                        } else {
-                            by_hand(&on)
-                        };
-                        if done {
+                        if self.by_hand(&regime, what, kind == 1) {
                             return;
                         }
                     }
@@ -142,6 +128,37 @@ mod tests {
                 }
             }
             on.step().fail("an access never gets done");
+        }
+
+        /// The access by the monitor, through a walk of its own. False if that finds a fault.
+        fn by_hand(&mut self, regime: &Regime, what: Use, pan: bool) -> bool {
+            let on = self.on;
+            let access = if what.write {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            let done = |on: &On<'_>| {
+                let leaf = walk(on, regime, what.va, what.user)
+                    .and_then(|leaf| leaf.check(access, what.user, pan).map(|()| leaf));
+                if let Ok(leaf) = leaf {
+                    let (pa, by_hand) = (leaf.at(what.va), true);
+                    Self::reach(
+                        *on,
+                        Use {
+                            pa,
+                            by_hand,
+                            ..what
+                        },
+                    );
+                }
+                leaf.is_ok()
+            };
+            if on.step().broken == Broken::ByHand {
+                done(&on)
+            } else {
+                self.shadow.by_hand(&on, done)
+            }
         }
 
         /// The access itself, some time after its address was translated.
@@ -355,6 +372,7 @@ mod tests {
             stall: random.pick(&[3000, 20_000, 1_000_000]),
             hold: random.pick(&[2, 10, 50]),
             interrupt: random.pick(&[1, 3]),
+            as_user: random.pick(&[1, 5, 40]),
         };
         let spaces = 2 + random.below(3);
         let guest = Guest::new(&mut random, spaces, shape.cpus);
@@ -463,6 +481,7 @@ mod tests {
             Broken::ByHand,
             Broken::OtherWait,
             Broken::StoreOrder,
+            Broken::LowEnd,
         ] {
             let (failures, ..) = search(0, 20_000, broken, false);
             println!("{broken:?}: {failures:?}");

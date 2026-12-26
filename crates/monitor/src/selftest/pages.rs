@@ -326,19 +326,39 @@ fn refusals(t: &Test, b: &mut Bench) {
     let kernel = form.all(form.page(3));
     let el1 = b.el == El::El1;
     if el1 {
+        let new = t.asid(b, 4);
+        t.kernel(b, &[TLBI_ASIDE1 | 5, svc(WELL)], &[(5, new << 48)]);
         // LDTR alone may read a page of a program, also as the first one ever to do so.
         b.vcpu.private.pan = 1;
         let pc = t.program(b, 0, &[ISB, ldtr(2, 0, 8), ldr(2, 0, 8), svc(WELL)]);
         assert_eq!(b.start(pc, &[(0, LOW + 5 * size)]), Stopped::Left);
         assert_eq!(b.vcpu.cpu.pc, pc + 8);
+        // The kernel's own page is in new tables like any other, until LDTR comes, which never gets it.
+        t.space(b, new, low.root);
+        for (word, allowed, low_end) in [
+            (ldr(2, 0, 8), true, 0),
+            (str(2, 0, 8), true, 0),
+            (ldtr(2, 0, 8), false, 0),
+            (sttr(2, 0, 8), false, 1 << 47),
+            (ldtr(2, 0, 8), false, 1 << 47),
+            (ldr(2, 0, 8), true, 1 << 47),
+        ] {
+            let pc = t.program(b, 0, &[ISB, word, svc(WELL)]);
+            let stopped = b.start(pc, &[(0, LOW + 3 * size), (2, 0)]);
+            assert_eq!(stopped, Stopped::Left);
+            let at = if allowed { 8 } else { 4 };
+            let ended = (b.vcpu.cpu.pc, b.vcpu.private.low_end);
+            assert_eq!(ended, (pc + at, low_end), "{word:#x}");
+        }
         b.vcpu.private.pan = 0;
+        t.space(b, asid, low.root);
     }
     // Whether each may be read, and written, and whether that goes for EL1 alone.
     for (va, read, write, kernels) in [
         (LOW, true, true, false),
         (LOW + size, true, false, false),
         (LOW + 2 * size, false, false, false),
-        // The kernel's own in the low half: no x86 mapping stands for it.
+        // The kernel's own in the low half: no x86 mapping stands for it, as LDTR has been used here.
         (LOW + 3 * size, true, true, true),
         (LOW + 4 * size, true, false, false),
         (kernel, true, true, true),

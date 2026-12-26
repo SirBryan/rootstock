@@ -361,6 +361,10 @@ impl Monitor {
         assert!(len as u64 <= PAGE, "{len} bytes in one access");
         let first = len.min((PAGE - va % PAGE) as usize);
         let user = self.as_user(vcpu);
+        if user && El::of(vcpu.private.ctx) == El::El1 && va >> 63 == 0 {
+            // From the next one on, units do it.
+            self.shadow.close(&self.here);
+        }
         let regime = &self.regime;
         self.shadow.by_hand(&self.here, |here| {
             let find = |va: u64| {
@@ -476,6 +480,7 @@ impl Monitor {
 impl Host for Monitor {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let open = !pan(&self.regime, vcpu);
+        vcpu.private.low_end = self.shadow.low_end();
         counts::enter();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
         let left = unsafe { way::enter(vcpu, frame, open) };

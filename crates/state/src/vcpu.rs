@@ -74,6 +74,8 @@ pub struct Private {
     pub lookup: u64,
     pub lookup_mask: u64,
     pub tpidr_el1: u64,
+    /// Units do LDTR and STTR of addresses below it: 0, or the end of the low half. The others go by hand.
+    pub low_end: u64,
     /// The host's own, numbered as it likes.
     pub regs: [u64; HOST_REGS],
 }
@@ -96,6 +98,7 @@ impl Vcpu {
             lookup: 0,
             lookup_mask: 0,
             tpidr_el1: 0,
+            low_end: 0,
             regs: [0; HOST_REGS],
         },
     };

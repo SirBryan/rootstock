@@ -33,6 +33,7 @@ pub(crate) fn machine_of(seed: u64, tags: bool, frames: usize, cpus: usize) -> (
         stall: never,
         hold: never,
         interrupt: 1,
+        as_user: 1,
     };
     let mut random = Random(seed);
     let guest = Guest::new(&mut random, 4, cpus);
@@ -310,6 +311,75 @@ fn what_lies_beyond_the_low_half_of_x86_is_done_by_hand() {
         .shadow
         .fill(&one.on, &regime, NEAR, Access::Read, false, false);
     assert_eq!(filled, Ok(Filled::Mapped));
+    assert_eq!(one.reach(NEAR), Some(MEMORY));
+}
+
+#[test]
+fn a_low_page_of_the_kernels_own_is_mapped_until_units_do_ldtr() {
+    /// EL0 has no access to it.
+    const OWN: u64 = OPEN & !0x40;
+    let (machine, shape) = machine(true, 40);
+    let mut one = One::new(&machine, shape);
+    let [own, open] = [NEAR, NEAR + PAGE];
+    for space in [0, 1] {
+        one.enter(space);
+        one.set(own, MEMORY | OWN | NOT_GLOBAL);
+        one.set(open, (MEMORY + PAGE) | OPEN | NOT_GLOBAL);
+        assert_eq!(one.shadow.low_end(), 0);
+        for va in [own, open] {
+            one.touch(va);
+        }
+    }
+    // Whether a program reaches it, and the kernel with PAN.
+    let others = |va| {
+        [(true, false), (false, false)].map(|(user, ac)| {
+            let mut w = machine.world();
+            w.translate(0, va, false, user, ac).is_some()
+        })
+    };
+    assert_eq!((others(own), others(open)), ([false, true], [true, false]));
+
+    one.shadow.close(&one.on);
+    assert_eq!(one.shadow.low_end(), 1 << 47);
+    assert_eq!(one.reach(own), None);
+    one.touch(open);
+    for _ in 0..2 {
+        let filled = one.fill(own);
+        assert!(
+            matches!(filled, Ok(Filled::ByHand(leaf)) if leaf.pa == MEMORY),
+            "{filled:x?}"
+        );
+        assert_eq!(one.reach(own), None);
+        // It costs nothing the second time.
+        one.shadow.close(&one.on);
+        assert!(one.reach(open).is_some());
+    }
+
+    // The other address space is as it was, and this one stays closed until its tables are made anew.
+    one.enter(0);
+    assert_eq!(one.shadow.low_end(), 0);
+    assert_eq!(one.reach(own), Some(MEMORY));
+    one.enter(1);
+    assert_eq!(one.shadow.low_end(), 1 << 47);
+    one.enter(0);
+    let everything = Op::Range {
+        asid: None,
+        va: 0,
+        len: u64::MAX,
+    };
+    one.shadow.invalidate_here(&one.on, everything);
+    one.enter(1);
+    assert_eq!(one.shadow.low_end(), 0);
+    one.touch(own);
+}
+
+#[test]
+fn closing_leaves_the_pages_that_programs_have() {
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
+    one.touch(NEAR);
+    one.shadow.close(&one.on);
     assert_eq!(one.reach(NEAR), Some(MEMORY));
 }
 

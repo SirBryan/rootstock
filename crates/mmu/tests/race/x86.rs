@@ -61,6 +61,8 @@ pub(crate) enum Broken {
     OtherWait,
     /// Stores become visible in any order.
     StoreOrder,
+    /// Units do `LDTR` and `STTR` whatever `Shadow::low_end` says.
+    LowEnd,
 }
 
 /// How often things happen: one in so many steps.
@@ -73,6 +75,8 @@ pub(crate) struct Rates {
     /// Of the switches, those after which the one that ran is slow to come back.
     pub(crate) hold: usize,
     pub(crate) interrupt: usize,
+    /// Of the accesses that could be `LDTR` or `STTR`, those that are.
+    pub(crate) as_user: usize,
 }
 
 /// A store that others don't see yet.

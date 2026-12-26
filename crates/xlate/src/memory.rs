@@ -10,7 +10,7 @@ use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
 use state::{Private, Vcpu};
 use unit::Ctx;
 
-use crate::asm::{Cc, Gpr, Mem, RAX, RCX, RDX, Width, Xmm};
+use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
 
 pub(crate) fn width(size: Size) -> Result<Width, Uncovered> {
@@ -209,18 +209,19 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------------ accesses
 
-    /// LDTR and STTR at EL1 have EL0's rights. A page of the low half that is in the CPU's tables is one
-    /// that programs may reach, by docs/interfaces.md, section 8, and a write is allowed to both or none.
-    /// So the CPU checks all, once PAN does not stand in the way; and what is in the high half is done
-    /// by hand. [`Emitter::close`] ends it.
+    /// LDTR and STTR at EL1 have EL0's rights. While `Private::low_end` is the end of the low half, a page
+    /// there that is in the CPU's tables is one that programs may reach, by docs/interfaces.md, section 8,
+    /// and a write is allowed to both or none. So the CPU checks all, once PAN does not stand in the way.
+    /// Whatever lies from `low_end` on is done by hand. [`Emitter::close`] ends it.
     fn open(&mut self, addr: Addr) -> Mem {
         let place = self.place(addr);
         self.asm.lea(Width::B64, RDX, place.at);
         // Every entry closes the pages again, so after a fault the runtime starts from here. Nothing may
         // be lost until then, not even flags that nobody reads.
         self.have_saved();
-        self.asm.test(Width::B64, RDX, RDX);
-        self.by_hand_if(Cc::S);
+        let end = offset_of!(Vcpu, private) + offset_of!(Private, low_end);
+        self.asm.alu(Width::B64, Alu::Cmp, RDX, Mem::state(end));
+        self.by_hand_if(Cc::Ae);
         self.asm.user_access(true);
         Mem::at(RDX, 0)
     }
