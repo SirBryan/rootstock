@@ -10,7 +10,7 @@
 )]
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END, STORE_MAX};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
-use crate::{code, guest, heap, host, layout, log, percpu, store, traps, vcpus, x86};
+use crate::{code, guest, heap, host, layout, log, patience, percpu, store, traps, vcpus, x86};
 use abi::Boot;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -327,12 +327,15 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     unsafe { x86::write_cr3(bare()) };
     // SAFETY: the area is this vCPU's by its number.
     unsafe { percpu::load(area) };
+    patience::init();
     // SAFETY: nobody uses any before `ONLINE` lets all on.
     unsafe { vcpus::reset(number as u32) };
     ONLINE.fetch_add(1, AcqRel);
     while ONLINE.load(Acquire) != boot().cpus + 1 {
-        core::hint::spin_loop();
+        patience::pause_for(|_| true);
     }
+    patience::all_there();
+    patience::done();
     if number == 0 {
         vcpus::tell();
         let b = boot();

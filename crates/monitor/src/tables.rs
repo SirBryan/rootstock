@@ -11,7 +11,7 @@ use crate::layout;
 use crate::lock::Once;
 use crate::paging::ADDRESS;
 use crate::x86::{self, CR4_PCIDE, CR4_PGE};
-use crate::{apic, guest, heap, host, log, start};
+use crate::{apic, guest, heap, host, log, patience, start};
 
 /// 64 bits of a table.
 const WORD: u64 = 8;
@@ -180,7 +180,7 @@ impl Hardware for Here {
     }
 
     fn pause(&self) {
-        core::hint::spin_loop();
+        patience::pause_for(|_| true);
         if self.lets_go {
             host::cache().quiet(self.number);
         }

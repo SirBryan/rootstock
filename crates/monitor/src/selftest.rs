@@ -12,7 +12,7 @@ use crate::paging::{self, DATA, map};
 use crate::percpu::{me, taken};
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
-use crate::{apic, heap, log, start, x86};
+use crate::{apic, heap, log, patience, start, x86};
 use core::arch::asm;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, Ordering::*};
@@ -84,6 +84,8 @@ fn machinery(number: u32) -> ! {
     requests(number);
     meet();
     timer();
+    naps();
+    meet();
     from_the_vmm(number);
     end(number)
 }
@@ -179,6 +181,33 @@ fn timer() {
         }
         if x86::rdtsc() < at {
             log::crash(format_args!("the timer came early"));
+        }
+    }
+}
+
+/// A nap, of a vCPU whose timer is to come before it, in it, at its end or after it, neither loses that nor tells of its
+/// own.
+fn naps() {
+    let marked = || me().marks.take() >> (apic::TIMER - 0xe0) & 1 != 0;
+    marked();
+    for step in 0..2000 {
+        let at = x86::rdtsc() + step * 7919 % (3 * patience::nap_length());
+        apic::deadline(at);
+        // Some have come before the nap, and wait to be taken.
+        while step % 4 == 0 && x86::rdtsc() < at {
+            core::hint::spin_loop();
+        }
+        patience::nap();
+        let mut told = marked();
+        if told && x86::rdtsc() < at {
+            log::crash(format_args!("told of a nap's own end"));
+        }
+        while !told {
+            if x86::rdtsc() > at + start::boot().tsc_hz {
+                log::crash(format_args!("a nap lost the timer"));
+            }
+            x86::interrupts_for_a_moment();
+            told = marked();
         }
     }
 }

@@ -356,6 +356,30 @@ mod tests {
         ]);
     }
 
+    /// The program changes code 6000 times that its other vCPUs run, and each time waits until they have let go of the
+    /// old one. If they kept the CPU meanwhile for as long as the host lets a thread run, that took 20 to 40 seconds.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn vcpus_that_share_one_cpu_make_way_for_each_other() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let mut programs_by_number = PROGRAMS.iter().enumerate();
+        let (number, program) = programs_by_number.find(|(_, p)| p.name == "code").unwrap();
+        // SAFETY: asks for the CPU that this thread runs on.
+        let cpu = unsafe { libc::sched_getcpu() };
+        // SAFETY: a set of CPUs is bits, for which 0 is a value.
+        let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: the kernel's own number of a CPU is one that the set has room for.
+        unsafe { libc::CPU_SET(cpu.try_into().unwrap(), &mut one) };
+        // SAFETY: the set is read for its size. The machine's threads take it over from this one.
+        let kept = unsafe { libc::sched_setaffinity(0, size_of_val(&one), &raw const one) };
+        assert_eq!(kept, 0, "{}", std::io::Error::last_os_error());
+        let wrong = run(&monitor, &programs, number, program, |machine| {
+            machine.limit = Duration::from_secs(10);
+        });
+        assert_eq!(wrong, None);
+    }
+
     /// The kernels (`Image-*`) of the directory `ROOTSTOCK_LINUX`, which is not part of the repository, and
     /// its `initramfs.cpio`. `None` if the variable names none, which `cargo xtask vm` says at its end.
     fn linux() -> Option<(Vec<PathBuf>, Vec<u8>)> {

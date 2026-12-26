@@ -14,6 +14,8 @@ pub(crate) const SPURIOUS: u8 = 0xff;
 const TASK_PRIORITY: u32 = 0x808;
 const END: u32 = 0x80b;
 const SPURIOUS_VECTOR: u32 = 0x80f;
+/// The interrupts from 0xe0 on that came and are not taken yet.
+const REQUESTED: u32 = 0x827;
 const COMMAND: u32 = 0x830;
 const TIMER_ENTRY: u32 = 0x832;
 const DEADLINE_MODE: u64 = 2 << 17;
@@ -85,6 +87,13 @@ pub(crate) fn ticks(on: bool) {
         unsafe { wrmsr(register, value) };
     }
     order();
+}
+
+/// Whether [`TIMER`] came and is not taken yet, as interrupts are off.
+pub(crate) fn timer_waits() -> bool {
+    // SAFETY: a register of the controller, which reading does not change.
+    let waiting = unsafe { rdmsr(REQUESTED) };
+    waiting >> (TIMER - 0xe0) & 1 != 0
 }
 
 /// Asks for [`TIMER`] when the time-stamp counter reaches `at`; 0 takes the wish back.

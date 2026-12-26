@@ -26,7 +26,7 @@ use crate::spaces::{Program, Spaces};
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
-use crate::{apic, code, counts, guest, heap, log, percpu, start, store, way, x86};
+use crate::{apic, code, counts, guest, heap, log, patience, percpu, start, store, way, x86};
 
 /// What all vCPUs share.
 struct Machine {
@@ -68,7 +68,9 @@ pub(crate) fn make() {
     // Half of what the page tables have left. The units at hand get no more than the other half.
     let notes = (heap::left() * PAGE / 2) as usize;
     MACHINE.set(Machine {
-        cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES).taking(notes),
+        cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES)
+            .taking(notes)
+            .waiting_by(patience::pause_for_unknown),
         kept: store::open(&plan),
         plan,
         blocks: Blocks::new(),
@@ -115,7 +117,7 @@ pub(crate) fn boot(number: u32) -> ! {
             if system::parks() {
                 park(number, None);
             }
-            x86::sleep();
+            patience::sleep();
         }
     };
     // SAFETY: this vCPU's own, and the only reference to it.
@@ -325,6 +327,18 @@ impl Monitor {
         }
     }
 
+    /// After another vCPU's request: if that waits and does not run, this one lets it. It uses nothing that was dropped
+    /// meanwhile, so to be away is the answer.
+    fn make_way(&mut self) {
+        if patience::is_waited_for() {
+            self.shadow.sleep(&self.here);
+            cache().away(self.here.number);
+            patience::nap_until_waiters_run();
+            cache().quiet(self.here.number);
+            self.shadow.wake(&self.here);
+        }
+    }
+
     /// Sleeps until `found` has something: it is asked now, and after every interrupt.
     fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
         // Whoever drops something need not wait for a sleeper.
@@ -343,7 +357,7 @@ impl Monitor {
                 );
             }
             if !percpu::me().way.take_noted() {
-                counts::part(What::Asleep, x86::sleep);
+                counts::part(What::Asleep, patience::sleep);
             }
         };
         cache().quiet(self.here.number);
@@ -514,7 +528,7 @@ impl Monitor {
         }
         self.call_others();
         while !cache.passed(moment) {
-            core::hint::spin_loop();
+            patience::pause_for(|cpu| cache.is_behind(cpu as usize, moment));
             cache.quiet(number);
             self.shadow.answer(&self.here);
         }
@@ -662,6 +676,7 @@ impl Monitor {
 
 impl Host for Monitor {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        patience::done();
         let open = !pan(&self.regime, vcpu);
         vcpu.private.low_end = self.shadow.low_end();
         counts::enter();
@@ -904,7 +919,7 @@ impl Host for Monitor {
         const WFI: u32 = 3;
         if word >> 5 & 0x7f != WFI {
             counts::about(What::Pause);
-            core::hint::spin_loop();
+            patience::pause_for_unknown();
             return Next::Resume;
         }
         counts::about(What::Wfi);
@@ -917,6 +932,9 @@ impl Host for Monitor {
         // A request of another vCPU is for this one to let go of what was dropped. The runtime sees to
         // the code cache before it goes on.
         self.shadow.answer(&self.here);
+        if percpu::me().marks.get() >> (apic::REQUEST - 0xe0) & 1 != 0 {
+            self.make_way();
+        }
         self.system.attend(vcpu);
         self.park_if_asked(vcpu);
         self.system.go_on(vcpu, vcpu.cpu.pc, Next::Resume)

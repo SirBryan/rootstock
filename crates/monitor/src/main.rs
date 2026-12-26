@@ -12,6 +12,7 @@
 //!   ARM code does. `blocks`: how large the mappings were that code came from.
 //! - `store`: the translation file, as the VMM shows and keeps it. `sha256`: what it knows pages by.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
+//! - `patience`: how a vCPU waits for another, which the host may not be running.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes.
 //!
@@ -53,6 +54,8 @@ mod lock;
 mod log;
 #[cfg(target_os = "none")]
 mod paging;
+#[cfg(target_os = "none")]
+mod patience;
 #[cfg(target_os = "none")]
 mod percpu;
 #[cfg(all(target_os = "none", feature = "selftest"))]

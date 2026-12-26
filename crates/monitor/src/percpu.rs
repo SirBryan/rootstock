@@ -77,6 +77,8 @@ pub(crate) struct PerCpu {
     /// The interrupts that came since [`System::attend`](crate::system::System::attend) last looked, a
     /// bit each from vector 0xe0 on.
     pub(crate) marks: Cell<u32>,
+    /// The turns of its waiting loops so far.
+    pub(crate) turns: Cell<u32>,
     /// The interrupts this vCPU has taken, by vector from 0xe0 on.
     pub(crate) taken: [AtomicU64; 32],
     /// Who gets exceptions in place of the crash that they are otherwise.

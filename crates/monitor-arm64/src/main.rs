@@ -12,6 +12,7 @@
 //! - `copies`: the pages of code, with their words replaced.
 //! - `regions`: the stubs that some of these words branch to, and where they are among the system's addresses.
 //! - `system`: what a kernel sees of its CPU, by `el1` and `gic`; the machine's interrupts and timer.
+//! - `patience`: how a vCPU waits for a lock.
 //! - `log`: lines on the serial port, and the end after a fault of our own.
 //!
 //! Built for any other target it is an empty program, so that the workspace's checks run anywhere.
@@ -26,6 +27,8 @@ mod copies;
 mod log;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 mod memory;
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+mod patience;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 mod regions;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

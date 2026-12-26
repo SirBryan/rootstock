@@ -4,10 +4,13 @@ use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering::*};
 
-/// Taken in the order asked for, so that no vCPU starves.
+use crate::patience;
+
+/// Whoever runs may take it, whatever the order they came in: were it kept for the next in a row, all would wait
+/// whenever the host does not run that one.
 pub(crate) struct Lock<T> {
-    next: AtomicU32,
-    now: AtomicU32,
+    /// Its holder's [`patience::name`], or 0.
+    holder: AtomicU32,
     value: UnsafeCell<T>,
 }
 
@@ -19,23 +22,44 @@ pub(crate) struct Held<'a, T>(&'a Lock<T>);
 impl<T> Lock<T> {
     pub(crate) const fn new(value: T) -> Self {
         Lock {
-            next: AtomicU32::new(0),
-            now: AtomicU32::new(0),
+            holder: AtomicU32::new(0),
             value: UnsafeCell::new(value),
         }
     }
 
     pub(crate) fn lock(&self) -> Held<'_, T> {
-        let ticket = self.next.fetch_add(1, Relaxed);
-        while self.now.load(Acquire) != ticket {
-            core::hint::spin_loop();
+        let me = patience::name();
+        if !self.take(me) {
+            self.wait(me);
         }
         Held(self)
     }
 
+    fn take(&self, me: u32) -> bool {
+        let taken = self.holder.compare_exchange(0, me, Acquire, Relaxed);
+        taken.is_ok()
+    }
+
+    #[cold]
+    fn wait(&self, me: u32) {
+        /// Pauses after a try that came too late, so that many waiters don't all try at each release.
+        const MOST: u32 = 64;
+        let mut pauses = 1;
+        loop {
+            match self.holder.load(Relaxed) {
+                0 if self.take(me) => break,
+                0 => {
+                    (0..pauses).for_each(|_| core::hint::spin_loop());
+                    pauses = MOST.min(pauses * 2);
+                }
+                holder => patience::pause_for_holder(holder),
+            }
+        }
+    }
+
     /// Whether some vCPU holds it at this moment.
     pub(crate) fn held(&self) -> bool {
-        self.now.load(Relaxed) != self.next.load(Relaxed)
+        self.holder.load(Relaxed) != 0
     }
 }
 
@@ -56,7 +80,7 @@ impl<T> DerefMut for Held<'_, T> {
 
 impl<T> Drop for Held<'_, T> {
     fn drop(&mut self) {
-        self.0.now.fetch_add(1, Release);
+        self.0.holder.store(0, Release);
     }
 }
 
