@@ -5,6 +5,31 @@ use crate::sys::{self, Thread, done};
 const MIB: usize = 1 << 20;
 /// The smaller of the page sizes.
 const PAGE: usize = 4096;
+/// The larger, which holds one page of each.
+const LARGE_PAGE: usize = 16 << 10;
+
+/// `times` is a multiple of the 64 pages that are mapped at once: fewer than a huge page has.
+pub(super) fn fault(times: u64, _: *const u8) {
+    for _ in 0..times / (MIB / LARGE_PAGE) as u64 {
+        let memory = sys::map(MIB);
+        for at in (0..MIB).step_by(LARGE_PAGE) {
+            // SAFETY: inside what was just mapped.
+            unsafe { memory.wrapping_add(at).read_volatile() };
+        }
+        // SAFETY: mapped above, and nobody has it.
+        unsafe { sys::unmap(memory, MIB) };
+    }
+}
+
+pub(super) fn map(times: u64, _: *const u8) {
+    for _ in 0..times {
+        let memory = sys::map(LARGE_PAGE);
+        // SAFETY: just mapped.
+        unsafe { memory.write_volatile(1) };
+        // SAFETY: as above, and nobody has it.
+        unsafe { sys::unmap(memory, LARGE_PAGE) };
+    }
+}
 
 pub(super) fn churn(times: u64, _: *const u8) {
     for _ in 0..times {
@@ -57,6 +82,16 @@ fn read(file: u64, memory: *mut u8, bytes: usize, times: u64) {
         // SAFETY: it writes `bytes` of the 1 MiB.
         unsafe { done(sys::PREAD64, [file, memory as u64, bytes as u64, at, 0, 0]) };
     }
+}
+
+pub(super) fn write_byte(times: u64, _: *const u8) {
+    let (file, memory) = file();
+    write(file, memory, 1, times);
+}
+
+pub(super) fn read_byte(times: u64, _: *const u8) {
+    let (file, memory) = file();
+    read(file, memory, 1, times);
 }
 
 pub(super) fn write_small(times: u64, _: *const u8) {

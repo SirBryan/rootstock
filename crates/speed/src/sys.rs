@@ -11,6 +11,7 @@ macro_rules! numbers {
 // The number of each on arm64, and on x86-64.
 numbers! {
     OPENAT 56 257
+    NEWFSTATAT 79 262
     CLOSE 57 3
     CHDIR 49 80
     DUP3 24 292

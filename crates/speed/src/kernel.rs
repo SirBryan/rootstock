@@ -21,6 +21,21 @@ pub struct Kernel {
 /// All of them.
 pub const KERNEL: &[Kernel] = &[
     program("getpid", "a system call", 1, 200_000, calls::getpid),
+    program("wake", "a wake of nobody", 1, 200_000, calls::wake),
+    program(
+        "stat",
+        "what a file is, by its name",
+        1,
+        100_000,
+        calls::stat,
+    ),
+    program(
+        "open",
+        "a file opened by its name, and closed",
+        1,
+        50_000,
+        calls::open,
+    ),
     program(
         "signal",
         "a signal to itself, handled",
@@ -58,6 +73,20 @@ pub const KERNEL: &[Kernel] = &[
         talk::futex,
     ),
     program(
+        "fault",
+        "a page of zeros that is read for the first time",
+        1,
+        64_000,
+        memory::fault,
+    ),
+    program(
+        "map",
+        "a page mapped, written and unmapped",
+        1,
+        20_000,
+        memory::map,
+    ),
+    program(
         "churn",
         "1 MiB mapped, touched every 4 KiB, unmapped",
         1,
@@ -72,8 +101,22 @@ pub const KERNEL: &[Kernel] = &[
         memory::churn_threads,
     ),
     program(
+        "write-1",
+        "a byte written to a file in memory",
+        1,
+        100_000,
+        memory::write_byte,
+    ),
+    program(
+        "read-1",
+        "a byte read from it",
+        1,
+        100_000,
+        memory::read_byte,
+    ),
+    program(
         "write-4k",
-        "4 KiB written to a file in memory",
+        "4 KiB written to it",
         1,
         20_000,
         memory::write_small,
