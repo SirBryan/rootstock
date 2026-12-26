@@ -106,6 +106,128 @@ fn goes(word: u32) -> Option<isize> {
     }
 }
 
+/// The most words that [`vet_page`] takes: those of 4 KiB.
+pub const PAGE_WORDS: usize = 1024;
+
+/// Calls `each` with the number and the fate of every word of a page that does not stay, in their order, until it says
+/// false. A word that [only checks](is_check) an authentication is among them.
+///
+/// It is a hot path: a program's first run of each page waits for it. Few words need more than a look at a table, and
+/// they are sorted out first, without a branch that the CPU could guess wrong.
+///
+/// # Panics
+/// With more than [`PAGE_WORDS`].
+pub fn vet_page(words: &[u32], guest: &Guest, mut each: impl FnMut(usize, Fate) -> bool) {
+    let mut others = [0; PAGE_WORDS];
+    let mut count = 0;
+    for (n, &word) in (0..).zip(words) {
+        others[count] = n;
+        count += usize::from(!stays_by_table(word));
+    }
+    for n in others[..count].iter().map(|&n: &u16| usize::from(n)) {
+        let word = words[n];
+        let fate = if stays_plainly(word) {
+            continue;
+        } else if word == asm::UDF {
+            // What pages are filled up with.
+            Fate::Trap
+        } else {
+            match vet(word, guest) {
+                Fate::Same => continue,
+                Fate::Stub(_) if is_check(words, n) => Fate::Word(asm::NOP),
+                fate => fate,
+            }
+        };
+        if !each(n, fate) {
+            return;
+        }
+    }
+}
+
+/// Whether all words stay that have the upper 11 bits of this one, and stay the same for every guest.
+#[inline]
+pub(crate) fn stays_by_table(word: u32) -> bool {
+    static TOPS: [u32; 64] = {
+        let mut tops = [0; 64];
+        let mut top = 0;
+        while top < 2048 {
+            tops[top / 32] |= (stays_by_its_top(top as u32) as u32) << (top % 32);
+            top += 1;
+        }
+        tops
+    };
+    TOPS[(word >> 26) as usize] >> (word >> 21 & 31) & 1 != 0
+}
+
+/// The same for the most common words that need another look.
+#[inline]
+pub(crate) fn stays_plainly(word: u32) -> bool {
+    /// What functions begin and end with.
+    const PACIASP: u32 = 0xd503_233f;
+    const AUTIASP: u32 = 0xd503_23bf;
+    let has = |mask: u32, value: u32| word & mask == value;
+    match word >> 24 & 0x1f {
+        // B.cond
+        0b1_0100 => has(0xff00_0010, 0x5400_0000),
+        0b1_0101 => matches!(word, asm::NOP | PACIASP | AUTIASP),
+        // BR, BLR, RET
+        0b1_0110 => {
+            has(0xffff_fc1f, 0xd61f_0000)
+                || has(0xffff_fc1f, 0xd63f_0000)
+                || has(0xffff_fc1f, 0xd65f_0000)
+        }
+        // AND, ORR, EOR, ANDS of 64 bits with one run of ones
+        0b1_0010 => has(0x80c0_0000, 0x8040_0000) && !has(0xfc00, 0xfc00),
+        // AND, ORR, EOR, ANDS and their like, then ADD, SUB, of 32 bits and registers, without a shift
+        0b0_1010 => has(0x8000_fc00, 0),
+        0b0_1011 => has(0x80e0_fc00, 0),
+        // LDR, STR of a general register, up to 64 bits: LDUR, with write-back or a register, but not LDTR
+        0b1_1000 => {
+            has(0x3000_0000, 0x3000_0000)
+                && !has(0x80c0_0000, 0x80c0_0000)
+                && (has(0x0020_0c00, 0)
+                    || has(0x0020_0400, 0x0000_0400)
+                    || has(0x0020_4c00, 0x0020_4800))
+        }
+        // CSEL and its like
+        0b1_1010 => has(0x3fe0_0800, 0x1a80_0000),
+        _ => false,
+    }
+}
+
+const fn stays_by_its_top(top: u32) -> bool {
+    let word = top << 21;
+    let has = [
+        // B, BL, CBZ, CBNZ, TBZ, TBNZ
+        word & 0x7c00_0000 == 0x1400_0000,
+        word & 0x7c00_0000 == 0x3400_0000,
+        // ADR, ADRP; ADD, SUB of an immediate
+        word & 0x1f00_0000 == 0x1000_0000,
+        word & 0x1f80_0000 == 0x1100_0000,
+        // MOVZ, MOVN, MOVK
+        word & 0x1f80_0000 == 0x1280_0000
+            && word & 0x6000_0000 != 0x2000_0000
+            && (word >> 31 == 1 || word & 0x0040_0000 == 0),
+        // SBFM, BFM, UBFM of 64 bits
+        word & 0x9fc0_0000 == 0x9340_0000 && word & 0x6000_0000 != 0x6000_0000,
+        // AND, ORR, EOR, ANDS and their like, and ADD, SUB, of 64 bits and registers
+        word & 0x9f00_0000 == 0x8a00_0000,
+        word & 0x9f20_0000 == 0x8b00_0000 && word & 0x00c0_0000 != 0x00c0_0000,
+        // LDP, STP of general registers
+        word & 0x7e00_0000 == 0x2800_0000,
+        // LDR, STR of a general register with an offset
+        word & 0x3f00_0000 == 0x3900_0000 && word & 0x80c0_0000 != 0x80c0_0000,
+    ];
+    let mut n = 0;
+    while n < has.len() {
+        if has[n] {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
+
 /// The fate of `word`, in a program or in a kernel.
 #[must_use]
 pub fn vet(word: u32, guest: &Guest) -> Fate {

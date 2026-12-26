@@ -117,6 +117,52 @@ fn nothing_newer_than_the_cpu_stays() {
     assert!(kept > 200_000, "only {kept} words were looked at");
 }
 
+#[test]
+fn what_stays_plainly_stays_when_it_is_looked_at() {
+    let table = Table::new();
+    let (mut plain, mut all) = (BTreeSet::new(), 0);
+    for leaf in &table.leaves {
+        for word in words(leaf, 3000) {
+            if fate::stays_by_table(word) || fate::stays_plainly(word) {
+                all += 1;
+                plain.insert(leaf.name);
+                for guest in [PROGRAM, KERNEL] {
+                    let fate = vet(word, &guest);
+                    assert!(matches!(fate, Fate::Same), "{word:#010x} {}", decode(word));
+                }
+            }
+        }
+    }
+    assert!(plain.len() > 90, "{} encodings, {all} words", plain.len());
+}
+
+#[test]
+fn a_page_is_vetted_as_its_words_are() {
+    let table = Table::new();
+    let check = [0xdac1_1928, 0xaa08_03e9, 0xdac1_47e9, 0xeb09_011f];
+    let mut all: Vec<u32> = table
+        .leaves
+        .iter()
+        .flat_map(|leaf| words(leaf, 1))
+        .collect();
+    all.extend(check);
+    let strip = all.len() - 2;
+    for (first, page) in (0..).step_by(PAGE_WORDS).zip(all.chunks(PAGE_WORDS)) {
+        let mut told = std::vec![String::from("Same"); page.len()];
+        vet_page(page, &KERNEL, |n, fate| {
+            told[n] = std::format!("{fate:?}");
+            true
+        });
+        for (n, told) in told.iter().enumerate() {
+            let alone = match vet(page[n], &KERNEL) {
+                _ if first + n == strip => Fate::Word(0xd503_201f),
+                fate => fate,
+            };
+            assert_eq!(*told, std::format!("{alone:?}"), "{}", decode(page[n]));
+        }
+    }
+}
+
 /// Whether a stub's word accesses memory for the instruction, and not the save area: the area's are
 /// plain accesses of borrowed registers, which the instruction does not name.
 fn reaches(inst: &Inst, asked: &Inst) -> bool {

@@ -4,8 +4,8 @@ use a64::{Mask, Reg, SysReg, V};
 
 use crate::asm;
 
-/// More words than any stub has.
-const WORDS: usize = 40;
+/// As many words as a stub may have. Few stubs are made twice, so what counts is how long it takes to make one.
+const WORDS: usize = 24;
 
 /// The save area, one for each vCPU, at an address `ADRP` reaches from its stubs: offsets into it.
 pub mod save {
@@ -49,17 +49,34 @@ struct Word {
     word: u32,
     at: At,
     fixup: Fixup,
-    /// How many of the borrowed registers are away from their places: general ones, and vectors.
-    general: u8,
-    vector: u8,
+    away: Away,
 }
+
+/// How many of the borrowed registers are away from their places: general ones in the lower half, vectors above.
+#[derive(Clone, Copy, Debug)]
+struct Away(u8);
+
+impl Away {
+    fn new(general: u8, vector: u8) -> Away {
+        Away(general | vector << 4)
+    }
+
+    fn general(self) -> usize {
+        usize::from(self.0 & 15)
+    }
+
+    fn vector(self) -> usize {
+        usize::from(self.0 >> 4)
+    }
+}
+
+const _: () = assert!(size_of::<Word>() == 8);
 
 const EMPTY: Word = Word {
     word: asm::NOP,
     at: At::Before,
     fixup: Fixup::None,
-    general: 0,
-    vector: 0,
+    away: Away(0),
 };
 
 /// Most general registers that a stub borrows. With an even number `STP` and `LDP` do.
@@ -194,9 +211,9 @@ impl Stub {
         };
         Some(Way::Back(Restore {
             general: self.general,
-            generals: word.general.into(),
+            generals: word.away.general(),
             vector: self.vector,
-            vectors: word.vector.into(),
+            vectors: word.away.vector(),
             flags,
         }))
     }
@@ -305,8 +322,7 @@ impl Builder {
             word,
             at,
             fixup,
-            general: self.general,
-            vector: self.vector,
+            away: Away::new(self.general, self.vector),
         };
         self.stub.len += 1;
     }

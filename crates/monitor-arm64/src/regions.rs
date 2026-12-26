@@ -71,6 +71,8 @@ struct Region {
     pages: Vec<Box<Words>>,
     /// The next stub's place, in words.
     next: u32,
+    /// The stubs from this place on are not [`written`] yet.
+    fresh: u32,
     /// In the order of their places.
     entries: Vec<Entry>,
 }
@@ -291,6 +293,7 @@ fn claim(regime: &Regime, owner: Owner, at: u64) -> bool {
             at,
             pages: Vec::new(),
             next: (OWN_PAGES * PAGE / 4) as u32,
+            fresh: (OWN_PAGES * PAGE / 4) as u32,
             entries: Vec::new(),
         });
     }
@@ -386,7 +389,7 @@ fn forget_all() {
 }
 
 /// Writes `stub`, the one for `word`, which is at `pc`, into the region at `at`, and gives the branch to it. `None`: it has no room,
-/// or is too far away. The CPU can run it after the next [`way::fetch_again`].
+/// or is too far away. No CPU may run it before [`written`].
 pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest, stub: &Stub) -> Option<u32> {
     let mut regions = REGIONS.lock();
     let mut made = 0;
@@ -418,8 +421,6 @@ pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest, stub: &Stub) -> Op
     for (index, to) in to.iter_mut().enumerate() {
         *to = stub.word(index, &place)?;
     }
-    // SAFETY: the monitor's own memory.
-    unsafe { way::written(to.as_ptr().cast(), size_of_val(to)) };
     region.entries.push(Entry {
         at: first as u32,
         word,
@@ -429,6 +430,26 @@ pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest, stub: &Stub) -> Op
     region.next = (first + stub.len()) as u32;
     regions.pages += made;
     Some(branch)
+}
+
+/// All stubs that were added to the region at `at` can be run after the next [`way::fetch_again`].
+pub(crate) fn written(at: u64) {
+    let mut regions = REGIONS.lock();
+    let Some(region) = regions.all.iter_mut().find(|region| region.at == at) else {
+        return;
+    };
+    let words_a_page = PAGE as usize / 4;
+    let own = OWN_PAGES as usize * words_a_page;
+    let (mut from, to) = (region.fresh as usize - own, region.next as usize - own);
+    region.fresh = region.next;
+    while from < to {
+        let end = to.min((from + 1).next_multiple_of(words_a_page));
+        let page = &region.pages[from / words_a_page];
+        let words = &page.0[from % words_a_page..][..end - from];
+        // SAFETY: the monitor's own memory.
+        unsafe { way::written(words.as_ptr().cast(), size_of_val(words)) };
+        from = end;
+    }
 }
 
 /// Where a vCPU is in a stub.

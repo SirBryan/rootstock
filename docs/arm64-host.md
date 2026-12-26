@@ -195,7 +195,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 
 ## 8. Open
 
-- The time to copy and vet a page, and the memory the copies take.
+- The memory that copies take. To make the copy of a page of 4 KiB takes 45 µs, a third of it for the words and the rest for memory that is touched first.
 - Whether `LDP` and `Q` loads are ever torn on the CPUs we meet. A litmus test tells, but no manual promises it.
 - Loops that are a few words long around one replaced word pay for its registers each time. With the whole loop in the stub they would be borrowed once.
 - macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.

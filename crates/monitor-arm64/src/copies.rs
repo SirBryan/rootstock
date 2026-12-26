@@ -10,16 +10,15 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use a64::decode;
-use inplace::{Fate, Guest, is_check, vet};
+use inplace::{Fate, Guest, vet_page};
 
 use crate::lock::Lock;
-use crate::memory::{PAGE, word};
+use crate::memory::{self, PAGE};
 use crate::start::HERE;
 use crate::{regions, tables, way};
 
 /// What stands for a word that the monitor does: undefined on every CPU.
 pub(crate) const TRAP: u32 = 0;
-const NOP: u32 = 0xd503_201f;
 /// More copies than this, and all go: 128 MiB of them.
 const MOST: usize = 32768;
 
@@ -95,36 +94,43 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
             return Ok(copy.physical());
         }
     }
-    let page = Box::new(Words(core::array::from_fn(|n| {
-        word(frame + 4 * n as u64).unwrap_or(TRAP)
-    })));
-    let mut words = Box::new(Words([TRAP; PAGE as usize / 4]));
+    let page = memory::page(frame).unwrap_or_else(|| Box::new(Words([TRAP; PAGE as usize / 4])));
+    let mut words = Box::new(Words(page.0));
     let mut has_stubs = false;
-    for (n, (&this, to)) in page.0.iter().zip(&mut words.0).enumerate() {
-        *to = match vet(this, guest) {
-            Fate::Same => this,
+    let mut needed = None;
+    vet_page(&page.0, guest, |n, fate| {
+        words.0[n] = match fate {
+            Fate::Same => return true,
             Fate::Word(new) => new,
             Fate::Trap => TRAP,
-            Fate::Stub(_) if is_check(&page.0, n) => NOP,
             Fate::Stub(stub) => {
                 has_stubs = true;
-                if decode(this).access().is_some_and(|access| access.user)
-                    && !tables::is_kernel_kept_out()
-                {
-                    return Err(Needed::ProgramsAlone);
+                let word = page.0[n];
+                let as_program = || decode(word).access().is_some_and(|access| access.user);
+                if guest.kernel.is_some() && !tables::is_kernel_kept_out() && as_program() {
+                    needed = Some(Needed::ProgramsAlone);
                 }
                 match stubs {
-                    Stubs::Unasked => return Err(Needed::Stubs),
+                    Stubs::Unasked => {
+                        needed = needed.take().or(Some(Needed::Stubs));
+                        TRAP
+                    }
                     Stubs::Nowhere => TRAP,
                     Stubs::At(at) => {
                         let pc = va + 4 * n as u64;
-                        regions::add(at, pc, this, guest, &stub).unwrap_or(TRAP)
+                        regions::add(at, pc, word, guest, &stub).unwrap_or(TRAP)
                     }
                 }
             }
         };
+        needed.is_none()
+    });
+    if let Some(needed) = needed {
+        return Err(needed);
     }
-    // Its stubs are fetched anew as well.
+    if let (Stubs::At(at), true) = (stubs, has_stubs) {
+        regions::written(at);
+    }
     // SAFETY: the copy's own memory.
     unsafe { way::fetch_again(words.0.as_ptr().cast(), PAGE as usize) };
     let at = words.physical();

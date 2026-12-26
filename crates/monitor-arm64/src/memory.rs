@@ -1,5 +1,7 @@
 //! What is at the system's physical addresses, and its memory as one of its instructions sees it, for what
 //! the monitor does by hand.
+use alloc::boxed::Box;
+
 use a64::decode;
 use mmu::{Access, Fault, Leaf, Regime, Tables};
 use runtime::{Memory, Undone};
@@ -8,6 +10,7 @@ use unit::Ctx;
 
 use monitor_arm64::MEMORY;
 
+use crate::copies::Words;
 use crate::{regions, start, system, way};
 
 /// A page of this CPU's tables.
@@ -45,6 +48,23 @@ pub(crate) fn word(at: u64) -> Option<u32> {
     let from = ram(at)?;
     // SAFETY: that memory is mapped for good.
     Some(unsafe { way::load(from, 4) } as u32)
+}
+
+/// The page of the system's memory at `at`, a multiple of its size.
+pub(crate) fn page(at: u64) -> Option<Box<Words>> {
+    let from = ram(at)?.cast::<u64>();
+    // All at once: one after the other, these lines are most of the time that a copy takes.
+    for line in (0..PAGE as usize).step_by(64) {
+        way::prefetch(from.wrapping_byte_add(line).cast());
+    }
+    let mut page = Box::new(Words([0; PAGE as usize / 4]));
+    let (words, _) = page.0.as_chunks_mut::<2>();
+    for (n, to) in words.iter_mut().enumerate() {
+        // SAFETY: that memory is mapped for good, and its size is a multiple of a page.
+        let both = unsafe { way::load(from.wrapping_add(n).cast(), 8) };
+        *to = [both as u32, (both >> 32) as u32];
+    }
+    Some(page)
 }
 
 pub(crate) fn at_el0(vcpu: &Vcpu) -> bool {

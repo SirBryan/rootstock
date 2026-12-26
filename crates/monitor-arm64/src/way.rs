@@ -353,6 +353,15 @@ pub(crate) unsafe fn fetch_again(at: *const u8, len: usize) {
     };
 }
 
+/// Has the line at `at` come nearer to the CPU. No address is wrong for this.
+#[inline]
+pub(crate) fn prefetch(at: *const u8) {
+    // SAFETY: a hint, which neither faults nor writes.
+    unsafe {
+        asm!("prfm pldl1keep, [{}]", in(reg) at, options(nostack, preserves_flags, readonly));
+    };
+}
+
 macro_rules! plain {
     ($word:literal, $($value:tt)*) => {
         // SAFETY: the caller's.
