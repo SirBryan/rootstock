@@ -191,8 +191,29 @@ impl Counts {
     }
 }
 
+/// A page that one CPU alone uses: the place of its entry, and its address.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Own {
+    pub(crate) entry: u64,
+    pub(crate) va: u64,
+}
+
+impl Own {
+    /// What the entry holds while the page is at `pa`.
+    pub(crate) fn at(self, pa: u64) -> u64 {
+        let rights = Rights {
+            flag: true,
+            user: false,
+            write: false,
+        };
+        entry(pa, PAGE_BITS, rights, self.va >> 63 != 0, false)
+    }
+}
+
 pub(crate) struct Guest {
     pub(crate) spaces: Vec<Space>,
+    /// For each CPU an address space with a page of its own, and a page of the kernel's.
+    pub(crate) own: Vec<(Space, [Own; 2])>,
     regions: Vec<Region>,
     slots: Vec<Slot>,
     /// Those that most of what happens is about.
@@ -233,6 +254,7 @@ impl Guest {
         let ttbr0: Vec<u64> = asids.iter().map(|_| table()).collect();
         let mut g = Guest {
             spaces: Vec::new(),
+            own: Vec::new(),
             regions: Vec::new(),
             slots: Vec::new(),
             hot: Vec::new(),
@@ -242,27 +264,45 @@ impl Guest {
             counts: Counts::default(),
             first: Vec::new(),
         };
-        for (n, asid) in asids.iter().enumerate().take(spaces) {
+        let space = |asid: u16, ttbr0: u64, ttbr1: u64| {
             let registers = Registers {
                 sctlr: 1,
                 tcr: 17 | 17 << 16 | 2 << 14 | 1 << 30 | 5 << 32 | 1 << 36,
-                ttbr0: ttbr0[n] | u64::from(*asid) << 48,
-                ttbr1: ttbr1[asid],
+                ttbr0: ttbr0 | u64::from(asid) << 48,
+                ttbr1,
                 mair: 0x04ff,
                 pa_bits: PA_BITS,
             };
-            let key = Key {
-                asid: *asid,
-                table: ttbr0[n],
-            };
-            g.spaces.push(Space {
-                key,
+            Space {
+                key: Key { asid, table: ttbr0 },
                 regime: Regime::new(&registers).unwrap(),
-            });
+            }
+        };
+        for (n, asid) in asids.iter().enumerate().take(spaces) {
+            g.spaces.push(space(*asid, ttbr0[n], ttbr1[asid]));
         }
         let full: Vec<usize> = (0..spaces).filter(|n| *n != 2).collect();
         let (shared, kernel, kernel_pages) = (table(), table(), table());
         let small = |at: u64| (at, PAGE_BITS);
+        let windows = table();
+        g.first.push((kernel + 2 * 8, windows | 3));
+        for cpu in 0..cpus as u64 {
+            let (low, near, pages, high) = (table(), table(), table(), table());
+            g.first.push((low, near | 3));
+            g.first.push((near + 8, pages | 3));
+            g.first.push((high + 10 * 8, kernel | 3));
+            let own = [
+                Own {
+                    entry: pages + 9 * 8,
+                    va: (1 << 25) + 9 * PAGE,
+                },
+                Own {
+                    entry: windows + cpu * 8,
+                    va: (!0 << 47 | 10 << 36 | 2 << 25) + cpu * PAGE,
+                },
+            ];
+            g.own.push((space(4 + cpu as u16, low, high), own));
+        }
         for &n in &full {
             let (near, near_pages, far, far_pages) = (table(), table(), table(), table());
             g.first.push((ttbr0[n], near | 3));

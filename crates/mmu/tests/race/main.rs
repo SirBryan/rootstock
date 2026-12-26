@@ -19,7 +19,7 @@ mod x86;
 mod tests {
     use crate::arm::{Counts, Guest, MEMORY_MOVED, Question, Space, Use};
     use crate::x86::{Broken, Machine, On, Pending, RESERVED, Random, Rates};
-    use mmu::{Access, Failed, Filled, Hardware, Regime, Shadow, Shape, walk};
+    use mmu::{Access, Failed, Filled, Hardware, Op, Regime, Shadow, Shape, walk};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -29,6 +29,8 @@ mod tests {
         on: On<'a>,
         shadow: Shadow,
         space: usize,
+        /// Where the pages of `Guest::own` are, or 0.
+        own: [u64; 2],
     }
 
     impl Vcpu<'_> {
@@ -38,6 +40,7 @@ mod tests {
                 on,
                 shadow,
                 space: 0,
+                own: [0; 2],
             };
             v.enter(on.cpu % 2);
             v
@@ -317,6 +320,85 @@ mod tests {
             }
         }
 
+        /// Moves a page that this vCPU alone uses, and tells no other: as a kernel's window to a page for each
+        /// CPU, or a program that has run on one. If the tables of that program are not in use, no ARM CPU
+        /// walks them. So a kernel may do the `TLBI` before it writes them, and says nothing then.
+        fn change_own(&mut self) {
+            const FRAMES: u64 = 0x4_0000_0000;
+            let (on, before) = (self.on, self.space);
+            let (own, pages) = on.step().guest.own[on.cpu];
+            let outside = on.step().guest.spaces[before].regime;
+            let which = self.below(2);
+            let (page, of_program) = (pages[which], which == 0);
+            for _ in 0..=self.below(3) {
+                let to = FRAMES + (on.cpu * 4 + self.below(4)) as u64 * 0x4000;
+                let write = [Pending::Table(page.entry, page.at(to))];
+                let (first, apart) = (of_program && self.below(2) == 0, self.below(2) == 0);
+                if of_program {
+                    self.enter_own(&own);
+                    if self.own[which] != 0 && self.below(2) == 0 {
+                        self.reach_own(&own.regime, page.va, self.own[which]);
+                    }
+                    if first || apart {
+                        self.enter(before);
+                    }
+                }
+                if !first {
+                    self.store_all(&write);
+                }
+                let range = |asid| {
+                    let (va, len) = (page.va, 0x4000);
+                    Op::Range { asid, va, len }
+                };
+                let op = match self.below(4) {
+                    0 => Op::All,
+                    1 if of_program => Op::Space(own.key.asid),
+                    2 => range(None),
+                    _ => range(Some(own.key.asid)),
+                };
+                let inside = of_program && !first && !apart;
+                let regime = if inside { &own.regime } else { &outside };
+                self.shadow.invalidate_here(&on, regime, op);
+                if first {
+                    self.store_all(&write);
+                }
+                self.own[which] = to;
+                if of_program {
+                    self.enter_own(&own);
+                    self.reach_own(&own.regime, page.va, to);
+                    self.enter(before);
+                } else {
+                    self.reach_own(&outside, page.va, to);
+                }
+            }
+        }
+
+        fn enter_own(&mut self, own: &Space) {
+            let done = self.shadow.enter(&self.on, &own.regime, own.key);
+            assert_eq!(done, Ok(()));
+        }
+
+        /// A load that has to reach the page at `pa`.
+        fn reach_own(&mut self, regime: &Regime, va: u64, pa: u64) {
+            for _ in 0..300 {
+                self.boundary();
+                let on = self.on;
+                let found = on.step().translate(on.cpu, va, false, false, false);
+                if let Some(found) = found {
+                    if found.wrapping_sub(MEMORY_MOVED) != pa {
+                        on.step()
+                            .fail("a CPU's own page is where it was before its TLBI");
+                    }
+                    return;
+                }
+                let filled = self
+                    .shadow
+                    .fill(&on, regime, va, Access::Read, false, false);
+                assert_eq!(filled, Ok(Filled::Mapped));
+            }
+            self.on.step().fail("a load never gets done");
+        }
+
         fn act(&mut self) {
             self.boundary();
             match self.below(40) {
@@ -344,6 +426,7 @@ mod tests {
                     self.shadow.invalidate_here(&self.on, &regime, op);
                 }
                 20 => self.wait_for_all(),
+                21 => self.change_own(),
                 // The page that the ARM kernel has just been asked for, before the program is back.
                 18 | 19 => {
                     let va = {
