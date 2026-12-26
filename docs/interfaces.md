@@ -594,7 +594,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     - A table, or a page of one, is added, under the region's lock, only if the tables of every vCPU in it lead there. Otherwise the page is the program's own, as one is that is mapped by a block.
     - After a TLBI for itself alone, a vCPU does so again before it runs a program, for the entries of those addresses. The code of those that are others is dropped, and the rest stays, with links and table
       entries. This costs a read for each page with code there, however many units it has.
-    - Whoever does a TLBI for all vCPUs looks at once, with the tables of each vCPU in the region. macOS does one over the libraries whenever a program ends, and hardly ever has a page of theirs changed.
+    - Whoever does a TLBI for all vCPUs looks at once, with the tables of each vCPU in the region. macOS does one over the libraries whenever a program ends, as it takes that program's tables apart, and hardly ever
+      has a page of theirs changed. So if the tables of the vCPU that does the TLBI no longer lead to one of the region's, it leaves the region first. It cannot run the region's code from then on, and says nothing for it or against it.
       It then waits until no vCPU runs what the region has dropped, not only what this TLBI had dropped: who drops code after a TLBI for itself alone does not wait for the others.
 
     **What is kept over a TLBI needs somebody to vouch for it.** ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So an entry that still says the same at the
@@ -603,7 +604,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | What | Who vouches, and when |
     |---|---|
     | A region with vCPUs in it, at a TLBI for all | The tables of each of them, all of which must lead there, looked at by whoever does the TLBI |
-    | A region with none in it, at such a TLBI | Nobody. The addresses are noted with the region, and the first vCPU to come in compares the entries there, which its own tables lead to. Both under the lock of the region, so a later TLBI finds that vCPU in it |
+    | A region that a vCPU has left, by a switch or at its own TLBI, though others are in it | Those others, as above: their tables lead to all of the region's, so none of these is free yet |
+    | A region with none in it, at such a TLBI, whether the last has just left or long before | Nobody. The addresses are noted with the region, and the first vCPU to come in compares the entries there, which its own tables lead to. Both under the lock of the region, so a later TLBI finds that vCPU in it |
     | Any region, at a TLBI for one vCPU | That vCPU, before it next runs a program |
     | Any region, at a TLBI by ASID | It is not for global pages. Every program of the ASID is as good as new to its region from then on, and compares all entries |
     | A space with no vCPU in it, at a TLBI for all, by address or by ASID | Nobody, and none is needed: its units go to sleep whether anything has changed or not, and only a new walk wakes them |
