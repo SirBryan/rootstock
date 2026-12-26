@@ -197,6 +197,7 @@ const WHOLE_MEMORY: u64 = 1024;
 fn add_whole(archive: &mut Archive, lines: &str, data: &str, programs: &str) -> Result<(), String> {
     archive.file("loads", &read(lines.as_ref())?);
     archive.directory("proc");
+    archive.directory_of_all("tmp");
     archive.link("dev/stdout", "/proc/self/fd/1");
     archive.directory("data");
     for part in ["src", "cc", "python", "text"] {
@@ -725,6 +726,11 @@ impl Archive {
 
     fn directory(&mut self, name: &str) {
         self.add(name, 0o040_755, [0, 0], &[]);
+    }
+
+    /// One in which everyone may make files.
+    fn directory_of_all(&mut self, name: &str) {
+        self.add(name, 0o041_777, [0, 0], &[]);
     }
 
     fn file(&mut self, name: &str, content: &[u8]) {
