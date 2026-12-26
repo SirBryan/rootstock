@@ -1,6 +1,7 @@
 //! ARM systems under the monitor, in a virtual machine of QEMU's on this arm64 host.
 //!
-//! `ROOTSTOCK_MONITOR` and `ROOTSTOCK_BARE` name the files of the monitor and of the programs of `bare`,
+//! `ROOTSTOCK_MONITOR` and `ROOTSTOCK_BARE` name the files of the monitor and of the programs of `bare`, of which
+//! `ROOTSTOCK_ONLY` names one if the others are not to run,
 //! and `ROOTSTOCK_LINUX` a directory with kernels (`Image-*`) and their `initramfs.cpio`.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[cfg(test)]
@@ -161,7 +162,11 @@ mod tests {
     fn bare_programs_see_what_they_see_on_a_real_chip() {
         let programs = std::fs::read(file("ROOTSTOCK_BARE")).unwrap();
         let mut failed = Vec::new();
+        let only = std::env::var("ROOTSTOCK_ONLY").ok();
         for (number, program) in PROGRAMS.iter().enumerate() {
+            if only.as_ref().is_some_and(|only| only != program.name) {
+                continue;
+            }
             let system = Placed {
                 load: vec![(LOAD, programs.clone())],
                 entry: LOAD,
@@ -169,6 +174,10 @@ mod tests {
             };
             let outcome = run(program.cpus, true, system, Duration::from_secs(60));
             println!("{}: {:?}", program.name, outcome.took);
+            // How long parts of it took.
+            for line in outcome.console.lines().filter(|line| line.starts_with('#')) {
+                println!("  {line}");
+            }
             let (expected, given) = (compared(program.answer), compared(&outcome.console));
             if let Some(difference) = differences(&expected, &given) {
                 println!("{} FAILED:\n{difference}", program.name);

@@ -9,7 +9,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `registers` | Which bits of each system register keep what is written |
 | `psci` | vCPUs switched on and off |
 | `floating` | Floating point switched off and on, and at its first use, as kernels do |
-| `signed` | Signed returns, calls and loads, and the checks behind them, at both levels, many times over |
+| `signed` | Signed returns, calls and loads, and the checks behind them, at both levels, many times over; constants among such code, read by loads of all kinds |
 | `paging-16k`, `paging-4k` | Page tables with either granule: rights, sizes, faults, memory types, TLBI, address spaces, AT |
 | `timers` | Both timers, their interrupts, and loops that are interrupted |
 | `interrupts`, `interrupts-smp` | The GICv3: priorities, preemption, both ways to end an interrupt, groups, SGIs between vCPUs |

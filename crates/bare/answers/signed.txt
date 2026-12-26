@@ -1,2 +1,16 @@
 el1: [1234, 7, 8, 1, 38, ffffffe9ffffffe9, 202021402020214], 0 times something else
 el0: [1234, 7, 8, 1, 38, ffffffe9ffffffe9, 202021402020214], 0 times something else
+constants, all kinds of loads: 0x77292d579addea2f, 0 times something else
+constants, a table: 0xf51fdff5, 0 times something else
+constants, rounds: 0xe4f902620054ba97, 0 times something else
+one load: 0x9e3779b97f4a7c15, 0 times something else
+el0 of nothing: vector 400 esr 92000007 spsr 60000000 elr +0 far 1000008010 then 000003c5
+el0 of EL1's page: vector 400 esr 9200000f spsr 60000000 elr +0 far ffffff90000002e8 then 000003c5
+el0 across the end: vector 400 esr 92000007 spsr 60000000 elr +0 far 1000008000 then 000003c5
+el0 beyond all addresses: vector 400 esr 92000004 spsr 60000000 elr +0 far 10000000000010 then 000003c5
+# a table among signed code: 2374 ns for 1000
+# a table among other code: 2376 ns for 1000
+# a table among signed code at EL1: 2373 ns for 1000
+# rounds among signed code: 33312 ns for 1000
+# rounds among other code: 31380 ns for 1000
+# rounds among signed code at EL1: 34506 ns for 1000
