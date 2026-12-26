@@ -1,0 +1,406 @@
+//! The words that were replaced in the guest's code, and the stubs that some of them lead to.
+
+use std::arch::asm;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::fs::File;
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
+
+use a64_tests::State;
+use inplace::{Fate, Guest as Kind, Place, Restore, Stub, Tags, Thread, Way, save, silent, vet};
+
+use super::by_other_means::clears;
+use super::cpu::{Guest, Run, Stop};
+use crate::Error;
+use crate::memory::{Mapping, PAGE};
+
+/// Undefined on every CPU, for ever.
+const UDF: u32 = 0;
+/// `BRK #0`.
+const BRK: u32 = 0xd420_0000;
+
+/// Pointers as macOS has them: a program's own may have tags, but not those to code.
+const KIND: Kind = Kind {
+    thread: Thread::Memory,
+    code_tags: Tags {
+        low: false,
+        high: false,
+    },
+    data_tags: Tags {
+        low: true,
+        high: false,
+    },
+};
+
+/// The memory that code and stubs are in, as this process reaches it. Every address is one of the
+/// guest's.
+pub(crate) trait Code {
+    /// A word of code that the guest has there.
+    fn word(&self, at: u64) -> u32;
+    /// Writes code, whatever the guest may do with the page, and lets the CPU see it.
+    ///
+    /// # Errors
+    /// What the system says.
+    fn write(&self, at: u64, words: &[u32]) -> Result<(), Error>;
+    /// 8 bytes of the save area, at a multiple of 8.
+    fn saved(&self, at: u64) -> u64;
+}
+
+/// This process's own memory.
+pub(crate) struct Own {
+    /// Writing through it is not held up by a page's rights, so that the guest's code stays read-only.
+    memory: File,
+    _area: Mapping,
+}
+
+impl Own {
+    /// With room for the save area and stubs at `area`, whole pages that must be free.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn new(area: Range<u64>) -> Result<Own, Error> {
+        let mapping = Mapping::reserved(area.clone())?;
+        let open = |range: Range<u64>, rights| {
+            let len = (range.end - range.start) as usize;
+            // SAFETY: pages of the mapping just made, which nothing points into.
+            if unsafe { libc::mprotect(range.start as *mut c_void, len, rights) } != 0 {
+                return Err(Error::last("room for stubs", len));
+            }
+            Ok(())
+        };
+        let page = PAGE as u64;
+        open(
+            area.start..area.start + page,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )?;
+        open(
+            area.start + page..area.end,
+            libc::PROT_READ | libc::PROT_EXEC,
+        )?;
+        let memory = File::options()
+            .read(true)
+            .write(true)
+            .open("/proc/self/mem")
+            .map_err(|error| Error::System {
+                attempt: "opening this process's memory",
+                bytes: 0,
+                error,
+            })?;
+        Ok(Own {
+            memory,
+            _area: mapping,
+        })
+    }
+}
+
+impl Code for Own {
+    fn word(&self, at: u64) -> u32 {
+        // SAFETY: the callers name code that the guest may run, and so read.
+        unsafe { (at as *const u32).read_volatile() }
+    }
+
+    fn write(&self, at: u64, words: &[u32]) -> Result<(), Error> {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.memory
+            .write_all_at(&bytes, at)
+            .map_err(|error| Error::System {
+                attempt: "replacing code",
+                bytes: bytes.len(),
+                error,
+            })?;
+        fetch_again(at, bytes.len() as u64);
+        Ok(())
+    }
+
+    fn saved(&self, at: u64) -> u64 {
+        // SAFETY: a word of the save area, which only the guest's stubs change, and they don't run now.
+        unsafe { (at as *const u64).read_volatile() }
+    }
+}
+
+/// Lets the CPU see the code that was written to the `bytes` at `at`, which this process has mapped.
+pub(crate) fn fetch_again(at: u64, bytes: u64) {
+    // The least that a line of an ARM cache has is 16 bytes.
+    for line in (at & !15..at + bytes).step_by(16) {
+        // SAFETY: it changes nothing but caches; the address is mapped by the caller's word.
+        unsafe { asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags)) };
+    }
+    // SAFETY: a barrier.
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+    for line in (at & !15..at + bytes).step_by(16) {
+        // SAFETY: as above.
+        unsafe { asm!("ic ivau, {}", in(reg) line, options(nostack, preserves_flags)) };
+    }
+    // SAFETY: barriers.
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+}
+
+/// What was done to one word.
+struct Patch {
+    /// What the guest has there.
+    word: u32,
+    /// What is there instead.
+    new: u32,
+    /// The stub that a branch leads to, and its address.
+    stub: Option<(Stub, u64)>,
+}
+
+/// What a word that the CPU could not do has become.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Met {
+    /// The guest can go on at the same address.
+    Replaced,
+    /// It is to be done by other means, or is undefined. This is the guest's word.
+    Trap(u32),
+}
+
+/// The replaced words of one guest, and its stubs.
+pub(crate) struct Patches<C> {
+    pub(crate) code: C,
+    /// Pages in this order: the save area, room to finish a stub in, stubs.
+    area: Range<u64>,
+    /// How far the stubs go.
+    next: u64,
+    by_address: BTreeMap<u64, Patch>,
+    /// The guest's address for each stub's.
+    by_stub: BTreeMap<u64, u64>,
+    /// See [`Patches::see_clrex`].
+    sees_clrex: bool,
+    /// The pages with code that was scanned.
+    scanned: BTreeSet<u64>,
+}
+
+impl<C: Code> Patches<C> {
+    /// With room at `area`, within a branch's reach of the code: a page to read and write, and at least
+    /// two to run.
+    pub(crate) fn new(code: C, area: Range<u64>) -> Patches<C> {
+        Patches {
+            code,
+            next: area.start + 2 * PAGE as u64,
+            area,
+            by_address: BTreeMap::new(),
+            by_stub: BTreeMap::new(),
+            sees_clrex: false,
+            scanned: BTreeSet::new(),
+        }
+    }
+
+    /// Forgets everything, and has all the room again.
+    pub(crate) fn clear(&mut self) {
+        self.by_address.clear();
+        self.by_stub.clear();
+        self.sees_clrex = false;
+        self.scanned.clear();
+        self.next = self.area.start + 2 * PAGE as u64;
+    }
+
+    /// Looks at the word at `pc`, at which the CPU stopped with an undefined instruction, or will not.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn meet(&mut self, pc: u64) -> Result<Met, Error> {
+        if let Some(patch) = self.by_address.get(&pc) {
+            return Ok(Met::Trap(patch.word));
+        }
+        let word = self.code.word(pc);
+        let (new, stub) = match vet(word, &KIND) {
+            Fate::Same | Fate::Trap if !self.is_silent(word) => return Ok(Met::Trap(word)),
+            Fate::Same | Fate::Trap => (UDF, None),
+            Fate::Word(new) => (new, None),
+            Fate::Stub(stub) => match self.place(pc, &stub)? {
+                Some((at, new)) => (new, Some((stub, at))),
+                // It would be right all the same to do it by other means, if there were any.
+                None => return Ok(Met::Trap(word)),
+            },
+        };
+        self.code.write(pc, &[new])?;
+        if let Some((_, at)) = &stub {
+            self.by_stub.insert(*at, pc);
+        }
+        self.by_address.insert(pc, Patch { word, new, stub });
+        Ok(Met::Replaced)
+    }
+
+    /// Writes a stub for the word at `pc`: its address, and the branch to it. `None`: there is no room.
+    fn place(&mut self, pc: u64, stub: &Stub) -> Result<Option<(u64, u32)>, Error> {
+        let place = Place {
+            at: self.next,
+            back: pc + 4,
+            save: self.area.start,
+        };
+        let end = self.next + 4 * stub.len() as u64;
+        let words: Option<Vec<u32>> = (0..stub.len()).map(|i| stub.word(i, &place)).collect();
+        let branch = inplace::branch(place.at.wrapping_sub(pc) as i64);
+        let (Some(words), Some(branch), true) = (words, branch, end <= self.area.end) else {
+            return Ok(None);
+        };
+        self.code.write(place.at, &words)?;
+        self.next = end;
+        Ok(Some((place.at, branch)))
+    }
+
+    /// Looks for the words among the code at `range` that this CPU would do otherwise than the guest's
+    /// without telling. What only looks like one, a constant between functions, is replaced too.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn scan(&mut self, range: Range<u64>) -> Result<(), Error> {
+        let page = PAGE as u64;
+        let first = range.start & !(page - 1);
+        self.scanned.extend((first..range.end).step_by(PAGE));
+        for pc in range.step_by(4) {
+            let word = self.code.word(pc);
+            if self.is_silent(word) && !self.by_address.contains_key(&pc) {
+                self.meet(pc)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_silent(&self, word: u32) -> bool {
+        silent(word) || self.sees_clrex && clears(word)
+    }
+
+    /// From now on every `CLREX` traps, as an exclusive load was done by hand, which the CPU's own can't
+    /// clear. Such loads are not aligned, and most programs have none.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn see_clrex(&mut self) -> Result<(), Error> {
+        if self.sees_clrex {
+            return Ok(());
+        }
+        self.sees_clrex = true;
+        for page in std::mem::take(&mut self.scanned) {
+            self.scan(page..page + PAGE as u64)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets what was done to the code at `range`, which is no longer there.
+    pub(crate) fn forget(&mut self, range: Range<u64>) {
+        self.no_code(range.clone());
+        self.retain(range, |_, _, _| false);
+    }
+
+    /// Nothing runs on the pages at `range`, or reads them, until [`Patches::changed`] names them again.
+    pub(crate) fn no_code(&mut self, range: Range<u64>) {
+        self.scanned.retain(|page| !range.contains(page));
+    }
+
+    /// Looks again at code at `range` that the guest may have changed.
+    ///
+    /// # Errors
+    /// What the system says.
+    pub(crate) fn changed(&mut self, range: Range<u64>) -> Result<(), Error> {
+        self.retain(range.clone(), |code, pc, patch| code.word(pc) == patch.new);
+        self.scan(range)
+    }
+
+    /// The stubs' room is not used again: programs that make code are few.
+    fn retain(&mut self, range: Range<u64>, stays: impl Fn(&C, u64, &Patch) -> bool) {
+        let gone: Vec<u64> = self
+            .by_address
+            .range(range)
+            .filter(|&(&pc, patch)| !stays(&self.code, pc, patch))
+            .map(|(&pc, _)| pc)
+            .collect();
+        for pc in gone {
+            if let Some((_, at)) = self.by_address.remove(&pc).and_then(|patch| patch.stub) {
+                self.by_stub.remove(&at);
+            }
+        }
+    }
+
+    /// The guest's word at `pc`, whatever is there now.
+    pub(crate) fn word(&self, pc: u64) -> u32 {
+        let patch = self.by_address.get(&pc);
+        patch.map_or_else(|| self.code.word(pc), |patch| patch.word)
+    }
+
+    /// The address and the number of words of the stub for the word at `pc`, if it has one.
+    pub(crate) fn stub_of(&self, pc: u64) -> Option<(u64, usize)> {
+        let (stub, at) = self.by_address.get(&pc)?.stub.as_ref()?;
+        Some((*at, stub.len()))
+    }
+
+    /// The stub that an address is in, its number in it, and the address of the word it is for.
+    fn stub_at(&self, pc: u64) -> Option<(Stub, usize, u64)> {
+        let (&at, &of) = self.by_stub.range(..=pc).next_back()?;
+        let (stub, _) = self.by_address.get(&of)?.stub.as_ref()?;
+        let index = (pc - at) as usize / 4;
+        (index < stub.len()).then(|| (stub.clone(), index, of))
+    }
+
+    /// Brings the guest out of a stub, if that is where it stopped, to the state before the word or
+    /// behind it.
+    ///
+    /// # Errors
+    /// What the system says.
+    ///
+    /// # Safety
+    /// That of [`Run::run`].
+    pub(crate) unsafe fn leave(&mut self, cpu: &mut impl Run) -> Result<(), Error> {
+        let guest = cpu.guest();
+        let Some((stub, index, of)) = self.stub_at(guest.state.pc) else {
+            return Ok(());
+        };
+        let way = stub.leave(index, |register| {
+            guest
+                .state
+                .x
+                .get(usize::from(register.0))
+                .copied()
+                .unwrap_or(0)
+        });
+        match way {
+            Some(Way::Back(restore)) => {
+                self.restore(guest, &restore);
+                guest.state.pc = of;
+                return Ok(());
+            }
+            Some(Way::Finish) => {}
+            None => return Ok(()),
+        }
+        let place = Place {
+            at: self.area.start + PAGE as u64,
+            back: of + 4,
+            save: self.area.start,
+        };
+        // Each way back is a stop here.
+        let words: Vec<u32> = (0..stub.len())
+            .map(|i| match stub.word(i, &place) {
+                Some(word) if !stub.goes_back(i) => word,
+                _ => BRK,
+            })
+            .collect();
+        self.code.write(place.at, &words)?;
+        cpu.guest().state.pc = place.at + 4 * index as u64;
+        // An interruption can come again on the way.
+        // SAFETY: the caller's word; the words are the stub's own.
+        while matches!(unsafe { cpu.run()? }, Stop::Interrupted | Stop::Lost) {}
+        cpu.guest().state.pc = of + 4;
+        Ok(())
+    }
+
+    /// Gives the guest back what a stub had borrowed.
+    fn restore(&self, guest: &mut Guest, restore: &Restore) {
+        let State { x, v, nzcv, .. } = &mut guest.state;
+        if let Some(flags) = restore.flags() {
+            *nzcv = x[usize::from(flags.0)] as u32;
+        }
+        if let Some(first) = restore.first() {
+            x[usize::from(first.0)] = guest.lent;
+        }
+        for (register, n) in restore.others().iter().zip(0..) {
+            let at = self.area.start + save::GENERAL as u64 + 8 * n;
+            x[usize::from(register.0)] = self.code.saved(at);
+        }
+        for (register, n) in restore.vectors().iter().zip(0..) {
+            let at = self.area.start + save::VECTOR as u64 + 16 * n;
+            let [low, high] = [at, at + 8].map(|at| u128::from(self.code.saved(at)));
+            v[usize::from(register.0)] = high << 64 | low;
+        }
+    }
+}

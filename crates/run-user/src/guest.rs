@@ -3,17 +3,21 @@
 use std::ops::Range;
 use std::ptr::NonNull;
 
+#[cfg(target_arch = "x86_64")]
 use cache::Cache;
-use libc::{MAP_FAILED, MAP_FIXED, PROT_NONE, PROT_READ, PROT_WRITE};
-use linux_user::{Fault, Memory, Refused, Rights, Space};
+use libc::{MAP_FAILED, MAP_FIXED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
+#[cfg(target_arch = "x86_64")]
+use linux_user::{Fault, Memory, Refused};
+use linux_user::{Rights, Space};
+#[cfg(target_arch = "x86_64")]
 use runtime::PAGE_WORDS;
 
 use crate::memory::{Error, FLAGS, Mapping, PAGE};
 
 /// What a guest has mapped. Everything else it can name faults, or is the process's own.
 ///
-/// The CPU checks loads and stores against the rights here, as the pages have the same ones. It is
-/// never let to run them: a right to execute only counts in [`Guest::code`].
+/// The CPU checks loads and stores against the rights here, as the pages have the same ones. An x86-64
+/// one is never let to run them: there a right to execute only counts in `Guest::code`.
 pub(crate) struct Guest {
     /// The addresses nobody else gets, for as long as this lives.
     reserved: Vec<Mapping>,
@@ -119,8 +123,7 @@ impl Guest {
     ) -> Result<u128, u64> {
         self.check(va, bytes, |rights| rights.write)?;
         // SAFETY: mapped to be written, as was just checked, and so are the 16 bytes around it, which are
-        // on the same page. No reference points into guest memory. Translated code needs the instruction
-        // as well.
+        // on the same page. No reference points into guest memory. ARM code needs the instruction as well.
         Ok(unsafe { runtime::exchange(va as *mut u8, bytes, old, new) })
     }
 
@@ -128,6 +131,7 @@ impl Guest {
     ///
     /// # Errors
     /// The first address it may not.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn may_run(&self, page: u64) -> Result<(), u64> {
         self.check(page, PAGE_WORDS * size_of::<u32>(), |rights| rights.execute)
     }
@@ -136,6 +140,7 @@ impl Guest {
     ///
     /// # Errors
     /// The first address it may not. Then nothing is copied.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn code(&self, page: u64, to: &mut [u32; PAGE_WORDS]) -> Result<(), u64> {
         self.may_run(page)?;
         // SAFETY: as in `read`; who may run it may read it. Every whole page is aligned.
@@ -184,10 +189,15 @@ impl Guest {
 
 /// What the CPU is told of the guest's rights.
 fn access(rights: Rights) -> i32 {
+    let run = if cfg!(target_arch = "aarch64") && rights.execute {
+        PROT_EXEC
+    } else {
+        0
+    };
     match rights {
-        Rights { write: true, .. } => PROT_READ | PROT_WRITE,
+        Rights { write: true, .. } => PROT_READ | PROT_WRITE | run,
         Rights { read: false, .. } => PROT_NONE,
-        _ => PROT_READ,
+        _ => PROT_READ | run,
     }
 }
 
@@ -204,11 +214,13 @@ fn fresh(range: &Range<u64>, access: i32) -> Result<(), Error> {
 }
 
 /// Guest memory whose code is translated: a change of what an address means drops what was made of it.
+#[cfg(target_arch = "x86_64")]
 pub(crate) struct Translated<'a> {
     pub(crate) guest: Guest,
     pub(crate) cache: &'a Cache,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Translated<'_> {
     fn changed(&self, range: &Range<u64>) {
         // Nobody waits for the units to be free: the vCPU is out of them until it asks for one again.
@@ -216,6 +228,7 @@ impl Translated<'_> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Memory for Translated<'_> {
     fn read(&mut self, address: u64, to: &mut [u8]) -> Result<(), Fault> {
         self.guest.read(address, to).map_err(|_| Fault)
@@ -267,7 +280,7 @@ pub(crate) mod tests {
     /// A guest address with nothing of the process around it, and another one for each call, as tests
     /// may share a process.
     pub(crate) fn nowhere() -> u64 {
-        static NEXT: AtomicU64 = AtomicU64::new(0x200_0000_0000);
+        static NEXT: AtomicU64 = AtomicU64::new(0x60_0000_0000);
         NEXT.fetch_add(1 << 30, Ordering::Relaxed)
     }
 
@@ -308,6 +321,7 @@ pub(crate) mod tests {
         assert_eq!(last, [0; 2], "nothing was written");
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn only_a_page_the_guest_may_run_is_code() {
         let at = nowhere();
@@ -368,10 +382,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_page_faults_as_its_rights_say() {
+        let run = if cfg!(target_arch = "aarch64") {
+            PROT_EXEC
+        } else {
+            0
+        };
         for (rights, expected) in [
             (NONE, PROT_NONE),
             (READ, PROT_READ),
-            (CODE, PROT_READ),
+            (CODE, PROT_READ | run),
             (RW, PROT_READ | PROT_WRITE),
         ] {
             assert_eq!(access(rights), expected, "{rights:?}");

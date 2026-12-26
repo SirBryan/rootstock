@@ -24,3 +24,7 @@ rustflags = ["-Zthreads=0"]
 # The ARM programs of crates/bare move to another address once they have page tables.
 [target.aarch64-unknown-none-softfloat]
 rustflags = ["-Crelocation-model=pie"]
+
+# Static programs for an arm64 host. Rust brings the C library and the linker, so any host builds them.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

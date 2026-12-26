@@ -1,7 +1,7 @@
 # run-user
 
-Runs translated code in an ordinary x86-64 process, on Linux or macOS. The translator is tested here, without a virtual
-machine.
+Runs ARM code in an ordinary process: translated on x86-64, on Linux or macOS, and in place on arm64 Linux
+([how](../../docs/arm64-host.md)). The translator and the replaced instructions are tested here, without the monitor.
 
 - `Tester` runs single instructions and short sequences on given registers and memory. It is the `Machine` that
   [`a64-tests`](../a64-tests) compares with a real chip.
@@ -48,4 +48,26 @@ cargo bench -p run-user --profile dist --bench store
 - `src/features.rs`: what the host's CPU has beyond the least. `run-user` translates for all of it.
 
 It takes over SIGSEGV, SIGBUS, SIGTRAP, SIGFPE and SIGURG of its process, and passes on what does not come from
-translated code. On a host that is not x86-64 the crate is empty.
+translated code.
+
+## On an arm64 host
+
+Programs that need a newer CPU than the host's, for one built for Apple's first chip with signed pointers, run on any
+that has at least ARMv8.0 and CRC32. There is no store, as nothing is translated. Any host builds it:
+
+```sh
+cargo build --release -p run-user --target aarch64-unknown-linux-musl
+```
+
+- `src/arm64/patches.rs`: the replaced words, as [`inplace`](../inplace) says, and their stubs.
+- `src/arm64/by_other_means.rs`: the words that are done in Rust, most of them by `xlate`.
+- `src/arm64/program.rs`, `src/arm64/cpu.rs`: one program, and the way into its code and out of it, by signals. The
+  program's system calls are caught by a seccomp filter, so a process runs one program and no other after it.
+- `src/arm64/tester.rs`, `src/arm64/vm.rs`: one instruction case, in a small virtual machine, as some kernels don't give
+  a process the addresses that the cases have.
+
+The tests that compare with a real chip need `/dev/kvm` and are left out unless asked for:
+
+```sh
+cargo test --release -p run-user --test chip -- --ignored --nocapture
+```

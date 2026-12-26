@@ -15,7 +15,7 @@ A replaced word has one of four fates (crate `inplace`):
 |---|---|---|
 | **Same** | All that the CPU does as the guest's CPU would. A list says which words these are; a word on no list is Trap | 0 |
 | **Word**: one other word | `RETAA` is `RET`, `BLRAAZ` is `BLR`, `LDRAA` is `LDR`, `LDAPR` is `LDAR`; `PACIA`, `AUTDA` and their like are `NOP` | 0; `LDAR` 5 |
-| **Stub**: a branch to some words nearby, which end in a branch back | LSE atomics, `LDAPUR`, `XPACD`, DotProd, AES, the guest kernel's system registers | 4 for the two branches, 6 to 11 more where registers must be freed |
+| **Stub**: a branch to some words nearby, which end in a branch back | LSE atomics, `LDAPUR`, `XPACD`, DotProd, AES, the guest kernel's system registers | 4 for the two branches, and for `XPACD` altogether; 6 to 11 more where registers must be freed |
 | **Trap**: an undefined word, done by the monitor | What is rare, long or not known here, and any stub that finds no room within 128 MiB | 137 at the least, 220 with all general registers saved |
 
 Signing gives the plain pointer and checking never fails, as on x86. `PACGA` gives a cheap mix of its operands.
@@ -78,11 +78,11 @@ other `MRS`.
         b     back
 ```
 
-**Exact state.** `inplace::recover` takes a PC inside a stub and says how to get out of it:
+**Exact state.** `Stub::leave` takes the number of a word in a stub and says how to get out of it:
 - Before `commit`: nothing of the guest's has changed but the borrowed registers. They are restored, and the PC is the replaced instruction's. A fault can only be here.
 - From `commit` on: the rest of the stub must be done. The monitor lets it run to its end from a copy of its own, whose last word is a trap, with interrupts masked. The rest is straight code.
 
-So a stub has all its memory accesses that can fault before `commit`, and changes no guest register, flag or FPSR before it. An interrupt is taken with the PC in a stub only through `recover`. No address
+So a stub has all its memory accesses that can fault before `commit`, and changes no guest register, flag or FPSR before it. An interrupt is taken with the PC in a stub only through `leave`. No address
 of a stub is ever seen by the guest: `ELR`, `X30` and `ADR` hold guest addresses, as the calls and branches themselves are never moved into a stub.
 
 **Where stubs live.** Within 128 MiB of their page, at addresses the guest has mapped nothing at. If the guest maps something there later, the stubs move. Where no room is found the word is Trap: slower,
@@ -126,13 +126,20 @@ Everything else that Apple's CPUs have and `el1` offers is there, by one of the 
 **What the CPU does without a trap, and otherwise than the guest's**, is what a list of undefined words would miss, so it is named here and in `inplace`: `XPACLRI` (a `NOP` here), all of TPIDR_EL0 and
 TPIDRRO_EL0, FPCR's bits for half precision, the identity, cache and counter registers EL0 can read, `IC IVAU` and `DC CVAU` where the host lets EL0 use them, and `LDTR` and `STTR` at the guest's EL1.
 
+**What traps is done in Rust.** `inplace::operate` has the instructions on registers and falls back on the one that `xlate` has for x86. `xlate::access` has the loads and stores, also for one that faults here
+and not on Apple's CPUs: ordered, exclusive and atomic accesses at an address that is no multiple of their size. An exclusive load done that way leaves its reservation in `Cpu::excl_addr`, which the CPU
+knows nothing of, so from the first of them on each `CLREX` traps too.
+
 ## 5. In a process
 
-The same crate serves a Linux process, which is where instructions and programs are tested first (crate `run-arm64`). Three things differ:
+The same crate serves a Linux process, which is where instructions and programs are tested first (crate `run-user`). Four things differ:
 - **A word is replaced when it first raises SIGILL**, not when its page is first run, since a process can't have pages that run and can't be read. So constants stay whole, but a program that reads
   its own replaced instructions sees the replacement. The few words that would not raise it (section 4) are looked for in the program's executable segments before it starts.
 - The save area is one, as the program has one thread.
 - The guest's TPIDR_EL0 is in the save area, as a process can't set TPIDRRO_EL0.
+- Some kernels give a process no more than 39 bits of address. The program's memory lies below that. The recorded
+  instructions have addresses above it, so they are run in a small virtual machine of the test's own, which needs
+  `/dev/kvm`.
 
 ## 6. In a virtual machine
 
@@ -145,7 +152,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk and the shado
 |---|---|
 | The list of what stays the same | Every encoding of Arm's table is Same, Word, Stub or Trap by name; what `a64::need` says is beyond ARMv8.0 is never Same |
 | Instructions | `a64-tests`: the recorded answers of an Apple chip, on the ARMv8.0 CPU itself |
-| Stubs | Stopped at each of their words, before and after `commit`: the state must be the one before or the one after the instruction |
+| Stubs | The same recorded instructions, interrupted at each word of their stubs: each must still end as the chip did |
 | Programs | Built for `apple-m1` with signed returns and pointers; without us they end with SIGILL |
 | The guest | Bare programs, then a Linux of 16 KiB pages that needs LSE and pointer authentication |
 | Speed | The same program built for ARMv8.0 natively, against the arm64e build through us |

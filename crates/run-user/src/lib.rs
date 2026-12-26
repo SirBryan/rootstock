@@ -1,21 +1,38 @@
-//! Runs translated code in an ordinary x86-64 process, on Linux and on macOS (docs/interfaces.md,
-//! sections 2 and 6).
+//! Runs ARM code in an ordinary process (docs/interfaces.md, sections 2 and 6): translated on an x86-64
+//! host, Linux or macOS, and in place on arm64 Linux (docs/arm64-host.md).
 //!
-//! `Code` is the memory units are placed in, with the stubs they call. A `Thread` enters them and
-//! says why they left. `Tester` puts them together for the instruction tests, and `run` for a whole
-//! program, which `run-user PROGRAM [ARGS...]` starts.
+//! On x86-64, `Code` is the memory units are placed in, with the stubs they call. A `Thread` enters them
+//! and says why they left. On arm64 there are no units, and the module `arm64` has what is there
+//! instead. On both, `Tester` runs the instruction tests, and `run` a whole program, which
+//! `run-user PROGRAM [ARGS...]` starts.
 //!
-//! On any other host the crate is empty: there is nothing in it that such a CPU could run.
+//! On any other host the crate is empty.
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+mod arm64;
 #[cfg(target_arch = "x86_64")]
 mod code;
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "linux")
+))]
+mod end;
 #[cfg(target_arch = "x86_64")]
 mod features;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "linux")
+))]
 mod guest;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "linux")
+))]
 mod limit;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "linux")
+))]
 mod memory;
 #[cfg(target_arch = "x86_64")]
 mod program;
@@ -30,14 +47,24 @@ mod thread;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod words;
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+pub use arm64::{Interrupter, RunError, Tester, run};
 #[cfg(target_arch = "x86_64")]
 pub use code::Code;
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "linux")
+))]
+pub use end::End;
 #[cfg(target_arch = "x86_64")]
 pub use features::features;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "linux")
+))]
 pub use memory::Error;
 #[cfg(target_arch = "x86_64")]
-pub use program::{End, HWCAP, RunError, run, run_then};
+pub use program::{HWCAP, RunError, run, run_then};
 #[cfg(target_arch = "x86_64")]
 pub use store::{StoreFile, identity};
 #[cfg(target_arch = "x86_64")]
