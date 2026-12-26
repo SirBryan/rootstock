@@ -23,11 +23,14 @@
 //!   tables are still in use, and another entry may be there any time from then on. So whoever comes first looks
 //!   at all entries that the `TLBI` was for. macOS does one whenever a program ends,
 //!   for the libraries too, though no page of theirs has changed.
+//! - The `TLBI` is done when no vCPU runs code any more that the region has dropped, by then or before.
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ops::{Range, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
+use cache::Moment;
 use mmu::{LastTable, Leaf, Regime, Tables, Walker};
 use unit::SpaceId;
 
@@ -61,6 +64,9 @@ struct Inner {
     members: Vec<Inside>,
     /// The addresses that a `TLBI` for all vCPUs was for while there was no member.
     unchecked: Option<RangeInclusive<u64>>,
+    /// When code of the region was last dropped. Who drops it at a look for itself does not wait for the others,
+    /// and the next look finds nothing of it any more. But a `TLBI` for all is done when nobody runs it.
+    last: Cell<Option<Moment>>,
 }
 
 struct Part {
@@ -126,9 +132,18 @@ fn widen(range: &mut Option<RangeInclusive<u64>>, va: &RangeInclusive<u64>) {
     ));
 }
 
-/// Drops a region's code at some addresses. The region has its [`SpaceId`]'s number.
-pub(crate) trait Drops: Fn(u8, RangeInclusive<u64>) {}
-impl<F: Fn(u8, RangeInclusive<u64>)> Drops for F {}
+/// Drops a region's code at some addresses, and says when. The region has its [`SpaceId`]'s number.
+pub(crate) trait Drops: Fn(u8, RangeInclusive<u64>) -> Moment {}
+impl<F: Fn(u8, RangeInclusive<u64>) -> Moment> Drops for F {}
+
+/// The same for one region, which notes the time.
+fn noting(
+    last: &Cell<Option<Moment>>,
+    region: u8,
+    drop: &impl Drops,
+) -> impl Fn(RangeInclusive<u64>) {
+    move |va| last.set(last.get().max(Some(drop(region, va))))
+}
 
 const ALL: RangeInclusive<u64> = 0..=u64::MAX;
 
@@ -147,6 +162,7 @@ impl Regions {
                         parts: Vec::new(),
                         members: Vec::new(),
                         unchecked: None,
+                        last: Cell::new(None),
                     }),
                 }
             }; REGIONS],
@@ -216,8 +232,10 @@ impl Regions {
         }
         if let Some(va) = if is_known { unchecked } else { Some(ALL) } {
             let within = within(&inner.parts, &va);
-            for part in &mut inner.parts[within] {
-                part.compare(&va, tables, |va| drop(number(region), va));
+            let Inner { parts, last, .. } = &mut *inner;
+            let drop = noting(last, number(region), drop);
+            for part in &mut parts[within] {
+                part.compare(&va, tables, &drop);
             }
         }
         let now = &self.regions[region];
@@ -248,7 +266,9 @@ impl Regions {
             }
         }
         let (_, region, mut inner) = free?;
-        drop(number(region), ALL);
+        noting(&inner.last, number(region), drop)(ALL);
+        // The programs that vCPUs remember to be of it are to look at all entries there again.
+        self.renewed(None);
         inner.parts.clear();
         inner.unchecked = None;
         Some((region, inner))
@@ -271,31 +291,37 @@ impl Regions {
         // this walk is later than the `TLBI`.
         let (leaf, place) = walk()?;
         let shared = leaf.allows.global
-            && place.is_some_and(|place| {
-                let drop = |va| drop(member.region, va);
-                inner.add(member, tables, va, place, drop)
-            });
+            && place.is_some_and(|place| inner.add(member, tables, va, place, drop));
         Ok((leaf, shared))
     }
 
     /// At a `TLBI` for all vCPUs, whatever the ASIDs: drops the code at these addresses that some member would not
-    /// find any more.
-    pub(crate) fn look(&self, va: &RangeInclusive<u64>, tables: &impl Tables, drop: &impl Drops) {
+    /// find any more. Returns when code of a region was last dropped, by whomever: the `TLBI` is to wait until nobody
+    /// runs that.
+    pub(crate) fn look(
+        &self,
+        va: &RangeInclusive<u64>,
+        tables: &impl Tables,
+        drop: &impl Drops,
+    ) -> Option<Moment> {
+        let mut latest = None;
         for (n, region) in self.regions.iter().enumerate() {
             let mut inner = region.inner.lock();
-            let drop = |va| drop(number(n), va);
             let Inner {
                 parts,
                 members,
                 unchecked,
+                last,
             } = &mut *inner;
+            let drop = noting(last, number(n), drop);
             let within = within(parts, va);
             if members.is_empty() {
                 // Only where it has any: most are for addresses that are a program's own.
-                if let ([first, ..], [.., last]) = (&parts[within.clone()], &parts[within]) {
+                if let ([first, ..], [.., end]) = (&parts[within.clone()], &parts[within]) {
                     let start = first.table.va.max(*va.start());
-                    widen(unchecked, &(start..=last.table.end().min(*va.end())));
+                    widen(unchecked, &(start..=end.table.end().min(*va.end())));
                 }
+                latest = latest.max(last.get());
                 continue;
             }
             for part in &mut parts[within.clone()] {
@@ -304,7 +330,7 @@ impl Regions {
                     let mut walker = Walker::new(tables, &inside.regime);
                     walker.last_table(part.table.va, true) == Some(part.table)
                 }) {
-                    part.compare(va, tables, drop);
+                    part.compare(va, tables, &drop);
                     continue;
                 }
                 let these = part.within(va);
@@ -313,7 +339,9 @@ impl Regions {
                 }
             }
             for _ in parts.extract_if(within, |part| part.pages.is_empty()) {}
+            latest = latest.max(last.get());
         }
+        latest
     }
 
     /// At a `TLBI` for an ASID, or for all: their tables may be other programs' from here on.
@@ -383,7 +411,7 @@ impl Inner {
         tables: &impl Tables,
         va: u64,
         (table, entry): (LastTable, u64),
-        drop: impl Fn(RangeInclusive<u64>),
+        drop: &impl Drops,
     ) -> bool {
         let index = table.index(va);
         let at = self
@@ -422,7 +450,7 @@ impl Inner {
         match pages.binary_search_by_key(&index, |page| page.0) {
             Ok(at) => {
                 if pages[at].1 != entry {
-                    drop(table.page(index));
+                    noting(&self.last, member.region, drop)(table.page(index));
                     pages[at].1 = entry;
                 }
             }
@@ -546,14 +574,17 @@ mod tests {
             }
         }
 
-        fn drops(&self) -> Box<dyn Fn(u8, RangeInclusive<u64>) + '_> {
+        fn drops(&self) -> Box<dyn Fn(u8, RangeInclusive<u64>) -> Moment + '_> {
             Box::new(|region, va| {
                 let mut code = self.code.borrow_mut();
                 let before = code.len();
                 code.retain(|&(its, at), _| {
                     its != region || at + PAGE - 1 < *va.start() || at > *va.end()
                 });
-                self.dropped.set(self.dropped.get() + before - code.len());
+                let dropped = before - code.len();
+                self.dropped.set(self.dropped.get() + dropped);
+                // As the cache: the time of what it has dropped there now, or none.
+                Moment(self.dropped.get() as u64 * u64::from(dropped != 0))
             })
         }
 
@@ -591,6 +622,11 @@ mod tests {
                     .insert((member.region(), va), leaf.pa);
             }
             Some((leaf.pa, shared))
+        }
+
+        /// A `TLBI` for all vCPUs.
+        fn look(&self, va: &RangeInclusive<u64>, memory: &Memory) -> Option<Moment> {
+            self.regions.look(va, memory, &self.drops())
         }
 
         /// As at a switch between programs with other regions.
@@ -729,13 +765,13 @@ mod tests {
                 machine.run(vcpu, &memory, &programs[vcpu], n * PAGE);
             }
         }
-        machine.regions.look(&ALL, &memory, &machine.drops());
+        machine.look(&ALL, &memory);
         assert_eq!(machine.dropped.get(), 0);
         for n in [3, 4, 5] {
             memory.map(part, n, 5 << 30, GLOBAL);
         }
         let va = 4 * PAGE..=5 * PAGE;
-        machine.regions.look(&va, &memory, &machine.drops());
+        machine.look(&va, &memory);
         assert_eq!(machine.dropped.get(), 2);
         let at = |n: u64| machine.run(1, &memory, &programs[1], n * PAGE);
         assert_eq!(at(5), Some((5 << 30, true)));
@@ -758,9 +794,7 @@ mod tests {
             machine.regions.leave(&mut machine.members[vcpu]);
             programs[vcpu].set(&memory, 0, 0);
         }
-        machine
-            .regions
-            .look(&(0..=PART - 1), &memory, &machine.drops());
+        machine.look(&(0..=PART - 1), &memory);
         memory.map(table, 0, 2 << 30, GLOBAL);
         for vcpu in [0, 1] {
             programs[vcpu].set(&memory, 0, table);
@@ -796,11 +830,45 @@ mod tests {
         }
         // A `TLBI` for all: then nobody has the old one.
         programs[1].set(&memory, 0, new);
-        machine.regions.look(&(0..=0), &memory, &machine.drops());
+        machine.look(&(0..=0), &memory);
         assert_eq!(
             machine.run(1, &memory, &programs[1], 0),
             Some((2 << 30, true))
         );
+    }
+
+    #[test]
+    fn a_tlbi_for_all_waits_for_all_code_that_went_before_it() {
+        let memory = Memory::default();
+        let part = memory.part(10, 1 << 30, GLOBAL);
+        let program = Program::new(&memory, 1, &[part]);
+        let mut machine = Machine::new(2);
+        for vcpu in [0, 1] {
+            machine.enter(vcpu, &memory, &program);
+        }
+        for n in 0..10 {
+            machine.run(0, &memory, &program, n * PAGE);
+        }
+        assert_eq!(machine.look(&ALL, &memory), None);
+        for n in [3, 5] {
+            memory.map(part, n, 5 << 30, GLOBAL);
+        }
+        // The other one may be at work in the old code of this page when the first has it dropped.
+        machine.members[0].dropped(&(3 * PAGE..=3 * PAGE));
+        machine.enter(0, &memory, &program);
+        assert_eq!(machine.dropped.get(), 1);
+        assert_eq!(
+            machine.look(&(3 * PAGE..=3 * PAGE), &memory),
+            Some(Moment(1))
+        );
+        // The last of several has none to drop: its units had to make room.
+        machine
+            .code
+            .borrow_mut()
+            .remove(&(machine.members[0].region(), 9 * PAGE));
+        memory.unmap(part, 9);
+        assert_eq!(machine.look(&ALL, &memory), Some(Moment(2)));
+        assert_eq!(machine.dropped.get(), 2);
     }
 
     #[test]
@@ -816,7 +884,7 @@ mod tests {
         }
         // The second program's kernel tells everybody of one address only, and the page beside it stays noted.
         programs[1].set(&memory, 0, new);
-        machine.regions.look(&(0..=0), &memory, &machine.drops());
+        machine.look(&(0..=0), &memory);
         assert_eq!(machine.dropped.get(), 1);
         assert_eq!(
             machine.run(0, &memory, &programs[0], 0),

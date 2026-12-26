@@ -11,7 +11,7 @@ use crate::lock::Line;
 
 /// A point in the order of drops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Moment(pub(crate) u64);
+pub struct Moment(pub u64);
 
 impl Moment {
     /// Before every drop: it has always passed.

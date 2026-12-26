@@ -2,7 +2,6 @@
 //!
 //! Memory, through the ARM page tables, is here. What a kernel sees of its CPU is
 //! [`system`](crate::system)'s.
-use core::cell::Cell;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -440,12 +439,10 @@ impl Monitor {
             vcpu.private.ready[0] = Ready::NOT;
             return;
         }
-        let dropped = Cell::new(None);
-        self.shadow.by_hand(&self.here, |here| {
-            let drop = |region, va| dropped.set(Some(drop_shared(region, va)));
-            MACHINE.get().regions.look(va, here, &drop);
-        });
-        if let Some(moment) = dropped.get() {
+        let regions = &MACHINE.get().regions;
+        let look = |here: &_| regions.look(va, here, &drop_shared);
+        let dropped = self.shadow.by_hand(&self.here, look);
+        if let Some(moment) = dropped {
             self.queue(moment);
         }
     }
@@ -774,11 +771,6 @@ fn drop_shared(region: u8, va: RangeInclusive<u64>) -> Moment {
     cache().drop_mapping(Some(region..=region), va)
 }
 
-/// The same, where only this vCPU is not to use it any more. It lets go before it goes on.
-fn drop_here(region: u8, va: RangeInclusive<u64>) {
-    let _: Moment = drop_shared(region, va);
-}
-
 impl Host for Monitor {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         patience::done();
@@ -812,7 +804,7 @@ impl Host for Monitor {
             self.shadow.by_hand(&self.here, |here| {
                 let regions = &MACHINE.get().regions;
                 counts::part(What::Compare, || {
-                    regions.enter(member, own, regime, here, &drop_here);
+                    regions.enter(member, own, regime, here, &drop_shared);
                 });
             });
         }
@@ -843,7 +835,7 @@ impl Host for Monitor {
                 }
             };
             let (leaf, shared) = if low {
-                machine.regions.find(member, at, here, walk, &drop_here)?
+                machine.regions.find(member, at, here, walk, &drop_shared)?
             } else {
                 (walk()?.0, false)
             };
