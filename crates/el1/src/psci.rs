@@ -194,6 +194,6 @@ fn base(function: u32) -> Option<u32> {
 /// The vCPU that has this affinity, written as in MPIDR_EL1. The bits there that are no affinity don't
 /// count.
 fn number(mpidr: u64, cpus: usize) -> Option<usize> {
-    let affinity = mpidr >> 32 << 24 & 0xff00_0000 | mpidr & 0x00ff_ffff;
+    let affinity = mpidr & 0xff_00ff_ffff;
     (0..cpus).find(|&cpu| u64::from(gic::affinity(cpu)) == affinity)
 }

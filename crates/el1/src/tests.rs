@@ -19,6 +19,7 @@ use crate::*;
 const IDENTITY: Identity = Identity {
     pa_bits: 40,
     counter_hz: 24_000_000,
+    midr: identity::MIDR,
 };
 const VECTORS: u64 = 0xffff_8000_0010_0000;
 /// What SCTLR_EL1 has at a reset, as the manual has it for a CPU without these features.
@@ -41,12 +42,13 @@ impl Fixture {
         let spis: Vec<Spi> = (0..32).map(|_| Spi::new()).collect();
         let gic = Gic::new(cpus.leak(), spis.leak()).unwrap_or_else(|_| panic!("a good size"));
         let mut vcpu = Box::new(Vcpu::RESET);
-        reset(&mut vcpu, 0x4000_0000, 7);
+        vcpu.cpu.excl_addr = 0;
         let mut fixture = Fixture {
             vcpu,
             gic,
             now: 1000,
         };
+        fixture.reset(0x4000_0000, 7);
         fixture.set(SysReg::VBAR_EL1, VECTORS);
         fixture.set(SysReg::CPACR_EL1, 3 << 20);
         fixture
@@ -60,6 +62,11 @@ impl Fixture {
             now: self.now,
         };
         (&mut self.vcpu, machine)
+    }
+
+    fn reset(&mut self, pc: u64, x0: u64) {
+        let (vcpu, machine) = self.parts();
+        assert_eq!(reset(vcpu, &machine, pc, x0), Kicks::NONE);
     }
 
     fn read(&mut self, register: SysReg) -> Result<u64, Why> {
@@ -291,6 +298,34 @@ fn every_register_with_a_name_is_listed_or_left_out_for_a_reason() {
     assert!(both.is_empty(), "both: {both:?}");
 }
 
+/// Arm names a register for `MRS` alone where it is not written, and the other way round.
+#[test]
+fn a_register_is_read_and_written_where_arm_has_it_so() {
+    let mut fixture = Fixture::new();
+    for register in all_numbers() {
+        if fixture.read(register).err() == Some(Why::Missing) {
+            continue;
+        }
+        for write in [false, true] {
+            let why = if write {
+                fixture.write(register, 0).err()
+            } else {
+                fixture.read(register).err()
+            };
+            // Whoever starts the machine writes this one, and a kernel never.
+            let firmware = write && register == SysReg::CNTFRQ_EL0;
+            // The range for identification has numbers without a name.
+            let allowed = !firmware
+                && (register.name(write).is_some() || !write && register.name(true).is_none());
+            let expected = (!allowed).then_some(Why::Direction);
+            // SPSel was written just now, and with it SP_EL0's name went.
+            assert_eq!(why, expected, "{register}, write: {write}");
+            fixture.set(SysReg::SPSEL, 1);
+            fixture.set(SysReg::CPACR_EL1, 3 << 20);
+        }
+    }
+}
+
 #[test]
 fn a_register_without_a_name_is_refused_by_its_numbers() {
     let mut fixture = Fixture::new();
@@ -304,6 +339,7 @@ fn a_register_without_a_name_is_refused_by_its_numbers() {
     );
     let refused = write(vcpu, &machine, SysReg::MIDR_EL1, 0).unwrap_err();
     assert_eq!(refused.why, Why::Direction);
+    assert!(refused.write);
 }
 
 /// Writes to one register and looks at all of them: only registers that are views of one another may
@@ -399,6 +435,52 @@ fn what_is_written_is_read_back_but_for_bits_the_cpu_does_not_have() {
     }
 }
 
+/// Every bit of these by itself, so that the masks are right to the last one.
+#[test]
+fn a_control_register_keeps_the_bits_of_what_the_cpu_has() {
+    let sctlr = [
+        0, 1, 2, 3, 4, 6, 9, 12, 13, 14, 15, 16, 18, 19, 23, 26, 27, 30, 31, 44,
+    ];
+    let sctlr_ones = [7, 8, 11, 20, 22, 28, 29];
+    let tcr: Vec<u32> = (0..=5)
+        .chain(7..=34)
+        .chain(36..=38)
+        .chain([41, 42, 51, 52, 55, 56])
+        .collect();
+    let mdscr = [0, 12, 13, 15];
+    let control = |from, to| (from..=to).collect::<Vec<u32>>();
+    let breakpoint = [control(0, 2), control(5, 8), control(13, 23)].concat();
+    let watchpoint = [control(0, 20), control(24, 28)].concat();
+    for (register, kept, ones) in [
+        (SysReg::SCTLR_EL1, &sctlr[..], &sctlr_ones[..]),
+        (SysReg::TCR_EL1, &tcr, &[]),
+        (SysReg::MDSCR_EL1, &mdscr, &[]),
+        (SysReg::DBGBCR0_EL1, &breakpoint, &[]),
+        (SysReg::DBGBCR1_EL1, &breakpoint, &[]),
+        (SysReg::DBGWCR0_EL1, &watchpoint, &[]),
+        (SysReg::DBGWCR1_EL1, &watchpoint, &[]),
+        (SysReg::DBGBVR1_EL1, &control(2, 63), &[]),
+        (SysReg::DBGWVR1_EL1, &control(2, 63), &[]),
+        (SysReg::MDCCINT_EL1, &[29, 30], &[]),
+        (SysReg::CSSELR_EL1, &control(0, 3), &[]),
+        (SysReg::CNTKCTL_EL1, &control(0, 9), &[]),
+        (SysReg::ESR_EL1, &control(0, 55), &[]),
+        (SysReg::PAR_EL1, &control(0, 63), &[]),
+    ] {
+        let mut fixture = Fixture::new();
+        let always = ones.iter().fold(0, |bits, bit| bits | 1 << bit);
+        for bit in 0..64 {
+            fixture.set(register, 1 << bit);
+            let kept = if kept.contains(&bit) { 1 << bit } else { 0 };
+            assert_eq!(
+                fixture.get(register),
+                kept | always,
+                "{register}, bit {bit}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_registers_that_translated_code_uses_are_the_fields_of_the_vcpu() {
     let mut fixture = Fixture::new();
@@ -473,9 +555,19 @@ fn a_write_that_asks_for_what_nobody_does_is_told_of() {
     assert_eq!(unmet(SysReg::SCTLR_EL1, SCTLR_RESET | 1 << 25 | 5), 1 << 25);
     assert_eq!(unmet(SysReg::SCTLR_EL1, SCTLR_RESET | 2), 2);
     assert_eq!(unmet(SysReg::SCTLR_EL1, SCTLR_RESET & !(1 << 28)), 1 << 28);
-    assert_eq!(unmet(SysReg::DBGBCR0_EL1, 1), 1);
-    assert_eq!(unmet(SysReg::MDSCR_EL1, 1 << 13), 0);
+    for control in [
+        SysReg::DBGBCR0_EL1,
+        SysReg::DBGBCR1_EL1,
+        SysReg::DBGWCR0_EL1,
+        SysReg::DBGWCR1_EL1,
+    ] {
+        assert_eq!(unmet(control, 0b111), 1, "{control}");
+    }
+    // A single step; the debugger's own channel is nothing to tell of.
+    assert_eq!(unmet(SysReg::MDSCR_EL1, 1 << 13 | 1), 1);
     assert_eq!(unmet(SysReg::ACTLR_EL1, 2), 2);
+    assert_eq!(unmet(SysReg::MDCCSR_EL0, 0), 0);
+    assert_eq!(unmet(SysReg::DBGDTRTX_EL0, 65), 0);
     assert_eq!(unmet(SysReg::UAO, 1 << 23), 1 << 23);
     assert_eq!(unmet(SysReg::ELR_EL1, u64::MAX), 0);
 }
@@ -499,6 +591,19 @@ fn only_a_change_that_matters_to_paging_is_told_as_one() {
     assert_eq!(fixture.write(SysReg::TTBR1_EL1, 0x5000), Ok(Effect::Paging));
     assert_eq!(fixture.write(SysReg::MAIR_EL1, 0xff), Ok(Effect::Paging));
     assert_eq!(fixture.write(SysReg::TCR_EL1, 25), Ok(Effect::Paging));
+    // M and WXN.
+    for bit in 0..64 {
+        let mut fixture = Fixture::new();
+        let effect = fixture.write(SysReg::SCTLR_EL1, SCTLR_RESET ^ 1 << bit);
+        let paging = matches!(bit, 0 | 19);
+        assert_eq!(effect == Ok(Effect::Paging), paging, "bit {bit}");
+    }
+    for register in [SysReg::TTBR0_EL1, SysReg::TTBR1_EL1, SysReg::MAIR_EL1] {
+        for bit in 1..64 {
+            fixture.set(register, 0);
+            assert_eq!(fixture.write(register, 1 << bit), Ok(Effect::Paging));
+        }
+    }
 }
 
 #[test]
@@ -822,7 +927,8 @@ fn a_return_drops_the_tag_where_code_can_have_one() {
     const TBI0: u64 = 1 << 37;
     const TBI1: u64 = 1 << 38;
     const TBID0: u64 = 1 << 51;
-    let low = 0x5a00_0000_0000_1000;
+    const TBID1: u64 = 1 << 52;
+    let low = 0x5b00_0000_0000_1000;
     let high = 0x5aff_8000_0000_1000;
     for (tcr, elr, pc) in [
         (0, low, low),
@@ -830,6 +936,8 @@ fn a_return_drops_the_tag_where_code_can_have_one() {
         (TBI0 | TBID0, low, low),
         (TBI1, low, low),
         (TBI1, high, 0xffff_8000_0000_1000),
+        (TBI1 | TBID0, high, 0xffff_8000_0000_1000),
+        (TBI1 | TBID1, high, high),
         (TBI0, high, high),
     ] {
         let mut fixture = Fixture::new();
@@ -903,6 +1011,57 @@ fn a_program_reaches_no_register_of_the_kernel() {
     }
 }
 
+/// Those a program may use at all, and whether the kernel can keep it from them.
+#[test]
+fn a_program_reaches_these_registers_and_no_others() {
+    let free = [
+        SysReg::DCZID_EL0,
+        SysReg::NZCV,
+        SysReg::DIT,
+        SysReg::SSBS,
+        SysReg::FPCR,
+        SysReg::FPSR,
+        SysReg::TPIDR_EL0,
+        SysReg::TPIDRRO_EL0,
+    ];
+    let gated = [
+        SysReg::MDCCSR_EL0,
+        SysReg::DBGDTR_EL0,
+        SysReg::DBGDTRRX_EL0,
+        SysReg::CTR_EL0,
+        SysReg::DAIF,
+        SysReg::CNTFRQ_EL0,
+        SysReg::CNTPCT_EL0,
+        SysReg::CNTVCT_EL0,
+        SysReg::CNTP_TVAL_EL0,
+        SysReg::CNTP_CTL_EL0,
+        SysReg::CNTP_CVAL_EL0,
+        SysReg::CNTV_TVAL_EL0,
+        SysReg::CNTV_CTL_EL0,
+        SysReg::CNTV_CVAL_EL0,
+    ];
+    for open in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.set(SysReg::SCTLR_EL1, if open { u64::MAX } else { 0 });
+        fixture.set(SysReg::CNTKCTL_EL1, if open { 0x303 } else { 0 });
+        // TDCC closes, where the others open.
+        fixture.set(SysReg::MDSCR_EL1, if open { 0 } else { 1 << 12 });
+        fixture.drop_to_el0(0x1000, 0);
+        for register in all_numbers() {
+            let expected = if free.contains(&register) || open && gated.contains(&register) {
+                None
+            } else if gated.contains(&register) {
+                Some(Why::Trapped)
+            } else {
+                Some(Why::Level)
+            };
+            let why = fixture.read(register).err();
+            let why = why.map(|why| if why == Why::Trapped { why } else { Why::Level });
+            assert_eq!(why, expected, "{register}, open: {open}");
+        }
+    }
+}
+
 #[test]
 fn the_syndrome_of_a_trapped_register_names_it() {
     let mut fixture = Fixture::new();
@@ -931,6 +1090,7 @@ fn a_program_that_reads_an_identification_register_is_told_apart() {
         SysReg::ID_AA64ISAR0_EL1,
         SysReg::CLIDR_EL1,
         SysReg::new(3, 0, 0, 7, 7),
+        SysReg::new(3, 1, 0, 7, 7),
     ] {
         fixture.drop_to_el0(0x1000, 0);
         fixture.raise(Trap::Undefined(word(register, true, 1)));
@@ -1014,6 +1174,8 @@ fn a_program_waits_and_maintains_only_as_the_kernel_allows() {
     assert!(allows(&fixture.vcpu, tlbi) && !allows(&fixture.vcpu, of_el2));
     fixture.set(SysReg::SCTLR_EL1, u64::MAX);
     fixture.drop_to_el0(0x1000, 0);
+    // What is no maintenance is not for this to forbid.
+    assert!(allows(&fixture.vcpu, 0x8b02_0020));
     assert!(allows(&fixture.vcpu, YIELD) && !allows(&fixture.vcpu, tlbi));
     fixture.raise(Trap::Undefined(tlbi));
     assert_eq!(fixture.syndrome(), (0, 0));
@@ -1072,12 +1234,13 @@ fn an_address_translation_answers_in_par() {
     let par = fixture.get(SysReg::PAR_EL1);
     assert_eq!(par, 0xff00_0012_3400_3000 | 1 << 11 | 3 << 7);
     // Device memory is always shared by all.
-    leaf.allows.memory = 0x04;
-    set_par(&mut fixture.vcpu, 0x4000, Ok(leaf));
-    assert_eq!(
-        fixture.get(SysReg::PAR_EL1),
-        0x0400_0012_3400_0000 | 1 << 11 | 2 << 7
-    );
+    // Normal memory that nobody caches as well.
+    for memory in [0, 4, 0xf, 0x44] {
+        leaf.allows.memory = memory;
+        set_par(&mut fixture.vcpu, 0x4000, Ok(leaf));
+        let par = u64::from(memory) << 56 | 0x12_3400_0000 | 1 << 11 | 2 << 7;
+        assert_eq!(fixture.get(SysReg::PAR_EL1), par);
+    }
     set_par(&mut fixture.vcpu, 0x4000, Err(FAULT));
     assert_eq!(fixture.get(SysReg::PAR_EL1), 1 << 11 | 6 << 1 | 1);
 }
@@ -1221,6 +1384,9 @@ fn a_timer_counts_down_to_its_deadline() {
         fixture.now = 1000;
         fixture.set(control, 1);
         assert_eq!(fixture.write(value, 500), Ok(Effect::Deadline(Some(1500))));
+        let later = Effect::Deadline(Some(2500));
+        assert_eq!(fixture.write(deadline, 2500), Ok(later));
+        fixture.set(deadline, 1500);
         assert_eq!(fixture.get(deadline), 1500);
         fixture.now = 1499;
         assert_eq!((fixture.get(value), fixture.get(control)), (1, 1));
@@ -1289,6 +1455,8 @@ fn the_time_stamp_counter_reaches_a_count_just_when_it_is_said_to() {
     vcpu.shown.cntvct_offset = 500;
     assert_eq!(timer::tsc(&vcpu.shown, 400), 0, "before the start");
     assert_eq!(timer::tsc(&vcpu.shown, u64::MAX), u64::MAX, "never");
+    vcpu.shown.cntvct_mul = 0;
+    assert_eq!(timer::tsc(&vcpu.shown, 600), u64::MAX, "it stands still");
 }
 
 // ------------------------------------------------------------------ start and PSCI
@@ -1297,21 +1465,44 @@ fn the_time_stamp_counter_reaches_a_count_just_when_it_is_said_to() {
 fn a_vcpu_starts_at_el1_with_everything_masked_and_no_mmu() {
     let mut fixture = Fixture::new();
     fixture.vcpu.shown.cntvct_mul = 5;
-    fixture.drop_to_el0(0x1000, 0);
+    fixture.set(SysReg::TPIDR_EL1, 9);
+    fixture.set(SysReg::TPIDRRO_EL0, 9);
+    fixture.set(SysReg::PAN, 1 << 22);
+    fixture.set(SysReg::TCR_EL1, 1 << 37);
+    fixture.drop_to_el0(0x1000, 1 << 22);
     fixture.vcpu.cpu.sp = 99;
     fixture.vcpu.cpu.x[5] = 99;
-    reset(&mut fixture.vcpu, 0x4000_0000, 7);
+    fixture.vcpu.private.pending = 0;
+    fixture.reset(0x4000_0000, 7);
     let cpu = &fixture.vcpu.cpu;
     assert_eq!((cpu.pc, cpu.x[0], cpu.x[5], cpu.sp), (0x4000_0000, 7, 0, 0));
     assert_eq!(fixture.vcpu.shown.cntvct_mul, 5);
-    assert_eq!(fixture.vcpu.private.ctx, Ctx::EL1.with(Ctx::FP_TRAPPED));
+    let private = &fixture.vcpu.private;
+    assert_eq!(private.ctx, Ctx::EL1.with(Ctx::FP_TRAPPED));
+    assert_eq!((private.pan, private.pending), (0, LOOK));
+    for register in [SysReg::TPIDR_EL1, SysReg::TPIDRRO_EL0, SysReg::SP_EL0] {
+        assert_eq!(fixture.get(register), 0, "{register}");
+    }
     assert_eq!(fixture.get(SysReg::SCTLR_EL1), SCTLR_RESET);
     assert_eq!(fixture.get(SysReg::DAIF), 0xf << 6);
     assert_eq!(fixture.get(SysReg::SPSEL), 1);
-    assert_eq!(fixture.get(SysReg::SP_EL0), 0);
     assert_eq!(fixture.get(SysReg::OSLSR_EL1), 0b1010);
     fixture.set(SysReg::OSLAR_EL1, 0);
     assert_eq!(fixture.get(SysReg::OSLSR_EL1), 0b1000);
+}
+
+#[test]
+fn a_vcpu_that_went_off_with_a_timer_waiting_comes_back_without_it() {
+    let mut fixture = Fixture::new();
+    fixture.listen(timer::VIRTUAL, true);
+    fixture.set(SysReg::CNTV_CTL_EL0, 1);
+    assert!(fixture.wakes());
+    fixture.reset(0x4000_0000, 0);
+    assert_eq!(fixture.get(SysReg::ICC_IGRPEN1_EL1), 0);
+    fixture.listen(timer::VIRTUAL, true);
+    assert!(!fixture.wakes());
+    fixture.set(SysReg::CNTV_CTL_EL0, 1);
+    assert!(fixture.wakes());
 }
 
 const NOT_SUPPORTED: u64 = -1i64 as u64;
@@ -1359,6 +1550,8 @@ fn psci_refuses_what_does_not_exist() {
     for (x, answer) in [
         ([0xc400_0003, 2, 0x1000, 0], INVALID),
         ([0xc400_0003, 1 << 32 | 1, 0x1000, 0], INVALID),
+        ([0xc400_0003, 1 << 39 | 1, 0x1000, 0], INVALID),
+        ([0xc400_0003, 1 << 8 | 1, 0x1000, 0], INVALID),
         ([0xc400_0003, 1, 0x1002, 0], -9i64 as u64),
         ([0xc400_0004, 1, 1, 0], INVALID),
         ([0x8400_0000, 0, 0, 0], 0x1_0001),

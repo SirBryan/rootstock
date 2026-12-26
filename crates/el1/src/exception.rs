@@ -1,14 +1,16 @@
 //! Exceptions: into EL1, and back by `eret`.
 
 use a64::{HintOp, Inst, SysOp, decode};
+use gic::Kicks;
 use mmu::{Access, Fault, Leaf};
 use state::{Cpu, Flags, Vcpu, to_arm};
 use unit::{Ctx, FlagsAt};
 
 use crate::identity::offers;
-use crate::interrupt::LOOK;
+use crate::interrupt::{LOOK, kicked};
 use crate::place::{Place, at_el1, go, psr, sctlr, tcr};
 use crate::registers::{self, Why, check, check_field};
+use crate::{Machine, timer};
 
 /// Why a vCPU goes to EL1, but for interrupts. `cpu.pc` is the address of the instruction that does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,19 +354,26 @@ pub fn set_par(vcpu: &mut Vcpu, va: u64, answer: Result<Leaf, Fault>) {
     Place::Par.set(vcpu, value);
 }
 
-/// The vCPU as it starts: at EL1 with its own stack pointer, everything masked, the MMU off, `pc` and X0
-/// as given. The counter's place in `shown` stays.
-pub fn reset(vcpu: &mut Vcpu, pc: u64, x0: u64) {
+/// The vCPU as it starts, at first and by PSCI's CPU_ON: at EL1 with its own stack pointer, everything
+/// masked, the MMU off, `pc` and X0 as given, its CPU interface and its timers off. The counter's place in
+/// `shown` stays. The vCPUs returned are to look at the interrupt controller.
+pub fn reset(vcpu: &mut Vcpu, machine: &Machine<'_>, pc: u64, x0: u64) -> Kicks {
     vcpu.cpu = Cpu::RESET;
     vcpu.cpu.pc = pc;
     vcpu.cpu.x[0] = x0;
     vcpu.shown.tpidrro_el0 = 0;
     vcpu.private.tpidr_el1 = 0;
     vcpu.private.pan = 0;
-    // Something may wait already.
-    vcpu.private.pending = LOOK;
+    // The controller still has the timers' lines as they were when the vCPU went off.
+    let lines = Place::TimerLines.get(vcpu);
     registers::reset(vcpu);
+    Place::TimerLines.set(vcpu, lines);
     vcpu.private.ctx = Ctx(0);
     go(vcpu, true, true);
     Place::Pstate.set(vcpu, psr::DAIF | psr::SP);
+    let kicks = machine.gic.reset_interface(machine.number);
+    let _ = timer::update(vcpu, machine);
+    // Something may wait already.
+    vcpu.private.pending = LOOK;
+    kicked(vcpu, machine.number, kicks)
 }

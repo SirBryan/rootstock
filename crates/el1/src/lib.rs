@@ -25,6 +25,7 @@
 //! - **`MRS`, `MSR`**, also `MSR DAIFSet, #2` and its like: [`read`] and [`write()`]. An [`Effect`] says
 //!   what is left to do. [`Refused`] is an undefined instruction, whose word goes to [`raise`]: it
 //!   finds out which exception that is.
+//! - **The start of a vCPU**, also by PSCI: [`reset`].
 //! - **An exception**: [`raise`] with a [`Trap`], or [`eret`]. Both give the address to go on at, which
 //!   is in `cpu.pc` too.
 //! - **`hvc`**: [`psci::hvc`].

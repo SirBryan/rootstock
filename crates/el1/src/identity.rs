@@ -34,6 +34,10 @@
 //! **Not offered**: SVE, SME, the performance monitor, memory tagging, BTI, access and dirty flags set
 //! by the CPU, 52-bit addresses, 64 KiB pages, RNDR, RAS, AArch32 at any level. Virtual addresses have
 //! 47 bits, one fewer than these registers can say. `mmu` refuses a kernel that uses 48.
+//!
+//! **MIDR_EL1** is the machine's to choose; [`MIDR`] is what it is without a wish. Its implementer 0 is
+//! the number Arm keeps for software. macOS 26 starts to its desktop on such a CPU. Linux names it by
+//! its numbers, and applies none of the workarounds that it has for faults of particular chips.
 
 use a64::{Need, SysReg};
 
@@ -44,7 +48,12 @@ pub struct Identity {
     pub pa_bits: u32,
     /// What CNTFRQ_EL0 reads.
     pub counter_hz: u64,
+    /// MIDR_EL1: who made the CPU, and which it is.
+    pub midr: u64,
 }
+
+/// Implementer 0, part 0, and 15 for "the features are in the registers for them".
+pub const MIDR: u64 = 0xf << 16;
 
 struct Claim {
     #[cfg_attr(
@@ -154,13 +163,9 @@ impl Identity {
 
     fn particular(&self, register: SysReg, number: usize) -> Option<u64> {
         Some(match register {
-            // Implementer 0 is for software to use, and 15 says that the features are in the registers
-            // for them.
-            SysReg::MIDR_EL1 => 0xf << 16,
-            SysReg::MPIDR_EL1 => {
-                let affinity = u64::from(gic::affinity(number));
-                1 << 31 | affinity >> 24 << 32 | affinity & 0xff_ffff
-            }
+            SysReg::MIDR_EL1 => self.midr,
+            // Affinity 3 is not in the low half, but no vCPU has one.
+            SysReg::MPIDR_EL1 => 1 << 31 | u64::from(gic::affinity(number)),
             SysReg::REVIDR_EL1 | SysReg::AIDR_EL1 => 0,
             SysReg::CTR_EL0 => CTR,
             SysReg::CLIDR_EL1 => CLIDR,
@@ -215,6 +220,7 @@ mod tests {
     const IDENTITY: Identity = Identity {
         pa_bits: 40,
         counter_hz: 24_000_000,
+        midr: MIDR,
     };
 
     #[test]
@@ -253,6 +259,8 @@ mod tests {
         assert_eq!(read(MMFR2), 0x1000_0011_0000_0010);
         assert_eq!(read(DFR0), 0xf0_0010_1006);
         assert_eq!(read(SysReg::CTR_EL0), 0x9444_c004);
+        assert_eq!(read(SysReg::CLIDR_EL1), 0x0200_0023);
+        assert_eq!(read(SysReg::MIDR_EL1), 0x000f_0000);
     }
 
     #[test]
@@ -269,6 +277,8 @@ mod tests {
         assert_eq!(read(0), Some(0x8000_0000));
         assert_eq!(read(5), Some(0x8000_0005));
         assert_eq!(read(18), Some(0x8000_0102));
+        // MPIDR_EL1 has affinity 3 elsewhere than `gic::affinity`.
+        assert!((0..gic::MAX_CPUS).all(|cpu| gic::affinity(cpu) < 1 << 24));
     }
 
     #[test]
