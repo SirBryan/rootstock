@@ -166,14 +166,13 @@ pub trait Disturbed: Machine {
 ```rust
 pub struct Request<'a> {
     pub words: &'a [u32],     // the ARM page (or a function that spans pages, when translating ahead of time)
-    pub va: u64,              // address of words[0]
     pub entry: u32,           // index to start from
     pub ctx: Ctx,
     pub plan: &'a Plan,
-    pub hints: &'a Hints,     // known targets, hot edges, function bounds
     pub limit: u32,           // ARM instructions at most
 }
-pub fn translate(r: &Request, out: &mut Unit) -> Result<(), Error>;   // Error: only "no room"; an unknown word becomes Stub::Undefined
+pub type Peek<'a> = dyn FnMut(i64, &mut [u8]) -> bool + 'a;           // reads guest memory so many bytes from words[0]; false: it can't be read
+pub fn translate(r: &Request, peek: &mut Peek, out: &mut Unit);       // an unknown word becomes Stub::Undefined
 
 /// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
 #[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi, single_step, three of FPCR, page size, the guest's feature set number
@@ -191,6 +190,9 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 ```
 
 - **A unit has no address in it but by a relocation.** The same bytes serve every slide, every process and the file.
+- **What `peek` gives is a hint.** It is for the tables of a compiler's switches, whose cases then are in one unit. Memory may be another one a moment later, or in another space that shares the
+  unit, so a unit is right whatever `peek` said: a branch compares the address it computed with those it knows, and looks up any other. What was peeked is no part of `used`, and the file
+  keeps nothing of it. False for what would fault, for devices, and where there is no memory behind the words, as ahead of time.
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
   registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands: the same for the same ones, and otherwise different, as those who compare its results expect. The key is left out, as ring 3 has no address for it.
@@ -238,6 +240,7 @@ pub trait Host {
     /// Walks with execute permission for the current context, then copies the page's words with volatile reads: other vCPUs may be writing it,
     /// and all that is made of it, or compared with it, comes from the one copy.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u32; 4096]) -> Result<CodePage, Fault>;
+    fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool;                    // RAM as the context may read it, for `Peek`; never a device, never a fault
     fn target(&self, vcpu: &Vcpu, pc: u64) -> u64;                                      // the PC after a jump to `pc`: without a tag
     fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc, unaligned access
     fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault;
