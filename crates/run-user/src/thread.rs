@@ -38,6 +38,8 @@ pub struct Thread {
     shared: Arc<Shared>,
     /// See [`Thread::interrupt_after`].
     interrupt_after: u32,
+    /// See [`Thread::interrupt_at`].
+    interrupt_at: Option<u64>,
     /// [`upper_vectors`], if units use them.
     upper: Option<usize>,
     /// The signals' stack, and the thread to interrupt, are the current thread's.
@@ -106,6 +108,7 @@ impl Thread {
                 thread: Mutex::new(Some(this)),
             }),
             interrupt_after: 0,
+            interrupt_at: None,
             upper,
             this_thread_only: PhantomData,
         })
@@ -118,8 +121,23 @@ impl Thread {
 
     /// Makes the next [`Thread::enter`] return [`Left::Interrupted`] once this many host instructions of
     /// units have run, unless it returns for another reason before. 0 is none.
+    ///
+    /// Until then the unit keeps all that it has in registers. It does not if the caller lets it run one
+    /// instruction at a time, as a [`Frame`] has no room for the upper halves of `ymm`.
     pub fn interrupt_after(&mut self, instructions: u32) {
         self.interrupt_after = instructions;
+    }
+
+    /// How many of these were still to run when the last [`Thread::enter`] returned. What made it return
+    /// counts as one.
+    pub(crate) fn instructions_left(&self) -> u32 {
+        self.interrupt_after
+    }
+
+    /// The same as [`Thread::interrupt_after`], for when it comes to this host instruction, after one at
+    /// least.
+    pub(crate) fn interrupt_at(&mut self, instruction: u64) {
+        self.interrupt_at = Some(instruction);
     }
 
     /// [`runtime::Host::empty_returns`], for the one stack there is.
@@ -138,7 +156,12 @@ impl Thread {
     pub unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let state = way::state(vcpu);
         frame.gpr[usize::from(state::host::STATE)] = state as u64;
+        let until = mem::take(&mut self.interrupt_at);
         let traps = match mem::take(&mut self.interrupt_after) {
+            _ if until.is_some() => {
+                frame.eflags |= Frame::TRAP;
+                u32::MAX
+            }
             _ if frame.eflags & Frame::TRAP != 0 => 1,
             0 => 0,
             count => {
@@ -148,7 +171,7 @@ impl Thread {
         };
         // SAFETY: the vCPU is borrowed for the whole of this call.
         let way = unsafe { Way::prepare(state, frame, self.selectors, self.upper.is_some()) };
-        let inside = Inside::new(self, way, traps);
+        let inside = Inside::new(self, way, traps, until);
         inside.publish();
         // An interruption that comes later finds `inside`, and turns the thread back on its way in.
         if !self.shared.interrupt.load(Ordering::SeqCst) {
@@ -166,6 +189,9 @@ impl Thread {
         };
         if left == Left::Interrupted {
             self.shared.interrupt.store(false, Ordering::SeqCst);
+        }
+        if until.is_none() {
+            self.interrupt_after = inside.traps.get().saturating_sub(1);
         }
         frame.eflags &= !Frame::TRAP;
         left

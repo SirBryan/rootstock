@@ -37,7 +37,9 @@ pub(crate) struct Inside {
     /// [`upper_vectors`](super::context::upper_vectors), if units use them.
     upper: Option<usize>,
     /// How many instructions are still to run, each with a trap behind it. 0: no trap was asked for.
-    traps: Cell<u32>,
+    pub(crate) traps: Cell<u32>,
+    /// The instruction to stop at, whatever is left of them.
+    until: Option<u64>,
     /// Why it ended, if it was a signal.
     pub(crate) left: Cell<Option<Left>>,
 }
@@ -52,10 +54,11 @@ thread_local! {
 static BEFORE: OnceLock<Vec<libc::sigaction>> = OnceLock::new();
 
 impl Inside {
-    pub(crate) fn new(thread: &Thread, way: *mut Way, traps: u32) -> Inside {
+    pub(crate) fn new(thread: &Thread, way: *mut Way, traps: u32, until: Option<u64>) -> Inside {
         Inside {
             way,
             traps: Cell::new(traps),
+            until,
             units: thread.code.units(),
             returns: thread.returns.inside(),
             empty: empty_returns(&thread.returns),
@@ -188,7 +191,9 @@ unsafe extern "C" fn handle(signal: c_int, _: *mut siginfo_t, context: *mut c_vo
         // SAFETY: the way of this entry. Whoever sent the signal set the flag for the next one, for the
         // case that this one is already on its way out.
         INTERRUPT => unsafe { Way::turn_back(inside.way) },
-        SIGTRAP if inside.traps.get() > 1 && in_unit => inside.traps.update(|left| left - 1),
+        SIGTRAP if inside.traps.get() > 1 && in_unit && inside.until != Some(cpu.rip()) => {
+            inside.traps.update(|left| left - 1);
+        }
         SIGTRAP if inside.traps.get() != 0 && in_unit => inside.leave(&mut cpu, Left::Interrupted),
         // The one instruction went to a stub, or was the way back itself: that is why it leaves.
         SIGTRAP if inside.traps.get() != 0 => cpu.clear_trap(),

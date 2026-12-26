@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use a64_tests::block::{Kind, Maker};
 use a64_tests::compare::{compare_blocks, compare_disturbed};
 use a64_tests::table::Table;
-use run_user::Tester;
+use run_user::{Tester, features};
 use state::{Features, Plan};
 use xlate::Translator;
 
@@ -32,39 +32,45 @@ enum By {
     Hand,
 }
 
-/// Compares one block in `every`, or in as many as the environment's `BLOCKS_EVERY` says. At least one in so many must be known; one with an instruction that is not translated is not.
+/// Compares one block in `every`, or in as many as the environment's `BLOCKS_EVERY` says. At least one
+/// in `known` must be known; one with an instruction that is not translated is not.
 fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Error>> {
     static TABLE: LazyLock<Table> = LazyLock::new(Table::new);
     let maker = Maker::new(&TABLE);
-    let plan = Plan::new(Features::default());
-    let translator = Translator::new(plan.clone());
-    let mut tester = match by {
-        By::Hand => Tester::by_hand(translator, plan),
-        _ => Tester::new(translator, plan),
-    }?;
-    let every = match env::var("BLOCKS_EVERY") {
-        Ok(every) => every.parse()?,
-        Err(_) => every,
-    };
-    let numbers = (0..kind.blocks()).step_by(every as usize);
-    let score = match by {
-        By::Themselves | By::Hand => compare_blocks(&mut tester, &maker, kind, numbers),
-        _ => compare_disturbed(&mut tester, &maker, kind, numbers, by == By::Faults),
-    };
-    let score = score?;
-    println!(
-        "{kind:?} by {by:?}: {} blocks, {} unknown, {} wrong",
-        score.blocks, score.unknown, score.wrong
-    );
-    for example in &score.examples {
-        println!("{example}");
+    // What every CPU has, and all that this one has: other registers, and other code. They take turns.
+    let plans = [Features::default(), features()];
+    let turns = plans.len() as u32;
+    for (turn, features) in (0..).zip(plans) {
+        let plan = Plan::new(features);
+        let translator = Translator::new(plan.clone());
+        let mut tester = match by {
+            By::Hand => Tester::by_hand(translator, plan),
+            _ => Tester::new(translator, plan),
+        }?;
+        let (first, step) = match env::var("BLOCKS_EVERY") {
+            Ok(every) => (0, every.parse()?),
+            Err(_) => (turn * every, turns * every),
+        };
+        let numbers = (first..kind.blocks()).step_by(step as usize);
+        let score = match by {
+            By::Themselves | By::Hand => compare_blocks(&mut tester, &maker, kind, numbers),
+            _ => compare_disturbed(&mut tester, &maker, kind, numbers, by == By::Faults),
+        };
+        let score = score?;
+        println!(
+            "{kind:?} by {by:?}, {features:?}: {} blocks, {} unknown, {} wrong",
+            score.blocks, score.unknown, score.wrong
+        );
+        for example in &score.examples {
+            println!("{example}");
+        }
+        assert_eq!(score.wrong, 0, "see above");
+        let compared = score.blocks - score.unknown;
+        assert!(
+            compared * known >= score.blocks,
+            "only {compared} are translated"
+        );
     }
-    assert_eq!(score.wrong, 0, "see above");
-    let compared = score.blocks - score.unknown;
-    assert!(
-        compared * known >= score.blocks,
-        "only {compared} are translated"
-    );
     Ok(())
 }
 

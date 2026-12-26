@@ -54,6 +54,7 @@ pub struct Tester<T> {
 struct Case<'a, 'd> {
     thread: &'a mut Thread,
     window: &'a mut Guest,
+    cache: &'a Cache,
     /// The window's memory, if the CPU does not have it.
     by_hand: Option<&'a mut [u8; WINDOW_BYTES]>,
     limit: &'a Limit,
@@ -81,8 +82,8 @@ struct Disturbing<'a> {
     open: bool,
     /// Where the frame was when it last came out.
     left_at: u64,
-    /// The host instruction that faulted, if it has not been tried again yet. The runtime starts the
-    /// ARM instruction again, so others may come first.
+    /// If an access faulted and is to be tried again: the end of the ARM instruction it belongs to, or of
+    /// a part of it. Before that a unit may have in registers what a [`Frame`] has no room for.
     again: Option<u64>,
 }
 
@@ -192,6 +193,7 @@ impl<T: Translate> Tester<T> {
         let mut case = Case {
             thread: &mut self.thread,
             window: &mut self.window,
+            cache: &self.cache,
             by_hand: self.by_hand.then_some(&mut *memory.bytes),
             limit: &self.limit,
             others: &[],
@@ -321,46 +323,43 @@ impl Case<'_, '_> {
         (disturbing.seen)(&arm(vcpu), &memory);
     }
 
-    /// Lets the frame run, one host instruction at a time while an interrupt is to come, or until an
-    /// access that faulted has been tried again.
+    /// Lets the frame run until the interrupt that is to come, or, with the window open, until the
+    /// instruction whose access faulted has been done again.
     ///
     /// # Safety
     /// That of [`Host::enter`].
     unsafe fn step(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        let asked = frame.eflags & Frame::TRAP != 0;
         loop {
-            let mut count = false;
+            let mut again = None;
             if let Some(disturbing) = &mut self.disturbed {
-                match &mut disturbing.steps {
-                    Some(0) => {
-                        (disturbing.steps, disturbing.pending) = (None, true);
-                        return Left::Interrupted;
-                    }
-                    Some(steps) => {
-                        *steps -= 1;
-                        count = true;
-                    }
-                    None => {}
+                if disturbing.steps == Some(0) {
+                    (disturbing.steps, disturbing.pending) = (None, true);
+                    return Left::Interrupted;
+                }
+                again = disturbing.again.take();
+                if let Some(end) = again {
+                    self.thread.interrupt_at(end);
+                } else if let Some(steps) = disturbing.steps {
+                    self.thread.interrupt_after(steps);
                 }
             }
-            let again = self.disturbed.as_ref().and_then(|now| now.again);
             if again.is_none() {
                 self.open(false);
             }
-            let from = frame.rip;
-            let asked = frame.eflags & Frame::TRAP != 0;
-            if count || again.is_some() {
-                frame.eflags |= Frame::TRAP;
-            }
             // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
             let left = unsafe { self.thread.enter(vcpu, frame) };
+            forget();
+            let mut counted = false;
             if let Some(disturbing) = &mut self.disturbed {
                 disturbing.left_at = frame.rip;
-                if left != Left::Interrupted || again == Some(from) {
-                    disturbing.again = None;
+                if let Some(steps) = &mut disturbing.steps {
+                    *steps = self.thread.instructions_left();
+                    counted = *steps == 0;
                 }
             }
-            let stepped = count || again.is_some();
-            if left != Left::Interrupted || asked || !stepped || self.limit.is_over() {
+            let ours = counted || again.is_some();
+            if left != Left::Interrupted || asked || !ours || self.limit.is_over() {
                 return left;
             }
         }
@@ -373,7 +372,6 @@ impl Host for Case<'_, '_> {
         let left = unsafe { self.step(vcpu, frame) };
         if left == Left::Interrupted {
             self.interrupted = true;
-            forget();
         }
         if left == Left::Interrupted && self.limit.is_over() {
             self.interruptions += 1;
@@ -448,7 +446,10 @@ impl Host for Case<'_, '_> {
         if self.disturbed.as_ref().is_some_and(closed) && WINDOW.contains(&va) {
             self.show(vcpu);
             if let Some(disturbing) = &mut self.disturbed {
-                disturbing.again = Some(disturbing.left_at);
+                let instruction = self.cache.origin(disturbing.left_at);
+                let next = instruction.and_then(|instruction| self.cache.behind(&instruction));
+                // Without a next one it leaves the unit.
+                disturbing.again = Some(next.map_or(u64::MAX, |next| next.start));
             }
             return Next::Resume.into();
         }
@@ -822,6 +823,7 @@ mod tests {
         let mut case = Case {
             thread,
             window: &mut data(nowhere(), 4096),
+            cache,
             by_hand: None,
             limit: &limit,
             others,
