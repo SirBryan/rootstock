@@ -14,7 +14,10 @@
 use alloc::alloc::{alloc_zeroed, dealloc};
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use mmu::{Leaf, Op, Regime};
 
@@ -146,6 +149,21 @@ pub(crate) fn of<T>(number: usize, work: impl FnOnce(&mut Tables) -> T) -> T {
         Some(tables) => work(tables),
         None => log::crash(format_args!("vCPU {number} has no tables")),
     }
+}
+
+/// Whether EL1's tables have nothing in the low half that programs may not touch: then a plain access of the kernel's
+/// there has a program's rights too, as LDTR and STTR ask.
+static PROGRAMS_ALONE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_kernel_kept_out() -> bool {
+    PROGRAMS_ALONE.load(Acquire)
+}
+
+/// Keeps the kernel's own pages out of the low half from now on: it is the monitor that accesses them. A kernel has
+/// some there while it starts, before its first LDTR.
+pub(crate) fn keep_kernel_out() {
+    PROGRAMS_ALONE.store(true, Release);
+    all(Tables::clear);
 }
 
 /// Works on the tables of every vCPU, one after the other.

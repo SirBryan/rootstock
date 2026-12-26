@@ -25,8 +25,8 @@ Signing gives the plain pointer and checking never fails, as on x86. `PACGA` giv
 - **Only EL0 can have pages that run and can't be read.** ARMv8.0 lets EL1 read whatever it runs. So a kernel at EL1 would read replaced words where it keeps constants and jump tables between its
   functions, and no scan can tell those from instructions. At EL0 each read of a copy faults, and is given the true bytes (section 3). Tried on the CPU: such a page runs, and a load from it faults.
 - **It is not slower.** Masking and unmasking interrupts at EL1 takes 78 cycles on this CPU. A stub that reads its
-  value from memory takes 4; one that sets the mask in memory and looks for waiting interrupts is not written yet, and its parts add up to about 10.
-- The monitor's own memory is EL1's alone, so neither a program nor the guest's kernel can reach it. On x86 the kernel can.
+  value from memory takes 4, and one that sets the mask in memory and looks for waiting interrupts about 20.
+- The monitor's own memory is EL1's alone, so neither a program nor the guest's kernel can reach it, but for the page with the kernel's own registers. On x86 the kernel can reach all of it.
 
 ### What was measured
 
@@ -85,12 +85,24 @@ other `MRS`.
 So a stub has all its memory accesses that can fault before `commit`, and changes no guest register, flag or FPSR before it. An interrupt is taken with the PC in a stub only through `leave`. No address
 of a stub is ever seen by the guest: `ELR`, `X30` and `ADR` hold guest addresses, as the calls and branches themselves are never moved into a stub.
 
-**Where stubs live.** Within 128 MiB of their page, in regions of 2 MiB at which the guest has mapped nothing. The first two pages of a region are each vCPU's own: its save area, one for each level, and room to
-finish a stub in. Address spaces that have the same place free share a region, and with it the copies that branch there. Where no room is found the word is Trap: slower, and as right.
+**Where stubs live.** Within 128 MiB of their page, in regions of 2 MiB at which the guest has mapped nothing. The first pages of a region are each vCPU's own: its save area, one for each level; behind it,
+for EL1 alone, the registers of EL1; and room to finish a stub in. Address spaces that have the same place free share a region, and with it the copies that branch there. Where no room is found the word is Trap: slower, and as right.
 
 **When the guest maps something there later**, no `TLBI` tells, as nothing was mapped before. So the entries of its page tables that say so are watched: their pages are mapped read-only, and before a write to one
 of these entries is done the region is given up for that address space. Its mappings go, and every vCPU has to leave guest code once, so that none is in a stub any more. The code there gets another region when
 it next runs. The place is chosen where not even a table is, so this happens when a process ends and seldom before.
+
+**A kernel's registers** are words in memory, in `state::Private`, whose page EL1's stubs reach. Only what traps here is `el1`'s to do.
+
+| Instruction | What the stub does |
+|---|---|
+| `MRS` of TPIDR_EL1, ELR, SPSR, ESR, FAR, SCTLR and the others that are a word | `ADRP` and `LDR` with the register that is written anyway |
+| `MSR` of those whose write has no further effect | Borrows one register |
+| `MRS` and `MSR` of SP_EL0 | First looks at SPSel, as the name is undefined while that is the stack pointer in use |
+| `MSR DAIFSet`, `MSR DIT`; `MRS DAIF` | Changes or reads PSTATE's word |
+| `MSR DAIFClr`, `MSR DAIF` | Writes PSTATE's word, then looks whether an interrupt waits: if one does, a word that traps asks the monitor (`Way::Asks`) |
+| `LDTR`, `STTR` | In the low half the plain instruction, where EL1's tables then have only pages that programs may touch too: what the kernel alone may touch there is done by hand. In the high half it traps |
+| `DC` by address | Goes through at EL0 as it is |
 
 **The check behind an authentication.** Without FEAT_FPAC a failed `AUT` gives a wrong pointer, and compilers find out by `MOV b, a`, `XPAC b`, `CMP a, b`. No `AUT` fails here, so in just this sequence, on
 these registers and with no branch of its page into the middle, `XPAC` is a `NOP`. So a pointer whose upper bits are junk passes the compiler's check, and faults only where it is used: that is the protection that was
@@ -117,8 +129,7 @@ given up. Any other `XPAC` is done exactly, tags included.
   has there anyway. The other view of a page is made only when a stub asks for it, and only instructions that have hit a copy get such a stub, so nearly all such addresses fault as they should.
 - A copy belongs to a frame, an address and a level, as its branches to stubs are relative.
 
-**Levels.** The guest's EL0 and EL1 have a set of tables each per address space, since the CPU sees both as EL0: a program's has only what programs may touch. A switch writes TTBR0 and TTBR1. `LDTR` and
-`STTR` of the guest's kernel trap so far; a stub that checks the half of the address is to do them.
+**Levels.** The guest's EL0 and EL1 have a set of tables each per address space, since the CPU sees both as EL0: a program's has only what programs may touch. A switch writes TTBR0 and TTBR1.
 
 **16 KiB pages** are four entries of 4 KiB, as on x86, by the same `mmu`. It needs the entries' form as a parameter.
 
@@ -167,8 +178,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   addresses have 47 bits has nothing; that slot is in every table, for EL1 alone.
 - **The tables that guest code runs on** are made at the accesses that fault, from the guest's own as `mmu` reads them, and can be thrown away at any time. They are simpler than x86's `Shadow`, which this may use
   later.
-- **What is still to do for speed**: the kernel's own registers (DAIF, SP_EL0, TPIDR_EL1, `ERET` and more) trap at about 1 µs each. A system starts, and its programs run at the speed of section 5, but what the
-  kernel does is slow.
+- **What still traps** at half a microsecond or more: exceptions and `ERET`, `TLBI`, `IC`, the interrupt controller's registers, FPCR, the writes that change page tables.
 
 ## 7. How it is checked
 

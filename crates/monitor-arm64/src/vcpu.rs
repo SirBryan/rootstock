@@ -5,18 +5,18 @@ use core::sync::atomic::{AtomicU64, Ordering::*, fence};
 use a64::{ExcOp, HintOp, Inst, Reg, SysOp, decode};
 use el1::psci::{self, Call};
 use el1::{Effect, Trap};
-use inplace::{Guest, Place, Restore, Tags, Thread, Way, save};
+use inplace::{Guest, Kernel, Place, Restore, Tags, Thread, Way, save};
 use mmu::{Access, Fault, Refused, Regime};
 use runtime::Undone;
 use state::{Flags, Vcpu};
 use unit::Ctx;
 
-use crate::copies::{Stubs, TRAP, Words};
+use crate::copies::{Needed, Stubs, TRAP, Words};
 use crate::memory::{self, ByHand, PAGE, Rights, at_el0, instruction, ram, walk};
 use crate::regions::{self, Inside, Owner};
 use crate::start::CPUS;
 use crate::system::{self, Said, System};
-use crate::tables::{self, Key, Mapped};
+use crate::tables::{self, Key, Mapped, Tables};
 use crate::way::{self, Allowed, Stop};
 use crate::{copies, log, start};
 
@@ -36,6 +36,8 @@ mod class {
 const WRITE: u64 = 1 << 6;
 /// The status of an abort: the address is not aligned.
 const UNALIGNED: u64 = 0x21;
+/// Zeroes a block, as a store does.
+const ZVA: SysOp = SysOp::new(3, 7, 4, 1);
 /// ARM's code for an external abort: nothing answers at the physical address.
 const NOTHING_THERE: u8 = 0b01_0000;
 
@@ -59,10 +61,11 @@ pub(crate) fn all_have_left() {
 
 /// A vCPU and all that is its own.
 struct Runner {
-    vcpu: Vcpu,
+    /// Its part `private` is mapped for the kernel's stubs.
+    vcpu: Box<Vcpu>,
     system: System,
     regime: Regime,
-    /// What copies of its code depend on.
+    /// What copies of a program's code depend on.
     guest: Guest,
     /// What the CPU was told last.
     allowed: Allowed,
@@ -81,7 +84,7 @@ pub(crate) fn boot(number: usize) -> ! {
     tables::begin(number);
     let system = System::new();
     let mut runner = Runner {
-        vcpu: Vcpu::RESET,
+        vcpu: Box::new(Vcpu::RESET),
         regime: regime_of(&mmu::Registers::default()),
         guest: guest_of(0),
         allowed: Allowed::of(0, false),
@@ -112,6 +115,24 @@ fn regime_of(registers: &mmu::Registers) -> Regime {
     })
 }
 
+/// Where the kernel's registers are for its stubs.
+const KERNEL: Kernel = Kernel {
+    register: system::register,
+    pstate: system::PSTATE,
+    pending: system::INTERRUPTS,
+};
+
+/// How a vCPU's guest code has stopped, once it is out of any stub.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// It isn't: it only lacked a page of the region, and can go on in the stub.
+    Inside,
+    /// Before an instruction, for the reason that the CPU gives.
+    Stopped,
+    /// Before an instruction, and the reason was the stub's own.
+    Ready,
+}
+
 fn guest_of(tcr: u64) -> Guest {
     let bit = |bit: u32| tcr >> bit & 1 != 0;
     let (low, high) = (bit(37), bit(38));
@@ -122,6 +143,7 @@ fn guest_of(tcr: u64) -> Guest {
             high: high && !bit(52),
         },
         data_tags: Tags { low, high },
+        kernel: None,
     }
 }
 
@@ -151,10 +173,11 @@ impl Runner {
             fence(SeqCst);
             // SAFETY: `prepare` has made the CPU the guest's.
             let stop = unsafe { way::enter(&mut self.vcpu) };
-            in_stub = self.leave_stub(stop);
+            let left = self.leave_stub(stop);
+            in_stub = left == Left::Inside;
             inside.fetch_add(1, AcqRel);
             match stop {
-                _ if in_stub => {}
+                _ if left != Left::Stopped => {}
                 Stop::Interrupt => self.system.attend(&mut self.vcpu),
                 Stop::Exception { esr, far } => self.exception(esr, far),
             }
@@ -162,23 +185,26 @@ impl Runner {
     }
 
     /// Brings the vCPU out of a stub, if that is where it stopped, to the state before the word that the stub is for or
-    /// behind it. True: it only lacked a page of the region, and can go on in the stub.
-    fn leave_stub(&mut self, stop: Stop) -> bool {
+    /// behind it.
+    fn leave_stub(&mut self, stop: Stop) -> Left {
         let pc = self.vcpu.cpu.pc;
         let el0 = at_el0(&self.vcpu);
         let Some(owner) = Owner::of(&self.regime, pc, el0) else {
-            return false;
+            return Left::Stopped;
         };
         let Some(inside) = regions::stub_at(owner, pc) else {
-            return false;
+            return Left::Stopped;
         };
-        if let Stop::Exception { esr, far } = stop {
-            let class = esr >> 26 & 63;
-            let own = far & !(PAGE - 1) == inside.region;
-            if inside.open && (class == class::FETCH || class == class::DATA && own) {
-                return self.map_stubs(owner, pc);
-            }
+        let lacks_page =
+            matches!(stop, Stop::Exception { esr, far } if lacks(esr, far, inside.region));
+        if lacks_page && inside.open && self.map_stubs(owner, pc) {
+            return Left::Inside;
         }
+        let left = if lacks_page {
+            Left::Ready
+        } else {
+            Left::Stopped
+        };
         let register = |register: Reg| {
             let x = self.vcpu.cpu.x.get(usize::from(register.0));
             x.copied().unwrap_or(0)
@@ -188,21 +214,35 @@ impl Runner {
                 self.restore(&restore, el0);
                 self.vcpu.cpu.pc = inside.of;
             }
-            Some(Way::Finish) => self.finish_stub(&inside, el0),
+            Some(Way::Finish) => self.finish_stub(owner, &inside),
+            Some(Way::Asks) => {
+                self.vcpu.cpu.pc = inside.of + 4;
+                return Left::Ready;
+            }
             None => {}
         }
-        false
+        left
     }
 
-    /// Maps the page of stubs at `pc`, and the save area of its region. False: there is none any more.
+    /// Maps the vCPU's own data in the region at `region`, for its stubs.
+    fn map_data(&self, tables: &mut Tables, region: u64) {
+        let el0 = at_el0(&self.vcpu);
+        let save = self.saves[usize::from(el0)].physical();
+        tables.map_own(region + regions::SAVE, save, false);
+        if !el0 {
+            let registers = (&raw const self.vcpu.private).addr() as u64 - start::HERE;
+            tables.map_own(region + regions::REGISTERS, registers, false);
+        }
+    }
+
+    /// Maps the page of stubs at `pc`, and the vCPU's data in its region. False: there is none any more.
     fn map_stubs(&mut self, owner: Owner, pc: u64) -> bool {
-        let save = self.saves[usize::from(at_el0(&self.vcpu))].physical();
         let region = pc & !(regions::REGION - 1);
         tables::of(self.system.number, |tables| {
             let Some(page) = regions::page(owner, pc) else {
                 return false;
             };
-            tables.map_own(region, save, false);
+            self.map_data(tables, region);
             tables.map_own(pc & !(PAGE - 1), page, true);
             true
         })
@@ -236,10 +276,9 @@ impl Runner {
     }
 
     /// Runs the rest of a stub, whose instruction has had its effect, apart from the others and up to its end.
-    fn finish_stub(&mut self, inside: &Inside, el0: bool) {
-        let save = self.saves[usize::from(el0)].physical();
+    fn finish_stub(&mut self, owner: Owner, inside: &Inside) {
         let page = self.finish.physical();
-        let at = inside.region + PAGE;
+        let at = inside.region + regions::FINISH;
         let place = Place {
             at,
             back: inside.of + 4,
@@ -256,14 +295,13 @@ impl Runner {
         self.vcpu.cpu.pc = at + 4 * inside.index as u64;
         loop {
             tables::of(self.system.number, |tables| {
-                tables.map_own(inside.region, save, false);
+                self.map_data(tables, inside.region);
                 tables.map_own(at, page, true);
             });
             // SAFETY: the CPU is the guest's still. The words are the stub's own, and end in one that traps.
             let stop = unsafe { way::enter_masked(&mut self.vcpu, true) };
             // Another vCPU may have cleared these tables meanwhile. Else that was the end.
-            let lacks = |esr: u64| matches!(esr >> 26 & 63, class::FETCH | class::DATA);
-            if !matches!(stop, Stop::Exception { esr, .. } if lacks(esr)) {
+            if !matches!(stop, Stop::Exception { esr, far } if lacks(esr, far, inside.region)) {
                 break;
             }
         }
@@ -271,8 +309,9 @@ impl Runner {
         // The place may be the system's soon.
         tables::of(self.system.number, |tables| {
             tables.drop_page(at);
-            if !inside.open {
-                tables.drop_page(inside.region);
+            if !regions::is_open(owner, inside.region) {
+                tables.drop_page(inside.region + regions::SAVE);
+                tables.drop_page(inside.region + regions::REGISTERS);
             }
         });
     }
@@ -336,7 +375,7 @@ impl Runner {
         let other_tags = way::read!("tcr_el1") != tcr;
         drop |= other_tags;
         if drop {
-            tables::of(self.system.number, tables::Tables::drop_all);
+            tables::of(self.system.number, Tables::drop_all);
         }
         if other_tags {
             // SAFETY: the tables in use have the monitor alone, whose addresses have no tag.
@@ -386,6 +425,10 @@ impl Runner {
         let owner = Owner::of(&self.regime, pc, el0);
         let known = owner.and_then(|owner| regions::known(owner, va));
         let mut stubs = known.map_or(Stubs::Unasked, Stubs::At);
+        let guest = Guest {
+            kernel: (!el0).then_some(KERNEL),
+            ..self.guest
+        };
         loop {
             let done = tables::of(self.system.number, |tables| {
                 let leaf = walk(&self.regime, pc, Access::Fetch, rights).map_err(|f| f.status())?;
@@ -394,17 +437,15 @@ impl Runner {
                 if let (Stubs::At(at), Some(owner)) = (stubs, owner)
                     && !regions::is_open(owner, at)
                 {
-                    return Ok(false);
+                    return Ok(Err(Needed::Stubs));
                 }
-                let copy = copies::get(frame, va, el0, self.guest, stubs);
-                if let Ok(copy) = copy {
-                    tables.map_copy(va, &leaf, copy);
-                }
-                Ok(copy.is_ok())
+                let copy = copies::get(frame, va, &guest, stubs);
+                Ok(copy.map(|copy| tables.map_copy(va, &leaf, copy)))
             });
             match done {
-                Ok(true) => return,
-                Ok(false) => {
+                Ok(Ok(())) => return,
+                Ok(Err(Needed::ProgramsAlone)) => tables::keep_kernel_out(),
+                Ok(Err(Needed::Stubs)) => {
                     let near = owner.and_then(|owner| regions::near(&self.regime, owner, va));
                     stubs = near.map_or(Stubs::Nowhere, Stubs::At);
                 }
@@ -419,16 +460,22 @@ impl Runner {
             return;
         };
         let rights = Rights::of_word(&self.regime, &self.vcpu, word);
-        let write = esr & WRITE != 0;
+        // To the CPU, maintenance of a cache is a write.
+        let maintains = matches!(decode(word), Inst::Sys { op, .. } if op != ZVA);
+        let write = esr & WRITE != 0 && !maintains;
         let access = if write { Access::Write } else { Access::Read };
         let at = self.regime.untag(far, false);
         let el0 = at_el0(&self.vcpu);
+        let own = self.rights();
         let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
         let found = tables::of(self.system.number, |tables| {
             let leaf = walk(&self.regime, at, access, rights)?;
+            let kernels_low = !el0 && at >> 63 == 0 && self.regime.on && !leaf.allows.user;
             // The high half of EL1's tables is the same with PAN.
-            let shared = at >> 63 != 0 && leaf.allows.user && !rights.user;
-            let plain = !leaf.allows.device && !shared && ram(leaf.at(at)).is_some();
+            let is_others = !el0 && at >> 63 != 0 && leaf.allows.user
+                || kernels_low && tables::is_kernel_kept_out()
+                || leaf.check(access, own.user, own.pan).is_err();
+            let plain = !leaf.allows.device && !is_others && ram(leaf.at(at)).is_some();
             let map = plain
                 && esr & 0x3f != UNALIGNED
                 && tables.mapped(at) != Mapped::Copy
@@ -442,9 +489,11 @@ impl Runner {
         // What the CPU alone would not do: an ordered access that is not aligned. The rest is the guest's wish.
         let strict = sctlr & 2 != 0 || !self.regime.on;
         match found {
+            Err(_) if maintains => self.instruct(word),
             Err(_) if unaligned && strict => self.raise(Trap::Unaligned { va: far, write }),
             Err(fault) => self.refuse(word, far, write, Some(fault)),
             Ok((_, true)) => {}
+            Ok(_) if maintains => self.instruct(word),
             Ok((leaf, false))
                 if unaligned && strict
                     || leaf.allows.device && !at.is_multiple_of(alignment(word)) =>
@@ -741,6 +790,16 @@ impl Runner {
             }
         }
         self.go_on();
+    }
+}
+
+/// Whether an exception with this ESR and FAR is a page that a stub of the region at `region` lacks, and not one that the
+/// guest's instruction asked for.
+fn lacks(esr: u64, far: u64, region: u64) -> bool {
+    match esr >> 26 & 63 {
+        class::FETCH => true,
+        class::DATA => far & !(regions::REGION - 1) == region,
+        _ => false,
     }
 }
 

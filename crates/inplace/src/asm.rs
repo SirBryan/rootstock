@@ -12,6 +12,8 @@ const fn sf(wide: bool) -> u32 {
 }
 
 pub(crate) const NOP: u32 = 0xd503_201f;
+/// Undefined on every CPU, for ever.
+pub(crate) const UDF: u32 = 0;
 pub(crate) const DMB_ISH: u32 = 0xd503_3bbf;
 pub(crate) const DMB_ISHLD: u32 = 0xd503_39bf;
 pub(crate) const DSB_NSH: u32 = 0xd503_379f;
@@ -40,6 +42,11 @@ pub(crate) const fn tbnz_high(rt: Reg, bit: u32, words: i32) -> u32 {
     0xb700_0000 | (bit & 31) << 19 | (words as u32 & 0x3fff) << 5 | r(rt)
 }
 
+/// The same for a bit below 32.
+pub(crate) const fn tbnz_low(rt: Reg, bit: u32, words: i32) -> u32 {
+    0x3700_0000 | (bit & 31) << 19 | (words as u32 & 0x3fff) << 5 | r(rt)
+}
+
 /// `ADRP` from the page of `at` to that of `to`.
 pub(crate) const fn adrp(rd: Reg, at: u64, to: u64) -> Option<u32> {
     let pages = (to >> 12).wrapping_sub(at >> 12) as i64;
@@ -55,6 +62,32 @@ pub(crate) const fn mrs(rt: Reg, reg: a64::SysReg) -> u32 {
 }
 pub(crate) const fn msr(reg: a64::SysReg, rt: Reg) -> u32 {
     0xd500_0000 | (reg.0 as u32) << 5 | r(rt)
+}
+
+pub(crate) const fn sys(op: a64::SysOp, rt: Reg) -> u32 {
+    0xd508_0000 | (op.0 as u32) << 5 | r(rt)
+}
+
+pub(crate) const fn movz(rd: Reg, imm: u16) -> u32 {
+    0xd280_0000 | (imm as u32) << 5 | r(rd)
+}
+
+/// The fields of an immediate of 32 bits with `count` ones from bit `from` on, around the end if they reach it.
+/// `count` is 1 to 31.
+const fn run(from: u32, count: u32) -> u32 {
+    ((32 - from % 32) % 32) << 16 | (count - 1) << 10
+}
+/// `AND` of 32 bits with `count` ones from bit `from` on.
+pub(crate) const fn and_bits(rd: Reg, rn: Reg, from: u32, count: u32) -> u32 {
+    0x1200_0000 | run(from, count) | r(rn) << 5 | r(rd)
+}
+/// `AND` with ones everywhere else.
+pub(crate) const fn and_but_bits(rd: Reg, rn: Reg, from: u32, count: u32) -> u32 {
+    and_bits(rd, rn, from + count, 32 - count)
+}
+/// `ORR` with them.
+pub(crate) const fn orr_bits(rd: Reg, rn: Reg, from: u32, count: u32) -> u32 {
+    0x3200_0000 | run(from, count) | r(rn) << 5 | r(rd)
 }
 
 /// The register forms without a shift: `base` has the operation.
@@ -188,6 +221,10 @@ pub(crate) const fn unscaled(size: Size, opc: u32, mode: u32, rt: Reg, rn: Reg, 
 /// `LDR Xt, [Xn, #off]`, `off` a multiple of 8 below 32 KiB; or `STR`.
 pub(crate) const fn x_at(load: bool, rt: Reg, rn: Reg, off: u32) -> u32 {
     0xf900_0000 | (load as u32) << 22 | (off / 8) << 10 | r(rn) << 5 | r(rt)
+}
+/// `LDR Wt, [Xn, #off]`, `off` a multiple of 4 below 16 KiB; or `STR`.
+pub(crate) const fn w_at(load: bool, rt: Reg, rn: Reg, off: u32) -> u32 {
+    0xb900_0000 | (load as u32) << 22 | (off / 4) << 10 | r(rn) << 5 | r(rt)
 }
 /// `LDP Xt, Xt2, [Xn, #off]`, `off` a multiple of 8 below 512; or `STP`.
 pub(crate) const fn x_pair_at(load: bool, rt: Reg, rt2: Reg, rn: Reg, off: u32) -> u32 {

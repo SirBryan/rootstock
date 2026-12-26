@@ -4,15 +4,18 @@
 //! in [`System::attend`].
 use alloc::vec::Vec;
 use core::fmt::Arguments;
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use a64::SysReg;
 use el1::psci::Power;
 use el1::{Effect, Identity, Why, identity, timer};
 use gic::{Frame, Gic, Kicks, REDISTRIBUTOR_SIZE, Spi};
-use state::Vcpu;
+use inplace::Register;
+use state::{Private, Vcpu};
 
 use crate::lock::{Lock, Once};
+use crate::memory::PAGE;
 use crate::start::{self, CPUS};
 use crate::{log, way};
 
@@ -56,6 +59,37 @@ static POWER: [Power; CPUS] = {
     power[0] = Power::new(true);
     power
 };
+
+/// Where the kernel's stubs find its registers: [`state::Private`] is the page behind the save area.
+const fn in_private(offset: usize) -> u32 {
+    (PAGE as usize + offset) as u32
+}
+const fn at_place(place: el1::Place) -> u32 {
+    in_private(offset_of!(Private, regs) + 8 * place as usize)
+}
+pub(crate) const PSTATE: u32 = at_place(el1::Place::Pstate);
+pub(crate) const INTERRUPTS: u32 = in_private(offset_of!(Private, pending));
+
+/// What a stub of EL1 may do with a register. `None`: nothing.
+pub(crate) fn register(register: SysReg) -> Option<Register> {
+    match register {
+        SysReg::CURRENTEL => return Some(Register::Is(1 << 2)),
+        // At EL1 nothing forbids DC ZVA.
+        SysReg::DCZID_EL0 => return Some(Register::Is(a64::ZVA_BYTES.ilog2() as u16 - 2)),
+        SysReg::SP_EL0 => {
+            let offset = at_place(el1::Place::SpEl0);
+            return Some(Register::OtherStack { offset });
+        }
+        _ => {}
+    }
+    let plain = el1::plain(register)?;
+    let offset = plain.offset.checked_sub(offset_of!(Vcpu, private))?;
+    let alone = plain.asks == 0 && plain.ones == 0;
+    Some(Register::At {
+        offset: in_private(offset),
+        writable: if alone { plain.writable } else { 0 },
+    })
+}
 
 fn host_load(at: u64) -> u32 {
     // SAFETY: a register of the machine's interrupt controller, which is the monitor's.

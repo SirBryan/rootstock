@@ -25,9 +25,15 @@ mod tests {
     /// QEMU puts a device tree of its own at the start of the memory, which is nobody's.
     const QEMUS: u64 = 2 << 20;
 
-    /// What is in the lines in which the monitor differs on this CPU. It has no way to load or store a pair
-    /// at once (FEAT_LSE2), and no exception that tells of one.
-    const KNOWN: &[&str] = &["a pair stored and loaded at once"];
+    /// How the lines begin in which the monitor differs on this CPU. It has no way to load or store a pair, or
+    /// what is not aligned, at once (FEAT_LSE2), and no exception that tells of one.
+    const KNOWN: &[&str] = &[
+        "a pair stored and loaded at once",
+        "2 bytes at once",
+        "4 bytes at once",
+        "8 bytes at once",
+        "16 bytes at once",
+    ];
 
     /// What came of a machine: all that its serial port got, and whether it switched itself off.
     struct Outcome {
@@ -133,7 +139,7 @@ mod tests {
     fn compared(text: &str) -> String {
         text.split_inclusive('\n')
             .filter(|line| {
-                let known = KNOWN.iter().any(|known| line.contains(known));
+                let known = KNOWN.iter().any(|known| line.starts_with(known));
                 !known && !line.starts_with("monitor: ")
             })
             .collect()

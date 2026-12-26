@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use a64::{Inst, Need, Reg, decode};
+use a64::{Inst, Need, Reg, SysReg, decode};
 use a64_tests::answers::{Group, recording};
 use a64_tests::compare::compare;
 use a64_tests::table::{Leaf, Table};
@@ -24,6 +24,31 @@ const PROGRAM: Guest = Guest {
         low: true,
         high: false,
     },
+    kernel: None,
+};
+const KERNEL: Guest = Guest {
+    kernel: Some(Kernel {
+        register: |register| match register {
+            SysReg::TPIDR_EL1 => Some(Register::At {
+                offset: 0x1010,
+                writable: u64::MAX,
+            }),
+            SysReg::SPSR_EL1 => Some(Register::At {
+                offset: 0x1018,
+                writable: 0xffff_ffff,
+            }),
+            SysReg::VBAR_EL1 => Some(Register::At {
+                offset: 0x1020,
+                writable: !0x7ff,
+            }),
+            SysReg::SP_EL0 => Some(Register::OtherStack { offset: 0x1028 }),
+            SysReg::CURRENTEL => Some(Register::Is(4)),
+            _ => None,
+        },
+        pstate: 0x1000,
+        pending: 0x1004,
+    }),
+    ..PROGRAM
 };
 const PLACE: Place = Place {
     at: 0x40_0000,
@@ -48,7 +73,11 @@ fn text(stub: &Stub) -> Vec<String> {
 }
 
 fn stub(word: u32) -> Stub {
-    match vet(word, &PROGRAM) {
+    stub_for(word, &PROGRAM)
+}
+
+fn stub_for(word: u32, guest: &Guest) -> Stub {
+    match vet(word, guest) {
         Fate::Stub(stub) => stub,
         other => panic!("{word:#010x} is {other:?}"),
     }
@@ -117,17 +146,22 @@ fn every_replacement_is_made_of_what_the_cpu_has() {
         inst
     };
     for leaf in &table.leaves {
-        for word in words(leaf, 300) {
-            match vet(word, &PROGRAM) {
+        for (word, guest) in words(leaf, 300).flat_map(|word| [(word, PROGRAM), (word, KERNEL)]) {
+            match vet(word, &guest) {
                 Fate::Same | Fate::Trap => {}
                 Fate::Word(other) => {
-                    assert!(matches!(vet(other, &PROGRAM), Fate::Same), "{other:#010x}");
+                    assert!(matches!(vet(other, &guest), Fate::Same), "{other:#010x}");
                 }
                 Fate::Stub(stub) => {
                     stubs.insert(leaf.name);
                     let asked = decode(word);
                     for i in 0..stub.len() {
-                        let inst = old(stub.word(i, &PLACE).unwrap());
+                        let word = stub.word(i, &PLACE).unwrap();
+                        if word == 0 {
+                            // The way to the host, which finds the instruction done or not begun.
+                            continue;
+                        }
+                        let inst = old(word);
                         // What is the guest's is reached before any change. The save area is
                         // reached through a borrowed register alone.
                         let guests = asked.access().is_some() && reaches(&inst, &asked);
@@ -232,7 +266,7 @@ fn a_loop_that_has_stored_is_finished_and_one_that_has_not_is_begun_again() {
     let at = |index, status| stub.leave(index, |_| status).unwrap();
     let restored = |way: Way| match way {
         Way::Back(restore) => Some((restore.first(), restore.others().to_vec())),
-        Way::Finish => None,
+        Way::Finish | Way::Asks => None,
     };
     assert_eq!(restored(at(0, 0)), Some((None, Vec::new())));
     assert_eq!(restored(at(2, 0)), Some((Some(Reg(16)), Vec::new())));
@@ -316,6 +350,118 @@ fn a_check_that_a_branch_goes_into_is_none() {
         assert!(!after(to(into)), "{into}");
     }
     assert!(after(to(5)), "past it");
+}
+
+#[test]
+fn a_kernels_register_is_a_word_in_memory() {
+    let text = |word| text(&stub_for(word, &KERNEL));
+    // mrs x3, tpidr_el1: the register itself holds the address.
+    assert_eq!(
+        text(0xd538_d083),
+        ["adrp x3, #2097152", "ldr x3, [x3, #4112]", "b #1048572"]
+    );
+    // msr spsr_el1, x3
+    assert_eq!(
+        text(0xd518_4003),
+        [
+            "msr TPIDR_EL0, x16",
+            "adrp x16, #2097152",
+            "str w3, [x16, #4120]",
+            "mrs x16, TPIDR_EL0",
+            "b #1048564",
+        ]
+    );
+    // mrs x3, sp_el0: undefined where it is the stack pointer in use, and then x3 is what it was.
+    let other_stack = stub_for(0xd538_4103, &KERNEL);
+    assert_eq!(
+        self::text(&other_stack),
+        [
+            "msr TPIDR_EL0, x3",
+            "adrp x3, #2097152",
+            "ldr w3, [x3, #4096]",
+            "tbnz w3, #0, #8",
+            "undefined 0x00000000",
+            "adrp x3, #2097152",
+            "ldr x3, [x3, #4136]",
+            "b #1048552",
+        ]
+    );
+    let Some(Way::Back(restore)) = other_stack.leave(4, |_| 0) else {
+        panic!("it does not go back");
+    };
+    assert_eq!(restore.first(), Some(Reg(3)));
+    assert_eq!(other_stack.leave(6, |_| 0), Some(Way::Finish));
+    // msr vbar_el1, x3: not all bits keep what is written.
+    assert!(matches!(vet(0xd518_c003, &KERNEL), Fate::Trap));
+    // mrs x3, CurrentEL
+    assert!(matches!(vet(0xd538_4243, &KERNEL), Fate::Word(word)
+        if decode(word).to_string() == "movz x3, #4"));
+}
+
+#[test]
+fn who_lets_interrupts_in_asks_for_one_that_waits() {
+    // msr daifclr, #2
+    let clear = stub_for(0xd503_42ff, &KERNEL);
+    assert_eq!(
+        text(&clear),
+        [
+            "msr TPIDR_EL0, x16",
+            "adrp x16, #2097152",
+            "str x17, [x16]",
+            "ldr w17, [x16, #4096]",
+            "and w17, w17, #0xffffff7f",
+            "str w17, [x16, #4096]",
+            "ldr w17, [x16, #4100]",
+            "cbnz w17, #16",
+            "ldr x17, [x16]",
+            "mrs x16, TPIDR_EL0",
+            "b #1048540",
+            "ldr x17, [x16]",
+            "mrs x16, TPIDR_EL0",
+            "undefined 0x00000000",
+        ]
+    );
+    assert!(matches!(clear.leave(5, |_| 0), Some(Way::Back(_))));
+    assert_eq!(clear.leave(6, |_| 0), Some(Way::Finish));
+    assert_eq!(clear.leave(13, |_| 0), Some(Way::Asks));
+    // msr daif, x3
+    assert_eq!(
+        text(&stub_for(0xd51b_4223, &KERNEL))[4..7],
+        [
+            "eor w17, w17, w3",
+            "and w17, w17, #0xfffffc3f",
+            "eor w17, w17, w3",
+        ]
+    );
+    // msr daifset, #15; mrs x3, daif
+    assert_eq!(
+        text(&stub_for(0xd503_4fdf, &KERNEL))[4],
+        "orr w17, w17, #0x3c0"
+    );
+    assert_eq!(
+        text(&stub_for(0xd53b_4223, &KERNEL))[2],
+        "and w3, w3, #0x3c0"
+    );
+}
+
+#[test]
+fn an_access_as_a_program_is_a_plain_one_in_the_low_half() {
+    // ldtr x3, [x1, #8]
+    assert_eq!(
+        text(&stub_for(0xf840_8823, &KERNEL)),
+        [
+            "tbnz x1, #55, #12",
+            "ldr x3, [x1, #8]",
+            "b #1048572",
+            "undefined 0x00000000",
+        ]
+    );
+    // Below address 0 is the high half: ldtr x3, [x1, #-8]; and one from SP.
+    for word in [0xf85f_8823, 0xf840_8be3] {
+        assert!(matches!(vet(word, &KERNEL), Fate::Trap));
+    }
+    // A program's own is a plain one anyway.
+    assert!(matches!(vet(0xf840_8823, &PROGRAM), Fate::Same));
 }
 
 /// A machine that has [`operate`] and no CPU.

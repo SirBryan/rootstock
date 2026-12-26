@@ -99,7 +99,7 @@ global_asm!(
     "ldp x29, x30, [sp, #96]",
     "add sp, sp, #112",
     "ret",
-    // x0: the `Cpu`. Returns at the next exception.
+    // x0: the `Vcpu`. Returns at the next exception.
     ".global enter_guest",
     "enter_guest:",
     "sub sp, sp, #112",
@@ -142,10 +142,11 @@ global_asm!(
     lost = sym lost,
 );
 // The assembly has these as numbers.
-const _: () = assert!(offset_of!(Cpu, x) == 0 && offset_of!(Cpu, sp) == 248);
+const _: () =
+    assert!(offset_of!(Vcpu, cpu) == 0 && offset_of!(Cpu, x) == 0 && offset_of!(Cpu, sp) == 248);
 
 unsafe extern "C" {
-    fn enter_guest(cpu: *mut Cpu) -> u64;
+    fn enter_guest(vcpu: *mut Vcpu) -> u64;
 }
 
 /// An exception that guest code can't raise: a fault of the monitor's own, or of the machine.
@@ -175,8 +176,10 @@ pub(crate) unsafe fn enter_masked(vcpu: &mut Vcpu, masked: bool) -> Stop {
     // EL0.
     let mask = if masked { DAIF } else { 0 };
     cpu.scratch[SPSR] = u64::from(to_arm(FlagsAt::Saved, cpu.flags, 0)) | mask;
-    // SAFETY: the caller's word: guest code reaches nothing that is ours.
-    let interrupt = unsafe { enter_guest(cpu) } != 0;
+    // SAFETY: the caller's word: guest code reaches nothing that is ours but the registers in `Private`, which are its
+    // kernel's.
+    let interrupt = unsafe { enter_guest(vcpu) } != 0;
+    let cpu = &mut vcpu.cpu;
     cpu.flags = Flags::from_arm(cpu.scratch[SPSR] as u32 & 0xf000_0000);
     if interrupt {
         Stop::Interrupt
@@ -316,17 +319,27 @@ pub(crate) fn forget_all() {
     };
 }
 
-/// Lets the CPU run what was written to the `len` bytes at `at`.
+/// Has what was written to the `len` bytes at `at` seen by the CPU's fetches after the next [`fetch_again`], of any
+/// address.
 ///
 /// # Safety
 /// They are mapped memory.
-pub(crate) unsafe fn fetch_again(at: *const u8, len: usize) {
+pub(crate) unsafe fn written(at: *const u8, len: usize) {
     const LINE: usize = 64;
     let first = at.addr() & !(LINE - 1);
     for line in (first..at.addr() + len).step_by(LINE) {
         // SAFETY: the caller's; it changes nothing but caches.
         unsafe { asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags)) };
     }
+}
+
+/// Lets the CPU run what was written to the `len` bytes at `at`.
+///
+/// # Safety
+/// They are mapped memory.
+pub(crate) unsafe fn fetch_again(at: *const u8, len: usize) {
+    // SAFETY: the caller's.
+    unsafe { written(at, len) };
     // The code is run at another address than this, so all of the instruction cache goes.
     // SAFETY: caches alone.
     unsafe {
@@ -390,10 +403,12 @@ impl Allowed {
         const EL0_SP: u64 = 1 << 4;
         const DC_ZVA: u64 = 1 << 14;
         const WFE: u64 = 1 << 18;
+        /// DC by address, whose words in a program trap by themselves.
+        const DC: u64 = 1 << 26;
         let mut allowed = if el0 {
             sctlr & (EL0_SP | DC_ZVA | WFE)
         } else {
-            DC_ZVA | WFE | if sctlr & EL1_SP != 0 { EL0_SP } else { 0 }
+            DC_ZVA | WFE | DC | if sctlr & EL1_SP != 0 { EL0_SP } else { 0 }
         };
         allowed |= sctlr & ALIGNED;
         if sctlr & MMU == 0 {

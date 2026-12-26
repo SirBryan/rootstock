@@ -31,6 +31,8 @@ pub(crate) enum At {
     Tried(Reg),
     /// Something has changed: the rest has to be done. It can't fault.
     After,
+    /// All is done, and this word asks the host whether an interrupt goes in.
+    Asks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,8 @@ pub enum Way {
     /// To the state behind it: the words from here to one that [`Stub::goes_back`] must be done, with
     /// nothing in between. They can't fault, and end soon.
     Finish,
+    /// The instruction is done, and has let interrupts in while one waits. The PC is the next instruction's.
+    Asks,
 }
 
 /// Which registers are elsewhere, and where.
@@ -183,6 +187,7 @@ impl Stub {
         let word = self.words.get(..self.len)?.get(index)?;
         let flags = match word.at {
             At::After => return Some(Way::Finish),
+            At::Asks => return Some(Way::Asks),
             At::Tried(status) if register(status) as u32 == 0 => return Some(Way::Finish),
             At::Before | At::Tried(_) => None,
             At::BeforeFlags(at) => Some(at),
@@ -246,6 +251,22 @@ impl Builder {
         };
         builder.save();
         builder
+    }
+
+    /// Begins a stub that keeps the value of `register`, which it is to change, only for as long as it may
+    /// have to go back: until [`Builder::keep`].
+    pub(crate) fn holding(register: Reg) -> Builder {
+        let mut builder = Builder::new(Mask::default(), 0, 0);
+        builder.stub.general[0] = register;
+        builder.stub.generals = 1;
+        builder.push(At::Before, asm::msr(SysReg::TPIDR_EL0, register));
+        builder.general = 1;
+        builder
+    }
+
+    /// The registers have what they are to have.
+    pub(crate) fn keep(&mut self) {
+        (self.general, self.vector) = (0, 0);
     }
 
     /// A borrowed general register.
@@ -328,23 +349,33 @@ impl Builder {
         }
     }
 
-    /// Goes back from the middle of a stub that has borrowed nothing.
+    /// Goes back, with no borrowed register away.
     pub(crate) fn back(&mut self) {
-        assert!(self.stub.generals == 0, "registers are away");
+        assert!(self.general == 0 && self.vector == 0, "registers are away");
         self.put(At::After, 0, Fixup::Back);
+    }
+
+    /// Restores what was borrowed, with the address of the save area still in the first register.
+    pub(crate) fn restore(&mut self, at: At) {
+        self.each(true, at);
+        self.push(at, asm::mrs(self.x(0), SysReg::TPIDR_EL0));
+        self.keep();
     }
 
     /// Restores what was borrowed and goes back. From here on the instruction is done.
     pub(crate) fn finish(mut self) -> Stub {
         if self.stub.generals > 0 {
-            let first = self.x(0);
             if self.in_memory() {
-                self.save_area(At::After, first);
-                self.each(true, At::After);
+                self.save_area(At::After, self.x(0));
             }
-            self.push(At::After, asm::mrs(first, SysReg::TPIDR_EL0));
+            self.restore(At::After);
         }
-        self.put(At::After, 0, Fixup::Back);
+        self.back();
+        self.stub
+    }
+
+    /// The stub, whose ways back are all there.
+    pub(crate) fn done(self) -> Stub {
         self.stub
     }
 }

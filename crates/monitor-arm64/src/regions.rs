@@ -1,8 +1,8 @@
 //! Where the stubs are that replaced words branch to.
 //!
 //! A branch reaches 128 MiB, so stubs lie among the system's own addresses, in regions of 2 MiB at which it has
-//! mapped nothing. Every region begins with two pages that each vCPU has its own of: the save area, and room to
-//! finish a stub in. The stubs behind them are all vCPUs', and those of every address space that uses the region.
+//! mapped nothing. Every region begins with pages that each vCPU has its own of: the save area, the registers of EL1
+//! behind it, for EL1 alone, and room to finish a stub in. The stubs behind them are all vCPUs', and those of every address space that uses the region.
 //!
 //! The system may map something there later, and that takes no `TLBI`. So the entries of its page tables that say
 //! that there is nothing are watched: their pages are mapped read-only ([`is_watched`]), and before a write to such
@@ -28,8 +28,11 @@ use monitor_arm64::MEMORY;
 pub(crate) const REGION: u64 = 2 << 20;
 /// How far a region's start may be from a page of code: any word there reaches any stub.
 const REACH: u64 = (128 << 20) - 2 * REGION;
-/// The pages before the first stub.
-const OWN_PAGES: u64 = 2;
+/// The pages before the first stub, and what they are.
+const OWN_PAGES: u64 = 3;
+pub(crate) const SAVE: u64 = 0;
+pub(crate) const REGISTERS: u64 = PAGE;
+pub(crate) const FINISH: u64 = 2 * PAGE;
 /// The stubs of all regions together take no more pages than this. Then everything starts anew.
 const MOST_PAGES: usize = 16384;
 
@@ -382,12 +385,9 @@ fn forget_all() {
     regions.pages = regions.all.iter().map(|region| region.pages.len()).sum();
 }
 
-/// Writes a stub for `word`, which is at `pc`, into the region at `at`, and gives the branch to it. `None`: it has no room,
-/// or `word` needs none.
-pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest) -> Option<u32> {
-    let Fate::Stub(stub) = vet(word, guest) else {
-        return None;
-    };
+/// Writes `stub`, the one for `word`, which is at `pc`, into the region at `at`, and gives the branch to it. `None`: it has no room,
+/// or is too far away. The CPU can run it after the next [`way::fetch_again`].
+pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest, stub: &Stub) -> Option<u32> {
     let mut regions = REGIONS.lock();
     let mut made = 0;
     let region = regions.all.iter_mut().find(|region| region.at == at)?;
@@ -419,7 +419,7 @@ pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest) -> Option<u32> {
         *to = stub.word(index, &place)?;
     }
     // SAFETY: the monitor's own memory.
-    unsafe { way::fetch_again(to.as_ptr().cast(), size_of_val(to)) };
+    unsafe { way::written(to.as_ptr().cast(), size_of_val(to)) };
     region.entries.push(Entry {
         at: first as u32,
         word,

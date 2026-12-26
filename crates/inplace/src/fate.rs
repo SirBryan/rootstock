@@ -10,6 +10,7 @@ use a64::{
 
 use crate::asm;
 use crate::bodies::{self, Atomic, Swap};
+use crate::kernel::{self, Kernel};
 use crate::stub::Stub;
 
 /// What becomes of a word in the copy that runs.
@@ -37,6 +38,8 @@ pub struct Guest {
     pub code_tags: Tags,
     /// The same for pointers to data, and XPACD.
     pub data_tags: Tags,
+    /// For code of EL1: what it has beyond a program.
+    pub kernel: Option<Kernel>,
 }
 
 /// Which half of the addresses has tags: TBI0 and TBI1 of TCR_EL1, with TBID for code.
@@ -103,10 +106,15 @@ fn goes(word: u32) -> Option<isize> {
     }
 }
 
-/// The fate of `word` in code that runs at the guest's EL0.
+/// The fate of `word`, in a program or in a kernel.
 #[must_use]
 pub fn vet(word: u32, guest: &Guest) -> Fate {
     let inst = decode(word);
+    if let Some(kernel) = &guest.kernel
+        && let Some(fate) = kernel::vet(word, &inst, kernel)
+    {
+        return fate;
+    }
     if stays(&inst, word) {
         return Fate::Same;
     }

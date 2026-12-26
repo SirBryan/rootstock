@@ -18,6 +18,7 @@ mod asm;
 mod bodies;
 mod done;
 mod fate;
+mod kernel;
 mod stub;
 #[cfg(test)]
 mod tests;
@@ -25,4 +26,5 @@ mod tests;
 pub use asm::branch;
 pub use done::operate;
 pub use fate::{Fate, Guest, Tags, Thread, is_check, silent, vet};
+pub use kernel::{Kernel, Register};
 pub use stub::{Place, Restore, Stub, Way, save};

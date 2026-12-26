@@ -35,6 +35,7 @@ const KIND: Kind = Kind {
         low: true,
         high: false,
     },
+    kernel: None,
 };
 
 /// The memory that code and stubs are in, as this process reaches it. Every address is one of the
@@ -382,7 +383,8 @@ impl<C: Code> Patches<C> {
                 guest.state.pc = of;
                 return Ok(());
             }
-            Some(Way::Finish) => {}
+            // A program lets no interrupt in.
+            Some(Way::Finish | Way::Asks) => {}
             None => return Ok(()),
         }
         let place = Place {

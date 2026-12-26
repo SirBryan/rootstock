@@ -9,8 +9,8 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use a64::{Inst, decode};
-use inplace::{Fate, Guest, is_check, silent, vet};
+use a64::decode;
+use inplace::{Fate, Guest, is_check, vet};
 
 use crate::lock::Lock;
 use crate::memory::{PAGE, word};
@@ -40,11 +40,17 @@ type Key = (u64, u64, u8, u64);
 static ALL: Lock<BTreeMap<Key, Box<Words>>> = Lock::new(BTreeMap::new());
 
 /// What the words depend on besides the page.
-fn whose(el0: bool, guest: Guest) -> u8 {
+fn whose(guest: &Guest) -> u8 {
     let (code, data) = (guest.code_tags, guest.data_tags);
-    [el0, code.low, code.high, data.low, data.high]
-        .into_iter()
-        .fold(0, |bits, bit| bits << 1 | u8::from(bit))
+    [
+        guest.kernel.is_none(),
+        code.low,
+        code.high,
+        data.low,
+        data.high,
+    ]
+    .into_iter()
+    .fold(0, |bits, bit| bits << 1 | u8::from(bit))
 }
 
 /// Makes room for more copies, if there is none. No vCPU's tables are locked by this one.
@@ -65,19 +71,18 @@ pub(crate) enum Stubs {
     Nowhere,
 }
 
-/// The page has a word that needs a stub, and there are none to be had with [`Stubs::Unasked`].
-pub(crate) struct Needed;
+/// What a page needs before there can be a copy of it.
+pub(crate) enum Needed {
+    /// It has a word that needs a stub, and there are none to be had with [`Stubs::Unasked`].
+    Stubs,
+    /// The kernel uses the low half as its programs may: [`tables::keep_kernel_out`].
+    ProgramsAlone,
+}
 
 /// The physical address of the copy of the page at `frame`, which is to run at `va`. The page is the system's
 /// memory. This vCPU has its tables locked, and the region is in use.
-pub(crate) fn get(
-    frame: u64,
-    va: u64,
-    el0: bool,
-    guest: Guest,
-    stubs: Stubs,
-) -> Result<u64, Needed> {
-    let whose = whose(el0, guest);
+pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u64, Needed> {
+    let whose = whose(guest);
     // A page without stubs is the same with any region.
     let places = match stubs {
         Stubs::Unasked => [0, 0],
@@ -96,23 +101,30 @@ pub(crate) fn get(
     let mut words = Box::new(Words([TRAP; PAGE as usize / 4]));
     let mut has_stubs = false;
     for (n, (&this, to)) in page.0.iter().zip(&mut words.0).enumerate() {
-        *to = match replaced(this, el0, guest) {
-            _ if is_check(&page.0, n) => NOP,
+        *to = match vet(this, guest) {
             Fate::Same => this,
             Fate::Word(new) => new,
             Fate::Trap => TRAP,
-            Fate::Stub(_) => {
+            Fate::Stub(_) if is_check(&page.0, n) => NOP,
+            Fate::Stub(stub) => {
                 has_stubs = true;
+                if decode(this).access().is_some_and(|access| access.user)
+                    && !tables::is_kernel_kept_out()
+                {
+                    return Err(Needed::ProgramsAlone);
+                }
                 match stubs {
-                    Stubs::Unasked => return Err(Needed),
+                    Stubs::Unasked => return Err(Needed::Stubs),
                     Stubs::Nowhere => TRAP,
                     Stubs::At(at) => {
-                        regions::add(at, va + 4 * n as u64, this, &guest).unwrap_or(TRAP)
+                        let pc = va + 4 * n as u64;
+                        regions::add(at, pc, this, guest, &stub).unwrap_or(TRAP)
                     }
                 }
             }
         };
     }
+    // Its stubs are fetched anew as well.
     // SAFETY: the copy's own memory.
     unsafe { way::fetch_again(words.0.as_ptr().cast(), PAGE as usize) };
     let at = words.physical();
@@ -139,13 +151,4 @@ pub(crate) fn forget_all() {
     let gone = core::mem::take(&mut *ALL.lock());
     tables::all(tables::Tables::clear);
     drop(gone);
-}
-
-fn replaced(word: u32, el0: bool, guest: Guest) -> Fate {
-    // Its rights are EL0's, which the tables of the guest's EL1 don't know.
-    let as_user = !el0 && decode(word).access().is_some_and(|access| access.user);
-    if as_user || silent(word) && matches!(decode(word), Inst::Sys { .. }) {
-        return Fate::Trap;
-    }
-    vet(word, &guest)
 }
