@@ -310,12 +310,18 @@ multiple of 4096:
 |---|---|
 | Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, a SHA-256 of these and the index |
 | Index | For each record: SHA-256 of the 16 KiB ARM page, its context, its length, its own SHA-256 |
-| Records | One after the other: the units made from a page in a context, unpatched, little-endian, no pointers |
+| Records | One after the other: the units made from a page in a context, each behind the words it was made from, unpatched, little-endian, no pointers |
 
-- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then is its record read and checked. The caller brings the SHA-256.
+- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then are its records read and checked, and all of their units placed. The host brings the SHA-256.
+- **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So a hash taken a little too early costs time and no more.
+- **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
+- **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
 - **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, an empty file is a good one, and neither a
   macOS update nor another CPU needs the file cleared. Whoever appends goes to the next multiple of 4096 first, so that what follows a torn batch is found.
 - **Code runs from the cache's memory, never from the file.**
+- `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it before it translates and hand it each new unit, once for each word of a page that
+  a unit was asked for at. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
+  with `Kept::save` when the machine ends. While the host is not ready, up to 16 MiB wait, and what comes then is not kept.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
 
