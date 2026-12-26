@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use cache::store::{File as _, Kept};
+use cache::store::{File as _, Kept, Room};
 use linux_user::{Program, StdOs};
 use run_user::{End, HWCAP, StoreFile, identity};
 use state::{Features, Plan};
@@ -377,7 +377,7 @@ fn units_made_for_other_features_of_the_host_are_not_taken_from_the_translation_
         let plan = Plan::new(features);
         let store = StoreFile::open(&path).unwrap();
         let before = store.size();
-        let kept = Kept::open(&store, identity(&plan, HWCAP).unwrap(), 1 << 20, 1 << 20);
+        let kept = Kept::open(&store, identity(&plan, HWCAP).unwrap(), Room::of(8 << 20));
         let mut translator = Translator::new(plan.clone());
         let mut os = StdOs::new().unwrap();
         let end = run_user::run(

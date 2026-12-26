@@ -86,7 +86,7 @@ mod host {
     use std::io;
     use std::path::Path;
 
-    use cache::store::Kept;
+    use cache::store::{Kept, Room};
     use linux_user::{Program, StdOs};
     use run_user::{End, HWCAP, StoreFile, features, identity};
     use state::Plan;
@@ -99,16 +99,14 @@ mod host {
         store: Option<&OsStr>,
         os: &mut StdOs,
     ) -> Result<End, Box<dyn Error>> {
-        /// So many bytes of units stay in memory.
-        const AT_HAND: usize = 64 << 20;
+        /// Bytes for the units that stay in memory, and what is known of others.
+        const ROOM: Room = Room::of(128 << 20);
         let plan = Plan::new(features());
         let store = store
             .map(|path| Ok((StoreFile::open(Path::new(path))?, identity(&plan, HWCAP)?)))
             .transpose()
             .map_err(|error: io::Error| format!("the translation file: {error}"))?;
-        let kept = store
-            .as_ref()
-            .map(|(file, by)| Kept::open(file, *by, AT_HAND, AT_HAND / 4));
+        let kept = store.as_ref().map(|(file, by)| Kept::open(file, *by, ROOM));
         let mut translator = Translator::new(plan.clone());
         Ok(run_user::run(
             program,

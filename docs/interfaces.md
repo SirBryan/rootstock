@@ -427,8 +427,11 @@ multiple of 4096:
   gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
   with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
-- **What is kept in memory is bounded**, at hand and waiting for the host each, as `Kept::open` is told. What comes past that is not kept, nor is anything while `Sink::room` says that memory is short. The
-  monitor gives an eighth of its heap. No batch or record needs much more than 1 MiB in one piece.
+- **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
+  not kept, nor is anything while `Sink::room` says that memory is short. No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
+- **A unit may be in the file more than once.** Which ones a run has added is forgotten for the pages asked for longest ago, once that is too much. One of them that is made again is added again: so the file grows by
+  no more than what is made again, and it has its limit. A start takes one of those that are the same.
+- **A file whose index does not fit in memory serves as far as that goes, and gets nothing more**, or the rest would be added at every start.
 - **Without a file the units at hand are all there is.** The monitor has them always: a program that starts again, mostly at another address, takes its code from there.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.

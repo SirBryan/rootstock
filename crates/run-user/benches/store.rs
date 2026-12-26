@@ -21,7 +21,7 @@ mod bench {
     use std::error::Error;
     use std::time::Instant;
 
-    use cache::store::{Kept, Store};
+    use cache::store::{Kept, Room, Store};
     use cache::{Cache, Key};
     use run_user::{Code, StoreFile, identity};
     use runtime::Translate;
@@ -118,7 +118,7 @@ mod bench {
         let path = std::env::temp_dir().join(format!("rootstock-bench-{}", std::process::id()));
         let file = StoreFile::open(&path)?;
         let by = identity(&plan, [0; 2])?;
-        let kept = Kept::open(&file, by, 1 << 30, 1 << 30);
+        let kept = Kept::open(&file, by, Room::of(8 << 30));
         let [mut translate, mut placing, mut adding] = [(); 3].map(|()| Vec::new());
         for (number, words) in pages.iter().enumerate() {
             let units: Vec<Unit> = timed(&mut translate, || {
@@ -158,8 +158,8 @@ mod bench {
 
         let file = StoreFile::open(&path)?;
         let mut opening = Vec::new();
-        timed(&mut opening, || Store::open(&file, &by));
-        let kept = Kept::open(&file, by, 1 << 30, 1 << 30);
+        timed(&mut opening, || Store::open(&file, &by, 1 << 30));
+        let kept = Kept::open(&file, by, Room::of(8 << 30));
         let [mut digests, mut reading] = [(); 2].map(|()| Vec::new());
         let mut found = 0;
         for words in &pages {

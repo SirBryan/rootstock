@@ -30,7 +30,7 @@ unsafe impl GlobalAlloc for Bounded {
 mod tests {
     use std::sync::Mutex;
 
-    use cache::store::{Digest, File, Identity, Kept, Sink};
+    use cache::store::{Digest, File, Identity, Kept, Room, Sink};
     use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
     use super::*;
@@ -97,7 +97,7 @@ mod tests {
     }
 
     fn open(disk: &Disk) -> Kept<'_> {
-        Kept::open(disk, IDENTITY, 8 * MIB, 2 * MIB)
+        Kept::open(disk, IDENTITY, Room::of(16 * MIB))
     }
 
     /// The lists of a page's many entries take more than its records do. They are gone without, one after the other, and

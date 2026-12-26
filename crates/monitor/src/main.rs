@@ -4,6 +4,7 @@
 //! - `start`: from the VMM's first instruction to every vCPU on the monitor's own page tables.
 //! - `layout`: where things are in the one top-level slot of addresses the monitor keeps to itself.
 //! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables. `copies`: `memcpy` and its kin.
+//! - `shares`: who may take how much of the heap.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it.
 //! - `host`: what the runtime asks of the machine around translated code. `system`: the part of it that an ARM kernel
@@ -35,6 +36,8 @@ mod frames;
 mod lock;
 #[cfg(any(target_os = "none", test))]
 mod regions;
+#[cfg(any(target_os = "none", test))]
+mod shares;
 #[cfg(any(target_os = "none", test))]
 mod spaces;
 

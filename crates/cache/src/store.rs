@@ -33,7 +33,7 @@ use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit,
 };
 
-pub use kept::{Kept, Sink, Tally};
+pub use kept::{Kept, Room, Sink, Tally};
 
 /// A batch starts with this. Its last byte is the version of the form.
 pub const MAGIC: [u8; 8] = *b"rootstk\x03";
@@ -77,6 +77,9 @@ const INDEX_ROW: usize = 32 + 4 + 4 + 32;
 /// The most records a batch has. So nobody makes room for more because of a damaged count.
 const MOST_ROWS: usize = 1 << 16;
 
+/// The most pages that a batch is made of, so that its index is less than 64 KiB: that is made in one piece.
+const MOST_PAGES: usize = 900;
+
 /// Units on their way to the store.
 #[derive(Default)]
 pub struct Batch {
@@ -108,10 +111,11 @@ impl Batch {
         true
     }
 
-    /// Takes records out until there are as many bytes as that, or all.
+    /// Takes records out until there are as many bytes as that, or as many pages as a batch has, or all.
     fn split(&mut self, bytes: usize) -> Batch {
         let mut part = Batch::default();
         while part.size() < bytes
+            && part.records.len() < MOST_PAGES
             && let Some((page, record)) = self.records.pop_first()
         {
             self.len -= record.len();
@@ -235,6 +239,8 @@ pub(crate) fn unpack(record: &[u8], at: usize, words: &[u32]) -> Option<Unit> {
 /// What the file had at the start.
 pub struct Store {
     records: BTreeMap<(Digest, Ctx), Vec<Record>>,
+    /// It has all that the file has for this identity.
+    whole: bool,
 }
 
 struct Record {
@@ -243,20 +249,23 @@ struct Record {
 }
 
 impl Store {
-    /// Reads the indexes of the batches with this identity.
+    /// Reads the indexes of the batches with this identity, as far as they fit in some `most` bytes. What comes after
+    /// that counts as not in the file.
     #[must_use]
-    pub fn open(file: &dyn File, identity: &Identity) -> Store {
+    pub fn open(file: &dyn File, identity: &Identity, most: usize) -> Store {
         let mut store = Store {
             records: BTreeMap::new(),
+            whole: true,
         };
+        let mut left = most;
         let mut wanted = Vec::new();
         put_identity(&mut wanted, identity);
         let mut at = 0;
         while at < file.size() {
             let len = match Index::read(file, at) {
                 Ok(index) => {
-                    if index.identity == *wanted {
-                        store.add(at, &index);
+                    if index.identity == *wanted && store.whole {
+                        store.whole = store.add(at, &index, &mut left);
                     }
                     index.len
                 }
@@ -267,21 +276,36 @@ impl Store {
         store
     }
 
-    fn add(&mut self, batch: usize, index: &Index) {
+    /// False: there was no room for all of them.
+    fn add(&mut self, batch: usize, index: &Index, left: &mut usize) -> bool {
+        /// What a page takes in the tree, whose nodes may be half empty, and a record in its list.
+        const PAGE: usize = 128;
+        const RECORD: usize = 64;
         let mut start = batch + HEADER + size_of_val(&*index.rows);
         for row in &index.rows {
             let mut read = Reader(row);
             let fields = (read.array(), read.u32(), read.u32(), read.array());
             let (Ok(page), Ok(ctx), Ok(len), Ok(digest)) = fields else {
-                return;
+                return true;
             };
             let range = start..start + len as usize;
             start = range.end;
-            self.records
-                .entry((page, Ctx(ctx)))
-                .or_default()
-                .push(Record { range, digest });
+            let Some(rest) = left.checked_sub(PAGE + RECORD) else {
+                return false;
+            };
+            *left = rest;
+            let records = self.records.entry((page, Ctx(ctx))).or_default();
+            if records.try_reserve_exact(1).is_err() {
+                return false;
+            }
+            records.push(Record { range, digest });
         }
+        true
+    }
+
+    /// Whether everything is in it that the file has for this identity.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.whole
     }
 
     /// The records of the page with this digest, in this context. What is damaged is left out.
@@ -343,7 +367,9 @@ impl Index {
         if count > MOST_ROWS || count * INDEX_ROW > left - HEADER {
             return Err(Short);
         }
-        let mut rows = vec![[0; INDEX_ROW]; count];
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(|_| Short)?;
+        rows.resize(count, [0; INDEX_ROW]);
         if !file.read(at + HEADER, rows.as_flattened_mut()) {
             return Err(Short);
         }
@@ -846,7 +872,7 @@ mod tests {
             });
             units.collect::<Vec<_>>()
         };
-        let store = Store::open(file, &IDENTITY);
+        let store = Store::open(file, &IDENTITY, usize::MAX);
         let records = store.records(file, &page, ctx);
         records.flat_map(unpacked).collect()
     }
@@ -983,7 +1009,12 @@ mod tests {
             let mut mixed = batch.bytes(&other, digest).unwrap();
             mixed.extend(&bytes);
             assert_eq!(get(&mixed, ONE, Ctx(0)), [a.clone(), b.clone()]);
-            assert_eq!(Store::open(&Bytes(&mixed), &other).records.len(), 1);
+            assert_eq!(
+                Store::open(&Bytes(&mixed), &other, usize::MAX)
+                    .records
+                    .len(),
+                1
+            );
         }
     }
 

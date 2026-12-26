@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use cache::store::{Digest, File, Identity, Sink};
+use cache::store::{Digest, File, Identity, Room, Sink};
 use cache::{Area, Level};
 use state::{Cpu, Features};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
@@ -1179,7 +1179,7 @@ fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
         reads: AtomicU32::new(0),
     };
     [(); 3].map(|()| {
-        let kept = Kept::open(&disk, identity, 1 << 20, 1 << 20);
+        let kept = Kept::open(&disk, identity, Room::of(8 << 20));
         disk.reads.store(0, Ordering::Relaxed);
         let setup = Setup {
             limit,

@@ -7,13 +7,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use cache::sha256;
-use cache::store::{Digest, File, Identity, Kept, Sink};
+use cache::store::{Digest, File, Identity, Kept, Room, Sink};
 use state::Plan;
 
 use crate::counts::{self, What};
 use crate::layout::{self, Layout, PAGE};
 use crate::lock::Lock;
 use crate::paging::{CONSTANTS, Error, map};
+use crate::shares::Shares;
 use crate::{heap, log, start, x86};
 
 struct Disk;
@@ -23,6 +24,9 @@ static GIVEN: AtomicU64 = AtomicU64::new(0);
 /// The one it has now, which stays until it is done with it.
 static BATCH: Lock<Vec<u8>> = Lock::new(Vec::new());
 
+/// The bytes of the heap that nothing here may use: [`Shares::work`].
+static WORK: AtomicU64 = AtomicU64::new(0);
+
 /// Maps the file under the table `bare`.
 pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
     let len = b.store.len.next_multiple_of(PAGE);
@@ -31,14 +35,13 @@ pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
 }
 
 /// The file, if the VMM keeps one. Without it, units are at hand in memory alone.
-pub(crate) fn open(plan: &Plan) -> Kept<'static> {
-    /// This part of the heap is for units: the page tables have up to half of it, and a block takes up to
-    /// twice what is asked for.
-    const PART: u64 = 8;
-    let boot = start::boot();
-    let file = boot.store.at != 0;
-    let bytes = (boot.heap.len / PART) as usize;
-    let waiting = if file { bytes / 4 } else { 0 };
+pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
+    WORK.store(shares.work, Relaxed);
+    let file = start::boot().store.at != 0;
+    let mut room = Room::of(shares.kept as usize);
+    if !file {
+        (room.at_hand, room.waiting) = (shares.kept as usize, 0);
+    }
     Kept::open(
         &Disk,
         Identity {
@@ -47,8 +50,7 @@ pub(crate) fn open(plan: &Plan) -> Kept<'static> {
             host_features: plan.features.0,
             guest_features: 0,
         },
-        bytes - waiting,
-        waiting,
+        room,
     )
 }
 
@@ -114,8 +116,6 @@ impl Sink for Disk {
     }
 
     fn room(&self) -> bool {
-        /// This part of the heap is for what the monitor can't do without.
-        const PART: u64 = 16;
-        heap::left() * PAGE > start::boot().heap.len / PART
+        heap::left() * PAGE > WORK.load(Relaxed)
     }
 }

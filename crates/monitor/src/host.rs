@@ -28,6 +28,7 @@ use crate::counts::{Target, What};
 use crate::guest::Piece;
 use crate::lock::{Lock, Once};
 use crate::regions::{Member, Regions};
+use crate::shares::Shares;
 use crate::spaces::{Program, Spaces};
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
@@ -80,13 +81,12 @@ pub(crate) fn make() {
     system::make();
     let plan = Plan::new(percpu::features());
     assert!(plan.map.x[31] == way::SP_HOME, "SP is not in r11");
-    // Half of what the page tables have left. The units at hand get no more than the other half.
-    let notes = (heap::left() * PAGE / 2) as usize;
+    let shares = Shares::of(heap::left() * PAGE);
     MACHINE.set(Machine {
         cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES)
-            .taking(notes)
+            .taking(shares.notes as usize)
             .waiting_by(patience::pause_for_unknown),
-        kept: store::open(&plan),
+        kept: store::open(&plan, shares),
         plan,
         blocks: Blocks::new(),
         spaces: Lock::new(Spaces::new()),
