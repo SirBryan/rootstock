@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::array::from_fn;
+use core::cmp::Reverse;
 use core::mem::{replace, take};
 
 use unit::{Ctx, Unit};
@@ -70,7 +71,7 @@ struct New {
     /// The units read from the file, and those made in this run, of the pages asked for: lately, and before
     /// that. When the first half is full, the other goes, and it becomes the other.
     at_hand: [AtHand; 2],
-    /// The bytes of the first half's records.
+    /// The bytes that the first half takes.
     bytes: usize,
     /// How many both halves may have.
     most: usize,
@@ -107,13 +108,10 @@ impl New {
         }))
     }
 
-    /// The places of a page, which it now has been asked for lately.
+    /// The places of a page, which it now has been asked for lately. Without memory they go.
     fn places(&mut self, page: &(Digest, Ctx), gone: &mut Vec<AtHand>) -> Option<&mut Vec<Place>> {
         if let Some((page, places)) = self.at_hand[1].remove_entry(page) {
-            let mut records: Vec<_> = places.iter().map(|place| &place.record).collect();
-            records.sort_unstable_by_key(|record| Arc::as_ptr(record).addr());
-            records.dedup_by(|a, b| Arc::ptr_eq(a, b));
-            self.grow(records.iter().map(|record| record.len()).sum(), gone);
+            self.grow(taken(&places)?, gone);
             self.at_hand[0].insert(page, places);
         }
         self.at_hand[0].get_mut(page)
@@ -194,36 +192,17 @@ impl<'a> Kept<'a> {
         Some(unit)
     }
 
-    /// Has the units of a page at hand that the file has.
+    /// Has the units of a page at hand that the file has: none, if there is no memory for them.
     fn read(&self, key: (Digest, Ctx)) {
-        let (mut found, mut bytes) = (Vec::new(), 0);
-        for record in self.store.records(self.file, &key.0, key.1) {
-            let record = Arc::new(record);
-            bytes += record.len();
-            for unit in units(&record) {
-                found.extend(made(&unit).map(|made| Place {
-                    made,
-                    at: unit.at as u32,
-                    record: record.clone(),
-                }));
-            }
+        let mut gone = Vec::new();
+        if !self.file.room() {
+            self.new.lock().clear(&mut gone);
+            gone.clear();
         }
-        // The last in the file is the newest.
-        found.reverse();
-        found.sort_by_key(|place| place.made.0);
-        let mut places: Vec<Place> = Vec::with_capacity(found.len());
-        for place in found {
-            let word = |other: &&Place| other.made.0 == place.made.0;
-            let mut newer = places.iter().rev().take_while(word);
-            if newer.clone().count() < FOR_A_WORD && newer.all(|newer| newer.made != place.made) {
-                places.push(place);
-            }
-        }
-        let (mut gone, room) = (Vec::new(), self.file.room());
+        let places = self.places(&key);
+        let counted = places.and_then(|places| Some((taken(&places)?, places)));
+        let (bytes, places) = counted.unwrap_or_default();
         let mut new = self.new.lock();
-        if !room {
-            new.clear(&mut gone);
-        }
         // Another vCPU may have done the same, and added to it.
         if new.places(&key, &mut gone).is_none() {
             new.grow(bytes, &mut gone);
@@ -231,13 +210,48 @@ impl<'a> Kept<'a> {
                 new.tally.pages += 1;
                 new.tally.pages_again += u64::from(new.had.contains_key(&key));
                 let had = new.had.entry(key).or_default();
-                had.extend(places.iter().map(|place| place.made));
-                had.sort_unstable();
-                had.dedup();
+                if had.try_reserve(places.len()).is_ok() {
+                    had.extend(places.iter().map(|place| place.made));
+                    had.sort_unstable();
+                    had.dedup();
+                }
             }
             new.at_hand[0].insert(key, places);
         }
         drop(new);
+    }
+
+    /// Where the units of a page are that the file has. `None`: there is no memory for them. A page may have tens of
+    /// thousands of entries, so a list of them is no small one.
+    fn places(&self, key: &(Digest, Ctx)) -> Option<Vec<Place>> {
+        let (mut records, mut found) = (Vec::new(), Vec::new());
+        for record in self.store.records(self.file, &key.0, key.1) {
+            for unit in units(&record) {
+                found.try_reserve(unit.entries.len()).ok()?;
+                found.extend(made(&unit).map(|made| (made, records.len() as u32, unit.at as u32)));
+            }
+            records.push(Arc::new(record));
+        }
+        // The last in the file is the newest.
+        found.sort_unstable_by_key(|&((word, _), record, at)| (word, Reverse((record, at))));
+        let mut kept = 0;
+        for n in 0..found.len() {
+            let (made, ..) = found[n];
+            let word = |other: &&(Made, u32, u32)| other.0.0 == made.0;
+            let mut newer = found[..kept].iter().rev().take_while(word);
+            if newer.clone().count() < FOR_A_WORD && newer.all(|newer| newer.0 != made) {
+                found[kept] = found[n];
+                kept += 1;
+            }
+        }
+        let mut places = Vec::new();
+        places.try_reserve_exact(kept).ok()?;
+        places.extend(found[..kept].iter().map(|&(made, record, at)| Place {
+            made,
+            at,
+            record: records[record as usize].clone(),
+        }));
+        Some(places)
     }
 
     /// Keeps a unit that was asked for at `word` of a page: at hand, and for the file if that has none
@@ -267,7 +281,8 @@ impl<'a> Kept<'a> {
             }
             // If the page had to go, the file comes first again.
             if new.places(&(page, ctx), &mut gone).is_some() {
-                new.grow(record.len(), &mut gone);
+                let entries = packed.entries.len();
+                new.grow(record.len() + entries * size_of::<Place>(), &mut gone);
             }
             if let Some(places) = new.places(&(page, ctx), &mut gone) {
                 for made in made(&packed) {
@@ -353,27 +368,39 @@ fn made(unit: &Packed) -> impl Iterator<Item = Made> {
     words.map(|word| (word, unit.made_from))
 }
 
-/// Puts one at its place. False: it is there, or there are enough for its word.
+/// The bytes of the records that a page's units are in, and those of their places. `None`: there is no memory to tell.
+fn taken(places: &[Place]) -> Option<usize> {
+    let mut records = Vec::new();
+    records.try_reserve_exact(places.len()).ok()?;
+    records.extend(places.iter().map(|place| &place.record));
+    records.sort_unstable_by_key(|record| Arc::as_ptr(record).addr());
+    records.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    let records: usize = records.iter().map(|record| record.len()).sum();
+    Some(records + size_of_val(places))
+}
+
+/// Puts one at its place. False: it is there, there are enough for its word, or there is no memory for it.
 fn insert(had: &mut Vec<Made>, made: Made) -> bool {
     let Err(at) = had.binary_search(&made) else {
         return false;
     };
     let first = had.partition_point(|had| had.0 < made.0);
     let last = had.partition_point(|had| had.0 <= made.0);
-    let room = last - first < FOR_A_WORD;
+    let room = last - first < FOR_A_WORD && had.try_reserve(1).is_ok();
     if room {
         had.insert(at, made);
     }
     room
 }
 
-/// Puts a place before the others for its word, unless there are enough or it is there.
+/// Puts a place before the others for its word, unless there are enough, it is there, or there is no memory for it.
 fn put_first(places: &mut Vec<Place>, place: Place) {
     let word = place.made.0;
     let first = places.partition_point(|place| place.made.0 < word);
     let last = places.partition_point(|place| place.made.0 <= word);
     let others = &places[first..last];
-    if others.len() < FOR_A_WORD && others.iter().all(|other| other.made != place.made) {
+    let new = others.len() < FOR_A_WORD && others.iter().all(|other| other.made != place.made);
+    if new && places.try_reserve(1).is_ok() {
         places.insert(first, place);
     }
 }
