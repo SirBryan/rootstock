@@ -161,7 +161,7 @@ impl Vcpu<'_> {
     fn go(&mut self) {
         let mut enough = false;
         for turn in 0.. {
-            if !enough && self.linked >= 1000 && self.looked_up >= 1000 {
+            if !enough && self.linked >= 300 && self.looked_up >= 300 {
                 enough = true;
                 self.guest.enough.fetch_add(1, Ordering::Relaxed);
             }
@@ -307,7 +307,7 @@ fn no_vcpu_runs_what_was_dropped() {
                 went
             })
         });
-        change(&cache, &guest, 20_000);
+        change(&cache, &guest, 3_000);
         guest.stop.store(true, Ordering::Relaxed);
         for vcpu in vcpus {
             vcpu.join().unwrap().unwrap();

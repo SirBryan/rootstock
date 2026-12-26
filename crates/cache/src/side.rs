@@ -184,8 +184,11 @@ mod tests {
         ] {
             let rows = rows(count, odd);
             let side = Side::new(&rows);
-            let end = rows.last().map_or(9, |last| last.host + 300);
-            for host in 0..end {
+            // What a row holds changes at its edges alone.
+            let edges = rows
+                .iter()
+                .flat_map(|row| [row.host.saturating_sub(1), row.host, row.host + 1]);
+            for host in edges.chain([0, u32::MAX]) {
                 assert_eq!(
                     side.locate(host),
                     locate(&rows, host).copied(),
