@@ -179,7 +179,8 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 - **A unit has no address in it but by a relocation.** The same bytes serve every slide, every process and the file.
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
-  registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands and the key: the same for the same input, and otherwise different, as those who compare its results expect.
+  registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands: the same for the same ones, and otherwise different, as those who compare its results expect. The key is left out, as ring 3 has no address for it.
+  XPACI and XPACD take away what a CPU does where TCR_EL1.TBI1 is 0, as macOS has it.
   Under QEMU, macOS 26 starts to its desktop and runs Safari with plain signatures; PACGA was Arm's own there.
 - **A unit changes no guest-visible state it did not get from the ARM code**, and calls nothing but stubs.
 
@@ -197,11 +198,11 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state |
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
-| `SysRead`, `SysWrite` | A system register that is not a plain field of `Vcpu`; also FPSR, and a write of FPCR |
+| `SysRead`, `SysWrite` | A system register that is not a plain field of `Vcpu`; also FPSR, a write of FPCR, and `MSR` of an immediate, but PAN's |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
-| `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does |
+| `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does, and `Op(1)` the same where data addresses carry a tag |
 | `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
 
 ## 6. What a host gives (`Host`)
@@ -263,6 +264,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **Atomics by hand** are `exchange` alone: CAS and STXR one call, the others one after the other until the value they were computed from is there. `bytes` is 1, 2, 4, 8 or 16. For 16, `va` is a
   multiple of 16; for fewer, all of them lie inside 16 aligned ones: for any other address the caller has said `Unaligned` before. It needs the right to write, also where memory holds
   something else than `old`, so that a compare that fails faults like a store. Where there is no such step, as on a device, it is `Unknown`, which nothing was done for.
+- **`sys_write` may change what the unit was made for.** If the vCPU's `Ctx` or space is another one after `Resume`, it goes on at the next instruction through a lookup. If not, it stays in the unit, with
+  the ARM registers that `Vcpu` then has, as SP may be another one. `MSR` of an immediate comes with a `SysReg` of the word's bits 20 to 5, so with the immediate in CRm, and no value.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
