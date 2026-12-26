@@ -248,6 +248,8 @@ impl<'a> Runtime<'a> {
             (to.second, to.second_mask) = (second.at, second.mask);
         }
         registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, start);
+        // Before the vCPU runs anything: `jump` goes by `ready` alone, and may be asked before the runtime has settled
+        // in this level again.
         for (ready, stale) in vcpu.private.ready.iter_mut().zip(&mut self.stale) {
             if core::mem::take(stale) {
                 *ready = Ready::NOT;
@@ -500,21 +502,35 @@ impl<'a> Runtime<'a> {
             let rip = self.frame.rip;
             let way = match left {
                 Left::Stub(stub @ (Stub::Lookup | Stub::Walk)) => {
-                    self.asks = if stub == Stub::Walk {
-                        Asks::Gate
+                    let pc = self.frame.gpr[0];
+                    let shut = stub == Stub::Walk;
+                    let known = (!shut).then(|| self.jump(vcpu, host, pc));
+                    if let Some(found) = known.flatten() {
+                        self.go_straight(found);
+                        None
                     } else {
-                        Asks::Code
-                    };
-                    self.store(vcpu, None, FlagsAt::Saved);
-                    Some(Way::To(self.frame.gpr[0], None))
+                        self.asks = if shut { Asks::Gate } else { Asks::Code };
+                        self.store(vcpu, None, FlagsAt::Saved);
+                        Some(Way::To(pc, None))
+                    }
                 }
                 Left::Stub(Stub::Link) => {
-                    self.store(vcpu, None, FlagsAt::Saved);
                     let exit = ExitId(self.frame.gpr[0] as u32);
-                    let Some(pc) = self.cache.target(exit) else {
+                    // SAFETY: the vCPU left by it just now.
+                    let Some((pc, found)) =
+                        (unsafe { self.cache.follow(exit, |pc| vcpu.shown.parts.has(pc)) })
+                    else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
-                    Some(Way::To(pc, Some(exit)))
+                    if let Some(found) = found
+                        && !self.interrupted
+                    {
+                        self.go_straight(found);
+                        None
+                    } else {
+                        self.store(vcpu, None, FlagsAt::Saved);
+                        Some(Way::To(pc, Some(exit)))
+                    }
                 }
                 Left::Stub(stub) => {
                     // The call is in the instruction's row; what follows it may not be.
@@ -596,6 +612,38 @@ impl<'a> Runtime<'a> {
                 return way;
             }
         }
+    }
+
+    /// The code of an address that a unit jumped to and that was not in the lookup table, if the vCPU can go there
+    /// with its registers where they are: it is still where the runtime last was, and nobody has to walk.
+    fn jump(&mut self, vcpu: &Vcpu, host: &mut impl Host, pc: u64) -> Option<Found> {
+        let (pc, ctx, space) = (host.target(vcpu, pc), ctx(vcpu), host.space(vcpu));
+        let level = usize::from(ctx.has(Ctx::EL1));
+        // The host may have gone to another level by itself, or to another space, with a return stack or a table that
+        // is not set up yet.
+        let ready = vcpu.private.ready[level];
+        let there = ready.ctx == ctx && ready.returns != 0;
+        let same = self.seen.is_some_and(|(_, seen)| seen == space);
+        if self.interrupted || !there || !same || !pc.is_multiple_of(4) {
+            return None;
+        }
+        let (its_ctx, tables) = self.tables[level]?;
+        let (shown, private) = (&vcpu.shown, &vcpu.private);
+        let at = [
+            [shown.lookup, shown.second],
+            [private.lookup, private.second],
+        ][level];
+        if its_ctx != ctx || at != tables.map(|table| table.at) {
+            return None;
+        }
+        // SAFETY: the vCPU has been quiet last in `settle`, and goes there now.
+        unsafe { self.cache.follow_in(tables, pc, |pc| shown.parts.has(pc)) }
+    }
+
+    /// Goes on at the start of a unit, as an exit of the last one would.
+    fn go_straight(&mut self, to: Found) {
+        self.frame.eflags = Frame::RESET.eflags;
+        self.frame.rip = to.host;
     }
 
     /// What the code was made from that this vCPU just left at `host`.

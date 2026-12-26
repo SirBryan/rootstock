@@ -434,6 +434,12 @@ struct Machine<'a> {
     dropped: bool,
     /// The vCPU has let go of everything since then, so neither level's table and return stack are good.
     let_go: bool,
+    /// The page, not the program's, that another vCPU drops as the interrupt comes, and then waits for this one.
+    recalls: Option<u64>,
+    /// That drop, until this vCPU was seen to have let go of it, and whether it has left the unit since.
+    recalled: Option<(Moment, bool)>,
+    /// The walks when this vCPU came out of a unit to ask for another.
+    asked_at: Option<u32>,
     /// Both were good at some entry.
     both_ready: bool,
     ctx: Ctx,
@@ -450,6 +456,12 @@ impl Machine<'_> {
         );
     }
 
+    fn leave_unit(&mut self) {
+        if let Some((_, left)) = &mut self.recalled {
+            *left = true;
+        }
+    }
+
     /// Runs host code until it leaves.
     fn execute(&mut self, frame: &mut Frame, parts: &Parts) -> Left {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
@@ -461,7 +473,16 @@ impl Machine<'_> {
         loop {
             if self.steps == self.interrupt_at {
                 self.interrupt_at = u64::MAX;
+                let drop = |frame| (self.cache.drop_frame(frame), false);
+                self.recalled = self.recalls.map(drop);
                 return Left::Interrupted;
+            }
+            if let Some((moment, left)) = self.recalled {
+                if self.cache.passed(moment) {
+                    self.recalled = None;
+                } else {
+                    assert!(!left, "the next unit runs while another vCPU waits");
+                }
             }
             self.steps += 1;
             let [op, a, b] = bytes(frame.rip);
@@ -547,9 +568,19 @@ impl Machine<'_> {
                         .checked_sub(self.stubs.0)
                         .filter(|&at| at < STUBS.len() as u64)
                     {
-                        return Left::Stub(STUBS[stub as usize]);
+                        let stub = STUBS[stub as usize];
+                        // Behind the others the unit goes on.
+                        if matches!(stub, Stub::Link | Stub::Lookup | Stub::Walk) {
+                            self.leave_unit();
+                            self.asked_at = Some(self.walks);
+                        }
+                        return Left::Stub(stub);
                     }
                     assert_eq!(op, JMP);
+                    // Not to the exit's own stub.
+                    if bytes(to) != [MOV_EAX] {
+                        self.leave_unit();
+                    }
                     frame.rip = to;
                 }
                 _ => panic!("host code {op:x}"),
@@ -609,7 +640,20 @@ impl Host for Machine<'_> {
         self.both_ready |= other.returns != 0;
         // As if this stay had been at the other level as well.
         *other = Ready { ctx, returns: 8 };
-        let left = self.execute(frame, &vcpu.shown.parts);
+        let parts = &vcpu.shown.parts;
+        // None is for an address of the kernel.
+        let shut = self.page_space.as_region().is_some() && !parts.has(PAGE);
+        if let Some(walks) = self.asked_at.take()
+            && shut
+            && !ctx.has(Ctx::EL1)
+        {
+            let by_gate = bytes(frame.rip) == [0x80];
+            assert!(
+                by_gate || self.walks > walks,
+                "the part is not the region's"
+            );
+        }
+        let left = self.execute(frame, parts);
         frame.eflags &= !Frame::TRAP;
         left
     }
@@ -730,6 +774,7 @@ impl Host for Machine<'_> {
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
         self.check(vcpu);
         self.interrupts += 1;
+        self.dropped |= self.recalled.is_some();
         Next::Resume
     }
 
@@ -903,6 +948,9 @@ fn ready<T>(
         page_space: SpaceId(1),
         dropped: false,
         let_go: true,
+        recalls: None,
+        recalled: None,
+        asked_at: None,
         both_ready: false,
         ctx: Ctx(0),
     };
@@ -1064,13 +1112,12 @@ fn a_program_finds_its_regions_code_without_a_walk_where_the_part_is_the_regions
             ..DEVICE
         };
         ready(setup, None, |machine, vcpu, runtime, translator| {
-            let start = *machine
-                .expected
-                .iter()
-                .find(|&&(pc, _)| pc == from)
-                .unwrap();
+            let first = machine.expected.iter().position(|&(pc, _)| pc == from);
+            let starts = machine.expected[first.unwrap()..].to_vec();
             machine.page_space = SpaceId::region(3);
-            let mut run = |asid, has| {
+            let mut run = |asid, has, first: usize, limit| {
+                translator.limit = limit;
+                let start = starts[first];
                 *vcpu = Vcpu::RESET;
                 let part = usize::from(SpaceId::part(from));
                 vcpu.shown.parts.0[part].store(u8::from(has), SeqCst);
@@ -1083,12 +1130,16 @@ fn a_program_finds_its_regions_code_without_a_walk_where_the_part_is_the_regions
                 assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
                 machine.walks
             };
-            assert!(run(1, has) > 0);
-            run(1, has);
+            assert!(run(1, has, 0, limit) > 0);
+            run(1, has, 0, limit);
             // Another program has it as well.
-            assert_eq!(run(2, has) > 0, !has, "{has}, {limit} in a unit");
+            assert_eq!(run(2, has, 0, limit) > 0, !has, "{has}, {limit} in a unit");
             // The code that its own table has by now is behind a gate.
-            assert!(run(2, false) > 0, "{has}, {limit} in a unit");
+            assert!(run(2, false, 0, limit) > 0, "{has}, {limit} in a unit");
+            // Nor does an exit that nobody has taken yet lead there: those of short units in the middle of others.
+            for first in 1..6 {
+                run(2, false, first, 1);
+            }
         });
     }
 }
@@ -1204,6 +1255,56 @@ fn an_interrupt_at_any_host_instruction_finds_an_exact_state() {
         for at in 0..run(limit, 1 << 16, u64::MAX) {
             run(limit, 1 << 16, at);
         }
+    }
+}
+
+#[test]
+fn a_vcpu_that_is_asked_between_two_units_lets_go_before_it_runs_the_next() {
+    // The last part of the program, of which all is there then, or the whole, which nobody has linked yet.
+    for (limit, first) in [1, 3, 15].map(|limit| [(limit, 9), (limit, 0)]).concat() {
+        let setup = Setup {
+            limit,
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            let mut from = machine.expected.iter();
+            let from = *from.find(|&&(pc, _)| pc == PAGE + first * 4).unwrap();
+            for n in 1.. {
+                let frame = FRAME + n * cache::PAGE;
+                if first == 0 {
+                    machine.cache.drop_frame(FRAME);
+                    machine.cache.compare(FRAME, machine.cache.now(), &[]);
+                }
+                let key = Key {
+                    frame,
+                    va_page: PAGE * 2,
+                    ctx: Ctx(0),
+                    space: machine.space,
+                };
+                let unit = Unit {
+                    code: vec![NOP],
+                    entries: vec![EntryPoint { word: 0, host: 0 }],
+                    used: core::iter::once(0..1).collect(),
+                    ..Unit::default()
+                };
+                let (cache, at) = (machine.cache, &machine.stubs);
+                let placed = cache.place(key, cache.now(), &[0], None, &unit, at);
+                placed.unwrap();
+                *vcpu = Vcpu::RESET;
+                vcpu.cpu.pc = from.0;
+                vcpu.cpu.x[..20].copy_from_slice(&from.1);
+                machine.recalls = Some(frame);
+                machine.interrupt_at = machine.steps + n - 1;
+                (machine.interrupts, machine.written) = (0, None);
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                if machine.interrupts == 0 {
+                    break;
+                }
+            }
+        });
     }
 }
 

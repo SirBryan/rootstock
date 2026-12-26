@@ -149,6 +149,14 @@ impl SpaceId {
                 && self.0 & SpaceId::LAST_REGION != 0
     }
 
+    /// The spaces that code of this one may go straight to, itself first.
+    pub fn reaches(self) -> impl Iterator<Item = SpaceId> {
+        let region = (self.0 & SpaceId::LAST_REGION) as u8;
+        let region = (self.0 < SpaceId::FLAT.0 && region != 0).then(|| SpaceId::region(region));
+        let global = (self != SpaceId::GLOBAL && self != SpaceId::FLAT).then_some(SpaceId::GLOBAL);
+        [Some(self), region, global].into_iter().flatten()
+    }
+
     /// All that an ASID can have.
     #[must_use]
     pub const fn all_of(asid: u16) -> RangeInclusive<SpaceId> {

@@ -391,6 +391,10 @@ impl Cache {
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
     pub fn place(&self, k: Key, since: Moment, words: &[u32], digest: Option<PageDigest>, u: &Unit, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
+    /// Where an exit goes, and the code there if its page is awake: linked, without a walk. And the same for an address that was in neither table, entered there. `may` is `Parts::has`.
+    /// Where vCPUs went lately they find without the lock, and only link or enter it if they can have the lock at once.
+    pub unsafe fn follow(&self, exit: ExitId, may: impl Fn(u64) -> bool) -> Option<(u64, Option<Found>)>;
+    pub unsafe fn follow_in(&self, t: [Table; 2], pc: u64, may: impl Fn(u64) -> bool) -> Option<Found>;
     /// From then on vCPU `cpu` uses no other table of this level, but for those of regions and of the kernel: a drop clears these and the tables in use, and the others when a vCPU asks for them again.
     pub fn table(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<Table>;   // address and mask for `lookup`; made when first asked for; GLOBAL's and a region's take only units of their own
     pub fn tables(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<[Table; 2]>;   // for the space's own units, and for those it shares: `space.shared()`, its region or GLOBAL
@@ -604,8 +608,10 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them.
    After a fault that the host has mended, the row starts again from its first byte unless `commit` is past, for the same reason.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
-   walk of that space's tables, with execute permission, under rule 6. The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
-4. **Links** join two units only when both are in the same space, or the target is global, or of the region that the space is in. A drop first cuts every link into a unit, then its entries in the tables that vCPUs use; the other tables are cleared of it before a vCPU uses them again. Only links inside a page that goes to sleep stay, as its units come back together.
+   walk of that space's tables, with execute permission, under rule 6. One such walk is good for the whole page until a drop puts it to sleep, for every vCPU in that space or, if the page belongs to a region or to
+   all, in that one: what is awake there in the same context may be linked and entered without another (`Cache::follow`), but a region's only while the vCPU has the flag of its part, for which it asks as a gate does (rule 10).
+   The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
+4. **Links** join two units only when both are in the same space, or the target is global, or of the region that the space is in. A drop cuts every link into a unit and takes it out of the tables that vCPUs use, and out of what `follow` finds, before the moment that it waits for; the other tables are cleared of it before a vCPU uses them again. Only links inside a page that goes to sleep stay, as its units come back together.
    **A link into a region from elsewhere, or from another part of it, goes to the unit's gate** (rule 10), which tests the part's flag at each pass. Inside one part of the region a link is straight.
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at

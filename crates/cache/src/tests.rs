@@ -173,6 +173,17 @@ impl Bench {
         unsafe { self.cache.origin(host) }
     }
 
+    /// For a vCPU whose tables lead to its region's.
+    fn follow(&self, exit: ExitId) -> Option<(u64, Option<Found>)> {
+        // SAFETY: as in `origin`.
+        unsafe { self.cache.follow(exit, |_| true) }
+    }
+
+    fn follow_in(&self, tables: [Table; 2], pc: u64) -> Option<Found> {
+        // SAFETY: as in `origin`.
+        unsafe { self.cache.follow_in(tables, pc, |_| true) }
+    }
+
     /// The exit whose stub the unit's jump goes to.
     fn asked(&self, found: Found) -> ExitId {
         let stub = jump(found.host + 3);
@@ -244,7 +255,7 @@ fn a_link_is_cut_when_its_target_goes() {
     let from = b.place(key(1, A, 5), &piece(0, (B - A) as i64)).unwrap();
     let to = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
     let exit = b.asked(from);
-    assert_eq!(b.cache.target(exit), Some(B));
+    assert_eq!(b.follow(exit).unwrap().0, B);
     assert!(b.cache.link(exit, to));
     assert_eq!(jump(from.host + 3), to.host);
     b.change(2);
@@ -398,10 +409,8 @@ fn units_asleep_go_to_another_space_that_has_the_frame_once_nobody_is_in_them() 
         assert_eq!(b.origin(found.host).unwrap().key, new);
         let found = b.find(&new, 4).unwrap();
         let exit = b.asked(found);
-        assert_eq!(
-            b.cache.target(exit),
-            Some(to.wrapping_add(A).wrapping_sub(B))
-        );
+        let leads_to = to.wrapping_add(A).wrapping_sub(B);
+        assert_eq!(b.follow(exit), Some((leads_to, None)));
         // From another address the same distance leads elsewhere.
         let calls = b.find(&new, 8).unwrap();
         if to == B {
@@ -522,6 +531,111 @@ fn a_look_leaves_the_pages_that_are_still_there_as_they_are() {
     assert_eq!(again.host, moved.host, "it only sleeps");
     b.cache.look_over(&only(5), |_| true);
     assert!(!b.cache.enter(table, moved) && b.cache.enter(table, stays));
+}
+
+#[test]
+fn an_exit_is_linked_without_a_walk_to_code_that_somebody_walked_to_and_nobody_dropped_since() {
+    let own = SpaceId::own(7, 0).within(1);
+    let shared = SpaceId::region(1);
+    let to_b = piece(0, (B - A) as i64 + 4);
+    let at = |frame, va, SpaceId(space)| key(frame, va, space);
+    // Whose code leads to whose.
+    let cases = [
+        (own, own, true),
+        (own, shared, true),
+        (own, SpaceId::GLOBAL, true),
+        (own, SpaceId::region(2), false),
+        (own, SpaceId::own(8, 0).within(1), false),
+        (shared, own, false),
+        (shared, SpaceId::GLOBAL, true),
+        (SpaceId::GLOBAL, own, false),
+        (SpaceId::GLOBAL, SpaceId::GLOBAL, true),
+        (SpaceId::FLAT, SpaceId::GLOBAL, false),
+    ];
+    for (from, to, leads) in cases {
+        let b = bench();
+        // Only what a program's vCPU does tells of a region's units.
+        let vcpus = if from == shared { own } else { from };
+        b.cache.quiet(0);
+        let start = b.place(at(1, A, from), &to_b).unwrap();
+        let exit = b.asked(start);
+        assert_eq!(b.follow(exit), Some((B + 4, None)), "nothing is there");
+        let tables = b.cache.tables(0, vcpus, EL0).unwrap();
+        assert_eq!(b.follow_in(tables, B + 4), None);
+        let other = Key {
+            ctx: Ctx::TBI,
+            ..at(2, B, to)
+        };
+        b.place(other, &piece(1, 0)).unwrap();
+        b.place(at(2, B, to), &piece(4, 0)).unwrap();
+        assert_eq!(b.follow(exit), Some((B + 4, None)), "not that word");
+        let end = b.place(at(3, B, to), &piece(1, 0)).unwrap();
+        let found = leads.then_some(end);
+        // Once with the lock and once without: a region's is not for a vCPU whose tables lead elsewhere there.
+        let is_regions = to.as_region().is_some();
+        let but = found.filter(|_| !is_regions);
+        let there = vcpus.leads_to(to).then_some(end);
+        let but_there = there.filter(|_| !is_regions);
+        let shut = |pc| {
+            assert_eq!(pc, B + 4);
+            false
+        };
+        for _ in 0..2 {
+            // SAFETY: as in `Bench::origin`.
+            let linked = unsafe { b.cache.follow(exit, shut) };
+            assert_eq!(linked, Some((B + 4, but)), "{from:?} {to:?}");
+            // SAFETY: as in `Bench::origin`.
+            let known = unsafe { b.cache.follow_in(tables, B + 4, shut) };
+            assert_eq!(known, but_there, "{from:?} {to:?}");
+            assert_eq!(b.follow(exit), Some((B + 4, found)), "{from:?} {to:?}");
+            assert_eq!(b.follow_in(tables, B + 4), there, "{from:?} {to:?}");
+        }
+        let is_itself = |way| if is_regions { behind(&b, way).0 } else { way };
+        let entered = tables.map(|table| b.cache.look_up(table, B + 4).map(is_itself));
+        let its = |table: Table| there.filter(|_| table.space == to || table.space == vcpus);
+        assert_eq!(entered, tables.map(|table| its(table).map(|to| to.host)));
+        if leads {
+            assert_eq!(is_itself(jump(start.host + 3)), end.host);
+            b.cache.drop_frame(3);
+            assert_eq!(b.asked(start), exit);
+            assert_eq!(b.follow(exit), Some((B + 4, None)), "it is asleep");
+            assert_eq!(b.follow_in(tables, B + 4), None);
+        }
+    }
+}
+
+#[test]
+fn a_vcpu_goes_where_others_went_while_somebody_has_the_lock() {
+    let b = bench();
+    b.cache.quiet(0);
+    let target = (B - A) as i64;
+    let [one, other] = [0, 2].map(|word| b.place(key(1, A, 5), &piece(word, target)).unwrap());
+    let to = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
+    let tables = b.cache.tables(0, SpaceId(5), EL0).unwrap();
+    let [table, _] = tables;
+    assert_eq!(b.follow(b.asked(one)), Some((B, Some(to))));
+    let exit = b.asked(other);
+
+    let held = b.cache.inner.lock();
+    assert_eq!(b.follow(exit), Some((B, Some(to))));
+    assert_eq!(b.follow_in(tables, B), Some(to));
+    drop(held);
+    assert_eq!((b.asked(other), b.cache.look_up(table, B)), (exit, None));
+
+    assert_eq!(b.follow(exit), Some((B, Some(to))));
+    assert_eq!(b.follow_in(tables, B), Some(to));
+    assert_eq!(jump(other.host + 3), to.host);
+    assert_eq!(b.cache.look_up(table, B), Some(to.host));
+
+    // Asleep, awake as another unit's page, and gone.
+    b.cache.drop_mapping(Some(only(5)), B..=B);
+    assert_eq!(b.follow(exit), Some((B, None)));
+    assert!(!b.cache.link(exit, to), "found before the drop");
+    let again = b.find(&key(2, B, 5), 0).unwrap();
+    assert_eq!(b.follow(exit), Some((B, Some(again))));
+    b.change(2);
+    assert_eq!(b.follow(exit), Some((B, None)));
+    assert_eq!(b.follow_in(tables, B), None);
 }
 
 #[test]

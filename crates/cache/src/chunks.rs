@@ -36,12 +36,6 @@ impl<T> Chunks<T> {
         self.0[index / Self::EACH].push(value);
         index as u32
     }
-
-    pub(crate) fn get(&self, index: u32) -> Option<&T> {
-        self.0
-            .get(index as usize / Self::EACH)?
-            .get(index as usize % Self::EACH)
-    }
 }
 
 impl<T> Index<u32> for Chunks<T> {
@@ -64,7 +58,7 @@ mod tests {
     #[test]
     fn what_was_pushed_is_where_it_was_said_to_be() {
         let mut chunks = Chunks::new();
-        assert_eq!((chunks.len(), chunks.get(0), chunks.bytes()), (0, None, 0));
+        assert_eq!((chunks.len(), chunks.bytes()), (0, 0));
         for value in 0..16384 * 2 + 1 {
             assert_eq!(chunks.push(value), value);
             assert_eq!(chunks.len(), value as usize + 1);
@@ -74,6 +68,6 @@ mod tests {
             [0, 16383, 16384, 32768].map(|at| chunks[at]),
             [0, 16383, 7, 32768]
         );
-        assert_eq!((chunks.get(32769), chunks.bytes()), (None, 3 * CHUNK));
+        assert_eq!(chunks.bytes(), 3 * CHUNK);
     }
 }

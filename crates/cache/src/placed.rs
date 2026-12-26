@@ -1,24 +1,30 @@
-//! What a vCPU needs to know of the unit that it leaves, readable without the cache's lock: every stub, fault and
-//! interrupt asks for it.
+//! What a vCPU needs to know of the unit that it leaves, and of the one it goes to, readable without the cache's
+//! lock: every stub, fault and interrupt asks for the first, and most ask for the second.
 //!
-//! Whoever holds the lock writes it, before anything leads to the unit, and it never changes. It goes with the
-//! unit's memory, once every vCPU has been quiet since the drop. So a vCPU that is in a unit finds it.
+//! Whoever holds the lock writes what is known of a unit before anything leads to it, and that never changes. It
+//! goes with the unit's memory, once every vCPU has been quiet since the drop. So a vCPU that is in a unit finds it.
+//!
+//! Where an address leads is in [`Known`], as in a lookup table: a drop takes it out before its moment, so whoever
+//! finds a unit there may use it until its next `quiet`.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use unit::Row;
+use unit::{Ctx, Row, SpaceId};
 
+use crate::area::{Entry, load_16, store_16};
 use crate::chunks::CHUNK;
 use crate::extents::GRAIN;
 use crate::maps::Maps;
+use crate::orders::step;
 use crate::side::Side;
 use crate::source::Source;
-use crate::{Area, Key, NONE, Origin, UnitId, level};
+use crate::x86::EXIT_STUB_LEN;
+use crate::{Area, Found, Key, NONE, Origin, UnitId, level};
 
 pub(crate) struct Placed {
     pub(crate) key: Key,
@@ -37,6 +43,54 @@ struct Slot {
     /// How many units the slot has had before, and how often they fell asleep.
     generation: AtomicU32,
     unit: UnsafeCell<Option<Placed>>,
+}
+
+/// An exit of a unit: where it goes from.
+struct Exit {
+    slot: AtomicU32,
+    /// Words from its unit's page on, an `i32`. No branch reaches a quarter as far.
+    target: AtomicU32,
+}
+
+const EMPTY: Entry = Entry { pc: 0, host: 0 };
+
+/// The code of addresses that vCPUs went to, in the pages that are awake. An address has one place, which another
+/// may take from it.
+///
+/// Its reader never sees half of an entry, and doesn't take its line from the other vCPUs: `load_16` and `store_16`
+/// say why. ARM hosts keep no translated code, and only run the tests of this.
+struct Known(Box<[UnsafeCell<Entry>]>);
+
+// SAFETY: whoever reads or writes an entry while others may does so with one atomic access of 16 bytes.
+unsafe impl Sync for Known {}
+
+impl Known {
+    /// A 128th of what the code takes, up to 4 MiB: a place for some 8 KiB of it.
+    fn new(code: usize) -> Known {
+        let places = (code / 8192).clamp(64, 1 << 18).next_power_of_two();
+        Known((0..places).map(|_| UnsafeCell::new(EMPTY)).collect())
+    }
+
+    fn at(&self, space: SpaceId, ctx: Ctx, pc: u64) -> NonNull<Entry> {
+        let of = u64::from(space.0) << 32 | u64::from(ctx.0);
+        let mixed =
+            (pc >> 2 ^ of.wrapping_mul(0xff51_afd7_ed55_8ccd)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let place = mixed >> (u64::BITS - self.0.len().ilog2());
+        NonNull::from(&self.0[place as usize]).cast()
+    }
+
+    fn get(&self, space: SpaceId, ctx: Ctx, pc: u64) -> Entry {
+        step();
+        // SAFETY: an entry of the box, which is aligned.
+        unsafe { load_16(self.at(space, ctx, pc)) }
+    }
+
+    /// One caller at a time.
+    fn set(&self, space: SpaceId, ctx: Ctx, pc: u64, entry: Entry) {
+        step();
+        // SAFETY: an entry of the box, which is aligned, in memory that is written to.
+        unsafe { store_16(self.at(space, ctx, pc), entry) };
+    }
 }
 
 /// Values in chunks that are made as they are needed, and never move.
@@ -101,6 +155,8 @@ impl<T> Drop for Chunked<T> {
 
 struct Shared {
     slots: Chunked<Slot>,
+    exits: Chunked<Exit>,
+    known: Known,
     /// The code areas of EL0 and EL1.
     areas: [Grains; 2],
 }
@@ -153,6 +209,22 @@ impl Shared {
         })
     }
 
+    /// The slot of an exit's unit, that unit, and the address that the exit goes to.
+    ///
+    /// # Safety
+    ///
+    /// Nobody takes the unit out while the reference is there.
+    unsafe fn exit(&self, exit: u32) -> Option<(u32, &Placed, u64)> {
+        let exit = self.exits.get(exit)?;
+        let slot = exit.slot.load(Ordering::Relaxed);
+        let unit = self.slot(slot)?.unit.get();
+        // SAFETY: by the caller's word nobody writes it before the reference is gone.
+        let unit = unsafe { &*unit }.as_ref()?;
+        let words = exit.target.load(Ordering::Relaxed).cast_signed();
+        let to = unit.key.va_page.wrapping_add_signed(i64::from(words) * 4);
+        Some((slot, unit, to))
+    }
+
     fn origin(&self, slot: u32, unit: &Placed, row: Row) -> Option<Origin> {
         let map = row.map.index().and_then(|index| unit.maps.get(index));
         Some(Origin {
@@ -179,17 +251,25 @@ pub(crate) struct Units {
 impl Units {
     pub(crate) fn new(areas: [&Area; 2]) -> Units {
         // Each unit has a grain of its own. Slots that are left out for good are more than rare.
-        let most = areas.map(|area| (area.len() / GRAIN) as usize).iter().sum();
+        let code: usize = areas.map(|area| area.len() as usize).iter().sum();
+        let most = code / GRAIN as usize;
         let empty = || Slot {
             generation: AtomicU32::new(0),
             unit: UnsafeCell::new(None),
         };
+        let exit = || Exit {
+            slot: AtomicU32::new(NONE),
+            target: AtomicU32::new(0),
+        };
+        let known = Known::new(code);
         Units {
+            bytes: size_of_val(&*known.0),
             shared: Arc::new(Shared {
                 slots: Chunked::new(most, empty),
+                exits: Chunked::new(code / EXIT_STUB_LEN as usize, exit),
+                known,
                 areas: areas.map(Grains::new),
             }),
-            bytes: 0,
         }
     }
 
@@ -198,7 +278,7 @@ impl Units {
         Left(self.shared.clone())
     }
 
-    /// The bytes of the slots, which only grow.
+    /// The bytes of the slots and of what else is here, which only grow.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -279,9 +359,47 @@ impl Units {
     pub(crate) fn renew(&mut self, slot: u32) -> bool {
         let next = self.generation(slot).checked_add(1);
         if let (Some(next), Some(slot)) = (next, self.shared.slot(slot)) {
-            slot.generation.store(next, Ordering::Relaxed);
+            step();
+            slot.generation.store(next, Ordering::Release);
         }
         next.is_some()
+    }
+
+    /// Notes where an exit goes from, and how many words from its unit's page on it leads.
+    pub(crate) fn put_exit(&mut self, exit: u32, slot: u32, target: i32) {
+        self.bytes += self.shared.exits.make(exit);
+        if let Some(record) = self.shared.exits.get(exit) {
+            record.slot.store(slot, Ordering::Relaxed);
+            record
+                .target
+                .store(target.cast_unsigned(), Ordering::Relaxed);
+        }
+    }
+
+    /// The slot of an exit's unit, that unit, and the address that the exit goes to.
+    pub(crate) fn exit(&self, exit: u32) -> Option<(u32, &Placed, u64)> {
+        // SAFETY: only this `Units` takes units out, and it is borrowed.
+        unsafe { self.shared.exit(exit) }
+    }
+
+    /// Has a vCPU that goes to an address find its code, which is in a page that is awake.
+    pub(crate) fn know(&mut self, key: &Key, to: Found) {
+        let entry = Entry {
+            pc: to.pc,
+            host: to.host,
+        };
+        let known = &self.shared.known;
+        if known.get(key.space, key.ctx, to.pc) != entry {
+            known.set(key.space, key.ctx, to.pc, entry);
+        }
+    }
+
+    /// Has no vCPU find it any more, before its unit's generation is another or it is dropped.
+    pub(crate) fn forget(&mut self, key: &Key, pc: u64, host: u64) {
+        let known = &self.shared.known;
+        if known.get(key.space, key.ctx, pc) == (Entry { pc, host }) {
+            known.set(key.space, key.ctx, pc, EMPTY);
+        }
     }
 
     /// The unit and the row that a host address is in.
@@ -320,5 +438,52 @@ impl Left {
         // SAFETY: the caller's word.
         let (slot, unit, inside) = unsafe { self.0.at(origin.start) }?;
         self.0.origin(slot, unit, unit.side.behind(inside)?)
+    }
+
+    /// Whose unit an exit is of, and the address it goes to.
+    ///
+    /// # Safety
+    ///
+    /// The unit's memory is not freed before this returns.
+    pub(crate) unsafe fn exit(&self, exit: u32) -> Option<(Key, u64)> {
+        // SAFETY: the caller's word.
+        let (_, unit, to) = unsafe { self.0.exit(exit) }?;
+        Some((unit.key, to))
+    }
+
+    /// The code of an address in a space, or in one that all of its vCPUs share, if a vCPU went there lately and
+    /// its page is awake. `may` as for [`crate::Cache::follow`].
+    ///
+    /// # Safety
+    ///
+    /// The calling vCPU is not away.
+    pub(crate) unsafe fn known(
+        &self,
+        space: SpaceId,
+        ctx: Ctx,
+        pc: u64,
+        may: impl Fn(u64) -> bool,
+    ) -> Option<Found> {
+        let known = &self.0.known;
+        space.reaches().find_map(|space| {
+            let entry = known.get(space, ctx, pc);
+            if entry.pc != pc || entry.host == 0 || space.as_region().is_some() && !may(pc) {
+                return None;
+            }
+            // SAFETY: the entry was there, so whoever drops the unit waits for this vCPU to be quiet after that.
+            let (slot, unit, _) = unsafe { self.0.at(entry.host) }?;
+            // Others may share the place.
+            if (unit.key.space, unit.key.ctx) != (space, ctx) {
+                return None;
+            }
+            step();
+            let generation = self.0.slot(slot)?.generation.load(Ordering::Acquire);
+            // As long as it is there the generation is that of what is awake. Otherwise it may be a later one.
+            (known.get(space, ctx, pc) == entry).then_some(Found {
+                unit: UnitId { slot, generation },
+                pc,
+                host: entry.host,
+            })
+        })
     }
 }

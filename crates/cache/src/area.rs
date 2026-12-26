@@ -234,7 +234,7 @@ pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
 ///
 /// `to` is aligned and good for writes.
 #[cfg(target_arch = "x86_64")]
-unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
+pub(crate) unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
     let mut kept = [0_u128; 2];
     // SAFETY: the caller's word, and a place here. The register is as it was. x86 orders the code's bytes before
     // the entry.
@@ -278,7 +278,7 @@ pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
 ///
 /// `to` is aligned and good for reads and writes.
 #[cfg(target_arch = "aarch64")]
-unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
+pub(crate) unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
     // SAFETY: the caller's word. The barrier orders the code's bytes before the entry.
     unsafe {
         core::arch::asm!(

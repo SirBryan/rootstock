@@ -376,6 +376,21 @@ impl Places {
         self.by_space.remove(&by_space(key));
     }
 
+    /// The pages of a space that begin at these addresses, the last first.
+    fn at(&self, space: SpaceId, first: u64, last: u64) -> impl Iterator<Item = Key> {
+        let (first, last) = (
+            (space, first, 0, Ctx(0)),
+            (space, last, u64::MAX, Ctx(u32::MAX)),
+        );
+        let pages = self.by_space.range(first..=last).rev();
+        pages.map(|&(space, va_page, frame, ctx)| Key {
+            frame,
+            va_page,
+            ctx,
+            space,
+        })
+    }
+
     /// The page after `after` with one of these addresses, of what belongs to no region.
     fn next_own(&self, (first, last): (u64, u64), after: Option<Key>) -> Option<Key> {
         let start = (first, SpaceId(0), 0, Ctx(0));
@@ -542,15 +557,12 @@ enum Retired {
 
 /// An exit of a placed unit, or a free one, of which only `next` counts.
 struct ExitRecord {
-    slot: u32,
     /// The next exit of the same unit, or the next free one, or [`NONE`].
     next: u32,
     /// Offset of the displacement in the area.
     displacement: u32,
     /// Offset of the stub that asks for the link.
     stub: u32,
-    /// The ARM address it goes to: words from its unit's page on. No branch reaches a quarter as far.
-    target: i32,
     /// The slot it is linked to, or [`NONE`]. The exits linked to one slot are a list, as thousands
     /// may be linked to one function: this one's neighbours in it, or [`NONE`].
     to: u32,
@@ -837,10 +849,40 @@ impl Cache {
         }
     }
 
-    /// Where an exit goes. It answers for a dropped unit too, until the vCPU's next `quiet`.
+    /// Where an exit goes. It answers for a dropped unit too.
+    ///
+    /// And the code there, if its page is awake: then somebody has walked to it since it was last dropped, so the
+    /// vCPU may go there without a walk of its own, as by a link. The exit is linked to it, if it can be.
+    ///
+    /// `may` says whether this vCPU may enter its region's code at an address, as a gate would: `state::Parts::has`.
+    ///
+    /// It takes the lock only if nobody went there lately. To link an exit is no reason to wait for the lock: a vCPU
+    /// that comes again finds it as quickly.
+    ///
+    /// # Safety
+    ///
+    /// This vCPU has just left a unit by that exit, and has not been [`Cache::quiet`] or away since.
     #[must_use]
-    pub fn target(&self, exit: ExitId) -> Option<u64> {
-        self.inner.lock().target(exit.0)
+    pub unsafe fn follow(
+        &self,
+        exit: ExitId,
+        may: impl Fn(u64) -> bool,
+    ) -> Option<(u64, Option<Found>)> {
+        // SAFETY: whoever frees the unit waits for this vCPU.
+        let (Key { space, ctx, .. }, pc) = unsafe { self.left.exit(exit.0) }?;
+        // SAFETY: it is in a unit.
+        if let Some(to) = unsafe { self.left.known(space, ctx, pc, &may) } {
+            if let Some(mut inner) = self.inner.try_lock() {
+                inner.link(exit, to);
+            }
+            return Some((pc, Some(to)));
+        }
+        let mut inner = self.inner.lock();
+        let to = inner.awake(space, ctx, pc, may);
+        if let Some(to) = to {
+            inner.link(exit, to);
+        }
+        Some((pc, to))
     }
 
     /// Makes an exit jump straight to `to`. False, and nothing changes, if either unit is gone, `to`
@@ -928,6 +970,38 @@ impl Cache {
     /// changes, if it has nothing, or a table is gone.
     pub fn enter_shared(&self, [own, shared]: [Table; 2], pc: u64) -> bool {
         self.inner.lock().enter_shared(own, shared, pc)
+    }
+
+    /// The code of an address that is in neither of a vCPU's `tables`, as [`Cache::follow`] finds it: for a space's own
+    /// units. It is in them from then on, if nobody has the lock or it takes it in any case.
+    ///
+    /// # Safety
+    ///
+    /// This vCPU is not away, and what is returned is of no use to it after its next [`Cache::quiet`].
+    #[must_use]
+    pub unsafe fn follow_in(
+        &self,
+        tables: [Table; 2],
+        pc: u64,
+        may: impl Fn(u64) -> bool,
+    ) -> Option<Found> {
+        // The kernel's own units are in the second.
+        let [first, second] = tables;
+        let its = if first.space == SpaceId::GLOBAL {
+            second
+        } else {
+            first
+        };
+        // SAFETY: the caller's word.
+        if let Some(to) = unsafe { self.left.known(its.space, its.ctx, pc, &may) } {
+            if let Some(mut inner) = self.inner.try_lock() {
+                inner.enter_both(tables, to);
+            }
+            return Some(to);
+        }
+        let mut inner = self.inner.lock();
+        let to = inner.awake(its.space, its.ctx, pc, may)?;
+        inner.enter_both(tables, to).then_some(to)
     }
 
     /// The bytes of a frame may have changed (`ic ivau`): what was made from it is not found any more
@@ -1424,17 +1498,37 @@ impl Inner {
     fn start(&self, key: &Key, word: u32) -> Option<Found> {
         let starts = &self.pages.get(key)?.starts;
         let start = starts.get(starts.partition_point(|start| start.word < word))?;
-        let area = &self.code[level(key.ctx)].area;
         (start.word == word).then(|| Found {
             unit: UnitId {
                 slot: start.slot,
                 generation: self.placed.generation(start.slot),
             },
             pc: key.pc(word),
-            host: area.run(match start.gate() {
-                Some(gate) => behind_gate(area, gate),
-                None => start.host,
-            }),
+            host: self.host_of(level(key.ctx), start),
+        })
+    }
+
+    /// The code itself of an entry, behind its gate.
+    fn host_of(&self, level: usize, start: &Start) -> u64 {
+        let area = &self.code[level].area;
+        area.run(match start.gate() {
+            Some(gate) => behind_gate(area, gate),
+            None => start.host,
+        })
+    }
+
+    /// The code of an address in the pages that are awake, of a space and of those that all of its vCPUs share.
+    /// `may` as for [`Cache::follow`].
+    fn awake(&self, space: SpaceId, ctx: Ctx, pc: u64, may: impl Fn(u64) -> bool) -> Option<Found> {
+        let mut spaces = space
+            .reaches()
+            .filter(|space| space.as_region().is_none() || may(pc));
+        spaces.find_map(|space| {
+            let (first, last) = (pc & !(PAGE - 1), pc);
+            self.places
+                .at(space, first, last)
+                .filter(|key| key.ctx == ctx)
+                .find_map(|key| self.start(&key, ((pc - key.va_page) / 4) as u32))
         })
     }
 
@@ -1485,16 +1579,15 @@ impl Inner {
         for (index, exit) in (0..).zip(&unit.exits) {
             let stub = code_len + index * EXIT_STUB_LEN;
             exits = self.add_exit(ExitRecord {
-                slot,
                 next: exits,
                 displacement: at + exit.host + 1,
                 stub: at + stub,
-                // That it fits is known since the unit was checked.
-                target: (exit.target / 4) as i32,
                 to: NONE,
                 before: NONE,
                 after: NONE,
             });
+            // That it fits is known since the unit was checked.
+            self.placed.put_exit(exits, slot, (exit.target / 4) as i32);
             write_exit(&mut code, exit, ExitId(exits), base, link);
         }
         self.code[level].area.copy(at, &code);
@@ -1567,17 +1660,8 @@ impl Inner {
         id
     }
 
-    fn target(&self, exit: u32) -> Option<u64> {
-        let record = self.exits.get(exit)?;
-        let from = self.placed.get(record.slot)?.key.va_page;
-        Some(from.wrapping_add_signed(i64::from(record.target) * 4))
-    }
-
     fn link(&mut self, exit: ExitId, to: Found) -> bool {
-        let Some(record) = self.exits.get(exit.0) else {
-            return false;
-        };
-        let Some(from) = self.placed.get(record.slot) else {
+        let Some((slot, from, pc)) = self.placed.exit(exit.0) else {
             return false;
         };
         let Some(target) = self.live(to.unit) else {
@@ -1589,14 +1673,11 @@ impl Inner {
         let straight = part(&from.key) == part(&target.key);
         let (from, target) = (from.key, target.key);
         // One context is one level, so both are in one area.
-        if !self.slots[record.slot].live
-            || self.target(exit.0) != Some(to.pc)
-            || from.ctx != target.ctx
-            || !reachable
-        {
+        if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx || !reachable {
             return false;
         }
-        let (level, at) = (level(from.ctx), record.displacement);
+        self.placed.know(&target, to);
+        let (level, at) = (level(from.ctx), self.exits[exit.0].displacement);
         let to_host = if straight {
             Some(to.host)
         } else {
@@ -1903,6 +1984,7 @@ impl Inner {
         if area.run(at) != table.at {
             return false;
         }
+        self.placed.know(&key, to);
         lookup.shared |= !is_own;
         let Some(host) = self.way_to(&key, to) else {
             return false;
@@ -1912,6 +1994,12 @@ impl Inner {
         area.store_entry(at + entry_offset(to.pc, table.mask), entry);
         self.use_table(table.number, whose);
         true
+    }
+
+    /// Enters a unit in those of a vCPU's tables that may have it. False if none does.
+    fn enter_both(&mut self, [first, second]: [Table; 2], to: Found) -> bool {
+        let entered = self.enter(first, to);
+        second.at != first.at && self.enter(second, to) || entered
     }
 
     fn enter_shared(&mut self, own: Table, shared: Table, pc: u64) -> bool {
@@ -1999,12 +2087,13 @@ impl Inner {
             .iter()
             .all(|&slot| self.placed.generation(slot) != u32::MAX);
         if can {
+            // First, as whoever finds a unit takes the generation it has as long as it is there.
+            self.clear_entries(key, &starts);
             for slot in slots {
                 self.cut_links(slot, Some(key));
                 // What was found by an older walk is not to be linked or entered any more.
                 self.placed.renew(slot);
             }
-            self.clear_entries(key, &starts);
         }
         let Some(page) = self.pages.get_mut(key) else {
             return false;
@@ -2026,10 +2115,12 @@ impl Inner {
         let mut linked = self.slots[slot].linked_here;
         while linked != NONE {
             let record = &self.exits[linked];
-            let (from, next) = (record.slot, record.after);
+            let next = record.after;
             let (at, stub) = (record.displacement, record.stub);
-            let from = self.placed.of(from).key;
-            if Some(&from) != but {
+            let from = self.placed.exit(linked).map(|(_, from, _)| from.key);
+            if let Some(from) = from
+                && Some(&from) != but
+            {
                 self.unlink(linked);
                 // Both are in one area, less than 2 GiB long.
                 let distance = stub.wrapping_sub(at + 4);
@@ -2039,10 +2130,14 @@ impl Inner {
         }
     }
 
-    /// Takes a page's units out of the lookup tables: of its own space's, and if others lead there, out of those that
-    /// vCPUs use. The rest are cleared when a vCPU comes to them.
+    /// Takes a page's units out of what vCPUs know, and out of the lookup tables: of its own space's, and if others
+    /// lead there, of those that vCPUs use. The rest are cleared when a vCPU comes to them.
     fn clear_entries(&mut self, key: &Key, starts: &[Start]) {
         let level = level(key.ctx);
+        for start in starts {
+            let host = self.host_of(level, start);
+            self.placed.forget(key, key.pc(start.word), host);
+        }
         let is_shared = is_of_many(key.space);
         // No table has a region's unit but by its gate.
         let ways = starts

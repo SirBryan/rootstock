@@ -47,6 +47,13 @@ impl<T> Lock<T> {
         (self.pause)();
     }
 
+    /// `None`: somebody has it.
+    pub(crate) fn try_lock(&self) -> Option<Guard<'_, T>> {
+        step();
+        let free = !self.held.0.load(Ordering::Relaxed);
+        (free && !self.held.0.swap(true, Ordering::Acquire)).then(|| Guard(self))
+    }
+
     pub(crate) fn lock(&self) -> Guard<'_, T> {
         step();
         if self.held.0.swap(true, Ordering::Acquire) {

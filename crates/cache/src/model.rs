@@ -34,7 +34,7 @@ const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
 const CODE: usize = 64 * 60;
 /// Now this runs out first, now the code area.
-const NOTES: usize = 4 * CHUNK + BLOCK + 20 * 700;
+const NOTES: usize = 5 * CHUNK + BLOCK + 20 * 700;
 
 /// The address of a page.
 fn va(page: u64) -> u64 {
@@ -167,6 +167,7 @@ struct Vcpu<'a> {
     space: Space,
     random: Random,
     linked: u64,
+    followed: u64,
     looked_up: u64,
     kept: u64,
 }
@@ -174,6 +175,11 @@ struct Vcpu<'a> {
 impl Vcpu<'_> {
     fn quiet(&self) {
         self.cache.quiet(self.number);
+    }
+
+    /// Whether this vCPU may enter its region's code at any address, as one of a unit that was made for another may be.
+    fn may(&self, pc: u64) -> bool {
+        u64::from(SpaceId::part(pc)) < PARTS && self.flag(pc).is_set()
     }
 
     fn flag(&self, pc: u64) -> &Flag {
@@ -301,7 +307,12 @@ impl Vcpu<'_> {
     fn go(&mut self) {
         let mut enough = false;
         for turn in 0.. {
-            if !enough && self.linked >= 100 && self.looked_up >= 100 && self.kept >= 10 {
+            if !enough
+                && self.linked >= 100
+                && self.followed >= 100
+                && self.looked_up >= 100
+                && self.kept >= 10
+            {
                 enough = true;
                 self.guest.enough.fetch_add(1, Ordering::Relaxed);
             }
@@ -354,12 +365,17 @@ impl Vcpu<'_> {
                     host
                 }
                 None => {
-                    let found = self.get(pc);
-                    let [own, shared] = tables;
-                    let entered = self.cache.enter(shared, found);
-                    if !entered || self.random.below(2) == 0 {
-                        self.cache.enter(own, found);
-                    }
+                    // SAFETY: it was quiet at the start of the turn, and will be at the next.
+                    let known = unsafe { self.cache.follow_in(tables, pc, |pc| self.may(pc)) };
+                    let found = known.unwrap_or_else(|| {
+                        let found = self.get(pc);
+                        let [own, shared] = tables;
+                        let entered = self.cache.enter(shared, found);
+                        if !entered || self.random.below(2) == 0 {
+                            self.cache.enter(own, found);
+                        }
+                        found
+                    });
                     found.host
                 }
             };
@@ -371,7 +387,15 @@ impl Vcpu<'_> {
                 if stub[0] == 0xb8 {
                     assert!(next - host < 64, "another unit's stub");
                     let exit = ExitId(u32::from_le_bytes(stub[1..].try_into().unwrap()));
-                    pc = self.cache.target(exit).unwrap();
+                    // SAFETY: it read the exit from the unit it is in.
+                    let (to, awake) =
+                        unsafe { self.cache.follow(exit, |pc| self.may(pc)) }.unwrap();
+                    pc = to;
+                    if let Some(to) = awake {
+                        self.followed += 1;
+                        host = to.host;
+                        continue;
+                    }
                     let page = page_of(pc);
                     if page >= PAGES
                         || pc % PAGE >= u64::from(WORDS) * 4
@@ -523,7 +547,7 @@ fn no_vcpu_runs_what_was_dropped() {
             let (cache, guest) = (&cache, &guest);
             scope.spawn(move || {
                 let random = Random(number as u64 + 1);
-                let (linked, looked_up) = (0, 0);
+                let (linked, followed, looked_up) = (0, 0, 0);
                 let space = Space { own: 0, region: 0 };
                 let at = At(link);
                 let mut vcpu = Vcpu {
@@ -534,6 +558,7 @@ fn no_vcpu_runs_what_was_dropped() {
                     space,
                     random,
                     linked,
+                    followed,
                     looked_up,
                     kept: 0,
                 };

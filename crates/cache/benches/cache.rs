@@ -482,6 +482,30 @@ fn find_and_link(b: &Bench, found: &[Found]) {
             assert!(core::hint::black_box(found).is_some());
         },
     );
+    // What a vCPU does that has jumped to an address which is not in its table: of code that others run.
+    let kernel = |n| &found[mix(n) % (KERNEL_PAGES * UNITS_IN_PAGE).min(1000)];
+    let table = tables[0][1];
+    b.time(
+        "find and enter, 1000 units",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            let to = kernel(n);
+            let (page, word) = position(mix(n) % 1000);
+            let to_now = b.cache.find(&key(page), word, b.cache.now());
+            assert_eq!(to_now.map(|to| to.host), Some(to.host));
+            assert!(b.cache.enter(table, *to));
+        },
+    );
+    b.time(
+        "follow_in, 1000 units",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            // SAFETY: nothing is dropped in this round.
+            assert!(unsafe { b.cache.follow_in([table; 2], kernel(n).pc, |_| false) }.is_some());
+        },
+    );
     b.time(
         "table, a known space",
         (THREADS, 40, 1000),
