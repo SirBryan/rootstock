@@ -30,6 +30,9 @@ const AT: u64 = 0x1040;
 /// EL0's code in the same page.
 const USERS_AT: u64 = 0x2000;
 
+/// The number that every vCPU has in TPIDR_EL0. Code that reads it there may be done otherwise than code that needs
+/// nothing but the CPU.
+const IN_REGISTER: u64 = 4003;
 /// The loop in the same page.
 const LOOP_AT: u64 = 0x3000;
 
@@ -110,9 +113,12 @@ fn put(frame: u64, at: u64, word: u32) {
 
 /// The two numbers of the code in this frame.
 fn number(frame: u64, n: u64) {
+    /// `mrs x1, tpidr_el0`.
+    const READ: u32 = 0xd53b_d041;
     put(frame, AT, first(n));
     // On another line than the first.
-    put(frame, AT + 64, second(n));
+    let second = if n == IN_REGISTER { READ } else { second(n) };
+    put(frame, AT + 64, second);
 }
 
 /// Tells of code that changed in this frame, by the address that reaches all memory.
@@ -190,9 +196,15 @@ extern "C" fn main() {
         for n in 1..=rounds() {
             BEGUN.set(n);
             // Every other time it stays as it was, and some times it only was something else meanwhile.
-            let value = 3 + n / 2 % 4000;
-            if n % 8 == 3 {
-                number(frame, 0xfff);
+            let value = if n / 2 % 5 == 0 {
+                IN_REGISTER
+            } else {
+                3 + n / 2 % 4000
+            };
+            match n % 8 {
+                3 => number(frame, 0xfff),
+                6 => number(frame, IN_REGISTER),
+                _ => {}
             }
             number(frame, value);
             announce(frame);
@@ -435,6 +447,7 @@ fn faulted(frame: &mut Frame) {
 pub(crate) fn other(cpu: usize) -> ! {
     use_low(ROOTS[0].get());
     hook(Some(faulted));
+    set!("tpidr_el0", IN_REGISTER);
     // The first may have begun by now.
     let mut done = 0;
     loop {
