@@ -237,9 +237,11 @@ pub trait Host {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;             // loads the frame, runs, saves it again
     fn empty_returns(&self, el1: bool) -> u64;                                          // rsp at the sentinel pair of that level's stack
     fn space(&self, vcpu: &Vcpu) -> SpaceId;
-    /// Walks with execute permission for the current context, then copies the page's words with volatile reads: other vCPUs may be writing it,
-    /// and all that is made of it, or compared with it, comes from the one copy.
-    fn code_page(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u32; 4096]) -> Result<CodePage, Fault>;
+    /// Walks with execute permission for the current context.
+    fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;
+    /// Copies the words of the page that `code_page` has just found with volatile reads, by its frame: other vCPUs may be writing it, and all that is
+    /// made of it, or compared with it, comes from the one copy. Asked only when the cache has no unit there: in a start of Linux, after a third of the walks.
+    fn copy_code(&mut self, vcpu: &Vcpu, page: &CodePage, to: &mut [u32; 4096]) -> Result<(), Fault>;
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool;                    // RAM as the context may read it, for `Peek`; never a device, never a fault
     fn target(&self, vcpu: &Vcpu, pc: u64) -> u64;                                      // the PC after a jump to `pc`: without a tag
     fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc, unaligned access
@@ -257,7 +259,7 @@ pub trait Host {
     fn exchange(&mut self, vcpu: &Vcpu, va: u64, bytes: usize, old: u128, new: u128) -> Result<u128, Undone>;
 }
 pub enum Undone { Fault(Access), Unaligned(Access), Unknown }                           // why an instruction was not done by hand
-pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words copied: 4096, or 1024 for a 4 KiB page
+pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words: 4096, or 1024 for a 4 KiB page
 ```
 
 - **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read`, `write` and
