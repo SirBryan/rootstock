@@ -101,6 +101,23 @@ fn alone() {
         "  with clrex between: {}",
         on_a!("ldxr x3, [x0]", "clrex", "stxr w2, x1, [x0]").0
     );
+    // Both words are inside of 16 bytes. The machine may do such a pair by other means than an aligned one.
+    say!(
+        "ldxr, stxr of 8 bytes at a multiple of 4: {}",
+        on_a!("add x5, x0, #4", "ldxr x3, [x5]", "stxr w2, x1, [x5]").0
+    );
+    for _ in 0..2 {
+        say!(
+            "  with clrex between: {}",
+            on_a!(
+                "add x5, x0, #4",
+                "ldxr x3, [x5]",
+                "clrex",
+                "stxr w2, x1, [x5]"
+            )
+            .0
+        );
+    }
     say!(
         "ldxp, stxp: {:?}",
         on_a!("ldxp x2, x3, [x0]", "stxp w2, x1, x1, [x0]")

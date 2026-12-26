@@ -41,6 +41,8 @@ pub struct Guest {
     /// Whether the CPU's FPCR is the guest's, so that it can be read there. It is not once the guest has set a bit for
     /// half precision, which an ARMv8.0 CPU doesn't have.
     pub same_fpcr: bool,
+    /// Whether `CLREX` has to trap: an exclusive load was done by hand, whose reservation the CPU knows nothing of.
+    pub sees_clrex: bool,
     /// Whether both halves of the addresses have at most 47 bits, so that a load can have a stub that
     /// goes [through the other view](crate::OTHER).
     pub has_other_view: bool,
@@ -140,9 +142,20 @@ pub(crate) fn passes(word: u32, guest: &Guest) -> bool {
         | Inst::Msr {
             reg: SysReg::DAIF, ..
         } => false,
+        inst if is_clrex(&inst) => guest.sees_clrex,
         // As EL0 the CPU does LDTR with the rights of what runs.
         inst => silent(word) || guest.kernel.is_some() && as_program(inst),
     }
+}
+
+fn is_clrex(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Barrier {
+            op: BarrierOp::Clrex,
+            ..
+        }
+    )
 }
 
 /// The most words that [`vet_page`] takes: those of 4 KiB.
@@ -280,6 +293,9 @@ pub(crate) fn vet_among(word: u32, guest: &Guest, others: Mask) -> Fate {
         && let Some(fate) = kernel::vet(word, &inst, kernel)
     {
         return fate;
+    }
+    if guest.sees_clrex && is_clrex(&inst) {
+        return Fate::Trap;
     }
     if stays(&inst, word) {
         return Fate::Same;

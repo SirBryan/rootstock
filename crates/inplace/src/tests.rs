@@ -27,6 +27,7 @@ const PROGRAM: Guest = Guest {
         high: false,
     },
     same_fpcr: true,
+    sees_clrex: false,
     has_other_view: true,
     kernel: None,
 };
@@ -363,6 +364,25 @@ fn the_registers_that_answer_for_the_host_are_looked_for() {
         0xd65f_0bff,
     ] {
         assert!(!silent(word), "{}", decode(word));
+    }
+}
+
+#[test]
+fn a_clrex_traps_once_an_exclusive_load_was_done_by_hand() {
+    let after = Guest {
+        sees_clrex: true,
+        ..PROGRAM
+    };
+    // clrex, and with another number; dmb ish stays
+    for (word, traps) in [
+        (0xd503_3f5f, true),
+        (0xd503_305f, true),
+        (0xd503_3bbf, false),
+    ] {
+        assert!(can_stay(word, &PROGRAM));
+        assert!(matches!(vet(word, &PROGRAM), Fate::Same));
+        assert_eq!(can_stay(word, &after), !traps);
+        assert_eq!(matches!(vet(word, &after), Fate::Trap), traps);
     }
 }
 

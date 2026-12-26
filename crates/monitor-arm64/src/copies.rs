@@ -107,6 +107,16 @@ pub(crate) fn distrust_fpcr() {
     }
 }
 
+/// Whether an exclusive load was done by hand on any vCPU. Its reservation is ours, and the CPU's `CLREX` would leave it.
+static SEES_CLREX: AtomicBool = AtomicBool::new(false);
+
+/// From now on every `CLREX` traps.
+pub(crate) fn see_clrex() {
+    if !SEES_CLREX.swap(true, AcqRel) {
+        forget_all();
+    }
+}
+
 /// What the words depend on besides the page.
 fn whose(guest: &Guest) -> u8 {
     let (code, data) = (guest.code_tags, guest.data_tags);
@@ -168,9 +178,10 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Co
             None => {}
         }
     }
-    // Looked at under the lock, so that no copy with the old answer comes after `distrust_fpcr`.
+    // Looked at under the lock, so that no copy with the old answer comes after `distrust_fpcr` or `see_clrex`.
     let guest = &Guest {
         same_fpcr: SAME_FPCR.load(Acquire),
+        sees_clrex: SEES_CLREX.load(Acquire),
         ..*guest
     };
     if !is_wanted

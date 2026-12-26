@@ -37,6 +37,8 @@ const KIND: Kind = Kind {
         high: false,
     },
     same_fpcr: false,
+    // `Patches::see_clrex` looks for them.
+    sees_clrex: false,
     has_other_view: false,
     kernel: None,
 };

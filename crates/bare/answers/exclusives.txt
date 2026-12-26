@@ -2,6 +2,9 @@ stxr alone: 1
 ldxr, stxr: (0, 5), now 7
   a second stxr: 1
   with clrex between: 1
+ldxr, stxr of 8 bytes at a multiple of 4: 0
+  with clrex between: 1
+  with clrex between: 1
 ldxp, stxp: (0, 0)
   now 7 7
 ldaxrb, stlxrb: (0, 7)

@@ -2,7 +2,7 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering::*, fence};
 
-use a64::{ExcOp, HintOp, Inst, Reg, SysOp, decode};
+use a64::{BarrierOp, ExcOp, HintOp, Inst, Reg, SysOp, decode};
 use el1::psci::{self, Call};
 use el1::{Effect, Trap};
 use inplace::{
@@ -10,7 +10,7 @@ use inplace::{
 };
 use mmu::{Access, Fault, Leaf, Refused, Regime};
 use runtime::Undone;
-use state::{Flags, Vcpu};
+use state::{Cpu, Flags, Vcpu};
 use unit::Ctx;
 
 use crate::copies::{Code, Needed, Stubs, TRAP, Words};
@@ -149,6 +149,7 @@ fn guest_of(tcr: u64) -> Guest {
         data_tags: Tags { low, high },
         // Of all vCPUs together, so `copies` says.
         same_fpcr: false,
+        sees_clrex: false,
         // The regime says.
         has_other_view: false,
         kernel: None,
@@ -644,7 +645,12 @@ impl Runner {
         // The interrupt controller may have been written.
         self.vcpu.private.pending |= el1::LOOK;
         match done {
-            Ok(()) => self.go_on(),
+            Ok(()) => {
+                self.go_on();
+                if self.vcpu.cpu.excl_addr != Cpu::RESET.excl_addr {
+                    copies::see_clrex();
+                }
+            }
             Err(Undone::Fault(runtime::Access { va, write })) => {
                 let access = if write { Access::Write } else { Access::Read };
                 let at = self.regime.untag(va, false);
@@ -757,6 +763,13 @@ impl Runner {
             }
             Inst::Sys { op, rt } => self.operate(word, op, self.value(rt)),
             _ if inst.access().is_some() => self.access(word),
+            Inst::Barrier {
+                op: BarrierOp::Clrex,
+                ..
+            } => {
+                self.vcpu.cpu.excl_addr = Cpu::RESET.excl_addr;
+                self.go_on();
+            }
             _ => {
                 way::store_vectors(&mut self.vcpu.cpu);
                 let tags = self.guest.data_tags.low;
