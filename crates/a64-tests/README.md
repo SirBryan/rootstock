@@ -41,4 +41,5 @@ A change to the cases makes the old recordings useless, and the reader refuses t
 - `src/case.rs`, `src/values.rs`, `src/random.rs`: the cases, made from a seed and never stored.
 - `src/answers.rs`: the recordings' form. `src/compare.rs`: the comparison.
 - `src/forms.rs`, `src/block.rs`: the forms and the blocks, with their recordings' forms.
+- `src/places.rs`: whether a translated unit has its registers where its tables say, by its code alone.
 - `src/chip.rs`: running a case on the CPU, on macOS and Linux. `src/found.rs`: running code that is there, from files. `src/table.rs`: the encodings in `spec/a64.tsv`.

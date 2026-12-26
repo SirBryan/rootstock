@@ -10,6 +10,8 @@ repository.workspace = true
 
 [dependencies]
 a64.workspace = true
+state.workspace = true
+unit.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true

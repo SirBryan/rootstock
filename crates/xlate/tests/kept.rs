@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use a64::{Inst, decode};
 use a64_tests::block::{Kind, LARGE, Maker};
+use a64_tests::places::wrong;
 use a64_tests::random::Random;
 use a64_tests::table::Table;
 use state::{Features, Plan};
@@ -21,7 +22,6 @@ fn no_instruction_needs_what_an_interrupt_loses() {
     const RET: u32 = 0xd65f_03c0;
     let table = Table::new();
     let mut random = Random(0);
-    let mut unit = Unit::default();
     let every = Features::AVX512.with(Features::GFNI).with(Features::SHA);
     let new = Features::DOT.with(Features::SHA512);
     let plans = [Features::default(), every, new].map(Plan::new);
@@ -42,7 +42,9 @@ fn no_instruction_needs_what_an_interrupt_loses() {
                         plan,
                         limit: 8,
                     };
+                    let mut unit = Unit::default();
                     translate(&request, &mut |_, _| false, &mut unit);
+                    assert_eq!(wrong(&unit, &words, &plan.map), [], "{}", decode(word));
                 }
             }
         }
@@ -56,7 +58,6 @@ fn nor_do_instructions_done_together() {
     static TABLE: LazyLock<Table> = LazyLock::new(Table::new);
     let maker = Maker::new(&TABLE);
     let every = Features::AVX512.with(Features::GFNI).with(Features::SHA);
-    let mut unit = Unit::default();
     for features in [Features::default(), every] {
         let plan = Plan::new(features);
         for kind in Kind::ALL {
@@ -71,7 +72,13 @@ fn nor_do_instructions_done_together() {
                     plan: &plan,
                     limit: 4096,
                 };
+                let mut unit = Unit::default();
                 translate(&request, &mut |_, _| false, &mut unit);
+                assert_eq!(
+                    wrong(&unit, request.words, &plan.map),
+                    [],
+                    "{kind:?} {number}"
+                );
             }
         }
     }

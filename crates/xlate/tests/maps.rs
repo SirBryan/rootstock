@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use a64_tests::places::{What, wrong};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
 use runtime::{Host, Peek, Reach, Translate, Undone};
@@ -73,6 +74,7 @@ impl Translate for Either {
             MAPPED.fetch_add(u32::from(out.maps.len() > 1), Ordering::Relaxed);
         }
         assert_eq!(out.check(), Ok(()));
+        assert_eq!(wrong(out, words, &self.plan.map), [], "{words:#010x?}");
         true
     }
 
@@ -560,4 +562,55 @@ fn a_loop_finds_what_a_function_wrote_to_a_register_that_only_the_outer_one_keep
             "case {case}"
         );
     }
+}
+
+/// Nearly every store of a register to its place, taken out of a unit, is missed: by the row behind it or by who
+/// reads the place next. Else the test on every unit here says little. The few others store what is there.
+#[test]
+fn a_store_that_is_missing_is_told() {
+    let plan = Plan::new(Features::default());
+    let (mut told, mut silent) = (0, 0);
+    for seed in 1..60 {
+        let words = Program::random(seed).words;
+        let request = Request {
+            words: &words,
+            entry: 0,
+            ctx: Ctx(0),
+            tagged: &[],
+            plan: &plan,
+            limit: 512,
+        };
+        let mut unit = Unit::default();
+        translate(&request, &mut |_, _| false, &mut unit);
+        assert_eq!(wrong(&unit, &words, &plan.map), [], "seed {seed}");
+        // `mov [rbp + short], r64`, in a row of moves alone, which can be started again.
+        let rows: Vec<_> = unit.side.windows(2).map(|w| (w[0], w[1].host)).collect();
+        for (row, end) in rows {
+            let at = row.host as usize;
+            let [rex @ (0x48 | 0x4c), 0x89, operand, _] = unit.code[at..at + 4] else {
+                continue;
+            };
+            if operand & 0xc7 != 0x45 || row.commit != u16::MAX || (end - row.host) % 4 != 0 {
+                continue;
+            }
+            // `nop dword [rax + 0]`
+            let store = [rex, 0x89, operand, unit.code[at + 3]];
+            unit.code[at..at + 4].copy_from_slice(&[0x0f, 0x1f, 0x40, 0]);
+            let found = wrong(&unit, &words, &plan.map);
+            if found.is_empty() {
+                silent += 1;
+            } else {
+                assert!(
+                    found
+                        .iter()
+                        .all(|wrong| matches!(wrong.what, What::OldInVcpu(_))),
+                    "{found:?}"
+                );
+                told += 1;
+            }
+            unit.code[at..at + 4].copy_from_slice(&store);
+        }
+    }
+    println!("{told} of {} told", told + silent);
+    assert!(told > 100 && silent * 4 < told);
 }

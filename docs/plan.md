@@ -77,6 +77,7 @@ monitor and debugger.
 | Level | Test | Runs on |
 |---|---|---|
 | Instruction | Generated words with random states, recorded on a real ARM chip once, compared for ever. Again with each memory access made to fault | Any x86-64 host, seconds |
+| Unit | Every way through a finished unit is followed in its x86 code, to see that each ARM register is where the unit's rows say, in units of random programs and of whole program files. Nothing runs, and nothing is asked of the translator (`a64_tests::places`) | Any host |
 | Block | Blocks with their state and memory, taken from a QEMU guest while it runs, replayed in a process, and compared with what QEMU's translator did. Thousands of blocks of real macOS code. The recordings hold Apple's code, so they stay in the lab | Any x86-64 host |
 | Several CPUs | Litmus tests of the ARM memory model, and code and page tables changed by one vCPU while others run | Intel and AMD |
 | Bare machine | Small ARM programs for page tables, exceptions, timers, interrupts and PSCI. The same ones under Apple's hypervisor say what is right | `run-vm`; a Mac |

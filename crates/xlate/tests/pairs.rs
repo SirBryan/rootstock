@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use a64_tests::places::wrong;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::{Error, Tester};
 use runtime::{Host, Peek, Reach, Translate, Undone};
@@ -50,6 +51,7 @@ impl Translate for Either {
             TAKEN_IN.fetch_add(more, Ordering::Relaxed);
         }
         assert_eq!(out.check(), Ok(()));
+        assert_eq!(wrong(out, words, &self.plan.map), [], "{words:#010x?}");
         true
     }
 
