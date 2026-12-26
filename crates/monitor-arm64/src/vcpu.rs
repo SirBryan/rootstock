@@ -5,13 +5,13 @@ use core::sync::atomic::{AtomicU64, Ordering::*, fence};
 use a64::{ExcOp, HintOp, Inst, Reg, SysOp, decode};
 use el1::psci::{self, Call};
 use el1::{Effect, Trap};
-use inplace::{Guest, Kernel, Place, Restore, Tags, Thread, Way, save};
-use mmu::{Access, Fault, Refused, Regime};
+use inplace::{Fate, Guest, Kernel, Place, Restore, Tags, Thread, Way, save, vet};
+use mmu::{Access, Fault, Leaf, Refused, Regime};
 use runtime::Undone;
 use state::{Flags, Vcpu};
 use unit::Ctx;
 
-use crate::copies::{Needed, Stubs, TRAP, Words};
+use crate::copies::{Code, Needed, Stubs, TRAP, Words};
 use crate::memory::{self, ByHand, PAGE, Rights, at_el0, instruction, ram, walk};
 use crate::regions::{self, Inside, Owner};
 use crate::start::CPUS;
@@ -409,6 +409,7 @@ impl Runner {
             class::DATA => self.data(esr, far),
             class::UNKNOWN | class::WAIT | class::FP | class::SYSTEM => {
                 match instruction(&self.regime, &self.vcpu) {
+                    Some(word) if self.wants_copy(word) => self.fetch(),
                     Some(word) => self.instruct(word),
                     // It is gone meanwhile, or nothing was ever there and this is among the monitor's own words.
                     None => self.fetch(),
@@ -426,6 +427,41 @@ impl Runner {
         let _ = el1::raise(&mut self.vcpu, trap);
     }
 
+    /// Whether the page at the PC ran itself, and is to have a copy as another word can do what `word` does.
+    fn wants_copy(&self, word: u32) -> bool {
+        let pc = self.regime.untag(self.vcpu.cpu.pc, true);
+        let guest = self.guest();
+        let can_wait = match vet(word, &guest) {
+            // What another word does as well, nothing here does by hand.
+            Fate::Word(_) => false,
+            Fate::Stub(_) => true,
+            Fate::Same | Fate::Trap => return false,
+        };
+        let frame = tables::of(self.system.number, |tables| {
+            let leaf = walk(&self.regime, pc, Access::Fetch, self.rights()).ok()?;
+            (tables.mapped(pc) == Mapped::Code).then(|| leaf.at(pc) & !(PAGE - 1))
+        });
+        let Some(frame) = frame else { return false };
+        copies::want(frame, pc & !(PAGE - 1), &guest, can_wait)
+    }
+
+    /// What the copies of the code that runs depend on.
+    fn guest(&self) -> Guest {
+        Guest {
+            kernel: (!at_el0(&self.vcpu)).then_some(KERNEL),
+            ..self.guest
+        }
+    }
+
+    /// Whether EL1's code must not have the page of this mapping at `at` as its own.
+    fn is_others(&self, leaf: &Leaf, at: u64) -> bool {
+        let is_high = at >> 63 != 0;
+        let kernels_low = !is_high && self.regime.on && !leaf.allows.user;
+        // The high half of EL1's tables is the same with PAN.
+        !at_el0(&self.vcpu)
+            && (is_high && leaf.allows.user || kernels_low && tables::is_kernel_kept_out())
+    }
+
     /// There is no code at the PC yet.
     fn fetch(&mut self) {
         let (el0, rights) = (at_el0(&self.vcpu), self.rights());
@@ -435,10 +471,7 @@ impl Runner {
         let owner = Owner::of(&self.regime, pc, el0);
         let known = owner.and_then(|owner| regions::known(owner, va));
         let mut stubs = known.map_or(Stubs::Unasked, Stubs::At);
-        let guest = Guest {
-            kernel: (!el0).then_some(KERNEL),
-            ..self.guest
-        };
+        let guest = self.guest();
         loop {
             let done = tables::of(self.system.number, |tables| {
                 let leaf = walk(&self.regime, pc, Access::Fetch, rights).map_err(|f| f.status())?;
@@ -449,8 +482,17 @@ impl Runner {
                 {
                     return Ok(Err(Needed::Stubs));
                 }
-                let copy = copies::get(frame, va, &guest, stubs);
-                Ok(copy.map(|copy| tables.map_copy(va, &leaf, copy)))
+                Ok(
+                    copies::get(frame, va, &guest, stubs).map(|code| match code {
+                        Code::Copy(copy) => tables.map_copy(va, &leaf, copy),
+                        Code::Itself => {
+                            let loads = !leaf.allows.device
+                                && !self.is_others(&leaf, pc)
+                                && leaf.check(Access::Read, rights.user, rights.pan).is_ok();
+                            tables.map_code(va, &leaf, el0, loads);
+                        }
+                    }),
+                )
             });
             match done {
                 Ok(Ok(())) => return,
@@ -480,16 +522,14 @@ impl Runner {
         let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
         let found = tables::of(self.system.number, |tables| {
             let leaf = walk(&self.regime, at, access, rights)?;
-            let kernels_low = !el0 && at >> 63 == 0 && self.regime.on && !leaf.allows.user;
-            // The high half of EL1's tables is the same with PAN.
-            let is_others = !el0 && at >> 63 != 0 && leaf.allows.user
-                || kernels_low && tables::is_kernel_kept_out()
-                || leaf.check(access, own.user, own.pan).is_err();
-            let plain = !leaf.allows.device && !is_others && ram(leaf.at(at)).is_some();
-            let map = plain
-                && esr & 0x3f != UNALIGNED
-                && tables.mapped(at) != Mapped::Copy
-                && !(write && regions::is_watched(leaf.at(at)));
+            let is_others =
+                self.is_others(&leaf, at) || leaf.check(access, own.user, own.pan).is_err();
+            if is_others || esr & 0x3f == UNALIGNED || tables.mapped(at) == Mapped::Copy {
+                return Ok((leaf, false));
+            }
+            let to = leaf.at(at);
+            let map =
+                !leaf.allows.device && ram(to).is_some() && !(write && regions::is_watched(to));
             if map {
                 tables.map(at, &leaf, el0);
             }

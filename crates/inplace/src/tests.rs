@@ -12,6 +12,8 @@ use a64_tests::{Machine, Outcome, State, Window};
 use state::{Flags, Vcpu, to_arm};
 use unit::FlagsAt;
 
+use crate::fate::{may_pass, passes};
+use crate::loops::back;
 use crate::*;
 
 const PROGRAM: Guest = Guest {
@@ -687,7 +689,7 @@ impl Machine for Rust {
         let &[word] = words else {
             return Outcome::Undefined;
         };
-        if !matches!(vet(word, &PROGRAM), Fate::Trap) {
+        if !matches!(vet(word, &PROGRAM), Fate::Trap | Fate::Stub(_)) {
             return Outcome::Undefined;
         }
         let mut cpu = Vcpu::RESET.cpu;
@@ -718,7 +720,9 @@ fn what_traps_is_done_in_rust_as_the_chip_does_it() {
         let scores = compare(&mut Rust, recording(group), &table, |name| {
             let leaf = table.leaves.iter().find(|leaf| leaf.name == name).unwrap();
             let system = leaf.group.starts_with("control/");
-            !system && words(leaf, 100).all(|word| matches!(vet(word, &PROGRAM), Fate::Trap))
+            // PACGA gives a value of our own.
+            let by_hand = |word| matches!(vet(word, &PROGRAM), Fate::Trap | Fate::Stub(_));
+            !system && !name.starts_with("PACGA") && words(leaf, 100).all(by_hand)
         });
         for score in scores.unwrap() {
             traps += 1;
@@ -732,4 +736,60 @@ fn what_traps_is_done_in_rust_as_the_chip_does_it() {
         }
     }
     assert!(traps > 100, "only {traps} encodings trap");
+}
+
+/// Where there is no room for a stub, and before a page has a copy, its instruction is done by hand.
+#[test]
+fn what_has_a_stub_can_be_done_without_it() {
+    for leaf in &Table::new().leaves {
+        for word in words(leaf, 100) {
+            let inst = decode(word);
+            // The host does these with its own registers and memory.
+            let is_hosts = inst.access().is_some()
+                || matches!(
+                    inst,
+                    Inst::Mrs { .. } | Inst::Msr { .. } | Inst::MsrImm { .. }
+                );
+            if !is_hosts && matches!(vet(word, &PROGRAM), Fate::Stub(_)) {
+                let mut cpu = Vcpu::RESET.cpu;
+                assert!(operate(&mut cpu, true, word), "{inst}");
+            }
+        }
+    }
+}
+
+/// By hand PACGA gives what its stub does: the checksums are those of iSCSI, whose of nine digits is well known.
+#[test]
+fn the_checksum_is_the_one_that_the_cpu_has() {
+    let bytes = *b"12345678";
+    let sum = done::checksum(u32::MAX, u64::from_le_bytes(bytes));
+    let last = (0..8).fold(sum ^ u32::from(b'9'), |sum, _| {
+        sum >> 1 ^ if sum & 1 != 0 { 0x82f6_3b78 } else { 0 }
+    });
+    assert_eq!(!last, 0xe306_9283);
+}
+
+/// The quick looks say what the slow ones do, for every encoding there is.
+#[test]
+fn quick_looks_find_all_that_slow_ones_do() {
+    let mut passing = 0;
+    for leaf in &Table::new().leaves {
+        for word in words(leaf, 200) {
+            for guest in [&PROGRAM, &KERNEL] {
+                if passes(word, guest) {
+                    passing += 1;
+                    assert!(may_pass(word), "{}", decode(word));
+                }
+            }
+            let slow = match decode(word) {
+                Inst::B { off } | Inst::BCond { off, .. } => Some(off),
+                Inst::Cbz { off, .. } | Inst::Tbz { off, .. } => Some(off),
+                _ => None,
+            };
+            let slow = slow.filter(|&off| off <= 0);
+            let words = slow.map(|off| off.unsigned_abs() as usize / 4);
+            assert_eq!(back(word), words, "{}", decode(word));
+        }
+    }
+    assert!(passing > 0);
 }

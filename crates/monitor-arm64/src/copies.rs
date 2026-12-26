@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
 use a64::decode;
-use inplace::{Fate, Guest, loop_around, vet_page};
+use inplace::{Fate, Guest, can_stay, loop_around, vet_page};
 
 use crate::lock::Lock;
 use crate::memory::{self, PAGE};
@@ -38,13 +38,29 @@ impl Words {
 /// does without.
 type Key = (u64, u64, u8, u64);
 
-struct Copy {
-    words: Box<Words>,
-    /// One of its words leads to a loop that is done whole in its stub.
-    has_loop: bool,
+/// How the code of a page is run. With no region: a page runs itself as long as its words are the CPU's, or trap. Only when
+/// one of them does that another word could do, a copy with it is made.
+enum Held {
+    /// So many words of it have been done by hand since.
+    Itself(u8),
+    /// A copy is to be made, if there is none for the region.
+    Wanted,
+    Copy {
+        words: Box<Words>,
+        /// One of its words leads to a loop that is done whole in its stub.
+        has_loop: bool,
+    },
 }
 
-static ALL: Lock<BTreeMap<Key, Copy>> = Lock::new(BTreeMap::new());
+/// What to run for a page.
+pub(crate) enum Code {
+    /// The page itself.
+    Itself,
+    /// The copy at this physical address.
+    Copy(u64),
+}
+
+static ALL: Lock<BTreeMap<Key, Held>> = Lock::new(BTreeMap::new());
 
 /// Whether any copy has ever had one.
 static HAS_LOOPS: AtomicBool = AtomicBool::new(false);
@@ -100,9 +116,9 @@ pub(crate) enum Needed {
     ProgramsAlone,
 }
 
-/// The physical address of the copy of the page at `frame`, which is to run at `va`. The page is the system's
-/// memory. This vCPU has its tables locked, and the region is in use.
-pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u64, Needed> {
+/// What to run for the page at `frame` at the address `va`. The page is the system's memory. This vCPU has its tables
+/// locked, and the region is in use.
+pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<Code, Needed> {
     let whose = whose(guest);
     // A page without stubs is the same with any region.
     let places = match stubs {
@@ -111,9 +127,13 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
         Stubs::Nowhere => [0, 1],
     };
     let mut all = ALL.lock();
+    let mut is_wanted = false;
     for at in places {
-        if let Some(copy) = all.get(&(frame, va, whose, at)) {
-            return Ok(copy.words.physical());
+        match all.get(&(frame, va, whose, at)) {
+            Some(Held::Itself(_)) => return Ok(Code::Itself),
+            Some(Held::Copy { words, .. }) => return Ok(Code::Copy(words.physical())),
+            Some(Held::Wanted) => is_wanted = true,
+            None => {}
         }
     }
     // Looked at under the lock, so that no copy with the old answer comes after `distrust_fpcr`.
@@ -121,6 +141,15 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
         same_fpcr: SAME_FPCR.load(Acquire),
         ..*guest
     };
+    if !is_wanted
+        && let Some(at) = memory::ram(frame)
+        && memory::all_words(frame, |word| can_stay(word, guest))
+    {
+        // SAFETY: a page of the system's memory, which is mapped for good.
+        unsafe { way::fetch_again(at, PAGE as usize) };
+        all.insert((frame, va, whose, 0), Held::Itself(0));
+        return Ok(Code::Itself);
+    }
     let page = memory::page(frame).unwrap_or_else(|| Box::new(Words([TRAP; PAGE as usize / 4])));
     let mut words = Box::new(Words(page.0));
     let mut has_stubs = false;
@@ -145,7 +174,8 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
                     }
                     Stubs::Nowhere => TRAP,
                     Stubs::At(at) => {
-                        if stub.borrows() {
+                        // Those of a kernel are not worth the look: they wait, or are done after a round or two.
+                        if stub.borrows() && guest.kernel.is_none() {
                             borrow.push(n);
                         }
                         let made = Made::One(word, *guest);
@@ -171,8 +201,26 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
     unsafe { way::fetch_again(words.0.as_ptr().cast(), PAGE as usize) };
     let at = words.physical();
     let key = (frame, va, whose, places[usize::from(has_stubs)]);
-    all.insert(key, Copy { words, has_loop });
-    Ok(at)
+    all.insert(key, Held::Copy { words, has_loop });
+    Ok(Code::Copy(at))
+}
+
+/// The page at `frame`, which runs itself at `va`, has met a word that a copy would do faster, or with `can_wait` false
+/// one that needs it. True: it is time for one, and the page does not run any more.
+pub(crate) fn want(frame: u64, va: u64, guest: &Guest, can_wait: bool) -> bool {
+    /// A word by hand takes about a microsecond, and a copy 30 to 60. Most code that starts a kernel runs once.
+    const BY_HAND: u8 = 16;
+    if let Some(held) = ALL.lock().get_mut(&(frame, va, whose(guest), 0))
+        && let Held::Itself(count) = held
+    {
+        if can_wait && *count < BY_HAND {
+            *count += 1;
+            return false;
+        }
+        *held = Held::Wanted;
+    }
+    tables::all(|tables| tables.drop_page(va));
+    true
 }
 
 /// Has the first word of each loop around one of the words `borrow` lead to a stub of the whole loop, in the region at
@@ -220,7 +268,8 @@ pub(crate) fn forget(frame: u64) -> bool {
                 .for_each(|((_, va, _, _), _)| tables.drop_page(*va))
         });
     }
-    gone.iter().any(|(_, copy)| copy.has_loop)
+    let has_loop = |held: &Held| matches!(held, Held::Copy { has_loop: true, .. });
+    gone.iter().any(|(_, held)| has_loop(held))
 }
 
 /// Forgets all copies. A vCPU may still be in a loop of one.

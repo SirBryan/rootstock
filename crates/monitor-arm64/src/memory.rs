@@ -50,6 +50,22 @@ pub(crate) fn word(at: u64) -> Option<u32> {
     Some(unsafe { way::load(from, 4) } as u32)
 }
 
+/// Whether every word of the system's memory in the page at `at`, a multiple of its size, is as `is` says.
+#[inline]
+pub(crate) fn all_words(at: u64, is: impl Fn(u32) -> bool) -> bool {
+    /// This far ahead a line is asked for.
+    const AHEAD: usize = 512;
+    let Some(from) = ram(at) else { return false };
+    (0..PAGE as usize).step_by(64).all(|line| {
+        way::prefetch(from.wrapping_add(line + AHEAD));
+        (line..line + 64).step_by(8).all(|n| {
+            // SAFETY: that memory is mapped for good, and the page is all of it.
+            let two = unsafe { way::load(from.wrapping_add(n), 8) };
+            is(two as u32) & is((two >> 32) as u32)
+        })
+    })
+}
+
 /// The page of the system's memory at `at`, a multiple of its size.
 pub(crate) fn page(at: u64) -> Option<Box<Words>> {
     let from = ram(at)?.cast::<u64>();

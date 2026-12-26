@@ -109,6 +109,39 @@ fn goes(word: u32) -> Option<isize> {
     }
 }
 
+/// Whether this word can be run where it is: the CPU does it as the guest's would, or traps by itself, so that whoever
+/// runs it learns of it. The CPU's EL1 has to keep EL0 from CTR_EL0 and DAIF.
+///
+/// A hot path as [`vet_page`] is.
+#[inline]
+#[must_use]
+pub fn can_stay(word: u32, guest: &Guest) -> bool {
+    !may_pass(word) || !passes(word, guest) || matches!(vet(word, guest), Fate::Same)
+}
+
+/// Whether the word is one of the few kinds that [`passes`] can be true of: system instructions, and the loads and
+/// stores between LDUR and those with write-back, LDTR among them.
+#[inline]
+pub(crate) fn may_pass(word: u32) -> bool {
+    word >> 24 == 0xd5 || word & 0x3b20_0c00 == 0x3800_0800
+}
+
+/// Whether the CPU would do this word of the guest's without a trap, and maybe otherwise.
+pub(crate) fn passes(word: u32, guest: &Guest) -> bool {
+    let as_program = |inst: Inst| inst.access().is_some_and(|access| access.user);
+    match decode(word) {
+        Inst::Mrs {
+            reg: SysReg::DAIF | SysReg::CTR_EL0,
+            ..
+        }
+        | Inst::Msr {
+            reg: SysReg::DAIF, ..
+        } => false,
+        // As EL0 the CPU does LDTR with the rights of what runs.
+        inst => silent(word) || guest.kernel.is_some() && as_program(inst),
+    }
+}
+
 /// The most words that [`vet_page`] takes: those of 4 KiB.
 pub const PAGE_WORDS: usize = 1024;
 

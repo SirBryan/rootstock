@@ -39,8 +39,8 @@ pub fn loop_around(words: &[u32], at: usize, guest: &Guest) -> Option<Loop> {
     let mut found = [const { 0..0 }; MOST];
     let mut count = 0;
     for (last, &word) in words.iter().enumerate().skip(at).take(MOST) {
-        if let Flow::To(by) = flow(word)
-            && let Some(first) = last.checked_add_signed(by)
+        if let Some(by) = back(word)
+            && let Some(first) = last.checked_sub(by)
             && first <= at
             && last - first < MOST
         {
@@ -87,9 +87,28 @@ fn flow(word: u32) -> Flow {
     }
 }
 
+/// How many words a branch goes back, if it does. The same as [`flow`] says, but quick: a page has many words that
+/// borrow, and each is asked about all behind it.
+pub(crate) fn back(word: u32) -> Option<usize> {
+    let (bits, from) = match word >> 24 {
+        // B
+        0x14..=0x17 => (26, 0),
+        // B.cond, CBZ, CBNZ
+        0x54 | 0x34 | 0x35 | 0xb4 | 0xb5 => (19, 5),
+        // TBZ, TBNZ
+        0x36 | 0x37 | 0xb6 | 0xb7 => (14, 5),
+        _ => return None,
+    };
+    let by = ((word >> from) << (32 - bits)) as i32 >> (32 - bits);
+    (by <= 0).then_some(by.unsigned_abs() as usize)
+}
+
 /// The stub for the loop at `range` of the page.
 fn whole(page: &[u32], range: Range<usize>, guest: &Guest) -> Option<Stub<LOOP_WORDS>> {
     let words = page.get(range.clone())?;
+    if words.iter().any(|&word| matches!(flow(word), Flow::Bound)) {
+        return None;
+    }
     let mut taken = Mask::default();
     for &word in words {
         let inst = decode(word);

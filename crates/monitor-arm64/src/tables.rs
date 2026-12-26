@@ -61,6 +61,8 @@ const READ_ONLY: u64 = 1 << 7;
 /// Normal memory, shared by all CPUs, accessed, of one address space, never run by EL1.
 const MEMORY: u64 = 3 << 8 | 1 << 10 | 1 << 11 | 1 << 53;
 const NEVER_RUNS: u64 = 1 << 54;
+/// A bit that the CPU leaves to us: the system's own page, which can be run.
+const ITSELF: u64 = 1 << 55;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 const BLOCK_BITS: u32 = 21;
@@ -209,6 +211,8 @@ pub(crate) enum Mapped {
     Nothing,
     /// The memory itself.
     Memory,
+    /// The memory itself, to be run as well.
+    Code,
     /// A copy of its code.
     Copy,
 }
@@ -356,10 +360,11 @@ impl Tables {
 
     pub(crate) fn mapped(&self, va: u64) -> Mapped {
         let (entry, _) = self.find(va);
-        match (entry & VALID != 0, entry & NEVER_RUNS != 0) {
-            (false, _) => Mapped::Nothing,
-            (true, true) => Mapped::Memory,
-            (true, false) => Mapped::Copy,
+        match entry {
+            _ if entry & VALID == 0 => Mapped::Nothing,
+            _ if entry & NEVER_RUNS != 0 => Mapped::Memory,
+            _ if entry & ITSELF != 0 => Mapped::Code,
+            _ => Mapped::Copy,
         }
     }
 
@@ -437,7 +442,8 @@ impl Tables {
         for page in (first..).step_by(PAGE as usize).take(1 << (bits - 12)) {
             let place = table.entry(page >> 12);
             let before = place.load(Relaxed);
-            if before & VALID != 0 && before & NEVER_RUNS == 0 {
+            let is_wanted = page == va & !(PAGE - 1);
+            if before & VALID != 0 && before & NEVER_RUNS == 0 && !is_wanted {
                 continue;
             }
             let mut new = leaf.at(page) | flags | TABLE;
@@ -450,6 +456,21 @@ impl Tables {
             }
             place.store(new, Relaxed);
         }
+        way::store_is_seen();
+    }
+
+    /// Maps the page of `va` itself, whose mapping is `leaf`, to be run. `loads`: this level may load from it as well.
+    pub(crate) fn map_code(&mut self, va: u64, leaf: &Leaf, user: bool, loads: bool) {
+        self.note(leaf);
+        let page = leaf.at(va & !(PAGE - 1));
+        let writes =
+            loads && leaf.allows.write && (!user || leaf.allows.user) && !regions::is_watched(page);
+        let rights = if loads { USER } else { 0 } | if writes { 0 } else { READ_ONLY };
+        let place = self.table(va, 1).entry(va >> 12);
+        if place.swap(0, Relaxed) & VALID != 0 {
+            way::forget(va);
+        }
+        place.store(page | VALID | TABLE | MEMORY | ITSELF | rights, Relaxed);
         way::store_is_seen();
     }
 
