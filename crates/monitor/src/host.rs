@@ -820,10 +820,13 @@ impl Host for Monitor {
         self.raise(vcpu, trap)
     }
 
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault {
         let at = self.regime.untag(va, false);
+        let done = || a64::decode(word).access();
         let access = if write { Access::Write } else { Access::Read };
-        let user = self.as_user(vcpu);
+        // As a program's access, or as one of EL1's such as LDTR.
+        let el0 = El::of(vcpu.private.ctx) == El::El0;
+        let user = el0 || done().is_some_and(|access| access.user);
         let pan = pan(&self.regime, vcpu);
         let filled = self
             .shadow
@@ -837,7 +840,7 @@ impl Host for Monitor {
                 AfterFault::ByHand
             }
             Err(Failed::Arm(fault)) => {
-                let done = self.instruction(vcpu).and_then(|inst| inst.access());
+                let done = done();
                 if done.is_some_and(|access| access.bytes == 0) {
                     // A DC, which asks for less than a load and has a syndrome of its own.
                     return match self.maintained(vcpu, va) {

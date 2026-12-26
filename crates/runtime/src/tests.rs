@@ -88,6 +88,11 @@ const PROGRAM: [u32; 28] = [
     word(SVC, 2, 0),
 ];
 
+/// The word of the program at an ARM address.
+fn at(pc: u64) -> u32 {
+    PROGRAM[(pc - PAGE) as usize / 4]
+}
+
 fn memory(va: u64) -> u64 {
     va * 3
 }
@@ -709,13 +714,13 @@ impl Host for Machine<'_> {
             Exception::Svc(2) => Next::Leave,
             Exception::Unaligned(Access { va, write }) => {
                 assert_eq!(self.faults % 2, 1, "the CPU told the address");
-                match self.data_fault(vcpu, va, write) {
+                match self.data_fault(vcpu, at(vcpu.cpu.pc), va, write) {
                     AfterFault::Next(next) => next,
                     AfterFault::ByHand => panic!("no device has asked for alignment"),
                 }
             }
             Exception::Undefined(word) => {
-                assert_eq!(word, PROGRAM[(vcpu.cpu.pc - PAGE) as usize / 4]);
+                assert_eq!(word, at(vcpu.cpu.pc));
                 assert_eq!(word >> 24, LOAD);
                 Next::Leave
             }
@@ -723,8 +728,9 @@ impl Host for Machine<'_> {
         }
     }
 
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault {
         self.check(vcpu);
+        assert_eq!(word, at(vcpu.cpu.pc), "the one at `pc`");
         assert_eq!((va, write), (vcpu.cpu.x[0], false));
         if self.device && !core::mem::take(&mut self.failed) {
             self.by_hand += 1;

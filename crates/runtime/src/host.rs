@@ -269,13 +269,13 @@ pub trait Host: Memory {
     /// [`Exception::Unaligned`] it tries again.
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next;
 
-    /// A load or store that the CPU, [`Memory::read`] or [`Memory::write`] refused; `va` is the first address
-    /// that failed, and may be one that is not canonical. After [`Next::Resume`] and
-    /// [`AfterFault::ByHand`] the vCPU goes on in its unit, so neither is an answer after a
-    /// [`cache::Cache::quiet`].
+    /// An access of the instruction `word`, the one at `pc`, that the CPU, [`Memory::read`] or [`Memory::write`]
+    /// refused; `va` is the first address that failed, and may be one that is not canonical. After
+    /// [`Next::Resume`] and [`AfterFault::ByHand`] the vCPU goes on in its unit, so neither is an answer after
+    /// a [`cache::Cache::quiet`].
     ///
     /// Of an instruction that is done by hand already, both mean the same: again by hand.
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault;
+    fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault;
 
     /// `None`: undefined here.
     fn sys_read(&mut self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64>;

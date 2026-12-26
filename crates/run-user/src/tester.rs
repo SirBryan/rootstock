@@ -505,7 +505,7 @@ impl Host for Case<'_, '_> {
         self.end(outcome)
     }
 
-    fn data_fault(&mut self, vcpu: &mut Vcpu, tagged: u64, write: bool) -> AfterFault {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, _: u32, tagged: u64, write: bool) -> AfterFault {
         let va = untagged(tagged);
         if self.by_hand.is_some() && WINDOW.contains(&va) {
             return AfterFault::ByHand;

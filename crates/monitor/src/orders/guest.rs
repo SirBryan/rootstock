@@ -561,7 +561,7 @@ impl Host for Own<'_> {
         }
     }
 
-    fn data_fault(&mut self, _: &mut Vcpu, _: u64, _: bool) -> AfterFault {
+    fn data_fault(&mut self, _: &mut Vcpu, _: u32, _: u64, _: bool) -> AfterFault {
         unreachable!("no unit has an access")
     }
 

@@ -138,7 +138,7 @@ impl Host for Vm<'_> {
         Next::Leave
     }
 
-    fn data_fault(&mut self, _: &mut Vcpu, _: u64, _: bool) -> AfterFault {
+    fn data_fault(&mut self, _: &mut Vcpu, _: u32, _: u64, _: bool) -> AfterFault {
         Next::Leave.into()
     }
 

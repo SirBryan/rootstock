@@ -283,7 +283,7 @@ impl<O: Os> Host for Running<'_, O> {
     }
 
     /// The pages have the guest's own rights, so what the CPU refuses, arm64 Linux refuses too.
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, _: bool) -> AfterFault {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, _: u32, va: u64, _: bool) -> AfterFault {
         self.signal(vcpu, SIGSEGV, Some(va)).into()
     }
 

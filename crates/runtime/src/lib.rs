@@ -545,19 +545,21 @@ impl<'a> Runtime<'a> {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
-                    let reach = origin
-                        .instruction
-                        .and_then(|word| translator.reach(vcpu, word));
+                    // What has none is arithmetic or a branch, which reach no memory of the guest's.
+                    let Some(word) = origin.instruction else {
+                        return Way::Stop(Stopped::Lost(rip));
+                    };
+                    let reach = translator.reach(vcpu, word);
                     let mut tag = false;
                     let answer = if let Some(access) = access {
                         let Access { va, write } = as_arm_has_it(access, reach);
-                        host.data_fault(vcpu, va, write)
+                        host.data_fault(vcpu, word, va, write)
                     } else {
                         let Some(reach) = reach else {
                             return Way::Stop(Stopped::Lost(rip));
                         };
                         tag = is_tagged(vcpu, reach);
-                        without_address(vcpu, host, reach)
+                        without_address(vcpu, host, word, reach)
                     };
                     match answer {
                         AfterFault::Next(Next::Resume) => {
@@ -569,14 +571,9 @@ impl<'a> Runtime<'a> {
                             None
                         }
                         AfterFault::Next(next) => onwards(next),
-                        AfterFault::ByHand => {
-                            let Some(word) = origin.instruction else {
-                                return Way::Stop(Stopped::Lost(rip));
-                            };
-                            by_hand(vcpu, host, translator, 0, word)
-                                .or_else(|| self.met(tag, &origin))
-                                .or_else(|| self.past(vcpu, &origin))
-                        }
+                        AfterFault::ByHand => by_hand(vcpu, host, translator, 0, word)
+                            .or_else(|| self.met(tag, &origin))
+                            .or_else(|| self.past(vcpu, &origin)),
                     }
                 }
                 Left::Float => {
@@ -837,7 +834,7 @@ fn by_hand(
     loop {
         let answer = match translator.access(number, vcpu, word, host) {
             Ok(()) => return None,
-            Err(Undone::Fault(Access { va, write })) => host.data_fault(vcpu, va, write),
+            Err(Undone::Fault(Access { va, write })) => host.data_fault(vcpu, word, va, write),
             Err(Undone::Unaligned(access)) => {
                 host.exception(vcpu, Exception::Unaligned(access)).into()
             }
@@ -894,7 +891,7 @@ fn is_here_for_tag(vcpu: &Vcpu, reach: Reach) -> bool {
 }
 
 /// What a fault was for that the CPU told no address of.
-fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, reach: Reach) -> AfterFault {
+fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, word: u32, reach: Reach) -> AfterFault {
     let Reach {
         va, read, write, ..
     } = reach;
@@ -902,7 +899,7 @@ fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, reach: Reach) -> After
         // x86 looks at all addresses of an access before the tables. ARM goes by the first that fails,
         // and that may be one before the end of the low half.
         let before = end != va && host.read(vcpu, va, &mut [0]).is_err();
-        match host.data_fault(vcpu, if before { va } else { end }, write) {
+        match host.data_fault(vcpu, word, if before { va } else { end }, write) {
             // It would work, but not for the CPU: the address has a tag.
             AfterFault::Next(Next::Resume) => AfterFault::ByHand,
             answer => answer,
