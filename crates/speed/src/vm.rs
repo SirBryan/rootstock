@@ -380,6 +380,33 @@ fn names_in(lines: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// The lines of the sum of the most time in a monitor's log. The monitor also writes one every ten seconds, which has
+/// less of the program, and one when the machine is switched off, of what came behind it.
+fn longest_sum(log: &str) -> Vec<&str> {
+    let mut longest = (0, Vec::new());
+    let mut lines = log
+        .lines()
+        .filter(|line| line.contains("counts: "))
+        .peekable();
+    while let Some(first) = lines.next() {
+        let milliseconds = |line: &str| {
+            let (before, _) = line.split_once(" ms on all vCPUs together")?;
+            before.rsplit(' ').next()?.parse::<u64>().ok()
+        };
+        let Some(time) = milliseconds(first) else {
+            continue;
+        };
+        let mut sum = Vec::new();
+        while let Some(line) = lines.next_if(|line| milliseconds(line).is_none()) {
+            sum.push(line);
+        }
+        if time >= longest.0 {
+            longest = (time, sum);
+        }
+    }
+    longest.1
+}
+
 /// Says where the time of whole programs goes, from the start of each to its end.
 pub(crate) fn account_whole(file: &str, lines: &str, data: &str) -> Result<(), String> {
     /// Of a program's lines, those with the most time.
@@ -393,10 +420,8 @@ pub(crate) fn account_whole(file: &str, lines: &str, data: &str) -> Result<(), S
             (took.passed / 1e6).round(),
             load()
         );
-        // Before the last sum are those of every ten seconds.
-        let sum = outcome.log.rsplit("ms on all vCPUs together").next();
-        let sum = sum.unwrap_or_default().lines();
-        let counts = sum.filter(|line| line.contains("counts: ") && line.contains("times"));
+        let counts = longest_sum(&outcome.log).into_iter();
+        let counts = counts.filter(|line| line.contains("times"));
         counts.take(MOST).for_each(|line| println!("{line}"));
     }
     Ok(())
@@ -709,7 +734,23 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Archive;
+    use super::{Archive, longest_sum};
+
+    #[test]
+    fn a_programs_sum_is_the_one_of_the_most_time() {
+        let log = "counts: 9000 ms on all vCPUs together, 60 MiB of heap left
+counts:  80 % half of it
+another line
+counts: 11000 ms on all vCPUs together, 60 MiB of heap left
+counts:  90 % the program
+counts:  10 % and the rest
+counts: 16 ms on all vCPUs together, 60 MiB of heap left
+counts:  43 % switching off
+";
+        let sum = ["counts:  90 % the program", "counts:  10 % and the rest"];
+        assert_eq!(longest_sum(log), sum);
+        assert!(longest_sum("nothing").is_empty());
+    }
 
     #[test]
     fn an_archive_has_every_file_at_a_multiple_of_4() {
