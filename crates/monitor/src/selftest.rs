@@ -92,7 +92,8 @@ fn machinery(number: u32) -> ! {
 /// return stack would lie in. Gives its start.
 fn return_stack(number: u32) -> u64 {
     let slot = start::image() >> 39 << 39;
-    let at = slot + (400 << 30) + u64::from(number) * 0x10000;
+    // Behind all that `layout` puts there, wherever it begins.
+    let at = slot + (504 << 30) + u64::from(number) * 0x10000;
     let Some(frame) = heap::zeroed(0) else {
         log::crash(format_args!("no memory"))
     };
