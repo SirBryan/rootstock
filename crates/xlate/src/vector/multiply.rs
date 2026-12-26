@@ -292,20 +292,7 @@ impl Emitter<'_> {
         let to = self.vector_target(d, lanes, t0);
         let q = lanes == Lanes::Full;
         let (a, b) = (self.vector_operand(n), self.factor(by));
-        if self.avx512() && matches!(op, V3Op::Usdot | V3Op::Sudot) {
-            // Its first factor is unsigned, its second signed.
-            let (unsigned, signed) = if op == V3Op::Usdot { (a, b) } else { (b, a) };
-            let unsigned = match unsigned {
-                Vm::Reg(unsigned) => unsigned,
-                unsigned => {
-                    self.vector1(VMOVDQA, t1, unsigned);
-                    t1
-                }
-            };
-            let sum = self.vector_read(d, t0);
-            // The sum is a source too, and `to` may be another one.
-            self.asm.vector_copy(t0, sum);
-            self.asm.vector(VPDPBUSD, t0, unsigned, signed);
+        if self.avx512() && self.dot_at_once(op, [d, n], by) {
             return self.vector_finish(d, lanes, Size::S, t0);
         }
         let extend = |signed: bool| -> Vop {
@@ -322,6 +309,53 @@ impl Emitter<'_> {
         let sum = self.vector_operand(d);
         self.asm.vector(VPADDD, to, t0, sum);
         self.vector_finish(d, lanes, Size::S, to);
+    }
+
+    /// `VPDPBUSD` adds the products of an unsigned factor and a signed one, in the first scratch register.
+    /// Where both are signed or both are not, one is off by 128 to be the other, and the same number of
+    /// times the other factor makes up for it. False: a factor is in memory where it can't be.
+    fn dot_at_once(&mut self, op: V3Op, [d, n]: [V; 2], by: By) -> bool {
+        let [t0, t1, t2] = self.vector_scratch();
+        let (a, b) = (self.vector_operand(n), self.factor(by));
+        let bytes = |value| splat(Size::B, value);
+        match op {
+            V3Op::Usdot | V3Op::Sudot => {
+                let (unsigned, signed) = if op == V3Op::Usdot { (a, b) } else { (b, a) };
+                let unsigned = match unsigned {
+                    Vm::Reg(unsigned) => unsigned,
+                    unsigned => {
+                        self.vector1(VMOVDQA, t1, unsigned);
+                        t1
+                    }
+                };
+                self.vector_set(t0, 0);
+                self.asm.vector(VPDPBUSD, t0, unsigned, signed);
+            }
+            V3Op::Udot => {
+                let ((Vm::Reg(a), b) | (b, Vm::Reg(a))) = (a, b) else {
+                    return false;
+                };
+                self.vector_flip(t1, b, bytes(0x80));
+                self.vector_set(t0, 0);
+                self.asm.vector(VPDPBUSD, t0, a, t1);
+                let half = self.asm.constant(bytes(0x40));
+                self.asm.vector(VPDPBUSD, t0, a, half);
+                self.asm.vector(VPDPBUSD, t0, a, half);
+            }
+            _ => {
+                // The lane is overwritten below.
+                self.vector_flip(t1, b, bytes(0x80));
+                self.vector_set(t0, 0);
+                self.asm.vector(VPDPBUSD, t0, t1, a);
+                self.vector_set(t2, bytes(0x80));
+                self.vector_set(t1, 0);
+                self.asm.vector(VPDPBUSD, t1, t2, a);
+                self.asm.vector(VPSUBD, t0, t0, t1);
+            }
+        }
+        let sum = self.vector_operand(d);
+        self.asm.vector(VPADDD, t0, t0, sum);
+        true
     }
 
     /// Two rows of eight bytes times two columns.
