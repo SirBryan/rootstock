@@ -9,8 +9,8 @@ use core::arch::asm;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use crate::cpu::{Frame, hook, step_over};
-use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, Tables, climb, fresh, reach, use_low};
+use crate::cpu::{DONE, Frame, SVC, enter, hook, step_over, user};
+use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, Tables, USER, climb, fresh, reach, use_low};
 use crate::programs::{EFFORT, each_took, now};
 use crate::psci::cpu_off;
 
@@ -20,8 +20,13 @@ const LOW: u64 = 0x10_0000_0000;
 /// Behind the memory, where the high half has nothing.
 const FREE: u64 = HIGH + 0x10_0000_0000;
 const PAGE: u64 = 1 << 14;
+/// The same pages again, but global, and the first again for EL0.
+const GLOBAL: u64 = LOW + 4 * PAGE;
+const USERS: u64 = LOW + 8 * PAGE;
 /// How the two pages lie in memory: the code is not at its page's start, so that its lines are not either.
 const AT: u64 = 0x1040;
+/// EL0's code in the same page.
+const USERS_AT: u64 = 0x2000;
 
 const RET: u32 = 0xd65f_03c0;
 /// `mov w0, #n`.
@@ -64,6 +69,8 @@ const END: u64 = 3;
 /// The code, and the two sets of tables for the low half, which have other pages for it.
 static CODE: Line = Line::new();
 static ROOTS: [Line; 2] = [const { Line::new() }; 2];
+/// What goes on from tables to tables: a place in the list of `main`.
+static KIND: Line = Line::new();
 /// The last change that began, the last that was announced, and the number that it gives.
 static BEGUN: Line = Line::new();
 static ANNOUNCED: Line = Line::new();
@@ -120,6 +127,17 @@ extern "C" fn main() {
         number(frame, n);
         put(frame, AT + 4, branch((PAGE + AT) as i64 - (AT + 4) as i64));
         put(frame, back + 4, RET);
+        let users = [
+            0x9400_0003, // bl 3
+            first(n),
+            0xd401_ffe1, // svc #0xfff
+            0xd400_0021, // svc #1
+            RET,
+        ];
+        for (at, word) in (USERS_AT..).step_by(4).zip(users) {
+            put(frame, at, word);
+        }
+        maintain!("dc cvau", reach::<u8>(frame + USERS_AT) as u64);
         announce(frame);
     }
     put(still, AT, branch(back as i64 - (PAGE + AT) as i64));
@@ -128,6 +146,9 @@ extern "C" fn main() {
         root.set(low.root);
         low.map(LOW, 3, frame, MEMORY | NOT_GLOBAL);
         low.map(LOW + PAGE, 3, still, MEMORY | NOT_GLOBAL);
+        low.map(GLOBAL, 3, frame, MEMORY);
+        low.map(GLOBAL + PAGE, 3, still, MEMORY);
+        low.map(USERS, 3, frame, MEMORY | NOT_GLOBAL | USER);
     }
     high.map(FREE + PAGE, 3, still, MEMORY);
     for cpu in 1..CPUS as u64 {
@@ -172,12 +193,20 @@ extern "C" fn main() {
             announce(frame);
         }
     }
-    // Each vCPU goes from one set of tables to the other and back, both with the same ASID.
+    // Each vCPU goes from one set of tables to the other and back.
     lows[0].map(LOW, 3, frames[0], MEMORY | NOT_GLOBAL);
     maintain!("tlbi vmalle1is");
-    begin(SWITCH, LOW + AT);
-    switch(0);
-    end(&format_args!("other tables with the same ASID"));
+    for (kind, name) in (0..).zip([
+        "other tables with the same ASID",
+        "other tables with another ASID",
+        "other tables, global pages",
+        "a return into other tables",
+    ]) {
+        KIND.set(kind);
+        begin(SWITCH, 0);
+        switch(0, kind);
+        end(&format_args!("{name}"));
+    }
     next(END);
 }
 
@@ -245,23 +274,55 @@ fn count(cpu: usize, got: Option<[u64; 2]>, number: u64) {
     CALLS[cpu].add();
 }
 
-/// Goes from tables to tables, as at each switch between programs, and drops what the TLB has of the two
-/// pages, on this vCPU alone.
-fn switch(cpu: usize) {
-    // Two pages of 16 KiB from here on.
-    let range = LOW >> 14 | 2 << 46;
+/// Goes from tables to tables again and again, as at each switch between programs. What must be forgotten
+/// then, this vCPU's TLB forgets, and no other's.
+fn switch(cpu: usize, kind: u64) {
     for n in 0..rounds() {
-        let tables = n as usize % 2;
-        set!("ttbr0_el1", ROOTS[tables].get());
-        match n % 3 {
-            0 => maintain!(".arch_extension tlb-rmi\ntlbi rvaae1", range),
-            1 => maintain!("tlbi aside1", 0),
-            _ => maintain!("tlbi vmalle1"),
+        let to = n as usize % 2;
+        let number = 1 + to as u64;
+        match kind {
+            0 => {
+                enter_tables(to, 0);
+                match n % 3 {
+                    0 => forget_range(LOW),
+                    1 => maintain!("tlbi aside1", 0),
+                    _ => maintain!("tlbi vmalle1"),
+                }
+                count(cpu, call(LOW + AT), number);
+            }
+            1 => {
+                enter_tables(to, 1 + to as u64);
+                count(cpu, call(LOW + AT), number);
+            }
+            // As with pages that all programs share, but for some that share others.
+            2 => {
+                enter_tables(to, 1 + to as u64);
+                forget_range(GLOBAL);
+                count(cpu, call(GLOBAL + AT), number);
+            }
+            // EL0 calls a function in one program, and comes back from it in the other.
+            _ => {
+                enter_tables(1 - to, 2 - to as u64);
+                let mut frame = user(USERS + USERS_AT, 0, 0);
+                enter(&mut frame);
+                enter_tables(to, 1 + to as u64);
+                enter(&mut frame);
+                let ended = frame.class() == SVC && frame.esr & 0xffff == DONE;
+                count(cpu, ended.then_some([frame.x[0]; 2]), number);
+            }
         }
-        count(cpu, call(CODE.get()), 1 + tables as u64);
     }
-    set!("ttbr0_el1", ROOTS[0].get());
+    enter_tables(0, 0);
     maintain!("tlbi vmalle1");
+}
+
+fn enter_tables(which: usize, asid: u64) {
+    set!("ttbr0_el1", ROOTS[which].get() | asid << 48);
+}
+
+/// Drops the two pages of 16 KiB from an address on, of all ASIDs and the global ones, on this vCPU.
+fn forget_range(at: u64) {
+    maintain!(".arch_extension tlb-rmi\ntlbi rvaae1", at >> 14 | 2 << 46);
 }
 
 /// Notes the fault in `x9`, and comes back from the call.
@@ -292,7 +353,7 @@ pub(crate) fn other(cpu: usize) -> ! {
                     }
                 }
             }
-            SWITCH => switch(cpu),
+            SWITCH => switch(cpu, KIND.get()),
             END => cpu_off(),
             _ => continue,
         }

@@ -1,10 +1,16 @@
 another page in the high half: 0 calls gave another number, 0 faulted
-# 1328 ns each time
+# 1662 ns each time
 other code in the high half: 0 calls gave another number, 0 faulted
-# 582 ns each time
+# 904 ns each time
 another page in the low half: 0 calls gave another number, 0 faulted
-# 772 ns each time
+# 983 ns each time
 other code in the low half: 0 calls gave another number, 0 faulted
-# 582 ns each time
+# 482 ns each time
 other tables with the same ASID: 0 calls gave another number, 0 faulted
-# 816 ns each time
+# 745 ns each time
+other tables with another ASID: 0 calls gave another number, 0 faulted
+# 26 ns each time
+other tables, global pages: 0 calls gave another number, 0 faulted
+# 667 ns each time
+a return into other tables: 0 calls gave another number, 0 faulted
+# 112 ns each time
