@@ -1,0 +1,675 @@
+//! What the cache costs with as much code in it as a start of macOS translates: `cargo bench -p cache
+//! --profile dist`, some ten seconds.
+//!
+//! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
+//! shared region, both global, and a third in 100 programs' spaces, which use the same addresses.
+//! Each operation is timed in short rounds, by 1, 4 and 8 threads at once that do nothing else. What
+//! is printed is the time one thread waits for one operation: in the fastest round, and in the
+//! median one. The fastest is the one to compare, as a busy machine takes the CPU away in others.
+//! The units, pages and addresses asked for are spread evenly, so nearly all of them are cold.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use cache::{Addresses, Area, Cache, ExitId, Found, Key, Level, Moment, PAGE, PlaceError, Table};
+use unit::{
+    Ctx, EntryPoint, Exit, FlagsAt, HostFlags, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit,
+};
+
+const PAGES: usize = 10_000;
+const KERNEL_PAGES: usize = 3_500;
+const GLOBAL_PAGES: usize = 7_000;
+const SPACE_PAGES: usize = 30;
+const SPACES: usize = (PAGES - GLOBAL_PAGES) / SPACE_PAGES;
+const UNITS_IN_PAGE: usize = 50;
+const UNITS: usize = PAGES * UNITS_IN_PAGE;
+/// Placed by one thread before the rounds that time `place` add the rest.
+const FILL: usize = UNITS - PLACE_ROUNDS * PLACE_OPS * (1 + 4 + 8);
+const PLACE_ROUNDS: usize = 25;
+const PLACE_OPS: usize = 400;
+const WORDS: usize = 40;
+const CODE: usize = 240;
+/// A page's words. The cache does not look into them.
+static COPY: [u32; 4096] = [0; 4096];
+const EXIT_STUB: usize = 10;
+const THREADS: [usize; 3] = [1, 4, 8];
+/// The same, where one more thread does something else.
+const BESIDE: [usize; 3] = [1, 3, 7];
+/// One more than the threads: it stays in translated code when it is told to.
+const VCPUS: usize = 9;
+const TABLE_ENTRIES: u32 = 4096;
+
+/// Counts what is allocated while it is told to.
+struct Counting;
+
+static COUNT: AtomicBool = AtomicBool::new(false);
+static BYTES: AtomicUsize = AtomicUsize::new(0);
+static BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+fn counted(blocks: usize, bytes: usize) {
+    if COUNT.load(Ordering::Relaxed) {
+        BLOCKS.fetch_add(blocks, Ordering::Relaxed);
+        BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: the system's allocator does the work, with what it is given here. A block that grows is
+// copied, as the monitor cannot move pages under it the way an operating system does.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        counted(1, layout.size());
+        // SAFETY: the caller's word.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        counted(1, layout.size());
+        // SAFETY: the caller's word.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        counted(1_usize.wrapping_neg(), layout.size().wrapping_neg());
+        // SAFETY: the caller's word.
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn fail(what: &str) -> ! {
+    eprintln!("cache bench: {what}");
+    std::process::exit(1)
+}
+
+/// Spreads `n` over all of `u64`.
+fn mix(n: usize) -> usize {
+    let n = (n as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let n = (n ^ n >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let n = (n ^ n >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (n ^ n >> 31) as usize
+}
+
+fn key(page: usize) -> Key {
+    let (space, ctx, va) = if page < KERNEL_PAGES {
+        (SpaceId::GLOBAL, Ctx::EL1, 0xffff_fe00_0700_0000)
+    } else if page < GLOBAL_PAGES {
+        (SpaceId::GLOBAL, Ctx(0), 0x1_8000_0000)
+    } else {
+        let space = (page - GLOBAL_PAGES) / SPACE_PAGES;
+        let page = (page - GLOBAL_PAGES) % SPACE_PAGES;
+        return Key {
+            va_page: 0x1_0000_0000 + page as u64 * PAGE,
+            ..key_of(space, frame(space * SPACE_PAGES + page + GLOBAL_PAGES))
+        };
+    };
+    Key {
+        frame: frame(page),
+        va_page: va + page as u64 * PAGE,
+        ctx,
+        space,
+    }
+}
+
+fn key_of(space: usize, frame: u64) -> Key {
+    Key {
+        frame,
+        va_page: 0,
+        ctx: Ctx(0),
+        space: SpaceId(space as u32),
+    }
+}
+
+/// Neighbours in a program are not neighbours in memory.
+fn frame(page: usize) -> u64 {
+    0x8_0000_0000 + (page * 7919 % PAGES) as u64 * PAGE
+}
+
+/// A unit's page and its first word.
+fn position(unit: usize) -> (usize, u32) {
+    let (page, index) = (unit / UNITS_IN_PAGE, unit % UNITS_IN_PAGE);
+    (page, (index * 80) as u32)
+}
+
+fn pc(unit: usize) -> u64 {
+    let (page, word) = position(unit);
+    key(page).va_page + u64::from(word) * 4
+}
+
+/// Units come in no order of their addresses.
+fn nth(n: usize) -> usize {
+    n * 314_159 % UNITS
+}
+
+/// Where a unit's two exits go: to the next unit of its page, and to a function that many call.
+fn targets(unit: usize) -> [usize; 2] {
+    let page = unit / UNITS_IN_PAGE;
+    let next = page * UNITS_IN_PAGE + (unit + 1) % UNITS_IN_PAGE;
+    // One of 1000 by the cube of a random number: a tenth of the calls go to the first of them.
+    let random = (mix(unit) % 1000) as f64 / 1000.0;
+    let popular = (random.powi(3) * 1000.0) as usize * 97;
+    let called = if page < KERNEL_PAGES {
+        popular
+    } else {
+        KERNEL_PAGES * UNITS_IN_PAGE + popular
+    };
+    [next, called]
+}
+
+fn template() -> Unit {
+    let mut code = vec![0x90; CODE];
+    code[CODE - 5] = JMP;
+    code[CODE - 13] = JMP;
+    let flags = [
+        FlagsAt::Saved,
+        FlagsAt::Borrow,
+        FlagsAt::Logic,
+        FlagsAt::SavedAnd(HostFlags(3)),
+    ];
+    let row = |n: usize| Row {
+        host: (n * 6) as u32,
+        word: n as u32,
+        len: 1,
+        flags: flags[mix(n) % 4],
+        map: MapId::PLAN,
+        commit: (n % 5) as u16,
+    };
+    Unit {
+        code,
+        used: core::iter::once(0..WORDS as u32).collect(),
+        entries: vec![EntryPoint { word: 0, host: 0 }],
+        side: (0..WORDS).map(row).collect(),
+        maps: Vec::new(),
+        exits: [CODE - 13, CODE - 5]
+            .map(|host| Exit {
+                host: host as u32,
+                target: 0,
+            })
+            .into(),
+        relocs: vec![
+            Reloc::GuestPc { at: 16, add: 8 },
+            Reloc::Stub {
+                at: 40,
+                id: Stub::Lookup,
+            },
+            Reloc::Known { at: 60, id: 0 },
+        ],
+    }
+}
+
+/// The template as this unit.
+fn become_unit(template: &mut Unit, unit: usize) {
+    let (page, word) = position(unit);
+    let moved = word.wrapping_sub(template.used[0].start);
+    template.used[0] = word..word + WORDS as u32;
+    template.entries[0].word = word;
+    for row in &mut template.side {
+        row.word = row.word.wrapping_add(moved);
+    }
+    for (exit, target) in template.exits.iter_mut().zip(targets(unit)) {
+        exit.target = pc(target).wrapping_sub(key(page).va_page).cast_signed();
+    }
+}
+
+struct At(u64);
+
+impl Addresses for At {
+    fn stub(&self, _: Stub, _: Ctx) -> Option<u64> {
+        Some(self.0)
+    }
+    fn known(&self, _: u32, _: Ctx) -> Option<u64> {
+        Some(self.0)
+    }
+}
+
+/// Areas of these lengths side by side, so that one stub is in reach of all.
+fn areas<const N: usize>(megabytes: [usize; N]) -> (u64, [Area; N]) {
+    #[repr(align(16384))]
+    #[derive(Clone, Copy)]
+    #[expect(dead_code, reason = "it is read by address")]
+    struct Chunk([u8; 16384]);
+    let chunks = megabytes.iter().sum::<usize>() << 20 >> 14;
+    // Not zeros, so that the memory is there before anything is timed.
+    let mut rest = Vec::leak(vec![Chunk([0x90; 16384]); chunks]);
+    let start = rest.as_ptr() as u64;
+    let areas = megabytes.map(|megabytes| {
+        let (these, others) = std::mem::take(&mut rest).split_at_mut(megabytes << 20 >> 14);
+        rest = others;
+        let write = NonNull::from(these).cast::<u8>();
+        // SAFETY: leaked, so it lives for ever, and only the cache writes it.
+        match unsafe { Area::new(write, write.as_ptr() as u64, megabytes << 20) } {
+            Some(area) => area,
+            None => fail("the area is refused"),
+        }
+    });
+    (start, areas)
+}
+
+/// The exit's number, out of its stub behind the unit's code.
+fn exit(found: Found, index: usize) -> ExitId {
+    let stub = found.host + (CODE + index * EXIT_STUB) as u64;
+    // SAFETY: the stub of a placed unit: nobody writes it, and it stays while the unit does.
+    ExitId(unsafe { ((stub + 1) as *const u32).read_unaligned() })
+}
+
+struct Bench {
+    cache: Cache,
+    at: At,
+}
+
+impl Bench {
+    fn place(&self, template: &mut Unit, unit: usize) -> Duration {
+        become_unit(template, unit);
+        let key = key(unit / UNITS_IN_PAGE);
+        let start = Instant::now();
+        loop {
+            match self
+                .cache
+                .place(key, self.cache.now(), &COPY, template, &self.at)
+            {
+                Ok(_) => return start.elapsed(),
+                Err(PlaceError::Overtaken) => {}
+                Err(error) => fail(&format!("unit {unit}: {error:?}")),
+            }
+        }
+    }
+
+    fn found(&self, unit: usize) -> Found {
+        let (page, word) = position(unit);
+        match self.cache.find(&key(page), word) {
+            Some(found) => found,
+            None => fail("a unit is not found"),
+        }
+    }
+
+    fn table(&self, space: usize, ctx: Ctx) -> Table {
+        match self.cache.table(SpaceId(space as u32), ctx) {
+            Some(table) => table,
+            None => fail("no room for a table"),
+        }
+    }
+
+    fn quiet(&self) {
+        (0..VCPUS).for_each(|cpu| self.cache.quiet(cpu));
+    }
+
+    /// Times `run(thread, n)`, `ops` times on each thread in each round, with another `n` each time.
+    /// `before` runs before each round.
+    fn time(
+        &self,
+        name: &str,
+        (threads, rounds, ops): ([usize; 3], usize, usize),
+        before: impl Fn(),
+        run: impl Fn(usize, usize) + Sync,
+    ) {
+        print!("{name:<44}");
+        let mut base = 0;
+        for threads in threads {
+            let mut times: Vec<f64> = (0..rounds)
+                .map(|round| {
+                    before();
+                    let first = base + round * threads * ops;
+                    round_of(threads, |thread| {
+                        for n in 0..ops {
+                            run(thread, first + thread * ops + n);
+                        }
+                    }) / ops as f64
+                })
+                .collect();
+            base += rounds * threads * ops;
+            print_times(&mut times);
+        }
+        println!();
+    }
+}
+
+/// Runs `work` on each of the threads at once, and gives the time one took on average, in ns.
+fn round_of(threads: usize, work: impl Fn(usize) + Sync) -> f64 {
+    let ready = AtomicUsize::new(0);
+    let took = AtomicUsize::new(0);
+    let one = |thread| {
+        ready.fetch_add(1, Ordering::SeqCst);
+        while ready.load(Ordering::SeqCst) < threads {
+            core::hint::spin_loop();
+        }
+        let start = Instant::now();
+        work(thread);
+        took.fetch_add(start.elapsed().as_nanos() as usize, Ordering::Relaxed);
+    };
+    std::thread::scope(|scope| {
+        for thread in 1..threads {
+            let one = &one;
+            scope.spawn(move || one(thread));
+        }
+        one(0);
+    });
+    took.load(Ordering::Relaxed) as f64 / threads as f64
+}
+
+fn print_times(times: &mut [f64]) {
+    times.sort_by(f64::total_cmp);
+    print!(
+        " {:>16}",
+        format!("{:.0} ({:.0})", times[0], times[times.len() / 2])
+    );
+}
+
+fn main() {
+    let (link, [user, kernel, user_tables, kernel_tables]) = areas([128, 80, 16, 16]);
+    let level = |code, tables| Level { code, tables };
+    COUNT.store(true, Ordering::Relaxed);
+    let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
+    let b = Bench {
+        cache: Cache::new(user, kernel, VCPUS, TABLE_ENTRIES),
+        at: At(link),
+    };
+    b.quiet();
+    fill(&b);
+    println!(
+        "{:<44} {:>16} {:>16} {:>16}",
+        "ns, fastest round (median)", "1 thread", "4 threads", "8 threads"
+    );
+    b.time(
+        "place",
+        (THREADS, PLACE_ROUNDS, PLACE_OPS),
+        || {},
+        |_, n| {
+            TEMPLATE.with_borrow_mut(|template| b.place(template, nth(FILL + n)));
+        },
+    );
+    let found: Vec<Found> = (0..UNITS).map(|unit| b.found(unit)).collect();
+    find_and_link(&b, &found);
+    nothing_to_drop(&b);
+    drops(&b);
+}
+
+std::thread_local! {
+    static TEMPLATE: std::cell::RefCell<Unit> = std::cell::RefCell::new(template());
+}
+
+/// Places the first units.
+fn fill(b: &Bench) {
+    let mut template = template();
+    let start = Instant::now();
+    let longest = (0..FILL).map(|n| b.place(&mut template, nth(n))).max();
+    let took = start.elapsed().as_secs_f64();
+    COUNT.store(false, Ordering::Relaxed);
+    println!(
+        "{FILL} units placed in {took:.1} s, the slowest in {:.1} ms\n{} bytes in {:.1} blocks for each, beside its code",
+        longest.unwrap_or_default().as_secs_f64() * 1e3,
+        BYTES.load(Ordering::Relaxed) / FILL,
+        BLOCKS.load(Ordering::Relaxed) as f64 / FILL as f64,
+    );
+}
+
+fn find_and_link(b: &Bench, found: &[Found]) {
+    let random = |n| mix(n) % UNITS;
+    let link = |n: usize| {
+        let (unit, index) = (nth(n / 2), n % 2);
+        if !b
+            .cache
+            .link(exit(found[unit], index), found[targets(unit)[index]])
+        {
+            fail("a link is refused");
+        }
+    };
+    let [rounds, ops] = [25, 400];
+    b.time("link", (THREADS, rounds, ops), || {}, |_, n| link(n));
+    // The drops find every unit linked.
+    (rounds * ops * 13..UNITS * 2).for_each(link);
+
+    b.time(
+        "find, a hit",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            b.found(random(n));
+        },
+    );
+    b.time(
+        "find, a miss",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            let (page, word) = position(random(n));
+            // A page with units, and one without.
+            let absent = Key {
+                frame: 0,
+                ..key(page)
+            };
+            let key = if n.is_multiple_of(2) {
+                key(page)
+            } else {
+                absent
+            };
+            assert!(b.cache.find(&key, word + 1).is_none());
+        },
+    );
+    let tables: Vec<[Table; 2]> = (0..SPACES)
+        .map(|space| [Ctx(0), Ctx::EL1].map(|ctx| b.table(space, ctx)))
+        .collect();
+    b.time(
+        "enter",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            let unit = random(n);
+            let page = unit / UNITS_IN_PAGE;
+            let space = page
+                .checked_sub(GLOBAL_PAGES)
+                .map_or(n % SPACES, |page| page / SPACE_PAGES);
+            let table = tables[space][usize::from(page < KERNEL_PAGES)];
+            assert!(b.cache.enter(table, found[unit]));
+        },
+    );
+    b.time(
+        "table, a known space",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            b.table(mix(n) % SPACES, Ctx(0));
+        },
+    );
+    b.time(
+        "origin",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            let host = found[random(n)].host + (n % CODE) as u64;
+            assert!(b.cache.origin(host).is_some());
+        },
+    );
+    b.time(
+        "quiet",
+        (THREADS, 40, 1000),
+        || {},
+        |thread, _| b.cache.quiet(thread),
+    );
+}
+
+/// The TLBI of a data page: in one space, or the kernel's in all.
+fn drop_data_page(b: &Bench, n: usize) -> Moment {
+    let page = (mix(n) % (1 << 20)) as u64 * PAGE;
+    let (space, va) = if n.is_multiple_of(2) {
+        (Some(SpaceId((n / 2 % SPACES) as u32)), 0x2_0000_0000 + page)
+    } else {
+        (None, 0xffff_fe10_0000_0000 + page)
+    };
+    b.cache.drop_mapping(space, va..=va + PAGE - 1)
+}
+
+fn nothing_to_drop(b: &Bench) {
+    let run = |_, n| {
+        drop_data_page(b, n);
+    };
+    b.time(
+        "drop_mapping, nothing there",
+        (THREADS, 40, 1000),
+        || {},
+        run,
+    );
+    // vCPUs do other things between two TLBIs. What the drop costs then is the difference.
+    let work = |n| {
+        core::hint::black_box((0..400).fold(n, |n, _| mix(n)));
+    };
+    b.time(
+        "400 rounds of other work",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| work(n),
+    );
+    b.time(
+        "drop_mapping, nothing there, after such work",
+        (THREADS, 40, 1000),
+        || {},
+        |thread, n| {
+            work(n);
+            run(thread, n);
+        },
+    );
+    b.time(
+        "drop_frame, nothing there",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            b.cache
+                .drop_frame(0x20_0000_0000 + (mix(n) % (1 << 20)) as u64 * PAGE);
+        },
+    );
+
+    // The last space's pages are translated over and over.
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut template = template();
+            for page in (PAGES - SPACE_PAGES..PAGES).cycle() {
+                b.cache.drop_frame(key(page).frame);
+                b.quiet();
+                for unit in 0..UNITS_IN_PAGE {
+                    b.place(&mut template, page * UNITS_IN_PAGE + unit);
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+        });
+        b.time(
+            "the same mapping, beside one that translates",
+            (BESIDE, 40, 1000),
+            || {},
+            run,
+        );
+        stop.store(true, Ordering::Relaxed);
+    });
+
+    b.quiet();
+    for space in SPACES - 8..SPACES - 1 {
+        b.cache
+            .drop_mapping(Some(SpaceId(space as u32)), 0x1_0000_0000..=0x1_7fff_ffff);
+    }
+    // vCPU 8 is not quiet.
+    let name = "the same, 10,500 units just thrown away";
+    b.time(
+        name,
+        (THREADS, 20, 50),
+        || (0..8).for_each(|cpu| b.cache.quiet(cpu)),
+        run,
+    );
+    b.quiet();
+}
+
+fn drops(b: &Bench) {
+    let quiet = || b.quiet();
+    b.time(
+        "drop_frame, 50 units, global",
+        (THREADS, 10, 4),
+        quiet,
+        |_, n| {
+            b.cache.drop_frame(key(n * 1009 % GLOBAL_PAGES).frame);
+        },
+    );
+    // The spaces before the 60th.
+    b.time(
+        "drop_frame, 50 units, a program's",
+        (THREADS, 10, 4),
+        quiet,
+        |_, n| {
+            b.cache
+                .drop_frame(key(GLOBAL_PAGES + n * 1009 % (60 * SPACE_PAGES)).frame);
+        },
+    );
+
+    let timed = |run: &dyn Fn()| {
+        let start = Instant::now();
+        run();
+        start.elapsed().as_nanos() as f64
+    };
+    let end = |space| {
+        b.cache.drop_space(SpaceId(space));
+    };
+    // What waits to be freed is freed by whoever comes first.
+    let next = || {
+        drop_data_page(b, 0);
+        b.table(0, Ctx(0));
+    };
+    let (mut ends, mut nexts, mut waits) = (Vec::new(), Vec::new(), Vec::new());
+    for space in 60..75 {
+        ends.push(timed(&|| end(space)));
+        b.quiet();
+        nexts.push(timed(&next));
+    }
+    for space in 75..90 {
+        waits.push(longest_wait(b, || end(space)));
+        b.quiet();
+    }
+    print_row("drop_space, 1500 units", &mut ends);
+    print_row("the first call after every vCPU left them", &mut nexts);
+    print_row("the longest wait of another vCPU meanwhile", &mut waits);
+
+    // To make room, as the runtime does it.
+    let mut took = 0.0;
+    let wait = longest_wait(b, || {
+        took = timed(&|| {
+            b.cache.drop_mapping(None, 0..=u64::MAX);
+        });
+    });
+    print_row("drop_mapping, everything", &mut [took]);
+    print_row("the longest wait of another vCPU meanwhile", &mut [wait]);
+    let but_one = || (0..8).for_each(|cpu| b.cache.quiet(cpu));
+    let name = "drop_mapping, nothing, before all have left";
+    b.time(name, (THREADS, 3, 5), but_one, |_, n| {
+        drop_data_page(b, n);
+    });
+    b.quiet();
+    print_row("the first call after", &mut [timed(&next)]);
+}
+
+fn print_row(name: &str, times: &mut [f64]) {
+    print!("{name:<44}");
+    print_times(times);
+    println!();
+}
+
+/// How long another vCPU waited for a call in the worst case, in ns, while `run` ran.
+fn longest_wait(b: &Bench, run: impl FnOnce()) -> f64 {
+    let (started, done) = (AtomicBool::new(false), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let mut longest = Duration::ZERO;
+            while !done.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                b.table(0, Ctx(0));
+                longest = longest.max(start.elapsed());
+                started.store(true, Ordering::Relaxed);
+            }
+            longest.as_nanos() as f64
+        });
+        while !started.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+        run();
+        done.store(true, Ordering::Relaxed);
+        other.join().unwrap_or(f64::NAN)
+    })
+}

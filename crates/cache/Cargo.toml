@@ -11,5 +11,9 @@ repository.workspace = true
 [dependencies]
 unit.workspace = true
 
+[[bench]]
+name = "cache"
+harness = false
+
 [lints]
 workspace = true
