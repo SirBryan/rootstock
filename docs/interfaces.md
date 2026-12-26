@@ -224,6 +224,7 @@ impl Cache {
     pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
     pub fn drop_space(&self, space: SpaceId) -> Moment;                      // an ASID's end: its units and tables
     pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
+                                                                             // from here on it uses no address, Found, ExitId or Table from before
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
     pub fn passed(&self, m: Moment) -> bool;                                 // every vCPU has been quiet since: the `dsb` may return
     pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for faults and interrupts; also in a dropped unit, while a vCPU may be in it
@@ -313,6 +314,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk.
 7. **TLBI and `ic` are queued and finished at the `dsb`.** The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
    answers others meanwhile.
+   **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
+   since may still be using it. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
 8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
    kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
