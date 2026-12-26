@@ -86,6 +86,7 @@ pub struct Private {
     pub lookup: u64, pub lookup_mask: u64,
     pub tpidr_el1: u64,
     pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
+    pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
     pub ready: [Ready; 2],                // of EL0 and EL1: what a host needs to go there by itself (section 6)
     pub regs: [u64; 256],                 // all other system registers, by `el1::Place`
 }
@@ -223,7 +224,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
 | `SysRead`, `SysWrite` | A system register that is more than a word of `Vcpu`; also FPSR, a write of FPCR, and `MSR` of an immediate |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
-| `DsbIsh` | Where queued maintenance must be finished; `DMB` is emitted inline, and `ISB` is nothing (rule 7) |
+| `DsbIsh` | Where queued maintenance must be finished: in EL1 only if `Private.unfinished` says so; `DMB` is emitted inline, and `ISB` is nothing (rule 7) |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
 | `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does, and `Op(1)` the same where data addresses carry a tag |
 | `Mem(n)` | A rare memory form: does its accesses through `Memory::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
@@ -480,7 +481,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 6. **A page-table fill can lose a race.** Take the generation, walk, take the lock, check the generation, write the entry. A TLBI raises the generation before it clears entries.
    **So can a translation**: the code changes after its page was copied, and the `ic` or TLBI finds no unit to drop yet. So `Cache::now` is taken before the walk and the copy, every drop is
    noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk.
-7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
+7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The host says which `dsb` that is: `Private.unfinished` is not 0 from a TLBI or an `ic` on, of either level and whatever it dropped, until a `dsb` has finished it. Any other `dsb` of EL1 is a locked operation in the unit; EL0 cannot read the field, so all of its leave. The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
    answers others meanwhile.
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
    since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
