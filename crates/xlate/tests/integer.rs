@@ -10,7 +10,7 @@ use state::{Features, Plan};
 use xlate::Translator;
 
 /// The first four have homes in the plan, the next two have none; 31 is SP or ZR.
-const REGISTERS: [u32; 7] = [0, 1, 8, 20, 5, 17, 31];
+const REGISTERS: [u32; 7] = [0, 1, 19, 20, 5, 17, 31];
 /// `cmp x0, x0`: behind it, nobody reads the flags from before.
 const COMPARE: u32 = 0xeb00_001f;
 

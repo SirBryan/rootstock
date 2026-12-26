@@ -690,8 +690,8 @@ mod tests {
         let mut bench = Bench::new();
         let mut expected = bench.state;
         for _ in 0..3 {
-            assert_eq!(bench.run(&[add(8, 1, 5)]), Outcome::Done);
-            expected.x[8] = expected.x[1] + 5;
+            assert_eq!(bench.run(&[add(2, 1, 5)]), Outcome::Done);
+            expected.x[2] = expected.x[1] + 5;
             expected.pc += 4;
             assert_eq!(bench.state, expected);
         }
@@ -952,9 +952,9 @@ mod tests {
                 let looping = scope.spawn(|| {
                     let mut thread = Thread::new(shared.0, &small().0).unwrap();
                     sender.send(thread.interrupter()).unwrap();
-                    // Back: mov rax, [rbx]; jmp back. It ends when there is nothing to load any more. A
+                    // Back: mov rax, [rsi]; jmp back. It ends when there is nothing to load any more. A
                     // loop through an exit would end by itself, as a dropped unit's links are cut.
-                    let mut inside = Stuck(&[0x48, 0x8b, 0x03, 0xeb, 0xfb]);
+                    let mut inside = Stuck(&[0x48, 0x8b, 0x06, 0xeb, 0xfb]);
                     let from = (&[0][..], at);
                     run_beside(&shared, 1, (&mut thread, &[]), from, &mut inside)
                 });

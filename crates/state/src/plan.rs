@@ -10,6 +10,8 @@ pub mod host {
     pub const STATE: u8 = 5;
     /// `rax`, `rcx` and `rdx`: free inside one ARM instruction.
     pub const SCRATCH: [u8; 3] = [0, 1, 2];
+    /// Those that hold nothing where units meet: inside a unit, ARM registers of its choice.
+    pub const OWN: [u8; 3] = [8, 9, 10];
 }
 
 /// What the host CPU has beyond the least that is asked: x86-64-v3, AES and PCLMULQDQ.
@@ -83,11 +85,11 @@ pub struct Plan {
     pub features: Features,
 }
 
-/// The ARM registers that get a host register: those that the code of macOS 27 names most, but for X17,
-/// which mostly passes a signature. 31 is SP. Loops with others in them have maps of their own.
-const X: [usize; 11] = [0, 8, 1, 9, 2, 19, 31, 16, 20, 29, 30];
+/// The ARM registers that are in a host register wherever units meet: those that most often pass something
+/// from one to another, by what programs do. 31 is SP. Units have [`host::OWN`] for the others.
+const X: [usize; 8] = [0, 1, 2, 19, 20, 21, 30, 31];
 /// The host registers for them: the ones with shorter encodings first.
-const HOST: [u8; 11] = [7, 6, 3, 8, 9, 10, 11, 12, 13, 14, 15];
+const HOST: [u8; 8] = [7, 6, 3, 12, 13, 14, 15, 11];
 /// The vector registers in the order they get a host register: those that calls don't keep first.
 const V: [u8; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9,
@@ -102,9 +104,9 @@ impl Plan {
     #[must_use]
     pub fn new(features: Features) -> Plan {
         let (id, vectors) = if features.has(Features::AVX512) {
-            (4, 32)
+            (6, 32)
         } else {
-            (3, 16)
+            (5, 16)
         };
         let mut map = RegisterMap {
             x: [Home::Slot; 32],
@@ -154,7 +156,8 @@ mod tests {
         for plan in plans() {
             let fixed = [host::RETURNS, host::STATE]
                 .into_iter()
-                .chain(host::SCRATCH);
+                .chain(host::SCRATCH)
+                .chain(host::OWN);
             assert_eq!(set(registers(&plan.map.x).chain(fixed)), 0xffff);
         }
     }

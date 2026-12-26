@@ -14,14 +14,15 @@ mod search;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::offset_of;
+use core::ops::Range;
 use core::sync::atomic::AtomicU64;
 
-use a64::{Cond, ExcOp, Inst, Reg, Shift, V};
+use a64::{Cond, Inst, Reg, Shift, V};
 use state::{Cpu, Plan, Vcpu};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, Unit};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
-use crate::maps::{Maps, PLAN, Set, choose, members};
+use crate::maps::{Held, Maps, Set, choose, is_border, is_system, members};
 use crate::memory::Tested;
 use crate::region::{Kind, Region, Step, is_users};
 use crate::translator;
@@ -112,7 +113,8 @@ struct Before {
     flags: Flags,
     zeros: Zeros,
     tested: Tested,
-    now: u16,
+    now: Held,
+    gains: Set,
     relocs: usize,
     cold: usize,
     rows: usize,
@@ -123,8 +125,8 @@ struct Before {
 struct Switch {
     /// Its number in [`Region::switches`].
     number: usize,
-    /// The number of the map there.
-    map: u16,
+    /// Where the registers are there.
+    map: Held,
     word: u32,
     /// The ARM register that says where to.
     register: Reg,
@@ -147,7 +149,9 @@ struct Cold {
     /// Whether that instruction has changed something by then.
     changed: bool,
     /// Where the registers and the flags are by then.
-    map: u16,
+    map: Held,
+    /// Where the registers are behind the instruction, if the way comes back there.
+    then: Option<Held>,
     flags: Flags,
     /// Whether the pages of programs are open by then.
     open: bool,
@@ -196,8 +200,11 @@ pub(crate) struct Emitter<'a> {
     /// How many of them have their code in a row already.
     rowed: u8,
     maps: Maps,
-    /// The number of the map that says where the registers are.
-    now: u16,
+    /// Where the registers are.
+    now: Held,
+    /// Those that the instruction writes and that have a home for it which is free: they are there once
+    /// [`Emitter::write`] has been told of them.
+    gains: Set,
     flags: Flags,
     /// Whether the pages of programs are open to EL1, whatever PAN says.
     open: bool,
@@ -220,10 +227,11 @@ pub(crate) struct Emitter<'a> {
     /// Where the flags were as the row that is being written began, and how much of `cold` was there.
     row_flags: FlagsAt,
     row_cold: usize,
-    /// The number of the map then.
-    row_map: u16,
-    /// The map that [`Emitter::put_back`] goes back to.
-    displaced: Option<u16>,
+    /// Where the registers were then, and the map that its row names if it is another one.
+    row_map: Held,
+    row_named: Option<MapId>,
+    /// What [`Emitter::put_back`] goes back to.
+    displaced: Option<Held>,
     /// Where each step's code is, once it is there.
     places: Vec<Option<u32>>,
     /// Steps that are entered in the plan, and where.
@@ -255,6 +263,7 @@ impl<'a> Emitter<'a> {
         let steps = &region.steps[..];
         let entry = region.find(entry.into()).unwrap_or_default();
         let maps = choose(region, entry, &plan.map);
+        let now = maps.plan();
         Emitter {
             asm: Asm::new(plan.vector_scratch(), core::mem::take(&mut out.code)),
             plan,
@@ -267,7 +276,8 @@ impl<'a> Emitter<'a> {
             done: 0,
             rowed: 0,
             maps,
-            now: PLAN,
+            now,
+            gains: 0,
             flags: Flags::SAVED,
             open: false,
             zeros: Zeros::default(),
@@ -280,7 +290,8 @@ impl<'a> Emitter<'a> {
             again: false,
             row_flags: FlagsAt::Saved,
             row_cold: 0,
-            row_map: PLAN,
+            row_map: now,
+            row_named: None,
             displaced: None,
             places: alloc::vec![None; steps.len()],
             doors: Vec::new(),
@@ -328,14 +339,14 @@ impl<'a> Emitter<'a> {
                 self.tested = Tested::default();
                 self.flags = Flags::SAVED;
                 if self.at == entry && !comes {
-                    self.now = PLAN;
+                    self.now = self.maps.plan();
                     self.doors.push((entry, self.asm.position()));
                     self.count(step.word, [RDX, RCX]);
-                    self.rearrange(self.maps.of[entry], step.word, NEVER);
+                    self.rearrange(self.leads_to(entry), step.word, NEVER);
                     self.open = false;
                     self.open_users(step.open, step.word, NEVER);
                 }
-                self.now = self.maps.of[self.at];
+                self.now = self.leads_to(self.at);
             }
             // Where nothing falls through to it, only jumps lead here.
             self.open = step.open;
@@ -354,7 +365,7 @@ impl<'a> Emitter<'a> {
         }
         let is_door = self.is_door(entry);
         if !is_door && self.doors.iter().all(|&(step, _)| step != entry) {
-            self.now = PLAN;
+            self.now = self.maps.plan();
             self.flags = Flags::SAVED;
             self.open = false;
             self.doors.push((entry, self.asm.position()));
@@ -371,7 +382,7 @@ impl<'a> Emitter<'a> {
         let Some(follows) = follows else {
             // `last` is done, so these rows start nothing again.
             self.save(last.word, 0);
-            self.rearrange(PLAN, last.word, 0);
+            self.rearrange(self.maps.plan(), last.word, 0);
             self.open_users(false, last.word, 0);
             self.push_row(self.asm.position(), last.word, FlagsAt::Saved, 0);
             self.exit(next.into());
@@ -382,16 +393,27 @@ impl<'a> Emitter<'a> {
         }
         if last.kind == Kind::Call {
             // Here the function comes back to, in the plan.
+            debug_assert!(self.now == self.maps.plan(), "a call from another map");
             self.doors.push((self.at, self.asm.position()));
         }
-        self.rearrange(self.maps.of[self.at], next, NEVER);
+        if let Some(there) = self.maps.fixed(self.at) {
+            self.rearrange(there, next, NEVER);
+        }
         self.open_users(follows.open, next, NEVER);
         true
     }
 
     /// Whether other units may enter where the code of this step is: it is as every entry expects it.
     fn is_door(&self, step: usize) -> bool {
-        self.maps.of[step] == PLAN && !self.steps[step].open
+        let (plan, there) = (self.maps.plan(), self.leads_to(step));
+        self.maps.way(&plan, &there).is_none() && !self.steps[step].open
+    }
+
+    /// Where the registers are to be on the way to a step that has several.
+    fn leads_to(&self, step: usize) -> Held {
+        let there = self.maps.fixed(step);
+        debug_assert!(there.is_some(), "a jump to where only one way leads");
+        there.unwrap_or(self.maps.plan())
     }
 
     /// Opens the pages of programs to EL1, or has them as PAN says, in a row of its own. `word` and `commit`
@@ -446,18 +468,19 @@ impl<'a> Emitter<'a> {
                 }
                 let leaves = matches!(step.kind, Kind::Call | Kind::JumpReg | Kind::Ret);
                 // From these a host may go on in another unit without a look at this one's rows.
-                let system = matches!(
-                    step.inst,
-                    Inst::Exc { op: ExcOp::Svc, .. } | Inst::Eret { .. }
-                );
-                if system || leaves && step.switch.is_none() {
-                    self.rearrange(PLAN, step.word, NEVER);
+                if is_system(&step.inst) || leaves && step.switch.is_none() {
+                    self.rearrange(self.maps.plan(), step.word, NEVER);
                 }
             }
         }
         if step.needs == 0 {
             // Nobody reads the flags there are, so losing them is no reason not to start again.
             self.flags = Flags::SAVED;
+        }
+        if !is_border(step) {
+            let (there, gains) = self.maps.before(&self.now, self.at, step.uses, step.defs);
+            self.rearrange(there, step.word, NEVER);
+            self.gains = gains;
         }
         let before = self.begin();
         let mut result = emit(self, &step.inst);
@@ -505,93 +528,66 @@ impl<'a> Emitter<'a> {
         if to.is_none_or(|to| self.steps[to].needs != 0) {
             self.save(branch.word, 1);
         }
-        self.rearrange(to.map_or(PLAN, |to| self.maps.of[to]), branch.word, NEVER);
+        let there = to.map_or(self.maps.plan(), |to| self.leads_to(to));
+        self.rearrange(there, branch.word, NEVER);
         self.open_users(to.is_some_and(|to| self.steps[to].open), branch.word, NEVER);
     }
 
     /// Goes to the code of a step, from another map.
     fn go_on_in(&mut self, step: usize, word: u32) {
-        self.rearrange(self.maps.of[step], word, NEVER);
+        self.rearrange(self.leads_to(step), word, NEVER);
         self.open_users(self.steps[step].open, word, NEVER);
         self.push_row(self.asm.position(), word, self.flags.at(), NEVER);
         let jump = self.asm.jump();
         self.jumps.push((jump, step));
     }
 
-    /// Moves the registers to where the map `to` has them, in rows of their own. `word` and `commit` are
-    /// as for [`Emitter::save`].
+    /// Moves the registers to where `to` has them, in rows of their own. `word` and `commit` are as for
+    /// [`Emitter::save`].
     ///
     /// First all stores, which change nothing that the map before them speaks of; then all loads, while a
     /// third map says that none of these registers holds anything.
-    ///
-    /// A register that stays where it is may still have to be stored: when the map `to` counts on its place
-    /// in the vCPU, as a loop does that never writes it, and the map before it does not.
-    fn rearrange(&mut self, to: u16, word: u32, commit: u16) {
+    fn rearrange(&mut self, to: Held, word: u32, commit: u16) {
         if to == self.now {
             return;
         }
-        let from = &self.maps.kept[usize::from(self.now)];
-        let there = &self.maps.kept[usize::from(to)];
-        let start = self.asm.position();
-        let mut between = from.map.clone();
-        let mut loads = Set::default();
-        let stored = |old: u32, wanted: u32, same: bool, at: usize| {
-            old >> at & 1 != 0 && !(same && wanted >> at & 1 != 0)
-        };
-        let mut kept = from.current();
-        for at in members(from.moved.x | there.moved.x | from.stale.x & !there.stale.x) {
-            let same = from.map.x[at] == there.map.x[at];
-            if let Home::Reg(home) = from.map.x[at]
-                && stored(from.stale.x, there.stale.x, same, at)
-            {
-                let slot = Self::slot(Reg(at as u8));
-                self.asm.store(Width::B64, slot, Gpr(home));
-                kept.x |= 1 << at;
-            }
-            if !same {
-                between.x[at] = Home::Slot;
-                loads.x |= 1 << at;
-            }
-        }
-        for at in members(from.moved.v | there.moved.v | from.stale.v & !there.stale.v) {
-            let same = from.map.v[at] == there.map.v[at];
-            if let Home::Reg(home) = from.map.v[at]
-                && stored(from.stale.v, there.stale.v, same, at)
-            {
-                let slot = Self::vector_slot(V(at as u8));
-                self.asm.vector_store_all(slot, Xmm(home));
-                kept.v |= 1 << at;
-            }
-            if !same {
-                between.v[at] = Home::Slot;
-                loads.v |= 1 << at;
-            }
-        }
-        let wanted = there.current();
-        debug_assert!(
-            wanted.x & !kept.x == 0 && wanted.v & !kept.v == 0,
-            "word {word}: {wanted:x?} are to be in the vCPU, and only {kept:x?} are"
-        );
+        let way = self.maps.way(&self.now, &to);
         let flags = self.flags.at();
-        if self.asm.position() != start {
+        if way.stores != 0 {
+            let start = self.asm.position();
+            for at in members(way.stores) {
+                if let Some(host) = self.maps.host(&self.now, at) {
+                    match at.checked_sub(32) {
+                        None => {
+                            let slot = Self::slot(Reg(at as u8));
+                            self.asm.store(Width::B64, slot, Gpr(host));
+                        }
+                        Some(at) => {
+                            let slot = Self::vector_slot(V(at as u8));
+                            self.asm.vector_store_all(slot, Xmm(host));
+                        }
+                    }
+                }
+            }
             self.push_row(start, word, flags, commit);
         }
-        let start = self.asm.position();
-        let there = &self.maps.kept[usize::from(to)];
-        for at in members(loads.x) {
-            if let Home::Reg(home) = there.map.x[at] {
-                self.asm
-                    .mov(Width::B64, Gpr(home), Self::slot(Reg(at as u8)));
+        if way.loads != 0 {
+            let start = self.asm.position();
+            for at in members(way.loads) {
+                if let Some(host) = self.maps.host(&to, at) {
+                    match at.checked_sub(32) {
+                        None => {
+                            let slot = Self::slot(Reg(at as u8));
+                            self.asm.mov(Width::B64, Gpr(host), slot);
+                        }
+                        Some(at) => {
+                            let slot = Self::vector_slot(V(at as u8));
+                            self.asm.vector_load(Xmm(host), slot);
+                        }
+                    }
+                }
             }
-        }
-        for at in members(loads.v) {
-            if let Home::Reg(home) = there.map.v[at] {
-                self.asm
-                    .vector_load(Xmm(home), Self::vector_slot(V(at as u8)));
-            }
-        }
-        if self.asm.position() != start {
-            self.now = self.maps.between(between);
+            self.now = way.between;
             self.push_row(start, word, flags, commit);
         }
         self.now = to;
@@ -605,13 +601,14 @@ impl<'a> Emitter<'a> {
         self.wants_saved = false;
         self.row_flags = self.flags.at();
         self.row_cold = self.cold.len();
-        self.row_map = self.now;
+        (self.row_map, self.row_named) = (self.now, None);
         Before {
             asm: self.asm.begin(),
             flags: self.flags,
             zeros: self.zeros,
             tested: self.tested,
             now: self.now,
+            gains: self.gains,
             relocs: self.out.relocs.len(),
             cold: self.cold.len(),
             rows: self.out.side.len(),
@@ -624,7 +621,7 @@ impl<'a> Emitter<'a> {
         self.flags = before.flags;
         self.zeros = before.zeros;
         self.tested = before.tested;
-        self.now = before.now;
+        (self.now, self.gains) = (before.now, before.gains);
         self.displaced = None;
         self.out.relocs.truncate(before.relocs);
         self.cold.truncate(before.cold);
@@ -635,6 +632,8 @@ impl<'a> Emitter<'a> {
 
     /// Writes the row of what was emitted since [`Emitter::begin`], if that is anything.
     fn end(&mut self, word: u32) {
+        self.gains = 0;
+        self.now = self.there();
         self.end_row(word, self.fused);
     }
 
@@ -658,12 +657,14 @@ impl<'a> Emitter<'a> {
             self.steps[self.at].inst
         );
         if self.asm.position() != start {
+            let named = self.row_named;
+            let map = named.unwrap_or_else(|| self.maps.id(&self.row_map));
             self.out.side.push(Row {
                 host: start,
                 word: word + u32::from(self.rowed),
                 len: done - self.rowed,
                 flags: self.row_flags,
-                map: self.maps.kept[usize::from(self.row_map)].id,
+                map,
                 commit,
             });
         }
@@ -672,6 +673,7 @@ impl<'a> Emitter<'a> {
             if let Away::Through(_, back @ 0) | Away::Again(_, back) = &mut cold.to {
                 debug_assert!(self.fused == 1, "the runtime does one instruction");
                 *back = end;
+                cold.then = Some(self.now);
             }
         }
         if self.asm.flags_lost().is_some() {
@@ -685,13 +687,14 @@ impl<'a> Emitter<'a> {
         self.push_mapped(host, word, flags, self.now, commit);
     }
 
-    fn push_mapped(&mut self, host: u32, word: u32, flags: FlagsAt, map: u16, commit: u16) {
+    fn push_mapped(&mut self, host: u32, word: u32, flags: FlagsAt, map: Held, commit: u16) {
+        let map = self.maps.id(&map);
         self.out.side.push(Row {
             host,
             word,
             len: self.fused,
             flags,
-            map: self.maps.kept[usize::from(map)].id,
+            map,
             commit,
         });
     }
@@ -722,7 +725,7 @@ impl<'a> Emitter<'a> {
             match cold.to {
                 Away::Word(to) => {
                     self.save(word, 1);
-                    self.rearrange(PLAN, word, commit);
+                    self.rearrange(self.maps.plan(), word, commit);
                     self.open_users(false, word, commit);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.exit(to);
@@ -740,6 +743,9 @@ impl<'a> Emitter<'a> {
                 Away::Through(stub, back) => {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(stub);
+                    if let Some(then) = cold.then {
+                        self.rearrange(then, word, 0);
+                    }
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
@@ -753,7 +759,7 @@ impl<'a> Emitter<'a> {
                     self.push_row(start, word, FlagsAt::Saved, commit);
                     self.stub(Stub::Mem(0));
                     self.flags = Flags::SAVED;
-                    self.rearrange(PLAN, word, 0);
+                    self.rearrange(self.maps.plan(), word, 0);
                     self.open_users(false, word, 0);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     self.exit(i64::from(word) + 1);
@@ -771,11 +777,16 @@ impl<'a> Emitter<'a> {
                 }
                 Away::Again(step, back) => {
                     (self.at, self.flags, self.zeros) = (step, Flags::SAVED, Zeros::default());
+                    let again = self.steps[step];
+                    (_, self.gains) = self.maps.before(&self.now, step, again.uses, again.defs);
                     self.begin();
-                    let inst = self.steps[step].inst;
+                    let inst = again.inst;
                     let done = emit(&mut self, &inst);
                     debug_assert!(done.is_ok(), "it had code before");
                     self.end(word);
+                    if let Some(then) = cold.then {
+                        self.rearrange(then, word, 0);
+                    }
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
@@ -826,13 +837,25 @@ impl<'a> Emitter<'a> {
         let step = self.steps.get(at)?;
         let follows = step.word == self.word() + u32::from(by)
             && !step.leader
-            && self.maps.of[at] == self.now;
+            && self.maps.fixed(at).is_none()
+            && self.maps.same_part(at, self.at);
         follows.then_some((step.inst, step.live))
     }
 
     /// Makes [`Emitter::next`] a part of this instruction.
     pub(crate) fn fuse(&mut self) {
+        let step = self.steps[self.at + usize::from(self.fused)];
         self.fused += 1;
+        if self.displaced.is_none() {
+            self.gains |= self.maps.free_homes(&self.now, self.at, step.defs);
+        }
+    }
+
+    /// These steps may have written their registers by the time that a way leaves what is emitted now.
+    fn may_have_written(&mut self, steps: Range<usize>) {
+        for step in &self.steps[steps] {
+            self.now.wrote(step.defs);
+        }
     }
 
     /// So many of the instructions taken in are done, and the registers and flags are as they leave them.
@@ -908,36 +931,30 @@ impl<'a> Emitter<'a> {
         Mem::state(offset_of!(Cpu, x) + 8 * usize::from(register.0))
     }
 
-    /// Where the registers are.
-    fn map(&self) -> &RegisterMap {
-        &self.maps.kept[usize::from(self.now)].map
-    }
-
     /// The host register that holds an ARM one, if one does.
     pub(crate) fn home(&self, register: Reg) -> Option<Gpr> {
-        match self.map().x.get(usize::from(register.0)) {
-            Some(Home::Reg(home)) => Some(Gpr(*home)),
-            Some(Home::Slot | Home::Smallest(_)) | None => None,
-        }
+        let register = usize::from(register.0);
+        let held = register < 32;
+        held.then(|| self.maps.host(&self.now, register))?.map(Gpr)
     }
 
     /// Frees host registers that hold ARM ones until [`Emitter::put_back`], for instructions that need
     /// more than the scratch ones. What is in them goes to its place in the vCPU, and a row of its own,
     /// which begins here, says so. Comes before anything else that an emitter does.
     pub(crate) fn displace(&mut self, registers: &[Gpr]) {
-        let mut map = self.map().clone();
-        for (register, home) in (0..).map(Reg).zip(&mut map.x) {
-            if let Home::Reg(host) = *home
-                && registers.contains(&Gpr(host))
+        let mut map = self.now;
+        for at in 0..32 {
+            if let Some(host) = self.maps.host(&self.now, at).map(Gpr)
+                && registers.contains(&host)
             {
-                self.asm.store(Width::B64, Self::slot(register), Gpr(host));
-                *home = Home::Slot;
+                self.asm.store(Width::B64, Self::slot(Reg(at as u8)), host);
+                map.plan &= !(1 << at);
+                map.own &= !(1 << at);
             }
         }
         let word = self.word();
         self.end(word);
-        let displaced = self.maps.between(map);
-        self.displaced = Some(core::mem::replace(&mut self.now, displaced));
+        self.displaced = Some(core::mem::replace(&mut self.now, map));
         self.begin();
         self.asm.free(registers);
     }
@@ -948,14 +965,14 @@ impl<'a> Emitter<'a> {
         let Some(before) = self.displaced.take() else {
             return;
         };
-        let displaced = core::mem::replace(&mut self.now, before);
-        for at in (0..32).map(Reg) {
-            if self.maps.kept[usize::from(displaced)].map.x[usize::from(at.0)] == Home::Slot
-                && let Some(home) = self.home(at)
-            {
-                self.asm.mov(Width::B64, home, Self::slot(at));
+        let way = self.maps.way(&self.now, &before);
+        for at in members(way.loads) {
+            if let Some(host) = self.maps.host(&before, at) {
+                self.asm
+                    .mov(Width::B64, Gpr(host), Self::slot(Reg(at as u8)));
             }
         }
+        self.now = before;
     }
 
     /// The register's value as an operand: where it is, or in `scratch` for ZR, which is nowhere.
@@ -989,7 +1006,16 @@ impl<'a> Emitter<'a> {
 
     /// Where to put a new value: the register's home, or `scratch`. [`Emitter::write`] ends it.
     pub(crate) fn dest(&self, register: Reg, scratch: Gpr) -> Gpr {
-        self.home(register).unwrap_or(scratch)
+        self.new_home(register).unwrap_or(scratch)
+    }
+
+    /// Where the register's new value goes: to its home, also if that is still empty.
+    fn new_home(&self, register: Reg) -> Option<Gpr> {
+        let at = usize::from(register.0);
+        if at < 32 && self.gains >> at & 1 != 0 {
+            return self.maps.own_host(self.at, at).map(Gpr);
+        }
+        self.home(register)
     }
 
     /// The register = all 64 bits of `from`.
@@ -997,7 +1023,13 @@ impl<'a> Emitter<'a> {
         if register == Reg::ZR {
             return;
         }
-        match self.home(register) {
+        let home = self.new_home(register);
+        let at = usize::from(register.0);
+        if self.gains >> at & 1 != 0 {
+            self.gains &= !(1 << at);
+            self.maps.came_home(&mut self.now, self.at, at);
+        }
+        match home {
             Some(home) => self.asm.mov(Width::B64, home, from),
             None => self.asm.store(Width::B64, Self::slot(register), from),
         }
@@ -1010,10 +1042,8 @@ impl<'a> Emitter<'a> {
 
     /// The host register that holds a vector register, if one does.
     pub(crate) fn vector_home(&self, register: V) -> Option<Xmm> {
-        match self.map().v[usize::from(register.0)] {
-            Home::Reg(home) => Some(Xmm(home)),
-            Home::Slot | Home::Smallest(_) => None,
-        }
+        let at = 32 + usize::from(register.0);
+        self.maps.host(&self.now, at).map(Xmm)
     }
 
     // ------------------------------------------------------------------ flags
@@ -1184,7 +1214,7 @@ impl<'a> Emitter<'a> {
 
     /// Goes to an ARM word if `test` holds. Flags are where that word expects them.
     pub(crate) fn go_if(&mut self, test: Test, word: i64) {
-        let direct = self.now == PLAN && self.flags.are_saved() && !self.open;
+        let direct = self.is_at(&self.maps.plan()) && self.flags.are_saved() && !self.open;
         if test == Test::Always && direct && !self.is_inside(word) {
             return self.exit(word);
         }
@@ -1248,6 +1278,23 @@ impl<'a> Emitter<'a> {
         step.is_some_and(|step| self.steps[step].leader)
     }
 
+    /// Whether nothing is to be done to have the registers where `there` has them.
+    fn is_at(&self, there: &Held) -> bool {
+        self.maps.way(&self.there(), there).is_none()
+    }
+
+    /// Where the registers are, with those that may be new by now after the instructions taken in.
+    fn there(&self) -> Held {
+        let mut there = self.now;
+        if there.own == 0 {
+            return there;
+        }
+        for step in &self.steps[self.at..self.at + usize::from(self.fused)] {
+            there.wrote(step.defs);
+        }
+        there
+    }
+
     /// Lets a jump lead to an ARM word, in this unit or not.
     fn go(&mut self, jump: Near, word: i64, brings: Option<(u8, u32)>) {
         // A step that is a part of a fused one has no code of its own, but then it is no leader.
@@ -1257,7 +1304,7 @@ impl<'a> Emitter<'a> {
             .filter(|&step| self.steps[step].leader)
         {
             Some(step)
-                if self.maps.of[step] == self.now
+                if self.is_at(&self.leads_to(step))
                     && self.steps[step].open == self.open
                     && (self.steps[step].needs == 0
                         || self.flags.are_saved() && brings.is_none()) =>
@@ -1300,7 +1347,8 @@ impl<'a> Emitter<'a> {
             to,
             word: self.steps[self.at + usize::from(self.done)].word,
             changed,
-            map: self.now,
+            map: self.there(),
+            then: None,
             flags: self.flags,
             open: self.open,
             brings: None,
@@ -1429,7 +1477,7 @@ impl<'a> Emitter<'a> {
         self.asm.jump_to(RAX);
         self.switches.push(Switch {
             number,
-            map: self.now,
+            map: self.there(),
             word: self.word(),
             register,
             first,
@@ -1479,7 +1527,7 @@ impl<'a> Emitter<'a> {
         // It is no instruction that leaves them open.
         self.open = false;
         (self.now, self.flags) = (switch.map, Flags::SAVED);
-        self.rearrange(PLAN, switch.word, NEVER);
+        self.rearrange(self.maps.plan(), switch.word, NEVER);
         self.push_row(self.asm.position(), switch.word, FlagsAt::Saved, NEVER);
         let to = self.read(switch.register, RAX);
         self.look_up(to);
@@ -1488,7 +1536,9 @@ impl<'a> Emitter<'a> {
         let mut places = Vec::new();
         for &at in targets {
             let (at, word) = (at as usize, self.steps[at as usize].word);
-            let place = if self.maps.of[at] == switch.map && !self.steps[at].open {
+            let there = self.leads_to(at);
+            let stays = self.maps.way(&switch.map, &there).is_none();
+            let place = if stays && !self.steps[at].open {
                 self.places[at].unwrap_or(other)
             } else {
                 let place = self.asm.position();

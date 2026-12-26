@@ -54,8 +54,8 @@ const FLOAT_TRAPPED: u32 = 14;
 const FPCR_AT: u32 = 18;
 const FPCR: u32 = SysReg::FPCR.0 as u32;
 const FPSR: u32 = SysReg::FPSR.0 as u32;
-/// X8 at the start. FPCR keeps the default NaN and the rounding, and FPSR keeps QC.
-const X8: u64 = 1 << 27 | 1 << 25 | 1 << 22;
+/// X19 at the start. FPCR keeps the default NaN and the rounding, and FPSR keeps QC.
+const X19: u64 = 1 << 27 | 1 << 25 | 1 << 22;
 
 const PROGRAM: [u32; 28] = [
     word(ADD, 8, 0),
@@ -75,12 +75,12 @@ const PROGRAM: [u32; 28] = [
     word(MSR, 9, 0),
     word(BR, 17, 0),
     word(0, 0, 0),
-    word(ADD, 1, 8),
-    word(MSR, FPCR, 8),
+    word(ADD, 1, 19),
+    word(MSR, FPCR, 19),
     word(MRS, FPCR, 2),
-    word(MSR, FPCR, 8),
+    word(MSR, FPCR, 19),
     word(SVC, 1, 0),
-    word(MSR, FPSR, 8),
+    word(MSR, FPSR, 19),
     word(MRS, FPSR, 2),
     word(SVC, 1, 0),
     word(FLOAT_TRAPPED, 0, 0),
@@ -93,18 +93,18 @@ fn memory(va: u64) -> u64 {
 }
 
 /// PC and the registers the program uses.
-type Seen = (u64, [u64; 9]);
+type Seen = (u64, [u64; 20]);
 
 fn seen(cpu: &Cpu) -> Seen {
-    let mut x = [0; 9];
-    x.copy_from_slice(&cpu.x[..9]);
+    let mut x = [0; 20];
+    x.copy_from_slice(&cpu.x[..20]);
     (cpu.pc, x)
 }
 
 /// Every state the program goes through, before each instruction.
 fn expected() -> Vec<Seen> {
-    let (mut pc, mut x) = (0, [0u64; 9]);
-    x[8] = X8;
+    let (mut pc, mut x) = (0, [0u64; 20]);
+    x[19] = X19;
     let mut states = Vec::new();
     loop {
         states.push((PAGE + pc as u64 * 4, x));
@@ -882,7 +882,7 @@ fn ready<T>(
         ctx: Ctx(0),
     };
     let mut vcpu = Vcpu::RESET;
-    vcpu.cpu.x[8] = X8;
+    vcpu.cpu.x[19] = X19;
     vcpu.cpu.pc = PAGE;
     let mut translator = Translator {
         limit,
@@ -911,7 +911,7 @@ fn no_table_is_walked_where_translated_code_would_not_ask_either() {
             let mut run = |machine: &mut Machine<'_>, from: &Seen| {
                 *vcpu = Vcpu::RESET;
                 vcpu.cpu.pc = from.0;
-                vcpu.cpu.x[..9].copy_from_slice(&from.1);
+                vcpu.cpu.x[..20].copy_from_slice(&from.1);
                 (machine.written, machine.walks) = (None, 0);
                 let stopped = runtime.run(vcpu, machine, translator);
                 assert_eq!(stopped, Stopped::Left);
@@ -955,7 +955,7 @@ fn a_page_said_to_change_costs_one_copy_if_its_bytes_are_the_same() {
             let mut run = |machine: &mut Machine<'_>| {
                 *vcpu = Vcpu::RESET;
                 (vcpu.cpu.pc, machine.written, machine.copies) = (start(machine).0, None, 0);
-                vcpu.cpu.x[..9].copy_from_slice(&start(machine).1);
+                vcpu.cpu.x[..20].copy_from_slice(&start(machine).1);
                 let before = translator.made;
                 assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
                 assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
@@ -1008,7 +1008,7 @@ fn what_one_space_found_of_the_kernel_every_other_has() {
                     *vcpu = Vcpu::RESET;
                     vcpu.private.ctx = level;
                     vcpu.cpu.pc = start.0;
-                    vcpu.cpu.x[..9].copy_from_slice(&start.1);
+                    vcpu.cpu.x[..20].copy_from_slice(&start.1);
                     machine.space = space;
                     (machine.written, machine.walks) = (None, 0);
                     let stopped = runtime.run(vcpu, machine, translator);
@@ -1046,7 +1046,7 @@ fn a_walk_finds_the_table_of_kernel_code_that_one_space_has() {
                 *vcpu = Vcpu::RESET;
                 vcpu.private.ctx = Ctx::EL1;
                 vcpu.cpu.pc = start.0;
-                vcpu.cpu.x[..9].copy_from_slice(&start.1);
+                vcpu.cpu.x[..20].copy_from_slice(&start.1);
                 (machine.written, machine.walks) = (None, 0);
                 if late {
                     machine.space = SpaceId(machine.page_space.0 + 1);

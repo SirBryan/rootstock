@@ -71,11 +71,14 @@ impl Emitter<'_> {
             self.rewind(before);
             self.begin();
         }
-        self.fused = search.length;
+        for _ in 1..search.length {
+            self.fuse();
+        }
         self.find_zero(&search);
         self.smallest_of(&search);
         self.steps_of(&search);
         self.asm.test(Width::B32, RCX, RCX);
+        self.done(search.length - 1);
         self.go_if(Test::One(if search.nz { Cc::E } else { Cc::Ne }), search.to);
         true
     }
@@ -229,6 +232,12 @@ impl Emitter<'_> {
         let at = self.at;
         let word = self.word();
         let mut good = true;
+        // Every way out is behind all of these, and a round brings what the one before it wrote.
+        let count = round.count.map_or(at..at, |(count, _)| count..count + 1);
+        let whole = at..at + usize::from(search.length);
+        for steps in [round.loads.clone(), round.others.clone(), whole, count] {
+            self.may_have_written(steps);
+        }
         self.find_zero(search);
         self.steps_of(search);
         self.asm.test(Width::B32, RCX, RCX);
@@ -332,12 +341,12 @@ impl Emitter<'_> {
         let mut good = true;
         let mut writes = None;
         for step in round.loads.clone() {
-            let mut map = self.map().clone();
+            let mut map = self.maps.map(&self.now);
             map.x[usize::from(search.general.0)] = Home::Smallest(from.0);
             if vector {
                 map.v[usize::from(search.vector.0)] = Home::Smallest(from.0);
             }
-            let map = self.maps.between(map);
+            let map = self.maps.name(map);
             self.begin();
             if copied && step == round.loads.start {
                 self.asm.vector_copy(spare, home);
@@ -345,7 +354,7 @@ impl Emitter<'_> {
                 writes = Some(self.asm.scratch_writes()[1]);
             }
             good &= self.emit_step(step, Self::vector_memory);
-            self.row_map = map;
+            self.row_named = Some(map);
             self.end(self.steps[step].word);
             vector &= self.steps[step].defs.v >> search.vector.0 & 1 == 0;
         }

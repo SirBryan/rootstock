@@ -5,6 +5,8 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use a64_tests::case::Case;
+use a64_tests::compare::compare_program;
 use a64_tests::places::{What, wrong};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
@@ -424,6 +426,32 @@ fn registers_kept_elsewhere_are_the_same_registers() {
     assert!(in_unit * 10 > with_switches && by_lookup * 10 > with_switches);
     assert!(switches > 200);
     assert!(faults > 20 && done > 200 && mapped > 200 && interruptions > 2000);
+}
+
+/// What an interrupt or a fault finds is what the instructions one at a time have between two of them, so
+/// also what has just come to a host register, or goes back from one.
+#[test]
+fn whoever_stops_a_program_finds_its_registers() {
+    let plan = Plan::new(Features::default());
+    let either = Either {
+        translator: Translator::new(plan.clone()),
+        plan: plan.clone(),
+    };
+    let mut tester = Tester::new(either, plan).unwrap();
+    for seed in 1000..1060 {
+        let Program { words, tables, .. } = Program::random(seed);
+        let (state, mut memory) = start(seed);
+        memory[..tables.len()].copy_from_slice(&tables);
+        TABLES.set(tables);
+        let program = Case {
+            words,
+            state,
+            memory,
+        };
+        if let Some(wrong) = compare_program(&mut tester, &program) {
+            panic!("seed {seed}: {wrong}\n{:#010x?}", program.words);
+        }
+    }
 }
 
 /// A loop with a map of its own around a switch, whose last case is `apart` words behind the others.

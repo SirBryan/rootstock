@@ -47,7 +47,8 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `rsp` | The return stack: pairs of (ARM return address, host return address). Never an ARM value. One stack for EL0 and another for EL1 (rule 5). All interrupt vectors switch stacks, so it needs no room below it |
 | `rbp` | `&Cpu + 128` |
 | `rax`, `rcx`, `rdx` | Scratch inside one ARM instruction |
-| the other 11 | ARM registers, as the `Plan` says |
+| 8 of the other 11 | ARM registers, as the `Plan` says, wherever code goes from one unit to another |
+| the last 3 | Nothing there. Inside a unit, the ARM registers that it uses most among the rest: the unit's **own** ones |
 | `xmm0`, `xmm14`, `xmm15`, and `k1` with AVX-512 | Scratch inside one ARM instruction. Upper halves of `ymm` too. Their 128 bits may pass something from one instruction to the next in a straight run, so whoever goes on in a unit gives all of `Frame.v` back |
 | the other 13 `xmm` (29 with AVX-512) | ARM V registers, as the `Plan` says |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
@@ -111,6 +112,18 @@ pub enum Home { Reg(u8), Slot, Smallest(u8) }   // Slot: its place in Cpu. Small
 **One plan at a time per machine** in the first version. A unit may move registers about inside itself (loops, functions), but is entered and left in the plan, and its side
 table tells where each register is in between. An instruction that needs more than the scratch registers (`cmpxchg16b`) first stores what is in the others to its place in `Cpu`, as a row of its own, and
 goes on in a row whose map says so.
+
+**A unit's own registers.** What a unit puts into them it takes from the vCPU and gives back there itself. For each part of the unit (all of it, or a loop) `xlate::maps` picks the
+registers that have a home in it. A home that the plan gave to another register may be taken as well, if that pays for the two moves at each border. Then, at each place in the code:
+- **A register is loaded where it is read before it is written**, and not at a border because the unit may want it later. A register that is written first is never loaded.
+- **It is stored at a border if it may have changed since the last one**, or on the way into a loop that only reads it, so that it is not stored there each time round. A border is a call, a return, a branch out of the unit, a branch through a register that the
+  unit doesn't know, and a stub that leaves it.
+- **Behind a call the unit starts with the plan again**: the load comes in front of the first use, or on the way into the loop that has it. This is code of the return point, which belongs to the caller.
+- **Where ways meet**, all of them bring the same registers: those with a home there that one of the ways has and that are read before they are written or a border comes. One that is written first comes along if the way that is taken most has it, so that it isn't stored for nothing. What else has changed is stored first.
+
+So nothing about a unit's own registers is known to another unit, and links, drops and a callee that is translated again need no check for it. Rules 1 and 2 hold as they stand: the map of a row says for
+every ARM register whether its value is in the host register or in the vCPU, at each host instruction, so faults, interrupts and `Row` need nothing new. **No register is taken for dead by the ABI**: a
+temporary that a function leaves behind is stored at its border, since a debugger, a signal handler or code that is not a compiler's may read it.
 
 **The virtual counter** is `(tsc * cntvct_mul >> 32) + cntvct_offset`. **Open:** that is right only where the host's time stamp counter is stable. Where the host's Linux calls it unstable, KVM
 moves each vCPU's as it is scheduled, the vCPUs drift apart by microseconds, and XNU panics on time that runs backwards. There the monitor needs a clock that never does, between vCPUs too.

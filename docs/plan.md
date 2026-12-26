@@ -31,8 +31,20 @@ Open, and measured first: code quality on real programs, and the price of page-t
 Two compilers over one decoder, one side table and one file form:
 1. **Fast**: one pass over a page's reachable code, fixed registers, flags joined with their use, fused pairs (address pairs, compare and branch). It is the prototype's translator, cut into units with
    side tables.
-2. **Careful** (M7): an intermediate form over a whole function, registers chosen per function and loop, calls to known functions joined, fed with counts from the first. On spare CPUs while the VM
-   runs, or ahead of time.
+2. **Careful** (M7): an intermediate form over a whole function, calls to known functions joined, fed with counts from the first. On spare CPUs while the VM runs, or ahead of time.
+
+**Registers per function belong to the first**, as they need no intermediate form: 8 registers are in place wherever units meet, and 3 are each unit's own ([interfaces.md](interfaces.md), section 3). Before, a loop
+alone could choose, and 11 registers were the same everywhere. Of all x86 instructions that a program executes, by exact count on 2026-12-26, these load or store an ARM register:
+
+| | lua | awk | tcc | python | sort | sqlite | gzip | sha256 | sha3 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 11 registers for all | 25 % | 21 % | 21 % | 23 % | 29 % | 25 % | 26 % | 13 % | 10 % |
+| 8, and 3 for each unit | 18 % | 13 % | 15 % | 17 % | 15 % | 18 % | 31 % | 15 % | 11 % |
+| All x86 instructions | -5.3 % | -6.5 % | -3.8 % | -6.3 % | -10.0 % | -5.6 % | +5.0 % | -0.9 % | +1.8 % |
+
+The hashes and `gzip` lose, as their loops want more registers than there are and the choice doesn't look at each step. Choosing costs time: translating takes 30 % longer. Not worth their rules, by an earlier count: a callee
+that says which registers it leaves alone (0.3 to 0.6 % of the instructions), and taking temporaries for dead that the ABI calls so (0.5 to 1.2 %). What is left is mostly ARM code that saves registers for its caller, so the
+careful compiler gains there only where it joins the call.
 
 The register plan is data. A second plan for CPUs with 32 general registers is a new table and a few new encodings, not a new translator.
 

@@ -17,7 +17,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 
 - `src/region.rs`: which instructions become one unit, and which flags are still read.
 - `src/switch.rs`: where a branch through a compiler's table goes, so that the cases of a `switch` are in the unit.
-- `src/maps.rs`: which ARM registers each loop has in host registers.
+- `src/maps.rs`: which ARM registers the unit and each of its loops have in host registers, and when they come and go.
 - `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
   kind of instruction each.
