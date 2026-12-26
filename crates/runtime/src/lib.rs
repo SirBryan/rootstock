@@ -42,8 +42,9 @@ pub struct Runtime<'a> {
     frame: Box<Frame>,
     words: Box<[u32; PAGE_WORDS]>,
     unit: Unit,
-    /// `rsp` in EL0 and EL1, while the return stacks hold something.
-    returns: [Option<u64>; 2],
+    /// `rsp` in EL0 and EL1, while the return stacks hold something, and what the code depends on that
+    /// they lead to.
+    returns: [Option<(Ctx, u64)>; 2],
     /// The moment of the last `quiet`, and what was current then.
     seen: Option<(Moment, SpaceId)>,
     table: Option<(Ctx, Table)>,
@@ -147,7 +148,7 @@ impl<'a> Runtime<'a> {
             }
             Err(stopped) => return Way::Stop(stopped),
         };
-        let ctx = vcpu.private.ctx;
+        let ctx = ctx(vcpu);
         let Some(table) = self.table(host.space(vcpu), ctx) else {
             return Way::Stop(Stopped::NoRoom);
         };
@@ -162,10 +163,11 @@ impl<'a> Runtime<'a> {
             (vcpu.shown.lookup, vcpu.shown.lookup_mask) = (table.at, table.mask);
         }
         registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, found.host);
-        let returns = self.returns[usize::from(el1)].unwrap_or_else(|| host.empty_returns(el1));
-        self.frame.gpr[usize::from(RETURNS)] = returns;
+        let returns = self.returns[usize::from(el1)].filter(|&(its_ctx, _)| its_ctx == ctx);
+        self.frame.gpr[usize::from(RETURNS)] =
+            returns.map_or_else(|| host.empty_returns(el1), |(_, returns)| returns);
         let way = self.inside(vcpu, host, translator);
-        self.returns[usize::from(el1)] = Some(self.frame.gpr[usize::from(RETURNS)]);
+        self.returns[usize::from(el1)] = Some((ctx, self.frame.gpr[usize::from(RETURNS)]));
         way
     }
 
@@ -217,7 +219,7 @@ impl<'a> Runtime<'a> {
             let key = Key {
                 frame,
                 va_page,
-                ctx: vcpu.private.ctx,
+                ctx: ctx(vcpu),
                 space,
             };
             if let Some(found) = self.cache.find(&key, word) {
@@ -386,6 +388,28 @@ impl<'a> Runtime<'a> {
             Stub::Brk => return raise(vcpu, host, Exception::Brk(immediate)),
             Stub::Undefined => return raise(vcpu, host, Exception::Undefined(word)),
             Stub::Eret => return raise(vcpu, host, Exception::Eret),
+            Stub::SysRead if SysReg(immediate) == SysReg::FPCR => {
+                self.frame.gpr[0] = vcpu.cpu.fpcr.into();
+                return None;
+            }
+            Stub::SysRead if SysReg(immediate) == SysReg::FPSR => {
+                self.frame.gpr[0] = vcpu.cpu.fpsr().into();
+                return None;
+            }
+            Stub::SysWrite if SysReg(immediate) == SysReg::FPSR => {
+                vcpu.cpu.set_fpsr(value as u32);
+                return None;
+            }
+            Stub::SysWrite if SysReg(immediate) == SysReg::FPCR => {
+                let before = ctx(vcpu);
+                vcpu.cpu.set_fpcr(value as u32);
+                if ctx(vcpu) != before {
+                    // The rest of the unit is for the FPCR from before.
+                    return Some(Way::To(origin.pc.wrapping_add(4), None));
+                }
+                self.load(vcpu, origin.map.as_ref());
+                return None;
+            }
             Stub::SysRead => {
                 return match host.sys_read(vcpu, SysReg(immediate)) {
                     Some(value) => {
@@ -448,6 +472,11 @@ impl<'a> Runtime<'a> {
             map.unwrap_or(&self.plan.map),
         );
     }
+}
+
+/// What the code to run now depends on.
+fn ctx(vcpu: &Vcpu) -> Ctx {
+    vcpu.private.ctx.with(vcpu.cpu.float_ctx())
 }
 
 /// Where to go after something that ended the stay in a unit.

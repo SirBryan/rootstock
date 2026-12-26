@@ -18,12 +18,13 @@ use crate::{Code, Error, Interrupter, Thread};
 
 /// Bytes for the units of one run, which need far less.
 const CODE: usize = 1 << 20;
-const TABLES: usize = 1 << 16;
 const TABLE_ENTRIES: u32 = 1 << 10;
 /// How long one run may take. Every real one is far quicker, even where other work holds it up.
 const LIMIT: Duration = Duration::from_secs(5);
 /// Far more host instructions than one ARM instruction takes.
 const STEPS: u32 = 100_000;
+/// Room for a table for each way that FPCR can have the units.
+const TABLES: usize = 8 * 16 * TABLE_ENTRIES as usize;
 /// There is one address space, and no address in it that the case does not name.
 const SPACE: SpaceId = SpaceId(0);
 const PAGE: u64 = PAGE_WORDS as u64 * 4;

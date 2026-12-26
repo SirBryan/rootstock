@@ -44,7 +44,14 @@ const FLOAT: u32 = 12;
 /// The same, and in one row with the ADD behind it.
 const FLOAT_ADD: u32 = 13;
 
-const PROGRAM: [u32; 19] = [
+/// The instruction after which FPCR is not 0 any more.
+const FPCR_AT: u32 = 18;
+const FPCR: u32 = SysReg::FPCR.0 as u32;
+const FPSR: u32 = SysReg::FPSR.0 as u32;
+/// X8 at the start. FPCR keeps the default NaN and the rounding, and FPSR keeps QC.
+const X8: u64 = 1 << 27 | 1 << 25 | 1 << 22;
+
+const PROGRAM: [u32; 26] = [
     word(ADD, 8, 0),
     word(ADD, 3, 1),
     word(LOAD, 0, 2),
@@ -63,6 +70,13 @@ const PROGRAM: [u32; 19] = [
     word(BR, 17, 0),
     word(0, 0, 0),
     word(ADD, 1, 8),
+    word(MSR, FPCR, 8),
+    word(MRS, FPCR, 2),
+    word(MSR, FPCR, 8),
+    word(SVC, 1, 0),
+    word(MSR, FPSR, 8),
+    word(MRS, FPSR, 2),
+    word(SVC, 1, 0),
     word(SVC, 2, 0),
 ];
 
@@ -82,6 +96,7 @@ fn seen(cpu: &Cpu) -> Seen {
 /// Every state the program goes through, before each instruction.
 fn expected() -> Vec<Seen> {
     let (mut pc, mut x) = (0, [0u64; 9]);
+    x[8] = X8;
     let mut states = Vec::new();
     loop {
         states.push((PAGE + pc as u64 * 4, x));
@@ -92,6 +107,8 @@ fn expected() -> Vec<Seen> {
             ADD => x[register] += operand,
             LOAD | MEM => x[register] = memory(x[0]),
             OP | FLOAT | FLOAT_ADD => x[3] += x[0],
+            MRS if PROGRAM[pc - 1] >> 5 & 0xffff == FPCR => x[register] = 1 << 25 | 1 << 22,
+            MRS if PROGRAM[pc - 1] >> 5 & 0xffff == FPSR => x[register] = 1 << 27 | 1,
             MRS => x[register] = 700 + operand,
             LOOP => {
                 x[register] -= 1;
@@ -185,7 +202,8 @@ fn exit(out: &mut Unit, to: u32) {
 }
 
 impl Translate for Translator {
-    fn translate(&mut self, words: &[u32], va: u64, entry: u32, _: Ctx, out: &mut Unit) -> bool {
+    fn translate(&mut self, words: &[u32], va: u64, entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+        assert_eq!(ctx.has(Ctx::FP_ONE_NAN), entry > FPCR_AT, "at {entry}");
         out.entries.push(EntryPoint {
             word: entry,
             host: 0,
@@ -328,6 +346,7 @@ struct Machine<'a> {
     written: Option<u64>,
     /// A unit was dropped since the last entry, so no return address may be left.
     dropped: bool,
+    ctx: Ctx,
 }
 
 const SENTINEL: u64 = 0x7000;
@@ -416,7 +435,14 @@ fn bytes<const N: usize>(at: u64) -> [u8; N] {
 }
 
 impl Host for Machine<'_> {
-    unsafe fn enter(&mut self, _: &mut Vcpu, frame: &mut Frame) -> Left {
+    unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        // Nor one to a unit that takes numbers otherwise.
+        let ctx = vcpu.cpu.float_ctx();
+        self.dropped |= core::mem::replace(&mut self.ctx, ctx) != ctx;
+        assert_eq!(
+            frame.mxcsr >> 13 & 3,
+            u64::from(vcpu.cpu.fpcr >> 22 & 3) * 2
+        );
         let left = self.execute(frame);
         frame.eflags &= !Frame::TRAP;
         left
@@ -556,8 +582,10 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
         interrupts: 0,
         written: None,
         dropped: false,
+        ctx: Ctx(0),
     };
     let mut vcpu = Vcpu::RESET;
+    vcpu.cpu.x[8] = X8;
     vcpu.cpu.pc = PAGE;
     let mut translator = Translator {
         limit,
@@ -612,8 +640,8 @@ fn an_access_that_is_not_canonical_faults_at_the_first_such_address() {
 
 #[test]
 fn a_program_larger_than_its_room_still_runs() {
-    // Each unit takes 64 bytes at least, and there are up to 18 of them.
-    for lines in 2..18 {
+    // Each unit takes 64 bytes at least, and there are up to 25 of them.
+    for lines in 2..25 {
         run(1, 64 * lines, u64::MAX);
     }
 }

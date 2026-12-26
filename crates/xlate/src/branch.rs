@@ -140,6 +140,13 @@ impl Emitter<'_> {
                 self.write(rt, RAX);
                 return Ok(());
             }
+            SysReg::FPCR => {
+                let to = self.dest(rt, RAX);
+                self.asm
+                    .mov(Width::B32, to, Mem::state(offset_of!(Cpu, fpcr)));
+                self.write(rt, to);
+                return Ok(());
+            }
             SysReg::TPIDR_EL0 => offset_of!(Cpu, tpidr_el0),
             SysReg::TPIDRRO_EL0 => offset_of!(Vcpu, shown) + offset_of!(Shown, tpidrro_el0),
             _ => {

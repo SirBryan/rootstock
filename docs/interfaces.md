@@ -159,7 +159,7 @@ pub struct Request<'a> {
 pub fn translate(r: &Request, out: &mut Unit) -> Result<(), Error>;   // Error: only "no room"; an unknown word becomes Stub::Undefined
 
 /// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
-#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi, single_step, page size, the guest's feature set number
+#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi, single_step, three of FPCR, page size, the guest's feature set number
 
 pub struct Unit {
     pub code: Vec<u8>,
@@ -192,7 +192,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Lookup` | `rax` = ARM address: find or make code, jump there |
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state |
-| `SysRead`, `SysWrite` | A system register that is not a plain field of `Vcpu` |
+| `SysRead`, `SysWrite` | A system register that is not a plain field of `Vcpu`; also FPSR, and a write of FPCR |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
@@ -239,6 +239,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
   one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits, in the runtime or in a host's `dsb`, calls its own `quiet` again and again
   meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
+- **FPCR and FPSR are the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
+  rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call; `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.

@@ -119,6 +119,9 @@ impl Cpu {
     };
 
     const QC: u32 = 1 << 27;
+    const FPSR_BITS: u32 = Cpu::QC | 0x9f;
+    /// All but those that trap exceptions, which read as 0, as the architecture allows.
+    const FPCR_BITS: u32 = 0x07ff_0000;
 
     /// FPSR, as an ARM program reads it.
     #[must_use]
@@ -130,8 +133,33 @@ impl Cpu {
 
     /// Writes all of FPSR.
     pub const fn set_fpsr(&mut self, value: u32) {
-        self.fpsr = value & !Cpu::QC;
+        self.fpsr = value & Cpu::FPSR_BITS & !Cpu::QC;
         self.qc = [(value & Cpu::QC) as u64, 0];
+    }
+
+    /// Writes FPCR.
+    pub const fn set_fpcr(&mut self, value: u32) {
+        self.fpcr = value & Cpu::FPCR_BITS;
+    }
+
+    /// What translated code depends on in FPCR. Its rounding is no part of that: MXCSR has it.
+    #[must_use]
+    pub const fn float_ctx(&self) -> Ctx {
+        const FZ16: u32 = 1 << 19;
+        const FZ: u32 = 1 << 24;
+        const DN: u32 = 1 << 25;
+        const AHP: u32 = 1 << 26;
+        let mut ctx = Ctx(0);
+        if self.fpcr & FZ != 0 {
+            ctx = ctx.with(Ctx::FP_FLUSH);
+        }
+        if self.fpcr & DN != 0 {
+            ctx = ctx.with(Ctx::FP_ONE_NAN);
+        }
+        if self.fpcr & (FZ16 | AHP) != 0 {
+            ctx = ctx.with(Ctx::FP_HALF);
+        }
+        ctx
     }
 }
 
@@ -169,6 +197,31 @@ mod tests {
         assert_eq!(cpu.fpsr(), 1 << 7);
         cpu.qc[1] = 1 << 63;
         assert_eq!(cpu.fpsr(), 1 << 27 | 1 << 7);
+    }
+
+    #[test]
+    fn a_control_register_keeps_the_bits_it_has() {
+        let mut cpu = Cpu::RESET;
+        cpu.set_fpsr(u32::MAX);
+        assert_eq!(cpu.fpsr(), 0x0800_009f);
+        cpu.set_fpcr(u32::MAX);
+        assert_eq!(cpu.fpcr, 0x07ff_0000);
+    }
+
+    #[test]
+    fn code_depends_on_how_fpcr_takes_denormal_numbers_and_nans_and_not_on_rounding() {
+        let mut cpu = Cpu::RESET;
+        for (bit, ctx) in [
+            (19, Ctx::FP_HALF),
+            (22, Ctx(0)),
+            (23, Ctx(0)),
+            (24, Ctx::FP_FLUSH),
+            (25, Ctx::FP_ONE_NAN),
+            (26, Ctx::FP_HALF),
+        ] {
+            cpu.set_fpcr(1 << bit);
+            assert_eq!(cpu.float_ctx(), ctx, "bit {bit}");
+        }
     }
 
     /// Each part is mapped with rights of its own.

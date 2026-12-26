@@ -24,6 +24,12 @@ impl Ctx {
     pub const TBI: Ctx = Ctx(1 << 2);
     /// One ARM instruction, then an exception.
     pub const SINGLE_STEP: Ctx = Ctx(1 << 3);
+    /// FPCR.FZ: denormal numbers are taken for zero.
+    pub const FP_FLUSH: Ctx = Ctx(1 << 4);
+    /// FPCR.DN: a NaN that comes out is always the same one.
+    pub const FP_ONE_NAN: Ctx = Ctx(1 << 5);
+    /// FPCR.FZ16 or FPCR.AHP: numbers of 16 bits are not as the CPU has them.
+    pub const FP_HALF: Ctx = Ctx(1 << 6);
 
     /// Whether every bit of `bits` is set.
     #[must_use]

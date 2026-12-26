@@ -111,6 +111,12 @@ pub struct Fault(pub u32);
 #[repr(transparent)]
 pub struct SysReg(pub u16);
 
+impl SysReg {
+    /// These two are the runtime's: no host is asked for them.
+    pub const FPCR: SysReg = SysReg(0xda20);
+    pub const FPSR: SysReg = SysReg(0xda21);
+}
+
 /// A page of ARM code, copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodePage {
