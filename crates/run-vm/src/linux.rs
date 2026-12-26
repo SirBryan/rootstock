@@ -1,5 +1,6 @@
 //! An arm64 Linux in memory, as its boot protocol asks (Documentation/arch/arm64/booting.rst).
 use abi::Span;
+use std::io::Read;
 
 use crate::{Error, tree};
 
@@ -62,7 +63,11 @@ impl Linux {
             ));
         }
         let shown = (files.len > 0).then_some(files);
-        let tree = tree::of_machine(cpus, ram, &self.command_line, shown);
+        let mut seed = [0; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut seed))
+            .map_err(|e| Error::new(format!("reading 32 random bytes for the kernel: {e}")))?;
+        let tree = tree::of_machine(cpus, ram, &self.command_line, shown, &seed);
         if tree.len() as u64 > TREE {
             return Err(Error::new("the device tree is too large"));
         }

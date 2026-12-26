@@ -117,8 +117,15 @@ const PPI: u32 = 1;
 const LEVEL_HIGH: u32 = 4;
 const LEVEL_LOW: u32 = 8;
 
-/// The tree of this machine, with a kernel's command line and where its first files are.
-pub(crate) fn of_machine(cpus: u32, ram: Span, command_line: &str, files: Option<Span>) -> Vec<u8> {
+/// The tree of this machine, with a kernel's command line, where its first files are, and `seed`: random
+/// bytes, or none, with which a kernel may wait for seconds until it has gathered its own.
+pub(crate) fn of_machine(
+    cpus: u32,
+    ram: Span,
+    command_line: &str,
+    files: Option<Span>,
+    seed: &[u8],
+) -> Vec<u8> {
     let mut tree = Writer::default();
     tree.node("", |root| {
         root.words("#address-cells", &[2]);
@@ -129,6 +136,9 @@ pub(crate) fn of_machine(cpus: u32, ram: Span, command_line: &str, files: Option
         root.node("chosen", |chosen| {
             chosen.text("bootargs", &[command_line]);
             chosen.text("stdout-path", &[&format!("/pl011@{SERIAL:x}")]);
+            if !seed.is_empty() {
+                chosen.property("rng-seed", seed);
+            }
             if let Some(Span { at, len }) = files {
                 let end = at + len;
                 chosen.words("linux,initrd-start", &[(at >> 32) as u32, at as u32]);
@@ -259,10 +269,11 @@ mod tests {
             at: 0x1_0800_0000,
             len: 0x1234,
         };
-        let lines = read(&of_machine(20, ram, "quiet", Some(files)));
+        let lines = read(&of_machine(20, ram, "quiet", Some(files), &[1, 2, 3, 4, 5]));
         for line in [
             "/chosen:bootargs=717569657400",
             "/chosen:linux,initrd-end=0000000108001234",
+            "/chosen:rng-seed=0102030405",
             "/memory@100000000:reg=00000001000000000000000010000000",
             "/cpus/cpu@f:reg=0000000f",
             // The affinity has 16 values in its lowest part.

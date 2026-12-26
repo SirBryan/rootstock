@@ -30,10 +30,10 @@ pub use linux::Linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machine::{Control, End, Machine, Outcome};
 
-/// The device tree that a kernel gets in this machine, without first programs.
+/// The device tree that a kernel gets in this machine, without first programs or random bytes.
 #[must_use]
 pub fn device_tree(cpus: u32, ram: abi::Span, command_line: &str) -> Vec<u8> {
-    tree::of_machine(cpus, ram, command_line, None)
+    tree::of_machine(cpus, ram, command_line, None, &[])
 }
 
 /// What was attempted, and why it failed.
