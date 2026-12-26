@@ -21,6 +21,8 @@ pub(crate) use off::*;
 #[cfg(feature = "counts")]
 pub(crate) use on::*;
 
+use runtime::Part;
+
 /// What time went to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(not(feature = "counts"), expect(dead_code, reason = "only counted"))]
@@ -70,6 +72,8 @@ pub(crate) enum What {
     /// Waiting, in any of the above: for a lock, and for other vCPUs to answer. See [`waits`].
     Locked,
     Others(Them),
+    /// The runtime's own.
+    Of(Part),
 }
 
 /// What another vCPU was at when it was sent an interrupt, or of several the last of these.
@@ -132,7 +136,7 @@ mod on {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
     use a64::{SysOp, SysReg};
-    use runtime::{Hints, Host, Left, Peek, Reach, Translate, Undone};
+    use runtime::{Hints, Host, Left, Part, Peek, Reach, Translate, Undone};
     use state::{Cpu, Vcpu};
     use unit::{Ctx, Stub, Unit};
 
@@ -251,9 +255,13 @@ mod on {
             What::Others(them) => (31, them as u16),
             What::Call(them) => (32, them as u16),
             What::Ask(them) => (33, them as u16),
+            What::Of(part) => (34, part as u16),
         };
         kind << 16 | u64::from(detail)
     }
+
+    const FIND: u16 = Part::Find as u16;
+    const PLACE: u16 = Part::Place as u16;
 
     /// The field of PSTATE that an `MSR` of an immediate writes.
     fn field(register: u16) -> Option<&'static str> {
@@ -332,7 +340,12 @@ mod on {
             31 => format!("- waiting for other vCPUs{}", at(detail)),
             32 => format!("- an ARM interrupt to another vCPU{}", at(detail)),
             33 => format!("- asking other vCPUs{}", at(detail)),
-            _ => "- changing the page tables behind a unit".into(),
+            30 => "- changing the page tables behind a unit".into(),
+            _ => match detail {
+                FIND => "- looking for a unit at hand".into(),
+                PLACE => "- putting a unit in the cache".into(),
+                _ => "- keeping a new unit".into(),
+            },
         }
     }
 

@@ -26,7 +26,7 @@ use slots::Slots;
 pub use exchange::exchange;
 pub use host::{
     Access, AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next,
-    PAGE_WORDS, Peek, Reach, SysReg, Translate, Undone,
+    PAGE_WORDS, Part, Peek, Reach, SysReg, Translate, Undone,
 };
 pub use registers::{give, take};
 
@@ -414,8 +414,11 @@ impl<'a> Runtime<'a> {
                 continue;
             }
             let kept = self.kept.map(|kept| {
-                let known = self.cache.digest(&key);
-                (kept, known.unwrap_or_else(|| PageDigest::of(words)))
+                let digest = || {
+                    let known = self.cache.digest(&key);
+                    known.unwrap_or_else(|| PageDigest::of(words))
+                };
+                (kept, host.part(Part::Find, digest))
             });
             let place = |unit: &Unit| {
                 let (cache, addresses) = (self.cache, self.addresses);
@@ -428,8 +431,13 @@ impl<'a> Runtime<'a> {
                     host: start + u64::from(entry.host),
                 }))
             };
-            let unit = kept.and_then(|(kept, digest)| kept.unit(digest, key.ctx, word, words));
-            let placed = match unit.as_ref().map(place) {
+            let unit = kept.and_then(|(kept, digest)| {
+                host.part(Part::Find, || kept.unit(digest, key.ctx, word, words))
+            });
+            let placed = unit
+                .as_ref()
+                .map(|unit| host.part(Part::Place, || place(unit)));
+            let placed = match placed {
                 // What the file has wrong is translated again.
                 None | Some(Err(PlaceError::Malformed(_) | PlaceError::OutOfReach)) => {
                     clear(&mut self.unit);
@@ -457,7 +465,7 @@ impl<'a> Runtime<'a> {
                     if !self.unit.entries.iter().any(|entry| entry.word == word) {
                         return Err(Stopped::Unit(None));
                     }
-                    let placed = place(&self.unit);
+                    let placed = host.part(Part::Place, || place(&self.unit));
                     // Where it had no room, or came too late, it is wanted again.
                     let sound = !matches!(
                         placed,
@@ -467,7 +475,9 @@ impl<'a> Runtime<'a> {
                         && !is_copy
                         && let Some((kept, digest)) = kept
                     {
-                        kept.add(digest, key.ctx, word, &self.unit, words);
+                        host.part(Part::Keep, || {
+                            kept.add(digest, key.ctx, word, &self.unit, words);
+                        });
                     }
                     placed
                 }

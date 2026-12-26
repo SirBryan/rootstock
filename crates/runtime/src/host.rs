@@ -207,6 +207,17 @@ pub trait Memory {
     ) -> Result<u128, Undone>;
 }
 
+/// What [`Host::part`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// Looking for units at hand and in the translation file.
+    Find,
+    /// Putting units in the cache.
+    Place,
+    /// Keeping new ones, at hand and for the file.
+    Keep,
+}
+
 /// The machine around translated code. Where `vcpu` is passed, all ARM registers are in it, and `pc`
 /// is the address of the instruction in question.
 pub trait Host: Memory {
@@ -253,6 +264,15 @@ pub trait Host: Memory {
         page: &CodePage,
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<(), Fault>;
+
+    /// Runs a part of the work for code that a vCPU has come to. For a host that counts where time goes.
+    fn part<T>(&mut self, part: Part, run: impl FnOnce() -> T) -> T
+    where
+        Self: Sized,
+    {
+        let _ = part;
+        run()
+    }
 
     /// Reads memory for [`Peek`], with the rights of the current context for data. False if any of it
     /// can't be read without a fault or a side effect, as a device can't; `to` is then of no use.

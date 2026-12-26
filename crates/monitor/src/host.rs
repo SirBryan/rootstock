@@ -11,8 +11,8 @@ use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
-    Stopped, SysReg, Translate, Undone,
+    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Part,
+    Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Private, Vcpu};
 use unit::SpaceId;
@@ -790,6 +790,10 @@ impl Host for Monitor {
             unsafe { x86::copy_words(from.cast(), to.as_mut_ptr(), to.len()) };
             Ok(())
         })
+    }
+
+    fn part<T>(&mut self, part: Part, run: impl FnOnce() -> T) -> T {
+        counts::part(What::Of(part), run)
     }
 
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool {
