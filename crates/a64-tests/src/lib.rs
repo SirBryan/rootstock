@@ -1,0 +1,74 @@
+//! Instruction tests: what a real ARM chip did with an instruction, and whether another
+//! implementation does the same.
+//!
+//! This is the interface an implementation takes part through: it runs a few words on a [`State`]
+//! and a [`Window`] of memory, as a [`Machine`]. The cases and the comparer build on it.
+
+#![forbid(unsafe_code)]
+
+/// The guest address of every case's window. No system a case runs on has anything of its own there.
+pub const WINDOW_AT: u64 = 0x100_0000_0000;
+
+/// The guest address of a case's first word: what [`State::pc`] is before it runs. The words are
+/// not in the window, and a case does not read them as data.
+pub const CODE_AT: u64 = 0x100_1000_0000;
+
+/// The bytes of a window: one page of the guest.
+pub const WINDOW_BYTES: usize = 16384;
+
+/// The registers of an ARM CPU at EL0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct State {
+    /// X0 to X30.
+    pub x: [u64; 31],
+    /// The stack pointer of the current level.
+    pub sp: u64,
+    /// The address of the next instruction.
+    pub pc: u64,
+    /// N, Z, C and V in bits 31 to 28, as in the NZCV register. The others are zero.
+    pub nzcv: u32,
+    /// V0 to V31, the lowest element in the lowest bits.
+    pub v: [u128; 32],
+    /// Rounding, flush to zero and default NaN, as in the FPCR register.
+    pub fpcr: u32,
+    /// The cumulative exceptions and saturation, as in the FPSR register.
+    pub fpsr: u32,
+}
+
+/// The memory of a case. An access outside it faults.
+#[derive(Debug)]
+pub struct Window<'a> {
+    /// The guest address of its first byte: [`WINDOW_AT`].
+    pub at: u64,
+    /// Its contents, which the run changes in place.
+    pub bytes: &'a mut [u8; WINDOW_BYTES],
+}
+
+/// How a run of a few words ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// It went past the last word, or branched out of the words. [`State::pc`] says where to.
+    Done,
+    /// The word at [`State::pc`] is undefined.
+    Undefined,
+    /// The instruction at [`State::pc`] accessed memory outside the window. The registers are what
+    /// they were before it, but a store may have written the part inside.
+    Fault {
+        /// The lowest address outside the window that it accessed.
+        va: u64,
+        /// Whether it was a store. An atomic counts as one.
+        write: bool,
+    },
+    /// The instruction at [`State::pc`] is one that asks the level above, such as SVC or BRK: the
+    /// syndrome ARM would give in ESR.
+    Exception(u32),
+}
+
+/// An implementation of A64 that takes part in the tests.
+pub trait Machine {
+    /// Runs `words`, one instruction or a short sequence, which stand at [`State::pc`], from the
+    /// state and memory given, and leaves there what they are afterwards.
+    ///
+    /// The run ends as soon as the next instruction is not one of `words`.
+    fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome;
+}

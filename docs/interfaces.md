@@ -122,10 +122,12 @@ variant with a helper that names the operation.
 **The tests** hold any implementation to what a real ARM chip did, through one trait:
 
 ```rust
+pub const WINDOW_AT: u64 = 0x100_0000_0000;                                     // the window's guest address
+pub const CODE_AT: u64 = 0x100_1000_0000;                                       // the words', outside the window
 pub struct State { pub x: [u64; 31], pub sp: u64, pub pc: u64, pub nzcv: u32, pub v: [u128; 32], pub fpcr: u32, pub fpsr: u32 }
-pub struct Window<'a> { pub at: u64, pub bytes: &'a mut [u8; 16384] }          // at a fixed guest address
-pub enum Outcome { Done, Undefined, Fault { va: u64, write: bool }, Exception(u32) }
-pub trait Machine { fn run(&mut self, words: &[u32], st: &mut State, mem: &mut Window) -> Outcome; }   // a word, or a short sequence
+pub struct Window<'a> { pub at: u64, pub bytes: &'a mut [u8; 16384] }            // an access outside it faults
+pub enum Outcome { Done, Undefined, Fault { va: u64, write: bool }, Exception(u32) }   // the last with ESR's syndrome
+pub trait Machine { fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome; }   // a word, or a short sequence
 ```
 
 ## 5. Translator (`xlate`)
