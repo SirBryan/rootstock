@@ -84,7 +84,7 @@ pub struct Private {
     pub pending: u32,                     // work for the next runtime entry
     pub lookup: u64, pub lookup_mask: u64,
     pub tpidr_el1: u64,
-    pub regs: [u64; 256],                 // all other system registers, by number; the host's to use
+    pub regs: [u64; 256],                 // all other system registers, by `el1::Place`
 }
 /// Read by one aligned 16-byte `vmovdqa` into a scratch register, and written by `lock cmpxchg16b`: two loads could pair one entry's
 /// address with the next one's code.
@@ -214,7 +214,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state |
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
-| `SysRead`, `SysWrite` | A system register that is not a plain field of `Vcpu`; also FPSR, a write of FPCR, and `MSR` of an immediate, but PAN's |
+| `SysRead`, `SysWrite` | A system register that is more than a word of `Vcpu`; also FPSR, a write of FPCR, and `MSR` of an immediate |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
@@ -292,6 +292,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   something else than `old`, so that a compare that fails faults like a store. Where there is no such step, as on a device, it is `Unknown`, which nothing was done for.
 - **`sys_write` may change what the unit was made for.** If the vCPU's `Ctx` or space is another one after `Resume`, it goes on at the next instruction through a lookup. If not, it stays in the unit, with
   the ARM registers that `Vcpu` then has, as SP may be another one. `MSR` of an immediate comes with a `SysReg` of the word's bits 20 to 5, so with the immediate in CRm, and no value.
+- **What EL1's units do themselves**: the registers that are a word (`el1::plain`), SP_EL0, SPSel, DAIF, DIT and PAN. A unit unmasks interrupts only if `Private.pending` has no `el1::LOOK`, and asks the
+  host otherwise. So a host sets that bit before the vCPU goes on in translated code, whenever an interrupt may be waiting, masked or not.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
