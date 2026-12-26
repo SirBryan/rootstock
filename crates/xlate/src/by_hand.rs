@@ -1,0 +1,380 @@
+//! Loads and stores done in Rust, through [`Host::read`] and [`Host::write`]: what `Stub::Mem(0)` asks
+//! for, and what the runtime does where the host says [`runtime::AfterFault::ByHand`]
+//! (docs/interfaces.md, section 6).
+//!
+//! A device sees every one of these calls, so each is one element of the instruction, in the
+//! architecture's order. All accesses come first, then the registers: one that fails changes none.
+//!
+//! What is here is what `memory` and `vector::memory` translate. Anything else is [`Undone::Unknown`].
+
+use a64::{Addr, Fill, Inst, Order, Post, Reg, Size, V, Wb, decode};
+use runtime::{Access, Host, Undone};
+use state::Vcpu;
+
+use crate::translator::{address, register};
+
+type Done<T = ()> = Result<T, Undone>;
+
+/// Does the instruction `word`, which is at `vcpu.cpu.pc`, but for the PC.
+pub(crate) fn access(vcpu: &mut Vcpu, word: u32, host: &mut dyn Host) -> Done {
+    let inst = decode(word);
+    let mut hand = Hand { vcpu, host };
+    // The literals' are the only ones not from a register.
+    let va = match inst {
+        Inst::LoadLit { off, .. } | Inst::VLoadLit { off, .. } => {
+            hand.vcpu.cpu.pc.wrapping_add_signed(off.into())
+        }
+        Inst::Prefetch { .. } | Inst::PrefetchLit { .. } => return Ok(()),
+        _ => address(&hand.vcpu.cpu, &inst).ok_or(Undone::Unknown)?,
+    };
+    match inst {
+        Inst::Load {
+            size,
+            fill,
+            order,
+            user: false,
+            rt,
+            addr,
+        } => {
+            aligned(order, size, va, false)?;
+            let value = hand.read(va, size)?;
+            let back = hand.back(addr);
+            hand.set(rt, filled(value, size, fill));
+            hand.write_back(back);
+        }
+        Inst::LoadAuth {
+            rt, rn, wb, off, ..
+        } => {
+            let value = hand.read(va, Size::D)?;
+            let back = hand.back(Addr::Imm { rn, wb, off });
+            hand.set(rt, value);
+            hand.write_back(back);
+        }
+        Inst::LoadLit { size, fill, rt, .. } => {
+            let value = hand.read(va, size)?;
+            hand.set(rt, filled(value, size, fill));
+        }
+        Inst::Store {
+            size,
+            order,
+            user: false,
+            rt,
+            addr,
+        } => {
+            aligned(order, size, va, true)?;
+            hand.write(va, size, register(&hand.vcpu.cpu, rt))?;
+            let back = hand.back(addr);
+            hand.write_back(back);
+        }
+        Inst::LoadPair {
+            size,
+            fill,
+            rt,
+            rt2,
+            rn,
+            wb,
+            off,
+            ..
+        } => {
+            let first = hand.read(va, size)?;
+            let second = hand.read(nth(va, size, 1), size)?;
+            let back = hand.back(Addr::Imm { rn, wb, off });
+            hand.set(rt, filled(first, size, fill));
+            hand.set(rt2, filled(second, size, fill));
+            hand.write_back(back);
+        }
+        Inst::StorePair {
+            size,
+            rt,
+            rt2,
+            rn,
+            wb,
+            off,
+            ..
+        } => {
+            for (n, from) in (0..).zip([rt, rt2]) {
+                hand.write(nth(va, size, n), size, register(&hand.vcpu.cpu, from))?;
+            }
+            let back = hand.back(Addr::Imm { rn, wb, off });
+            hand.write_back(back);
+        }
+        Inst::VLoad { size, vt, addr } => {
+            let value = hand.read_whole(va, size)?;
+            hand.set_vector(vt, value);
+            let back = hand.back(addr);
+            hand.write_back(back);
+        }
+        Inst::VLoadLit { size, vt, .. } => {
+            let value = hand.read_whole(va, size)?;
+            hand.set_vector(vt, value);
+        }
+        Inst::VStore { size, vt, addr } => {
+            hand.write_whole(va, size, hand.vector(vt))?;
+            let back = hand.back(addr);
+            hand.write_back(back);
+        }
+        Inst::VLoadPair {
+            size,
+            vt,
+            vt2,
+            rn,
+            wb,
+            off,
+            ..
+        } => {
+            let first = hand.read_whole(va, size)?;
+            let second = hand.read_whole(nth(va, size, 1), size)?;
+            hand.set_vector(vt, first);
+            hand.set_vector(vt2, second);
+            let back = hand.back(Addr::Imm { rn, wb, off });
+            hand.write_back(back);
+        }
+        Inst::VStorePair {
+            size,
+            vt,
+            vt2,
+            rn,
+            wb,
+            off,
+            ..
+        } => {
+            for (n, from) in (0..).zip([vt, vt2]) {
+                hand.write_whole(nth(va, size, n), size, hand.vector(from))?;
+            }
+            let back = hand.back(Addr::Imm { rn, wb, off });
+            hand.write_back(back);
+        }
+        Inst::VMulti {
+            load,
+            esz,
+            q,
+            regs,
+            interleave,
+            vt,
+            rn,
+            post,
+        } => {
+            let lanes = if q { 16 } else { 8 } / esz.bytes() as u8;
+            let total = regs * lanes;
+            let places = (0..total).map(|n| {
+                if interleave {
+                    (n % regs, n / regs)
+                } else {
+                    (n / lanes, n % lanes)
+                }
+            });
+            let before = if load {
+                [0; 4]
+            } else {
+                hand.structure(vt, regs)
+            };
+            let after = hand.elements(load, esz, va, before, places)?;
+            if load {
+                hand.set_structure(vt, regs, after);
+            }
+            hand.step(rn, post, total, esz);
+        }
+        Inst::VLane {
+            load,
+            esz,
+            lane,
+            regs,
+            vt,
+            rn,
+            post,
+        } => {
+            let before = hand.structure(vt, regs);
+            let after = hand.elements(load, esz, va, before, (0..regs).map(|r| (r, lane)))?;
+            if load {
+                hand.set_structure(vt, regs, after);
+            }
+            hand.step(rn, post, regs, esz);
+        }
+        Inst::VLoadDup {
+            esz,
+            q,
+            regs,
+            vt,
+            rn,
+            post,
+        } => {
+            let first = (0..regs).map(|r| (r, 0));
+            let mut values = hand.elements(true, esz, va, [0; 4], first)?;
+            for value in &mut values {
+                let mut bits = esz.bits();
+                while bits < if q { 128 } else { 64 } {
+                    *value |= *value << bits;
+                    bits *= 2;
+                }
+            }
+            hand.set_structure(vt, regs, values);
+            hand.step(rn, post, regs, esz);
+        }
+        // LDTR and STTR among them: `Host::read` is not told that they have EL0's rights.
+        _ => return Err(Undone::Unknown),
+    }
+    Ok(())
+}
+
+/// The address of element `n` from `va` on.
+fn nth(va: u64, size: Size, n: u8) -> u64 {
+    va.wrapping_add(u64::from(n) * u64::from(size.bytes()))
+}
+
+/// An ordered access must lie within 16 bytes that are aligned, on a CPU with LSE2, which the guest is
+/// told it has.
+fn aligned(order: Order, size: Size, va: u64, write: bool) -> Done {
+    if order != Order::No && va % 16 + u64::from(size.bytes()) > 16 {
+        return Err(Undone::Unaligned(Access { va, write }));
+    }
+    Ok(())
+}
+
+/// What a register gets of a loaded value, whose upper bytes are 0.
+fn filled(value: u64, size: Size, fill: Fill) -> u64 {
+    let above = 64_u32.saturating_sub(size.bits());
+    let signed = (value << above).cast_signed() >> above;
+    match fill {
+        Fill::Zero => value,
+        Fill::Sign32 => u64::from(signed as u32),
+        Fill::Sign64 => signed.cast_unsigned(),
+    }
+}
+
+/// A vCPU, and the way to its memory.
+struct Hand<'a> {
+    vcpu: &'a mut Vcpu,
+    host: &'a mut dyn Host,
+}
+
+impl Hand<'_> {
+    // ------------------------------------------------------------------ accesses
+
+    /// One access of up to 8 bytes.
+    fn read(&mut self, va: u64, size: Size) -> Done<u64> {
+        let mut bytes = [0; 8];
+        let to = bytes
+            .get_mut(..size.bytes() as usize)
+            .ok_or(Undone::Unknown)?;
+        self.host
+            .read(self.vcpu, va, to)
+            .map_err(|va| Undone::Fault(Access { va, write: false }))?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// One access of up to 8 bytes, the lowest of `value`.
+    fn write(&mut self, va: u64, size: Size, value: u64) -> Done {
+        let bytes = value.to_le_bytes();
+        let from = bytes.get(..size.bytes() as usize).ok_or(Undone::Unknown)?;
+        self.host
+            .write(self.vcpu, va, from)
+            .map_err(|va| Undone::Fault(Access { va, write: true }))
+    }
+
+    /// The same with a register of 16 bytes as two accesses.
+    fn read_whole(&mut self, va: u64, size: Size) -> Done<u128> {
+        if size != Size::Q {
+            return self.read(va, size).map(u128::from);
+        }
+        let low = self.read(va, Size::D)?;
+        let high = self.read(nth(va, Size::D, 1), Size::D)?;
+        Ok(u128::from(high) << 64 | u128::from(low))
+    }
+
+    fn write_whole(&mut self, va: u64, size: Size, value: u128) -> Done {
+        if size != Size::Q {
+            return self.write(va, size, value as u64);
+        }
+        self.write(va, Size::D, value as u64)?;
+        self.write(nth(va, Size::D, 1), Size::D, (value >> 64) as u64)
+    }
+
+    /// The elements of a structure, one after the other from `va` on, between memory and `registers`.
+    /// `places` says of each which register it is of, and which lane.
+    fn elements(
+        &mut self,
+        load: bool,
+        esz: Size,
+        va: u64,
+        mut registers: [u128; 4],
+        places: impl Iterator<Item = (u8, u8)>,
+    ) -> Done<[u128; 4]> {
+        for (n, (r, lane)) in (0..).zip(places) {
+            let at = nth(va, esz, n);
+            let register = registers.get_mut(usize::from(r)).ok_or(Undone::Unknown)?;
+            let shift = u32::from(lane) * esz.bits();
+            if load {
+                let ones = u128::MAX >> (128 - esz.bits());
+                let value = u128::from(self.read(at, esz)?);
+                *register = *register & !(ones << shift) | value << shift;
+            } else {
+                self.write(at, esz, (*register >> shift) as u64)?;
+            }
+        }
+        Ok(registers)
+    }
+
+    // ------------------------------------------------------------------ registers
+
+    fn set(&mut self, rt: Reg, value: u64) {
+        let cpu = &mut self.vcpu.cpu;
+        if rt == Reg::SP {
+            cpu.sp = value;
+        } else if let Some(x) = cpu.x.get_mut(usize::from(rt.0)) {
+            *x = value;
+        }
+    }
+
+    /// The base that an address writes back, and its new value.
+    fn back(&self, addr: Addr) -> Option<(Reg, u64)> {
+        match addr {
+            Addr::Imm { rn, wb, off } if wb != Wb::No => {
+                let base = register(&self.vcpu.cpu, rn);
+                Some((rn, base.wrapping_add_signed(off.into())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Last of all: where the base is loaded too, which ARM leaves open, it is the address that stays.
+    fn write_back(&mut self, back: Option<(Reg, u64)>) {
+        if let Some((rn, value)) = back {
+            self.set(rn, value);
+        }
+    }
+
+    /// The write-back behind `n` elements of a structure.
+    fn step(&mut self, rn: Reg, post: Post, n: u8, esz: Size) {
+        let base = register(&self.vcpu.cpu, rn);
+        let to = match post {
+            Post::No => return,
+            Post::Bytes => nth(base, esz, n),
+            Post::Reg(rm) => base.wrapping_add(register(&self.vcpu.cpu, rm)),
+        };
+        self.set(rn, to);
+    }
+
+    fn vector(&self, vt: V) -> u128 {
+        let [low, high] = self.vcpu.cpu.v[usize::from(vt.0 % 32)];
+        u128::from(high) << 64 | u128::from(low)
+    }
+
+    fn set_vector(&mut self, vt: V, value: u128) {
+        self.vcpu.cpu.v[usize::from(vt.0 % 32)] = [value as u64, (value >> 64) as u64];
+    }
+
+    /// The registers of a structure, whose numbers wrap from 31 to 0.
+    fn structure(&self, vt: V, regs: u8) -> [u128; 4] {
+        let mut values = [0; 4];
+        for (r, value) in (0..regs).zip(&mut values) {
+            *value = self.vector(V(vt.0 + r));
+        }
+        values
+    }
+
+    fn set_structure(&mut self, vt: V, regs: u8, values: [u128; 4]) {
+        for (r, value) in (0..regs).zip(values) {
+            self.set_vector(V(vt.0 + r), value);
+        }
+    }
+}

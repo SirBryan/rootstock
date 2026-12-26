@@ -7,6 +7,7 @@
 //! - `vector`: the same for vector instructions.
 //! - `asm`: the host code's bytes; `vop`: the vector instructions it is given.
 //! - `soft`: instructions done in Rust, where host code would be long or its answer another one.
+//! - `by_hand`: loads and stores done in Rust, where the unit must not do them.
 //! - `translator`: all of it as `runtime` asks for it.
 //!
 //! An instruction that no emitter covers becomes a call of [`unit::Stub::Undefined`], which the host
@@ -21,6 +22,7 @@ extern crate alloc;
 )]
 mod asm;
 mod branch;
+mod by_hand;
 mod emit;
 mod fp;
 mod integer;

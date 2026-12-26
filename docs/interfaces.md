@@ -201,7 +201,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
 | `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does |
-| `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write`. `n` is below 1024 |
+| `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
 
 ## 6. What a host gives (`Host`)
 
@@ -253,6 +253,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   If a call fails, no register has changed, and `data_fault` is asked again, with the first address that failed and `pc` still at the instruction. `Resume` and `ByHand` then mean the same:
   all of it once more, by hand. What it had accessed until then stays accessed, as ARM allows: an access that lies half on a device's page and fails on the other half may reach the device twice.
   An instruction that nobody can do by hand is `Exception::Undefined`, and one that ARM wants aligned is `Exception::Unaligned`; both before any access.
+  Every load and store that has code in units can be done by hand. Exclusives and atomics can't, as `read` and `write` are no single step against other vCPUs; nor can LDTR and STTR, as nothing
+  tells `read` and `write` that these have EL0's rights.
   **What this asks of a unit**: an instruction that accesses guest memory is not in code that lies apart from its row, and is the first of its row, if that is a group.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
@@ -437,7 +439,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 | Part | Check |
 |---|---|
 | `a64` | Every encoding of a published ARM table decodes, and nothing the table lacks; registers and extensions are the table's; `against-llvm`: outside SVE, SME and AMX, each word prints as LLVM prints it |
-| `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault once, which must give the state from before the instruction |
+| `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault and then done by hand, which takes the state from before the instruction |
 | `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped, one that a drop overtook between copy and `place` among them |
 | `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; the race of rule 6, driven step by step |
 | Monitor | Bare ARM test programs in `run-vm`; the same ones run on real ARM hardware |

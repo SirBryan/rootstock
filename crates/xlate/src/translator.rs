@@ -5,7 +5,7 @@ use runtime::{Host, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
 
-use crate::{Request, soft, translate};
+use crate::{Request, by_hand, soft, translate};
 
 /// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
 const LIMIT: u32 = 512;
@@ -44,8 +44,18 @@ impl Translate for Translator {
         );
     }
 
-    fn access(&mut self, _: u16, _: &mut Vcpu, _: u32, _: &mut dyn Host) -> Result<(), Undone> {
-        Err(Undone::Unknown)
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        if number == 0 {
+            by_hand::access(vcpu, word, host)
+        } else {
+            Err(Undone::Unknown)
+        }
     }
 
     fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
@@ -59,7 +69,7 @@ impl Translate for Translator {
     }
 }
 
-fn register(cpu: &Cpu, register: Reg) -> u64 {
+pub(crate) fn register(cpu: &Cpu, register: Reg) -> u64 {
     match register {
         Reg::SP => cpu.sp,
         _ => cpu.x.get(usize::from(register.0)).copied().unwrap_or(0),
@@ -67,7 +77,7 @@ fn register(cpu: &Cpu, register: Reg) -> u64 {
 }
 
 /// The first address that an instruction accesses. `None`: it is not one that takes it from a register.
-fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
+pub(crate) fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
     let based = |rn: Reg, wb: Wb, off: i32| {
         let off = if wb == Wb::Post { 0 } else { off };
         register(cpu, rn).wrapping_add_signed(off.into())

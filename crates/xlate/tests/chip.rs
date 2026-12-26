@@ -3,11 +3,12 @@
 
 use std::arch::x86_64::{__cpuid_count, _xgetbv};
 use std::io;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use a64_tests::answers::{Group, recording};
 use a64_tests::compare::{Score, compare};
 use a64_tests::table::Table;
-use a64_tests::{Machine, Outcome, State, Window};
+use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::{Error, Tester};
 use state::{Features, Plan};
 use unit::{Ctx, Unit};
@@ -107,8 +108,24 @@ fn tester(features: Features) -> Result<Tester<Translator>, Error> {
     Tester::new(Translator::new(inside), plan)
 }
 
-/// How a machine did, printed: whether as well as is known.
-fn judge(machine: &mut dyn Machine, groups: &[Group]) -> io::Result<bool> {
+/// The same with every access done by hand, as those to a device are.
+fn by_hand() -> Result<Tester<Translator>, Error> {
+    let plan = Plan::new(Features::default());
+    Tester::by_hand(Translator::new(plan.clone()), plan)
+}
+
+/// A process has room for one tester, and tests may share one.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How a machine did, printed: whether as well as is known, with these exceptions.
+fn judge(
+    machine: &mut dyn Machine,
+    groups: &[Group],
+    accepted: &[(&str, usize)],
+) -> io::Result<bool> {
     let table = Table::new();
     let mut good = true;
     for &group in groups {
@@ -121,7 +138,7 @@ fn judge(machine: &mut dyn Machine, groups: &[Group]) -> io::Result<bool> {
         );
         good &= cases - unknown >= translated(group);
         for score in scores {
-            let accepted = ACCEPTED.iter().find(|(name, _)| *name == score.name);
+            let accepted = accepted.iter().find(|(name, _)| *name == score.name);
             good &= score.wrong == accepted.map_or(0, |(_, cases)| *cases);
             if let Some(example) = &score.example {
                 println!(
@@ -140,24 +157,62 @@ fn judge(machine: &mut dyn Machine, groups: &[Group]) -> io::Result<bool> {
     Ok(good)
 }
 
-/// One test, as a process has room for one tester.
 #[test]
 fn every_case_ends_as_on_the_chip_or_is_undefined() {
+    let _alone = alone();
     let vectors = [Group::Memory, Group::Vector];
     let plain = Features::default();
     assert!(
-        judge(&mut tester(plain).unwrap(), &Group::ALL).unwrap(),
+        judge(&mut tester(plain).unwrap(), &Group::ALL, &ACCEPTED).unwrap(),
         "see above"
     );
     println!("With {:?}:", features());
     let wide = |features| Wide(tester(features).unwrap());
-    assert!(judge(&mut wide(features()), &vectors).unwrap(), "see above");
+    assert!(
+        judge(&mut wide(features()), &vectors, &ACCEPTED).unwrap(),
+        "see above"
+    );
     println!("Interrupted after each host instruction:");
     let interrupted = |features| Interrupted(tester(features).unwrap(), 0);
     for features in [plain, features()] {
         assert!(
-            judge(&mut interrupted(features), &vectors).unwrap(),
+            judge(&mut interrupted(features), &vectors, &ACCEPTED).unwrap(),
             "see above"
         );
     }
+}
+
+/// Then no access is accepted that ends otherwise, and nothing that units do is missing. The other groups
+/// have no accesses.
+#[test]
+fn so_does_every_case_whose_accesses_are_done_by_hand() {
+    let _alone = alone();
+    assert!(
+        judge(&mut by_hand().unwrap(), &[Group::Memory], &[]).unwrap(),
+        "see above"
+    );
+}
+
+/// The first branch puts the flags into EFLAGS for the second one, and they are in memory as well.
+#[test]
+fn flags_stay_where_a_branch_reads_them_behind_a_load_by_hand() {
+    let _alone = alone();
+    // b.cs .+20; ldr w1, [x2]; b.cc .+8
+    let words = [0x5400_00a2, 0xb940_0041, 0x5400_0043];
+    let mut state = State {
+        x: [WINDOW_AT; 31],
+        sp: 0,
+        pc: CODE_AT,
+        nzcv: 0,
+        v: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    let mut memory = Window {
+        at: WINDOW_AT,
+        bytes: &mut [7; WINDOW_BYTES],
+    };
+    let outcome = by_hand().unwrap().run(&words, &mut state, &mut memory);
+    assert_eq!((outcome, state.x[1]), (Outcome::Done, 0x0707_0707));
+    assert_eq!(state.pc, CODE_AT + 16, "C is 0");
 }

@@ -2,6 +2,7 @@
 
 use std::arch::asm;
 use std::arch::x86_64::_mm256_zeroupper;
+use std::ops::Range;
 use std::time::Duration;
 
 use a64_tests::{Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
@@ -30,6 +31,7 @@ const TABLES: usize = 8 * 16 * TABLE_ENTRIES as usize;
 /// There is one address space, and no address in it that the case does not name.
 const SPACE: SpaceId = SpaceId(0);
 const PAGE: u64 = PAGE_WORDS as u64 * 4;
+const WINDOW: Range<u64> = WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64;
 
 /// Runs instruction cases through a translator. A process has room for one at a time, as the window
 /// has a fixed address.
@@ -41,6 +43,7 @@ pub struct Tester<T> {
     thread: Thread,
     vcpu: Box<Vcpu>,
     window: Guest,
+    by_hand: bool,
     limit: Limit,
     /// What the units in the cache were made from: the address, and the words.
     made_from: (u64, Vec<u32>),
@@ -51,6 +54,8 @@ pub struct Tester<T> {
 struct Case<'a> {
     thread: &'a mut Thread,
     window: &'a mut Guest,
+    /// The window's memory, if the CPU does not have it.
+    by_hand: Option<&'a mut [u8; WINDOW_BYTES]>,
     limit: &'a Limit,
     /// The other vCPUs of the cache.
     others: &'a [Interrupter],
@@ -71,11 +76,22 @@ impl<T: Translate> Tester<T> {
         Tester::with_limit(translator, plan, LIMIT)
     }
 
+    /// One whose window no unit reaches, as if it were a device: [`Translate::access`] does every access
+    /// to it.
+    ///
+    /// # Errors
+    /// As those of [`Tester::new`].
+    pub fn by_hand(translator: T, plan: Plan) -> Result<Tester<T>, Error> {
+        let mut tester = Tester::new(translator, plan)?;
+        tester.window.unmap(WINDOW)?;
+        tester.by_hand = true;
+        Ok(tester)
+    }
+
     fn with_limit(translator: T, plan: Plan, limit: Duration) -> Result<Tester<T>, Error> {
         Thread::fits(&plan);
-        let range = WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64;
-        let mut window = Guest::new(range.clone())?;
-        window.map(range, Rights::READ_WRITE)?;
+        let mut window = Guest::new(WINDOW)?;
+        window.map(WINDOW, Rights::READ_WRITE)?;
         let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
         let thread = Thread::new(code)?;
         Ok(Tester {
@@ -87,6 +103,7 @@ impl<T: Translate> Tester<T> {
             thread,
             vcpu: Box::new(Vcpu::RESET),
             window,
+            by_hand: false,
             made_from: (0, Vec::new()),
             interrupted: false,
         })
@@ -110,12 +127,16 @@ impl<T: Translate> Machine for Tester<T> {
             self.cache.drop_mapping(None, 0..=u64::MAX);
             self.made_from = (state.pc, words.to_vec());
         }
-        let copied = self.window.write(memory.at, memory.bytes);
-        assert_eq!(copied, Ok(()), "the window is not where every case has it");
+        assert_eq!(memory.at, WINDOW_AT, "where every case has it");
+        if !self.by_hand {
+            let copied = self.window.write(memory.at, memory.bytes);
+            assert_eq!(copied, Ok(()), "the window went away");
+        }
         load(&mut self.vcpu, state);
         let mut case = Case {
             thread: &mut self.thread,
             window: &mut self.window,
+            by_hand: self.by_hand.then_some(&mut *memory.bytes),
             limit: &self.limit,
             others: &[],
             interruptions: 0,
@@ -132,10 +153,21 @@ impl<T: Translate> Machine for Tester<T> {
         let outcome = case.outcome;
         self.interrupted = case.interrupted;
         store(&self.vcpu, state);
-        let copied = self.window.read(memory.at, memory.bytes);
-        assert_eq!(copied, Ok(()), "the window went away");
+        if !self.by_hand {
+            let copied = self.window.read(memory.at, memory.bytes);
+            assert_eq!(copied, Ok(()), "the window went away");
+        }
         outcome
     }
+}
+
+/// Where in the window an access is, or its first address outside.
+fn inside(va: u64, len: usize) -> Result<Range<usize>, u64> {
+    let outside = (0..len as u64)
+        .map(|n| va.wrapping_add(n))
+        .find(|va| !WINDOW.contains(va));
+    let start = (va.wrapping_sub(WINDOW_AT)) as usize;
+    outside.map_or_else(|| Ok(start..start + len), Err)
 }
 
 fn load(vcpu: &mut Vcpu, state: &State) {
@@ -270,6 +302,9 @@ impl Host for Case<'_> {
     }
 
     fn data_fault(&mut self, _: &mut Vcpu, va: u64, write: bool) -> AfterFault {
+        if self.by_hand.is_some() && WINDOW.contains(&va) {
+            return AfterFault::ByHand;
+        }
         self.end(Outcome::Fault { va, write }).into()
     }
 
@@ -311,11 +346,19 @@ impl Host for Case<'_> {
     }
 
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
-        self.window.read(va, to)
+        match &self.by_hand {
+            Some(bytes) => to.copy_from_slice(&bytes[inside(va, to.len())?]),
+            None => self.window.read(va, to)?,
+        }
+        Ok(())
     }
 
     fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
-        self.window.write(va, from)
+        match &mut self.by_hand {
+            Some(bytes) => bytes[inside(va, from.len())?].copy_from_slice(from),
+            None => self.window.write(va, from)?,
+        }
+        Ok(())
     }
 }
 
@@ -597,6 +640,7 @@ mod tests {
         let mut case = Case {
             thread,
             window: &mut data(nowhere(), 4096),
+            by_hand: None,
             limit: &limit,
             others,
             interruptions: 0,
