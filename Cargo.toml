@@ -64,8 +64,11 @@ redundant_clone = "warn"
 trivially_copy_pass_by_ref = "warn"
 
 # Line tables give file and line in backtraces; full debug info makes links slow.
+# The tests go through many thousands of cases: optimized a little, they take half the time and the build a few
+# seconds more.
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
 
 [profile.dev.package."*"]
 debug = false
