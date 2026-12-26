@@ -1,8 +1,16 @@
-a kernel's page, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
-a kernel's page, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old
-a program's page, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
-a program's page, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old
-a program's page by ldtr and sttr, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
-a program's page by ldtr and sttr, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old
-a kernel's page in the low half, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
-a kernel's page in the low half, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old
+a kernel's page, taken away again and again: 0 stores late, 0 accesses got through, 0 old
+# 6604 ns each time
+a kernel's page, closed to stores again and again: 0 stores late, 0 accesses got through, 0 old
+# 6753 ns each time
+a program's page, taken away again and again: 0 stores late, 0 accesses got through, 0 old
+# 7480 ns each time
+a program's page, closed to stores again and again: 0 stores late, 0 accesses got through, 0 old
+# 6742 ns each time
+a program's page by ldtr and sttr, taken away again and again: 0 stores late, 0 accesses got through, 0 old
+# 5757 ns each time
+a program's page by ldtr and sttr, closed to stores again and again: 0 stores late, 0 accesses got through, 0 old
+# 5933 ns each time
+a kernel's page in the low half, taken away again and again: 0 stores late, 0 accesses got through, 0 old
+# 5526 ns each time
+a kernel's page in the low half, closed to stores again and again: 0 stores late, 0 accesses got through, 0 old
+# 6442 ns each time

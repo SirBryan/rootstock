@@ -3,7 +3,8 @@
 //!
 //! The programs are one flat file, `src/main.rs` built for `aarch64-unknown-none-softfloat`. It is
 //! loaded at [`LOAD`] and entered there, at EL1 with the MMU off and interrupts masked, with the
-//! program's number in `x0`: its place in [`PROGRAMS`]. The program writes what it saw to the serial
+//! program's number in the lower half of `x0`: its place in [`PROGRAMS`]. The upper half says how many times
+//! as much as usual those are to do that look for races, or 0. The program writes what it saw to the serial
 //! port and switches the machine off by PSCI.
 //!
 //! What it writes is to be the same on every correct machine. Where the architecture leaves a

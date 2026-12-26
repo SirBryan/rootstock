@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use crate::cpu::{Frame, hook, step_over};
 use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, Tables, climb, fresh, reach, use_low};
+use crate::programs::{EFFORT, each_took, now};
 use crate::psci::cpu_off;
 
 const CPUS: usize = 4;
@@ -72,9 +73,15 @@ static CALLS: [Line; CPUS] = [const { Line::new() }; CPUS];
 static OLD: Line = Line::new();
 static FAULTS: Line = Line::new();
 static LEFT: Line = Line::new();
+/// When the others began, by the counter.
+static START: Line = Line::new();
 
 pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
+}
+
+fn rounds() -> u64 {
+    ROUNDS * EFFORT.load(SeqCst)
 }
 
 /// Writes one word of a page and nothing else.
@@ -131,7 +138,7 @@ extern "C" fn main() {
         ("the low half", &lows[0], LOW, MEMORY | NOT_GLOBAL),
     ] {
         begin(CALL, va + AT);
-        for n in 1..=ROUNDS {
+        for n in 1..=rounds() {
             BEGUN.set(n);
             let page = (va >> 12) & ((1 << 44) - 1);
             tables.set(va, 3, 0);
@@ -146,12 +153,12 @@ extern "C" fn main() {
         }
         end(&format_args!("another page in {name}"));
 
-        let frame = frames[ROUNDS as usize % 2];
+        let frame = frames[rounds() as usize % 2];
         begin(CALL, va + AT);
-        for n in 1..=ROUNDS {
+        for n in 1..=rounds() {
             BEGUN.set(n);
             // Every other time it stays as it was, and some times it only was something else meanwhile.
-            let value = 3 + n / 2;
+            let value = 3 + n / 2 % 4000;
             if n % 8 == 3 {
                 number(frame, 0xfff);
             }
@@ -187,6 +194,7 @@ fn begin(step: u64, code: u64) {
         line.set(0);
     }
     CODE.set(code);
+    START.set(now());
     next(step);
 }
 
@@ -203,15 +211,17 @@ fn tell(n: u64, number: u64) {
 }
 
 fn end(what: &core::fmt::Arguments<'_>) {
+    let took = each_took(START.get(), rounds());
     next(NOTHING);
     while LEFT.get() != CPUS as u64 - 1 {
         spin_loop();
     }
     say!(
-        "{what}, {ROUNDS} times: {} calls gave another number, {} faulted",
+        "{what}: {} calls gave another number, {} faulted",
         OLD.get(),
         FAULTS.get()
     );
+    say!("# {took} ns each time");
 }
 
 /// Calls the code. Gives its two numbers, or nothing if it was not there.
@@ -240,7 +250,7 @@ fn count(cpu: usize, got: Option<[u64; 2]>, number: u64) {
 fn switch(cpu: usize) {
     // Two pages of 16 KiB from here on.
     let range = LOW >> 14 | 2 << 46;
-    for n in 0..ROUNDS {
+    for n in 0..rounds() {
         let tables = n as usize % 2;
         set!("ttbr0_el1", ROOTS[tables].get());
         match n % 3 {

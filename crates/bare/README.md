@@ -23,6 +23,9 @@ there with a program's number in `x0`. The program writes lines to the serial po
 [library](src/lib.rs) says the rest: where memory and devices are, the list of programs, each one's recorded answer, and
 `differences`, which compares.
 
+`order`, `remap` and `recode` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+bare_programs_see --profile long` has them do ten times as much.
+
 ## Recordings
 
 `answers/NAME.txt` is what an M3 wrote under Apple's hypervisor. On an ARM Mac:

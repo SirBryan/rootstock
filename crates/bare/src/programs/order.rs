@@ -12,6 +12,7 @@ use litmus::{Reach, Registers, Round, SHAPES, Shape, Shared, VCPUS, WORDS};
 
 use crate::cpu::{enter, user};
 use crate::mmu::{Granule, MEMORY, READ_ONLY, Tables, USER, climb, fresh, reach, use_low};
+use crate::programs::EFFORT;
 use crate::psci::cpu_off;
 
 const VARIANTS: usize = 12;
@@ -135,7 +136,7 @@ extern "C" fn main() {
     for (n, mode) in MODES.iter().enumerate() {
         for shape in SHAPES {
             let (mut ways, mut wrong, mut seen) = (0, 0, 0);
-            for choice in shape.some(VARIANTS, n) {
+            for choice in shape.some(VARIANTS * EFFORT.load(SeqCst) as usize, n) {
                 let found = memory.run(shape, choice, mode);
                 ways += 1;
                 seen += found;
@@ -145,9 +146,9 @@ extern "C" fn main() {
                     say!("# {names:?} at {offset}: {found} of {}", mode.rounds);
                 }
             }
-            say!("{}{}: {ways} ways, {wrong} wrong", shape.name, mode.name);
+            say!("{}{}: {wrong} wrong", shape.name, mode.name);
             if shape.allowed {
-                say!("# {seen} times");
+                say!("# {ways} ways, {seen} times");
             }
         }
     }

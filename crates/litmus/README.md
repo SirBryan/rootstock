@@ -15,7 +15,7 @@ What is forbidden is taken from the architecture. A run on a chip shows only tha
 | Where they run | How |
 |---|---|
 | Translated, in one process | `cargo nextest run -p xlate --test litmus` on x86-64; `LITMUS_VARIANTS`, `LITMUS_FIRST` and `LITMUS_ROUNDS` say how many |
-| Under the monitor, at both levels, inline and by hand | `cargo xtask vm`, the program `order` of [`bare`](../bare) |
+| Under the monitor, at both levels, inline and by hand | `cargo xtask vm`, the program `order` of [`bare`](../bare); `BARE_EFFORT` says how much more than usual |
 | On an ARM Mac's own CPU | `cargo xtask referee order` |
 
 One shape is allowed, a store that a later load passes. It says whether the vCPUs meet closely enough: an x86 CPU does

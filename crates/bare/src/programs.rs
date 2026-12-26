@@ -12,7 +12,7 @@ mod registers;
 mod remap;
 mod timers;
 
-use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 use bare::PROGRAMS;
 
@@ -21,6 +21,18 @@ use crate::start::Started;
 
 /// The program that runs.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// How many times as much as usual the programs do that look for races.
+pub(crate) static EFFORT: AtomicU64 = AtomicU64::new(1);
+
+/// The virtual counter.
+fn now() -> u64 {
+    read!("cntvct_el0")
+}
+
+/// How long each of `times` took since then, in nanoseconds.
+fn each_took(since: u64, times: u64) -> u64 {
+    (now() - since) * 1000 / times * 1_000_000 / read!("cntfrq_el0")
+}
 
 /// Runs a program on the first vCPU.
 pub(crate) fn run(number: usize, name: &str) {

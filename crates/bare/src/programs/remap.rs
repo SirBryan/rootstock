@@ -10,6 +10,7 @@ use crate::cpu::{Frame, hook, step_over};
 use crate::mmu::{
     Granule, HIGH, MEMORY, READ_ONLY, TABLE, Tables, USER, climb, fresh, reach, use_low,
 };
+use crate::programs::{EFFORT, each_took, now};
 use crate::psci::cpu_off;
 
 const CPUS: usize = 4;
@@ -98,7 +99,9 @@ extern "C" fn main() {
             READABLE.set(readable.into());
             AS_EL0.set(as_el0.into());
             PAGE.set(va);
+            let start = now();
             let late = rounds(tables, va, bits, frames, readable);
+            let took = each_took(start, ROUNDS * EFFORT.load(SeqCst));
             PAGE.set(0);
             while LEFT.get() != CPUS as u64 - 1 {
                 spin_loop();
@@ -106,10 +109,11 @@ extern "C" fn main() {
             tables.set(va, 3, 0);
             maintain!("tlbi vmalle1is");
             say!(
-                "{name}, {what} {ROUNDS} times: {late} stores late, {} accesses got through, {} old",
+                "{name}, {what} again and again: {late} stores late, {} accesses got through, {} old",
                 WRONGLY.get(),
                 OLD.get()
             );
+            say!("# {took} ns each time");
         }
     }
     PAGE.set(END);
@@ -119,7 +123,7 @@ extern "C" fn main() {
 fn rounds(tables: &Tables, va: u64, bits: u64, frames: [u64; 2], readable: bool) -> u64 {
     let page = (va >> 12) & ((1 << 44) - 1);
     let mut late = 0;
-    for n in 1..=ROUNDS {
+    for n in 1..=ROUNDS * EFFORT.load(SeqCst) {
         let frame = frames[n as usize % 2];
         let word = |at: u64| reach::<u64>(frame + at);
         // SAFETY: a page of ours that is mapped nowhere else.

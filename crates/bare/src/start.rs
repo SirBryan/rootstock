@@ -2,6 +2,7 @@
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
+use core::sync::atomic::Ordering::SeqCst;
 
 use bare::PROGRAMS;
 
@@ -80,7 +81,9 @@ unsafe extern "C" {
     pub(crate) fn other_start();
 }
 
-extern "C" fn first(program: usize) -> ! {
+extern "C" fn first(asked: u64) -> ! {
+    let program = asked as u32 as usize;
+    programs::EFFORT.store((asked >> 32).max(1), SeqCst);
     match PROGRAMS.get(program) {
         Some(of) => programs::run(program, of.name),
         None => say!("there is no program {program}"),

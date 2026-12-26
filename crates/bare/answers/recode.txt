@@ -1,5 +1,10 @@
-another page in the high half, 600 times: 0 calls gave another number, 0 faulted
-other code in the high half, 600 times: 0 calls gave another number, 0 faulted
-another page in the low half, 600 times: 0 calls gave another number, 0 faulted
-other code in the low half, 600 times: 0 calls gave another number, 0 faulted
-other tables with the same ASID, 600 times: 0 calls gave another number, 0 faulted
+another page in the high half: 0 calls gave another number, 0 faulted
+# 1328 ns each time
+other code in the high half: 0 calls gave another number, 0 faulted
+# 582 ns each time
+another page in the low half: 0 calls gave another number, 0 faulted
+# 772 ns each time
+other code in the low half: 0 calls gave another number, 0 faulted
+# 582 ns each time
+other tables with the same ASID: 0 calls gave another number, 0 faulted
+# 816 ns each time

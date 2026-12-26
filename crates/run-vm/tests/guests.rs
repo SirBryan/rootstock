@@ -112,6 +112,9 @@ mod tests {
             .unwrap();
         }
         println!("{}: {:?}", program.name, outcome.took);
+        // Which variants went wrong, and how long some things took.
+        let remarks = outcome.console.lines().filter(|line| line.starts_with('#'));
+        remarks.for_each(|line| println!("  {line}"));
         (!text.is_empty()).then_some(text)
     }
 
@@ -216,11 +219,16 @@ mod tests {
     fn bare_programs_see_what_they_see_on_a_real_chip() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let programs = file("ROOTSTOCK_BARE");
+        let effort = number("BARE_EFFORT", 1);
+        let harder = |machine: &mut Machine<'_>| {
+            machine.arm_x0 |= u64::from(effort) << 32;
+            machine.limit *= effort;
+        };
         let mut failed = Vec::new();
         for (number, program) in PROGRAMS.iter().enumerate() {
             let name = program.name;
             match (
-                run(&monitor, &programs, number, program, |_| ()),
+                run(&monitor, &programs, number, program, harder),
                 NOT_YET.contains(&name),
             ) {
                 (None, false) => (),
