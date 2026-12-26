@@ -503,14 +503,16 @@ impl<'a> Emitter<'a> {
 
     /// CF = C, or its inverse. The same rules as for [`Emitter::test`].
     pub(crate) fn carry(&mut self, inverse: bool) {
-        let has = match self.host_flags() {
-            Form::Borrow => true,
-            Form::Carry | Form::Logic => false,
-            Form::Compare { .. } => {
-                self.wants_saved = true;
+        let mut form = self.host_flags();
+        if matches!(form, Form::Compare { .. }) {
+            if !self.have_saved() {
                 return;
             }
-        };
+            // EFLAGS still have the comparison's own form, in which CF is something else.
+            self.flags.host = None;
+            form = self.host_flags();
+        }
+        let has = form == Form::Borrow;
         if has != inverse {
             let other = if inverse { Form::Borrow } else { Form::Carry };
             self.asm.invert_carry();
