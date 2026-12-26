@@ -20,5 +20,9 @@ state.workspace = true
 unit.workspace = true
 xlate.workspace = true
 
+[features]
+# For `--cost`, whose translated programs count what they do.
+count = ["xlate/count"]
+
 [lints]
 workspace = true

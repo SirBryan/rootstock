@@ -9,14 +9,16 @@
 //! taken back, the flags are saved, and it is emitted again. Flags that are overwritten before anything
 //! reads them are not kept, so an instruction that faults in between shows old ones.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::offset_of;
+use core::sync::atomic::AtomicU64;
 
 use a64::{Cond, Flow, Inst, Reg, V};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, Unit};
 
-use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RSP, Rm, Width, Xmm};
+use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::maps::{Maps, PLAN, Set, choose, members};
 use crate::region::{Step, find};
 use crate::soft;
@@ -227,6 +229,7 @@ impl<'a> Emitter<'a> {
                 if self.at == entry && !comes {
                     self.now = PLAN;
                     self.doors.push((entry, self.asm.position()));
+                    self.count(step.word, [RDX, RCX]);
                     self.rearrange(self.maps.of[entry], step.word, NEVER);
                 }
                 self.now = self.maps.of[self.at];
@@ -240,6 +243,7 @@ impl<'a> Emitter<'a> {
             self.now = PLAN;
             self.flags = Flags::SAVED;
             self.doors.push((entry, self.asm.position()));
+            self.count(self.steps[entry].word, [RDX, RCX]);
             self.go_on_in(entry, self.steps[entry].word);
         }
         self.finish(out);
@@ -270,6 +274,7 @@ impl<'a> Emitter<'a> {
 
     fn instruction(&mut self, step: &Step, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
         self.places[self.at] = Some(self.asm.position());
+        self.count(step.word, [RAX, RCX]);
         let kept = step.live & !step.defs.nzcv;
         // Whoever comes next expects the flags to be saved, and the registers where it has them.
         match step.inst.flow() {
@@ -315,6 +320,26 @@ impl<'a> Emitter<'a> {
             self.stub(Stub::Undefined);
         }
         self.end(step.word);
+    }
+
+    /// With the feature `count`: how often what follows runs, up to the next of these, goes into a number
+    /// that is never given back. This has a row of its own, whose `len` is 0; its first instruction has the
+    /// number's address, for `rax` before an instruction and for `rdx` before anything else.
+    fn count(&mut self, word: u32, [address, number]: [Gpr; 2]) {
+        if !cfg!(feature = "count") {
+            return;
+        }
+        let start = self.asm.position();
+        let counter: &AtomicU64 = Box::leak(Box::default());
+        let place = core::ptr::from_ref(counter).expose_provenance() as u64;
+        self.asm.mov_imm64(address, place);
+        // ADD would change EFLAGS.
+        self.asm.mov(Width::B64, number, Mem::at(address, 0));
+        self.asm.lea(Width::B64, number, Mem::at(number, 1));
+        self.asm.store(Width::B64, Mem::at(address, 0), number);
+        let fused = core::mem::replace(&mut self.fused, 0);
+        self.push_row(start, word, self.flags.at(), NEVER);
+        self.fused = fused;
     }
 
     /// Before a branch: the flags and the registers go where its target expects them.
@@ -491,6 +516,8 @@ impl<'a> Emitter<'a> {
             let start = self.asm.position();
             let (word, commit) = (cold.word, if cold.changed { 0 } else { NEVER });
             (self.now, self.flags) = (cold.map, cold.flags);
+            // An address to go to is in `rax` or in no scratch register.
+            self.count(word, [RDX, RCX]);
             match cold.to {
                 Away::Word(to) => {
                     self.save(word, 1);
@@ -505,11 +532,11 @@ impl<'a> Emitter<'a> {
                     self.go_on_in(step, word);
                 }
                 Away::Address(register) => {
-                    self.push_row(start, word, FlagsAt::Saved, commit);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.look_up(register);
                 }
                 Away::Through(stub, back) => {
-                    self.push_row(start, word, FlagsAt::Saved, commit);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(stub);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     let jump = self.asm.jump();

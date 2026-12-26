@@ -10,6 +10,7 @@ ARM, run both ways, and in Linux on the monitor too.
 | `cargo xtask speed` | For each program the best time of either side, the share of native speed by time and by cycles, how many instructions the CPU does for each native one, and what translating cost |
 | `cargo xtask speed NAME...` | The same for these programs |
 | `cargo xtask speed --hot NAME` | Where the time of the translated program goes: ARM beside x86-64, with the share of the cycles at each ARM instruction. It needs `objdump` |
+| `cargo xtask speed --cost [NAME...]` | Which kinds of ARM instructions cost most, over all programs with the same weight: how often each kind runs, how many x86 instructions one takes, and what part of all those beyond the first are. The programs count this themselves, exactly. It needs `objdump` |
 | `cargo xtask speed --vm [NAME...]` | The least time of each by this CPU, translated in a process, and in a virtual machine: Linux on the monitor, with the ARM file as its only program. It needs `/dev/kvm`, and `ROOTSTOCK_LINUX` naming a directory with an arm64 kernel, `Image-16k` (what one needs: [run-vm](../run-vm)) |
 | `cargo xtask speed --kernel [NAME...]` | Nanoseconds of what a kernel does for programs, from the second list below: in this machine, in an ordinary virtual machine of it, and in Linux on the monitor. The ordinary one needs `qemu-system-x86_64`, and a kernel like the ARM one beside it, `bzImage-x86`; without that its column is empty |
 | `cargo xtask speed --where NAME...` | Where the time of one of these programs goes in Linux on the monitor: everything that translated code is left for while it runs, how often, and for how long |
@@ -48,7 +49,8 @@ small static program for either CPU, without a C library.
 ## Where things are
 
 - `src/programs/`: a file for each; `src/room.rs`: what they have in place of a C library.
-- `src/host.rs`: runs and compares; `src/count.rs`: the CPU's counters; `src/hot.rs`: where time goes.
+- `src/host.rs`: runs and compares; `src/count.rs`: the CPU's counters; `src/hot.rs`: where time goes; `src/cost.rs`: which
+  instructions cost most.
 - `src/loads.rs`: the same for real programs, which `cargo xtask programs` makes and starts it with;
   `src/names.rs`: the names of their functions.
 - `src/vm.rs`: the virtual machines, and the tables with them.

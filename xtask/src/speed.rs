@@ -12,7 +12,17 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     let Some(arm) = build(root, "aarch64-unknown-none", flags) else {
         return ExitCode::FAILURE;
     };
-    let Some(this) = build(root, "x86_64-unknown-linux-gnu", "-Ctarget-cpu=x86-64-v3") else {
+    let counts = arguments.first() == Some(&"--cost");
+    let features: &[&str] = if counts { &["--features=count"] } else { &[] };
+    let flags = "-Ctarget-cpu=x86-64-v3";
+    let this = build_package(
+        root,
+        "speed",
+        "x86_64-unknown-linux-gnu",
+        Some(flags),
+        features,
+    );
+    let Some(this) = this else {
         return ExitCode::FAILURE;
     };
     let mut programs = Command::new(this);

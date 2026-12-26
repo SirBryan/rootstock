@@ -20,5 +20,9 @@ a64-tests = { workspace = true }
 cache = { workspace = true }
 run-user = { workspace = true }
 
+[features]
+# Units count how often each of their ARM instructions runs, for `cargo xtask speed --cost`.
+count = []
+
 [lints]
 workspace = true

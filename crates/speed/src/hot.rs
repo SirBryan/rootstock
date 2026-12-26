@@ -42,7 +42,7 @@ pub(crate) fn show(
     let stream = Silent::new().map_err(|error| format!("standard output: {error}"))?;
     let sampler = Sampler::new(period).map_err(|error| format!("counting cycles: {error}"))?;
     let names = Names::of(file);
-    let (_, (places, functions, units)) = translated(file, arguments, environment, |cache| {
+    let (_, (places, functions, units), _) = translated(file, arguments, environment, |cache| {
         let places = sampler.places();
         let functions = functions(cache, &places, &names);
         let units = units(cache, &places);

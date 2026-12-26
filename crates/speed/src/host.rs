@@ -14,9 +14,10 @@ use run_user::{End, HWCAP, features, run_then};
 use runtime::{Host, Peek, Reach, Translate, Undone};
 use speed::{PROGRAMS, ROOM, Room};
 use state::{Cpu, Plan, Vcpu};
-use unit::{Ctx, Unit};
+use unit::{Ctx, Row, Unit};
 use xlate::Translator;
 
+use crate::cost;
 use crate::count::{CYCLES, Counter, INSTRUCTIONS};
 use crate::{hot, loads, vm};
 
@@ -29,12 +30,14 @@ pub(crate) fn main() -> ExitCode {
     let done = match arguments.as_slice() {
         ["--native", name] => native(name),
         ["--translated", file, name] => {
-            translated(file, &[file, name], &[], |_| ()).map(|(run, _)| run.print())
+            translated(file, &[file, name], &[], |_| ()).map(|(run, ..)| run.print())
         }
         ["--loads", directory, list, "--hot", name] => loads::hot(directory, list, name),
         ["--loads", directory, list, run_user, names @ ..] => {
             loads::compare(directory, list, run_user, names)
         }
+        [file, "--cost", names @ ..] => cost::compare(file, names),
+        ["--cost-of", file, name] => cost::of(file, name),
         [file, "--hot", name] => hot::show(file, &[file, name], &[], 200_003),
         [file, "--vm", names @ ..] => vm::compare(file, names),
         [file, "--where", small, names @ ..] => names
@@ -42,7 +45,7 @@ pub(crate) fn main() -> ExitCode {
             .try_for_each(|name| vm::account(file, small, name)),
         [file, "--kernel", small, names @ ..] => vm::kernels(file, small, names),
         [file, names @ ..] => compare(file, names),
-        [] => Err("usage: speed ARM_FILE [--hot | --vm] [NAME...]".to_owned()),
+        [] => Err("usage: speed ARM_FILE [--cost | --hot | --vm] [NAME...]".to_owned()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -142,7 +145,7 @@ pub(crate) fn translated<T>(
     arguments: &[&str],
     environment: &[&str],
     then: impl FnOnce(&Cache) -> T,
-) -> Result<(Run, T), String> {
+) -> Result<(Run, T, Vec<Made>), String> {
     let bytes = fs::read(file).map_err(|error| format!("{file}: {error}"))?;
     fn all<'a>(texts: &[&'a str]) -> Vec<&'a [u8]> {
         texts.iter().map(|text| text.as_bytes()).collect()
@@ -158,6 +161,7 @@ pub(crate) fn translated<T>(
     let mut translator = Watched {
         translator: Translator::new(plan.clone()),
         asked: Vec::new(),
+        made: Vec::new(),
         words: 0,
         bytes: 0,
     };
@@ -169,7 +173,7 @@ pub(crate) fn translated<T>(
     }
     run.translating = translator.again().as_nanos() as u64;
     (run.words, run.bytes) = (translator.words, translator.bytes);
-    Ok((run, seen))
+    Ok((run, seen, translator.made))
 }
 
 /// What a unit was made from.
@@ -181,10 +185,20 @@ struct Asked {
     peeked: Vec<Option<Vec<u8>>>,
 }
 
+/// A unit that counts.
+pub(crate) struct Made {
+    /// The ARM page it is from.
+    pub(crate) words: Vec<u32>,
+    pub(crate) code: Vec<u8>,
+    pub(crate) rows: Vec<Row>,
+}
+
 /// A translator that remembers what it was asked for.
 struct Watched {
     translator: Translator,
     asked: Vec<Asked>,
+    /// With the feature `count` alone.
+    made: Vec<Made>,
     words: u64,
     bytes: u64,
 }
@@ -244,6 +258,13 @@ impl Translate for Watched {
             ctx,
             peeked,
         });
+        if cfg!(feature = "count") {
+            self.made.push(Made {
+                words: words.to_vec(),
+                code: out.code.clone(),
+                rows: out.side.clone(),
+            });
+        }
         self.words += out
             .used
             .iter()
