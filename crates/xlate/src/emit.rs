@@ -14,14 +14,14 @@ use alloc::vec::Vec;
 use core::mem::offset_of;
 use core::sync::atomic::AtomicU64;
 
-use a64::{Cond, ExcOp, Flow, Inst, Reg, Shift, V};
+use a64::{Cond, ExcOp, Inst, Reg, Shift, V};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, Unit};
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::maps::{Maps, PLAN, Set, choose, members};
 use crate::memory::Tested;
-use crate::region::{Region, Step, is_users};
+use crate::region::{Kind, Region, Step, is_users};
 use crate::translator;
 use crate::vector::Zeros;
 
@@ -330,10 +330,12 @@ impl<'a> Emitter<'a> {
             }
             self.instruction(step, &emit);
             let done = &steps[self.at..][..usize::from(self.fused)];
-            done.iter().for_each(|step| self.tested.pass(&step.inst));
+            for step in done {
+                self.tested.pass(&step.inst, step.defs.x);
+            }
             let last = &steps[self.at + usize::from(self.fused) - 1];
             self.at += usize::from(self.fused);
-            comes = last.after.next && self.fall_through(last);
+            comes = last.next && self.fall_through(last);
         }
         let is_door = self.is_door(entry);
         if !is_door && self.doors.iter().all(|&(step, _)| step != entry) {
@@ -363,7 +365,7 @@ impl<'a> Emitter<'a> {
         if follows.leader && last.live != 0 {
             self.save(last.word, 0);
         }
-        if calls(&last.inst) {
+        if last.kind == Kind::Call {
             // Here the function comes back to, in the plan.
             self.doors.push((self.at, self.asm.position()));
         }
@@ -412,27 +414,24 @@ impl<'a> Emitter<'a> {
         }
         let kept = step.live & !step.defs.nzcv;
         // Whoever comes next expects the flags to be saved, and the registers where it has them.
-        match step.inst.flow() {
+        match step.kind {
             // Where one way of a branch needs that, it is done on that way. Where both do, it is not worth
             // a jump more on one.
-            Flow::Cond(_) => {
+            Kind::Cond => {
                 let next = self.steps.get(self.at + 1);
                 let next = next.is_none_or(|next| next.word != step.word + 1 || next.needs != 0);
-                let to = step.to.is_none_or(|to| self.steps[to as usize].needs != 0);
+                let to = step.to().is_none_or(|to| self.steps[to].needs != 0);
                 if kept != 0 && next && to {
                     self.save(step.word, 1);
                 }
             }
-            Flow::Next if step.after.next => {}
-            Flow::Jump(_) => self.prepare(step),
+            Kind::Next if step.next => {}
+            Kind::Jump => self.prepare(step),
             _ => {
                 if kept != 0 {
                     self.save(step.word, 1);
                 }
-                let leaves = matches!(
-                    step.inst.flow(),
-                    Flow::Call(_) | Flow::CallReg | Flow::JumpReg | Flow::Ret
-                );
+                let leaves = matches!(step.kind, Kind::Call | Kind::JumpReg | Kind::Ret);
                 // From these a host may go on in another unit without a look at this one's rows.
                 let system = matches!(
                     step.inst,
@@ -489,7 +488,7 @@ impl<'a> Emitter<'a> {
 
     /// Before a branch: the flags and the registers go where its target expects them.
     fn prepare(&mut self, branch: &Step) {
-        let to = branch.to.map(|to| to as usize);
+        let to = branch.to();
         if to.is_none_or(|to| self.steps[to].needs != 0) {
             self.save(branch.word, 1);
         }
@@ -1397,11 +1396,6 @@ impl<'a> Emitter<'a> {
         self.push_row(start, word, FlagsAt::Saved, 0);
         self.begin();
     }
-}
-
-/// Whether it is a call.
-fn calls(inst: &Inst) -> bool {
-    matches!(inst.flow(), Flow::Call(_) | Flow::CallReg)
 }
 
 /// Which test on EFLAGS in this form says that `cond` holds.

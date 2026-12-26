@@ -65,9 +65,9 @@ impl Tested {
         }
     }
 
-    /// Behind this instruction the base is another one, or holds something else.
-    pub(crate) fn pass(&mut self, inst: &Inst) {
-        let writes = inst.defs().x;
+    /// Behind this instruction, which writes these integer registers, the base is another one, or holds
+    /// something else.
+    pub(crate) fn pass(&mut self, inst: &Inst, writes: u32) {
         for tested in &mut self.0 {
             *tested = tested.and_then(|(base, from)| {
                 if writes >> base.0 & 1 == 0 {
@@ -498,7 +498,7 @@ mod tests {
                     tested.add(user, addr);
                 }
             }
-            tested.pass(&inst);
+            tested.pass(&inst, inst.defs().x);
         }
         known
     }

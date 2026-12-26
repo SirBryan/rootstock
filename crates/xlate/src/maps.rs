@@ -16,10 +16,10 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::ops::Range;
 
-use a64::{ExcOp, Flow, Inst};
+use a64::{ExcOp, Inst};
 use unit::{Home, MapId, RegisterMap};
 
-use crate::region::{Region, Step};
+use crate::region::{Kind, Region, Step};
 
 /// How often a loop is taken to go round.
 const TURNS: u32 = 8;
@@ -172,7 +172,7 @@ pub(crate) fn choose(region: &Region, entry: usize, plan: &RegisterMap) -> Maps 
         }]),
         of: alloc::vec![PLAN; steps.len()],
     };
-    let branches_back = |(at, step): (usize, &Step)| step.to.is_some_and(|to| to as usize <= at);
+    let branches_back = |(at, step): (usize, &Step)| step.to().is_some_and(|to| to <= at);
     if steps.len() < SMALL && !steps.iter().enumerate().any(branches_back) {
         return maps;
     }
@@ -214,8 +214,8 @@ fn blocks(region: &Region, entry: usize) -> (Blocks, usize) {
             block.end = at + 1;
         }
         let next = steps.get(at + 1);
-        starts = step.after.jump.is_some() || next.is_none_or(|next| next.word != step.word + 1);
-        starts |= !step.after.next;
+        starts = step.jumps() || next.is_none_or(|next| next.word != step.word + 1);
+        starts |= !step.next;
     }
     let mut all_ways = Vec::with_capacity(blocks.len() * 2);
     for block in &mut blocks {
@@ -224,16 +224,16 @@ fn blocks(region: &Region, entry: usize) -> (Blocks, usize) {
         let next = steps
             .get(block.end)
             .filter(|next| next.word == last.word + 1);
-        if last.after.next && next.is_some() {
+        if last.next && next.is_some() {
             all_ways.push(number[block.end]);
         }
-        all_ways.extend(last.to.map(|to| number[to as usize]));
+        all_ways.extend(last.to().map(|to| number[to]));
         if let Some(switch) = last.switch {
             let targets = region.switches[usize::from(switch)].iter();
             all_ways.extend(targets.map(|&to| number[to as usize]));
         }
         block.to = first..all_ways.len() as u32;
-        let ways = u32::from(last.after.next) + u32::from(last.after.jump.is_some());
+        let ways = u32::from(last.next) + u32::from(last.jumps());
         // What goes to a register's address, returns or raises an exception leaves in one way too.
         let brk = matches!(
             last.inst,
@@ -253,7 +253,7 @@ fn blocks(region: &Region, entry: usize) -> (Blocks, usize) {
 }
 
 fn calls(step: &Step) -> bool {
-    matches!(step.inst.flow(), Flow::Call(_) | Flow::CallReg)
+    step.kind == Kind::Call
 }
 
 /// The blocks that `first` leads to, each behind those that lead to it, but for the ways back: from a

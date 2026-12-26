@@ -73,13 +73,69 @@ pub(crate) struct Step {
     pub(crate) needs: u8,
     pub(crate) uses: Mask,
     pub(crate) defs: Mask,
-    pub(crate) after: After,
-    /// The place in the region of the word it jumps to, if that is one of the region's.
-    pub(crate) to: Option<u32>,
+    /// Control goes on to the next instruction.
+    pub(crate) next: bool,
+    pub(crate) kind: Kind,
+    pub(crate) jump: Jump,
     /// For a branch through a register whose targets are known, their number in [`Region::switches`].
     pub(crate) switch: Option<u16>,
     /// The pages of programs are open to EL1 as it starts: [`Region::open_for_users`].
     pub(crate) open: bool,
+}
+
+// Many of them are written and read for each unit, and a larger one is copied by a call.
+const _: () = assert!(size_of::<Step>() == 64);
+
+impl Step {
+    /// Whether it may jump somewhere, which the region need not have.
+    pub(crate) fn jumps(&self) -> bool {
+        self.jump != Jump::Never
+    }
+
+    /// The place in the region of what it jumps to, if that is one of the region's.
+    pub(crate) fn to(&self) -> Option<usize> {
+        match self.jump {
+            Jump::To(place) => Some(place as usize),
+            Jump::Never | Jump::Out => None,
+        }
+    }
+}
+
+/// What an instruction does to the flow of control: [`Flow`] without where to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Next,
+    Jump,
+    Cond,
+    Call,
+    JumpReg,
+    Ret,
+    Exception,
+}
+
+impl From<Flow> for Kind {
+    fn from(flow: Flow) -> Kind {
+        match flow {
+            Flow::Next => Kind::Next,
+            Flow::Jump(_) => Kind::Jump,
+            Flow::Cond(_) => Kind::Cond,
+            Flow::Call(_) | Flow::CallReg => Kind::Call,
+            Flow::JumpReg => Kind::JumpReg,
+            Flow::Ret => Kind::Ret,
+            Flow::Exception => Kind::Exception,
+        }
+    }
+}
+
+/// Where a branch goes whose target is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Jump {
+    /// It is no such branch.
+    Never,
+    /// Out of the region.
+    Out,
+    /// To the step at this place in the region.
+    To(u32),
 }
 
 /// Everything reached from an entry.
@@ -109,7 +165,7 @@ impl Region {
         }
         let next = |steps: &[Step], at: usize| {
             let step = &steps[at];
-            let follows = |next: &&Step| step.after.next && next.word == step.word + 1;
+            let follows = |next: &&Step| step.next && next.word == step.word + 1;
             steps.get(at + 1).filter(follows).map(|_| at + 1)
         };
         // Those from which one is reached.
@@ -117,7 +173,7 @@ impl Region {
         loop {
             let mut changed = false;
             for at in (0..steps.len()).rev() {
-                let ways = [next(steps, at), steps[at].to.map(|to| to as usize)];
+                let ways = [next(steps, at), steps[at].to()];
                 let reached = is_users(&steps[at].inst)
                     || stays_open(&steps[at].inst)
                         && ways.into_iter().flatten().any(|to| before[to]);
@@ -132,7 +188,7 @@ impl Region {
             let mut changed = false;
             for at in 0..steps.len() {
                 if steps[at].open || is_users(&steps[at].inst) {
-                    let ways = [next(steps, at), steps[at].to.map(|to| to as usize)];
+                    let ways = [next(steps, at), steps[at].to()];
                     for to in ways.into_iter().flatten().filter(|&to| before[to]) {
                         changed |= !steps[to].open;
                         steps[to].open = true;
@@ -201,11 +257,11 @@ pub(crate) struct After {
 /// All flags.
 pub(crate) const ALL: u8 = 15;
 
-/// What happens after `inst`, at `word`. An instruction whose stub never comes back has no successor: the
-/// vCPU goes on through a lookup.
-pub(crate) fn after(word: u32, inst: &Inst, ctx: Ctx) -> After {
+/// What happens after `inst`, at `word`, with this flow. An instruction whose stub never comes back has no
+/// successor: the vCPU goes on through a lookup.
+pub(crate) fn after(word: u32, inst: &Inst, flow: Flow, ctx: Ctx) -> After {
     let to = |offset: i64| Some(i64::from(word) + offset / 4);
-    let (next, jump) = match inst.flow() {
+    let (next, jump) = match flow {
         Flow::Next => (comes_back(inst, ctx), None),
         Flow::Jump(offset) => (false, to(offset)),
         Flow::Cond(offset) => (true, to(offset)),
@@ -293,9 +349,11 @@ pub(crate) fn region(
         while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
             seen.add(word);
             let inst = decode(words[word as usize]);
-            let after = after(word, &inst, ctx);
+            let flow = inst.flow();
+            let kind = Kind::from(flow);
+            let after = after(word, &inst, flow, ctx);
             let mut switch = None;
-            if inst.flow() == Flow::JumpReg {
+            if kind == Kind::JumpReg {
                 let targets = targets(words, word, peek);
                 if !targets.is_empty() {
                     targets.iter().for_each(|&to| leaders.add(to));
@@ -312,8 +370,13 @@ pub(crate) fn region(
                 needs: 0,
                 uses: inst.uses(),
                 defs: inst.defs(),
-                after,
-                to: None,
+                next: after.next,
+                kind,
+                // Its word until all places are known.
+                jump: match after.jump {
+                    Some(target) => inside(target).map_or(Jump::Out, Jump::To),
+                    None => Jump::Never,
+                },
                 switch,
                 open: false,
             });
@@ -325,8 +388,9 @@ pub(crate) fn region(
                 break;
             }
             word += 1;
-            let called = matches!(inst.flow(), Flow::Call(_) | Flow::CallReg);
-            if called && let Some(&next) = words.get(word as usize) {
+            if kind == Kind::Call
+                && let Some(&next) = words.get(word as usize)
+            {
                 if begins_function(&decode(next)) {
                     break;
                 }
@@ -337,8 +401,10 @@ pub(crate) fn region(
     let mut steps = in_order(steps, &stretches);
     let places = Places::new(seen);
     for step in &mut steps {
-        let to = step.after.jump.and_then(|word| places.of(word));
-        step.to = to.map(|to| to as u32);
+        if let Jump::To(word) = step.jump {
+            let place = places.of(word.into());
+            step.jump = place.map_or(Jump::Out, |place| Jump::To(place as u32));
+        }
         step.leader = leaders.has(step.word);
     }
     for targets in &mut switches {
@@ -389,25 +455,25 @@ fn flags(steps: &mut [Step]) {
         let mut again = false;
         for at in (0..steps.len()).rev() {
             let step = &steps[at];
-            let next = match step.inst.flow() {
+            let next = match step.kind {
                 // What a called function does with them is not known.
-                Flow::Call(_) | Flow::CallReg => ALL,
-                _ if step.after.next => match steps.get(at + 1) {
+                Kind::Call => ALL,
+                _ if step.next => match steps.get(at + 1) {
                     Some(next) if next.word == step.word + 1 => next.needs,
                     _ => ALL,
                 },
-                _ if step.after.jump.is_none() => ALL,
+                _ if !step.jumps() => ALL,
                 _ => 0,
             };
-            let jump = match step.to {
-                Some(to) => steps[to as usize].needs,
-                None if step.after.jump.is_some() => ALL,
-                None => 0,
+            let jump = match step.jump {
+                Jump::To(to) => steps[to as usize].needs,
+                Jump::Out => ALL,
+                Jump::Never => 0,
             };
             let live = next | jump;
             let needs = step.uses.nzcv | live & !step.defs.nzcv;
             // Only where a branch goes backwards can have been looked at before its own turn.
-            loops |= step.to.is_some_and(|to| to as usize <= at);
+            loops |= step.to().is_some_and(|to| to <= at);
             again |= loops && step.leader && needs != step.needs;
             steps[at].needs = needs;
             steps[at].live = live;
