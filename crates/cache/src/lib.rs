@@ -1693,6 +1693,10 @@ impl Ready {
         let side = Side::new(&unit.side);
         let maps: Box<[RegisterMap]> = unit.maps.as_slice().into();
         let source = Source::new(unit, words);
+        debug_assert!(
+            is_exact(unit, words, &side, &source),
+            "a unit's rows are others than it came with"
+        );
         // The block that a page's vector is in may be twice as large as what it needs.
         let starts = 2 * unit.entries.len() * size_of::<Start>();
         Some(Ready {
@@ -1704,6 +1708,25 @@ impl Ready {
             source,
         })
     }
+}
+
+/// Whether what is kept about a unit's rows says what the translator did: a wrong answer would only show as
+/// wrong registers after a rare fault.
+fn is_exact(unit: &Unit, words: &[u32], side: &Side, source: &Source) -> bool {
+    let rows = &unit.side;
+    let word = |row: &Row| {
+        let kept = source.word(row.word);
+        kept.is_none_or(|kept| words.get(row.word as usize) == Some(&kept))
+    };
+    let ends = rows.iter().skip(1).map(|row| row.host - 1);
+    side.rows().eq(rows.iter().copied())
+        && rows.iter().zip(rows.iter().skip(1)).all(|(row, next)| {
+            side.behind(row.host) == Some(*next) && side.locate(row.host) == Some(*row)
+        })
+        && ends
+            .zip(rows)
+            .all(|(end, row)| side.locate(end) == Some(*row))
+        && rows.iter().all(word)
 }
 
 /// The slots of the units that are entered there.

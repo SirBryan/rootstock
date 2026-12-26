@@ -95,6 +95,10 @@ impl Side {
             .or_else(|| self.run(block.map_or(0, |block| block + 1)).next())
     }
 
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Row> {
+        (0..self.blocks.len()).flat_map(|block| self.run(block))
+    }
+
     /// The last block that starts no later.
     fn block_of(&self, host: u32) -> Option<usize> {
         self.blocks
