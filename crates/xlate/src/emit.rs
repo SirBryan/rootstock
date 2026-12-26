@@ -192,6 +192,8 @@ pub(crate) struct Emitter<'a> {
     lost: Option<u32>,
     /// The code being written is an [`Away::Again`].
     again: bool,
+    /// The flags are the instruction's own by now.
+    made_flags: bool,
     /// It can't go on without the flags in memory.
     wants_saved: bool,
     /// Where the flags were as the row that is being written began, and how much of `cold` was there.
@@ -236,6 +238,7 @@ impl<'a> Emitter<'a> {
             open: false,
             zeros: Zeros::default(),
             lost: None,
+            made_flags: false,
             wants_saved: false,
             again: false,
             row_flags: FlagsAt::Saved,
@@ -524,6 +527,7 @@ impl<'a> Emitter<'a> {
     fn begin(&mut self) -> Before {
         (self.fused, self.done) = (1, 0);
         self.lost = None;
+        self.made_flags = false;
         self.wants_saved = false;
         self.row_flags = self.flags.at();
         self.row_cold = self.cold.len();
@@ -865,6 +869,7 @@ impl<'a> Emitter<'a> {
     pub(crate) fn set_flags(&mut self, form: Form) {
         self.lost = self.lost.or(self.asm.flags_lost());
         self.asm.keep_flags();
+        self.made_flags = true;
         self.flags = Flags {
             host: Some(form),
             saved: false,
@@ -874,6 +879,7 @@ impl<'a> Emitter<'a> {
     /// This instruction's NZCV is in `Cpu.flags`, in the saved form.
     pub(crate) fn flags_are_saved(&mut self) {
         self.lost = self.lost.or(self.asm.flags_lost());
+        self.made_flags = true;
         self.flags = Flags::SAVED;
     }
 
@@ -962,9 +968,9 @@ impl<'a> Emitter<'a> {
 
     /// The same flags in another form.
     fn set_flags_from(&mut self, form: Form) {
-        let saved = self.flags.saved;
+        let (saved, made) = (self.flags.saved, self.made_flags);
         self.set_flags(form);
-        self.flags.saved = saved;
+        (self.flags.saved, self.made_flags) = (saved, made);
     }
 
     /// Sees to it that the flags are in `Cpu.flags`, in a row of its own if they aren't yet. `word` is
@@ -1066,6 +1072,11 @@ impl<'a> Emitter<'a> {
     /// Lets a jump or a call lead out of the unit. `changed`: the instruction has done something by
     /// then that must not be done again.
     pub(crate) fn leave(&mut self, from: Near, to: Away, changed: bool) {
+        debug_assert!(
+            changed || self.done != 0 || self.asm.changed().is_none() && !self.made_flags,
+            "{} would be started again on this way, behind a change: say what is done",
+            self.steps[self.at].inst
+        );
         self.cold.push(Cold {
             from,
             to,

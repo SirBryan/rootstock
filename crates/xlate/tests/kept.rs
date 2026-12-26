@@ -1,6 +1,9 @@
 //! What a recipe has in registers that an interrupt does not keep.
 
+use std::sync::LazyLock;
+
 use a64::{Inst, decode};
+use a64_tests::block::{Kind, LARGE, Maker};
 use a64_tests::random::Random;
 use a64_tests::table::Table;
 use state::{Features, Plan};
@@ -38,6 +41,33 @@ fn no_instruction_needs_what_an_interrupt_loses() {
                     };
                     translate(&request, &mut |_, _| false, &mut unit);
                 }
+            }
+        }
+    }
+}
+
+/// The same of instructions that are done together, and that a way out of a unit from the middle of them
+/// starts the right one again. A unit asserts that too.
+#[test]
+fn nor_do_instructions_done_together() {
+    static TABLE: LazyLock<Table> = LazyLock::new(Table::new);
+    let maker = Maker::new(&TABLE);
+    let every = Features::AVX512.with(Features::GFNI).with(Features::SHA);
+    let mut unit = Unit::default();
+    for features in [Features::default(), every] {
+        let plan = Plan::new(features);
+        for kind in Kind::ALL {
+            for number in LARGE..LARGE + 150 {
+                let words = maker.block(kind, number).words;
+                let request = Request {
+                    // A page at most, as the runtime asks.
+                    words: &words[..words.len().min(4096)],
+                    entry: 0,
+                    ctx: Ctx::TBI,
+                    plan: &plan,
+                    limit: 4096,
+                };
+                translate(&request, &mut |_, _| false, &mut unit);
             }
         }
     }
