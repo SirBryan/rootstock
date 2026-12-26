@@ -28,6 +28,10 @@ name = "linux-user"
 version = "0.1.0"
 
 [[package]]
+name = "mmu"
+version = "0.1.0"
+
+[[package]]
 name = "monitor"
 version = "0.1.0"
 dependencies = [
