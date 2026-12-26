@@ -595,6 +595,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     - After a TLBI for itself alone, a vCPU does so again before it runs a program, for the entries of those addresses. The code of those that are others is dropped, and the rest stays, with links and table
       entries. This costs a read for each page with code there, however many units it has.
     - Whoever does a TLBI for all vCPUs looks at once, with the tables of each vCPU in the region. macOS does one over the libraries whenever a program ends, and hardly ever has a page of theirs changed.
+      It then waits until no vCPU runs what the region has dropped, not only what this TLBI had dropped: who drops code after a TLBI for itself alone does not wait for the others.
 
     **What is kept over a TLBI needs somebody to vouch for it.** ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So an entry that still says the same at the
     TLBI proves nothing, unless a vCPU's own tables lead to it at that moment: then the memory is not free yet, and before it is there comes another TLBI.
