@@ -246,6 +246,10 @@ impl Emitter<'_> {
                 vd,
                 vn,
             } => self.shorten_floats(esz, lanes == Lanes::Full, vd, vn),
+            Inst::VNarrow {
+                op: VNarrowOp::Bfcvtn,
+                ..
+            } => return self.brain_float(inst),
             Inst::VFixed {
                 to_int: false,
                 signed,

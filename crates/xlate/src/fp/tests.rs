@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 use std::{is_x86_feature_detected, println};
 
-use a64::{Cond, Fp1Op, Fp2Op, Inst, Lanes, Reg, Size, V, V2Op, V3Op, decode};
+use a64::{Cond, Fp1Op, Fp2Op, Inst, Lanes, Reg, Size, V, V2Op, V3Op, VNarrowOp, decode};
 use a64_tests::random::Random;
 use a64_tests::values::{Pair, float, integer, partner, product};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
@@ -273,10 +273,12 @@ struct Program {
     integers: bool,
     /// Or two numbers of 16 bits with the exponent of 32-bit ones in each lane.
     brain: bool,
+    /// Numbers are rounded to that format.
+    shortened: bool,
 }
 
 fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
-    let (mut packed, mut integers, mut brain) = (false, false, false);
+    let (mut packed, mut integers, mut brain, mut shortened) = (false, false, false, false);
     let vectors = [(); 4].map(|()| random.below(32) as u8);
     let generals = [random.below(31) as u8, random.below(31) as u8, 31];
     let mut size = Size::D;
@@ -297,6 +299,14 @@ fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
                 Inst::Bfcvt { .. } => Size::S,
                 _ => size,
             };
+            shortened |= matches!(
+                inst,
+                Inst::Bfcvt { .. }
+                    | Inst::VNarrow {
+                        op: VNarrowOp::Bfcvtn,
+                        ..
+                    }
+            );
             if vector_fields(&inst).is_some() {
                 packed = true;
                 size = lanes_of(&inst).0;
@@ -340,18 +350,31 @@ fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
         packed,
         integers,
         brain,
+        shortened,
     }
 }
 
 /// Two numbers of 16 bits whose products are far enough apart that their sum mostly loses something.
 fn brains(random: &mut Random) -> u64 {
-    let mut one = || {
-        let sign = random.below(2) << 15;
-        let exponent =
-            [127 - 9 + random.below(18), 127, 0][random.below(8).saturating_sub(5) as usize];
-        sign | exponent << 7 | (random.below(1 << 7) * exponent.min(1))
+    brain(random) << 16 | brain(random)
+}
+
+fn brain(random: &mut Random) -> u64 {
+    let sign = random.below(2) << 15;
+    let exponent = [127 - 9 + random.below(18), 127, 0][random.below(8).saturating_sub(5) as usize];
+    sign | exponent << 7 | (random.below(1 << 7) * exponent.min(1))
+}
+
+/// A number of 32 bits that is one of 16, or half way between two of them, or beside that.
+fn between_brains(random: &mut Random) -> u64 {
+    let upper = if random.below(16) == 0 {
+        // The largest, whose next is infinite.
+        0x7f7f
+    } else {
+        brain(random)
     };
-    one() << 16 | one()
+    upper << 16
+        | [0, 0x7fff, 0x8000, 0x8000, 0x8001, random.below(1 << 16)][random.below(6) as usize]
 }
 
 /// A normal number of a common magnitude.
@@ -373,6 +396,9 @@ fn values(random: &mut Random, program: &Program, ordinary: bool) -> [u64; 4] {
     }
     if program.brain && (ordinary || random.below(2) == 0) {
         return [(); 4].map(|()| brains(random));
+    }
+    if program.shortened && random.below(4) != 0 {
+        return [(); 4].map(|()| between_brains(random));
     }
     if ordinary {
         return [(); 4].map(|()| plain(random, size));
@@ -490,6 +516,24 @@ fn sums_of_products_of_short_numbers_are_rounded_as_on_arm() {
     }
 }
 
+#[test]
+fn numbers_are_shortened_to_16_bits_as_on_arm() {
+    let (scalar, vectors) = (forms(), vector_forms());
+    let named = |forms: &BTreeMap<String, Vec<u32>>| {
+        let short = forms.iter().filter(|(name, _)| name.starts_with("bfcvt"));
+        short.map(|(_, words)| words.clone()).collect::<Vec<_>>()
+    };
+    let [one, more] = [named(&scalar), named(&vectors)];
+    assert_eq!((one.len(), more.len()), (1, 2));
+    for forms in [&one, &more] {
+        let forms: Vec<&Vec<u32>> = forms.iter().collect();
+        run(&mut tester(Features::default()).unwrap(), &forms, 10_000);
+        if is_x86_feature_detected!("avx512vl") {
+            run(&mut tester(Features::AVX512).unwrap(), &forms, 10_000);
+        }
+    }
+}
+
 /// As the program that starts the translator finds them.
 #[test]
 fn programs_on_vectors_with_this_cpus_features_give_the_same() {
@@ -522,6 +566,7 @@ fn estimates_are_those_of_arm_for_all_digits() {
         packed: true,
         integers: false,
         brain: false,
+        shortened: false,
     };
     for first in (0..1u32 << 17).step_by(4) {
         let mut before = start(&mut random, &program);

@@ -157,8 +157,7 @@ impl Emitter<'_> {
                 va,
             } => self.fused_multiply(op, size, vd, [vn, vm, va]),
             Inst::Fcvt { from, to, vd, vn } => self.convert_float(from, to, vd, vn)?,
-            // Rare, and long where the CPU has nothing for it.
-            Inst::Bfcvt { .. } => self.operate(),
+            Inst::Bfcvt { .. } => self.brain_float(inst)?,
             Inst::Fcmp {
                 signal,
                 size,
