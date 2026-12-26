@@ -56,6 +56,29 @@ Cycles on a Cortex-A72 at 1.8 GHz, the loop taken off, 2026-12-26. The first tab
 | `TLBI` of one page with its `DSB` and `ISB` | 577 |
 | Call to KVM; device read in QEMU | 3390; 13630 |
 
+### Real programs
+
+`scripts/programs/loads` in a Linux with 4 KiB pages, one vCPU, on the Cortex-A72 at 1.8 GHz with the monitor of the `dist` profile, 2026-12-26: seconds, the best of three rounds. *Plain* is built for `cortex-a72`,
+*signed* for `armv8.4-a` with `-mbranch-protection=pac-ret`, both by gcc 13 with static musl. The monitor's machine and the ordinary one of KVM have the same kernel, image and 1.5 GiB of memory. Every output is the same.
+
+| | Plain, ordinary | Plain, monitor | Signed, monitor | Signed to plain |
+|---|---|---|---|---|
+| awk | 8.92 | 9.14 | 8.85 | 100 % |
+| gzip | 2.68 | 2.73 | 2.73 | 98 % |
+| lua | 4.14 | 4.41 | 4.46 | 92 % |
+| python | 2.83 | 3.17 | 3.17 | 89 % |
+| sha256, busybox | 1.63 | 1.75 | 1.75 | 93 % |
+| sha256, OpenSSL | 1.67 | 1.80 | 1.80 | 92 % |
+| sha3 | 1.58 | 1.64 | 1.64 | 96 % |
+| sort | 2.25 | 2.47 | 2.50 | 90 % |
+| sqlite | 5.01 | 5.39 | 5.40 | 92 % |
+| tcc | 1.95 | 2.22 | 2.20 | 88 % |
+| Mean | | 93 % | 93 % | |
+
+So signed code costs nothing beside plain code in the same machine. The 7 % are the machine's: page faults, whose two exceptions and `TLBI` are a trap each. By clang with every pointer signed as arm64e does it
+(`aarch64-linux-pauthtest`, `apple-m1`, calls, returns and tables of functions), against clang's code for `cortex-a72` in the ordinary machine: lua 5.0 to 3.95 s (79 %), sqlite 5.86 to 5.37 (91 %), tcc
+2.36 to 2.04 (86 %). Much of that is the code's own, which has more instructions for each branch through a pointer.
+
 ## 2. Stubs
 
 A stub needs registers, and all 31 are the guest's. So it begins by putting one into TPIDR_EL0, which costs no register to reach, and two more into the vCPU's save area, which `ADRP` finds: each vCPU
@@ -119,12 +142,21 @@ given up. Any other `XPAC` is done exactly, tags included.
 
 **Two views**, of which the monitor has only the first so far, and does each load from a copied page by hand. The guest's addresses have 47 bits in each half and the CPU's 48, so everything the guest has mapped can be reached a second time, with bit 47 inverted.
 
-| View | A page that the guest runs | Any other page |
+| View | A page that has a copy | Any other page |
 |---|---|---|
-| The guest's address | The copy: EL0 may run it, nothing else | The page itself, with the guest's rights, not executable |
+| The guest's address | The copy: EL0 may run it, nothing else | The page itself, with the guest's rights. It can be run only once it was looked at |
 | Bit 47 inverted, only once a stub asks for it | The page itself, with the guest's rights, not executable | The same, as an instruction that once read a copy reads other pages too |
 
-- **A page is copied when it is first run**, 4 KiB at a time, after a walk that finds execute permission. Every word of the copy is vetted then, so nothing runs that was not looked at.
+- **A page runs itself at first**, 4 KiB at a time, after a walk that finds execute permission, if the CPU does each of its words as the guest's would, or traps by itself (section 4). Its constants are then read
+  where they are, and the trapping words done by hand.
+- **It gets a copy**, whose words are all vetted, once 16 words have been done by hand that have a stub; at once if one is met that another word does, or if it has a word that the CPU would do otherwise without a trap. A kernel's start
+  runs most of its code once, and a copy takes 30 to 60 µs, a word by hand about one.
+- **Nobody watches a page that runs itself.** Up to the `IC` a CPU may run old or new code, and the page is looked at again at the `IC`, as with a copy. The words that ARM lets change while others run them, without
+  one, are `B`, `BL`, `BRK`, `HVC`, `ISB`, `NOP`, `SMC` and `SVC`: the CPU does all of these right or traps. Two cases are easy to forget:
+  - A page that is written through another mapping, or by a device, needs an `IC` all the same before its new code runs. What is known of a page goes by its frame, so an `IC` by any address of it counts.
+  - After a write by another vCPU, that vCPU's `IC` is for all: the page goes out of every vCPU's tables before the instruction is done.
+
+  The bare program `recode` tests it, with words that need a copy written over those that don't while three vCPUs run them.
 - **A load or store that hits a copy faults.** The monitor does it by hand once, and makes that instruction a stub that uses the other view: 12 cycles instead of about 500. Jump tables and constants
   between functions are reached this way. What it reads is always the guest's own bytes.
 - **This is the price of being exact**: nothing for code that reads no code pages; 12 cycles for each load by an instruction that has done so. The cheaper way, copies that can be read, would save those 12
@@ -148,7 +180,7 @@ given up. Any other `XPAC` is done exactly, tags included.
 |---|---|
 | PAN, UAO | Each switch would be a change of tables, about 200 cycles, twice for each copy between kernel and program. Whoever starts the monitor can ask for them, as the tests do |
 | LSE2 | ARMv8.0 does not promise that `LDP` or a `Q` load is done at once, and a Cortex-A72 doesn't: of 100000 pairs loaded while another vCPU stored them, about 1300 were torn. macOS counts on it, so macOS on such a host needs an answer first |
-| AES, PMULL, SHA | Each instruction would be a trap, and the code that programs have for CPUs without them is far faster. Some look by trying one, so they are undefined too, but for `EOR3`, `BCAX`, `RAX1` and `XAR`: compilers write those by themselves for Apple's CPUs, so they are stubs |
+| AES, PMULL, SHA | Each instruction would be a trap, and the code that programs have for CPUs without them is far faster. Some look by trying one, so they are undefined too. `EOR3`, `BCAX`, `RAX1` and `XAR` are not announced and yet done, by stubs: compilers write them by themselves for Apple's CPUs |
 
 Everything else that Apple's CPUs have and `el1` offers is there, by one of the four fates.
 
@@ -198,6 +230,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 |---|---|
 | The list of what stays the same | Every encoding of Arm's table is Same, Word, Stub or Trap by name; what `a64::need` says is beyond ARMv8.0 is never Same |
 | Instructions | `a64-tests`: the recorded answers of an Apple chip, on the ARMv8.0 CPU itself |
+| Pages that run themselves | A word that the CPU would do otherwise without a trap is found, for every encoding of Arm's table; the bare programs fail if it is not |
 | Stubs | The same recorded instructions, interrupted at each word of their stubs: each must still end as the chip did. Loops in a stub likewise, against the same loop with a stub for each such word |
 | Programs | Built for `apple-m1` with signed returns and pointers; without us they end with SIGILL |
 | The guest | Bare programs against what an Apple chip answered, on one vCPU and four, then Linux with pages of 16 KiB and of 4, which finds LSE and pointer authentication and uses them, with its own tests |
@@ -205,6 +238,8 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 
 ## 8. Open
 
-- The memory that copies take. To make the copy of a page of 4 KiB takes 45 µs, a third of it for the words and the rest for memory that is touched first.
+- The start of a Linux with 4 KiB pages takes 0.154 s to its first program, 1.53 times as long as the 0.101 s of an ordinary virtual machine. The mark was 1.3, and is missed. About 45 ms are the monitor's own part, 26
+  of them the first run of about 1400 pages of code: 14 µs for one that runs itself, most of it for memory that nobody has touched before, and 30 to 60 for a copy. Many small steps would be needed for the rest.
+- The second view of section 3, for programs with constants among code that needs a copy.
 - Whether `LDP` and `Q` loads are ever torn on the CPUs we meet. A litmus test tells, but no manual promises it.
 - macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.
