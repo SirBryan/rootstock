@@ -422,12 +422,16 @@ pub enum Tlbi { All, Space(SpaceId), Page { space: Option<SpaceId>, va: Range<u6
   To save, the monitor fills a buffer of its own, puts its place and length in `Shared` and calls save. The VMM appends it on a thread of its own, at the next multiple of 4096, and counts
   `Shared.saved` up when it is done with it, written or not, so no vCPU waits. A full disk is logged once and ends the saving, and the VM runs on. A clean exit finishes the batch in hand and
   flushes the file. At its size limit nothing more is appended.
+- **The registers for a debugger**, version 3: ARM's own view of them, `Registers`, is in the monitor's memory at `Shared.registers_at`, one after the other. The monitor's `Vcpu` is no part of the
+  contract. To look, once `registers_at` is there, the VMM sets `Shared.park` to 1 and sends every vCPU the interrupt. Each stops between two ARM instructions, writes its `Registers` and calls parked, which returns once
+  `park` is 0. A vCPU that sleeps does so too, and one that is switched off, which says just that. Before the call it lets go of the page tables and the code cache, so a vCPU that waits for
+  others in a `dsb` gets on and can stop as well. What the VMM writes there changes nothing.
 - **Where the disk fails to give a page of that file, the whole file reads as zeros from then on**, the saving ends, and the VM runs on without it. That can come between two reads of one byte. So
   the monitor copies a record first, then checks the copy and uses nothing but the copy.
 - **The guest's identity registers are the monitor's own**, as only the translator knows what it can do. The VMM gives the address width.
 
 **QEMU side.** A new accelerator for `qemu-system-aarch64` on x86-64 hosts, as HVF is one on Macs: the `vmapple` machine, its devices and the ARM CPU object stay; the accelerator's
-CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the memory slots, a GIC class that writes `irq_lines`, and the copy of `Cpu` into QEMU's ARM state.
+CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the memory slots, a GIC class that writes `level` and `raised`, and the copy of `Registers` into QEMU's ARM state.
 
 ## 9. Rules that keep it correct
 
