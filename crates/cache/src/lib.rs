@@ -214,6 +214,8 @@ struct Inner {
     /// The slot of the unit that last had each [`GRAIN`] of the code areas. It may be gone.
     by_host: [Chunks<u32>; 2],
     lookup: BTreeMap<(SpaceId, Ctx), Lookup>,
+    /// How often a table was asked for.
+    asked: u64,
     /// For EL0 and EL1, the tables that are idle, those first that were first.
     idle: [BTreeSet<(Moment, SpaceId, Ctx)>; 2],
     /// In the order of their moments.
@@ -245,6 +247,8 @@ struct Lookup {
     shared: bool,
     /// Someone has asked for it, or written to it, since the last drop of its space began.
     used: bool,
+    /// Which of all the times that a table was asked for was the last one for it.
+    asked: u64,
     /// Its space was dropped then, and it has not been used since. So no vCPU that has been quiet after
     /// that has it.
     idle: Option<Moment>,
@@ -420,6 +424,7 @@ impl Cache {
                 met: alloc::vec![0; MET].into(),
                 by_host: [Chunks::new(), Chunks::new()],
                 lookup: BTreeMap::new(),
+                asked: 0,
                 idle: [BTreeSet::new(), BTreeSet::new()],
                 retired: VecDeque::new(),
                 unfreed: [0; 2],
@@ -701,15 +706,19 @@ impl Cache {
         }
     }
 
-    /// Addresses mean something else now (`tlbi`): drops what was reached by them, in `space` and
+    /// Addresses mean something else now (`tlbi`): drops what was reached by them, in `spaces` and
     /// the global one, or in every space if `None`.
-    pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment {
-        if let Some(space) = space {
-            return self.drop_in_space(space, va);
+    pub fn drop_mapping(
+        &self,
+        spaces: Option<RangeInclusive<SpaceId>>,
+        va: RangeInclusive<u64>,
+    ) -> Moment {
+        if let Some(spaces) = spaces {
+            return self.drop_in_spaces(spaces, va);
         }
         let first = (va.start() & !(PAGE - 1), SpaceId(0), 0, Ctx(0));
         let last = (*va.end(), SpaceId::GLOBAL, u64::MAX, Ctx(u32::MAX));
-        self.drop_pages(&Dropped::Mapping(space, va), |inner, after| {
+        self.drop_pages(&Dropped::Mapping(None, va), |inner, after| {
             let from = after.map_or(Bound::Included(first), |key| Bound::Excluded(by_va(&key)));
             if first > last {
                 return None;
@@ -724,30 +733,39 @@ impl Cache {
         })
     }
 
-    /// The same for one space and the global one. It passes no page of another: programs have the same
+    /// The same for some spaces and the global one. It passes no page of another: programs have the same
     /// libraries at the same addresses, so there may be very many.
-    fn drop_in_space(&self, space: SpaceId, va: RangeInclusive<u64>) -> Moment {
+    fn drop_in_spaces(&self, spaces: RangeInclusive<SpaceId>, va: RangeInclusive<u64>) -> Moment {
         let (first, last) = (va.start() & !(PAGE - 1), *va.end());
-        let spaces = [space, SpaceId::GLOBAL];
-        self.drop_pages(&Dropped::Mapping(Some(space), va), |inner, after| {
+        let all = [spaces.clone(), SpaceId::GLOBAL..=SpaceId::GLOBAL];
+        self.drop_pages(&Dropped::Mapping(Some(spaces), va), |inner, after| {
             if first > last {
                 return None;
             }
-            let past = |its: &SpaceId| after.is_some_and(|key| key.space != *its);
-            spaces.into_iter().skip_while(past).find_map(|space| {
-                let from = after
-                    .filter(|key| key.space == space)
-                    .map_or(Bound::Included((space, first, 0, Ctx(0))), |key| {
-                        Bound::Excluded(by_space(&key))
-                    });
-                let last = Bound::Included((space, last, u64::MAX, Ctx(u32::MAX)));
-                let next = inner.by_space.range((from, last)).next();
-                next.map(|&(space, va_page, frame, ctx)| Key {
-                    frame,
-                    va_page,
-                    ctx,
-                    space,
-                })
+            let past =
+                |its: &&RangeInclusive<SpaceId>| after.is_some_and(|key| !its.contains(&key.space));
+            all.iter().skip_while(past).find_map(|spaces| {
+                let mut from = after.filter(|key| spaces.contains(&key.space)).map_or(
+                    Bound::Included((*spaces.start(), first, 0, Ctx(0))),
+                    |key| Bound::Excluded(by_space(&key)),
+                );
+                let end = Bound::Included((*spaces.end(), u64::MAX, u64::MAX, Ctx(u32::MAX)));
+                loop {
+                    let &(space, va_page, frame, ctx) = inner.by_space.range((from, end)).next()?;
+                    from = if va_page < first {
+                        Bound::Included((space, first, 0, Ctx(0)))
+                    } else if va_page > last {
+                        // On to the next space.
+                        Bound::Excluded((space, u64::MAX, u64::MAX, Ctx(u32::MAX)))
+                    } else {
+                        return Some(Key {
+                            frame,
+                            va_page,
+                            ctx,
+                            space,
+                        });
+                    };
+                }
             })
         })
     }
@@ -776,12 +794,12 @@ impl Cache {
         last.map_or(Moment::PAST, |&(moment, _)| moment)
     }
 
-    /// The addresses of a space mean something else now: drops its own units. Its lookup tables stay,
-    /// as what is left in them leads to global units.
-    pub fn drop_space(&self, space: SpaceId) -> Moment {
-        let first = (space, 0, 0, Ctx(0));
-        let last = (space, u64::MAX, u64::MAX, Ctx(u32::MAX));
-        self.drop_pages(&Dropped::Space(space), |inner, after| {
+    /// The addresses of these spaces mean something else now: drops their own units. Their lookup tables
+    /// stay, as what is left in them leads to global units.
+    pub fn drop_spaces(&self, spaces: RangeInclusive<SpaceId>) -> Moment {
+        let first = (*spaces.start(), 0, 0, Ctx(0));
+        let last = (*spaces.end(), u64::MAX, u64::MAX, Ctx(u32::MAX));
+        self.drop_pages(&Dropped::Spaces(spaces), |inner, after| {
             let from = after.map_or(Bound::Included(first), |key| {
                 Bound::Excluded(by_space(&key))
             });
@@ -795,12 +813,12 @@ impl Cache {
         })
     }
 
-    /// Takes every lookup table out of use, so that there is room for others once every vCPU has been
-    /// quiet after the moment returned. Each vCPU asks for its own again after a `quiet`, and it fills
-    /// by itself.
+    /// Takes the lookup tables out of use that were asked for longest ago, so that there is room for others
+    /// once every vCPU has been quiet after the moment returned. Each vCPU asks for its own again after a
+    /// `quiet`, and it fills by itself.
     pub fn drop_tables(&self) -> Moment {
         let mut inner = self.inner.lock();
-        let tables = inner.take_tables();
+        let tables = inner.take_oldest_tables();
         let moment = self.moments.next();
         inner
             .retired
@@ -819,8 +837,8 @@ impl Cache {
         let mut inner = self.inner.lock();
         match dropped {
             Dropped::Frames(frames) => inner.forget(frames),
-            Dropped::Space(space) => inner
-                .tables_of(*space)
+            Dropped::Spaces(spaces) => inner
+                .tables_of(spaces)
                 .for_each(|(_, table)| table.used = false),
             _ => {}
         }
@@ -849,10 +867,10 @@ impl Cache {
                 changed.all_asleep = unseen;
             }
             let Some(key) = to else {
-                if let Dropped::Space(space) = *dropped {
+                if let Dropped::Spaces(spaces) = dropped {
                     // Who asked for one of its tables before `moment` has not been quiet since then, or has
                     // it no more. Who asked later has marked it as used.
-                    inner.rest_tables(space, moment);
+                    inner.rest_tables(spaces, moment);
                 }
                 return inner.last_retired(dropped);
             };
@@ -1183,7 +1201,10 @@ impl Inner {
     fn table(&mut self, space: SpaceId, ctx: Ctx, moments: &Moments) -> Option<Table> {
         let len = self.table_len;
         self.use_table(space, ctx);
-        let at = if let Some(lookup) = self.lookup.get(&(space, ctx)) {
+        self.asked += 1;
+        let asked = self.asked;
+        let at = if let Some(lookup) = self.lookup.get_mut(&(space, ctx)) {
+            lookup.asked = asked;
             lookup.at
         } else {
             let level = level(ctx);
@@ -1198,6 +1219,7 @@ impl Inner {
                 at,
                 shared: false,
                 used: true,
+                asked,
                 idle: None,
             };
             self.lookup.insert((space, ctx), lookup);
@@ -1212,23 +1234,25 @@ impl Inner {
         })
     }
 
-    fn tables_of(&mut self, space: SpaceId) -> impl Iterator<Item = (Ctx, &mut Lookup)> {
-        let of = (space, Ctx(0))..=(space, Ctx(u32::MAX));
-        let tables = self.lookup.range_mut(of);
-        tables.map(|(&(_, ctx), lookup)| (ctx, lookup))
+    fn tables_of(
+        &mut self,
+        spaces: &RangeInclusive<SpaceId>,
+    ) -> impl Iterator<Item = ((SpaceId, Ctx), &mut Lookup)> {
+        let of = (*spaces.start(), Ctx(0))..=(*spaces.end(), Ctx(u32::MAX));
+        self.lookup.range_mut(of).map(|(&of, lookup)| (of, lookup))
     }
 
-    /// The end of a drop of a space, whose tables may not be needed again: an ASID is given to one program
+    /// The end of a drop of spaces, whose tables may not be needed again: an ASID is given to one program
     /// after the other, and nothing says which drop is a program's end.
-    fn rest_tables(&mut self, space: SpaceId, since: Moment) {
+    fn rest_tables(&mut self, spaces: &RangeInclusive<SpaceId>, since: Moment) {
         let mut idle = Vec::new();
-        for (ctx, lookup) in self.tables_of(space) {
+        for (of, lookup) in self.tables_of(spaces) {
             if !lookup.used && lookup.idle.is_none() {
                 lookup.idle = Some(since);
-                idle.push(ctx);
+                idle.push(of);
             }
         }
-        for ctx in idle {
+        for (space, ctx) in idle {
             self.idle[level(ctx)].insert((since, space, ctx));
         }
     }
@@ -1254,17 +1278,30 @@ impl Inner {
         self.lookup.remove(&(space, ctx))
     }
 
-    /// Takes all lookup tables out of use.
-    fn take_tables(&mut self) -> Vec<Retired> {
-        self.idle.iter_mut().for_each(BTreeSet::clear);
-        let take = |((_, ctx), lookup): (_, Lookup)| Retired::Table {
-            level: level(ctx),
-            at: lookup.at,
-        };
-        core::mem::take(&mut self.lookup)
-            .into_iter()
-            .map(take)
-            .collect()
+    /// Takes a part of each level's lookup tables out of use: first those of spaces that were dropped, then
+    /// those asked for longest ago.
+    fn take_oldest_tables(&mut self) -> Vec<Retired> {
+        let mut taken = Vec::new();
+        for level in 0..self.tables.len() {
+            let its = self
+                .lookup
+                .iter()
+                .filter(|((_, ctx), _)| self::level(*ctx) == level);
+            let mut by_age: Vec<_> = its
+                .map(|(&of, lookup)| (lookup.idle.is_none(), lookup.asked, of))
+                .collect();
+            by_age.sort_unstable();
+            by_age.truncate(by_age.len().div_ceil(ROOM as usize));
+            for (_, _, (space, ctx)) in by_age {
+                if let Some(Lookup { at, idle, .. }) = self.lookup.remove(&(space, ctx)) {
+                    if let Some(since) = idle {
+                        self.idle[level].remove(&(since, space, ctx));
+                    }
+                    taken.push(Retired::Table { level, at });
+                }
+            }
+        }
+        taken
     }
 
     /// The bytes that everything kept about units takes from the allocator.

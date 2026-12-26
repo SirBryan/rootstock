@@ -399,7 +399,7 @@ impl Host for Case<'_, '_> {
         self.thread.empty_returns()
     }
 
-    fn space(&self, _: &Vcpu) -> SpaceId {
+    fn space(&mut self, _: &Vcpu) -> SpaceId {
         SPACE
     }
 

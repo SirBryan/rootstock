@@ -28,6 +28,15 @@ const CODE: usize = 64 * 40;
 /// Now this runs out first, now the code area.
 const NOTES: usize = 3 * CHUNK + 20 * 700;
 
+/// Two spaces have one ASID, with other tables.
+fn space_id(space: u32) -> SpaceId {
+    SpaceId::own(asid(space), (space % 2) as u8)
+}
+
+fn asid(space: u32) -> u16 {
+    (space / 2) as u16
+}
+
 /// A page's mapping: how often it changed, and the frame.
 fn mapping(generation: u64, frame: u64) -> u64 {
     generation << 8 | frame
@@ -112,7 +121,7 @@ impl Vcpu<'_> {
                 frame,
                 va_page: page * PAGE,
                 ctx: Ctx(0),
-                space: SpaceId(self.space),
+                space: space_id(self.space),
             };
             if let Some(found) = self.cache.find(&key, word, since) {
                 return found;
@@ -188,7 +197,7 @@ impl Vcpu<'_> {
             }
             self.space = self.random.below(SPACES.into()) as u32;
             self.quiet();
-            let Some(table) = self.cache.table(SpaceId(self.space), Ctx(0)) else {
+            let Some(table) = self.cache.table(space_id(self.space), Ctx(0)) else {
                 self.cache.drop_tables();
                 self.quiet();
                 std::thread::yield_now();
@@ -228,7 +237,7 @@ impl Vcpu<'_> {
                     let page = pc & !(PAGE - 1);
                     let map = &self.guest.maps[self.space as usize][(page / PAGE) as usize];
                     let frame = map.load(Ordering::SeqCst) & 0xff;
-                    let space = SpaceId(self.space);
+                    let space = space_id(self.space);
                     let key = Key {
                         frame,
                         va_page: page,
@@ -291,12 +300,16 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             let frames = &guest.frames[space as usize][page as usize];
             frames.lock().unwrap().push(frame);
             map.store(mapping(generation, frame), Ordering::SeqCst);
+            let at = page * PAGE..=page * PAGE + 3;
             finish(match random.below(8) {
-                0 => cache.drop_space(SpaceId(space)),
-                1 => cache.drop_mapping(None, page * PAGE..=page * PAGE + 3),
+                // As a kernel does it, which knows the ASID only.
+                0 => cache.drop_spaces(SpaceId::all_of(asid(space))),
+                3 => cache.drop_mapping(Some(SpaceId::all_of(asid(space))), at),
+                4 => cache.drop_spaces(space_id(space)..=space_id(space)),
+                1 => cache.drop_mapping(None, at),
                 // Page by page, with the vCPUs going on between two of them.
                 2 => cache.drop_mapping(None, 0..=u64::MAX),
-                _ => cache.drop_mapping(Some(SpaceId(space)), page * PAGE..=page * PAGE),
+                _ => cache.drop_mapping(Some(space_id(space)..=space_id(space)), at),
             });
             let settled = &guest.maps_settled[space as usize][page as usize];
             settled.store(generation, Ordering::SeqCst);

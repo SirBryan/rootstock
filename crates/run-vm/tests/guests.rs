@@ -25,14 +25,9 @@ mod tests {
         "el0 cntvct_el0",
     ];
 
-    /// What is in the lines that are wrong still. Two vCPUs whose tables differ and whose ASID is the same
-    /// share units and lookup entries, which are kept by the ASID alone, and so run each other's code. And pages
-    /// of the low half that are the same for every ASID may be others on another vCPU, as those of programs that
-    /// have other libraries, but their units are every vCPU's.
-    const WRONG: &[&str] = &[
-        "other tables with the same ASID",
-        "other tables, global pages",
-    ];
+    /// What is in the lines that are wrong still. Pages of the low half that are the same for every ASID may be
+    /// others on another vCPU, as those of programs that have other libraries. Their units are every vCPU's.
+    const WRONG: &[&str] = &["other tables, global pages"];
 
     /// What is in the lines that may say "ok" where the chip has an alignment fault: in a device's memory,
     /// under SCTLR_EL1.A, and for an ordered access over the edge of 16 bytes.

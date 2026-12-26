@@ -185,7 +185,7 @@ impl<'a> Runtime<'a> {
             };
             // Asked for again, as making room for the code lets go of it.
             if let Some(table) = self.table(space, ctx)
-                && let Some(table) = self.reach(space, table, exit, found)
+                && let Some(table) = self.reach(vcpu, host, table, exit, found)
             {
                 break (found.host, table);
             }
@@ -235,7 +235,8 @@ impl<'a> Runtime<'a> {
     /// is another one if the kernel's is not for this unit; `None`: there is no room for that.
     fn reach(
         &mut self,
-        space: SpaceId,
+        vcpu: &Vcpu,
+        host: &mut impl Host,
         table: Table,
         exit: Option<ExitId>,
         found: Found,
@@ -243,7 +244,8 @@ impl<'a> Runtime<'a> {
         if let Some(exit) = exit {
             self.cache.link(exit, found);
         } else if !self.cache.enter(table, found) && table.space() == SpaceId::GLOBAL {
-            let own = self.cache.table(space, table.ctx())?;
+            // Asked for again: only now it has to be the one that EL1 is in.
+            let own = self.cache.table(host.space(vcpu), table.ctx())?;
             self.cache.enter(own, found);
             self.tables[1] = Some((table.ctx(), own));
             return Some(own);

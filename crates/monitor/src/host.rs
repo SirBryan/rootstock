@@ -14,14 +14,15 @@ use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
     Stopped, SysReg, Translate, Undone,
 };
-use state::{Plan, Private, Vcpu};
+use state::{Plan, Private, Ready, Vcpu};
 use unit::SpaceId;
 use xlate::Translator;
 
 use crate::blocks::Blocks;
 use crate::counts::{Target, What};
 use crate::guest::Piece;
-use crate::lock::Once;
+use crate::lock::{Lock, Once};
+use crate::spaces::{Program, Spaces};
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
@@ -32,6 +33,7 @@ struct Machine {
     cache: Cache,
     plan: Plan,
     blocks: Blocks,
+    spaces: Lock<Spaces>,
     /// The translation file, where the VMM keeps one.
     kept: Kept<'static>,
 }
@@ -70,6 +72,7 @@ pub(crate) fn make() {
         kept: store::open(&plan),
         plan,
         blocks: Blocks::new(),
+        spaces: Lock::new(Spaces::new()),
     });
 }
 
@@ -137,6 +140,10 @@ pub(crate) struct Monitor {
     shadow: Shadow,
     /// How ARM addresses are translated now.
     regime: Regime,
+    /// The space it is in, as far as code goes, and what for. EL1 may use other tables meanwhile: see `space`.
+    own: Option<(Program, SpaceId)>,
+    /// EL1 has met code that belongs to `own`.
+    own_kernel: bool,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
     /// The last access that the ARM system was told it may not do, until that comes again.
@@ -201,6 +208,8 @@ impl Monitor {
             },
             shadow: tables::shadow(number as usize),
             regime,
+            own: None,
+            own_kernel: false,
             queued: None,
             aborted: None,
             system: System::new(number as usize),
@@ -360,18 +369,71 @@ impl Monitor {
                 self.shadow.invalidate_here(&self.here, op);
             }
         });
-        let cache = cache();
-        // Translated code is every vCPU's, so it goes for all.
+        let (cache, machine) = (cache(), MACHINE.get());
+        // Of `asid`, or of all.
+        let leave = |asid, drop: &dyn Fn() -> Moment| {
+            let ticket = machine.spaces.lock().leave(asid);
+            let moment = drop();
+            machine.spaces.lock().left(asid, ticket);
+            moment
+        };
+        // Translated code is every vCPU's, so it goes for all. An ASID's goes in all of its spaces: the kernel
+        // says nothing of tables.
         let dropped = counts::part(What::Uncache, || match op {
-            Op::All => cache.drop_mapping(None, 0..=u64::MAX),
-            Op::Space(asid) => cache.drop_space(SpaceId(asid.into())),
+            Op::All => leave(None, &|| cache.drop_mapping(None, 0..=u64::MAX)),
+            Op::Space(asid) => leave(Some(asid), &|| cache.drop_spaces(SpaceId::all_of(asid))),
             Op::Range { asid, va, len } => {
                 let last = va.saturating_add(len - 1);
-                let (first, last) = MACHINE.get().blocks.around(va, last);
-                cache.drop_mapping(asid.map(|asid| SpaceId(asid.into())), first..=last)
+                let (first, last) = machine.blocks.around(va, last);
+                cache.drop_mapping(asid.map(SpaceId::all_of), first..=last)
             }
         });
         self.queue(dropped);
+    }
+
+    /// The vCPU's registers that say how addresses are translated have changed.
+    fn follow(&mut self, vcpu: &mut Vcpu) {
+        self.translate(&system::paging(vcpu));
+        vcpu.private.recalled = Private::NO_PAGE;
+        if self.own.map(|(program, _)| program) != Some(self.program()) {
+            // EL0's return stack and lookup table are another program's now, and an ERET may go on with them
+            // without asking for the space. This has it ask.
+            vcpu.private.ready[El::El0 as usize] = Ready::NOT;
+        }
+    }
+
+    /// What the tables and the ASID of now are for.
+    fn program(&self) -> Program {
+        let Key { asid, table } = key(&self.regime);
+        (asid, table)
+    }
+
+    /// Goes to the space of the tables that are used now, if it is not there.
+    fn enter_own(&mut self) -> SpaceId {
+        let to = self.program();
+        if let Some((program, own)) = self.own
+            && program == to
+        {
+            return own;
+        }
+        let spaces = &MACHINE.get().spaces;
+        let from = self.own.map(|(program, _)| program);
+        let own = loop {
+            let mut spaces_now = spaces.lock();
+            if let Some(own) = spaces_now.go(from, to) {
+                break own;
+            }
+            let oldest = spaces_now.oldest(to.0);
+            drop(spaces_now);
+            let Some((space, ticket)) = oldest else {
+                log::crash(format_args!("a vCPU is in every address space"));
+            };
+            // No vCPU is in it, so nobody is to let go of anything before the number is given again.
+            let _: Moment = cache().drop_spaces(space..=space);
+            spaces.lock().left(None, ticket);
+        };
+        (self.own, self.own_kernel) = (Some((to, own)), false);
+        own
     }
 
     /// Calls `each` with every aligned piece of `len` bytes from `va` on: where it is, how far that is from `va`, and its length of 1, 2, 4 or 8 bytes. An access of such a size to a multiple
@@ -470,8 +532,7 @@ impl Monitor {
     /// Goes on at `pc` as a vCPU that was just switched on.
     fn start(&mut self, vcpu: &mut Vcpu, pc: u64, x0: u64) -> Next {
         self.system.start(vcpu, pc, x0);
-        vcpu.private.recalled = Private::NO_PAGE;
-        self.translate(&system::paging(vcpu));
+        self.follow(vcpu);
         Next::Goto(pc)
     }
 
@@ -614,18 +675,24 @@ impl Host for Monitor {
         vcpus::empty(self.here.number as u32, if el1 { El::El1 } else { El::El0 })
     }
 
-    fn space(&self, _: &Vcpu) -> SpaceId {
-        if self.regime.on {
-            SpaceId(self.regime.asid.into())
-        } else {
-            SpaceId::FLAT
+    /// While EL1 runs nothing but what all spaces share, the last space is as good as its own. Kernels go
+    /// through others: at a switch between programs, they load the new ASID and the new tables one after the other,
+    /// with empty tables in between.
+    fn space(&mut self, vcpu: &Vcpu) -> SpaceId {
+        if !self.regime.on {
+            return SpaceId::FLAT;
+        }
+        match self.own {
+            Some((_, own)) if El::of(vcpu.private.ctx) == El::El1 && !self.own_kernel => own,
+            _ => self.enter_own(),
         }
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
+        /// Stands for the space that the vCPU is in.
+        const OWN: SpaceId = SpaceId::own(0, 0);
         /// What the code cache itself sees as one page.
         const KNOWN: u32 = cache::PAGE.ilog2();
-        let space = self.space(vcpu);
         let el0 = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let at = regime.untag(va, true);
@@ -645,14 +712,22 @@ impl Host for Monitor {
                 PAGE_WORDS
             };
             let frame = leaf.at(at) & !(words as u64 * 4 - 1);
-            let global = leaf.allows.global && regime.on;
             Ok(CodePage {
                 words,
                 frame,
-                space: if global { SpaceId::GLOBAL } else { space },
+                space: match (regime.on, leaf.allows.global) {
+                    (false, _) => SpaceId::FLAT,
+                    (true, true) => SpaceId::GLOBAL,
+                    (true, false) => OWN,
+                },
             })
         };
-        counts::part(What::CodePage, || shadow.by_hand(here, find))
+        let mut page = counts::part(What::CodePage, || shadow.by_hand(here, find))?;
+        if page.space == OWN {
+            page.space = self.enter_own();
+            self.own_kernel |= !el0;
+        }
+        Ok(page)
     }
 
     fn copy_code(
@@ -790,8 +865,7 @@ impl Host for Monitor {
         let next = match self.system.write(vcpu, a64::SysReg(register.0), value)? {
             Effect::Reenter => Next::Goto(behind),
             Effect::Paging => {
-                self.translate(&system::paging(vcpu));
-                vcpu.private.recalled = Private::NO_PAGE;
+                self.follow(vcpu);
                 Next::Goto(behind)
             }
             _ => Next::Resume,

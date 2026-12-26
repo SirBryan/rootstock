@@ -7,7 +7,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::ops::Range;
+use core::ops::{Range, RangeInclusive};
 
 /// What a translation depends on beyond the bytes it was made from. A new dependency is a new bit
 /// here, never an assumption. PAN is none: the CPU checks it.
@@ -44,7 +44,11 @@ impl Ctx {
     }
 }
 
-/// An address space: an ASID, [`SpaceId::GLOBAL`] for what every one of them shares, or [`SpaceId::FLAT`].
+/// An address space: an ASID with the tables of one low half, [`SpaceId::GLOBAL`] for what every one of them
+/// shares, or [`SpaceId::FLAT`].
+///
+/// Two vCPUs may use one ASID for different tables at the same time (without `TTBR.CnP`), and macOS does,
+/// as it has fewer ASIDs than programs. So the ASID alone does not say what is at an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct SpaceId(pub u32);
@@ -52,9 +56,24 @@ pub struct SpaceId(pub u32);
 impl SpaceId {
     /// The kernel and Apple's shared region.
     pub const GLOBAL: SpaceId = SpaceId(u32::MAX);
-    /// While the MMU is off, and every address is the memory's. It shares nothing, and is no ASID, as
-    /// those have 16 bits.
-    pub const FLAT: SpaceId = SpaceId(1 << 16);
+    /// While the MMU is off, and every address is the memory's. It shares nothing, and is no ASID's.
+    pub const FLAT: SpaceId = SpaceId(1 << 30);
+    /// An ASID's spaces are next to each other.
+    const ASID: u32 = 14;
+    const NUMBER: u32 = 6;
+
+    /// That of an ASID with one of the tables it is used for, which has this number among them.
+    #[must_use]
+    pub const fn own(asid: u16, number: u8) -> SpaceId {
+        SpaceId((asid as u32) << SpaceId::ASID | (number as u32) << SpaceId::NUMBER)
+    }
+
+    /// All that an ASID can have.
+    #[must_use]
+    pub const fn all_of(asid: u16) -> RangeInclusive<SpaceId> {
+        let first = SpaceId::own(asid, 0);
+        first..=SpaceId(first.0 | ((1 << SpaceId::ASID) - 1))
+    }
 }
 
 /// Which x86 flags of EFLAGS hold ARM flags; the rest are in the saved form.

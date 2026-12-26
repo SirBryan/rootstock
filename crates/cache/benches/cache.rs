@@ -9,6 +9,7 @@
 //! The units, pages and addresses asked for are spread evenly, so nearly all of them are cold.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::ops::RangeInclusive;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -488,11 +489,15 @@ fn find_and_link(b: &Bench, found: &[Found]) {
     );
 }
 
+fn only(space: u32) -> RangeInclusive<SpaceId> {
+    SpaceId(space)..=SpaceId(space)
+}
+
 /// The TLBI of a data page: in one space, or the kernel's in all.
 fn drop_data_page(b: &Bench, n: usize) -> Moment {
     let page = (mix(n) % (1 << 20)) as u64 * PAGE;
     let (space, va) = if n.is_multiple_of(2) {
-        (Some(SpaceId((n / 2 % SPACES) as u32)), 0x2_0000_0000 + page)
+        (Some(only((n / 2 % SPACES) as u32)), 0x2_0000_0000 + page)
     } else {
         (None, 0xffff_fe10_0000_0000 + page)
     };
@@ -515,7 +520,7 @@ fn nothing_to_drop(b: &Bench) {
         (THREADS, 20, 50),
         || {},
         |_, _| {
-            let space = Some(SpaceId(SPACES as u32));
+            let space = Some(only(SPACES as u32));
             b.cache.drop_mapping(space, 0x1_0000_0000..=0x1_7fff_ffff);
         },
     );
@@ -578,7 +583,7 @@ fn nothing_to_drop(b: &Bench) {
     b.quiet();
     for space in SPACES - 8..SPACES - 1 {
         b.cache
-            .drop_mapping(Some(SpaceId(space as u32)), 0x1_0000_0000..=0x1_7fff_ffff);
+            .drop_mapping(Some(only(space as u32)), 0x1_0000_0000..=0x1_7fff_ffff);
     }
     // vCPU 8 is not quiet.
     let name = "the same, 10,500 units just put to sleep";
@@ -637,7 +642,7 @@ fn drops(b: &Bench) {
         start.elapsed().as_nanos() as f64
     };
     let end = |space| {
-        b.cache.drop_space(SpaceId(space));
+        b.cache.drop_spaces(only(space));
     };
     // What waits to be freed is freed by whoever comes first.
     let next = || {
@@ -654,7 +659,7 @@ fn drops(b: &Bench) {
         waits.push(longest_wait(b, || end(space)));
         b.quiet();
     }
-    print_row("drop_space, 1500 units", &mut ends);
+    print_row("drop_spaces, 1500 units", &mut ends);
     print_row("the first call after every vCPU left them", &mut nexts);
     print_row("the longest wait of another vCPU meanwhile", &mut waits);
 

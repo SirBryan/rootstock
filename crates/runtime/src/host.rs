@@ -235,8 +235,9 @@ pub trait Host: Memory {
     /// address no instruction has.
     fn empty_returns(&self, el1: bool) -> u64;
 
-    /// The address space the vCPU is in: [`SpaceId::FLAT`] while its MMU is off.
-    fn space(&self, vcpu: &Vcpu) -> SpaceId;
+    /// The address space the vCPU is in: [`SpaceId::FLAT`] while its MMU is off. In EL1 it may be the last one
+    /// that EL0 was in, up to where [`Host::code_page`] finds a page there that is not global.
+    fn space(&mut self, vcpu: &Vcpu) -> SpaceId;
 
     /// Walks to the page `va` is on, with execute permission for the current context.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;

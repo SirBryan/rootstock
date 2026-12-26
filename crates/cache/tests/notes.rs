@@ -119,7 +119,7 @@ mod tests {
                 };
                 cache.quiet(0);
                 if n % 64 == 0 {
-                    cache.drop_space(key.space);
+                    cache.drop_spaces(key.space..=key.space);
                 }
                 loop {
                     match cache.place(key, cache.now(), &words, &unit(word), &at) {

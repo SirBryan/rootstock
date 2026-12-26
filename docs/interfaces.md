@@ -259,7 +259,7 @@ pub trait Memory {
 pub trait Host: Memory {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;             // loads the frame, runs, saves it again
     fn empty_returns(&self, el1: bool) -> u64;                                          // rsp at the sentinel pair of that level's stack
-    fn space(&self, vcpu: &Vcpu) -> SpaceId;                                            // `SpaceId::FLAT` while the MMU is off
+    fn space(&mut self, vcpu: &Vcpu) -> SpaceId;                                        // `SpaceId::FLAT` while the MMU is off; in EL1 see rule 10 of section 9
     /// Walks with execute permission for the current context.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;
     /// Copies the words of the page that `code_page` has just found with volatile reads, by its frame: other vCPUs may be writing it, and all that is
@@ -369,9 +369,9 @@ impl Cache {
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment;
-    pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
-    pub fn drop_space(&self, space: SpaceId) -> Moment;                      // the space's addresses mean something else now: its own units
-    pub fn drop_tables(&self) -> Moment;                                     // every lookup table, when there is no room for one more
+    pub fn drop_mapping(&self, spaces: Option<RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
+    pub fn drop_spaces(&self, spaces: RangeInclusive<SpaceId>) -> Moment;    // the spaces' addresses mean something else now: their own units
+    pub fn drop_tables(&self) -> Moment;                                     // an eighth of the lookup tables, those asked for longest ago, when there is no room for one more
     /// No room, in the code area or in the bytes that the cache may take from the allocator for what it keeps about units (`Cache::taking`): drops an
     /// eighth of it, with what still waits to be freed. The pages that have been asleep for longest go first, then those awake for longest.
     /// Nothing they were made from has changed, so it overtakes no translation.
@@ -390,7 +390,7 @@ the shared table is not for it: an address means itself there.
 **A TLBI or an `ic` drops no unit, it puts its page to sleep**: the links from other pages, the table entries and every `Found` of it are cut, and the vCPUs let go of it, as if it were dropped. After a TLBI
 a walk that finds the same frame at the same address finds the units again. After an `ic` the first to come there compares the words that each was made from with a new copy of the page, for all
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `drop_mapping` alone is for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.
-Dropping a space takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
+Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
@@ -559,8 +559,12 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    set, as ARM promises no more there, and the one access waits some 20 cycles if a half of it was just stored. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
    accesses inside 16 bytes atomic. Intel promises that within a cache line. On AMD it is measured on
    Zen 4, not promised: AMD promises it within 8 bytes only. `LITMUS_VARIANTS=200 LITMUS_ROUNDS=3000 cargo nextest run --release -p xlate --test litmus` shows it ("8 bytes at once"), so run that on another CPU before it is trusted.
-10. **An address space is its ASID, as in an ARM TLB.** Our x86 tables, lookup entries and private units are a cache keyed by it: any of them may be thrown away at any time, and all of an
-    ASID's go when the guest drops it. Nothing else says that a space has changed hands.
+10. **An address space is its ASID with the first table of its low half.** Our x86 tables, lookup entries and private units are a cache keyed by both: any of them may be thrown away at any time.
+    An ARM CPU has a TLB of its own, so without `TTBR.CnP` two vCPUs may use one ASID for different programs at the same time, and one vCPU in turn, with a TLBI for itself alone in between. macOS does both, as
+    its kernel for virtual machines has 8 bits of ASID and up to 2048 programs. **A TLBI speaks of ASIDs only, so it is for every space that the ASID has.** Nothing else says that a space has changed hands.
+    `SpaceId::own` names a space by the ASID and a number that the monitor gives each of its low tables. A number is given again only after the cache has dropped all of the space, with no vCPU in it: for a TLBI of
+    all that the ASID has, or to make room, for the space that was used longest ago. **In EL1 the vCPU stays in the last space of EL0** until EL0 runs again or EL1 comes to code that is not global, so the empty
+    tables that kernels load in the middle of a switch are no space. EL0's `Ready` is `NOT` from the write that led elsewhere on, so that an ERET which stays in translated code does not go on with the last program's return stack.
 11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
     `lookup` change with the level. Translated code does not notice.
     **Coming from ring 3, the monitor takes from `Cpu` only what an ARM program could set itself** (X, V, SP, PC, flags, FPCR, FPSR, TPIDR_EL0, the exclusive monitor), and never a pointer.

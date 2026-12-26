@@ -552,6 +552,16 @@ impl Host for Machine<'_> {
             u64::from(vcpu.cpu.fpcr >> 22 & 3) * 2
         );
         let ctx = vcpu.private.ctx.with(ctx);
+        let table = if ctx.has(Ctx::EL1) {
+            vcpu.private.lookup
+        } else {
+            vcpu.shown.lookup
+        };
+        let good = [self.space, SpaceId::GLOBAL].map(|space| self.cache.table(space, ctx));
+        let is_good = good.iter().flatten().any(|good| good.at == table);
+        // One that had to make room is another one's by now.
+        let full = good.contains(&None);
+        assert!(is_good || full, "the table of a space it is not in");
         let [mine, other] = &mut vcpu.private.ready;
         let (mine, other) = if ctx.has(Ctx::EL1) {
             (other, mine)
@@ -574,7 +584,7 @@ impl Host for Machine<'_> {
         SENTINEL
     }
 
-    fn space(&self, _: &Vcpu) -> SpaceId {
+    fn space(&mut self, _: &Vcpu) -> SpaceId {
         self.lookups.set(self.lookups.get() + 1);
         self.space
     }
@@ -584,6 +594,9 @@ impl Host for Machine<'_> {
             return Err(Fault(4));
         }
         self.walks += 1;
+        if self.page_space != SpaceId::GLOBAL {
+            self.space = self.page_space;
+        }
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: FRAME,
@@ -1005,7 +1018,8 @@ fn what_one_space_found_of_the_kernel_every_other_has() {
 #[test]
 fn a_walk_finds_the_table_of_kernel_code_that_one_space_has() {
     let from = PAGE + 9 * 4;
-    for limit in 1..=PROGRAM.len() {
+    // Whether the host says only then which space EL1 is in.
+    for (limit, late) in (1..=PROGRAM.len()).flat_map(|limit| [(limit, false), (limit, true)]) {
         let setup = Setup {
             limit,
             device: false,
@@ -1024,13 +1038,18 @@ fn a_walk_finds_the_table_of_kernel_code_that_one_space_has() {
                 vcpu.cpu.pc = start.0;
                 vcpu.cpu.x[..9].copy_from_slice(&start.1);
                 (machine.written, machine.walks) = (None, 0);
+                if late {
+                    machine.space = SpaceId(machine.page_space.0 + 1);
+                }
                 let stopped = runtime.run(vcpu, machine, translator);
                 assert_eq!(stopped, Stopped::Left);
                 assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
                 walks = machine.walks;
             }
             // One in each of the two contexts that the program has.
-            assert_eq!(walks, 2, "{limit} in a unit");
+            // To go to another space is to let go of the table.
+            let more = u32::from(late);
+            assert_eq!(walks, 2 + more, "{limit} in a unit");
         });
     }
 }

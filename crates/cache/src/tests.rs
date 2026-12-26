@@ -52,6 +52,10 @@ fn lookup(table: Table, pc: u64) -> Entry {
     unsafe { load_16(NonNull::new(at).unwrap()) }
 }
 
+pub(crate) fn only(space: u32) -> RangeInclusive<SpaceId> {
+    SpaceId(space)..=SpaceId(space)
+}
+
 /// Whether translated code that looks for `pc` goes on by itself.
 fn hits(table: Table, pc: u64) -> bool {
     lookup(table, pc).pc == pc
@@ -220,9 +224,9 @@ fn a_link_is_cut_when_its_target_goes() {
 fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
     type Act = fn(&Cache) -> Moment;
     let cases: [Act; 3] = [
-        |c| c.drop_mapping(Some(SpaceId(5)), B..=B),
+        |c| c.drop_mapping(Some(only(5)), B..=B),
         |c| c.drop_mapping(None, B..=B),
-        |c| c.drop_space(SpaceId(5)),
+        |c| c.drop_spaces(only(5)),
     ];
     for (case, act) in cases.into_iter().enumerate() {
         let b = bench();
@@ -466,7 +470,7 @@ fn each_drop_takes_what_it_names() {
         ),
         (
             "a page of a space",
-            |c| c.drop_mapping(Some(SpaceId(5)), A + 8..=A + 11),
+            |c| c.drop_mapping(Some(only(5)), A + 8..=A + 11),
             [false, true, true, false, true],
             true,
         ),
@@ -484,7 +488,7 @@ fn each_drop_takes_what_it_names() {
         ),
         (
             "a space",
-            |c| c.drop_space(SpaceId(6)),
+            |c| c.drop_spaces(only(6)),
             [true, false, false, true, true],
             true,
         ),
@@ -521,12 +525,12 @@ fn a_vcpu_finds_in_a_table_what_translated_code_would() {
     let cases: &[(&str, Act, bool)] = &[
         ("its frame", |c| c.drop_frame(1), false),
         ("its mapping", |c| c.drop_mapping(None, A..=A), false),
-        ("its space", |c| c.drop_space(SpaceId(5)), false),
+        ("its space", |c| c.drop_spaces(only(5)), false),
         ("its words", |c| c.drop_changed(|_, _, _| false), false),
         ("another frame", |c| c.drop_frame(2), true),
         (
             "another space",
-            |c| c.drop_mapping(Some(SpaceId(6)), A..=A),
+            |c| c.drop_mapping(Some(only(6)), A..=A),
             true,
         ),
     ];
@@ -564,12 +568,12 @@ fn a_translation_that_a_drop_overtook_is_refused() {
     let cases: &[(Act, bool)] = &[
         (|c| c.drop_frame(1), true),
         (|c| c.drop_frame(2), false),
-        (|c| c.drop_mapping(Some(SpaceId(5)), A..=A), true),
+        (|c| c.drop_mapping(Some(only(5)), A..=A), true),
         (|c| c.drop_mapping(None, A + PAGE - 1..=A + PAGE), true),
         (|c| c.drop_mapping(None, A + PAGE..=u64::MAX), false),
-        (|c| c.drop_mapping(Some(SpaceId(6)), 0..=u64::MAX), false),
-        (|c| c.drop_space(SpaceId(5)), true),
-        (|c| c.drop_space(SpaceId(6)), false),
+        (|c| c.drop_mapping(Some(only(6)), 0..=u64::MAX), false),
+        (|c| c.drop_spaces(only(5)), true),
+        (|c| c.drop_spaces(only(6)), false),
         (|c| c.drop_changed(|_, _, _| true), true),
     ];
     for (at, (act, refused)) in cases.iter().enumerate() {
@@ -1017,7 +1021,7 @@ fn a_new_space_gets_the_table_of_one_that_was_dropped_when_nobody_has_it() {
     let old = table(5);
     let own = b.place(key(2, A, 5), &piece(0, 0)).unwrap();
     assert!(b.cache.enter(old, own) && b.cache.enter(old, global));
-    b.cache.drop_space(SpaceId(5));
+    b.cache.drop_spaces(only(5));
     assert_eq!(b.cache.look_up(old, own.pc), None);
     assert_eq!(b.cache.look_up(old, global.pc), Some(global.host));
     assert_ne!(table(6).at, old.at, "a vCPU may have it");
@@ -1026,13 +1030,13 @@ fn a_new_space_gets_the_table_of_one_that_was_dropped_when_nobody_has_it() {
     assert_eq!(table(5).at, old.at, "the space goes on");
     assert_ne!(table(7).at, old.at, "it is in use again");
 
-    b.cache.drop_space(SpaceId(5));
+    b.cache.drop_spaces(only(5));
     let own = b.place(key(2, A, 5), &piece(0, 0)).unwrap();
     assert!(b.cache.enter(old, own));
     b.cache.quiet(0);
     assert_ne!(table(8).at, old.at, "it was written to");
 
-    b.cache.drop_space(SpaceId(5));
+    b.cache.drop_spaces(only(5));
     b.cache.quiet(0);
     let new = table(9);
     assert_eq!(new.at, old.at);
@@ -1051,9 +1055,9 @@ fn the_table_of_all_spaces_takes_only_units_of_all_spaces() {
     assert!(!b.cache.enter(table, own));
     assert_eq!(b.cache.look_up(table, own.pc), None);
     assert!(b.cache.enter(table, global));
-    b.cache.drop_space(SpaceId(5));
+    b.cache.drop_spaces(only(5));
     assert_eq!(b.cache.look_up(table, global.pc), Some(global.host));
-    b.cache.drop_mapping(Some(SpaceId(5)), A..=A);
+    b.cache.drop_mapping(Some(only(5)), A..=A);
     assert_eq!(b.cache.look_up(table, global.pc), None);
 }
 
@@ -1116,7 +1120,7 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
 }
 
 #[test]
-fn tables_are_dropped_all_at_once_and_wait_for_the_vcpus_in_them() {
+fn the_tables_asked_for_longest_ago_make_room_and_wait_for_the_vcpus_in_them() {
     let b = bench();
     b.cache.quiet(0);
     // Room for 16 tables of 256 bytes.
@@ -1124,15 +1128,79 @@ fn tables_are_dropped_all_at_once_and_wait_for_the_vcpus_in_them() {
         b.cache.table(SpaceId(space), EL0).unwrap();
     }
     assert!(b.cache.table(SpaceId(16), EL0).is_none());
+    let first = b.cache.table(SpaceId(0), EL0).unwrap();
     let moment = b.cache.drop_tables();
     assert!(!b.cache.passed(moment));
-    assert!(b.cache.table(SpaceId(0), EL0).is_none(), "a vCPU is in it");
+    assert!(b.cache.table(SpaceId(1), EL0).is_none(), "a vCPU is in it");
     b.cache.quiet(0);
     assert!(b.cache.passed(moment));
-    for space in 16..32 {
-        assert!(
-            b.cache.table(SpaceId(space), EL0).is_some(),
-            "space {space}"
+    // An eighth of them are gone, and the first was asked for again before.
+    assert_eq!(b.cache.table(SpaceId(0), EL0), Some(first));
+    for space in 3..18 {
+        let there = b.cache.table(SpaceId(space), EL0);
+        assert!(there.is_some(), "space {space}");
+    }
+    assert!(b.cache.table(SpaceId(18), EL0).is_none());
+    // One of a space that has ended goes before all others.
+    let second = b.cache.table(SpaceId(3), EL0);
+    b.cache.drop_spaces(only(17));
+    b.cache.drop_tables();
+    b.cache.quiet(0);
+    assert_eq!(b.cache.table(SpaceId(3), EL0), second);
+    for space in [18, 19] {
+        let there = b.cache.table(SpaceId(space), EL0);
+        assert!(there.is_some(), "space {space}");
+    }
+    assert_eq!(b.cache.table(SpaceId(0), EL0), None, "it was first");
+}
+
+#[test]
+fn a_drop_for_an_asid_is_for_all_tables_it_is_used_for() {
+    const ONE: SpaceId = SpaceId::own(5, 1);
+    let spaces = |asid| [0, 1, 255].map(|number| SpaceId::own(asid, number).0);
+    type Drop = fn(&Cache) -> Moment;
+    let drops: [(Drop, bool, bool); 4] = [
+        (
+            |c| c.drop_mapping(Some(SpaceId::all_of(5)), A..=A),
+            true,
+            true,
+        ),
+        (
+            |c| c.drop_mapping(Some(SpaceId::all_of(5)), B..=B),
+            false,
+            true,
+        ),
+        (|c| c.drop_spaces(SpaceId::all_of(5)), true, false),
+        (|c| c.drop_spaces(ONE..=ONE), true, false),
+    ];
+    for (n, (drop, own, global)) in drops.into_iter().enumerate() {
+        let b = bench();
+        let pages = |asid| spaces(asid).map(|space| key(1, A, space));
+        let shared = [A, B].map(|va| key(1, va, SpaceId::GLOBAL.0));
+        let (its, others) = (pages(5), [pages(4), pages(6)].concat());
+        let since = b.cache.now();
+        for key in its.iter().chain(&others).chain(&shared) {
+            b.place(*key, &piece(0, 0)).unwrap();
+        }
+        let _: Moment = drop(&b.cache);
+        let gone = |key: &Key| {
+            // Neither is a unit placed that an older walk is for.
+            let words = &WORDS;
+            let late = b.cache.place(*key, since, words, &piece(1, 0), &b.at);
+            let gone = b.cache.find(key, 0, since).is_none();
+            assert_eq!(gone, late == Err(PlaceError::Overtaken), "{n}: {key:?}");
+            gone
+        };
+        assert_eq!(
+            its.iter().map(gone).collect::<Vec<_>>(),
+            [own && n != 3, own, own && n != 3],
+            "{n}"
+        );
+        assert!(!others.iter().any(gone), "{n}");
+        assert_eq!(
+            shared.iter().filter(|key| gone(key)).count(),
+            usize::from(global),
+            "{n}"
         );
     }
 }
@@ -1146,7 +1214,7 @@ fn a_space_that_ends_gives_its_tables_back() {
             b.cache.table(SpaceId(space), EL0).is_some(),
             "space {space}"
         );
-        b.cache.drop_space(SpaceId(space));
+        b.cache.drop_spaces(only(space));
     }
 }
 

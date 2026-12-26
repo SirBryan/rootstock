@@ -19,7 +19,7 @@
 //! `frames`, `blocks`, `copies` and `sha256` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", test))]
 extern crate alloc;
 
 #[cfg(any(target_os = "none", test))]
@@ -30,6 +30,8 @@ mod copies;
 mod frames;
 #[cfg(any(target_os = "none", test))]
 mod sha256;
+#[cfg(any(target_os = "none", test))]
+mod spaces;
 
 #[cfg(target_os = "none")]
 mod apic;
