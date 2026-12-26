@@ -415,13 +415,11 @@ impl<'a> Emitter<'a> {
         let kept = step.live & !step.defs.nzcv;
         // Whoever comes next expects the flags to be saved, and the registers where it has them.
         match step.kind {
-            // Where one way of a branch needs that, it is done on that way. Where both do, it is not worth
-            // a jump more on one.
+            // Where one way of a branch needs that, it is done on that way. Where both do, it is worth a jump
+            // more on one only if it need not be done at all on the other.
             Kind::Cond => {
-                let next = self.steps.get(self.at + 1);
-                let next = next.is_none_or(|next| next.word != step.word + 1 || next.needs != 0);
                 let to = step.to().is_none_or(|to| self.steps[to].needs != 0);
-                if kept != 0 && next && to {
+                if kept != 0 && to && !self.flags_die(self.at + 1, step.word + 1) {
                     self.save(step.word, 1);
                 }
             }
@@ -815,6 +813,39 @@ impl<'a> Emitter<'a> {
     /// The flags that are read before they are written again after what was taken in so far.
     pub(crate) fn live_flags(&self) -> u8 {
         self.steps[self.at + usize::from(self.fused) - 1].live
+    }
+
+    /// Whether the flags are overwritten on the way straight on, whose first step is `at` and has this word,
+    /// before anything needs them in memory.
+    fn flags_die(&self, at: usize, word: u32) -> bool {
+        /// Longer ways are rare.
+        const FAR: usize = 16;
+        for (word, step) in (word..).zip(self.steps[at..].iter().take(FAR)) {
+            if step.word != word || step.leader && step.needs != 0 {
+                return false;
+            }
+            if step.needs == 0 || step.live & !step.defs.nzcv == 0 {
+                return true;
+            }
+            let leaves_them = matches!(
+                step.inst,
+                Inst::Load { .. }
+                    | Inst::LoadPair { .. }
+                    | Inst::Store { .. }
+                    | Inst::StorePair { .. }
+                    | Inst::Adr { .. }
+                    | Inst::Adrp { .. }
+                    | Inst::MovWide { .. }
+                    | Inst::AddSubImm { .. }
+                    | Inst::AddSubReg { .. }
+                    | Inst::CondSel { .. }
+                    | Inst::BCond { .. }
+            );
+            if !leaves_them {
+                return false;
+            }
+        }
+        false
     }
 
     /// Whether flags from before this instruction, which sets none, are still to be read, and are in EFLAGS
