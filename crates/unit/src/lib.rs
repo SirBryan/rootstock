@@ -30,6 +30,9 @@ impl Ctx {
     pub const FP_ONE_NAN: Ctx = Ctx(1 << 5);
     /// FPCR.FZ16 or FPCR.AHP: numbers of 16 bits are not as the CPU has them.
     pub const FP_HALF: Ctx = Ctx(1 << 6);
+    /// SCTLR_EL1.WXN: a page that can be written is not executed. No unit differs by it, but which ones may
+    /// be entered does.
+    pub const WXN: Ctx = Ctx(1 << 7);
 
     /// Whether every bit of `bits` is set.
     #[must_use]

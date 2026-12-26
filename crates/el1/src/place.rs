@@ -142,11 +142,13 @@ pub(crate) fn set_context(vcpu: &mut Vcpu, el1: bool) {
     // Of the low half. Where TBI1 has the high half's top byte ignored too, each access to a tagged address
     // is done by hand.
     let tagged = tcr & tcr::TBI[0] != 0;
+    let wxn = Place::Sctlr.get(vcpu) & sctlr::WXN != 0;
     let ctx = &mut vcpu.private.ctx;
     for (bit, on) in [
         (Ctx::EL1, el1),
         (Ctx::FP_TRAPPED, fp_trapped),
         (Ctx::TBI, tagged),
+        (Ctx::WXN, wxn),
     ] {
         ctx.0 = if on { ctx.0 | bit.0 } else { ctx.0 & !bit.0 };
     }

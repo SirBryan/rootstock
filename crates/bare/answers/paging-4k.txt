@@ -413,3 +413,8 @@ not cached:
   at s1e0w: 4400000000000b00, true
   with pan, write false: 000000000000081f, true
   with pan, write true: 000000000000081f, true
+code while pages that can be written cannot be executed:
+  written or run: 1, and with WXN 0, 8600000f
+  written or run: 1, and with WXN 0, 8600000f
+  only read or run: 1, and with WXN 1, 00000000
+  only read or run: 1, and with WXN 1, 00000000

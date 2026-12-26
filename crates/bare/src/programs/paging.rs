@@ -1,12 +1,12 @@
 //! Page tables, with pages of 16 KiB and 47 bits of address, and with 4 KiB and 39: who may do what,
-//! blocks and contiguous runs, faults and their level, changes and TLBI, address spaces.
+//! blocks and contiguous runs, faults and their level, changes and TLBI, address spaces, SCTLR_EL1.WXN.
 //!
 //! The program lives in the high half and tries things in the low one, or in another part of the high.
 //!
 //! **Choices.** A changed entry is only read after a TLBI, and a valid one is made invalid first, as
 //! the architecture asks. The hardware does not set access flags, as an M3 does not. PAR_EL1 is told
 //! without the page's address, with the attributes as MAIR_EL1 and the entry give them.
-use core::arch::asm;
+use core::arch::{asm, global_asm};
 use core::fmt;
 
 use crate::cpu::{Frame, SVC, enter, forget, seen, user};
@@ -99,6 +99,7 @@ fn main(granule: Granule) {
     space.changes();
     space.address_spaces();
     space.translate();
+    space.strict();
 }
 
 /// What an access came to: nothing, or its ESR_EL1.
@@ -731,6 +732,96 @@ impl Space {
             set!("s3_0_c4_c2_3", 0);
         }
     }
+
+    /// Code in a page that can be written, which runs until SCTLR_EL1.WXN is set, and then not.
+    fn strict(&self) {
+        say!("code while pages that can be written cannot be executed:");
+        let (page, own) = (fresh(1), fresh(1));
+        // `mov w0, #1`.
+        mark(page, u64::from(RET) << 32 | 0x5280_0020);
+        let len = &raw const strict_end as usize - &raw const strict_code as usize;
+        // SAFETY: from this file to a page of the program's own.
+        unsafe { reach::<u8>(own).copy_from_nonoverlapping(&raw const strict_code, len) };
+        self.high.map(HIGHER, 3, page, MEMORY);
+        self.high
+            .map(HIGHER + (1 << 14), 3, page, MEMORY | READ_ONLY);
+        self.high
+            .map(HIGHER + (2 << 14), 3, own, MEMORY | READ_ONLY);
+        maintain!("tlbi vmalle1is");
+        maintain!("ic ialluis");
+        for (what, va) in [
+            ("written or run", HIGHER),
+            ("only read or run", HIGHER + (1 << 14)),
+        ] {
+            let [before, after] = [(); 2].map(|()| {
+                let plain = plainly(va);
+                let (strict, esr) = through(HIGHER + (2 << 14), va);
+                (plain, strict, esr)
+            });
+            for (plain, strict, esr) in [before, after] {
+                say!("  {what}: {plain}, and with WXN {strict}, {esr:08x}");
+            }
+        }
+    }
+}
+
+/// What the code at an address gives.
+fn plainly(code: u64) -> u64 {
+    let value;
+    // SAFETY: it writes x0 alone.
+    unsafe { asm!("blr {code}", code = in(reg) code, out("x0") value, clobber_abi("C")) };
+    value
+}
+
+/// The same by the copy of `strict_code` at `by`, and ESR_EL1.
+fn through(by: u64, code: u64) -> (u64, u64) {
+    let (value, esr);
+    // SAFETY: it leaves the vectors and SCTLR_EL1 as they were, and writes no other registers.
+    unsafe {
+        asm!("blr {by}", by = in(reg) by, in("x3") by, in("x6") code, out("x0") value, out("x9") esr,
+            clobber_abi("C"))
+    };
+    (value, esr)
+}
+
+// Calls the code at x6 with SCTLR_EL1.WXN set, and gives its x0, and in x9 the ESR_EL1 of an exception that
+// came instead. It is copied to a page of its own that cannot be written, x3, with its vectors, as
+// everything else here can be written.
+global_asm!(
+    ".pushsection .text.strict, \"ax\"",
+    "strict_code:",
+    "mrs x4, vbar_el1",
+    "mov x5, x30",
+    "mrs x7, sctlr_el1",
+    "orr x2, x7, #1 << 19",
+    "msr vbar_el1, x3",
+    "msr sctlr_el1, x2",
+    "isb",
+    "tlbi vmalle1",
+    "dsb nsh",
+    "isb",
+    "mov x0, #0",
+    "mov x9, #0",
+    "blr x6",
+    "msr sctlr_el1, x7",
+    "isb",
+    "tlbi vmalle1",
+    "dsb nsh",
+    "isb",
+    "msr vbar_el1, x4",
+    "isb",
+    "ret x5",
+    // An exception at EL1 with a stack pointer of its own.
+    ".skip 0x200 - (. - strict_code)",
+    "mrs x9, esr_el1",
+    "msr elr_el1, x30",
+    "eret",
+    "strict_end:",
+    ".popsection",
+);
+unsafe extern "C" {
+    static strict_code: u8;
+    static strict_end: u8;
 }
 
 /// A number to find in the file itself.

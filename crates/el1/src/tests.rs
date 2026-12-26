@@ -663,6 +663,17 @@ fn paging_gives_the_mmu_what_the_kernel_wrote() {
 }
 
 #[test]
+fn code_found_while_written_pages_may_run_is_not_found_when_they_may_not() {
+    let mut fixture = Fixture::new();
+    let wxn = |fixture: &Fixture| fixture.vcpu.private.ctx.has(Ctx::WXN);
+    assert!(!wxn(&fixture));
+    fixture.set(SysReg::SCTLR_EL1, SCTLR_RESET | 1 << 19);
+    assert!(wxn(&fixture));
+    fixture.drop_to_el0(0x1000, 0);
+    assert!(wxn(&fixture));
+}
+
+#[test]
 fn floating_point_traps_as_the_kernel_says_for_each_level() {
     let trapped = |fixture: &Fixture| fixture.vcpu.private.ctx.has(Ctx::FP_TRAPPED);
     for (fpen, el1, el0) in [

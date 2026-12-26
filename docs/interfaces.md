@@ -185,7 +185,7 @@ pub type Peek<'a> = dyn FnMut(i64, &mut [u8]) -> bool + 'a;           // reads g
 pub fn translate(r: &Request, peek: &mut Peek, out: &mut Unit);       // an unknown word becomes Stub::Undefined
 
 /// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
-#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi (TCR_EL1.TBI0: data addresses of the low half have a tag), single_step, three of FPCR, page size, the guest's feature set number
+#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi (TCR_EL1.TBI0: data addresses of the low half have a tag), single_step, three of FPCR, wxn (SCTLR_EL1.WXN: which code may run), page size, the guest's feature set number
 
 pub struct Unit {
     pub code: Vec<u8>,
