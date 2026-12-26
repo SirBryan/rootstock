@@ -27,6 +27,39 @@ const READ_BLOCK_SIZE: u32 = 0xd53b_00e1;
 /// `dc zva, x0`
 const CLEAR_BLOCK: u32 = 0xd50b_7420;
 
+/// `fmov d0, x0`, `fmov d1, x2`, `fdiv d2, d0, d1`, `mrs x4, FPSR`, `msr FPSR, x3`, `mrs x1, FPSR`
+const NOTE_AND_SET: [u32; 6] = [
+    0x9e67_0000,
+    0x9e67_0041,
+    0x1e61_1802,
+    0xd53b_4424,
+    0xd51b_4423,
+    0xd53b_4421,
+];
+
+#[test]
+fn a_write_of_fpsr_replaces_what_instructions_before_it_have_noted() {
+    const INEXACT: u64 = 1 << 4;
+    const SATURATED: u64 = 1 << 27;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let plan = Plan::new(Features::default());
+    let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+    for set in [0, 1, SATURATED, SATURATED | INEXACT] {
+        let mut state = START;
+        state.x[0] = 1f64.to_bits();
+        state.x[2] = 3f64.to_bits();
+        state.x[3] = set;
+        let mut memory = Window {
+            at: WINDOW_AT,
+            bytes: &mut Box::new([0; WINDOW_BYTES]),
+        };
+        let outcome = tester.run(&NOTE_AND_SET, &mut state, &mut memory);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!([state.x[4], state.x[1]], [INEXACT, set]);
+        assert_eq!(u64::from(state.fpsr), set);
+    }
+}
+
 #[test]
 fn a_cleared_block_is_64_bytes_and_faults_at_the_address_it_was_named_by() {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
