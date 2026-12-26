@@ -18,8 +18,11 @@ unit = { workspace = true }
 [dev-dependencies]
 a64-tests = { workspace = true }
 cache = { workspace = true }
-litmus = { workspace = true }
 run-user = { workspace = true }
+
+# Its test runs what is translated.
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+litmus = { workspace = true }
 
 [features]
 # Units count how often each of their ARM instructions runs, for `cargo xtask speed --cost`.
