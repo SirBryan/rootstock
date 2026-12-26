@@ -96,7 +96,8 @@ pub enum Home { Reg(u8), Slot }           // Slot: its place in Cpu
 ```
 
 **One plan at a time per machine** in the first version. A unit may move registers about inside itself (loops, functions), but is entered and left in the plan, and its side
-table tells where each register is in between.
+table tells where each register is in between. An instruction that needs more than the scratch registers (`cmpxchg16b`) first stores what is in the others to its place in `Cpu`, as a row of its own, and
+goes on in a row whose map says so.
 
 **The virtual counter** is `(tsc * cntvct_mul >> 32) + cntvct_offset`. **Open:** that is right only where the host's time stamp counter is stable. Where the host's Linux calls it unstable, KVM
 moves each vCPU's as it is scheduled, the vCPUs drift apart by microseconds, and XNU panics on time that runs backwards. There the monitor needs a clock that never does, between vCPUs too.
@@ -258,7 +259,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   **What this asks of a unit**: an instruction that accesses guest memory is not in code that lies apart from its row, and is the first of its row, if that is a group.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
-  the call; `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
+  the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
 - **The host sets `rbp`** in `enter`, as the vCPU has one address for each ring (rule 11). The runtime leaves it alone.
 - An interrupt inside an instruction that must not be started again (rule 2) is taken after it: the runtime sets the trap flag in `Frame.eflags` and enters again.
 - **The trap flag is good for one entry**, and clear in every frame that comes back. The entry ends as `Interrupted` after one host instruction, or as `Fault` or `Stub` if that instruction
@@ -266,6 +267,14 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **A fault without an address.** x86 tells none (#GP) for an address that is not canonical, and for one that is not aligned for `cmpxchg16b` or `vmovdqa`. ARM needs it for FAR_EL1, so the
   runtime asks the translator what the ARM word accesses with the registers from before it (`Translate::reach`). If part of that is not canonical, it is a `data_fault` at the first such address;
   if not, it is `Exception::Unaligned`. So a unit uses an instruction that needs alignment only where ARM does too, or behind a test.
+- **A fault with an address is ARM's, not x86's**: the runtime asks `reach` there too. An atomic faults as a write even where x86 only reads first, and an address below the one ARM has
+  (DC ZVA with an address inside its block) becomes that one. What is left to the host is ESR's WnR for an atomic: 0 if the page does not let it read either, else 1. Unaligned atomics arrive with
+  `write` false, as ARM has it.
+- **Exclusives.** LDXR notes its address and what it read in `Cpu.excl_addr` and `excl_val`; STXR is a compare-and-exchange with that value, and then closes the monitor (`excl_addr` = `u64::MAX`), as
+  CLREX does. So no store of another vCPU needs to know of a monitor. If others change the value and change it back in between, STXR succeeds, where ARM's would fail. What a host does for it:
+  - **ERET sets `excl_addr` to `u64::MAX`**, as ARM's clears the monitor. Without it a thread that comes back between its LDXR and its STXR could succeed by the value that another thread read.
+    Taking an exception or an interrupt changes nothing, and neither does an interrupt that the guest does not see.
+  - **WFE returns soon by itself.** ARM wakes it when another CPU writes to the address of the last LDXR, and kernels wait for a lock that way. Here nothing tells.
 - **Floating-point exceptions (#XM) are how x86 says that ARM's answer is another one.** MXCSR leaves unmasked what leads there: an invalid operation, as the NaN it makes differs in sign and the
   one it takes over may be the other operand's; and with FPCR.FZ set also denormal operands, underflow and a division by zero, so x86's own modes for denormal numbers stay off. The CPU does
   not do such an instruction, and the host says `Left::Float` with `rip` at it. The runtime then has `Translate::operate(0, ...)` do the ARM instruction of that row, forgets MXCSR's flags for
