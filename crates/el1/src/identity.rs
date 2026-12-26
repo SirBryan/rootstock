@@ -9,7 +9,7 @@
 //! | FEAT_AES, FEAT_PMULL, FEAT_SHA1, FEAT_SHA256, FEAT_SHA512, FEAT_SHA3 | Their instructions |
 //! | FEAT_CRC32 | Its instructions |
 //! | FEAT_LSE | Atomics that are atomic between vCPUs, CASP included |
-//! | FEAT_RDM, FEAT_DotProd, FEAT_I8MM, FEAT_FHM, FEAT_FCMA, FEAT_JSCVT, FEAT_FRINTTS | Their instructions |
+//! | FEAT_RDM, FEAT_DotProd, FEAT_I8MM, FEAT_BF16, FEAT_FHM, FEAT_FCMA, FEAT_JSCVT, FEAT_FRINTTS | Their instructions |
 //! | FEAT_FlagM2 | CFINV, RMIF, SETF8 and SETF16, AXFLAG and XAFLAG |
 //! | FEAT_TLBIRANGE | TLBI by range (RVAE1IS and so on) and the outer shareable forms |
 //! | FEAT_PAuth | Its instructions. Signing gives the pointer and checking gives it back, so no pointer ever fails. PACGA computes something from the key in [`Place::ApgaKeyLo`] and the next; which function that is, is our own to choose (GPI) |
@@ -40,7 +40,6 @@
 //!
 //! | Field | Here | There | Why |
 //! |---|---|---|---|
-//! | ISAR1.BF16 | 0 | 1 | Offered once all of their instructions are done in units |
 //! | ISAR1.API | 1 | 4 | There a wrong signature is an exception; here none is wrong |
 //! | ISAR1.SPECRES | 0 | 1 | Nothing does CFP RCTX and its like |
 //! | ISAR2.RPRES, MMFR1.AFP | 0 | 1 | Apple's floating point for x86 programs, which is not done |
@@ -192,6 +191,7 @@ const CLAIMS: &[Claim] = &[
     claim("FEAT_PAuth", ISAR1, 28, 1, &[]),
     claim("FEAT_FRINTTS", ISAR1, 32, 1, &[Need::FrintTs]),
     claim("FEAT_SB", ISAR1, 36, 1, &[Need::Sb]),
+    claim("FEAT_BF16", ISAR1, 44, 1, &[Need::Bf16]),
     claim("FEAT_I8MM", ISAR1, 52, 1, &[Need::I8mm]),
     claim("16-bit ASIDs", MMFR0, 4, 2, &[]),
     claim("4 KiB and 16 KiB pages", MMFR0, 20, 1, &[]),
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(read(PFR0), 0x1001_0000_0111_0011);
         assert_eq!(read(PFR1), 0x20);
         assert_eq!(read(ISAR0), 0x0221_1001_1021_2120);
-        assert_eq!(read(ISAR1), 0x0010_0011_1021_1102);
+        assert_eq!(read(ISAR1), 0x0010_1011_1021_1102);
         assert_eq!(read(SysReg::ID_AA64ISAR2_EL1), 0);
         assert_eq!(read(MMFR0), 0x0f10_0022);
         assert_eq!(read(MMFR1), 0x0020_1000);
@@ -358,11 +358,7 @@ mod tests {
                 "12 DFR0.BRPs, 20 DFR0.WRPs, 28 DFR0.CTX_CMPs, 36 DFR0.DoubleLock",
             ),
             ("id_aa64isar0_el1", ISAR0, ""),
-            (
-                "id_aa64isar1_el1",
-                ISAR1,
-                "8 ISAR1.API, 40 ISAR1.SPECRES, 44 ISAR1.BF16",
-            ),
+            ("id_aa64isar1_el1", ISAR1, "8 ISAR1.API, 40 ISAR1.SPECRES"),
             (
                 "id_aa64isar2_el1",
                 SysReg::ID_AA64ISAR2_EL1,
@@ -481,11 +477,11 @@ mod tests {
     fn what_is_not_offered_is_left_out_on_purpose() {
         use Need::*;
         let offered = [
-            Base, Aes, Crc32, DotProd, Fcma, Fhm, FlagM, FlagM2, Fp16, FrintTs, I8mm, Jscvt, Lrcpc,
-            Lrcpc2, Lse, PAuth, Pan, Pmull, Rdm, Sb, Sha1, Sha256, Sha3, Sha512, Ssbs, Dit, Uao,
+            Base, Aes, Bf16, Crc32, DotProd, Fcma, Fhm, FlagM, FlagM2, Fp16, FrintTs, I8mm, Jscvt,
+            Lrcpc, Lrcpc2, Lse, PAuth, Pan, Pmull, Rdm, Sb, Sha1, Sha256, Sha3, Sha512, Ssbs, Dit,
+            Uao,
         ];
         let left_out = [
-            Bf16,
             Cssc,
             Hbc,
             Lor,
