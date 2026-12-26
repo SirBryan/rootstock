@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use a64::{Flow, HintOp, Inst, Mask, Reg, Wb, decode};
+use a64::{Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use runtime::Peek;
 use unit::Ctx;
 
@@ -50,6 +50,8 @@ pub(crate) struct Step {
     pub(crate) to: Option<u32>,
     /// For a branch through a register whose targets are known, their number in [`Region::switches`].
     pub(crate) switch: Option<u16>,
+    /// The pages of programs are open to EL1 as it starts: [`Region::open_for_users`].
+    pub(crate) open: bool,
 }
 
 /// Everything reached from an entry.
@@ -60,6 +62,97 @@ pub(crate) struct Region {
     /// The places of the steps that a branch through a register may go to, sorted. No step has the
     /// number of an empty one.
     pub(crate) switches: Vec<Vec<u32>>,
+}
+
+impl Region {
+    /// For EL1: decides where the pages of programs stay open from one LDTR or STTR to the next, as opening
+    /// and closing them takes longer than several accesses. They do as long as nothing comes in between that
+    /// can't have them open. In a loop that copies, that is from before its first round to after its last.
+    pub(crate) fn open_for_users(&mut self) {
+        let steps = &mut self.steps;
+        if !steps.iter().any(|step| is_users(&step.inst)) {
+            return;
+        }
+        let next = |steps: &[Step], at: usize| {
+            let step = steps[at];
+            let follows = |next: &&Step| step.after.next && next.word == step.word + 1;
+            steps.get(at + 1).filter(follows).map(|_| at + 1)
+        };
+        // Those from which one is reached.
+        let mut before = alloc::vec![false; steps.len()];
+        loop {
+            let mut changed = false;
+            for at in (0..steps.len()).rev() {
+                let ways = [next(steps, at), steps[at].to.map(|to| to as usize)];
+                let reached = is_users(&steps[at].inst)
+                    || stays_open(&steps[at].inst)
+                        && ways.into_iter().flatten().any(|to| before[to]);
+                changed |= reached != before[at];
+                before[at] = reached;
+            }
+            if !changed {
+                break;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for at in 0..steps.len() {
+                if steps[at].open || is_users(&steps[at].inst) {
+                    let ways = [next(steps, at), steps[at].to.map(|to| to as usize)];
+                    for to in ways.into_iter().flatten().filter(|&to| before[to]) {
+                        changed |= !steps[to].open;
+                        steps[to].open = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+}
+
+/// An access of EL1 with EL0's rights.
+pub(crate) fn is_users(inst: &Inst) -> bool {
+    match *inst {
+        Inst::Load { user, size, .. } | Inst::Store { user, size, .. } => user && size != Size::Q,
+        _ => false,
+    }
+}
+
+/// Whether an instruction of EL1 may run while the pages of programs are open: it leaves the unit in no way
+/// that does not close them, and if it accesses memory, its code sees to it that PAN holds.
+fn stays_open(inst: &Inst) -> bool {
+    match *inst {
+        Inst::Load { size, order, .. } | Inst::Store { size, order, .. } => {
+            size != Size::Q && order == Order::No
+        }
+        Inst::LoadPair { .. }
+        | Inst::StorePair { .. }
+        | Inst::Prefetch { .. }
+        | Inst::Adr { .. }
+        | Inst::Adrp { .. }
+        | Inst::AddSubImm { .. }
+        | Inst::AddSubReg { .. }
+        | Inst::AddSubExt { .. }
+        | Inst::AddSubCarry { .. }
+        | Inst::LogicImm { .. }
+        | Inst::LogicReg { .. }
+        | Inst::MovWide { .. }
+        | Inst::Bitfield { .. }
+        | Inst::Extr { .. }
+        | Inst::ShiftReg { .. }
+        | Inst::Unary { .. }
+        | Inst::CondSel { .. }
+        | Inst::CondCmpReg { .. }
+        | Inst::CondCmpImm { .. }
+        | Inst::B { .. }
+        | Inst::BCond { .. }
+        | Inst::Cbz { .. }
+        | Inst::Tbz { .. } => true,
+        Inst::Hint { op, .. } => !waits(op),
+        _ => false,
+    }
 }
 
 /// Where control goes after an instruction, as far as the region is concerned.
@@ -182,6 +275,7 @@ pub(crate) fn region(
                 after,
                 to: None,
                 switch,
+                open: false,
             });
             if let Some(target) = after.jump.and_then(inside) {
                 leaders.add(target);
@@ -344,5 +438,33 @@ mod tests {
         assert_eq!(live(&[CMP, b_eq(9), CMP, RET])[..3], [ALL, ALL, ALL]);
         // Around a loop: the second round reads what the first wrote.
         assert_eq!(live(&[CMP, b_eq(2), b(-1), CMP, RET])[..3], [Z, Z, Z]);
+    }
+
+    /// Which instructions start with the pages of programs open.
+    fn open(code: &[u32]) -> Vec<bool> {
+        let mut region = region(code, 0, 100, Ctx::EL1, &mut |_, _| false);
+        region.open_for_users();
+        region.steps.iter().map(|step| step.open).collect()
+    }
+
+    #[test]
+    fn the_pages_of_programs_stay_open_from_one_access_to_the_next() {
+        const LDTR: u32 = 0xf840_0802;
+        const LDR: u32 = 0xf940_0003;
+        const DSB: u32 = 0xd503_3b9f;
+        // No longer than to the last one, and not over what may leave the unit.
+        assert_eq!(
+            open(&[LDTR, LDR, LDTR, LDR, RET]),
+            [false, true, true, false, false]
+        );
+        assert_eq!(open(&[LDTR, bl(9), LDTR, RET]), [false; 4]);
+        assert_eq!(open(&[LDTR, DSB]), [false; 2]);
+        assert_eq!(open(&[LDR, CMP, RET]), [false; 3]);
+        // Around a loop, from its start on, but not on the way there.
+        let copy = [NOP, LDTR, LDR, CMP, b_eq(-3), LDR, RET];
+        assert_eq!(open(&copy), [false, true, true, true, true, false, false]);
+        // A branch over an access may lead to another.
+        let both = [LDTR, b_eq(2), LDTR, LDTR, RET];
+        assert_eq!(open(&both), [false, true, true, true, false]);
     }
 }

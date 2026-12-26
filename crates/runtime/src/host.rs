@@ -24,6 +24,10 @@ impl Frame {
     /// [`Left::Interrupted`], and is clear in every frame that comes back. If that instruction faults or
     /// goes to a stub, the entry ends as that instead: the stub's own code does not count as steps.
     pub const TRAP: u64 = 1 << 8;
+    /// EFLAGS' alignment check, by which code of EL1 has the pages of programs open. A host has it in the
+    /// frame as the code left it, and enters with it if it is set there or PAN is not in the way; so what
+    /// goes on where it was finds them as it had them. In the frame of an EL0 it is never set.
+    pub const OPEN: u64 = 1 << 18;
 
     /// Everything zero but what the CPU wants set.
     pub const RESET: Frame = Frame {

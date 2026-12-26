@@ -231,6 +231,7 @@ pub(super) fn run(number: u32) -> ! {
             b.el = el;
             for (name, test) in [
                 ("refusals", refusals as fn(&Test, &mut Bench)),
+                ("a kernel's copies", copies),
                 ("tags", tags),
                 ("spaces", spaces),
                 ("two spaces", two_spaces),
@@ -468,6 +469,165 @@ fn refusals(t: &Test, b: &mut Bench) {
         }
         b.vcpu.private.pan = 0;
     }
+}
+
+/// EL1 copies to and from programs by STTR and LDTR while the timer interrupts it, and between two of them
+/// its other accesses go where PAN lets them and nowhere else.
+fn copies(t: &Test, b: &mut Bench) {
+    if b.el == El::El0 {
+        return;
+    }
+    let (form, size) = (t.form, t.form.size());
+    let mut low = Tables::new(form, own_tables(b.number));
+    let programs = own(b.number) + MIB / 2;
+    let kernels = programs + 2 * size;
+    for (n, rights) in [(0, USER), (1, USER), (2, 0), (3, USER | READ_ONLY)] {
+        let pa = programs + n * size;
+        low.map(LOW + n * size, pa, size, form.page, rights | NOT_GLOBAL);
+    }
+    let fill = |pa: u64, seed: u64| {
+        for n in 0..2 * size / 8 {
+            at(pa + n * 8).store(seed + n, SeqCst);
+        }
+    };
+    let holds =
+        |pa: u64, seed: u64| (0..2 * size / 8).all(|n| at(pa + n * 8).load(SeqCst) == seed + n);
+    // Each ends with an access that PAN forbids. `x0` goes through the program's memory, `x1` the kernel's.
+    let round = [add(0, 0, 16), sub(2, 2, 1), cbnz_back(2, 5), ldr(5, 6, 0)];
+    let to = [ldp_16(3, 4, 1), sttr(3, 0, 0), sttr(4, 0, 8)];
+    let from = [ldtr(3, 0, 0), ldtr(4, 0, 8), stp_16(3, 4, 1)];
+    b.vcpu.private.pan = 1;
+    apic::ticks(true);
+    for (place, body, source, target) in [(0, to, kernels, programs), (1, from, programs, kernels)]
+    {
+        let mut program = [0; 7];
+        program[..3].copy_from_slice(&body);
+        program[3..].copy_from_slice(&round);
+        let pc = t.program(b, place, &program);
+        t.space(b, t.asid(b, 128 + place), low.root);
+        for seed in 0..rounds(400) {
+            // Now and then with other values, as this takes longer than the copy.
+            let seed = (seed / 50) << 32 | place << 16;
+            if !holds(source, seed) {
+                fill(source, seed);
+            }
+            let registers = [
+                (0, LOW),
+                (1, form.all(kernels)),
+                (2, 2 * size / 16),
+                (6, LOW),
+            ];
+            assert_eq!(b.start(pc, &registers), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + 6 * 4, "PAN holds behind the copy");
+            assert_eq!(b.vcpu.cpu.x[2], 0);
+        }
+        assert!(
+            holds(target, ((rounds(400) - 1) / 50) << 32 | place << 16),
+            "{place}"
+        );
+    }
+    apic::ticks(false);
+    // Which instruction the program stops at, with PAN off and on.
+    let tables = &mut (130..);
+    for (words, x1, off, on) in [
+        // A plain access to the program's page.
+        (
+            [ldtr(2, 0, 0), ldr(3, 0, 0), ldtr(4, 0, 0), ldr(5, 0, 0)],
+            0,
+            4,
+            1,
+        ),
+        (
+            [ldtr(2, 0, 0), str(3, 0, 0), sttr(4, 0, 0), str(5, 0, 0)],
+            0,
+            4,
+            1,
+        ),
+        (
+            [sttr(2, 0, 0), stp_16(3, 4, 0), sttr(4, 0, 0), NOP],
+            0,
+            4,
+            1,
+        ),
+        (
+            [sttr(2, 0, 0), ldp_16(3, 4, 0), sttr(4, 0, 0), NOP],
+            0,
+            4,
+            1,
+        ),
+        // One to the kernel's, in either half.
+        (
+            [ldtr(2, 0, 0), ldr(3, 1, 0), ldtr(4, 0, 0), ldr(5, 0, 0)],
+            form.all(kernels),
+            4,
+            3,
+        ),
+        (
+            [ldtr(2, 0, 0), str(3, 1, 0), ldtr(4, 0, 0), ldr(5, 0, 0)],
+            LOW + 2 * size,
+            4,
+            3,
+        ),
+        // One with EL0's rights that lacks them.
+        (
+            [ldtr(2, 0, 0), ldtr(3, 1, 0), ldtr(4, 0, 0), NOP],
+            LOW + 2 * size,
+            1,
+            1,
+        ),
+        (
+            [ldtr(2, 0, 0), ldtr(3, 1, 0), ldtr(4, 0, 0), NOP],
+            form.all(kernels),
+            1,
+            1,
+        ),
+        (
+            [sttr(2, 0, 0), sttr(3, 1, 0), sttr(4, 0, 0), NOP],
+            LOW + 3 * size,
+            1,
+            1,
+        ),
+        (
+            [ldtr(2, 0, 0), ldtr(3, 1, 0), ldtr(4, 0, 0), NOP],
+            LOW + 4 * size,
+            1,
+            1,
+        ),
+        // A stretch that MSR ends.
+        (
+            [ldtr(2, 0, 0), PAN_ON, ldtr(4, 0, 0), ldr(5, 0, 0)],
+            0,
+            3,
+            3,
+        ),
+        (
+            [ldtr(2, 0, 0), PAN_OFF, ldtr(4, 0, 0), ldr(5, 0, 0)],
+            0,
+            4,
+            4,
+        ),
+    ] {
+        for (pan, stops) in [(0, off), (1, on)] {
+            // The first LDTR or STTR in new tables is done by hand.
+            tables
+                .take(1)
+                .for_each(|n| t.space(b, t.asid(b, n), low.root));
+            for again in 0..2 {
+                b.vcpu.private.pan = pan;
+                let pc = t.program(b, 0, &[&words[..], &[svc(WRONG)]].concat());
+                let registers = [(0, LOW), (1, x1), (3, 3), (4, 4)];
+                assert_eq!(b.start(pc, &registers), Stopped::Left);
+                let stopped = (b.vcpu.cpu.pc - pc) / 4;
+                assert_eq!(stopped, stops, "{words:x?}, PAN {pan}, {again}");
+                // Whatever was open then, it is not elsewhere.
+                b.vcpu.private.pan = 1;
+                let pc = t.program(b, 1, &[ldr(2, 0, 0), svc(WRONG)]);
+                assert_eq!(b.start(pc, &[(0, LOW)]), Stopped::Left);
+                assert_eq!(b.vcpu.cpu.pc, pc);
+            }
+        }
+    }
+    b.vcpu.private.pan = 0;
 }
 
 /// Where the top byte of an address is a tag, a pointer with one leads to the same data and code, in

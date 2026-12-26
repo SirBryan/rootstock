@@ -62,6 +62,17 @@ pub(super) const fn ldr_w(t: u32, n: u32, off: u32) -> u32 {
 pub(super) const fn str(t: u32, n: u32, off: u32) -> u32 {
     0xf900_0000 | (off / 8) << 10 | n << 5 | t
 }
+/// Both go to `xN`, or come from there, and `xN` goes 16 on.
+pub(super) const fn ldp_16(t: u32, t2: u32, n: u32) -> u32 {
+    0xa8c1_0000 | t2 << 10 | n << 5 | t
+}
+pub(super) const fn stp_16(t: u32, t2: u32, n: u32) -> u32 {
+    0xa881_0000 | t2 << 10 | n << 5 | t
+}
+/// So many words back unless `xT` is 0.
+pub(super) const fn cbnz_back(t: u32, words: u32) -> u32 {
+    0xb500_0000 | (words.wrapping_neg() & 0x7_ffff) << 5 | t
+}
 /// `xT` = what was at `xN`, to which `xS` is added.
 pub(super) const fn ldadd(s: u32, t: u32, n: u32) -> u32 {
     0xf820_0000 | s << 16 | n << 5 | t

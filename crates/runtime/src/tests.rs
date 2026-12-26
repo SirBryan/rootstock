@@ -176,9 +176,10 @@ const MOV_EAX: u8 = 0xb8;
 const MOV_RAX: [u8; 2] = [0x48, 0xb8];
 /// What raises a floating-point exception.
 const RAISE: u8 = 6;
-/// What allows the next load, until the CPU is entered again; and a load that asks for it.
+/// What allows a load that asks for it, and what forbids it again.
 const OPEN: u8 = 7;
 const LOAD_OPENED: u8 = 8;
+const SHUT: u8 = 9;
 const ZF: u64 = 1 << 6;
 
 /// Makes units of at most this many instructions.
@@ -243,6 +244,19 @@ impl Translate for Translator {
         while open && ((at - entry) as usize) < self.limit {
             let word = words[at as usize];
             let (op, operand, register) = (word >> 24, word >> 5 & 0xffff, word & 31);
+            let row = |code: &[u8], commit| Row {
+                host: code.len() as u32,
+                word: at,
+                len: 1,
+                flags: FlagsAt::Saved,
+                map: MapId::PLAN,
+                commit,
+            };
+            let opens = op == LOAD && operand == 1;
+            if opens {
+                out.side.push(row(&out.code, u16::MAX));
+                out.code.push(OPEN);
+            }
             let host = out.code.len() as u32;
             // At the first byte, where the stubs' calls are, everything can be started again.
             let (mut commit, mut len) = (1, 1);
@@ -261,9 +275,10 @@ impl Translate for Translator {
                     commit = 3;
                 }
                 LOAD if operand == 1 => {
-                    out.code.extend([OPEN, LOAD_OPENED, 0, self.home(0)]);
-                    commit = out.code.len() as u16 - host as u16;
-                    out.code.extend([MOVE, self.home(register), 0]);
+                    let register = self.home(register);
+                    out.code
+                        .extend([LOAD_OPENED, 0, self.home(0), MOVE, register, 0]);
+                    commit = 3;
                 }
                 LOAD => {
                     // As if its first byte were a store, so that an interrupt waits while it loads.
@@ -324,23 +339,15 @@ impl Translate for Translator {
                     open = false;
                 }
             }
-            let row = Row {
+            out.side.push(Row {
                 host,
-                word: at,
                 len,
-                flags: FlagsAt::Saved,
-                map: MapId::PLAN,
-                commit,
-            };
-            out.side.push(row);
-            if op == ADD {
-                // A row of its own for what comes after the addition, which must not be done again.
-                out.side.push(Row {
-                    host: out.code.len() as u32,
-                    commit: 0,
-                    ..row
-                });
-                out.code.push(NOP);
+                ..row(&out.code, commit)
+            });
+            if op == ADD || opens {
+                // A row of its own for what comes after the instruction, which must not be done again.
+                out.side.push(row(&out.code, 0));
+                out.code.push(if opens { SHUT } else { NOP });
             }
             at += u32::from(len);
         }
@@ -438,7 +445,6 @@ impl Machine<'_> {
         }
         // As if this stay had called something.
         *returns -= 16;
-        let mut open = false;
         loop {
             if self.steps == self.interrupt_at {
                 self.interrupt_at = u64::MAX;
@@ -448,11 +454,17 @@ impl Machine<'_> {
             let [op, a, b] = bytes(frame.rip);
             let gpr = &mut frame.gpr;
             let (a, b) = (usize::from(a), usize::from(b));
+            let open = frame.eflags & Frame::OPEN != 0;
+            assert!(!open || [LOAD_OPENED, MOVE, SHUT].contains(&op), "{op}");
             match op {
                 NOP => frame.rip += 1,
                 RAISE => return Left::Float,
                 OPEN => {
-                    open = true;
+                    frame.eflags |= Frame::OPEN;
+                    frame.rip += 1;
+                }
+                SHUT => {
+                    frame.eflags &= !Frame::OPEN;
                     frame.rip += 1;
                 }
                 LOAD_OPENED if !open => {

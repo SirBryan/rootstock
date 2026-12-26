@@ -400,8 +400,8 @@ impl<'a> Runtime<'a> {
                     };
                     match answer {
                         AfterFault::Next(Next::Resume) => {
-                            // From its start, as LDTR first opens the pages of programs, which no entry
-                            // does. Behind a store there is nothing that needs it.
+                            // From its start, as the frame has not all of what the row made before the
+                            // access: the upper halves of `ymm` are lost. Behind a store nothing needs it.
                             if rip - origin.start < origin.row.commit.into() {
                                 self.frame.rip = origin.start;
                             }
@@ -517,6 +517,8 @@ impl<'a> Runtime<'a> {
                         None => return raise(vcpu, host, Exception::Undefined(word)),
                     }
                 }
+                // PAN means nothing while the MMU is off, and does once it is on.
+                self.frame.eflags &= !Frame::OPEN;
                 if (ctx(vcpu), host.space(vcpu)) != before {
                     // The rest of the unit is for what was there before.
                     return Some(Way::To(origin.pc.wrapping_add(4), None));

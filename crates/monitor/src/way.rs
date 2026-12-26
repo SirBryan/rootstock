@@ -94,14 +94,15 @@ const TO_OPEN: usize = GS_WAY + offset_of!(Way, to_open);
 const SAVED: usize = size_of::<Cpu>() - 32;
 const _: () = assert!(offset_of!(Cpu, scratch) + size_of::<[u64; 8]>() <= SAVED);
 
-/// EFLAGS: those that code may have at a stub or a fault, and that go back in.
+/// EFLAGS: those that code may have at a stub or a fault, and that go back in. [`ACCESS`] does so too at
+/// EL1 (docs/interfaces.md, section 8).
 const FLAGS: u64 = 1 << 0 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 11;
 const ALWAYS: u64 = 1 << 1;
 const TRAP: u64 = Frame::TRAP;
 const INTERRUPTS: u64 = 1 << 9;
 const DIRECTION: u64 = 1 << 10;
 const NESTED: u64 = 1 << 14;
-const ACCESS: u64 = 1 << 18;
+const ACCESS: u64 = Frame::OPEN;
 
 impl Way {
     /// This vCPU's, once it is on its own memory.
@@ -253,9 +254,8 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
     frame.gpr[usize::from(STATE)] = vcpus::vcpu(me.number, el) as u64 + BIAS as u64;
     let (cs, ss, access) = match el {
         El::El0 => (USER_CODE, USER_DATA, 0),
-        // AC is never what an EFLAGS from before says (docs/interfaces.md, section 8).
         El::El1 if open => (KERNEL_CODE, KERNEL_DATA, ACCESS),
-        El::El1 => (KERNEL_CODE, KERNEL_DATA, 0),
+        El::El1 => (KERNEL_CODE, KERNEL_DATA, frame.eflags & ACCESS),
     };
     // Ring 3 can go nowhere that matters, but ring 0 could.
     assert!(
@@ -298,7 +298,11 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
         };
         Left::Stub(stub)
     });
-    frame.eflags = frame.eflags & FLAGS | ALWAYS;
+    let kept = match el {
+        El::El0 => FLAGS,
+        El::El1 => FLAGS | ACCESS,
+    };
+    frame.eflags = frame.eflags & kept | ALWAYS;
     left
 }
 

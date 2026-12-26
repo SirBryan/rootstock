@@ -85,7 +85,10 @@ impl Bench {
     }
 
     fn enter(&mut self, frame: &mut Frame) -> Left {
-        self.enter_with(frame, true)
+        let left = self.enter_with(frame, true);
+        // Only [`access`] is about it.
+        frame.eflags &= !Frame::OPEN;
+        left
     }
 
     fn enter_with(&mut self, frame: &mut Frame, open: bool) -> Left {
@@ -459,7 +462,7 @@ fn interruptions_everywhere(b: &mut Bench) {
     );
 }
 
-/// AC is as the caller says at every entry into EL1, and nothing else counts.
+/// AC is set at an entry into EL1 if the caller says so or the frame has it, and the frame tells it afterwards.
 fn access(b: &mut Bench) {
     let ram = b.ram();
     for (bytes, write) in [(LOAD, false), (STORE, true)] {
@@ -467,13 +470,13 @@ fn access(b: &mut Bench) {
         frame.gpr[7] = ram;
         let start = frame.rip;
         for round in 0..6 {
-            // What a frame says of AC counts for nothing.
-            frame.eflags |= (round / 2 % 2) << 18;
+            let (open, had) = (round % 2 == 0, round / 2 % 2 == 1);
+            frame.eflags &= !Frame::OPEN;
+            frame.eflags |= if had { Frame::OPEN } else { 0 };
             frame.rip = start;
-            let open = round % 2 == 0;
             let left = b.enter_with(&mut frame, open);
-            assert_eq!(frame.eflags >> 18, 0);
-            if open {
+            assert_eq!(frame.eflags & Frame::OPEN != 0, open || had);
+            if open || had {
                 assert_eq!(left, Left::Stub(Stub::At));
             } else {
                 assert_eq!(left, fault(ram, write));

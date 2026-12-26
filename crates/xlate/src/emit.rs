@@ -20,7 +20,7 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, 
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::maps::{Maps, PLAN, Set, choose, members};
-use crate::region::{Region, Step, find};
+use crate::region::{Region, Step, find, is_users};
 use crate::soft;
 use crate::vector::Zeros;
 
@@ -145,6 +145,8 @@ struct Cold {
     /// Where the registers and the flags are by then.
     map: u16,
     flags: Flags,
+    /// Whether the pages of programs are open by then.
+    open: bool,
 }
 
 /// A way out of the unit.
@@ -182,6 +184,8 @@ pub(crate) struct Emitter<'a> {
     /// The number of the map that says where the registers are.
     now: u16,
     flags: Flags,
+    /// Whether the pages of programs are open to EL1, whatever PAN says.
+    open: bool,
     /// What is known of the vector registers.
     pub(crate) zeros: Zeros,
     /// What the instruction overwrote of the flags before it set its own.
@@ -229,6 +233,7 @@ impl<'a> Emitter<'a> {
             maps,
             now: PLAN,
             flags: Flags::SAVED,
+            open: false,
             zeros: Zeros::default(),
             lost: None,
             wants_saved: false,
@@ -265,17 +270,23 @@ impl<'a> Emitter<'a> {
                     self.doors.push((entry, self.asm.position()));
                     self.count(step.word, [RDX, RCX]);
                     self.rearrange(self.maps.of[entry], step.word, NEVER);
+                    self.open = false;
+                    self.open_users(step.open, step.word, NEVER);
                 }
                 self.now = self.maps.of[self.at];
             }
+            // Where nothing falls through to it, only jumps lead here.
+            self.open = step.open;
             self.instruction(&step, &emit);
             let last = self.steps[self.at + usize::from(self.fused) - 1];
             self.at += usize::from(self.fused);
             comes = last.after.next && self.fall_through(&last);
         }
-        if self.maps.of[entry] != PLAN && self.doors.iter().all(|&(step, _)| step != entry) {
+        let is_door = self.is_door(entry);
+        if !is_door && self.doors.iter().all(|&(step, _)| step != entry) {
             self.now = PLAN;
             self.flags = Flags::SAVED;
+            self.open = false;
             self.doors.push((entry, self.asm.position()));
             self.count(self.steps[entry].word, [RDX, RCX]);
             self.go_on_in(entry, self.steps[entry].word);
@@ -291,6 +302,7 @@ impl<'a> Emitter<'a> {
             // `last` is done, so these rows start nothing again.
             self.save(last.word, 0);
             self.rearrange(PLAN, last.word, 0);
+            self.open_users(false, last.word, 0);
             self.push_row(self.asm.position(), last.word, FlagsAt::Saved, 0);
             self.exit(next.into());
             return false;
@@ -303,12 +315,48 @@ impl<'a> Emitter<'a> {
             self.doors.push((self.at, self.asm.position()));
         }
         self.rearrange(self.maps.of[self.at], next, NEVER);
+        self.open_users(follows.open, next, NEVER);
         true
+    }
+
+    /// Whether other units may enter where the code of this step is: it is as every entry expects it.
+    fn is_door(&self, step: usize) -> bool {
+        self.maps.of[step] == PLAN && !self.steps[step].open
+    }
+
+    /// Opens the pages of programs to EL1, or has them as PAN says, in a row of its own. `word` and `commit`
+    /// are as for [`Emitter::save`]. Leaves EFLAGS' other flags alone.
+    ///
+    /// A vCPU that goes on in the unit after a fault or a stub finds them as they were.
+    fn open_users(&mut self, open: bool, word: u32, commit: u16) {
+        if open == self.open {
+            return;
+        }
+        let start = self.asm.position();
+        if open {
+            self.asm.user_access(true);
+        } else {
+            let pan = offset_of!(Vcpu, private) + offset_of!(state::Private, pan);
+            self.asm.mov(Width::B64, RCX, Mem::state(pan));
+            let may = self.asm.skip_if_rcx_zero();
+            self.asm.user_access(false);
+            self.asm.land(may);
+        }
+        self.open = open;
+        self.push_row(start, word, self.flags.at(), commit);
+    }
+
+    /// Whether the pages of programs are open, so that PAN is to be seen to by whoever accesses memory.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
     }
 
     fn instruction(&mut self, step: &Step, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
         self.places[self.at] = Some(self.asm.position());
         self.count(step.word, [RAX, RCX]);
+        if is_users(&step.inst) && self.ctx.has(Ctx::EL1) {
+            self.open_users(true, step.word, NEVER);
+        }
         let kept = step.live & !step.defs.nzcv;
         // Whoever comes next expects the flags to be saved, and the registers where it has them.
         match step.inst.flow() {
@@ -393,11 +441,13 @@ impl<'a> Emitter<'a> {
             self.save(branch.word, 1);
         }
         self.rearrange(to.map_or(PLAN, |to| self.maps.of[to]), branch.word, NEVER);
+        self.open_users(to.is_some_and(|to| self.steps[to].open), branch.word, NEVER);
     }
 
     /// Goes to the code of a step, from another map.
     fn go_on_in(&mut self, step: usize, word: u32) {
         self.rearrange(self.maps.of[step], word, NEVER);
+        self.open_users(self.steps[step].open, word, NEVER);
         self.push_row(self.asm.position(), word, self.flags.at(), NEVER);
         let jump = self.asm.jump();
         self.jumps.push((jump, step));
@@ -567,13 +617,14 @@ impl<'a> Emitter<'a> {
         for cold in core::mem::take(&mut self.cold) {
             let start = self.asm.position();
             let (word, commit) = (cold.word, if cold.changed { 0 } else { NEVER });
-            (self.now, self.flags) = (cold.map, cold.flags);
+            (self.now, self.flags, self.open) = (cold.map, cold.flags, cold.open);
             // An address to go to is in `rax` or in no scratch register.
             self.count(word, [RDX, RCX]);
             match cold.to {
                 Away::Word(to) => {
                     self.save(word, 1);
                     self.rearrange(PLAN, word, commit);
+                    self.open_users(false, word, commit);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.exit(to);
                 }
@@ -625,7 +676,7 @@ impl<'a> Emitter<'a> {
         let mut doors = self.doors.iter().peekable();
         for (at, step) in self.steps.iter().enumerate() {
             let door = doors.next_if(|&&(to, _)| to == at).map(|&(_, host)| host);
-            let place = self.places[at].filter(|_| step.leader && self.maps.of[at] == PLAN);
+            let place = self.places[at].filter(|_| step.leader && self.is_door(at));
             if let Some(host) = door.or(place) {
                 out.entries.push(EntryPoint {
                     word: step.word,
@@ -971,7 +1022,7 @@ impl<'a> Emitter<'a> {
             Test::Never => {}
             Test::Always => {
                 let inside = find(self.steps, word).is_some_and(|step| self.steps[step].leader);
-                if !inside && self.now == PLAN && self.flags.are_saved() {
+                if !inside && self.now == PLAN && self.flags.are_saved() && !self.open {
                     return self.exit(word);
                 }
                 let jump = self.asm.jump();
@@ -1002,6 +1053,7 @@ impl<'a> Emitter<'a> {
         match find(self.steps, word).filter(|&step| self.steps[step].leader) {
             Some(step)
                 if self.maps.of[step] == self.now
+                    && self.steps[step].open == self.open
                     && (self.steps[step].needs == 0 || self.flags.are_saved()) =>
             {
                 self.jumps.push((jump, step));
@@ -1021,6 +1073,7 @@ impl<'a> Emitter<'a> {
             changed,
             map: self.now,
             flags: self.flags,
+            open: self.open,
         });
     }
 
@@ -1191,6 +1244,8 @@ impl<'a> Emitter<'a> {
     fn finish_switch(&mut self, switch: &Switch) {
         let other = self.asm.position();
         self.asm.aim(switch.other, other);
+        // It is no instruction that leaves them open.
+        self.open = false;
         (self.now, self.flags) = (switch.map, Flags::SAVED);
         self.rearrange(PLAN, switch.word, NEVER);
         self.push_row(self.asm.position(), switch.word, FlagsAt::Saved, NEVER);
@@ -1201,11 +1256,11 @@ impl<'a> Emitter<'a> {
         let mut places = Vec::new();
         for &at in targets {
             let (at, word) = (at as usize, self.steps[at as usize].word);
-            let place = if self.maps.of[at] == switch.map {
+            let place = if self.maps.of[at] == switch.map && !self.steps[at].open {
                 self.places[at].unwrap_or(other)
             } else {
                 let place = self.asm.position();
-                (self.now, self.flags) = (switch.map, Flags::SAVED);
+                (self.now, self.flags, self.open) = (switch.map, Flags::SAVED, false);
                 self.go_on_in(at, switch.word);
                 place
             };

@@ -8,7 +8,6 @@ use core::mem::offset_of;
 
 use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
 use state::{Private, Vcpu};
-use unit::Ctx;
 
 use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
@@ -37,38 +36,13 @@ impl Emitter<'_> {
             Inst::Load {
                 size,
                 fill,
-                user: true,
-                rt,
-                addr,
-                ..
-            } if self.ctx.has(Ctx::EL1) => {
-                let w = width(size)?;
-                let at = self.open(addr);
-                self.filled(w, fill, RAX, at);
-                self.close();
-                self.write(rt, RAX);
-            }
-            Inst::Store {
-                size,
-                user: true,
-                rt,
-                addr,
-                ..
-            } if self.ctx.has(Ctx::EL1) => {
-                let w = width(size)?;
-                let at = self.open(addr);
-                self.store(w, at, rt);
-                self.close();
-            }
-            Inst::Load {
-                size,
-                fill,
+                user,
                 rt,
                 addr,
                 ..
             } => {
                 let w = width(size)?;
-                let place = self.place(addr);
+                let place = self.allowed(user, addr);
                 self.load(w, fill, rt, place.at);
                 self.write_back(place);
             }
@@ -92,12 +66,12 @@ impl Emitter<'_> {
             Inst::Store {
                 size,
                 order,
+                user,
                 rt,
                 addr,
-                ..
             } => {
                 let w = width(size)?;
-                let place = self.place(addr);
+                let place = self.allowed(user, addr);
                 if order == Order::No {
                     self.store(w, place.at, rt);
                 } else {
@@ -116,7 +90,7 @@ impl Emitter<'_> {
                 off,
                 ..
             } => {
-                let place = self.place(Addr::Imm { rn, wb, off });
+                let place = self.allowed(false, Addr::Imm { rn, wb, off });
                 match size {
                     Size::S => self.load_words(fill, rt, rt2, place.at),
                     Size::D => {
@@ -136,7 +110,7 @@ impl Emitter<'_> {
                 off,
                 ..
             } => {
-                let place = self.place(Addr::Imm { rn, wb, off });
+                let place = self.allowed(false, Addr::Imm { rn, wb, off });
                 match size {
                     Size::S => self.store_words(rt, rt2, place.at),
                     Size::D => self.store_pair(is_stack(rn), rt, rt2, place.at),
@@ -209,30 +183,32 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------------ accesses
 
-    /// LDTR and STTR at EL1 have EL0's rights. While `Private::low_end` is the end of the low half, a page
-    /// there that is in the CPU's tables is one that programs may reach, by docs/interfaces.md, section 8,
-    /// and a write is allowed to both or none. So the CPU checks all, once PAN does not stand in the way.
-    /// Whatever lies from `low_end` on is done by hand. [`Emitter::close`] ends it.
-    fn open(&mut self, addr: Addr) -> Mem {
+    /// The place, if the access may be done here; otherwise it is done by hand. Uses `rax` as well, and
+    /// overwrites EFLAGS, in the only two cases where that is a question:
+    ///
+    /// - LDTR and STTR at EL1 have EL0's rights. While `Private::low_end` is the end of the low half, a page
+    ///   there that is in the CPU's tables is one that programs may reach, by docs/interfaces.md, section 8,
+    ///   and a write is allowed to both or none. So the CPU checks all, now that PAN does not stand in the
+    ///   way, and only what lies from `low_end` on is not for it.
+    /// - Any other access of EL1 while the pages of programs are open for one of those: PAN does stand in its
+    ///   way, unless it goes to the high half.
+    fn allowed(&mut self, user: bool, addr: Addr) -> Place {
         let place = self.place(addr);
-        self.asm.lea(Width::B64, RDX, place.at);
-        // Every entry closes the pages again, so after a fault the runtime starts from here. Nothing may
-        // be lost until then, not even flags that nobody reads.
+        // The code for the other way of an instruction is reached behind the test.
+        if !self.is_open() || self.is_again() {
+            return place;
+        }
         self.have_saved();
-        let end = offset_of!(Vcpu, private) + offset_of!(Private, low_end);
-        self.asm.alu(Width::B64, Alu::Cmp, RDX, Mem::state(end));
-        self.by_hand_if(Cc::Ae);
-        self.asm.user_access(true);
-        Mem::at(RDX, 0)
-    }
-
-    /// Puts EFLAGS.AC back as PAN has it.
-    fn close(&mut self) {
-        let pan = offset_of!(Vcpu, private) + offset_of!(Private, pan);
-        self.asm.mov(Width::B64, RCX, Mem::state(pan));
-        let may = self.asm.skip_if_rcx_zero();
-        self.asm.user_access(false);
-        self.asm.land(may);
+        self.asm.lea(Width::B64, RAX, place.at);
+        if user {
+            let end = offset_of!(Vcpu, private) + offset_of!(Private, low_end);
+            self.asm.alu(Width::B64, Alu::Cmp, RAX, Mem::state(end));
+            self.by_hand_if(Cc::Ae);
+        } else {
+            self.asm.test(Width::B64, RAX, RAX);
+            self.by_hand_if(Cc::Ns);
+        }
+        place
     }
 
     fn load(&mut self, w: Width, fill: Fill, rt: Reg, at: Mem) {
