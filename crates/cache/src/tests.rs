@@ -548,6 +548,83 @@ fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
 }
 
 #[test]
+fn the_pages_that_came_first_make_room() {
+    let b = bench();
+    b.cache.quiet(0);
+    let kernel = Key {
+        ctx: EL1,
+        ..key(99, B, 5)
+    };
+    b.place(kernel, &piece(0, 0)).unwrap();
+    let since = b.cache.now();
+    // The last unit is of the oldest page, which gets no younger by it.
+    let units = CODE as u64 / 64;
+    let page = |frame| key(frame, A, frame as u32 % 2);
+    for frame in 0..units - 1 {
+        b.place(page(frame), &piece(0, 0)).unwrap();
+        b.cache.set_digest(&page(frame), [frame as u8; 32]);
+    }
+    b.place(page(0), &piece(2, 0)).unwrap();
+    assert_eq!(
+        b.place(page(units), &piece(0, 0)),
+        Err(PlaceError::Full),
+        "there is room"
+    );
+
+    let moment = b.cache.make_room(EL0);
+    let share = units / u64::from(ROOM);
+    let gone = |frame| b.cache.find(&page(frame), 0).is_none();
+    let expected = |frame| frame < share - 1;
+    assert!((0..units - 1).all(|frame| gone(frame) == expected(frame)));
+    assert!(b.cache.find(&kernel, 0).is_some());
+
+    assert!(!b.cache.passed(moment));
+    assert_eq!(b.cache.make_room(EL0), moment, "what waits is room enough");
+    assert!(!gone(share));
+    b.cache.quiet(0);
+    assert!(b.cache.passed(moment));
+    for frame in units..units + share {
+        // Nothing the units are made from has changed, so what was copied before is still good.
+        let placed = b
+            .cache
+            .place(page(frame), since, &WORDS, &piece(0, 0), &b.at);
+        assert!(placed.is_ok(), "{frame}: {placed:?}");
+    }
+
+    b.cache.make_room(EL1);
+    assert!(b.cache.find(&kernel, 0).is_none());
+    assert!(!gone(share), "EL0's stay when EL1 needs room");
+
+    let digest = |frame: u64| b.cache.digest(&page(frame));
+    assert!((0..units - 1).all(|frame| digest(frame) == Some([frame as u8; 32])));
+    b.cache.drop_frame(1);
+    assert_eq!((digest(0), digest(1)), (Some([0; 32]), None));
+    assert_eq!(digest(2), Some([2; 32]));
+    b.cache.drop_changed(|_, _, _| true);
+    assert_eq!((digest(0), digest(2)), (None, None));
+}
+
+#[test]
+fn making_room_again_and_again_drops_everything() {
+    let b = bench();
+    for frame in 0..CODE as u64 / 64 {
+        b.place(key(frame, A, 5), &piece(0, 0)).unwrap();
+    }
+    for _ in 0..ROOM {
+        b.cache.quiet(0);
+        b.cache.make_room(EL0);
+        b.cache.quiet(0);
+        // Whoever places a unit frees what was dropped before.
+        while b.cache.inner.lock().unfreed[0] > 0 {
+            assert!(b.cache.reclaim(&mut b.cache.inner.lock()));
+        }
+    }
+    let mut whole = piece(0, 0);
+    whole.code.resize(CODE - 64, 0x90);
+    b.place(key(99, A, 5), &whole).unwrap();
+}
+
+#[test]
 fn a_page_has_a_digest_as_long_as_it_has_units() {
     let b = bench();
     let key = key(1, A, 5);

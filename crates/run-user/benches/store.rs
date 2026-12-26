@@ -163,9 +163,7 @@ mod bench {
         let mut found = 0;
         for words in &pages {
             let digest = timed(&mut digests, || kept.digest(words));
-            found += timed(&mut reading, || {
-                kept.units(&digest, Ctx(0), words).collect::<Vec<_>>().len()
-            });
+            found += timed(&mut reading, || kept.units(&digest, Ctx(0), words).len());
         }
         std::fs::remove_file(&path)?;
         print("the page's digest", digests);

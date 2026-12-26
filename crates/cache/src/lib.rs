@@ -6,7 +6,7 @@
 //! 1. [`Cache::look_up`]: where translated code would go by itself, the vCPU can go as it is. If that
 //!    finds nothing, [`Cache::now`], then walk the ARM page tables and copy the page, then
 //!    [`Cache::find`]; if there is nothing, translate and [`Cache::place`]. If a drop overtook the
-//!    copy, start again.
+//!    copy, start again. If there is no room, [`Cache::make_room`], and wait until it has passed.
 //! 2. [`Cache::enter`] or [`Cache::link`], so that translated code gets there by itself next time.
 //! 3. When asked, leave translated code, empty the return stacks and call [`Cache::quiet`]. From
 //!    then on it uses nothing it had from the cache before: no address, [`Found`], [`ExitId`] or
@@ -184,11 +184,19 @@ struct Inner {
     /// The keys of `pages`: (address, space, frame, context), and with the space first.
     by_va: BTreeSet<(u64, SpaceId, u64, Ctx)>,
     by_space: BTreeSet<(SpaceId, u64, u64, Ctx)>,
+    /// For EL0 and EL1, the keys of `pages` in the order they came.
+    by_age: [BTreeMap<u64, Key>; 2],
+    /// How many pages there have been.
+    pages_met: u64,
+    /// The digests of pages that `make_room` dropped, until their frames change.
+    made_room: BTreeMap<Key, Digest>,
     /// The slot of the unit that last had each [`GRAIN`] of the code areas. It may be gone.
     by_host: [Chunks<u32>; 2],
     lookup: BTreeMap<(SpaceId, Ctx), u32>,
     /// In the order of their moments.
     retired: VecDeque<(Moment, Retired)>,
+    /// The bytes its units take in the code areas of EL0 and EL1.
+    unfreed: [u32; 2],
     recent: Recent,
 }
 
@@ -200,6 +208,8 @@ struct Page {
     /// Every entry of its live units, sorted by word. There is at least one.
     starts: Vec<Start>,
     digest: Option<Digest>,
+    /// Its place in `by_age`.
+    age: u64,
 }
 
 /// Where a live unit can be entered.
@@ -294,6 +304,13 @@ impl Source {
     }
 }
 
+/// The share of the code area that is made free at once. Each time every vCPU is asked to let go, so it
+/// is not to be often.
+const ROOM: u32 = 8;
+
+/// How many digests of dropped pages are kept, in some 5 MiB. Past that all are forgotten.
+const REMEMBERED: usize = 1 << 16;
+
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
 
@@ -321,9 +338,13 @@ impl Cache {
                 pages: BTreeMap::new(),
                 by_va: BTreeSet::new(),
                 by_space: BTreeSet::new(),
+                by_age: [BTreeMap::new(), BTreeMap::new()],
+                pages_met: 0,
+                made_room: BTreeMap::new(),
                 by_host: [Chunks::new(), Chunks::new()],
                 lookup: BTreeMap::new(),
                 retired: VecDeque::new(),
+                unfreed: [0; 2],
                 recent: Recent::new(),
             }),
         }
@@ -381,10 +402,13 @@ impl Cache {
         placed.ok_or(PlaceError::OutOfReach)
     }
 
-    /// What [`Cache::set_digest`] was given for a page, as long as the page has units.
+    /// What [`Cache::set_digest`] was given for a page, as long as the page has units, and mostly also
+    /// once they had to make room: until its frame changes.
     #[must_use]
     pub fn digest(&self, key: &Key) -> Option<Digest> {
-        self.inner.lock().pages.get(key)?.digest
+        let inner = self.inner.lock();
+        let digest = inner.pages.get(key).and_then(|page| page.digest);
+        digest.or_else(|| inner.made_room.get(key).copied())
     }
 
     /// Notes the digest of a page's words, if the page has units. Someone may have changed the words
@@ -438,12 +462,7 @@ impl Cache {
 
     /// The bytes of a frame changed (`ic ivau`): drops what was made from it.
     pub fn drop_frame(&self, frame: u64) -> Moment {
-        let first = Key {
-            frame,
-            va_page: 0,
-            ctx: Ctx(0),
-            space: SpaceId(0),
-        };
+        let first = first_of(frame);
         let last = Key {
             frame,
             va_page: u64::MAX,
@@ -464,6 +483,7 @@ impl Cache {
         let mut inner = self.inner.lock();
         // First, so that a unit placed from here on is made of a copy taken from here on.
         inner.recent.note(self.moments.next(), Dropped::Everything);
+        inner.made_room.clear();
         let mut from = 0;
         loop {
             self.reclaim(&mut inner);
@@ -511,6 +531,28 @@ impl Cache {
         })
     }
 
+    /// Drops the pages that came first, so that there is room for units of `ctx` once every vCPU has been
+    /// quiet since the moment returned. What still waits for that counts as room.
+    pub fn make_room(&self, ctx: Ctx) -> Moment {
+        let level = level(ctx);
+        let mut inner = self.inner.lock();
+        let enough = inner.code[level].area.len() / ROOM;
+        while inner.unfreed[level] < enough.max(1)
+            && let Some((_, &key)) = inner.by_age[level].first_key_value()
+        {
+            if let Some(digest) = inner.pages.get(&key).and_then(|page| page.digest) {
+                if inner.made_room.len() >= REMEMBERED {
+                    inner.made_room.clear();
+                }
+                inner.made_room.insert(key, digest);
+            }
+            self.cut(&mut inner, key, None);
+            inner = inner.give_way();
+        }
+        let last = inner.retired.back();
+        last.map_or(Moment::PAST, |&(moment, _)| moment)
+    }
+
     /// The end of a space: drops its own units and its lookup tables.
     pub fn drop_space(&self, space: SpaceId) -> Moment {
         let first = (space, 0, 0, Ctx(0));
@@ -553,6 +595,10 @@ impl Cache {
         let mut inner = self.inner.lock();
         let tables = match *dropped {
             Dropped::Space(space) => inner.take_tables((space, Ctx(0))..=(space, Ctx(u32::MAX))),
+            Dropped::Frame(frame) => {
+                inner.forget(frame);
+                Vec::new()
+            }
             _ => Vec::new(),
         };
         let moment = self.moments.next();
@@ -759,8 +805,12 @@ impl Inner {
             maps,
             source,
         });
-        let starts = &mut self.pages.entry(key).or_default().starts;
+        let page = self.pages.entry(key).or_default();
+        let starts = &mut page.starts;
         if starts.is_empty() {
+            page.age = self.pages_met;
+            self.pages_met += 1;
+            self.by_age[level].insert(page.age, key);
             self.by_va.insert(by_va(&key));
             self.by_space.insert(by_space(&key));
         }
@@ -878,6 +928,15 @@ impl Inner {
         tables.into_iter().map(take).collect()
     }
 
+    /// Forgets the digests that a frame's pages left behind: a few, one for each place it is mapped at.
+    fn forget(&mut self, frame: u64) {
+        while let Some((&key, _)) = self.made_room.range(first_of(frame)..).next()
+            && key.frame == frame
+        {
+            self.made_room.remove(&key);
+        }
+    }
+
     fn enter(&mut self, table: Table, to: Found) -> bool {
         let Some(key) = self.live(to.unit).map(|unit| unit.key) else {
             return false;
@@ -903,7 +962,8 @@ impl Inner {
     /// Makes the units of a key, or one of them, impossible to reach: the links to them, then their
     /// table entries, then themselves. Their memory stays as it is. Returns their slots.
     fn cut(&mut self, key: &Key, only: Option<u32>) -> Vec<u32> {
-        let Some(Page { starts, .. }) = self.pages.get_mut(key) else {
+        let level = level(key.ctx);
+        let Some(Page { starts, age, .. }) = self.pages.get_mut(key) else {
             return Vec::new();
         };
         let cut: Vec<Start> = match only {
@@ -913,6 +973,7 @@ impl Inner {
                 .collect(),
         };
         if starts.is_empty() {
+            self.by_age[level].remove(age);
             self.pages.remove(key);
             self.by_va.remove(&by_va(key));
             self.by_space.remove(&by_space(key));
@@ -921,13 +982,14 @@ impl Inner {
         slots.sort_unstable();
         slots.dedup();
 
-        let level = level(key.ctx);
         for &slot in &slots {
             let unit = self.unit(slot);
             assert!(unit.live, "a unit was dropped twice");
             unit.live = false;
+            let len = unit.len;
             let mut linked = core::mem::replace(&mut unit.linked_here, NONE);
             let mut own = unit.exits;
+            self.unfreed[level] += len.next_multiple_of(GRAIN);
             while linked != NONE {
                 let record = &mut self.exits[linked];
                 record.to = NONE;
@@ -986,6 +1048,7 @@ impl Inner {
             };
             let level = level(unit.key.ctx);
             self.code[level].extents.give(unit.at, unit.len);
+            self.unfreed[level] -= unit.len.next_multiple_of(GRAIN);
             let mut exit = unit.exits;
             while exit != NONE {
                 let next = core::mem::replace(&mut self.exits[exit].next, self.free_exits);
@@ -1050,6 +1113,16 @@ impl Ready {
             maps: unit.maps.as_slice().into(),
             source: Source::new(unit, words),
         })
+    }
+}
+
+/// The first key there can be of a frame.
+fn first_of(frame: u64) -> Key {
+    Key {
+        frame,
+        va_page: 0,
+        ctx: Ctx(0),
+        space: SpaceId(0),
     }
 }
 

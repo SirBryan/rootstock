@@ -11,7 +11,6 @@ mod registers;
 mod tests;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 
 use cache::store::{Digest, Kept};
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
@@ -62,17 +61,10 @@ pub struct Runtime<'a> {
     float_traps: u64,
 }
 
-/// How often a unit or a table finds the cache full, though it was just emptied, before there is no room.
-/// Once would do for a single vCPU; others may fill it again first.
-const EMPTIED: u32 = 16;
-
-/// What the translation file has for a page.
-struct Recalled {
-    /// The page's.
-    digest: Digest,
-    /// Every unit of it is placed.
-    whole: bool,
-}
+/// How often a unit or a table finds the cache full, though room was just made, before there is none for
+/// it. For a unit an eighth of the cache goes each time, so by then everything has gone several times.
+/// Fewer would do for a single vCPU; others may fill the room first.
+const TRIES: u32 = 32;
 
 /// Where translated code left for.
 enum Way {
@@ -169,7 +161,7 @@ impl<'a> Runtime<'a> {
             exit = None;
         }
         let ctx = ctx(vcpu);
-        let mut emptied = 0;
+        let mut tries = 0;
         let (start, table) = loop {
             // Translated code would go there without asking, so the way back from a system call or an
             // exception takes no walk and no copy either. An exit is to be linked, which needs the unit.
@@ -194,10 +186,10 @@ impl<'a> Runtime<'a> {
                 }
                 break (found.host, table);
             }
-            if emptied == EMPTIED {
+            if tries == TRIES {
                 return Way::Stop(Stopped::NoRoom);
             }
-            emptied += 1;
+            tries += 1;
             exit = None;
             let moment = self.cache.drop_tables();
             self.wait_for(moment, vcpu, host);
@@ -252,7 +244,7 @@ impl<'a> Runtime<'a> {
         translator: &mut impl Translate,
         exit: &mut Option<ExitId>,
     ) -> Result<Result<Found, Fault>, Stopped> {
-        let mut emptied = 0;
+        let mut tries = 0;
         loop {
             let since = self.cache.now();
             let page = match host.code_page(vcpu, vcpu.cpu.pc, &mut self.words) {
@@ -272,13 +264,13 @@ impl<'a> Runtime<'a> {
             if let Some(found) = self.cache.find(&key, word) {
                 return Ok(Ok(found));
             }
-            let recalled = match self.kept {
+            let digest = match self.kept {
                 Some(kept) => self.recall(kept, &key, word, since, words).map(Some),
                 None => Ok(None),
             };
-            let placed = match recalled {
-                Ok(recalled) => {
-                    if recalled.is_some()
+            let placed = match digest {
+                Ok(digest) => {
+                    if digest.is_some()
                         && let Some(found) = self.cache.find(&key, word)
                     {
                         return Ok(Ok(found));
@@ -296,11 +288,9 @@ impl<'a> Runtime<'a> {
                     let placed = self
                         .cache
                         .place(key, since, words, &self.unit, self.addresses);
-                    if let (Ok(_), Some(kept), Some(recalled)) = (placed, self.kept, recalled) {
-                        if recalled.whole {
-                            self.cache.set_digest(&key, recalled.digest);
-                        }
-                        kept.add(recalled.digest, key.ctx, word, &self.unit, words);
+                    if let (Ok(_), Some(kept), Some(digest)) = (placed, self.kept, digest) {
+                        self.cache.set_digest(&key, digest);
+                        kept.add(digest, key.ctx, word, &self.unit, words);
                     }
                     placed
                 }
@@ -314,10 +304,10 @@ impl<'a> Runtime<'a> {
                     // Another vCPU has dropped it already.
                 }
                 Err(PlaceError::Overtaken) => {}
-                Err(PlaceError::Full) if emptied < EMPTIED => {
-                    emptied += 1;
+                Err(PlaceError::Full) if tries < TRIES => {
+                    tries += 1;
                     *exit = None;
-                    let moment = self.cache.drop_mapping(None, 0..=u64::MAX);
+                    let moment = self.cache.make_room(key.ctx);
                     self.wait_for(moment, vcpu, host);
                 }
                 Err(PlaceError::Full) => return Err(Stopped::NoRoom),
@@ -327,7 +317,11 @@ impl<'a> Runtime<'a> {
     }
 
     /// Places the units the file has for a page, when the page is first met: the one for `word` first,
-    /// then as many as there is room for. A page with a digest has all of them.
+    /// then as many as there is room for. Returns the page's digest.
+    ///
+    /// The file's units of a page come all together, which pays as long as most are wanted. A page that
+    /// is back after it had to make room still has its digest, and those that are wanted are translated
+    /// one by one. Reading them all for each would cost far more, and drive others out in turn.
     fn recall(
         &self,
         kept: &Kept<'_>,
@@ -335,16 +329,13 @@ impl<'a> Runtime<'a> {
         word: u32,
         since: Moment,
         words: &[u32],
-    ) -> Result<Recalled, PlaceError> {
+    ) -> Result<Digest, PlaceError> {
         if let Some(digest) = self.cache.digest(key) {
-            return Ok(Recalled {
-                digest,
-                whole: true,
-            });
+            return Ok(digest);
         }
         let digest = kept.digest(words);
         let is_for_word = |unit: &Unit| unit.entries.iter().any(|entry| entry.word == word);
-        let mut units: Vec<Unit> = kept.units(&digest, key.ctx, words).collect();
+        let mut units = kept.units(&digest, key.ctx, words);
         units.sort_by_key(|unit| !is_for_word(unit));
         for unit in &units {
             // Units overlap, and another vCPU may be placing the same ones.
@@ -355,20 +346,12 @@ impl<'a> Runtime<'a> {
             match self.cache.place(*key, since, words, unit, self.addresses) {
                 // What the file has wrong is translated again.
                 Ok(_) | Err(PlaceError::Malformed(_) | PlaceError::OutOfReach) => {}
-                Err(PlaceError::Full) if !is_for_word(unit) => {
-                    return Ok(Recalled {
-                        digest,
-                        whole: false,
-                    });
-                }
+                Err(PlaceError::Full) if !is_for_word(unit) => break,
                 Err(error) => return Err(error),
             }
         }
         self.cache.set_digest(key, digest);
-        Ok(Recalled {
-            digest,
-            whole: true,
-        })
+        Ok(digest)
     }
 
     /// Waits until the memory of what was dropped at `moment` can be used again.

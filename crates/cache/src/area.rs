@@ -67,6 +67,10 @@ impl Area {
         }
     }
 
+    pub(crate) fn len(&self) -> u32 {
+        self.len
+    }
+
     pub(crate) fn extents(&self) -> Extents {
         Extents::new(self.len)
     }

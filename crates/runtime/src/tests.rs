@@ -4,10 +4,12 @@
 extern crate std;
 
 use alloc::vec;
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use cache::store::{File, Identity, Sink};
 use cache::{Area, Level};
@@ -911,6 +913,7 @@ fn a_load_that_nobody_can_do_by_hand_is_undefined() {
 struct Disk {
     start: Vec<u8>,
     added: Mutex<Vec<u8>>,
+    reads: AtomicU32,
 }
 
 impl File for Disk {
@@ -918,6 +921,7 @@ impl File for Disk {
         self.start.len()
     }
     fn read(&self, at: usize, to: &mut [u8]) -> bool {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         to.copy_from_slice(&self.start[at..][..to.len()]);
         true
     }
@@ -940,42 +944,67 @@ impl Sink for Disk {
     }
 }
 
-#[test]
-fn a_second_run_translates_nothing_again() {
+/// What one of several runs with one translation file did.
+struct Did {
+    /// Units translated.
+    made: u32,
+    /// Bytes the file grew by.
+    added: usize,
+    /// Reads of the file after its indexes.
+    reads: u32,
+}
+
+fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
     let identity = Identity {
         translator: 0,
         plan: 0,
         host_features: 0,
         guest_features: 0,
     };
-    // With room for all, and with so little that everything is dropped now and then.
-    for (limit, code) in [(1, 1 << 16), (3, 1 << 16), (15, 1 << 16), (1, 64 * 4)] {
-        let mut disk = Disk {
-            start: Vec::new(),
-            added: Mutex::default(),
+    let mut disk = Disk {
+        start: Vec::new(),
+        added: Mutex::default(),
+        reads: AtomicU32::new(0),
+    };
+    [(); 3].map(|()| {
+        let kept = Kept::open(&disk, identity);
+        disk.reads.store(0, Ordering::Relaxed);
+        let setup = Setup {
+            limit,
+            code,
+            device: false,
+            ..DEVICE
         };
-        let mut made = Vec::new();
-        for _ in 0..3 {
-            let kept = Kept::open(&disk, identity);
-            let (_, _, units) = run_keeping(
-                Setup {
-                    limit,
-                    code,
-                    device: false,
-                    ..DEVICE
-                },
-                Some(&kept),
-            );
-            assert!(kept.save());
-            made.push(units);
-            disk.start.append(disk.added.get_mut().unwrap());
+        let (_, _, made) = run_keeping(setup, Some(&kept));
+        assert!(kept.save());
+        let reads = disk.reads.load(Ordering::Relaxed);
+        let new = disk.added.get_mut().unwrap();
+        let added = new.len();
+        disk.start.append(new);
+        Did { made, added, reads }
+    })
+}
+
+#[test]
+fn a_second_run_translates_nothing_again() {
+    for limit in [1, 3, 15] {
+        let [first, rest @ ..] = runs_in_a_row(limit, 1 << 16);
+        assert!(first.made > 0 && first.added > 0);
+        for run in rest {
+            assert_eq!((run.made, run.added), (0, 0), "{limit} in a unit");
         }
-        assert!(made[0] > 0);
-        assert_eq!(
-            made[1..],
-            [0, 0],
-            "{limit} instructions in a unit, {code} bytes"
-        );
+    }
+}
+
+#[test]
+fn a_page_that_made_room_is_neither_read_nor_kept_again() {
+    let [_, with_room, _] = runs_in_a_row(1, 1 << 16);
+    let [first, rest @ ..] = runs_in_a_row(1, 64 * 4);
+    assert!(first.made > 0 && first.added > 0);
+    for run in rest {
+        assert!(run.made > 0, "there was room for all");
+        assert_eq!(run.added, 0);
+        assert!(run.reads <= with_room.reads, "{} reads", run.reads);
     }
 }
 

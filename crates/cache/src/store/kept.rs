@@ -35,9 +35,10 @@ pub struct Kept<'a> {
 #[derive(Default)]
 struct New {
     batch: Batch,
-    /// The words that units of this run were asked for at, by page and context, sorted. A page that is
-    /// dropped to make room is translated again, and would go to the file each time.
-    asked: BTreeMap<(Digest, Ctx), Vec<u16>>,
+    /// The words that the units the file has, or will have, can be entered at, by page and context,
+    /// sorted. A page that is dropped to make room is translated again, and would go to the file each
+    /// time.
+    had: BTreeMap<(Digest, Ctx), Vec<u16>>,
     /// A vCPU is handing a batch over.
     leaving: bool,
 }
@@ -62,11 +63,17 @@ impl<'a> Kept<'a> {
     }
 
     /// The units the file has for this page, made from these very words of it.
-    pub fn units(&self, page: &Digest, ctx: Ctx, words: &[u32]) -> impl Iterator<Item = Unit> {
-        self.store.units(self.file, page, ctx, words)
+    pub fn units(&self, page: &Digest, ctx: Ctx, words: &[u32]) -> Vec<Unit> {
+        let units: Vec<Unit> = self.store.units(self.file, page, ctx, words).collect();
+        if !units.is_empty() {
+            let mut new = self.new.lock();
+            let had = new.had.entry((*page, ctx)).or_default();
+            units.iter().for_each(|unit| note(had, unit));
+        }
+        units
     }
 
-    /// Keeps a unit that was asked for at `word` of a page, if none was before.
+    /// Keeps a unit that was asked for at `word` of a page, if there is none for it yet.
     pub fn add(&self, page: Digest, ctx: Ctx, word: u32, unit: &Unit, words: &[u32]) {
         let (Ok(word), Some(packed)) = (u16::try_from(word), pack(unit, words)) else {
             return;
@@ -76,11 +83,11 @@ impl<'a> Kept<'a> {
             if new.batch.size() >= MOST {
                 return;
             }
-            let asked = new.asked.entry((page, ctx)).or_default();
-            let Err(at) = asked.binary_search(&word) else {
+            let had = new.had.entry((page, ctx)).or_default();
+            if had.binary_search(&word).is_ok() {
                 return;
-            };
-            asked.insert(at, word);
+            }
+            note(had, unit);
             new.batch.add_packed(page, ctx, &packed);
         }
         self.hand_over(BATCH);
@@ -108,6 +115,17 @@ impl<'a> Kept<'a> {
         let bytes = batch.take(&self.identity, |bytes| self.file.digest(bytes));
         self.file.append(bytes);
         self.new.lock().leaving = false;
+    }
+}
+
+/// Adds the words that a unit can be entered at.
+fn note(had: &mut Vec<u16>, unit: &Unit) {
+    for entry in &unit.entries {
+        if let Ok(word) = u16::try_from(entry.word)
+            && let Err(at) = had.binary_search(&word)
+        {
+            had.insert(at, word);
+        }
     }
 }
 
@@ -170,14 +188,25 @@ mod tests {
         let disk = Disk::default();
         let kept = Kept::open(&disk, IDENTITY);
         kept.add(PAGE, Ctx(0), 3, &full(0), &WORDS);
-        kept.add(PAGE, Ctx(0), 9, &full(4), &WORDS);
-        kept.add(PAGE, Ctx(0), 3, &full(8), &WORDS);
-        assert_eq!(kept.units(&PAGE, Ctx(0), &WORDS).count(), 0);
+        let mut other = full(4);
+        other.entries.retain_mut(|entry| {
+            entry.word += 1;
+            entry.word == 10
+        });
+        kept.add(PAGE, Ctx(0), 10, &other, &WORDS);
+        for word in [3, 9, 10] {
+            kept.add(PAGE, Ctx(0), word, &full(8), &WORDS);
+        }
+        assert_eq!(kept.units(&PAGE, Ctx(0), &WORDS), []);
         assert!(kept.save() && kept.save());
         let disk = disk.restarted();
         let kept = Kept::open(&disk, IDENTITY);
-        let units: Vec<Unit> = kept.units(&PAGE, Ctx(0), &WORDS).collect();
-        assert_eq!(units, [full(0), full(4)], "one for each word asked for");
+        let units = kept.units(&PAGE, Ctx(0), &WORDS);
+        assert_eq!(units, [full(0), other], "one for each word asked for");
+        for word in [3, 9, 10] {
+            kept.add(PAGE, Ctx(0), word, &full(8), &WORDS);
+        }
+        assert!(kept.save() && disk.added.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -219,7 +248,7 @@ mod tests {
         assert!(disk.start.len() > 4 * BATCH);
         let kept = Kept::open(&disk, IDENTITY);
         for (cpu, page) in (0..4).flat_map(|cpu| (0..100).map(move |page| (cpu, page))) {
-            let found = kept.units(&[page; 32], Ctx(cpu), &WORDS).count();
+            let found = kept.units(&[page; 32], Ctx(cpu), &WORDS).len();
             assert_eq!(found, 1, "page {page} of {cpu}");
         }
     }

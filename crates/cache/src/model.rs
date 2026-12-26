@@ -119,8 +119,7 @@ impl Vcpu<'_> {
             {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
-                    self.cache
-                        .drop_mapping(Some(SpaceId(self.space)), 0..=u64::MAX);
+                    self.cache.make_room(Ctx(0));
                     self.quiet();
                     std::thread::yield_now();
                 }
