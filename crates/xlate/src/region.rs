@@ -7,7 +7,7 @@ use runtime::Peek;
 use unit::Ctx;
 
 use crate::switch::targets;
-use crate::system::{DC_ZVA, cleans_address, cleans_set};
+use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
 
 /// The most words a request has: a page of 16 KiB.
 pub(crate) const MOST_WORDS: usize = 4096;
@@ -187,7 +187,8 @@ fn comes_back(inst: &Inst, ctx: Ctx) -> bool {
     use a64::BarrierOp::{Clrex, Dmb, Dsb, DsbNxs, Isb, Sb};
     match inst {
         Inst::Sys { op, .. } => {
-            *op == DC_ZVA || ctx.has(Ctx::EL1) && (cleans_address(*op) || cleans_set(*op))
+            *op == DC_ZVA
+                || ctx.has(Ctx::EL1) && (cleans_address(*op) || cleans_set(*op) || *op == IC_IVAU)
         }
         Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) | Inst::WaitUntil { .. } => false,
         Inst::Barrier { op, .. } => match op {

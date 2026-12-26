@@ -14,7 +14,7 @@ use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
     Stopped, SysReg, Translate, Undone,
 };
-use state::{Plan, Vcpu};
+use state::{Plan, Private, Vcpu};
 use unit::SpaceId;
 use xlate::Translator;
 
@@ -465,6 +465,7 @@ impl Monitor {
     /// Goes on at `pc` as a vCPU that was just switched on.
     fn start(&mut self, vcpu: &mut Vcpu, pc: u64, x0: u64) -> Next {
         self.system.start(vcpu, pc, x0);
+        vcpu.private.recalled = Private::NO_PAGE;
         self.translate(&system::paging(vcpu));
         Next::Goto(pc)
     }
@@ -503,6 +504,9 @@ impl Monitor {
                 self.queue(cache().drop_frame(large));
                 if small != large {
                     self.queue(cache().drop_frame(small));
+                }
+                if El::of(vcpu.private.ctx) == El::El1 {
+                    vcpu.private.recalled = value & !(PAGE - 1);
                 }
             }
             // IC IALLUIS, IC IALLU
@@ -782,6 +786,7 @@ impl Host for Monitor {
             Effect::Reenter => Next::Goto(behind),
             Effect::Paging => {
                 self.translate(&system::paging(vcpu));
+                vcpu.private.recalled = Private::NO_PAGE;
                 Next::Goto(behind)
             }
             _ => Next::Resume,
@@ -808,6 +813,7 @@ impl Host for Monitor {
             self.finish(moment);
         }
         vcpu.private.unfinished = 0;
+        vcpu.private.recalled = Private::NO_PAGE;
         Next::Resume
     }
 

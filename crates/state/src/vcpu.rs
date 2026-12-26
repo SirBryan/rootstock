@@ -78,6 +78,9 @@ pub struct Private {
     pub low_end: u64,
     /// Not 0 while the vCPU has asked for maintenance that a DSB has to finish: such a DSB leaves the unit.
     pub unfinished: u64,
+    /// The page of 4 KiB that EL1's last `IC IVAU` was for, by its address, or [`Private::NO_PAGE`] once a DSB
+    /// has finished it or the page tables are others. Units pass by the next ones for that page.
+    pub recalled: u64,
     /// For EL0 and EL1: whether code of that level can be entered without the runtime.
     pub ready: [Ready; 2],
     /// The host's own, numbered as it likes.
@@ -93,6 +96,11 @@ pub struct Ready {
     pub ctx: Ctx,
     /// `rsp`, or 0: only the runtime may enter code of this level.
     pub returns: u64,
+}
+
+impl Private {
+    /// Is no page's address.
+    pub const NO_PAGE: u64 = 1;
 }
 
 impl Ready {
@@ -122,6 +130,7 @@ impl Vcpu {
             tpidr_el1: 0,
             low_end: 0,
             unfinished: 0,
+            recalled: Private::NO_PAGE,
             ready: [Ready::NOT; 2],
             regs: [0; HOST_REGS],
         },

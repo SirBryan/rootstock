@@ -60,6 +60,9 @@ pub(crate) fn cleans_set(op: SysOp) -> bool {
     )
 }
 
+/// Drops what was made of the line at an address.
+pub(crate) const IC_IVAU: SysOp = SysOp::new(3, 7, 5, 1);
+
 /// The operation that zeroes a block, of 64 bytes here.
 pub(crate) const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
 
@@ -144,6 +147,7 @@ impl Emitter<'_> {
                 self.asm.zero_extend(Width::B8, RAX, Mem::at(at, 0));
             }
             Inst::Sys { op, .. } if el1 && cleans_set(op) => {}
+            Inst::Sys { op: IC_IVAU, rt } if el1 => self.recall(rt),
             Inst::Flag { op: FlagOp::Cfinv } => self.invert_c(),
             // `soft` has them.
             Inst::Flag { .. } | Inst::Rmif { .. } | Inst::Setf { .. } => {
@@ -172,6 +176,20 @@ impl Emitter<'_> {
             _ => return Err(Uncovered),
         }
         Ok(())
+    }
+
+    /// `IC IVAU` at EL1. The host drops all that was made of the page. A kernel does the same for each of the
+    /// page's lines, and only then the DSB that finishes them. Without a DSB in between, ARM says nothing
+    /// about the order of two of them and a store, so the others are done with the first.
+    fn recall(&mut self, rt: Reg) {
+        const PAGE: i32 = 4096;
+        self.copy(Width::B64, RAX, rt);
+        self.asm.mov(Width::B64, RCX, RAX);
+        self.asm.alu_imm(Width::B64, Alu::And, RCX, -PAGE);
+        let recalled = private(offset_of!(Private, recalled));
+        self.asm.alu(Width::B64, Alu::Cmp, RCX, recalled);
+        let another = self.asm.jump_if(Cc::Ne);
+        self.leave(another, Away::For(Stub::Ic), false);
     }
 
     /// MRS at EL1 of what is a word of the vCPU.

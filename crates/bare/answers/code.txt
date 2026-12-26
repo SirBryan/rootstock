@@ -4,4 +4,6 @@ run at another address: 200 of 200
 changed by el0 itself: 500 of 500
 changed right ahead: 499 of 499
 another page at the address: 200 of 200
+announced line by line: 100 of 100
+announced in two spaces: 200 of 200
 changed by another vCPU 2000 times: old 0, strange 0

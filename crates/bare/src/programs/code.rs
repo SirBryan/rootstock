@@ -8,7 +8,9 @@ use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use crate::cpu::{enter, user};
-use crate::mmu::{Granule, MEMORY, READ_ONLY, Tables, USER, climb, fresh, reach, use_low};
+use crate::mmu::{
+    Granule, MEMORY, NOT_GLOBAL, READ_ONLY, Tables, USER, climb, fresh, reach, use_low,
+};
 use crate::psci::cpu_off;
 
 const LOW: u64 = 0x10_0000_0000;
@@ -157,7 +159,59 @@ extern "C" fn main() {
     });
     say!("another page at the address: {} of 200", good.count());
 
+    // As a kernel announces a page: every line, and one DSB for all.
+    const LINES: u64 = 256;
+    let good = (0..100).filter(|n| {
+        for line in 0..LINES {
+            put(a + line * 64, give(n + line));
+            put(a + line * 64 + 4, RET);
+        }
+        each_line(high(a), LINES);
+        (0..LINES).all(|line| call(high(a) + line * 64) == n + line)
+    });
+    say!("announced line by line: {} of 100", good.count());
+
+    // One address in two spaces, announced in both of them before the DSB.
+    let second = Tables::new(Granule::K16);
+    let bits = MEMORY | READ_ONLY | NOT_GLOBAL;
+    second.map(LOW, 3, b, bits);
+    low.set(LOW, 3, 0);
+    maintain!("tlbi vaae1is", LOW >> 12);
+    low.map(LOW, 3, a, bits);
+    let spaces = [1 << 48 | low.root, 2 << 48 | second.root];
+    // Without the DSB of `maintain`.
+    let drop_there = |space: u64| {
+        set!("ttbr0_el1", space);
+        // SAFETY: drops a cache line, which changes no contents.
+        unsafe { asm!("ic ivau, {a}", a = in(reg) LOW) };
+    };
+    let good = (0..200).filter(|n| {
+        put(a, give(*n));
+        put(b, give(*n + 500));
+        for page in [a, b] {
+            maintain!("dc cvau", high(page));
+        }
+        spaces.into_iter().for_each(drop_there);
+        // SAFETY: waits for both.
+        unsafe { asm!("dsb ish", "isb") };
+        let second = call(LOW);
+        set!("ttbr0_el1", spaces[0]);
+        (call(LOW), second) == (*n, *n + 500)
+    });
+    say!("announced in two spaces: {} of 200", good.count());
+    use_low(low.root);
+
     others(a, high(a));
+}
+
+/// Announces lines of code from an address on.
+fn each_line(va: u64, lines: u64) {
+    // SAFETY: cleans and drops cache lines, which changes no contents.
+    unsafe {
+        asm!("mov {a}, {va}", "2:", "dc cvau, {a}", "add {a}, {a}, #64", "cmp {a}, {end}", "b.lo 2b",
+            "dsb ish", "mov {a}, {va}", "3:", "ic ivau, {a}", "add {a}, {a}, #64", "cmp {a}, {end}",
+            "b.lo 3b", "dsb ish", "isb", a = out(reg) _, va = in(reg) va, end = in(reg) va + lines * 64)
+    };
 }
 
 /// The other vCPUs run code that this one changes.
