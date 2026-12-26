@@ -1,7 +1,7 @@
 //! Into translated code and out of it, in both rings.
 //!
-//! [`enter`] loads the CPU from a frame and goes to code with `iretq`. There are three ways back, which
-//! all end at [`way_out`]:
+//! [`enter`] loads the CPU from a frame and goes to code: to ring 3 by `sysretq`, and in ring 0 by a jump, as `iretq` takes
+//! longer than either. The same goes for the vectors. There are three ways back, which all end at [`way_out`]:
 //! - a stub. EL0's ends in `syscall`, which overwrites two ARM registers, so the stub saves them in
 //!   a part of the `Cpu` page that no field has. EL1's is in ring 0 already.
 //! - an exception or an interrupt, from the vectors in [`traps`](crate::traps): it copies the
@@ -50,8 +50,9 @@ pub(crate) struct Way {
     /// of EL0's `Stub::Svc`, or 0 if it goes no other way than the others.
     leave_eret: Cell<u64>,
     svc: Cell<u64>,
-    /// Where EL0's [`land`] is.
+    /// Where EL0's [`land`] is, once this vCPU has been in translated code, and the words that it loads.
     land: Cell<u64>,
+    landing: Cell<u64>,
     /// Where [`short`] goes on, and with which `rsp` and `rbp`; in EL1, whether AC is to be set.
     to: Cell<u64>,
     to_rsp: Cell<u64>,
@@ -88,11 +89,14 @@ const TO: usize = GS_WAY + offset_of!(Way, to);
 const TO_RSP: usize = GS_WAY + offset_of!(Way, to_rsp);
 const TO_RBP: usize = GS_WAY + offset_of!(Way, to_rbp);
 const TO_OPEN: usize = GS_WAY + offset_of!(Way, to_open);
+const LANDING_AT: usize = GS_WAY + offset_of!(Way, landing);
 
 /// What EL0's stubs save at the end of the `Cpu` page, from its start: `rcx`, `r11`, and the address
 /// after the call.
 const SAVED: usize = size_of::<Cpu>() - 32;
-const _: () = assert!(offset_of!(Cpu, scratch) + size_of::<[u64; 8]>() <= SAVED);
+/// Where [`land`] finds the same three. An interrupt may have come in the middle of a stub, so they are not the stub's.
+const LANDING: usize = SAVED - 32;
+const _: () = assert!(offset_of!(Cpu, dit) + size_of::<u64>() <= LANDING);
 
 /// EFLAGS: those that code may have at a stub or a fault, and that go back in. [`ACCESS`] does so too at
 /// EL1 (docs/interfaces.md, section 8).
@@ -146,7 +150,6 @@ impl Way {
             (0, leave_el1 as *const ())
         };
         self.svc.set(svc);
-        self.land.set(code::land());
         self.leave_eret.set(eret as u64);
     }
 
@@ -201,14 +204,22 @@ fn el0_stub(called: bool) -> Bytes<32> {
 }
 
 /// Where `sysret` goes, which leaves its own values in `rcx` and `r11`: loads SP, whose home `r11` is, and
-/// goes to the unit in `rdx`.
+/// goes to the unit in `rdx`. Or, from [`LAND_ALL`] on, loads both from [`LANDING`], and goes to the address that is
+/// behind them. It changes no flag.
 pub(crate) fn land() -> [u8; 32] {
+    let landing = |field: usize| (LANDING + field * 8 - BIAS) as u32;
     let mut code = Bytes::new();
     code.put(&[0x4c, 0x8b, 0x9d])
         .word((offset_of!(Cpu, sp) - BIAS) as u32); // mov r11, [rbp + at]
     code.put(&[0xff, 0xe2]); // jmp rdx
+    code.len = LAND_ALL;
+    code.put(&[0x48, 0x8b, 0x8d]).word(landing(0)); // mov rcx, [rbp + at]
+    code.put(&[0x4c, 0x8b, 0x9d]).word(landing(1)); // mov r11, [rbp + at]
+    code.put(&[0xff, 0xa5]).word(landing(2)); // jmp [rbp + at]
     code.bytes
 }
+
+const LAND_ALL: usize = 12;
 
 /// The code of an EL1 stub. It changes no flag.
 pub(crate) fn stub_el1(number: u32, called: bool) -> [u8; 32] {
@@ -334,6 +345,10 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
         frame.gpr[usize::from(RETURNS)],
         u64::from(ss),
     ];
+    if way.land.get() == 0 {
+        way.land.set(code::land());
+        way.landing.set(vcpu as *mut Vcpu as u64 + LANDING as u64);
+    }
     way.trap.set(trap);
     way.vcpu.set(vcpu);
     way.inside.set(Some(el));
@@ -368,7 +383,15 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
     left
 }
 
-/// Loads the frame, and goes to translated code by the five words that `iretq` takes.
+/// Loads the frame, and goes to translated code by the five words that `iretq` takes. That is slow, and only for one
+/// instruction alone. To ring 3 it is `sysretq` otherwise, which leaves its own values in `rcx` and `r11`: what these are to
+/// be, and where to go, [`land`] has from the `Cpu` page. In ring 0 no interrupt can come between `sti` and what follows the
+/// jump, where it finds a unit.
+///
+/// What `sysretq` is known for can't happen: it faults in ring 0 for an address that is not canonical, but ours is
+/// always `land`'s; it does not load `rsp`, so an interrupt or fault before it is over finds translated code's, but
+/// interrupts are off and all vectors have stacks of their own; and AMD's leaves the attributes of `ss` as they are, of which
+/// 64-bit code uses none.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn go(frame: *mut Frame, interrupted: &[u64; 5], vcpu: *mut Vcpu) {
     naked_asm!(
@@ -380,11 +403,6 @@ unsafe extern "sysv64" fn go(frame: *mut Frame, interrupted: &[u64; 5], vcpu: *m
         "push r15",
         "mov gs:[{FRAME}], rdi",
         "mov gs:[{HOST_RSP}], rsp",
-        "push qword ptr [rsi + 32]",
-        "push qword ptr [rsi + 24]",
-        "push qword ptr [rsi + 16]",
-        "push qword ptr [rsi + 8]",
-        "push qword ptr [rsi]",
         "ldmxcsr [rdi + {MXCSR}]",
         ".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
         "vmovaps xmm\\n, [rdi + {V} + \\n * 16]",
@@ -396,27 +414,78 @@ unsafe extern "sysv64" fn go(frame: *mut Frame, interrupted: &[u64; 5], vcpu: *m
         ".endr",
         "2:",
         "mov rax, [rdi + {GPR}]",
-        "mov rcx, [rdi + {GPR} + 8]",
-        "mov rdx, [rdi + {GPR} + 16]",
         "mov rbx, [rdi + {GPR} + 24]",
         "mov rbp, [rdi + {GPR} + 40]",
-        "mov rsi, [rdi + {GPR} + 48]",
         "mov r8, [rdi + {GPR} + 64]",
         "mov r9, [rdi + {GPR} + 72]",
         "mov r10, [rdi + {GPR} + 80]",
-        "mov r11, [rdi + {GPR} + 88]",
         "mov r12, [rdi + {GPR} + 96]",
         "mov r13, [rdi + {GPR} + 104]",
         "mov r14, [rdi + {GPR} + 112]",
         "mov r15, [rdi + {GPR} + 120]",
+        "test dword ptr [rsi + 16], {TRAP}",
+        "jnz 3f",
+        "test byte ptr [rsi + 8], 3",
+        "jz 4f",
+        // To EL0.
+        "mov rcx, [rdi + {GPR} + 8]",
+        "mov [rdx + {LANDING}], rcx",
+        "mov rcx, [rdi + {GPR} + 88]",
+        "mov [rdx + {LANDING} + 8], rcx",
+        "mov rcx, [rsi]",
+        "mov [rdx + {LANDING} + 16], rcx",
+        "mov rcx, gs:[{LAND}]",
+        "add rcx, {LAND_ALL}",
+        "mov r11, [rsi + 16]",
+        "mov rsp, [rsi + 24]",
+        "mov rdx, [rdi + {GPR} + 16]",
+        "mov rsi, [rdi + {GPR} + 48]",
+        "mov rdi, [rdi + {GPR} + 56]",
+        "sysretq",
+        // One instruction.
+        "3:",
+        "push qword ptr [rsi + 32]",
+        "push qword ptr [rsi + 24]",
+        "push qword ptr [rsi + 16]",
+        "push qword ptr [rsi + 8]",
+        "push qword ptr [rsi]",
+        "mov rcx, [rdi + {GPR} + 8]",
+        "mov rdx, [rdi + {GPR} + 16]",
+        "mov rsi, [rdi + {GPR} + 48]",
+        "mov r11, [rdi + {GPR} + 88]",
         "mov rdi, [rdi + {GPR} + 56]",
         "iretq",
+        // To EL1.
+        "4:",
+        "mov rcx, [rsi]",
+        "mov gs:[{TO}], rcx",
+        "mov rcx, [rsi + 24]",
+        "mov gs:[{TO_RSP}], rcx",
+        "mov rcx, [rsi + 16]",
+        "btr rcx, {INTERRUPTS_BIT}",
+        "push rcx",
+        "mov rcx, [rdi + {GPR} + 8]",
+        "mov rdx, [rdi + {GPR} + 16]",
+        "mov rsi, [rdi + {GPR} + 48]",
+        "mov r11, [rdi + {GPR} + 88]",
+        "mov rdi, [rdi + {GPR} + 56]",
+        "popfq",
+        "mov rsp, gs:[{TO_RSP}]",
+        "sti",
+        "jmp gs:[{TO}]",
         FRAME = const FRAME,
         HOST_RSP = const HOST_RSP,
         WIDE = const WIDE,
         MXCSR = const offset_of!(Frame, mxcsr),
         V = const offset_of!(Frame, v),
         GPR = const offset_of!(Frame, gpr),
+        TRAP = const TRAP,
+        INTERRUPTS_BIT = const INTERRUPTS.trailing_zeros(),
+        LANDING = const LANDING,
+        LAND = const LAND,
+        LAND_ALL = const LAND_ALL,
+        TO = const TO,
+        TO_RSP = const TO_RSP,
     )
 }
 
@@ -767,17 +836,60 @@ unsafe extern "sysv64" fn way_out() {
     )
 }
 
+/// How a vector goes on. `iretq` is slow, and does for all of them.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Back {
+    /// By `iretq`.
+    Any = 0,
+    /// To code of EL0, with the registers and flags of the frame.
+    El0 = 1,
+    /// The same of EL1, to [`Way::to`]. The frame's flags have interrupts off.
+    El1 = 2,
+    /// To a unit of EL1 as [`short`] does it, but with the registers of the frame.
+    El1Unit = 3,
+    /// To [`way_out`].
+    Out = 4,
+}
+
 /// An interrupt arrived, and its vector has dealt with the interrupt controller.
-pub(crate) fn interrupted(f: &mut traps::Frame) {
+pub(crate) fn interrupted(f: &mut traps::Frame) -> Back {
     let way = &percpu::me().way;
-    match in_code(way, f) {
-        Some(_) => leave(way, f, Left::Interrupted),
-        None => way.noted.set(true),
+    if in_code(way, f).is_some() {
+        landed(way, f);
+        return leave(way, f, Left::Interrupted);
+    }
+    way.noted.set(true);
+    Back::Any
+}
+
+/// If the interrupt came between `sysretq` and the code that this was for, has the frame say what [`land`] was about to do:
+/// the next way in writes these words again.
+fn landed(way: &Way, f: &mut traps::Frame) {
+    let from = way.land.get() + LAND_ALL as u64;
+    if (from..way.land.get() + 32).contains(&f.rip) {
+        // SAFETY: code of EL0 runs, so `enter` has set it to this vCPU's own words, which only ways in write.
+        [f.rcx, f.r11, f.rip] = unsafe { (way.landing.get() as *const [u64; 3]).read() };
     }
 }
 
-/// Whether the exception was translated code's, or came on a way out of it, and is dealt with.
-pub(crate) fn exception(f: &mut traps::Frame) -> bool {
+/// Goes on in code of `el` where it was interrupted, or where the frame says now.
+fn resume(way: &Way, f: &mut traps::Frame, el: El) -> Back {
+    if f.flags & TRAP != 0 {
+        return Back::Any;
+    }
+    match el {
+        El::El0 => Back::El0,
+        El::El1 => {
+            way.to.set(f.rip);
+            f.flags &= !INTERRUPTS;
+            Back::El1
+        }
+    }
+}
+
+/// Deals with an exception, if it was translated code's or came on a way out of it.
+pub(crate) fn exception(f: &mut traps::Frame) -> Option<Back> {
     const DEBUG: u64 = 1;
     const PROTECTION: u64 = 13;
     const PAGE_FAULT: u64 = 14;
@@ -785,24 +897,26 @@ pub(crate) fn exception(f: &mut traps::Frame) -> bool {
     let me = percpu::me();
     let way = &me.way;
     let inside = in_code(way, f);
-    match (f.vector, inside) {
+    Some(match (f.vector, inside) {
         (DEBUG, Some(_)) if way.trap.get() => leave(way, f, Left::Interrupted),
         // The one instruction went to a stub, whose way out needs no more of it.
-        (DEBUG, None) if way.trap.get() && f.flags & TRAP != 0 => f.flags &= !TRAP,
+        (DEBUG, None) if way.trap.get() && f.flags & TRAP != 0 => {
+            f.flags &= !TRAP;
+            Back::Any
+        }
         (PROTECTION, Some(_)) => leave(way, f, Left::Fault(None)),
         (FLOAT, Some(_)) => leave(way, f, Left::Float),
         (PAGE_FAULT, Some(el)) => page_fault(me.number, way, f, el),
         // A program broke its own return stack, and went to where nothing is.
         (PAGE_FAULT, None) if f.cs == u64::from(USER_CODE) => {
             let (va, write) = (f.rip, false);
-            leave(way, f, Left::Fault(Some(Access { va, write })));
+            leave(way, f, Left::Fault(Some(Access { va, write })))
         }
-        _ => return false,
-    }
-    true
+        _ => return None,
+    })
 }
 
-fn page_fault(number: u32, way: &Way, f: &mut traps::Frame, el: El) {
+fn page_fault(number: u32, way: &Way, f: &mut traps::Frame, el: El) -> Back {
     const WRITE: u64 = 1 << 1;
     const RESERVED: u64 = 1 << 3;
     let va = read_cr2();
@@ -811,7 +925,7 @@ fn page_fault(number: u32, way: &Way, f: &mut traps::Frame, el: El) {
     }
     if let Some(rsp) = vcpus::emptied(number, el, va, f.rsp) {
         f.rsp = rsp;
-        return;
+        return resume(way, f, el);
     }
     // A program that goes there gets what it would from real ARM. The kernel has a wild pointer, and
     // its next one may hit something.
@@ -823,37 +937,29 @@ fn page_fault(number: u32, way: &Way, f: &mut traps::Frame, el: El) {
     }
     let write = f.error & WRITE != 0;
     let access = Access { va, write };
-    if !short_fault(way, f, el, access) {
-        leave(way, f, Left::Fault(Some(access)));
-    }
+    short_fault(way, f, el, access).unwrap_or_else(|| leave(way, f, Left::Fault(Some(access))))
 }
 
-/// Does what an access of code of `el` faulted for, and has the vector return to where the vCPU goes on. False: it is
+/// Does what an access of code of `el` faulted for, and says how to get to where the vCPU goes on. `None`: it is
 /// [`enter`]'s caller's to do, from its start.
-fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> bool {
+fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Option<Back> {
     // SAFETY: the fault came from translated code, and what comes next is a unit or the end of `enter`.
-    let Some((vcpu, host)) = (unsafe { way.short() }) else {
-        return false;
-    };
+    let (vcpu, host) = unsafe { way.short() }?;
     counts::short(el == El::El1, What::Filled);
     if host.fill(vcpu, access.va, access.write) {
         // To the same instruction: no register has been touched.
         counts::enter();
-        return true;
+        return Some(resume(way, f, el));
     }
     if host.is_alone() {
-        return false;
+        return None;
     }
     // SAFETY: the vCPU was in the unit, and has let go of nothing since.
-    let Some(origin) = (unsafe { host::cache().origin(f.rip) }) else {
-        return false;
-    };
-    let Some(word) = origin.instruction else {
-        return false;
-    };
+    let origin = unsafe { host::cache().origin(f.rip) }?;
+    let word = origin.instruction?;
     let (plan, mut gpr) = (host::plan(), registers(f));
     if !runtime::take(&mut vcpu.cpu, &gpr, f.flags, plan, &origin) {
-        return false;
+        return None;
     }
     vcpu.private.ready[el as usize].returns = f.rsp;
     let Access { va, write } = runtime::as_arm_has_it(access, xlate::reach(vcpu, word));
@@ -866,11 +972,11 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> bool 
             if f.rip - origin.start < origin.row.commit.into() {
                 f.rip = origin.start;
             }
-            return true;
+            return Some(resume(way, f, el));
         }
         AfterFault::Next(Next::Goto(pc)) => pc,
         // Nothing has been done.
-        AfterFault::Next(Next::Leave) | AfterFault::ByHand => return false,
+        AfterFault::Next(Next::Leave) | AfterFault::ByHand => return None,
     };
     let To { el, unit, returns } = look_up(vcpu, pc);
     counts::enter();
@@ -879,19 +985,16 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> bool 
     let Some(unit) = unit else {
         gpr[0] = pc;
         set_registers(f, gpr);
-        leave(way, f, Left::Stub(Stub::Lookup));
-        return true;
+        return Some(leave(way, f, Left::Stub(Stub::Lookup)));
     };
     gpr[usize::from(STATE)] = state(el);
     set_registers(f, gpr);
+    assert!(el == El::El1, "an exception leads to EL1");
     way.inside.set(Some(el));
-    let (cs, ss, open) = match el {
-        El::El0 => (USER_CODE, USER_DATA, false),
-        El::El1 => (KERNEL_CODE, KERNEL_DATA, !host::closed(vcpu)),
-    };
-    (f.rip, f.cs, f.ss) = (unit, cs.into(), ss.into());
-    f.flags = ALWAYS | INTERRUPTS | if open { ACCESS } else { 0 };
-    true
+    way.to.set(unit);
+    way.to_rsp.set(returns);
+    way.to_open.set(u64::from(!host::closed(vcpu)));
+    Some(Back::El1Unit)
 }
 
 /// The level, if translated code or a stub of it was interrupted.
@@ -904,19 +1007,89 @@ fn in_code(way: &Way, f: &traps::Frame) -> Option<El> {
     (f.cs == u64::from(cs) && code::range(el).contains(&f.rip)).then_some(el)
 }
 
-/// Copies the registers into the frame, and has the vector return to [`way_out`].
-fn leave(way: &Way, f: &mut traps::Frame, left: Left) {
+/// Copies the registers into the frame, for [`way_out`].
+fn leave(way: &Way, f: &traps::Frame, left: Left) -> Back {
     // SAFETY: it is the frame of the `enter` that this interrupted, which does nothing until it is
     // back.
     let frame = unsafe { &mut *way.frame.get() };
     frame.gpr = registers(f);
     (frame.rip, frame.eflags) = (f.rip, f.flags);
     way.left.set(Some(left));
-    f.rip = way_out as *const () as u64;
-    f.cs = u64::from(KERNEL_CODE);
-    f.flags = ALWAYS;
-    f.rsp = way.host_rsp.get();
-    f.ss = u64::from(KERNEL_DATA);
+    Back::Out
+}
+
+/// What a vector does last, with a [`Back`] in `eax` and the stack as [`traps::Frame`] has it from `r15` on. Interrupts are
+/// off, and no other vector is at work.
+#[unsafe(naked)]
+pub(crate) unsafe extern "sysv64" fn back() {
+    naked_asm!(
+        "cmp eax, {EL1}",
+        "je 2f",
+        "ja 3f",
+        "test eax, eax",
+        "jz 6f",
+        // To EL0. `sysretq` leaves its own values in `rcx` and `r11`: `land` loads them.
+        "mov rax, gs:[{LANDING_AT}]",
+        "mov rcx, [rsp + {RCX}]",
+        "mov [rax], rcx",
+        "mov rcx, [rsp + {R11}]",
+        "mov [rax + 8], rcx",
+        "mov rcx, [rsp + {RIP}]",
+        "mov [rax + 16], rcx",
+        ".irp r, r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rbp, rbx, rdx, rcx, rax",
+        "pop \\r",
+        ".endr",
+        "mov rcx, gs:[{LAND}]",
+        "add rcx, {LAND_ALL}",
+        "mov r11, [rsp + 32]",
+        "mov rsp, [rsp + 40]",
+        "sysretq",
+        // To code of EL1 that needs its flags.
+        "2:",
+        ".irp r, r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rbp, rbx, rdx, rcx, rax",
+        "pop \\r",
+        ".endr",
+        "add rsp, 32",
+        "popfq",
+        "mov rsp, [rsp]",
+        "sti",
+        "jmp gs:[{TO}]",
+        "3:",
+        "cmp eax, {OUT}",
+        "je 5f",
+        ".irp r, r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rbp, rbx, rdx, rcx, rax",
+        "pop \\r",
+        ".endr",
+        "cmp qword ptr gs:[{TO_OPEN}], 0",
+        "je 4f",
+        "stac",
+        "4:",
+        "mov rsp, gs:[{TO_RSP}]",
+        "sti",
+        "jmp gs:[{TO}]",
+        "5:",
+        "mov rsp, gs:[{HOST_RSP}]",
+        "jmp {way_out}",
+        "6:",
+        ".irp r, r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rbp, rbx, rdx, rcx, rax",
+        "pop \\r",
+        ".endr",
+        "add rsp, 16",
+        "iretq",
+        EL1 = const Back::El1 as u32,
+        OUT = const Back::Out as u32,
+        LANDING_AT = const LANDING_AT,
+        LAND = const LAND,
+        LAND_ALL = const LAND_ALL,
+        TO = const TO,
+        TO_RSP = const TO_RSP,
+        TO_OPEN = const TO_OPEN,
+        HOST_RSP = const HOST_RSP,
+        RCX = const offset_of!(traps::Frame, rcx) - offset_of!(traps::Frame, r15),
+        R11 = const offset_of!(traps::Frame, r11) - offset_of!(traps::Frame, r15),
+        RIP = const offset_of!(traps::Frame, rip) - offset_of!(traps::Frame, r15),
+        way_out = sym way_out,
+    )
 }
 
 /// By their numbers.

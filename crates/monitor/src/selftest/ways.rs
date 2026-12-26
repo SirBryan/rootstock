@@ -200,6 +200,7 @@ pub(super) fn run(number: u32) -> ! {
             ("steps", steps),
             ("scratch registers", scratch),
             ("return stack", return_stack),
+            ("full stack", full_stack),
             ("interruptions", interruptions),
             ("interruptions everywhere", interruptions_everywhere),
         ] {
@@ -589,6 +590,28 @@ fn return_stack(b: &mut Bench) {
         let mut frame = b.frame(Bytes::of(&LOAD));
         frame.gpr[7] = stack.start - 8;
         assert_eq!(b.enter(&mut frame), fault(stack.start - 8, false));
+    }
+}
+
+/// A push that finds no room goes on in an empty stack, also if it is the one instruction to run, and interrupts come as
+/// before.
+fn full_stack(b: &mut Bench) {
+    // push rsi; inc r8; jmp back
+    let endless = Bytes::of(&[0x56])
+        .then(&[0x49, 0xff, 0xc0])
+        .then(&[0xeb, 0xfb]);
+    let mut frame = b.frame(endless);
+    (frame.gpr[4], frame.gpr[8]) = (vcpus::returns(b.number(), b.el).start, 0);
+    let full = frame.clone();
+    let mut expected = frame.clone();
+    (expected.rip, expected.gpr[4]) = (full.rip + 1, b.empty() - 8);
+    frame.eflags |= Frame::TRAP;
+    assert_eq!(b.enter(&mut frame), Left::Interrupted);
+    same(&frame, &expected);
+    while frame.gpr[8] == 0 {
+        frame = full.clone();
+        apic::deadline(x86::rdtsc() + 100_000);
+        assert_eq!(b.enter(&mut frame), Left::Interrupted);
     }
 }
 

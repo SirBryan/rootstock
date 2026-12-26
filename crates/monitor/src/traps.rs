@@ -5,7 +5,8 @@
 //! interrupts on theirs. While either is at work, exceptions go to the crash stack, for then the
 //! fault is the monitor's own.
 use crate::percpu::{self, GS_CRASH_TOP, GS_IST_MAIN, KERNEL_CODE, Pointer};
-use crate::{apic, log, way, x86};
+use crate::way::{self, Back};
+use crate::{apic, log, x86};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering::Relaxed;
@@ -86,29 +87,14 @@ global_asm!(
     "xor ebp, ebp",
     "mov rdi, rsp",
     "call {trap}",
-    "pop rax",
-    "pop rax",
-    "mov gs:[{ist}], rax",
-    "pop r15",
-    "pop r14",
-    "pop r13",
-    "pop r12",
-    "pop r11",
-    "pop r10",
-    "pop r9",
-    "pop r8",
-    "pop rdi",
-    "pop rsi",
-    "pop rbp",
-    "pop rbx",
-    "pop rdx",
     "pop rcx",
-    "pop rax",
-    "add rsp, 16",
-    "iretq",
+    "pop rcx",
+    "mov gs:[{ist}], rcx",
+    "jmp {back}",
     ist = const GS_IST_MAIN,
     crash = const GS_CRASH_TOP,
     trap = sym trap,
+    back = sym way::back,
 );
 
 unsafe extern "C" {
@@ -161,7 +147,7 @@ pub(crate) fn load() {
 }
 
 /// What the vectors' code calls.
-extern "C" fn trap(f: &mut Frame) {
+extern "C" fn trap(f: &mut Frame) -> Back {
     let me = percpu::me();
     if f.exceptions == me.crash_top && f.vector < 32 {
         broken(f, "while handling another");
@@ -174,19 +160,17 @@ extern "C" fn trap(f: &mut Frame) {
                 me.timer.set(0);
             }
             apic::end();
-            way::interrupted(f);
+            way::interrupted(f)
         }
-        apic::SPURIOUS => {}
+        apic::SPURIOUS => Back::Any,
         _ => {
             #[cfg(feature = "selftest")]
             if let Some(hook) = me.hook.get()
                 && hook(f)
             {
-                return;
+                return Back::Any;
             }
-            if !way::exception(f) {
-                broken(f, "in the monitor");
-            }
+            way::exception(f).unwrap_or_else(|| broken(f, "in the monitor"))
         }
     }
 }
