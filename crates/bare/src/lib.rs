@@ -65,6 +65,8 @@ pub const PROGRAMS: &[Program] = programs! {
     "remap" 4
     "recode" 4
     "regions" 4
+    "straddle-16k" 4
+    "straddle-4k" 4
 };
 
 /// The first line in which two answers differ.

@@ -11,6 +11,7 @@ mod recode;
 mod regions;
 mod registers;
 mod remap;
+mod straddle;
 mod timers;
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -48,6 +49,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "remap" => remap::run(),
         "recode" => recode::run(),
         "regions" => regions::run(),
+        "straddle-16k" => straddle::run(Granule::K16),
+        "straddle-4k" => straddle::run(Granule::K4),
         "timers" => timers::run(),
         "interrupts" => interrupts::one(),
         "interrupts-smp" => interrupts::several(),
@@ -68,6 +71,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "remap" => remap::other(number),
         "recode" => recode::other(number),
         "regions" => regions::other(number),
+        "straddle-16k" | "straddle-4k" => straddle::other(number),
         "interrupts-smp" => interrupts::other(number),
         name => {
             say!("{name} has nothing to do for vCPU {number}");

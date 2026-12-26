@@ -1,0 +1,48 @@
+single accesses at el0, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 527 faults, 0 pages taken, 5139 ns a block
+saves and restores at el0, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 1511 faults, 0 pages taken, 9281 ns a block
+copies at el0, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 890 faults, 0 pages taken, 9342 ns a block
+loops at el0, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 1842 faults, 0 pages taken, 11422 ns a block
+loops in loops at el0, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 1167 faults, 0 pages taken, 10659 ns a block
+registers handed on at el0, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 314 faults, 0 pages taken, 7060 ns a block
+single accesses at el1, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 551 faults, 0 pages taken, 5017 ns a block
+saves and restores at el1, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 1487 faults, 0 pages taken, 9627 ns a block
+copies at el1, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 945 faults, 0 pages taken, 9319 ns a block
+loops at el1, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 1890 faults, 0 pages taken, 12404 ns a block
+loops in loops at el1, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 1093 faults, 0 pages taken, 9784 ns a block
+registers handed on at el1, one vCPU: 0 blocks wrong, 0 writes to a page that was gone
+# 600 blocks, 294 faults, 0 pages taken, 7487 ns a block
+single accesses at el0, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 1624 faults, 233 pages taken, 2007 ns a block
+saves and restores at el0, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 4756 faults, 440 pages taken, 3582 ns a block
+copies at el0, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 2747 faults, 408 pages taken, 3298 ns a block
+loops at el0, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 5702 faults, 547 pages taken, 4495 ns a block
+loops in loops at el0, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 3457 faults, 445 pages taken, 3730 ns a block
+registers handed on at el0, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 852 faults, 300 pages taken, 2667 ns a block
+single accesses at el1, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 1599 faults, 216 pages taken, 1931 ns a block
+saves and restores at el1, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 4706 faults, 452 pages taken, 3750 ns a block
+copies at el1, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 2731 faults, 463 pages taken, 3901 ns a block
+loops at el1, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 5683 faults, 568 pages taken, 4706 ns a block
+loops in loops at el1, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 3466 faults, 448 pages taken, 3658 ns a block
+registers handed on at el1, three vCPUs, whose pages another takes: 0 blocks wrong, 0 writes to a page that was gone
+# 1800 blocks, 894 faults, 319 pages taken, 2736 ns a block

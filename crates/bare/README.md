@@ -18,13 +18,14 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
+| `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it
 there with a program's number in `x0`. The program writes lines to the serial port and switches the machine off. The
 [library](src/lib.rs) says the rest: where memory and devices are, the list of programs, each one's recorded answer, and
 `differences`, which compares.
 
-`order`, `remap`, `recode` and `regions` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+`order`, `remap`, `recode`, `regions` and `straddle` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much.
 
 ## Recordings

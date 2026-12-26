@@ -59,11 +59,14 @@ fn load(to: usize) -> u32 {
     0xb940_00e0 | to as u32
 }
 
-struct Lock<T>(AtomicBool, UnsafeCell<T>);
+pub(super) struct Lock<T>(AtomicBool, UnsafeCell<T>);
 // SAFETY: one vCPU at a time gets to what is in it.
 unsafe impl<T> Sync for Lock<T> {}
 impl<T> Lock<T> {
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    pub(super) const fn new(of: T) -> Lock<T> {
+        Lock(AtomicBool::new(false), UnsafeCell::new(of))
+    }
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         while self.0.swap(true, SeqCst) {
             spin_loop();
         }
@@ -119,24 +122,21 @@ struct System {
     last: bool,
 }
 
-static SYSTEM: Lock<System> = Lock(
-    AtomicBool::new(false),
-    UnsafeCell::new(System {
-        regions: [[NO_PART; PARTS]; MANY.1],
-        programs: [Program {
-            root: 0,
-            entries: [0; PARTS],
-            region: 0,
-            own: [NO_PART; PARTS],
-            users: 0,
-        }; MANY.0],
-        count: FEW,
-        pages: [[0; NUMBERS]; PARTS],
-        pool: [0; POOL],
-        free: 0,
-        last: false,
-    }),
-);
+static SYSTEM: Lock<System> = Lock::new(System {
+    regions: [[NO_PART; PARTS]; MANY.1],
+    programs: [Program {
+        root: 0,
+        entries: [0; PARTS],
+        region: 0,
+        own: [NO_PART; PARTS],
+        users: 0,
+    }; MANY.0],
+    count: FEW,
+    pages: [[0; NUMBERS]; PARTS],
+    pool: [0; POOL],
+    free: 0,
+    last: false,
+});
 static EMPTY: AtomicU64 = AtomicU64::new(0);
 /// The part that runs, in the low bits, and how many before it.
 static STEP: AtomicU64 = AtomicU64::new(0);
@@ -161,9 +161,9 @@ const WHAT: [&str; 8] = [
     "all of these, with many regions",
 ];
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
