@@ -298,12 +298,27 @@ pub(crate) const VBROADCASTI128: Vop = Vop::new(P66, 2, 0x5a, W0, E0).wide();
 pub(crate) const VPERMQ: Vop = Vop::new(P66, 3, 0x00, W1, E1).wide();
 pub(crate) const VINSERTI128: Vop = Vop::new(P66, 3, 0x38, W0, E0).wide();
 pub(crate) const VEXTRACTI128: Vop = Vop::new(P66, 3, 0x39, W0, E0).wide();
+pub(crate) const VPERM2I128: Vop = Vop::new(P66, 3, 0x46, W0, NO).wide();
+pub(crate) const VSHA512MSG1: Vop = Vop::new(PF2, 2, 0xcc, W0, NO).wide();
+pub(crate) const VSHA512MSG2: Vop = Vop::new(PF2, 2, 0xcd, W0, NO).wide();
+pub(crate) const VSHA512RNDS2: Vop = Vop::new(PF2, 2, 0xcb, W0, NO).wide();
+// Of `Features::DOT`: both sides signed; the first; neither.
+pub(crate) const VPDPBSSD: Vop = Vop::new(PF2, 2, 0x50, W0, NO);
+pub(crate) const VPDPBSUD: Vop = Vop::new(PF3, 2, 0x50, W0, NO);
+pub(crate) const VPDPBUUD: Vop = Vop::new(NP, 2, 0x50, W0, NO);
 #[cfg(test)]
 pub(crate) const WIDE: &[(&str, Vop)] = &[
     ("VBROADCASTI128", VBROADCASTI128),
     ("VPERMQ", VPERMQ),
     ("VINSERTI128", VINSERTI128),
     ("VEXTRACTI128", VEXTRACTI128),
+    ("VPERM2I128", VPERM2I128),
+    ("VSHA512MSG1", VSHA512MSG1),
+    ("VSHA512MSG2", VSHA512MSG2),
+    ("VSHA512RNDS2", VSHA512RNDS2),
+    ("VPDPBSSD", VPDPBSSD),
+    ("VPDPBSUD", VPDPBSUD),
+    ("VPDPBUUD", VPDPBUUD),
 ];
 
 macro_rules! evex {

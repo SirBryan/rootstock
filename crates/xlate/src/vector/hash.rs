@@ -215,6 +215,14 @@ impl Emitter<'_> {
                 self.sha(SHA256MSG1, to, from);
                 self.vector_write(d, to);
             }
+            Sha512su0 if self.plan.features.has(state::Features::SHA512) => {
+                let old = self.vector_read(d, t0);
+                let from = self.vector_operand(n);
+                self.asm.vector_imm(VINSERTI128, t0, old, from, 1);
+                // Of its second source it takes only what is of no use here.
+                self.vector1(VSHA512MSG1, t0, t0);
+                self.vector_write(d, t0);
+            }
             Sha256su0 | Sha512su0 => {
                 let (esz, add, by) = if op == Sha256su0 {
                     (Size::S, VPADDD, [7, 18, 3])
@@ -339,6 +347,15 @@ impl Emitter<'_> {
                 }
                 return Ok(());
             }
+            Sha512su1 if self.plan.features.has(state::Features::SHA512) => {
+                let (old, words) = self.vector_either(d, m, t0);
+                self.asm.vector(VPADDQ, t0, old, words);
+                let from = self.vector_read(n, t1);
+                self.asm.vector_imm(VINSERTI128, t1, from, from, 1);
+                self.vector1(VSHA512MSG2, t0, t1);
+                self.vector_write(d, t0);
+                return Ok(());
+            }
             Sha512su1 => {
                 let from = self.vector_read(n, t0);
                 self.asm.vector_copy(t0, from);
@@ -347,6 +364,10 @@ impl Emitter<'_> {
                 self.asm.vector(VPADDQ, t1, t1, words);
                 let old = self.vector_operand(d);
                 self.asm.vector(VPADDQ, to, t1, old);
+            }
+            Sha512h | Sha512h2 if self.plan.features.has(state::Features::SHA512) => {
+                self.sha512_at_once(op == Sha512h, [d, n, m]);
+                return Ok(());
             }
             Sha512h | Sha512h2 => {
                 self.sha512(op == Sha512h, [d, n, m]);
@@ -410,6 +431,48 @@ impl Emitter<'_> {
         self.sha(SHA256RNDS2, t2, t1);
         self.vector1_imm(VPSHUFD, t0, t0, 0b1110);
         self.sha(SHA256RNDS2, t1, t2);
+    }
+
+    /// The same by x86's instruction for two rounds, which does what both of ARM's do together. Each gives it
+    /// its own half of the state and zeros for the other, and takes away what these add.
+    fn sha512_at_once(&mut self, first: bool, [d, n, m]: [V; 3]) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let swapped = 0b01_00_11_10;
+        let (x, y) = (self.vector_operand(n), self.vector_operand(m));
+        let words = self.vector_operand(d);
+        // Both rounds' words; CDGH, then ABEF, with the later letter lower.
+        self.vector1_imm(VPSHUFD, t0, words, swapped);
+        if first {
+            // A, B and C are 0, so that the new A is what is added to the old D. H is 0, and G is off its
+            // word, as it is H in the second round.
+            let x = self.vector_read(n, t1);
+            self.vector_set(t2, 0);
+            self.asm.vector_imm(VPBLENDD, t2, t2, x, 0b1100);
+            self.asm.vector(VPSUBQ, t0, t0, t2);
+            self.vector1(VMOVQ, t1, y);
+            self.asm.vector_imm(VINSERTI128, t2, t2, t1, 1);
+            let x = self.vector_read(n, t1);
+            self.asm.vector_imm(VPBLENDD, t1, x, y, 0b1100);
+        } else {
+            // E to H are 0, and D takes the first word away, so that the new E is 0 too.
+            self.vector_set(t2, 0);
+            self.asm.vector(VPSUBQ, t2, t2, t0);
+            self.asm.vector(VPUNPCKLQDQ, t2, t2, x);
+            self.vector1_imm(VPSHUFD, t1, y, swapped);
+            for half in [t1, t2] {
+                self.asm.vector_imm(VPERM2I128, half, half, half, 0x08);
+            }
+        }
+        self.asm.vector(VSHA512RNDS2, t2, t1, t0);
+        self.asm.vector_into(VEXTRACTI128, t1, t2, Some(1));
+        let to = self.vector_dest(d, t0);
+        if first {
+            // The new E and B.
+            self.asm.vector_imm(VPALIGNR, to, t1, t2, 8);
+        } else {
+            self.vector1_imm(VPSHUFD, to, t1, swapped);
+        }
+        self.vector_write(d, to);
     }
 
     /// SHA512H (`first`) or SHA512H2: two rounds, of which the second starts with what the first gives.

@@ -292,6 +292,26 @@ impl Emitter<'_> {
         let to = self.vector_target(d, lanes, t0);
         let q = lanes == Lanes::Full;
         let (a, b) = (self.vector_operand(n), self.factor(by));
+        if self.plan.features.has(state::Features::DOT) {
+            let (add, first, second) = match op {
+                V3Op::Sdot => (VPDPBSSD, a, b),
+                V3Op::Udot => (VPDPBUUD, a, b),
+                V3Op::Sudot => (VPDPBSUD, a, b),
+                _ => (VPDPBSUD, b, a),
+            };
+            let first = if let Vm::Reg(first) = first {
+                first
+            } else {
+                self.vector1(VMOVDQA, t1, first);
+                t1
+            };
+            // The sum could be added to at once, but the next one to it would wait five times as long.
+            self.vector_set(t0, 0);
+            self.asm.vector(add, t0, first, second);
+            let sum = self.vector_operand(d);
+            self.asm.vector(VPADDD, to, t0, sum);
+            return self.vector_finish(d, lanes, Size::S, to);
+        }
         if self.avx512() && self.dot_at_once(op, [d, n], by) {
             return self.vector_finish(d, lanes, Size::S, t0);
         }

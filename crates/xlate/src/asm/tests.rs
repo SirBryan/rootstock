@@ -560,8 +560,11 @@ fn a_disassembler_gives_every_opcode_its_name() {
             expected.push((asm.position(), evex, plain.clone()));
             let register = if high { 17 } else { 1 };
             let from_mask = plain.starts_with("vpmovm2");
+            // These read no memory.
+            let from_register =
+                from_mask || plain.starts_with("vmovmsk") || plain.starts_with("vsha512");
             let memory = match plain.ends_with("2m") {
-                _ if from_mask || plain.starts_with("vmovmsk") => Vm::Reg(Xmm(1)),
+                _ if from_register => Vm::Reg(Xmm(1)),
                 // A mask register is the destination, and a vector register the source.
                 true => Vm::Reg(Xmm(register)),
                 false => memory,

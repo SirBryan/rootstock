@@ -23,7 +23,8 @@ fn no_instruction_needs_what_an_interrupt_loses() {
     let mut random = Random(0);
     let mut unit = Unit::default();
     let every = Features::AVX512.with(Features::GFNI).with(Features::SHA);
-    let plans = [Features::default(), every].map(Plan::new);
+    let new = Features::DOT.with(Features::SHA512);
+    let plans = [Features::default(), every, new].map(Plan::new);
     for leaf in table.leaves.iter().filter(|leaf| leaf.decoded()) {
         for _ in 0..60 {
             let word = random.word() & !(leaf.mask | leaf.loose) | leaf.value;
