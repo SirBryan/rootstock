@@ -2,7 +2,7 @@
 //!
 //! x86's instructions for AES and SHA do the same steps as ARM's, but cut elsewhere, and SHA's have the
 //! words in another order. The round functions of SHA-1 and SHA-256 are the runtime's where the host has
-//! no such instructions, and those of SHA-512 always.
+//! no such instructions; those of SHA-512 are done in vector registers.
 
 use a64::{Crypto2Op, Crypto3Op, Crypto4Op, Inst, Lanes, Size, V, V3LongOp, V3Op};
 
@@ -335,7 +335,11 @@ impl Emitter<'_> {
                 let old = self.vector_operand(d);
                 self.asm.vector(VPADDQ, to, t1, old);
             }
-            Sha1c | Sha1p | Sha1m | Sha256h | Sha256h2 | Sha512h | Sha512h2 => {
+            Sha512h | Sha512h2 => {
+                self.sha512(op == Sha512h, [d, n, m]);
+                return Ok(());
+            }
+            Sha1c | Sha1p | Sha1m | Sha256h | Sha256h2 => {
                 self.operate();
                 return Ok(());
             }
@@ -343,6 +347,116 @@ impl Emitter<'_> {
         }
         self.vector_write(d, to);
         Ok(())
+    }
+
+    /// SHA512H (`first`) or SHA512H2: two rounds, of which the second starts with what the first gives.
+    /// That is the upper half of the result, and the second gives the lower one.
+    ///
+    /// Only the lower half of a register counts here until the last step. What a round is about, E or A, is
+    /// in the first scratch register, and then its sum.
+    fn sha512(&mut self, first: bool, [d, n, m]: [V; 3]) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let waiting = Self::waiting(0);
+        let [old, x, y] = [d, n, m].map(|v| self.vector_operand(v));
+        let turns = if first { [14, 18, 41] } else { [28, 34, 39] };
+        if first {
+            self.upper_quad(t0, m);
+            self.large_sigma(turns);
+            self.choose_quads(n, x, false);
+        } else {
+            let from = self.vector_read(m, t0);
+            self.asm.vector_copy(t0, from);
+            self.large_sigma(turns);
+            self.majority_of_quads(x, m);
+        }
+        self.upper_quad(t2, d);
+        self.asm.vector(VPADDQ, t0, t0, t2);
+        self.asm.vector(VPADDQ, t0, t0, t1);
+        self.asm.vector_store(VMOVQ_STORE, waiting, t0);
+        if first {
+            self.asm.vector(VPADDQ, t0, t0, y);
+            self.large_sigma(turns);
+            self.choose_quads(m, x, true);
+        } else {
+            self.large_sigma(turns);
+            self.majority_of_quads(y, m);
+        }
+        self.asm.vector(VPADDQ, t0, t0, old);
+        self.asm.vector(VPADDQ, t0, t0, t1);
+        let to = self.vector_dest(d, t0);
+        self.asm.vector(VMOVHPS, to, t0, waiting);
+        self.vector_write(d, to);
+    }
+
+    /// The lower half of `to` = the upper half of a register.
+    fn upper_quad(&mut self, to: Xmm, from: V) {
+        match self.vector_part(from, 8) {
+            Some(slot) => self.vector1(VMOVQ, to, slot),
+            None => {
+                let from = self.vector_read(from, to);
+                self.vector_shift(SRLDQ, to, from, 8);
+            }
+        }
+    }
+
+    /// `t1` = `t0` rotated by each of these, with exclusive or. It leaves `t0` as it is.
+    fn large_sigma(&mut self, turns: [u8; 3]) {
+        let [t0, t1, t2] = self.vector_scratch();
+        for (n, by) in turns.into_iter().enumerate() {
+            let to = if n == 0 { t1 } else { t2 };
+            if self.avx512() {
+                self.vector_shift(RORQ, to, t0, by);
+            } else {
+                self.vector_shift(SRLQ, to, t0, by);
+                if n != 0 {
+                    self.asm.vector(VPXOR, t1, t1, t2);
+                }
+                self.vector_shift(SLLQ, t2, t0, 64 - by);
+            }
+            if n != 0 || !self.avx512() {
+                self.asm.vector(VPXOR, t1, t1, t2);
+            }
+        }
+    }
+
+    /// `t0` = where a bit of it is set, that of the upper half of `upper` or of `lower`, and else the other
+    /// one's.
+    fn choose_quads(&mut self, upper: V, lower: Vm, upper_where_set: bool) {
+        let [t0, _, t2] = self.vector_scratch();
+        self.upper_quad(t2, upper);
+        if self.avx512() {
+            let table = if upper_where_set {
+                0b1100_1010
+            } else {
+                0b1010_1100
+            };
+            return self.asm.vector_imm(VPTERNLOGQ, t0, t2, lower, table);
+        }
+        // The one for clear bits, changed where they differ and the bit is set.
+        self.asm.vector(VPXOR, t2, t2, lower);
+        self.asm.vector(VPAND, t2, t2, t0);
+        if upper_where_set {
+            self.asm.vector(VPXOR, t0, t2, lower);
+        } else {
+            self.upper_quad(t0, upper);
+            self.asm.vector(VPXOR, t0, t0, t2);
+        }
+    }
+
+    /// `t0` = the bits that most of these have: it, `other`, and the upper half of `m`. It or `other` is the
+    /// lower half of `m`.
+    fn majority_of_quads(&mut self, other: Vm, m: V) {
+        let [t0, _, t2] = self.vector_scratch();
+        self.upper_quad(t2, m);
+        if self.avx512() {
+            return self.asm.vector_imm(VPTERNLOGQ, t0, t2, other, 0b1110_1000);
+        }
+        // That lower half, changed where both others differ from it.
+        let lower = self.vector_operand(m);
+        self.asm.vector(VPXOR, t0, t0, other);
+        self.asm.vector(VPXOR, t2, t2, lower);
+        self.asm.vector(VPAND, t0, t0, t2);
+        self.asm.vector(VPXOR, t0, t0, lower);
     }
 
     /// The end of SHA256SU1 without x86's instruction: `d` = t0 and the sigma of two words of `m` and
