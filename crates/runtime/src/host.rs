@@ -123,6 +123,8 @@ pub enum Exception {
     /// The word.
     Undefined(u32),
     Eret,
+    /// It needs floating point or NEON, and [`Ctx::FP_TRAPPED`] is set.
+    FloatTrapped,
     /// The next instruction cannot be fetched: [`Cpu::pc`] is not mapped, or not executable.
     Fetch(Fault),
     /// [`Cpu::pc`] is not a multiple of 4.

@@ -168,6 +168,31 @@ fn every_load_and_store_has_an_access_and_nothing_else_does() {
 }
 
 #[test]
+fn the_float_unit_is_needed_by_the_vector_classes_and_no_others() {
+    let wrong = wrong(|leaf, word, inst| {
+        // Bit 26 of every load and store says which registers it is about.
+        let vector = leaf.group.starts_with("simd_dp")
+            || leaf.group.starts_with("ldst") && word >> 26 & 1 != 0;
+        let system = match inst {
+            Inst::Mrs { reg, .. } | Inst::Msr { reg, .. } => {
+                [SysReg::FPCR, SysReg::FPSR].contains(&reg)
+            }
+            _ => false,
+        };
+        (inst.needs_float() != (vector || system)).then(|| leaf.group.to_owned())
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // mrs x0, fpcr; msr fpsr, x0; mrs x0, nzcv
+    for (word, needed) in [
+        (0xd53b_4400, true),
+        (0xd51b_4420, true),
+        (0xd53b_4200, false),
+    ] {
+        assert_eq!(decode(word).needs_float(), needed, "{word:#x}");
+    }
+}
+
+#[test]
 fn every_encoding_needs_the_extension_the_table_gives_it() {
     // Part of every CPU here, or a hint, which any CPU takes for a NOP.
     const BASE: [&str; 9] = [

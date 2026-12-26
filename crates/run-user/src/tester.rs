@@ -225,9 +225,10 @@ impl Host for Case<'_> {
             Exception::Svc(immediate) => syndrome(SVC, immediate),
             Exception::Brk(immediate) => syndrome(BRK, immediate),
             Exception::Unaligned(access) => Outcome::Exception(unaligned(access)),
-            // The last two can't be: `has` answered for them.
+            // The last two can't be: `has` answered for them. Nor can the third.
             Exception::Undefined(_)
             | Exception::Hvc(_)
+            | Exception::FloatTrapped
             | Exception::Eret
             | Exception::Fetch(_)
             | Exception::Misaligned => Outcome::Undefined,

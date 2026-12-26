@@ -30,4 +30,4 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
   `src/soft/`.
 - `src/asm/tests.rs` has a disassembler read back what the assembler wrote. It needs GNU binutils, on Linux.
 
-The first two run translated code, so they need an x86-64 host.
+All but the last run translated code, so they need an x86-64 host.

@@ -170,6 +170,8 @@ pub enum Stub {
     Brk,
     Undefined,
     Eret,
+    /// An instruction that needs floating point or NEON, in a unit where they trap.
+    FloatTrapped,
     /// A system register that is not a plain field of `Vcpu`.
     SysRead,
     SysWrite,

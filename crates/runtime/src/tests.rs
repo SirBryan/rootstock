@@ -44,6 +44,8 @@ const TLBI: u32 = 11;
 const FLOAT: u32 = 12;
 /// The same, and in one row with the ADD behind it.
 const FLOAT_ADD: u32 = 13;
+/// What the host does for it is X5 += 1.
+const FLOAT_TRAPPED: u32 = 14;
 
 /// The instruction after which FPCR is not 0 any more.
 const FPCR_AT: u32 = 18;
@@ -52,7 +54,7 @@ const FPSR: u32 = SysReg::FPSR.0 as u32;
 /// X8 at the start. FPCR keeps the default NaN and the rounding, and FPSR keeps QC.
 const X8: u64 = 1 << 27 | 1 << 25 | 1 << 22;
 
-const PROGRAM: [u32; 26] = [
+const PROGRAM: [u32; 27] = [
     word(ADD, 8, 0),
     word(ADD, 3, 1),
     word(LOAD, 0, 2),
@@ -78,6 +80,7 @@ const PROGRAM: [u32; 26] = [
     word(MSR, FPSR, 8),
     word(MRS, FPSR, 2),
     word(SVC, 1, 0),
+    word(FLOAT_TRAPPED, 0, 0),
     word(SVC, 2, 0),
 ];
 
@@ -118,7 +121,7 @@ fn expected() -> Vec<Seen> {
                 }
             }
             SVC if operand == 2 => return states,
-            SVC => x[5] += 1,
+            SVC | FLOAT_TRAPPED => x[5] += 1,
             B | BR => pc = operand as usize,
             _ => {}
         }
@@ -128,7 +131,7 @@ fn expected() -> Vec<Seen> {
 /// Every stub has an address behind the code.
 struct Stubs(u64);
 
-const STUBS: [Stub; 9] = [
+const STUBS: [Stub; 10] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -138,6 +141,7 @@ const STUBS: [Stub; 9] = [
     Stub::Mem(8),
     Stub::Tlbi,
     Stub::Undefined,
+    Stub::FloatTrapped,
 ];
 
 impl Addresses for Stubs {
@@ -287,10 +291,10 @@ impl Translate for Translator {
                 _ => {
                     call(
                         out,
-                        if op == SVC {
-                            Stub::Svc
-                        } else {
-                            Stub::Undefined
+                        match op {
+                            SVC => Stub::Svc,
+                            FLOAT_TRAPPED => Stub::FloatTrapped,
+                            _ => Stub::Undefined,
                         },
                     );
                     open = false;
@@ -458,7 +462,7 @@ impl Machine<'_> {
                     let distance = i32::from_le_bytes(bytes(frame.rip + 1));
                     frame.rip += 5;
                     let to = frame.rip.wrapping_add_signed(distance.into());
-                    if let Some(stub) = to.checked_sub(self.stubs.0).filter(|&at| at < 9) {
+                    if let Some(stub) = to.checked_sub(self.stubs.0).filter(|&at| at < 10) {
                         return Left::Stub(STUBS[stub as usize]);
                     }
                     assert_eq!(op, JMP);
@@ -521,7 +525,7 @@ impl Host for Machine<'_> {
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
         self.check(vcpu);
         match exception {
-            Exception::Svc(1) => {
+            Exception::Svc(1) | Exception::FloatTrapped => {
                 vcpu.cpu.x[5] += 1;
                 Next::Resume
             }
@@ -889,8 +893,8 @@ fn an_access_that_is_not_canonical_faults_at_the_first_such_address() {
 
 #[test]
 fn a_program_larger_than_its_room_still_runs() {
-    // Each unit takes 64 bytes at least, and there are up to 25 of them.
-    for lines in 2..25 {
+    // Each unit takes 64 bytes at least, and there are up to 26 of them.
+    for lines in 2..26 {
         run(1, 64 * lines, u64::MAX);
     }
 }

@@ -193,6 +193,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Lookup` | `rax` = ARM address: find or make code, jump there |
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state |
+| `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
 | `SysRead`, `SysWrite` | A system register that is not a plain field of `Vcpu`; also FPSR, and a write of FPCR |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |

@@ -513,7 +513,7 @@ fn reloc_of(tag: u8, at: u32, value: i64) -> Option<Reloc> {
 }
 
 /// The stubs without a number, by their code. A new one goes to the end.
-const STUBS: [Stub; 19] = [
+const STUBS: [Stub; 20] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -533,6 +533,7 @@ const STUBS: [Stub; 19] = [
     Stub::Wfe,
     Stub::Sev,
     Stub::Yield,
+    Stub::FloatTrapped,
 ];
 const OP: u32 = 1 << 16;
 const MEM: u32 = 2 << 16;
@@ -558,6 +559,7 @@ fn stub_code(stub: Stub) -> u32 {
         Stub::Wfe => 16,
         Stub::Sev => 17,
         Stub::Yield => 18,
+        Stub::FloatTrapped => 19,
         Stub::Op(number) => OP | u32::from(number),
         Stub::Mem(number) => MEM | u32::from(number),
     }

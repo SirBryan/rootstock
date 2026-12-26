@@ -273,7 +273,7 @@ impl<O: Os> Host for Running<'_, O> {
                 });
                 return Next::Leave;
             }
-            Exception::Hvc(_) | Exception::Eret => (SIGILL, None),
+            Exception::Hvc(_) | Exception::Eret | Exception::FloatTrapped => (SIGILL, None),
             Exception::Fetch(_) => (SIGSEGV, Some(vcpu.cpu.pc)),
             Exception::Misaligned => (SIGBUS, Some(vcpu.cpu.pc)),
             Exception::Unaligned(access) => (SIGBUS, Some(access.va)),

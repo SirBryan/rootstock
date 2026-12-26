@@ -734,6 +734,18 @@ impl Inst {
         }
     }
 
+    /// Whether it needs the floating-point and vector unit, which CPACR_EL1.FPEN can have trap: for
+    /// one of its registers, FPCR or FPSR.
+    #[must_use]
+    pub fn needs_float(&self) -> bool {
+        match *self {
+            Inst::Mrs { reg, .. } | Inst::Msr { reg, .. } => {
+                matches!(reg, SysReg::FPCR | SysReg::FPSR)
+            }
+            _ => (self.uses() | self.defs()).v != 0,
+        }
+    }
+
     /// The conditions it reads, one bit each by their numbers in the encoding, always apart. A
     /// reader of C alone, ADC or SBC, counts as [`Cond::Cs`].
     #[must_use]

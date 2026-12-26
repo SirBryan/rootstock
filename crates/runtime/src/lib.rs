@@ -479,6 +479,7 @@ impl<'a> Runtime<'a> {
             Stub::Brk => return raise(vcpu, host, Exception::Brk(immediate)),
             Stub::Undefined => return raise(vcpu, host, Exception::Undefined(word)),
             Stub::Eret => return raise(vcpu, host, Exception::Eret),
+            Stub::FloatTrapped => return raise(vcpu, host, Exception::FloatTrapped),
             Stub::SysRead if SysReg(immediate) == SysReg::FPCR => {
                 self.frame.gpr[0] = vcpu.cpu.fpcr.into();
                 return None;

@@ -37,7 +37,7 @@ mod vop;
 
 use a64::Inst;
 use state::Plan;
-use unit::{Ctx, Unit};
+use unit::{Ctx, Stub, Unit};
 
 use emit::{Done, Emitter, Uncovered};
 pub use translator::Translator;
@@ -64,6 +64,10 @@ pub fn translate(request: &Request<'_>, out: &mut Unit) {
 }
 
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
+    if emitter.ctx.has(Ctx::FP_TRAPPED) && inst.needs_float() {
+        emitter.stub(Stub::FloatTrapped);
+        return Ok(());
+    }
     let modules = [
         Emitter::integer,
         Emitter::memory,
@@ -77,4 +81,48 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         }
     }
     Err(Uncovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use state::Features;
+    use unit::Reloc;
+
+    use super::*;
+
+    #[test]
+    fn floating_point_leaves_before_it_does_anything_where_it_traps() {
+        let words = [
+            0x9100_0400, // add x0, x0, #1
+            0x1e60_2800, // fadd d0, d0, d0
+            0x3cc1_0400, // ldr q0, [x0], #16
+            0xd53b_4400, // mrs x0, fpcr
+            0xd65f_03c0, // ret
+        ];
+        let plan = Plan::new(Features::default());
+        let trapped = |ctx| {
+            let request = Request {
+                words: &words,
+                entry: 0,
+                ctx,
+                plan: &plan,
+                limit: 5,
+            };
+            let mut unit = Unit::default();
+            translate(&request, &mut unit);
+            let calls = unit.relocs.iter().filter_map(|reloc| match reloc {
+                Reloc::Stub {
+                    at,
+                    id: Stub::FloatTrapped,
+                } => Some(*at),
+                _ => None,
+            });
+            // The displacement of a call that is the first thing in its row.
+            let rows = |at| unit.side.iter().find(|row| row.host + 1 == at);
+            let rows = calls.map(|at| rows(at).map(|row| row.word));
+            rows.collect::<alloc::vec::Vec<_>>()
+        };
+        assert_eq!(trapped(Ctx::FP_TRAPPED), [Some(1), Some(2), Some(3)]);
+        assert_eq!(trapped(Ctx(0)), []);
+    }
 }
