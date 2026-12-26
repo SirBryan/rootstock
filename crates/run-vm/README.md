@@ -37,10 +37,19 @@ time, and tells how long the answer took and what a start that failed had said. 
 `cargo run -p run-vm --example device-tree 1 256 "console=ttyAMA0" > tree.dtb` writes the device tree, with which the
 same kernel starts in QEMU's `virt` machine.
 
+The same tests in QEMU, on its `virt` board, with a `qemu-system-aarch64` that has the Rootstock accelerator:
+
+```sh
+ROOTSTOCK_QEMU=PROGRAM cargo xtask vm
+```
+
+There QEMU itself puts Linux into memory, with a device tree of all its devices.
+
 ## Where things are
 
 - `src/machine.rs`: the machine, its calls and its serial port. `src/kvm.rs`: KVM's interface.
 - `src/linux.rs`: where a kernel goes. `src/tree.rs`: the device tree. `src/serial.rs`: the PL011. `src/places.rs`: where
   devices are.
+- `src/qemu.rs`: the same machine in QEMU.
 - `src/image.rs`: `flat`, which makes the monitor's flat file from the linker's ELF file.
 - `tests/machinery.rs`: the monitor's own tests. `tests/guests.rs`: ARM guests.

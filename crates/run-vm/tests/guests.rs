@@ -127,8 +127,7 @@ mod tests {
             initramfs: initramfs.to_vec(),
             command_line: format!("console=ttyAMA0 earlycon panic=-1{more}"),
         };
-        machine.boot(linux).unwrap();
-        machine
+        machine.boot(linux)
     }
 
     /// Waits for the line that the first programs of the initramfs end with.

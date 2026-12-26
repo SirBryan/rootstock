@@ -258,8 +258,8 @@ impl Files {
             initramfs: self.archive.clone(),
             command_line: format!("console=ttyAMA0 quiet panic=-1 -- {}", names.join(" ")),
         };
-        machine.boot(linux).map_err(|error| error.to_string())?;
-        let outcome = machine.run().map_err(|error| error.to_string())?;
+        let outcome = machine.boot(linux).run();
+        let outcome = outcome.map_err(|error| error.to_string())?;
         if outcome.end != End::Off {
             return Err(format!(
                 "the machine ended by {:?}\n{}\n{}{}",

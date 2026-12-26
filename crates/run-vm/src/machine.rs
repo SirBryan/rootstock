@@ -2,7 +2,7 @@
 use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
 use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
-use crate::{Error, Linux};
+use crate::{Error, Linux, qemu};
 use abi::{Boot, Call, Shared, Span};
 use std::collections::BTreeMap;
 use std::ffi::c_ulong;
@@ -22,7 +22,8 @@ const SHARED: u64 = 0xc000;
 const IMAGE: u64 = 2 * MIB;
 /// Where the ARM machine's first 4 GiB are.
 const LOW_BASE: u64 = 1 << 38;
-type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
+
+pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 
 /// What to run. [`Machine::new`] has a default for all but the monitor.
 pub struct Machine<'a> {
@@ -38,9 +39,10 @@ pub struct Machine<'a> {
     pub arm_x0: u64,
     /// The machine is stopped after this long, however it is doing.
     pub limit: Duration,
-    monitor: Vec<u8>,
-    watcher: Watcher<'a>,
-    listener: Watcher<'a>,
+    pub(crate) linux: Option<Linux>,
+    pub(crate) monitor: Vec<u8>,
+    pub(crate) watcher: Watcher<'a>,
+    pub(crate) listener: Watcher<'a>,
 }
 
 /// How a run ended.
@@ -64,13 +66,22 @@ pub struct Outcome {
     pub log: String,
     /// What the ARM system wrote to its serial port.
     pub console: String,
-    /// Every vCPU's registers, where the end was neither off nor a reset.
+    /// Every vCPU's registers, where the end was neither off nor a reset. From QEMU, its own words:
+    /// errors, and the registers of the vCPU that stopped the machine.
     pub cpus: String,
     pub took: Duration,
 }
 
 /// What a watcher can do to the running machine.
-pub struct Control<'a> {
+pub struct Control<'a>(pub(crate) Devices<'a>);
+
+/// Whose interrupt lines and serial port they are.
+pub(crate) enum Devices<'a> {
+    Own(Own<'a>),
+    Qemu(&'a qemu::Wires),
+}
+
+pub(crate) struct Own<'a> {
     vm: &'a Fd,
     shared: &'a Shared,
     serial: &'a Mutex<Serial>,
@@ -80,8 +91,28 @@ impl Control<'_> {
     /// Sets the level of a shared peripheral interrupt, 0 being the ARM system's interrupt 32.
     ///
     /// # Errors
-    /// KVM refused the interrupt.
+    /// KVM, or QEMU, refused the interrupt.
     pub fn line(&self, spi: usize, up: bool) -> Result<(), Error> {
+        match &self.0 {
+            Devices::Own(own) => own.line(spi, up),
+            Devices::Qemu(wires) => wires.line(spi, up),
+        }
+    }
+
+    /// Types something into the serial port.
+    ///
+    /// # Errors
+    /// KVM refused the interrupt that tells the ARM system, or QEMU has gone.
+    pub fn send(&self, bytes: &[u8]) -> Result<(), Error> {
+        match &self.0 {
+            Devices::Own(own) => own.serial(|serial| serial.typed(bytes)),
+            Devices::Qemu(wires) => wires.send(bytes),
+        }
+    }
+}
+
+impl Own<'_> {
+    fn line(&self, spi: usize, up: bool) -> Result<(), Error> {
         let (word, bit) = (spi / 64, 1u64 << (spi % 64));
         if up {
             self.shared.level[word].fetch_or(bit, SeqCst);
@@ -91,14 +122,6 @@ impl Control<'_> {
         }
         self.vm
             .interrupt(self.shared.irq_cpu.load(SeqCst), abi::VECTOR)
-    }
-
-    /// Types something into the serial port.
-    ///
-    /// # Errors
-    /// KVM refused the interrupt that tells the ARM system.
-    pub fn send(&self, bytes: &[u8]) -> Result<(), Error> {
-        self.serial(|serial| serial.typed(bytes))
     }
 
     /// Does something with the serial port, and moves its interrupt line if that changed.
@@ -217,7 +240,7 @@ struct Text<'a> {
     listener: Watcher<'a>,
 }
 
-fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -227,8 +250,8 @@ impl Common<'_> {
         self.ended.notify_all();
     }
 
-    fn control(&self) -> Control<'_> {
-        Control {
+    fn devices(&self) -> Own<'_> {
+        Own {
             vm: &self.vm,
             shared: self.low.shared(),
             serial: &self.serial,
@@ -241,7 +264,7 @@ impl Common<'_> {
         text.console.push(byte);
         if byte == b'\n' {
             let line = String::from_utf8_lossy(&text.console[text.heard..]);
-            (text.listener)(line.trim_end(), &self.control());
+            (text.listener)(line.trim_end(), &Control(Devices::Own(self.devices())));
             text.heard = text.console.len();
         }
     }
@@ -264,7 +287,7 @@ impl Common<'_> {
         while let Some(len) = text.log[text.seen..].iter().position(|b| *b == b'\n') {
             let line = String::from_utf8_lossy(&text.log[text.seen..text.seen + len]).into_owned();
             text.seen += len + 1;
-            (text.watcher)(&line, &self.control());
+            (text.watcher)(&line, &Control(Devices::Own(self.devices())));
         }
     }
 }
@@ -285,26 +308,22 @@ impl<'a> Machine<'a> {
             arm_entry: 1 << 30,
             arm_x0: 0,
             limit: Duration::from_secs(10),
+            linux: None,
             monitor,
             watcher: Box::new(|_, _| ()),
             listener: Box::new(|_, _| ()),
         }
     }
 
-    /// Loads a kernel, to be started in place of what `arm_entry` said. The number of vCPUs and the
-    /// memory must be set before.
-    ///
-    /// # Errors
-    /// It is no arm64 kernel, or doesn't fit into the memory.
-    pub fn boot(&mut self, linux: Linux) -> Result<(), Error> {
-        let placed = linux.place(self.cpus, self.ram)?;
-        self.load.extend(placed.load);
-        self.arm_entry = placed.entry;
-        self.arm_x0 = placed.x0;
-        Ok(())
+    /// Loads a kernel, to be started in place of what `arm_entry` said.
+    #[must_use]
+    pub fn boot(mut self, linux: Linux) -> Machine<'a> {
+        self.linux = Some(linux);
+        self
     }
 
-    /// Calls `watcher` with each line of the log while the vCPU that wrote it waits.
+    /// Calls `watcher` with each line of the log while the vCPU that wrote it waits; in QEMU, a moment
+    /// after.
     #[must_use]
     pub fn watch(mut self, watcher: impl FnMut(&str, &Control) + Send + 'a) -> Machine<'a> {
         self.watcher = Box::new(watcher);
@@ -312,18 +331,29 @@ impl<'a> Machine<'a> {
     }
 
     /// Calls `listener` with each line that the ARM system writes to its serial port, while the vCPU
-    /// that wrote it waits. It can answer with [`Control::send`].
+    /// that wrote it waits; in QEMU, a moment after. It can answer with [`Control::send`].
     #[must_use]
     pub fn listen(mut self, listener: impl FnMut(&str, &Control) + Send + 'a) -> Machine<'a> {
         self.listener = Box::new(listener);
         self
     }
 
-    /// Runs the machine to its end.
+    /// Runs the machine to its end: here, or in the QEMU that the environment's `ROOTSTOCK_QEMU`
+    /// names.
     ///
     /// # Errors
-    /// The host could not make the machine. Whatever happens in it is an [`Outcome`].
-    pub fn run(self) -> Result<Outcome, Error> {
+    /// The host could not make the machine, or the kernel is no arm64 kernel or doesn't fit into the
+    /// memory. Whatever happens in it is an [`Outcome`].
+    pub fn run(mut self) -> Result<Outcome, Error> {
+        if let Some(program) = std::env::var_os("ROOTSTOCK_QEMU") {
+            return qemu::run(self, program.as_ref());
+        }
+        if let Some(linux) = self.linux.take() {
+            let placed = linux.place(self.cpus, self.ram)?;
+            self.load.extend(placed.load);
+            self.arm_entry = placed.entry;
+            self.arm_x0 = placed.x0;
+        }
         let system = Fd::system()?;
         let vm = system.make("KVM_CREATE_VM", kvm::CREATE_VM, 0)?;
         vm.enable(kvm::CAP_SPLIT_IRQCHIP, 24)?;
@@ -711,11 +741,11 @@ fn device(common: &Common, at: u64, value: Option<u64>) -> Result<u64, Error> {
         )));
         return Ok(0);
     }
-    let control = common.control();
+    let devices = common.devices();
     let Some(value) = value else {
-        return Ok(control.serial(|serial| serial.read(offset))?.into());
+        return Ok(devices.serial(|serial| serial.read(offset))?.into());
     };
-    if let Some(byte) = control.serial(|serial| serial.write(offset, value as u32))? {
+    if let Some(byte) = devices.serial(|serial| serial.write(offset, value as u32))? {
         common.sent(byte);
     }
     Ok(0)

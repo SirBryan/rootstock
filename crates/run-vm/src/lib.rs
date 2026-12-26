@@ -3,7 +3,8 @@
 //!
 //! It keeps `abi`'s side of the start and the calls. [`flat`] makes the monitor's file from the
 //! linker's. [`Linux`] is a kernel with its first programs, put into memory as arm64's boot protocol
-//! asks, with a device tree of this machine.
+//! asks, with a device tree of this machine. With `ROOTSTOCK_QEMU` in the environment,
+//! the same machine runs in QEMU.
 mod image;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kvm;
@@ -15,6 +16,8 @@ mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod machine;
 mod places;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod qemu;
 #[cfg_attr(
     not(all(target_os = "linux", target_arch = "x86_64")),
     allow(dead_code, reason = "only its tests run without the machine")

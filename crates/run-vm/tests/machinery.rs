@@ -144,7 +144,8 @@ mod tests {
         for (x0, end) in [(0x8400_0000, End::Off), (5, End::Late)] {
             let mut machine = Machine::new(monitor());
             machine.cpus = 2;
-            machine.arm_entry = machine.ram.at + 0x8000;
+            // QEMU has a device tree at the start of the memory.
+            machine.arm_entry = machine.ram.at + (2 << 20);
             machine.load.push((machine.arm_entry, program.clone()));
             machine.arm_x0 = x0;
             machine.limit = Duration::from_secs(1);
