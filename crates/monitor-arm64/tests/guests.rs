@@ -35,6 +35,12 @@ mod tests {
         "16 bytes at once",
     ];
 
+    /// A branch to an address with a tag goes on without it, as [`KNOWN`]: TBID is newer than ARMv8.0.
+    const TBID: (&str, [&str; 4]) = (
+        "  tbi 1, tbid 1:",
+        ["    br 5a", "    br 80", "    blr a5", "    blr 7f"],
+    );
+
     /// What came of a machine: all that its serial port got, and whether it switched itself off.
     struct Outcome {
         console: String,
@@ -137,9 +143,14 @@ mod tests {
 
     /// Without the lines of the monitor's own log.
     fn compared(text: &str) -> String {
+        let mut tbid = false;
         text.split_inclusive('\n')
             .filter(|line| {
-                let known = KNOWN.iter().any(|known| line.starts_with(known));
+                if line.starts_with("  tbi ") {
+                    tbid = line.starts_with(TBID.0);
+                }
+                let known = KNOWN.iter().any(|known| line.starts_with(known))
+                    || tbid && TBID.1.iter().any(|known| line.starts_with(known));
                 !known && !line.starts_with("monitor: ")
             })
             .collect()
