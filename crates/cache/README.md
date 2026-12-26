@@ -1,0 +1,32 @@
+# cache
+
+Keeps translated code in memory: it places units, finds them, links them to one another, drops them, and uses their
+space again once no vCPU can still be inside.
+
+What makes that hard is that ARM code changes while other vCPUs run it. The cache's answer:
+
+- A unit is dropped by cutting every way into it first: links, then lookup table entries, then the unit itself.
+- Each drop gets a `Moment`. A vCPU calls `quiet` whenever it is outside translated code, and a unit's memory is used
+  again only after every vCPU has been quiet since. `passed` tells whether that is so, which is what a `dsb` waits for.
+- A unit made from bytes that were read before a drop is refused, and its maker starts again.
+
+The [crate's documentation](src/lib.rs) has the calls in the order a vCPU makes them, and rules 3 to 6 of
+[docs/interfaces.md](../../docs/interfaces.md), section 9, say why.
+
+It works on two areas of memory for each exception level that its user maps, and uses no operating system.
+
+## Where things are
+
+- `src/lib.rs`: `Cache` and all its calls. `src/moments.rs`: who has let go of what.
+- `src/area.rs`, `src/extents.rs`, `src/chunks.rs`: memory for code, tables and records. `src/lock.rs`: the lock.
+- `src/side.rs`: side tables, packed. `src/x86.rs`: the few x86 bytes the cache writes itself.
+- `src/store.rs`: the form in which units are kept in a file.
+
+## Tests and speed
+
+`src/model.rs` runs random calls from several threads against a plain model. Speed, with the amount of code that a
+macOS start has:
+
+```sh
+cargo bench -p cache --profile dist
+```

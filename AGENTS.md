@@ -48,8 +48,8 @@ builds the monitor and runs its tests in virtual machines. The check can't, as f
 | compiler flags and the build cache | `.cargo/config.toml`, `scripts/rustc-wrapper` |
 
 To add a crate, make `crates/<name>` with a package of the same name, inherit the
-`[workspace.package]` fields, and add `[lints] workspace = true`. The workspace takes every directory
-of `crates/`.
+`[workspace.package]` fields, and add `[lints] workspace = true`. Give it a `README.md`: what it is for,
+how to use and test it, and where things are. The workspace takes every directory of `crates/`.
 
 ## Code
 

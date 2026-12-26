@@ -1,0 +1,13 @@
+# xtask
+
+The repository's own commands, run as `cargo xtask COMMAND`:
+
+| Command | What it does |
+|---|---|
+| `check` | What a commit has to pass: format, lints for every target, tests, documentation and manifests, side by side |
+| `vm` | Builds the monitor with its self-tests and runs them in virtual machines. Needs Linux on x86-64 with `/dev/kvm` |
+
+`src/check.rs` lists the steps of `check`; each builds in a directory of its own under `target/`, so that none waits for
+another. `src/manifests.rs` checks what Cargo lets a manifest, the lock file or a crate's directory get wrong.
+
+It has no dependencies, so that it starts fast.

@@ -62,6 +62,9 @@ pub(crate) fn problems(root: &Path) -> io::Result<Vec<String>> {
         if !inherits_lints(&manifest) {
             problems.push(format!("{shown}: add `[lints]` with `workspace = true`"));
         }
+        if !package.join("README.md").is_file() {
+            problems.push(format!("{shown}: write a README.md beside it"));
+        }
         let directory = package.file_name().unwrap_or_default().to_string_lossy();
         if package_name(&manifest) != Some(&*directory) {
             problems.push(format!(

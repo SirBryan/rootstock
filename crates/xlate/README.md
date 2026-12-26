@@ -1,0 +1,31 @@
+# xlate
+
+The translator: ARM instructions go in, a [`Unit`](../unit) of x86-64 code comes out.
+
+It takes the instructions that the entry reaches inside one page, in one pass, and gives each its x86 code. Registers
+have fixed places (the `Plan` of [`state`](../state)). ARM's flags stay in x86's from the instruction that sets them to
+the one that reads them, and are saved only where something in between would overwrite them.
+
+Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/interfaces.md) has the rest:
+
+- At every host instruction that can fault, all ARM registers have their values from before the ARM instruction.
+- An instruction that is not covered becomes a call that reports it. It is never guessed and never skipped.
+- A unit depends on nothing beyond the bytes it was made from and its `Ctx`.
+
+## Where things are
+
+- `src/region.rs`: which instructions become one unit, and which flags are still read.
+- `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
+- `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/vector.rs`: one kind of instruction each.
+- `src/asm.rs`, `src/vop.rs`: x86's encodings.
+- `src/soft.rs` and `src/soft/`: instructions done in Rust, where x86 code would be long or give another answer.
+- `src/translator.rs`: `Translator`, which is what [`runtime`](../runtime) uses.
+
+## Tests
+
+- `tests/chip.rs` runs every recorded instruction case and compares it with what a real ARM chip did. It names the few
+  accepted differences, and holds how many cases are translated.
+- `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
+- `src/asm/tests.rs` has a disassembler read back what the assembler wrote. It needs GNU binutils, on Linux.
+
+The first two run translated code, so they need an x86-64 host.

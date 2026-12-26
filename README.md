@@ -5,7 +5,7 @@ code inside a KVM virtual machine, using the CPU's own page tables, and leaves t
 
 It does not run macOS yet. [docs/plan.md](docs/plan.md) has the stages and what each must reach,
 [docs/interfaces.md](docs/interfaces.md) how the parts meet, and [AGENTS.md](AGENTS.md) the rules for
-changing the code.
+changing the code. Each crate in [crates/](crates) has a README of its own.
 
 ```sh
 git config filter.lockfile.clean scripts/clean-lockfile   # once in a clone

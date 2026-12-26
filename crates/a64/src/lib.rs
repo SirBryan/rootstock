@@ -21,3 +21,7 @@ mod sysreg;
 pub use decode::decode;
 pub use facts::{Access, Flow, Mask, Need, ZVA_BYTES};
 pub use inst::*;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
