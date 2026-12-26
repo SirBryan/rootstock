@@ -117,6 +117,7 @@ dependencies = [
  "a64",
  "abi",
  "cache",
+ "mmu",
  "runtime",
  "state",
  "unit",

@@ -40,7 +40,7 @@ The register plan is data. A second plan for CPUs with 32 general registers is a
 
 - **Start.** Not an operating system and no EFI: a flat file of some hundred KB that QEMU places in memory. Every vCPU begins in 64-bit mode at its first instruction. It builds its own page tables, then
   runs Ambrosia at the address where the ARM machine has its firmware, translated, with the ARM page tables off.
-- **ARM page tables off** means addresses are physical: one flat table with 2 MiB pages, kept for that case.
+- **ARM page tables off** means addresses are physical. The x86 tables are filled in the same way, page by page as they are touched: only a kernel's first steps run like that.
 - **Vectors.** Page faults, invalid opcodes and general faults go through the side table to ARM exceptions. External interrupts and requests between vCPUs follow rules 2 and 5.
 - **System registers.** The ones that change translation or paging (SCTLR, TCR, TTBR, MAIR, CPACR, PSTATE.PAN) are written in one place. All others are stored and given back, each on a list.
   Unlisted ones are an error with a name.

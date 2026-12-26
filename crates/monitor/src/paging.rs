@@ -6,6 +6,8 @@ use crate::layout::{LARGE, PAGE};
 pub(crate) const PRESENT: u64 = 1;
 pub(crate) const WRITE: u64 = 1 << 1;
 pub(crate) const USER: u64 = 1 << 2;
+/// Every access goes to where the memory is, as it was asked for.
+pub(crate) const UNCACHED: u64 = 1 << 3 | 1 << 4;
 pub(crate) const LEAF: u64 = 1 << 7;
 pub(crate) const GLOBAL: u64 = 1 << 8;
 pub(crate) const NO_EXECUTE: u64 = 1 << 63;

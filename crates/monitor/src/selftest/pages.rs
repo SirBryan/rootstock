@@ -1,0 +1,621 @@
+//! ARM programs under ARM page tables: address spaces, mappings that change while others use them, and
+//! each way to say so.
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+use mmu::Registers;
+use runtime::{Host, Stopped};
+
+use super::arm::*;
+use super::programs::{self, Bench, WELL, WRONG, load, own, shared};
+use super::{end, meet};
+use crate::vcpus::El;
+use crate::{apic, guest, host, log, start, x86};
+
+const MIB: u64 = 1 << 20;
+
+// An entry of the ARM tables: what is not said is that EL1 alone reads and writes, and anyone runs.
+const BLOCK: u64 = 1;
+const TABLE: u64 = 3;
+const USER: u64 = 1 << 6;
+const READ_ONLY: u64 = 1 << 7;
+const NOT_GLOBAL: u64 = 1 << 11;
+const NO_RUN: u64 = 3 << 53;
+/// Shared between CPUs, and touched before.
+const ALWAYS: u64 = 3 << 8 | 1 << 10;
+
+/// How many pages there are to map in turn. Page `n` begins with a function that returns `n` in X1, and
+/// has `n` at [`DATA`].
+const PAGES: u64 = 200;
+const DATA: u32 = 64;
+/// Where the tests map them, in the low half.
+const LOW: u64 = 0x12_3400_0000;
+
+/// A form of ARM page tables: bits of a page, and of the addresses of one half.
+#[derive(Clone, Copy, Debug)]
+struct Form {
+    page: u32,
+    width: u32,
+}
+
+/// Linux's most common one, and macOS's.
+const FORMS: [Form; 2] = [
+    Form {
+        page: 12,
+        width: 39,
+    },
+    Form {
+        page: 14,
+        width: 47,
+    },
+];
+
+impl Form {
+    fn size(self) -> u64 {
+        1 << self.page
+    }
+
+    /// A mapping of the level above pages: 2 MiB or 32 MiB.
+    fn block(self) -> u32 {
+        2 * self.page - 3
+    }
+
+    /// Where the high half has all of the RAM, for EL1.
+    fn all(self, pa: u64) -> u64 {
+        (!0 << self.width) + pa
+    }
+
+    /// Where it has the first 72 MiB to run at both levels, and to read.
+    fn code(self, pa: u64) -> u64 {
+        self.all(pa) + (64 << 30)
+    }
+
+    /// Where it has them to read, write and run, for `el`.
+    fn free(self, pa: u64, el: El) -> u64 {
+        self.code(pa) + ((1 + el as u64) << 32)
+    }
+
+    /// What an entry holds.
+    fn value(self, pa: u64, bits: u32, rights: u64) -> u64 {
+        let kind = if bits == self.page { TABLE } else { BLOCK };
+        pa | kind | ALWAYS | rights
+    }
+
+    /// The physical address of page `n`.
+    fn page(self, n: u64) -> u64 {
+        shared() + MIB + n * self.size()
+    }
+}
+
+fn ram(offset: u64) -> u64 {
+    start::boot().ram.at + offset
+}
+
+fn at(pa: u64) -> &'static AtomicU64 {
+    let at = guest::ram(pa).unwrap_or_else(|| log::crash(format_args!("{pa:#x} is no RAM")));
+    // SAFETY: eight bytes of the ARM system's memory, which all accesses take at once.
+    unsafe { AtomicU64::from_ptr(at.cast()) }
+}
+
+/// ARM tables under construction, in memory from `next` on.
+struct Tables {
+    form: Form,
+    root: u64,
+    next: u64,
+}
+
+impl Tables {
+    fn new(form: Form, start: u64) -> Tables {
+        let mut tables = Tables {
+            form,
+            root: start,
+            next: start,
+        };
+        tables.root = tables.table();
+        tables
+    }
+
+    fn table(&mut self) -> u64 {
+        let table = self.next;
+        self.next += self.form.size();
+        for word in (table..self.next).step_by(8) {
+            at(word).store(0, SeqCst);
+        }
+        table
+    }
+
+    /// The physical address of the entry for `va` that maps `1 << bits` bytes, with the tables above it.
+    fn entry(&mut self, va: u64, bits: u32) -> u64 {
+        let (page, stride) = (self.form.page, self.form.page - 3);
+        let levels = (self.form.width - page).div_ceil(stride);
+        let mut shift = page + (levels - 1) * stride;
+        let mut table = self.root;
+        let mut width = self.form.width;
+        loop {
+            let entry = table + (va >> shift & ((1 << (width - shift)) - 1)) * 8;
+            if shift == bits {
+                return entry;
+            }
+            if at(entry).load(SeqCst) == 0 {
+                let new = self.table();
+                at(entry).store(new | TABLE, SeqCst);
+            }
+            table = at(entry).load(SeqCst) & 0xffff_ffff_f000;
+            (width, shift) = (shift, shift - stride);
+        }
+    }
+
+    fn map(&mut self, va: u64, pa: u64, len: u64, bits: u32, rights: u64) {
+        for offset in (0..len).step_by(1 << bits) {
+            let entry = self.entry(va + offset, bits);
+            at(entry).store(self.form.value(pa + offset, bits, rights), SeqCst);
+        }
+    }
+}
+
+/// The registers for these tables.
+fn registers(form: Form, asid: u64, low: u64, high: u64) -> Registers {
+    let size = u64::from(64 - form.width);
+    let (low_page, high_page) = if form.page == 12 { (0, 2) } else { (2, 1) };
+    Registers {
+        sctlr: 1,
+        tcr: size | size << 16 | low_page << 14 | high_page << 30 | 5 << 32 | 1 << 36,
+        ttbr0: asid << 48 | low,
+        ttbr1: high,
+        mair: 0xff,
+        ..host::reset()
+    }
+}
+
+/// The high half, which all vCPUs share: the first makes it.
+fn make_high(form: Form) -> u64 {
+    let mut high = Tables::new(form, ram(72 * MIB));
+    let all = start::boot().ram;
+    let first = ram(0);
+    high.map(form.all(all.at), all.at, all.len, form.block(), NO_RUN);
+    for (va, rights) in [
+        (form.code(first), USER | READ_ONLY),
+        (form.free(first, El::El0), USER),
+        (form.free(first, El::El1), 0),
+    ] {
+        high.map(va, first, 72 * MIB, form.page, rights);
+    }
+    assert!(high.next <= ram(74 * MIB), "the tables run into others");
+    let number = |page: u64, n: u64| {
+        load(page, &[movz(1, n as u32, 0), RET]);
+        at(page + u64::from(DATA)).store(n, SeqCst);
+    };
+    for n in 0..PAGES {
+        number(form.page(n), n);
+    }
+    for n in 0..2 {
+        for part in [0, 5 * form.size(), (1 << form.block()) - form.size()] {
+            number(block(n) + part, n);
+        }
+    }
+    high.root
+}
+
+/// 4 MiB for the tables of one vCPU's low half.
+fn own_tables(number: u32) -> u64 {
+    ram((256 + 4 * u64::from(number)) * MIB)
+}
+
+struct Test {
+    form: Form,
+    high: u64,
+}
+
+pub(super) fn run(number: u32) -> ! {
+    let mut b = Bench::new(number);
+    static HIGH: AtomicU64 = AtomicU64::new(0);
+    for form in FORMS {
+        meet();
+        if number == 0 {
+            HIGH.store(make_high(form), SeqCst);
+        }
+        meet();
+        let t = Test {
+            form,
+            high: HIGH.load(SeqCst),
+        };
+        for el in [El::El0, El::El1] {
+            b.el = el;
+            for (name, test) in [
+                ("refusals", refusals as fn(&Test, &mut Bench)),
+                ("spaces", spaces),
+                ("own mappings", own_mappings),
+                ("blocks", blocks),
+                ("many tables", many_tables),
+                ("shared mappings", shared_mappings),
+                ("programs", the_programs),
+            ] {
+                meet();
+                if number == 0 {
+                    log::log!("{form:?}, {el:?}: {name}");
+                }
+                test(&t, &mut b);
+            }
+        }
+        b.host.translate_at_rest(&host::reset());
+    }
+    end(number)
+}
+
+impl Test {
+    /// Uses the tables `low`, for the address space `asid`.
+    fn space(&self, b: &mut Bench, asid: u64, low: u64) {
+        b.host
+            .translate_at_rest(&registers(self.form, asid, low, self.high));
+    }
+
+    /// An ASID of this vCPU's own.
+    fn asid(&self, b: &Bench, n: u64) -> u64 {
+        1 + u64::from(b.number) * 256 + n
+    }
+
+    /// Writes a program into one of a few places of this vCPU's own memory. Gives where to run it.
+    fn program(&self, b: &Bench, place: u64, words: &[u32]) -> u64 {
+        let pa = own(b.number) + place * cache::PAGE;
+        load(pa, words);
+        self.form.code(pa)
+    }
+
+    /// Runs code of EL1.
+    fn kernel(&self, b: &mut Bench, words: &[u32], registers: &[(usize, u64)]) {
+        let el = core::mem::replace(&mut b.el, El::El1);
+        let pc = self.program(b, 2, words);
+        b.run(pc, registers);
+        b.el = el;
+    }
+}
+
+/// What a TLBI by address has in its register.
+fn by_address(asid: u64, va: u64) -> u64 {
+    asid << 48 | va >> 12 & ((1 << 44) - 1)
+}
+
+/// The same for a range of two pages.
+fn by_range(form: Form, asid: u64, va: u64) -> u64 {
+    let page = u64::from(form.page / 2 - 5);
+    asid << 48 | page << 46 | va >> form.page & ((1 << 37) - 1)
+}
+
+/// What a mapping does not allow stops the program at that access, and is refused to the monitor's own.
+fn refusals(t: &Test, b: &mut Bench) {
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let mut low = Tables::new(form, own_tables(b.number));
+    let size = form.size();
+    for (n, pa, rights) in [
+        (0, form.page(0), USER | NOT_GLOBAL),
+        (1, form.page(1), USER | READ_ONLY | NOT_GLOBAL),
+    ] {
+        low.map(LOW + n * size, pa, size, form.page, rights);
+    }
+    t.space(b, asid, low.root);
+    let kernel = form.all(form.page(3));
+    let el1 = b.el == El::El1;
+    // Whether each may be read, and written.
+    for (va, read, write) in [
+        (LOW, true, true),
+        (LOW + size, true, false),
+        (LOW + 2 * size, false, false),
+        (kernel, el1, el1),
+        (form.code(form.page(3)), true, false),
+        // Between the halves, and in the high one where nothing is.
+        (1 << 47, false, false),
+        (1 << 63, false, false),
+        (form.all(0), false, false),
+    ] {
+        for (word, allowed) in [(ldr(2, 0, 8), read), (str(2, 0, 8), write)] {
+            // The access is alone in its unit's row of three, so that it is clear where it stops.
+            let pc = t.program(b, 0, &[ISB, word, svc(WELL)]);
+            let stopped = b.start(pc, &[(0, va), (2, 0)]);
+            assert_eq!(stopped, Stopped::Left);
+            let at = if allowed { 8 } else { 4 };
+            assert_eq!(b.vcpu.cpu.pc, pc + at, "{word:#x} of {va:#x}");
+        }
+        let mut bytes = [0; 8];
+        let done = b.host.read(b.vcpu, va + 8, &mut bytes);
+        assert_eq!(done, if read { Ok(()) } else { Err(va + 8) });
+        let done = b.host.write(b.vcpu, va + 8, &bytes);
+        assert_eq!(done, if write { Ok(()) } else { Err(va + 8) });
+    }
+    // Over the end of what may be read, and written.
+    let mut bytes = [0; 16];
+    let end = LOW + 2 * size;
+    let done = b.host.read(b.vcpu, end - 8, &mut bytes);
+    assert_eq!(done, Err(end));
+    let done = b.host.write(b.vcpu, LOW + size - 8, &bytes);
+    assert_eq!(done, Err(LOW + size));
+    let done = b.host.read(b.vcpu, LOW + size - 8, &mut bytes);
+    assert_eq!(done, Ok(()));
+    if el1 {
+        // PAN keeps EL1 from EL0's pages, and from no other.
+        b.vcpu.private.pan = 1;
+        for (va, at) in [(LOW, 4), (kernel, 8)] {
+            let pc = t.program(b, 0, &[ISB, ldr(2, 0, 8), svc(WELL)]);
+            assert_eq!(b.start(pc, &[(0, va)]), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + at);
+        }
+        b.vcpu.private.pan = 0;
+    }
+}
+
+/// Changes an entry of the tables, says so with a TLBI, and waits for it.
+const fn change(tlbi: u32) -> [u32; 6] {
+    [str(2, 4, 0), DSB_ISH, tlbi | 5, DSB_ISH, ISB, svc(WELL)]
+}
+
+/// What the page at X10 has for code and data, in X1 and X2.
+const LOOK: [u32; 3] = [blr(10), ldr(2, 10, DATA), svc(WELL)];
+
+/// Checks that the page at `va` is page `n`.
+fn look(b: &mut Bench, program: u64, va: u64, n: u64) {
+    b.run(program, &[(10, va), (1, !0), (2, !0)]);
+    assert_eq!((b.vcpu.cpu.x[1], b.vcpu.cpu.x[2]), (n, n), "at {va:#x}");
+}
+
+/// More address spaces than a vCPU keeps tables for, with other code and data at one address in each. A
+/// space whose tables have changed says so by its number, or for all spaces at once.
+fn spaces(t: &Test, b: &mut Bench) {
+    const SPACES: u64 = 70;
+    let form = t.form;
+    let looks = t.program(b, 1, &LOOK);
+    let mut lows = [(0, 0); SPACES as usize];
+    let mut next = own_tables(b.number);
+    for low in &mut lows {
+        let mut tables = Tables::new(form, next);
+        *low = (tables.root, tables.entry(LOW, form.page));
+        next = tables.next;
+    }
+    assert!(
+        next <= own_tables(b.number + 1),
+        "the tables run into others"
+    );
+    for (round, tlbi) in [0, TLBI_ASIDE1, TLBI_ASIDE1IS, TLBI_VMALLE1, TLBI_VMALLE1IS]
+        .into_iter()
+        .enumerate()
+    {
+        for turn in 0..2 {
+            for (n, &(root, entry)) in (0..).zip(&lows) {
+                let asid = t.asid(b, n);
+                t.space(b, asid, root);
+                let page = n + round as u64;
+                if turn == 0 {
+                    let value =
+                        form.value(form.page(page), form.page, USER | READ_ONLY | NOT_GLOBAL);
+                    let tlbi = if tlbi == 0 { NOP } else { tlbi };
+                    t.kernel(
+                        b,
+                        &change(tlbi),
+                        &[(2, value), (4, form.all(entry)), (5, asid << 48)],
+                    );
+                }
+                look(b, looks, LOW, page);
+            }
+        }
+    }
+}
+
+/// Mappings that this vCPU alone uses and changes, with each TLBI for itself.
+fn own_mappings(t: &Test, b: &mut Bench) {
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let looks = t.program(b, 1, &LOOK);
+    let mut low = Tables::new(form, own_tables(b.number));
+    let entry = low.entry(LOW, form.page);
+    t.space(b, asid, low.root);
+    let mut page = 0;
+    for (tlbi, operand) in [
+        (TLBI_VMALLE1, 0),
+        (TLBI_VAE1, by_address(asid, LOW)),
+        (TLBI_VAAE1, by_address(0, LOW)),
+        (TLBI_VALE1, by_address(asid, LOW)),
+        (TLBI_ASIDE1, asid << 48),
+        (TLBI_RVAE1, by_range(form, asid, LOW)),
+        (TLBI_RVAE1, by_range(form, asid, LOW - form.size())),
+    ] {
+        for _ in 0..20 {
+            page += 1;
+            let value = form.value(form.page(page), form.page, USER | READ_ONLY | NOT_GLOBAL);
+            t.kernel(
+                b,
+                &change(tlbi),
+                &[(2, value), (4, form.all(entry)), (5, operand)],
+            );
+            look(b, looks, LOW, page);
+        }
+    }
+}
+
+/// A mapping of 2 MiB or 32 MiB goes as a whole, whichever of its addresses a TLBI names.
+fn blocks(t: &Test, b: &mut Bench) {
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let looks = t.program(b, 1, &LOOK);
+    let size = 1 << form.block();
+    let last = size - form.size();
+    let mut low = Tables::new(form, own_tables(b.number));
+    let start = LOW & !(size - 1);
+    let entry = low.entry(start, form.block());
+    t.space(b, asid, low.root);
+    for (n, named) in (0..).zip([0, 0, last, last, form.size() * 7, 0]) {
+        let rights = USER | READ_ONLY | NOT_GLOBAL;
+        let value = form.value(block(n % 2), form.block(), rights);
+        t.kernel(
+            b,
+            &change(TLBI_VAE1IS),
+            &[
+                (2, value),
+                (4, form.all(entry)),
+                (5, by_address(asid, start + named)),
+            ],
+        );
+        for part in [form.size() * 5, last, 0] {
+            look(b, looks, start + part, n % 2);
+        }
+    }
+}
+
+/// One of two blocks to map in turn, whose first, sixth and last page are alike.
+fn block(n: u64) -> u64 {
+    ram((128 + 32 * n) * MIB)
+}
+
+/// More pages, far from each other, than a vCPU has tables for when there are many vCPUs.
+fn many_tables(t: &Test, b: &mut Bench) {
+    const FAR: u64 = 2 * MIB;
+    const COUNT: u64 = 600;
+    let form = t.form;
+    let mut low = Tables::new(form, own_tables(b.number));
+    for n in 0..COUNT {
+        let rights = USER | READ_ONLY | NOT_GLOBAL;
+        low.map(
+            LOW + n * FAR,
+            form.page(n % PAGES),
+            form.size(),
+            form.page,
+            rights,
+        );
+    }
+    assert!(
+        low.next <= own_tables(b.number + 1),
+        "the tables run into others"
+    );
+    t.space(b, t.asid(b, 1), low.root);
+    let program = [
+        ldr(2, 10, DATA),
+        add_reg(1, 1, 2),
+        add_high(10, 10, (FAR >> 12) as u32),
+        sub(0, 0, 1),
+        cbnz(0, -4),
+        svc(WELL),
+    ];
+    let pc = t.program(b, 0, &program);
+    let sum: u64 = (0..COUNT).map(|n| n % PAGES).sum();
+    for _ in 0..3 {
+        b.run(pc, &[(0, COUNT), (1, 0), (10, LOW)]);
+        assert_eq!(b.vcpu.cpu.x[1], sum);
+    }
+}
+
+/// One vCPU maps page after page at an address that all others run code and read data at, and tells
+/// which one it is once the DSB is done. Nobody may see an older one after that. The others leave
+/// translated code only when asked. Some sleep first.
+fn shared_mappings(t: &Test, b: &mut Bench) {
+    const ASID: u64 = 0xfff0;
+    /// Each round takes a turn of every vCPU, which may be many more than there are CPUs for them.
+    const LAST: u64 = 40;
+    let form = t.form;
+    let told = shared();
+    let high_va = form.all(48 << 30);
+    let low_root = ram(74 * MIB);
+    let page = |rights| form.value(form.page(0), form.page, rights);
+    let mut high = Tables {
+        form,
+        root: t.high,
+        next: ram(73 * MIB),
+    };
+    for (tlbi, high_half, operand) in [
+        (TLBI_VAE1IS, false, by_address(ASID, LOW)),
+        (TLBI_VAAE1IS, false, by_address(0, LOW)),
+        (TLBI_ASIDE1IS, false, ASID << 48),
+        (TLBI_VMALLE1IS, false, 0),
+        (TLBI_RVAE1IS, false, by_range(form, ASID, LOW)),
+        (TLBI_VAE1IS, true, by_address(0, high_va)),
+        (TLBI_VAAE1IS, true, by_address(0, high_va)),
+        (TLBI_VMALLE1IS, true, 0),
+        (TLBI_RVAE1IS, true, by_range(form, 0, high_va)),
+    ] {
+        meet();
+        let first = b.number == 0;
+        let (va, entry, value);
+        if high_half {
+            // Everyone in a space of its own.
+            (va, value) = (high_va, page(USER | READ_ONLY));
+            entry = if first { high.entry(va, form.page) } else { 0 };
+            t.space(b, t.asid(b, 2), low_root);
+        } else {
+            let mut low = Tables {
+                form,
+                root: low_root,
+                next: low_root,
+            };
+            (va, value) = (LOW, page(USER | READ_ONLY | NOT_GLOBAL));
+            entry = if first {
+                low.table();
+                low.entry(va, form.page)
+            } else {
+                0
+            };
+            t.space(b, ASID, low_root);
+        }
+        if first {
+            at(told).store(0, SeqCst);
+            t.kernel(
+                b,
+                &change(TLBI_VMALLE1IS),
+                &[(2, value), (4, form.all(entry))],
+            );
+        }
+        meet();
+        if first {
+            let writer = [
+                add(1, 1, 1),
+                add_reg(2, 2, 3),
+                str(2, 4, 0),
+                DSB_ISH,
+                tlbi | 5,
+                DSB_ISH,
+                ISB,
+                str(1, 6, 0),
+                sub(0, 0, 1),
+                cbnz(0, -9),
+                svc(WELL),
+            ];
+            t.kernel(
+                b,
+                &writer,
+                &[
+                    (0, LAST),
+                    (1, 0),
+                    (2, value),
+                    (3, form.size()),
+                    (4, form.all(entry)),
+                    (5, operand),
+                    (6, form.all(told)),
+                ],
+            );
+        } else {
+            let sleeps = b.number % 2 == 1;
+            let reader = [
+                if sleeps { WFI } else { NOP },
+                ldr(7, 6, 0), // from here on, again and again
+                blr(10),
+                ldr(2, 10, DATA),
+                sub_reg(8, 1, 7),
+                sign(8, 8),
+                cbnz(8, 7),
+                sub_reg(8, 2, 7),
+                sign(8, 8),
+                cbnz(8, 4),
+                sub_reg(8, 7, 9),
+                cbnz(8, -10),
+                svc(WELL),
+                svc(WRONG),
+            ];
+            let pc = t.program(b, 0, &reader);
+            if sleeps {
+                apic::deadline(x86::rdtsc() + start::boot().tsc_hz / 50);
+            }
+            b.run(pc, &[(6, form.code(told)), (9, LAST), (10, va)]);
+        }
+    }
+}
+
+/// The programs that need no page tables of their own, by addresses that are not physical ones.
+fn the_programs(t: &Test, b: &mut Bench) {
+    let low = Tables::new(t.form, own_tables(b.number));
+    t.space(b, t.asid(b, 3), low.root);
+    b.base = t.form.free(0, b.el);
+    programs::all(b);
+    b.base = 0;
+}

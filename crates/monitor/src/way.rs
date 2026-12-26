@@ -157,11 +157,12 @@ impl Bytes {
     }
 }
 
-/// [`runtime::Host::enter`] for this vCPU, on the page tables that are loaded.
+/// [`runtime::Host::enter`] for this vCPU, on the page tables that are loaded. `open`: code of EL1 may
+/// touch ring 3's pages.
 ///
 /// # Safety
 /// That of [`runtime::Host::enter`], and `vcpu` is this vCPU's.
-pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Left {
     let me = percpu::me();
     let way = &me.way;
     let trap = frame.eflags & TRAP != 0;
@@ -173,8 +174,8 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
     frame.gpr[usize::from(STATE)] = vcpus::vcpu(me.number, el) as u64 + BIAS as u64;
     let (cs, ss, access) = match el {
         El::El0 => (USER_CODE, USER_DATA, 0),
-        // AC is the inverse of PAN, and never what an EFLAGS from before says (section 8).
-        El::El1 if vcpu.private.pan == 0 => (KERNEL_CODE, KERNEL_DATA, ACCESS),
+        // AC is never what an EFLAGS from before says (docs/interfaces.md, section 8).
+        El::El1 if open => (KERNEL_CODE, KERNEL_DATA, ACCESS),
         El::El1 => (KERNEL_CODE, KERNEL_DATA, 0),
     };
     // Ring 3 can go nowhere that matters, but ring 0 could.

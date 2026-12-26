@@ -39,13 +39,6 @@ pub(crate) fn end() {
 }
 
 /// Interrupts vCPU `cpu` with `vector`. What was written before is seen by its handler.
-#[cfg_attr(
-    not(feature = "selftest"),
-    expect(
-        dead_code,
-        reason = "for the ARM timers and the interrupt controller, which come next"
-    )
-)]
 pub(crate) fn send(cpu: u32, vector: u8) {
     order();
     // SAFETY: a fixed interrupt on a vector of ours; a vCPU that isn't there gets none.

@@ -116,6 +116,20 @@ mod tests {
             machine.limit = Duration::from_secs(30);
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);
+            assert_eq!(outcome.console, "by hand\n");
+            println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn arm_page_tables_say_what_programs_reach_while_others_change_them() {
+        for cpus in [1, 2, 4, 16] {
+            let mut machine = selftest(10, cpus);
+            machine.ram.len = 512 << 20;
+            machine.limit = Duration::from_secs(60);
+            let outcome = machine.run().unwrap();
+            ends(&outcome, &End::Off);
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
         }
     }

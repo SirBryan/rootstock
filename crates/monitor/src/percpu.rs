@@ -8,7 +8,7 @@ use crate::layout::PAGE;
 use crate::paging::{self, DATA};
 use crate::way::Way;
 use crate::x86::*;
-use crate::{apic, heap};
+use crate::{apic, heap, layout, start};
 use core::arch::asm;
 #[cfg(feature = "selftest")]
 use core::cell::Cell;
@@ -30,6 +30,9 @@ const NMI: (u64, u64) = (0x36000, 0x2000);
 const DOUBLE: (u64, u64) = (0x39000, 0x2000);
 const MACHINE: (u64, u64) = (0x3c000, 0x2000);
 const PARTS: [(u64, u64); 8] = [DATA_AT, RUN, MAIN, INTERRUPT, CRASH, NMI, DOUBLE, MACHINE];
+
+/// One page that shows whatever the vCPU last asked [`window`] for.
+const WINDOW: u64 = 0x3f000;
 
 /// The gates' numbers for the stacks; 0 would mean none of its own.
 pub(crate) const IST_MAIN: u8 = 1;
@@ -126,7 +129,22 @@ pub(crate) fn make(root: u64, area: u64, number: u32) -> Result<(), paging::Erro
             }
         }
     }
-    Ok(())
+    // SAFETY: nothing can be reached by it yet. It makes the tables above.
+    unsafe { paging::map(root, area + WINDOW, 0, PAGE, 0) }
+}
+
+/// Where this vCPU has the byte at guest-physical `at`, until the next call.
+pub(crate) fn window(at: u64) -> *mut u8 {
+    let page = layout::get().percpu + u64::from(me().number) * STRIDE + WINDOW;
+    let mut table = start::bare();
+    for level in (2..=4).rev() {
+        // SAFETY: a table of the monitor's own, which `make` has made for this address.
+        table = unsafe { paging::entry(table, page, level).read() } & paging::ADDRESS;
+    }
+    // SAFETY: the entry is this vCPU's alone.
+    unsafe { paging::entry(table, page, 1).write(at & paging::ADDRESS | DATA | paging::UNCACHED) };
+    invlpg(page);
+    (page + at % PAGE) as *mut u8
 }
 
 /// Takes the area at `area` for the vCPU that calls, with every control register as the monitor

@@ -130,6 +130,11 @@ pub(crate) fn image() -> u64 {
     &raw const IMAGE as u64
 }
 
+/// The top-level table with nothing but the monitor's slot, by its physical address.
+pub(crate) fn bare() -> u64 {
+    BARE.load(Relaxed)
+}
+
 /// The boot block.
 pub(crate) fn boot() -> &'static Boot {
     // SAFETY: set by `first`; the VMM promises to change the block no more.
@@ -300,7 +305,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
         core::hint::spin_loop();
     }
     // SAFETY: these tables hold all that `main` and its callees use.
-    unsafe { x86::write_cr3(BARE.load(Relaxed)) };
+    unsafe { x86::write_cr3(bare()) };
     // SAFETY: the area is this vCPU's by its number.
     unsafe { percpu::load(area) };
     // SAFETY: nobody uses any before `ONLINE` lets all on.

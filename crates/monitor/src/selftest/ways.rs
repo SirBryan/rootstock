@@ -1,5 +1,6 @@
 //! Into translated code and out of it: hand-written x86 code of both rings, on every vCPU at once.
 use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use cache::PAGE as ARM_PAGE;
 use runtime::{Access, Frame, Left};
@@ -8,9 +9,10 @@ use unit::{Ctx, Stub};
 
 use super::units::{Bytes, LOAD, MOV_EAX_7, NOP, STORE, make_cache, place};
 use super::{end, meet};
+use crate::paging::{USER_DATA, map};
 use crate::percpu::{features, me, taken};
 use crate::vcpus::{self, El};
-use crate::{apic, code, guest, log, start, way, x86};
+use crate::{apic, code, guest, heap, layout, log, start, way, x86};
 
 /// The flags that a frame has: CF, PF, AF, ZF, SF and OF.
 const FLAGS: [u32; 6] = [0, 2, 4, 6, 7, 11];
@@ -21,8 +23,6 @@ const NOWHERE: u64 = 0x10000;
 struct Bench {
     el: El,
     vcpu: &'static mut Vcpu,
-    /// The page tables to run on.
-    root: u64,
     /// The next unit's ARM page.
     next: u64,
 }
@@ -85,31 +85,56 @@ impl Bench {
     }
 
     fn enter(&mut self, frame: &mut Frame) -> Left {
-        if x86::read_cr3() != self.root {
-            // SAFETY: the monitor's slot is the same in all tables.
-            unsafe { x86::write_cr3(self.root) };
-        }
-        // SAFETY: the unit is a test's, with the memory it uses.
-        unsafe { way::enter(self.vcpu, frame) }
+        self.enter_with(frame, true)
     }
+
+    fn enter_with(&mut self, frame: &mut Frame, open: bool) -> Left {
+        // SAFETY: the unit is a test's, with the memory it uses.
+        unsafe { way::enter(self.vcpu, frame, open) }
+    }
+}
+
+/// Page tables that have the RAM as pages of ring 3, for all vCPUs, and nothing else but the monitor.
+fn make_tables() {
+    let (boot, slot) = (start::boot(), layout::get().slot as u64 * 8);
+    let Some(root) = heap::zeroed(0) else {
+        log::crash(format_args!("no memory"))
+    };
+    for (at, len) in guest::parts(boot) {
+        // SAFETY: the tables are new, and this memory is the ARM system's to use.
+        let done = unsafe { map(root, at, boot.guest_physical(at), len, USER_DATA) };
+        assert!(done.is_ok(), "{done:?}");
+    }
+    // SAFETY: the table that this vCPU is on.
+    let ours = unsafe { heap::reach(start::bare() + slot).cast::<u64>().read() };
+    // SAFETY: the new table's own entry.
+    unsafe { heap::reach(root + slot).cast::<u64>().write(ours) };
+    ROOT.store(root, Release);
+}
+
+static ROOT: AtomicU64 = AtomicU64::new(0);
+
+fn use_tables() {
+    // SAFETY: the monitor's slot is the same in all tables.
+    unsafe { x86::write_cr3(ROOT.load(Acquire)) };
 }
 
 pub(super) fn run(number: u32) -> ! {
     if number == 0 {
         make_cache();
+        make_tables();
     }
     meet();
+    use_tables();
     // SAFETY: this vCPU's own, and the only reference to it.
     let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
     let mut b = Bench {
         el: El::El0,
         vcpu,
-        root: 0,
         next: u64::from(number) << 32,
     };
     for el in [El::El0, El::El1] {
         b.el = el;
-        b.root = guest::flat(el);
         b.vcpu.private.ctx = if el == El::El1 { Ctx::EL1 } else { Ctx(0) };
         for (name, test) in [
             ("registers", registers as fn(&mut Bench)),
@@ -128,10 +153,9 @@ pub(super) fn run(number: u32) -> ! {
             test(&mut b);
         }
     }
-    pan(&mut b);
+    access(&mut b);
     b.el = El::El0;
     b.vcpu.private.ctx = Ctx(0);
-    b.root = guest::flat(El::El0);
     out_of_bounds(&mut b);
     end(number)
 }
@@ -424,36 +448,27 @@ fn interruptions_everywhere(b: &mut Bench) {
     );
 }
 
-/// AC follows `Private.pan` at every entry into EL1, and nothing else.
-fn pan(b: &mut Bench) {
-    // Ring 3's pages, which is what PAN is about.
-    b.root = guest::flat(El::El0);
+/// AC is as the caller says at every entry into EL1, and nothing else counts.
+fn access(b: &mut Bench) {
     let ram = b.ram();
     for (bytes, write) in [(LOAD, false), (STORE, true)] {
         let mut frame = b.frame(Bytes::of(&bytes).call(Stub::At));
         frame.gpr[7] = ram;
         let start = frame.rip;
         for round in 0..6 {
-            b.vcpu.private.pan = round % 2;
             // What a frame says of AC counts for nothing.
             frame.eflags |= (round / 2 % 2) << 18;
             frame.rip = start;
-            let left = b.enter(&mut frame);
+            let open = round % 2 == 0;
+            let left = b.enter_with(&mut frame, open);
             assert_eq!(frame.eflags >> 18, 0);
-            if round % 2 == 0 {
+            if open {
                 assert_eq!(left, Left::Stub(Stub::At));
             } else {
                 assert_eq!(left, fault(ram, write));
             }
         }
     }
-    // The table for EL1 has its own pages there.
-    b.vcpu.private.pan = 1;
-    b.root = guest::flat(El::El1);
-    let mut frame = b.frame(Bytes::of(&LOAD).call(Stub::At));
-    frame.gpr[7] = ram;
-    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::At));
-    b.vcpu.private.pan = 0;
 }
 
 /// A program that goes to the monitor's memory gets a fault, and nothing else happens.
@@ -496,13 +511,14 @@ fn out_of_bounds(b: &mut Bench) {
 pub(super) fn wild_kernel(number: u32) -> ! {
     if number == 0 {
         make_cache();
+        make_tables();
+        use_tables();
         // SAFETY: this vCPU's own, and the only reference to it.
         let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
         vcpu.private.ctx = Ctx::EL1;
         let mut b = Bench {
             el: El::El1,
             vcpu,
-            root: guest::flat(El::El1),
             next: 0,
         };
         let mut frame = b.frame(Bytes::of(&STORE));

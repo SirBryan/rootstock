@@ -1,0 +1,196 @@
+//! The memory behind each vCPU's shadow page tables, and what `mmu` needs of the CPU to use them.
+//!
+//! Every table has the monitor's slot, whose entries are the same for all and never change.
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering::*};
+
+use mmu::{Hardware, SETS, Shadow, Shape, Tables};
+
+use crate::heap::{reach, zeroed};
+use crate::layout;
+use crate::lock::Once;
+use crate::paging::ADDRESS;
+use crate::x86::{self, CR4_PCIDE, CR4_PGE};
+use crate::{apic, guest, heap, host, log, start};
+
+/// 64 bits of a table.
+const WORD: u64 = 8;
+
+struct Memory {
+    shape: Shape,
+    /// The physical address of what all vCPUs share.
+    shared: u64,
+    shared_words: usize,
+    /// Of each vCPU's own words, which are a power of two of them.
+    cpus: Vec<u64>,
+    cpu_bits: u32,
+    /// The CPU's TLB tells tables apart by a tag.
+    tags: bool,
+}
+
+static MEMORY: Once<Memory> = Once::new();
+
+/// Takes the memory from the heap: half of what is left. The first vCPU calls it once.
+pub(crate) fn make(cpus: usize) {
+    /// 32 MiB, whose last tables map 16 GiB.
+    const MOST: u32 = 13;
+    const LOG: usize = 1024;
+    let order = (heap::left() / 2 / cpus as u64)
+        .checked_ilog2()
+        .unwrap_or_default()
+        .min(MOST);
+    // Each vCPU has a power of two of frames, of which the first few hold the others' links.
+    let all = 1usize << order;
+    let shape = Shape {
+        cpus,
+        frames: all - all.div_ceil(512),
+        sets: SETS,
+        log: LOG,
+    };
+    assert!(
+        shape.cpu_words() == all * 512,
+        "{shape:?} is no power of two"
+    );
+    let shared = (shape.shared_words() / 512).next_power_of_two().ilog2();
+    let (Some(shared), Some(cpus)) = (
+        zeroed(shared as usize),
+        (0..cpus).map(|_| zeroed(order as usize)).collect(),
+    ) else {
+        log::crash(format_args!("the heap has no room for page tables"))
+    };
+    MEMORY.set(Memory {
+        shape,
+        shared,
+        shared_words: shape.shared_words(),
+        cpus,
+        cpu_bits: order + 9,
+        tags: x86::read_cr4() & CR4_PCIDE != 0,
+    });
+}
+
+/// Tables of vCPU `number`, which holds none yet.
+pub(crate) fn shadow(number: usize) -> Shadow {
+    let slot = layout::get().slot;
+    let at = start::bare() + slot as u64 * WORD;
+    // SAFETY: the monitor's own table, which nobody changes any more.
+    let ours = unsafe { reach(at).cast::<u64>().read() };
+    let here = Here {
+        number,
+        lets_go: false,
+    };
+    Shadow::new(&here, MEMORY.get().shape, number, Some((slot, ours)))
+}
+
+/// The vCPU that asks.
+#[derive(Clone, Copy)]
+pub(crate) struct Here {
+    pub(crate) number: usize,
+    /// It is out of translated code. So while it waits for another vCPU, it also lets go of what was
+    /// dropped from the code cache, for which that one may be waiting.
+    pub(crate) lets_go: bool,
+}
+
+/// The physical address of a word.
+fn physical(word: usize) -> u64 {
+    let m = MEMORY.get();
+    let (start, word) = match word.checked_sub(m.shared_words) {
+        None => (m.shared, word),
+        Some(word) => (m.cpus[word >> m.cpu_bits], word & ((1 << m.cpu_bits) - 1)),
+    };
+    start + word as u64 * WORD
+}
+
+fn at(word: usize) -> &'static AtomicU64 {
+    // SAFETY: a word of the tables' memory, which is mapped for good. All accesses are atomic: other
+    // vCPUs read it, and so does the CPU by itself.
+    unsafe { AtomicU64::from_ptr(reach(physical(word)).cast()) }
+}
+
+impl Tables for Here {
+    fn read(&self, at: u64) -> Option<u64> {
+        // SAFETY: eight bytes of the ARM system's memory, which ends at a multiple of any page. Others
+        // may be writing them, so they are read at once.
+        Some(unsafe { AtomicU64::from_ptr(guest::ram(at)?.cast()) }.load(Acquire))
+    }
+}
+
+impl Hardware for Here {
+    fn load(&self, word: usize) -> u64 {
+        at(word).load(Acquire)
+    }
+
+    fn store(&self, word: usize, value: u64) {
+        at(word).store(value, Release);
+    }
+
+    fn clear(&self, word: usize, words: usize) {
+        for word in word..word + words {
+            self.store(word, 0);
+        }
+    }
+
+    fn copy(&self, from: usize, to: usize, words: usize) {
+        for n in 0..words {
+            self.store(to + n, self.load(from + n));
+        }
+    }
+
+    fn add(&self, word: usize, value: u64) -> u64 {
+        at(word).fetch_add(value, SeqCst)
+    }
+
+    fn fence(&self) {
+        core::sync::atomic::fence(SeqCst);
+    }
+
+    fn frame(&self, word: usize) -> u64 {
+        physical(word)
+    }
+
+    fn forget(&self, va: u64) {
+        x86::invlpg(va);
+    }
+
+    fn forget_space(&self) {
+        // SAFETY: the same tables again. Without bit 63 the tag's entries go.
+        unsafe { x86::write_cr3(x86::read_cr3()) };
+    }
+
+    fn forget_all(&self) {
+        let now = x86::read_cr4();
+        // SAFETY: only whether entries outlive a change of tables. Any change of it empties the TLB.
+        unsafe { x86::write_cr4(now & !CR4_PGE) };
+        // SAFETY: as before.
+        unsafe { x86::write_cr4(now) };
+    }
+
+    fn use_tables(&self, root: u64, tag: u16, keep: bool) {
+        let root = root & ADDRESS;
+        let value = if MEMORY.get().tags {
+            root | u64::from(tag) | u64::from(keep) << 63
+        } else {
+            root
+        };
+        // SAFETY: the tables have the monitor's slot, as all have.
+        unsafe { x86::write_cr3(value) };
+    }
+
+    fn request(&self, cpu: usize) {
+        apic::send(cpu as u32, apic::REQUEST);
+    }
+
+    fn pause(&self) {
+        core::hint::spin_loop();
+        if self.lets_go {
+            host::cache().quiet(self.number);
+        }
+    }
+
+    fn guest_physical(&self, pa: u64) -> u64 {
+        start::boot().guest_physical(pa)
+    }
+
+    fn is_memory(&self, pa: u64) -> bool {
+        guest::ram(pa).is_some()
+    }
+}

@@ -7,18 +7,21 @@
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it.
 //! - `host`: what the runtime asks of the machine around translated code.
-//! - `guest`: the ARM system's memory, as its code and the monitor reach it.
+//! - `guest`: the ARM system's memory, as the monitor reaches it. `tables`: each vCPU's shadow page tables, by which
+//!   ARM code does. `blocks`: how large the mappings were that code came from.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames` is tested there.
+//! `frames` and `blocks` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]
 extern crate alloc;
 
+#[cfg(any(target_os = "none", test))]
+mod blocks;
 #[cfg(any(target_os = "none", test))]
 mod frames;
 
@@ -46,6 +49,8 @@ mod percpu;
 mod selftest;
 #[cfg(target_os = "none")]
 mod start;
+#[cfg(target_os = "none")]
+mod tables;
 #[cfg(target_os = "none")]
 mod traps;
 #[cfg(target_os = "none")]

@@ -1,6 +1,7 @@
 //! Tests of the monitor's own machinery, on the machine itself. `run-vm`'s tests start the monitor
 //! with [`ENTRY`] as the ARM entry and a test's number as X0, and read the log.
 mod arm;
+mod pages;
 mod programs;
 mod units;
 mod ways;
@@ -30,6 +31,7 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
         7 => ways::run(number),
         8 => ways::wild_kernel(number),
         9 => programs::run(number),
+        10 => pages::run(number),
         _ => log::crash(format_args!("no self-test {test}")),
     }
 }

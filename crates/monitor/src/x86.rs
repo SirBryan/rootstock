@@ -73,6 +73,53 @@ control_register!(read_cr0, write_cr0, "cr0");
 control_register!(read_cr3, write_cr3, "cr3");
 control_register!(read_cr4, write_cr4, "cr4");
 
+/// Reads 1, 2, 4 or 8 bytes with one plain `mov`, which is all that a VMM can be relied on to do for a
+/// device.
+///
+/// # Safety
+/// They can be read.
+pub(crate) unsafe fn load(at: *const u8, bytes: usize) -> u64 {
+    macro_rules! load {
+        ($kind:ty, $mov:literal, $class:tt) => {{
+            let part: $kind;
+            // SAFETY: the caller's.
+            unsafe { asm!($mov, out($class) part, in("rsi") at, options(nostack, preserves_flags)) };
+            u64::from(part)
+        }};
+    }
+    match bytes {
+        1 => load!(u8, "mov {}, [rsi]", reg_byte),
+        2 => load!(u16, "mov {:x}, [rsi]", reg),
+        4 => load!(u32, "mov {:e}, [rsi]", reg),
+        _ => load!(u64, "mov {}, [rsi]", reg),
+    }
+}
+
+/// Writes the low 1, 2, 4 or 8 bytes in the same way.
+///
+/// # Safety
+/// They can be written, and are no reference's.
+pub(crate) unsafe fn store(at: *mut u8, bytes: usize, value: u64) {
+    macro_rules! store {
+        ($mov:literal, $class:tt, $value:expr) => {
+            // SAFETY: the caller's.
+            unsafe { asm!($mov, in($class) $value, in("rdi") at, options(nostack, preserves_flags)) }
+        };
+    }
+    match bytes {
+        1 => store!("mov [rdi], {}", reg_byte, value as u8),
+        2 => store!("mov [rdi], {:x}", reg, value as u16),
+        4 => store!("mov [rdi], {:e}", reg, value as u32),
+        _ => store!("mov [rdi], {}", reg, value),
+    }
+}
+
+/// Forgets what the TLB has for one address.
+pub(crate) fn invlpg(va: u64) {
+    // SAFETY: the page tables say the same as before, and the CPU asks them again.
+    unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
+}
+
 /// The address of the last page fault.
 pub(crate) fn read_cr2() -> u64 {
     let value: u64;

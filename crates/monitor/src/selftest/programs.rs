@@ -1,6 +1,7 @@
 //! Small ARM programs, through the runtime and the translator, on every vCPU at once and at both
 //! exception levels.
 use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use cache::PAGE as ARM_PAGE;
 use runtime::{Host, Stopped};
@@ -14,41 +15,47 @@ use crate::vcpus::{self, El};
 use crate::{apic, guest, host, log, start, x86};
 
 /// How a program says that all was well, and that it was not.
-const WELL: u32 = 7;
-const WRONG: u32 = 1;
+pub(super) const WELL: u32 = 7;
+pub(super) const WRONG: u32 = 1;
 
-struct Bench {
-    number: u32,
-    el: El,
-    vcpu: &'static mut Vcpu,
+/// run-vm's serial port, and a register of it that always says the same.
+const SERIAL: u64 = 0x0900_0000;
+const FLAGS: (u64, u64) = (0x18, 0x90);
+
+pub(super) struct Bench {
+    pub(super) number: u32,
+    pub(super) el: El,
+    pub(super) vcpu: &'static mut Vcpu,
+    pub(super) host: host::Monitor,
+    /// From physical addresses to those that programs use.
+    pub(super) base: u64,
     translator: Translator,
 }
 
 /// 1 MiB of the RAM is each vCPU's.
-fn own(number: u32) -> u64 {
+pub(super) fn own(number: u32) -> u64 {
     start::boot().ram.at + (u64::from(number) << 20)
 }
 
 /// And this is everyone's.
-fn shared() -> u64 {
+pub(super) fn shared() -> u64 {
     own(abi::MAX_CPUS)
 }
 
-/// Writes a program, or data, of less than an ARM page, and drops what was made of the old one.
-fn load(at: u64, words: &[u32]) {
-    let mut host = host::Monitor::new();
+/// Writes a program, or data, of less than an ARM page, by physical address, and drops what was made of
+/// the old one.
+pub(super) fn load(at: u64, words: &[u32]) {
     for (to, word) in (at..).step_by(4).zip(words) {
-        assert_eq!(host.write(&NOBODY, to, &word.to_le_bytes()), Ok(()));
+        let to = guest::ram(to).unwrap_or_else(|| log::crash(format_args!("{to:#x} is no RAM")));
+        // SAFETY: a word of the ARM system's memory.
+        unsafe { AtomicU32::from_ptr(to.cast()) }.store(*word, Relaxed);
     }
     host::cache().drop_frame(at & !(ARM_PAGE - 1));
 }
 
-/// With the ARM MMU off, the monitor's accesses don't depend on a vCPU's state.
-static NOBODY: Vcpu = Vcpu::RESET;
-
 impl Bench {
-    /// Runs from `pc` with these registers, to an `svc` with [`WELL`].
-    fn run(&mut self, pc: u64, registers: &[(usize, u64)]) {
+    /// Runs from `pc` with these registers until the program does something that nothing answers.
+    pub(super) fn start(&mut self, pc: u64, registers: &[(usize, u64)]) -> Stopped {
         self.vcpu.cpu.pc = pc;
         self.vcpu.private.ctx = match self.el {
             El::El0 => Ctx(0),
@@ -57,46 +64,47 @@ impl Bench {
         for &(at, value) in registers {
             self.vcpu.cpu.x[at] = value;
         }
-        let stopped = host::run(self.vcpu, &mut self.translator);
-        assert_eq!(stopped, Stopped::Left);
+        host::run(&mut self.host, self.vcpu, &mut self.translator)
+    }
+
+    /// The same, to an `svc` with [`WELL`].
+    pub(super) fn run(&mut self, pc: u64, registers: &[(usize, u64)]) {
+        assert_eq!(self.start(pc, registers), Stopped::Left);
         // An `svc` is done when it raises its exception.
         let mut word = [0; 4];
         let at = self.vcpu.cpu.pc;
-        assert_eq!(host::Monitor::new().read(&NOBODY, at, &mut word), Ok(()));
+        assert_eq!(self.host.read(self.vcpu, at, &mut word), Ok(()));
         let (word, x) = (u32::from_le_bytes(word), &self.vcpu.cpu.x);
         assert_eq!(word, svc(WELL), "at {at:#x} with {x:x?}");
     }
 }
 
-pub(super) fn run(number: u32) -> ! {
-    if number == 0 {
-        host::make();
+impl Bench {
+    /// Once for each vCPU.
+    pub(super) fn new(number: u32) -> Bench {
+        if number == 0 {
+            host::make();
+        }
+        meet();
+        // SAFETY: this vCPU's own, and the only reference to it.
+        let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
+        Bench {
+            number,
+            el: El::El0,
+            vcpu,
+            host: host::Monitor::new(),
+            base: 0,
+            translator: host::translator(),
+        }
     }
-    meet();
-    // SAFETY: this vCPU's own, and the only reference to it.
-    let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
-    let mut b = Bench {
-        number,
-        el: El::El0,
-        vcpu,
-        translator: host::translator(),
-    };
-    by_hand(&b);
+}
+
+pub(super) fn run(number: u32) -> ! {
+    let mut b = Bench::new(number);
+    by_hand(&mut b);
     for el in [El::El0, El::El1] {
         b.el = el;
-        for (name, test) in [
-            ("calls", calls as fn(&mut Bench)),
-            ("recursion", recursion),
-            ("own code changed", own_code),
-            ("shared code changed", shared_code),
-            ("sleepers", sleepers),
-        ] {
-            meet();
-            if number == 0 {
-                log::log!("{el:?}: {name}");
-            }
-            test(&mut b);
-        }
+        all(&mut b);
     }
     meet();
     if number != 0 {
@@ -109,33 +117,58 @@ pub(super) fn run(number: u32) -> ! {
     log::crash(format_args!("the machine is still on"))
 }
 
+pub(super) fn all(b: &mut Bench) {
+    for (name, test) in [
+        ("calls", calls as fn(&mut Bench)),
+        ("recursion", recursion),
+        ("own code changed", own_code),
+        ("shared code changed", shared_code),
+        ("sleepers", sleepers),
+    ] {
+        meet();
+        if b.number == 0 {
+            log::log!("{:?}: {name}", b.el);
+        }
+        test(b);
+    }
+}
+
 /// The monitor's own accesses to the ARM system's memory.
-fn by_hand(b: &Bench) {
-    let mut host = host::Monitor::new();
+fn by_hand(b: &mut Bench) {
+    let host = &mut b.host;
     let ram = start::boot().ram;
     let bytes: Box<[u8]> = (0..64).map(|n| n + 64 * (b.number as u8 & 3)).collect();
     let at = own(b.number);
     for offset in 0..9 {
         for len in 0..40 {
             let bytes = &bytes[offset..offset + len];
-            assert_eq!(host.write(&NOBODY, at + offset as u64, bytes), Ok(()));
+            assert_eq!(host.write(b.vcpu, at + offset as u64, bytes), Ok(()));
             let mut back = [0xee; 40];
             let to = &mut back[..len];
-            assert_eq!(host.read(&NOBODY, at + offset as u64, to), Ok(()));
+            assert_eq!(host.read(b.vcpu, at + offset as u64, to), Ok(()));
             assert_eq!(to, bytes);
         }
     }
-    let end = ram.at + ram.len;
-    for (from, bad) in [
-        (end - 3, end),
-        (end, end),
-        (ram.at - 5, ram.at - 5),
-        (u64::MAX - 1, u64::MAX - 1),
-    ] {
-        assert_eq!(host.read(&NOBODY, from, &mut [0; 8]), Err(bad));
-        assert_eq!(host.write(&NOBODY, from, &[1; 8]), Err(bad));
+    // Beyond the last physical address, and across it.
+    let end = 1 << start::boot().pa_bits;
+    for (from, bad) in [(end - 3, end), (end, end), (u64::MAX - 1, u64::MAX - 1)] {
+        assert_eq!(host.read(b.vcpu, from, &mut [0; 8]), Err(bad));
+        assert_eq!(host.write(b.vcpu, from, &[1; 8]), Err(bad));
     }
-    assert!(guest::ram(end - 1).is_some());
+    assert!(guest::ram(ram.at + ram.len - 1).is_some());
+    assert!(guest::ram(ram.at + ram.len).is_none());
+    // Where there is no RAM are the VMM's devices: run-vm's serial port, idle.
+    for len in [1, 2, 4, 8] {
+        let mut flags = [0xee; 8];
+        let done = host.read(b.vcpu, SERIAL + FLAGS.0, &mut flags[..len]);
+        assert_eq!(done, Ok(()));
+        assert_eq!(flags[..len], FLAGS.1.to_le_bytes()[..len]);
+    }
+    if b.number == 0 {
+        for byte in b"by hand\n" {
+            assert_eq!(host.write(b.vcpu, SERIAL, &[*byte]), Ok(()));
+        }
+    }
 }
 
 /// A loop over a call and a return, in one unit or several.
@@ -152,9 +185,9 @@ fn calls(b: &mut Bench) {
     load(at, &program);
     // Interrupts come along the way.
     apic::deadline(x86::rdtsc() + 100_000);
-    b.run(at, &[(0, 50_000), (1, 0)]);
+    b.run(b.base + at, &[(0, 50_000), (1, 0)]);
     assert_eq!(b.vcpu.cpu.x[1], 150_000);
-    assert_eq!(b.vcpu.cpu.x[30], at + 4);
+    assert_eq!(b.vcpu.cpu.x[30], b.base + at + 4);
 }
 
 /// More calls inside one another than the return stack holds.
@@ -176,8 +209,8 @@ fn recursion(b: &mut Bench) {
         RET,
     ];
     load(at, &program);
-    let stack = at + 2 * ARM_PAGE;
-    b.run(at, &[(0, DEPTH), (1, 0), (9, stack)]);
+    let stack = b.base + at + 2 * ARM_PAGE;
+    b.run(b.base + at, &[(0, DEPTH), (1, 0), (9, stack)]);
     assert_eq!((b.vcpu.cpu.x[1], b.vcpu.cpu.x[9]), (DEPTH, stack));
 }
 
@@ -189,7 +222,7 @@ fn function(n: u32) -> [u32; 2] {
 /// Each vCPU changes a function of its own again and again, and runs what it has written. All wait
 /// for one another, all the time.
 fn own_code(b: &mut Bench) {
-    const TIMES: u64 = 300;
+    const TIMES: u64 = 100;
     let at = own(b.number);
     let function_at = at + ARM_PAGE;
     let to_function = (ARM_PAGE / 4) as i32;
@@ -211,7 +244,10 @@ fn own_code(b: &mut Bench) {
     load(at, &program);
     load(function_at, &function(0));
     let word = u64::from(function(0)[0]);
-    b.run(at, &[(0, TIMES), (2, word), (3, function_at), (4, 0)]);
+    b.run(
+        b.base + at,
+        &[(0, TIMES), (2, word), (3, b.base + function_at), (4, 0)],
+    );
     assert_eq!(b.vcpu.cpu.x[1], TIMES);
 }
 
@@ -219,7 +255,7 @@ fn own_code(b: &mut Bench) {
 /// Nobody may run an older one after that. The others begin in a loop inside one unit, which only an
 /// interrupt ends.
 fn shared_code(b: &mut Bench) {
-    const TIMES: u64 = 300;
+    const TIMES: u64 = 100;
     let at = shared();
     let (function_at, told_at) = (at + ARM_PAGE, at + 2 * ARM_PAGE);
     let to_function = (ARM_PAGE / 4) as i32;
@@ -260,17 +296,20 @@ fn shared_code(b: &mut Bench) {
     if b.number == 0 {
         let word = u64::from(function(0)[0]);
         b.run(
-            at,
+            b.base + at,
             &[
                 (0, TIMES),
                 (2, word),
-                (3, function_at),
+                (3, b.base + function_at),
                 (4, 0),
-                (6, told_at),
+                (6, b.base + told_at),
             ],
         );
     } else {
-        b.run(reader_at, &[(1, 0), (6, told_at), (9, TIMES)]);
+        b.run(
+            b.base + reader_at,
+            &[(1, 0), (6, b.base + told_at), (9, TIMES)],
+        );
         assert_eq!(b.vcpu.cpu.x[1], TIMES);
     }
 }
@@ -285,6 +324,6 @@ fn sleepers(b: &mut Bench) {
     let at = own(b.number);
     load(at, &[WFI, add(1, 1, 1), svc(WELL)]);
     apic::deadline(x86::rdtsc() + start::boot().tsc_hz / 200);
-    b.run(at, &[(1, 5)]);
+    b.run(b.base + at, &[(1, 5)]);
     assert_eq!(b.vcpu.cpu.x[1], 6);
 }

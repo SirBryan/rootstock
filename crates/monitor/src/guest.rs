@@ -1,45 +1,21 @@
-//! The ARM system's memory, as its code and the monitor reach it.
-//!
-//! Only the case that the ARM MMU is off is here yet: an address is a physical one, and everybody may
-//! do everything with it. So there are two tables for the machine, one for each ring, both of which
-//! hold the RAM and the monitor's slot. EL1's pages are ring 0's, as PAN means nothing without the
-//! MMU, and it could not reach ring 3's while PAN is set.
-use crate::heap::{reach, zeroed};
+//! What is at ARM-physical addresses, as the monitor reaches it: the RAM, and devices, which are the
+//! VMM's. ARM code has both through its own page tables ([`tables`](crate::tables)).
 use crate::layout::{self, GIB, Layout};
-use crate::lock::Once;
-use crate::paging::{DATA, Error, GLOBAL, USER, map};
-use crate::start;
-use crate::vcpus::El;
+use crate::paging::{DATA, Error, map};
+use crate::{percpu, start, x86};
 
-/// The top-level tables, EL0's and EL1's.
-static FLAT: Once<[u64; 2]> = Once::new();
-
-/// Makes the tables, and maps the RAM into the monitor's window under the table `bare`, which holds
-/// all else that is in the slot.
-pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
-    // The first 4 GiB of ARM-physical addresses lie apart from the rest.
+/// The first 4 GiB of ARM-physical addresses lie apart from the rest: what the RAM has on each side.
+pub(crate) fn parts(b: &abi::Boot) -> [(u64, u64); 2] {
     let below = (4 * GIB).saturating_sub(b.ram.at).min(b.ram.len);
-    let parts = [(b.ram.at, below), (b.ram.at + below, b.ram.len - below)];
-    for (at, len) in parts {
+    [(b.ram.at, below), (b.ram.at + below, b.ram.len - below)]
+}
+
+/// Maps the RAM into the monitor's window under the table `bare`.
+pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
+    for (at, len) in parts(b) {
         // SAFETY: the tables are new, and the window is the monitor's alone.
         unsafe { map(bare, l.ram + at, b.guest_physical(at), len, DATA)? };
     }
-    let mut flat = [0; 2];
-    for (root, rights) in flat.iter_mut().zip([DATA | USER, DATA]) {
-        *root = zeroed(0).ok_or(Error::Memory)?;
-        for (at, len) in parts {
-            // Not global: the two tables differ in it.
-            let flags = rights & !GLOBAL;
-            // SAFETY: the tables are new, and this memory is the ARM system's to use.
-            unsafe { map(*root, at, b.guest_physical(at), len, flags)? };
-        }
-        let slot = l.slot as u64 * 8;
-        // SAFETY: both tables are ours.
-        let ours = unsafe { reach(bare + slot).cast::<u64>().read() };
-        // SAFETY: as above.
-        unsafe { reach(*root + slot).cast::<u64>().write(ours) };
-    }
-    FLAT.set(flat);
     Ok(())
 }
 
@@ -49,7 +25,48 @@ pub(crate) fn ram(at: u64) -> Option<*mut u8> {
     (at.wrapping_sub(ram.at) < ram.len).then(|| (layout::get().ram + at) as *mut u8)
 }
 
-/// The table for code of `el`.
-pub(crate) fn flat(el: El) -> u64 {
-    FLAT.get()[el as usize]
+/// One aligned piece of 1, 2, 4 or 8 bytes, which is read or written at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Piece {
+    /// In the RAM: where the monitor has it.
+    Ram(*mut u8),
+    /// In what the VMM has at this ARM-physical address, if anything.
+    Device(u64),
+}
+
+impl Piece {
+    pub(crate) fn at(pa: u64) -> Piece {
+        ram(pa).map_or(Piece::Device(pa), Piece::Ram)
+    }
+
+    /// `bytes` further on, in the same page.
+    pub(crate) fn on(self, bytes: usize) -> Piece {
+        match self {
+            Piece::Ram(at) => Piece::Ram(at.wrapping_add(bytes)),
+            Piece::Device(pa) => Piece::Device(pa + bytes as u64),
+        }
+    }
+
+    pub(crate) fn load(self, bytes: usize) -> u64 {
+        match self {
+            // SAFETY: the RAM is mapped for good.
+            Piece::Ram(at) => unsafe { x86::load(at, bytes) },
+            // SAFETY: the window has the page, and what a device does is the ARM system's affair.
+            Piece::Device(pa) => unsafe { x86::load(window(pa), bytes) },
+        }
+    }
+
+    pub(crate) fn store(self, bytes: usize, value: u64) {
+        match self {
+            // SAFETY: as in `load`. The memory is the ARM system's, and no reference of ours is to it.
+            Piece::Ram(at) => unsafe { x86::store(at, bytes, value) },
+            // SAFETY: as in `load`.
+            Piece::Device(pa) => unsafe { x86::store(window(pa), bytes, value) },
+        }
+    }
+}
+
+/// Where this vCPU has the page of an ARM-physical address, until it asks for another.
+fn window(pa: u64) -> *mut u8 {
+    percpu::window(start::boot().guest_physical(pa))
 }
