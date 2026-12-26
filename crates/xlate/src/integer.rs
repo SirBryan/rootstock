@@ -431,6 +431,19 @@ impl Emitter<'_> {
         }
     }
 
+    /// The register = `value`.
+    fn write_constant(&mut self, rd: Reg, value: u64) {
+        if rd != Reg::ZR
+            && let Ok(value) = i32::try_from(value.cast_signed())
+            && let Rm::Mem(slot) = self.operand(rd, RAX)
+        {
+            return self.asm.store_imm(Width::B64, slot, value);
+        }
+        let to = self.dest(rd, RAX);
+        self.asm.mov_imm(to, value);
+        self.write(rd, to);
+    }
+
     fn add(&mut self, w: Width, sub: bool, s: bool, rd: Reg, rn: Reg, m: Rm) {
         if s {
             return self.add_and_compare(w, sub, rd, rn, m);
@@ -531,6 +544,9 @@ impl Emitter<'_> {
         if !s {
             let n = self.read(rn, RAX);
             if value == 0 {
+                if w == Width::B64 {
+                    return self.write(rd, n);
+                }
                 self.asm.mov(w, to, n);
             } else {
                 let value = if sub { -value } else { value };
@@ -602,9 +618,7 @@ impl Emitter<'_> {
 
     fn logic_constant(&mut self, w: Width, op: LogicOp, rd: Reg, rn: Reg, value: u64) {
         if op == LogicOp::Orr && rn == Reg::ZR {
-            let to = self.dest(rd, RAX);
-            self.asm.mov_imm(to, value);
-            return self.write(rd, to);
+            return self.write_constant(rd, value);
         }
         let s = op == LogicOp::Ands;
         let and = matches!(op, LogicOp::And | LogicOp::Ands);
@@ -664,6 +678,9 @@ impl Emitter<'_> {
         }
         let to = self.dest(rd, RAX);
         if op == LogicOp::Orr && rn == Reg::ZR {
+            if let (Rm::Reg(m), Width::B64, false) = (m, w, invert) {
+                return self.write(rd, m);
+            }
             self.asm.mov(w, to, m);
             if invert {
                 self.asm.not(w, to);
@@ -748,8 +765,7 @@ impl Emitter<'_> {
         if !sf {
             value &= 0xffff_ffff;
         }
-        self.asm.mov_imm(to, value);
-        self.write(rd, to);
+        self.write_constant(rd, value);
     }
 
     // ------------------------------------------------------------------ fields and shifts
