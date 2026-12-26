@@ -1,5 +1,6 @@
 //! ARM programs under ARM page tables: address spaces, mappings that change while others use them, and
 //! each way to say so.
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use mmu::Registers;
@@ -649,21 +650,54 @@ fn tags(t: &Test, b: &mut Bench) {
             (LOW + size - 4, mine + size - 4),
             (form.free(mine, b.el), mine),
         ] {
-            load(pa, &[0, 0]);
-            let pc = t.program(b, 0, &[str(1, 0, 0), ldr(2, 0, 0), svc(WELL)]);
-            let registers = [(0, tag(va, 0xa5)), (1, 0x0123_4567_89ab_cdef), (2, 0)];
-            if stops {
-                assert_eq!(b.start(pc, &registers), Stopped::Left);
-                assert_eq!(b.vcpu.cpu.pc, pc);
-                continue;
+            for [store, fetch] in [[str(1, 0, 0), ldr(2, 0, 0)], [sttr(1, 0, 0), ldtr(2, 0, 0)]] {
+                let is_low = va < LOW + size;
+                let user = store == sttr(1, 0, 0);
+                if user && !is_low {
+                    // The rest of the high half is not a program's.
+                    continue;
+                }
+                let pc = t.program(b, 0, &[store, fetch, svc(WELL)]);
+                // By hand at first; then the unit takes the tag out of an address of the low half.
+                for round in 1..=4 {
+                    let value = 0x0123_4567_89ab_cdef * round;
+                    load(pa, &[0, 0]);
+                    let registers = [(0, tag(va, 0xa5)), (1, value), (2, 0)];
+                    b.tags = !stops;
+                    if stops {
+                        assert_eq!(b.start(pc, &registers), Stopped::Left);
+                        assert_eq!(b.vcpu.cpu.pc, pc);
+                        continue;
+                    }
+                    b.run(pc, &registers);
+                    b.tags = false;
+                    assert_eq!(b.vcpu.cpu.x[2], value, "at {va:#x}, {round}");
+                    let mut bytes = [0; 8];
+                    assert_eq!(b.host.read(b.vcpu, va, &mut bytes), Ok(()));
+                    assert_eq!(u64::from_le_bytes(bytes), value);
+                }
+                if !stops {
+                    let mut words = Vec::new();
+                    let frame = own(b.number) & !(cache::PAGE - 1);
+                    host::cache().tagged(frame, &mut words);
+                    assert_eq!(!words.is_empty(), is_low, "at {va:#x}: {words:?}");
+                }
             }
-            b.run(pc, &registers);
-            assert_eq!(b.vcpu.cpu.x[2], 0x0123_4567_89ab_cdef, "at {va:#x}");
-            let mut bytes = [0; 8];
-            assert_eq!(b.host.read(b.vcpu, va, &mut bytes), Ok(()));
-            assert_eq!(u64::from_le_bytes(bytes), 0x0123_4567_89ab_cdef);
         }
         if !stops {
+            // Between two of these a plain access of EL1 to the low half is done by hand in any unit.
+            let pc = t.program(
+                b,
+                0,
+                &[ldtr(2, 0, 0), ldr(3, 0, 0), ldtr(4, 0, 0), svc(WELL)],
+            );
+            load(mine, &[7, 0]);
+            b.tags = true;
+            for _ in 0..4 {
+                b.run(pc, &[(0, tag(LOW, 0x25)), (2, 0), (3, 0), (4, 0)]);
+                assert_eq!(b.vcpu.cpu.x[2..5], [7; 3]);
+            }
+            b.tags = false;
             // The PC has no tag, and so neither has a return address.
             let pc = t.program(b, 0, &[blr(10), svc(WELL)]);
             let function = form.code(form.page(3));

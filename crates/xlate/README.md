@@ -40,6 +40,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `src/fp/tests.rs` runs short random programs of floating point, scalar and on vectors, in every mode of FPCR, and
   compares them with `src/soft/`, which `src/soft/lanes/tests.rs` compares with an ARM chip.
 - `tests/atomics.rs` runs several vCPUs on the same memory, and interrupts one at every host instruction.
+- `tests/tags.rs` runs the recorded accesses with a tag in their base register, against the same without, and programs
+  that meet tags as they go.
 - `src/asm/tests.rs` has a disassembler read back what the assembler wrote. It needs GNU binutils, on Linux.
 
 All but the last and `tests/by_hand.rs` run translated code, so they need an x86-64 host.

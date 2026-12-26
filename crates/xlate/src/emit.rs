@@ -22,6 +22,7 @@ use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Wid
 use crate::maps::{Maps, PLAN, Set, choose, members};
 use crate::region::{Region, Step, find, is_users};
 use crate::soft;
+use crate::translator;
 use crate::vector::Zeros;
 
 /// [`Row::commit`] of an instruction that may always be started again.
@@ -188,6 +189,10 @@ pub(crate) struct Emitter<'a> {
     open: bool,
     /// What is known of the vector registers.
     pub(crate) zeros: Zeros,
+    /// The words whose addresses may have a tag, and a bit for each base register that such an address was
+    /// made with.
+    tagged: &'a [u16],
+    tagged_bases: u32,
     /// What the instruction overwrote of the flags before it set its own.
     lost: Option<u32>,
     /// The code being written is an [`Away::Again`].
@@ -237,6 +242,8 @@ impl<'a> Emitter<'a> {
             flags: Flags::SAVED,
             open: false,
             zeros: Zeros::default(),
+            tagged: &[],
+            tagged_bases: 0,
             lost: None,
             made_flags: false,
             wants_saved: false,
@@ -255,6 +262,30 @@ impl<'a> Emitter<'a> {
             relocs: Vec::new(),
             exits: Vec::new(),
         }
+    }
+
+    // ------------------------------------------------------------------ tags
+
+    /// Has the accesses at these words take the tag out of their address, and all that have the same base
+    /// register as one of them: what one field of a structure is read through, the others mostly are too.
+    pub(crate) fn take_tags_out(&mut self, words: &'a [u16]) {
+        self.tagged = words;
+        for step in self.steps {
+            if self.is_tagged(step.word)
+                && let Some(base) = translator::base(&step.inst)
+            {
+                self.tagged_bases |= 1 << base.0;
+            }
+        }
+    }
+
+    fn is_tagged(&self, word: u32) -> bool {
+        u16::try_from(word).is_ok_and(|word| self.tagged.binary_search(&word).is_ok())
+    }
+
+    /// Whether this instruction, which has its address from `base`, is to take a tag out of it.
+    pub(crate) fn takes_tag_out(&self, base: Reg) -> bool {
+        self.tagged_bases >> base.0 & 1 != 0 || self.is_tagged(self.word())
     }
 
     // ------------------------------------------------------------------ the unit

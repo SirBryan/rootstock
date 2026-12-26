@@ -399,7 +399,11 @@ impl Monitor {
         assert!(len as u64 <= PAGE, "{len} bytes in one access");
         let first = len.min((PAGE - va % PAGE) as usize);
         let user = self.as_user(vcpu);
-        if user && El::of(vcpu.private.ctx) == El::El1 && va >> 63 == 0 {
+        if self.regime.untag(va, false) != va {
+            system::count_tagged(vcpu.cpu.pc);
+        }
+        // Bit 55 says which half it is, as the ones above may be a tag.
+        if user && El::of(vcpu.private.ctx) == El::El1 && va >> 55 & 1 == 0 {
             // From the next one on, units do it.
             self.shadow.close(&self.here);
         }
@@ -713,13 +717,9 @@ impl Host for Monitor {
             .shadow
             .fill(&self.here, &self.regime, at, access, user, pan);
         match filled {
-            Ok(Filled::Mapped) if at == va => Next::Resume.into(),
-            // An address with a tag is none that x86 has a page for.
-            Ok(Filled::Mapped) => {
-                counts::about(What::ByHand);
-                system::count_tagged(vcpu.cpu.pc);
-                AfterFault::ByHand
-            }
+            // Also for an address with a tag, which a unit may have taken out. If it has not, the runtime
+            // does the access by hand.
+            Ok(Filled::Mapped) => Next::Resume.into(),
             Ok(Filled::ByHand(_)) => {
                 counts::about(What::ByHand);
                 AfterFault::ByHand

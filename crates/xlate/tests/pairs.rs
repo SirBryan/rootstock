@@ -29,6 +29,7 @@ impl Translate for Either {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
+        tagged: &[u16],
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -37,12 +38,14 @@ impl Translate for Either {
                 words,
                 entry,
                 ctx,
+                tagged,
                 plan: &self.plan,
                 limit: 1,
             };
             translate(&request, peek, out);
         } else {
-            self.translator.translate(words, entry, ctx, peek, out);
+            self.translator
+                .translate(words, entry, ctx, tagged, peek, out);
             let more = out.side.iter().map(|row| u32::from(row.len) - 1).sum();
             TAKEN_IN.fetch_add(more, Ordering::Relaxed);
         }

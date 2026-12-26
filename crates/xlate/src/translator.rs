@@ -29,6 +29,7 @@ impl Translate for Translator {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
+        tagged: &[u16],
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -36,6 +37,7 @@ impl Translate for Translator {
             words,
             entry,
             ctx,
+            tagged,
             plan: &self.plan,
             limit: LIMIT,
         };
@@ -73,6 +75,7 @@ impl Translate for Translator {
             bytes: access.bytes.into(),
             read: access.load,
             write: access.store,
+            user: access.user,
         })
     }
 }
@@ -111,7 +114,25 @@ pub(crate) fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
         | Inst::VLoadPair { rn, wb, off, .. }
         | Inst::VStorePair { rn, wb, off, .. }
         | Inst::LoadAuth { rn, wb, off, .. } => based(rn, wb, off),
-        Inst::LoadEx { rn, .. }
+        _ => register(cpu, base(inst)?),
+    })
+}
+
+/// The register that an instruction which accesses memory has its address from, or most of it.
+pub(crate) fn base(inst: &Inst) -> Option<Reg> {
+    Some(match *inst {
+        Inst::Load { addr, .. }
+        | Inst::Store { addr, .. }
+        | Inst::VLoad { addr, .. }
+        | Inst::VStore { addr, .. } => match addr {
+            Addr::Imm { rn, .. } | Addr::Reg { rn, .. } => rn,
+        },
+        Inst::LoadPair { rn, .. }
+        | Inst::StorePair { rn, .. }
+        | Inst::VLoadPair { rn, .. }
+        | Inst::VStorePair { rn, .. }
+        | Inst::LoadAuth { rn, .. }
+        | Inst::LoadEx { rn, .. }
         | Inst::StoreEx { rn, .. }
         | Inst::LoadExPair { rn, .. }
         | Inst::StoreExPair { rn, .. }
@@ -123,8 +144,8 @@ pub(crate) fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
         | Inst::VLoadDup { rn, .. }
         | Inst::Load64 { rn, .. }
         | Inst::Store64 { rn, .. }
-        | Inst::Store64Status { rn, .. } => register(cpu, rn),
-        Inst::Sys { rt, .. } => register(cpu, rt),
+        | Inst::Store64Status { rn, .. } => rn,
+        Inst::Sys { rt, .. } => rt,
         _ => return None,
     })
 }

@@ -100,7 +100,10 @@ impl Emitter<'_> {
             Inst::MsrImm { .. } => self.stub(Stub::SysWrite),
             Inst::Sys { op: DC_ZVA, rt } => {
                 let [zero, ..] = self.vector_scratch();
-                self.copy(Width::B64, RAX, rt);
+                let at = self.base(rt, RAX);
+                if at != RAX {
+                    self.asm.mov(Width::B64, RAX, at);
+                }
                 self.asm.alu_imm(Width::B64, Alu::And, RAX, -64);
                 self.asm.vector(VPXOR, zero, zero, zero);
                 let at = |offset| above(Mem::at(RAX, 0), offset);

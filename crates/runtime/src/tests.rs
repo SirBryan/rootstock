@@ -226,6 +226,7 @@ impl Translate for Translator {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
+        _: &[u16],
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -390,6 +391,7 @@ impl Translate for Translator {
             bytes: 8,
             read: true,
             write: false,
+            user: false,
         })
     }
 }
@@ -1174,6 +1176,7 @@ fn a_fault_is_told_as_the_arm_instruction_has_it() {
             bytes,
             read,
             write,
+            user: false,
         })
     };
     // A load across a page's end, an atomic that reads first, and a block that is cleared.
@@ -1197,6 +1200,7 @@ fn an_access_that_is_not_canonical_faults_at_the_first_such_address() {
             bytes,
             read: true,
             write: false,
+            user: false,
         })
     };
     let (end, start) = (1 << 47, !0 << 47);
@@ -1220,4 +1224,29 @@ fn a_program_larger_than_its_room_still_runs() {
 fn a_space_that_finds_no_room_for_its_table_makes_some() {
     let crowded = true;
     run_all(Setup { crowded, ..DEVICE });
+}
+
+/// Or it would be made again each time, and never do it.
+#[test]
+fn no_unit_is_made_again_for_a_tag_that_it_does_not_leave_for() {
+    let mut vcpu = Vcpu::RESET;
+    vcpu.private.ctx = Ctx(Ctx::EL1.0 | Ctx::TBI.0);
+    vcpu.private.low_end = 1 << 47;
+    let reach = |va, user| Reach {
+        va,
+        bytes: 8,
+        read: true,
+        write: false,
+        user,
+    };
+    let here = |vcpu: &Vcpu, va, user| is_here_for_tag(vcpu, reach(va, user));
+    let (tagged, plain) = (0x25 << 56 | 0x1000, 0x1000);
+    assert!(here(&vcpu, tagged, true));
+    // Between two of those it may be another access that PAN is asked about.
+    assert!(!here(&vcpu, tagged, false));
+    assert!(!here(&vcpu, plain, true));
+    // Beyond the end it is done by hand without a tag as well.
+    assert!(!here(&vcpu, tagged | 1 << 47, true));
+    vcpu.private.low_end = 0;
+    assert!(!here(&vcpu, tagged, true));
 }

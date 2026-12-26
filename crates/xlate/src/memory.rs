@@ -3,13 +3,16 @@
 //! A guest address is used as it is, so a load is a load. x86 keeps loads in order, stores in order, and
 //! no store before an earlier load, so an acquiring load is a plain one. A releasing store is an exchange,
 //! which later acquiring loads don't pass.
+//!
+//! x86 has no page for an address with a tag. As most have none, taking it out costs nothing until an
+//! instruction has met one: see [`Emitter::takes_tag_out`].
 
 use core::mem::offset_of;
 
 use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
 use state::{Private, Vcpu};
 
-use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Width, Xmm};
+use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
 
 pub(crate) fn width(size: Size) -> Result<Width, Uncovered> {
@@ -127,20 +130,57 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------------ addresses
 
-    /// Uses `rcx` and `rdx` at most, and leaves EFLAGS alone.
+    /// A host register, a home or `scratch`, with the address in `rn` as an access takes it.
+    pub(crate) fn base(&mut self, rn: Reg, scratch: Gpr) -> Gpr {
+        if !self.takes_tag_out(rn) {
+            return self.read(rn, scratch);
+        }
+        let from = self.operand(rn, scratch);
+        self.without_tag(scratch, from);
+        scratch
+    }
+
+    /// `to` = an address, which is in another register or in memory, without its tag if it is one of the
+    /// low half. One of the high half stays, so that it leads or fails as it would have.
+    fn without_tag(&mut self, to: Gpr, from: Rm) {
+        self.asm.mov(Width::B64, to, from);
+        self.asm.shift(Width::B64, Shift::Shl, to, 8);
+        self.asm.shift(Width::B64, Shift::Sar, to, 8);
+        self.asm.alu(Width::B64, Alu::And, to, from);
+    }
+
+    /// The base for an address that is `off` bytes from it, and the rest of `off`.
+    fn based(&mut self, rn: Reg, off: i32) -> Mem {
+        if off >= 0 || !self.takes_tag_out(rn) {
+            return Mem::at(self.base(rn, RCX), off);
+        }
+        // Below the start of the low half is the high one, but not for an address with a tag.
+        let base = self.read(rn, RDX);
+        self.asm.lea(Width::B64, RDX, Mem::at(base, off));
+        self.without_tag(RCX, RDX.into());
+        Mem::at(RCX, 0)
+    }
+
+    /// The value of `rn`, whose address is in `base`: that or, if a tag was taken out, a home or `scratch`.
+    pub(crate) fn with_tag(&mut self, rn: Reg, base: Gpr, scratch: Gpr) -> Gpr {
+        if self.takes_tag_out(rn) {
+            self.read(rn, scratch)
+        } else {
+            base
+        }
+    }
+
+    /// Uses `rcx` and `rdx` at most, and leaves EFLAGS alone where there is no tag to take out.
     pub(crate) fn place(&mut self, addr: Addr) -> Place {
         match addr {
             Addr::Imm { rn, wb, off } => {
-                let base = self.read(rn, RCX);
-                let (disp, back) = match wb {
+                let (off, back) = match wb {
                     Wb::No => (off, None),
                     Wb::Pre => (off, Some((rn, off))),
                     Wb::Post => (0, Some((rn, off))),
                 };
-                Place {
-                    at: Mem::at(base, disp),
-                    back,
-                }
+                let at = self.based(rn, off);
+                Place { at, back }
             }
             Addr::Reg { rn, rm, ext, shift } => {
                 let base = self.read(rn, RCX);
@@ -163,10 +203,13 @@ impl Emitter<'_> {
                     index = RDX;
                     scale -= 3;
                 }
-                Place {
-                    at: Mem::indexed(base, index, scale, 0),
-                    back: None,
+                let mut at = Mem::indexed(base, index, scale, 0);
+                if self.takes_tag_out(rn) {
+                    self.asm.lea(Width::B64, RDX, at);
+                    self.without_tag(RCX, RDX.into());
+                    at = Mem::at(RCX, 0);
                 }
+                Place { at, back: None }
             }
         }
     }
@@ -174,9 +217,10 @@ impl Emitter<'_> {
     /// The new base, once the access is done. `rcx` is still what [`Emitter::place`] left there.
     pub(crate) fn write_back(&mut self, place: Place) {
         if let Some((rn, by)) = place.back {
+            let base = self.with_tag(rn, place.at.base, RCX);
             let to = self.dest(rn, RCX);
             // A pair that loads its own base has overwritten it, which ARM leaves open.
-            self.asm.lea(Width::B64, to, Mem::at(place.at.base, by));
+            self.asm.lea(Width::B64, to, Mem::at(base, by));
             self.write(rn, to);
         }
     }

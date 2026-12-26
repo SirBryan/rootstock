@@ -542,6 +542,7 @@ fn every_form_has_code_for_every_register_and_mode() {
                         words: &[word],
                         entry: 0,
                         ctx,
+                        tagged: &[],
                         plan: &plan,
                         limit: 1,
                     };
@@ -585,6 +586,7 @@ fn moves_and_signs_never_ask_the_runtime() {
                 words: &[word],
                 entry: 0,
                 ctx: Ctx::FP_FLUSH.with(Ctx::FP_ONE_NAN).with(Ctx::FP_HALF),
+                tagged: &[],
                 plan: &plan,
                 limit: 1,
             };

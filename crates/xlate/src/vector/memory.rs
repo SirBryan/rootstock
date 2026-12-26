@@ -240,13 +240,15 @@ impl Emitter<'_> {
 
     /// The write-back behind an access to a structure of `bytes`.
     fn step(&mut self, rn: Reg, at: Mem, post: Post, bytes: i32) {
-        let to = match post {
-            Post::No => return,
-            Post::Bytes => Mem { disp: bytes, ..at },
-            Post::Reg(rm) => {
-                let by = self.read(rm, RDX);
-                Mem::indexed(at.base, by, 0, 0)
-            }
+        if post == Post::No {
+            return;
+        }
+        let from = self.with_tag(rn, at.base, RCX);
+        let to = if let Post::Reg(rm) = post {
+            let by = self.read(rm, RDX);
+            Mem::indexed(from, by, 0, 0)
+        } else {
+            Mem::at(from, bytes)
         };
         let base = self.dest(rn, RCX);
         self.asm.lea(Width::B64, base, to);

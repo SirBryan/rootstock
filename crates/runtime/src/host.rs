@@ -78,6 +78,8 @@ pub struct Reach {
     /// An atomic does both.
     pub read: bool,
     pub write: bool,
+    /// It has EL0's rights whatever the level is, as LDTR and STTR.
+    pub user: bool,
 }
 
 /// How a vCPU goes on.
@@ -317,11 +319,16 @@ pub trait Translate {
     ///
     /// The address of the words is not told: a unit is kept across runs, and is good wherever the same
     /// words are. What needs it has a [`unit::Reloc::GuestPc`].
+    ///
+    /// `tagged` are words, in order, that have met addresses with a tag, which x86 has no pages for. In a
+    /// context with [`Ctx::TBI`] the unit is to take the tag out itself there, or [`Translate::access`] does
+    /// the instruction each time. That is a hint: the unit is right either way.
     fn translate(
         &mut self,
         words: &[u32],
         entry: u32,
         ctx: Ctx,
+        tagged: &[u16],
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool;

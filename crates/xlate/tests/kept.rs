@@ -31,11 +31,13 @@ fn no_instruction_needs_what_an_interrupt_loses() {
                 continue;
             }
             for words in [[ANDS, word, CSET, RET], [ANDS, word, ANDS, RET]] {
-                for plan in &plans {
+                // The second has the tag taken out of its address.
+                for (plan, tagged) in plans.iter().zip([&[][..], &[1]]) {
                     let request = Request {
                         words: &words,
                         entry: 0,
                         ctx: Ctx::TBI,
+                        tagged,
                         plan,
                         limit: 8,
                     };
@@ -64,6 +66,7 @@ fn nor_do_instructions_done_together() {
                     words: &words[..words.len().min(4096)],
                     entry: 0,
                     ctx: Ctx::TBI,
+                    tagged: &[],
                     plan: &plan,
                     limit: 4096,
                 };

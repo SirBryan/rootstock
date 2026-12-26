@@ -230,6 +230,15 @@ fn inside(va: u64, len: usize) -> Result<Range<usize>, u64> {
     outside.map_or_else(|| Ok(start..start + len), Err)
 }
 
+/// The address that an access is about, as macOS has it: the top byte is a tag in the low half.
+fn untagged(va: u64) -> u64 {
+    if va >> 55 & 1 == 0 {
+        va & ((1 << 56) - 1)
+    } else {
+        va
+    }
+}
+
 fn load(vcpu: &mut Vcpu, state: &State) {
     *vcpu = Vcpu::RESET;
     // As macOS has it for its programs.
@@ -455,7 +464,8 @@ impl Host for Case<'_, '_> {
         self.end(outcome)
     }
 
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, tagged: u64, write: bool) -> AfterFault {
+        let va = untagged(tagged);
         if self.by_hand.is_some() && WINDOW.contains(&va) {
             return AfterFault::ByHand;
         }
@@ -470,7 +480,10 @@ impl Host for Case<'_, '_> {
             }
             return Next::Resume.into();
         }
-        self.end(Outcome::Fault { va, write }).into()
+        if va != tagged && WINDOW.contains(&va) {
+            return Next::Resume.into();
+        }
+        self.end(Outcome::Fault { va: tagged, write }).into()
     }
 
     fn sys_read(&mut self, _: &mut Vcpu, _: SysReg) -> Option<u64> {
@@ -516,18 +529,22 @@ impl Host for Case<'_, '_> {
 }
 
 impl Memory for Case<'_, '_> {
-    fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
+    fn read(&mut self, _: &Vcpu, tagged: u64, to: &mut [u8]) -> Result<(), u64> {
+        let va = untagged(tagged);
+        let outside = |at| tagged.wrapping_add(at - va);
         match &self.by_hand {
-            Some(bytes) => to.copy_from_slice(&bytes[inside(va, to.len())?]),
-            None => self.window.read(va, to)?,
+            Some(bytes) => to.copy_from_slice(&bytes[inside(va, to.len()).map_err(outside)?]),
+            None => self.window.read(va, to).map_err(outside)?,
         }
         Ok(())
     }
 
-    fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
+    fn write(&mut self, _: &Vcpu, tagged: u64, from: &[u8]) -> Result<(), u64> {
+        let va = untagged(tagged);
+        let outside = |at| tagged.wrapping_add(at - va);
         match &mut self.by_hand {
-            Some(bytes) => bytes[inside(va, from.len())?].copy_from_slice(from),
-            None => self.window.write(va, from)?,
+            Some(bytes) => bytes[inside(va, from.len()).map_err(outside)?].copy_from_slice(from),
+            None => self.window.write(va, from).map_err(outside)?,
         }
         Ok(())
     }
@@ -535,12 +552,18 @@ impl Memory for Case<'_, '_> {
     fn exchange(
         &mut self,
         _: &Vcpu,
-        va: u64,
+        tagged: u64,
         bytes: usize,
         old: u128,
         new: u128,
     ) -> Result<u128, Undone> {
-        let fault = |va| Undone::Fault(Access { va, write: true });
+        let va = untagged(tagged);
+        let fault = |at| {
+            Undone::Fault(Access {
+                va: tagged.wrapping_add(at - va),
+                write: true,
+            })
+        };
         let Some(memory) = &mut self.by_hand else {
             return self.window.exchange(va, bytes, old, new).map_err(fault);
         };
@@ -750,6 +773,7 @@ mod tests {
             _: &[u32],
             entry: u32,
             _: Ctx,
+            _: &[u16],
             _: &mut Peek<'_>,
             out: &mut Unit,
         ) -> bool {

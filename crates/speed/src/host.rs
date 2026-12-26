@@ -247,6 +247,7 @@ impl Watched {
                     &asked.words,
                     asked.entry,
                     asked.ctx,
+                    &[],
                     &mut peek,
                     &mut unit,
                 );
@@ -263,6 +264,7 @@ impl Translate for Watched {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
+        tagged: &[u16],
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -274,7 +276,7 @@ impl Translate for Watched {
         };
         let done = self
             .translator
-            .translate(words, entry, ctx, &mut noting, out);
+            .translate(words, entry, ctx, tagged, &mut noting, out);
         self.asked.push(Asked {
             words: words.to_vec(),
             entry,

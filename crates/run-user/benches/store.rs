@@ -128,6 +128,7 @@ mod bench {
                         words,
                         (at * APART) as u32,
                         Ctx(0),
+                        &[],
                         &mut |_, _| false,
                         &mut unit,
                     );

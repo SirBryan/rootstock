@@ -98,6 +98,7 @@ impl Translate for Small {
         words: &[u32],
         entry: u32,
         _: Ctx,
+        _: &[u16],
         _: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -182,6 +183,7 @@ impl Translate for Small {
             bytes: 8,
             read: load,
             write: !load,
+            user: false,
         })
     }
 }

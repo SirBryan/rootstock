@@ -274,6 +274,7 @@ mod tests {
             words: &[word],
             entry: 0,
             ctx: Ctx::EL1,
+            tagged: &[],
             plan: &Plan::new(Features::default()),
             limit: 1,
         };

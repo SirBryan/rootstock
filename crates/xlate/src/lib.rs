@@ -62,6 +62,8 @@ pub struct Request<'a> {
     /// The index to start from.
     pub entry: u32,
     pub ctx: Ctx,
+    /// Words, in order, that have met addresses with a tag: see [`runtime::Translate::translate`].
+    pub tagged: &'a [u16],
     pub plan: &'a Plan,
     /// ARM instructions at most.
     pub limit: u32,
@@ -78,7 +80,11 @@ pub fn translate(request: &Request<'_>, peek: &mut Peek<'_>, out: &mut Unit) {
     if request.ctx.has(Ctx::EL1) {
         region.open_for_users();
     }
-    Emitter::new(request.plan, request.ctx, &region, request.entry).run(emit, out);
+    let mut emitter = Emitter::new(request.plan, request.ctx, &region, request.entry);
+    if request.ctx.has(Ctx::TBI) {
+        emitter.take_tags_out(request.tagged);
+    }
+    emitter.run(emit, out);
 }
 
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
@@ -132,6 +138,7 @@ mod tests {
                     words: &[word],
                     entry: 0,
                     ctx,
+                    tagged: &[],
                     plan: &plan,
                     limit: 1,
                 };
@@ -171,6 +178,7 @@ mod tests {
                 words: &words,
                 entry: 0,
                 ctx,
+                tagged: &[],
                 plan: &plan,
                 limit: 5,
             };

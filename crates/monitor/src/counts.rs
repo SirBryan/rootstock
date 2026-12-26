@@ -391,11 +391,12 @@ mod on {
             words: &[u32],
             entry: u32,
             ctx: Ctx,
+            tagged: &[u16],
             peek: &mut Peek<'_>,
             out: &mut Unit,
         ) -> bool {
             part(What::Translate, || {
-                self.0.translate(words, entry, ctx, peek, out)
+                self.0.translate(words, entry, ctx, tagged, peek, out)
             })
         }
 

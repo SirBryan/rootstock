@@ -11,6 +11,7 @@ mod registers;
 mod tests;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use cache::store::Kept;
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
@@ -59,6 +60,8 @@ pub struct Runtime<'a> {
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
     float_traps: u64,
+    /// The words of the page that is translated whose units take tags out.
+    tagged: Vec<u16>,
 }
 
 /// How often a unit or a table finds the cache full, though room was just made, before there is none for
@@ -95,6 +98,7 @@ impl<'a> Runtime<'a> {
             tables: [None; 2],
             interrupted: false,
             float_traps: 0,
+            tagged: Vec::new(),
         }
     }
 
@@ -311,7 +315,9 @@ impl<'a> Runtime<'a> {
                     let mut peek = |offset: i64, to: &mut [u8]| {
                         host.peek(vcpu, va_page.wrapping_add_signed(offset), to)
                     };
-                    if !translator.translate(words, word, key.ctx, &mut peek, &mut self.unit) {
+                    self.cache.tagged(frame, &mut self.tagged);
+                    let (tagged, unit) = (&self.tagged, &mut self.unit);
+                    if !translator.translate(words, word, key.ctx, tagged, &mut peek, unit) {
                         return Err(Stopped::NoRoom);
                     }
                     if !self.unit.entries.iter().any(|entry| entry.word == word) {
@@ -409,14 +415,16 @@ impl<'a> Runtime<'a> {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
+                    let reach = translator.reach(vcpu, origin.instruction);
+                    let mut tag = false;
                     let answer = if let Some(access) = access {
-                        let reach = translator.reach(vcpu, origin.instruction);
                         let Access { va, write } = as_arm_has_it(access, reach);
                         host.data_fault(vcpu, va, write)
                     } else {
-                        let Some(reach) = translator.reach(vcpu, origin.instruction) else {
+                        let Some(reach) = reach else {
                             return Way::Stop(Stopped::Lost(rip));
                         };
+                        tag = is_tagged(vcpu, reach);
                         without_address(vcpu, host, reach)
                     };
                     match answer {
@@ -431,6 +439,7 @@ impl<'a> Runtime<'a> {
                         AfterFault::Next(next) => onwards(next),
                         AfterFault::ByHand => {
                             by_hand(vcpu, host, translator, 0, origin.instruction)
+                                .or_else(|| self.met(tag, &origin))
                                 .or_else(|| self.past(vcpu, &origin))
                         }
                     }
@@ -463,6 +472,20 @@ impl<'a> Runtime<'a> {
                 return way;
             }
         }
+    }
+
+    /// Notes that `origin` was done by hand, for a tag alone if `tag`. If other code is to do it from now on,
+    /// the vCPU leaves the unit.
+    fn met(&self, tag: bool, origin: &Origin) -> Option<Way> {
+        if !tag || !self.cache.met_tag(origin) {
+            return None;
+        }
+        if let Some(kept) = self.kept
+            && let Some(digest) = self.cache.digest(&origin.key)
+        {
+            kept.outdate(digest, origin.key.ctx, origin.row.word);
+        }
+        Some(Way::To(origin.pc.wrapping_add(4), None))
     }
 
     /// Goes on in the unit behind the instruction `origin`, which was done here and not by its code.
@@ -553,7 +576,10 @@ impl<'a> Runtime<'a> {
                 return None;
             }
             Stub::Mem(number) => {
-                let way = by_hand(vcpu, host, translator, number, word);
+                let reach = translator.reach(vcpu, word);
+                let tag = reach.is_some_and(|reach| is_here_for_tag(vcpu, reach));
+                let way =
+                    by_hand(vcpu, host, translator, number, word).or_else(|| self.met(tag, origin));
                 if way.is_none() {
                     self.load(vcpu, origin.map.as_ref());
                 }
@@ -639,13 +665,40 @@ fn by_hand(
     }
 }
 
-/// A fault of the host's instruction as one of ARM's. An atomic may read before it writes, and an
-/// instruction that clears a block may have an address inside of it.
+/// A fault of the host's instruction as one of ARM's. An atomic may read before it writes, an instruction
+/// that clears a block may have an address inside of it, and the unit may have taken a tag out.
 fn as_arm_has_it(Access { va, write }: Access, reach: Option<Reach>) -> Access {
-    reach.map_or(Access { va, write }, |reach| Access {
-        va: va.max(reach.va),
-        write: write || reach.write,
+    reach.map_or(Access { va, write }, |reach| {
+        let tag = if is_low(reach.va) {
+            reach.va & !without_tag(u64::MAX)
+        } else {
+            0
+        };
+        Access {
+            va: (va | tag).max(reach.va),
+            write: write || reach.write,
+        }
     })
+}
+
+/// Whether an address is of the low half, by the bit below the tag.
+fn is_low(va: u64) -> bool {
+    va >> 55 & 1 == 0
+}
+
+fn without_tag(va: u64) -> u64 {
+    va & ((1 << 56) - 1)
+}
+
+/// Whether an access starts at an address of the low half with a tag, which a unit could take out.
+fn is_tagged(vcpu: &Vcpu, reach: Reach) -> bool {
+    vcpu.private.ctx.has(Ctx::TBI) && is_low(reach.va) && without_tag(reach.va) != reach.va
+}
+
+/// Whether the unit would have done an access itself, which it leaves to [`Stub::Mem`], had there been no tag.
+/// Not so another one than LDTR and STTR: that is done by hand because PAN has a say in it, and always will be.
+fn is_here_for_tag(vcpu: &Vcpu, reach: Reach) -> bool {
+    reach.user && is_tagged(vcpu, reach) && without_tag(reach.va) < vcpu.private.low_end
 }
 
 /// What a fault was for that the CPU told no address of.
@@ -657,7 +710,11 @@ fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, reach: Reach) -> After
         // x86 looks at all addresses of an access before the tables. ARM goes by the first that fails,
         // and that may be one before the end of the low half.
         let before = end != va && host.read(vcpu, va, &mut [0]).is_err();
-        host.data_fault(vcpu, if before { va } else { end }, write)
+        match host.data_fault(vcpu, if before { va } else { end }, write) {
+            // It would work, but not for the CPU: the address has a tag.
+            AfterFault::Next(Next::Resume) => AfterFault::ByHand,
+            answer => answer,
+        }
     } else {
         let write = write && !read;
         host.exception(vcpu, Exception::Unaligned(Access { va, write }))

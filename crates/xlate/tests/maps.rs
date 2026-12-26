@@ -41,6 +41,7 @@ impl Translate for Either {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
+        tagged: &[u16],
         _: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -49,6 +50,7 @@ impl Translate for Either {
                 words,
                 entry,
                 ctx,
+                tagged,
                 plan: &self.plan,
                 limit: 1,
             };
@@ -66,7 +68,8 @@ impl Translate for Either {
                 offset % 16 != 0
             };
             ENTRIES.with_borrow_mut(|entries| entries.push(entry));
-            self.translator.translate(words, entry, ctx, &mut peek, out);
+            self.translator
+                .translate(words, entry, ctx, tagged, &mut peek, out);
             MAPPED.fetch_add(u32::from(out.maps.len() > 1), Ordering::Relaxed);
         }
         assert_eq!(out.check(), Ok(()));

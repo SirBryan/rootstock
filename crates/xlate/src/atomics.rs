@@ -39,7 +39,7 @@ impl Emitter<'_> {
                 ..
             } => {
                 let w = width(size)?;
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 self.fault_across_16(size.bytes(), base);
                 self.atomic(op, w, rs, rt, Mem::at(base, 0));
             }
@@ -47,7 +47,7 @@ impl Emitter<'_> {
                 size, rs, rt, rn, ..
             } => {
                 let w = width(size)?;
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 self.fault_across_16(size.bytes(), base);
                 // Without its upper half for 32 bits, as `eax` is written only where they differ.
                 let compared = if w == Width::B64 { w } else { Width::B32 };
@@ -63,7 +63,7 @@ impl Emitter<'_> {
                 rn,
                 ..
             } => {
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 self.fault_across_16(8, base);
                 self.join(RAX, rs, after(rs));
                 self.join(RDX, rt, after(rt));
@@ -89,11 +89,11 @@ impl Emitter<'_> {
             }
             Inst::LoadEx { size, rt, rn, .. } => {
                 let w = width(size)?;
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 self.fault_across_16(size.bytes(), base);
                 self.asm.zero_extend(w, RAX, Mem::at(base, 0));
                 self.asm.store(Width::B64, READ, RAX);
-                self.asm.store(Width::B64, ADDRESS, base);
+                self.note_address(rn, base);
                 self.write(rt, RAX);
             }
             Inst::LoadExPair {
@@ -103,11 +103,11 @@ impl Emitter<'_> {
                 rn,
                 ..
             } => {
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 self.fault_across_16(8, base);
                 self.asm.mov(Width::B64, RAX, Mem::at(base, 0));
                 self.asm.store(Width::B64, READ, RAX);
-                self.asm.store(Width::B64, ADDRESS, base);
+                self.note_address(rn, base);
                 self.write_words(Fill::Zero, rt, rt2);
             }
             Inst::LoadExPair {
@@ -117,12 +117,12 @@ impl Emitter<'_> {
                 rn,
                 ..
             } => {
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 let [both, ..] = self.plan.vector_scratch().map(Xmm);
                 // Faults where the address is not aligned, as ARM does.
                 self.asm.vector_load(both, Mem::at(base, 0));
                 self.asm.vector_store_all(READ, both);
-                self.asm.store(Width::B64, ADDRESS, base);
+                self.note_address(rn, base);
                 self.asm.low_half(RAX, both);
                 self.asm.high_half(RDX, both);
                 self.write(rt, RAX);
@@ -132,10 +132,10 @@ impl Emitter<'_> {
                 size, rs, rt, rn, ..
             } => {
                 let w = width(size)?;
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 self.fault_across_16(size.bytes(), base);
                 let new = self.read(rt, RDX);
-                self.store_exclusive(rs, base, size.bytes(), |asm, at| {
+                self.store_exclusive(rs, rn, base, size.bytes(), |asm, at| {
                     asm.lock_cmpxchg(w, at, new);
                 });
             }
@@ -147,10 +147,10 @@ impl Emitter<'_> {
                 rn,
                 ..
             } => {
-                let base = self.read(rn, RCX);
+                let base = self.base(rn, RCX);
                 self.fault_across_16(8, base);
                 self.join(RDX, rt, rt2);
-                self.store_exclusive(rs, base, 8, |asm, at| {
+                self.store_exclusive(rs, rn, base, 8, |asm, at| {
                     asm.lock_cmpxchg(Width::B64, at, RDX);
                 });
             }
@@ -166,7 +166,7 @@ impl Emitter<'_> {
                 self.asm.mov(Width::B64, RDX, READ_HIGH);
                 self.copy(Width::B64, RBX, rt);
                 self.copy(Width::B64, RCX, rt2);
-                self.store_exclusive(rs, base, 16, Asm::lock_cmpxchg16b);
+                self.store_exclusive(rs, rn, base, 16, Asm::lock_cmpxchg16b);
                 self.put_back();
             }
             _ => return Err(Uncovered),
@@ -174,18 +174,27 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    /// Notes where a load-exclusive was, by all of `rn` with its tag: the store-exclusive may be another unit's,
+    /// or done by hand, and compares that. The last use of `base`.
+    fn note_address(&mut self, rn: Reg, base: Gpr) {
+        let named = self.with_tag(rn, base, RCX);
+        self.asm.store(Width::B64, ADDRESS, named);
+    }
+
     /// `rs` = whether another address was read last, or `exchange` found another value than the one in
     /// `rax`, which it leaves in ZF. It is for `bytes` bytes.
     fn store_exclusive(
         &mut self,
         rs: Reg,
+        rn: Reg,
         base: Gpr,
         bytes: u32,
         exchange: impl FnOnce(&mut Asm, Mem),
     ) {
         let at = Mem::at(base, 0);
+        let named = self.with_tag(rn, base, RAX);
+        self.asm.alu_to(Width::B64, Alu::Cmp, ADDRESS, named);
         self.asm.mov(Width::B64, RAX, READ);
-        self.asm.alu_to(Width::B64, Alu::Cmp, ADDRESS, base);
         let other = self.asm.skip_if(Cc::Ne);
         exchange(&mut self.asm, at);
         self.asm.set(Cc::Ne, RAX);
@@ -315,12 +324,14 @@ impl Emitter<'_> {
     /// Frees `rbx` for `cmpxchg16b`, and gives a register with the address in `rn` that is none of its
     /// operands. The first thing an emitter does.
     fn free_for_16_bytes(&mut self, rn: Reg) -> Gpr {
-        if let Some(home) = self.home(rn).filter(|&home| home != RBX) {
+        if !self.takes_tag_out(rn)
+            && let Some(home) = self.home(rn).filter(|&home| home != RBX)
+        {
             self.displace(&[RBX]);
             return home;
         }
         self.displace(&[RBX, RSI]);
-        self.read(rn, RSI)
+        self.base(rn, RSI)
     }
 
     // ------------------------------------------------------------------ alignment

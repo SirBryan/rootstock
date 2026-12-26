@@ -30,6 +30,8 @@ pub(super) struct Bench {
     pub(super) host: host::Monitor,
     /// From physical addresses to those that programs use.
     pub(super) base: u64,
+    /// Whether addresses of the low half have tags, for units.
+    pub(super) tags: bool,
     translator: Translator,
 }
 
@@ -62,6 +64,9 @@ impl Bench {
             El::El0 => Ctx(0),
             El::El1 => Ctx::EL1,
         };
+        if self.tags {
+            self.vcpu.private.ctx.0 |= Ctx::TBI.0;
+        }
         for &(at, value) in registers {
             self.vcpu.cpu.x[at] = value;
         }
@@ -99,6 +104,7 @@ impl Bench {
             vcpu,
             host,
             base: 0,
+            tags: false,
             translator: host::translator(),
         }
     }
