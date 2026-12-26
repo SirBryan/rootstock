@@ -440,6 +440,8 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
 - **AC stays set from one of them to the next**: `stac` and `clac` take some 40 cycles together, more than the 64 bytes that a round of a kernel's copy moves. A stretch goes over plain loads and
   stores, arithmetic and branches in the unit, also round a loop, and ends before anything else and at every way out: the field is loaded into `rcx`, and `clac` done unless it is 0 (`jrcxz`). Both ends
   have rows of their own. **PAN holds inside**: a plain access first tests that its address is in the high half, and is done by hand if not, where the host sees to PAN.
+- **One test does for what follows it** in the stretch: an access by the same base, from the tested address up to 4 KiB on, as the hole between the halves is larger. The high half has no such hole behind
+  it, so there the test fails in the last 4 KiB too. Code behind a test counts on it, so a vCPU whose access failed one goes on through a lookup.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
 
