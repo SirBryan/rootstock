@@ -185,6 +185,9 @@ mod tests {
                 outcome.end,
                 outcome.took
             );
+            // What a monitor with its feature `counts` tells.
+            let counts = outcome.log.lines().filter(|line| line.contains("counts: "));
+            counts.for_each(|line| println!("{line}"));
             if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
                 println!("{}\n{}", outcome.log, outcome.cpus);
                 failed.push(kernel);

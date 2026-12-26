@@ -8,7 +8,8 @@ const TARGET: &str = "x86_64-unknown-none";
 pub(crate) const GUEST_TARGET: &str = "aarch64-unknown-none-softfloat";
 
 /// Builds the monitor with its self-tests and the ARM programs of `bare`, and runs the ignored tests of run-vm on them.
-/// `tests` go to nextest as they are: a filter, or its options.
+/// `tests` go to nextest as they are: a filter, or its options. But for a first `--counts`: then the monitor counts what
+/// leaves translated code, and the tests that start Linux show it.
 pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     let target = root.join("target");
     let build = |what: &str, args: &[&str]| {
@@ -20,11 +21,11 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             .status();
         succeeded(what, status)
     };
-    let monitor = [
-        "--package=monitor",
-        "--features=selftest",
-        &format!("--target={TARGET}"),
-    ];
+    let (features, tests) = match tests {
+        ["--counts", rest @ ..] => ("--features=selftest,counts", rest),
+        _ => ("--features=selftest", tests),
+    };
+    let monitor = ["--package=monitor", features, &format!("--target={TARGET}")];
     let programs = ["--package=bare", &format!("--target={GUEST_TARGET}")];
     if !build("building the monitor", &monitor) || !build("building the ARM programs", &programs) {
         return ExitCode::FAILURE;

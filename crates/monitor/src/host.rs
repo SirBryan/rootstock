@@ -18,12 +18,13 @@ use unit::SpaceId;
 use xlate::Translator;
 
 use crate::blocks::Blocks;
+use crate::counts::What;
 use crate::guest::Piece;
 use crate::lock::Once;
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
-use crate::{apic, code, guest, log, percpu, start, way, x86};
+use crate::{apic, code, counts, guest, log, percpu, start, way, x86};
 
 /// What all vCPUs share.
 struct Machine {
@@ -75,6 +76,8 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     let (number, machine) = (host.here.number, MACHINE.get());
     host.shadow.wake(&host.here);
     let mut runtime = Runtime::new(&machine.cache, code::get(), &machine.plan, number);
+    #[cfg(feature = "counts")]
+    let translator = &mut counts::Timed(translator);
     let stopped = runtime.run(vcpu, host, translator);
     host.shadow.sleep(&host.here);
     stopped
@@ -287,7 +290,7 @@ impl Monitor {
                 );
             }
             if !percpu::me().way.take_noted() {
-                x86::sleep();
+                counts::part(What::Asleep, x86::sleep);
             }
         };
         cache().quiet(self.here.number);
@@ -435,7 +438,10 @@ impl Monitor {
                 Said::Call(function),
                 format_args!("hvc with function {function:#x}, which there is none of"),
             ),
-            Call::SystemOff => self.end(abi::Call::Off),
+            Call::SystemOff => {
+                counts::tell();
+                self.end(abi::Call::Off)
+            }
             Call::SystemReset => self.end(abi::Call::Reset),
         }
         Next::Resume
@@ -470,8 +476,11 @@ impl Monitor {
 impl Host for Monitor {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let open = !pan(&self.regime, vcpu);
+        counts::enter();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
-        unsafe { way::enter(vcpu, frame, open) }
+        let left = unsafe { way::enter(vcpu, frame, open) };
+        counts::left(El::of(vcpu.private.ctx) == El::El1, &left);
+        left
     }
 
     fn empty_returns(&self, el1: bool) -> u64 {
@@ -493,7 +502,8 @@ impl Host for Monitor {
         let el0 = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let at = regime.untag(va, true);
-        self.shadow.by_hand(&self.here, |here| {
+        let (shadow, here) = (&mut self.shadow, &self.here);
+        let find = |here: &Here| {
             let leaf = loop {
                 let leaf = walk(here, regime, vcpu, at, Access::Fetch, el0)
                     .map_err(|fault| Fault(fault.status().into()))?;
@@ -514,7 +524,8 @@ impl Host for Monitor {
                 frame,
                 space: if global { SpaceId::GLOBAL } else { space },
             })
-        })
+        };
+        counts::part(What::CodePage, || shadow.by_hand(here, find))
     }
 
     fn copy_code(
@@ -523,10 +534,12 @@ impl Host for Monitor {
         page: &CodePage,
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<(), Fault> {
-        for (at, to) in (page.frame..).step_by(4).zip(&mut to[..page.words]) {
-            *to = word(at).ok_or(NO_MEMORY)?;
-        }
-        Ok(())
+        counts::part(What::CopyCode, || {
+            for (at, to) in (page.frame..).step_by(4).zip(&mut to[..page.words]) {
+                *to = word(at).ok_or(NO_MEMORY)?;
+            }
+            Ok(())
+        })
     }
 
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool {
@@ -558,12 +571,20 @@ impl Host for Monitor {
 
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
         let trap = match exception {
-            Exception::Hvc(immediate) => return self.hvc(vcpu, immediate),
+            Exception::Hvc(immediate) => {
+                counts::about(What::Hvc);
+                return self.hvc(vcpu, immediate);
+            }
+            Exception::Undefined(word) if counts::asked(word) => return Next::Resume,
             Exception::Eret => {
+                counts::about(What::Eret);
                 let to = el1::eret(vcpu, |vcpu, pc| self.fetchable(vcpu, pc));
                 return self.system.go_on(vcpu, to, Next::Goto(to));
             }
-            Exception::Svc(immediate) => Trap::Svc(immediate),
+            Exception::Svc(immediate) => {
+                counts::about(What::Svc);
+                Trap::Svc(immediate)
+            }
             Exception::Brk(immediate) => Trap::Brk(immediate),
             Exception::Undefined(word) => Trap::Undefined(word),
             Exception::FloatTrapped => Trap::FloatTrapped,
@@ -586,10 +607,14 @@ impl Host for Monitor {
             Ok(Filled::Mapped) if at == va => Next::Resume.into(),
             // An address with a tag is none that x86 has a page for.
             Ok(Filled::Mapped) => {
+                counts::about(What::ByHand);
                 system::count_tagged(vcpu.cpu.pc);
                 AfterFault::ByHand
             }
-            Ok(Filled::ByHand(_)) => AfterFault::ByHand,
+            Ok(Filled::ByHand(_)) => {
+                counts::about(What::ByHand);
+                AfterFault::ByHand
+            }
             Err(Failed::Arm(fault)) => {
                 // An atomic that could not even read fails as a load.
                 let (write, fault) = match self.instruction(vcpu).and_then(|inst| inst.access()) {
@@ -602,6 +627,7 @@ impl Host for Monitor {
                     }
                     _ => (write, fault),
                 };
+                counts::about(What::DataAbort);
                 self.raise(vcpu, Trap::Data { va, write, fault }).into()
             }
             Err(failed) => log::crash(format_args!(
@@ -612,10 +638,12 @@ impl Host for Monitor {
     }
 
     fn sys_read(&mut self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64> {
+        counts::about(What::Read(register.0));
         self.system.read(vcpu, a64::SysReg(register.0))
     }
 
     fn sys_write(&mut self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<Next> {
+        counts::about(What::Write(register.0));
         let behind = vcpu.cpu.pc.wrapping_add(4);
         let next = match self.system.write(vcpu, a64::SysReg(register.0), value)? {
             Effect::Reenter => Next::Goto(behind),
@@ -637,6 +665,7 @@ impl Host for Monitor {
             return self.raise(vcpu, Trap::Undefined(word));
         }
         let op = SysOp((word >> 5) as u16 & 0x3fff);
+        counts::about(What::Maintain(op.0));
         if let Some((access, user, pan)) = el1::at(vcpu, op) {
             let regime = &self.regime;
             let at = regime.untag(value, false);
@@ -692,8 +721,10 @@ impl Host for Monitor {
         // An ISB has nothing to wait for: leaving translated code was all it takes.
         const ISB: u32 = 6;
         if word >> 5 & 7 == ISB {
+            counts::about(What::Isb);
             return Next::Resume;
         }
+        counts::about(What::Dsb);
         // Whoever this waits for may itself wait for this vCPU to let go of translated code.
         let here = Here {
             lets_go: true,
@@ -713,9 +744,11 @@ impl Host for Monitor {
         // The hint's number: CRm:op2. WFE and YIELD may end at any time, so they are a pause.
         const WFI: u32 = 3;
         if word >> 5 & 0x7f != WFI {
+            counts::about(What::Pause);
             core::hint::spin_loop();
             return Next::Resume;
         }
+        counts::about(What::Wfi);
         let behind = vcpu.cpu.pc.wrapping_add(4);
         self.sleep_until_interrupted(vcpu);
         self.system.go_on(vcpu, behind, Next::Resume)

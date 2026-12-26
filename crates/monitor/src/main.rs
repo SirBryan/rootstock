@@ -12,7 +12,7 @@
 //!   ARM code does. `blocks`: how large the mappings were that code came from.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
-//! - `log`: text for the VMM, and the end after a fault of our own.
+//! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
 //! `frames` and `blocks` are tested there.
@@ -30,6 +30,8 @@ mod frames;
 mod apic;
 #[cfg(target_os = "none")]
 mod code;
+#[cfg(target_os = "none")]
+mod counts;
 #[cfg(target_os = "none")]
 mod guest;
 #[cfg(target_os = "none")]

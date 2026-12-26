@@ -1,0 +1,356 @@
+//! What a vCPU does besides running translated code, how often, and how long it takes: with the feature
+//! `counts`, for whoever looks for what to make faster. Without it, nothing here is any code.
+//!
+//! All of a vCPU's time belongs to something. From [`left`] to the next [`enter`], it is that of the reason why
+//! code was left, which [`about`] can say better than [`Left`] does, but for the parts that [`part`] was given.
+//! From `enter` to `left` it is translated code's own, with the way in and out.
+//!
+//! The log gets the sum of all vCPUs when the ARM system switches itself off, and when a program asks for it
+//! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing.
+#[cfg(not(feature = "counts"))]
+pub(crate) use off::*;
+#[cfg(feature = "counts")]
+pub(crate) use on::*;
+
+/// What time went to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(feature = "counts"), expect(dead_code, reason = "only counted"))]
+pub(crate) enum What {
+    /// Translated code of EL0, or of EL1.
+    Units(bool),
+    /// A jump to an address that the unit does not know, and one that it can be linked to.
+    Lookup,
+    Link,
+    Svc,
+    Eret,
+    Hvc,
+    /// By their number.
+    Read(u16),
+    Write(u16),
+    /// `TLBI`, `IC`, `DC` or `AT`, by its number.
+    Maintain(u16),
+    Dsb,
+    Isb,
+    Wfi,
+    Pause,
+    /// An instruction, or a part of it, that Rust does: on registers, and with memory. The first is also what
+    /// an exception counts as that has no name here.
+    Operate,
+    Memory,
+    /// A fault that a page was mapped for, one where the access is done by hand, and one that ARM has too.
+    Filled,
+    ByHand,
+    DataAbort,
+    FloatFault,
+    Interrupted,
+    /// Parts of any of the above: asleep; finding a page of ARM code; copying it; translating.
+    Asleep,
+    CodePage,
+    CopyCode,
+    Translate,
+}
+
+#[cfg(not(feature = "counts"))]
+mod off {
+    use super::What;
+    use runtime::Left;
+
+    pub(crate) fn enter() {}
+    pub(crate) fn left(_: bool, _: &Left) {}
+    pub(crate) fn about(_: What) {}
+    pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
+        run()
+    }
+    pub(crate) fn asked(_: u32) -> bool {
+        false
+    }
+    pub(crate) fn tell() {}
+}
+
+#[cfg(feature = "counts")]
+mod on {
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use a64::{SysOp, SysReg};
+    use runtime::{Host, Left, Peek, Reach, Translate, Undone};
+    use state::{Cpu, Vcpu};
+    use unit::{Ctx, Stub, Unit};
+
+    use super::What;
+    use crate::{log, percpu, start, x86};
+
+    /// Places for different things, more than there are.
+    const SLOTS: usize = 512;
+
+    /// One vCPU's. Only it writes, and any may read.
+    struct Table {
+        /// What each slot is for, how often it came, and its cycles.
+        slots: [(AtomicU64, AtomicU64, AtomicU64); SLOTS],
+        now: Cell<Now>,
+    }
+
+    // SAFETY: `now` is its own vCPU's alone.
+    unsafe impl Sync for Table {}
+
+    #[derive(Clone, Copy)]
+    struct Now {
+        what: What,
+        since: u64,
+        /// Cycles since then that went to parts.
+        parts: u64,
+    }
+
+    static TABLES: [Table; abi::MAX_CPUS as usize] = [const {
+        Table {
+            slots: [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; SLOTS],
+            now: Cell::new(Now {
+                what: What::Interrupted,
+                since: 0,
+                parts: 0,
+            }),
+        }
+    }; abi::MAX_CPUS as usize];
+
+    fn mine() -> &'static Table {
+        &TABLES[percpu::me().number as usize]
+    }
+
+    /// A number other than 0 for each, and back.
+    fn number(what: What) -> u64 {
+        let (kind, detail) = match what {
+            What::Units(el1) => (1, el1.into()),
+            What::Lookup => (2, 0),
+            What::Link => (3, 0),
+            What::Svc => (4, 0),
+            What::Eret => (5, 0),
+            What::Hvc => (6, 0),
+            What::Read(register) => (7, register),
+            What::Write(register) => (8, register),
+            What::Maintain(op) => (9, op),
+            What::Dsb => (10, 0),
+            What::Isb => (11, 0),
+            What::Wfi => (12, 0),
+            What::Pause => (13, 0),
+            What::Operate => (14, 0),
+            What::Memory => (15, 0),
+            What::Filled => (16, 0),
+            What::ByHand => (17, 0),
+            What::DataAbort => (18, 0),
+            What::FloatFault => (19, 0),
+            What::Interrupted => (20, 0),
+            What::Asleep => (21, 0),
+            What::CodePage => (22, 0),
+            What::CopyCode => (23, 0),
+            What::Translate => (24, 0),
+        };
+        kind << 16 | u64::from(detail)
+    }
+
+    /// The field of PSTATE that an `MSR` of an immediate writes.
+    fn field(register: u16) -> Option<&'static str> {
+        let (op0, op1, op2) = (register >> 14, register >> 11 & 7, register & 7);
+        match (op0, op1, op2) {
+            (0, 0, 3) => Some("UAO"),
+            (0, 0, 4) => Some("PAN"),
+            (0, 0, 5) => Some("SPSel"),
+            (0, 3, 1) => Some("SSBS"),
+            (0, 3, 2) => Some("DIT"),
+            (0, 3, 6) => Some("DAIFSet"),
+            (0, 3, 7) => Some("DAIFClr"),
+            _ => None,
+        }
+    }
+
+    fn name(number: u64) -> alloc::string::String {
+        use alloc::{format, string::String};
+        let detail = number as u16;
+        let register = |write| {
+            let register = SysReg(detail);
+            register
+                .name(write)
+                .map_or_else(|| format!("{register:?}"), String::from)
+        };
+        match number >> 16 {
+            1 => format!("translated code of EL{detail}"),
+            2 => "lookup".into(),
+            3 => "link".into(),
+            4 => "svc".into(),
+            5 => "eret".into(),
+            6 => "hvc".into(),
+            7 => format!("mrs {}", register(false)),
+            8 => match field(detail) {
+                Some(field) => format!("msr {field}, #{}", detail >> 3 & 15),
+                None => format!("msr {}", register(true)),
+            },
+            9 => {
+                let op = SysOp(detail);
+                op.name().map_or_else(|| format!("{op:?}"), String::from)
+            }
+            10 => "dsb".into(),
+            11 => "isb".into(),
+            12 => "wfi".into(),
+            13 => "wfe, sev or yield".into(),
+            14 => "an instruction's work on registers".into(),
+            15 => "an instruction's accesses".into(),
+            16 => "fault: mapped".into(),
+            17 => "fault: by hand".into(),
+            18 => "fault: the ARM system's".into(),
+            19 => "fault of floating point".into(),
+            20 => "interrupt".into(),
+            21 => "- asleep".into(),
+            22 => "- finding a page of code".into(),
+            23 => "- copying a page of code".into(),
+            _ => "- translating".into(),
+        }
+    }
+
+    impl Table {
+        fn add(&self, what: What, cycles: u64) {
+            let number = number(what);
+            let first = (number ^ number >> 7 ^ number >> 14) as usize;
+            let mut at = (first..first + SLOTS).map(|at| &self.slots[at % SLOTS]);
+            let found = at.find(|slot| [0, number].contains(&slot.0.load(Relaxed)));
+            let Some(slot) = found else { return };
+            slot.0.store(number, Relaxed);
+            slot.1.store(slot.1.load(Relaxed) + 1, Relaxed);
+            slot.2.store(slot.2.load(Relaxed) + cycles, Relaxed);
+        }
+
+        /// What was going on is over, and `next` begins.
+        fn turn(&self, next: What) {
+            let now = x86::rdtsc();
+            let before = self.now.replace(Now {
+                what: next,
+                since: now,
+                parts: 0,
+            });
+            if before.since != 0 {
+                self.add(before.what, now - before.since - before.parts);
+            }
+        }
+    }
+
+    pub(crate) fn enter() {
+        // `left` says which level's.
+        mine().turn(What::Units(false));
+    }
+
+    pub(crate) fn left(el1: bool, left: &Left) {
+        about(What::Units(el1));
+        mine().turn(match left {
+            Left::Stub(Stub::Lookup) => What::Lookup,
+            Left::Stub(Stub::Link) => What::Link,
+            Left::Stub(Stub::Mem(_)) => What::Memory,
+            Left::Stub(_) => What::Operate,
+            Left::Fault(_) => What::Filled,
+            Left::Float => What::FloatFault,
+            Left::Interrupted => What::Interrupted,
+        });
+    }
+
+    /// What is going on is this.
+    pub(crate) fn about(what: What) {
+        let now = &mine().now;
+        now.set(Now { what, ..now.get() });
+    }
+
+    /// Runs a part of what is going on, whose time is not to count as that.
+    pub(crate) fn part<T>(what: What, run: impl FnOnce() -> T) -> T {
+        let from = x86::rdtsc();
+        let result = run();
+        let cycles = x86::rdtsc() - from;
+        let mine = mine();
+        mine.add(what, cycles);
+        let now = mine.now.get();
+        mine.now.set(Now {
+            parts: now.parts + cycles,
+            ..now
+        });
+        result
+    }
+
+    /// Whether the instruction `word`, which the ARM system does not know, was a program's wish for this.
+    pub(crate) fn asked(word: u32) -> bool {
+        const HLT: u32 = 0xd440_0000;
+        match word {
+            _ if word == HLT | 0x7a11 << 5 => {}
+            _ if word == HLT | 0x7a12 << 5 => tell(),
+            _ => return false,
+        }
+        // Another vCPU may be adding to its own meanwhile, and then keeps a count that was to go.
+        for table in &TABLES {
+            for slot in &table.slots {
+                slot.1.store(0, Relaxed);
+                slot.2.store(0, Relaxed);
+            }
+        }
+        true
+    }
+
+    /// Writes all counts to the log, those that took the most time first.
+    pub(crate) fn tell() {
+        let mut all = BTreeMap::new();
+        for slot in TABLES.iter().flat_map(|table| &table.slots) {
+            let [number, times, cycles] = [&slot.0, &slot.1, &slot.2].map(|n| n.load(Relaxed));
+            if times != 0 {
+                let sum = all.entry(number).or_insert((0, 0));
+                *sum = (sum.0 + times, sum.1 + cycles);
+            }
+        }
+        let mut all: Vec<_> = all.into_iter().collect();
+        all.sort_by_key(|&(_, (_, cycles))| core::cmp::Reverse(cycles));
+        let total: u64 = all.iter().map(|&(_, (_, cycles))| cycles).sum();
+        let mhz = start::boot().tsc_hz / 1_000_000;
+        log::log!(
+            "counts: {} ms on all vCPUs together",
+            total / mhz.max(1) / 1000
+        );
+        for (number, (times, cycles)) in all {
+            log::log!(
+                "counts: {:6.2} % {times:>10} times {:>8} ns  {}",
+                cycles as f64 * 100.0 / total as f64,
+                cycles * 1000 / times / mhz.max(1),
+                name(number)
+            );
+        }
+    }
+
+    /// A translator whose time counts as [`What::Translate`].
+    pub(crate) struct Timed<'a, T>(pub(crate) &'a mut T);
+
+    impl<T: Translate> Translate for Timed<'_, T> {
+        fn translate(
+            &mut self,
+            words: &[u32],
+            entry: u32,
+            ctx: Ctx,
+            peek: &mut Peek<'_>,
+            out: &mut Unit,
+        ) -> bool {
+            part(What::Translate, || {
+                self.0.translate(words, entry, ctx, peek, out)
+            })
+        }
+
+        fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+            self.0.operate(number, cpu, word);
+        }
+
+        fn access(
+            &mut self,
+            number: u16,
+            vcpu: &mut Vcpu,
+            word: u32,
+            host: &mut dyn Host,
+        ) -> Result<(), Undone> {
+            self.0.access(number, vcpu, word, host)
+        }
+
+        fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+            self.0.reach(vcpu, word)
+        }
+    }
+}

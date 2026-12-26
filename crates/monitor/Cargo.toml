@@ -14,6 +14,8 @@ workspace = true
 [features]
 # Tests of the monitor's own machinery, which run-vm's tests start.
 selftest = []
+# Counts what leaves translated code, and how long that takes.
+counts = []
 
 [target.'cfg(target_os = "none")'.dependencies]
 a64.workspace = true

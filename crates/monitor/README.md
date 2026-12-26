@@ -21,6 +21,10 @@ The self-tests are in the monitor itself, behind the feature `selftest`: [`run-v
 start it with a test's number and read its log. Built for any other target the crate is an empty program, so that the
 checks of the workspace run on every host.
 
+To see where the time goes, `cargo xtask vm --counts --no-capture linux_runs` starts Linux on a monitor with the
+feature `counts`. It names everything that translated code is left for, how often that was and how long it took. A program
+can ask for the same between two of its own instructions: see [`counts.rs`](src/counts.rs).
+
 ## Where things are
 
 The [crate's documentation](src/main.rs) lists the modules. Start with `start.rs` (from the first instruction to every
