@@ -29,6 +29,10 @@
 //! 6. **No `dsb` waits for a walk that `fill` makes**, so the tables under it may be given up and used
 //!    for something else. What it says of an access, a fault above all, counts when a second walk says
 //!    the same.
+//! 7. **A `TLBI` for this vCPU alone** drops only what ARM's tables no longer say, since an ARM CPU may walk
+//!    them again right behind it. In the set in use that is found out at once, in the others when they are used
+//!    again. One walk is enough for that: an entry that stays was there before it, so if another vCPU takes the
+//!    mapping away meanwhile, the `TLBI` that tells of it is still to come from the log.
 //!
 //! **`LDTR` and `STTR`** run in ring 0 with EL0's rights, and nothing but the tables keeps them from a page
 //! of the low half that is the kernel's alone. So a set starts open: it may have such pages, and units do
@@ -37,7 +41,7 @@
 //!
 //! `tests/race` runs all of this on a simulated machine.
 use crate::regime::Regime;
-use crate::walk::{Access, Fault, Leaf, Tables, walk};
+use crate::walk::{Access, Fault, Leaf, Tables, Walker, walk};
 
 /// The machine around the tables: words of memory that all vCPUs see, and this vCPU's TLB. The
 /// words are read and written at once, and in the order x86 gives ordinary moves.
@@ -221,6 +225,48 @@ fn part_of(entry: u64) -> u32 {
     (entry >> PART_OF & 63) as u32
 }
 
+/// The address bits that an entry for a page covers.
+fn size(entry: u64) -> u32 {
+    if entry & LARGE != 0 {
+        LARGE_BITS
+    } else {
+        PAGE_BITS
+    }
+}
+
+/// Of a mapping, as much around `va` as one table's entries can hold: one of 2 MiB pages holds 1 GiB.
+fn largest_part(leaf: Leaf, va: u64) -> Leaf {
+    let bits = leaf.bits.min(30);
+    let within = !((1u64 << bits) - 1);
+    Leaf {
+        va: va & within,
+        pa: leaf.at(va) & within,
+        bits,
+        ..leaf
+    }
+}
+
+/// The entry for the page of `1 << own` bytes at `va`, a part of the mapping `leaf`.
+fn value<H: Hardware>(h: &H, leaf: &Leaf, va: u64, own: u32) -> u64 {
+    let flags = [
+        (leaf.allows.write, WRITE),
+        (leaf.allows.user, USER),
+        (own == LARGE_BITS, LARGE),
+        (leaf.allows.global, ARM_GLOBAL),
+        // The high half is the same for all sets, so what is forgotten of it must be forgotten under
+        // the tag of each: x86 does that for global entries. The pages that ARM calls private there
+        // go before another address space is entered. A mapping of the low half is never global, even
+        // where ARM's is: another set may hold it, and only the tables in use are looked at when it
+        // goes.
+        (is_high(va), GLOBAL),
+    ];
+    let always = PRESENT | USED | NO_EXECUTE | u64::from(leaf.bits) << PART_OF;
+    let flags = flags
+        .into_iter()
+        .fold(always, |all, (on, flag)| if on { all | flag } else { all });
+    h.guest_physical(leaf.at(va)) | flags
+}
+
 fn is_high(va: u64) -> bool {
     va >> 63 != 0
 }
@@ -255,6 +301,9 @@ struct Set {
     closed: bool,
     /// While it is open: it may have one.
     kernels: bool,
+    /// A `TLBI` for this vCPU alone was about this part of the low half, first and last address, while the set
+    /// was not in use: what it has there is compared with ARM's tables before it is used again.
+    doubtful: Option<(u64, u64)>,
 }
 
 /// One vCPU's tables, for that vCPU alone.
@@ -316,6 +365,7 @@ impl Shadow {
             high: 0,
             closed: false,
             kernels: false,
+            doubtful: None,
         };
         let mut s = Shadow {
             shape,
@@ -391,6 +441,7 @@ impl Shadow {
         let list = core::mem::replace(&mut self.sets[set].frames, NONE);
         self.release_all(h, list);
         self.sets[set].kernels = false;
+        self.sets[set].doubtful = None;
     }
 
     /// Empties the high half of all sets.
@@ -465,11 +516,12 @@ impl Shadow {
             | self.sets[set].key.map_or(0, |k| u64::from(k.asid))
     }
 
-    /// Uses the tables of the address space `key`, those from the last time if they are still there.
+    /// Uses the tables of the address space `key`, those from the last time if they are still there. `regime`
+    /// says how to read ARM's from now on.
     ///
     /// # Errors
     /// There are too few frames.
-    pub fn enter<H: Hardware>(&mut self, h: &H, key: Key) -> Result<(), Failed> {
+    pub fn enter<H: Hardware>(&mut self, h: &H, regime: &Regime, key: Key) -> Result<(), Failed> {
         let old = self.now;
         if self.sets[old].key == Some(key) {
             return Ok(());
@@ -529,6 +581,9 @@ impl Shadow {
                     break;
                 }
             }
+        }
+        if let Some((va, last)) = self.sets[set].doubtful.take() {
+            keep &= !self.compare(h, regime, self.sets[set].root, (va, last), false);
         }
         if self.sets[set].high != self.high_time {
             self.renew_high(h, set);
@@ -591,20 +646,66 @@ impl Shadow {
         self.answer(h);
     }
 
-    /// A `TLBI` for this vCPU alone, done at once.
-    pub fn invalidate_here<H: Hardware>(&mut self, h: &H, op: Op) {
-        // The high half is one for all sets.
-        let high = matches!(op, Op::Range { va, .. } if is_high(va));
-        for set in 0..self.shape.sets {
-            // The other sets hold no more than the TLB might have: they go where they may match.
-            let Some(key) = self.sets[set].key.filter(|_| !high) else {
-                continue;
-            };
-            if set != self.now && !matches!(op, Op::Space(asid) if asid != key.asid) {
-                self.discard(h, set);
+    /// A `TLBI` for this vCPU alone, done at once. An ARM CPU may walk its tables again right behind it, so
+    /// what they still say stays. macOS does one over gigabytes at most switches between programs, as a rule
+    /// for nothing that has changed.
+    pub fn invalidate_here<H: Hardware>(&mut self, h: &H, regime: &Regime, op: Op) {
+        const LOW: (u64, u64) = (0, (1 << HALF_BITS) - 1);
+        const HIGH: (u64, u64) = (!0 << HALF_BITS, !0);
+        let (low, high) = match op {
+            Op::All | Op::Space(_) => (Some(LOW), Some(HIGH)),
+            Op::Range { va, len, .. } => match within_half(va, len) {
+                Some(part) if is_high(va) => (None, Some(part)),
+                part => (part, None),
+            },
+        };
+        let about = |key: Key| !matches!(op, Op::Space(asid) if asid != key.asid);
+        if let Some((va, last)) = low {
+            let others = self.sets[..self.shape.sets].iter_mut().enumerate();
+            for (_, set) in others.filter(|&(n, _)| n != self.now) {
+                if set.key.is_some_and(about) {
+                    let old = set.doubtful.unwrap_or((va, last));
+                    set.doubtful = Some((old.0.min(va), old.1.max(last)));
+                }
+            }
+            let now = self.sets[self.now];
+            if now.key.is_some_and(about) {
+                self.compare(h, regime, now.root, (va, last), true);
             }
         }
-        self.apply(h, &op);
+        // All sets share it. Its pages of one space are those of the set in use.
+        if let Some(part) = high
+            && !matches!(op, Op::Space(asid) if self.high_private != Some(asid))
+        {
+            self.compare(h, regime, self.high_root, part, true);
+        }
+    }
+
+    /// Drops the mappings between two addresses that ARM's tables no longer have like that. What was doubtful
+    /// before now is not any more: a later change comes with a `TLBI` of its own. `loaded`: the CPU is using
+    /// these tables. Whether anything went.
+    fn compare<H: Hardware>(
+        &self,
+        h: &H,
+        regime: &Regime,
+        root: usize,
+        part: (u64, u64),
+        loaded: bool,
+    ) -> bool {
+        let mut walker = Walker::new(h, regime);
+        // The last mapping found: x86's entries for one lie side by side.
+        let mut known: Option<Leaf> = None;
+        self.drop_where(h, root, part, loaded, |entry, at| {
+            let own = size(entry);
+            let leaf = match known {
+                Some(leaf) if (at ^ leaf.va) >> leaf.bits == 0 => Ok(leaf),
+                _ => walker.walk(at, false).map(|leaf| largest_part(leaf, at)),
+            };
+            known = leaf.ok();
+            !leaf.is_ok_and(|leaf| {
+                leaf.bits >= own && !leaf.allows.device && entry == value(h, &leaf, at, own)
+            })
+        })
     }
 
     /// A `TLBI` for all vCPUs. Done when [`Shadow::finish`] returns.
@@ -822,9 +923,24 @@ impl Shadow {
         here: bool,
         loaded: bool,
     ) -> bool {
-        let Some((va, last)) = within_half(va, len) else {
+        let Some(part) = within_half(va, len) else {
             return false;
         };
+        self.drop_where(h, root, part, loaded, |entry, _| {
+            here || entry & ARM_GLOBAL != 0
+        })
+    }
+
+    /// Drops the mappings between two addresses of which `goes` says so by an entry and its address. `loaded`:
+    /// the CPU is using these tables. Whether anything went.
+    fn drop_where<H: Hardware>(
+        &self,
+        h: &H,
+        root: usize,
+        (va, last): (u64, u64),
+        loaded: bool,
+        mut goes: impl FnMut(u64, u64) -> bool,
+    ) -> bool {
         let mut count = 0;
         let view = self.view(h);
         let mut drop = |h: &H, word: usize, at: u64| {
@@ -835,14 +951,10 @@ impl Shadow {
             }
         };
         view.visit(h, root, TOP, va, last, &mut |word, entry, at| {
-            if !here && entry & ARM_GLOBAL == 0 {
+            if !goes(entry, at) {
                 return;
             }
-            let own = if entry & LARGE != 0 {
-                LARGE_BITS
-            } else {
-                PAGE_BITS
-            };
+            let own = size(entry);
             // An ARM mapping larger than the entry goes as a whole: its entries lie side by side,
             // as a fill makes them all, within one table.
             let index = at >> own & 511;
@@ -891,15 +1003,7 @@ impl Shadow {
         loop {
             let found = self.look(h, regime, va, access, user, pan);
             if let Ok(Found::Page(leaf)) = found {
-                // One table of 2 MiB pages holds 1 GiB; of a longer run, the part around `va`.
-                let bits = leaf.bits.min(30);
-                let within = !((1u64 << bits) - 1);
-                let part = Leaf {
-                    va: va & within,
-                    pa: leaf.at(va) & within,
-                    bits,
-                    ..leaf
-                };
+                let part = largest_part(leaf, va);
                 self.map(h, &part)?;
                 h.fence();
                 if self.look(h, regime, va, access, user, pan) == found {
@@ -975,17 +1079,6 @@ impl Shadow {
         } else {
             PAGE_BITS
         };
-        let mut flags = PRESENT | USED | NO_EXECUTE | u64::from(leaf.bits) << PART_OF;
-        flags |= if leaf.allows.write { WRITE } else { 0 };
-        flags |= if leaf.allows.user { USER } else { 0 };
-        flags |= if own == LARGE_BITS { LARGE } else { 0 };
-        flags |= if leaf.allows.global { ARM_GLOBAL } else { 0 };
-        // The high half is the same for all sets, so what is forgotten of it must be forgotten under
-        // the tag of each: x86 does that for global entries. The pages that ARM calls private there
-        // go before another address space is entered. A mapping of the low half is never global, even
-        // where ARM's is: another set may hold it, and only the tables in use are looked at when it
-        // goes.
-        flags |= if high { GLOBAL } else { 0 };
         let level = if own == LARGE_BITS { 2 } else { 1 };
         let table = loop {
             match self.table(h, leaf.va, level) {
@@ -1009,9 +1102,8 @@ impl Shadow {
         let (mut replaced, mut table_replaced) = (0, false);
         for n in 0..1usize << (leaf.bits - own) {
             let word = self.word(table, first + n);
-            let pa = h.guest_physical(leaf.pa + ((n as u64) << own));
             let old = h.load(word);
-            h.store(word, pa | flags);
+            h.store(word, value(h, leaf, leaf.va + ((n as u64) << own), own));
             // An entry with other rights, or a table of smaller pages, may be in the TLB.
             if old & PRESENT != 0 {
                 table_replaced |= own == LARGE_BITS && old & LARGE == 0;

@@ -130,120 +130,206 @@ const fn ones(from: u32, to: u32) -> u64 {
 /// # Errors
 /// The fault that any access to `va` raises.
 pub fn walk<T: Tables>(tables: &T, r: &Regime, va: u64, user: bool) -> Result<Leaf, Fault> {
-    let fault = |reason, level| Err(Fault { reason, level });
-    if !r.on {
-        if va >> r.pa_bits != 0 {
-            return fault(Reason::AddressSize, 0);
+    Walker::new(tables, r).walk(va, user)
+}
+
+/// Finds the mappings of many addresses. It keeps the last level's table from one to the next, so
+/// addresses in order take one read each.
+///
+/// A table that is replaced meanwhile is not noticed. So all walks of one of these are to count as done
+/// together, at any time between its making and its end.
+#[derive(Debug)]
+pub struct Walker<'a, T> {
+    tables: &'a T,
+    regime: &'a Regime,
+    /// The last level's table that was used last, and the upper bits of the addresses it is for.
+    last: Option<(u64, Table)>,
+}
+
+/// A table on the way to a mapping.
+#[derive(Clone, Copy, Debug)]
+struct Table {
+    half: Half,
+    at: u64,
+    level: u32,
+    /// How many of an address's bits it and those below it look at.
+    width: u32,
+    // What the tables above it take away: EL0's access, writing, running at EL0 and at EL1.
+    no_user: bool,
+    read_only: bool,
+    no_run_user: bool,
+    no_run_kernel: bool,
+}
+
+const fn fault<T>(reason: Reason, level: u32) -> Result<T, Fault> {
+    Err(Fault {
+        reason,
+        level: level as Level,
+    })
+}
+
+impl<'a, T: Tables> Walker<'a, T> {
+    pub fn new(tables: &'a T, regime: &'a Regime) -> Walker<'a, T> {
+        Walker {
+            tables,
+            regime,
+            last: None,
         }
-        // A page of the smallest size: nothing says more about its neighbours.
-        let page = va & !0xfff;
-        let allows = Attributes {
-            user: true,
-            write: true,
-            run_user: true,
-            run_kernel: true,
-            global: true,
-            device: false,
-            memory: 0,
-            shareability: 2,
-        };
-        return Ok(Leaf {
-            va: page,
-            pa: page,
-            bits: 12,
-            level: 0,
-            allows,
-        });
     }
+
+    /// As [`walk`].
+    ///
+    /// # Errors
+    /// The fault that any access to `va` raises.
+    pub fn walk(&mut self, va: u64, user: bool) -> Result<Leaf, Fault> {
+        let r = self.regime;
+        if !r.on {
+            if va >> r.pa_bits != 0 {
+                return fault(Reason::AddressSize, 0);
+            }
+            // A page of the smallest size: nothing says more about its neighbours.
+            let page = va & !0xfff;
+            let allows = Attributes {
+                user: true,
+                write: true,
+                run_user: true,
+                run_kernel: true,
+                global: true,
+                device: false,
+                memory: 0,
+                shareability: 2,
+            };
+            return Ok(Leaf {
+                va: page,
+                pa: page,
+                bits: 12,
+                level: 0,
+                allows,
+            });
+        }
+        let mut table = match self.last {
+            Some((part, table)) if va >> table.width == part => table,
+            _ => first_table(r, va)?,
+        };
+        if user && table.half.el1_only {
+            return fault(Reason::Translation, 0);
+        }
+        let physical = ones(0, r.pa_bits);
+        loop {
+            let (half, level) = (table.half, table.level);
+            let (grain, stride) = (half.granule.bits(), half.granule.stride());
+            let shift = grain + (3 - level) * stride;
+            let index = va >> shift & ones(0, table.width - shift);
+            let Some(entry) = self.tables.read(table.at + index * 8) else {
+                return fault(Reason::External, level);
+            };
+            let is_table = entry & 3 == 3 && level < 3;
+            let is_leaf = if level == 3 {
+                entry & 3 == 3
+            } else {
+                entry & 3 == 1 && blocks(&half, level)
+            };
+            if !is_table && !is_leaf {
+                return fault(Reason::Translation, level);
+            }
+            let to = entry & ones(if is_table { grain } else { shift }, 48);
+            if to & !physical != 0 {
+                return fault(Reason::AddressSize, level);
+            }
+            if is_table {
+                let takes = |bit: u32| !half.flat_permissions && entry >> bit & 1 != 0;
+                table = Table {
+                    half,
+                    at: to,
+                    level: level + 1,
+                    width: shift,
+                    no_user: table.no_user || takes(61),
+                    read_only: table.read_only || takes(62),
+                    no_run_user: table.no_run_user || takes(60),
+                    no_run_kernel: table.no_run_kernel || takes(59),
+                };
+                if table.level == 3 {
+                    self.last = Some((va >> table.width, table));
+                }
+                continue;
+            }
+            return leaf(r, &table, va, entry, to, shift);
+        }
+    }
+}
+
+/// The first table for `va`.
+fn first_table(r: &Regime, va: u64) -> Result<Table, Fault> {
     let (half, high) = r.half(va);
-    let Some(h) = half else {
+    let Some(half) = half else {
         return fault(Reason::Translation, 0);
     };
-    let above = va >> h.bits;
-    if above != if high { u64::MAX >> h.bits } else { 0 } || user && h.el1_only {
+    let above = va >> half.bits;
+    if above != if high { u64::MAX >> half.bits } else { 0 } {
         return fault(Reason::Translation, 0);
     }
-    let physical = ones(0, r.pa_bits);
-    if h.table & !physical != 0 {
+    if half.table & !ones(0, r.pa_bits) != 0 {
         return fault(Reason::AddressSize, 0);
     }
-    let (grain, stride) = (h.granule.bits(), h.granule.stride());
-    let mut table = h.table;
-    // What the tables above the mapping take away: EL0's access, writing, running at EL0 and at EL1.
-    let (mut no_user, mut read_only, mut no_run_user, mut no_run_kernel) =
-        (false, false, false, false);
-    let mut width = h.bits;
-    for level in h.first..=3 {
-        let shift = grain + (3 - level) * stride;
-        let index = va >> shift & ones(0, width - shift);
-        width = shift;
-        let Some(entry) = tables.read(table + index * 8) else {
-            return fault(Reason::External, level as Level);
-        };
-        let is_table = entry & 3 == 3 && level < 3;
-        let is_leaf = if level == 3 {
-            entry & 3 == 3
-        } else {
-            entry & 3 == 1 && blocks(&h, level)
-        };
-        if !is_table && !is_leaf {
-            return fault(Reason::Translation, level as Level);
-        }
-        let to = entry & ones(if is_table { grain } else { shift }, 48);
-        if to & !physical != 0 {
-            return fault(Reason::AddressSize, level as Level);
-        }
-        if is_table {
-            table = to;
-            if !h.flat_permissions {
-                no_user |= entry >> 61 & 1 != 0;
-                read_only |= entry >> 62 & 1 != 0;
-                no_run_user |= entry >> 60 & 1 != 0;
-                no_run_kernel |= entry >> 59 & 1 != 0;
-            }
-            continue;
-        }
-        if entry >> 10 & 1 == 0 {
-            return fault(Reason::AccessFlag, level as Level);
-        }
-        let user = entry >> 6 & 1 != 0 && !no_user;
-        let write = entry >> 7 & 1 == 0 && !read_only;
-        let memory = (r.mair >> (8 * (entry >> 2 & 7))) as u8;
-        let never = r.writable_never_runs && write;
-        let allows = Attributes {
-            user,
-            write,
-            run_user: entry >> 54 & 1 == 0 && !no_run_user && !(never && user),
-            // What EL0 can write, EL1 never runs.
-            run_kernel: entry >> 53 & 1 == 0 && !no_run_kernel && !never && !(user && write),
-            global: entry >> 11 & 1 == 0,
-            device: memory & 0xf0 == 0,
-            memory,
-            shareability: (entry >> 8 & 3) as u8,
-        };
-        // A run of entries that says of itself that it is one mapping, where its addresses do too.
-        let run = shift
-            + if entry >> 52 & 1 != 0 {
-                run_bits(&h, level)
-            } else {
-                0
-            };
-        let bits = if (va >> shift ^ to >> shift) & ones(0, run - shift) == 0 {
-            run
-        } else {
-            shift
-        };
-        let within = !ones(0, bits);
-        return Ok(Leaf {
-            va: va & within,
-            pa: to & within,
-            bits,
-            level: level as Level,
-            allows,
-        });
+    Ok(Table {
+        half,
+        at: half.table,
+        level: half.first,
+        width: half.bits,
+        no_user: false,
+        read_only: false,
+        no_run_user: false,
+        no_run_kernel: false,
+    })
+}
+
+/// The mapping that `entry` of `table` makes of `va`, `1 << shift` bytes at `to` or more.
+fn leaf(
+    r: &Regime,
+    table: &Table,
+    va: u64,
+    entry: u64,
+    to: u64,
+    shift: u32,
+) -> Result<Leaf, Fault> {
+    if entry >> 10 & 1 == 0 {
+        return fault(Reason::AccessFlag, table.level);
     }
-    // The loop ends at level 3, where every entry is a mapping or a fault.
-    fault(Reason::Translation, 3)
+    let user = entry >> 6 & 1 != 0 && !table.no_user;
+    let write = entry >> 7 & 1 == 0 && !table.read_only;
+    let memory = (r.mair >> (8 * (entry >> 2 & 7))) as u8;
+    let never = r.writable_never_runs && write;
+    let allows = Attributes {
+        user,
+        write,
+        run_user: entry >> 54 & 1 == 0 && !table.no_run_user && !(never && user),
+        // What EL0 can write, EL1 never runs.
+        run_kernel: entry >> 53 & 1 == 0 && !table.no_run_kernel && !never && !(user && write),
+        global: entry >> 11 & 1 == 0,
+        device: memory & 0xf0 == 0,
+        memory,
+        shareability: (entry >> 8 & 3) as u8,
+    };
+    // A run of entries that says of itself that it is one mapping, where its addresses do too.
+    let run = shift
+        + if entry >> 52 & 1 != 0 {
+            run_bits(&table.half, table.level)
+        } else {
+            0
+        };
+    let bits = if (va >> shift ^ to >> shift) & ones(0, run - shift) == 0 {
+        run
+    } else {
+        shift
+    };
+    let within = !ones(0, bits);
+    Ok(Leaf {
+        va: va & within,
+        pa: to & within,
+        bits,
+        level: table.level as Level,
+        allows,
+    })
 }
 
 /// Whether an entry of this level can be a block, with addresses of 48 bits.

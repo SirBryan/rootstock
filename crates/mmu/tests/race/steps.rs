@@ -1,5 +1,5 @@
 //! `shadow` step by step on one CPU: what is seldom enough, or exact enough, to be spelled out.
-use crate::arm::{Guest, MEMORY_ENDS, MEMORY_MOVED, SPARE_TABLE};
+use crate::arm::{Guest, MEMORY_ENDS, MEMORY_MOVED, SPARE_TABLE, Space};
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
 use mmu::{Access, Failed, Fault, Filled, Key, Op, Reason, Regime, Registers, Shadow, Shape};
 
@@ -63,8 +63,8 @@ impl<'a> One<'a> {
     }
 
     fn enter(&mut self, space: usize) {
-        let key = self.on.machine.world().guest.spaces[space].key;
-        assert_eq!(self.shadow.enter(&self.on, key), Ok(()));
+        let Space { key, regime } = self.on.machine.world().guest.spaces[space];
+        assert_eq!(self.shadow.enter(&self.on, &regime, key), Ok(()));
         self.space = space;
     }
 
@@ -86,10 +86,21 @@ impl<'a> One<'a> {
         assert!(self.reach(va).is_some(), "{va:#x}");
     }
 
+    fn touch_kernel(&mut self) {
+        self.set(KERNEL, (MEMORY + 40 * PAGE) | OPEN);
+        self.touch(KERNEL);
+    }
+
     /// The ARM physical address that a load by the kernel reaches, without asking the monitor.
     fn reach(&self, va: u64) -> Option<u64> {
         let pa = self.on.machine.world().translate(0, va, false, false, true);
         pa.map(|pa| pa - MEMORY_MOVED)
+    }
+
+    /// `TLBI` for this CPU alone.
+    fn invalidate_here(&mut self, op: Op) {
+        let regime = self.on.machine.world().guest.spaces[self.space].regime;
+        self.shadow.invalidate_here(&self.on, &regime, op);
     }
 
     /// `TLBI` and `dsb`.
@@ -362,12 +373,7 @@ fn a_low_page_of_the_kernels_own_is_mapped_until_units_do_ldtr() {
     one.enter(1);
     assert_eq!(one.shadow.low_end(), 1 << 47);
     one.enter(0);
-    let everything = Op::Range {
-        asid: None,
-        va: 0,
-        len: u64::MAX,
-    };
-    one.shadow.invalidate_here(&one.on, everything);
+    one.shadow.drop_all(&one.on);
     one.enter(1);
     assert_eq!(one.shadow.low_end(), 0);
     one.touch(own);
@@ -443,32 +449,108 @@ fn an_entry_with_other_rights_replaces_the_old_one_in_the_tlb_too() {
 }
 
 #[test]
-fn what_one_cpu_drops_for_itself_is_gone_at_once_everywhere_on_it() {
+fn dropping_all_takes_every_space_and_the_kernel() {
     let (machine, shape) = machine(true, 40);
-    for all in [false, true] {
-        let mut one = One::new(&machine, shape);
-        for space in [1, 0] {
-            one.enter(space);
-            one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
-            one.touch(NEAR);
-        }
-        one.set(KERNEL, (MEMORY + PAGE) | OPEN);
-        one.touch(KERNEL);
-        if all {
-            one.shadow.drop_all(&one.on);
-            assert_eq!(one.reach(KERNEL), None);
-        } else {
-            let (asid, va, len) = (None, NEAR, PAGE);
-            one.shadow
-                .invalidate_here(&one.on, Op::Range { asid, va, len });
-            assert_eq!(one.reach(KERNEL), Some(MEMORY + PAGE));
-        }
-        assert!(!one.shadow.unfinished());
-        assert_eq!(one.reach(NEAR), None);
-        one.enter(1);
-        assert_eq!(one.reach(NEAR), None);
-        one.shadow.drop_all(&one.on);
+    let mut one = One::new(&machine, shape);
+    for space in [1, 0] {
+        one.enter(space);
+        one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
+        one.touch(NEAR);
     }
+    one.set(KERNEL, (MEMORY + PAGE) | OPEN);
+    one.touch(KERNEL);
+    one.shadow.drop_all(&one.on);
+    assert!(!one.shadow.unfinished());
+    for va in [KERNEL, NEAR] {
+        assert_eq!(one.reach(va), None);
+    }
+    one.enter(1);
+    assert_eq!(one.reach(NEAR), None);
+}
+
+#[test]
+fn a_tlbi_for_one_cpu_leaves_what_the_tables_still_say_and_nothing_else() {
+    let everything = (0, u64::MAX);
+    for tags in [false, true] {
+        for (asid, (va, len)) in [
+            (None, everything),
+            (None, (NEAR, PAGE << 4)),
+            (Some(1), everything),
+        ] {
+            let (machine, shape) = machine(tags, 60);
+            let mut one = One::new(&machine, shape);
+            // In each space: stays, goes, moves, loses a right, becomes a device's, and once more what stays.
+            let pages: Vec<u64> = (0..6).map(|n| NEAR + n * PAGE).collect();
+            let at = |space: u64, n: u64| MEMORY + (space * 8 + n) * PAGE;
+            for space in [1, 0] {
+                one.enter(space);
+                for (n, &va) in (0..).zip(&pages) {
+                    one.set(va, at(space as u64, n) | OPEN);
+                    one.touch(va);
+                }
+            }
+            one.touch_kernel();
+            for space in [1, 0] {
+                one.space = space;
+                one.set(pages[1], 0);
+                one.set(pages[2], at(space as u64, 7) | OPEN);
+                one.set(pages[3], at(space as u64, 3) | OPEN | 0x80);
+                one.set(pages[4], at(space as u64, 4) | OPEN | 0x4);
+            }
+            one.invalidate_here(Op::Range { asid, va, len });
+            assert!(!one.shadow.unfinished());
+            for space in [0, 1] {
+                one.enter(space);
+                let left: Vec<Option<u64>> = pages.iter().map(|&va| one.reach(va)).collect();
+                let stays = |n| Some(at(space as u64, n));
+                assert_eq!(left, [stays(0), None, None, None, None, stays(5)]);
+            }
+            assert_eq!(one.reach(KERNEL), Some(MEMORY + 40 * PAGE));
+        }
+    }
+}
+
+#[test]
+fn a_tlbi_for_one_cpu_reaches_the_kernels_half() {
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    let range = |va| Op::Range {
+        asid: None,
+        va,
+        len: PAGE,
+    };
+    for op in [range(KERNEL), Op::All] {
+        one.invalidate_here(op);
+        assert_eq!(one.reach(KERNEL), Some(MEMORY + 40 * PAGE));
+    }
+    for op in [range(KERNEL), Op::All] {
+        one.touch_kernel();
+        one.set(KERNEL, 0);
+        one.invalidate_here(range(NEAR));
+        assert!(one.reach(KERNEL).is_some(), "nobody spoke of it");
+        one.invalidate_here(op);
+        assert_eq!(one.reach(KERNEL), None);
+    }
+}
+
+#[test]
+fn a_block_that_became_pages_goes_as_a_whole() {
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+    let table = machine.world().tables.insert(link, 0x3_0000_0000 | 0x441);
+    one.touch(NEAR);
+    one.touch(NEAR + (7 << 21));
+    one.set(NEAR, MEMORY | OPEN);
+    machine
+        .world()
+        .tables
+        .extend(table.map(|table| (link, table)));
+    one.invalidate_here(Op::All);
+    assert_eq!(one.reach(NEAR + (7 << 21)), None);
+    assert_eq!(one.reach(NEAR), None);
+    one.touch(NEAR);
 }
 
 #[test]
@@ -484,7 +566,7 @@ fn with_translation_off_memory_is_mapped_at_its_own_address() {
         asid: 0,
         table: u64::MAX,
     };
-    assert_eq!(one.shadow.enter(&one.on, key), Ok(()));
+    assert_eq!(one.shadow.enter(&one.on, &regime, key), Ok(()));
     let mut fill = |va| {
         one.shadow
             .fill(&one.on, &regime, va, Access::Write, false, false)

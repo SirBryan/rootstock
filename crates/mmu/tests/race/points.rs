@@ -3,7 +3,7 @@
 //! is out of use: no older store to it is still under way, and nothing leads to it afterwards.
 //!
 //! The random runs meet most of these moments and not all: some are two steps wide.
-use crate::arm::MEMORY_MOVED;
+use crate::arm::{MEMORY_MOVED, Space};
 use crate::steps::{FAR, KERNEL, MEMORY, NEAR, NOT_GLOBAL, OPEN, PAGE, PRIVATE, machine_of};
 use crate::x86::{Machine, On, Pending, RESERVED};
 use mmu::{Access, Filled, Hardware, Op, Shadow, Tables, walk};
@@ -87,8 +87,8 @@ struct Vcpu<'a> {
 
 impl Vcpu<'_> {
     fn enter(&mut self, space: usize) {
-        let key = self.h.on.machine.world().guest.spaces[space].key;
-        assert_eq!(self.shadow.enter(&self.h, key), Ok(()));
+        let Space { key, regime } = self.h.on.machine.world().guest.spaces[space];
+        assert_eq!(self.shadow.enter(&self.h, &regime, key), Ok(()));
     }
 
     fn fill(&mut self, space: usize, va: u64) -> bool {

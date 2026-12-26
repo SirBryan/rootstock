@@ -247,7 +247,10 @@ impl Monitor {
     }
 
     fn enter_space(&mut self) {
-        if let Err(failed) = self.shadow.enter(&self.here, key(&self.regime)) {
+        if let Err(failed) = self
+            .shadow
+            .enter(&self.here, &self.regime, key(&self.regime))
+        {
             log::crash(format_args!("no page tables: {failed:?}"));
         }
     }
@@ -419,7 +422,7 @@ impl Monitor {
             if all {
                 self.shadow.invalidate(&self.here, op);
             } else {
-                self.shadow.invalidate_here(&self.here, op);
+                self.shadow.invalidate_here(&self.here, &self.regime, op);
             }
         });
         let (cache, machine) = (cache(), MACHINE.get());

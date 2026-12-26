@@ -19,4 +19,4 @@ mod walk;
 pub use regime::{Granule, Half, Refused, Regime, Registers};
 pub use shadow::{Failed, Filled, Hardware, Key, Op, SETS, Shadow, Shape};
 pub use tlbi::tlbi;
-pub use walk::{Access, Attributes, Fault, Leaf, Level, Reason, Tables, walk};
+pub use walk::{Access, Attributes, Fault, Leaf, Level, Reason, Tables, Walker, walk};

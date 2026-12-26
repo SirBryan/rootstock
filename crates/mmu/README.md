@@ -10,12 +10,12 @@ let regime = Regime::new(&registers)?;       // from TCR_EL1, TTBR0_EL1, TTBR1_E
 let leaf = walk(&tables, &regime, address, user)?;
 ```
 
-It handles pages of 4, 16 and 64 KiB, blocks and contiguous runs. A set-up it can't serve, such as more than 47 bits
+`Walker` does the same for many addresses in order, with one read each. It handles pages of 4, 16 and 64 KiB, blocks and contiguous runs. A set-up it can't serve, such as more than 47 bits
 of address in the high half, is `Refused` when the registers are read, and not at the first access.
 
 **`Shadow`** is one vCPU's x86 page tables. They are filled page by page as code touches memory, and emptied as the ARM
 system's `TLBI`s say. A `dsb` waits only for the vCPUs that hold what was dropped. The
-[module's documentation](src/shadow.rs) gives the six rules that keep a mapping from being used after it is gone.
+[module's documentation](src/shadow.rs) gives the seven rules that keep a mapping from being used after it is gone.
 
 **`tlbi`** says what a `TLBI` instruction drops, in the form that `Shadow` takes.
 

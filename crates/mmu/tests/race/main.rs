@@ -17,7 +17,7 @@ mod x86;
 
 #[cfg(test)]
 mod tests {
-    use crate::arm::{Counts, Guest, MEMORY_MOVED, Question, Use};
+    use crate::arm::{Counts, Guest, MEMORY_MOVED, Question, Space, Use};
     use crate::x86::{Broken, Machine, On, Pending, RESERVED, Random, Rates};
     use mmu::{Access, Failed, Filled, Hardware, Regime, Shadow, Shape, walk};
     use std::collections::BTreeMap;
@@ -48,8 +48,8 @@ mod tests {
         }
 
         fn enter(&mut self, space: usize) {
-            let key = self.on.step().guest.spaces[space].key;
-            let done = self.shadow.enter(&self.on, key);
+            let Space { key, regime } = self.on.step().guest.spaces[space];
+            let done = self.shadow.enter(&self.on, &regime, key);
             assert_eq!(done, Ok(()));
             self.space = space;
         }
@@ -340,7 +340,8 @@ mod tests {
                         let w = &mut *self.on.step();
                         w.guest.any_invalidation(&mut w.random)
                     };
-                    self.shadow.invalidate_here(&self.on, op);
+                    let regime = self.on.step().guest.spaces[self.space].regime;
+                    self.shadow.invalidate_here(&self.on, &regime, op);
                 }
                 20 => self.wait_for_all(),
                 // The page that the ARM kernel has just been asked for, before the program is back.
