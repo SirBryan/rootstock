@@ -15,6 +15,7 @@
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 
+mod halves;
 mod lanes;
 
 use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Reg, Round, Size, V};

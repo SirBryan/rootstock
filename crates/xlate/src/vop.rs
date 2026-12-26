@@ -137,6 +137,7 @@ table! { MAP_0F, 1:
     VPCMPEQB      P66 0x74 W0 NO,
     VPCMPEQW      P66 0x75 W0 NO,
     VPCMPEQD      P66 0x76 W0 NO,
+    VHADDPS       PF2 0x7c W0 NO,
     VMOVD_STORE   P66 0x7e W0 E0,
     VMOVQ         PF3 0x7e W0 E1,
     VMOVDQA_STORE P66 0x7f W0 E1,

@@ -79,6 +79,7 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::integer,
         Emitter::memory,
         Emitter::scalar_float,
+        Emitter::half_float,
         Emitter::vector_float,
         Emitter::vector_memory,
         Emitter::vector_arithmetic,
