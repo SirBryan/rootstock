@@ -26,6 +26,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "el1"
+version = "0.1.0"
+dependencies = [
+ "a64",
+ "gic",
+ "mmu",
+ "state",
+ "unit",
+]
+
+[[package]]
 name = "gic"
 version = "0.1.0"
 

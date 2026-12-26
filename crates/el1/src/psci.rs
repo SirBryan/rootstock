@@ -1,0 +1,199 @@
+//! PSCI, by which a kernel switches CPUs and the machine on and off: `hvc #0`, with the function's number
+//! in W0 and its arguments behind it (Arm's DEN0022, version 1.1, and the call convention DEN0028).
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+use state::Vcpu;
+
+use crate::Trap;
+use crate::exception::raise;
+use crate::place::at_el1;
+
+/// What the caller does after `hvc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Call {
+    /// The answer is in X0: on after the instruction.
+    Done,
+    /// It was undefined: on at this address, the vector's.
+    Goto(u64),
+    /// Vcpu `cpu` has its orders in its [`Power`]: wake it. The answer is in X0.
+    Wake(usize),
+    /// Wait as for `wfi`, then go on after the instruction. The answer is in X0.
+    Suspend,
+    /// This vCPU stops. Once nobody can meet it any more, [`Power::set_off`], then wait for
+    /// [`Power::orders`].
+    Off,
+    SystemOff,
+    SystemReset,
+}
+
+const SUCCESS: u64 = 0;
+const NOT_SUPPORTED: u64 = -1i64 as u64;
+const INVALID_PARAMETERS: u64 = -2i64 as u64;
+const ALREADY_ON: u64 = -4i64 as u64;
+const ON_PENDING: u64 = -5i64 as u64;
+const INVALID_ADDRESS: u64 = -9i64 as u64;
+
+/// 64-bit forms have this bit; those of the 32-bit ones use the low halves of their arguments.
+const WIDE: u32 = 1 << 30;
+const VERSION: u32 = 0x8400_0000;
+const CPU_SUSPEND: u32 = 0x8400_0001;
+const CPU_OFF: u32 = 0x8400_0002;
+const CPU_ON: u32 = 0x8400_0003;
+const AFFINITY_INFO: u32 = 0x8400_0004;
+const MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
+const SYSTEM_OFF: u32 = 0x8400_0008;
+const SYSTEM_RESET: u32 = 0x8400_0009;
+const FEATURES: u32 = 0x8400_000a;
+/// The call convention's own version.
+const SMCCC_VERSION: u32 = 0x8000_0000;
+
+/// Whether a vCPU runs, for all of them to see, and where it is to start.
+#[derive(Debug)]
+pub struct Power {
+    state: AtomicU32,
+    entry: AtomicU64,
+    context: AtomicU64,
+}
+
+const OFF: u32 = 0;
+/// Somebody is writing the orders.
+const CLAIMED: u32 = 1;
+const ORDERED: u32 = 2;
+const ON: u32 = 3;
+
+impl Power {
+    /// Of the vCPU that the machine starts with, or of another.
+    #[must_use]
+    pub const fn new(on: bool) -> Power {
+        Power {
+            state: AtomicU32::new(if on { ON } else { OFF }),
+            entry: AtomicU64::new(0),
+            context: AtomicU64::new(0),
+        }
+    }
+
+    /// For the vCPU itself, while it is off: the address to start at and its X0, for [`crate::reset`]. From
+    /// then on it counts as on.
+    pub fn orders(&self) -> Option<(u64, u64)> {
+        if self.state.load(SeqCst) != ORDERED {
+            return None;
+        }
+        let orders = (self.entry.load(SeqCst), self.context.load(SeqCst));
+        self.state.store(ON, SeqCst);
+        Some(orders)
+    }
+
+    /// The vCPU itself is off, and can be switched on again.
+    pub fn set_off(&self) {
+        self.state.store(OFF, SeqCst);
+    }
+
+    fn order(&self, entry: u64, context: u64) -> Result<(), u64> {
+        match self.state.compare_exchange(OFF, CLAIMED, SeqCst, SeqCst) {
+            Ok(_) => {}
+            Err(ON) => return Err(ALREADY_ON),
+            Err(_) => return Err(ON_PENDING),
+        }
+        self.entry.store(entry, SeqCst);
+        self.context.store(context, SeqCst);
+        self.state.store(ORDERED, SeqCst);
+        Ok(())
+    }
+
+    /// As AFFINITY_INFO gives it.
+    fn info(&self) -> u64 {
+        match self.state.load(SeqCst) {
+            ON => 0,
+            OFF => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// `HVC` with its immediate. `power` has one for each vCPU.
+pub fn hvc(vcpu: &mut Vcpu, immediate: u16, power: &[Power]) -> Call {
+    if !at_el1(vcpu) || immediate != 0 {
+        let word = 0xd400_0002 | u32::from(immediate) << 5;
+        return Call::Goto(raise(vcpu, Trap::Undefined(word)));
+    }
+    let function = vcpu.cpu.x[0] as u32;
+    let [_, first, second, third, ..] = vcpu.cpu.x;
+    let narrow = |x: u64| {
+        if function & WIDE == 0 {
+            x & 0xffff_ffff
+        } else {
+            x
+        }
+    };
+    let [first, second, third] = [first, second, third].map(narrow);
+    let mut call = Call::Done;
+    vcpu.cpu.x[0] = match base(function) {
+        Some(VERSION | SMCCC_VERSION) => 1 << 16 | 1,
+        Some(CPU_SUSPEND) => {
+            // A CPU that is woken before it was powered down goes on behind the call, and so ours
+            // always does.
+            call = Call::Suspend;
+            SUCCESS
+        }
+        Some(CPU_OFF) => {
+            call = Call::Off;
+            // Never seen: the vCPU starts anew.
+            SUCCESS
+        }
+        Some(CPU_ON) => match number(first, power.len()) {
+            None => INVALID_PARAMETERS,
+            Some(_) if !second.is_multiple_of(4) => INVALID_ADDRESS,
+            Some(cpu) => match power[cpu].order(second, third) {
+                Ok(()) => {
+                    call = Call::Wake(cpu);
+                    SUCCESS
+                }
+                Err(error) => error,
+            },
+        },
+        // Of one vCPU, not of a group of them.
+        Some(AFFINITY_INFO) => match number(first, power.len()) {
+            Some(cpu) if second == 0 => power[cpu].info(),
+            _ => INVALID_PARAMETERS,
+        },
+        // There is no trusted system that would have to move.
+        Some(MIGRATE_INFO_TYPE) => 2,
+        Some(SYSTEM_OFF) => {
+            call = Call::SystemOff;
+            SUCCESS
+        }
+        Some(SYSTEM_RESET) => {
+            call = Call::SystemReset;
+            SUCCESS
+        }
+        Some(FEATURES) => {
+            if base(first as u32).is_some() {
+                SUCCESS
+            } else {
+                NOT_SUPPORTED
+            }
+        }
+        _ => NOT_SUPPORTED,
+    };
+    call
+}
+
+/// The function without its 64-bit form's bit, if there is one with this number.
+fn base(function: u32) -> Option<u32> {
+    let narrow = function & !WIDE;
+    match narrow {
+        CPU_SUSPEND | CPU_ON | AFFINITY_INFO => Some(narrow),
+        VERSION | CPU_OFF | MIGRATE_INFO_TYPE | SYSTEM_OFF | SYSTEM_RESET | FEATURES
+        | SMCCC_VERSION => (function == narrow).then_some(narrow),
+        _ => None,
+    }
+}
+
+/// The vCPU that has this affinity, written as in MPIDR_EL1. The bits there that are no affinity don't
+/// count.
+fn number(mpidr: u64, cpus: usize) -> Option<usize> {
+    let affinity = mpidr >> 32 << 24 & 0xff00_0000 | mpidr & 0x00ff_ffff;
+    (0..cpus).find(|&cpu| u64::from(gic::affinity(cpu)) == affinity)
+}

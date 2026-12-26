@@ -1,0 +1,326 @@
+//! What the CPU says about itself, in one place: the identification registers, and with them which
+//! instructions are defined.
+//!
+//! A feature is offered only if translated code and the monitor do it. So each claim obliges somebody:
+//!
+//! | Feature | What it obliges to |
+//! |---|---|
+//! | FEAT_FP16 | Half-precision arithmetic, scalar and vector, and FPCR.FZ16 |
+//! | FEAT_AES, FEAT_PMULL, FEAT_SHA1, FEAT_SHA256, FEAT_SHA512, FEAT_SHA3 | Their instructions |
+//! | FEAT_CRC32 | Its instructions |
+//! | FEAT_LSE | Atomics that are atomic between vCPUs, CASP included |
+//! | FEAT_RDM, FEAT_DotProd, FEAT_FHM, FEAT_FCMA, FEAT_JSCVT, FEAT_FRINTTS | Their instructions |
+//! | FEAT_FlagM2 | CFINV, RMIF, SETF8 and SETF16, AXFLAG and XAFLAG |
+//! | FEAT_TLBIRANGE | TLBI by range (RVAE1IS and so on) and the outer shareable forms |
+//! | FEAT_PAuth | Its instructions. Signing gives the pointer and checking gives it back, so no pointer ever fails. PACGA computes something from the key in [`Place::ApgaKeyLo`](crate::Place::ApgaKeyLo) and the next; which function that is, is our own to choose (GPI) |
+//! | FEAT_LRCPC2 | LDAPR, LDAPUR and STLUR |
+//! | FEAT_DPB2 | DC CVAP and DC CVADP, which do what DC CVAC does |
+//! | FEAT_SB | SB: no load behind it is done speculatively |
+//! | FEAT_DIT | PSTATE.DIT is kept. That no instruction's time depends on its data is not promised: x86 has no such mode in most CPUs, and translated code uses plain arithmetic either way |
+//! | FEAT_SSBS2 | PSTATE.SSBS is kept. Nothing else happens: the host's rules hold |
+//! | FEAT_CSV3 | A program cannot read the kernel's memory speculatively. Both are in one set of x86 tables, so it is true only on CPUs that don't have that fault. The claim keeps kernels from splitting their page tables, which would be slow here |
+//! | FEAT_PAN2 | PSTATE.PAN as docs/interfaces.md says in section 8, and AT S1E1RP and S1E1WP |
+//! | FEAT_HPDS | TCR_EL1.HPD0 and HPD1, in `mmu` |
+//! | FEAT_UAO | While PSTATE.UAO is 1, LDTR and STTR access as EL1. No kernel sets it: [`unmet`](crate::unmet) tells of one that does |
+//! | FEAT_LSE2 | Accesses of up to 16 bytes inside 16 aligned bytes are done at once (rule 9) |
+//! | FEAT_IDST | A program that reads an identification register gets the exception for a trapped register, not the one for an undefined instruction |
+//! | FEAT_E0PD | TCR_EL1.E0PD0 and E0PD1, in `mmu` |
+//! | 16-bit ASIDs, 4 KiB and 16 KiB pages | `mmu` |
+//! | GICv3 system registers | `gic` |
+//!
+//! Beside those: DC ZVA zeroes 64 bytes, a cache line has 64 bytes, code changes are seen by `ic`
+//! (CTR_EL0.DIC is 0) without a `dc` before it (IDC is 1).
+//!
+//! **Not offered**: SVE, SME, the performance monitor, memory tagging, BTI, access and dirty flags set
+//! by the CPU, 52-bit addresses, 64 KiB pages, RNDR, RAS, AArch32 at any level. Virtual addresses have
+//! 47 bits, one fewer than these registers can say. `mmu` refuses a kernel that uses 48.
+
+use a64::{Need, SysReg};
+
+/// The parts of the identity that the machine decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// The width of physical addresses, 32 to 48.
+    pub pa_bits: u32,
+    /// What CNTFRQ_EL0 reads.
+    pub counter_hz: u64,
+}
+
+struct Claim {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for the test that the docs name every claim")
+    )]
+    name: &'static str,
+    register: SysReg,
+    /// The field's lowest bit.
+    at: u32,
+    value: u64,
+    needs: &'static [Need],
+}
+
+const fn claim(
+    name: &'static str,
+    register: SysReg,
+    at: u32,
+    value: u64,
+    needs: &'static [Need],
+) -> Claim {
+    Claim {
+        name,
+        register,
+        at,
+        value,
+        needs,
+    }
+}
+
+const PFR0: SysReg = SysReg::ID_AA64PFR0_EL1;
+const PFR1: SysReg = SysReg::ID_AA64PFR1_EL1;
+const ISAR0: SysReg = SysReg::ID_AA64ISAR0_EL1;
+const ISAR1: SysReg = SysReg::ID_AA64ISAR1_EL1;
+const MMFR0: SysReg = SysReg::ID_AA64MMFR0_EL1;
+const MMFR1: SysReg = SysReg::ID_AA64MMFR1_EL1;
+const MMFR2: SysReg = SysReg::ID_AA64MMFR2_EL1;
+const DFR0: SysReg = SysReg::ID_AA64DFR0_EL1;
+
+const CLAIMS: &[Claim] = &[
+    claim("FEAT_FP16", PFR0, 16, 1, &[Need::Fp16]),
+    claim("FEAT_FP16", PFR0, 20, 1, &[]),
+    claim("GICv3 system registers", PFR0, 24, 1, &[]),
+    claim("FEAT_DIT", PFR0, 48, 1, &[Need::Dit]),
+    claim("FEAT_CSV3", PFR0, 60, 1, &[]),
+    claim("FEAT_SSBS2", PFR1, 4, 2, &[Need::Ssbs]),
+    claim("FEAT_PMULL", ISAR0, 4, 2, &[Need::Aes, Need::Pmull]),
+    claim("FEAT_SHA1", ISAR0, 8, 1, &[Need::Sha1]),
+    claim("FEAT_SHA512", ISAR0, 12, 2, &[Need::Sha256, Need::Sha512]),
+    claim("FEAT_CRC32", ISAR0, 16, 1, &[Need::Crc32]),
+    claim("FEAT_LSE", ISAR0, 20, 2, &[Need::Lse]),
+    claim("FEAT_RDM", ISAR0, 28, 1, &[Need::Rdm]),
+    claim("FEAT_SHA3", ISAR0, 32, 1, &[Need::Sha3]),
+    claim("FEAT_DotProd", ISAR0, 44, 1, &[Need::DotProd]),
+    claim("FEAT_FHM", ISAR0, 48, 1, &[Need::Fhm]),
+    claim("FEAT_FlagM2", ISAR0, 52, 2, &[Need::FlagM, Need::FlagM2]),
+    claim("FEAT_TLBIRANGE", ISAR0, 56, 2, &[]),
+    claim("FEAT_DPB2", ISAR1, 0, 2, &[]),
+    claim("FEAT_PAuth", ISAR1, 8, 1, &[Need::PAuth]),
+    claim("FEAT_JSCVT", ISAR1, 12, 1, &[Need::Jscvt]),
+    claim("FEAT_FCMA", ISAR1, 16, 1, &[Need::Fcma]),
+    claim("FEAT_LRCPC2", ISAR1, 20, 2, &[Need::Lrcpc, Need::Lrcpc2]),
+    claim("FEAT_PAuth", ISAR1, 28, 1, &[]),
+    claim("FEAT_FRINTTS", ISAR1, 32, 1, &[Need::FrintTs]),
+    claim("FEAT_SB", ISAR1, 36, 1, &[Need::Sb]),
+    claim("16-bit ASIDs", MMFR0, 4, 2, &[]),
+    claim("4 KiB and 16 KiB pages", MMFR0, 20, 1, &[]),
+    claim("FEAT_HPDS", MMFR1, 12, 1, &[]),
+    claim("FEAT_PAN2", MMFR1, 20, 2, &[Need::Pan]),
+    claim("FEAT_UAO", MMFR2, 4, 1, &[Need::Uao]),
+    claim("FEAT_LSE2", MMFR2, 32, 1, &[]),
+    claim("FEAT_IDST", MMFR2, 36, 1, &[]),
+    claim("FEAT_E0PD", MMFR2, 60, 1, &[]),
+];
+
+/// Whether an instruction that belongs to `need` is defined. If not, it is to end in
+/// [`crate::Trap::Undefined`], whoever could do it.
+#[must_use]
+pub fn offers(need: Need) -> bool {
+    need == Need::Base || CLAIMS.iter().any(|claim| claim.needs.contains(&need))
+}
+
+/// CTR_EL0: `ic` is needed for code to be seen, `dc` is not; lines of 64 bytes in everything.
+const CTR: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4;
+/// CLIDR_EL1: level 1 has caches for instructions and for data, level 2 has one for both, and nothing
+/// need be cleaned to be seen by others.
+const CLIDR: u64 = 2 << 24 | 0b100 << 3 | 0b011;
+
+impl Identity {
+    /// A register whose encoding is in the range that Arm keeps for identification; those of it that
+    /// have no meaning read as zero. `None`: it is not one of them. `number` is the vCPU's.
+    pub(crate) fn read(&self, register: SysReg, number: usize) -> Option<u64> {
+        if let Some(value) = self.particular(register, number) {
+            return Some(value);
+        }
+        // The range is op1 0, CRm 1 to 7. Its first half is about AArch32, which there is none of.
+        let range = (register.op0(), register.op1(), register.crn()) == (3, 0, 0);
+        (range && register.crm() != 0).then(|| {
+            CLAIMS
+                .iter()
+                .filter(|claim| claim.register == register)
+                .fold(self.basis(register), |value, claim| {
+                    value | claim.value << claim.at
+                })
+        })
+    }
+
+    fn particular(&self, register: SysReg, number: usize) -> Option<u64> {
+        Some(match register {
+            // Implementer 0 is for software to use, and 15 says that the features are in the registers
+            // for them.
+            SysReg::MIDR_EL1 => 0xf << 16,
+            SysReg::MPIDR_EL1 => {
+                let affinity = u64::from(gic::affinity(number));
+                1 << 31 | affinity >> 24 << 32 | affinity & 0xff_ffff
+            }
+            SysReg::REVIDR_EL1 | SysReg::AIDR_EL1 => 0,
+            SysReg::CTR_EL0 => CTR,
+            SysReg::CLIDR_EL1 => CLIDR,
+            SysReg::CNTFRQ_EL0 => self.counter_hz,
+            _ => return None,
+        })
+    }
+
+    /// The fields that are no feature, or that say other than by 0 that there is none.
+    fn basis(&self, register: SysReg) -> u64 {
+        match register {
+            // EL0 and EL1 with AArch64 alone.
+            PFR0 => 0x11,
+            // The width of physical addresses, rounded up to one that there is a number for; no
+            // pages of 64 KiB.
+            MMFR0 => {
+                let range = match self.pa_bits {
+                    ..=32 => 0,
+                    33..=36 => 1,
+                    37..=40 => 2,
+                    41..=42 => 3,
+                    43..=44 => 4,
+                    _ => 5,
+                };
+                0xf << 24 | range
+            }
+            // Armv8's debug registers, two breakpoints and two watchpoints, the fewest there can be; no
+            // OS double lock.
+            DFR0 => 0xf << 36 | 1 << 20 | 1 << 12 | 6,
+            _ => 0,
+        }
+    }
+}
+
+/// CCSIDR_EL1 for what CSSELR_EL1 selects. Sizes that are common, as programs only fit their work to
+/// them: 32 KiB each at level 1, 1 MiB at level 2, 8 ways.
+pub(crate) fn cache(selected: u64) -> Option<u64> {
+    let of = |sets: u64| (sets - 1) << 13 | (8 - 1) << 3 | 2;
+    match selected {
+        0 | 1 => Some(of(64)),
+        2 => Some(of(2048)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    const IDENTITY: Identity = Identity {
+        pa_bits: 40,
+        counter_hz: 24_000_000,
+    };
+
+    #[test]
+    fn the_docs_say_what_every_claim_obliges_to() {
+        let docs = include_str!("identity.rs");
+        let table = || docs.lines().filter(|line| line.starts_with("//! | "));
+        for Claim { name, .. } in CLAIMS {
+            assert!(table().any(|line| line.contains(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn no_field_is_claimed_twice() {
+        for register in [PFR0, PFR1, ISAR0, ISAR1, MMFR0, MMFR1, MMFR2, DFR0] {
+            let basis = IDENTITY.basis(register);
+            let mut taken = 0;
+            for claim in CLAIMS.iter().filter(|claim| claim.register == register) {
+                let field = 0xf << claim.at;
+                assert_eq!((taken | basis) & field, 0, "{}", claim.name);
+                taken |= field;
+            }
+        }
+    }
+
+    /// The registers whole, so that a change to one is seen.
+    #[test]
+    fn the_registers_read_as_the_claims_say() {
+        let read = |register| IDENTITY.read(register, 0).unwrap();
+        assert_eq!(read(PFR0), 0x1001_0000_0111_0011);
+        assert_eq!(read(PFR1), 0x20);
+        assert_eq!(read(ISAR0), 0x0221_1001_1021_2120);
+        assert_eq!(read(ISAR1), 0x0000_0011_1021_1102);
+        assert_eq!(read(SysReg::ID_AA64ISAR2_EL1), 0);
+        assert_eq!(read(MMFR0), 0x0f10_0022);
+        assert_eq!(read(MMFR1), 0x0020_1000);
+        assert_eq!(read(MMFR2), 0x1000_0011_0000_0010);
+        assert_eq!(read(DFR0), 0xf0_0010_1006);
+        assert_eq!(read(SysReg::CTR_EL0), 0x9444_c004);
+    }
+
+    #[test]
+    fn a_number_without_a_meaning_reads_as_zero_in_the_range_and_is_nothing_outside() {
+        assert_eq!(IDENTITY.read(SysReg::new(3, 0, 0, 7, 7), 0), Some(0));
+        assert_eq!(IDENTITY.read(SysReg::ID_PFR0_EL1, 0), Some(0));
+        assert_eq!(IDENTITY.read(SysReg::new(3, 0, 0, 0, 1), 0), None);
+        assert_eq!(IDENTITY.read(SysReg::new(3, 0, 1, 1, 0), 0), None);
+    }
+
+    #[test]
+    fn a_vcpu_has_the_affinity_that_the_interrupt_controller_calls_it_by() {
+        let read = |number| IDENTITY.read(SysReg::MPIDR_EL1, number);
+        assert_eq!(read(0), Some(0x8000_0000));
+        assert_eq!(read(5), Some(0x8000_0005));
+        assert_eq!(read(18), Some(0x8000_0102));
+    }
+
+    #[test]
+    fn the_width_of_physical_addresses_is_never_told_too_small() {
+        for (bits, range) in [
+            (32, 0),
+            (36, 1),
+            (39, 2),
+            (40, 2),
+            (41, 3),
+            (44, 4),
+            (48, 5),
+        ] {
+            let identity = Identity {
+                pa_bits: bits,
+                ..IDENTITY
+            };
+            assert_eq!(identity.read(MMFR0, 0).unwrap() & 15, range);
+        }
+    }
+
+    /// Every extension the decoder knows is one we answer for, by a claim or here by name.
+    #[test]
+    fn what_is_not_offered_is_left_out_on_purpose() {
+        use Need::*;
+        let offered = [
+            Base, Aes, Crc32, DotProd, Fcma, Fhm, FlagM, FlagM2, Fp16, FrintTs, Jscvt, Lrcpc,
+            Lrcpc2, Lse, PAuth, Pan, Pmull, Rdm, Sb, Sha1, Sha256, Sha3, Sha512, Ssbs, Dit, Uao,
+        ];
+        let left_out = [
+            Bf16,
+            Cssc,
+            Hbc,
+            I8mm,
+            Lor,
+            Ls64,
+            Ls64Accdata,
+            Ls64V,
+            Mte,
+            Mte2,
+            Nmi,
+            Sm3,
+            Sm4,
+            WfxT,
+            Xs,
+            Sve,
+            Sme,
+            Amx,
+        ];
+        assert!(offered.into_iter().all(offers));
+        assert!(!left_out.into_iter().any(offers));
+        // The decoder's list ends with `Amx`.
+        assert_eq!(offered.len() + left_out.len(), Amx as usize + 1);
+    }
+}

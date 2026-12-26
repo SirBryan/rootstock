@@ -1,0 +1,168 @@
+//! Where `Private.regs` holds what, and the bits of PSTATE and of the control registers.
+
+use state::{HOST_REGS, Vcpu};
+use unit::Ctx;
+
+/// A word of [`state::Private::regs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Place {
+    /// SPSel, DAIF, SSBS, IL, UAO and DIT, where SPSR_EL1 has them, and zeros.
+    Pstate,
+    /// SP_EL0 while another stack pointer is in use; else it means nothing. The same for the next.
+    SpEl0,
+    SpEl1,
+    Sctlr,
+    Tcr,
+    Ttbr0,
+    Ttbr1,
+    Mair,
+    Cpacr,
+    Vbar,
+    Esr,
+    Far,
+    Elr,
+    Spsr,
+    Par,
+    Contextidr,
+    Csselr,
+    Cntkctl,
+    CntvCtl,
+    CntvCval,
+    CntpCtl,
+    CntpCval,
+    /// The timers' lines as the interrupt controller was last told them, a bit each.
+    TimerLines,
+    ApiaKeyLo,
+    ApiaKeyHi,
+    ApibKeyLo,
+    ApibKeyHi,
+    ApdaKeyLo,
+    ApdaKeyHi,
+    ApdbKeyLo,
+    ApdbKeyHi,
+    ApgaKeyLo,
+    ApgaKeyHi,
+    Mdscr,
+    Mdccint,
+    /// OSLSR_EL1.OSLK.
+    OsLock,
+    Dbgbvr0,
+    Dbgbcr0,
+    Dbgbvr1,
+    Dbgbcr1,
+    Dbgwvr0,
+    Dbgwcr0,
+    Dbgwvr1,
+    Dbgwcr1,
+}
+
+const _: () = assert!((Place::Dbgwcr1 as usize) < HOST_REGS);
+
+impl Place {
+    pub(crate) fn get(self, vcpu: &Vcpu) -> u64 {
+        vcpu.private.regs[self as usize]
+    }
+
+    pub(crate) fn set(self, vcpu: &mut Vcpu, value: u64) {
+        vcpu.private.regs[self as usize] = value;
+    }
+}
+
+/// The bits of SPSR_EL1, and of [`Place::Pstate`].
+pub(crate) mod psr {
+    /// M\[4:0\]: the level and its stack pointer.
+    pub(crate) const MODE: u64 = 0x1f;
+    pub(crate) const EL1: u64 = 1 << 2;
+    /// SPSel: the level's own stack pointer.
+    pub(crate) const SP: u64 = 1 << 0;
+    pub(crate) const F: u64 = 1 << 6;
+    pub(crate) const I: u64 = 1 << 7;
+    pub(crate) const A: u64 = 1 << 8;
+    pub(crate) const D: u64 = 1 << 9;
+    pub(crate) const DAIF: u64 = D | A | I | F;
+    pub(crate) const SSBS: u64 = 1 << 12;
+    pub(crate) const IL: u64 = 1 << 20;
+    pub(crate) const PAN: u64 = 1 << 22;
+    pub(crate) const UAO: u64 = 1 << 23;
+    pub(crate) const DIT: u64 = 1 << 24;
+    pub(crate) const NZCV: u64 = 0xf << 28;
+    /// Those that [`super::Place::Pstate`] takes from SPSR_EL1 at a return.
+    pub(crate) const RETURNED: u64 = DAIF | SSBS | IL | UAO | DIT;
+}
+
+/// The bits of SCTLR_EL1 that something looks at.
+pub(crate) mod sctlr {
+    pub(crate) const M: u64 = 1 << 0;
+    pub(crate) const A: u64 = 1 << 1;
+    pub(crate) const UMA: u64 = 1 << 9;
+    pub(crate) const DZE: u64 = 1 << 14;
+    pub(crate) const UCT: u64 = 1 << 15;
+    pub(crate) const NTWI: u64 = 1 << 16;
+    pub(crate) const NTWE: u64 = 1 << 18;
+    pub(crate) const WXN: u64 = 1 << 19;
+    pub(crate) const SPAN: u64 = 1 << 23;
+    pub(crate) const UCI: u64 = 1 << 26;
+    pub(crate) const DSSBS: u64 = 1 << 44;
+    /// The bits of features that this CPU lacks and that then read as one: ITD, SED, EOS, TSCXT, EIS,
+    /// nTLSMD, LSMAOE.
+    pub(crate) const ONES: u64 = 1 << 7 | 1 << 8 | 1 << 11 | 1 << 20 | 1 << 22 | 1 << 28 | 1 << 29;
+    /// The others that keep what is written: C, SA, SA0, nAA, EnDB, I, EnDA, EnIB, EnIA.
+    pub(crate) const OTHERS: u64 =
+        1 << 2 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 13 | 1 << 12 | 1 << 27 | 1 << 30 | 1 << 31;
+    pub(crate) const WRITABLE: u64 =
+        M | A | UMA | DZE | UCT | NTWI | NTWE | WXN | SPAN | UCI | DSSBS | OTHERS;
+}
+
+/// The bits of TCR_EL1 that something here looks at: whether the top byte is no part of an address
+/// in the low and the high half (TBI), and whether that holds for data alone (TBID).
+pub(crate) mod tcr {
+    pub(crate) const TBI: [u64; 2] = [1 << 37, 1 << 38];
+    pub(crate) const TBID: [u64; 2] = [1 << 51, 1 << 52];
+}
+
+/// Whether the vCPU is at EL1.
+pub(crate) fn at_el1(vcpu: &Vcpu) -> bool {
+    vcpu.private.ctx.has(Ctx::EL1)
+}
+
+/// Makes `private.ctx` what the registers say, for `el1` or EL0. Bits that are not of here stay.
+pub(crate) fn set_context(vcpu: &mut Vcpu, el1: bool) {
+    let fpen = Place::Cpacr.get(vcpu) >> 20 & 3;
+    let fp_trapped = match fpen {
+        0b11 => false,
+        0b01 => !el1,
+        _ => true,
+    };
+    let tcr = Place::Tcr.get(vcpu);
+    // A program has nothing in the high half.
+    let tagged = tcr & tcr::TBI[0] != 0 || el1 && tcr & tcr::TBI[1] != 0;
+    let ctx = &mut vcpu.private.ctx;
+    for (bit, on) in [
+        (Ctx::EL1, el1),
+        (Ctx::FP_TRAPPED, fp_trapped),
+        (Ctx::TBI, tagged),
+    ] {
+        ctx.0 = if on { ctx.0 | bit.0 } else { ctx.0 & !bit.0 };
+    }
+}
+
+/// The place of the stack pointer in use while it is not.
+fn bank(el1: bool, own: bool) -> Place {
+    if el1 && own {
+        Place::SpEl1
+    } else {
+        Place::SpEl0
+    }
+}
+
+/// Goes to a level and one of its stack pointers, and to the context that belongs to it.
+pub(crate) fn go(vcpu: &mut Vcpu, el1: bool, own: bool) {
+    let pstate = Place::Pstate.get(vcpu);
+    let from = bank(at_el1(vcpu), pstate & psr::SP != 0);
+    from.set(vcpu, vcpu.cpu.sp);
+    vcpu.cpu.sp = bank(el1, own).get(vcpu);
+    let own = if el1 && own { psr::SP } else { 0 };
+    Place::Pstate.set(vcpu, pstate & !psr::SP | own);
+    set_context(vcpu, el1);
+}
