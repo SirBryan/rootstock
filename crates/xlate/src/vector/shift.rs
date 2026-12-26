@@ -49,7 +49,7 @@ impl Emitter<'_> {
                     self.lengthen(signed, esz, to, vn, q);
                 } else {
                     self.lengthen(signed, esz, t0, vn, q);
-                    self.vector_shift(of(PSLL, wider(esz)), to, t0, amount);
+                    self.shift_left(wider(esz), to, t0, amount);
                 }
                 self.vector_write(vd, to);
             }

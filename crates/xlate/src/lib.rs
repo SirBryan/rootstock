@@ -88,6 +88,7 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::half_float,
         Emitter::vector_float,
         Emitter::vector_memory,
+        Emitter::vector_pairs,
         Emitter::vector_arithmetic,
         Emitter::vector_lanes,
         Emitter::vector_shifts,

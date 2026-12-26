@@ -9,6 +9,7 @@ mod hash;
 mod lanes;
 mod memory;
 mod multiply;
+mod pairs;
 mod saturate;
 mod shift;
 
