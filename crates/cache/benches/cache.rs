@@ -485,7 +485,8 @@ fn find_and_link(b: &Bench, found: &[Found]) {
         || {},
         |_, n| {
             let host = found[random(n)].host + (n % CODE) as u64;
-            assert!(b.cache.origin(host).is_some());
+            // SAFETY: nothing is dropped in this round.
+            assert!(unsafe { b.cache.origin(host) }.is_some());
         },
     );
     b.time(

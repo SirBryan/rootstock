@@ -31,7 +31,7 @@ const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
 const CODE: usize = 64 * 40;
 /// Now this runs out first, now the code area.
-const NOTES: usize = 3 * CHUNK + 20 * 700;
+const NOTES: usize = 4 * CHUNK + 20 * 700;
 
 /// Where a vCPU is.
 #[derive(Clone, Copy)]

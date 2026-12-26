@@ -475,8 +475,10 @@ impl Host for Case<'_, '_> {
         if self.disturbed.as_ref().is_some_and(closed) && WINDOW.contains(&va) {
             self.show(vcpu);
             if let Some(disturbing) = &mut self.disturbed {
-                let instruction = self.cache.origin(disturbing.left_at);
-                let next = instruction.and_then(|instruction| self.cache.behind(&instruction));
+                // SAFETY: the vCPU just left the unit there, and is quiet later.
+                let instruction = unsafe { self.cache.origin(disturbing.left_at) };
+                // SAFETY: the same.
+                let next = instruction.and_then(|last| unsafe { self.cache.behind(&last) });
                 // Without a next one it leaves the unit.
                 disturbing.again = Some(next.map_or(u64::MAX, |next| next.start));
             }

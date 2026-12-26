@@ -359,8 +359,10 @@ impl Cache {
     pub fn place(&self, k: Key, since: Moment, words: &[u32], u: &Unit, at: &dyn Addresses) -> Result<UnitId, PlaceError>;
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for; GLOBAL's takes only units of GLOBAL
-    pub fn origin(&self, host: u64) -> Option<Origin>;                       // the row at a host address, and all of the ARM state's places there
-    pub fn behind(&self, o: &Origin) -> Option<Origin>;                      // the next row, where an instruction's code ends
+    /// The row at a host address, and all of the ARM state's places there; the next row, where an instruction's code ends. They take no lock: a vCPU asks
+    /// at every stub and fault, about the unit it left, whose memory rule 5 keeps until it is quiet. Whoever asks for another address must know as much.
+    pub unsafe fn origin(&self, host: u64) -> Option<Origin>;
+    pub unsafe fn behind(&self, o: &Origin) -> Option<Origin>;
     pub fn met_tag(&self, o: &Origin) -> bool;                               // an access was done by hand for its tag; true: its unit is dropped, and others are to take the tag out
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
@@ -385,7 +387,7 @@ impl Cache {
     pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one has not
     pub fn waiting_by(self, pause: fn()) -> Cache;                           // `pause` is called at every turn of a wait for the lock
     pub fn pause(&self);                                                     // and here, by whoever waits for others in a loop of its own
-    pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for faults and interrupts; also in a dropped unit, while a vCPU may be in it
+    pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for any address, under the lock; also in a dropped unit, until its memory is used again
 }
 ```
 
@@ -533,6 +535,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
+   **What the cache knows of a unit stays as long as its memory**, does not change, and is freed in the same step. So a vCPU that left a unit may read it without the lock until its own next
+   `quiet` (`Cache::origin`, `Cache::behind`): before that the unit's place cannot be another's, whoever dropped it.
    **The return stack holds host addresses**, so a vCPU empties both of its own before each `quiet`: it points them at a sentinel pair that matches no
    ARM address, and a return there goes to `Lookup`. When the space changes, it empties EL0's, and of EL1's the entries for the low half.
    EL0 and EL1 have a stack each, not two addresses of one: ring 0 never returns through an address that ring 3 could write.

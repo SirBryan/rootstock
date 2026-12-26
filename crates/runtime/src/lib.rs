@@ -411,14 +411,14 @@ impl<'a> Runtime<'a> {
                 }
                 Left::Stub(stub) => {
                     // The call is in the instruction's row; what follows it may not be.
-                    let Some(origin) = self.cache.origin(rip.wrapping_sub(1)) else {
+                    let Some(origin) = self.origin(rip.wrapping_sub(1)) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
                     self.stub(vcpu, host, translator, stub, &origin)
                 }
                 Left::Fault(access) => {
-                    let Some(origin) = self.cache.origin(rip) else {
+                    let Some(origin) = self.origin(rip) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
@@ -457,7 +457,7 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 Left::Float => {
-                    let Some(origin) = self.cache.origin(rip) else {
+                    let Some(origin) = self.origin(rip) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     let Some(word) = origin.instruction else {
@@ -470,7 +470,7 @@ impl<'a> Runtime<'a> {
                     // and so that none of its registers was a NaN. A new unit knows nothing of them.
                     Some(Way::To(origin.pc.wrapping_add(4), None))
                 }
-                Left::Interrupted => match self.cache.origin(rip) {
+                Left::Interrupted => match self.origin(rip) {
                     // Rule 2: nothing of the instruction has been done that cannot be done again. A row
                     // may begin behind something that has, with a `commit` of 0.
                     Some(origin) if rip - origin.start < origin.row.commit.into() => {
@@ -489,6 +489,13 @@ impl<'a> Runtime<'a> {
                 return way;
             }
         }
+    }
+
+    /// What the code was made from that this vCPU just left at `host`.
+    fn origin(&self, host: u64) -> Option<Origin> {
+        // SAFETY: an address in the cache's memory is that of the unit the vCPU was in. It has not been quiet since:
+        // `settle` and `Host::synchronize` come after the last use of what the unit was made from.
+        unsafe { self.cache.origin(host) }
     }
 
     /// Notes that `origin` was done by hand, for a tag alone if `tag`. If other code is to do it from now on,
@@ -510,7 +517,11 @@ impl<'a> Runtime<'a> {
         let pc = origin.pc.wrapping_add(4);
         // Others were done together with it, and they are still to do.
         let alone = origin.row.len == 1;
-        let behind = alone.then(|| self.cache.behind(origin)).flatten();
+        let behind = alone.then(|| {
+            // SAFETY: as in `origin`, which found this one since the vCPU left.
+            unsafe { self.cache.behind(origin) }
+        });
+        let behind = behind.flatten();
         let behind =
             behind.filter(|to| registers::load_flags(&mut self.frame, &vcpu.cpu, to.row.flags));
         let Some(behind) = behind else {

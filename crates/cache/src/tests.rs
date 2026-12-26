@@ -152,6 +152,11 @@ impl Bench {
         Ok(self.find(&key, unit.entries[0].word).unwrap())
     }
 
+    fn origin(&self, host: u64) -> Option<Origin> {
+        // SAFETY: no other thread frees units meanwhile, or this one is vCPU 0 and is in the unit.
+        unsafe { self.cache.origin(host) }
+    }
+
     /// The exit whose stub the unit's jump goes to.
     fn asked(&self, found: Found) -> ExitId {
         let stub = jump(found.host + 3);
@@ -978,7 +983,7 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
         b.cache.tagged(frame, &mut words);
         words
     };
-    let origin = |found: Found| b.cache.origin(found.host + 3).unwrap();
+    let origin = |found: Found| b.origin(found.host + 3).unwrap();
     let here = key(0x4000, 0x8000, 1);
     let digest = [1; 32];
     let [first, other] = [4, 8].map(|word| b.place(here, &piece(word, 0)).unwrap());
@@ -1209,18 +1214,63 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
         .place(key, b.cache.now(), &words, &unit, &b.at)
         .unwrap();
     let host = b.find(&key, 6).unwrap().host;
-    let first = b.cache.origin(host + 2).unwrap();
+    let first = b.origin(host + 2).unwrap();
     assert_eq!(
         (first.start, first.pc, first.instruction),
         (host, A + 24, Some(7))
     );
     assert_eq!((first.key, first.map), (key, None));
-    let second = b.cache.origin(host + 3).unwrap();
+    let second = b.origin(host + 3).unwrap();
     assert_eq!(
         (second.start, second.pc, second.instruction),
         (host + 3, A + 28, Some(words[7]))
     );
     assert_eq!(second.map.as_ref(), unit.maps.first());
+}
+
+#[test]
+fn a_vcpu_learns_where_it_left_a_unit_while_others_place_and_drop_units() {
+    let b = bench();
+    b.cache.quiet(0);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for turn in 0..20_000_u64 {
+                let frame = turn % 48;
+                match b.cache.place(
+                    key(frame, A, 5),
+                    b.cache.now(),
+                    &WORDS,
+                    &piece(frame as u32, 0),
+                    &b.at,
+                ) {
+                    Ok(_) => {}
+                    Err(PlaceError::Full) => std::thread::yield_now(),
+                    Err(error) => panic!("{error:?}"),
+                }
+                b.change((turn * 7) % 48);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let mut left = 0;
+        for turn in 0_u64.. {
+            if left > 0 && done.load(Ordering::Relaxed) {
+                break;
+            }
+            b.cache.quiet(0);
+            let its = key(turn % 48, A, 5);
+            let Some(found) = b.find(&its, its.frame as u32) else {
+                continue;
+            };
+            for _ in 0..turn % 64 {
+                core::hint::spin_loop();
+            }
+            let origin = b.origin(found.host + 3).unwrap();
+            assert_eq!((origin.key, origin.start), (its, found.host + 3));
+            assert_eq!(origin.pc, found.pc + 4);
+            left += 1;
+        }
+    });
 }
 
 #[test]

@@ -14,9 +14,9 @@
 //!    Before it runs translated code again, it runs a serializing instruction, as `iret` is.
 //!
 //! The locks inside are held with interrupts off in the monitor: its caller sees to that.
-//! Hot paths are [`Cache::look_up`], which takes no lock, and [`Cache::find`], [`Cache::link`],
-//! [`Cache::enter`], and a drop that finds nothing, as nearly every one does. They don't allocate, and
-//! hold the lock for a few reads and writes.
+//! Hot paths are [`Cache::look_up`], [`Cache::origin`] and [`Cache::behind`], which take no lock, and
+//! [`Cache::find`], [`Cache::link`], [`Cache::enter`], and a drop that finds nothing, as nearly every one
+//! does. None of them allocates, and those that take the lock hold it for a few reads and writes.
 //! Whatever has more to do gives the lock up after each page's units, so that others get it.
 #![no_std]
 extern crate alloc;
@@ -28,6 +28,7 @@ mod lock;
 #[cfg(test)]
 mod model;
 mod moments;
+mod placed;
 pub mod sha256;
 mod side;
 mod source;
@@ -51,6 +52,7 @@ use extents::{Extents, GRAIN};
 use lock::Lock;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
+use placed::{Left, Placed, Units};
 use side::{Side, block};
 use source::Source;
 use store::Digest;
@@ -169,6 +171,7 @@ pub struct Cache {
     moments: Moments,
     /// The memory of the tables for EL0 and EL1. It lives as long as `inner`, which has the areas.
     entries: [Entries; 2],
+    left: Left,
     inner: Lock<Inner>,
 }
 
@@ -192,6 +195,8 @@ struct Inner {
     tables: [Pool; 2],
     /// Bytes of each lookup table: a power of two.
     table_len: u32,
+    /// The units, and what changes about them, at the same places.
+    placed: Units,
     slots: Chunks<Slot>,
     free_slots: Vec<u32>,
     exits: Chunks<ExitRecord>,
@@ -217,8 +222,6 @@ struct Inner {
     changed: BTreeMap<u64, Changed>,
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
     met: Box<[u64]>,
-    /// The slot of the unit that last had each [`GRAIN`] of the code areas. It may be gone.
-    by_host: [Chunks<u32>; 2],
     lookup: BTreeMap<(SpaceId, Ctx), Lookup>,
     /// How often a table was asked for.
     asked: u64,
@@ -392,29 +395,18 @@ struct Start {
     slot: u32,
 }
 
+/// What changes about a unit, and what is asked for when it does. Without a unit nothing counts.
 struct Slot {
-    generation: u32,
-    unit: Option<Placed>,
-}
-
-struct Placed {
-    key: Key,
     /// It can still be found. A dropped unit stays until no vCPU can be in it.
     live: bool,
-    at: u32,
     /// Its bytes, with the stubs of its exits.
     len: u32,
-    /// The bytes of the unit's own code.
-    code_len: u32,
     /// Its first exit, or [`NONE`].
     exits: u32,
     /// The first of the exits linked to it, or [`NONE`].
     linked_here: u32,
     /// The bytes of its own allocations.
     notes: u32,
-    side: Side,
-    maps: Box<[RegisterMap]>,
-    source: Source,
 }
 
 /// Dropped, with memory that a vCPU may still be using.
@@ -477,13 +469,16 @@ impl Cache {
     #[must_use]
     pub fn new(user: Level, kernel: Level, cpus: usize, table_entries: u32) -> Cache {
         let entries = table_entries.clamp(4, 1 << 24).next_power_of_two();
+        let placed = Units::new([&user.code, &kernel.code]);
         Cache {
             moments: Moments::new(cpus),
             entries: [user.tables.entries(), kernel.tables.entries()],
+            left: placed.left(),
             inner: Lock::new(Inner {
                 code: [Pool::new(user.code), Pool::new(kernel.code)],
                 tables: [Pool::new(user.tables), Pool::new(kernel.tables)],
                 table_len: entries * size_of::<Entry>() as u32,
+                placed,
                 slots: Chunks::new(),
                 free_slots: Vec::new(),
                 exits: Chunks::new(),
@@ -498,7 +493,6 @@ impl Cache {
                 tagged: BTreeMap::new(),
                 changed: BTreeMap::new(),
                 met: alloc::vec![0; MET].into(),
-                by_host: [Chunks::new(), Chunks::new()],
                 lookup: BTreeMap::new(),
                 asked: 0,
                 idle: [BTreeSet::new(), BTreeSet::new()],
@@ -568,7 +562,7 @@ impl Cache {
         {
             last = Bound::Excluded(key);
             for slot in slots_of(&page.starts) {
-                if inner.unit(slot).source.is_of(words) {
+                if inner.placed.of(slot).source.is_of(words) {
                     continue;
                 }
                 inner.tagged.remove(&frame);
@@ -780,7 +774,8 @@ impl Cache {
             self.reclaim(&mut inner);
             let to = inner.slots.len().min(from + COMPARED_AT_ONCE);
             for slot in from as u32..to as u32 {
-                let changed = inner.slots[slot].unit.as_ref().filter(|unit| unit.live);
+                let live = inner.slots[slot].live;
+                let changed = inner.placed.get(slot).filter(|_| live);
                 let changed = changed.and_then(|unit| {
                     let read = unit.source.ranges().all(|(start, end)| {
                         let words = page.get_mut(start as usize..end as usize);
@@ -1024,23 +1019,31 @@ impl Cache {
     /// unit answers too, until its memory is used again.
     #[must_use]
     pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)> {
-        self.inner.lock().find_host(host)
+        self.inner.lock().placed.find_host(host)
     }
 
-    /// [`Cache::find_host`], with all it takes to tell the ARM CPU's state there.
+    /// The row at the host address where a vCPU left a unit, with all it takes to tell the ARM CPU's state
+    /// there. `None` if no unit's own code is there. The unit may have been dropped. It takes no lock.
+    ///
+    /// # Safety
+    ///
+    /// If `host` is in a code area, it is in a unit whose memory is not used again before this returns: this
+    /// vCPU was in it and has not been [`Cache::quiet`] since, or nobody else uses the cache.
     #[must_use]
-    pub fn origin(&self, host: u64) -> Option<Origin> {
-        let inner = self.inner.lock();
-        let (id, row) = inner.find_host(host)?;
-        inner.origin(id, row)
+    pub unsafe fn origin(&self, host: u64) -> Option<Origin> {
+        // SAFETY: a unit is freed once every vCPU has been quiet since its drop, by whoever uses the cache.
+        unsafe { self.left.origin(host) }
     }
 
     /// The row behind one, where the code of an instruction ends that does not go elsewhere.
+    ///
+    /// # Safety
+    ///
+    /// What was said for [`Cache::origin`] still holds.
     #[must_use]
-    pub fn behind(&self, origin: &Origin) -> Option<Origin> {
-        let inner = self.inner.lock();
-        let row = inner.placed(origin.unit)?.side.behind(origin.row.host)?;
-        inner.origin(origin.unit, row)
+    pub unsafe fn behind(&self, origin: &Origin) -> Option<Origin> {
+        // SAFETY: as in `origin`.
+        unsafe { self.left.behind(origin) }
     }
 
     /// What a unit was made from.
@@ -1052,39 +1055,12 @@ impl Cache {
 
 impl Inner {
     fn placed(&self, id: UnitId) -> Option<&Placed> {
-        let slot = self.slots.get(id.slot)?;
-        slot.unit
-            .as_ref()
-            .filter(|_| slot.generation == id.generation)
-    }
-
-    fn origin(&self, id: UnitId, row: Row) -> Option<Origin> {
-        let unit = self.placed(id)?;
-        Some(Origin {
-            unit: id,
-            key: unit.key,
-            row,
-            start: self.code[level(unit.key.ctx)].area.run(unit.at + row.host),
-            map: row
-                .map
-                .index()
-                .and_then(|index| unit.maps.get(index))
-                .cloned(),
-            pc: unit.key.pc(row.word),
-            instruction: unit.source.word(row.word),
-        })
+        let its = self.placed.generation(id.slot) == id.generation;
+        self.placed.get(id.slot).filter(|_| its)
     }
 
     fn live(&self, id: UnitId) -> Option<&Placed> {
-        self.placed(id).filter(|unit| unit.live)
-    }
-
-    /// The unit in a slot known to be taken.
-    fn unit(&mut self, slot: u32) -> &mut Placed {
-        match &mut self.slots[slot].unit {
-            Some(unit) => unit,
-            None => unreachable!("a slot in use has no unit"),
-        }
+        self.placed(id).filter(|_| self.slots[id.slot].live)
     }
 
     fn find(&mut self, key: &Key, word: u32, since: Moment) -> Option<Found> {
@@ -1107,7 +1083,7 @@ impl Inner {
         (start.word == word).then(|| Found {
             unit: UnitId {
                 slot: start.slot,
-                generation: self.slots[start.slot].generation,
+                generation: self.placed.generation(start.slot),
             },
             pc: key.pc(word),
             host: self.code[level(key.ctx)].area.run(start.host),
@@ -1141,12 +1117,11 @@ impl Inner {
         displacement(base, link)?;
         displacement(base + u64::from(len) - 4, link)?;
 
-        let slot = self.free_slots.pop().unwrap_or_else(|| {
-            self.slots.push(Slot {
-                generation: 0,
-                unit: None,
-            })
-        });
+        let slot = self.free_slots.pop();
+        let slot = slot.unwrap_or(self.slots.len() as u32);
+        if !self.placed.make(slot) {
+            return None;
+        }
         let mut exits = NONE;
         for (index, exit) in (0..).zip(&unit.exits) {
             let stub = code_len + index * EXIT_STUB_LEN;
@@ -1167,23 +1142,31 @@ impl Inner {
 
         let id = UnitId {
             slot,
-            generation: self.slots[slot].generation,
+            generation: self.placed.generation(slot),
         };
         self.units += 1;
         self.notes += notes;
-        self.slots[slot].unit = Some(Placed {
-            key,
+        let state = Slot {
             live: true,
-            at,
             len,
-            code_len,
             exits,
             linked_here: NONE,
             notes: notes as u32,
+        };
+        if slot as usize == self.slots.len() {
+            self.slots.push(state);
+        } else {
+            self.slots[slot] = state;
+        }
+        let placed = Placed {
+            key,
+            at,
+            code_len,
             side,
             maps,
             source,
-        });
+        };
+        self.placed.put(slot, len, placed);
         let page = self.pages.entry(key).or_default();
         let starts = &mut page.starts;
         if starts.is_empty() {
@@ -1209,11 +1192,6 @@ impl Inner {
                 start,
             );
         }
-        let grains = at / GRAIN..(at + len).div_ceil(GRAIN);
-        while self.by_host[level].len() < grains.end as usize {
-            self.by_host[level].push(NONE);
-        }
-        grains.for_each(|grain| self.by_host[level][grain] = slot);
         Some(id)
     }
 
@@ -1229,7 +1207,7 @@ impl Inner {
 
     fn target(&self, exit: u32) -> Option<u64> {
         let record = self.exits.get(exit)?;
-        let from = self.slots[record.slot].unit.as_ref()?.key.va_page;
+        let from = self.placed.get(record.slot)?.key.va_page;
         Some(from.wrapping_add_signed(i64::from(record.target) * 4))
     }
 
@@ -1237,7 +1215,7 @@ impl Inner {
         let Some(record) = self.exits.get(exit.0) else {
             return false;
         };
-        let Some(from) = self.slots[record.slot].unit.as_ref() else {
+        let Some(from) = self.placed.get(record.slot) else {
             return false;
         };
         let Some(target) = self.live(to.unit) else {
@@ -1245,7 +1223,7 @@ impl Inner {
         };
         let reachable = from.key.space.leads_to(target.key.space);
         // One context is one level, so both are in one area.
-        if !from.live
+        if !self.slots[record.slot].live
             || self.target(exit.0) != Some(to.pc)
             || from.key.ctx != target.key.ctx
             || !reachable
@@ -1258,7 +1236,7 @@ impl Inner {
         };
         let (level, at) = (level(from.key.ctx), record.displacement);
         self.unlink(exit.0);
-        let after = core::mem::replace(&mut self.unit(to.unit.slot).linked_here, exit.0);
+        let after = core::mem::replace(&mut self.slots[to.unit.slot].linked_here, exit.0);
         if after != NONE {
             self.exits[after].before = exit.0;
         }
@@ -1280,7 +1258,7 @@ impl Inner {
             self.exits[after].before = before;
         }
         if before == NONE {
-            self.unit(to).linked_here = after;
+            self.slots[to].linked_here = after;
         } else {
             self.exits[before].after = after;
         }
@@ -1394,8 +1372,7 @@ impl Inner {
 
     /// The bytes that everything kept about units takes from the allocator.
     fn noted(&self) -> usize {
-        let [user, kernel] = &self.by_host;
-        self.notes + self.slots.bytes() + self.exits.bytes() + user.bytes() + kernel.bytes()
+        self.notes + self.slots.bytes() + self.exits.bytes() + self.placed.bytes()
     }
 
     fn most_remembered(&self) -> usize {
@@ -1499,7 +1476,7 @@ impl Inner {
         let slots = slots_of(&cut);
         for &slot in &slots {
             self.cut_links(slot, None);
-            let unit = self.unit(slot);
+            let unit = &mut self.slots[slot];
             assert!(unit.live, "a unit was dropped twice");
             unit.live = false;
             let (len, notes, mut own) = (unit.len, unit.notes, unit.exits);
@@ -1524,12 +1501,12 @@ impl Inner {
         let slots = slots_of(&starts);
         let can = slots
             .iter()
-            .all(|&slot| self.slots[slot].generation != u32::MAX);
+            .all(|&slot| self.placed.generation(slot) != u32::MAX);
         if can {
             for slot in slots {
                 self.cut_links(slot, Some(key));
                 // What was found by an older walk is not to be linked or entered any more.
-                self.slots[slot].generation += 1;
+                self.placed.renew(slot);
             }
             self.clear_entries(key, &starts);
         }
@@ -1550,12 +1527,12 @@ impl Inner {
 
     /// Has the exits that are linked to a unit ask again, but for those of the page `but`.
     fn cut_links(&mut self, slot: u32, but: Option<&Key>) {
-        let mut linked = self.unit(slot).linked_here;
+        let mut linked = self.slots[slot].linked_here;
         while linked != NONE {
             let record = &self.exits[linked];
             let (from, next) = (record.slot, record.after);
             let (at, stub) = (record.displacement, record.stub);
-            let from = self.unit(from).key;
+            let from = self.placed.of(from).key;
             if Some(&from) != but {
                 self.unlink(linked);
                 // Both are in one area, less than 2 GiB long.
@@ -1616,50 +1593,29 @@ impl Inner {
             Some((_, Retired::Units(_, slots))) => slots,
         };
         for slot in slots {
-            let Some(unit) = self.slots[slot].unit.take() else {
+            let Some(unit) = self.placed.take(slot) else {
                 continue;
             };
+            let Slot {
+                len, exits, notes, ..
+            } = self.slots[slot];
             let level = level(unit.key.ctx);
-            self.code[level].extents.give(unit.at, unit.len);
-            self.unfreed[level] -= unit.len.next_multiple_of(GRAIN);
+            self.code[level].extents.give(unit.at, len);
+            self.unfreed[level] -= len.next_multiple_of(GRAIN);
             self.units -= 1;
-            self.notes -= unit.notes as usize;
-            self.unfreed_notes -= unit.notes as usize;
-            let mut exit = unit.exits;
+            self.notes -= notes as usize;
+            self.unfreed_notes -= notes as usize;
+            let mut exit = exits;
             while exit != NONE {
                 let next = core::mem::replace(&mut self.exits[exit].next, self.free_exits);
                 self.free_exits = exit;
                 exit = next;
             }
             // A generation that has gone round could name an old unit: leave the slot out.
-            if let Some(next) = self.slots[slot].generation.checked_add(1) {
-                self.slots[slot].generation = next;
+            if self.placed.renew(slot) {
                 self.free_slots.push(slot);
             }
         }
-    }
-
-    fn find_host(&self, host: u64) -> Option<(UnitId, Row)> {
-        self.code
-            .iter()
-            .zip(&self.by_host)
-            .find_map(|(pool, by_host)| {
-                let offset = pool.area.offset(host)?;
-                let &slot = by_host.get(offset / GRAIN)?;
-                let unit = self.slots.get(slot)?.unit.as_ref()?;
-                let inside = offset.checked_sub(unit.at)?;
-                let row = unit
-                    .side
-                    .locate(inside)
-                    .filter(|_| inside < unit.code_len)?;
-                Some((
-                    UnitId {
-                        slot,
-                        generation: self.slots[slot].generation,
-                    },
-                    row,
-                ))
-            })
     }
 }
 

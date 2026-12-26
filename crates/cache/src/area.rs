@@ -80,12 +80,6 @@ impl Area {
         self.run + u64::from(at)
     }
 
-    /// Where `run` is in the area.
-    pub(crate) fn offset(&self, run: u64) -> Option<u32> {
-        let at = u32::try_from(run.checked_sub(self.run)?).ok()?;
-        (at < self.len).then_some(at)
-    }
-
     /// Copies `bytes` to `at`, where nothing runs or reads.
     pub(crate) fn copy(&mut self, at: u32, bytes: &[u8]) {
         let to = self.at(at, bytes.len());

@@ -112,21 +112,28 @@ fn word_at(pc: u64) -> Option<u32> {
     Some(u32::from_le_bytes(word))
 }
 
+/// What the code at a host address was made from.
+fn origin(cache: &Cache, host: u64) -> Option<Origin> {
+    // SAFETY: the program has ended, and nobody else uses the cache.
+    unsafe { cache.origin(host) }
+}
+
 /// The units the samples fell into, the one with most first, and the number of all samples.
 fn units(cache: &Cache, places: &[u64]) -> Vec<Listed> {
     let mut hits = BTreeMap::new();
     for &place in places {
         // The first byte of the row, and whose it is.
-        if let Some(origin) = cache.origin(place) {
+        if let Some(origin) = origin(cache, place) {
             hits.entry(origin.start).or_insert((origin, 0)).1 += 1;
         }
     }
     let mut units: Vec<Listed> = Vec::new();
     while let Some((_, (hit, _))) = hits.first_key_value() {
         let (mut rows, mut all) = (Vec::new(), 0);
-        let mut next = cache.origin(hit.start - u64::from(hit.row.host));
+        let mut next = origin(cache, hit.start - u64::from(hit.row.host));
         while let Some(origin) = next {
-            next = cache.behind(&origin);
+            // SAFETY: as in `origin`.
+            next = unsafe { cache.behind(&origin) };
             let samples = hits.remove(&origin.start).map_or(0, |(_, samples)| samples);
             all += samples;
             rows.push(origin);
@@ -182,7 +189,7 @@ fn functions(cache: &Cache, places: &[u64], names: &Names) -> Vec<(String, usize
     };
     let mut functions: BTreeMap<String, usize> = BTreeMap::new();
     for &place in places {
-        let name = match cache.origin(place) {
+        let name = match origin(cache, place) {
             Some(origin) => names.at(origin.pc).unwrap_or("?").to_owned(),
             None => {
                 let name = base.and_then(|base| own.at(place.checked_sub(base)?));
