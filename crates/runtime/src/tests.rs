@@ -298,6 +298,8 @@ struct Machine<'a> {
     interrupt_at: u64,
     interrupts: u32,
     written: Option<u64>,
+    /// A unit was dropped since the last entry, so no return address may be left.
+    dropped: bool,
 }
 
 const SENTINEL: u64 = 0x7000;
@@ -319,7 +321,12 @@ fn bytes<const N: usize>(at: u64) -> [u8; N] {
 
 impl Host for Machine<'_> {
     fn enter(&mut self, _: &mut Vcpu, frame: &mut Frame) -> Left {
-        assert_eq!(frame.gpr[usize::from(RETURNS)], SENTINEL);
+        let returns = &mut frame.gpr[usize::from(RETURNS)];
+        if core::mem::take(&mut self.dropped) {
+            assert_eq!(*returns, SENTINEL, "a return address into a dropped unit");
+        }
+        // As if this stay had called something.
+        *returns -= 16;
         loop {
             if self.steps == self.interrupt_at {
                 self.interrupt_at = u64::MAX;
@@ -439,6 +446,7 @@ impl Host for Machine<'_> {
         let moment = self.cache.drop_frame(FRAME);
         assert!(!self.cache.passed(moment));
         self.cache.quiet(0);
+        self.dropped = true;
         assert!(self.cache.passed(moment));
         Next::Resume
     }
@@ -502,6 +510,7 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
         interrupt_at,
         interrupts: 0,
         written: None,
+        dropped: false,
     };
     let mut vcpu = Vcpu::RESET;
     vcpu.cpu.pc = PAGE;

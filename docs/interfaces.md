@@ -20,6 +20,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `state` | The guest CPU in memory, the register plan, flags forms | yes | translator |
 | `xlate` | Instructions in, a `Unit` out: x86 bytes, entries, side table, relocations | yes, `alloc` | translator |
 | `cache` | Units placed in memory: keys, lookup tables, links, dropping, reuse of space; the file form | yes, `alloc` | cache |
+| `runtime` | The loop around units: finds, makes, links and enters them, does what stubs ask for, turns faults and interrupts into the exact ARM state. The `Host` and `Translate` traits | yes, `alloc` | cache |
 | `mmu` | Reading ARM page tables; what to put in the x86 ones; TLBI and its generations. Pure logic over a memory trait | yes | monitor |
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes | monitor |
 | `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator | monitor |
@@ -58,13 +59,13 @@ pub struct Cpu {
     pub pc: u64,                          // valid outside translated code only
     pub tpidr_el0: u64,
     pub fpcr: u32, pub fpsr: u32,
-    pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read
+    pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read; u64::MAX: the monitor is open
     pub scratch: [u64; 8],
 }
 /// Ring 3 can only read it.
 #[repr(C, align(4096))]
 pub struct Shown {
-    pub lookup: *const Entry,             // ring 3's current table; ring 0's is in `Private`
+    pub lookup: u64,                      // the address of ring 3's current table; ring 0's is in `Private`
     pub lookup_mask: u64,
     pub tpidrro_el0: u64,
     pub cntvct_offset: u64, pub cntvct_mul: u64,
@@ -75,21 +76,25 @@ pub struct Private {
     pub ctx: Ctx,
     pub pan: u64,                         // PSTATE.PAN, 0 or 1: the truth, which AC follows
     pub pending: u32,                     // work for the next runtime entry
-    pub lookup: *const Entry, pub lookup_mask: u64,
+    pub lookup: u64, pub lookup_mask: u64,
     pub tpidr_el1: u64,
-    pub regs: [u64; SysReg::COUNT],       // all other system registers, by number; the host's to use
+    pub regs: [u64; 256],                 // all other system registers, by number; the host's to use
 }
 /// Read by one aligned 16-byte `vmovdqa` into a scratch register, and written by `lock cmpxchg16b`: two loads could pair one entry's
 /// address with the next one's code.
 #[repr(C, align(16))] pub struct Entry { pub pc: u64, pub host: u64 }  // pc 1: empty
 
 /// Where each ARM register lives. Its number is part of every key and file.
-pub struct Plan { pub id: u32, pub x: [Home; 32], pub v: [Home; 32], pub features: Features }
+pub struct Plan { pub id: u32, pub map: RegisterMap, pub features: Features }
+pub struct RegisterMap { pub x: [Home; 32], pub v: [Home; 32] }  // of `unit`, as units have maps of their own
 pub enum Home { Reg(u8), Slot }           // Slot: its place in Cpu
 ```
 
 **One plan at a time per machine** in the first version. A unit may move registers about inside itself (loops, functions), but is entered and left in the plan, and its side
 table tells where each register is in between.
+
+**The virtual counter** is `(tsc * cntvct_mul >> 32) + cntvct_offset`. **Open:** that is right only where the host's time stamp counter is stable. Where the host's Linux calls it unstable, KVM
+moves each vCPU's as it is scheduled, the vCPUs drift apart by microseconds, and XNU panics on time that runs backwards. There the monitor needs a clock that never does, between vCPUs too.
 
 ### 3.1 Flags
 
@@ -187,26 +192,42 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 
 ## 6. What a host gives (`Host`)
 
-The monitor, `run-user` and `run-vm`'s test monitor each implement this, so the runtime around units is written once, in `cache`.
+The monitor, `run-user` and `run-vm`'s test monitor each implement this, so the loop around units is written once, in `runtime`. It keeps the ARM registers in `Vcpu` whenever it asks the host
+something, with `pc` at the instruction in question.
 
 ```rust
-pub enum Next { Resume, Goto(u64), Leave }              // Resume: after the instruction; Goto: at this ARM address, in the new context
+pub enum Next { Resume, Goto(u64), Leave }   // Resume: after the instruction, or for a fault the same again; Goto: at this ARM address, in the new context
+/// The CPU's registers, raw, as a host's assembly saves and loads them. What they mean is the runtime's to say.
+#[repr(C, align(64))] pub struct Frame { pub v: [[u64; 2]; 32], pub gpr: [u64; 16], pub rip: u64, pub eflags: u64, pub mxcsr: u64 }
+pub enum Left { Stub(Stub), Fault { va: u64, write: bool }, Interrupted }              // why translated code stopped
 pub trait Host {
+    fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;                    // loads the frame, runs, saves it again
+    fn empty_returns(&self, el1: bool) -> u64;                                          // rsp at the sentinel pair of that level's stack
+    fn space(&self, vcpu: &Vcpu) -> SpaceId;
     /// Walks with execute permission for the current context, then copies the page's words with volatile reads: other vCPUs may be writing it,
     /// and all that is made of it, or compared with it, comes from the one copy.
-    fn code_page(&mut self, cpu: &Cpu, va: u64, to: &mut [u32; 4096]) -> Result<CodePage, Fault>;
-    fn exception(&mut self, cpu: &mut Cpu, e: Exception) -> Next;            // svc, hvc, brk, undefined, eret
-    fn data_fault(&mut self, cpu: &mut Cpu, va: u64, a: FaultAccess) -> Next;
-    fn sys_read(&mut self, cpu: &mut Cpu, r: SysReg) -> Result<u64, Undefined>;
-    fn sys_write(&mut self, cpu: &mut Cpu, r: SysReg, v: u64) -> Result<Next, Undefined>;
-    fn maintain(&mut self, cpu: &mut Cpu, m: Maintain) -> Next;              // tlbi, ic, dc, at
-    fn synchronize(&mut self, cpu: &mut Cpu, s: Sync) -> Next;               // dsb, isb
-    fn wait(&mut self, cpu: &mut Cpu, w: Wait) -> Next;
-    fn read(&mut self, cpu: &Cpu, va: u64, to: &mut [u8]) -> Result<(), Fault>;
-    fn write(&mut self, cpu: &Cpu, va: u64, from: &[u8]) -> Result<(), Fault>;
+    fn code_page(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u32; 4096]) -> Result<CodePage, Fault>;
+    fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Next;
+    fn sys_read(&mut self, vcpu: &mut Vcpu, r: SysReg) -> Option<u64>;                  // None: undefined
+    fn sys_write(&mut self, vcpu: &mut Vcpu, r: SysReg, v: u64) -> Option<Next>;
+    fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, v: u64) -> Next;                 // tlbi, ic, dc, at
+    fn synchronize(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                      // dsb, isb
+    fn wait(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                             // wfi, wfe, sev, yield
+    fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next;
+    fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;         // the error: the first address that failed
+    fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
 }
-pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }   // words copied: 4096, or 1024 for a 4 KiB page
+pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words copied: 4096, or 1024 for a 4 KiB page
 ```
+
+- **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `sys_read`, `sys_write`, `read` and `write`. So a `dsb` may call
+  `Cache::quiet` for its own vCPU, then wait for the others.
+- **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
+- **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
+  the call; `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
+- An interrupt inside an instruction that must not be started again (rule 2) is taken after it: the runtime sets the trap flag in `Frame.eflags` and enters again.
+- The first form leaves translated code for each stub, saving every register. Shorter ways for the frequent ones come once they are measured.
 
 ## 7. Code cache (`cache`)
 
