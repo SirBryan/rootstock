@@ -483,6 +483,48 @@ fn a_unit_whose_address_is_far_inside_stays_at_it() {
 }
 
 #[test]
+fn a_look_leaves_the_pages_that_are_still_there_as_they_are() {
+    let b = bench();
+    b.cache.quiet(0);
+    let table = b.cache.table(0, SpaceId(5), EL0).unwrap();
+    let before = b.cache.now();
+    let to = |va: u64| piece(0, va.wrapping_sub(A).cast_signed());
+    let from = b.place(key(1, A, 5), &to(B)).unwrap();
+    let stays = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
+    // Not at a page's first word, as it would take the other's place in the lookup table.
+    let gone = B + PAGE + 20;
+    let moved = b.place(key(3, B + PAGE, 5), &piece(5, 0)).unwrap();
+    let other = b.place(key(4, B, 6), &piece(0, 0)).unwrap();
+    assert!(b.cache.link(b.asked(from), stays));
+    assert!([stays, moved].map(|unit| b.cache.enter(table, unit)) == [true; 2]);
+    let at_hand = [B, gone].map(|pc| b.cache.look_up(table, pc));
+    assert_eq!(at_hand, [Some(stays.host), Some(moved.host)]);
+
+    let mut seen = Vec::new();
+    b.cache.look_over(&only(5), |key| {
+        seen.push((key.va_page, key.frame));
+        key.frame != 3
+    });
+    assert_eq!(
+        seen,
+        [(A, 1), (B, 2), (B + PAGE, 3)],
+        "in order, of its own"
+    );
+    assert_eq!(jump(from.host + 3), stays.host);
+    assert_eq!(b.cache.look_up(table, B), Some(stays.host));
+    assert_eq!(b.cache.look_up(table, gone), None);
+    // Whoever walked before may have seen what is no more. What stays is as good for an old walk as for a new one.
+    assert_eq!(b.cache.find(&key(3, B + PAGE, 5), 5, before), None);
+    for (key, found) in [(key(2, B, 5), stays), (key(4, B, 6), other)] {
+        assert_eq!(b.cache.find(&key, 0, before), Some(found));
+    }
+    let again = b.find(&key(3, B + PAGE, 5), 5).unwrap();
+    assert_eq!(again.host, moved.host, "it only sleeps");
+    b.cache.look_over(&only(5), |_| true);
+    assert!(!b.cache.enter(table, moved) && b.cache.enter(table, stays));
+}
+
+#[test]
 fn a_unit_linked_to_itself_can_be_dropped() {
     let b = bench();
     let unit = b.place(key(1, A, 5), &piece(0, 0)).unwrap();

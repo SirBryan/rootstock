@@ -366,6 +366,92 @@ fn who_is_given_another_table_by_another_vcpu_runs_no_more_of_the_last_one() {
     }
 }
 
+/// A vCPU does a `TLBI` for itself alone, of an ASID or of all, behind a change of another one's that nobody else is
+/// told of. It sees the change from then on, also in a program that it does not run just then. The others may go on with
+/// what they have, or be about to find it, by a walk from before the change.
+#[test]
+fn who_drops_all_of_its_own_sees_every_change_from_before() {
+    let change = Write(last(0) + 8, page(frame(9), false));
+    for drop in [Drop::Asid(1), Drop::All] {
+        for run in [Run, Call] {
+            for there in [A, C] {
+                let sees = [run(0), run(PAGE), run(0)];
+                let own = [
+                    Do::Program(there),
+                    Await(1),
+                    Tlbi(drop, All::Here),
+                    Dsb,
+                    Do::Program(A),
+                ];
+                hold(&History {
+                    words: tables(&[&[Some(0)], &[Some(1)], &[Some(2)]], false),
+                    cpus: vec![
+                        (A, [&sees[..], &own, &sees].concat()),
+                        (C, vec![change, Dsb, Tell]),
+                        (A, vec![Run(PAGE), Run(0), Run(PAGE)]),
+                    ],
+                    room: (32, 6),
+                });
+            }
+        }
+    }
+}
+
+/// Another vCPU has walked before the change, and makes the unit and a link to it once this one has looked.
+#[test]
+fn what_is_found_by_an_old_walk_comes_too_late_for_who_has_looked() {
+    let own = [Write(last(0) + 8, page(frame(9), false)), Dsb];
+    let runs = [Run(0), Run(PAGE), Run(0)];
+    for drop in [Drop::Asid(1), Drop::All] {
+        let drops = [Tlbi(drop, All::Here), Dsb, Run(0), Tell, Await(4)];
+        let history = History {
+            words: tables(&[&[Some(0)]], false),
+            cpus: vec![
+                (
+                    A,
+                    [&[Run(0), Tell, Await(2)], &own[..], &drops, &runs].concat(),
+                ),
+                (
+                    A,
+                    [&[Run(0), Await(1), Start], &runs[1..], &runs, &[Tell]].concat(),
+                ),
+            ],
+            room: (32, 4),
+        };
+        hold(&history);
+        hold_stops(&history, &[(1, 1, 120)], &[0, 1, 0]);
+    }
+}
+
+/// The same of a page that programs have in common, by an entry of its table and by another table.
+#[test]
+fn who_drops_all_of_its_own_sees_every_change_of_what_programs_share() {
+    let page = Write(last(1), page(frame(9), GLOBAL));
+    let table = Write(root(0) + 8, to(Some(2)));
+    for (change, there) in [(page, A), (page, B), (table, A), (table, B)] {
+        let sees = [Run(0), Run(PART), Run(0)];
+        let own = [
+            Do::Program(there),
+            Await(1),
+            Tlbi(Drop::All, All::Here),
+            Dsb,
+            Do::Program(A),
+        ];
+        hold(&History {
+            words: tables(&[&[Some(0), Some(1)], &[Some(0), Some(1)], &[None]], GLOBAL)
+                .into_iter()
+                .chain([(last(2), self::page(frame(8), GLOBAL))])
+                .collect(),
+            cpus: vec![
+                (A, [&sees[..], &own, &sees].concat()),
+                (C, vec![change, Dsb, Tell]),
+                (B, vec![Run(PART), Run(0), Run(PART)]),
+            ],
+            room: (32, 6),
+        });
+    }
+}
+
 #[test]
 fn another_table_is_seen_by_who_runs_the_program_and_by_who_comes_back_to_it() {
     let other = Write(root(0) + 8, to(Some(2)));

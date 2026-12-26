@@ -451,12 +451,13 @@ impl Host for Own<'_> {
 
     fn space(&mut self, vcpu: &Vcpu) -> SpaceId {
         let el1 = vcpu.private.ctx.has(Ctx::EL1);
+        let mut around = self.around();
         if !el1 {
-            let mut around = self.around();
             self.codes.share(self.shared, &self.regime, &mut around);
         }
         let exact = !el1 || vcpu.private.own_code;
-        self.codes.space(self.shared, &self.regime, exact)
+        self.codes
+            .space(self.shared, &self.regime, &mut around, exact)
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
@@ -551,7 +552,8 @@ impl Host for Own<'_> {
         };
         let mut around = self.around();
         let ready = &mut vcpu.private.ready[0];
-        self.codes.unmap(self.shared, &mut around, (op, all), ready);
+        self.codes
+            .unmap(self.shared, &self.regime, &mut around, (op, all), ready);
         self.finish_early();
         Next::Resume
     }

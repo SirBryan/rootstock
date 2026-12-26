@@ -3,18 +3,26 @@
 //! All that vCPUs share for it is in [`Shared`], and what is one vCPU's in [`Codes`]. The machine around them, with
 //! the ARM tables to read and the other vCPUs to wait for, is [`Around`]: the monitor's own, or a test's that decides
 //! in which order the vCPUs take their steps.
+use alloc::vec;
+use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
 use cache::{Cache, Moment};
-use mmu::{Fault, LastTable, Leaf, Op, Regime, Tables, Walker};
+use mmu::{Access, Fault, LastTable, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::{Parts, Ready};
-use unit::SpaceId;
+use unit::{Ctx, SpaceId};
 
 use crate::blocks::{Alone, Blocks};
 use crate::lock::Lock;
-use crate::regions::{Code, Member, REGIONS, Regions};
+use crate::regions::{self, Code, Member, REGIONS, Regions};
 use crate::spaces::{Program, Spaces};
+
+/// What the code cache itself sees as one page, in address bits.
+const KNOWN: u32 = cache::PAGE.ilog2();
+
+/// So many counts tell ASIDs apart.
+const ASIDS: usize = 256;
 
 /// What all vCPUs share.
 pub(crate) struct Shared {
@@ -36,6 +44,63 @@ pub(crate) trait Around {
     fn pause_for(&mut self, behind: impl Fn(usize) -> bool);
 }
 
+/// Which of the spaces a vCPU has looked over since its last `TLBI` for itself alone.
+struct Looks {
+    /// How many it has done for all ASIDs, and for those with these last bits. Not in place, as this lies on a
+    /// stack of 16 KiB when it is made.
+    all: u64,
+    of: Vec<u64>,
+    /// The spaces it has looked over last, and how many there had been then.
+    done: Vec<Option<(SpaceId, u64)>>,
+}
+
+impl Looks {
+    fn new() -> Looks {
+        Looks {
+            all: 0,
+            of: vec![0; ASIDS],
+            done: vec![None; regions::KNOWN],
+        }
+    }
+
+    /// It has done one.
+    fn want(&mut self, asid: Option<u16>) {
+        match asid {
+            Some(asid) => self.of[usize::from(asid) % ASIDS] += 1,
+            None => self.all += 1,
+        }
+    }
+
+    /// Whether it has to look before it runs code of a space. It does so now.
+    fn is_due(&mut self, own: SpaceId) -> bool {
+        let count = self.all + self.of[usize::from(own.asid()) % ASIDS];
+        let done = Some((own, count));
+        let place = &mut self.done[regions::slot(own)];
+        core::mem::replace(place, done) != done
+    }
+}
+
+/// Has the vCPU, after a `TLBI` of its own, drop what its tables no longer lead to of the code of some spaces.
+fn look_over(
+    shared: &Shared,
+    regime: &Regime,
+    around: &mut impl Around,
+    spaces: &RangeInclusive<SpaceId>,
+) {
+    around.by_hand(|tables| {
+        let mut walker = Walker::new(tables, regime);
+        shared.cache.look_over(spaces, |key| {
+            let el0 = !key.ctx.has(Ctx::EL1);
+            walker.walk(key.va_page, el0).is_ok_and(|leaf| {
+                let page = (1 << leaf.bits.min(KNOWN)) - 1;
+                leaf.at(key.va_page) & !page == key.frame
+                    && leaf.check(Access::Fetch, el0, false).is_ok()
+                    && (leaf.allows.global || key.space != SpaceId::GLOBAL)
+            })
+        });
+    });
+}
+
 /// What one vCPU may run.
 pub(crate) struct Codes {
     /// The vCPU's number.
@@ -45,6 +110,7 @@ pub(crate) struct Codes {
     own: Option<(Program, SpaceId)>,
     /// Which code of other programs its programs run.
     member: Member,
+    looks: Looks,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
 }
@@ -94,6 +160,7 @@ impl Codes {
             number,
             own: None,
             member: Member::new(number, parts),
+            looks: Looks::new(),
             queued: None,
         }
     }
@@ -103,13 +170,19 @@ impl Codes {
     /// While EL1 runs nothing but what all spaces share, the last space is as good as its own. Kernels go
     /// through others: at a switch between programs, they load the new ASID and the new tables one after the other,
     /// with empty tables in between.
-    pub(crate) fn space(&mut self, shared: &Shared, regime: &Regime, exact: bool) -> SpaceId {
+    pub(crate) fn space(
+        &mut self,
+        shared: &Shared,
+        regime: &Regime,
+        around: &mut impl Around,
+        exact: bool,
+    ) -> SpaceId {
         if !regime.on {
             return SpaceId::FLAT;
         }
         let own = match self.own {
             Some((_, own)) if !exact => own,
-            _ => self.enter_own(shared, regime),
+            _ => self.enter_own(shared, regime, around),
         };
         own.within(self.member.region())
     }
@@ -119,7 +192,7 @@ impl Codes {
         if !regime.on {
             return;
         }
-        let own = self.enter_own(shared, regime);
+        let own = self.enter_own(shared, regime, around);
         let member = &mut self.member;
         around.by_hand(|tables| {
             let code = &shared.cache;
@@ -138,8 +211,6 @@ impl Codes {
     ) -> Result<CodePage, Fault> {
         /// Stands for the space that the vCPU is in.
         const OWN: SpaceId = SpaceId::own(0, 0);
-        /// What the code cache itself sees as one page.
-        const KNOWN: u32 = cache::PAGE.ilog2();
         let member = &self.member;
         let mut page = loop {
             let (page, is_alone) = around.by_hand(|tables| {
@@ -184,13 +255,23 @@ impl Codes {
             }
         };
         if page.space == OWN {
-            page.space = self.enter_own(shared, regime).within(self.member.region());
+            let own = self.enter_own(shared, regime, around);
+            page.space = own.within(self.member.region());
         }
         Ok(page)
     }
 
-    /// Goes to the space of the tables that are used now, if it is not there.
-    fn enter_own(&mut self, shared: &Shared, regime: &Regime) -> SpaceId {
+    /// Goes to the space of the tables that are used now, if it is not there, and looks over the code there if this
+    /// vCPU has done a `TLBI` for itself alone since it last did.
+    fn enter_own(&mut self, shared: &Shared, regime: &Regime, around: &mut impl Around) -> SpaceId {
+        let own = self.go_to_own(shared, regime);
+        if self.looks.is_due(own) {
+            look_over(shared, regime, around, &own.in_any());
+        }
+        own
+    }
+
+    fn go_to_own(&mut self, shared: &Shared, regime: &Regime) -> SpaceId {
         let to = program(regime);
         if let Some((program, own)) = self.own
             && program == to
@@ -267,14 +348,41 @@ impl Codes {
         }
     }
 
+    /// This vCPU has dropped its mappings of an ASID, or all it has. Kernels do so at switches between programs, and
+    /// for the others nothing has changed. So its code stays, but this vCPU looks whether its own tables lead there
+    /// still: now for the kernel's, and for a program's before it next runs that.
+    fn look_again(
+        &mut self,
+        shared: &Shared,
+        regime: &Regime,
+        around: &mut impl Around,
+        asid: Option<u16>,
+        ready: &mut Ready,
+    ) {
+        self.looks.want(asid);
+        // Of the code that programs share, what this one's tables lead to.
+        self.unshare(shared, around, (&(0..=u64::MAX), asid, false), ready);
+        if asid.is_none() && regime.on {
+            look_over(shared, regime, around, &(SpaceId::GLOBAL..=SpaceId::GLOBAL));
+        }
+    }
+
     /// Mappings were dropped, `all` vCPUs' or this one's: so is the code that was reached by them.
     pub(crate) fn unmap(
         &mut self,
         shared: &Shared,
+        regime: &Regime,
         around: &mut impl Around,
         (op, all): (Op, bool),
         ready: &mut Ready,
     ) {
+        match op {
+            Op::All if !all => return self.look_again(shared, regime, around, None, ready),
+            Op::Space(asid) if !all => {
+                return self.look_again(shared, regime, around, Some(asid), ready);
+            }
+            _ => {}
+        }
         let cache = &shared.cache;
         // Of `asid`, or of all.
         let leave = |asid, drop: &dyn Fn() -> Moment| {

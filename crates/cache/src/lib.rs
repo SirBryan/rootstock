@@ -375,6 +375,25 @@ impl Places {
         })
     }
 
+    /// All in some spaces that come after a page.
+    fn of(
+        &self,
+        spaces: &RangeInclusive<SpaceId>,
+        after: Option<Key>,
+    ) -> impl Iterator<Item = Key> {
+        let from = after.map_or(Bound::Included((*spaces.start(), 0, 0, Ctx(0))), |key| {
+            Bound::Excluded(by_space(&key))
+        });
+        let end = Bound::Included((*spaces.end(), u64::MAX, u64::MAX, Ctx(u32::MAX)));
+        let keys = self.by_space.range((from, end));
+        keys.map(|&(space, va_page, frame, ctx)| Key {
+            frame,
+            va_page,
+            ctx,
+            space,
+        })
+    }
+
     /// The same in some spaces. It passes no page of another: programs have the same libraries at the same
     /// addresses, so there may be very many.
     fn next_in(
@@ -545,6 +564,9 @@ const LOOKED_AT: usize = 32;
 
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
+
+/// How many pages [`Cache::look_over`] looks at at one taking of the lock: some microseconds.
+const LOOKED_AT_ONCE: usize = 512;
 
 fn level(ctx: Ctx) -> usize {
     usize::from(ctx.has(Ctx::EL1))
@@ -970,6 +992,35 @@ impl Cache {
         })
     }
 
+    /// A vCPU alone has done a `TLBI`, and may run what is here of `spaces` if its own tables lead there now: `still`
+    /// says so of a page by its key, for each that can be reached, in the order of the spaces and addresses. The others
+    /// are dropped. What is found from here on is by a walk that is later than this.
+    ///
+    /// That vCPU is in no translated code meanwhile, and is [quiet](Cache::quiet) before it goes on.
+    pub fn look_over(&self, spaces: &RangeInclusive<SpaceId>, mut still: impl FnMut(&Key) -> bool) {
+        let mut inner = self.inner.lock();
+        let moment = self.moments.next();
+        inner.recent.note(moment, Dropped::Spaces(spaces.clone()));
+        let mut last = None;
+        loop {
+            let pages = inner.places.of(spaces, last).take(LOOKED_AT_ONCE);
+            let (mut moved, mut count) = (None, 0);
+            for key in pages {
+                (last, count) = (Some(key), count + 1);
+                if !still(&key) {
+                    moved = last;
+                    break;
+                }
+            }
+            if let Some(key) = moved {
+                self.put_to_sleep(&mut inner, key);
+            } else if count < LOOKED_AT_ONCE {
+                return;
+            }
+            inner = inner.give_way();
+        }
+    }
+
     /// Drops the pages that came first, so that there is room for units of `ctx` once every vCPU has been
     /// quiet since the moment returned. What still waits for that counts as room.
     pub fn make_room(&self, ctx: Ctx) -> Moment {
@@ -1116,19 +1167,26 @@ impl Cache {
                 if passed_by % COMPARED_AT_ONCE != 0 {
                     continue;
                 }
-            } else if inner.sleep(&key) {
-                // When all is written, as for a cut. There is nothing to free then.
-                let moment = self.moments.next();
-                if let Some(page) = inner.pages.get_mut(&key) {
-                    page.slept = moment;
-                }
-                inner.slept += 1;
-                let slept = Retired::Units(key, NONE);
-                inner.retired.push_back((moment, slept));
             } else {
-                self.cut(&mut inner, key, None, Why::Dropped);
+                self.put_to_sleep(&mut inner, key);
             }
             inner = inner.give_way();
+        }
+    }
+
+    /// Cuts off a page that is awake, for whoever does not find it again by a walk.
+    fn put_to_sleep(&self, inner: &mut Inner, key: Key) {
+        if inner.sleep(&key) {
+            // When all is written, as for a cut. There is nothing to free then.
+            let moment = self.moments.next();
+            if let Some(page) = inner.pages.get_mut(&key) {
+                page.slept = moment;
+            }
+            inner.slept += 1;
+            let slept = Retired::Units(key, NONE);
+            inner.retired.push_back((moment, slept));
+        } else {
+            self.cut(inner, key, None, Why::Dropped);
         }
     }
 

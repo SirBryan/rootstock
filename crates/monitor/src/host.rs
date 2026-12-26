@@ -429,7 +429,8 @@ impl Monitor {
                 here: &self.here,
             };
             let ready = &mut vcpu.private.ready[El::El0 as usize];
-            self.codes.unmap(shared(), &mut around, (op, all), ready);
+            self.codes
+                .unmap(shared(), &self.regime, &mut around, (op, all), ready);
         });
     }
 
@@ -714,17 +715,17 @@ impl Host for Monitor {
 
     fn space(&mut self, vcpu: &Vcpu) -> SpaceId {
         let el1 = El::of(vcpu.private.ctx) == El::El1;
+        let mut around = Waits {
+            shadow: &mut self.shadow,
+            here: &self.here,
+        };
         if !el1 {
-            let mut around = Waits {
-                shadow: &mut self.shadow,
-                here: &self.here,
-            };
             counts::part(What::Compare, || {
                 self.codes.share(shared(), &self.regime, &mut around);
             });
         }
         let exact = !el1 || vcpu.private.own_code;
-        self.codes.space(shared(), &self.regime, exact)
+        self.codes.space(shared(), &self.regime, &mut around, exact)
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
