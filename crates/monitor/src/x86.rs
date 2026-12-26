@@ -156,6 +156,18 @@ pub(crate) unsafe fn copy(from: *const u8, to: *mut u8, bytes: usize) {
     };
 }
 
+/// Copies aligned words that may change meanwhile: each is whole, as it is at some moment.
+///
+/// # Safety
+/// As for [`copy`], and both are aligned to 4 bytes.
+pub(crate) unsafe fn copy_words(from: *const u32, to: *mut u32, words: usize) {
+    // SAFETY: the caller's. The direction flag is always clear.
+    unsafe {
+        asm!("rep movsd", inout("rcx") words => _, inout("rsi") from => _, inout("rdi") to => _,
+            options(nostack, preserves_flags))
+    };
+}
+
 /// Forgets what the TLB has for one address.
 pub(crate) fn invlpg(va: u64) {
     // SAFETY: the page tables say the same as before, and the CPU asks them again.

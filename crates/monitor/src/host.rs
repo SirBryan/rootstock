@@ -883,9 +883,15 @@ impl Host for Monitor {
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<(), Fault> {
         counts::part(What::CopyCode, || {
-            for (at, to) in (page.frame..).step_by(4).zip(&mut to[..page.words]) {
-                *to = word(at).ok_or(NO_MEMORY)?;
-            }
+            let to = &mut to[..page.words];
+            let ends = [page.frame, page.frame + size_of_val(to) as u64 - 4].map(guest::ram);
+            let [Some(from), Some(_)] = ends else {
+                return Err(NO_MEMORY);
+            };
+            // SAFETY: the RAM is mapped for good, `to` is as long, and a page and words are aligned. Others may
+            // write there meanwhile, and ARM lets a CPU run some instructions as they were or as they
+            // become, never as a mixture: so whole words.
+            unsafe { x86::copy_words(from.cast(), to.as_mut_ptr(), to.len()) };
             Ok(())
         })
     }
