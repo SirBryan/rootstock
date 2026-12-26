@@ -11,6 +11,9 @@ use std::collections::{HashMap, VecDeque};
 const PAGE: u64 = 0x4000;
 const TABLES: u64 = 0x1000_0000;
 const TABLES_END: u64 = TABLES + 64 * PAGE;
+/// Room for a table that [`Guest`] leaves alone. There is no other: a walk that leads out of these
+/// tables ends in an external abort.
+pub(crate) const SPARE_TABLE: u64 = TABLES_END - PAGE;
 const PAGE_BITS: u32 = 14;
 /// 128 pages that say of themselves that they are one mapping.
 const RUN_BITS: u32 = 21;

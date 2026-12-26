@@ -189,15 +189,15 @@ mod tests {
 
     /// Registers with sizes in reach, everything else at random.
     fn registers(random: &mut Random, page: usize, tables: &[u64]) -> Registers {
-        let size = |random: &mut Random| {
+        let size = |random: &mut Random, least: u64| {
             if random.one_in(2) {
-                17
+                least
             } else {
-                17 + random.below(23)
+                least + random.below(40 - least)
             }
         };
         let rare = |random: &mut Random, at: u32| u64::from(random.one_in(8)) << at;
-        let (t0, t1) = (size(random), size(random));
+        let (t0, t1) = (size(random, 16), size(random, 17));
         let mut tcr = t0 | t1 << 16 | [0u64, 2, 1][page] << 14 | [2u64, 1, 3][page] << 30;
         tcr |= random.pick(&[1, 2, 5, 5, 5]) << 32;
         for at in [7, 23, 22, 36, 37, 38, 41, 42, 51, 52, 55, 56] {
@@ -475,9 +475,14 @@ mod tests {
             })
         };
         assert!(refused(0, 0).is_ok());
+        assert!(refused(0, 17 ^ 16).is_ok());
         assert_eq!(
-            refused(0, 17 ^ 16),
-            Err(Refused::Width { half: 0, bits: 48 })
+            refused(0, 17 ^ 15),
+            Err(Refused::Width { half: 0, bits: 49 })
+        );
+        assert_eq!(
+            refused(0, (17 ^ 16) << 16),
+            Err(Refused::Width { half: 1, bits: 48 })
         );
         assert_eq!(refused(1 << 25, 0), Err(Refused::BigEndian));
         assert_eq!(refused(0, 1 << 39), Err(Refused::HardwareFlags));

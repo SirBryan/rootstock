@@ -159,9 +159,10 @@ pub enum Op {
 pub enum Filled {
     /// The access can be tried again.
     Mapped,
-    /// The access is allowed, but no x86 mapping may stand for this one: a device, or a page of the
-    /// low half that EL0 has no access to, which `LDTR` in ring 0 could reach. The monitor does it
-    /// with [`Shadow::by_hand`], which walks again: this answer may be out of date by then.
+    /// The access is allowed, but no x86 mapping may stand for this one: a device; a page of the
+    /// low half that EL0 has no access to, which `LDTR` in ring 0 could reach; or an address of the
+    /// low half that is not in x86's. The monitor does it with [`Shadow::by_hand`], which walks again: this
+    /// answer may be out of date by then.
     ByHand(Leaf),
 }
 
@@ -898,7 +899,8 @@ impl Shadow {
         leaf.check(access, user, pan)?;
         let kernel_only = regime.on && !is_high(va) && !leaf.allows.user;
         let nothing_there = !regime.on && !h.is_memory(leaf.pa);
-        if leaf.allows.device || kernel_only || nothing_there {
+        let beyond = !is_high(va) && va >> HALF_BITS != 0;
+        if leaf.allows.device || kernel_only || nothing_there || beyond {
             return Ok(Found::ByHand(leaf));
         }
         let top = (va >> shift(TOP) & 511) as usize;

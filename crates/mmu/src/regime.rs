@@ -191,8 +191,10 @@ fn half(
     }
     let granule = granule.ok_or(Refused::Granule)?;
     let bits = 64 - field(tcr, size, 6) as u32;
-    // The architecture has 25 to 48 bits; x86-64's halves have 47.
-    if !(25..=47).contains(&bits) {
+    // The architecture has 25 to 48 bits; x86-64's halves have 47. The low half may have the 48th:
+    // Linux gives its map of physical addresses all bits, and what lies up there is done by hand.
+    let most = if number == 0 { 48 } else { 47 };
+    if !(25..=most).contains(&bits) {
         return Err(Refused::Width { half: number, bits });
     }
     let first = 3 - (bits - granule.bits() - 1) / granule.stride();

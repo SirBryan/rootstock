@@ -372,7 +372,7 @@ reach it, and so a kernel copy from user memory could read what the program itse
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
 
-**Addresses.** Both halves are 47 bits. The monitor and all translated code live in one top-level slot (512 GiB) of the high half, chosen where the guest's kernel has none, and
+**Addresses.** Both halves are 47 bits. The ARM system may give its low half 48, as Linux does for its map of physical addresses while it starts: what is mapped from 2^47 up is done by hand. The monitor and all translated code live in one top-level slot (512 GiB) of the high half, chosen where the guest's kernel has none, and
 position-independent. A guest kernel with more than 47 bits is refused (build test Linux with 16 KiB pages and 47 bits, or 4 KiB and 39).
 
 **Pages.** Leaf sizes: 16 KiB as four 4 KiB entries written together, a 2 MiB contiguous run or a 32 MiB block as 2 MiB pages. Entries the guest marks global are global.

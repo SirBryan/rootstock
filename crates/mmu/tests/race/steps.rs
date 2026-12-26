@@ -1,7 +1,7 @@
 //! `shadow` step by step on one CPU: what is seldom enough, or exact enough, to be spelled out.
-use crate::arm::{Guest, MEMORY_ENDS, MEMORY_MOVED};
+use crate::arm::{Guest, MEMORY_ENDS, MEMORY_MOVED, SPARE_TABLE};
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
-use mmu::{Access, Failed, Filled, Key, Op, Regime, Registers, Shadow, Shape};
+use mmu::{Access, Failed, Fault, Filled, Key, Op, Reason, Regime, Registers, Shadow, Shape};
 
 pub(crate) const PAGE: u64 = 0x4000;
 pub(crate) const NEAR: u64 = 1 << 25;
@@ -265,6 +265,52 @@ fn the_monitors_own_place_is_not_the_arm_systems_to_map() {
     w.tables.insert(block_table, 0x3_0000_0000 | 0x441);
     drop(w);
     assert_eq!(one.fill(va), Err(Failed::Reserved));
+}
+
+#[test]
+fn what_lies_beyond_the_low_half_of_x86_is_done_by_hand() {
+    let (machine, shape) = machine(false, 16);
+    let mut one = One::new(&machine, shape);
+    // The same address but for bit 47; and one where the high half has the monitor, which is its
+    // place in no other half.
+    let beyond = 1 << 47 | NEAR;
+    let reserved = (RESERVED.0 as u64) << 39 | NEAR;
+    one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
+    // Addresses of 48 bits: two entries of one more level, of which both lead to the same table.
+    let mut regime = machine.world().guest.spaces[0].regime;
+    let low = regime.low.as_mut().unwrap();
+    let top = SPARE_TABLE;
+    {
+        let mut w = machine.world();
+        let near = w.guest.table_above(0, NEAR) | 3;
+        let index = reserved >> 36 & 0x7ff;
+        w.tables.insert(low.table + index * 8, near);
+        w.tables.insert(top, low.table | 3);
+        w.tables.insert(top + 8, low.table | 3);
+    }
+    (low.bits, low.first, low.table) = (48, 0, top);
+    let mut fill = |va| {
+        one.shadow
+            .fill(&one.on, &regime, va, Access::Read, false, false)
+    };
+    for va in [beyond, reserved] {
+        let filled = fill(va);
+        assert!(
+            matches!(filled, Ok(Filled::ByHand(leaf)) if leaf.pa == MEMORY),
+            "{va:#x}: {filled:x?}"
+        );
+    }
+    let unmapped = Fault {
+        reason: Reason::Translation,
+        level: 3,
+    };
+    assert_eq!(fill(1 << 47 | FAR), Err(Failed::Arm(unmapped)));
+    assert_eq!(one.reach(NEAR), None);
+    let filled = one
+        .shadow
+        .fill(&one.on, &regime, NEAR, Access::Read, false, false);
+    assert_eq!(filled, Ok(Filled::Mapped));
+    assert_eq!(one.reach(NEAR), Some(MEMORY));
 }
 
 #[test]
