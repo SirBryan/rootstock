@@ -224,6 +224,8 @@ const ARM_GLOBAL: u64 = 1 << 9;
 const PART_OF: u32 = 52;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+/// The same of ARM's for a page. Of larger pages the lowest bits are 0.
+const ARM_ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 const PAGE_BITS: u32 = 12;
 const LARGE_BITS: u32 = 21;
@@ -261,6 +263,23 @@ fn largest_part(leaf: Leaf, va: u64) -> Leaf {
         pa: leaf.at(va) & within,
         bits,
         ..leaf
+    }
+}
+
+/// Whether ARM's tables no longer say what an entry does, by the entry and its address, for addresses in order.
+fn differs<H: Hardware>(h: &H, walker: &mut Walker<'_, H>) -> impl FnMut(u64, u64) -> bool {
+    // The last mapping found: x86's entries for one lie side by side.
+    let mut known: Option<Leaf> = None;
+    move |entry, at| {
+        let own = size(entry);
+        let leaf = match known {
+            Some(leaf) if (at ^ leaf.va) >> leaf.bits == 0 => Ok(leaf),
+            _ => walker.walk(at, false).map(|leaf| largest_part(leaf, at)),
+        };
+        known = leaf.ok();
+        !leaf.is_ok_and(|leaf| {
+            leaf.bits >= own && !leaf.allows.device && entry == value(h, &leaf, at, own)
+        })
     }
 }
 
@@ -776,20 +795,22 @@ impl Shadow {
         part: (u64, u64),
         loaded: bool,
     ) -> bool {
-        let mut walker = Walker::new(h, regime);
-        // The last mapping found: x86's entries for one lie side by side.
-        let mut known: Option<Leaf> = None;
-        self.drop_where(h, root, part, loaded, |entry, at| {
-            let own = size(entry);
-            let leaf = match known {
-                Some(leaf) if (at ^ leaf.va) >> leaf.bits == 0 => Ok(leaf),
-                _ => walker.walk(at, false).map(|leaf| largest_part(leaf, at)),
+        let (view, mut walker, mut gone) = (self.view(h), Walker::new(h, regime), false);
+        // By what the last level's tables and 2 MiB pages are for.
+        view.visit(h, (root, TOP), 2, part, &mut |word, entry, at| {
+            let here = (at.max(part.0), (at | ((1 << LARGE_BITS) - 1)).min(part.1));
+            let table = if entry & LARGE == 0 {
+                let table = view.next(entry);
+                if view.is_same(h, &mut walker, table, here) {
+                    return;
+                }
+                (table, 1)
+            } else {
+                ((word - view.pool) / WORDS, 2)
             };
-            known = leaf.ok();
-            !leaf.is_ok_and(|leaf| {
-                leaf.bits >= own && !leaf.allows.device && entry == value(h, &leaf, at, own)
-            })
-        })
+            gone |= view.drop_where(h, table, here, loaded, differs(h, &mut walker));
+        });
+        gone
     }
 
     /// A `TLBI` for all vCPUs. Done when [`Shadow::finish`] returns.
@@ -911,7 +932,7 @@ impl Shadow {
                     first,
                     frames: self.shape.frames,
                 };
-                view.visit(h, root, TOP, va, last, &mut |_, entry, _| {
+                view.visit(h, (root, TOP), 1, (va, last), &mut |_, entry, _| {
                     held |= here || entry & ARM_GLOBAL != 0;
                 });
                 held
@@ -1056,59 +1077,8 @@ impl Shadow {
         let Some(part) = within_half(va, len) else {
             return false;
         };
-        self.drop_where(h, root, part, loaded, |entry, _| {
-            here || entry & ARM_GLOBAL != 0
-        })
-    }
-
-    /// Drops the mappings between two addresses of which `goes` says so by an entry and its address. `loaded`:
-    /// the CPU is using these tables. Whether anything went.
-    fn drop_where<H: Hardware>(
-        &self,
-        h: &H,
-        root: usize,
-        (va, last): (u64, u64),
-        loaded: bool,
-        mut goes: impl FnMut(u64, u64) -> bool,
-    ) -> bool {
-        let mut count = 0;
-        let view = self.view(h);
-        let mut drop = |h: &H, word: usize, at: u64| {
-            h.store(word, 0);
-            count += 1;
-            if loaded && count <= MANY {
-                h.forget(at);
-            }
-        };
-        view.visit(h, root, TOP, va, last, &mut |word, entry, at| {
-            if !goes(entry, at) {
-                return;
-            }
-            let own = size(entry);
-            // An ARM mapping larger than the entry goes as a whole: its entries lie side by side,
-            // as a fill makes them all, within one table.
-            let index = at >> own & 511;
-            let run = 1u64 << (part_of(entry).max(own) - own);
-            let start = index & !(run - 1);
-            for other in start..start + run {
-                let word = word - index as usize + other as usize;
-                if h.load(word) & PRESENT != 0 {
-                    drop(
-                        h,
-                        word,
-                        at.wrapping_sub(index << own).wrapping_add(other << own),
-                    );
-                }
-            }
-        });
-        if loaded && count > MANY {
-            if is_high(va) {
-                h.forget_all()
-            } else {
-                h.forget_space()
-            }
-        }
-        count > 0
+        let goes = |entry, _| here || entry & ARM_GLOBAL != 0;
+        self.view(h).drop_where(h, (root, TOP), part, loaded, goes)
     }
 
     /// Maps what ARM's tables have at `va`, an address without a tag, for an access that faulted;
@@ -1310,15 +1280,119 @@ struct View {
 }
 
 impl View {
-    /// Calls `with` for each mapping's entry that touches `va..=last`: its word, its value and its
-    /// address. `with` may clear entries.
+    /// The frame of the table that an entry leads to.
+    fn next(&self, entry: u64) -> usize {
+        ((entry & ADDRESS).wrapping_sub(self.first) >> PAGE_BITS) as usize
+    }
+
+    /// Whether the entries of a table of the last level that touch a range, of its own addresses, are what ARM's
+    /// tables say now. False also where that takes a closer look.
+    fn is_same<H: Hardware>(
+        &self,
+        h: &H,
+        walker: &mut Walker<'_, H>,
+        table: usize,
+        (va, last): (u64, u64),
+    ) -> bool {
+        const PAGES: usize = 1 << (LARGE_BITS - PAGE_BITS);
+        let Some(of) = walker.last_table(va, false) else {
+            return false;
+        };
+        // The entries for one page of ARM's lie side by side: a fill makes them all, and they go together.
+        let step = of.page_bits() - PAGE_BITS;
+        let index = |va: u64| (va >> PAGE_BITS) as usize % PAGES;
+        let (first, end) = (index(va) >> step << step, index(last) + 1);
+        let start = va & !((1 << LARGE_BITS) - 1);
+        // What is not the address in an entry and in ARM's, in the last pair that was looked at closely. The next ones
+        // are most often of the same kind.
+        let mut kinds = None;
+        let mut differs = differs(h, walker);
+        let filled = h.load(self.filled + table);
+        for index in (first..end).step_by(1 << step) {
+            if filled >> (index / LINE) & 1 == 0 {
+                continue;
+            }
+            let entry = h.load(self.pool + table * WORDS + index);
+            if entry & PRESENT == 0 {
+                continue;
+            }
+            let at = start | (index as u64) << PAGE_BITS;
+            let Some(arm) = of.entry(h, of.index(at)) else {
+                return false;
+            };
+            let kind = Some((entry & !ADDRESS, arm & !ARM_ADDRESS));
+            // How large one of a run counts as is not said by its kind.
+            let runs = arm >> 52 & 1 != 0;
+            if runs || kind != kinds {
+                if differs(entry, at) {
+                    return false;
+                }
+                kinds = kind.filter(|_| !runs);
+            } else if entry & ADDRESS != h.guest_physical(arm & ARM_ADDRESS) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Drops the mappings between two addresses of which `goes` says so by an entry and its address, from `table`, one
+    /// of some level, and those below. `loaded`: the CPU is using these tables. Whether anything went.
+    fn drop_where<H: Hardware>(
+        &self,
+        h: &H,
+        table: (usize, u32),
+        part: (u64, u64),
+        loaded: bool,
+        mut goes: impl FnMut(u64, u64) -> bool,
+    ) -> bool {
+        let mut count = 0;
+        let mut drop = |h: &H, word: usize, at: u64| {
+            h.store(word, 0);
+            count += 1;
+            if loaded && count <= MANY {
+                h.forget(at);
+            }
+        };
+        self.visit(h, table, 1, part, &mut |word, entry, at| {
+            if !goes(entry, at) {
+                return;
+            }
+            let own = size(entry);
+            // An ARM mapping larger than the entry goes as a whole: its entries lie side by side,
+            // as a fill makes them all, within one table.
+            let index = at >> own & 511;
+            let run = 1u64 << (part_of(entry).max(own) - own);
+            let start = index & !(run - 1);
+            for other in start..start + run {
+                let word = word - index as usize + other as usize;
+                if h.load(word) & PRESENT != 0 {
+                    drop(
+                        h,
+                        word,
+                        at.wrapping_sub(index << own).wrapping_add(other << own),
+                    );
+                }
+            }
+        });
+        if loaded && count > MANY {
+            if is_high(part.0) {
+                h.forget_all()
+            } else {
+                h.forget_space()
+            }
+        }
+        count > 0
+    }
+
+    /// Calls `with` for each entry that touches a range: its word, its value and its first address. It goes through
+    /// `table`, one of some level, and those below it down to the level `to`, but no further than to an entry for a
+    /// page. `with` may clear entries.
     fn visit<H: Hardware>(
         &self,
         h: &H,
-        table: usize,
-        level: u32,
-        va: u64,
-        last: u64,
+        (table, level): (usize, u32),
+        to: u32,
+        (va, last): (u64, u64),
         with: &mut impl FnMut(usize, u64, u64),
     ) {
         if table >= self.frames {
@@ -1340,12 +1414,11 @@ impl View {
                     continue;
                 }
                 let at = start | (index as u64) << shift;
-                if level == 1 || entry & LARGE != 0 {
+                if level == to || entry & LARGE != 0 {
                     with(word, entry, at);
                 } else {
-                    let next = (entry & ADDRESS).wrapping_sub(self.first) >> PAGE_BITS;
-                    let (from, to) = (at.max(va), (at | ((1 << shift) - 1)).min(last));
-                    self.visit(h, next as usize, level - 1, from, to, with);
+                    let part = (at.max(va), (at | ((1 << shift) - 1)).min(last));
+                    self.visit(h, (self.next(entry), level - 1), to, part, with);
                 }
             }
         }

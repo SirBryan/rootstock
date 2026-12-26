@@ -511,6 +511,67 @@ fn a_tlbi_for_one_cpu_leaves_what_the_tables_still_say_and_nothing_else() {
 }
 
 #[test]
+fn a_tlbi_for_one_cpu_finds_the_only_page_that_changed() {
+    let pages: Vec<u64> = (0..4).map(|n| NEAR + n * PAGE).collect();
+    let at = |n: usize| MEMORY + n as u64 * PAGE;
+    // Nothing, another place, and one right less.
+    for value in [0, at(9) | OPEN, at(2) | OPEN | 0x80] {
+        for changed in 0..pages.len() {
+            // It may name an address in the middle of the page.
+            for (va, len) in [(0, u64::MAX), (pages[changed] + 0x2000, 0x1000)] {
+                let (machine, shape) = machine(false, 40);
+                let mut one = One::new(&machine, shape);
+                for (n, &va) in pages.iter().enumerate() {
+                    one.set(va, at(n) | OPEN);
+                    one.touch(va);
+                }
+                one.set(pages[changed], value);
+                one.invalidate_here(Op::Range {
+                    asid: None,
+                    va,
+                    len,
+                });
+                for (n, &va) in pages.iter().enumerate() {
+                    let left = (n != changed).then_some(at(n));
+                    assert_eq!(one.reach(va), left, "{changed} is {value:#x}, {n} is seen");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tlbi_for_one_cpu_finds_that_a_table_is_gone() {
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    one.set(NEAR, MEMORY | OPEN);
+    one.touch(NEAR);
+    let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+    machine.world().tables.insert(link, 0);
+    one.invalidate_here(Op::All);
+    assert_eq!(one.reach(NEAR), None);
+}
+
+#[test]
+fn pages_that_became_a_run_go_with_any_address_of_it() {
+    const RUN: u64 = 1 << 52;
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    // Only the second lies where a run would have it, so the first is a mapping of its own.
+    let (first, second) = ((MEMORY + 9 * PAGE) | OPEN, (MEMORY + PAGE) | OPEN);
+    one.set(NEAR, first);
+    one.set(NEAR + PAGE, second);
+    one.touch(NEAR);
+    one.touch(NEAR + PAGE);
+    one.set(NEAR, first | RUN);
+    one.set(NEAR + PAGE, second | RUN);
+    one.invalidate_here(Op::All);
+    one.set(NEAR + PAGE, 0);
+    one.invalidate(None, NEAR + 2 * PAGE, PAGE);
+    assert_eq!(one.reach(NEAR + PAGE), None);
+}
+
+#[test]
 fn a_tlbi_for_one_cpu_reaches_the_kernels_half() {
     let (machine, shape) = machine(false, 40);
     let mut one = One::new(&machine, shape);

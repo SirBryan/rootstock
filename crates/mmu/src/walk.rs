@@ -360,6 +360,11 @@ impl LastTable {
         self.va | ones(0, self.width)
     }
 
+    /// How many address bits each of its entries is for.
+    pub const fn page_bits(&self) -> u32 {
+        self.page
+    }
+
     /// The number of the entry for `va`, one of its addresses.
     pub const fn index(&self, va: u64) -> u16 {
         ((va - self.va) >> self.page) as u16
