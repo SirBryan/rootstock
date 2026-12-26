@@ -238,16 +238,22 @@ Each address space and context has its own lookup table (`Entry`), and `lookup` 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
 
-**File form** (one file for each: translator version, plan id, host features, guest feature set):
+**The translation file** (`cache::store`) keeps translated code across starts. There is one for each VM, beside macOS's disk, and macOS never sees it: it is no device of the ARM
+machine. It fills by itself with what is translated while the VM runs, and the careful compiler writes into the same file later. It only grows, by batches, each written whole at a
+multiple of 4096:
 
 | Part | Contents |
 |---|---|
-| Header | Magic, version, the four numbers above, a SHA-256 of the rest |
-| Index | The number of units; for each, sorted: SHA-256 of the 16 KiB ARM page, its context, offset and length of its unit |
-| Units | `Unit` flattened, little-endian, no pointers |
+| Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, a SHA-256 of these and the index |
+| Index | For each record: SHA-256 of the 16 KiB ARM page, its context, its length, its own SHA-256 |
+| Records | One after the other: the units made from a page in a context, unpatched, little-endian, no pointers |
 
-A page is looked up by its hash when it is first run. **A file is made on the user's own computer, never shipped**, and its structure is checked before use:
-reading gives a `Unit` that passes `Unit::check`, or an error. The caller brings the SHA-256.
+- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then is its record read and checked. The caller brings the SHA-256.
+- **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, an empty file is a good one, and neither a
+  macOS update nor another CPU needs the file cleared. Whoever appends goes to the next multiple of 4096 first, so that what follows a torn batch is found.
+- **Code runs from the cache's memory, never from the file.**
+- **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
+  the file alone costs only time.
 
 ## 8. Monitor, VM and QEMU (`mmu`, `gic`, `abi`)
 
