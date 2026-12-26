@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod random;
+pub mod table;
+
 /// The guest address of every case's window. No system a case runs on has anything of its own there.
 pub const WINDOW_AT: u64 = 0x100_0000_0000;
 
