@@ -6,7 +6,8 @@
 //! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables. `copies`: `memcpy` and its kin.
 //! - `shares`: who may take how much of the heap.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
-//! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it.
+//! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it. `codes`: which of
+//!   it a vCPU may run.
 //! - `host`: what the runtime asks of the machine around translated code. `system`: the part of it that an ARM kernel
 //!   sees of its CPU, by the crate `el1`: system registers, interrupts, timers.
 //! - `guest`: the ARM system's memory, as the monitor reaches it. `tables`: each vCPU's shadow page tables, by which
@@ -45,6 +46,8 @@ mod spaces;
 mod apic;
 #[cfg(target_os = "none")]
 mod code;
+#[cfg(target_os = "none")]
+mod codes;
 #[cfg(target_os = "none")]
 mod counts;
 #[cfg(target_os = "none")]
