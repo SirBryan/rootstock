@@ -478,7 +478,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    aligned.
    **16 bytes at once.** The guest is told LSE2 (ID_AA64MMFR2_EL1.AT = 1), as every Mac has it and Apple's Objective-C runtime counts on it for its method caches. An aligned 16-byte
    `vmovdqa` (or `vmovdqu` to an aligned address) is atomic on every Intel and AMD CPU with AVX, by both makers' manuals. So LDP, STP and Q loads and stores use one 16-byte access, but for a base of SP or
-   X29, which use two 8-byte moves: no other CPU reads a stack slot pair it was not given by an ordered store. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
+   X29, which use two 8-byte moves: no other CPU reads a stack slot pair it was not given by an ordered store. An LDP of two 8-byte registers also uses two where bit 3 of its address is
+   set, as ARM promises no more there, and the one access waits some 20 cycles if a half of it was just stored. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
    accesses inside 16 bytes atomic. Intel promises that within a cache line; AMD promises it within 8 bytes only, so a litmus test on each AMD generation says whether it holds.
 10. **An address space is its ASID, as in an ARM TLB.** Our x86 tables, lookup entries and private units are a cache keyed by it: any of them may be thrown away at any time, and all of an
     ASID's go when the guest drops it. Nothing else says that a space has changed hands.
