@@ -417,6 +417,9 @@ struct Machine<'a> {
     interrupt_at: u64,
     interrupts: u32,
     written: Option<u64>,
+    /// The vCPU's, and that of its page of code.
+    space: SpaceId,
+    page_space: SpaceId,
     /// A unit was dropped since the last entry, so no return address may be left.
     dropped: bool,
     /// The vCPU has let go of everything since then, so neither level's table and return stack are good.
@@ -546,7 +549,13 @@ impl Host for Machine<'_> {
             frame.mxcsr >> 13 & 3,
             u64::from(vcpu.cpu.fpcr >> 22 & 3) * 2
         );
+        let ctx = vcpu.private.ctx.with(ctx);
         let [mine, other] = &mut vcpu.private.ready;
+        let (mine, other) = if ctx.has(Ctx::EL1) {
+            (other, mine)
+        } else {
+            (mine, other)
+        };
         let returns = frame.gpr[usize::from(RETURNS)];
         assert_eq!(*mine, Ready { ctx, returns }, "the level entered");
         let let_go = core::mem::take(&mut self.let_go);
@@ -565,7 +574,7 @@ impl Host for Machine<'_> {
 
     fn space(&self, _: &Vcpu) -> SpaceId {
         self.lookups.set(self.lookups.get() + 1);
-        SpaceId(1)
+        self.space
     }
 
     fn code_page(&mut self, _: &Vcpu, va: u64) -> Result<CodePage, Fault> {
@@ -576,7 +585,7 @@ impl Host for Machine<'_> {
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: FRAME,
-            space: SpaceId(1),
+            space: self.page_space,
         })
     }
 
@@ -839,6 +848,8 @@ fn ready<T>(
         interrupt_at,
         interrupts: 0,
         written: None,
+        space: SpaceId(1),
+        page_space: SpaceId(1),
         dropped: false,
         let_go: true,
         both_ready: false,
@@ -898,6 +909,89 @@ fn no_table_is_walked_where_translated_code_would_not_ask_either() {
             assert_eq!(machine.copies, 0, "{limit} in a unit, no table");
             machine.cache.drop_frame(FRAME);
             assert!(run(machine, &last) > 0, "{limit} in a unit, dropped");
+        });
+    }
+}
+
+#[test]
+fn what_one_space_found_of_the_kernel_every_other_has() {
+    // The last part of the program, which drops nothing.
+    let from = PAGE + 9 * 4;
+    let [one, other, flat, global] = [SpaceId(1), SpaceId(2), SpaceId::FLAT, SpaceId::GLOBAL];
+    // The page's space, the first the vCPU is in, the next, and whether that takes a walk.
+    let cases = [
+        (Ctx::EL1, global, one, other, false),
+        (Ctx::EL1, global, one, flat, true),
+        (Ctx::EL1, one, one, other, true),
+        (Ctx::EL1, flat, flat, one, true),
+        (Ctx(0), global, one, other, true),
+        // With the MMU off a space's own table is the first to be asked.
+        (Ctx::EL1, flat, flat, flat, false),
+    ];
+    for limit in 1..=PROGRAM.len() {
+        let setup = Setup {
+            limit,
+            device: false,
+            ..DEVICE
+        };
+        for (at, (level, page_space, first, next, walks)) in cases.into_iter().enumerate() {
+            ready(setup, None, |machine, vcpu, runtime, translator| {
+                let start = *machine
+                    .expected
+                    .iter()
+                    .find(|&&(pc, _)| pc == from)
+                    .unwrap();
+                machine.page_space = page_space;
+                let mut run = |space| {
+                    *vcpu = Vcpu::RESET;
+                    vcpu.private.ctx = level;
+                    vcpu.cpu.pc = start.0;
+                    vcpu.cpu.x[..9].copy_from_slice(&start.1);
+                    machine.space = space;
+                    (machine.written, machine.walks) = (None, 0);
+                    let stopped = runtime.run(vcpu, machine, translator);
+                    assert_eq!(stopped, Stopped::Left);
+                    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                    machine.walks
+                };
+                assert!(run(first) > 0);
+                // Some are linked only now.
+                run(first);
+                assert_eq!(run(next) > 0, walks, "case {at}, {limit} in a unit");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_walk_finds_the_table_of_kernel_code_that_one_space_has() {
+    let from = PAGE + 9 * 4;
+    for limit in 1..=PROGRAM.len() {
+        let setup = Setup {
+            limit,
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            let start = *machine
+                .expected
+                .iter()
+                .find(|&&(pc, _)| pc == from)
+                .unwrap();
+            let mut walks = 0;
+            for _ in 0..3 {
+                *vcpu = Vcpu::RESET;
+                vcpu.private.ctx = Ctx::EL1;
+                vcpu.cpu.pc = start.0;
+                vcpu.cpu.x[..9].copy_from_slice(&start.1);
+                (machine.written, machine.walks) = (None, 0);
+                let stopped = runtime.run(vcpu, machine, translator);
+                assert_eq!(stopped, Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                walks = machine.walks;
+            }
+            // One in each of the two contexts that the program has.
+            assert_eq!(walks, 2, "{limit} in a unit");
         });
     }
 }

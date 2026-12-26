@@ -474,7 +474,7 @@ fn a_vcpu_finds_in_a_table_what_translated_code_would() {
             assert_eq!(b.cache.look_up(own, found.pc + near), None, "{near} on");
         }
         act(&b.cache);
-        // As every vCPU does after its `quiet`. A space that ends takes its tables along.
+        // As every vCPU does after its `quiet`.
         let own = b.cache.table(SpaceId(5), EL0).unwrap();
         let still = b.cache.look_up(own, found.pc);
         assert_eq!(still, stays.then_some(found.host), "{name}");
@@ -733,14 +733,52 @@ fn a_quiet_before_the_cut_does_not_count() {
 }
 
 #[test]
-fn a_space_that_ends_twice_waits_for_its_tables_twice() {
+fn a_new_space_gets_the_table_of_one_that_was_dropped_when_nobody_has_it() {
     let b = bench();
+    let global = b.place(key(1, B, SpaceId::GLOBAL.0), &piece(1, 0)).unwrap();
+    let table = |space| b.cache.table(SpaceId(space), EL0).unwrap();
     b.cache.quiet(0);
-    b.cache.table(SpaceId(5), EL0).unwrap();
-    let moment = b.cache.drop_space(SpaceId(5));
-    assert!(!b.cache.passed(moment));
-    assert_eq!(b.cache.drop_space(SpaceId(5)), moment);
-    assert!(b.cache.passed(b.cache.drop_space(SpaceId(6))));
+    let old = table(5);
+    let own = b.place(key(2, A, 5), &piece(0, 0)).unwrap();
+    assert!(b.cache.enter(old, own) && b.cache.enter(old, global));
+    b.cache.drop_space(SpaceId(5));
+    assert_eq!(b.cache.look_up(old, own.pc), None);
+    assert_eq!(b.cache.look_up(old, global.pc), Some(global.host));
+    assert_ne!(table(6).at, old.at, "a vCPU may have it");
+
+    b.cache.quiet(0);
+    assert_eq!(table(5).at, old.at, "the space goes on");
+    assert_ne!(table(7).at, old.at, "it is in use again");
+
+    b.cache.drop_space(SpaceId(5));
+    let own = b.place(key(2, A, 5), &piece(0, 0)).unwrap();
+    assert!(b.cache.enter(old, own));
+    b.cache.quiet(0);
+    assert_ne!(table(8).at, old.at, "it was written to");
+
+    b.cache.drop_space(SpaceId(5));
+    b.cache.quiet(0);
+    let new = table(9);
+    assert_eq!(new.at, old.at);
+    assert!(!b.cache.enter(old, global), "it is another space's");
+    for pc in [own.pc, global.pc] {
+        assert_eq!(b.cache.look_up(new, pc), None);
+    }
+}
+
+#[test]
+fn the_table_of_all_spaces_takes_only_units_of_all_spaces() {
+    let b = bench();
+    let own = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    let global = b.place(key(1, A, SpaceId::GLOBAL.0), &piece(0, 0)).unwrap();
+    let table = b.cache.table(SpaceId::GLOBAL, EL0).unwrap();
+    assert!(!b.cache.enter(table, own));
+    assert_eq!(b.cache.look_up(table, own.pc), None);
+    assert!(b.cache.enter(table, global));
+    b.cache.drop_space(SpaceId(5));
+    assert_eq!(b.cache.look_up(table, global.pc), Some(global.host));
+    b.cache.drop_mapping(Some(SpaceId(5)), A..=A);
+    assert_eq!(b.cache.look_up(table, global.pc), None);
 }
 
 #[test]

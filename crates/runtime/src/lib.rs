@@ -179,11 +179,9 @@ impl<'a> Runtime<'a> {
                 Err(stopped) => return Way::Stop(stopped),
             };
             // Asked for again, as making room for the code lets go of it.
-            if let Some(table) = self.table(space, ctx) {
-                match exit {
-                    Some(exit) => drop(self.cache.link(exit, found)),
-                    None => drop(self.cache.enter(table, found)),
-                }
+            if let Some(table) = self.table(space, ctx)
+                && let Some(table) = self.reach(space, table, exit, found)
+            {
                 break (found.host, table);
             }
             if tries == TRIES {
@@ -228,7 +226,28 @@ impl<'a> Runtime<'a> {
         true
     }
 
-    /// The current lookup table.
+    /// Has translated code get to `found` by itself next time. Returns the table it goes on with, which
+    /// is another one if the kernel's is not for this unit; `None`: there is no room for that.
+    fn reach(
+        &mut self,
+        space: SpaceId,
+        table: Table,
+        exit: Option<ExitId>,
+        found: Found,
+    ) -> Option<Table> {
+        if let Some(exit) = exit {
+            self.cache.link(exit, found);
+        } else if !self.cache.enter(table, found) && table.space() == SpaceId::GLOBAL {
+            let own = self.cache.table(space, table.ctx())?;
+            self.cache.enter(own, found);
+            self.tables[1] = Some((table.ctx(), own));
+            return Some(own);
+        }
+        Some(table)
+    }
+
+    /// The current lookup table. In EL1 that is the one all spaces share, until a unit is met that is not
+    /// for all.
     fn table(&mut self, space: SpaceId, ctx: Ctx) -> Option<Table> {
         let last = &mut self.tables[usize::from(ctx.has(Ctx::EL1))];
         if let Some((its_ctx, table)) = *last
@@ -236,7 +255,9 @@ impl<'a> Runtime<'a> {
         {
             return Some(table);
         }
-        let table = self.cache.table(space, ctx)?;
+        let shared = ctx.has(Ctx::EL1) && space != SpaceId::FLAT;
+        let of = if shared { SpaceId::GLOBAL } else { space };
+        let table = self.cache.table(of, ctx)?;
         *last = Some((ctx, table));
         Some(table)
     }

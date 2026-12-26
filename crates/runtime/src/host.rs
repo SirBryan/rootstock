@@ -232,7 +232,7 @@ pub trait Host: Memory {
     /// address no instruction has.
     fn empty_returns(&self, el1: bool) -> u64;
 
-    /// The address space the vCPU is in.
+    /// The address space the vCPU is in: [`SpaceId::FLAT`] while its MMU is off.
     fn space(&self, vcpu: &Vcpu) -> SpaceId;
 
     /// Walks to the page `va` is on, with execute permission for the current context.

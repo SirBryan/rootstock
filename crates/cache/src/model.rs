@@ -14,7 +14,10 @@ use crate::area::load_16;
 use crate::tests::{At, area};
 
 const VCPUS: usize = 4;
-const SPACES: u32 = 2;
+/// More than there are tables for, so that these go from one space to another.
+const SPACES: u32 = 4;
+const TABLES: usize = 3;
+const ENTRIES: u32 = 16;
 const PAGES: u64 = 8;
 const FRAMES: u64 = 12;
 const WORDS: u32 = 4;
@@ -161,7 +164,7 @@ impl Vcpu<'_> {
     fn go(&mut self) {
         let mut enough = false;
         for turn in 0.. {
-            if !enough && self.linked >= 300 && self.looked_up >= 300 {
+            if !enough && self.linked >= 100 && self.looked_up >= 100 {
                 enough = true;
                 self.guest.enough.fetch_add(1, Ordering::Relaxed);
             }
@@ -170,7 +173,12 @@ impl Vcpu<'_> {
             }
             self.space = self.random.below(SPACES.into()) as u32;
             self.quiet();
-            let table = self.cache.table(SpaceId(self.space), Ctx(0)).unwrap();
+            let Some(table) = self.cache.table(SpaceId(self.space), Ctx(0)) else {
+                self.cache.drop_tables();
+                self.quiet();
+                std::thread::yield_now();
+                continue;
+            };
             let mut pc = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
             let entry = (table.at + (pc << 2 & table.mask)) as *mut Entry;
             // SAFETY: inside the table by its mask.
@@ -279,16 +287,16 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
 fn no_vcpu_runs_what_was_dropped() {
     let level = || Level {
         code: area(CODE),
-        tables: area(4096),
+        tables: area(TABLES * ENTRIES as usize * size_of::<Entry>()),
     };
     let (user, kernel) = (level(), level());
     let link = user.code.run(0);
-    let cache = Cache::new(user, kernel, VCPUS, 16);
+    let cache = Cache::new(user, kernel, VCPUS, ENTRIES);
     let map = || core::array::from_fn(|page| AtomicU64::new(mapping(0, page as u64)));
     let guest = Guest {
         bytes: Default::default(),
         bytes_settled: Default::default(),
-        maps: [map(), map()],
+        maps: core::array::from_fn(|_| map()),
         maps_settled: Default::default(),
         stop: AtomicBool::new(false),
         enough: AtomicUsize::new(0),

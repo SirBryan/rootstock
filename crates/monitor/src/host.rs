@@ -38,11 +38,8 @@ struct Machine {
 
 static MACHINE: Once<Machine> = Once::new();
 
-/// Entries of a lookup table: 64 KiB for each address space and context.
+/// Entries of a lookup table: 64 KiB for each address space, and for EL1.
 const LOOKUP_ENTRIES: u32 = 4096;
-
-/// The space of code that runs with the ARM MMU off. It is no ASID, as those have 16 bits.
-const FLAT: SpaceId = SpaceId(1 << 16);
 
 /// The walk led to where there is no memory: ARM's code for an external abort.
 const NO_MEMORY: Fault = Fault(0b01_0000);
@@ -602,7 +599,7 @@ impl Host for Monitor {
         if self.regime.on {
             SpaceId(self.regime.asid.into())
         } else {
-            FLAT
+            SpaceId::FLAT
         }
     }
 

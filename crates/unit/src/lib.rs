@@ -44,7 +44,7 @@ impl Ctx {
     }
 }
 
-/// An address space: an ASID, or [`SpaceId::GLOBAL`] for what every one of them shares.
+/// An address space: an ASID, [`SpaceId::GLOBAL`] for what every one of them shares, or [`SpaceId::FLAT`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct SpaceId(pub u32);
@@ -52,6 +52,9 @@ pub struct SpaceId(pub u32);
 impl SpaceId {
     /// The kernel and Apple's shared region.
     pub const GLOBAL: SpaceId = SpaceId(u32::MAX);
+    /// While the MMU is off, and every address is the memory's. It shares nothing, and is no ASID, as
+    /// those have 16 bits.
+    pub const FLAT: SpaceId = SpaceId(1 << 16);
 }
 
 /// Which x86 flags of EFLAGS hold ARM flags; the rest are in the saved form.
