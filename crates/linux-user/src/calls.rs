@@ -59,6 +59,7 @@ mod number {
     pub(super) const DUP3: u32 = 24;
     pub(super) const FCNTL: u32 = 25;
     pub(super) const IOCTL: u32 = 29;
+    pub(super) const UNLINKAT: u32 = 35;
     pub(super) const FACCESSAT: u32 = 48;
     pub(super) const OPENAT: u32 = 56;
     pub(super) const CLOSE: u32 = 57;
@@ -165,6 +166,11 @@ impl Process {
             number::DUP => Ok(self.opened(os.duplicate(fd, 0)?, false)),
             number::DUP3 => self.dup3(os, fd, b as i32, c as u32),
             number::FCNTL => self.fcntl(memory, os, fd, b as u32, c),
+            number::UNLINKAT => {
+                let path = self.path(memory, os, fd, b)?;
+                os.status_at(&path, false)?;
+                Err(Errno::EROFS)
+            }
             number::FACCESSAT => self.faccessat(memory, os, fd, b, c as u32, 0),
             number::FACCESSAT2 => self.faccessat(memory, os, fd, b, c as u32, d as u32),
             number::GETDENTS64 => self.getdents64(memory, os, fd, b, c as u32),
@@ -383,7 +389,20 @@ impl Process {
         const NO_EFFECT: u32 = 0o400 | 0o400_000 | O_CLOEXEC;
         const DIRECTORY: u32 = 0o40_000;
         const NO_LINK: u32 = 0o100_000;
+        /// O_WRONLY, O_CREAT and O_TRUNC, as a compiler opens what it makes.
+        const TO_WRITE: u32 = 0o1 | 0o100 | 0o1_000;
         let path = self.path(memory, os, dir, path)?;
+        let stream = match &path[..] {
+            b"/dev/stdout" => Some(1),
+            b"/dev/stderr" => Some(2),
+            _ => None,
+        };
+        if let Some(stream) = stream
+            && flags & !(NO_EFFECT | TO_WRITE) == 0
+        {
+            let fd = os.duplicate(stream, 0)?;
+            return Ok(self.opened(fd, flags & O_CLOEXEC != 0));
+        }
         if flags & !(NO_EFFECT | DIRECTORY | NO_LINK) != 0 {
             let path = path.escape_ascii();
             unsupported(os, format_args!("opening {path} with flags {flags:#o}"))?;

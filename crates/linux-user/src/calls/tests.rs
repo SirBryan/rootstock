@@ -297,6 +297,21 @@ fn opening_for_writing_is_reported() {
 }
 
 #[test]
+fn the_streams_can_be_opened_for_writing_by_name_and_nothing_is_removed() {
+    let mut guest = Guest::new();
+    guest.os.files.insert(b"/file".to_vec(), Vec::new());
+    let here = AT_FDCWD as u64;
+    let stream = guest.put(0, b"/dev/stdout\0");
+    let file = guest.put(16, b"/file\0");
+    assert_eq!(guest.call(number::OPENAT, &[here, stream, 0o1101]), 3);
+    assert_eq!(
+        guest.call(number::UNLINKAT, &[here, file, 0]),
+        error(Errno::EROFS)
+    );
+    assert_eq!(guest.call(number::UNLINKAT, &[here, file + 1, 0]), ENOENT);
+}
+
+#[test]
 fn a_path_is_read_up_to_its_end() {
     let mut guest = Guest::new();
     // It ends with the last byte of the mapped page.

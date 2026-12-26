@@ -220,7 +220,10 @@ impl Os for Desk {
     }
 
     fn duplicate(&mut self, fd: i32, least: i32) -> Result<i32, Errno> {
-        let file = self.open.get(&fd).ok_or(Errno::EBADF)?.clone();
+        let file = match fd {
+            1 | 2 => (Vec::new(), 0),
+            _ => self.open.get(&fd).ok_or(Errno::EBADF)?.clone(),
+        };
         let new = (least.max(3)..).find(|fd| !self.open.contains_key(fd));
         self.open.insert(new.unwrap(), file);
         Ok(new.unwrap())
