@@ -2,6 +2,7 @@
 //! instruction at a time, which never does. Each is also interrupted after every host instruction.
 #![cfg(target_arch = "x86_64")]
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
@@ -24,6 +25,15 @@ const MARK: u32 = 0xdead;
 static MAPPED: AtomicU32 = AtomicU32::new(0);
 /// How many tables of switches were read.
 static SWITCHES: AtomicU32 = AtomicU32::new(0);
+/// How far the window, whose first bytes are the tables, is from the code, in bytes.
+const TABLES_AT: i64 = WINDOW_AT as i64 - CODE_AT as i64;
+
+thread_local! {
+    /// The tables of the program that runs.
+    static TABLES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The words that units were asked for at, but for one instruction at a time.
+    static ENTRIES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
 
 impl Translate for Either {
     fn translate(
@@ -44,18 +54,18 @@ impl Translate for Either {
             };
             translate(&request, &mut |_, _| false, out);
         } else {
-            // The tables are in the code. Some are read wrong.
+            // Some tables are read wrong.
             let mut peek = |offset: i64, into: &mut [u8]| {
-                for (at, byte) in (offset..).zip(into) {
-                    let word = words.get(at as usize / 4).copied().unwrap_or_default();
-                    *byte = word.to_le_bytes()[at as usize % 4];
-                    if word % 5 == 0 {
-                        *byte ^= 3;
+                TABLES.with_borrow(|tables| {
+                    for (at, byte) in (offset - TABLES_AT..).zip(into) {
+                        let entry = tables.get(at as usize).copied().unwrap_or_default();
+                        *byte = if entry % 5 == 3 { entry ^ 4 } else { entry };
                     }
-                }
+                });
                 SWITCHES.fetch_add(1, Ordering::Relaxed);
                 offset % 16 != 0
             };
+            ENTRIES.with_borrow_mut(|entries| entries.push(entry));
             self.translator.translate(words, entry, ctx, &mut peek, out);
             MAPPED.fetch_add(u32::from(out.maps.len() > 1), Ordering::Relaxed);
         }
@@ -93,7 +103,8 @@ impl Random {
     }
 }
 
-/// X20 and X21 count loops, and X22 holds the window's address. The others change at random.
+/// X20 and X21 count loops, X22 holds the window's address, and X28 counts the cases of switches that were
+/// gone to. The others change at random.
 const COUNTERS: [u32; 2] = [20, 21];
 const BASE: u32 = 22;
 
@@ -110,14 +121,15 @@ struct Program {
     words: Vec<u32>,
     /// Calls, whose target comes last.
     calls: Vec<usize>,
-    /// Tables of switches, which come behind the code: where their address is taken, and the entries.
-    tables: Vec<(usize, Vec<u32>)>,
+    /// The tables of switches, and where the cases are.
+    tables: Vec<u8>,
+    cases: Vec<u32>,
     random: Random,
 }
 
 impl Program {
     fn register(&mut self) -> u32 {
-        let any = self.random.below(27);
+        let any = self.random.below(25);
         if any >= COUNTERS[0] { any + 3 } else { any }
     }
 
@@ -182,7 +194,7 @@ impl Program {
             self.words.push(0x5400_0008); // b.hi, to itself, which it never does
         }
         let table = self.words.len();
-        self.words.push(24); // adr x24, table
+        self.words.push(0);
         // Bytes that count words, or words that count bytes.
         let form = self.random.below(3);
         self.words.extend(match form {
@@ -200,6 +212,8 @@ impl Program {
             // A table of bytes reaches 255 words.
             if self.words.len() - base < 250 {
                 *entry = (self.words.len() - base) as u8;
+                self.cases.push(self.words.len() as u32);
+                self.words.push(0x9100_079c); // add x28, x28, #1
                 self.block(depth + 1);
                 ends.push(self.words.len());
                 self.words.push(0);
@@ -208,12 +222,13 @@ impl Program {
         for end in ends {
             self.words[end] = 0x1400_0000 | (self.words.len() - end) as u32;
         }
-        let entries = if form == 2 {
-            entries.map(|words| u32::from(words) * 4).to_vec()
+        self.words[table] = adr(24, table, self.tables.len());
+        if form == 2 {
+            let entries = entries.map(|words| u32::from(words) * 4);
+            self.tables.extend(entries.map(u32::to_le_bytes).concat());
         } else {
-            vec![u32::from_le_bytes(entries)]
-        };
-        self.tables.push((table, entries));
+            self.tables.extend(entries);
+        }
     }
 
     /// A loop: its counter goes down to 0.
@@ -249,32 +264,34 @@ impl Program {
         };
     }
 
-    fn code(seed: u64) -> Vec<u32> {
+    fn random(seed: u64) -> Program {
         let mut this = Program {
             words: Vec::new(),
             calls: Vec::new(),
             tables: Vec::new(),
+            cases: Vec::new(),
             random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
         };
         this.block(0);
         let end = this.words.len();
         this.words.push(0);
-        for (at, entries) in core::mem::take(&mut this.tables) {
-            let words = (this.words.len() - at) as u32;
-            this.words[at] |= 0x1000_0000 | words << 5;
-            this.words.extend(entries);
-        }
         let function = this.words.len();
         for _ in 0..3 {
             this.plain();
         }
         this.words.push(0xd65f_03c0); // ret
         this.words[end] = 0x1400_0000 | (this.words.len() - end) as u32; // b to the end
-        for call in this.calls {
+        for call in core::mem::take(&mut this.calls) {
             this.words[call] = 0x9400_0000 | (function - call) as u32;
         }
-        this.words
+        this
     }
+}
+
+/// `adr`, at a word, of a place in the tables.
+fn adr(register: u32, at: usize, table: usize) -> u32 {
+    let bytes = TABLES_AT + table as i64 - at as i64 * 4;
+    0x1000_0000 | (bytes as u32 & 3) << 29 | (bytes as u32 >> 2 & 0x7_ffff) << 5 | register
 }
 
 fn start(seed: u64) -> (State, Box<[u8; WINDOW_BYTES]>) {
@@ -296,8 +313,10 @@ fn start(seed: u64) -> (State, Box<[u8; WINDOW_BYTES]>) {
 
 type Ended = (Outcome, State, Box<[u8; WINDOW_BYTES]>);
 
-fn run(tester: &mut Tester<Either>, words: &[u32], seed: u64) -> Ended {
+fn run(tester: &mut Tester<Either>, (words, tables): (&[u32], &[u8]), seed: u64) -> Ended {
     let (mut state, mut bytes) = start(seed);
+    bytes[..tables.len()].copy_from_slice(tables);
+    TABLES.set(tables.to_vec());
     let mut window = Window {
         at: WINDOW_AT,
         bytes: &mut bytes,
@@ -319,12 +338,18 @@ fn registers_kept_elsewhere_are_the_same_registers() {
     };
     let mut tester = Tester::new(either, plan).unwrap();
     let (mut faults, mut done, mut interruptions) = (0, 0, 0);
+    let (mut with_switches, mut in_unit, mut by_lookup) = (0, 0, 0);
     for seed in 1..400 {
-        let mut words = Program::code(seed);
+        let Program {
+            mut words,
+            tables,
+            cases,
+            ..
+        } = Program::random(seed);
         words.push(0xd503_201f); // nop
         let mut marked = words.clone();
         marked.extend([0, MARK]);
-        let expected = run(&mut tester, &marked, seed);
+        let expected = run(&mut tester, (&marked, &tables), seed);
         // Where the marked words end, there is one more that is undefined.
         let expected = (
             match expected.0 {
@@ -336,7 +361,15 @@ fn registers_kept_elsewhere_are_the_same_registers() {
         );
         faults += u32::from(expected.0 != Outcome::Done);
         done += u32::from(expected.0 == Outcome::Done);
-        let result = run(&mut tester, &words, seed);
+        ENTRIES.take();
+        let result = run(&mut tester, (&words, &tables), seed);
+        if !cases.is_empty() {
+            let gone_to = expected.1.x[28].wrapping_sub(start(seed).0.x[28]);
+            let asked_for = |at: &u32| ENTRIES.with_borrow(|entries| entries.contains(at));
+            with_switches += 1;
+            by_lookup += u32::from(gone_to > 0 && cases.iter().any(asked_for));
+            in_unit += u32::from(gone_to > 0 && !cases.iter().any(asked_for));
+        }
         assert!(
             result == expected,
             "seed {seed}: {:?}\n{:#x?}\nand not {:?}\n{:#x?}\n{words:#010x?}",
@@ -351,7 +384,7 @@ fn registers_kept_elsewhere_are_the_same_registers() {
         // Every host instruction of the first turns, and then some.
         for after in (1..).map(|n: u32| if n < 600 { n } else { 600 + (n - 600) * 37 }) {
             tester.interrupt_after(after);
-            let result = run(&mut tester, &words, seed);
+            let result = run(&mut tester, (&words, &tables), seed);
             if !tester.was_interrupted() || after > 5000 {
                 break;
             }
@@ -370,8 +403,74 @@ fn registers_kept_elsewhere_are_the_same_registers() {
     let switches = SWITCHES.load(Ordering::Relaxed);
     println!(
         "{faults} faults, {done} done, {interruptions} interruptions, {mapped} units with maps, \
-         {switches} tables"
+         {switches} tables, {with_switches} with switches: {in_unit} went to cases in the unit, \
+         {by_lookup} out of it"
     );
+    // Else this says nothing about switches. Some of those in the unit may be lookups that found a way in.
+    assert!(in_unit * 10 > with_switches && by_lookup * 10 > with_switches);
     assert!(switches > 200);
     assert!(faults > 20 && done > 200 && mapped > 200 && interruptions > 2000);
+}
+
+/// A loop with a map of its own around a switch, whose last case is `apart` words behind the others.
+fn switch_with_cases_apart(apart: usize) -> (Vec<u32>, Vec<u8>) {
+    const LOOP: usize = 1;
+    let mut words = vec![
+        0xd280_0114, // mov x20, #8
+        0x8b05_0084, // loop: add x4, x4, x5
+        0x8b06_00a5, // add x5, x5, x6
+        0x8b07_00c6, // add x6, x6, x7
+        0x8b04_00e7, // add x7, x7, x4
+        0x9240_0697, // and x23, x20, #3
+    ];
+    let away = |at: usize, to: usize| (to as i32 - at as i32) as u32;
+    words.push(adr(24, 6, 4)); // adr x24, table
+    words.push(0xb8b7_7b18); // ldrsw x24, [x24, x23, lsl #2]
+    words.push(0x1000_0079); // adr x25, the first case
+    words.push(0x8b18_0339); // add x25, x25, x24
+    words.push(0xd61f_0320); // br x25
+    let b = |at, to| 0x1400_0000 | away(at, to) & 0x3ff_ffff;
+    let end = 17;
+    for case in 0..3 {
+        // add x4, x4, #case + 1; b end
+        words.push(0x9100_0484 + (case << 10));
+        words.push(b(words.len(), end));
+    }
+    words.push(0xd100_0694); // end: sub x20, x20, #1
+    words.push(0xb500_0014 | (away(end + 1, LOOP) & 0x7_ffff) << 5); // cbnz x20, loop
+    let last = 25 + apart;
+    words.push(b(words.len(), last + 2)); // b, to the end of all
+    words.resize(last - 1, 0xd503_201f);
+    words.push(0x1400_0000); // b, to itself: what a case begins behind
+    words.push(0x9100_1084); // add x4, x4, #4
+    words.push(b(last + 1, end));
+    // The first entry is nobody's.
+    let table = [1, 0, 8, 16, (last as u32 - 11) * 4];
+    (words, table.map(u32::to_le_bytes).concat())
+}
+
+#[test]
+fn a_switch_keeps_its_registers_however_far_apart_its_cases_are() {
+    let plan = Plan::new(Features::default());
+    let either = Either {
+        translator: Translator::new(plan.clone()),
+        plan: plan.clone(),
+    };
+    let mut tester = Tester::new(either, plan).unwrap();
+    // The longest table, and one entry more or less.
+    for apart in [0, 200, 1009, 1010, 1011, 2000, 4000] {
+        let (mut words, table) = switch_with_cases_apart(apart);
+        let mut marked = words.clone();
+        marked.extend([0, MARK]);
+        words.push(0xd503_201f); // nop
+        let expected = run(&mut tester, (&marked, &table), 1);
+        let result = run(&mut tester, (&words, &table), 1);
+        assert_eq!(expected.0, Outcome::Undefined, "{apart}");
+        assert_eq!(result.0, Outcome::Done, "{apart}");
+        assert_eq!(
+            (&result.1.x, result.1.sp),
+            (&expected.1.x, expected.1.sp),
+            "{apart}"
+        );
+    }
 }
