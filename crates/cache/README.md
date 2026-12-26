@@ -9,7 +9,8 @@ What makes that hard is that ARM code changes while other vCPUs run it. The cach
 - Each drop gets a `Moment`. A vCPU calls `quiet` whenever it is outside translated code, and a unit's memory is used
   again only after every vCPU has been quiet since. `passed` tells whether that is so, which is what a `dsb` waits for.
 - A unit made from bytes that were read before a drop is refused, and its maker starts again.
-- When there is no room, the pages that came first are dropped, an eighth of the memory at a time. How long a page has
+- An eighth of the memory is kept free: whoever places a unit when there is less drops a few of those that came first,
+  so that no vCPU has to do it for thousands at once. How long a page has
   been there is known without a word from translated code. How often it runs is not, so no unit counts that.
 
 The [crate's documentation](src/lib.rs) has the calls in the order a vCPU makes them, and rules 3 to 6 of

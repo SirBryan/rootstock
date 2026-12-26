@@ -304,7 +304,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **`code_page` is asked only for code that translated code would not find either.** After a stub, a fault or an interrupt the runtime calls `quiet` if anything was dropped, then looks in the vCPU's
   current lookup table, and enters what is there. So a host that changes what an address means, or may be run, drops it (`Cache::drop_mapping`) or gives another `space`; the walk of the next
   `code_page` alone does not make it so.
-- **Nobody waits for a vCPU that was not asked.** When the cache is full, the pages that came first are dropped (`Cache::make_room`), and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
+- **Nobody waits for a vCPU that was not asked.** `Cache::place` keeps an eighth of the cache free, by dropping some of the units that came first, a few at a time. If vCPUs still use too many of those, more are dropped (`Cache::make_room`), and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
   one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits, in the runtime or in a host's `dsb`, calls its own `quiet` again and again
   meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
@@ -447,7 +447,7 @@ multiple of 4096:
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
 - **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
   not kept, nor is anything while `Sink::room` says that memory is short. The runtime asks before it makes a unit (`Kept::has_room`), as no request for one can be refused: `xlate::MOST_BYTES` are what it takes at
-  most. If memory is short, the units at hand go, and then an eighth of what the cache notes (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
+  most. If memory is short, the units at hand go, and then a 128th of what the cache notes (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
 - **A unit may be in the file more than once.** Which ones a run has added is forgotten for the pages asked for longest ago, once that is too much. One of them that is made again is added again: so the file grows by
   no more than what is made again, and it has its limit. A start takes one of those that are the same.
 - **A file whose index does not fit in memory serves as far as that goes, and gets nothing more**, or the rest would be added at every start.

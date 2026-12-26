@@ -229,7 +229,9 @@ struct Inner {
     by_age: [[BTreeMap<u64, Key>; 2]; 2],
     /// How often a page has.
     ages: u64,
-    /// The digests of pages that `make_room` or `met_tag` dropped, until their frames change.
+    /// Whether [`Cache::make_some_room`] is at work: for notes and for code, of EL0 and of EL1.
+    makes_room: [[bool; 2]; 2],
+    /// The digests of pages that went to make room or for `met_tag`, until their frames change.
     made_room: BTreeMap<Key, PageDigest>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: BTreeMap<u64, Vec<u16>>,
@@ -265,6 +267,16 @@ struct Changed {
     since: Moment,
     /// The drop has been through all of its pages, so the next one need not.
     all_asleep: bool,
+}
+
+/// Which units of a page go.
+#[derive(Clone, Copy)]
+enum Which {
+    All,
+    /// So many.
+    Some(usize),
+    /// That of a slot.
+    One(u32),
 }
 
 /// Why units go.
@@ -460,6 +472,9 @@ const PAGE_NOTES: usize = 512;
 /// is not to be often.
 const ROOM: u32 = 8;
 
+/// How many units go at one taking of the lock to make room for others: a tenth of a millisecond's work.
+const SOME: usize = 16;
+
 /// How many digests of dropped pages are kept at most, in some 3 MiB, and how many frames' words that met tags.
 /// Past that all are forgotten. Neither takes more than a 16th of the bytes for notes.
 const REMEMBERED: usize = 1 << 16;
@@ -513,6 +528,7 @@ impl Cache {
                 units: 0,
                 notes: 0,
                 unfreed_notes: 0,
+                makes_room: [[false; 2]; 2],
                 most_notes: usize::MAX,
                 recent: Recent::new(),
             }),
@@ -578,7 +594,7 @@ impl Cache {
                     continue;
                 }
                 inner.tagged.remove(&frame);
-                self.cut(&mut inner, key, Some(slot), Why::Changed);
+                self.cut(&mut inner, key, Which::One(slot), Why::Changed);
             }
         }
     }
@@ -613,6 +629,7 @@ impl Cache {
         }
         self.reclaim(&mut inner);
         let level = level(key.ctx);
+        self.make_some_room(&mut inner, level);
         let at = loop {
             let extents = &mut inner.code[level].extents;
             let at = extents.take(ready.len);
@@ -691,7 +708,12 @@ impl Cache {
         if inner.live(origin.unit).is_some() {
             // The page may go with it, and the file that has such a unit is told of it by the digest.
             inner.remember(&origin.key);
-            self.cut(&mut inner, origin.key, Some(origin.unit.slot), Why::Tagged);
+            self.cut(
+                &mut inner,
+                origin.key,
+                Which::One(origin.unit.slot),
+                Why::Tagged,
+            );
         }
         true
     }
@@ -796,7 +818,7 @@ impl Cache {
                     (!read || !unit.source.is_of(&page)).then_some(unit.key)
                 });
                 if let Some(key) = changed {
-                    self.cut(&mut inner, key, Some(slot), Why::Changed);
+                    self.cut(&mut inner, key, Which::One(slot), Why::Changed);
                 }
             }
             if to == inner.slots.len() {
@@ -833,13 +855,42 @@ impl Cache {
         })
     }
 
+    /// Drops a few of the units that came first, if there is not much room left. So whoever places units makes the
+    /// room for them as it goes, and nobody has to do it for thousands at once.
+    fn make_some_room(&self, inner: &mut Inner, level: usize) {
+        for (what, levels) in [(Why::Notes, 0..2), (Why::Code, level..level + 1)] {
+            let most = match what {
+                Why::Code => inner.code[level].area.len() as usize,
+                _ => inner.most_notes,
+            };
+            // What is to be left free at least, and what there is once this has begun: a unit for a unit would have
+            // every vCPU empty its return stack for each.
+            let least = most / ROOM as usize;
+            let mut gone = 0;
+            while gone < SOME {
+                let stays = inner.stays(what, level);
+                let makes = &mut inner.makes_room[what as usize][level];
+                *makes = stays > most - least - if *makes { most / 128 } else { 0 };
+                if !*makes {
+                    break;
+                }
+                let Some(key) = inner.oldest(levels.clone()) else {
+                    break;
+                };
+                inner.remember(&key);
+                gone += self.cut(inner, key, Which::Some(SOME - gone), what);
+            }
+        }
+    }
+
     /// Drops the pages that came first, so that there is room for units of `ctx` once every vCPU has been
     /// quiet since the moment returned. What still waits for that counts as room.
     pub fn make_room(&self, ctx: Ctx) -> Moment {
         let inner = self.inner.lock();
         // Which of the two ran out. Notes are those of both levels.
         if inner.noted() - inner.waiting() > inner.most_notes - inner.much() {
-            return self.drop_noted(inner);
+            let enough = inner.much();
+            return self.drop_noted(inner, enough);
         }
         let level = level(ctx);
         let enough = (inner.code[level].area.len() / ROOM).max(1);
@@ -847,14 +898,15 @@ impl Cache {
         self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
     }
 
-    /// The same for the host: gives back an eighth of the bytes that notes may take, though there may be room for
-    /// more of them.
+    /// The same for the host: gives back a 128th of the bytes that notes may take, though there may be room for
+    /// more of them. It is more than a unit takes.
     pub fn give_back(&self) -> Moment {
-        self.drop_noted(self.inner.lock())
+        let inner = self.inner.lock();
+        let enough = (inner.much() / 16).max(1);
+        self.drop_noted(inner, enough)
     }
 
-    fn drop_noted(&self, inner: Guard<'_, Inner>) -> Moment {
-        let enough = inner.much();
+    fn drop_noted(&self, inner: Guard<'_, Inner>, enough: usize) -> Moment {
         self.drop_oldest(inner, 0..2, Why::Notes, |inner| inner.waiting() < enough)
     }
 
@@ -870,7 +922,7 @@ impl Cache {
             && let Some(key) = inner.oldest(levels.clone())
         {
             inner.remember(&key);
-            self.cut(&mut inner, key, None, why);
+            self.cut(&mut inner, key, Which::All, why);
             inner = inner.give_way();
         }
         let last = inner.retired.back();
@@ -979,21 +1031,22 @@ impl Cache {
                 let slept = Retired::Units(key, NONE);
                 inner.retired.push_back((moment, slept));
             } else {
-                self.cut(&mut inner, key, None, Why::Dropped);
+                self.cut(&mut inner, key, Which::All, Why::Dropped);
             }
             inner = inner.give_way();
         }
     }
 
     /// Cuts off the units of a key, or one of them.
-    fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>, why: Why) {
-        let (first, units) = inner.cut(&key, only);
+    fn cut(&self, inner: &mut Inner, key: Key, which: Which, why: Why) -> usize {
+        let (first, units) = inner.cut(&key, which);
         inner.gone[why as usize] += units as u64;
         // When every cut is written.
         let moment = self.moments.next();
         inner
             .retired
             .push_back((moment, Retired::Units(key, first)));
+        units
     }
 
     /// Frees the memory of the units dropped first, one page's, if every vCPU has been quiet since.
@@ -1416,6 +1469,14 @@ impl Inner {
         self.unfreed_notes + self.retired.bytes()
     }
 
+    /// The bytes of notes, or of a level's code, that no drop has let go of.
+    fn stays(&self, what: Why, level: usize) -> usize {
+        match what {
+            Why::Code => self.code[level].taken() as usize - self.unfreed[level] as usize,
+            _ => self.noted() - self.waiting(),
+        }
+    }
+
     /// How many bytes of notes are made free at once.
     fn much(&self) -> usize {
         (self.most_notes / ROOM as usize).max(1)
@@ -1502,18 +1563,26 @@ impl Inner {
     /// Makes the units of a key, or one of them, impossible to reach: the links to them, then their
     /// table entries, then themselves. Their memory stays as it is. Returns the slot of the first, or
     /// [`NONE`], and how many there are.
-    fn cut(&mut self, key: &Key, only: Option<u32>) -> (u32, usize) {
+    fn cut(&mut self, key: &Key, which: Which) -> (u32, usize) {
         let level = level(key.ctx);
         let Some(page) = self.pages.get_mut(key) else {
             return (NONE, 0);
         };
-        let cut: Vec<Start> = match only {
-            None => core::mem::take(&mut page.starts),
-            Some(slot) => page
-                .starts
-                .extract_if(.., |start| start.slot == slot)
-                .collect(),
+        let gone = match which {
+            Which::All => 0..=NONE,
+            Which::One(slot) => slot..=slot,
+            // A unit has one start or more.
+            Which::Some(most) if page.starts.len() <= most => 0..=NONE,
+            Which::Some(most) => {
+                0..=slots_of(&page.starts)
+                    .get(most)
+                    .map_or(NONE, |next| next - 1)
+            }
         };
+        let cut = page
+            .starts
+            .extract_if(.., |start| gone.contains(&start.slot));
+        let cut: Vec<Start> = cut.collect();
         if page.starts.is_empty() {
             self.by_age[usize::from(page.asleep)][level].remove(&page.age);
             self.notes -= PAGE_NOTES;
