@@ -202,15 +202,16 @@ something, with `pc` at the instruction in question.
 pub enum Next { Resume, Goto(u64), Leave }   // Resume: after the instruction, or for a fault the same again; Goto: at this ARM address, in the new context
 /// The CPU's registers, raw, as a host's assembly saves and loads them. What they mean is the runtime's to say.
 #[repr(C, align(64))] pub struct Frame { pub v: [[u64; 2]; 32], pub gpr: [u64; 16], pub rip: u64, pub eflags: u64, pub mxcsr: u64 }
-pub enum Left { Stub(Stub), Fault { va: u64, write: bool }, Interrupted }              // why translated code stopped
+pub enum Left { Stub(Stub), Fault(Option<Access>), Interrupted }                       // why translated code stopped; None: the CPU told no address
+pub struct Access { pub va: u64, pub write: bool }                                      // the first address that failed
 pub trait Host {
-    fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;                    // loads the frame, runs, saves it again
+    unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;             // loads the frame, runs, saves it again
     fn empty_returns(&self, el1: bool) -> u64;                                          // rsp at the sentinel pair of that level's stack
     fn space(&self, vcpu: &Vcpu) -> SpaceId;
     /// Walks with execute permission for the current context, then copies the page's words with volatile reads: other vCPUs may be writing it,
     /// and all that is made of it, or compared with it, comes from the one copy.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u32; 4096]) -> Result<CodePage, Fault>;
-    fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc
+    fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc, unaligned access
     fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Next;
     fn sys_read(&mut self, vcpu: &mut Vcpu, r: SysReg) -> Option<u64>;                  // None: undefined
     fn sys_write(&mut self, vcpu: &mut Vcpu, r: SysReg, v: u64) -> Option<Next>;
@@ -224,12 +225,19 @@ pub trait Host {
 pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words copied: 4096, or 1024 for a 4 KiB page
 ```
 
-- **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `sys_read`, `sys_write`, `read` and `write`. So a `dsb` may call
+- **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read` and `write`, which
+  can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume`. So a `dsb` may call
   `Cache::quiet` for its own vCPU, then wait for the others.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call; `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
+- **The host sets `rbp`** in `enter`, as the vCPU has one address for each ring (rule 11). The runtime leaves it alone.
 - An interrupt inside an instruction that must not be started again (rule 2) is taken after it: the runtime sets the trap flag in `Frame.eflags` and enters again.
+- **The trap flag is good for one entry**, and clear in every frame that comes back. The entry ends as `Interrupted` after one host instruction, or as `Fault` or `Stub` if that instruction
+  faults or goes to a stub. The stub's own code is never stepped: a host whose trap arrives there clears the flag and lets it finish.
+- **A fault without an address.** x86 tells none (#GP) for an address that is not canonical, and for one that is not aligned for `cmpxchg16b` or `vmovdqa`. ARM needs it for FAR_EL1, so the
+  runtime asks the translator what the ARM word accesses with the registers from before it (`Translate::reach`). If part of that is not canonical, it is a `data_fault` at the first such address;
+  if not, it is `Exception::Unaligned`. So a unit uses an instruction that needs alignment only where ARM does too, or behind a test.
 - The first form leaves translated code for each stub, saving every register. Shorter ways for the frequent ones come once they are measured.
 
 ## 7. Code cache (`cache`)

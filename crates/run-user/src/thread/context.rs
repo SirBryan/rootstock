@@ -1,7 +1,7 @@
 //! The registers of the code a signal interrupted, as each system hands them to the handler.
 
 use libc::{c_void, ucontext_t};
-use runtime::Frame;
+use runtime::{Access, Frame};
 
 use super::way::way_back;
 
@@ -23,10 +23,13 @@ impl Context<'_> {
         Context(unsafe { &mut *context.cast() })
     }
 
-    /// The address of a fault, and whether it was a write. `None` if the CPU tells no address.
-    pub(crate) fn fault(&self) -> Option<(u64, bool)> {
+    /// What a fault was for. `None` if the CPU tells no address.
+    pub(crate) fn fault(&self) -> Option<Access> {
         let (number, error, va) = self.exception();
-        (number == PAGE_FAULT).then_some((va, error & WRITE != 0))
+        (number == PAGE_FAULT).then_some(Access {
+            va,
+            write: error & WRITE != 0,
+        })
     }
 
     /// Goes to the end of the way out when the handler returns. `rbp` is the vCPU's already.

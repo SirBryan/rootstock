@@ -3,8 +3,8 @@
 use a64_tests::{Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use cache::Cache;
 use runtime::{
-    CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped, SysReg,
-    Translate,
+    Access, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
+    SysReg, Translate,
 };
 use state::{Features, Flags, Plan, Vcpu, to_arm};
 use unit::{FlagsAt, SpaceId};
@@ -122,6 +122,11 @@ fn store(vcpu: &Vcpu, state: &mut State) {
 const fn syndrome(class: u32, immediate: u16) -> Outcome {
     Outcome::Exception(class << 26 | 1 << 25 | immediate as u32)
 }
+/// ESR for an access that ARM wants aligned, from the level it faulted at: its class, and in WnR and
+/// DFSC what it was. What else ESR says of an access is left 0, as for every other host.
+const fn unaligned(access: Access) -> u32 {
+    0x24 << 26 | 1 << 25 | (access.write as u32) << 6 | 0x21
+}
 const SVC: u32 = 0x15;
 const BRK: u32 = 0x3c;
 
@@ -139,9 +144,8 @@ impl Case<'_> {
 }
 
 impl Host for Case<'_> {
-    fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
-        // SAFETY: the runtime made the frame for a unit in the cache. That the unit does what it should
-        // is the translator's word; what it should not reach is not mapped near the window.
+    unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
         unsafe { self.thread.enter(vcpu, frame) }
     }
 
@@ -184,6 +188,7 @@ impl Host for Case<'_> {
             _ if !self.has(vcpu.cpu.pc) => Outcome::Done,
             Exception::Svc(immediate) => syndrome(SVC, immediate),
             Exception::Brk(immediate) => syndrome(BRK, immediate),
+            Exception::Unaligned(access) => Outcome::Exception(unaligned(access)),
             // The last two can't be: `has` answered for them.
             Exception::Undefined(_)
             | Exception::Hvc(_)
@@ -241,6 +246,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use a64_tests::CODE_AT;
+    use runtime::Reach;
     use state::Cpu;
     use unit::{Ctx, EntryPoint, Exit, Home, JMP, MapId, Reloc, Row, Stub, Unit};
 
@@ -394,6 +400,15 @@ mod tests {
             vcpu.cpu.x[(word & 31) as usize] = u16::from_le_bytes(value).into();
             Ok(())
         }
+
+        fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+            let load = word >> 22 == 0x3e5;
+            (load || word >> 22 == 0x3e4).then_some(Reach {
+                va: vcpu.cpu.x[(word >> 5 & 31) as usize],
+                bytes: 8,
+                write: !load,
+            })
+        }
     }
 
     struct Bench {
@@ -478,7 +493,14 @@ mod tests {
     fn an_access_outside_the_window_leaves_the_state_from_before_it() {
         let end = WINDOW_AT + WINDOW_BYTES as u64;
         let mut bench = Bench::new();
-        for (at, va) in [(end - 1, end), (end, end), (WINDOW_AT - 1, WINDOW_AT - 1)] {
+        // The last two are addresses for which x86 tells none.
+        for (at, va) in [
+            (end - 1, end),
+            (end, end),
+            (WINDOW_AT - 1, WINDOW_AT - 1),
+            (1 << 63 | 5, 1 << 63 | 5),
+            ((1 << 47) - 7, (1 << 47) - 7),
+        ] {
             for (word, write) in [(ldr(0, 1), false), (str(0, 1), true), (ldrh(0, 1), false)] {
                 (bench.state.x[1], bench.state.pc) = (at, CODE_AT);
                 let mut expected = bench.state;

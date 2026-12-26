@@ -15,7 +15,8 @@ use state::{Plan, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
 
 pub use host::{
-    CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, SysReg, Translate,
+    Access, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Reach, SysReg,
+    Translate,
 };
 
 /// Why a vCPU does not go on.
@@ -257,8 +258,9 @@ impl<'a> Runtime<'a> {
             if self.interrupted {
                 self.frame.eflags |= Frame::TRAP;
             }
-            let left = host.enter(vcpu, &mut self.frame);
-            self.frame.eflags &= !Frame::TRAP;
+            // SAFETY: `go` made the frame for an entry of a unit just found, and set the table and `rsp`.
+            // After that only what a stub or a fault was to change did, and this vCPU has not been quiet.
+            let left = unsafe { host.enter(vcpu, &mut self.frame) };
             let rip = self.frame.rip;
             let way = match left {
                 Left::Stub(Stub::Lookup) => {
@@ -281,12 +283,19 @@ impl<'a> Runtime<'a> {
                     self.take(vcpu, &origin);
                     self.stub(vcpu, host, translator, stub, &origin)
                 }
-                Left::Fault { va, write } => {
+                Left::Fault(access) => {
                     let Some(origin) = self.cache.origin(rip) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
-                    onwards(host.data_fault(vcpu, va, write))
+                    if let Some(Access { va, write }) = access {
+                        onwards(host.data_fault(vcpu, va, write))
+                    } else {
+                        let Some(reach) = translator.reach(vcpu, origin.instruction) else {
+                            return Way::Stop(Stopped::Lost(rip));
+                        };
+                        without_address(vcpu, host, reach)
+                    }
                 }
                 Left::Interrupted => match self.cache.origin(rip) {
                     // Rule 2: nothing of the instruction has been done that cannot be done again.
@@ -410,6 +419,29 @@ fn after(next: Next, resume: u64) -> Way {
 /// The same for what lets the unit go on: `None`.
 fn onwards(next: Next) -> Option<Way> {
     (next != Next::Resume).then(|| after(next, 0))
+}
+
+/// What a fault was for that the CPU told no address of. `None`: try the instruction again.
+fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, reach: Reach) -> Option<Way> {
+    let Reach { va, write, .. } = reach;
+    if let Some(end) = not_canonical(reach) {
+        // x86 looks at all addresses of an access before the tables. ARM goes by the first that fails,
+        // and that may be one before the end of the low half.
+        let before = end != va && host.read(vcpu, va, &mut [0]).is_err();
+        onwards(host.data_fault(vcpu, if before { va } else { end }, write))
+    } else {
+        onwards(host.exception(vcpu, Exception::Unaligned(Access { va, write })))
+    }
+}
+
+/// The first of the addresses that x86 has no page for whatever the tables say: bits 63 to 47 differ.
+fn not_canonical(reach: Reach) -> Option<u64> {
+    const LOW_END: u64 = 1 << 47;
+    const HIGH_START: u64 = !(LOW_END - 1);
+    if (LOW_END..HIGH_START).contains(&reach.va) {
+        return Some(reach.va);
+    }
+    (reach.va < LOW_END && LOW_END - reach.va < reach.bytes).then_some(LOW_END)
 }
 
 fn clear(unit: &mut Unit) {

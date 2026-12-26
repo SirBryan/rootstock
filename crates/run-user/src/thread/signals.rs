@@ -189,10 +189,10 @@ unsafe extern "C" fn handle(signal: c_int, _: *mut siginfo_t, context: *mut c_vo
         // The one instruction went to a stub, or was the way back itself: that is why it leaves.
         SIGTRAP if inside.trap => cpu.clear_trap(),
         SIGSEGV | SIGBUS if in_unit => {
-            let (va, write) = cpu.fault().unwrap_or((u64::MAX, false));
-            match inside.emptied(va, cpu.rsp()) {
+            let access = cpu.fault();
+            match access.and_then(|access| inside.emptied(access.va, cpu.rsp())) {
                 Some(rsp) => cpu.set_rsp(rsp),
-                None => inside.leave(&mut cpu, Left::Fault { va, write }),
+                None => inside.leave(&mut cpu, Left::Fault(access)),
             }
         }
         _ => as_before(signal),

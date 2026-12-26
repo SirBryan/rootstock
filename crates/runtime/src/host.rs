@@ -20,7 +20,9 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// EFLAGS' trap flag: an interruption after one instruction.
+    /// EFLAGS' trap flag. It is good for one entry, which ends after one instruction as
+    /// [`Left::Interrupted`], and is clear in every frame that comes back. If that instruction faults or
+    /// goes to a stub, the entry ends as that instead: the stub's own code does not count as steps.
     pub const TRAP: u64 = 1 << 8;
 
     /// Everything zero but what the CPU wants set.
@@ -40,11 +42,32 @@ pub enum Left {
     /// It called a stub: [`Frame::rip`] is the address after the call, which is off the stack
     /// again. It jumps to [`Stub::Lookup`] and [`Stub::Link`]; then `rip` means nothing.
     Stub(Stub),
-    /// The instruction at [`Frame::rip`] may not access memory at `va`, and did nothing.
-    Fault { va: u64, write: bool },
+    /// The CPU refused the memory access of the instruction at [`Frame::rip`], which did nothing.
+    ///
+    /// `None` if the CPU told no address, as x86 does (#GP) for two reasons: the address is not
+    /// canonical, or it is not aligned for an instruction that needs that.
+    Fault(Option<Access>),
     /// An interrupt, a request of another vCPU, or [`Frame::TRAP`]: the instruction at
-    /// [`Frame::rip`] is the next one.
+    /// [`Frame::rip`] is the next one. A request may come before anything ran, with the trap flag too.
     Interrupted,
+}
+
+/// An access that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// The first address that failed.
+    pub va: u64,
+    /// An atomic counts as a write.
+    pub write: bool,
+}
+
+/// The memory that one instruction accesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach {
+    /// The first address.
+    pub va: u64,
+    pub bytes: u64,
+    pub write: bool,
 }
 
 /// How a vCPU goes on.
@@ -72,6 +95,8 @@ pub enum Exception {
     Fetch(Fault),
     /// [`Cpu::pc`] is not a multiple of 4.
     Misaligned,
+    /// The access is not aligned, and the instruction needs it to be. It did nothing.
+    Unaligned(Access),
 }
 
 /// A page-table walk that ended without a page, or without the right. The host knows what it means.
@@ -101,8 +126,22 @@ pub const PAGE_WORDS: usize = 4096;
 /// is the address of the instruction in question.
 pub trait Host {
     /// Loads the CPU from `frame` and goes to `frame.rip`. Returns once translated code has left, with
-    /// the CPU's registers in `frame`. `rbp` is already the vCPU's address plus [`state::BIAS`].
-    fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;
+    /// the CPU's registers in `frame`.
+    ///
+    /// The host sets `rbp` itself, to the vCPU's address plus [`state::BIAS`]: which address that is
+    /// depends on the exception level. What the frame says about it means nothing.
+    ///
+    /// # Safety
+    ///
+    /// - `frame.rip` is in a unit the [`cache::Cache`] placed, whose memory it has not used again, and
+    ///   that is of the level the vCPU is at.
+    /// - The other registers are what the unit expects there: at an entry, the vCPU's in the plan;
+    ///   elsewhere, what the last `enter` left, but for what the instruction that left was to change.
+    /// - `rsp` is [`Host::empty_returns`] of that level, or what the last `enter` at that level left if
+    ///   the vCPU has not called [`cache::Cache::quiet`] since.
+    /// - `lookup` and `lookup_mask` of that level are a table of the same cache, for the vCPU's space and
+    ///   context.
+    unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;
 
     /// What `rsp` is when the return stack of EL0, or of EL1, is empty: it points at a pair whose ARM
     /// address no instruction has.
@@ -120,10 +159,13 @@ pub trait Host {
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<CodePage, Fault>;
 
-    /// [`Next::Resume`] goes on after the instruction; after [`Exception::Fetch`] it tries again.
+    /// [`Next::Resume`] goes on after the instruction; after [`Exception::Fetch`] and
+    /// [`Exception::Unaligned`] it tries again.
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next;
 
-    /// A load or store that the CPU refused. [`Next::Resume`] once it would work.
+    /// A load or store that the CPU refused; `va` is the first address that failed, and may be one that
+    /// is not canonical. [`Next::Resume`] once it would work. The vCPU then goes on in its unit, so not
+    /// after a [`cache::Cache::quiet`].
     fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Next;
 
     /// `None`: undefined here.
@@ -173,4 +215,9 @@ pub trait Translate {
         word: u32,
         host: &mut dyn Host,
     ) -> Result<(), (u64, bool)>;
+
+    /// What the instruction `word` accesses with the registers in `vcpu`, for a fault whose address the
+    /// CPU did not tell ([`Left::Fault`]). A tag is part of the address only where the context has tags
+    /// checked. `None`: the instruction accesses nothing, so its unit is wrong.
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach>;
 }

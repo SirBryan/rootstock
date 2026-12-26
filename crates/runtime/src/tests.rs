@@ -284,6 +284,14 @@ impl Translate for Translator {
         vcpu.cpu.x[(word & 31) as usize] = u64::from_le_bytes(value);
         Ok(())
     }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        (word >> 24 == LOAD).then_some(Reach {
+            va: vcpu.cpu.x[0],
+            bytes: 8,
+            write: false,
+        })
+    }
 }
 
 struct Machine<'a> {
@@ -312,15 +320,9 @@ impl Machine<'_> {
             "{now:x?} is no state of the program"
         );
     }
-}
 
-fn bytes<const N: usize>(at: u64) -> [u8; N] {
-    // SAFETY: the tests run one thread, and only code the cache placed.
-    unsafe { (at as *const [u8; N]).read() }
-}
-
-impl Host for Machine<'_> {
-    fn enter(&mut self, _: &mut Vcpu, frame: &mut Frame) -> Left {
+    /// Runs host code until it leaves.
+    fn execute(&mut self, frame: &mut Frame) -> Left {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
         if core::mem::take(&mut self.dropped) {
             assert_eq!(*returns, SENTINEL, "a return address into a dropped unit");
@@ -343,10 +345,12 @@ impl Host for Machine<'_> {
                     frame.rip += 3;
                 }
                 LOADR if !self.mapped.contains(&gpr[b]) => {
-                    return Left::Fault {
+                    let access = Access {
                         va: gpr[b],
                         write: false,
                     };
+                    // Every other time as x86 does for an address that is not aligned.
+                    return Left::Fault((self.faults % 2 == 0).then_some(access));
                 }
                 LOADR => {
                     gpr[a] = memory(gpr[b]);
@@ -383,6 +387,19 @@ impl Host for Machine<'_> {
             }
         }
     }
+}
+
+fn bytes<const N: usize>(at: u64) -> [u8; N] {
+    // SAFETY: the tests run one thread, and only code the cache placed.
+    unsafe { (at as *const [u8; N]).read() }
+}
+
+impl Host for Machine<'_> {
+    unsafe fn enter(&mut self, _: &mut Vcpu, frame: &mut Frame) -> Left {
+        let left = self.execute(frame);
+        frame.eflags &= !Frame::TRAP;
+        left
+    }
 
     fn empty_returns(&self, _: bool) -> u64 {
         SENTINEL
@@ -417,6 +434,10 @@ impl Host for Machine<'_> {
                 Next::Resume
             }
             Exception::Svc(2) => Next::Leave,
+            Exception::Unaligned(Access { va, write }) => {
+                assert_eq!(self.faults % 2, 1, "the CPU told the address");
+                self.data_fault(vcpu, va, write)
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -544,6 +565,24 @@ fn an_interrupt_at_any_host_instruction_finds_an_exact_state() {
             run(limit, 1 << 16, at);
         }
     }
+}
+
+#[test]
+fn an_access_that_is_not_canonical_faults_at_the_first_such_address() {
+    let first = |va, bytes| {
+        not_canonical(Reach {
+            va,
+            bytes,
+            write: false,
+        })
+    };
+    let (end, start) = (1 << 47, !0 << 47);
+    assert_eq!(first(end - 8, 8), None);
+    assert_eq!(first(end - 8, 16), Some(end));
+    assert_eq!(first(end - 1, 2), Some(end));
+    assert_eq!(first(end, 1), Some(end));
+    assert_eq!(first(start - 1, 8), Some(start - 1));
+    assert_eq!((first(start, 16), first(u64::MAX, 16)), (None, None));
 }
 
 #[test]

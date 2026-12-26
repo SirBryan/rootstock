@@ -104,17 +104,12 @@ impl Thread {
         empty_returns(&self.returns)
     }
 
-    /// [`runtime::Host::enter`]. It sets `rbp` itself, and leaves [`Frame::v`] alone from `xmm16` on.
-    /// [`Frame::TRAP`] is good for one entry and comes back clear.
-    ///
-    /// A fault whose address the CPU does not tell has [`u64::MAX`] for it, and counts as a load. x86
-    /// tells none when the address is not canonical (bits 63 to 47 differ), nor when an instruction
-    /// that wants an aligned address gets another one.
+    /// [`runtime::Host::enter`]. It leaves [`Frame::v`] alone from `xmm16` on.
     ///
     /// # Safety
     ///
-    /// `frame.rip` is in a unit that keeps to docs/interfaces.md, and the other registers are what it
-    /// is entered with. All it reads and writes beside the vCPU and the return stack is guest memory.
+    /// That of [`runtime::Host::enter`]. All that the unit reads and writes beside the vCPU and the
+    /// return stack is guest memory.
     pub unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let state = way::state(vcpu);
         frame.gpr[usize::from(state::host::STATE)] = state as u64;

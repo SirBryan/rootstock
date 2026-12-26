@@ -7,6 +7,8 @@ use std::thread;
 use cache::{Cache, ExitId, Found, Key};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Unit};
 
+use runtime::Access;
+
 use super::*;
 use crate::memory::{Region, tests::nowhere};
 
@@ -280,10 +282,10 @@ fn a_fault_has_the_state_from_before_its_instruction_and_can_go_on_from_there() 
     expected.eflags = flags(0b101010 & 1 << 5 | 0b1010);
     expected.rip += 8;
     let host = mxcsr();
-    let fault = Left::Fault {
+    let fault = Left::Fault(Some(Access {
         va: data + 8,
         write: false,
-    };
+    }));
     for _ in 0..3 {
         assert_eq!(b.enter(&mut frame), fault);
         same(&frame, &expected);
@@ -325,7 +327,7 @@ fn a_fault_says_where_it_was_and_whether_it_was_a_write() {
             (frame.gpr[7], frame.rip) = (at, start);
             let mut expected = frame.clone();
             expected.rip += 1;
-            assert_eq!(b.enter(&mut frame), Left::Fault { va, write });
+            assert_eq!(b.enter(&mut frame), Left::Fault(Some(Access { va, write })));
             same(&frame, &expected);
         }
     }
@@ -347,10 +349,7 @@ fn a_fault_without_an_address_says_so() {
         let mut frame = b.frame(Bytes::of(bytes));
         frame.gpr[7] = at;
         let expected = frame.clone();
-        let fault = Left::Fault {
-            va: u64::MAX,
-            write: false,
-        };
+        let fault = Left::Fault(None);
         assert_eq!(b.enter(&mut frame), fault);
         same(&frame, &expected);
     }
@@ -384,10 +383,10 @@ fn the_trap_flag_lets_one_instruction_run() {
     assert_eq!(step(&mut frame), (Left::Interrupted, 7));
     assert_eq!(frame.eflags & ZF, 0);
     assert_eq!(step(&mut frame), (Left::Interrupted, 10));
-    let fault = Left::Fault {
+    let fault = Left::Fault(Some(Access {
         va: data,
         write: false,
-    };
+    }));
     assert_eq!(step(&mut frame), (fault, 10));
     let _region = Region::new(data, 4096).unwrap();
     assert_eq!(step(&mut frame), (Left::Interrupted, 13));
@@ -541,10 +540,10 @@ fn a_wild_access_next_to_the_return_stack_is_a_fault() {
     let mut frame = b.frame(Bytes::of(&LOAD));
     let below = b.thread.returns.inside().start - 8;
     frame.gpr[7] = below;
-    let fault = Left::Fault {
+    let fault = Left::Fault(Some(Access {
         va: below,
         write: false,
-    };
+    }));
     assert_eq!(b.enter(&mut frame), fault);
 }
 
@@ -593,10 +592,10 @@ fn threads_run_the_same_code_side_by_side() {
                     (frame.gpr[4], frame.gpr[7]) = (thread.empty_returns(), at);
                     // SAFETY: the unit reads one address.
                     let left = unsafe { thread.enter(&mut vcpu, &mut frame) };
-                    let fault = Left::Fault {
+                    let fault = Left::Fault(Some(Access {
                         va: at,
                         write: false,
-                    };
+                    }));
                     assert_eq!(left, fault);
                 }
             });
@@ -643,7 +642,7 @@ fn a_fault_or_a_trap_elsewhere_ends_as_it_always_did() {
     assert!(ends_as_before(|b| {
         let mut frame = b.frame(Bytes::of(&LOAD));
         frame.gpr[7] = nowhere();
-        assert!(matches!(b.enter(&mut frame), Left::Fault { .. }));
+        assert!(matches!(b.enter(&mut frame), Left::Fault(_)));
         load_from_nowhere();
     }));
     assert!(!ends_as_before(|_| {}));
