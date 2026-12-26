@@ -3,7 +3,7 @@
 //! a unit's stamp, follows its jump, and checks that what it is in is what it may be in.
 extern crate std;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::vec;
 
 use unit::{EntryPoint, Exit, JMP, Reloc};
@@ -32,6 +32,8 @@ struct Guest {
     maps: [[AtomicU64; PAGES as usize]; SPACES as usize],
     maps_settled: [[AtomicU64; PAGES as usize]; SPACES as usize],
     stop: AtomicBool,
+    /// vCPUs that have run enough, or failed.
+    enough: AtomicUsize,
 }
 
 /// xorshift64.
@@ -157,7 +159,12 @@ impl Vcpu<'_> {
     }
 
     fn go(&mut self) {
+        let mut enough = false;
         for turn in 0.. {
+            if !enough && self.linked >= 1000 && self.looked_up >= 1000 {
+                enough = true;
+                self.guest.enough.fetch_add(1, Ordering::Relaxed);
+            }
             if turn % 64 == 0 && self.guest.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -219,6 +226,7 @@ impl Vcpu<'_> {
 }
 
 /// Changes bytes and mappings the way the guest's kernel does: write, drop, wait for the `dsb`.
+/// It goes on until every vCPU has run enough beside it.
 fn change(cache: &Cache, guest: &Guest, changes: u32) {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let finish = |moment| {
@@ -226,7 +234,10 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             std::thread::yield_now();
         }
     };
-    for _ in 0..changes {
+    for done in 0.. {
+        if done >= changes && guest.enough.load(Ordering::Relaxed) >= VCPUS {
+            return;
+        }
         if random.below(2) == 0 {
             let frame = random.below(FRAMES) as usize;
             let version = guest.bytes[frame].fetch_add(1, Ordering::SeqCst) + 1;
@@ -268,6 +279,7 @@ fn no_vcpu_runs_what_was_dropped() {
         maps: [map(), map()],
         maps_settled: Default::default(),
         stop: AtomicBool::new(false),
+        enough: AtomicUsize::new(0),
     };
     std::thread::scope(|scope| {
         let vcpus: [_; VCPUS] = core::array::from_fn(|number| {
@@ -289,17 +301,16 @@ fn no_vcpu_runs_what_was_dropped() {
                 // A failed vCPU must not leave the others waiting for its `quiet`.
                 let went = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| vcpu.go()));
                 cache.away(number);
-                went.map(|()| (vcpu.linked, vcpu.looked_up))
+                if went.is_err() {
+                    guest.enough.store(VCPUS, Ordering::Relaxed);
+                }
+                went
             })
         });
         change(&cache, &guest, 20_000);
         guest.stop.store(true, Ordering::Relaxed);
         for vcpu in vcpus {
-            let (linked, looked_up) = vcpu.join().unwrap().unwrap();
-            assert!(
-                linked > 100 && looked_up > 100,
-                "{linked} links, {looked_up} table hits"
-            );
+            vcpu.join().unwrap().unwrap();
         }
     });
 }
