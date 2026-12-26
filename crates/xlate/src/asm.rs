@@ -264,6 +264,9 @@ pub(crate) struct Asm {
     /// The registers that hold no ARM register.
     scratch: u32,
     vector_scratch: u32,
+    /// The second and the third of them, and how often they were written.
+    kept: [Xmm; 2],
+    scratch_writes: u32,
     /// The end of the first instruction that overwrote EFLAGS, and of the first that changed the ARM
     /// state.
     flags_lost: Option<u32>,
@@ -368,6 +371,8 @@ impl Asm {
             to_constants: Vec::new(),
             scratch: SCRATCH,
             vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
+            kept: [Xmm(vector_scratch[1]), Xmm(vector_scratch[2])],
+            scratch_writes: 0,
             flags_lost: None,
             changed: None,
             started: 0,
@@ -452,9 +457,18 @@ impl Asm {
     }
 
     fn wrote_vector(&mut self, register: Xmm) {
+        if self.kept.contains(&register) {
+            self.scratch_writes += 1;
+        }
         if self.vector_scratch & 1 << register.0 == 0 {
             self.change();
         }
+    }
+
+    /// Grows with every write to the second or the third vector scratch register by what is emitted. While
+    /// it stays, and nothing else runs in between, they hold what they held.
+    pub(crate) fn scratch_writes(&self) -> u32 {
+        self.scratch_writes
     }
 
     fn wrote_memory(&mut self, memory: Mem) {

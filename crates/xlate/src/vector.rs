@@ -110,12 +110,18 @@ fn covered(lanes: Lanes, esz: Size) -> u128 {
     }
 }
 
-/// Which vector registers are known to be zero from some bit on, a bit for each. It holds inside a
-/// straight run of code: whoever enters it elsewhere may bring anything.
+/// What is known of the vector registers: which are zero from some bit on, a bit for each, which are equal,
+/// and what the scratch registers still have. It holds inside a straight run of code: whoever enters it
+/// elsewhere may bring anything.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Zeros {
     from_32: u32,
     from_64: u32,
+    /// Two registers with the same value: the last copy that was made, if neither has changed.
+    same: Option<(V, V)>,
+    /// The state of SHA-256 in these two, abcd and efgh, is in the second and the third scratch register as
+    /// x86 wants it, while [`crate::asm::Asm::scratch_writes`] is this.
+    rounds: Option<([V; 2], u32)>,
 }
 
 impl Emitter<'_> {
@@ -163,6 +169,36 @@ impl Emitter<'_> {
         known >> register.0 & 1 != 0
     }
 
+    /// From here on `to`, which was just written, has all that `from` has.
+    pub(crate) fn vector_is_copy(&mut self, to: V, from: V) {
+        self.zeros.same = Some((to, from));
+    }
+
+    /// From here on the last two scratch registers have the state of SHA-256 that is in these, as
+    /// ABEF and CDGH.
+    pub(crate) fn vector_rounds_are(&mut self, state: [V; 2]) {
+        self.zeros.rounds = Some((state, self.asm.scratch_writes()));
+    }
+
+    /// Other code may run in between that uses the scratch registers.
+    pub(crate) fn vector_rounds_are_gone(&mut self) {
+        self.zeros.rounds = None;
+    }
+
+    /// Whether they still have it.
+    pub(crate) fn vector_has_rounds(&self, state: [V; 2]) -> bool {
+        self.zeros.rounds == Some((state, self.asm.scratch_writes()))
+    }
+
+    /// Whether two registers are known to be equal.
+    pub(crate) fn vector_are_same(&self, a: V, b: V) -> bool {
+        a == b
+            || self
+                .zeros
+                .same
+                .is_some_and(|(c, d)| (a, b) == (c, d) || (b, a) == (c, d))
+    }
+
     /// Where to put a new value: the register's home, or `scratch`. [`Emitter::vector_write`] ends it.
     pub(crate) fn vector_dest(&self, register: V, scratch: Xmm) -> Xmm {
         self.vector_home(register).unwrap_or(scratch)
@@ -185,6 +221,10 @@ impl Emitter<'_> {
     /// The register's home has been changed; its bits are zero from `size` on.
     pub(crate) fn vector_is_now(&mut self, register: V, size: Size) {
         let bit = 1 << register.0;
+        let same = |(a, b): &(V, V)| register != *a && register != *b;
+        self.zeros.same = self.zeros.same.filter(same);
+        let kept = |(state, _): &([V; 2], u32)| !state.contains(&register);
+        self.zeros.rounds = self.zeros.rounds.filter(kept);
         self.zeros.from_32 &= !bit;
         self.zeros.from_64 &= !bit;
         if size <= Size::S {

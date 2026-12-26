@@ -1014,6 +1014,7 @@ impl<'a> Emitter<'a> {
     /// may have changed yet. That code comes from the same emitter, which gets true from
     /// [`Emitter::is_again`] then.
     pub(crate) fn again_if(&mut self, cc: Cc) {
+        self.vector_rounds_are_gone();
         let jump = self.asm.jump_if(cc);
         self.leave(jump, Away::Again(self.at, 0), false);
     }

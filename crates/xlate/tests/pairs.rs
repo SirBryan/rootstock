@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
-use run_user::Tester;
+use run_user::{Error, Tester};
 use runtime::{Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
@@ -95,6 +95,44 @@ impl Random {
 /// Bit 30, which says that an instruction takes the upper half.
 const UPPER: u32 = 1 << 30;
 
+/// Twice four rounds of SHA-256 as code has them: a copy of abcd, SHA256H and SHA256H2, mostly with the
+/// right registers, and something before, between or behind these.
+fn rounds(random: &mut Random) -> Vec<u32> {
+    let mut program = Vec::new();
+    for _ in 0..2 {
+        let mut register = |usual: u32| match random.below(24) {
+            0 => random.register(),
+            _ => usual,
+        };
+        let [abcd, efgh, copy, words] = [0, 1, 2, 17].map(&mut register);
+        let copied = register(abcd);
+        let halves = [
+            0x4ea0_1c00 | copied << 16 | copied << 5 | copy,
+            0x5e00_4000 | register(words) << 16 | efgh << 5 | abcd,
+            0x5e00_5000 | words << 16 | register(copy) << 5 | register(efgh),
+        ];
+        for half in halves {
+            program.push(half);
+            if random.below(2) == 0 {
+                let mut other = |usual| match random.below(8) {
+                    0 => random.register(),
+                    _ => usual,
+                };
+                let [d, n, m] = [30, 3, 30].map(&mut other);
+                // SHA256SU1, SHA256SU0, ADD, SHA512SU0
+                let op = [
+                    0x5e00_6000 | m << 16,
+                    0x5e28_2800,
+                    0x4ea0_8400 | m << 16,
+                    0xcec0_8000,
+                ];
+                program.push(op[random.below(4) as usize] | n << 5 | d);
+            }
+        }
+    }
+    program
+}
+
 /// The two halves of something in either order, mostly with the same sources, and what may come behind.
 fn program(random: &mut Random) -> Vec<u32> {
     let unsigned = random.below(2) << 29;
@@ -141,10 +179,22 @@ fn program(random: &mut Random) -> Vec<u32> {
 
 #[test]
 fn halves_do_together_what_they_do_alone() {
+    together_as_alone(program, Features::default()).unwrap();
+}
+
+#[test]
+fn rounds_of_sha256_do_together_what_they_do_alone() {
+    if is_x86_feature_detected!("sha") {
+        together_as_alone(rounds, Features::SHA).unwrap();
+    }
+}
+
+/// Compares many such programs, for a host with these features and one with AVX-512 too.
+fn together_as_alone(program: fn(&mut Random) -> Vec<u32>, least: Features) -> Result<(), Error> {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let wide = is_x86_feature_detected!("avx512vbmi2") && is_x86_feature_detected!("avx512vl");
     // A process has room for one tester at a time.
-    for features in [Some(Features::default()), wide.then_some(Features::AVX512)]
+    for features in [Some(least), wide.then_some(least.with(Features::AVX512))]
         .into_iter()
         .flatten()
     {
@@ -153,7 +203,7 @@ fn halves_do_together_what_they_do_alone() {
             translator: Translator::new(plan.clone()),
             plan: plan.clone(),
         };
-        let mut tester = Tester::new(translator, plan).unwrap();
+        let mut tester = Tester::new(translator, plan)?;
         let mut run = |words: &[u32], state: &mut State, interrupted: u32| {
             let mut memory = Window {
                 at: WINDOW_AT,
@@ -206,6 +256,7 @@ fn halves_do_together_what_they_do_alone() {
         let taken_in = TAKEN_IN.load(Ordering::Relaxed);
         assert!(taken_in > 3_000, "{taken_in}");
     }
+    Ok(())
 }
 
 #[test]

@@ -25,6 +25,9 @@ const SHA256RNDS2: Sha = (0x38, 0xcb);
 const SHA256MSG1: Sha = (0x38, 0xcc);
 const SHA256MSG2: Sha = (0x38, 0xcd);
 
+/// From abcd and efgh to CDGH and to ABEF, for `VSHUFPS`, and from ABEF and CDGH to abcd and to efgh.
+const FIRST: u8 = 0b10_11_10_11;
+const SECOND: u8 = 0b00_01_00_01;
 /// The words in the other order, for `VPSHUFD`.
 const BACKWARDS: u8 = 0b00_01_10_11;
 /// `a ^ b ^ c`, for `VPTERNLOGQ`.
@@ -205,10 +208,12 @@ impl Emitter<'_> {
             }
             Sha256su0 if self.plan.features.has(state::Features::SHA) => {
                 let from = self.vector_low(n, t1);
+                // It works on a register, as ARM's does, but not on one of the upper 16.
+                let to = self.vector_home(d).filter(|home| home.0 < 16).unwrap_or(t0);
                 let old = self.vector_read(d, t0);
-                self.asm.vector_copy(t0, old);
-                self.sha(SHA256MSG1, t0, from);
-                self.vector_write(d, t0);
+                self.asm.vector_copy(to, old);
+                self.sha(SHA256MSG1, to, from);
+                self.vector_write(d, to);
             }
             Sha256su0 | Sha512su0 => {
                 let (esz, add, by) = if op == Sha256su0 {
@@ -297,23 +302,31 @@ impl Emitter<'_> {
                 self.vector1_imm(VPSHUFD, to, t0, BACKWARDS);
             }
             Sha256h | Sha256h2 if sha => {
-                // From abcd and efgh to ABEF and CDGH, and one of them back.
-                const FIRST: u8 = 0b10_11_10_11;
-                const SECOND: u8 = 0b00_01_00_01;
                 let (abcd, efgh) = if op == Sha256h { (d, n) } else { (n, d) };
-                let (low, high) = (self.vector_read(efgh, t1), self.vector_operand(abcd));
-                self.asm.vector_imm(VSHUFPS, t2, low, high, FIRST);
-                self.asm.vector_imm(VSHUFPS, t1, low, high, SECOND);
-                let words = self.vector_operand(m);
-                self.vector1(VMOVDQA, t0, words);
-                self.sha(SHA256RNDS2, t2, t1);
-                self.vector1_imm(VPSHUFD, t0, t0, 0b1110);
-                self.sha(SHA256RNDS2, t1, t2);
+                let both = if op == Sha256h {
+                    self.other_half([d, n, m])
+                } else {
+                    None
+                };
+                self.four_rounds(abcd, efgh, m);
+                // Of the new ABEF and CDGH, the first shuffle takes abcd, the second efgh.
                 let back = if op == Sha256h { FIRST } else { SECOND };
                 self.asm.vector_imm(VSHUFPS, to, t1, t2, back);
+                self.vector_write(d, to);
+                if let Some(between) = both {
+                    let to = self.vector_dest(n, t0);
+                    self.asm.vector_imm(VSHUFPS, to, t1, t2, SECOND);
+                    self.vector_write(n, to);
+                    self.vector_rounds_are([d, n]);
+                    if let Some((op, registers)) = between {
+                        return self.hash_of_three(op, registers);
+                    }
+                }
+                return Ok(());
             }
             Sha256su1 => {
-                let (high, low) = (self.vector_read(m, t1), self.vector_operand(n));
+                // Of the scratch registers only the first: the others have the state of the rounds.
+                let (high, low) = (self.vector_read(m, t0), self.vector_operand(n));
                 self.asm.vector_imm(VPALIGNR, t0, high, low, 4);
                 let old = self.vector_operand(d);
                 self.asm.vector(VPADDD, t0, t0, old);
@@ -347,6 +360,56 @@ impl Emitter<'_> {
         }
         self.vector_write(d, to);
         Ok(())
+    }
+
+    /// SHA256H of these is about to be emitted. If SHA256H2 for the same rounds follows, both become one
+    /// here, as x86's instructions give both halves of the state; and what may stand between them, to be
+    /// emitted behind them.
+    fn other_half(&mut self, [d, n, m]: [V; 3]) -> Option<Option<(Crypto3Op, [V; 3])>> {
+        // SHA256H2 wants what `d` was. Code that uses both has a copy of that.
+        let is_it = |emitter: &Self, inst: &Inst| {
+            matches!(*inst, Inst::Crypto3 { op: Crypto3Op::Sha256h2, vd, vn, vm }
+                if vd == n && vm == m && vn != d && emitter.vector_are_same(vn, d))
+        };
+        if d == n || d == m || n == m {
+            return None;
+        }
+        let next = self.next()?;
+        if is_it(self, &next) {
+            self.fuse();
+            return Some(None);
+        }
+        let Inst::Crypto3 { op, vd, vn, vm } = next else {
+            return None;
+        };
+        let (last, _) = self.ahead(1)?;
+        let Inst::Crypto3 { vn: old, .. } = last else {
+            return None;
+        };
+        let apart = [vd, vn, vm].iter().all(|v| ![d, n].contains(v)) && ![m, old].contains(&vd);
+        if op != Crypto3Op::Sha256su1 || !apart || !is_it(self, &last) {
+            return None;
+        }
+        self.fuse();
+        self.fuse();
+        Some(Some((op, [vd, vn, vm])))
+    }
+
+    /// Four rounds of SHA-256 by the CPU's instructions. The new state is in the second scratch register,
+    /// ABEF, and in the third, CDGH. The old one is taken from there too if the rounds before left it: it
+    /// has gone to its registers as well, so whatever comes in between finds the ARM state exact.
+    fn four_rounds(&mut self, abcd: V, efgh: V, words: V) {
+        let [t0, t1, t2] = self.vector_scratch();
+        if !self.vector_has_rounds([abcd, efgh]) {
+            let (low, high) = (self.vector_read(efgh, t1), self.vector_operand(abcd));
+            self.asm.vector_imm(VSHUFPS, t2, low, high, FIRST);
+            self.asm.vector_imm(VSHUFPS, t1, low, high, SECOND);
+        }
+        let words = self.vector_operand(words);
+        self.vector1(VMOVDQA, t0, words);
+        self.sha(SHA256RNDS2, t2, t1);
+        self.vector1_imm(VPSHUFD, t0, t0, 0b1110);
+        self.sha(SHA256RNDS2, t1, t2);
     }
 
     /// SHA512H (`first`) or SHA512H2: two rounds, of which the second starts with what the first gives.

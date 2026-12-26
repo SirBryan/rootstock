@@ -165,7 +165,8 @@ impl Emitter<'_> {
             };
             let to = self.vector_dest(d, t0);
             let from = self.vector_read(n, to);
-            return self.vector_write_low(d, size, from);
+            self.vector_write_low(d, size, from);
+            return self.vector_is_copy(d, n);
         }
         let to = self.vector_dest(d, t0);
         let from = self.vector_operand(n);
