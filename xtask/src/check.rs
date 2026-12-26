@@ -76,6 +76,20 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-mac",
         env: &[],
     },
+    // Code for an arm64 host, checked from any other.
+    Step {
+        name: "arm64",
+        args: &[
+            "clippy",
+            "--all-targets",
+            "--locked",
+            "--target=aarch64-unknown-linux-musl",
+        ],
+        packages: Packages::Workspace,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-arm64",
+        env: &[],
+    },
     // The crates that go into the monitor, for the bare CPU it runs on.
     Step {
         name: "bare",
@@ -261,11 +275,11 @@ fn run_step(root: &Path, step: &Step, packages: &[String]) -> Outcome {
         .output();
     let failure = match output {
         Ok(output) if output.status.success() => None,
-        Ok(output) => Some(format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )),
+        Ok(output) => {
+            let [out, error] = [output.stdout, output.stderr]
+                .map(|text| String::from_utf8_lossy(&text).into_owned());
+            Some(missing(step, &error).unwrap_or(out + &error))
+        }
         Err(error) => Some(format!("cargo did not start: {error}")),
     };
     Outcome {
@@ -273,6 +287,19 @@ fn run_step(root: &Path, step: &Step, packages: &[String]) -> Outcome {
         failure,
         took: start.elapsed(),
     }
+}
+
+/// What to do if the step failed for want of its target's libraries. rustup brings those that
+/// `rust-toolchain.toml` lists with a new toolchain only, not with one that is already there.
+fn missing(step: &Step, error: &str) -> Option<String> {
+    let target = step
+        .args
+        .iter()
+        .find_map(|argument| argument.strip_prefix("--target="))?;
+    let lacks = error.contains(&format!("the `{target}` target may not be installed"));
+    lacks.then(|| {
+        format!("This machine's toolchain lacks {target}. Run `rustup target add {target}` in the repository.")
+    })
 }
 
 fn check_manifests(root: &Path) -> Outcome {
