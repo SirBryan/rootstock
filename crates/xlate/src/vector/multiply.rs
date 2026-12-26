@@ -378,9 +378,53 @@ impl Emitter<'_> {
         true
     }
 
+    /// Two rows of eight bytes times two columns, by `add`, which adds the products of four bytes of `first`
+    /// and of `second`: the rows and the columns, one of them first. The lower half gets the products of the
+    /// first four of the eight, the upper half those of the others.
+    fn multiply_matrices_at_once(&mut self, add: Vop, rows_first: bool, [d, n, m]: [V; 3]) {
+        let [t0, t1, t2] = self.vector_scratch();
+        // What a shuffle of bytes takes for these four words.
+        let words = |places: [u128; 4]| {
+            let word = |at: u128| 0x0302_0100 + 0x0404_0404 * at;
+            (0..)
+                .zip(places)
+                .fold(0, |all, (n, at)| all | word(at) << (32 * n))
+        };
+        for (to, from, order) in [
+            (t1, n, [[0, 0, 2, 2], [1, 1, 3, 3]]),
+            (t2, m, [[0, 2, 0, 2], [1, 3, 1, 3]]),
+        ] {
+            let from = self.vector_operand(from);
+            self.vector1_imm(VPERMQ, to, from, 0b01_00_01_00);
+            let order = self.asm.constant_pair(order.map(words));
+            self.asm.vector(VPSHUFB.wide(), to, to, order);
+        }
+        let (first, second) = if rows_first { (t1, t2) } else { (t2, t1) };
+        self.vector_set(t0, 0);
+        self.asm.vector(add.wide(), t0, first, second);
+        self.asm.vector_into(VEXTRACTI128, t1, t0, Some(1));
+        self.asm.vector(VPADDD, t0, t0, t1);
+        let to = self.vector_dest(d, t0);
+        let sum = self.vector_operand(d);
+        self.asm.vector(VPADDD, to, t0, sum);
+        self.vector_write(d, to);
+    }
+
     /// Two rows of eight bytes times two columns.
     fn multiply_matrices(&mut self, op: V3Op, d: V, n: V, m: V) {
         let [t0, t1, t2] = self.vector_scratch();
+        let dot = self.plan.features.has(state::Features::DOT);
+        let at_once = match op {
+            V3Op::Smmla if dot => Some((VPDPBSSD, true)),
+            V3Op::Ummla if dot => Some((VPDPBUUD, true)),
+            V3Op::Usmmla if dot => Some((VPDPBSUD, false)),
+            // For the other two it takes as long to make up for the sign as this takes without it.
+            V3Op::Usmmla if self.avx512() => Some((VPDPBUSD, true)),
+            _ => None,
+        };
+        if let Some((add, rows_first)) = at_once {
+            return self.multiply_matrices_at_once(add, rows_first, [d, n, m]);
+        }
         let to = self.vector_dest(d, t0);
         let extend = |signed| of(if signed { PMOVSX } else { PMOVZX }, Size::B).wide();
         let rows = self.vector_operand(n);
@@ -390,11 +434,17 @@ impl Emitter<'_> {
         self.vector1_imm(VPERMQ, t2, t1, 0b01_00_11_10);
         self.asm.vector(VPMADDWD.wide(), t1, t1, t0);
         self.asm.vector(VPMADDWD.wide(), t2, t2, t0);
-        self.asm.vector(VPHADDD.wide(), t0, t1, t2);
+        // Each lane has four sums of two products, and each result is four of them. Row 0 times column 0 and
+        // row 1 times column 1 came first.
+        self.asm
+            .vector_imm(VSHUFPS.wide(), t0, t1, t2, 0b10_00_10_00);
+        self.asm
+            .vector_imm(VSHUFPS.wide(), t1, t1, t2, 0b11_01_11_01);
+        self.asm.vector(VPADDD.wide(), t0, t0, t1);
         self.asm.vector_into(VEXTRACTI128, t1, t0, Some(1));
-        self.asm.vector(VPHADDD, t0, t0, t1);
-        // Row 0 times column 0 and row 1 times column 1 came first.
-        self.vector1_imm(VPSHUFD, t0, t0, 0b10_11_01_00);
+        self.asm.vector_imm(VSHUFPS, t2, t0, t1, 0b00_10_10_00);
+        self.asm.vector_imm(VSHUFPS, t0, t0, t1, 0b01_11_11_01);
+        self.asm.vector(VPADDD, t0, t0, t2);
         let sum = self.vector_operand(d);
         self.asm.vector(VPADDD, to, t0, sum);
         self.vector_write(d, to);

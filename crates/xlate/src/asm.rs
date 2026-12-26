@@ -265,6 +265,8 @@ impl Near {
 pub(crate) struct Asm {
     code: Vec<u8>,
     constants: Vec<u128>,
+    /// Those that are the lower half of 256 bits.
+    pairs: Vec<u16>,
     /// Tables of places in the code, with the displacement that leads to each: see [`Asm::table`].
     tables: Vec<(Near, Vec<u32>)>,
     /// Displacements to constants: where they are, which constant, and the bytes between the
@@ -380,6 +382,7 @@ impl Asm {
         Asm {
             code: Vec::with_capacity(1024),
             constants: Vec::new(),
+            pairs: Vec::new(),
             tables: Vec::new(),
             to_constants: Vec::new(),
             scratch: SCRATCH,
@@ -1343,13 +1346,20 @@ impl Asm {
 
     /// A constant for a source of 256 bits: this one in both halves.
     pub(crate) fn constant_twice(&mut self, value: u128) -> Vm {
-        let twice = [value; 2];
-        let known = self.constants.windows(2).position(|pair| pair == twice);
+        self.constant_pair([value; 2])
+    }
+
+    /// A constant for a source of 256 bits, the lower half first.
+    pub(crate) fn constant_pair(&mut self, pair: [u128; 2]) -> Vm {
+        let known = self.constants.windows(2).position(|known| known == pair);
         let index = known.unwrap_or_else(|| {
-            self.constants.extend(twice);
+            self.constants.extend(pair);
             self.constants.len() - 2
-        });
-        Vm::Constant(index as u16)
+        }) as u16;
+        if !self.pairs.contains(&index) {
+            self.pairs.push(index);
+        }
+        Vm::Constant(index)
     }
 
     /// A constant for [`Vm::Constant`]. The same value is kept once.
@@ -1400,9 +1410,8 @@ impl Asm {
             Vm::Mem(_) | Vm::Constant(_) => 0,
         };
         if let Vm::Constant(index) = rm {
-            let index = usize::from(index);
-            let twice = self.constants.get(index) == self.constants.get(index + 1);
-            debug_assert!(!op.wide || twice || is_half(op), "half a constant: {op:?}");
+            let whole = !op.wide || self.pairs.contains(&index) || is_half(op);
+            debug_assert!(whole, "half a constant: {op:?}");
         }
         if (reg | v | high) >= 16 || !op.vex || op.masked.is_some() {
             return self.evex(op, reg, v, rm, immediate);
