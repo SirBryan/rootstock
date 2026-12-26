@@ -1,0 +1,257 @@
+extern crate std;
+
+use std::collections::BTreeSet;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+use a64::{Inst, Need, Reg, decode};
+use a64_tests::table::{Leaf, Table};
+
+use crate::*;
+
+const PROGRAM: Guest = Guest {
+    thread: Thread::Memory,
+    code_tags: Tags {
+        low: false,
+        high: false,
+    },
+    data_tags: Tags {
+        low: true,
+        high: false,
+    },
+};
+const PLACE: Place = Place {
+    at: 0x40_0000,
+    back: 0x50_0004,
+    save: 0x60_0000,
+};
+
+/// Words of an encoding, with their free bits drawn at random.
+fn words(leaf: &Leaf, count: u32) -> impl Iterator<Item = u32> {
+    let (mask, value) = (leaf.mask, leaf.value);
+    let mut seed = u64::from(value) << 1 | 1;
+    (0..count).map(move |_| {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+        value | (seed >> 32) as u32 & !mask
+    })
+}
+
+fn text(stub: &Stub) -> Vec<String> {
+    (0..stub.len())
+        .map(|i| decode(stub.word(i, &PLACE).unwrap()).to_string())
+        .collect()
+}
+
+fn stub(word: u32) -> Stub {
+    match vet(word, &PROGRAM) {
+        Fate::Stub(stub) => stub,
+        other => panic!("{word:#010x} is {other:?}"),
+    }
+}
+
+/// The hints among the newer extensions are NOPs on an older CPU, which is what they are to do here.
+fn is_hint(word: u32) -> bool {
+    word & 0xffff_f01f == 0xd503_201f
+}
+
+#[test]
+fn nothing_newer_than_the_cpu_stays() {
+    let table = Table::new();
+    let mut kept = 0;
+    for leaf in &table.leaves {
+        let newer: Vec<&str> = leaf
+            .condition
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| word.starts_with("FEAT_"))
+            // Prefetches of a kind that a CPU doesn't know do nothing, by the first ARMv8 already.
+            .filter(|name| !["FEAT_FP", "FEAT_AdvSIMD", "FEAT_CRC32", "FEAT_RPRFM"].contains(name))
+            .collect();
+        for word in words(leaf, 500) {
+            if table.find(word).map(|found| found.name) != Some(leaf.name) {
+                continue;
+            }
+            if matches!(vet(word, &PROGRAM), Fate::Same) {
+                kept += 1;
+                assert!(
+                    newer.is_empty() || is_hint(word),
+                    "{}: {word:#010x} needs {newer:?}",
+                    leaf.name
+                );
+            }
+        }
+    }
+    assert!(kept > 200_000, "only {kept} words were looked at");
+}
+
+/// Whether a stub's word accesses memory for the instruction, and not the save area: the area's are
+/// plain accesses of borrowed registers, which the instruction does not name.
+fn reaches(inst: &Inst, asked: &Inst) -> bool {
+    let named = asked.uses() | asked.defs();
+    let moved = inst.uses() | inst.defs();
+    let ordered = matches!(
+        inst,
+        Inst::LoadEx { .. }
+            | Inst::StoreEx { .. }
+            | Inst::LoadExPair { .. }
+            | Inst::StoreExPair { .. }
+    );
+    inst.access().is_some() && (ordered || moved.x & named.x != 0)
+}
+
+#[test]
+fn every_replacement_is_made_of_what_the_cpu_has() {
+    let table = Table::new();
+    let mut stubs = BTreeSet::new();
+    let old = |word: u32| {
+        let inst = decode(word);
+        assert!(!matches!(inst, Inst::Undefined(_)), "{word:#010x}");
+        assert!(
+            matches!(inst.need(), Need::Base | Need::Crc32),
+            "{word:#010x} {inst}"
+        );
+        inst
+    };
+    for leaf in &table.leaves {
+        for word in words(leaf, 300) {
+            match vet(word, &PROGRAM) {
+                Fate::Same | Fate::Trap => {}
+                Fate::Word(other) => {
+                    assert!(matches!(vet(other, &PROGRAM), Fate::Same), "{other:#010x}");
+                }
+                Fate::Stub(stub) => {
+                    stubs.insert(leaf.name);
+                    let asked = decode(word);
+                    for i in 0..stub.len() {
+                        let inst = old(stub.word(i, &PLACE).unwrap());
+                        // What is the guest's is reached before any change. The save area is
+                        // reached through a borrowed register alone.
+                        let guests = asked.access().is_some() && reaches(&inst, &asked);
+                        assert!(
+                            !guests || stub.untouched(i),
+                            "{asked}: {i} {inst}\n{:?}",
+                            text(&stub)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(stubs.len() > 150, "{} encodings have stubs", stubs.len());
+}
+
+#[test]
+fn an_ordered_atomic_is_a_loop_and_a_barrier() {
+    // ldaddal x2, x3, [x1]
+    assert_eq!(
+        text(&stub(0xf8e2_0023)),
+        [
+            "msr TPIDR_EL0, x16",
+            "adrp x16, #2097152",
+            "stp x17, x15, [x16]",
+            "ldaxr x17, [x1]",
+            "add x15, x17, x2",
+            "stlxr w16, x15, [x1]",
+            "cbnz w16, #-12",
+            "dmb ish",
+            "orr x3, xzr, x17",
+            "adrp x16, #2097152",
+            "ldp x17, x15, [x16]",
+            "mrs x16, TPIDR_EL0",
+            "b #1048532",
+        ]
+    );
+}
+
+#[test]
+fn signed_code_needs_no_stub() {
+    for (word, other) in [
+        (0xd65f_0bff, "ret x30"),           // retaa
+        (0xd65f_0fff, "ret x30"),           // retab
+        (0xd71f_0902, "br x8"),             // braa x8, x2
+        (0xd63f_091f, "blr x8"),            // blraaz x8
+        (0xdac1_1844, "nop"),               // autda x4, x2
+        (0xdac1_0020, "nop"),               // pacia x0, x1
+        (0xf820_0420, "ldr x0, [x1]"),      // ldraa x0, [x1]
+        (0xf87f_f420, "ldr x0, [x1, #-8]"), // ldraa x0, [x1, #-8]
+        (0xf820_1c20, "ldr x0, [x1, #8]!"), // ldraa x0, [x1, #8]!
+        (0xf8bf_c020, "ldar x0, [x1]"),     // ldapr x0, [x1]
+    ] {
+        let Fate::Word(found) = vet(word, &PROGRAM) else {
+            panic!("{} is not one word", decode(word));
+        };
+        assert_eq!(decode(found).to_string(), other);
+    }
+    // pacibsp: a hint, which does nothing here by itself.
+    assert!(matches!(vet(0xd503_237f, &PROGRAM), Fate::Same));
+}
+
+#[test]
+fn a_stub_too_far_from_what_it_reaches_has_no_words() {
+    let stub = stub(0xf8e2_0023);
+    let last = stub.len() - 1;
+    let far = Place {
+        back: PLACE.at + (1 << 28),
+        ..PLACE
+    };
+    assert_eq!(stub.word(last, &far), None);
+    let far = Place {
+        save: 1 << 40,
+        ..PLACE
+    };
+    assert_eq!(stub.word(1, &far), None);
+    assert_eq!(stub.word(last + 1, &PLACE), None);
+}
+
+#[test]
+fn a_loop_that_has_stored_is_finished_and_one_that_has_not_is_begun_again() {
+    let stub = stub(0xf8e2_0023);
+    let at = |index, status| stub.leave(index, |_| status).unwrap();
+    let restored = |way: Way| match way {
+        Way::Back(restore) => Some((restore.first(), restore.others().to_vec())),
+        Way::Finish => None,
+    };
+    assert_eq!(restored(at(0, 0)), Some((None, Vec::new())));
+    assert_eq!(restored(at(2, 0)), Some((Some(Reg(16)), Vec::new())));
+    let all = Some((Some(Reg(16)), Vec::from([Reg(17), Reg(15)])));
+    assert_eq!(restored(at(3, 0)), all);
+    // At the branch behind the store: STXR says 1 where it has not stored.
+    assert_eq!(restored(at(6, 1)), all);
+    assert_eq!(at(6, 0), Way::Finish);
+    assert_eq!(at(7, 1), Way::Finish);
+    assert_eq!(stub.leave(stub.len(), |_| 0), None);
+}
+
+#[test]
+fn the_registers_that_answer_for_the_host_are_looked_for() {
+    for word in [
+        0xd503_20ff, // xpaclri
+        0xd53b_d040, // mrs x0, tpidr_el0
+        0xd51b_d040, // msr tpidr_el0, x0
+        0xd53b_4400, // mrs x0, fpcr
+        0xd538_0600, // mrs x0, id_aa64isar0_el1
+        0xd50b_7520, // ic ivau, x0
+    ] {
+        assert!(silent(word), "{}", decode(word));
+        assert!(!matches!(vet(word, &PROGRAM), Fate::Same));
+    }
+    // mrs x0, nzcv; mrs x0, cntvct_el0; dc zva, x0; retaa, which traps by itself
+    for word in [0xd53b_4200, 0xd53b_e040, 0xd50b_7420, 0xd65f_0bff] {
+        assert!(!silent(word), "{}", decode(word));
+    }
+}
+
+#[test]
+fn a_pointer_keeps_its_tag_in_the_half_that_has_tags() {
+    // xpacd x0, then xpaci x0: low half first, then the high one
+    assert_eq!(
+        text(&stub(0xdac1_47e0)),
+        [
+            "tbnz x0, #55, #12",
+            "and x0, x0, #0xff807fffffffffff",
+            "b #1048572",
+            "orr x0, x0, #0xffff800000000000",
+            "b #1048564",
+        ]
+    );
+    assert_eq!(text(&stub(0xdac1_43e0))[1], "and x0, x0, #0x7fffffffffff");
+}

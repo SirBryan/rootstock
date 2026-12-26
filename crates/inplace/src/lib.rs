@@ -1,0 +1,24 @@
+//! What takes the place of an instruction that the host's arm64 CPU can't do, or does otherwise than
+//! the guest's (docs/arm64-host.md). The host has ARMv8.0 with CRC32 and is asked for nothing more.
+//!
+//! [`vet`] gives each word its [`Fate`]. A [`Stub`] is a few words that do one instruction; whoever
+//! owns memory near the guest's page places it there ([`Stub::word`]) and puts a [`branch`] to it in
+//! the instruction's place. When the CPU stops inside a stub, [`Stub::leave`] says how to come to
+//! the state before the instruction, or the one behind it: the guest never sees one in between.
+//!
+//! Pointer authentication never refuses: signing and checking leave the pointer as it is.
+//!
+//! No memory is touched here and nothing is allocated. The crate runs on any host.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod asm;
+mod bodies;
+mod fate;
+mod stub;
+#[cfg(test)]
+mod tests;
+
+pub use asm::branch;
+pub use fate::{Fate, Guest, Tags, Thread, silent, vet};
+pub use stub::{Place, Restore, Stub, Way, save};

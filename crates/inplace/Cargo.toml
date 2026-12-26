@@ -1,0 +1,18 @@
+[package]
+name = "inplace"
+description = "Which ARM instructions an ARMv8.0 CPU can't do as they are, and what takes their place"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+a64.workspace = true
+
+[dev-dependencies]
+a64-tests.workspace = true
+
+[lints]
+workspace = true
