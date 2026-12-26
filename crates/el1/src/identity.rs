@@ -12,7 +12,7 @@
 //! | FEAT_RDM, FEAT_DotProd, FEAT_I8MM, FEAT_BF16, FEAT_FHM, FEAT_FCMA, FEAT_JSCVT, FEAT_FRINTTS | Their instructions |
 //! | FEAT_FlagM2 | CFINV, RMIF, SETF8 and SETF16, AXFLAG and XAFLAG |
 //! | FEAT_TLBIRANGE | TLBI by range (RVAE1IS and so on) and the outer shareable forms |
-//! | FEAT_PAuth | Its instructions. Signing gives the pointer and checking gives it back, so no pointer ever fails. PACGA computes something from the key in [`Place::ApgaKeyLo`] and the next; which function that is, is our own to choose (GPI) |
+//! | FEAT_PAuth | Its instructions. Signing gives the pointer and checking gives it back, so no pointer ever fails. PACGA computes something from its operands and leaves the key out: section 5 of docs/interfaces.md. Which function that is, is our own to choose (GPI) |
 //! | FEAT_LRCPC2 | LDAPR, LDAPUR and STLUR |
 //! | FEAT_DPB2 | DC CVAP and DC CVADP, which do what DC CVAC does |
 //! | FEAT_SB | SB: no load behind it is done speculatively |
