@@ -168,8 +168,10 @@ pub fn pstate(vcpu: &Vcpu) -> u64 {
 /// `ERET`: gives the address to go on at, in the state that SPSR_EL1 says. It is in `cpu.pc` too.
 ///
 /// If SPSR_EL1 asks for what this CPU doesn't have, that ends in an exception at the new address, and so
-/// at its vector. So does an `ERET` at EL0.
-pub fn eret(vcpu: &mut Vcpu) -> u64 {
+/// at its vector. So does an `ERET` at EL0. `fetch` tells whether there is an instruction at the address,
+/// in the new state, or else gives the status for [`Trap::Fetch`]. Only an illegal return asks it: that
+/// exception comes before the one for the illegal state.
+pub fn eret(vcpu: &mut Vcpu, fetch: impl FnOnce(&Vcpu, u64) -> Result<(), u8>) -> u64 {
     const ERET: u32 = 0xd69f_03e0;
     if !at_el1(vcpu) {
         return raise(vcpu, Trap::Undefined(ERET));
@@ -198,13 +200,15 @@ pub fn eret(vcpu: &mut Vcpu) -> u64 {
     vcpu.cpu.flags = Flags::from_arm((spsr & psr::NZCV) as u32);
     vcpu.cpu.excl_addr = Cpu::RESET.excl_addr;
     vcpu.cpu.pc = untagged(vcpu, Place::Elr.get(vcpu));
+    let pc = vcpu.cpu.pc;
     if pstate & psr::IL == 0 {
-        vcpu.cpu.pc
-    } else if !vcpu.cpu.pc.is_multiple_of(4) {
+        pc
+    } else if !pc.is_multiple_of(4) {
         raise(vcpu, Trap::MisalignedPc)
+    } else if let Err(status) = fetch(vcpu, pc) {
+        raise(vcpu, Trap::Fetch(status))
     } else {
-        let from = vcpu.cpu.pc;
-        synchronous(vcpu, syndrome(class::ILLEGAL_STATE, 0), None, from)
+        synchronous(vcpu, syndrome(class::ILLEGAL_STATE, 0), None, pc)
     }
 }
 
@@ -343,6 +347,8 @@ pub fn at(vcpu: &Vcpu, op: SysOp) -> Option<(Access, bool, bool)> {
 pub fn set_par(vcpu: &mut Vcpu, va: u64, answer: Result<Leaf, Fault>) {
     const ALWAYS_SET: u64 = 1 << 11;
     const FAILED: u64 = 1 << 0;
+    /// Of no meaning outside the secure world, and set in Apple's chips.
+    const NOT_SECURE: u64 = 1 << 9;
     let value = match answer {
         Err(fault) => ALWAYS_SET | u64::from(fault.status()) << 1 | FAILED,
         Ok(leaf) => {
@@ -354,6 +360,7 @@ pub fn set_par(vcpu: &mut Vcpu, va: u64, answer: Result<Leaf, Fault>) {
             u64::from(leaf.allows.memory) << 56
                 | leaf.at(va) & 0x000f_ffff_ffff_f000
                 | ALWAYS_SET
+                | NOT_SECURE
                 | u64::from(shareability) << 7
         }
     };

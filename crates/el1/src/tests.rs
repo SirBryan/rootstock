@@ -43,6 +43,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// `ERET` to where there is an instruction.
+    fn eret(&mut self) -> u64 {
+        eret(&mut self.vcpu, |_, _| Ok(()))
+    }
+
     fn new() -> Fixture {
         let cpus: Vec<GicCpu> = (0..2).map(|_| GicCpu::new()).collect();
         let spis: Vec<Spi> = (0..32).map(|_| Spi::new()).collect();
@@ -117,7 +122,7 @@ impl Fixture {
     fn drop_to_el0(&mut self, pc: u64, psr: u64) {
         self.set(SysReg::ELR_EL1, pc);
         self.set(SysReg::SPSR_EL1, psr);
-        assert_eq!(eret(&mut self.vcpu), pc);
+        assert_eq!(self.eret(), pc);
         assert!(!at_el1(&self.vcpu));
     }
 
@@ -760,7 +765,7 @@ fn a_system_call_comes_from_a_program_and_goes_back_behind_it() {
     assert_eq!(fixture.vcpu.cpu.sp, 0xffff_8000_0000_1000);
     assert_eq!(fixture.get(SysReg::DAIF), 0xf << 6);
     assert_eq!(fixture.get(SysReg::SPSEL), 1);
-    assert_eq!(eret(&mut fixture.vcpu), 0x1004);
+    assert_eq!(fixture.eret(), 0x1004);
     assert_eq!(fixture.vcpu.cpu.sp, 0x6ff0);
 }
 
@@ -883,7 +888,7 @@ fn a_return_takes_the_whole_state_and_opens_the_exclusive_monitor() {
     let state = 0xa000_0000 | psr::DIT | psr::PAN | psr::SSBS | psr::I | 0b00101;
     fixture.set(SysReg::SPSR_EL1, state);
     fixture.set(SysReg::ELR_EL1, 0x2000);
-    assert_eq!(eret(&mut fixture.vcpu), 0x2000);
+    assert_eq!(fixture.eret(), 0x2000);
     assert_eq!(fixture.vcpu.cpu.excl_addr, u64::MAX);
     assert_eq!(fixture.vcpu.private.pan, 1);
     assert_eq!(fixture.get(SysReg::NZCV), 0xa000_0000);
@@ -905,7 +910,7 @@ fn a_return_to_what_does_not_exist_is_an_exception_at_the_new_address() {
             fixture.set(SysReg::SPSR_EL1, 0x8000_0000 | mode);
             fixture.set(SysReg::ELR_EL1, 0x2000);
             let vector = VECTORS + 0x200 * own;
-            assert_eq!(eret(&mut fixture.vcpu), vector, "{mode:#b}");
+            assert_eq!(fixture.eret(), vector, "{mode:#b}");
             assert_eq!(fixture.syndrome(), (0x0e, 0));
             assert_eq!(fixture.get(SysReg::ELR_EL1), 0x2000);
             // The level and the stack pointer from before, the flags from SPSR_EL1, and IL.
@@ -923,20 +928,38 @@ fn a_legal_return_into_the_illegal_state_ends_the_same_way() {
     let mut fixture = Fixture::new();
     fixture.set(SysReg::SPSR_EL1, psr::IL);
     fixture.set(SysReg::ELR_EL1, 0x2000);
-    assert_eq!(eret(&mut fixture.vcpu), VECTORS + 0x400);
+    assert_eq!(fixture.eret(), VECTORS + 0x400);
     assert_eq!(fixture.syndrome(), (0x0e, 0));
     assert_eq!(fixture.get(SysReg::SPSR_EL1), psr::IL);
-    // A misaligned address comes first.
+    // A misaligned address comes first, and then one without an instruction.
     fixture.set(SysReg::ELR_EL1, 0x2002);
-    assert_eq!(eret(&mut fixture.vcpu), VECTORS + 0x400);
+    assert_eq!(fixture.eret(), VECTORS + 0x400);
     assert_eq!(fixture.syndrome(), (0x22, 0));
+    fixture.set(SysReg::ELR_EL1, 0x3000);
+    let missing = |vcpu: &Vcpu, pc| {
+        assert_eq!((at_el1(vcpu), pc), (false, 0x3000));
+        Err(7)
+    };
+    assert_eq!(eret(&mut fixture.vcpu, missing), VECTORS + 0x400);
+    assert_eq!(fixture.syndrome(), (0x20, 7));
+    assert_eq!(fixture.get(SysReg::FAR_EL1), 0x3000);
+    assert_eq!(fixture.get(SysReg::SPSR_EL1), psr::IL);
+}
+
+/// Whatever is at the address, a legal return goes there, and the runtime finds out.
+#[test]
+fn a_legal_return_asks_for_no_instruction() {
+    let mut fixture = Fixture::new();
+    fixture.set(SysReg::SPSR_EL1, 0);
+    fixture.set(SysReg::ELR_EL1, 0x2000);
+    assert_eq!(eret(&mut fixture.vcpu, |_, _| Err(7)), 0x2000);
 }
 
 #[test]
 fn a_return_of_a_program_is_undefined() {
     let mut fixture = Fixture::new();
     fixture.drop_to_el0(0x1000, 0);
-    assert_eq!(eret(&mut fixture.vcpu), VECTORS + 0x400);
+    assert_eq!(fixture.eret(), VECTORS + 0x400);
     assert_eq!(fixture.syndrome(), (0, 0));
 }
 
@@ -962,7 +985,7 @@ fn a_return_drops_the_tag_where_code_can_have_one() {
         fixture.set(SysReg::TCR_EL1, tcr);
         fixture.set(SysReg::ELR_EL1, elr);
         fixture.set(SysReg::SPSR_EL1, 0b00101);
-        assert_eq!(eret(&mut fixture.vcpu), pc, "{tcr:#x} {elr:#x}");
+        assert_eq!(fixture.eret(), pc, "{tcr:#x} {elr:#x}");
     }
 }
 
@@ -1250,13 +1273,13 @@ fn an_address_translation_answers_in_par() {
     };
     set_par(&mut fixture.vcpu, 0x7123, Ok(leaf));
     let par = fixture.get(SysReg::PAR_EL1);
-    assert_eq!(par, 0xff00_0012_3400_3000 | 1 << 11 | 3 << 7);
+    assert_eq!(par, 0xff00_0012_3400_3000 | 1 << 11 | 1 << 9 | 3 << 7);
     // Device memory is always shared by all.
     // Normal memory that nobody caches as well.
     for memory in [0, 4, 0xf, 0x44] {
         leaf.allows.memory = memory;
         set_par(&mut fixture.vcpu, 0x4000, Ok(leaf));
-        let par = u64::from(memory) << 56 | 0x12_3400_0000 | 1 << 11 | 2 << 7;
+        let par = u64::from(memory) << 56 | 0x12_3400_0000 | 1 << 11 | 1 << 9 | 2 << 7;
         assert_eq!(fixture.get(SysReg::PAR_EL1), par);
     }
     set_par(&mut fixture.vcpu, 0x4000, Err(FAULT));
@@ -1669,7 +1692,7 @@ fn a_feature_that_the_host_cannot_give_is_nowhere() {
     assert_eq!(fixture.get(SysReg::ESR_EL1), 0x0200_0000);
     assert_eq!(fixture.vcpu.private.pan, 0);
     fixture.set(SysReg::SPSR_EL1, psr::PAN | psr::UAO | 0b0101);
-    eret(&mut fixture.vcpu);
+    fixture.eret();
     raise(&mut fixture.vcpu, Trap::Svc(0));
     assert_eq!(fixture.get(SysReg::SPSR_EL1), 0b0101);
 }

@@ -440,6 +440,20 @@ impl Monitor {
     }
 }
 
+impl Monitor {
+    /// Whether there is an instruction at `pc`, or else the fault's status.
+    fn fetchable(&mut self, vcpu: &Vcpu, pc: u64) -> Result<(), u8> {
+        let user = El::of(vcpu.private.ctx) == El::El0;
+        let regime = &self.regime;
+        let at = regime.untag(pc, true);
+        self.shadow.by_hand(&self.here, |here| {
+            let leaf = walk(here, regime, vcpu, at, Access::Fetch, user);
+            let leaf = leaf.map_err(mmu::Fault::status)?;
+            word(leaf.at(at)).map(drop).ok_or(NO_MEMORY.0 as u8)
+        })
+    }
+}
+
 impl Host for Monitor {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let open = !pan(&self.regime, vcpu);
@@ -533,7 +547,7 @@ impl Host for Monitor {
         let trap = match exception {
             Exception::Hvc(immediate) => return self.hvc(vcpu, immediate),
             Exception::Eret => {
-                let to = el1::eret(vcpu);
+                let to = el1::eret(vcpu, |vcpu, pc| self.fetchable(vcpu, pc));
                 return self.system.go_on(vcpu, to, Next::Goto(to));
             }
             Exception::Svc(immediate) => Trap::Svc(immediate),
