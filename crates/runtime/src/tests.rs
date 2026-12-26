@@ -551,6 +551,13 @@ impl Host for Machine<'_> {
             frame.mxcsr >> 13 & 3,
             u64::from(vcpu.cpu.fpcr >> 22 & 3) * 2
         );
+        let map = Plan::new(Features::default()).map;
+        for (old, home) in vcpu.cpu.x.iter().zip(&map.x) {
+            if let Home::Reg(home) = *home {
+                let now = frame.gpr[usize::from(home)];
+                assert_ne!(*old, now, "a unit could count on what the runtime stored");
+            }
+        }
         let ctx = vcpu.private.ctx.with(ctx);
         let table = if ctx.has(Ctx::EL1) {
             vcpu.private.lookup

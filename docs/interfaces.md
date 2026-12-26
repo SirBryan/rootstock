@@ -161,7 +161,7 @@ a number, so the file holds answers alone: a change to how they are made needs a
 4 to about 45 instructions that share some registers, with loops, calls and accesses to the window. `block::trace` runs its instructions one at a time, and the recording has a hash of each trace as the chip
 made it, over the registers after every instruction. So a machine whose trace has that hash knows every state in between, and `compare_blocks` holds the block as a whole to it. A block that comes out otherwise
 is told without the instructions that the mistake does not need. `compare_disturbed` also interrupts it after each host instruction in turn, and again and again in one run, or has each access fault once, and once for each page of 4 KiB:
-what is found then must be the state between two instructions. What a unit must not count on afterwards is overwritten: the upper halves of `ymm`, and `k0` to `k7`. `compare_program` does all of
+what is found then must be the state between two instructions. What a unit must not count on afterwards is overwritten: the upper halves of `ymm`, and `k0` to `k7`; and, by the runtime of every build with debug assertions, the places in `Vcpu` of registers that the unit has in the host's. `compare_program` does all of
 this with any `Case`. A `Machine` takes part in that as `Disturbed`:
 
 ```rust

@@ -7,6 +7,7 @@ extern crate alloc;
 mod exchange;
 mod host;
 mod registers;
+mod slots;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +19,8 @@ use cache::store::Kept;
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
 use state::{Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
+
+use slots::Slots;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use exchange::exchange;
@@ -61,6 +64,7 @@ pub struct Runtime<'a> {
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
     float_traps: u64,
+    slots: Slots,
     /// The words of the page that is translated whose units take tags out.
     tagged: Vec<u16>,
 }
@@ -99,6 +103,7 @@ impl<'a> Runtime<'a> {
             tables: [None; 2],
             interrupted: false,
             float_traps: 0,
+            slots: Slots::NONE,
             tagged: Vec::new(),
         }
     }
@@ -397,9 +402,18 @@ impl<'a> Runtime<'a> {
             if self.interrupted {
                 self.frame.eflags |= Frame::TRAP;
             }
+            if cfg!(debug_assertions)
+                && let Some(origin) = self.origin(self.frame.rip)
+            {
+                let (slots, frame) = (&self.slots, &self.frame);
+                slots.spoil(&mut vcpu.cpu, frame, self.plan, &origin);
+            }
             // SAFETY: `go` made the frame for an entry of a unit just found, and set the table and `rsp`.
             // After that only what a stub or a fault was to change did, and this vCPU has not been quiet.
             let left = unsafe { host.enter(vcpu, &mut self.frame) };
+            if cfg!(debug_assertions) {
+                self.slots.note(&vcpu.cpu);
+            }
             // Of the level that it is at now: the host may have gone from one to the other.
             let level = usize::from(vcpu.private.ctx.has(Ctx::EL1));
             vcpu.private.ready[level].returns = self.frame.gpr[usize::from(RETURNS)];

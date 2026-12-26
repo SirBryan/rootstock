@@ -11,8 +11,8 @@ use runtime::{
     Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
     Runtime, Stopped, SysReg, Translate, Undone,
 };
-use state::{Cpu, Flags, Plan, Vcpu, to_arm};
-use unit::{Ctx, FlagsAt, Home, RegisterMap, SpaceId, Stub};
+use state::{Flags, Plan, Vcpu, to_arm};
+use unit::{Ctx, FlagsAt, SpaceId, Stub};
 
 use crate::guest::Guest;
 use crate::limit::Limit;
@@ -58,8 +58,6 @@ struct Case<'a, 'd> {
     thread: &'a mut Thread,
     window: &'a mut Guest,
     cache: &'a Cache,
-    plan: &'a Plan,
-    old: Old,
     /// The window's memory, if the CPU does not have it.
     by_hand: Option<&'a mut [u8; WINDOW_BYTES]>,
     limit: &'a Limit,
@@ -200,8 +198,6 @@ impl<T: Translate> Tester<T> {
             thread: &mut self.thread,
             window: &mut self.window,
             cache: &self.cache,
-            plan: &self.plan,
-            old: Old::default(),
             by_hand: self.by_hand.then_some(&mut *memory.bytes),
             limit: &self.limit,
             others: &[],
@@ -318,99 +314,7 @@ fn forget() {
     }
 }
 
-/// The registers whose places in the vCPU were not up to date when it last left a unit, as their values were in
-/// host registers, and what the places had: X0 to X30 and SP, and V0 to V31.
-///
-/// To tell the state the runtime puts all values in their places, and a unit that counts on a place without a
-/// right to would find them there, by luck. So they get back what they had.
-#[derive(Default)]
-struct Old {
-    x: [Option<u64>; 32],
-    v: [Option<[u64; 2]>; 32],
-}
-
-/// What is in a place from which nobody should read.
-const RUBBISH: u64 = 0xbad0_bad1_bad2_bad3;
-
-fn general(cpu: &mut Cpu, at: usize) -> &mut u64 {
-    cpu.x.get_mut(at).unwrap_or(&mut cpu.sp)
-}
-
-impl Old {
-    /// Those of a vCPU that left with this frame, where its registers were as `map` says.
-    fn new(cpu: &mut Cpu, frame: &Frame, map: &RegisterMap) -> Old {
-        let mut old = Old::default();
-        for (at, home) in map.x.iter().enumerate() {
-            let place = *general(cpu, at);
-            if let Home::Reg(home) = *home
-                && frame.gpr[usize::from(home)] != place
-            {
-                old.x[at] = Some(place);
-            }
-        }
-        for (at, home) in map.v.iter().enumerate() {
-            if let Home::Reg(home) = *home
-                && frame.v[usize::from(home)] != cpu.v[at]
-            {
-                old.v[at] = Some(cpu.v[at]);
-            }
-        }
-        old
-    }
-
-    /// Puts them back for a unit that goes on where its registers are as `map` says.
-    fn put_back(&self, cpu: &mut Cpu, map: &RegisterMap) {
-        for at in 0..32 {
-            if let (Home::Reg(_), Some(old)) = (map.x[at], self.x[at]) {
-                *general(cpu, at) = old;
-            }
-            if let (Home::Reg(_), Some(old)) = (map.v[at], self.v[at]) {
-                cpu.v[at] = old;
-            }
-        }
-    }
-
-    /// Those of a unit that is entered: whatever the plan has in host registers.
-    fn all() -> Old {
-        Old {
-            x: [Some(RUBBISH); 32],
-            v: [Some([RUBBISH; 2]); 32],
-        }
-    }
-}
-
 impl Case<'_, '_> {
-    /// Overwrites what a unit that goes on with this frame must not count on.
-    fn spoil(&self, vcpu: &mut Vcpu, frame: &Frame) {
-        forget();
-        // SAFETY: the unit is the one that the vCPU is about to go on in.
-        let Some(origin) = (unsafe { self.cache.origin(frame.rip) }) else {
-            return;
-        };
-        let cpu = &mut vcpu.cpu;
-        match &origin.map {
-            Some(map) => self.old.put_back(cpu, map),
-            None if frame.rip == origin.start => Old::all().put_back(cpu, &self.plan.map),
-            // The row may have stored some of them, to free their host registers.
-            None => self.old.put_back(cpu, &self.plan.map),
-        }
-        if !matches!(origin.row.flags, FlagsAt::Saved | FlagsAt::SavedAnd(_)) {
-            cpu.flags = Flags::from_arm(!to_arm(origin.row.flags, cpu.flags, frame.eflags));
-        }
-    }
-
-    /// Notes which places in the vCPU were old when it left a unit.
-    fn note_old(&mut self, left: Left, vcpu: &mut Vcpu, frame: &Frame) {
-        // The runtime looks for the call of a stub, and not behind it.
-        let at = frame.rip - u64::from(matches!(left, Left::Stub(_)));
-        // SAFETY: the vCPU just left the unit there, and is quiet later.
-        let origin = unsafe { self.cache.origin(at) };
-        self.old = origin.map_or_else(Old::default, |origin| {
-            let map = origin.map.as_ref().unwrap_or(&self.plan.map);
-            Old::new(&mut vcpu.cpu, frame, map)
-        });
-    }
-
     /// Whether the instruction at `pc` is one of the words.
     fn has(&self, pc: u64) -> bool {
         let offset = pc.wrapping_sub(self.at);
@@ -493,10 +397,9 @@ impl Case<'_, '_> {
             if again.is_none() {
                 self.close(ALL_PAGES);
             }
-            self.spoil(vcpu, frame);
+            forget();
             // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
             let left = unsafe { self.thread.enter(vcpu, frame) };
-            self.note_old(left, vcpu, frame);
             let mut counted = false;
             if let Some(disturbing) = &mut self.disturbed {
                 disturbing.left_at = frame.rip;
@@ -1015,8 +918,6 @@ mod tests {
             thread,
             window: &mut data(nowhere(), 4096),
             cache,
-            plan: &plan,
-            old: Old::default(),
             by_hand: None,
             limit: &limit,
             others,
