@@ -693,8 +693,7 @@ impl Host for Monitor {
         let open = !pan(&self.regime, vcpu);
         vcpu.private.low_end = self.shadow.low_end();
         // EL1 with PAN set reaches nothing that is for this space alone, neither data nor code.
-        let may_switch =
-            self.regime.on && self.shadow.keeps_from_el1() && self.codes.serve_every_space();
+        let may_switch = self.regime.on && self.shadow.keeps_from_el1() && !vcpu.private.own_code;
         vcpu.private.may_switch = may_switch.into();
         counts::enter();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
@@ -723,7 +722,8 @@ impl Host for Monitor {
                 self.codes.share(shared(), &self.regime, &mut around);
             });
         }
-        self.codes.space(shared(), &self.regime, el1)
+        let exact = !el1 || vcpu.private.own_code;
+        self.codes.space(shared(), &self.regime, exact)
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {

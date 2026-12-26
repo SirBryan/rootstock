@@ -1083,7 +1083,7 @@ fn kernel_code_dropped_before_its_table_has_it_leaves_the_kernel_that_table() {
                 .unwrap();
             // As another vCPU may, between the two.
             machine.cache.drop_frame(FRAME);
-            let table = runtime.reach(vcpu, machine, table, None, found, of);
+            let table = runtime.reach(table, None, found, of);
             assert_eq!(table.unwrap().space(), page_space);
             let next = runtime.table(machine.space, Ctx::EL1);
             assert_eq!(next.unwrap().space(), page_space);

@@ -61,6 +61,8 @@ pub struct Runtime<'a> {
     /// The lookup tables of the current space last used in EL0 and EL1: nearly every system call goes
     /// from one to the other and back.
     tables: [Option<(Ctx, Table)>; 2],
+    /// [`Cache::tables_dropped`], from before they were asked for.
+    dropped: u64,
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
     float_traps: u64,
@@ -101,6 +103,7 @@ impl<'a> Runtime<'a> {
             stale: [true; 2],
             seen: None,
             tables: [None; 2],
+            dropped: 0,
             interrupted: false,
             float_traps: 0,
             slots: Slots::NONE,
@@ -166,9 +169,12 @@ impl<'a> Runtime<'a> {
             return after(host.exception(vcpu, Exception::Misaligned), pc);
         }
         // An exit's number means nothing after a `quiet`.
-        let space = host.space(vcpu);
+        let mut space = host.space(vcpu);
         if self.settle(space) {
             exit = None;
+            // It is in no unit now, and the return stacks are empty.
+            let own = self.tables[1].is_some_and(|(_, table)| table.space() != SpaceId::GLOBAL);
+            vcpu.private.own_code &= own;
         }
         let ctx = ctx(vcpu);
         let mut tries = 0;
@@ -188,9 +194,21 @@ impl<'a> Runtime<'a> {
                 }
                 Err(stopped) => return Way::Stop(stopped),
             };
+            if ctx.has(Ctx::EL1) && of != SpaceId::GLOBAL {
+                // The table and what is on the return stack are for the space that EL1 was in last.
+                let elsewhere = of != space;
+                if elsewhere {
+                    self.settle(of);
+                    (space, exit) = (of, None);
+                }
+                vcpu.private.own_code = true;
+                if elsewhere {
+                    continue;
+                }
+            }
             // Asked for again, as making room for the code lets go of it.
             if let Some(table) = self.table(space, ctx)
-                && let Some(table) = self.reach(vcpu, host, table, exit, found, of)
+                && let Some(table) = self.reach(table, exit, found, of)
             {
                 break (found.host, table);
             }
@@ -232,8 +250,13 @@ impl<'a> Runtime<'a> {
             return false;
         }
         self.stale = [true; 2];
-        self.tables = [None; 2];
         self.cache.quiet(self.number);
+        // Most drops leave the tables alone, and asking for them takes the cache's lock.
+        let dropped = self.cache.tables_dropped();
+        if self.seen.is_none_or(|(_, before)| before != space) || self.dropped != dropped {
+            self.tables = [None; 2];
+            self.dropped = dropped;
+        }
         self.seen = Some(now);
         true
     }
@@ -243,8 +266,6 @@ impl<'a> Runtime<'a> {
     /// no room for that.
     fn reach(
         &mut self,
-        vcpu: &Vcpu,
-        host: &mut impl Host,
         table: Table,
         exit: Option<ExitId>,
         found: Found,
@@ -254,15 +275,10 @@ impl<'a> Runtime<'a> {
             self.cache.link(exit, found);
         } else if !self.cache.enter(table, found)
             && table.space() == SpaceId::GLOBAL
-            // A table also refuses what another vCPU has just dropped. With the table of one space, EL1 would
-            // go on with that one's code after a switch, as the host counts on it that a kernel which has
-            // met no code but everybody's needs none.
+            // A table also refuses what another vCPU has just dropped, whoever it is of.
             && of != SpaceId::GLOBAL
         {
-            // Asked for again: only now it has to be the one that EL1 is in.
-            let own = self
-                .cache
-                .table(self.number, host.space(vcpu), table.ctx())?;
+            let own = self.cache.table(self.number, of, table.ctx())?;
             self.cache.enter(own, found);
             self.tables[1] = Some((table.ctx(), own));
             return Some(own);
@@ -406,6 +422,8 @@ impl<'a> Runtime<'a> {
             self.cache.quiet(self.number);
             self.cache.pause();
         }
+        // They may have gone since `settle`.
+        self.tables = [None; 2];
     }
 
     /// Enters the frame, and does what units ask for as long as they go on where they were.

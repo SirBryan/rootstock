@@ -9,8 +9,8 @@
 //!    copy, start again. If there is no room, [`Cache::make_room`], and wait until it has passed.
 //! 2. [`Cache::enter`] or [`Cache::link`], so that translated code gets there by itself next time.
 //! 3. When asked, leave translated code, empty the return stacks and call [`Cache::quiet`]. From
-//!    then on it uses nothing it had from the cache before: no address, [`Found`], [`ExitId`] or
-//!    [`Table`], so it asks for its table again.
+//!    then on it uses nothing it had from the cache before: no address, [`Found`] or [`ExitId`], and a
+//!    [`Table`] only if [`Cache::tables_dropped`] says that none was dropped.
 //!    Before it runs translated code again, it runs a serializing instruction, as `iret` is.
 //!
 //! The locks inside are held with interrupts off in the monitor: its caller sees to that.
@@ -48,6 +48,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use unit::{Ctx, Malformed, RegisterMap, Row, SpaceId, Stub, Unit};
 
@@ -55,7 +56,7 @@ use area::Entries;
 pub use area::{Area, Entry};
 use chunks::Chunks;
 use extents::{Extents, GRAIN};
-use lock::{Guard, Lock};
+use lock::{Guard, Line, Lock};
 use lookups::{Lookup, Lookups, Whose};
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
@@ -182,6 +183,8 @@ pub struct Cache {
     /// The memory of the tables for EL0 and EL1. It lives as long as `inner`, which has the areas.
     entries: [Entries; 2],
     left: Left,
+    /// How often lookup tables may have been taken from the vCPUs that have them.
+    tables_dropped: Line<AtomicU64>,
     inner: Lock<Inner>,
 }
 
@@ -501,6 +504,7 @@ impl Cache {
             moments: Moments::new(cpus),
             entries: [user.tables.entries(), kernel.tables.entries()],
             left: placed.left(),
+            tables_dropped: Line(AtomicU64::new(0)),
             inner: Lock::new(Inner {
                 code: [Pool::new(user.code), Pool::new(kernel.code)],
                 tables: [Pool::new(user.tables), Pool::new(kernel.tables)],
@@ -758,6 +762,13 @@ impl Cache {
         }
     }
 
+    /// How often a drop may have taken tables away. Read after a `quiet`: a [`Table`] that was asked for after the
+    /// same number was read is still good.
+    #[must_use]
+    pub fn tables_dropped(&self) -> u64 {
+        self.tables_dropped.0.load(Ordering::SeqCst)
+    }
+
     /// The host address that translated code would find for `pc` in a lookup table, if there is one. It is
     /// good for as long as that code's own finds are: until this vCPU's next `quiet`.
     #[must_use]
@@ -948,6 +959,7 @@ impl Cache {
     pub fn drop_tables(&self) -> Moment {
         let mut inner = self.inner.lock();
         let tables = inner.take_oldest_tables();
+        self.tables_dropped.0.fetch_add(1, Ordering::SeqCst);
         let moment = self.moments.next();
         for table in tables {
             inner.retired.push_back((moment, table));
@@ -964,6 +976,10 @@ impl Cache {
         next: impl Fn(&Inner, Option<Key>) -> Option<Key>,
     ) -> Moment {
         let mut inner = self.inner.lock();
+        // Before `moment`, so that whoever has been quiet since then has seen it.
+        if let Dropped::Spaces(_) = dropped {
+            self.tables_dropped.0.fetch_add(1, Ordering::SeqCst);
+        }
         let moment = self.moments.next();
         match dropped {
             Dropped::Frames(frames) => inner.forget(frames),

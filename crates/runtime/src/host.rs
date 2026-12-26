@@ -165,7 +165,8 @@ pub struct CodePage {
     pub words: usize,
     /// Its ARM physical address.
     pub frame: u64,
-    /// [`SpaceId::GLOBAL`] if the mapping is.
+    /// [`SpaceId::GLOBAL`] if the mapping is. If it is of the vCPU's own space, that is the one that its
+    /// registers name now.
     pub space: SpaceId,
 }
 
@@ -235,8 +236,8 @@ pub trait Host: Memory {
     /// address no instruction has.
     fn empty_returns(&self, el1: bool) -> u64;
 
-    /// The address space the vCPU is in: [`SpaceId::FLAT`] while its MMU is off. In EL1 it may be the last one
-    /// that EL0 was in, up to where [`Host::code_page`] finds a page there that is not global.
+    /// The address space the vCPU is in: [`SpaceId::FLAT`] while its MMU is off. In EL1 it may be the last one that this or
+    /// [`Host::code_page`] has said, unless [`Private::own_code`](state::Private::own_code) is set.
     fn space(&mut self, vcpu: &Vcpu) -> SpaceId;
 
     /// Walks to the page `va` is on, with execute permission for the current context.

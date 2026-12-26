@@ -92,6 +92,7 @@ pub struct Private {
     pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
     pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
     pub recalled: u64,                    // the page of EL1's last `ic ivau`, if no `dsb` came since (rule 8), or 1
+    pub own_code: bool,                   // EL1 runs code of one space alone, or has its table: the runtime's note, which says whether the space it is in matters (rule 10)
     pub may_switch: u64,                  // 1: units of EL1 may note a write of a TTBR and go on, if PAN is set (section 8)
     pub switched: u64,                    // 1: one has, and the host has not seen to it yet
     pub ready: [Ready; 2],                // of EL0 and EL1: what a host needs to go there by itself (section 6)
@@ -400,7 +401,8 @@ impl Cache {
     pub fn make_room(&self, ctx: Ctx) -> Moment;
     pub fn give_back(&self) -> Moment;                                       // the same of the bytes alone, though there is room: when the host's memory is short
     pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
-                                                                             // from here on it uses no address, Found, ExitId or Table from before
+                                                                             // from here on it uses no address, Found or ExitId from before
+    pub fn tables_dropped(&self) -> u64;                                     // after a `quiet`: a Table asked for since this was the same number is still good
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
     pub fn passed(&self, m: Moment) -> bool;                                 // every vCPU has been quiet since: the `dsb` may return
     pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one has not

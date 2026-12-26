@@ -42,8 +42,6 @@ pub(crate) struct Codes {
     /// The space it is in, as far as code goes, and what for. EL1 may use other tables meanwhile: see
     /// [`Codes::space`].
     own: Option<(Program, SpaceId)>,
-    /// EL1 has met code that belongs to `own`.
-    own_kernel: bool,
     /// Which code of other programs its programs run.
     member: Member,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
@@ -89,32 +87,25 @@ impl Codes {
         Codes {
             number,
             own: None,
-            own_kernel: false,
             member: Member::new(number),
             queued: None,
         }
     }
 
-    /// The space of the vCPU, whose programs' code [`Codes::share`] has looked at.
+    /// The space of the vCPU, whose programs' code [`Codes::share`] has looked at. Unless `exact`, the last one will do.
     ///
     /// While EL1 runs nothing but what all spaces share, the last space is as good as its own. Kernels go
     /// through others: at a switch between programs, they load the new ASID and the new tables one after the other,
     /// with empty tables in between.
-    pub(crate) fn space(&mut self, shared: &Shared, regime: &Regime, el1: bool) -> SpaceId {
+    pub(crate) fn space(&mut self, shared: &Shared, regime: &Regime, exact: bool) -> SpaceId {
         if !regime.on {
             return SpaceId::FLAT;
         }
         let own = match self.own {
-            Some((_, own)) if el1 && !self.own_kernel => own,
+            Some((_, own)) if !exact => own,
             _ => self.enter_own(shared, regime),
         };
         own.within(self.member.region())
-    }
-
-    /// Whether EL1 runs nothing but what all spaces share, whichever tables there are.
-    #[cfg(target_os = "none")]
-    pub(crate) const fn serve_every_space(&self) -> bool {
-        !self.own_kernel
     }
 
     /// Before EL0 runs: goes to the region of the code that its tables have.
@@ -181,7 +172,6 @@ impl Codes {
         })?;
         if page.space == OWN {
             page.space = self.enter_own(shared, regime).within(self.member.region());
-            self.own_kernel |= !el0;
         }
         Ok(page)
     }
@@ -212,7 +202,7 @@ impl Codes {
             shared.regions.renewed(None);
             spaces.lock().left(None, ticket);
         };
-        (self.own, self.own_kernel) = (Some((to, own)), false);
+        self.own = Some((to, own));
         own
     }
 

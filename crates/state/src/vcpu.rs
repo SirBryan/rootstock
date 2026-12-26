@@ -83,6 +83,10 @@ pub struct Private {
     /// The page of 4 KiB that EL1's last `IC IVAU` was for, by its address, or [`Private::NO_PAGE`] once a DSB
     /// has finished it or the page tables are others. Units pass by the next ones for that page.
     pub recalled: u64,
+    /// The code that EL1 runs, or its lookup table, may be of one space alone. Then EL1 is in the space that its
+    /// registers name, and otherwise any will do. The runtime writes it, and nobody has another note of it:
+    /// a host with one of its own once left EL1 in one space with the table of another.
+    pub own_code: bool,
     /// 1 while units of EL1 may write TTBR0_EL1 and TTBR1_EL1 without telling the host, if PAN is
     /// set as well: then nothing they do reaches the low half before the host is asked. Else 0.
     pub may_switch: u64,
@@ -138,6 +142,7 @@ impl Vcpu {
             low_end: 0,
             unfinished: 0,
             recalled: Private::NO_PAGE,
+            own_code: false,
             may_switch: 0,
             switched: 0,
             ready: [Ready::NOT; 2],

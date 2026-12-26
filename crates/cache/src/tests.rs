@@ -1327,6 +1327,35 @@ fn a_vcpu_learns_where_it_left_a_unit_while_others_place_and_drop_units() {
 }
 
 #[test]
+fn only_a_drop_of_tables_or_spaces_has_a_vcpu_ask_for_its_table_again() {
+    let b = bench();
+    b.cache.quiet(0);
+    let to = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    let mut table = b.cache.table(0, SpaceId(5), EL0).unwrap();
+    let mut seen = b.cache.tables_dropped();
+    type Act = fn(&Cache) -> Moment;
+    let cases: [(Act, bool); 5] = [
+        (|c| c.drop_mapping(Some(only(5)), A..=A), false),
+        (|c| c.drop_mapping(None, 0..=u64::MAX), false),
+        (|c| c.drop_frame(1), false),
+        (|c| c.drop_spaces(only(5)), true),
+        (Cache::drop_tables, true),
+    ];
+    for (case, (act, again)) in cases.into_iter().enumerate() {
+        act(&b.cache);
+        b.cache.quiet(0);
+        let now = b.cache.tables_dropped();
+        assert_eq!(now != seen, again, "{case}");
+        if again {
+            (table, seen) = (b.cache.table(0, SpaceId(5), EL0).unwrap(), now);
+        }
+        b.cache.compare(1, b.cache.now(), &WORDS);
+        let to = b.find(&key(1, A, 5), 0).unwrap_or(to);
+        assert!(b.cache.enter(table, to), "{case}: the table is in use");
+    }
+}
+
+#[test]
 fn the_tables_asked_for_longest_ago_make_room_and_wait_for_the_vcpus_in_them() {
     let b = bench();
     b.cache.quiet(0);
