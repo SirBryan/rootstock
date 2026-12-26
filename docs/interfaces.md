@@ -240,12 +240,12 @@ code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No
 
 | Part | Contents |
 |---|---|
-| Header | Magic, version, the four numbers above, counts, a checksum of the rest |
-| Index | Sorted: SHA-256 of the 16 KiB ARM page, its context, offset and length of its unit |
+| Header | Magic, version, the four numbers above, a SHA-256 of the rest |
+| Index | The number of units; for each, sorted: SHA-256 of the 16 KiB ARM page, its context, offset and length of its unit |
 | Units | `Unit` flattened, little-endian, no pointers |
 
-A page is looked up by its hash when it is first run. **A file is made on the user's own computer, never shipped**, and its structure is checked before use; `Unit` and its
-flattened view have the same accessors, so `place` takes either.
+A page is looked up by its hash when it is first run. **A file is made on the user's own computer, never shipped**, and its structure is checked before use:
+reading gives a `Unit` that passes `Unit::check`, or an error. The caller brings the SHA-256.
 
 ## 8. Monitor, VM and QEMU (`mmu`, `gic`, `abi`)
 

@@ -19,6 +19,7 @@ extern crate alloc;
 
 mod area;
 mod extents;
+pub mod file;
 mod lock;
 #[cfg(test)]
 mod model;
