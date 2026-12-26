@@ -37,6 +37,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
 - `tests/maps.rs` runs random programs of loops, calls and switches against the same ones translated one instruction at a time,
   and interrupts them at every host instruction.
+- `tests/found.rs` translates code that was found on a machine from each of its words, and runs it as `tests/frames.rs` runs its
+  own. The code stays out of the repository, so both tests are for whoever has some.
 - `src/fp/tests.rs` runs short random programs of floating point, scalar and on vectors, in every mode of FPCR, and
   compares them with `src/soft/`, which `src/soft/lanes/tests.rs` compares with an ARM chip.
 - `tests/atomics.rs` runs several vCPUs on the same memory, and interrupts one at every host instruction.
