@@ -6,7 +6,7 @@ use mmu::{Access, Fault, Leaf};
 use state::{Cpu, Flags, Vcpu, to_arm};
 use unit::{Ctx, FlagsAt};
 
-use crate::identity::offers;
+use crate::identity::Absent;
 use crate::interrupt::{LOOK, kicked};
 use crate::place::{Place, at_el1, go, psr, sctlr, tcr};
 use crate::registers::{self, Why, check, check_field};
@@ -149,7 +149,7 @@ pub(crate) fn enter(vcpu: &mut Vcpu, kind: u64, from: u64) -> u64 {
         pstate |= psr::SSBS;
     }
     Place::Pstate.set(vcpu, pstate);
-    if control & sctlr::SPAN == 0 {
+    if control & sctlr::SPAN == 0 && !Absent::of(vcpu).pan {
         vcpu.private.pan = 1;
     }
     vcpu.cpu.pc = Place::Vbar.get(vcpu) + group + kind;
@@ -184,12 +184,16 @@ pub fn eret(vcpu: &mut Vcpu) -> u64 {
         _ => (true, own, true),
     };
     go(vcpu, el1, own);
+    let absent = Absent::of(vcpu);
     let mut pstate = Place::Pstate.get(vcpu) & !psr::RETURNED | spsr & psr::RETURNED;
+    if absent.uao {
+        pstate &= !psr::UAO;
+    }
     if illegal {
         pstate |= psr::IL;
     }
     Place::Pstate.set(vcpu, pstate);
-    vcpu.private.pan = u64::from(spsr & psr::PAN != 0);
+    vcpu.private.pan = u64::from(spsr & psr::PAN != 0 && !absent.pan);
     vcpu.cpu.flags = Flags::from_arm((spsr & psr::NZCV) as u32);
     vcpu.cpu.excl_addr = Cpu::RESET.excl_addr;
     vcpu.cpu.pc = untagged(vcpu, Place::Elr.get(vcpu));
@@ -221,7 +225,7 @@ fn untagged(vcpu: &Vcpu, pc: u64) -> u64 {
 fn undefined(vcpu: &Vcpu, word: u32) -> u64 {
     let unknown = syndrome(class::UNKNOWN, 0);
     let inst = decode(word);
-    if !offers(inst.need()) {
+    if !Absent::of(vcpu).offers(inst.need()) {
         return unknown;
     }
     let refused = match inst {
@@ -280,6 +284,10 @@ pub fn allows(vcpu: &Vcpu, word: u32) -> bool {
 
 fn check_operation(vcpu: &Vcpu, op: SysOp) -> Result<(), Why> {
     if at_el1(vcpu) {
+        // AT S1E1RP and S1E1WP are of FEAT_PAN2.
+        if Absent::of(vcpu).pan && (op.op1(), op.crn(), op.crm()) == (0, 7, 9) {
+            return Err(Why::Missing);
+        }
         // From 4 on they are of EL2 and EL3.
         return if op.op1() < 4 {
             Ok(())
@@ -365,6 +373,7 @@ pub fn reset(vcpu: &mut Vcpu, machine: &Machine<'_>, pc: u64, x0: u64) -> Kicks 
     let lines = Place::TimerLines.get(vcpu);
     registers::reset(vcpu);
     Place::TimerLines.set(vcpu, lines);
+    Place::Absent.set(vcpu, machine.identity.absent.word());
     vcpu.private.ctx = Ctx(0);
     go(vcpu, true, true);
     Place::Pstate.set(vcpu, psr::DAIF | psr::SP);

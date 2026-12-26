@@ -45,6 +45,8 @@ pub enum Place {
     ApgaKeyHi,
     Mdscr,
     Mdccint,
+    /// Of the features that the machine leaves out: [`crate::identity::Absent`].
+    Absent,
     /// OSLSR_EL1.OSLK.
     OsLock,
     Dbgbvr0,

@@ -9,6 +9,7 @@ use gic::Kicks;
 use state::{Flags, Private, Shown, Vcpu, to_arm};
 use unit::{Ctx, FlagsAt};
 
+use crate::identity::Absent;
 use crate::identity::{self, Identity};
 use crate::interrupt::{LOOK, kicked};
 use crate::place::{Place, at_el1, go, psr, sctlr, set_context};
@@ -391,6 +392,10 @@ pub(crate) fn check(vcpu: &Vcpu, register: SysReg, write: bool) -> Result<(), Wh
 
 fn checked(vcpu: &Vcpu, register: SysReg, write: bool) -> Result<&'static Row, Why> {
     let row = find(register).ok_or(Why::Missing)?;
+    let absent = Absent::of(vcpu);
+    if absent.pan && register == SysReg::PAN || absent.uao && register == SysReg::UAO {
+        return Err(Why::Missing);
+    }
     if !(if write { row.write } else { row.read }) {
         return Err(Why::Direction);
     }
@@ -683,8 +688,11 @@ fn immediate(number: SysReg) -> Option<(PstateField, u8)> {
 
 /// Whether the vCPU may write a field of PSTATE by an immediate.
 pub(crate) fn check_field(vcpu: &Vcpu, field: PstateField) -> Result<(), Why> {
+    let absent = Absent::of(vcpu);
     match field {
         PstateField::Tco | PstateField::AllInt => Err(Why::Missing),
+        PstateField::Pan if absent.pan => Err(Why::Missing),
+        PstateField::Uao if absent.uao => Err(Why::Missing),
         _ if at_el1(vcpu) => Ok(()),
         PstateField::Uao | PstateField::Pan | PstateField::SpSel => Err(Why::Level),
         PstateField::Ssbs | PstateField::Dit => Ok(()),

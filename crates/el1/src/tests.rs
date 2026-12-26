@@ -12,6 +12,7 @@ use mmu::{Attributes, Fault, Leaf, Reason, Regime};
 use state::Vcpu;
 use unit::Ctx;
 
+use crate::identity::Absent;
 use crate::place::{at_el1, psr};
 use crate::psci::{Call, Power, hvc};
 use crate::*;
@@ -20,6 +21,11 @@ const IDENTITY: Identity = Identity {
     pa_bits: 40,
     counter_hz: 24_000_000,
     midr: identity::MIDR,
+    absent: Absent {
+        pan: false,
+        uao: false,
+        lse2: false,
+    },
 };
 const VECTORS: u64 = 0xffff_8000_0010_0000;
 /// What SCTLR_EL1 has at a reset, as the manual has it for a CPU without these features.
@@ -413,7 +419,18 @@ fn what_is_written_is_read_back_but_for_bits_the_cpu_does_not_have() {
         (SysReg::TPIDRRO_EL0, all, all),
         (SysReg::TPIDR_EL1, all, all),
         (SysReg::SP_EL0, all, all),
+        (SysReg::APIAKEYLO_EL1, all, all),
+        (SysReg::APIAKEYHI_EL1, all, all),
+        (SysReg::APIBKEYLO_EL1, all, all),
+        (SysReg::APIBKEYHI_EL1, all, all),
+        (SysReg::APDAKEYLO_EL1, all, all),
+        (SysReg::APDAKEYHI_EL1, all, all),
+        (SysReg::APDBKEYLO_EL1, all, all),
+        (SysReg::APDBKEYHI_EL1, all, all),
+        (SysReg::APGAKEYLO_EL1, all, all),
         (SysReg::APGAKEYHI_EL1, all, all),
+        (SysReg::CNTP_CVAL_EL0, all, all),
+        (SysReg::CNTV_CVAL_EL0, all, all),
         (SysReg::CPACR_EL1, all, 3 << 20),
         (SysReg::NZCV, all, 0xf << 28),
         (SysReg::DAIF, all, 0xf << 6),
@@ -752,6 +769,7 @@ fn the_vector_goes_by_the_level_and_its_stack_pointer() {
     let mut fixture = Fixture::new();
     fixture.vcpu.cpu.pc = 0x5000;
     assert_eq!(fixture.raise(Trap::Brk(1)), VECTORS + 0x200);
+    assert_eq!(fixture.get(SysReg::ESR_EL1), 0xf200_0001);
     assert_eq!(fixture.get(SysReg::SPSR_EL1) & 0x1f, 0b00101);
     let _ = fixture.immediate(SPSEL.0, SPSEL.1, 0).unwrap();
     assert_eq!(fixture.raise(Trap::Brk(1)), VECTORS);
@@ -1613,4 +1631,45 @@ fn what_is_refused_says_so_in_words() {
         format!("{refused}"),
         "a write to ZCR_EL1, which this CPU doesn't have"
     );
+}
+
+/// A machine without PAN and UAO: their registers and fields are undefined, no exception sets PAN, and
+/// no return brings either.
+#[test]
+fn a_feature_that_the_host_cannot_give_is_nowhere() {
+    const AT_S1E1RP: u32 = 0xd508_7900;
+    const AT_S1E1R: u32 = 0xd508_7800;
+    const MSR_PAN: u32 = 0xd500_419f;
+    let mut fixture = Fixture::new();
+    assert!(allows(&fixture.vcpu, AT_S1E1RP));
+    let absent = Absent {
+        pan: true,
+        uao: true,
+        lse2: true,
+    };
+    let (vcpu, machine) = fixture.parts();
+    let machine = Machine {
+        identity: Identity { absent, ..IDENTITY },
+        ..machine
+    };
+    assert_eq!(reset(vcpu, &machine, 0x4000_0000, 0), Kicks::NONE);
+    fixture.set(SysReg::VBAR_EL1, VECTORS);
+    for register in [SysReg::PAN, SysReg::UAO] {
+        assert_eq!(fixture.read(register), Err(Why::Missing));
+        assert_eq!(fixture.write(register, 0), Err(Why::Missing));
+    }
+    for (op1, op2) in [PAN, UAO] {
+        assert_eq!(fixture.immediate(op1, op2, 1), Err(Why::Missing));
+    }
+    assert!(!allows(&fixture.vcpu, AT_S1E1RP));
+    assert!(allows(&fixture.vcpu, AT_S1E1R));
+    // SPAN 0 asks for PAN in every exception.
+    fixture.set(SysReg::SCTLR_EL1, SCTLR_RESET & !(1 << 23));
+    raise(&mut fixture.vcpu, Trap::Undefined(MSR_PAN));
+    assert_eq!(fixture.get(SysReg::ESR_EL1), 0x0200_0000);
+    assert_eq!(fixture.vcpu.private.pan, 0);
+    fixture.set(SysReg::SPSR_EL1, psr::PAN | psr::UAO | 0b0101);
+    eret(&mut fixture.vcpu);
+    raise(&mut fixture.vcpu, Trap::Svc(0));
+    assert_eq!(fixture.get(SysReg::SPSR_EL1), 0b0101);
 }

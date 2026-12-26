@@ -12,7 +12,7 @@
 //! | FEAT_RDM, FEAT_DotProd, FEAT_FHM, FEAT_FCMA, FEAT_JSCVT, FEAT_FRINTTS | Their instructions |
 //! | FEAT_FlagM2 | CFINV, RMIF, SETF8 and SETF16, AXFLAG and XAFLAG |
 //! | FEAT_TLBIRANGE | TLBI by range (RVAE1IS and so on) and the outer shareable forms |
-//! | FEAT_PAuth | Its instructions. Signing gives the pointer and checking gives it back, so no pointer ever fails. PACGA computes something from the key in [`Place::ApgaKeyLo`](crate::Place::ApgaKeyLo) and the next; which function that is, is our own to choose (GPI) |
+//! | FEAT_PAuth | Its instructions. Signing gives the pointer and checking gives it back, so no pointer ever fails. PACGA computes something from the key in [`Place::ApgaKeyLo`] and the next; which function that is, is our own to choose (GPI) |
 //! | FEAT_LRCPC2 | LDAPR, LDAPUR and STLUR |
 //! | FEAT_DPB2 | DC CVAP and DC CVADP, which do what DC CVAC does |
 //! | FEAT_SB | SB: no load behind it is done speculatively |
@@ -40,6 +40,9 @@
 //! its numbers, and applies none of the workarounds that it has for faults of particular chips.
 
 use a64::{Need, SysReg};
+use state::Vcpu;
+
+use crate::place::Place;
 
 /// The parts of the identity that the machine decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,50 @@ pub struct Identity {
     pub counter_hz: u64,
     /// MIDR_EL1: who made the CPU, and which it is.
     pub midr: u64,
+    pub absent: Absent,
+}
+
+/// The features among the claims that the host cannot keep. A guest there neither sees them nor gets
+/// them. On x86-64 there is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Absent {
+    /// FEAT_PAN2.
+    pub pan: bool,
+    /// FEAT_UAO.
+    pub uao: bool,
+    /// FEAT_LSE2.
+    pub lse2: bool,
+}
+
+impl Absent {
+    /// What a vCPU keeps of it, in `Place::Absent`. FEAT_LSE2 has no instruction or register.
+    pub(crate) fn word(self) -> u64 {
+        u64::from(self.pan) | u64::from(self.uao) << 1
+    }
+
+    pub(crate) fn of(vcpu: &Vcpu) -> Absent {
+        let word = Place::Absent.get(vcpu);
+        let [pan, uao] = [0, 1].map(|bit| word >> bit & 1 != 0);
+        Absent {
+            pan,
+            uao,
+            lse2: false,
+        }
+    }
+
+    fn has(self, claim: &Claim) -> bool {
+        match (claim.register, claim.at) {
+            (MMFR1, 20) => self.pan,
+            (MMFR2, 4) => self.uao,
+            (MMFR2, 32) => self.lse2,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn offers(self, need: Need) -> bool {
+        let kept = |claim: &Claim| claim.needs.contains(&need) && !self.has(claim);
+        need == Need::Base || CLAIMS.iter().any(kept)
+    }
 }
 
 /// Implementer 0, part 0, and 15 for "the features are in the registers for them".
@@ -129,13 +176,6 @@ const CLAIMS: &[Claim] = &[
     claim("FEAT_E0PD", MMFR2, 60, 1, &[]),
 ];
 
-/// Whether an instruction that belongs to `need` is defined. If not, it is to end in
-/// [`crate::Trap::Undefined`], whoever could do it.
-#[must_use]
-pub fn offers(need: Need) -> bool {
-    need == Need::Base || CLAIMS.iter().any(|claim| claim.needs.contains(&need))
-}
-
 /// CTR_EL0: `ic` is needed for code to be seen, `dc` is not; lines of 64 bytes in everything.
 const CTR: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4;
 /// CLIDR_EL1: level 1 has caches for instructions and for data, level 2 has one for both, and nothing
@@ -143,6 +183,13 @@ const CTR: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4;
 const CLIDR: u64 = 2 << 24 | 0b100 << 3 | 0b011;
 
 impl Identity {
+    /// Whether an instruction that belongs to `need` is defined. If not, it is to end in
+    /// [`crate::Trap::Undefined`], whoever could do it.
+    #[must_use]
+    pub fn offers(&self, need: Need) -> bool {
+        self.absent.offers(need)
+    }
+
     /// A register whose encoding is in the range that Arm keeps for identification; those of it that
     /// have no meaning read as zero. `None`: it is not one of them. `number` is the vCPU's.
     pub(crate) fn read(&self, register: SysReg, number: usize) -> Option<u64> {
@@ -154,7 +201,7 @@ impl Identity {
         (range && register.crm() != 0).then(|| {
             CLAIMS
                 .iter()
-                .filter(|claim| claim.register == register)
+                .filter(|claim| claim.register == register && !self.absent.has(claim))
                 .fold(self.basis(register), |value, claim| {
                     value | claim.value << claim.at
                 })
@@ -221,6 +268,11 @@ mod tests {
         pa_bits: 40,
         counter_hz: 24_000_000,
         midr: MIDR,
+        absent: Absent {
+            pan: false,
+            uao: false,
+            lse2: false,
+        },
     };
 
     #[test]
@@ -261,6 +313,44 @@ mod tests {
         assert_eq!(read(SysReg::CTR_EL0), 0x9444_c004);
         assert_eq!(read(SysReg::CLIDR_EL1), 0x0200_0023);
         assert_eq!(read(SysReg::MIDR_EL1), 0x000f_0000);
+    }
+
+    #[test]
+    fn what_the_host_cannot_give_is_missing_from_the_registers_and_nothing_else_is() {
+        let of = |pan, uao, lse2| Identity {
+            absent: Absent { pan, uao, lse2 },
+            ..IDENTITY
+        };
+        for (identity, mmfr1, mmfr2, pan, uao) in [
+            (
+                of(true, false, false),
+                0x1000,
+                0x1000_0011_0000_0010,
+                false,
+                true,
+            ),
+            (
+                of(false, true, false),
+                0x0020_1000,
+                0x1000_0011_0000_0000,
+                true,
+                false,
+            ),
+            (
+                of(false, false, true),
+                0x0020_1000,
+                0x1000_0010_0000_0010,
+                true,
+                true,
+            ),
+        ] {
+            assert_eq!(identity.read(MMFR1, 0), Some(mmfr1));
+            assert_eq!(identity.read(MMFR2, 0), Some(mmfr2));
+            assert_eq!(identity.read(MMFR0, 0), IDENTITY.read(MMFR0, 0));
+            assert_eq!(identity.offers(Need::Pan), pan);
+            assert_eq!(identity.offers(Need::Uao), uao);
+            assert!(identity.offers(Need::Lse));
+        }
     }
 
     #[test]
@@ -328,8 +418,8 @@ mod tests {
             Sme,
             Amx,
         ];
-        assert!(offered.into_iter().all(offers));
-        assert!(!left_out.into_iter().any(offers));
+        assert!(offered.into_iter().all(|need| IDENTITY.offers(need)));
+        assert!(!left_out.into_iter().any(|need| IDENTITY.offers(need)));
         // The decoder's list ends with `Amx`.
         assert_eq!(offered.len() + left_out.len(), Amx as usize + 1);
     }
