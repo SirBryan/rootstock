@@ -24,6 +24,7 @@ mod lock;
 #[cfg(test)]
 mod model;
 mod moments;
+mod side;
 #[cfg(test)]
 mod tests;
 mod x86;
@@ -33,13 +34,14 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use unit::{Ctx, EntryPoint, Malformed, Row, SpaceId, Stub, Unit, locate};
+use unit::{Ctx, EntryPoint, Malformed, Row, SpaceId, Stub, Unit};
 
 pub use area::{Area, Entry};
 use extents::Extents;
 use lock::Lock;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
+use side::Side;
 use x86::{EXIT_STUB_LEN, displacement, relocate, write_exits};
 
 /// The largest ARM page.
@@ -169,7 +171,7 @@ struct Placed {
     /// The bytes of the unit's own code.
     code_len: u32,
     entries: Box<[EntryPoint]>,
-    side: Box<[Row]>,
+    side: Side,
     used: Box<[core::ops::Range<u32>]>,
     /// The words of `used`, one range after the other.
     words: Box<[u32]>,
@@ -571,7 +573,7 @@ impl Inner {
             len,
             code_len,
             entries: unit.entries.as_slice().into(),
-            side: unit.side.as_slice().into(),
+            side: Side::new(&unit.side),
             words: used_words.copied().collect(),
             used: unit.used.as_slice().into(),
             exits,
@@ -767,13 +769,16 @@ impl Inner {
                 let (&at, &slot) = by_host.range(..=offset).next_back()?;
                 let unit = self.slots[slot as usize].unit.as_ref()?;
                 let inside = offset - at;
-                let row = locate(&unit.side, inside).filter(|_| inside < unit.code_len)?;
+                let row = unit
+                    .side
+                    .locate(inside)
+                    .filter(|_| inside < unit.code_len)?;
                 Some((
                     UnitId {
                         slot,
                         generation: self.slots[slot as usize].generation,
                     },
-                    *row,
+                    row,
                 ))
             })
     }
