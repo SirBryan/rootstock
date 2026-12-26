@@ -144,6 +144,22 @@ No single kind of waiting stands out beside them. Of the places for operations t
 So fewer instructions come first, those for registers in the vCPU among them: loads are 2.1 to 2.7 times the native build's and stores 2.3 to 4.1 times, but they hardly wait. The last row is open: why the op cache
 holds less of our code. Other programs ran on the machine meanwhile, which moves both columns of a program, so only the difference between the two says something.
 
+**What is left of the flags.** A save is three instructions, there because something overwrites EFLAGS before the next comparison, or because a call or a return leaves the unit, and hardly anybody reads
+what it saves. Each executed save was followed to the next comparison through the whole program, and these are the points of all instructions that would go if nothing on the way overwrote EFLAGS. They are
+upper bounds, as ways that meet have to agree on where the flags are.
+
+| | awk | lua | python | sort | sqlite | tcc |
+|---|--:|--:|--:|--:|--:|--:|
+| All saves | 6.7 | 5.3 | 6.5 | 10.3 | 8.5 | 8.2 |
+| In a unit, with moves, LEA and shifts that leave the flags alone, as now | 0.6 | 0.2 | 0.7 | 0.9 | 1.7 | 1.3 |
+| and CBZ by JRCXZ | 1.0 | 0.6 | 1.7 | 2.7 | 3.9 | 2.7 |
+| and through direct calls | 1.9 | 0.9 | 2.3 | 4.6 | 4.4 | 3.9 |
+| and through returns | 2.8 | 2.2 | 4.2 | 7.1 | 6.0 | 5.5 |
+
+AND, OR and XOR have no form that leaves the flags alone, which is most of what the last line lacks. **Through a direct call** every function would need a second way in, with the flags in EFLAGS. **Through a
+return** the comparison behind the call would have to leave EFLAGS alone as well, for two instructions more at each call, which takes back most of the gain. Dropping flags at a return, as no compiler expects
+them there, is out of the question: what a return leads to is not known when it is translated, and code that does read them would read wrong ones, with nothing left to tell.
+
 ### What macOS's kernel asks of the CPU, for M4
 
 From Apple's published kernel source and a count of the registers in macOS 27's kernel for virtual machines (`kernel.release.vmapple`), beside what Linux already uses. **Not in that kernel at all**, though
