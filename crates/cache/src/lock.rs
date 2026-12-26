@@ -63,6 +63,12 @@ impl<'a, T> Guard<'a, T> {
         for _ in 0..LEFT {
             core::hint::spin_loop();
         }
+        // What others do in between is what the tests are about.
+        #[cfg(test)]
+        {
+            extern crate std;
+            std::thread::yield_now();
+        }
         lock.lock()
     }
 }

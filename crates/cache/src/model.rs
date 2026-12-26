@@ -237,6 +237,12 @@ impl Vcpu<'_> {
                 std::thread::yield_now();
                 continue;
             };
+            if self.random.below(4) == 0 {
+                // The host takes the CPU away for a while, with a table that is not to become another space's.
+                for _ in 0..self.random.below(32) {
+                    std::thread::yield_now();
+                }
+            }
             let mut pc = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
             let entry = (table.at + (pc << 2 & table.mask)) as *mut Entry;
             // SAFETY: inside the table by its mask.
