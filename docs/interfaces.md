@@ -428,21 +428,21 @@ multiple of 4096:
 
 | Part | Contents |
 |---|---|
-| Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, a SHA-256 of these and the index |
-| Index | For each record: SHA-256 of the 16 KiB ARM page, its context, its length, its own SHA-256 |
+| Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, a 64-bit sum of these and the index |
+| Index | For each record: a 64-bit hash of the 16 KiB ARM page, its context, its length, a sum of itself, its place in the batch and the identity |
 | Records | One after the other: the units made from a page in a context, each behind its length and the words it was made from, unpatched, little-endian, no pointers |
 
-- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then are its records read and checked, once in a run. The host brings the SHA-256.
+- **A start reads the indexes alone.** A page is looked up by its hash (`PageDigest`) when it is first run, and only then are its records read and their sums checked, once in a run. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
 - **A unit is unpacked and placed when code goes there**, in each address space by itself. A new process wants a few of a page's units: to place all cost as much time as to translate those few.
 - **What was read, and what is translated in this run, stays at hand**, what was asked for longest ago going first, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
-- **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So a hash taken a little too early costs time and no more.
+- **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So two pages with the same hash, and a hash taken a little too early, cost time and no more.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
 - **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
 - **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, an empty file is a good one, and neither a
   macOS update nor another CPU needs the file cleared. Whoever appends goes to the next multiple of 4096 first, so that what follows a torn batch is found.
 - **Code runs from the cache's memory, never from the file.**
 - `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it for a unit that can be entered at a word before it translates, and hand it each new one. The file
-  gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
+  gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
   with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
 - **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
