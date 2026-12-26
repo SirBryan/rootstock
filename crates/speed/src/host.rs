@@ -72,6 +72,15 @@ pub(crate) fn main() -> ExitCode {
         [file, "--whole", small, "--memory", lines, data, names @ ..] => {
             counted::whole(&counted::MEMORY, file, small, [lines, data], names)
         }
+        [
+            file,
+            "--whole",
+            small,
+            "--branches",
+            lines,
+            data,
+            names @ ..,
+        ] => counted::whole(&counted::BRANCHES, file, small, [lines, data], names),
         [file, "--whole", small, "--slots", lines, data, names @ ..] => {
             counted::whole(&counted::SLOTS, file, small, [lines, data], names)
         }

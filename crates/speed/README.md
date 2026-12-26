@@ -40,11 +40,13 @@ To compare two monitors, have `ROOTSTOCK_MONITOR_BEFORE` name the earlier one: i
 column of its own. Both must speak to the same `run-vm`.
 
 `--whole --memory LINES DIRECTORY [NAME...]` says how much of the time is memory and not instructions: page walks, code
-that was not in the first cache, and cycles that waited for either, of the program's own code in the three places. It has
-the counts of Zen 4 and of the large cores of the 12th to 14th Core. `--slots` in place of `--memory` says what becomes
-of the 6 operations that a cycle has room for: done, of a wrong guess, not there from the front end, or not taken by the
-back end; how many branches were guessed wrong; and how much the core's other thread ran, which takes its part of the
-decoders and of the op cache. Where that is more than about 1 %, hold the numbers of one place against the other's only.
+that was not in the first cache, and cycles that waited for either, of the program's own code in the three places. It
+has the counts of Zen 4 and of the large cores of the 12th to 14th Core. `--branches` in place of `--memory` gives
+cycles, instructions and the branches guessed wrong, in all, to an address in a register and by returns. `--slots` in
+place of `--memory` says what becomes of the 6 operations that a cycle has room for: done, of a wrong guess, not there
+from the front end, or not taken by the back end; how many branches were guessed wrong; and how much the core's other
+thread ran, which takes its part of the decoders and of the op cache. Where that is more than about 1 %, hold the
+numbers of one place against the other's only.
 
 `--whole --one-file LINES DIRECTORY` is a test and measures nothing: the programs run twice with one translation file for
 all of them, and must write what they write in this machine.

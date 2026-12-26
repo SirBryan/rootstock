@@ -29,6 +29,26 @@ pub(crate) const MEMORY: Question = Question {
     intel: INTEL_MEMORY,
 };
 
+/// Cycles, instructions, and branches guessed wrong: one pass, so that it is quick.
+pub(crate) const BRANCHES: Question = Question {
+    places: &[0, 1, 2],
+    turns: 3,
+    amd: &[&[
+        ("cycles, M", amd(0x76, 0, 0), Nothing),
+        ("instr, M", amd(0xc0, 0, 0), Nothing),
+        ("wrong", amd(0xc3, 0, 0), Instructions),
+        ("indirect", amd(0xca, 0, 0), Instructions),
+        ("returns", amd(0xc9, 0, 0), Instructions),
+    ]],
+    intel: &[&[
+        ("cycles, M", intel(0x3c, 0, 0), Nothing),
+        ("instr, M", intel(0xc0, 0, 0), Nothing),
+        ("wrong", intel(0xc5, 0, 0), Instructions),
+        ("indirect", intel(0xc5, 0x80, 0), Instructions),
+        ("returns", intel(0xc5, 0x08, 0), Instructions),
+    ]],
+};
+
 /// What becomes of the places for operations that each cycle has: an operation that counts, one of a wrong guess, none
 /// because the front end had none, or none because the back end took none. And how the CPU guesses branches.
 pub(crate) const SLOTS: Question = Question {
