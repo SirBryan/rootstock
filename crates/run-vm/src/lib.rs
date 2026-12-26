@@ -5,6 +5,8 @@
 //! linker's. [`Linux`] is a kernel with its first programs, put into memory as arm64's boot protocol
 //! asks, with a device tree of this machine. With `ROOTSTOCK_QEMU` in the environment,
 //! the same machine runs in QEMU.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod exits;
 mod image;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kvm;

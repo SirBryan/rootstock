@@ -1,4 +1,5 @@
 //! The machine: what `abi` asks of a VMM, and nothing more.
+use crate::exits::Counts;
 use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
 use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
@@ -104,6 +105,7 @@ pub(crate) struct Own<'a> {
     vm: &'a Fd,
     shared: &'a Shared,
     serial: &'a Mutex<Serial>,
+    exits: &'a [Counts],
 }
 
 impl Control<'_> {
@@ -116,6 +118,17 @@ impl Control<'_> {
             Devices::Own(own) => own.line(spi, up),
             Devices::Qemu(wires) => wires.line(spi, up),
         }
+    }
+
+    /// What KVM has counted since the start, of all vCPUs together, by its own names: `exits` are all that left the
+    /// virtual machine. Nothing if it is QEMU's machine, or if this KVM tells nothing.
+    #[must_use]
+    pub fn exits(&self) -> BTreeMap<String, u64> {
+        let mut sums = BTreeMap::new();
+        if let Devices::Own(own) = &self.0 {
+            own.exits.iter().for_each(|counts| counts.add_to(&mut sums));
+        }
+        sums
     }
 
     /// Types something into the serial port.
@@ -271,6 +284,8 @@ struct Common<'a> {
     end: Mutex<Option<End>>,
     ended: Condvar,
     parked: AtomicU32,
+    /// Of each vCPU that KVM tells of.
+    exits: Vec<Counts>,
 }
 
 struct Text<'a> {
@@ -363,6 +378,7 @@ impl Common<'_> {
             vm: &self.vm,
             shared: self.low.shared(),
             serial: &self.serial,
+            exits: &self.exits,
         }
     }
 
@@ -583,6 +599,7 @@ impl<'a> Machine<'a> {
             end: Mutex::new(None),
             ended: Condvar::new(),
             parked: AtomicU32::new(0),
+            exits: vcpus.iter().filter_map(Fd::counts).collect(),
         };
         let started = Instant::now();
         let how = run_all(&common, &vcpus, self.limit, self.look);

@@ -1,6 +1,7 @@
 //! Linux's KVM interface, as much of it as this machine uses: the numbers and layouts of its public
 //! user-space API.
 use crate::Error;
+use crate::exits::Counts;
 use libc::c_int;
 use std::ffi::c_ulong;
 use std::fs::File;
@@ -23,6 +24,7 @@ const SET_CPUID2: c_ulong = 0x4008_ae90;
 const SET_MP_STATE: c_ulong = 0x4004_ae99;
 const ENABLE_CAP: c_ulong = 0x4068_aea3;
 const SIGNAL_MSI: c_ulong = 0x4020_aea5;
+const GET_STATS_FD: c_ulong = 0xaece;
 
 pub(crate) const CAP_TSC_DEADLINE_TIMER: c_ulong = 72;
 pub(crate) const CAP_SPLIT_IRQCHIP: u32 = 121;
@@ -248,6 +250,12 @@ impl Fd {
         let fd = self.call(name, request, n)?;
         // SAFETY: the kernel just gave us this descriptor.
         Ok(Fd(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// What KVM counts of this vCPU, if it tells.
+    pub(crate) fn counts(&self) -> Option<Counts> {
+        let Fd(file) = self.make("KVM_GET_STATS_FD", GET_STATS_FD, 0).ok()?;
+        Counts::new(file.into())
     }
 
     /// A call on a structure of ours.

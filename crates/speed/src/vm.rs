@@ -9,13 +9,14 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use run_vm::{End, Linux, Machine, Outcome, flat};
+use run_vm::{Control, End, Linux, Machine, Outcome, flat};
 use speed::PROGRAMS;
 
 use crate::host::{child, mean};
@@ -433,7 +434,15 @@ pub(crate) fn account_whole(
         }
         let _ = fs::remove_file(&store);
         for start in ["first", "second"] {
-            let outcome = machine.start(&["+--whole", &name], Some(&store), |_| ())?;
+            let (mut before, mut exits) = (BTreeMap::new(), BTreeMap::new());
+            let outcome =
+                machine.start_and(&["+--whole", &name], Some(&store), |line, control| {
+                    if line.starts_with("begin ") {
+                        before = control.exits();
+                    } else if line.starts_with("end ") {
+                        exits = control.exits();
+                    }
+                })?;
             let took = ended(&outcome.console)?;
             println!(
                 "{name}, {start} start: {} ms, load {}",
@@ -443,10 +452,26 @@ pub(crate) fn account_whole(
             for line in longest_sum(&outcome.log) {
                 println!("{line}");
             }
+            exits.retain(|name, count| {
+                *count -= before.get(name).copied().unwrap_or_default();
+                *count != 0
+            });
+            println!("{}", exits_of(&exits, took.passed / 1e9));
         }
     }
     let _ = fs::remove_file(&store);
     Ok(())
+}
+
+/// What KVM counted during a program of so many seconds.
+fn exits_of(counts: &BTreeMap<String, u64>, seconds: f64) -> String {
+    let all = counts.get("exits").copied().unwrap_or_default();
+    let mut text = format!("KVM: {:.0} exits a second", all as f64 / seconds);
+    for (name, count) in counts {
+        // Writing to a string does not fail.
+        let _ = write!(text, ", {name} {count}");
+    }
+    text
 }
 
 /// Where the time of one of those programs goes, as a monitor with its feature `counts` tells.
@@ -688,6 +713,16 @@ impl Files {
         store: Option<&Path>,
         mut hear: impl FnMut(&str) + Send,
     ) -> Result<Outcome, String> {
+        self.start_and(names, store, |line, _| hear(line))
+    }
+
+    /// The same, where `hear` may ask the machine something.
+    fn start_and(
+        &self,
+        names: &[&str],
+        store: Option<&Path>,
+        mut hear: impl FnMut(&str, &Control<'_>) + Send,
+    ) -> Result<Outcome, String> {
         let mut machine = Machine::new(self.monitor.clone());
         let wants = names.iter().map(|name| cpus_in(name)).max();
         machine.cpus = self.cpus.max(wants.unwrap_or(1));
@@ -699,7 +734,10 @@ impl Files {
             initramfs: self.archive.clone(),
             command_line: format!("console=ttyAMA0 quiet panic=-1 -- {}", names.join(" ")),
         };
-        let outcome = machine.boot(linux).listen(|line, _| hear(line)).run();
+        let outcome = machine
+            .boot(linux)
+            .listen(|line, control| hear(line, control))
+            .run();
         let outcome = outcome.map_err(|error| error.to_string())?;
         if outcome.end != End::Off {
             return Err(format!(

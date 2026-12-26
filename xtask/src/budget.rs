@@ -162,7 +162,12 @@ fn of(log: &str, between: Option<(f64, f64)>) -> Result<String, String> {
             }
         }
     };
-    Ok(told(&from, &to))
+    let mut text = told(&from, &to);
+    // What the host says beside it.
+    for line in log.lines().filter(|line| line.starts_with("KVM: ")) {
+        let _ = writeln!(text, "{line}");
+    }
+    Ok(text)
 }
 
 /// Whether time that went to this is translated code's.
@@ -333,8 +338,10 @@ rootstock: counts: of it   1.00 %       1000 times     1000 ns  f8000000 Store";
         let two = format!(
             "awk, first start: 9 ms, load 1\n{LOG}\nawk, second start: 8 ms, load 1\n{LOG}"
         );
+        let two = two.replace("f8000000 Store", "f8000000 Store\nKVM: 7 exits a second");
         let text = of_each(&two, None).unwrap();
         assert_eq!(text.matches("25.00 s awake").count(), 2, "{text}");
         assert!(text.starts_with("awk, first start"), "{text}");
+        assert_eq!(text.matches("KVM: 7 exits a second").count(), 2, "{text}");
     }
 }
