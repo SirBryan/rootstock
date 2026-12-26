@@ -1,0 +1,297 @@
+1000000000 user 0 read-only 0 uxn 0 pxn 0
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch ok
+1000000000 user 0 read-only 0 uxn 0 pxn 1
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch ok
+1000000000 user 0 read-only 0 uxn 1 pxn 0
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch 8200000f
+1000000000 user 0 read-only 0 uxn 1 pxn 1
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch 8200000f
+1000000000 user 0 read-only 1 uxn 0 pxn 0
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch ok
+1000000000 user 0 read-only 1 uxn 0 pxn 1
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch ok
+1000000000 user 0 read-only 1 uxn 1 pxn 0
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch 8200000f
+1000000000 user 0 read-only 1 uxn 1 pxn 1
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch 8200000f
+1000000000 user 1 read-only 0 uxn 0 pxn 0
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch ok
+1000000000 user 1 read-only 0 uxn 0 pxn 1
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch ok
+1000000000 user 1 read-only 0 uxn 1 pxn 0
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch 8200000f
+1000000000 user 1 read-only 0 uxn 1 pxn 1
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch 8200000f
+1000000000 user 1 read-only 1 uxn 0 pxn 0
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch ok, el0: ldr ok str 9200004f fetch ok
+1000000000 user 1 read-only 1 uxn 0 pxn 1
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch 8600000f, el0: ldr ok str 9200004f fetch ok
+1000000000 user 1 read-only 1 uxn 1 pxn 0
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch ok, el0: ldr ok str 9200004f fetch 8200000f
+1000000000 user 1 read-only 1 uxn 1 pxn 1
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch 8600000f, el0: ldr ok str 9200004f fetch 8200000f
+ffffff9000000000 user 0 read-only 0 uxn 0 pxn 0
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch ok
+ffffff9000000000 user 0 read-only 0 uxn 0 pxn 1
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch ok
+ffffff9000000000 user 0 read-only 0 uxn 1 pxn 0
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch 8200000f
+ffffff9000000000 user 0 read-only 0 uxn 1 pxn 1
+  pan 0: ldr ok str ok ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str ok ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch 8200000f
+ffffff9000000000 user 0 read-only 1 uxn 0 pxn 0
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch ok
+ffffff9000000000 user 0 read-only 1 uxn 0 pxn 1
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch ok
+ffffff9000000000 user 0 read-only 1 uxn 1 pxn 0
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch ok, el0: ldr 9200000f str 9200004f fetch 8200000f
+ffffff9000000000 user 0 read-only 1 uxn 1 pxn 1
+  pan 0: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  pan 1: ldr ok str 9600004f ldtr 9600000f sttr 9600004f
+  fetch 8600000f, el0: ldr 9200000f str 9200004f fetch 8200000f
+ffffff9000000000 user 1 read-only 0 uxn 0 pxn 0
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch ok
+ffffff9000000000 user 1 read-only 0 uxn 0 pxn 1
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch ok
+ffffff9000000000 user 1 read-only 0 uxn 1 pxn 0
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch 8200000f
+ffffff9000000000 user 1 read-only 0 uxn 1 pxn 1
+  pan 0: ldr ok str ok ldtr ok sttr ok
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr ok
+  fetch 8600000f, el0: ldr ok str ok fetch 8200000f
+ffffff9000000000 user 1 read-only 1 uxn 0 pxn 0
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch ok, el0: ldr ok str 9200004f fetch ok
+ffffff9000000000 user 1 read-only 1 uxn 0 pxn 1
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch 8600000f, el0: ldr ok str 9200004f fetch ok
+ffffff9000000000 user 1 read-only 1 uxn 1 pxn 0
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch ok, el0: ldr ok str 9200004f fetch 8200000f
+ffffff9000000000 user 1 read-only 1 uxn 1 pxn 1
+  pan 0: ldr ok str 9600004f ldtr ok sttr 9600004f
+  pan 1: ldr 9600000f str 9600004f ldtr ok sttr 9600004f
+  fetch 8600000f, el0: ldr ok str 9200004f fetch 8200000f
+a block of 200000:
+  at 0: 0
+  at 1000: 1000
+  at 100008: 100008
+  at 1ffff8: 1ffff8
+  store ok and at el0 ok
+  arrived 0
+  gone: 96000006 96000006
+16 contiguous pages: true, el0 ok
+  gone: 96000007 96000007
+a block at level 1: 5ca1ab1e
+  gone: 96000005
+nothing in level 3: 96000007 far 1000001028, 96000047 at el0 92000007
+  fetch 86000007 at el0 82000007
+nothing in level 2: 96000006 far 1000200028, 96000046 at el0 92000006
+  fetch 86000006 at el0 82000006
+nothing in level 1: 96000005 far 10c0000028, 96000045 at el0 92000005
+  fetch 86000005 at el0 82000005
+nothing above the low half: 96000004 far 8000000028, 96000044 at el0 92000004
+  fetch 86000004 at el0 82000004
+nothing below the high half: 96000004 far ffffff0000000028, 96000044 at el0 92000004
+  fetch 86000004 at el0 82000004
+nothing with bits in the top byte: 96000004 far ab00001000000028, 96000044 at el0 92000004
+  fetch 86000004 at el0 82000004
+top byte ignored: ok 1234
+  code there: 56000fff, back to 1000000004
+  nothing there: 96000007 far ab00001000001000
+walks off: 96000004
+a page behind the physical addresses: 96000003
+a table behind them: 96000002
+level 3 without its page bit: 96000007
+a block not accessed yet: 9600000a at el0 9200000a
+a page not accessed yet: 9600000b at el0 9200000b
+  and with its flag: ok
+over the edge, both:
+  ldr x at -4: ok far edge +0
+  str x at -4: ok far edge +0
+  ldrh at -1: ok far edge +0
+  ldp x at -8: ok far edge +0
+  ldp x at -12: ok far edge +0
+  stp x at -8: ok far edge +0
+  ldr x at -4, el0: ok far edge +0
+  str x at -4, el0: ok far edge +0
+over the edge, the second missing:
+  ldr x at -4: 96000007 far edge +0
+  str x at -4: 96000047 far edge +0
+  ldrh at -1: 96000007 far edge +0
+  ldp x at -8: 96000007 far edge +0
+  ldp x at -12: 96000007 far edge +0
+  stp x at -8: 96000047 far edge +0
+  ldr x at -4, el0: 92000007 far edge +0
+  str x at -4, el0: 92000047 far edge +0
+over the edge, the first missing:
+  ldr x at -4: 96000007 far edge -4
+  str x at -4: 96000047 far edge -4
+  ldrh at -1: 96000007 far edge -1
+  ldp x at -8: 96000007 far edge -8
+  ldp x at -12: 96000007 far edge -12
+  stp x at -8: 96000047 far edge -8
+  ldr x at -4, el0: 92000007 far edge -4
+  str x at -4, el0: 92000047 far edge -4
+over the edge, the second read-only:
+  ldr x at -4: ok far edge +0
+  str x at -4: 9600004f far edge +0
+  ldrh at -1: ok far edge +0
+  ldp x at -8: ok far edge +0
+  ldp x at -12: ok far edge +0
+  stp x at -8: 9600004f far edge +0
+  ldr x at -4, el0: ok far edge +0
+  str x at -4, el0: 9200004f far edge +0
+over the edge, the second the kernel's:
+  ldr x at -4: ok far edge +0
+  str x at -4: ok far edge +0
+  ldrh at -1: ok far edge +0
+  ldp x at -8: ok far edge +0
+  ldp x at -12: ok far edge +0
+  stp x at -8: ok far edge +0
+  ldr x at -4, el0: 9200000f far edge +0
+  str x at -4, el0: 9200004f far edge +0
+normal: ldr ok ok str ok
+  ldp x ok
+  ldp x at 4 ok
+  el0 ldr ok ok
+  dc zva ok
+  dc civac ok
+not cached: ldr ok ok str ok
+  ldp x ok
+  ldp x at 4 ok
+  el0 ldr ok ok
+  dc zva ok
+  dc civac ok
+device: ldr ok 96000021 str 96000061
+  ldp x ok
+  ldp x at 4 96000021
+  el0 ldr ok 92000021
+  dc zva 96000061
+  dc civac ok
+checked: ldr ok 96000021 ldp at 8 ok
+  el0 ldr 92000021
+  ldar ok
+  ldxr at 4 96000021
+  ldar over 16 bytes 96000021
+nothing there: dc zva 96000047
+  dc cvau 96000147 dc civac 96000147
+  dc ivac 96000147 ic ivau 96000147
+tlbi vae1: a 96000007 b
+tlbi vaae1: a 96000007 b
+tlbi vale1: a 96000007 b
+tlbi vaale1: a 96000007 b
+tlbi aside1: a 96000007 b
+tlbi vae1is: a 96000007 b
+tlbi vaae1is: a 96000007 b
+tlbi vale1is: a 96000007 b
+tlbi vaale1is: a 96000007 b
+tlbi aside1is: a 96000007 b
+tlbi vae1: a 96000007 b
+tlbi vaale1is: a 96000007 b
+tlbi vmalle1: 96000007
+read-only: ok ok, then 9600004f 9200004f
+  writable again: ok ok
+a table gone: 96000006
+  a block instead: c
+  gone by an address in it: 96000006
+64 new pages, each missing before: true
+space 0: a c
+space 1: b c
+space 0: a c
+space 1: b c
+space 0: a c
+space 1: b c
+space 1 still: b
+space 0: 96000007 c
+  another page: b
+an asid used again: d
+missing:
+  at s1e1r: f, true
+  at s1e1w: f, true
+  at s1e0r: f, true
+  at s1e0w: f, true
+  with pan, write false: 1, true
+  with pan, write true: 1, true
+kernel:
+  at s1e1r: there true, true
+  at s1e1w: there true, true
+  at s1e0r: 1f, true
+  at s1e0w: 1f, true
+  with pan, write false: 0, true
+  with pan, write true: 0, true
+kernel read-only:
+  at s1e1r: there true, true
+  at s1e1w: 1f, true
+  at s1e0r: 1f, true
+  at s1e0w: 1f, true
+  with pan, write false: 0, true
+  with pan, write true: 1, true
+user:
+  at s1e1r: there true, true
+  at s1e1w: there true, true
+  at s1e0r: there true, true
+  at s1e0w: there true, true
+  with pan, write false: 1, true
+  with pan, write true: 1, true
+user read-only:
+  at s1e1r: there true, true
+  at s1e1w: 1f, true
+  at s1e0r: there true, true
+  at s1e0w: 1f, true
+  with pan, write false: 1, true
+  with pan, write true: 1, true

@@ -1,5 +1,6 @@
 //! The programs, one to a file.
 mod exceptions;
+mod paging;
 mod psci;
 mod registers;
 
@@ -7,6 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use bare::PROGRAMS;
 
+use crate::mmu::Granule;
 use crate::start::Started;
 
 /// The program that runs.
@@ -19,6 +21,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "exceptions" => exceptions::run(),
         "registers" => registers::run(),
         "psci" => psci::run(),
+        "paging-16k" => paging::run(Granule::K16),
+        "paging-4k" => paging::run(Granule::K4),
         _ => say!("{name} is listed and not there"),
     }
 }

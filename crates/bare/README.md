@@ -8,6 +8,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `exceptions` | Entry and return of every kind of exception, with ESR, FAR, ELR and SPSR, at EL1 and EL0 |
 | `registers` | Which bits of each system register keep what is written |
 | `psci` | vCPUs switched on and off |
+| `paging-16k`, `paging-4k` | Page tables with either granule: rights with PAN, blocks and contiguous runs, faults and their addresses, memory types, TLBI, address spaces, AT |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it
 there with a program's number in `x0`. The program writes lines to the serial port and switches the machine off. The
@@ -31,6 +32,7 @@ each program, and left out of what it writes.
 ## Where things are
 
 - `src/programs/`: the programs. `src/programs.rs`: which name is which.
+- `src/mmu.rs`: page tables, and the move to the high half that most programs begin with.
 - `src/cpu.rs`: exceptions as values, `tried!` and `tried_el0!` among them. `src/start.rs`: the first instructions and the
   exception vectors.
 

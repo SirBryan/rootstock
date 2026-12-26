@@ -1,0 +1,610 @@
+//! Page tables, with pages of 16 KiB and 47 bits of address, and with 4 KiB and 39: who may do what,
+//! blocks and contiguous runs, faults and their level, changes and TLBI, address spaces.
+//!
+//! The program lives in the high half and tries things in the low one, or in another part of the high.
+//!
+//! **Choices.** A changed entry is only read after a TLBI, and a valid one is made invalid first, as
+//! the architecture asks. The hardware does not set access flags, as an M3 does not. In PAR_EL1 the
+//! memory's attributes are left out.
+use core::arch::asm;
+use core::fmt;
+
+use crate::cpu::{Frame, SVC, enter, forget, seen, user};
+use crate::mmu::{
+    ACCESSED, CONTIGUOUS, DEVICE, Granule, HIGH, MEMORY, NOT_GLOBAL, PXN, READ_ONLY, TABLE, Tables,
+    UNCACHED, USER, UXN, VALID, climb, fresh, physical, reach, use_low,
+};
+
+/// Where the program tries things.
+const LOW: u64 = 0x10_0000_0000;
+const HIGHER: u64 = HIGH + 0x10_0000_0000;
+/// EL0's code.
+const CODE: u64 = 0x20_0000_0000;
+
+pub(crate) fn run(granule: Granule) -> ! {
+    match granule {
+        Granule::K4 => climb(granule, with_4k),
+        Granule::K16 => climb(granule, with_16k),
+    }
+}
+
+extern "C" fn with_4k() {
+    main(Granule::K4);
+}
+
+extern "C" fn with_16k() {
+    main(Granule::K16);
+}
+
+/// The low half, the high one, and a page with EL0's code.
+struct Space {
+    granule: Granule,
+    low: Tables,
+    high: Tables,
+}
+
+/// EL0's code: an instruction each, then a call to EL1.
+const LOAD: u64 = CODE;
+const STORE: u64 = CODE + 8;
+const WORDS: [u32; 4] = [0xf940_0000, 0xd401_ffe1, 0xf900_001f, 0xd401_ffe1];
+
+fn main(granule: Granule) {
+    let low = Tables::new(granule);
+    let high = Tables {
+        granule,
+        root: read!("ttbr1_el1"),
+    };
+    let space = Space { granule, low, high };
+    use_low(low.root);
+    let code = fresh(1);
+    for (n, word) in WORDS.into_iter().enumerate() {
+        // SAFETY: new memory.
+        unsafe { reach::<u32>(code + n as u64 * 4).write_volatile(word) };
+    }
+    low.map(CODE, 3, code, MEMORY | USER | READ_ONLY | PXN);
+    maintain!("ic ialluis");
+    space.rights();
+    space.sizes();
+    space.missing();
+    space.crossing();
+    space.kinds();
+    space.changes();
+    space.address_spaces();
+    space.translate();
+}
+
+/// What an access came to: nothing, or its ESR_EL1.
+struct Came(Option<Frame>);
+
+impl fmt::Display for Came {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.0 {
+            None => f.write_str("ok"),
+            Some(frame) => write!(f, "{:08x}", frame.esr),
+        }
+    }
+}
+
+/// An access that EL0 does, by its code above, or a fetch from `pc`.
+fn el0(pc: u64, x0: u64) -> Came {
+    let mut frame = user(pc, x0, 0);
+    enter(&mut frame);
+    Came((frame.class() != SVC).then_some(frame))
+}
+
+fn load(va: u64) -> Came {
+    Came(probe!("ldr x1, [x0]", va))
+}
+
+fn store(va: u64) -> Came {
+    Came(probe!("str xzr, [x0]", va))
+}
+
+/// What is at an address; all ones where a fault came instead.
+fn read_through(va: u64) -> u64 {
+    let mut value = u64::MAX;
+    forget();
+    // SAFETY: a page of the program's own, or an exception, whose handler keeps all registers.
+    unsafe { asm!("ldr {v}, [{va}]", v = inout(reg) value, va = in(reg) va) };
+    if seen().is_some() { u64::MAX } else { value }
+}
+
+/// Writes a number at a physical address.
+fn mark(at: u64, value: u64) {
+    // SAFETY: memory from `fresh`.
+    unsafe { reach::<u64>(at).write_volatile(value) };
+}
+
+fn marked(at: u64) -> u64 {
+    // SAFETY: as in `mark`.
+    unsafe { reach::<u64>(at).read_volatile() }
+}
+
+impl Space {
+    fn half(&self, va: u64) -> &Tables {
+        if va >> 63 == 0 { &self.low } else { &self.high }
+    }
+
+    /// Every combination of AP, UXN and PXN, in both halves.
+    fn rights(&self) {
+        let page = fresh(1);
+        // `svc #0xfff` for EL0's fetch, `ret` behind it for EL1's.
+        mark(page, 0xd401_ffe1);
+        mark(page + 8, 0xd65f_03c0);
+        maintain!("ic ialluis");
+        for va in [LOW, HIGHER] {
+            for n in 0..16 {
+                let pick = |bit: u32, what: u64| if n >> bit & 1 == 0 { 0 } else { what };
+                let bits = pick(3, USER) | pick(2, READ_ONLY) | pick(1, UXN) | pick(0, PXN);
+                self.half(va).set(va, 3, 0);
+                maintain!("tlbi vaae1is", va >> 12);
+                self.half(va).map(va, 3, page, MEMORY | bits);
+                say!(
+                    "{va:x} user {} read-only {} uxn {} pxn {}",
+                    n >> 3,
+                    n >> 2 & 1,
+                    n >> 1 & 1,
+                    n & 1
+                );
+                for pan in [0, 1] {
+                    set!("s3_0_c4_c2_3", pan << 22);
+                    let as_user = Came(probe!("ldtr x1, [x0]", va + 16));
+                    let stores_as_user = Came(probe!("sttr xzr, [x0]", va + 16));
+                    let (load, store) = (load(va + 16), store(va + 16));
+                    say!(
+                        "  pan {pan}: ldr {load} str {store} ldtr {as_user} sttr {stores_as_user}"
+                    );
+                }
+                set!("s3_0_c4_c2_3", 0);
+                let run = Came(probe!("blr x0", va + 8));
+                say!(
+                    "  fetch {run}, el0: ldr {} str {} fetch {}",
+                    el0(LOAD, va + 16),
+                    el0(STORE, va + 16),
+                    el0(va, 0)
+                );
+            }
+            self.half(va).set(va, 3, 0);
+            maintain!("tlbi vmalle1is");
+        }
+    }
+
+    /// Blocks and contiguous runs: what is behind each part of them.
+    fn sizes(&self) {
+        let (page, block) = (self.granule.page(), self.granule.entry(2));
+        let whole = fresh(block >> 14);
+        for at in [0, page, block / 2 + 8, block - 8] {
+            mark(whole + at, whole + at);
+        }
+        mark(whole + block / 2, 7);
+        // The table of the pages above goes first.
+        self.low.set(LOW, 2, 0);
+        maintain!("tlbi vmalle1is");
+        self.low.map(LOW, 2, whole, MEMORY | USER);
+        say!("a block of {block:x}:");
+        for at in [0, page, block / 2 + 8, block - 8] {
+            say!(
+                "  at {at:x}: {:x}",
+                read_through(LOW + at).wrapping_sub(whole)
+            );
+        }
+        say!(
+            "  store {} and at el0 {}",
+            store(LOW + block - 16),
+            el0(STORE, LOW + block / 2)
+        );
+        say!("  arrived {:x}", marked(whole + block / 2));
+        self.low.set(LOW, 2, 0);
+        maintain!("tlbi vae1is", LOW >> 12);
+        say!("  gone: {} {}", load(LOW), load(LOW + block - 8));
+
+        // As many pages as may be marked as one run.
+        let run = match self.granule {
+            Granule::K4 => 16,
+            Granule::K16 => 128,
+        };
+        let pages = fresh((run * page) >> 14);
+        for n in 0..run {
+            mark(pages + n * page + 24, n);
+            self.low.map(
+                LOW + n * page,
+                3,
+                pages + n * page,
+                MEMORY | USER | CONTIGUOUS,
+            );
+        }
+        let good = (0..run)
+            .rev()
+            .all(|n| read_through(LOW + n * page + 24) == n);
+        say!(
+            "{run} contiguous pages: {good}, el0 {}",
+            el0(STORE, LOW + page * 3)
+        );
+        for n in 0..run {
+            self.low.set(LOW + n * page, 3, 0);
+        }
+        for n in 0..run {
+            maintain!("tlbi vale1is", (LOW + n * page) >> 12);
+        }
+        say!("  gone: {} {}", load(LOW), load(LOW + (run - 1) * page));
+
+        if self.granule == Granule::K4 {
+            // One gigabyte, which has all of the memory in it.
+            let own = physical(&raw const WORDS_AT);
+            self.low.set(LOW, 1, 0);
+            maintain!("tlbi vmalle1is");
+            self.low.map(LOW, 1, bare::RAM, MEMORY);
+            say!(
+                "a block at level 1: {:x}",
+                read_through(LOW + own - bare::RAM)
+            );
+            self.low.set(LOW, 1, 0);
+            maintain!("tlbi vmalle1is");
+            say!("  gone: {}", load(LOW));
+        }
+    }
+
+    /// Translation faults at each level, and addresses that are too large.
+    fn missing(&self) {
+        let page = fresh(1);
+        self.low.map(LOW, 3, page, MEMORY | USER);
+        let block = self.granule.entry(2);
+        for (what, va) in [
+            ("in level 3", LOW + self.granule.page()),
+            ("in level 2", LOW + block),
+            ("in level 1", LOW + 3 * self.granule.entry(1)),
+            ("above the low half", 1 << self.granule.reach()),
+            (
+                "below the high half",
+                !0 << self.granule.reach() ^ 1 << self.granule.reach(),
+            ),
+            ("with bits in the top byte", LOW | 0xab << 56),
+        ] {
+            let came = load(va + 40);
+            let far = came.0.map_or(0, |frame| frame.far);
+            say!(
+                "nothing {what}: {came} far {far:x}, {} at el0 {}",
+                store(va),
+                el0(LOAD, va)
+            );
+            say!(
+                "  fetch {} at el0 {}",
+                Came(probe!("blr x0", va)),
+                el0(va, 0)
+            );
+        }
+        // A second time with the top byte ignored.
+        let tcr = read!("tcr_el1");
+        set!("tcr_el1", tcr | 1 << 37);
+        mark(page + 40, 0x1234);
+        mark(page, u64::from(WORDS[1]));
+        maintain!("ic ialluis");
+        maintain!("tlbi vmalle1is");
+        let tagged = LOW | 0xab << 56;
+        say!(
+            "top byte ignored: {} {:x}",
+            load(tagged),
+            read_through(tagged + 40)
+        );
+        let mut frame = user(tagged, 0, 0);
+        enter(&mut frame);
+        say!("  code there: {:08x}, back to {:x}", frame.esr, frame.elr);
+        let came = load(tagged + self.granule.page());
+        say!(
+            "  nothing there: {came} far {:x}",
+            came.0.map_or(0, |frame| frame.far)
+        );
+        // No walks in the low half.
+        set!("tcr_el1", tcr | 1 << 7);
+        maintain!("tlbi vmalle1is");
+        say!("walks off: {}", load(LOW));
+        set!("tcr_el1", tcr);
+        maintain!("tlbi vmalle1is");
+        // The regime has 40 bits of physical address.
+        let next = LOW + self.granule.page();
+        self.low.map(next, 3, 1 << 40, MEMORY);
+        say!("a page behind the physical addresses: {}", load(next));
+        self.low.set(LOW + block, 2, 1 << 40 | VALID | TABLE);
+        say!("a table behind them: {}", load(LOW + block));
+        self.low.set(LOW + block, 2, 0);
+        maintain!("tlbi vmalle1is");
+        self.low.set(next, 3, page | MEMORY);
+        say!("level 3 without its page bit: {}", load(next));
+        self.low.set(next, 3, 0);
+        self.low
+            .map(LOW + block, 2, page & !(block - 1), MEMORY & !ACCESSED);
+        say!(
+            "a block not accessed yet: {} at el0 {}",
+            load(LOW + block),
+            el0(LOAD, LOW + block)
+        );
+        self.low.set(LOW + block, 2, 0);
+        self.low.map(next, 3, page, (MEMORY | USER) & !ACCESSED);
+        say!(
+            "a page not accessed yet: {} at el0 {}",
+            load(next),
+            el0(LOAD, next)
+        );
+        // An entry without the flag is never kept, so no TLBI is needed.
+        self.low.map(next, 3, page, MEMORY | USER);
+        say!("  and with its flag: {}", load(next));
+        self.low.set(next, 3, 0);
+        self.low.set(LOW, 3, 0);
+        maintain!("tlbi vmalle1is");
+    }
+
+    /// Accesses over the end of a page: which address does the fault name?
+    fn crossing(&self) {
+        let size = self.granule.page();
+        let pages = fresh(4);
+        let edge = LOW + size;
+        for (what, first, second) in [
+            ("both", MEMORY | USER, MEMORY | USER),
+            ("the second missing", MEMORY | USER, 0),
+            ("the first missing", 0, MEMORY | USER),
+            (
+                "the second read-only",
+                MEMORY | USER,
+                MEMORY | USER | READ_ONLY,
+            ),
+            ("the second the kernel's", MEMORY | USER, MEMORY),
+        ] {
+            for (va, bits, at) in [(LOW, first, pages), (edge, second, pages + size)] {
+                self.low.set(va, 3, 0);
+                maintain!("tlbi vaae1is", va >> 12);
+                if bits != 0 {
+                    self.low.map(va, 3, at, bits);
+                }
+            }
+            say!("over the edge, {what}:");
+            let tell = |name: &str, came: Came| {
+                let far = came.0.map_or(0, |frame| frame.far.wrapping_sub(edge));
+                say!("  {name}: {came} far edge {:+}", far as i64);
+            };
+            tell("ldr x at -4", Came(probe!("ldr x1, [x0]", edge - 4)));
+            tell("str x at -4", Came(probe!("str xzr, [x0]", edge - 4)));
+            tell("ldrh at -1", Came(probe!("ldrh w1, [x0]", edge - 1)));
+            tell("ldp x at -8", Came(probe!("ldp x1, x2, [x0]", edge - 8)));
+            tell("ldp x at -12", Came(probe!("ldp x1, x2, [x0]", edge - 12)));
+            tell("stp x at -8", Came(probe!("stp xzr, xzr, [x0]", edge - 8)));
+            tell("ldr x at -4, el0", el0(LOAD, edge - 4));
+            tell("str x at -4, el0", el0(STORE, edge - 4));
+        }
+        self.low.set(LOW, 3, 0);
+        self.low.set(edge, 3, 0);
+        maintain!("tlbi vmalle1is");
+    }
+
+    /// Memory types: what alignment each asks for.
+    fn kinds(&self) {
+        let page = fresh(1);
+        for (what, kind) in [
+            ("normal", MEMORY),
+            ("not cached", VALID | UNCACHED | ACCESSED),
+            ("device", VALID | DEVICE | ACCESSED),
+        ] {
+            self.low.map(LOW, 3, page, kind | USER);
+            say!(
+                "{what}: ldr {} {} str {}",
+                load(LOW + 8),
+                load(LOW + 9),
+                store(LOW + 10)
+            );
+            say!("  ldp x {}", Came(probe!("ldp x1, x2, [x0]", LOW + 24)));
+            say!(
+                "  ldp x at 4 {}",
+                Came(probe!("ldp x1, x2, [x0]", LOW + 28))
+            );
+            say!("  el0 ldr {} {}", el0(LOAD, LOW + 8), el0(LOAD, LOW + 9));
+            say!("  dc zva {}", Came(probe!("dc zva, x0", LOW + 64)));
+            say!("  dc civac {}", Came(probe!("dc civac, x0", LOW + 65)));
+            self.low.set(LOW, 3, 0);
+            maintain!("tlbi vaae1is", LOW >> 12);
+        }
+        let sctlr = read!("sctlr_el1");
+        set!("sctlr_el1", sctlr | 2);
+        self.low.map(LOW, 3, page, MEMORY | USER);
+        say!(
+            "checked: ldr {} {} ldp at 8 {}",
+            load(LOW + 8),
+            load(LOW + 9),
+            Came(probe!("ldp x1, x2, [x0]", LOW + 24))
+        );
+        say!("  el0 ldr {}", el0(LOAD, LOW + 9));
+        set!("sctlr_el1", sctlr);
+        say!("  ldar {}", Came(probe!("ldar x1, [x0]", LOW + 24)));
+        say!("  ldxr at 4 {}", Came(probe!("ldxr x1, [x0]", LOW + 28)));
+        say!(
+            "  ldar over 16 bytes {}",
+            Came(probe!("ldar x1, [x0]", LOW + 28))
+        );
+        self.low.set(LOW, 3, 0);
+        maintain!("tlbi vaae1is", LOW >> 12);
+        // Cache operations need a mapping too, and count as writes or not.
+        say!("nothing there: dc zva {}", Came(probe!("dc zva, x0", LOW)));
+        say!(
+            "  dc cvau {} dc civac {}",
+            Came(probe!("dc cvau, x0", LOW)),
+            Came(probe!("dc civac, x0", LOW))
+        );
+        say!(
+            "  dc ivac {} ic ivau {}",
+            Came(probe!("dc ivac, x0", LOW)),
+            Came(probe!("ic ivau, x0", LOW))
+        );
+    }
+
+    /// Each TLBI, after which the change before it is seen.
+    fn changes(&self) {
+        let (a, b) = (fresh(1), fresh(1));
+        mark(a, 0xa);
+        mark(b, 0xb);
+        let page = LOW >> 12;
+        macro_rules! each {
+            ($va:expr; $($what:literal $argument:expr),*) => { $(
+                let va: u64 = $va;
+                let bits = if va == LOW { MEMORY | NOT_GLOBAL } else { MEMORY };
+                self.half(va).map(va, 3, a, bits);
+                let before = read_through(va);
+                self.half(va).set(va, 3, 0);
+                maintain!($what, $argument);
+                let between = load(va);
+                self.half(va).map(va, 3, b, bits);
+                let after = read_through(va);
+                self.half(va).set(va, 3, 0);
+                maintain!("tlbi vmalle1is");
+                say!(concat!($what, ": {:x} {} {:x}"), before, between, after);
+            )* };
+        }
+        // The root is used with ASID 0.
+        each!(LOW; "tlbi vae1" page, "tlbi vaae1" page, "tlbi vale1" page, "tlbi vaale1" page, "tlbi aside1" 0,
+            "tlbi vae1is" page, "tlbi vaae1is" page, "tlbi vale1is" page, "tlbi vaale1is" page, "tlbi aside1is" 0);
+        let higher = HIGHER >> 12 & 0xfff_ffff_ffff;
+        each!(HIGHER; "tlbi vae1" higher, "tlbi vaale1is" higher);
+        self.high.map(HIGHER, 3, a, MEMORY);
+        read_through(HIGHER);
+        self.high.set(HIGHER, 3, 0);
+        maintain!("tlbi vmalle1");
+        say!("tlbi vmalle1: {}", load(HIGHER));
+
+        // Less rights, then more.
+        self.low.map(LOW, 3, a, MEMORY | USER);
+        let before = (store(LOW), el0(STORE, LOW));
+        self.low.map(LOW, 3, a, MEMORY | USER | READ_ONLY);
+        maintain!("tlbi vale1is", page);
+        say!(
+            "read-only: {} {}, then {} {}",
+            before.0,
+            before.1,
+            store(LOW),
+            el0(STORE, LOW)
+        );
+        self.low.map(LOW, 3, a, MEMORY | USER);
+        maintain!("tlbi vale1is", page);
+        say!("  writable again: {} {}", store(LOW), el0(STORE, LOW));
+
+        // A table's end: the last level goes, then a block takes the place of its table.
+        let block = self.granule.entry(2);
+        self.low.set(LOW, 2, 0);
+        maintain!("tlbi vae1is", page);
+        say!("a table gone: {}", load(LOW));
+        let whole = fresh(block >> 14);
+        mark(whole + 4 * self.granule.page(), 0xc);
+        self.low.map(LOW, 2, whole, MEMORY);
+        say!(
+            "  a block instead: {:x}",
+            read_through(LOW + 4 * self.granule.page())
+        );
+        self.low.set(LOW, 2, 0);
+        maintain!("tlbi vae1is", (LOW + block / 2) >> 12);
+        say!(
+            "  gone by an address in it: {}",
+            load(LOW + 4 * self.granule.page())
+        );
+
+        // Missing entries are never kept: a new one needs no TLBI.
+        let mut good = true;
+        for n in 0..64 {
+            let va = LOW + n * self.granule.page();
+            good &= load(va).0.is_some();
+            self.low.map(va, 3, if n % 2 == 0 { a } else { b }, MEMORY);
+            mark(b, 0xb);
+            good &= load(va).0.is_none();
+        }
+        say!("64 new pages, each missing before: {good}");
+        for n in 0..64 {
+            self.low.set(LOW + n * self.granule.page(), 3, 0);
+        }
+        maintain!("tlbi vmalle1is");
+    }
+
+    /// Two address spaces by their ASID, with one global page.
+    fn address_spaces(&self) {
+        let (a, b, both) = (fresh(1), fresh(1), fresh(1));
+        mark(a, 0xa);
+        mark(b, 0xb);
+        mark(both, 0xc);
+        let spaces = [Tables::new(self.granule), Tables::new(self.granule)];
+        let shared = LOW + self.granule.page();
+        for (space, page) in spaces.iter().zip([a, b]) {
+            space.map(LOW, 3, page, MEMORY | USER | NOT_GLOBAL);
+            space.map(shared, 3, both, MEMORY | USER);
+        }
+        let go = |n: usize| set!("ttbr0_el1", (n as u64 + 1) << 48 | spaces[n].root);
+        for _ in 0..3 {
+            for n in [0, 1] {
+                go(n);
+                say!(
+                    "space {n}: {:x} {:x}",
+                    read_through(LOW),
+                    read_through(shared)
+                );
+            }
+        }
+        // The first space's page goes while the second is in use.
+        spaces[0].set(LOW, 3, 0);
+        maintain!("tlbi vae1is", 1 << 48 | LOW >> 12);
+        say!("space 1 still: {:x}", read_through(LOW));
+        go(0);
+        say!("space 0: {} {:x}", load(LOW), read_through(shared));
+        spaces[0].map(LOW, 3, b, MEMORY | NOT_GLOBAL);
+        say!("  another page: {:x}", read_through(LOW));
+        // ASID 1 is given to the other space's tables.
+        go(1);
+        maintain!("tlbi aside1is", 1 << 48);
+        set!("ttbr0_el1", 1 << 48 | spaces[1].root);
+        mark(b, 0xd);
+        say!("an asid used again: {:x}", read_through(LOW));
+        use_low(self.low.root);
+    }
+
+    /// AT, which walks without an access.
+    fn translate(&self) {
+        let page = fresh(1);
+        for (what, bits) in [
+            ("missing", 0),
+            ("kernel", MEMORY),
+            ("kernel read-only", MEMORY | READ_ONLY),
+            ("user", MEMORY | USER),
+            ("user read-only", MEMORY | USER | READ_ONLY),
+        ] {
+            self.low.set(LOW, 3, 0);
+            maintain!("tlbi vaae1is", LOW >> 12);
+            if bits != 0 {
+                self.low.map(LOW, 3, page, bits);
+            }
+            macro_rules! at {
+                ($($op:literal)*) => { $({
+                    let none = probe!(concat!("at ", $op, ", x0"), LOW + 0x123).is_none();
+                    let par = read!("par_el1");
+                    let good = par & 0xffff_ffff_f000 == page;
+                    if par & 1 == 0 {
+                        say!(concat!("  at ", $op, ": there {}, {}"), good, none);
+                    } else {
+                        // F, FST, PTW and S.
+                        say!(concat!("  at ", $op, ": {:x}, {}"), par & 0x37f, none);
+                    }
+                })* };
+            }
+            say!("{what}:");
+            at!("s1e1r" "s1e1w" "s1e0r" "s1e0w");
+            set!("s3_0_c4_c2_3", 1 << 22);
+            // With PAN as PSTATE has it: S1E1RP and S1E1WP.
+            for write in [false, true] {
+                let none = if write {
+                    probe!("sys #0, c7, c9, #1, x0", LOW).is_none()
+                } else {
+                    probe!("sys #0, c7, c9, #0, x0", LOW).is_none()
+                };
+                say!(
+                    "  with pan, write {write}: {:x}, {none}",
+                    read!("par_el1") & 1
+                );
+            }
+            set!("s3_0_c4_c2_3", 0);
+        }
+    }
+}
+
+/// A number to find in the file itself.
+static WORDS_AT: u64 = 0x5ca1_ab1e;

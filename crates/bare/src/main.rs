@@ -2,6 +2,7 @@
 //!
 //! - `start`: the first instructions of each vCPU, and the exception vectors.
 //! - `cpu`: exceptions as values: what one instruction at EL1 raised, and EL0 code run up to its next.
+//! - `mmu`: page tables, and the move to addresses in the high half.
 //! - `serial`, `psci`: the way out for text, and for the machine's end.
 //! - `programs`: the programs.
 //!
@@ -17,6 +18,9 @@ mod serial;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[macro_use]
 mod cpu;
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[macro_use]
+mod mmu;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 mod programs;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

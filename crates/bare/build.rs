@@ -6,7 +6,15 @@ fn main() -> Result<(), VarError> {
     if var("CARGO_CFG_TARGET_OS")? == "none" && var("CARGO_CFG_TARGET_ARCH")? == "aarch64" {
         let dir = var("CARGO_MANIFEST_DIR")?;
         println!("cargo::rustc-link-arg-bins=-T{dir}/link.ld");
-        println!("cargo::rustc-link-arg-bins=--oformat=binary");
+        // Its relocations are applied at the load address already, and kept for the move.
+        for arg in [
+            "--oformat=binary",
+            "-pie",
+            "--no-dynamic-linker",
+            "--apply-dynamic-relocs",
+        ] {
+            println!("cargo::rustc-link-arg-bins={arg}");
+        }
     }
     Ok(())
 }

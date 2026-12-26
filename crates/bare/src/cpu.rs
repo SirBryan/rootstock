@@ -137,6 +137,11 @@ pub(crate) fn forget() {
     kept(|k| k.count = 0);
 }
 
+/// The first exception since [`forget`].
+pub(crate) fn seen() -> Option<Frame> {
+    kept(|k| (k.count > 0).then(|| k.frames[0]))
+}
+
 /// Writes what the instruction at `at` raised since [`forget`], and `x0` where it raised nothing.
 pub(crate) fn tell(what: &str, at: u64, x0: u64) {
     let count = kept(|k| k.count);
@@ -201,6 +206,18 @@ macro_rules! tried {
         };
         crate::cpu::tell($code, at, x0);
         x0
+    }};
+}
+
+/// Runs an instruction at EL1 with `x0`, and tells the first exception it raised.
+macro_rules! probe {
+    ($code:expr, $x0:expr) => {{
+        crate::cpu::forget();
+        let x0: u64 = $x0;
+        // SAFETY: the instruction touches nothing that compiled code counts on, or raises an
+        // exception, whose handler keeps all registers.
+        unsafe { core::arch::asm!($code, inout("x0") x0 => _, clobber_abi("C")) };
+        crate::cpu::seen()
     }};
 }
 

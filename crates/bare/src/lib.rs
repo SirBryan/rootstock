@@ -52,6 +52,8 @@ pub const PROGRAMS: &[Program] = programs! {
     "exceptions" 1
     "registers" 1
     "psci" 4
+    "paging-16k" 1
+    "paging-4k" 1
 };
 
 /// The first line in which two answers differ.

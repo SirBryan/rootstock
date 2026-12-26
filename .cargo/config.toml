@@ -20,3 +20,7 @@ rustflags = ["-Zthreads=0"]
 
 [profile.release]
 rustflags = ["-Zthreads=0"]
+
+# The ARM programs of crates/bare move to another address once they have page tables.
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-Crelocation-model=pie"]

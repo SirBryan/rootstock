@@ -6,7 +6,7 @@ use core::mem::offset_of;
 use bare::PROGRAMS;
 
 use crate::cpu::{Frame, raised};
-use crate::{programs, psci};
+use crate::{mmu, programs, psci};
 
 const STACK: usize = 0x8000;
 pub(crate) const CPUS: usize = 8;
@@ -71,7 +71,7 @@ global_asm!(
     stacks = sym STACKS,
     set_up = sym set_up,
     first = sym first,
-    other = sym other,
+    other = sym mmu::other,
 );
 
 unsafe extern "C" {
@@ -95,10 +95,6 @@ pub(crate) struct Started {
     pub(crate) daif: u64,
     pub(crate) level: u64,
     pub(crate) spsel: u64,
-}
-
-extern "C" fn other(number: usize, started: &Started) -> ! {
-    programs::other(number, started)
 }
 
 global_asm!(
