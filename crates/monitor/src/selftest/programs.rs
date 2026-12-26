@@ -88,11 +88,15 @@ impl Bench {
         meet();
         // SAFETY: this vCPU's own, and the only reference to it.
         let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
+        let mut host = host::Monitor::new();
+        host.alone = true;
+        // SCTLR_EL1 with UCI, nTWE and nTWI: programs may use `ic`, `wfe` and `wfi`.
+        vcpu.private.regs[el1::Place::Sctlr as usize] = 1 << 26 | 1 << 18 | 1 << 16;
         Bench {
             number,
             el: El::El0,
             vcpu,
-            host: host::Monitor::new(),
+            host,
             base: 0,
             translator: host::translator(),
         }

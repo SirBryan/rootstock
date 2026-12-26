@@ -6,7 +6,8 @@
 //! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it.
-//! - `host`: what the runtime asks of the machine around translated code.
+//! - `host`: what the runtime asks of the machine around translated code. `system`: the part of it that an ARM kernel
+//!   sees of its CPU, by the crate `el1`: system registers, interrupts, timers.
 //! - `guest`: the ARM system's memory, as the monitor reaches it. `tables`: each vCPU's shadow page tables, by which
 //!   ARM code does. `blocks`: how large the mappings were that code came from.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
@@ -49,6 +50,8 @@ mod percpu;
 mod selftest;
 #[cfg(target_os = "none")]
 mod start;
+#[cfg(target_os = "none")]
+mod system;
 #[cfg(target_os = "none")]
 mod tables;
 #[cfg(target_os = "none")]

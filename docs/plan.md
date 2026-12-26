@@ -152,6 +152,10 @@ Accepted for now. None is a wrong number.
 | Underflow (UFC) is not told of | A product, a multiply-add or a conversion to a narrower format is rounded up to exactly the least normal number. ARM looks before rounding, x86 after | In independent chains on Zen 4, 0.04 ns on 0.21 for a multiply-add and 0.07 ns on 0.20 for a multiplication with an addition; on a 13th-generation Intel Core 0.33 on 0.50 and 0.27 on 0.39. EFLAGS are overwritten |
 | Inexact (IXC) is told of too often | FPCR.FZ is set and a result is flushed to zero. x86 sets its flag before it traps | MXCSR saved before every operation |
 | Input Denormal (IDC) is not told of | FPCR.FZ is set and a denormal operand meets a quiet NaN | A comparison of each operand with itself |
+| A stack pointer that is no multiple of 16 raises no exception | A load or store goes through it, and SCTLR_EL1.SA or SA0 is set | A test of it at every such access |
+| An access is done, and not refused with an alignment fault | Its address is not aligned, and it is to a device's memory, or the MMU is off, or SCTLR_EL1.A is set | A test of the address at every access; for a device's memory alone, nothing in units |
+| DC ZVA and reads of CNTVCT_EL0 work in every program | A kernel keeps them from programs, by SCTLR_EL1.DZE or CNTKCTL_EL1. Linux and macOS don't | Nothing in units, but a set of its own for programs under such a kernel |
+| Breakpoints, watchpoints and single steps do nothing; the log says so | A kernel turns them on | Units of one instruction while they are on: to be done, for debuggers in the guest |
 
 FPCR's bits that trap exceptions read as zero, as the architecture allows, though Apple's CPUs have them. FEAT_AFP is not offered.
 

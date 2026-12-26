@@ -203,6 +203,12 @@ pub trait Host {
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<CodePage, Fault>;
 
+    /// What the PC is after a jump to `pc`: without a tag, where addresses of code can have one.
+    fn target(&self, vcpu: &Vcpu, pc: u64) -> u64 {
+        let _ = vcpu;
+        pc
+    }
+
     /// [`Next::Resume`] goes on after the instruction; after [`Exception::Fetch`] and
     /// [`Exception::Unaligned`] it tries again.
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next;

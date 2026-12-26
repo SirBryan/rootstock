@@ -1,24 +1,26 @@
 //! The machine around translated code: what the runtime asks of the monitor, for one vCPU.
 //!
-//! Here so far: memory, through the ARM page tables. A vCPU that raises an exception, or uses a system
-//! register, stops with a line in the log.
-use core::fmt::Arguments;
+//! Memory, through the ARM page tables, is here. What a kernel sees of its CPU is
+//! [`system`](crate::system)'s.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use a64::SysOp;
 use cache::{Cache, Moment};
+use el1::psci::{self, Call};
+use el1::{Effect, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
     SysReg, Translate, Undone,
 };
 use state::{Plan, Vcpu};
-use unit::{Ctx, SpaceId};
+use unit::SpaceId;
 use xlate::Translator;
 
 use crate::blocks::Blocks;
 use crate::guest::Piece;
 use crate::lock::Once;
+use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{apic, code, guest, log, percpu, start, way, x86};
@@ -51,6 +53,7 @@ pub(crate) fn make() {
     };
     let cpus = start::boot().cpus as usize;
     tables::make(cpus);
+    system::make();
     MACHINE.set(Machine {
         cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES),
         plan: Plan::new(percpu::features()),
@@ -79,16 +82,23 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
 
 /// The ARM system from its first instruction, on the first vCPU. The others wait to be switched on.
 pub(crate) fn boot(number: u32) -> ! {
-    if number != 0 {
-        x86::halt();
-    }
-    make();
-    let boot = start::boot();
+    let (pc, x0) = if number == 0 {
+        make();
+        (start::boot().arm_entry, start::boot().arm_x0)
+    } else {
+        // Nothing is made yet, so this is not `Monitor::sleep`.
+        loop {
+            if let Some(orders) = system::power()[number as usize].orders() {
+                break orders;
+            }
+            x86::sleep();
+        }
+    };
     // SAFETY: this vCPU's own, and the only reference to it.
     let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
-    vcpu.private.ctx = Ctx::EL1;
-    (vcpu.cpu.pc, vcpu.cpu.x[0]) = (boot.arm_entry, boot.arm_x0);
-    let stopped = run(&mut Monitor::new(), vcpu, &mut translator());
+    let mut host = Monitor::new();
+    host.system.start(vcpu, pc, x0);
+    let stopped = run(&mut host, vcpu, &mut translator());
     log::crash(format_args!("the ARM system stopped: {stopped:x?}"))
 }
 
@@ -100,6 +110,10 @@ pub(crate) struct Monitor {
     regime: Regime,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
+    system: System,
+    /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
+    #[cfg(feature = "selftest")]
+    pub(crate) alone: bool,
 }
 
 /// The registers that say how addresses are translated, as an ARM CPU starts: the MMU is off.
@@ -124,10 +138,6 @@ fn key(regime: &Regime) -> Key {
 
 /// What must not change under the mappings that a vCPU keeps. For a table's address, ARM asks for a new
 /// ASID or a TLBI.
-#[cfg_attr(
-    not(feature = "selftest"),
-    expect(dead_code, reason = "for the system registers, which come next")
-)]
 fn common(regime: &Regime) -> Regime {
     let of = |half: Option<Half>| half.map(|half| Half { table: 0, ..half });
     Regime {
@@ -152,6 +162,9 @@ impl Monitor {
             shadow: tables::shadow(number as usize),
             regime,
             queued: None,
+            system: System::new(number as usize),
+            #[cfg(feature = "selftest")]
+            alone: false,
         };
         monitor.enter_space();
         monitor.shadow.sleep(&monitor.here);
@@ -159,10 +172,6 @@ impl Monitor {
     }
 
     /// The registers that say how addresses are translated have changed.
-    #[cfg_attr(
-        not(feature = "selftest"),
-        expect(dead_code, reason = "for the system registers, which come next")
-    )]
     pub(crate) fn translate(&mut self, registers: &Registers) {
         let regime = Regime::new(registers).unwrap_or_else(refused);
         let before = core::mem::replace(&mut self.regime, regime);
@@ -195,23 +204,79 @@ impl Monitor {
         if va >> 63 != 0 {
             return false;
         }
-        let regime = &self.regime;
-        let word = self.shadow.by_hand(&self.here, |here| {
-            let leaf = walk(here, regime, vcpu, vcpu.cpu.pc, Access::Fetch, false).ok()?;
-            word(leaf.at(vcpu.cpu.pc))
-        });
-        let access = word.and_then(|word| a64::decode(word).access());
+        let access = self.instruction(vcpu).and_then(|inst| inst.access());
         access.is_some_and(|access| access.user)
     }
 
-    /// The guest did something there is no answer to yet.
-    fn stop(&self, vcpu: &Vcpu, what: Arguments) -> Next {
+    /// What the vCPU is at. `None`: it has gone meanwhile.
+    fn instruction(&mut self, vcpu: &Vcpu) -> Option<a64::Inst> {
+        let user = El::of(vcpu.private.ctx) == El::El0;
+        let regime = &self.regime;
+        let word = self.shadow.by_hand(&self.here, |here| {
+            let leaf = walk(here, regime, vcpu, vcpu.cpu.pc, Access::Fetch, user).ok()?;
+            word(leaf.at(vcpu.cpu.pc))
+        });
+        word.map(a64::decode)
+    }
+
+    const fn is_alone(&self) -> bool {
+        #[cfg(feature = "selftest")]
+        return self.alone;
+        #[cfg(not(feature = "selftest"))]
+        return false;
+    }
+
+    /// The instruction at `pc` ends in an exception.
+    fn raise(&self, vcpu: &mut Vcpu, trap: Trap) -> Next {
+        if self.is_alone() {
+            if !matches!(trap, Trap::Svc(_)) {
+                log::log!("{trap:x?} at {:#x}", vcpu.cpu.pc);
+            }
+            return Next::Leave;
+        }
+        if let Trap::Fetch(_) = trap {
+            system::tell_of_vector(vcpu);
+        }
+        Next::Goto(el1::raise(vcpu, trap))
+    }
+
+    /// The same for an operation that no table of ours has.
+    fn unknown(&self, vcpu: &mut Vcpu, word: u32) -> Next {
         let (el, pc) = (El::of(vcpu.private.ctx), vcpu.cpu.pc);
-        log::log!(
-            "vCPU {} stops: {what} in {el:?} at {pc:#x}",
-            self.here.number
+        let inst = a64::decode(word);
+        system::once(
+            Said::Word(word),
+            format_args!("{inst:?} is not known, in {el:?} at {pc:#x}"),
         );
-        Next::Leave
+        self.raise(vcpu, Trap::Undefined(word))
+    }
+
+    /// Sleeps until `found` has something: it is asked now, and after every interrupt.
+    fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
+        // Whoever drops something need not wait for a sleeper.
+        self.shadow.sleep(&self.here);
+        cache().away(self.here.number);
+        let found = loop {
+            self.system.attend(vcpu);
+            if let Some(found) = found(&self.system, vcpu) {
+                break found;
+            }
+            if !percpu::me().way.take_noted() {
+                x86::sleep();
+            }
+        };
+        cache().quiet(self.here.number);
+        self.shadow.wake(&self.here);
+        found
+    }
+
+    fn sleep_until_interrupted(&mut self, vcpu: &mut Vcpu) {
+        if self.is_alone() {
+            let before = percpu::taken_all();
+            self.sleep(vcpu, |_, _| (percpu::taken_all() != before).then_some(()));
+        } else {
+            self.sleep(vcpu, |system, vcpu| system.wakes(vcpu).then_some(()));
+        }
     }
 
     /// Drops mappings, `all` vCPUs' or this one's, and the code that was reached by them.
@@ -317,20 +382,36 @@ impl Monitor {
         x86::halt()
     }
 
-    fn psci(&mut self, vcpu: &mut Vcpu) -> Next {
-        const NOT_SUPPORTED: u64 = -1i64 as u64;
-        match vcpu.cpu.x[0] as u32 {
-            // PSCI_VERSION: 1.1
-            0x8400_0000 => vcpu.cpu.x[0] = 1 << 16 | 1,
-            // CPU_OFF
-            0x8400_0002 => return Next::Leave,
-            // SYSTEM_OFF
-            0x8400_0008 => self.end(abi::Call::Off),
-            // SYSTEM_RESET
-            0x8400_0009 => self.end(abi::Call::Reset),
-            _ => vcpu.cpu.x[0] = NOT_SUPPORTED,
+    fn hvc(&mut self, vcpu: &mut Vcpu, immediate: u16) -> Next {
+        let power = system::power();
+        match psci::hvc(vcpu, immediate, power) {
+            Call::Done => {}
+            Call::Goto(pc) => return Next::Goto(pc),
+            Call::Wake(cpu) => system::wake(cpu),
+            Call::Suspend => self.sleep_until_interrupted(vcpu),
+            Call::Off => {
+                let own = &power[self.here.number];
+                own.set_off();
+                let (pc, x0) = self.sleep(vcpu, |_, _| own.orders());
+                self.system.start(vcpu, pc, x0);
+                self.translate(&system::paging(vcpu));
+                return Next::Goto(pc);
+            }
+            Call::SystemOff => self.end(abi::Call::Off),
+            Call::SystemReset => self.end(abi::Call::Reset),
         }
         Next::Resume
+    }
+
+    /// Where the memory at `va` is, for the maintenance of a cache, which needs the right to read it.
+    fn maintained(&mut self, vcpu: &mut Vcpu, va: u64) -> Result<u64, Next> {
+        let user = El::of(vcpu.private.ctx) == El::El0;
+        let regime = &self.regime;
+        let found = self.shadow.by_hand(&self.here, |here| {
+            let at = regime.untag(va, false);
+            walk(here, regime, vcpu, at, Access::Read, user).map(|leaf| leaf.at(at))
+        });
+        found.map_err(|fault| self.raise(vcpu, Trap::Maintenance { va, fault }))
     }
 }
 
@@ -392,11 +473,26 @@ impl Host for Monitor {
         })
     }
 
+    fn target(&self, _: &Vcpu, pc: u64) -> u64 {
+        self.regime.untag(pc, true)
+    }
+
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
-        match exception {
-            Exception::Hvc(0) if vcpu.private.ctx.has(Ctx::EL1) => self.psci(vcpu),
-            other => self.stop(vcpu, format_args!("{other:x?}")),
-        }
+        let trap = match exception {
+            Exception::Hvc(immediate) => return self.hvc(vcpu, immediate),
+            Exception::Eret => {
+                let to = el1::eret(vcpu);
+                return self.system.go_on(vcpu, to, Next::Goto(to));
+            }
+            Exception::Svc(immediate) => Trap::Svc(immediate),
+            Exception::Brk(immediate) => Trap::Brk(immediate),
+            Exception::Undefined(word) => Trap::Undefined(word),
+            Exception::FloatTrapped => Trap::FloatTrapped,
+            Exception::Fetch(fault) => Trap::Fetch(fault.0 as u8),
+            Exception::Misaligned => Trap::MisalignedPc,
+            Exception::Unaligned(runtime::Access { va, write }) => Trap::Unaligned { va, write },
+        };
+        self.raise(vcpu, trap)
     }
 
     fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
@@ -407,47 +503,78 @@ impl Host for Monitor {
         let filled = self
             .shadow
             .fill(&self.here, &self.regime, at, access, user, pan);
-        let what = if write { "store to" } else { "load from" };
         match filled {
-            Ok(Filled::Mapped) => Next::Resume.into(),
+            Ok(Filled::Mapped) if at == va => Next::Resume.into(),
+            // An address with a tag is none that x86 has a page for.
+            Ok(Filled::Mapped) => {
+                system::count_tagged(vcpu.cpu.pc);
+                AfterFault::ByHand
+            }
             Ok(Filled::ByHand(_)) => AfterFault::ByHand,
-            Err(Failed::Arm(fault)) => self
-                .stop(vcpu, format_args!("a {what} {va:#x}, {fault:?},"))
-                .into(),
+            Err(Failed::Arm(fault)) => {
+                // An atomic that could not even read fails as a load.
+                let (write, fault) = match self.instruction(vcpu).and_then(|inst| inst.access()) {
+                    Some(access) if write && access.load => {
+                        let regime = &self.regime;
+                        let read = self.shadow.by_hand(&self.here, |here| {
+                            walk(here, regime, vcpu, at, Access::Read, user)
+                        });
+                        read.map_or_else(|fault| (false, fault), |_| (true, fault))
+                    }
+                    _ => (write, fault),
+                };
+                self.raise(vcpu, Trap::Data { va, write, fault }).into()
+            }
             Err(failed) => log::crash(format_args!(
-                "no page for a {what} {va:#x} at {:#x}: {failed:?}",
+                "no page for an access to {va:#x} at {:#x}: {failed:?}",
                 vcpu.cpu.pc
             )),
         }
     }
 
-    fn sys_read(&mut self, _: &mut Vcpu, _: SysReg) -> Option<u64> {
-        None
+    fn sys_read(&mut self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64> {
+        self.system.read(vcpu, a64::SysReg(register.0))
     }
 
-    fn sys_write(&mut self, _: &mut Vcpu, _: SysReg, _: u64) -> Option<Next> {
-        None
+    fn sys_write(&mut self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<Next> {
+        let behind = vcpu.cpu.pc.wrapping_add(4);
+        let next = match self.system.write(vcpu, a64::SysReg(register.0), value)? {
+            Effect::Reenter => Next::Goto(behind),
+            Effect::Paging => {
+                self.translate(&system::paging(vcpu));
+                Next::Goto(behind)
+            }
+            _ => Next::Resume,
+        };
+        Some(self.system.go_on(vcpu, behind, next))
     }
 
     fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next {
+        /// `IC`, `DC` and `AT`.
         const IC: u16 = 7;
         const TLBI: u16 = 8;
         const TLBI_NXS: u16 = 9;
+        if !el1::allows(vcpu, word) {
+            return self.raise(vcpu, Trap::Undefined(word));
+        }
         let op = SysOp((word >> 5) as u16 & 0x3fff);
+        if let Some((access, user, pan)) = el1::at(vcpu, op) {
+            let regime = &self.regime;
+            let at = regime.untag(value, false);
+            let found = self.shadow.by_hand(&self.here, |here| {
+                let leaf = mmu::walk(here, regime, at, user)?;
+                // Without the MMU nothing is EL0's.
+                leaf.check(access, user, pan && regime.on).map(|()| leaf)
+            });
+            el1::set_par(vcpu, at, found);
+            return Next::Resume;
+        }
         match (op.op1(), op.crn(), op.crm(), op.op2()) {
             // IC IVAU
             (3, IC, 5, 1) => {
-                let el0 = El::of(vcpu.private.ctx) == El::El0;
-                let regime = &self.regime;
-                let found = self.shadow.by_hand(&self.here, |here| {
-                    let at = regime.untag(value, false);
-                    walk(here, regime, vcpu, at, Access::Read, el0).map(|leaf| leaf.at(at))
-                });
-                let pa = match found {
+                let pa = match self.maintained(vcpu, value) {
                     Ok(pa) => pa,
-                    Err(fault) => {
-                        return self.stop(vcpu, format_args!("{op} of {value:#x}, {fault:?},"));
-                    }
+                    Err(next) => return next,
                 };
                 // Pages of either size may have been copied from there.
                 let [small, large] = [PAGE, cache::PAGE].map(|size| pa & !(size - 1));
@@ -465,14 +592,19 @@ impl Host for Monitor {
             })),
             // DC by address, and by set and way: data and instructions are coherent, as they are on the
             // host.
-            (0, IC, 6, 1) | (0, IC, 6 | 10 | 14, 2) | (3, IC, 10..=14, 1) => {}
+            (0, IC, 6, 1) | (3, IC, 10..=14, 1) => {
+                if let Err(next) = self.maintained(vcpu, value) {
+                    return next;
+                }
+            }
+            (0, IC, 6 | 10 | 14, 2) => {}
             (0, TLBI | TLBI_NXS, crm, op2) => {
                 let Some((op, all)) = mmu::tlbi(crm, op2, value, &self.regime) else {
-                    return self.stop(vcpu, format_args!("{op}, which is not known,"));
+                    return self.unknown(vcpu, word);
                 };
                 self.unmap(op, all);
             }
-            _ => return self.stop(vcpu, format_args!("{op}, which is not known,")),
+            _ => return self.unknown(vcpu, word),
         }
         Next::Resume
     }
@@ -495,29 +627,27 @@ impl Host for Monitor {
         Next::Resume
     }
 
-    fn wait(&mut self, _: &mut Vcpu, word: u32) -> Next {
+    fn wait(&mut self, vcpu: &mut Vcpu, word: u32) -> Next {
+        if !el1::allows(vcpu, word) {
+            return self.raise(vcpu, Trap::Undefined(word));
+        }
         // The hint's number: CRm:op2. WFE and YIELD may end at any time, so they are a pause.
         const WFI: u32 = 3;
         if word >> 5 & 0x7f != WFI {
             core::hint::spin_loop();
             return Next::Resume;
         }
-        // Whoever drops something need not wait for a sleeper.
-        self.shadow.sleep(&self.here);
-        cache().away(self.here.number);
-        if !percpu::me().way.noted() {
-            x86::sleep();
-        }
-        cache().quiet(self.here.number);
-        self.shadow.wake(&self.here);
-        Next::Resume
+        let behind = vcpu.cpu.pc.wrapping_add(4);
+        self.sleep_until_interrupted(vcpu);
+        self.system.go_on(vcpu, behind, Next::Resume)
     }
 
-    fn interrupted(&mut self, _: &mut Vcpu) -> Next {
+    fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
         // A request of another vCPU is for this one to let go of what was dropped. The runtime sees to
         // the code cache before it goes on.
         self.shadow.answer(&self.here);
-        Next::Resume
+        self.system.attend(vcpu);
+        self.system.go_on(vcpu, vcpu.cpu.pc, Next::Resume)
     }
 
     fn call_others(&mut self) {

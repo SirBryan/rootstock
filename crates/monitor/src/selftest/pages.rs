@@ -224,6 +224,7 @@ pub(super) fn run(number: u32) -> ! {
             b.el = el;
             for (name, test) in [
                 ("refusals", refusals as fn(&Test, &mut Bench)),
+                ("tags", tags),
                 ("spaces", spaces),
                 ("own mappings", own_mappings),
                 ("blocks", blocks),
@@ -377,6 +378,50 @@ fn refusals(t: &Test, b: &mut Bench) {
             assert_eq!(b.vcpu.cpu.pc, pc + at);
         }
         b.vcpu.private.pan = 0;
+    }
+}
+
+/// Where the top byte of an address is a tag, a pointer with one leads to the same data and code, in
+/// either half, also over the end of a page. Elsewhere it leads nowhere.
+fn tags(t: &Test, b: &mut Bench) {
+    const TAGGED: u64 = 3 << 37;
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let mut low = Tables::new(form, own_tables(b.number));
+    let size = form.size();
+    let mine = own(b.number) + 4 * cache::PAGE;
+    low.map(LOW, mine, 2 * size, form.page, USER | NOT_GLOBAL);
+    let tag = |va: u64, tag: u64| va & !(0xff << 56) | tag << 56;
+    let mut registers = registers(form, asid, low.root, t.high);
+    for (tcr, stops) in [(registers.tcr, true), (registers.tcr | TAGGED, false)] {
+        registers.tcr = tcr;
+        b.host.translate_at_rest(&registers);
+        for (va, pa) in [
+            (LOW, mine),
+            (LOW + size - 4, mine + size - 4),
+            (form.free(mine, b.el), mine),
+        ] {
+            load(pa, &[0, 0]);
+            let pc = t.program(b, 0, &[str(1, 0, 0), ldr(2, 0, 0), svc(WELL)]);
+            let registers = [(0, tag(va, 0xa5)), (1, 0x0123_4567_89ab_cdef), (2, 0)];
+            if stops {
+                assert_eq!(b.start(pc, &registers), Stopped::Left);
+                assert_eq!(b.vcpu.cpu.pc, pc);
+                continue;
+            }
+            b.run(pc, &registers);
+            assert_eq!(b.vcpu.cpu.x[2], 0x0123_4567_89ab_cdef, "at {va:#x}");
+            let mut bytes = [0; 8];
+            assert_eq!(b.host.read(b.vcpu, va, &mut bytes), Ok(()));
+            assert_eq!(u64::from_le_bytes(bytes), 0x0123_4567_89ab_cdef);
+        }
+        if !stops {
+            // The PC has no tag, and so neither has a return address.
+            let pc = t.program(b, 0, &[blr(10), svc(WELL)]);
+            let function = form.code(form.page(3));
+            b.run(tag(pc, 0x5a), &[(10, tag(function, 0xa5)), (1, 0)]);
+            assert_eq!((b.vcpu.cpu.x[1], b.vcpu.cpu.x[30]), (3, pc + 4));
+            assert_eq!(b.vcpu.cpu.pc, pc + 4);
+        }
     }
 }
 

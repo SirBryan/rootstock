@@ -2,7 +2,7 @@
 //! VMM's. ARM code has both through its own page tables ([`tables`](crate::tables)).
 use crate::layout::{self, GIB, Layout};
 use crate::paging::{DATA, Error, map};
-use crate::{percpu, start, x86};
+use crate::{percpu, start, system, x86};
 
 /// The first 4 GiB of ARM-physical addresses lie apart from the rest: what the RAM has on each side.
 pub(crate) fn parts(b: &abi::Boot) -> [(u64, u64); 2] {
@@ -30,7 +30,7 @@ pub(crate) fn ram(at: u64) -> Option<*mut u8> {
 pub(crate) enum Piece {
     /// In the RAM: where the monitor has it.
     Ram(*mut u8),
-    /// In what the VMM has at this ARM-physical address, if anything.
+    /// In the interrupt controller, or in what the VMM has at this ARM-physical address, if anything.
     Device(u64),
 }
 
@@ -48,6 +48,11 @@ impl Piece {
     }
 
     pub(crate) fn load(self, bytes: usize) -> u64 {
+        if let Piece::Device(pa) = self
+            && let Some(value) = system::load(pa, bytes)
+        {
+            return value;
+        }
         match self {
             // SAFETY: the RAM is mapped for good.
             Piece::Ram(at) => unsafe { x86::load(at, bytes) },
@@ -57,6 +62,11 @@ impl Piece {
     }
 
     pub(crate) fn store(self, bytes: usize, value: u64) {
+        if let Piece::Device(pa) = self
+            && system::store(pa, bytes, value).is_some()
+        {
+            return;
+        }
         match self {
             // SAFETY: as in `load`. The memory is the ARM system's, and no reference of ours is to it.
             Piece::Ram(at) => unsafe { x86::store(at, bytes, value) },

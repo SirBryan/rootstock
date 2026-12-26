@@ -10,7 +10,6 @@ use crate::way::Way;
 use crate::x86::*;
 use crate::{apic, heap, layout, start};
 use core::arch::asm;
-#[cfg(feature = "selftest")]
 use core::cell::Cell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -75,11 +74,21 @@ pub(crate) struct PerCpu {
     pub(crate) way: Way,
     task: Task,
     descriptors: [u64; 7],
+    /// The interrupts that came since [`System::attend`](crate::system::System::attend) last looked, a
+    /// bit each from vector 0xe0 on.
+    pub(crate) marks: Cell<u32>,
     /// The interrupts this vCPU has taken, by vector from 0xe0 on.
     pub(crate) taken: [AtomicU64; 32],
     /// Who gets exceptions in place of the crash that they are otherwise.
     #[cfg(feature = "selftest")]
     pub(crate) hook: Cell<Option<Hook>>,
+}
+
+impl PerCpu {
+    /// Interrupts are off, so this is not itself interrupted.
+    pub(crate) fn mark(&self, vector: u8) {
+        self.marks.set(self.marks.get() | 1 << (vector - 0xe0));
+    }
 }
 
 /// Offsets from `gs` for the vectors' code.
@@ -250,4 +259,10 @@ pub(crate) fn features() -> Features {
 )]
 pub(crate) fn taken(vector: u8) -> u64 {
     me().taken[usize::from(vector - 0xe0)].load(Relaxed)
+}
+
+/// How often it has taken any of them.
+pub(crate) fn taken_all() -> u64 {
+    let taken = me().taken.iter();
+    taken.map(|taken| taken.load(Relaxed)).sum()
 }

@@ -167,7 +167,8 @@ extern "C" fn trap(f: &mut Frame) {
         broken(f, "while handling another");
     }
     match f.vector as u8 {
-        vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER) => {
+        vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER | apic::LOOK) => {
+            me.mark(vector);
             me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
             apic::end();
             way::interrupted(f);

@@ -10,19 +10,24 @@ mod tests {
     use std::time::Duration;
 
     /// Programs of which the monitor cannot do everything yet. Where each stops is told, and is no failure.
-    const NOT_YET: &[&str] = &[
-        "exceptions",
-        "registers",
-        "psci",
-        "paging-16k",
-        "paging-4k",
-        "floating",
-        "timers",
-        "interrupts",
-        "interrupts-smp",
-        "exclusives",
-        "code",
+    const NOT_YET: &[&str] = &["paging-16k", "paging-4k", "timers"];
+
+    /// What is in the lines in which the monitor differs on purpose (docs/plan.md, section 6): the stack
+    /// pointer's alignment is not checked, nor an address's while the MMU is off, and programs may always
+    /// zero blocks and read the counter.
+    const KNOWN: &[&str] = &[
+        "a misaligned sp_el0, ldr",
+        "with sp misaligned",
+        "ldr q0, [x0] at 8",
+        "el0 dc zva",
+        "el0 cntvct_el0",
     ];
+
+    fn compared(text: &str) -> String {
+        text.split_inclusive('\n')
+            .filter(|line| !KNOWN.iter().any(|known| line.contains(known)))
+            .collect()
+    }
 
     fn file(variable: &str) -> Vec<u8> {
         let path = std::env::var_os(variable).expect("run this by `cargo xtask vm`");
@@ -43,7 +48,9 @@ mod tests {
         machine.limit = Duration::from_secs(60);
         let outcome = machine.run().unwrap();
         let mut text = String::new();
-        if let Some(difference) = differences(program.answer, &outcome.console) {
+        if let Some(difference) =
+            differences(&compared(program.answer), &compared(&outcome.console))
+        {
             writeln!(text, "{difference}").unwrap();
         }
         if outcome.end != End::Off {

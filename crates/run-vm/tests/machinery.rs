@@ -138,19 +138,22 @@ mod tests {
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn an_arm_system_starts_where_it_is_loaded_and_switches_itself_off() {
         // add x0, x0, #8; hvc #0: SYSTEM_OFF, if X0 is what the machine was given. Then a word that
-        // is no instruction.
+        // is no instruction: no vector is set, so what follows never ends, and the log says so.
         let words = [0x9100_2000u32, 0xd400_0002, 0];
         let program: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        for (x0, end) in [(0x8400_0000, End::Off), (5, End::Crash)] {
+        for (x0, end) in [(0x8400_0000, End::Off), (5, End::Late)] {
             let mut machine = Machine::new(monitor());
             machine.cpus = 2;
             machine.arm_entry = machine.ram.at + 0x8000;
             machine.load.push((machine.arm_entry, program.clone()));
             machine.arm_x0 = x0;
+            machine.limit = Duration::from_secs(1);
             let outcome = machine.run().unwrap();
             ends(&outcome, &end);
-            let stopped = outcome.log.contains("Undefined(0) in El1 at 0x40008008");
-            assert_eq!(stopped, end == End::Crash, "{}", outcome.log);
+            let told = outcome
+                .log
+                .contains("the exception vector 0x200 cannot be fetched");
+            assert_eq!(told, end == End::Late, "{}", outcome.log);
         }
     }
 

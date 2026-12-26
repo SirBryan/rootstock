@@ -7,6 +7,8 @@ use crate::x86::{MSR_APIC_BASE, MSR_TSC_DEADLINE, rdmsr, wrmsr};
 /// Another vCPU wants something.
 pub(crate) const REQUEST: u8 = 0xe1;
 pub(crate) const TIMER: u8 = 0xe2;
+/// Something waits for this vCPU in the ARM interrupt controller, or it is switched on.
+pub(crate) const LOOK: u8 = 0xe3;
 pub(crate) const SPURIOUS: u8 = 0xff;
 
 const TASK_PRIORITY: u32 = 0x808;
@@ -86,13 +88,6 @@ pub(crate) fn ticks(on: bool) {
 }
 
 /// Asks for [`TIMER`] when the time-stamp counter reaches `at`; 0 takes the wish back.
-#[cfg_attr(
-    not(feature = "selftest"),
-    expect(
-        dead_code,
-        reason = "for the ARM timers and the interrupt controller, which come next"
-    )
-)]
 pub(crate) fn deadline(at: u64) {
     // SAFETY: the register takes any value.
     unsafe { wrmsr(MSR_TSC_DEADLINE, at) };

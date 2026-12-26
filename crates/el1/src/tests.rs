@@ -800,7 +800,7 @@ fn aborts_have_a_class_for_each_level_and_the_address() {
         level: 3,
     };
     for (trap, class, iss, far) in [
-        (Trap::Fetch(FAULT), 0x20, 0x06, 0x1000),
+        (Trap::Fetch(FAULT.status()), 0x20, 0x06, 0x1000),
         (
             Trap::Data {
                 va,

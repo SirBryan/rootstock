@@ -130,6 +130,7 @@ impl<'a> Runtime<'a> {
         let stopped = loop {
             way = match way {
                 Way::To(pc, exit) => {
+                    let pc = host.target(vcpu, pc);
                     vcpu.cpu.pc = pc;
                     if self.interrupted {
                         self.interrupted = false;

@@ -23,8 +23,8 @@ pub enum Trap {
     Undefined(u32),
     /// An instruction of floating point or vectors, while they are off: `Ctx::FP_TRAPPED`.
     FloatTrapped,
-    /// The instruction cannot be fetched.
-    Fetch(Fault),
+    /// The instruction cannot be fetched, with [`Fault::status`], or the code of an external abort.
+    Fetch(u8),
     /// `cpu.pc` is not a multiple of 4.
     MisalignedPc,
     /// The stack pointer is not a multiple of 16 where it must be.
@@ -93,10 +93,7 @@ pub fn raise(vcpu: &mut Vcpu, trap: Trap) -> u64 {
         Trap::Brk(immediate) => (syndrome(class::BRK, immediate.into()), None),
         Trap::Undefined(word) => (undefined(vcpu, word), None),
         Trap::FloatTrapped => (syndrome(class::FP, ALWAYS), None),
-        Trap::Fetch(fault) => {
-            let status = u64::from(fault.status());
-            (syndrome(abort(class::FETCH), status), Some(pc))
-        }
+        Trap::Fetch(status) => (syndrome(abort(class::FETCH), status.into()), Some(pc)),
         Trap::MisalignedPc => (syndrome(class::MISALIGNED_PC, 0), Some(pc)),
         Trap::MisalignedSp => (syndrome(class::MISALIGNED_SP, 0), None),
         Trap::Data { va, write, fault } => {

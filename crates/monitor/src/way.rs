@@ -100,9 +100,14 @@ impl Way {
         unsafe { wrmsr(MSR_EFER, efer | EFER_SCE) };
     }
 
-    /// Whether an interrupt came that [`enter`] has not told of yet.
-    pub(crate) fn noted(&self) -> bool {
-        self.noted.get()
+    /// Has the next [`enter`] come back at once, as if an interrupt had come.
+    pub(crate) fn note(&self) {
+        self.noted.set(true);
+    }
+
+    /// Whether an interrupt came that [`enter`] has not told of. Now it need not.
+    pub(crate) fn take_noted(&self) -> bool {
+        self.noted.replace(false)
     }
 }
 
