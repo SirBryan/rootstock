@@ -357,7 +357,8 @@ mod tests {
     }
 
     /// The program changes code 6000 times that its other vCPUs run, and each time waits until they have let go of the
-    /// old one. If they kept the CPU meanwhile for as long as the host lets a thread run, that took 20 to 40 seconds.
+    /// old one. If they kept the CPU meanwhile for as long as the host lets a thread run, that took 20 to 40 seconds of it.
+    /// The time on the wall also says how much else the host has to do.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn vcpus_that_share_one_cpu_make_way_for_each_other() {
@@ -374,10 +375,27 @@ mod tests {
         // SAFETY: the set is read for its size. The machine's threads take it over from this one.
         let kept = unsafe { libc::sched_setaffinity(0, size_of_val(&one), &raw const one) };
         assert_eq!(kept, 0, "{}", std::io::Error::last_os_error());
+        let before = used();
         let wrong = run(&monitor, &programs, number, program, |machine| {
-            machine.limit = Duration::from_secs(10);
+            machine.limit = Duration::from_secs(100);
         });
         assert_eq!(wrong, None);
+        let used = used() - before;
+        println!("used the CPU for {used:?}");
+        assert!(used < Duration::from_secs(10), "{used:?}");
+    }
+
+    /// How long this process has used CPUs.
+    fn used() -> Duration {
+        // SAFETY: numbers, for which 0 is a value.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is what it fills in.
+        let told = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+        assert_eq!(told, 0, "{}", std::io::Error::last_os_error());
+        [usage.ru_utime, usage.ru_stime]
+            .map(|time| Duration::new(time.tv_sec as u64, time.tv_usec as u32 * 1000))
+            .iter()
+            .sum()
     }
 
     /// The kernels (`Image-*`) of the directory `ROOTSTOCK_LINUX`, which is not part of the repository, and
