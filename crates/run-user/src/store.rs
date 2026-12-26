@@ -20,6 +20,10 @@ pub struct StoreFile {
 
 const FULL: u64 = u64::MAX;
 
+/// The file gets no larger. One that nearly is when it is opened is begun anew: it may hold little but what
+/// other builds of this program have made.
+const LIMIT: u64 = 1 << 30;
+
 impl StoreFile {
     /// Opens the file, or makes it. While another process has it open, nothing is added to it.
     ///
@@ -31,7 +35,11 @@ impl StoreFile {
         options.read(true).write(true).create(true).mode(0o600);
         let file = options.open(path)?;
         let alone = file.try_lock().is_ok();
-        let size = file.metadata()?.len();
+        let mut size = file.metadata()?.len();
+        if alone && size > LIMIT / 8 * 7 {
+            file.set_len(0)?;
+            size = 0;
+        }
         let end = if alone { size } else { FULL };
         Ok(StoreFile {
             file,
@@ -65,7 +73,12 @@ impl Sink for StoreFile {
             .end
             .load(Ordering::Relaxed)
             .next_multiple_of(ALIGN as u64);
-        let end = match self.file.write_all_at(&batch, at) {
+        let written = if at + batch.len() as u64 > LIMIT {
+            Err(io::Error::other("it is as large as it may be"))
+        } else {
+            self.file.write_all_at(&batch, at)
+        };
+        let end = match written {
             Ok(()) => at + batch.len() as u64,
             Err(error) => {
                 eprintln!("run-user: nothing more is added to the translation file: {error}");
@@ -113,6 +126,26 @@ mod tests {
         assert!(other.read(2 * ALIGN - 1, &mut bytes));
         assert_eq!(bytes, [1, 2]);
         assert!(!other.read(3 * ALIGN - 1, &mut bytes));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_file_at_its_limit_gets_nothing_more_and_is_begun_anew() {
+        let path = std::env::temp_dir().join(format!("rootstock-limit-{}", std::process::id()));
+        // It takes no room on the disk, as nothing is written there.
+        let len = LIMIT / 8 * 7;
+        File::create(&path).unwrap().set_len(len).unwrap();
+        let file = StoreFile::open(&path).unwrap();
+        assert_eq!(file.size() as u64, len);
+        file.append(vec![1; (LIMIT - len) as usize + 1]);
+        assert!(!file.ready());
+        drop(file);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+
+        let whole = File::options().write(true).open(&path).unwrap();
+        whole.set_len(len + 1).unwrap();
+        let file = StoreFile::open(&path).unwrap();
+        assert_eq!((file.size(), file.ready()), (0, true));
         std::fs::remove_file(&path).unwrap();
     }
 

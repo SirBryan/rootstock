@@ -163,7 +163,11 @@ mod bench {
         let mut found = 0;
         for words in &pages {
             let digest = timed(&mut digests, || kept.digest(words));
-            found += timed(&mut reading, || kept.units(&digest, Ctx(0), words).len());
+            found += timed(&mut reading, || {
+                let word = |at: usize| (at * APART) as u32;
+                let units = (0..UNITS).map(|at| kept.unit(digest, Ctx(0), word(at), words));
+                units.flatten().count()
+            });
         }
         std::fs::remove_file(&path)?;
         print("the page's digest", digests);

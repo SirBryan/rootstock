@@ -402,13 +402,19 @@ impl Cache {
         placed.ok_or(PlaceError::OutOfReach)
     }
 
-    /// What [`Cache::set_digest`] was given for a page, as long as the page has units, and mostly also
-    /// once they had to make room: until its frame changes.
+    /// What [`Cache::set_digest`] was given for a page, here or in another space, as long as the page has
+    /// units, and mostly also once they had to make room: until its frame changes.
     #[must_use]
     pub fn digest(&self, key: &Key) -> Option<Digest> {
         let inner = self.inner.lock();
-        let digest = inner.pages.get(key).and_then(|page| page.digest);
-        digest.or_else(|| inner.made_room.get(key).copied())
+        let first = first_of(key.frame);
+        let same = |its_key: &Key| its_key.frame == key.frame;
+        let pages = inner.pages.range(first..);
+        let mut pages = pages.take_while(|(its_key, _)| same(its_key));
+        pages.find_map(|(_, page)| page.digest).or_else(|| {
+            let (its_key, digest) = inner.made_room.range(first..).next()?;
+            same(its_key).then_some(*digest)
+        })
     }
 
     /// Notes the digest of a page's words, if the page has units. Someone may have changed the words

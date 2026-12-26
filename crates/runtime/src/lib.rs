@@ -12,7 +12,7 @@ mod tests;
 
 use alloc::boxed::Box;
 
-use cache::store::{Digest, Kept};
+use cache::store::Kept;
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
 use state::{Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
@@ -274,17 +274,18 @@ impl<'a> Runtime<'a> {
                 return Ok(Err(fault));
             }
             let words = &self.words[..page.words];
-            let digest = match self.kept {
-                Some(kept) => self.recall(kept, &key, word, since, words).map(Some),
-                None => Ok(None),
+            let place = |unit: &Unit| {
+                let (cache, addresses) = (self.cache, self.addresses);
+                cache.place(key, since, words, unit, addresses)
             };
-            let placed = match digest {
-                Ok(digest) => {
-                    if digest.is_some()
-                        && let Some(found) = self.cache.find(&key, word)
-                    {
-                        return Ok(Ok(found));
-                    }
+            let kept = self.kept.map(|kept| {
+                let known = self.cache.digest(&key);
+                (kept, known.unwrap_or_else(|| kept.digest(words)))
+            });
+            let unit = kept.and_then(|(kept, digest)| kept.unit(digest, key.ctx, word, words));
+            let placed = match unit.as_ref().map(place) {
+                // What the file has wrong is translated again.
+                None | Some(Err(PlaceError::Malformed(_) | PlaceError::OutOfReach)) => {
                     clear(&mut self.unit);
                     let mut peek = |offset: i64, to: &mut [u8]| {
                         host.peek(vcpu, va_page.wrapping_add_signed(offset), to)
@@ -295,19 +296,24 @@ impl<'a> Runtime<'a> {
                     if !self.unit.entries.iter().any(|entry| entry.word == word) {
                         return Err(Stopped::Unit(None));
                     }
-                    let placed = self
-                        .cache
-                        .place(key, since, words, &self.unit, self.addresses);
-                    if let (Ok(_), Some(kept), Some(digest)) = (placed, self.kept, digest) {
-                        self.cache.set_digest(&key, digest);
+                    let placed = place(&self.unit);
+                    // Where it had no room, or came too late, it is wanted again.
+                    let sound = !matches!(
+                        placed,
+                        Err(PlaceError::Malformed(_) | PlaceError::OutOfReach)
+                    );
+                    if sound && let Some((kept, digest)) = kept {
                         kept.add(digest, key.ctx, word, &self.unit, words);
                     }
                     placed
                 }
-                Err(error) => Err(error),
+                Some(placed) => placed,
             };
             match placed {
                 Ok(_) => {
+                    if let Some((_, digest)) = kept {
+                        self.cache.set_digest(&key, digest);
+                    }
                     if let Some(found) = self.cache.find(&key, word) {
                         return Ok(Ok(found));
                     }
@@ -324,44 +330,6 @@ impl<'a> Runtime<'a> {
                 Err(error) => return Err(Stopped::Unit(Some(error))),
             }
         }
-    }
-
-    /// Places the units the file has for a page, when the page is first met: the one for `word` first,
-    /// then as many as there is room for. Returns the page's digest.
-    ///
-    /// The file's units of a page come all together, which pays as long as most are wanted. A page that
-    /// is back after it had to make room still has its digest, and those that are wanted are translated
-    /// one by one. Reading them all for each would cost far more, and drive others out in turn.
-    fn recall(
-        &self,
-        kept: &Kept<'_>,
-        key: &Key,
-        word: u32,
-        since: Moment,
-        words: &[u32],
-    ) -> Result<Digest, PlaceError> {
-        if let Some(digest) = self.cache.digest(key) {
-            return Ok(digest);
-        }
-        let digest = kept.digest(words);
-        let is_for_word = |unit: &Unit| unit.entries.iter().any(|entry| entry.word == word);
-        let mut units = kept.units(&digest, key.ctx, words);
-        units.sort_by_key(|unit| !is_for_word(unit));
-        for unit in &units {
-            // Units overlap, and another vCPU may be placing the same ones.
-            let mut entries = unit.entries.iter();
-            if entries.all(|entry| self.cache.find(key, entry.word).is_some()) {
-                continue;
-            }
-            match self.cache.place(*key, since, words, unit, self.addresses) {
-                // What the file has wrong is translated again.
-                Ok(_) | Err(PlaceError::Malformed(_) | PlaceError::OutOfReach) => {}
-                Err(PlaceError::Full) if !is_for_word(unit) => break,
-                Err(error) => return Err(error),
-            }
-        }
-        self.cache.set_digest(key, digest);
-        Ok(digest)
     }
 
     /// Waits until the memory of what was dropped at `moment` can be used again.

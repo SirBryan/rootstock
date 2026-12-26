@@ -22,8 +22,9 @@ It works on two areas of memory for each exception level that its user maps, and
 - `src/lib.rs`: `Cache` and all its calls. `src/moments.rs`: who has let go of what.
 - `src/area.rs`, `src/extents.rs`, `src/chunks.rs`: memory for code, tables and records. `src/lock.rs`: the lock.
 - `src/side.rs`: side tables, packed. `src/x86.rs`: the few x86 bytes the cache writes itself.
-- `src/store.rs`: the form in which units are kept in a file. `src/store/kept.rs`: that file while a machine runs, what it
-  had at the start and what is on its way there. What the file is and who writes it, a host says.
+- `src/store.rs`: the form in which units are kept in a file. `src/store/kept.rs`: that file while a machine runs: what it
+  had at the start, what is on its way there, and the units at hand of both. What the file is and who writes it, a host
+  says.
 
 ## Tests and speed
 

@@ -7,9 +7,10 @@
 //! |---|---|
 //! | Header | [`MAGIC`], the [`Identity`], the batch's length and number of records, the digest of these and the index |
 //! | Index | For each record: the digest of its ARM page, its context, its length, its own digest |
-//! | Records | One after the other: the units made from a page in a context, each with its words |
+//! | Records | One after the other: the units made from a page in a context, each with its length and its words |
 //!
-//! So a start reads the indexes alone, and a record is read and checked when its page first runs.
+//! So a start reads the indexes alone, and a record is read and checked when its page first runs. A unit
+//! of it is unpacked when it is asked for.
 //! A batch of another identity, one that is torn or damaged, and a damaged record are passed over:
 //! their pages are translated again. An empty file is a store with nothing in it.
 //!
@@ -35,7 +36,7 @@ use unit::{
 pub use kept::{Kept, Sink};
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x02";
+pub const MAGIC: [u8; 8] = *b"rootstk\x03";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -140,9 +141,9 @@ impl Batch {
     }
 }
 
-/// A unit as a record holds it: its words, then itself.
+/// A unit as a record holds it: the length of what follows, its words, then itself.
 pub(crate) fn pack(unit: &Unit, words: &[u32]) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let mut bytes = vec![0; LEN];
     let mut used = Vec::new();
     for range in &unit.used {
         used.extend(words.get(range.start as usize..range.end as usize)?);
@@ -151,7 +152,53 @@ pub(crate) fn pack(unit: &Unit, words: &[u32]) -> Option<Vec<u8>> {
         out.extend(word.to_le_bytes())
     })?;
     put_unit(&mut bytes, unit)?;
+    let len = u32::try_from(bytes.len() - LEN).ok()?;
+    bytes[..LEN].copy_from_slice(&len.to_le_bytes());
     Some(bytes)
+}
+
+const LEN: usize = 4;
+
+/// A unit in a record, unread but for this.
+pub(crate) struct Packed {
+    /// Where it starts.
+    pub(crate) at: usize,
+    /// The words it can be entered at.
+    pub(crate) entries: Vec<u32>,
+    /// A number for the words it was made from. Others have another, nearly always.
+    pub(crate) made_from: u32,
+}
+
+/// The units of a record. It ends at what is none.
+pub(crate) fn units(record: &[u8]) -> impl Iterator<Item = Packed> {
+    let mut rest = Reader(record);
+    core::iter::from_fn(move || {
+        let at = record.len() - rest.0.len();
+        let mut unit = Reader(rest.unit().ok()?);
+        let words = unit.items(4).ok()?;
+        let _code = unit.items(1).ok()?;
+        let which = unit.items(8).ok()?;
+        let word = |read: &mut Reader<'_>| {
+            let word = read.u32()?;
+            read.u32().map(|_| word)
+        };
+        let bytes = words.iter().chain(which);
+        Some(Packed {
+            at,
+            entries: unit.list(8, word).ok()?,
+            made_from: bytes.fold(0x811c_9dc5, |sum, &byte| {
+                (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            }),
+        })
+    })
+}
+
+/// The unit at `at` of a record, if it is sound and made from these words.
+pub(crate) fn unpack(record: &[u8], at: usize, words: &[u32]) -> Option<Unit> {
+    let mut read = Reader(Reader(record.get(at..)?).unit().ok()?);
+    let made_from = read.list(4, Reader::u32).ok()?;
+    let unit = get_unit(&mut read).ok()?;
+    (read.0.is_empty() && is_from(&unit, &made_from, words)).then_some(unit)
 }
 
 /// What the file had at the start.
@@ -206,17 +253,15 @@ impl Store {
         }
     }
 
-    /// The units made from these words of the page with this digest, in this context. What is damaged is
-    /// left out.
-    pub fn units(
+    /// The records of the page with this digest, in this context. What is damaged is left out.
+    pub(crate) fn records(
         &self,
         file: &dyn File,
         page: &Digest,
         ctx: Ctx,
-        words: &[u32],
-    ) -> impl Iterator<Item = Unit> {
+    ) -> impl Iterator<Item = Vec<u8>> {
         let records = self.records.get(&(*page, ctx)).into_iter().flatten();
-        let whole = records.filter_map(|record| {
+        records.filter_map(|record| {
             // Before there is room made for it: the end may be missing.
             if record.range.end > file.size() {
                 return None;
@@ -224,18 +269,6 @@ impl Store {
             let mut bytes = vec![0; record.range.len()];
             let had = file.read(record.range.start, &mut bytes);
             (had && file.digest(&bytes) == record.digest).then_some(bytes)
-        });
-        whole.flat_map(move |bytes| {
-            let mut at = 0;
-            core::iter::from_fn(move || {
-                let mut read = Reader(bytes.get(at..).filter(|rest| !rest.is_empty())?);
-                let made_from = read.list(4, Reader::u32).ok()?;
-                let unit = get_unit(&mut read).ok()?;
-                at = bytes.len() - read.0.len();
-                Some((unit, made_from))
-            })
-            .filter(|(unit, made_from)| is_from(unit, made_from, words))
-            .map(|(unit, _)| unit)
         })
     }
 }
@@ -597,19 +630,30 @@ impl<'a> Reader<'a> {
         self.array().map(u32::from_le_bytes)
     }
 
+    /// What [`pack`] made, without its length.
+    fn unit(&mut self) -> Result<&'a [u8], Short> {
+        let len = self.u32()? as usize;
+        self.bytes(len)
+    }
+
     /// A list of items of `size` bytes. It takes no memory for more than the bytes can hold.
     fn list<T>(
         &mut self,
         size: usize,
         get: impl Fn(&mut Reader<'a>) -> Result<T, Short>,
     ) -> Result<Vec<T>, Short> {
-        let count = self.u32()? as usize;
-        let mut items = Reader(self.bytes(count.checked_mul(size).ok_or(Short)?)?);
-        let mut list = Vec::with_capacity(count);
-        for _ in 0..count {
+        let mut items = Reader(self.items(size)?);
+        let mut list = Vec::with_capacity(items.0.len() / size);
+        while !items.0.is_empty() {
             list.push(get(&mut items)?);
         }
         Ok(list)
+    }
+
+    /// The bytes of such a list's items.
+    fn items(&mut self, size: usize) -> Result<&'a [u8], Short> {
+        let count = self.u32()? as usize;
+        self.bytes(count.checked_mul(size).ok_or(Short)?)
     }
 }
 
@@ -765,9 +809,18 @@ mod tests {
     }
 
     fn found(file: &dyn File, page: Digest, ctx: Ctx, words: &[u32]) -> Vec<Unit> {
-        Store::open(file, &IDENTITY)
-            .units(file, &page, ctx, words)
-            .collect()
+        let unpacked = |record: Vec<u8>| {
+            let units = units(&record).filter_map(|packed| {
+                let unit = unpack(&record, packed.at, words)?;
+                let entries = unit.entries.iter().map(|entry| entry.word);
+                assert!(entries.eq(packed.entries));
+                Some(unit)
+            });
+            units.collect::<Vec<_>>()
+        };
+        let store = Store::open(file, &IDENTITY);
+        let records = store.records(file, &page, ctx);
+        records.flat_map(unpacked).collect()
     }
 
     #[test]

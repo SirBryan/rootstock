@@ -635,6 +635,13 @@ fn a_page_has_a_digest_as_long_as_it_has_units() {
     b.cache.set_digest(&key, [1; 32]);
     b.place(key, &piece(4, 0)).unwrap();
     assert_eq!(b.cache.digest(&key), Some([1; 32]));
+    let elsewhere = Key {
+        space: SpaceId(77),
+        ..key
+    };
+    assert_eq!(b.cache.digest(&elsewhere), Some([1; 32]), "the same frame");
+    let other = Key { frame: 2, ..key };
+    assert_eq!(b.cache.digest(&other), None);
     b.cache.drop_frame(1);
     b.place(key, &piece(0, 0)).unwrap();
     assert_eq!(b.cache.digest(&key), None);

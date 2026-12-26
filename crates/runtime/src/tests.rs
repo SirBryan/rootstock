@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use cache::store::{File, Identity, Sink};
+use cache::store::{Digest, File, Identity, Sink};
 use cache::{Area, Level};
 use state::{Cpu, Features};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
@@ -727,12 +727,12 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
 /// Runs the program to its end, and returns how many host instructions that took, and how many
 /// lookups of code.
 fn run_all(setup: Setup) -> (u64, u32) {
-    let (steps, lookups, _) = run_keeping(setup, None);
+    let (steps, lookups, ..) = run_keeping(setup, None);
     (steps, lookups)
 }
 
-/// The same with a translation file, and with how many units were made.
-fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32) {
+/// The same with a translation file, and with how many units were made, and copies of the page.
+fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32, u32) {
     start(setup, kept, |machine, vcpu, float_traps, made| {
         let expected = &machine.expected;
         assert_eq!(Some(&seen(&vcpu.cpu)), expected.last());
@@ -752,7 +752,7 @@ fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32) {
                 setup.interrupt_at
             );
         }
-        (machine.steps, machine.lookups.get(), made)
+        (machine.steps, machine.lookups.get(), made, machine.copies)
     })
 }
 
@@ -996,6 +996,8 @@ struct Did {
     added: usize,
     /// Reads of the file after its indexes.
     reads: u32,
+    /// How often the page was copied to find or make a unit.
+    copies: u32,
 }
 
 fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
@@ -1019,13 +1021,18 @@ fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
             device: false,
             ..DEVICE
         };
-        let (_, _, made) = run_keeping(setup, Some(&kept));
+        let (_, _, made, copies) = run_keeping(setup, Some(&kept));
         assert!(kept.save());
         let reads = disk.reads.load(Ordering::Relaxed);
         let new = disk.added.get_mut().unwrap();
         let added = new.len();
         disk.start.append(new);
-        Did { made, added, reads }
+        Did {
+            made,
+            added,
+            reads,
+            copies,
+        }
     })
 }
 
@@ -1041,14 +1048,14 @@ fn a_second_run_translates_nothing_again() {
 }
 
 #[test]
-fn a_page_that_made_room_is_neither_read_nor_kept_again() {
-    let [_, with_room, _] = runs_in_a_row(1, 1 << 16);
+fn a_page_that_made_room_is_neither_translated_nor_read_again() {
+    let [once, with_room, _] = runs_in_a_row(1, 1 << 16);
     let [first, rest @ ..] = runs_in_a_row(1, 64 * 4);
-    assert!(first.made > 0 && first.added > 0);
+    assert!(first.copies > once.copies, "there was room for all");
+    assert_eq!((first.made, first.added), (once.made, once.added));
     for run in rest {
-        assert!(run.made > 0, "there was room for all");
-        assert_eq!(run.added, 0);
-        assert!(run.reads <= with_room.reads, "{} reads", run.reads);
+        assert_eq!((run.made, run.added), (0, 0));
+        assert_eq!(run.reads, with_room.reads);
     }
 }
 

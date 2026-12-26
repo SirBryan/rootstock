@@ -2,12 +2,15 @@
 //! its way there.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::array::from_fn;
 use core::mem::take;
 
 use unit::{Ctx, Unit};
 
-use super::{Batch, Digest, File, Identity, Store, pack};
+use super::{Batch, Digest, File, Identity, Packed, Store, pack, units, unpack};
 use crate::lock::Lock;
 
 /// Where batches go.
@@ -23,6 +26,11 @@ pub trait Sink: File {
 const BATCH: usize = 1 << 20;
 /// While the batch before is not written, up to this many wait. What comes then is not kept.
 const MOST: usize = 16 * BATCH;
+/// So many bytes of units stay in memory, for the next address space that runs them. Past that all go.
+const AT_HAND: usize = 16 * BATCH;
+/// Units for one word of a page, each made from other words. The digest does not tell them apart if the ARM
+/// system had written to the page and code of it ran before the `IC`.
+const FOR_A_WORD: usize = 4;
 
 /// Units of an earlier start, and the new ones for the next. All vCPUs share one.
 pub struct Kept<'a> {
@@ -35,12 +43,53 @@ pub struct Kept<'a> {
 #[derive(Default)]
 struct New {
     batch: Batch,
-    /// The words that the units the file has, or will have, can be entered at, by page and context,
-    /// sorted. A page that is dropped to make room is translated again, and would go to the file each
-    /// time.
-    had: BTreeMap<(Digest, Ctx), Vec<u16>>,
+    /// For the units that the file has, or will have, by page and context: the words they can be entered
+    /// at, and what they were made from, sorted. One that is made again would go to the file each time.
+    had: BTreeMap<(Digest, Ctx), Vec<Made>>,
     /// A vCPU is handing a batch over.
     leaving: bool,
+    /// The units read from the file, and those made in this run, of the pages asked for.
+    at_hand: AtHand,
+    /// The bytes of their records.
+    bytes: usize,
+}
+
+type AtHand = BTreeMap<(Digest, Ctx), Vec<Place>>;
+
+/// A word of an entry, and the number for the words a unit was made from.
+type Made = (u16, u32);
+
+/// Where a unit is. A page's are sorted, with a place for each entry.
+#[derive(Clone)]
+struct Place {
+    made: Made,
+    at: u32,
+    record: Arc<[u8]>,
+}
+
+/// Those for one word.
+type Found = [Option<Place>; FOR_A_WORD];
+
+impl New {
+    /// None: the file is to be read for that page first.
+    fn find(&self, page: &(Digest, Ctx), word: u16) -> Option<Found> {
+        let places = self.at_hand.get(page)?;
+        let mut places = places[places.partition_point(|place| place.made.0 < word)..].iter();
+        Some(from_fn(|_| {
+            places.next().filter(|place| place.made.0 == word).cloned()
+        }))
+    }
+
+    /// Counts that many bytes more. If they are too many, all that was there is returned, for the caller to
+    /// drop when it no longer has the lock.
+    fn grow(&mut self, bytes: usize) -> AtHand {
+        self.bytes += bytes;
+        if self.bytes <= AT_HAND {
+            return AtHand::new();
+        }
+        self.bytes = bytes;
+        take(&mut self.at_hand)
+    }
 }
 
 impl<'a> Kept<'a> {
@@ -58,37 +107,96 @@ impl<'a> Kept<'a> {
     /// What a page is looked up by.
     #[must_use]
     pub fn digest(&self, words: &[u32]) -> Digest {
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut bytes = vec![0; size_of_val(words)];
+        for (to, word) in bytes.as_chunks_mut().0.iter_mut().zip(words) {
+            *to = word.to_le_bytes();
+        }
         self.file.digest(&bytes)
     }
 
-    /// The units the file has for this page, made from these very words of it.
-    pub fn units(&self, page: &Digest, ctx: Ctx, words: &[u32]) -> Vec<Unit> {
-        let units: Vec<Unit> = self.store.units(self.file, page, ctx, words).collect();
-        if !units.is_empty() {
-            let mut new = self.new.lock();
-            let had = new.had.entry((*page, ctx)).or_default();
-            units.iter().for_each(|unit| note(had, unit));
+    /// A unit with an entry at `word` of this page, made from these very words of it, in this run or in
+    /// an earlier one.
+    pub fn unit(&self, page: Digest, ctx: Ctx, word: u32, words: &[u32]) -> Option<Unit> {
+        let (key, short) = ((page, ctx), u16::try_from(word).ok()?);
+        let mut found = self.new.lock().find(&key, short);
+        if found.is_none() {
+            self.read(key);
+            found = self.new.lock().find(&key, short);
         }
-        units
+        let mut units = found?.into_iter().flatten();
+        units.find_map(|Place { at, record, .. }| {
+            let unit = unpack(&record, at as usize, words)?;
+            let enters = unit.entries.iter().any(|entry| entry.word == word);
+            enters.then_some(unit)
+        })
     }
 
-    /// Keeps a unit that was asked for at `word` of a page, if there is none for it yet.
+    /// Has the units of a page at hand that the file has.
+    fn read(&self, key: (Digest, Ctx)) {
+        let (mut found, mut bytes) = (Vec::new(), 0);
+        for record in self.store.records(self.file, &key.0, key.1) {
+            let record: Arc<[u8]> = record.into();
+            bytes += record.len();
+            for unit in units(&record) {
+                found.extend(made(&unit).map(|made| Place {
+                    made,
+                    at: unit.at as u32,
+                    record: record.clone(),
+                }));
+            }
+        }
+        found.sort_by_key(|place| place.made);
+        found.dedup_by_key(|place| place.made);
+        let mut new = self.new.lock();
+        let old = new.grow(bytes);
+        if !found.is_empty() {
+            let had = new.had.entry(key).or_default();
+            had.extend(found.iter().map(|place| place.made));
+            had.sort_unstable();
+            had.dedup();
+        }
+        // Another vCPU may have done the same, and added to it.
+        new.at_hand.entry(key).or_insert(found);
+        drop(new);
+        drop(old);
+    }
+
+    /// Keeps a unit that was asked for at `word` of a page: at hand, and for the file if that has none
+    /// for it yet.
     pub fn add(&self, page: Digest, ctx: Ctx, word: u32, unit: &Unit, words: &[u32]) {
-        let (Ok(word), Some(packed)) = (u16::try_from(word), pack(unit, words)) else {
+        let (Ok(word), Some(bytes)) = (u16::try_from(word), pack(unit, words)) else {
             return;
         };
+        let Some(packed) = units(&bytes).next() else {
+            return;
+        };
+        let record: Arc<[u8]> = bytes.as_slice().into();
+        let place = |made| Place {
+            made,
+            at: 0,
+            record: record.clone(),
+        };
+        let _old;
         {
             let mut new = self.new.lock();
+            _old = new.grow(record.len());
+            // If all had to go, the file comes first again.
+            if let Some(places) = new.at_hand.get_mut(&(page, ctx)) {
+                for made in made(&packed) {
+                    insert(places, place(made), |place| place.made);
+                }
+            }
             if new.batch.size() >= MOST {
                 return;
             }
             let had = new.had.entry((page, ctx)).or_default();
-            if had.binary_search(&word).is_ok() {
+            if !insert(had, (word, packed.made_from), |&made| made) {
                 return;
             }
-            note(had, unit);
-            new.batch.add_packed(page, ctx, &packed);
+            for made in made(&packed) {
+                insert(had, made, |&made| made);
+            }
+            new.batch.add_packed(page, ctx, &bytes);
         }
         self.hand_over(BATCH);
     }
@@ -118,15 +226,26 @@ impl<'a> Kept<'a> {
     }
 }
 
-/// Adds the words that a unit can be entered at.
-fn note(had: &mut Vec<u16>, unit: &Unit) {
-    for entry in &unit.entries {
-        if let Ok(word) = u16::try_from(entry.word)
-            && let Err(at) = had.binary_search(&word)
-        {
-            had.insert(at, word);
-        }
+/// What a unit can be found by.
+fn made(unit: &Packed) -> impl Iterator<Item = Made> {
+    let words = unit.entries.iter();
+    let words = words.filter_map(|&word| u16::try_from(word).ok());
+    words.map(|word| (word, unit.made_from))
+}
+
+/// Puts an item at its place. False: it is there, or there are enough for its word.
+fn insert<T>(items: &mut Vec<T>, item: T, made: impl Fn(&T) -> Made) -> bool {
+    let (word, _) = made(&item);
+    let Err(at) = items.binary_search_by_key(&made(&item), &made) else {
+        return false;
+    };
+    let first = items.partition_point(|item| made(item).0 < word);
+    let last = items.partition_point(|item| made(item).0 <= word);
+    let room = last - first < FOR_A_WORD;
+    if room {
+        items.insert(at, item);
     }
+    room
 }
 
 #[cfg(test)]
@@ -197,16 +316,85 @@ mod tests {
         for word in [3, 9, 10] {
             kept.add(PAGE, Ctx(0), word, &full(8), &WORDS);
         }
-        assert_eq!(kept.units(&PAGE, Ctx(0), &WORDS), []);
         assert!(kept.save() && kept.save());
         let disk = disk.restarted();
         let kept = Kept::open(&disk, IDENTITY);
-        let units = kept.units(&PAGE, Ctx(0), &WORDS);
-        assert_eq!(units, [full(0), other], "one for each word asked for");
+        let unit = |word, words: &[u32]| kept.unit(PAGE, Ctx(0), word, words);
+        assert_eq!(unit(3, &WORDS), Some(full(0)));
+        assert_eq!(unit(9, &WORDS), Some(full(0)), "another entry of it");
+        assert_eq!(unit(10, &WORDS), Some(other));
+        assert_eq!(unit(4, &WORDS), None, "it has no entry there");
+        assert_eq!(kept.unit(PAGE, Ctx(1), 3, &WORDS), None);
+        let mut words = WORDS;
+        words[5] += 1;
+        assert_eq!(unit(3, &words), None);
         for word in [3, 9, 10] {
             kept.add(PAGE, Ctx(0), word, &full(8), &WORDS);
         }
         assert!(kept.save() && disk.added.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_unit_is_found_in_the_run_that_made_it() {
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY);
+        let unit = |word, words: &[u32]| kept.unit(PAGE, Ctx(0), word, words);
+        assert_eq!(unit(3, &WORDS), None);
+        kept.add(PAGE, Ctx(0), 3, &full(0), &WORDS);
+        for _ in 0..2 {
+            assert_eq!(unit(3, &WORDS), Some(full(0)));
+            assert_eq!(unit(9, &WORDS), Some(full(0)), "another entry of it");
+            assert!(kept.save());
+        }
+    }
+
+    /// As it is where a page was written to and its digest is from before.
+    #[test]
+    fn units_of_one_digest_made_from_other_words_are_all_kept_up_to_a_few() {
+        let mut disk = Disk::default();
+        let with = |n: u32| {
+            let mut words = WORDS;
+            words[5] += n;
+            words
+        };
+        for run in 0..3 {
+            let kept = Kept::open(&disk, IDENTITY);
+            for n in 0..8 {
+                let (words, few) = (with(n), n < FOR_A_WORD as u32);
+                let found = kept.unit(PAGE, Ctx(0), 3, &words);
+                assert_eq!(found.is_some(), run > 0 && few, "{n} in run {run}");
+                if found.is_none() {
+                    kept.add(PAGE, Ctx(0), 3, &full(i64::from(n) * 4), &words);
+                }
+                let found = kept.unit(PAGE, Ctx(0), 9, &words);
+                assert_eq!(found, few.then(|| full(i64::from(n) * 4)));
+            }
+            assert!(kept.save());
+            drop(kept);
+            assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 0));
+            disk = disk.restarted();
+        }
+    }
+
+    #[test]
+    fn what_is_at_hand_is_bounded_and_the_file_is_read_again() {
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY);
+        kept.add(PAGE, Ctx(0), 3, &full(0), &WORDS);
+        assert!(kept.save());
+        let disk = disk.restarted();
+        let kept = Kept::open(&disk, IDENTITY);
+        let mut large = full(4);
+        large.code.resize(BATCH, 0x90);
+        for page in 2..60 {
+            assert_eq!(kept.unit(PAGE, Ctx(0), 3, &WORDS), Some(full(0)));
+            assert_eq!(kept.unit([page; 32], Ctx(0), 3, &WORDS), None);
+            kept.add([page; 32], Ctx(0), 3, &large, &WORDS);
+            let new = kept.new.lock();
+            let places = new.at_hand.values().filter_map(|places| places.first());
+            let bytes: usize = places.map(|place| place.record.len()).sum();
+            assert!(bytes <= new.bytes && new.bytes <= AT_HAND, "{bytes}");
+        }
     }
 
     #[test]
@@ -248,8 +436,8 @@ mod tests {
         assert!(disk.start.len() > 4 * BATCH);
         let kept = Kept::open(&disk, IDENTITY);
         for (cpu, page) in (0..4).flat_map(|cpu| (0..100).map(move |page| (cpu, page))) {
-            let found = kept.units(&[page; 32], Ctx(cpu), &WORDS).len();
-            assert_eq!(found, 1, "page {page} of {cpu}");
+            let found = kept.unit([page; 32], Ctx(cpu), 3, &WORDS);
+            assert!(found.is_some(), "page {page} of {cpu}");
         }
     }
 

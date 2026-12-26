@@ -377,18 +377,19 @@ multiple of 4096:
 |---|---|
 | Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, a SHA-256 of these and the index |
 | Index | For each record: SHA-256 of the 16 KiB ARM page, its context, its length, its own SHA-256 |
-| Records | One after the other: the units made from a page in a context, each behind the words it was made from, unpatched, little-endian, no pointers |
+| Records | One after the other: the units made from a page in a context, each behind its length and the words it was made from, unpatched, little-endian, no pointers |
 
-- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then are its records read and checked, and their units placed, as many as there is room for. The host brings the SHA-256.
-  A page that comes back after it had to make room is not read again: what is wanted of it is translated, as reading all of its units for each would cost far more.
+- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then are its records read and checked, once in a run. The host brings the SHA-256.
+- **A unit is unpacked and placed when code goes there**, in each address space by itself. A new process wants a few of a page's units: to place all cost as much time as to translate those few.
+- **What was read, and what is translated in this run, stays at hand**, up to 16 MiB, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
 - **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So a hash taken a little too early costs time and no more.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
 - **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
 - **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, an empty file is a good one, and neither a
   macOS update nor another CPU needs the file cleared. Whoever appends goes to the next multiple of 4096 first, so that what follows a torn batch is found.
 - **Code runs from the cache's memory, never from the file.**
-- `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it before it translates and hand it each new unit, unless the file has one that can be entered
-  at the word it was asked for at. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
+- `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it for a unit that can be entered at a word before it translates, and hand it each new one. The file
+  gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
   with `Kept::save` when the machine ends. While the host is not ready, up to 16 MiB wait, and what comes then is not kept.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
@@ -443,7 +444,8 @@ pub enum Tlbi { All, Space(SpaceId), Page { space: Option<SpaceId>, va: Range<u6
 - **The translation file** (section 7), version 2: the VMM maps it read-only behind the ARM machine's first 4 GiB, as it is at the start: `Boot.store`. Length 0 is a new file, address 0 is none.
   To save, the monitor fills a buffer of its own, puts its place and length in `Shared` and calls save. The VMM appends it on a thread of its own, at the next multiple of 4096, and counts
   `Shared.saved` up when it is done with it, written or not, so no vCPU waits. A full disk is logged once and ends the saving, and the VM runs on. A clean exit finishes the batch in hand and
-  flushes the file. At its size limit nothing more is appended.
+  flushes the file. At its size limit nothing more is appended,
+  and one that is nearly there at a start begins anew as an empty file: what fills it may be other builds' code. run-vm's limit is 1 GiB.
 - **The registers for a debugger**, version 3: ARM's own view of them, `Registers`, is in the monitor's memory at `Shared.registers_at`, one after the other. The monitor's `Vcpu` is no part of the
   contract. To look, once `registers_at` is there, the VMM sets `Shared.park` to 1 and sends every vCPU the interrupt. Each stops between two ARM instructions, writes its `Registers` and calls parked, which returns once
   `park` is 0. A vCPU that sleeps does so too, and one that is switched off, which says just that. Before the call it lets go of the page tables and the code cache, so a vCPU that waits for
