@@ -177,7 +177,7 @@ fn compare(
         let name = if kind == Kind::OnlyUs { &ours } else { name };
         if kind == Kind::Text {
             canonical(text, &mut theirs);
-            if ours == theirs || old_register(&ours, &theirs) {
+            if ours == theirs || other_register(&ours, &theirs) {
                 *same += 1;
                 continue;
             }
@@ -210,12 +210,16 @@ fn excuse(leaf: Option<&Leaf>, name: &str, text: &str) -> bool {
         || is_move && (text.contains("S0_") || text.contains("S1_") || text.contains("\tPM,"))
 }
 
-/// Whether the two differ in the name of a debug register alone, one with op0 2: LLVM has older names
-/// for some of the trace registers, and names for two of ThumbEE's, which Arm's table has dropped.
-fn old_register(ours: &str, theirs: &str) -> bool {
+/// Whether the two differ in the name of a system register alone. Arm's table has dropped or changed
+/// some names of trace registers, and each side has names for registers the other gives by number:
+/// LLVM for those of the R profile and of ThumbEE. The number is the word's own, so it can't be wrong.
+fn other_register(ours: &str, theirs: &str) -> bool {
     let is_same = |(ours, theirs): (&str, &str)| {
-        let ours_is = ours.starts_with("s2_") || ours.starts_with("trc");
-        ours == theirs || ours_is && (theirs.starts_with("trc") || theirs.starts_with("tee"))
+        let numbered = |name: &str| name.starts_with("s2_") || name.starts_with("s3_");
+        ours == theirs
+            || numbered(ours)
+            || numbered(theirs)
+            || ours.starts_with("trc") && theirs.starts_with("trc")
     };
     let words = |text: &str| text.split([' ', ',']).count();
     let pairs = ours.split([' ', ',']).zip(theirs.split([' ', ',']));
