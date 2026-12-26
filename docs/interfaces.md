@@ -332,9 +332,12 @@ pub enum Tlbi { All, Space(SpaceId), Page { space: Option<SpaceId>, va: Range<u6
   as they do for x86-64 guests. What the guest maps as ARM device memory always goes this way; what it maps as normal memory is mapped, whatever is behind it.
 - The GIC, the timers and PSCI are in the monitor. The VMM only moves SPI lines: `level`, then `raised` for a rise, then an interrupt on one vCPU. So a pulse is not lost.
 - `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, and from version 2 on, save.
-- **The translation file** (section 7), version 2: the VMM maps it read-only as a memory slot of its own, `Boot.store`, of length 0 where there is none. To save, the monitor fills a
-  buffer of its own and calls `Save(at, len)`. The VMM appends it on a thread of its own and raises a counter in `Shared` once it is on disk, so no vCPU waits. A full disk is logged once
-  and ends the saving, and the VM runs on. A clean exit finishes the queue and flushes the file. At its size limit nothing more is appended.
+- **The translation file** (section 7), version 2: the VMM maps it read-only behind the ARM machine's first 4 GiB, as it is at the start: `Boot.store`. Length 0 is a new file, address 0 is none.
+  To save, the monitor fills a buffer of its own, puts its place and length in `Shared` and calls save. The VMM appends it on a thread of its own, at the next multiple of 4096, and counts
+  `Shared.saved` up when it is done with it, written or not, so no vCPU waits. A full disk is logged once and ends the saving, and the VM runs on. A clean exit finishes the batch in hand and
+  flushes the file. At its size limit nothing more is appended.
+- **Where the disk fails to give a page of that file, the whole file reads as zeros from then on**, the saving ends, and the VM runs on without it. That can come between two reads of one byte. So
+  the monitor copies a record first, then checks the copy and uses nothing but the copy.
 - **The guest's identity registers are the monitor's own**, as only the translator knows what it can do. The VMM gives the address width.
 
 **QEMU side.** A new accelerator for `qemu-system-aarch64` on x86-64 hosts, as HVF is one on Macs: the `vmapple` machine, its devices and the ARM CPU object stay; the accelerator's
