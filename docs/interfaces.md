@@ -31,6 +31,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `run-vm` | Test host: a small KVM machine for the monitor, with a UART and a timer, no QEMU | no |
 | `speed` | Small programs run by this CPU and translated from ARM, side by side: `cargo xtask speed` | the programs |
 | `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no |
+| `litmus` | Litmus tests of the order of memory as data: what each vCPU runs, and which outcomes ARM forbids | yes |
 | `bare` | Small ARM programs without an operating system, for `run-vm` and QEMU, and what a real ARM chip made of them | the library, yes |
 | `run-hv` | Runs `bare` on an ARM Mac's own CPU, under Apple's hypervisor | no |
 
@@ -564,6 +565,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 |---|---|
 | `a64` | Every encoding of a published ARM table decodes, and nothing the table lacks; registers and extensions are the table's; `against-llvm`: outside SVE, SME and AMX, each word prints as LLVM prints it |
 | `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault and then done by hand, which takes the state from before the instruction. Blocks of many instructions too, also interrupted after every host instruction and with each access made to fault once, which must find the state between two instructions |
+| Order of memory | `litmus`: several vCPUs store and load at once, in every way that ARM orders, and no round may end as ARM forbids. In a process, on Intel and AMD; in a VM through the bare program `order`, at both levels, inline and by hand |
 | `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped, one that a drop overtook between copy and `place` among them |
 | `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; `Shadow` on a simulated machine with store buffers and a TLB that fills by itself, at random and interrupted at every step |
 | Monitor | Bare ARM test programs in `run-vm`; the same ones run on real ARM hardware |
