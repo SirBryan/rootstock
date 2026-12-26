@@ -1,0 +1,15 @@
+[package]
+name = "state"
+description = "The guest CPU in memory, where its registers live while it runs, and the forms its flags take"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+unit = { workspace = true }
+
+[lints]
+workspace = true

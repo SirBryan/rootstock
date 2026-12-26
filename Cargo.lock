@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "state"
+version = "0.1.0"
+dependencies = [
+ "unit",
+]
+
+[[package]]
 name = "unit"
 version = "0.1.0"
 

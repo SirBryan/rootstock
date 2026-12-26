@@ -1,0 +1,143 @@
+//! Which host register holds which ARM register while translated code runs.
+
+use unit::{Home, RegisterMap};
+
+/// The host registers with a fixed task, by number.
+pub mod host {
+    /// The return stack: pairs of an ARM return address and its host code.
+    pub const RETURNS: u8 = 4;
+    /// `&Cpu` plus [`BIAS`](crate::BIAS).
+    pub const STATE: u8 = 5;
+    /// `rax`, `rcx` and `rdx`: free inside one ARM instruction.
+    pub const SCRATCH: [u8; 3] = [0, 1, 2];
+}
+
+/// What the host CPU has beyond the least that is asked: x86-64-v3, AES and PCLMULQDQ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Features(pub u64);
+
+impl Features {
+    /// AVX-512 F, BW, DQ and VL: 32 vector registers.
+    pub const AVX512: Features = Features(1 << 0);
+    pub const SHA: Features = Features(1 << 1);
+    pub const GFNI: Features = Features(1 << 2);
+
+    /// Whether every feature of `other` is there.
+    #[must_use]
+    pub const fn has(self, other: Features) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Both sets of features.
+    #[must_use]
+    pub const fn with(self, other: Features) -> Features {
+        Features(self.0 | other.0)
+    }
+}
+
+/// Where each ARM register lives. One plan holds for a whole machine, and every unit is entered and
+/// left in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Part of every key and file: two plans that differ have different numbers.
+    pub id: u32,
+    pub map: RegisterMap,
+    pub features: Features,
+}
+
+/// The ARM registers that get a host register, dearest first: arguments, the first temporaries, two
+/// that calls keep, the stack pointer, and the return address. 31 is SP.
+const X: [usize; 11] = [0, 8, 1, 9, 2, 19, 31, 3, 20, 10, 30];
+/// The host registers for them: the ones with shorter encodings first.
+const HOST: [u8; 11] = [7, 6, 3, 8, 9, 10, 11, 12, 13, 14, 15];
+/// The vector registers in the order they get a host register: those that calls don't keep first.
+const V: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9,
+    10, 11, 12, 13, 14, 15,
+];
+/// Vector registers translated code has for itself inside one ARM instruction: the last ones.
+const V_SCRATCH: usize = 3;
+
+impl Plan {
+    /// The plan for a host with these features.
+    #[must_use]
+    pub fn new(features: Features) -> Plan {
+        let (id, vectors) = if features.has(Features::AVX512) {
+            (2, 32)
+        } else {
+            (1, 16)
+        };
+        let mut map = RegisterMap {
+            x: [Home::Slot; 32],
+            v: [Home::Slot; 32],
+        };
+        for (arm, host) in X.into_iter().zip(HOST) {
+            map.x[arm] = Home::Reg(host);
+        }
+        for (arm, host) in V.into_iter().zip(0..).take(vectors - V_SCRATCH) {
+            map.v[usize::from(arm)] = Home::Reg(host);
+        }
+        Plan { id, map, features }
+    }
+
+    /// The vector registers this plan leaves to the inside of one ARM instruction.
+    #[must_use]
+    pub const fn vector_scratch(&self) -> [u8; V_SCRATCH] {
+        if self.features.has(Features::AVX512) {
+            [29, 30, 31]
+        } else {
+            [13, 14, 15]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plans() -> [Plan; 2] {
+        [Features::default(), Features::AVX512].map(Plan::new)
+    }
+
+    fn registers(homes: &[Home; 32]) -> impl Iterator<Item = u8> {
+        homes.iter().filter_map(|home| match home {
+            Home::Reg(register) => Some(*register),
+            Home::Slot => None,
+        })
+    }
+
+    fn set(numbers: impl Iterator<Item = u8>) -> u32 {
+        numbers.fold(0, |set, number| {
+            assert_eq!(set & 1 << number, 0, "register {number} twice");
+            set | 1 << number
+        })
+    }
+
+    #[test]
+    fn every_general_register_has_exactly_one_task() {
+        for plan in plans() {
+            let fixed = [host::RETURNS, host::STATE]
+                .into_iter()
+                .chain(host::SCRATCH);
+            assert_eq!(set(registers(&plan.map.x).chain(fixed)), 0xffff);
+        }
+    }
+
+    #[test]
+    fn every_vector_register_has_exactly_one_task() {
+        for (plan, all) in plans().into_iter().zip([0xffff, u32::MAX]) {
+            assert_eq!(
+                set(registers(&plan.map.v).chain(plan.vector_scratch())),
+                all
+            );
+        }
+    }
+
+    #[test]
+    fn plans_that_differ_have_different_numbers() {
+        let [narrow, wide] = plans();
+        assert_ne!(narrow.map, wide.map);
+        assert_ne!(narrow.id, wide.id);
+    }
+}

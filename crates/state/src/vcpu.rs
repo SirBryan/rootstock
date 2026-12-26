@@ -1,0 +1,144 @@
+//! One virtual CPU in memory.
+
+use unit::Ctx;
+
+use crate::Flags;
+
+/// How far into [`Cpu`] the state register points, so that all of X0 to X30 and SP are one byte of
+/// displacement away.
+pub const BIAS: usize = 128;
+
+/// How many registers of its own a host keeps for each virtual CPU, in [`Private::regs`].
+pub const HOST_REGS: usize = 256;
+
+/// Three parts at fixed distances, so that the state register reaches all of them in ring 0. The
+/// virtual CPUs lie one after the other in guest-physical memory.
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct Vcpu {
+    pub cpu: Cpu,
+    pub shown: Shown,
+    pub private: Private,
+}
+
+/// The only part ring 3 can write.
+#[derive(Clone, Debug)]
+#[repr(C, align(4096))]
+pub struct Cpu {
+    pub x: [u64; 31],
+    /// The stack pointer in use.
+    pub sp: u64,
+    /// Each register's low half first.
+    pub v: [[u64; 2]; 32],
+    pub flags: Flags,
+    /// Valid outside translated code only.
+    pub pc: u64,
+    pub tpidr_el0: u64,
+    pub fpcr: u32,
+    pub fpsr: u32,
+    /// The address of the last load-exclusive, and what it read. No instruction is that far up, so
+    /// `u64::MAX` is a monitor that is open.
+    pub excl_addr: u64,
+    pub excl_val: [u64; 2],
+    /// Room for the inside of one ARM instruction.
+    pub scratch: [u64; 8],
+}
+
+/// Ring 3 can only read it.
+#[derive(Clone, Debug, Default)]
+#[repr(C, align(4096))]
+pub struct Shown {
+    /// The address of ring 3's current lookup table; ring 0's is in [`Private`].
+    pub lookup: u64,
+    pub lookup_mask: u64,
+    pub tpidrro_el0: u64,
+    /// The virtual counter is the time stamp counter times `cntvct_mul`, shifted down by 32, plus this.
+    pub cntvct_offset: u64,
+    pub cntvct_mul: u64,
+}
+
+/// Ring 3 has no address for it.
+#[derive(Clone, Debug)]
+#[repr(C, align(4096))]
+pub struct Private {
+    pub ctx: Ctx,
+    /// Work for the next entry into the runtime.
+    pub pending: u32,
+    /// PSTATE.PAN, 0 or 1. EFLAGS.AC follows it.
+    pub pan: u64,
+    /// The address of ring 0's current lookup table.
+    pub lookup: u64,
+    pub lookup_mask: u64,
+    pub tpidr_el1: u64,
+    /// The host's own, numbered as it likes.
+    pub regs: [u64; HOST_REGS],
+}
+
+impl Vcpu {
+    /// All registers zero, no lookup table, and nothing reserved for an exclusive store.
+    pub const RESET: Vcpu = Vcpu {
+        cpu: Cpu::RESET,
+        shown: Shown {
+            lookup: 0,
+            lookup_mask: 0,
+            tpidrro_el0: 0,
+            cntvct_offset: 0,
+            cntvct_mul: 0,
+        },
+        private: Private {
+            ctx: Ctx(0),
+            pending: 0,
+            pan: 0,
+            lookup: 0,
+            lookup_mask: 0,
+            tpidr_el1: 0,
+            regs: [0; HOST_REGS],
+        },
+    };
+}
+
+impl Cpu {
+    /// All registers zero, and nothing reserved for an exclusive store.
+    pub const RESET: Cpu = Cpu {
+        x: [0; 31],
+        sp: 0,
+        v: [[0; 2]; 32],
+        flags: Flags::CLEAR,
+        pc: 0,
+        tpidr_el0: 0,
+        fpcr: 0,
+        fpsr: 0,
+        excl_addr: u64::MAX,
+        excl_val: [0; 2],
+        scratch: [0; 8],
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::{offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn a_general_register_is_one_byte_of_displacement_away() {
+        for at in [offset_of!(Cpu, x), offset_of!(Cpu, sp)] {
+            assert!(i8::try_from(at as i64 - BIAS as i64).is_ok(), "{at}");
+        }
+        assert_eq!(offset_of!(Cpu, sp), offset_of!(Cpu, x) + 31 * 8);
+    }
+
+    #[test]
+    fn a_vector_register_can_be_loaded_aligned() {
+        assert_eq!(offset_of!(Cpu, v) % 16, 0);
+    }
+
+    /// Each part is mapped with rights of its own.
+    #[test]
+    fn the_parts_share_no_page() {
+        assert_eq!(size_of::<Cpu>(), 4096);
+        assert_eq!(offset_of!(Vcpu, shown), 4096);
+        assert_eq!(offset_of!(Vcpu, private), 8192);
+        assert_eq!(size_of::<Vcpu>(), 12288);
+    }
+}

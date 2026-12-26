@@ -1,0 +1,11 @@
+//! The guest CPU as translated code sees it (docs/interfaces.md, section 3): its place in memory, the
+//! host register each ARM register has while code runs, and the forms NZCV takes on the way.
+#![no_std]
+
+mod flags;
+mod plan;
+mod vcpu;
+
+pub use flags::{Flags, Nzcv, to_arm};
+pub use plan::{Features, Plan, host};
+pub use vcpu::{BIAS, Cpu, HOST_REGS, Private, Shown, Vcpu};
