@@ -121,7 +121,12 @@ impl Emitter<'_> {
     }
 
     fn sha(&mut self, (map, opcode): Sha, to: Xmm, from: Xmm) {
-        self.asm.sha(map, opcode, to, from, None);
+        self.sha_with(map, opcode, to, from, None);
+    }
+
+    fn sha_with(&mut self, map: u8, opcode: u8, to: Xmm, from: Xmm, value: Option<u8>) {
+        self.vector_halves_are_clear();
+        self.asm.sha(map, opcode, to, from, value);
     }
 
     // ------------------------------------------------------------------ AES, and two operands
@@ -306,7 +311,7 @@ impl Emitter<'_> {
                 let abcd = self.vector_operand(d);
                 self.vector1_imm(VPSHUFD, t0, abcd, BACKWARDS);
                 let (map, opcode) = SHA1RNDS4;
-                self.asm.sha(map, opcode, t0, t1, Some(function));
+                self.sha_with(map, opcode, t0, t1, Some(function));
                 self.vector1_imm(VPSHUFD, to, t0, BACKWARDS);
             }
             Sha256h | Sha256h2 if sha => {

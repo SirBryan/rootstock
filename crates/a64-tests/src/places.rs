@@ -40,6 +40,8 @@ struct Places {
     new: Set,
     /// Those that the instruction whose row this is in has written to the vCPU by now.
     written: Set,
+    /// The upper halves of all vector registers were cleared, and none was written since.
+    clear: bool,
 }
 
 impl Places {
@@ -50,6 +52,7 @@ impl Places {
             host: [NOTHING; HOSTS],
             new: 0,
             written: 0,
+            clear: false,
         };
         for (register, host) in homes(plan) {
             if let Some(host) = host {
@@ -65,6 +68,7 @@ impl Places {
         self.vcpu &= other.vcpu;
         self.new &= other.new;
         self.written &= other.written;
+        self.clear &= other.clear;
         for (mine, theirs) in self.host.iter_mut().zip(other.host) {
             if *mine != theirs {
                 *mine = NOTHING;
@@ -115,6 +119,9 @@ pub enum What {
     NotInHost(usize, usize),
     /// The code writes something else than the register's value to its place.
     Overwritten(usize),
+    /// An instruction for vectors without a VEX prefix, and on some way here the upper halves may not be clear, or it
+    /// is not one of SHA's, which are the only ones that have no other form.
+    Legacy,
     /// Bytes that this doesn't know, or a way to outside of the code.
     Code,
 }
@@ -135,6 +142,7 @@ impl fmt::Display for Wrong {
             What::Overwritten(register) => {
                 write!(f, "something else goes to {}'s place", name(register))
             }
+            What::Legacy => write!(f, "a legacy SSE instruction behind one with a VEX prefix"),
             What::Code => write!(f, "code that this test can't read"),
         }
     }
@@ -346,6 +354,13 @@ impl Check<'_> {
             return self.complain(at, What::Code);
         };
         let next = at + inst.len;
+        match inst.halves {
+            Halves::Stay => {}
+            Halves::Cleared => places.clear = true,
+            Halves::Written => places.clear = false,
+            Halves::Sha if places.clear => {}
+            Halves::Sha | Halves::Legacy => self.complain(at, What::Legacy),
+        }
         if let Some(memory) = inst.memory {
             self.access(at, &row, &inst, memory, &mut places);
         }
@@ -375,7 +390,9 @@ impl Check<'_> {
                     return self.come(None, next, Places::at_entry(self.plan));
                 }
                 // A function, and those stubs that go on behind the call.
-                Some(None | Some(Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_))) => {}
+                Some(None | Some(Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_))) => {
+                    places.clear = false;
+                }
                 Some(Some(_)) => return,
             },
             Goes::Away => return self.go_out(&row, at, places),
@@ -488,6 +505,19 @@ struct Access {
     bytes: u32,
 }
 
+/// What an instruction does to the upper halves of the vector registers, or has to find there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Halves {
+    Stay,
+    Cleared,
+    /// It has operands of more than 128 bits. Zeros count too: the CPU doesn't look at the value.
+    Written,
+    /// One of SHA's instructions, which have no VEX form.
+    Sha,
+    /// Another one for vectors without a VEX prefix.
+    Legacy,
+}
+
 /// What there is to know about a host instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Host {
@@ -498,6 +528,7 @@ struct Host {
     moves: Option<usize>,
     /// It compares something with this.
     compares: Option<u32>,
+    halves: Halves,
 }
 
 /// The opcodes, by the bytes before them.
@@ -664,6 +695,7 @@ impl Host {
                 _ => None,
             },
             compares: compares.then_some(value as u32),
+            halves: halves(page, opcode, vex, long),
         })
     }
 }
@@ -682,6 +714,19 @@ fn is_r13(code: &[u8]) -> bool {
         [0xc4 | 0x62, bits, ..] => bits & 0x20 == 0,
         [rex, ..] => rex & 0xf1 == 0x41,
         [] => false,
+    }
+}
+
+fn halves(page: Page, opcode: u8, vex: bool, long: u32) -> Halves {
+    match (page, opcode) {
+        (Page::Two, 0x77) if vex => Halves::Cleared,
+        _ if vex && long > 16 => Halves::Written,
+        _ if vex => Halves::Stay,
+        (Page::Three, 0xc8..=0xcd) | (Page::ThreeA, 0xcc) => Halves::Sha,
+        (Page::Two, 0x10..=0x17 | 0x28..=0x2f | 0x50..=0x7f | 0xc2 | 0xc4..=0xc6 | 0xd0..=0xff)
+        | (Page::Three, 0x00..=0xef)
+        | (Page::ThreeA, _) => Halves::Legacy,
+        _ => Halves::Stay,
     }
 }
 

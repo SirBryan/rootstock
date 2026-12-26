@@ -130,6 +130,8 @@ pub(crate) struct Zeros {
     /// from there on for a result whose operands are all known: only an invalid operation makes a NaN of
     /// numbers, and that traps. After a trap the runtime goes on in a new unit, which knows nothing.
     numbers: [u8; 32],
+    /// The upper halves of the CPU's registers 0 to 15 are clear, while [`crate::asm::Asm::halves_writes`] is this.
+    clear: Option<u32>,
 }
 
 /// A lane of a register in all of some lanes.
@@ -228,6 +230,24 @@ impl Emitter<'_> {
     /// Whether they still have it.
     pub(crate) fn vector_has_rounds(&self, state: [V; 2]) -> bool {
         self.zeros.rounds == Some((state, self.asm.scratch_writes()))
+    }
+
+    /// Sees to it that the upper halves of the CPU's registers are clear.
+    ///
+    /// SHA's instructions have no VEX form. On Intel's large cores each change between one that has none and one with a
+    /// VEX prefix takes about 80 ns, from the first instruction that writes 256 bits, be they zeros, up to a
+    /// `vzeroupper` (measured on a 13th-generation Core).
+    pub(crate) fn vector_halves_are_clear(&mut self) {
+        let writes = Some(self.asm.halves_writes());
+        if self.zeros.clear != writes {
+            self.asm.clear_halves();
+            self.zeros.clear = writes;
+        }
+    }
+
+    /// A way that may come back leads out here, to code that does with them what it likes.
+    pub(crate) fn vector_halves_may_be_written(&mut self) {
+        self.zeros.clear = None;
     }
 
     /// Whether these lanes, of [`number_bits`], are known to be no NaN.

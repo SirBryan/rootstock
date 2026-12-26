@@ -286,6 +286,8 @@ pub(crate) struct Asm {
     /// instruction begins that reads one of those halves or the mask register.
     halves: u32,
     unkept: Option<u32>,
+    /// How many instructions wrote one.
+    halves_writes: u32,
     /// Where [`Asm::begin`] was last called.
     started: u32,
 }
@@ -394,6 +396,7 @@ impl Asm {
             changed: None,
             halves: 0,
             unkept: None,
+            halves_writes: 0,
             started: 0,
         }
     }
@@ -472,9 +475,21 @@ impl Asm {
         let takes_half = is_half(op) && op.opcode == 0x39 && op.map == 3;
         if op.wide && !takes_half {
             self.halves |= set(to);
+            self.halves_writes += 1;
         } else {
             self.halves &= !set(to);
         }
+    }
+
+    /// How often the upper half of a vector register was written.
+    pub(crate) fn halves_writes(&self) -> u32 {
+        self.halves_writes
+    }
+
+    /// Clears the upper halves of all vector registers but 16 to 31. None is in use.
+    pub(crate) fn clear_halves(&mut self) {
+        debug_assert!(self.halves == 0, "an upper half is in use");
+        self.bytes(&[0xc5, 0xf8, 0x77]); // vzeroupper
     }
 
     fn change(&mut self) {

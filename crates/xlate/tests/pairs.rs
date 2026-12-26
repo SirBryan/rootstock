@@ -147,6 +147,41 @@ fn rounds(random: &mut Random) -> Vec<u32> {
     program
 }
 
+/// Instructions of SHA-1 and SHA-256 between loads and stores of two registers each. On an x86 CPU those are of
+/// 256 bits, and what clears the upper halves for the CPU's own instructions comes between.
+fn hashes_between_pairs(random: &mut Random) -> Vec<u32> {
+    // LDP or STP of Q registers at X0 and up to 1008 bytes
+    let pair = |random: &mut Random| {
+        let op = [0xad40_0000, 0xad00_0000][random.below(2) as usize];
+        let first = [0, 1, 2, 16, 29][random.below(5) as usize];
+        op | random.below(32) << 15 | (first + 1) << 10 | first
+    };
+    let mut program = vec![pair(random)];
+    for _ in 0..4 {
+        // SHA256H, SHA256H2, SHA256SU0, SHA256SU1, SHA1C, SHA1P, SHA1M, SHA1SU0, SHA1SU1, SHA1H
+        let of_two = [
+            0x5e00_4000,
+            0x5e00_5000,
+            0x5e00_6000,
+            0x5e00_0000,
+            0x5e00_1000,
+            0x5e00_2000,
+            0x5e00_3000,
+        ];
+        let of_one = [0x5e28_2800, 0x5e28_1800, 0x5e28_0800];
+        let [d, n, m] = [0; 3].map(|_| random.register());
+        program.push(match random.below(10) as usize {
+            op @ 0..7 => of_two[op] | m << 16 | n << 5 | d,
+            op => of_one[op - 7] | n << 5 | d,
+        });
+        if random.below(2) == 0 {
+            program.push(pair(random));
+        }
+    }
+    program.push(pair(random));
+    program
+}
+
 /// The two halves of something in either order, mostly with the same sources, and what may come behind.
 fn program(random: &mut Random) -> Vec<u32> {
     let unsigned = random.below(2) << 29;
@@ -398,6 +433,40 @@ fn halves_do_together_what_they_do_alone() {
 fn rounds_of_sha256_do_together_what_they_do_alone() {
     if is_x86_feature_detected!("sha") {
         together_as_alone(rounds, 1_500, Features::SHA).unwrap();
+    }
+}
+
+#[test]
+fn hashes_between_pairs_do_what_they_do_alone_wherever_they_are_disturbed() {
+    if !is_x86_feature_detected!("sha") {
+        return;
+    }
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let plan = Plan::new(Features::SHA);
+    let translator = Either {
+        translator: Translator::new(plan.clone()),
+        plan: plan.clone(),
+    };
+    let mut tester = Tester::by_hand(translator, plan).unwrap();
+    for _ in 0..150 {
+        let mut state = State {
+            x: [0; 31],
+            sp: 0,
+            pc: CODE_AT,
+            nzcv: 0,
+            v: std::array::from_fn(|_| random.vector()),
+            fpcr: 0,
+            fpsr: 0,
+        };
+        state.x[0] = WINDOW_AT;
+        let mut memory = Box::new([0; WINDOW_BYTES]);
+        memory.fill_with(|| random.below(256) as u8);
+        let case = Case {
+            words: hashes_between_pairs(&mut random),
+            state,
+            memory,
+        };
+        assert_eq!(compare_program(&mut tester, &case), None);
     }
 }
 

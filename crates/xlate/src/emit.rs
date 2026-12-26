@@ -1374,6 +1374,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn lead_out(&mut self, from: Near, to: Away, changed: bool) {
+        if let Away::Through(..) | Away::Again(..) = to {
+            self.vector_halves_may_be_written();
+        }
         self.cold.push(Cold {
             from,
             to,
