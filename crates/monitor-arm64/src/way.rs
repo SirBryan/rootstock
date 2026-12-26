@@ -225,7 +225,7 @@ macro_rules! vectors {
 
 /// The bits of FPCR that an ARMv8.0 CPU has: AHP, DN, FZ and the rounding. Those for half precision are kept
 /// in `Cpu::fpcr` alone, as the instructions they are for are not the CPU's.
-const FPCR: u32 = 0x07c0_0000;
+pub(crate) const FPCR: u32 = 0x07c0_0000;
 
 /// The CPU's vector registers and FPSR to `cpu`, by its number, as the monitor's target has no name for it. FPCR is there already: a write of it traps.
 pub(crate) fn store_vectors(cpu: &mut Cpu) {

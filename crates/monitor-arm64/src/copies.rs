@@ -49,6 +49,17 @@ static ALL: Lock<BTreeMap<Key, Copy>> = Lock::new(BTreeMap::new());
 /// Whether any copy has ever had one.
 static HAS_LOOPS: AtomicBool = AtomicBool::new(false);
 
+/// Whether the CPU's FPCR has been the guest's on every vCPU so far, so that the guest reads it there.
+static SAME_FPCR: AtomicBool = AtomicBool::new(true);
+
+/// This vCPU's FPCR gets bits that the CPU has no room for: from now on every read of an FPCR traps.
+pub(crate) fn distrust_fpcr() {
+    if SAME_FPCR.swap(false, AcqRel) {
+        // A copy that is being made was asked for before, and goes as well.
+        forget_all();
+    }
+}
+
 /// What the words depend on besides the page.
 fn whose(guest: &Guest) -> u8 {
     let (code, data) = (guest.code_tags, guest.data_tags);
@@ -105,6 +116,11 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
             return Ok(copy.words.physical());
         }
     }
+    // Looked at under the lock, so that no copy with the old answer comes after `distrust_fpcr`.
+    let guest = &Guest {
+        same_fpcr: SAME_FPCR.load(Acquire),
+        ..*guest
+    };
     let page = memory::page(frame).unwrap_or_else(|| Box::new(Words([TRAP; PAGE as usize / 4])));
     let mut words = Box::new(Words(page.0));
     let mut has_stubs = false;

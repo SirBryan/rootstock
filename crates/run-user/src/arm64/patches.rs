@@ -36,6 +36,7 @@ const KIND: Kind = Kind {
         low: true,
         high: false,
     },
+    same_fpcr: false,
     kernel: None,
 };
 

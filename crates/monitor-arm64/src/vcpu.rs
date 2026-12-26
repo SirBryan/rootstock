@@ -143,6 +143,8 @@ fn guest_of(tcr: u64) -> Guest {
             high: high && !bit(52),
         },
         data_tags: Tags { low, high },
+        // Of all vCPUs together, so `copies` says.
+        same_fpcr: false,
         kernel: None,
     }
 }
@@ -658,6 +660,9 @@ impl Runner {
                 way::store_vectors(&mut self.vcpu.cpu);
                 let tags = self.guest.data_tags.low;
                 if inplace::operate(&mut self.vcpu.cpu, tags, word) {
+                    if self.vcpu.cpu.fpcr & !way::FPCR != 0 {
+                        copies::distrust_fpcr();
+                    }
                     way::load_vectors(&self.vcpu.cpu);
                     self.go_on();
                 } else {

@@ -285,6 +285,59 @@ pub(crate) fn dot(
     b.finish()
 }
 
+/// EOR3, in the order that needs no register besides.
+pub(crate) fn eor3(vd: V, mut from: [V; 3]) -> Stub {
+    from.sort_unstable_by_key(|&v| v != vd);
+    let [a, b, c] = from;
+    let mut s = Builder::new(Mask::default(), 0, 0);
+    if b == vd && a == vd {
+        // Two of them are nothing.
+        s.push(At::Before, asm::orr_vectors(vd, c, c));
+    } else {
+        s.push(At::Before, asm::eor_vectors(vd, a, b));
+        s.push(At::After, asm::eor_vectors(vd, vd, c));
+    }
+    s.finish()
+}
+
+/// BCAX: `vn ^ (vm & !va)`.
+pub(crate) fn bcax(taken: Mask, vd: V, vn: V, vm: V, va: V) -> Stub {
+    let is_free = vd != vn;
+    let mut b = Builder::new(taken, usize::from(!is_free), if is_free { 0 } else { 2 });
+    let (part, then) = if is_free {
+        (vd, At::After)
+    } else {
+        (b.v(0), At::Before)
+    };
+    b.push(At::Before, asm::bic_vectors(part, vm, va));
+    b.push(then, asm::eor_vectors(vd, vn, part));
+    b.finish()
+}
+
+/// RAX1: `vn ^ (vm rotated left by 1)`, in each half.
+pub(crate) fn rax1(taken: Mask, vd: V, vn: V, vm: V) -> Stub {
+    let mut b = Builder::new(taken, 1, 2);
+    let rotated = b.v(0);
+    b.push(At::Before, asm::shl_doubles(rotated, vm, 1));
+    b.push(At::Before, asm::sri_doubles(rotated, vm, 63));
+    b.push(At::Before, asm::eor_vectors(vd, vn, rotated));
+    b.finish()
+}
+
+/// XAR: `(vn ^ vm) rotated right`, in each half.
+pub(crate) fn xar(taken: Mask, vd: V, vn: V, vm: V, by: u8) -> Stub {
+    let mut b = Builder::new(taken, 1, 2);
+    let (sum, rotated) = (b.v(0), b.v(1));
+    b.push(At::Before, asm::eor_vectors(sum, vn, vm));
+    if by != 0 {
+        b.push(At::Before, asm::shl_doubles(rotated, sum, 64 - by));
+        b.push(At::Before, asm::sri_doubles(rotated, sum, by));
+    }
+    let done = if by == 0 { sum } else { rotated };
+    b.push(At::Before, asm::orr_vectors(vd, done, done));
+    b.finish()
+}
+
 /// `MRS rt, TPIDR_EL0` where the guest's is in the save area.
 pub(crate) fn thread_read(rt: Reg) -> Stub {
     let mut b = Builder::new(Mask::default(), 0, 0);

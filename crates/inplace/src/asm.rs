@@ -286,3 +286,21 @@ pub(crate) const fn add_words(full: bool, vd: V, vn: V, vm: V) -> u32 {
 pub(crate) const fn dup_word(vd: V, vn: V, lane: u8) -> u32 {
     vector(0x0e00_0400, true, vd, vn, V(lane << 3 | 4))
 }
+pub(crate) const fn eor_vectors(vd: V, vn: V, vm: V) -> u32 {
+    vector(0x2e20_1c00, true, vd, vn, vm)
+}
+/// `vn & !vm`.
+pub(crate) const fn bic_vectors(vd: V, vn: V, vm: V) -> u32 {
+    vector(0x0e60_1c00, true, vd, vn, vm)
+}
+pub(crate) const fn orr_vectors(vd: V, vn: V, vm: V) -> u32 {
+    vector(0x0ea0_1c00, true, vd, vn, vm)
+}
+/// `SHL` of two doublewords, by 0 to 63.
+pub(crate) const fn shl_doubles(vd: V, vn: V, by: u8) -> u32 {
+    vector(0x0f40_5400 | (by as u32) << 16, true, vd, vn, V(0))
+}
+/// `SRI` of two doublewords, by 1 to 64: the bits shifted out of `vn` leave those of `vd` alone.
+pub(crate) const fn sri_doubles(vd: V, vn: V, by: u8) -> u32 {
+    vector(0x2f40_4400 | (64 - by as u32) << 16, true, vd, vn, V(0))
+}

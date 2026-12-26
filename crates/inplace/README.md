@@ -9,7 +9,7 @@ On such a host guest code runs on the CPU itself, from copies of its pages in wh
 use inplace::{Fate, Guest, Tags, Thread, vet};
 
 let tagged = Tags { low: true, high: false };
-let guest = Guest { thread: Thread::Memory, code_tags: Tags::default(), data_tags: tagged, kernel: None };
+let guest = Guest { thread: Thread::Memory, code_tags: Tags::default(), data_tags: tagged, same_fpcr: true, kernel: None };
 let retaa = vet(0xd65f_0bff, &guest);
 assert!(matches!(retaa, Fate::Word(0xd65f_03c0)));      // RET
 ```

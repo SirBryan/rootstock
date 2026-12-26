@@ -24,6 +24,7 @@ const PROGRAM: Guest = Guest {
         low: true,
         high: false,
     },
+    same_fpcr: true,
     kernel: None,
 };
 const KERNEL: Guest = Guest {
@@ -343,10 +344,21 @@ fn the_registers_that_answer_for_the_host_are_looked_for() {
         0xd50b_7520, // ic ivau, x0
     ] {
         assert!(silent(word), "{}", decode(word));
-        assert!(!matches!(vet(word, &PROGRAM), Fate::Same));
+        let guest = Guest {
+            same_fpcr: false,
+            ..PROGRAM
+        };
+        assert!(!matches!(vet(word, &guest), Fate::Same));
     }
-    // mrs x0, nzcv; mrs x0, cntvct_el0; dc zva, x0; retaa, which traps by itself
-    for word in [0xd53b_4200, 0xd53b_e040, 0xd50b_7420, 0xd65f_0bff] {
+    assert!(matches!(vet(0xd53b_4400, &PROGRAM), Fate::Same));
+    // mrs x0, nzcv; mrs x0, cntvct_el0; mrs x0, dczid_el0; dc zva, x0; retaa, which traps by itself
+    for word in [
+        0xd53b_4200,
+        0xd53b_e040,
+        0xd53b_00e0,
+        0xd50b_7420,
+        0xd65f_0bff,
+    ] {
         assert!(!silent(word), "{}", decode(word));
     }
 }

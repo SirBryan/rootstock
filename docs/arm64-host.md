@@ -15,7 +15,7 @@ A replaced word has one of four fates (crate `inplace`):
 |---|---|---|
 | **Same** | All that the CPU does as the guest's CPU would. A list says which words these are; a word on no list is Trap | 0 |
 | **Word**: one other word | `RETAA` is `RET`, `BLRAAZ` is `BLR`, `LDRAA` is `LDR`, `LDAPR` is `LDAR`; `PACIA`, `AUTDA` and their like are `NOP` | 0; `LDAR` 5 |
-| **Stub**: a branch to some words nearby, which end in a branch back | LSE atomics, `LDAPUR`, `XPACD`, DotProd, AES, the guest kernel's system registers | 4 for the two branches, and for `XPACD` altogether; 6 to 11 more where registers must be freed |
+| **Stub**: a branch to some words nearby, which end in a branch back | LSE atomics, `LDAPUR`, `XPACD`, DotProd, `EOR3`, the guest kernel's system registers | 4 for the two branches, and for `XPACD` altogether; 6 to 11 more where registers must be freed |
 | **Trap**: an undefined word, done by the monitor | What is rare, long or not known here, and any stub that finds no room within 128 MiB | 137 at the least, 220 with all general registers saved |
 
 Signing gives the plain pointer and checking never fails, as on x86. `PACGA` gives a cheap mix of its operands.
@@ -148,8 +148,11 @@ given up. Any other `XPAC` is done exactly, tags included.
 |---|---|
 | PAN, UAO | Each switch would be a change of tables, about 200 cycles, twice for each copy between kernel and program. Whoever starts the monitor can ask for them, as the tests do |
 | LSE2 | ARMv8.0 does not promise that `LDP` or a `Q` load is done at once, and a Cortex-A72 doesn't: of 100000 pairs loaded while another vCPU stored them, about 1300 were torn. macOS counts on it, so macOS on such a host needs an answer first |
+| AES, PMULL, SHA | Each instruction would be a trap, and the code that programs have for CPUs without them is far faster. Some look by trying one, so they are undefined too, but for `EOR3`, `BCAX`, `RAX1` and `XAR`: compilers write those by themselves for Apple's CPUs, so they are stubs |
 
 Everything else that Apple's CPUs have and `el1` offers is there, by one of the four fates.
+
+`IC IVAU` traps and drops a whole page of a copy, so CTR_EL0 says that one is for 2 KiB, the most there can be: a kernel then needs 2 for a page of 4 KiB instead of 64.
 
 **What the CPU does without a trap, and otherwise than the guest's**, is what a list of undefined words would miss, so it is named here and in `inplace`: `XPACLRI` (a `NOP` here), all of TPIDR_EL0 and
 TPIDRRO_EL0, FPCR's bits for half precision, the identity, cache and counter registers EL0 can read, `IC IVAU` and `DC CVAU` where the host lets EL0 use them, and `LDTR` and `STTR` at the guest's EL1.
@@ -185,7 +188,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
   addresses have 47 bits has nothing; that slot is in every table, for EL1 alone.
 - **The tables that guest code runs on** are made at the accesses that fault, from the guest's own as `mmu` reads them, and can be thrown away at any time. They are simpler than x86's `Shadow`, which this may use
   later.
-- **What still traps** at half a microsecond or more: exceptions and `ERET`, `TLBI`, `IC`, the interrupt controller's registers, FPCR, the writes that change page tables.
+- **What still traps** at half a microsecond or more: exceptions and `ERET`, `TLBI`, `IC`, the interrupt controller's registers, writes of FPCR and of what changes page tables.
 
 ## 7. How it is checked
 

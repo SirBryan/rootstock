@@ -4,8 +4,8 @@
 //! [`Fate::Trap`]: a word that nobody thought of never runs by accident.
 
 use a64::{
-    Addr, Auth, BarrierOp, BranchOp, ExcOp, Fill, FlagOp, Inst, Lanes, Mask, Need, Order, Reg,
-    Size, SysOp, SysReg, V3Op, Wb, decode,
+    Addr, Auth, BarrierOp, BranchOp, Crypto3Op, Crypto4Op, ExcOp, Fill, FlagOp, Inst, Lanes, Mask,
+    Need, Order, Reg, Size, SysOp, SysReg, V3Op, Wb, decode,
 };
 
 use crate::asm;
@@ -38,6 +38,9 @@ pub struct Guest {
     pub code_tags: Tags,
     /// The same for pointers to data, and XPACD.
     pub data_tags: Tags,
+    /// Whether the CPU's FPCR is the guest's, so that it can be read there. It is not once the guest has set a bit for
+    /// half precision, which an ARMv8.0 CPU doesn't have.
+    pub same_fpcr: bool,
     /// For code of EL1: what it has beyond a program.
     pub kernel: Option<Kernel>,
 }
@@ -419,6 +422,21 @@ pub(crate) fn vet_among(word: u32, guest: &Guest, others: Mask) -> Fate {
             rt,
             reg: SysReg::TPIDR_EL0,
         } if guest.thread == Thread::Memory => Fate::Stub(bodies::thread_write(taken, rt)),
+        Inst::Mrs {
+            reg: SysReg::FPCR, ..
+        } if guest.same_fpcr => Fate::Same,
+        Inst::Crypto4 { op, vd, vn, vm, va } => match op {
+            Crypto4Op::Eor3 => Fate::Stub(bodies::eor3(vd, [vn, vm, va])),
+            Crypto4Op::Bcax => Fate::Stub(bodies::bcax(taken, vd, vn, vm, va)),
+            Crypto4Op::Sm3ss1 => Fate::Trap,
+        },
+        Inst::Crypto3 {
+            op: Crypto3Op::Rax1,
+            vd,
+            vn,
+            vm,
+        } => Fate::Stub(bodies::rax1(taken, vd, vn, vm)),
+        Inst::Xar { vd, vn, vm, rotate } => Fate::Stub(bodies::xar(taken, vd, vn, vm, rotate)),
         _ => Fate::Trap,
     }
 }
@@ -518,8 +536,10 @@ fn stays(inst: &Inst, word: u32) -> bool {
 }
 
 /// The system registers that a program reads and writes here as there. FPCR is not one of them, as
-/// it has no FZ16 here.
-const HERE: [SysReg; 4] = [
+/// it has no FZ16 here: see [`Guest::same_fpcr`].
+const HERE: [SysReg; 5] = [
+    // DC ZVA goes through as well.
+    SysReg::DCZID_EL0,
     SysReg::NZCV,
     SysReg::FPSR,
     SysReg::CNTVCT_EL0,
