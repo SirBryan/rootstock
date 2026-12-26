@@ -15,6 +15,7 @@ mod simd;
 mod sort;
 mod strmem;
 mod tree;
+mod wide;
 
 use crate::Program;
 
@@ -24,5 +25,4 @@ macro_rules! all {
     };
 }
 
-pub(crate) const ALL: &[Program] =
-    all![deep hash interp json library lz matrix msort nbody objc sha256 simd sort strmem tree];
+pub(crate) const ALL: &[Program] = all![deep hash interp json library lz matrix msort nbody objc sha256 simd sort strmem tree wide];

@@ -79,6 +79,7 @@ for one CPU helps it.
 | `sort` | A quicksort |
 | `strmem` | Loops over text, byte by byte |
 | `tree` | Recursion, over numbers and over a tree |
+| `wide` | An application: hundreds of small methods found by name, calls between libraries, counts of references. It misses the caches of code as often as programs of macOS do, so judge by it what changes how many bytes code has, or where it lies |
 
 Those of `--kernel` do one thing many times. `cargo xtask speed --kernel` says what beside each: a system call, a
 signal, a file by its name, fork and exec, a byte or a wake there and back, memory mapped and touched, and a file in memory. They are one
