@@ -332,7 +332,7 @@ a line there.
 
 ## 6. Known differences from an ARM CPU
 
-Accepted for now. None is a wrong number.
+Accepted for now. None is a wrong number under macOS or Linux.
 
 | What | When | What a check would cost |
 |---|---|---|
@@ -344,6 +344,7 @@ Accepted for now. None is a wrong number.
 | Input Denormal (IDC) is not told of | FPCR.FZ is set and a denormal operand meets a quiet NaN | A comparison of each operand with itself |
 | A stack pointer that is no multiple of 16 raises no exception | A load or store goes through it, and SCTLR_EL1.SA or SA0 is set | A test of it at every such access |
 | An access is done, and not refused with an alignment fault | Its address is not aligned, and it is to a device's memory, or the MMU is off, or SCTLR_EL1.A is set | A test of the address at every access; for a device's memory alone, nothing in units |
+| A vCPU may run the old code of a page that it never had, a program's, the libraries' or the kernel's: all vCPUs use the same translated code, as if they had one TLB. ARM allows that only where a kernel sets TTBR.CnP, which our CPU doesn't offer | A valid entry was changed; no vCPU has done a TLBI for the page since, not even for itself alone; and the kernel counts on that vCPU not having it, so it keeps a record of who may have a page and puts their flush off. Neither kernel does, by their sources of December 2026. Both do a TLBI for all vCPUs whenever they take a page of code away, before its memory is used again, and macOS does another for a program's ASID before that is given out again. What they put off is the flush of an ASID that had another program: macOS's kernel for virtual machines does it at a switch, and Linux once its ASIDs have run out. These are for entries of other tables, which a space's key tells apart. Not checked: the part of macOS's kernel for page tables on newer Macs, whose source is not published | For the libraries' pages, a comparison of the entries whenever a vCPU comes to a program. For a program's own, a walk for each page whenever it moves to another vCPU |
 | DC ZVA and reads of CNTVCT_EL0 work in every program | A kernel keeps them from programs, by SCTLR_EL1.DZE or CNTKCTL_EL1. Linux and macOS don't | Nothing in units, but a set of its own for programs under such a kernel |
 | Breakpoints, watchpoints and single steps do nothing; the log says so | A kernel turns them on | Units of one instruction while they are on: to be done, for debuggers in the guest |
 

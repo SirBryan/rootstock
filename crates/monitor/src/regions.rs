@@ -16,8 +16,8 @@
 //!   comes to a program, and for one when it finds a page there by a walk. Where a program has another table, or none,
 //!   what it runs is its own, or faults.
 //! - So each of those with the flag would find the same page as the one that has added it. If its entry becomes
-//!   another, that is so for all of them. Each may go on with the old one until a `TLBI` for it, and so may who comes
-//!   before there is any: an ARM CPU's TLB may have the entry as well.
+//!   another, that is so for all of them. Each may go on with the old one until a `TLBI` for it, as an ARM CPU's TLB may have the
+//!   entry as well. So does who comes before there is any, though its TLB may never have had it (docs/plan.md, section 6).
 //! - After a `TLBI` for one vCPU, that looks at its tables again before it runs a program. The addresses are noted
 //!   with the part. Whoever sets a flag next, that vCPU at the latest, looks at the entries there, and drops the code of
 //!   those that are others now.
