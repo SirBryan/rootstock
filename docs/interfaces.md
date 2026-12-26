@@ -408,13 +408,16 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
 - `low_end` goes with the tables in use: the host sets it at every entry into units. The tables are this vCPU's alone, and it writes them outside of units, so nobody else is told.
 
 **PAN is SMAP**, and no part of `Ctx`: plain loads and stores are the same code either way.
-- `Private.pan` is the truth and AC follows it. Every entry into EL1 code (from a stub, after a fault, after an interrupt) sets AC from that field, never from a saved EFLAGS.
+- `Private.pan` is the truth and AC follows it, but for the stretches below. Every entry into EL1 code sets AC if the field is 0. It also does if the vCPU goes on **where it was**, in the same unit
+  after a fault, an interrupt or a stub, and had AC set there (`Frame::OPEN`). Whoever goes on anywhere else, or has written a system register, starts from the field alone.
 - An exception to EL1 saves the field into SPSR, then sets it and clears AC when SCTLR_EL1.SPAN is 0. ERET sets both from SPSR.
 - `MSR PAN` is an inline `stac` or `clac` and one store to the field.
 - **`LDTR` and `STTR` at EL1 have EL0's rights without a walk**: a page of the low half that closed tables have is one that EL0 may read, and AP[2] forbids a write to both levels or to none. So a unit
-  compares the address with `Private.low_end`, unsigned, does `stac` and the access, then loads the field `pan` into `rcx` and does `clac` unless it is 0 (`jrcxz`). That is 6 host instructions beside
-  the access and what computes the address. An address from `low_end` on, and so any of the high half, goes to `Mem(0)`, by hand and with the rights of the instruction at `pc`.
-- A fault of the access leaves AC as the field says, so the runtime goes on at the start of the row, unless the row's `commit` is past.
+  does the access with AC set, once it has compared the address with `Private.low_end`, unsigned. An address from there on, and so any of the high half, goes to `Mem(0)`, by hand and with the rights of
+  the instruction at `pc`.
+- **AC stays set from one of them to the next**: `stac` and `clac` take some 40 cycles together, more than the 64 bytes that a round of a kernel's copy moves. A stretch goes over plain loads and
+  stores, arithmetic and branches in the unit, also round a loop, and ends before anything else and at every way out: the field is loaded into `rcx`, and `clac` done unless it is 0 (`jrcxz`). Both ends
+  have rows of their own. **PAN holds inside**: a plain access first tests that its address is in the high half, and is done by hand if not, where the host sees to PAN.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
 
@@ -467,6 +470,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
    A row whose `commit` is 0 has no such byte at all: its first one is already past the start, so an interrupt is never taken there, and the steps go on to the next row.
    A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them.
+   After a fault that the host has mended, the row starts again from its first byte unless `commit` is past, for the same reason.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
    walk of that space's tables, with execute permission, under rule 6. The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
 4. **Links** join two units only when both are in the same space, or the target is global. Dropping a mapping or a frame first cuts every link into it, then its table entries, then the unit.
