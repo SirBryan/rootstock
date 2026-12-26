@@ -89,6 +89,15 @@ impl Area {
         unsafe { to.copy_from_nonoverlapping(NonNull::from(bytes).cast(), bytes.len()) };
     }
 
+    /// Adds `more` to the 8 bytes at `at`, where nothing runs or reads.
+    pub(crate) fn add(&mut self, at: u32, more: u64) {
+        let to = self.at(at, 8).cast::<u64>();
+        // SAFETY: `at` checked the range, and only this area's holder writes it.
+        let value = unsafe { to.read_unaligned() };
+        // SAFETY: the same.
+        unsafe { to.write_unaligned(value.wrapping_add(more)) };
+    }
+
     /// Writes 4 bytes in one store, while other CPUs may be running or reading them.
     pub(crate) fn store(&mut self, at: u32, value: u32) {
         assert!(at.is_multiple_of(4), "a displacement is not aligned");

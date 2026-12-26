@@ -50,7 +50,7 @@ use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use unit::{Ctx, Malformed, RegisterMap, Row, SpaceId, Stub, Unit};
+use unit::{Ctx, Malformed, RegisterMap, Reloc, Row, SpaceId, Stub, Unit};
 
 use area::Entries;
 pub use area::{Area, Entry};
@@ -252,6 +252,7 @@ struct Inner {
     /// Units that have gone, by [`Why`].
     gone: [u64; 5],
     slept: u64,
+    taken_over: u64,
     /// The keys of `pages`, for those awake and those asleep, of EL0 and EL1, in the order they came, woke or
     /// fell asleep.
     by_age: [[BTreeMap<u64, Key>; 2]; 2],
@@ -333,8 +334,9 @@ pub struct Tally {
     /// The same for lookup tables.
     pub tables: [u64; 2],
     pub most_tables: [u64; 2],
-    /// How often a page was put to sleep.
+    /// How often a page was put to sleep, and how often one of a space went to another.
     pub slept: u64,
+    pub taken_over: u64,
     /// Units that went to make room for what is kept about others, or for the code of others.
     pub gone_for_notes: u64,
     pub gone_for_code: u64,
@@ -434,6 +436,8 @@ struct Page {
     /// finds the same frame there again, in a walk begun after every drop of it. Until then a TLBI
     /// passes it by, as it is not in `places`.
     asleep: bool,
+    /// When it last fell asleep, with every cut written.
+    slept: Moment,
 }
 
 /// Where a live unit can be entered.
@@ -551,6 +555,9 @@ const REMEMBERED: usize = 1 << 16;
 /// than a program has at work at once.
 const MET: usize = 1 << 10;
 
+/// At how many spaces' pages of one frame somebody looks who wants to take one over.
+const LOOKED_AT: usize = 32;
+
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
 
@@ -591,6 +598,7 @@ impl Cache {
                 places: Places::default(),
                 gone: [0; 5],
                 slept: 0,
+                taken_over: 0,
                 by_age: Default::default(),
                 ages: 0,
                 made_room: BTreeMap::new(),
@@ -645,7 +653,12 @@ impl Cache {
     /// `since`: an older one may tell of a mapping that is gone.
     #[must_use]
     pub fn find(&self, key: &Key, word: u32, since: Moment) -> Option<Found> {
-        self.inner.lock().find(key, word, since)
+        let mut inner = self.inner.lock();
+        // Nearly always there is a page, and this is asked very often.
+        inner.find(key, word, since).or_else(|| {
+            let took = inner.take_over(key, &self.moments);
+            took.then(|| inner.find(key, word, since)).flatten()
+        })
     }
 
     /// Compares what was made from a frame, if its bytes were said to change, with `words`, a copy taken
@@ -1158,6 +1171,9 @@ impl Cache {
             } else if inner.sleep(&key) {
                 // When all is written, as for a cut. There is nothing to free then.
                 let moment = self.moments.next();
+                if let Some(page) = inner.pages.get_mut(&key) {
+                    page.slept = moment;
+                }
                 inner.slept += 1;
                 let slept = Retired::Units(key, NONE);
                 inner.retired.push_back((moment, slept));
@@ -1210,6 +1226,7 @@ impl Cache {
             tables: inner.tables.each_ref().map(Pool::taken),
             most_tables: inner.tables.each_ref().map(|pool| pool.area.len().into()),
             slept: inner.slept,
+            taken_over: inner.taken_over,
             gone_for_notes: gone(Why::Notes),
             gone_for_code: gone(Why::Code),
             changed: gone(Why::Changed),
@@ -1289,6 +1306,72 @@ impl Inner {
         self.placed(id).filter(|_| self.slots[id.slot].live)
     }
 
+    /// Gives a space that has nothing of a page the units that another has of the same frame, if they are asleep and no
+    /// vCPU can be in them: a process that ends leaves the code of its program to the next. True if it did.
+    /// They stay asleep: whether the space may have them at all, `find` says.
+    fn take_over(&mut self, key: &Key, moments: &Moments) -> bool {
+        if key.space.0 >= SpaceId::FLAT.0 || self.pages.contains_key(key) {
+            return false;
+        }
+        let idle = |(from, page): &(&Key, &Page)| {
+            page.asleep
+                && from.ctx == key.ctx
+                && from.space.0 < SpaceId::FLAT.0
+                && moments.passed(page.slept)
+        };
+        let there = Key {
+            space: SpaceId(0),
+            ..*key
+        };
+        let mut there = self.pages.range(there..).take(LOOKED_AT);
+        let mut anywhere = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
+        let moves = |(from, page): &(&Key, &Page)| {
+            let mut starts = page.starts.iter();
+            from.frame == key.frame && starts.all(|start| self.placed.of(start.slot).pcs.is_some())
+        };
+        let from = there
+            .find(|it| it.0.frame == key.frame && it.0.va_page == key.va_page && idle(it))
+            .or_else(|| anywhere.find(|it| idle(it) && moves(it)));
+        let Some(from) = from.map(|(from, _)| *from) else {
+            return false;
+        };
+        let Some(page) = self.pages.remove(&from) else {
+            return false;
+        };
+        let further = key.va_page.wrapping_sub(from.va_page);
+        for slot in slots_of(&page.starts) {
+            if further != 0 {
+                let unit = self.placed.of(slot);
+                for &at in unit.pcs.iter().flatten() {
+                    self.code[level(key.ctx)]
+                        .area
+                        .add(unit.at + u32::from(at), further);
+                }
+            }
+            self.placed.give(slot, *key);
+        }
+        for slot in slots_of(&page.starts) {
+            // What it leads to is awake in the other space, or shared, and right only from the same address.
+            let mut own = self.slots[slot].exits;
+            while own != NONE {
+                let record = &self.exits[own];
+                let (to, next) = (record.to, record.next);
+                let stays = |to: Key| to == *key || further == 0 && key.space.leads_to(to.space);
+                if to != NONE && !stays(self.placed.of(to).key) {
+                    let (at, stub) = (record.displacement, record.stub);
+                    self.unlink(own);
+                    let distance = stub.wrapping_sub(at + 4);
+                    self.code[level(key.ctx)].area.store(at, distance);
+                }
+                own = next;
+            }
+        }
+        self.by_age[1][level(key.ctx)].insert(page.age, *key);
+        self.pages.insert(*key, page);
+        self.taken_over += 1;
+        true
+    }
+
     fn find(&mut self, key: &Key, word: u32, since: Moment) -> Option<Found> {
         if self.pages.get(key)?.asleep
             && (self.changed.contains_key(&key.frame) || self.recent.overtook(key, since))
@@ -1349,6 +1432,7 @@ impl Inner {
             side,
             maps,
             source,
+            pcs,
         } = ready;
         let code_len = code.len() as u32;
         let level = level(key.ctx);
@@ -1419,6 +1503,7 @@ impl Inner {
             side,
             maps,
             source,
+            pcs,
         };
         self.placed.put(slot, len, placed);
         let page = self.pages.entry(key).or_default();
@@ -2048,6 +2133,7 @@ struct Ready {
     side: Side,
     maps: Box<[RegisterMap]>,
     source: Source,
+    pcs: Option<Box<[u16]>>,
 }
 
 impl Ready {
@@ -2060,6 +2146,11 @@ impl Ready {
         let side = Side::new(&unit.side);
         let maps: Box<[RegisterMap]> = unit.maps.as_slice().into();
         let source = Source::new(unit, words);
+        let pcs = unit.relocs.iter().filter_map(|reloc| match reloc {
+            Reloc::GuestPc { at, .. } => Some(u16::try_from(*at)),
+            _ => None,
+        });
+        let pcs: Option<Box<[u16]>> = pcs.collect::<Result<_, _>>().ok();
         debug_assert!(
             is_exact(unit, words, &side, &source),
             "a unit's rows are others than it came with"
@@ -2069,10 +2160,16 @@ impl Ready {
         Some(Ready {
             code,
             len,
-            notes: UNIT_NOTES + side.bytes() + block(&*maps) + block(source.data()) + starts,
+            notes: UNIT_NOTES
+                + side.bytes()
+                + block(&*maps)
+                + block(source.data())
+                + pcs.as_deref().map_or(0, block)
+                + starts,
             side,
             maps,
             source,
+            pcs,
         })
     }
 }

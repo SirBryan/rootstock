@@ -132,14 +132,16 @@ impl Random {
     }
 }
 
-/// 8 bytes ARM address, 8 bytes frame and owner, 4 bytes of the frame's version, `nop`s, `jmp`.
+/// 8 bytes ARM address, 8 bytes frame and the region it is of, 4 bytes of the frame's version, 4 bytes for how far the exit goes from the page's
+/// start, `nop`s, `jmp`.
 const STAMP: u32 = 27;
 
 fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
     let mut code = vec![0; 8];
     code.extend(from.to_le_bytes());
     code.extend(version.to_le_bytes());
-    code.extend([0x90; 7]);
+    code.extend((target as i32).to_le_bytes());
+    code.extend([0x90; 3]);
     code.extend([JMP, 0, 0, 0, 0]);
     Unit {
         code,
@@ -211,6 +213,12 @@ impl Vcpu<'_> {
             }
             let next = self.random_pc();
             let target = next.wrapping_sub(key.va_page).cast_signed();
+            // A space's own goes from one space to another.
+            let owner = if owner < SPACES as usize {
+                OWNERS
+            } else {
+                owner
+            };
             let from = (owner as u64) << 8 | frame;
             let unit = translate(word, target, from, version);
             match self.cache.place(
@@ -260,7 +268,8 @@ impl Vcpu<'_> {
         let frame = from & 0xff;
         let owner = (from >> 8) as usize;
         let is_shared = owner == owners[1];
-        assert!(is_shared || owner == owners[0], "another space's code");
+        let owner = if owner == OWNERS { owners[0] } else { owner };
+        assert!(is_shared || owner == owners[0], "another region's code");
         if is_shared {
             let now = flag.now.load(Ordering::SeqCst);
             assert!(was_shared < now | 1, "the part is no more the region's");
@@ -363,6 +372,14 @@ impl Vcpu<'_> {
                     assert!(next - host < 64, "another unit's stub");
                     let exit = ExitId(u32::from_le_bytes(stub[1..].try_into().unwrap()));
                     pc = self.cache.target(exit).unwrap();
+                    let page = page_of(pc);
+                    if page >= PAGES
+                        || pc % PAGE >= u64::from(WORDS) * 4
+                        || pc - pc % PAGE != va(page)
+                    {
+                        // The unit was made for another address.
+                        break;
+                    }
                     let since = self.cache.now();
                     let page = pc & !(PAGE - 1);
                     let (owner, space) = self.space.of(self.flag(pc).is_set());
@@ -388,7 +405,11 @@ impl Vcpu<'_> {
                         break;
                     };
                     // SAFETY: a unit's stamp, as in `run`.
-                    pc = unsafe { (next as *const u64).read_volatile() };
+                    let there = unsafe { (next as *const u64).read_volatile() };
+                    // SAFETY: the same.
+                    let goes = unsafe { ((host + 20) as *const i32).read_volatile() };
+                    pc = (pc & !(PAGE - 1)).wrapping_add_signed(goes.into());
+                    assert_eq!(there, pc, "a link that goes elsewhere");
                     assert!(
                         page_of(pc) < PAGES && pc % PAGE < u64::from(WORDS) * 4,
                         "no unit"
@@ -540,9 +561,11 @@ fn no_vcpu_runs_what_was_dropped() {
             });
         }
         change(&cache, &guest, 3_000);
+        let taken_over = cache.tally().taken_over;
         guest.stop.store(true, Ordering::Relaxed);
         for vcpu in vcpus {
             vcpu.join().unwrap().unwrap();
         }
+        assert!(taken_over > 100, "{taken_over} pages were taken over");
     });
 }

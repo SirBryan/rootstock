@@ -19,7 +19,7 @@ use runtime::{
 };
 use state::host::RETURNS;
 use state::{Cpu, Features, Plan, Vcpu};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Row, SpaceId, Stub, Unit};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
 
 use super::tlb::{self, Cpus, Drop, PAGE, PART, Program};
 use super::turns::{self, Choice, Ran, step, wait};
@@ -83,8 +83,10 @@ const ENTRIES: u32 = 4;
 /// The unit's jumps: where they are, each with its displacement at a multiple of 4, and how far they go.
 const JUMPS: [(u32, u64); 2] = [(11, PAGE), (19, PART)];
 const JUMP_LEN: u32 = 5;
+/// Where the unit has its own ARM address, behind the jumps.
+const ITS_PC: u32 = 24;
 /// A jump that is not linked goes to its stub, which is so near to the unit's start. No other unit is.
-const STUBS: u64 = 44;
+const STUBS: u64 = 52;
 
 struct Guest {
     cpus: Mutex<Cpus>,
@@ -189,6 +191,14 @@ impl<'a> Own<'a> {
         let Some(origin) = origin else {
             panic!("vCPU {} runs what is no unit any more", self.number);
         };
+        let its_pc = (origin.start + u64::from(ITS_PC)) as *const u64;
+        // SAFETY: only read, in the unit.
+        let its_pc = unsafe { its_pc.read_volatile() };
+        assert_eq!(
+            its_pc, origin.pc,
+            "vCPU {} has another address",
+            self.number
+        );
         if origin.pc >= KERNEL {
             assert_eq!(origin.key.frame, KERNEL_FRAME, "of the kernel");
             return (origin.pc, false);
@@ -625,6 +635,11 @@ impl Translate for One {
             });
             out.code.extend([JMP, 0, 0, 0, 0]);
         }
+        out.relocs.push(Reloc::GuestPc {
+            at: ITS_PC,
+            add: i64::from(entry) * 4,
+        });
+        out.code.extend([0; 8]);
         true
     }
 

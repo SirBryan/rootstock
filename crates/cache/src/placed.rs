@@ -28,6 +28,8 @@ pub(crate) struct Placed {
     pub(crate) side: Side,
     pub(crate) maps: Box<[RegisterMap]>,
     pub(crate) source: Source,
+    /// Where its code has an ARM address, in 8 bytes that go with its page's. `None`: it can't be told.
+    pub(crate) pcs: Option<Box<[u16]>>,
 }
 
 struct Slot {
@@ -254,6 +256,17 @@ impl Units {
         // SAFETY: this is the only `Units`, and it is borrowed mutably. Whoever reads by a `Left` has said that
         // this is not called meanwhile.
         unsafe { (*unit).take() }
+    }
+
+    /// Makes a unit another key's, that no vCPU is in.
+    pub(crate) fn give(&mut self, slot: u32, key: Key) {
+        let Some(slot) = self.shared.slot(slot) else {
+            return;
+        };
+        // SAFETY: this is the only `Units`, and it is borrowed mutably. No vCPU is in the unit, so none reads it.
+        if let Some(unit) = unsafe { &mut *slot.unit.get() } {
+            unit.key = key;
+        }
     }
 
     pub(crate) fn generation(&self, slot: u32) -> u32 {

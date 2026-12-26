@@ -601,6 +601,101 @@ fn a_drop_says_nothing_of_a_page_that_was_woken_behind_it() {
     hold_stops(&history, &order, &[1, 2, 0, 1]);
 }
 
+/// Three programs with the same two frames of code, each at addresses of its own.
+fn frames_in_common() -> BTreeMap<u64, u64> {
+    let mut words = tables(&[&[Some(0)], &[None, Some(1)], &[None, Some(2)]], false);
+    words.extend([
+        (last(1), page(frame(0), false)),
+        (last(1) + 8, page(frame(1), false)),
+        (last(2), page(frame(1), false)),
+        (last(2) + 8, page(frame(0), false)),
+    ]);
+    words
+}
+
+/// Two programs want the code of one that ends, at the same moment. One gets each page.
+#[test]
+fn the_code_of_a_program_that_ends_goes_to_one_of_the_next() {
+    let its = [Run(0), Run(PAGE), Run(0)];
+    let runs = [Run(PART), Run(PART + PAGE), Run(PART), Run(PART + PAGE)];
+    let ends = [Write(root(0), 0), Dsb, Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
+    // They begin when it has ended, or run beside it.
+    for (told, last) in [(1, Tell), (0, Run(0))] {
+        let waits = [Await(told)];
+        hold(&History {
+            words: frames_in_common(),
+            cpus: vec![
+                (A, [&its[..], &ends, &[last]].concat()),
+                (B, [&waits, &runs[..]].concat()),
+                (C, [&waits, &runs[..]].concat()),
+            ],
+            room: (32, 6),
+        });
+    }
+}
+
+/// The `TLBI` changes nothing, so the program wants its code back that another may have by now.
+#[test]
+fn who_comes_back_for_code_finds_all_of_it_or_none() {
+    let again = |va: u64, asid| {
+        let drop = Tlbi(Drop::Asid(asid), EVERYWHERE);
+        [Run(va), Run(va + PAGE), Run(va), drop, Dsb]
+    };
+    hold(&History {
+        words: frames_in_common(),
+        cpus: vec![
+            (A, [again(0, 1), again(0, 1), again(0, 1)].concat()),
+            (B, [again(PART, 2), again(PART, 2), again(PART, 2)].concat()),
+        ],
+        room: (32, 4),
+    });
+}
+
+/// It has another address then, and other neighbours.
+#[test]
+fn code_goes_to_no_other_program_before_the_last_vcpu_has_left_it() {
+    let runs = [Run(PART), Run(PART + PAGE), Run(PART), Run(PART + PAGE)];
+    for drop in [Drop::Asid(1), Drop::All] {
+        hold(&History {
+            words: frames_in_common(),
+            cpus: vec![
+                (A, vec![Run(0), Run(PAGE), Run(0), Loop(0)]),
+                (C, [&[Tlbi(drop, EVERYWHERE)], &runs[..], &[Dsb]].concat()),
+                (B, runs.to_vec()),
+            ],
+            room: (32, 6),
+        });
+    }
+}
+
+#[test]
+fn code_that_changed_while_it_was_asleep_is_not_run_by_the_next_program() {
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let drop = Tlbi(Drop::Asid(1), EVERYWHERE);
+    let runs = [Run(PART), Run(PART + PAGE), Run(PART), Run(PART + PAGE)];
+    hold(&History {
+        words: frames_in_common(),
+        cpus: vec![
+            (
+                A,
+                vec![
+                    Run(0),
+                    Run(PAGE),
+                    drop,
+                    Dsb,
+                    Tell,
+                    Code(frame(0)),
+                    Dsb,
+                    ic,
+                    Dsb,
+                ],
+            ),
+            (B, [&[Await(1)], &runs[..], &runs].concat()),
+        ],
+        room: (32, 4),
+    });
+}
+
 #[test]
 fn el1_goes_on_with_its_own_programs_code() {
     hold(&History {
@@ -661,8 +756,8 @@ impl Random {
 const TABLES: u64 = 3;
 const PROGRAMS: [Program; 4] = [(1, root(0)), (2, root(1)), (1, root(2)), (3, root(1))];
 
-/// A change of a table or of code, or a `TLBI`, on a vCPU with this program.
-fn kernel_step(random: &mut Random, list: &mut Vec<Do>) {
+/// A change of a table or of code, or a `TLBI`, on a vCPU with this program. `global`: the first tables' pages are.
+fn kernel_step(random: &mut Random, global: bool, list: &mut Vec<Do>) {
     let all = if random.one_in(3) {
         All::Here
     } else {
@@ -673,7 +768,7 @@ fn kernel_step(random: &mut Random, list: &mut Vec<Do>) {
     match random.below(10) {
         0..4 => {
             let n = random.below(TABLES);
-            let its = page(frame(random.below(6)), n < 2);
+            let its = page(frame(random.below(6)), global && n < 2);
             let entry = if random.one_in(5) { 0 } else { its };
             list.push(Write(last(n) + random.below(PAGES) * 8, entry));
         }
@@ -719,6 +814,14 @@ fn random(number: u64) -> History {
     for n in 0..PAGES {
         words.insert(last(2) + n * 8, page(frame(2 * PAGES + n), false));
     }
+    // Or no program shares code with another, and they have the same frames in other places.
+    let global = random.one_in(2);
+    if !global {
+        for n in 0..TABLES * PAGES {
+            let its = page(frame(random.below(6)), false);
+            words.insert(last(n / PAGES) + n % PAGES * 8, its);
+        }
+    }
     let cpus = 2 + random.below(2);
     let list = |random: &mut Random| {
         let mut list = Vec::new();
@@ -733,7 +836,7 @@ fn random(number: u64) -> History {
                 6 => list.push(Loop(va)),
                 7 => list.push(Call(va)),
                 8 | 9 => list.push(Do::Program(PROGRAMS[random.below(4) as usize])),
-                _ => kernel_step(random, &mut list),
+                _ => kernel_step(random, global, &mut list),
             }
         }
         list

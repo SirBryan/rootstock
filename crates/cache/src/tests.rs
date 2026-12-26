@@ -319,6 +319,170 @@ fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
 }
 
 #[test]
+fn units_asleep_go_to_another_space_that_has_the_frame_once_nobody_is_in_them() {
+    let pc_of = |found: Found| u64::from_le_bytes(read(found.host + 8));
+    let with_pc = |word: u32| {
+        let mut unit = piece(word, 8);
+        unit.code.extend([0; 8]);
+        unit.relocs = vec![Reloc::GuestPc { at: 8, add: 4 }];
+        unit
+    };
+    // At the same address, and at another. The program has ended, or has the page it leads to still.
+    for (to, ended) in [(B, true), (B, false), (A, true), (A, false)] {
+        let b = bench();
+        b.cache.quiet(0);
+        // One page, of a frame that has another one elsewhere that is in use.
+        let first = b.place(key(2, B, 5), &with_pc(0)).unwrap();
+        let second = b.place(key(2, B, 5), &with_pc(2)).unwrap();
+        let far = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+        let leaves = b
+            .place(key(2, B, 5), &piece(4, A.wrapping_sub(B).cast_signed()))
+            .unwrap();
+        let shared = Key {
+            space: SpaceId::GLOBAL,
+            ..key(4, 4 * A, 0)
+        };
+        let shared = b.place(shared, &piece(0, 0)).unwrap();
+        let calls = b
+            .place(key(2, B, 5), &piece(8, 4 * A as i64 - B as i64))
+            .unwrap();
+        for (exit, to) in [
+            (first, second),
+            (second, second),
+            (leaves, far),
+            (calls, shared),
+        ] {
+            assert!(b.cache.link(b.asked(exit), to));
+        }
+        let used = b.place(key(2, B, 6), &with_pc(6)).unwrap();
+        let table = b.cache.table(0, SpaceId(5), EL0).unwrap();
+        assert!(b.cache.enter(table, first));
+
+        let new = key(2, to, 7);
+        assert_eq!(b.find(&new, 0), None, "in use");
+        let before = b.cache.now();
+        let moment = if ended {
+            b.cache.drop_spaces(only(5))
+        } else {
+            b.cache.drop_mapping(Some(only(5)), B..=B)
+        };
+        assert_eq!(b.find(&new, 0), None, "vCPU 0 may be in it");
+        b.cache.quiet(0);
+        assert!(b.cache.passed(moment));
+        // What it is not for.
+        b.cache.drop_mapping(Some(only(7)), to..=to);
+        assert_eq!(b.cache.find(&new, 0, before), None, "an old walk");
+        for other in [
+            Key { ctx: EL1, ..new },
+            Key {
+                space: SpaceId::GLOBAL,
+                ..new
+            },
+            Key {
+                space: SpaceId::region(1),
+                ..new
+            },
+            Key {
+                space: SpaceId::FLAT,
+                ..new
+            },
+            Key { frame: 3, ..new },
+        ] {
+            assert_eq!(b.find(&other, 0), None, "{other:?}");
+        }
+
+        let found = b.find(&new, 0).unwrap();
+        assert_eq!((found.host, found.pc), (first.host, to));
+        assert_eq!(pc_of(found), to + 4, "its own address");
+        assert_eq!(jump(found.host + 3), second.host, "of one page");
+        assert_eq!(b.origin(found.host).unwrap().key, new);
+        let found = b.find(&new, 4).unwrap();
+        let exit = b.asked(found);
+        assert_eq!(
+            b.cache.target(exit),
+            Some(to.wrapping_add(A).wrapping_sub(B))
+        );
+        // From another address the same distance leads elsewhere.
+        let calls = b.find(&new, 8).unwrap();
+        if to == B {
+            assert_eq!(jump(calls.host + 3), shared.host);
+        } else {
+            b.asked(calls);
+        }
+        let tally = b.cache.tally();
+        assert_eq!((tally.taken_over, tally.asleep), (1, ended.into()));
+        // The space it was of has nothing of it left, by its table or by a walk, nor from before.
+        assert_eq!(b.find(&key(2, B, 5), 0), None);
+        assert_eq!(b.cache.look_up(table, B), None);
+        assert!(!b.cache.enter(table, first) && b.cache.key(first.unit).is_none());
+        assert_eq!((pc_of(used), b.find(&key(2, B, 6), 6)), (B + 4, Some(used)));
+
+        // It is the new space's as if it had been made there.
+        let own = b.place(key(1, A, 7), &piece(0, to.wrapping_sub(A).cast_signed()));
+        let own = own.unwrap();
+        assert!(b.cache.link(b.asked(own), b.find(&new, 0).unwrap()));
+        b.cache.drop_mapping(Some(only(7)), to..=to);
+        b.asked(own);
+        b.cache.quiet(0);
+        // Asleep again, it goes back, and makes room as any page does.
+        let back = b.find(&key(2, B, 5), 0).unwrap();
+        assert_eq!((back.host, pc_of(back)), (first.host, B + 4));
+        b.cache.drop_spaces(only(5));
+        for _ in 0..64 {
+            b.cache.make_room(EL0);
+            b.cache.quiet(0);
+        }
+        assert_eq!(b.cache.tally().pages, 0);
+        assert_eq!(b.find(&new, 0), None);
+    }
+}
+
+/// The walk was too old, so the page changes hands and stays asleep.
+#[test]
+fn a_page_that_was_taken_over_for_nothing_makes_room() {
+    let b = bench();
+    b.place(key(2, B, 5), &piece(0, 0)).unwrap();
+    b.cache.drop_spaces(only(5));
+    let since = b.cache.now();
+    b.cache.drop_spaces(only(6));
+    assert_eq!(b.cache.find(&key(2, B, 6), 0, since), None);
+    assert!(b.cache.tally().taken_over == 1 && b.cache.tally().asleep == 1);
+    b.cache.make_room(EL0);
+    assert_eq!(b.cache.tally().pages, 0);
+}
+
+#[test]
+fn what_programs_share_goes_to_no_space_by_itself() {
+    for shared in [SpaceId::GLOBAL, SpaceId::region(1), SpaceId::FLAT] {
+        let b = bench();
+        let of = Key {
+            space: shared,
+            ..key(2, B, 0)
+        };
+        b.place(of, &piece(0, 0)).unwrap();
+        b.cache.drop_spaces(shared..=shared);
+        assert!(b.cache.tally().asleep == 1);
+        assert_eq!(b.find(&key(2, B, 5), 0), None, "{shared:?}");
+    }
+}
+
+/// Where a unit has its address is kept in 16 bits.
+#[test]
+fn a_unit_whose_address_is_far_inside_stays_at_it() {
+    let b = bench_of(1 << 18);
+    let mut unit = piece(0, 0);
+    unit.code.resize((1 << 16) + 8, 0x90);
+    unit.relocs = vec![Reloc::GuestPc {
+        at: 1 << 16,
+        add: 0,
+    }];
+    b.place(key(2, B, 5), &unit).unwrap();
+    b.cache.drop_spaces(only(5));
+    assert_eq!(b.find(&key(2, A, 6), 0), None);
+    assert!(b.find(&key(2, B, 6), 0).is_some());
+}
+
+#[test]
 fn a_unit_linked_to_itself_can_be_dropped() {
     let b = bench();
     let unit = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
