@@ -136,10 +136,21 @@ pub(crate) struct Monitor {
     regime: Regime,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
+    /// The last access that the ARM system was told it may not do, until that comes again.
+    aborted: Option<Aborted>,
     system: System,
     /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
     #[cfg(feature = "selftest")]
     pub(crate) alone: bool,
+}
+
+/// An access that raised a data abort.
+#[derive(Clone, Copy)]
+struct Aborted {
+    pc: u64,
+    va: u64,
+    access: Access,
+    user: bool,
 }
 
 /// The registers that say how addresses are translated, as an ARM CPU starts: the MMU is off.
@@ -188,6 +199,7 @@ impl Monitor {
             shadow: tables::shadow(number as usize),
             regime,
             queued: None,
+            aborted: None,
             system: System::new(number as usize),
             #[cfg(feature = "selftest")]
             alone: false,
@@ -260,6 +272,23 @@ impl Monitor {
             system::tell_of_vector(vcpu);
         }
         Next::Goto(el1::raise(vcpu, trap))
+    }
+
+    /// The ARM system goes on at `pc`. If that is where an access was refused, it has most likely mapped
+    /// the page meanwhile: this maps it here too, which spares the access a second fault.
+    fn try_again(&mut self, vcpu: &Vcpu, pc: u64) {
+        let Some(aborted) = self.aborted.take_if(|aborted| aborted.pc == pc) else {
+            return;
+        };
+        let Aborted {
+            va, access, user, ..
+        } = aborted;
+        let pan = pan(&self.regime, vcpu);
+        let filled = self
+            .shadow
+            .fill(&self.here, &self.regime, va, access, user, pan);
+        // If nothing can be mapped, the access finds out itself.
+        let (Ok(_) | Err(_)) = filled;
     }
 
     /// The same for an operation that no table of ours has.
@@ -599,6 +628,7 @@ impl Host for Monitor {
             Exception::Eret => {
                 counts::about(What::Eret);
                 let to = el1::eret(vcpu, |vcpu, pc| self.fetchable(vcpu, pc));
+                self.try_again(vcpu, to);
                 return self.system.go_on(vcpu, to, Next::Goto(to));
             }
             Exception::Svc(immediate) => {
@@ -648,6 +678,16 @@ impl Host for Monitor {
                     _ => (write, fault),
                 };
                 counts::about(What::DataAbort);
+                if at == va {
+                    let pc = vcpu.cpu.pc;
+                    self.aborted = Some(Aborted {
+                        pc,
+                        va,
+                        access,
+                        user,
+                    });
+                    percpu::me().way.leave_for(pc);
+                }
                 self.raise(vcpu, Trap::Data { va, write, fault }).into()
             }
             Err(failed) => log::crash(format_args!(

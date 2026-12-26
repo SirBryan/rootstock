@@ -18,7 +18,7 @@ use core::cell::Cell;
 use core::mem::{offset_of, size_of};
 
 use cache::Addresses;
-use el1::Trap;
+use el1::{Place, Trap};
 use runtime::{Access, Frame, Left};
 use state::{BIAS, Cpu, Vcpu, host::RETURNS, host::STATE};
 use unit::{Ctx, Home, Stub};
@@ -48,6 +48,8 @@ pub(crate) struct Way {
     /// of EL0's `Stub::Svc`, or 0 if it goes no other way than the others.
     leave_eret: Cell<u64>,
     svc: Cell<u64>,
+    /// An `ERET` to this ARM address goes the long way, on which the host has something to do.
+    long: Cell<u64>,
     /// Where EL0's [`land`] is.
     land: Cell<u64>,
     /// Where [`short`] goes on, and with which `rsp` and `rbp`; in EL1, whether AC is to be set.
@@ -74,6 +76,9 @@ const RSP: usize = GS_WAY + offset_of!(Way, rsp);
 const FROM: usize = GS_WAY + offset_of!(Way, from);
 const NUMBER: usize = GS_WAY + offset_of!(Way, number);
 const BEHIND: usize = GS_WAY + offset_of!(Way, behind);
+/// No instruction is there.
+const NOWHERE: u64 = u64::MAX;
+
 const LEAVE: usize = GS_WAY + offset_of!(Way, leave);
 const WIDE: usize = GS_WAY + offset_of!(Way, wide);
 const LEAVE_ERET: usize = GS_WAY + offset_of!(Way, leave_eret);
@@ -110,6 +115,7 @@ impl Way {
         self.wide.set(u64::from(wide));
         self.leave.set(leave_el1 as *const () as u64);
         self.leave_eret.set(leave_el1 as *const () as u64);
+        self.long.set(NOWHERE);
         // `syscall` loads the kernel's selectors; `sysret` this one plus 8 and 16, for ring 3's.
         const { assert!(USER_DATA == (KERNEL_DATA + 8) | 3 && USER_CODE == (KERNEL_DATA + 16) | 3) };
         // AMD's takes the ring from there as well, and Intel's is always 3.
@@ -142,6 +148,11 @@ impl Way {
         self.svc.set(svc);
         self.land.set(code::land());
         self.leave_eret.set(eret as u64);
+    }
+
+    /// Has an `ERET` to `pc` go the long way, until this is called for another address.
+    pub(crate) fn leave_for(&self, pc: u64) {
+        self.long.set(pc);
     }
 
     /// Has the next [`enter`] come back at once, as if an interrupt had come.
@@ -504,7 +515,8 @@ unsafe extern "sysv64" fn eret(pushed: &mut Pushed) -> Short {
     // from here on waits until the unit runs.
     let noted = way.noted.get();
     // An ARM interrupt that waits may be let in now, and only the long way can try a fetch.
-    if noted || way.trap.get() || vcpu.private.pending != 0 || !el1::returns(vcpu) {
+    let long = way.long.get() == vcpu.private.regs[Place::Elr as usize];
+    if noted || way.trap.get() || vcpu.private.pending != 0 || long || !el1::returns(vcpu) {
         return Short::Leave;
     }
     go_on(way, vcpu, pushed, What::Eret, |vcpu| {
