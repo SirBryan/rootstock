@@ -362,7 +362,7 @@ impl<'a> Emitter<'a> {
             self.exit(next.into());
             return false;
         };
-        if follows.leader && last.live != 0 {
+        if follows.leader && follows.needs != 0 {
             self.save(last.word, 0);
         }
         if last.kind == Kind::Call {
