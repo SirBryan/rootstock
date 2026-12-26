@@ -30,6 +30,17 @@ pub const LOAD: u64 = 0x4020_0000;
 /// The serial port's interrupt, an SPI from 0.
 pub const SERIAL_SPI: u32 = 1;
 
+/// How many vCPUs the programs have that look for races on several: 4, as in the recordings, or `BARE_CPUS=8` at the
+/// build.
+pub const RACERS: usize = match option_env!("BARE_CPUS") {
+    None => 4,
+    Some(count) => match count.as_bytes() {
+        [] | [b'4'] => 4,
+        [b'8'] => 8,
+        _ => panic!("BARE_CPUS is 4 or 8"),
+    },
+};
+
 pub struct Program {
     pub name: &'static str,
     /// How many vCPUs it needs.
@@ -39,10 +50,10 @@ pub struct Program {
 }
 
 macro_rules! programs {
-    ($($name:literal $cpus:literal)*) => {
+    ($($name:literal $cpus:tt)*) => {
         &[$(Program {
             name: $name,
-            cpus: $cpus,
+            cpus: $cpus as u32,
             answer: include_str!(concat!("../answers/", $name, ".txt")),
         }),*]
     };
@@ -61,10 +72,10 @@ pub const PROGRAMS: &[Program] = programs! {
     "interrupts-smp" 4
     "exclusives" 4
     "code" 4
-    "order" 4
-    "remap" 4
-    "recode" 4
-    "regions" 4
+    "order" RACERS
+    "remap" RACERS
+    "recode" RACERS
+    "regions" RACERS
     "straddle-16k" 4
     "straddle-4k" 4
     "signed" 1

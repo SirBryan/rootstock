@@ -8,6 +8,7 @@
 //! **Choices.** The first vCPU changes instructions that others may be running, which ARM only defines for a
 //! few. What they get meanwhile is not looked at.
 use core::arch::asm;
+use core::array;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -16,7 +17,7 @@ use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, Tables, USER, climb, fresh, 
 use crate::programs::{EFFORT, each_took, now};
 use crate::psci::cpu_off;
 
-const CPUS: usize = 4;
+const CPUS: usize = bare::RACERS;
 const ROUNDS: u64 = 600;
 const LOW: u64 = 0x10_0000_0000;
 /// Behind the memory, where the high half has nothing.
@@ -304,7 +305,7 @@ fn leave_loops(tables: &Tables, frames: [u64; 2]) {
         for n in 1..=rounds() {
             ANNOUNCED.set(n);
             // All are in the loop.
-            let before = [1, 2, 3].map(|cpu| ADDED[cpu].get());
+            let before = array::from_fn::<_, { CPUS - 1 }, _>(|n| ADDED[n + 1].get());
             while (1..CPUS).any(|cpu| ADDED[cpu].get() < before[cpu - 1] + 20) {
                 spin_loop();
             }
@@ -376,7 +377,7 @@ fn tell(n: u64, number: u64) {
     NUMBER.set(number);
     ANNOUNCED.set(n);
     if n % 4 == 0 {
-        let before = [1, 2, 3].map(|cpu| CALLS[cpu].get());
+        let before = array::from_fn::<_, { CPUS - 1 }, _>(|n| CALLS[n + 1].get());
         while (1..CPUS).any(|cpu| CALLS[cpu].get() < before[cpu - 1] + 2) {
             spin_loop();
         }

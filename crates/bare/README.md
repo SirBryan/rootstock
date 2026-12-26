@@ -15,7 +15,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `interrupts`, `interrupts-smp` | The GICv3: priorities, preemption, both ways to end an interrupt, groups, SGIs between vCPUs |
 | `exclusives` | Exclusive and atomic instructions, locks, `wfe` and the order of memory, on 4 vCPUs |
 | `code` | Code that changes, at both levels, under another address and by another vCPU |
-| `order` | The [litmus tests](../litmus) of the order of memory, on up to 4 vCPUs, by two mappings |
+| `order` | The [litmus tests](../litmus) of the order of memory, on up to 4 vCPUs, or twice at once on 8, by two mappings |
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
@@ -27,7 +27,9 @@ there with a program's number in `x0`. The program writes lines to the serial po
 `differences`, which compares.
 
 `order`, `remap`, `recode`, `regions` and `straddle` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
-bare_programs_see --profile long` has them do ten times as much.
+bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
+4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
+the tables.
 
 ## Recordings
 

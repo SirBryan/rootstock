@@ -3,6 +3,7 @@
 //! Once the TLBI and its DSB are over, no store by the old entry is still to come, and nobody gets through
 //! it. That is what a kernel counts on before it copies a page or uses it for something else.
 use core::arch::asm;
+use core::array;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -13,7 +14,7 @@ use crate::mmu::{
 use crate::programs::{EFFORT, each_took, now};
 use crate::psci::cpu_off;
 
-const CPUS: usize = 4;
+const CPUS: usize = bare::RACERS;
 const ROUNDS: u64 = 600;
 const LOW: u64 = 0x10_0000_0000;
 /// Behind the memory, where the high half has nothing.
@@ -151,7 +152,9 @@ fn rounds(tables: &Tables, va: u64, bits: u64, frames: [u64; 2], readable: bool)
         }
         let content = || {
             // SAFETY: memory of ours, which others may still store to.
-            [1, 2, 3].map(|cpu| unsafe { word(8 * cpu).read_volatile() })
+            array::from_fn::<_, { CPUS - 1 }, _>(|n| unsafe {
+                word(8 * (n as u64 + 1)).read_volatile()
+            })
         };
         let first = content();
         GONE.set(n);
@@ -174,7 +177,7 @@ fn rounds(tables: &Tables, va: u64, bits: u64, frames: [u64; 2], readable: bool)
 
 /// Waits until each of the others has counted once more.
 fn everybody(counts: &[Line; CPUS]) {
-    let before = [1, 2, 3].map(|cpu| counts[cpu].get());
+    let before = array::from_fn::<_, { CPUS - 1 }, _>(|n| counts[n + 1].get());
     while (1..CPUS).any(|cpu| counts[cpu].get() == before[cpu - 1]) {
         spin_loop();
     }

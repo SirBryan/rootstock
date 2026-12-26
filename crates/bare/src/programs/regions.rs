@@ -20,7 +20,7 @@ use crate::mmu::{
 use crate::programs::{EFFORT, each_took, now};
 use crate::psci::cpu_off;
 
-const CPUS: usize = 4;
+const CPUS: usize = bare::RACERS;
 /// How often each vCPU goes to a program in each part.
 const VISITS: u64 = 200;
 /// How many programs and regions there are, in most parts and in the one with many.
@@ -591,7 +591,7 @@ impl Place {
 
 /// Goes from program to program, and changes something now and then.
 fn visit_all(cpu: usize, kind: usize) {
-    let mut random = Random((1 + cpu as u64 + 4 * kind as u64) * 0x2545_f491_4f6c_dd1d);
+    let mut random = Random((1 + cpu as u64 + (CPUS * kind) as u64) * 0x2545_f491_4f6c_dd1d);
     let empty = EMPTY.load(SeqCst);
     use_low(empty);
     let mut place = Place {

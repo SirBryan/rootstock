@@ -3,7 +3,10 @@
 //! **Choices.** What ARM allows is only remarked. Each test runs at both levels, and there with some or all
 //! vCPUs at other addresses of the same memory. To the architecture they are all alike, but a machine may
 //! do accesses to a page of the low half that EL0 may not touch, or by an address with a tag, in another way.
+//!
+//! A test has up to 4 vCPUs. On 8, two sets of them run it at the same time, each in memory of its own.
 use core::arch::{asm, global_asm};
+use core::array;
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -15,6 +18,9 @@ use crate::mmu::{Granule, MEMORY, READ_ONLY, Tables, USER, climb, fresh, reach, 
 use crate::programs::EFFORT;
 use crate::psci::cpu_off;
 
+/// How many sets of vCPUs run the same test side by side.
+const SETS: usize = bare::RACERS / VCPUS;
+const CPUS: usize = SETS * VCPUS;
 const VARIANTS: usize = 12;
 const ROUNDS: usize = 1500;
 
@@ -57,12 +63,12 @@ const MODES: [Mode; 8] = [
 ];
 
 /// How each vCPU starts. Written by the first, while the others wait for `STEP`.
-struct Starts(UnsafeCell<[Registers; VCPUS]>);
+struct Starts(UnsafeCell<[Registers; CPUS]>);
 // SAFETY: `STEP` and `DONE` say whose turn it is.
 unsafe impl Sync for Starts {}
-static STARTS: Starts = Starts(UnsafeCell::new([[0; 28]; VCPUS]));
+static STARTS: Starts = Starts(UnsafeCell::new([[0; 28]; CPUS]));
 
-/// How many runs have begun, how many vCPUs take part in this one, at which level, and how many are done
+/// How many runs have begun, how many vCPUs of a set take part in this one, at which level, and how many are done
 /// with it.
 static STEP: AtomicUsize = AtomicUsize::new(0);
 static PART: AtomicUsize = AtomicUsize::new(0);
@@ -113,37 +119,40 @@ pub(crate) fn run() -> ! {
 
 extern "C" fn main() {
     let low = Tables::new(Granule::K16);
-    let shared = fresh(1);
     let pages = (ROUNDS * size_of::<Round>()).div_ceil(1 << 14) as u64;
-    let rounds = fresh(pages);
     let code = fresh(1);
-    low.map(LOW, 3, shared, MEMORY);
-    low.map(USERS, 3, shared, MEMORY | USER);
     low.map(USERS_CODE, 3, code, MEMORY | USER | READ_ONLY);
-    for page in (0..pages).map(|n| n << 14) {
-        low.map(USERS_ROUNDS + page, 3, rounds + page, MEMORY | USER);
-    }
+    let sets: [Memory; SETS] = array::from_fn(|set| {
+        let (shared, rounds) = (fresh(1), fresh(pages));
+        let at = (set as u64) << 21;
+        low.map(LOW + at, 3, shared, MEMORY);
+        low.map(USERS + at, 3, shared, MEMORY | USER);
+        for page in (0..pages).map(|n| n << 14) {
+            low.map(USERS_ROUNDS + at + page, 3, rounds + page, MEMORY | USER);
+        }
+        Memory {
+            shared: reach(shared),
+            rounds: reach(rounds),
+            at,
+        }
+    });
     ROOT.store(low.root, SeqCst);
     CODE.store(reach::<u8>(code) as u64, SeqCst);
     set_up();
-    for cpu in 1..VCPUS as u64 {
+    for cpu in 1..CPUS as u64 {
         crate::psci::start(cpu);
     }
-    let memory = Memory {
-        shared: reach(shared),
-        rounds: reach(rounds),
-    };
     for (n, mode) in MODES.iter().enumerate() {
         for shape in SHAPES {
             let (mut ways, mut wrong, mut seen) = (0, 0, 0);
             for choice in shape.some(VARIANTS * EFFORT.load(SeqCst) as usize, n) {
-                let found = memory.run(shape, choice, mode);
+                let found = race(&sets, shape, choice, mode);
                 ways += 1;
                 seen += found;
                 if found != 0 && !shape.allowed {
                     wrong += 1;
                     let (names, offset) = shape.describe(choice);
-                    say!("# {names:?} at {offset}: {found} of {}", mode.rounds);
+                    say!("# {names:?} at {offset}: {found} of {}", SETS * mode.rounds);
                 }
             }
             say!("{}{}: {wrong} wrong", shape.name, mode.name);
@@ -155,30 +164,33 @@ extern "C" fn main() {
     STEP.store(END, SeqCst);
 }
 
+/// What one set of vCPUs has for itself.
 struct Memory {
     shared: *mut Shared,
     rounds: *mut Round,
+    /// Where it is behind `LOW`, `USERS` and `USERS_ROUNDS`.
+    at: u64,
 }
 
-impl Memory {
-    /// How often a variant's outcome came.
-    fn run(&self, shape: &Shape, choice: usize, mode: &Mode) -> usize {
-        let code = CODE.load(SeqCst);
-        for vcpu in 0..shape.vcpus() {
-            let mut words = [0; WORDS];
-            shape.code(choice, vcpu, &mut words);
-            let at = (code as *mut [u32; WORDS]).wrapping_add(vcpu);
-            // SAFETY: the page for it, which nobody runs now.
-            unsafe { at.write_volatile(words) };
-            let elsewhere = mode.elsewhere >> vcpu & 1 != 0;
+/// How often a variant's outcome came.
+fn race(sets: &[Memory; SETS], shape: &Shape, choice: usize, mode: &Mode) -> usize {
+    let code = CODE.load(SeqCst);
+    for vcpu in 0..shape.vcpus() {
+        let mut words = [0; WORDS];
+        shape.code(choice, vcpu, &mut words);
+        let at = (code as *mut [u32; WORDS]).wrapping_add(vcpu);
+        // SAFETY: the page for it, which nobody runs now.
+        unsafe { at.write_volatile(words) };
+        let elsewhere = mode.elsewhere >> vcpu & 1 != 0;
+        for (set, memory) in sets.iter().enumerate() {
             let (shared, rounds) = match mode.user {
-                true => (USERS, USERS_ROUNDS),
-                false => (self.shared as u64, self.rounds as u64),
+                true => (USERS + memory.at, USERS_ROUNDS + memory.at),
+                false => (memory.shared as u64, memory.rounds as u64),
             };
             let tested = match (elsewhere, mode.user) {
                 (false, _) => shared,
-                (true, false) => LOW,
-                (true, true) => USERS | TAG,
+                (true, false) => LOW + memory.at,
+                (true, true) => shared | TAG,
             };
             let reach = Reach {
                 shared,
@@ -186,42 +198,40 @@ impl Memory {
                 rounds,
             };
             let start = shape.registers(choice, vcpu, mode.rounds as u64, reach);
-            let to = STARTS.0.get().cast::<Registers>().wrapping_add(vcpu);
+            let to = STARTS.0.get().cast::<Registers>();
             // SAFETY: the others wait.
-            unsafe { to.write(start) };
+            unsafe { to.wrapping_add(set * VCPUS + vcpu).write(start) };
         }
-        // SAFETY: as above. `svc` behind the code, where it goes at the end at EL0.
-        unsafe {
-            (code as *mut u32)
-                .wrapping_add(WORDS * VCPUS)
-                .write_volatile(SVC)
-        };
-        for line in (0..=size_of::<[u32; WORDS]>() * VCPUS).step_by(64) {
-            // SAFETY: cleans and drops cache lines, which changes no contents.
-            unsafe {
-                asm!("dc cvau, {a}", "dsb ish", "ic ivau, {a}", a = in(reg) code + line as u64)
-            };
-        }
-        // SAFETY: waits for these.
-        unsafe { asm!("dsb ish", "isb") };
-        // SAFETY: zeros are a `Shared`, and the others wait.
-        unsafe { self.shared.write(Shared::ZERO) };
-        DONE.store(0, SeqCst);
-        PART.store(shape.vcpus(), SeqCst);
-        AT_EL0.store(mode.user, SeqCst);
-        STEP.fetch_add(1, SeqCst);
-        part(0);
-        while DONE.load(SeqCst) != VCPUS {
-            spin_loop();
-        }
-        (0..mode.rounds)
-            .filter(|&n| {
-                // SAFETY: a round that all have written.
-                let round = unsafe { self.rounds.wrapping_add(n).read_volatile() };
-                (shape.is_it)(&round)
-            })
-            .count()
     }
+    // SAFETY: as above. `svc` behind the code, where it goes at the end at EL0.
+    unsafe {
+        (code as *mut u32)
+            .wrapping_add(WORDS * VCPUS)
+            .write_volatile(SVC)
+    };
+    for line in (0..=size_of::<[u32; WORDS]>() * VCPUS).step_by(64) {
+        // SAFETY: cleans and drops cache lines, which changes no contents.
+        unsafe { asm!("dc cvau, {a}", "dsb ish", "ic ivau, {a}", a = in(reg) code + line as u64) };
+    }
+    // SAFETY: waits for these.
+    unsafe { asm!("dsb ish", "isb") };
+    for memory in sets {
+        // SAFETY: zeros are a `Shared`, and the others wait.
+        unsafe { memory.shared.write(Shared::ZERO) };
+    }
+    DONE.store(0, SeqCst);
+    PART.store(shape.vcpus(), SeqCst);
+    AT_EL0.store(mode.user, SeqCst);
+    STEP.fetch_add(1, SeqCst);
+    part(0);
+    while DONE.load(SeqCst) != CPUS {
+        spin_loop();
+    }
+    let rounds = sets.iter().flat_map(|memory| {
+        // SAFETY: rounds that all have written.
+        (0..mode.rounds).map(|n| unsafe { memory.rounds.wrapping_add(n).read_volatile() })
+    });
+    rounds.filter(|round| (shape.is_it)(round)).count()
 }
 
 /// What each vCPU needs before the first run.
@@ -238,9 +248,10 @@ fn set_up() {
 }
 
 fn part(cpu: usize) {
-    if cpu < PART.load(SeqCst) {
+    let vcpu = cpu % VCPUS;
+    if vcpu < PART.load(SeqCst) {
         let start = STARTS.0.get().cast::<Registers>().wrapping_add(cpu);
-        let code = (cpu * size_of::<[u32; WORDS]>()) as u64;
+        let code = (vcpu * size_of::<[u32; WORDS]>()) as u64;
         if AT_EL0.load(SeqCst) {
             let mut frame = user(USERS_CODE + code, 0, 0);
             // SAFETY: written before this run began.
