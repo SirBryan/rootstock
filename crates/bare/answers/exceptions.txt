@@ -1,0 +1,117 @@
+nop: nothing, x0 0x0
+svc #0x1234: vector 200 esr 56001234 spsr 600003c5 elr +4 then 000003c5
+smc #0: vector 200 esr 02000000 spsr 600003c5 elr +0 then 000003c5
+brk #0xabc: vector 200 esr f2000abc spsr 600003c5 elr +0 then 000003c5
+hlt #1: vector 200 esr 02000000 spsr 600003c5 elr +0 then 000003c5
+udf #7: vector 200 esr 02000000 spsr 600003c5 elr +0 then 000003c5
+.inst 0x00010000: vector 200 esr 02000000 spsr 600003c5 elr +0 then 000003c5
+msr s3_0_c0_c0_0, x0: vector 200 esr 02000000 spsr 600003c5 elr +0 then 000003c5
+mrs x0, s3_0_c0_c7_7: nothing, x0 0x0
+mrs x0, vbar_el2: vector 200 esr 02000000 spsr 600003c5 elr +0 then 000003c5
+mrs x0, scr_el3: vector 200 esr 02000000 spsr 600003c5 elr +0 then 000003c5
+blr x0: vector 200 esr 8a000000 spsr 600003c5 elr 40200002 far 40200002 then 000003c5
+blr x0: vector 200 esr 8a000000 spsr 600003c5 elr 40200001 far 40200001 then 000003c5
+sp_el0, svc #1: vector 000 esr 56000001 spsr 600003c4 elr +4 then 000003c5
+sp_el0, brk #1: vector 000 esr f2000001 spsr 600003c4 elr +0 then 000003c5
+a misaligned sp_el0, ldr x0, [sp]: vector 000 esr 9a000000 spsr 600003c4 elr +0 then 000003c5
+a misaligned sp_el0, add x0, sp, #16: nothing, x0 0x0
+a misaligned sp_el0 and no check, ldr x0, [sp]: nothing, x0 0x0
+el0 nop: nothing, x0 0x0
+el0 svc #0xffff: vector 400 esr 5600ffff spsr 60000000 elr +4 then 000003c5
+el0 hvc #0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 smc #0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 brk #1: vector 400 esr f2000001 spsr 60000000 elr +0 then 000003c5
+el0 hlt #1: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 udf #0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 eret: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 br x0: vector 400 esr 8a000000 spsr 60000000 elr 40200002 far 40200002 then 000003c5
+el0 br x0: vector 400 esr 8a000000 spsr 60000000 elr 40200001 far 40200001 then 000003c5
+el0 ldr x1, [x0]: nothing, x0 0x41000000
+el0 ldr x0, [sp] with sp misaligned: vector 400 esr 9a000000 spsr 60000000 elr +0 then 000003c5
+el0 ldr x0, [sp] with sp misaligned: nothing, x0 0x0
+el0 mrs x0, ttbr0_el1: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 msr vbar_el1, x0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 tlbi vmalle1: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 ic iallu: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 dc ivac, x0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 msr daifset, #2: vector 400 esr 620cd3e4 spsr 60000000 elr +0 then 000003c5
+el0 msr s0_0_c4_c1_4, xzr: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 msr spsel, #0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
+el0 mrs x0, midr_el1: vector 400 esr 62300001 spsr 60000000 elr +0 then 000003c5
+el0 mrs x0, id_aa64isar0_el1: vector 400 esr 6230000d spsr 60000000 elr +0 then 000003c5
+sctlr_el1 with 0 of 405c200
+el0 msr daifclr, #0: vector 400 esr 620ed3e0 spsr 60000000 elr +0 then 000003c5
+el0 mrs x0, daif: vector 400 esr 6232d005 spsr 60000000 elr +0 then 000003c5
+el0 msr daif, x0: vector 400 esr 6232d004 spsr 60000000 elr +0 then 000003c5
+el0 dc cvau, x0: vector 400 esr 6212dc16 spsr 60000000 elr +0 then 000003c5
+el0 dc civac, x0: vector 400 esr 6212dc1c spsr 60000000 elr +0 then 000003c5
+el0 ic ivau, x0: vector 400 esr 6212dc0a spsr 60000000 elr +0 then 000003c5
+el0 dc zva, x0: vector 400 esr 6212dc08 spsr 60000000 elr +0 then 000003c5
+el0 ctr_el0: vector 400 esr 6232c061 spsr 60000000 elr +0 then 000003c5
+el0 dczid_el0: nothing, x0 0x0
+el0 wfi: vector 400 esr 07e00000 spsr 60000000 elr +0 then 000003c5
+el0 wfe: esr 07e00001
+sctlr_el1 with 405c200 of 405c200
+el0 msr daifclr, #0: nothing, x0 0x0
+el0 mrs x0, daif: nothing, x0 0x0
+el0 msr daif, x0: nothing, x0 0x3c0
+el0 dc cvau, x0: nothing, x0 0x41000000
+el0 dc civac, x0: nothing, x0 0x41000000
+el0 ic ivau, x0: nothing, x0 0x41000000
+el0 dc zva, x0: vector 400 esr 92000061 spsr 60000000 elr +0 far 41000000 then 000003c5
+el0 ctr_el0: nothing, x0 0x0
+el0 dczid_el0: nothing, x0 0x0
+cntkctl_el1 0
+el0 cntvct_el0: vector 400 esr 6234f861 spsr 60000000 elr +0 then 000003c5
+el0 cntpct_el0: vector 400 esr 6232f861 spsr 60000000 elr +0 then 000003c5
+el0 cntv_ctl_el0: vector 400 esr 6232f867 spsr 60000000 elr +0 then 000003c5
+el0 cntv_cval_el0: vector 400 esr 6234f867 spsr 60000000 elr +0 then 000003c5
+cntkctl_el1 303
+el0 cntvct_el0: nothing, x0 0x0
+el0 cntpct_el0: nothing, x0 0x0
+el0 cntv_ctl_el0: nothing, x0 0x0
+el0 cntv_cval_el0: nothing, x0 0x0
+span 1
+el0 with 00000000: vector 400 esr 56000002 spsr 00000000 elr +4 then 000003c5
+el0 with f0000000: vector 400 esr 56000002 spsr f0000000 elr +4 then 000003c5
+el0 with 000003c0: vector 400 esr 56000002 spsr 000003c0 elr +4 then 000003c5
+el0 with 00000080: vector 400 esr 56000002 spsr 00000080 elr +4 then 000003c5
+el0 with 00000140: vector 400 esr 56000002 spsr 00000140 elr +4 then 000003c5
+el0 with 01000000: vector 400 esr 56000002 spsr 01000000 elr +4 then 010003c5
+svc at el1: vector 200 esr 56000003 spsr 610003c5 elr +4 then 010003c5
+pan was 0, and is 0
+svc at el1: vector 200 esr 56000003 spsr 614003c5 elr +4 then 014003c5
+pan was 1, and is 1
+span 0
+el0 with 00000000: vector 400 esr 56000002 spsr 00000000 elr +4 then 004003c5
+el0 with f0000000: vector 400 esr 56000002 spsr f0000000 elr +4 then 004003c5
+el0 with 000003c0: vector 400 esr 56000002 spsr 000003c0 elr +4 then 004003c5
+el0 with 00000080: vector 400 esr 56000002 spsr 00000080 elr +4 then 004003c5
+el0 with 00000140: vector 400 esr 56000002 spsr 00000140 elr +4 then 004003c5
+el0 with 01000000: vector 400 esr 56000002 spsr 01000000 elr +4 then 014003c5
+svc at el1: vector 200 esr 56000003 spsr 610003c5 elr +4 then 014003c5
+pan was 0, and is 0
+svc at el1: vector 200 esr 56000003 spsr 614003c5 elr +4 then 014003c5
+pan was 1, and is 1
+el1 on its own stack: nothing, x0 0x0
+return to el1 on its own stack, 000003c5: 000003c0 and spsel 1
+el1 with sp_el0: nothing, x0 0x0
+return to el1 with sp_el0, 000003c4: 000003c0 and spsel 0
+el1 with flags, pan and dit: nothing, x0 0x0
+return to el1 with flags, pan and dit, f14003c5: f14003c0 and spsel 1
+el2: vector 200 esr 3a000000 spsr 001003c5 elr +0 then 000003c5
+return to el2, 000003c9: 000003c0 and spsel 1
+el3: vector 200 esr 3a000000 spsr 001003c5 elr +0 then 000003c5
+return to el3, 000003cd: 000003c0 and spsel 1
+an el that is none: vector 200 esr 3a000000 spsr 001003c5 elr +0 then 000003c5
+return to an el that is none, 000003c1: 000003c0 and spsel 1
+aarch32: vector 200 esr 3a000000 spsr 001001c5 elr +0 then 000003c5
+return to aarch32, 000001d0: 000001c0 and spsel 1
+illegal state from the start: vector 200 esr 3a000000 spsr 001003c5 elr +0 then 000003c5
+return to illegal state from the start, 001003c5: 000003c0 and spsel 1
+reserved bits: nothing, x0 0x0
+return to reserved bits, 000d03c5: 000003c0 and spsel 1
+outer: esr 56000009 spsr 800003c5
+brk #2: vector 200 esr f2000002 spsr 600003c5 elr +0 then 000003c5
+after: esr f2000002
+back

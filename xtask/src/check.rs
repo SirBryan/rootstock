@@ -79,7 +79,12 @@ const STEPS: &[Step] = &[
     // The crates that go into the monitor, for the bare CPU it runs on.
     Step {
         name: "bare",
-        args: &["clippy", "--locked", "--target=x86_64-unknown-none"],
+        args: &[
+            "clippy",
+            "--lib",
+            "--locked",
+            "--target=x86_64-unknown-none",
+        ],
         packages: Packages::NoStd,
         rest: DENY_WARNINGS,
         target_dir: "target/check-bare",
@@ -112,6 +117,20 @@ const STEPS: &[Step] = &[
         packages: Packages::Named,
         rest: DENY_WARNINGS,
         target_dir: "target/check-bare",
+        env: &[],
+    },
+    // The ARM programs, for the bare ARM CPU.
+    Step {
+        name: "guests",
+        args: &[
+            "clippy",
+            "--locked",
+            "--target=aarch64-unknown-none-softfloat",
+            "--package=bare",
+        ],
+        packages: Packages::Named,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-guests",
         env: &[],
     },
     Step {

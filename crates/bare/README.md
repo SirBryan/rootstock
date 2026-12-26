@@ -1,0 +1,38 @@
+# bare
+
+Small ARM programs that run without an operating system, each about one subject, and what a real ARM chip made of
+them. They say whether a machine treats exceptions, system registers, page tables and the rest as ARM does.
+
+| Program | Subject |
+|---|---|
+| `exceptions` | Entry and return of every kind of exception, with ESR, FAR, ELR and SPSR, at EL1 and EL0 |
+| `registers` | Which bits of each system register keep what is written |
+| `psci` | vCPUs switched on and off |
+
+All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it
+there with a program's number in `x0`. The program writes lines to the serial port and switches the machine off. The
+[library](src/lib.rs) says the rest: where memory and devices are, the list of programs, each one's recorded answer, and
+`differences`, which compares.
+
+## Recordings
+
+`answers/NAME.txt` is what an M3 wrote under Apple's hypervisor. On an ARM Mac:
+
+```sh
+cargo xtask referee                     # run all and compare
+cargo xtask referee psci                # one
+cargo xtask referee --record psci       # record it anew
+```
+
+The machine around the CPU is [`run-hv`](../run-hv)'s, so PSCI's answers are by Arm's specification and not the chip's.
+Lines that begin with `#` are remarks and never compared. What else the architecture leaves open is said at the top of
+each program, and left out of what it writes.
+
+## Where things are
+
+- `src/programs/`: the programs. `src/programs.rs`: which name is which.
+- `src/cpu.rs`: exceptions as values, `tried!` and `tried_el0!` among them. `src/start.rs`: the first instructions and the
+  exception vectors.
+
+A new program is a file in `src/programs/`, a line in `src/programs.rs` and one in `PROGRAMS`, and an empty
+`answers/NAME.txt` until it is recorded.

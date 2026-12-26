@@ -1,0 +1,115 @@
+//! Small ARM programs that run without an operating system, each about one subject, and what a real
+//! chip made of them.
+//!
+//! The programs are one flat file, `src/main.rs` built for `aarch64-unknown-none-softfloat`. It is
+//! loaded at [`LOAD`] and entered there, at EL1 with the MMU off and interrupts masked, with the
+//! program's number in `x0`: its place in [`PROGRAMS`]. The program writes what it saw to the serial
+//! port and switches the machine off by PSCI.
+//!
+//! What it writes is to be the same on every correct machine. Where the architecture leaves a
+//! choice, the program hides it or says so in a line with a `#` in front, and [`differences`] skips
+//! those. `Program::answer` is what an M3 gave under Apple's hypervisor (`cargo xtask referee`).
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+use core::fmt;
+
+/// The machine: the memory, at least [`RAM_LEN`] bytes, the serial port, a PL011, and the interrupt
+/// controller with 0x20000 bytes for each vCPU's redistributor. QEMU's `virt` has them here too.
+pub const RAM: u64 = 0x4000_0000;
+pub const RAM_LEN: u64 = 256 << 20;
+pub const SERIAL: u64 = 0x0900_0000;
+pub const GICD: u64 = 0x0800_0000;
+pub const GICR: u64 = 0x080a_0000;
+/// Where the file goes and its first instruction is. The memory before it and behind it is the
+/// programs' own.
+pub const LOAD: u64 = 0x4020_0000;
+/// The serial port's interrupt, an SPI from 0.
+pub const SERIAL_SPI: u32 = 1;
+
+pub struct Program {
+    pub name: &'static str,
+    /// How many vCPUs it needs.
+    pub cpus: u32,
+    /// What the chip answered, or nothing yet.
+    pub answer: &'static str,
+}
+
+macro_rules! programs {
+    ($($name:literal $cpus:literal)*) => {
+        &[$(Program {
+            name: $name,
+            cpus: $cpus,
+            answer: include_str!(concat!("../answers/", $name, ".txt")),
+        }),*]
+    };
+}
+
+/// All programs. `x0` at the start is a place in this list.
+pub const PROGRAMS: &[Program] = programs! {
+    "exceptions" 1
+    "registers" 1
+    "psci" 4
+};
+
+/// The first line in which two answers differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Difference<'a> {
+    /// The two lines before it, the first of them empty where there is only one.
+    pub before: [&'a str; 2],
+    /// `None`: the answer has ended.
+    pub expected: Option<&'a str>,
+    pub given: Option<&'a str>,
+}
+
+impl fmt::Display for Difference<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for line in self.before.iter().filter(|line| !line.is_empty()) {
+            writeln!(f, "         {line}")?;
+        }
+        writeln!(f, "expected {}", self.expected.unwrap_or("(the end)"))?;
+        write!(f, "got      {}", self.given.unwrap_or("(the end)"))
+    }
+}
+
+/// Where `given` is first not what `expected` is. Lines that begin with `#` do not count.
+#[must_use]
+pub fn differences<'a>(expected: &'a str, given: &'a str) -> Option<Difference<'a>> {
+    let lines = |text| str::lines(text).filter(|line| !line.starts_with('#'));
+    let (mut wanted, mut got) = (lines(expected), lines(given));
+    let mut before = [""; 2];
+    loop {
+        let (expected, given) = (wanted.next(), got.next());
+        if expected != given {
+            return Some(Difference {
+                before,
+                expected,
+                given,
+            });
+        }
+        before = [before[1], expected?];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::string::ToString;
+
+    #[test]
+    fn equal_answers_differ_in_nothing_but_their_remarks() {
+        assert_eq!(differences("a\n# one\nb\n", "# two\na\nb\n"), None);
+    }
+
+    #[test]
+    fn the_first_other_line_is_shown_with_those_before_it() {
+        let text = |a, b| differences(a, b).map(|d| d.to_string());
+        let shown = "         b\n         c\nexpected d\ngot      e";
+        assert_eq!(text("a\nb\nc\nd\n", "a\nb\nc\ne\n").as_deref(), Some(shown));
+        let shown = "         a\nexpected b\ngot      (the end)";
+        assert_eq!(text("a\nb\n", "a\n").as_deref(), Some(shown));
+        assert!(differences("a\n", "a\nb\n").is_some());
+    }
+}

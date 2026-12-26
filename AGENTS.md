@@ -41,6 +41,9 @@ While working, `cargo nextest run -p <crate>` is quicker.
 A change that reaches the monitor also passes `cargo xtask vm`, on a Linux host with `/dev/kvm`: it
 builds the monitor and runs its tests in virtual machines. The check can't, as few hosts allow it.
 
+The ARM programs in `crates/bare` say what a machine must do, each with a recording of what an Apple chip
+did. After changing one, run `cargo xtask referee --record NAME` on an ARM Mac and commit both.
+
 ## Where things are
 
 | what | where |

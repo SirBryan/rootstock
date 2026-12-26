@@ -2,6 +2,7 @@
 
 mod check;
 mod manifests;
+mod referee;
 mod vm;
 
 use std::path::Path;
@@ -12,6 +13,7 @@ usage: cargo xtask <command>
 
 commands:
   check    format, lints, docs and every test, side by side: what a commit must pass
+  referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
   vm       build the monitor and run its tests on KVM, on a Linux host with /dev/kvm
 ";
 
@@ -24,6 +26,7 @@ fn main() -> ExitCode {
     };
     match args.as_slice() {
         ["check"] => check::run(root),
+        ["referee", args @ ..] => referee::run(root, args),
         ["vm", tests @ ..] => vm::run(root, tests),
         ["help" | "-h" | "--help"] => {
             print!("{USAGE}");

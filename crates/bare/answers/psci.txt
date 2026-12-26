@@ -1,0 +1,23 @@
+version: 1.x
+# version: 10001
+features of 84000002: 0
+features of c4000003: 0
+features of c4000004: 0
+features of 84000008: 0
+features of 84000009: 0
+features of 840000ff: -1
+no such function: -1
+affinity info of 0 1 2 3 9: 0 1 1 1 -2
+cpu on, 0: -4
+cpu on, 9: -2
+cpu on, 1: 0
+vCPU 1: starts with mmu and caches 0, state 3c5
+cpu on, 1 again: -4
+affinity info of 1: 0
+cpu on, 1: 0
+cpu on, 2: 0
+cpu on, 3: 0
+vCPU 1: starts with mmu and caches 0, state 3c5
+vCPU 2: starts with mmu and caches 0, state 3c5
+vCPU 3: starts with mmu and caches 0, state 3c5
+affinity info of 0 1 2 3: 0 1 1 1

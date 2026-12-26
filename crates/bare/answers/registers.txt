@@ -1,0 +1,65 @@
+tpidr_el0 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+tpidrro_el0 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+tpidr_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+sp_el0 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+elr_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+far_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+contextidr_el1 of ffffffffffffffff: 0 ffffffff 89abcdef 76543210
+mair_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+vbar_el1 of ffffffffffff: 0 fffffffff800 456789abc800 ba9876543000
+esr_el1 of ffffffff: 0 ffffffff 89abcdef 76543210
+spsr_el1 of f1f003df: 0 f1f003df 81a001cf 70500210
+cntkctl_el1 of 3ff: 0 3ff 1ef 210
+cpacr_el1 of 300000: 0 300000 200000 100000
+par_el1 of 1: 0 1 1 0
+nzcv of ffffffffffffffff: 0 f0000000 80000000 70000000
+daif of ffffffffffffffff: 0 3c0 1c0 200
+pan of ffffffffffffffff: 0 400000 0 400000
+dit of ffffffffffffffff: 0 1000000 1000000 0
+fpcr of 7c00000: 0 7c00000 1800000 6400000
+fpsr of 800009f: 0 800009f 800008f 10
+daifset #15: 3c0
+currentel: 4
+spsel: 1
+ttbr0_el1 of fffffffffffffff0: 0 fffffffffffff0 23456789abcde0 dcba9876543210
+ttbr1_el1 of fffffffffffffff0: 0 fffffffffffff0 23456789abcde0 dcba9876543210
+tcr_el1 of 67ffffffbf: 0 67ffffffbf 6789abcdaf 76543210
+cntv_cval_el0 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+cntv_ctl_el0 of 3: 0 3 3 0
+cntp_cval_el0 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+cntp_ctl_el0 of 3: 0 3 3 0
+cntfrq_el0: 24000000
+mdscr_el1 of b001: 0 b001 8001 3000
+dbgbvr0_el1 of ffffffffffff: 0 fffffffffffc 456789abcdec ba9876543210
+dbgbcr0_el1 of 7: 0 7 7 0
+dbgwvr0_el1 of ffffffffffff: 0 fffffffffffc 456789abcdec ba9876543210
+dbgwcr0_el1 of 1fff: 0 1fff def 1210
+apiakeylo_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apiakeyhi_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apibkeylo_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apibkeyhi_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apdakeylo_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apdakeyhi_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apdbkeylo_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apdbkeyhi_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apgakeylo_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+apgakeyhi_el1 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
+# midr_el1 00000000610f0000
+# mpidr_el1 0000000080000000
+# revidr_el1 0000000000000000
+# ctr_el0 000000009444c004
+# dczid_el0 0000000000000004
+# clidr_el1 0000000081000023
+# sctlr_el1 0000000030d00998
+# id_aa64pfr0_el1 1101000011110011
+# id_aa64pfr1_el1 0000000100000001
+# id_aa64dfr0_el1 0000000010305006
+# id_aa64dfr1_el1 0000000000000000
+# id_aa64isar0_el1 0221100110212120
+# id_aa64isar1_el1 0010111110211402
+# id_aa64isar2_el1 0000000000000010
+# id_aa64mmfr0_el1 000010000f100002
+# id_aa64mmfr1_el1 0000100011312000
+# id_aa64mmfr2_el1 1001001102001011
+el0 and el1: 1
+bytes of dc zva: 64
