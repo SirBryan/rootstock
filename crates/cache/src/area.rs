@@ -169,123 +169,102 @@ impl Entries {
         // SAFETY: inside the area, by the check above.
         let from = unsafe { self.from.add(at as usize) };
         // SAFETY: it is aligned, as the area and `at` are, and the area lives by the caller's word.
-        Some(unsafe { read_16(from.cast()) })
+        Some(unsafe { load_16(from.cast()) })
     }
 }
 
-/// Reads with `lock cmpxchg16b`, for the reason that [`store_16`] writes with it. Where it finds zeros, it
-/// writes them again.
+/// Reads an entry at once, as translated code does: other CPUs may write it meanwhile.
 ///
-/// # Safety
+/// CPUs with AVX, which is the least that we ask for, load and store 16 aligned bytes of cacheable memory at once.
+/// Intel says so in its manual's volume 3A, "Guaranteed Atomic Operations" in the chapter "Multiple-Processor
+/// Management", of `movdqa` among others, and AMD in its manual's volume 2, 7.3.2 "Access Atomicity", of any such
+/// load or store. A `lock cmpxchg16b` would do too, but it takes the line from the other CPUs, also to read.
 ///
-/// As for [`store_16`].
-#[cfg(target_arch = "x86_64")]
-unsafe fn read_16(from: NonNull<Entry>) -> Entry {
-    let (pc, host);
-    // SAFETY: the caller's word. `rbx`, which the compiler keeps for itself, gets its value back.
-    unsafe {
-        core::arch::asm!(
-            "xchg rsi, rbx",
-            "lock cmpxchg16b [rdi]",
-            "mov rbx, rsi",
-            in("rdi") from.as_ptr(),
-            inout("rsi") 0u64 => _,
-            in("rcx") 0u64,
-            inout("rax") 0u64 => pc,
-            inout("rdx") 0u64 => host,
-            options(nostack),
-        );
-    }
-    Entry { pc, host }
-}
-
-/// For the tests on an ARM host: one `ldp`, atomic with LSE2.
+/// The monitor is built without vector registers, so the compiler can't be asked for one: this one keeps what it had.
 ///
 /// # Safety
 ///
 /// `from` is aligned and good for reads.
-#[cfg(target_arch = "aarch64")]
-unsafe fn read_16(from: NonNull<Entry>) -> Entry {
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
+    let mut kept = 0_u128;
     let (pc, host);
-    // SAFETY: the caller's word. The barrier orders the entry before the code's bytes.
+    // SAFETY: the caller's word, and a place here. The register is as it was. x86 orders the entry before the
+    // code's bytes.
     unsafe {
         core::arch::asm!(
-            "ldp {pc}, {host}, [{from}]", "dmb ishld",
-            pc = out(reg) pc, host = out(reg) host, from = in(reg) from.as_ptr(),
+            "movups [{kept}], xmm0",
+            "movdqa xmm0, [{from}]",
+            "movq {pc}, xmm0",
+            "pextrq {host}, xmm0, 1",
+            "movups xmm0, [{kept}]",
+            kept = in(reg) &raw mut kept, from = in(reg) from.as_ptr(),
+            pc = out(reg) pc, host = out(reg) host,
             options(nostack, preserves_flags),
         );
     }
     Entry { pc, host }
 }
 
-/// `lock cmpxchg16b`, as the monitor is built without SSE: the guest's V registers are live in xmm.
-/// It is written out because `core::arch`'s function calls a library in builds without optimization.
-///
-/// # Safety
-///
-/// `to` is aligned and good for reads and writes, and the CPU has `cmpxchg16b`, as every one with AVX
-/// does.
-#[cfg(target_arch = "x86_64")]
-unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
-    // SAFETY: the caller's word. `rbx`, which the compiler keeps for itself, gets its value back.
-    unsafe {
-        core::arch::asm!(
-            "xchg rsi, rbx",
-            // One that finds other bytes than rdx:rax loads them there, so the next one fits.
-            "2: lock cmpxchg16b [rdi]",
-            "jne 2b",
-            "mov rbx, rsi",
-            in("rdi") to.as_ptr(),
-            inout("rsi") entry.pc => _,
-            in("rcx") entry.host,
-            inout("rax") 0u64 => _,
-            inout("rdx") 0u64 => _,
-            options(nostack),
-        );
-    }
-}
-
-/// For the tests on an ARM host: one `stp`, atomic with LSE2, which every Mac has.
+/// Writes an entry at once, as [`load_16`] reads it.
 ///
 /// # Safety
 ///
 /// `to` is aligned and good for writes.
+#[cfg(target_arch = "x86_64")]
+unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
+    let mut kept = 0_u128;
+    // SAFETY: the caller's word, and a place here. The register is as it was. x86 orders the code's bytes before
+    // the entry.
+    unsafe {
+        core::arch::asm!(
+            "movups [{kept}], xmm0",
+            "movq xmm0, {pc}",
+            "pinsrq xmm0, {host}, 1",
+            "movdqa [{to}], xmm0",
+            "movups xmm0, [{kept}]",
+            kept = in(reg) &raw mut kept, to = in(reg) to.as_ptr(),
+            pc = in(reg) entry.pc, host = in(reg) entry.host,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// For the tests on an ARM host, of any kind: `ldp` is one access only with LSE2, and a pair read by `ldaxp` is
+/// one if it can be written back.
+///
+/// # Safety
+///
+/// `from` is aligned and good for reads and writes.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
+    let (pc, host);
+    // SAFETY: the caller's word. `ldaxp` orders the entry before the code's bytes.
+    unsafe {
+        core::arch::asm!(
+            "2: ldaxp {pc}, {host}, [{from}]", "stxp {failed:w}, {pc}, {host}, [{from}]", "cbnz {failed:w}, 2b",
+            pc = out(reg) pc, host = out(reg) host, failed = out(reg) _, from = in(reg) from.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    Entry { pc, host }
+}
+
+/// The same.
+///
+/// # Safety
+///
+/// `to` is aligned and good for reads and writes.
 #[cfg(target_arch = "aarch64")]
 unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
     // SAFETY: the caller's word. The barrier orders the code's bytes before the entry.
     unsafe {
         core::arch::asm!(
-            "dmb ish", "stp {pc}, {host}, [{to}]", "dmb ish",
+            "dmb ish", "2: ldxp {old}, xzr, [{to}]", "stxp {failed:w}, {pc}, {host}, [{to}]", "cbnz {failed:w}, 2b",
+            "dmb ish", old = out(reg) _, failed = out(reg) _,
             pc = in(reg) entry.pc, host = in(reg) entry.host, to = in(reg) to.as_ptr(),
             options(nostack, preserves_flags),
         );
-    }
-}
-
-/// Reads an entry as translated code does.
-///
-/// # Safety
-///
-/// `from` is aligned and good for reads.
-#[cfg(test)]
-pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let mut entry = Entry::empty(0);
-        // SAFETY: the caller's word, and `entry` is aligned.
-        unsafe {
-            core::arch::asm!(
-                "movdqa {x}, [{from}]", "movdqa [{to}], {x}",
-                x = out(xmm_reg) _, from = in(reg) from.as_ptr(), to = in(reg) &raw mut entry,
-                options(nostack, preserves_flags),
-            );
-        }
-        entry
-    }
-    // SAFETY: the caller's word.
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        read_16(from)
     }
 }
 

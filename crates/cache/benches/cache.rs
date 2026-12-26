@@ -471,6 +471,17 @@ fn find_and_link(b: &Bench, found: &[Found]) {
             assert!(b.cache.enter(table, found[unit]));
         },
     );
+    // As vCPUs do that come to the same function of the kernel.
+    assert!(b.cache.enter(tables[0][1], found[0]));
+    b.time(
+        "look_up, one address for all",
+        (THREADS, 40, 1000),
+        || {},
+        |_, _| {
+            let found = b.cache.look_up(tables[0][1], found[0].pc);
+            assert!(core::hint::black_box(found).is_some());
+        },
+    );
     b.time(
         "table, a known space",
         (THREADS, 40, 1000),
