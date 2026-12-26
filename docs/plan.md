@@ -15,7 +15,7 @@ native speed as it goes. It is proved with a small Linux and arm64e programs und
 |---|---|---|
 | Where the translator runs | In a monitor on the bare CPU of a KVM VM, with the CPU's own page tables | Research; the prototype measures it |
 | Registers | 11 ARM registers fixed in x86 ones, the state behind `rbp`, the return stack in `rsp` | The prototype's design; its figures pick the 11 |
-| Pointer signatures | Signing gives the plain pointer | macOS 26 starts to its desktop so, under QEMU |
+| Pointer signatures | Signing gives the plain pointer and checking never fails, on every host. System Integrity Protection stays on in a macOS guest: it does not depend on signatures | The owner's choice: speed over this protection. macOS 26 starts to its desktop so, under QEMU |
 | Tags on address spaces | Not needed; used where the CPU has them | Ryzen PCs have none; macOS marks its kernel and shared libraries global itself |
 | Address width | 47 bits for programs and 47 for the kernel, as x86-64 has | Read from XNU's virtual machine configuration |
 | SVE, SME, the performance monitor | Not offered to the guest | macOS runs without; it uses NEON then |
