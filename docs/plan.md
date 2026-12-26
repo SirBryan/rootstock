@@ -99,6 +99,32 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 | **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | |
 | **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 56 % in the middle for ten real programs on Linux, each started with nothing translated. The careful compiler is not begun |
 
+### Where the instructions go, for M7
+
+Every x86 instruction that ten real programs execute, by what it is there for, counted by the programs themselves on 2026-12-26 at ad58349c, as
+`cargo xtask programs speed DIRECTORY --cost NAME` counts them, and sorted by cause from the units' listings. The programs are those of `scripts/programs`, each built by the same compiler for both CPUs.
+
+| | awk | gzip | lua | python | sha256 | sha256, CPU's own | sha3 | sort | sqlite | tcc |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| The ARM instructions themselves | 54 % | 58 % | 48 % | 51 % | 72 % | 50 % | 75 % | 45 % | 52 % | 56 % |
+| Registers loaded from the vCPU | 10 % | 15 % | 12 % | 12 % | 7.8 % | 0.2 % | 4.9 % | 14 % | 14 % | 10 % |
+| Registers stored to it | 9.3 % | 8.8 % | 10 % | 9.5 % | 4.1 % | 0.1 % | 3.8 % | 13 % | 9.1 % | 9.2 % |
+| Moves, as x86 overwrites an operand | 1.9 % | 0.5 % | 2.1 % | 1.8 % | 0.0 % | 0.0 % | 9.1 % | 1.0 % | 0.8 % | 1.7 % |
+| Flags | 7.5 % | 2.2 % | 5.8 % | 6.8 % | 0.3 % | 0.1 % | 0.0 % | 11 % | 9.1 % | 8.8 % |
+| Addresses that need an instruction | 1.9 % | 3.9 % | 2.0 % | 2.1 % | 0.6 % | 6.7 % | 3.5 % | 2.3 % | 1.6 % | 2.3 % |
+| Constants | 0.5 % | 0.0 % | 0.4 % | 0.4 % | 0.0 % | 0.0 % | 0.1 % | 0.3 % | 0.1 % | 0.2 % |
+| Calls and returns | 7.7 % | 2.1 % | 6.4 % | 6.2 % | 0.5 % | 0.1 % | 0.0 % | 7.5 % | 5.0 % | 5.1 % |
+| Other branches to a register | 0.8 % | 0.0 % | 5.6 % | 5.7 % | 0.0 % | 0.0 % | 0.0 % | 1.5 % | 2.3 % | 1.3 % |
+| Jumps between units and in them | 2.4 % | 1.1 % | 1.6 % | 1.7 % | 0.1 % | 0.1 % | 1.9 % | 2.2 % | 1.9 % | 2.5 % |
+| The rest | 3.7 % | 7.9 % | 5.2 % | 2.4 % | 15 % | 43 % | 1.8 % | 2.3 % | 3.9 % | 3.1 % |
+| x86 for each ARM instruction | 2.08 | 1.76 | 2.15 | 2.10 | 1.37 | 2.08 | 1.35 | 2.36 | 2.03 | 2.00 |
+| ARM for each one of the x86-64 build | 0.95 | 1.01 | 0.93 | 0.98 | 0.75 | 0.69 | 1.11 | 1.12 | 1.05 | 1.05 |
+| **x86 for each one of the x86-64 build** | 1.97 | 1.77 | 2.01 | 2.06 | 1.03 | 1.43 | 1.49 | 2.66 | 2.12 | 2.09 |
+
+The floor is native speed: ARM code has about as many instructions as x86-64 code for the same program, 0.93 to 1.12 for each one but in the hashes, which have the use of more registers and of better
+instructions. An ARM instruction's own work takes 1.0 to 1.1 of x86. What is above that is ours: registers that have no place in the CPU, 19 to 27 % of all in ordinary programs, then flags, and calls and returns.
+Behind them are single instructions: shifted operands and bit fields in `gzip` and `sha256`, and SHA256H, which makes 26 % of what the program with the CPU's own SHA-256 executes.
+
 ### What macOS's kernel asks of the CPU, for M4
 
 From Apple's published kernel source and a count of the registers in macOS 27's kernel for virtual machines (`kernel.release.vmapple`), beside what Linux already uses. **Not in that kernel at all**, though
