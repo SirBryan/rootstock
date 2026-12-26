@@ -55,7 +55,7 @@ const SRAW: ByImmediate = ByImmediate(VPSRAW_4, 4);
 pub(crate) const SRAD: ByImmediate = ByImmediate(VPSRAD_4, 4);
 const SRAQ: ByImmediate = ByImmediate(VPSRAQ_4, 4);
 /// Of all 16 bytes, by bytes.
-const SRLDQ: ByImmediate = ByImmediate(VPSRLDQ_3, 3);
+pub(crate) const SRLDQ: ByImmediate = ByImmediate(VPSRLDQ_3, 3);
 const SLLDQ: ByImmediate = ByImmediate(VPSLLDQ_7, 7);
 
 impl ByImmediate {

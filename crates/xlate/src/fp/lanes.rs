@@ -1,0 +1,1250 @@
+//! Floating point on vectors, and the scalar forms of the vector group.
+//!
+//! What the module above says of one number holds of each lane: x86 traps if any lane needs it, and the
+//! runtime then does them all. A vector of 64 bits is 128 with zeros above, so that nothing there traps
+//! or tells of anything; where zeros would, the lower half is there twice.
+
+use a64::{Inst, Lanes, Round, Size, V, V2Op, V3Op, VAcrossOp, VNarrowOp, VPairOp};
+use unit::Ctx;
+
+use super::{AS_MXCSR, DOWN, QUIET, TO_EVEN, TO_ZERO, UP, power, width};
+use crate::asm::{Alu, Cc, Mem, RAX, RCX, Rm, Vm, Vop, Width, Xmm};
+use crate::emit::{Done, Emitter, Uncovered};
+use crate::vector::{SRLD, SRLDQ, SRLQ, sign, splat};
+use crate::vop::*;
+
+/// The predicates of `VCMPPS`. Of these only the first and the last two let a quiet NaN pass.
+const EQUAL: u8 = 0;
+const LESS: u8 = 1;
+const LESS_OR_EQUAL: u8 = 2;
+const GREATER_OR_EQUAL: u8 = 13;
+const GREATER: u8 = 14;
+const UNORDERED: u8 = 3;
+const EQUAL_OR_UNORDERED: u8 = 8;
+
+/// An operation on S and on D: of one lane, and of all.
+#[derive(Clone, Copy)]
+struct Float {
+    one: [Vop; 2],
+    all: [Vop; 2],
+}
+
+macro_rules! float {
+    ($($name:ident = $ss:ident $sd:ident $ps:ident $pd:ident,)*) => {
+        $(const $name: Float = Float { one: [$ss, $sd], all: [$ps, $pd] };)*
+    };
+}
+
+float! {
+    ADD = VADDSS VADDSD VADDPS VADDPD,
+    SUB = VSUBSS VSUBSD VSUBPS VSUBPD,
+    MUL = VMULSS VMULSD VMULPS VMULPD,
+    DIV = VDIVSS VDIVSD VDIVPS VDIVPD,
+    MAX = VMAXSS VMAXSD VMAXPS VMAXPD,
+    MIN = VMINSS VMINSD VMINPS VMINPD,
+    SQRT = VSQRTSS VSQRTSD VSQRTPS VSQRTPD,
+    CMP = VCMPSS VCMPSD VCMPPS VCMPPD,
+    ROUND = VROUNDSS VROUNDSD VROUNDPS VROUNDPD,
+    MADD = VFMADD231SS VFMADD231SD VFMADD231PS VFMADD231PD,
+    NMADD = VFNMADD231SS VFNMADD231SD VFNMADD231PS VFNMADD231PD,
+}
+
+/// Which lanes an instruction works on.
+#[derive(Clone, Copy)]
+struct Shape {
+    lanes: Lanes,
+    esz: Size,
+}
+
+impl Shape {
+    fn of(self, float: Float) -> Vop {
+        let ops = if self.lanes == Lanes::One {
+            float.one
+        } else {
+            float.all
+        };
+        ops[usize::from(self.esz == Size::D)]
+    }
+
+    fn packed(self, single: Vop, double: Vop) -> Vop {
+        if self.esz == Size::D { double } else { single }
+    }
+}
+
+const fn full(q: bool) -> Lanes {
+    if q { Lanes::Full } else { Lanes::Low }
+}
+
+/// Which numbers a comparison finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Equal,
+    GreaterOrEqual,
+    Greater,
+    LessOrEqual,
+    Less,
+}
+
+impl Emitter<'_> {
+    /// The instructions of this module.
+    pub(crate) fn vector_float(&mut self, inst: &Inst) -> Done {
+        match *inst {
+            Inst::V3 {
+                op,
+                esz: esz @ (Size::S | Size::D),
+                lanes,
+                vd,
+                vn,
+                vm,
+            } => {
+                let shape = Shape { lanes, esz };
+                match op {
+                    V3Op::Fadd => self.each(ADD, shape, vd, vn, vm),
+                    V3Op::Fsub => self.each(SUB, shape, vd, vn, vm),
+                    // Zero times infinity is invalid for x86, and then the runtime makes it 2.
+                    V3Op::Fmul | V3Op::Fmulx => self.each(MUL, shape, vd, vn, vm),
+                    V3Op::Fdiv => self.each(DIV, shape, vd, vn, vm),
+                    V3Op::Fabd => self.difference(shape, vd, vn, vm),
+                    V3Op::Fmax | V3Op::Fmaxnm => self.extremes(true, shape, vd, vn, vm),
+                    V3Op::Fmin | V3Op::Fminnm => self.extremes(false, shape, vd, vn, vm),
+                    V3Op::Fmla | V3Op::Fmls => {
+                        let [_, u, _] = self.vector_scratch();
+                        let m = self.source(vm, shape, u);
+                        self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, m);
+                    }
+                    V3Op::Fcmeq => self.compare_floats(Order::Equal, false, shape, vd, vn, vm),
+                    V3Op::Fcmge => {
+                        self.compare_floats(Order::GreaterOrEqual, false, shape, vd, vn, vm);
+                    }
+                    V3Op::Fcmgt => self.compare_floats(Order::Greater, false, shape, vd, vn, vm),
+                    V3Op::Facge => {
+                        self.compare_floats(Order::GreaterOrEqual, true, shape, vd, vn, vm);
+                    }
+                    V3Op::Facgt => self.compare_floats(Order::Greater, true, shape, vd, vn, vm),
+                    V3Op::Frecps => self.reciprocal_step(shape, vd, vn, vm),
+                    V3Op::Frsqrts => self.root_step(shape, vd, vn, vm),
+                    V3Op::Faddp => self.pairs(op, shape, vd, vn, vm),
+                    V3Op::Fmaxp | V3Op::Fmaxnmp | V3Op::Fminp | V3Op::Fminnmp => {
+                        self.pairs(op, shape, vd, vn, vm);
+                    }
+                    _ => return self.rare_float(inst),
+                }
+            }
+            Inst::VElem {
+                op: op @ (V3Op::Fmul | V3Op::Fmulx | V3Op::Fmla | V3Op::Fmls),
+                esz: esz @ (Size::S | Size::D),
+                lanes,
+                vd,
+                vn,
+                vm,
+                idx,
+            } => {
+                let shape = Shape { lanes, esz };
+                let [t, u, _] = self.vector_scratch();
+                let m = self.element(shape, vm, idx, u);
+                if matches!(op, V3Op::Fmla | V3Op::Fmls) {
+                    self.accumulate_lanes(op == V3Op::Fmls, shape, vd, vn, m);
+                } else {
+                    let clean = self.is_clear(vn, shape);
+                    let n = self.source(vn, shape, t);
+                    self.calculate(MUL, shape, vd, n, m.into(), clean);
+                }
+            }
+            Inst::V2 {
+                op,
+                esz: esz @ (Size::S | Size::D),
+                lanes,
+                vd,
+                vn,
+            } => self.one_vector(op, Shape { lanes, esz }, vd, vn)?,
+            Inst::VAcross {
+                op,
+                esz: Size::S,
+                vd,
+                vn,
+                ..
+            } => {
+                let largest = match op {
+                    VAcrossOp::Fmaxv | VAcrossOp::Fmaxnmv => true,
+                    VAcrossOp::Fminv | VAcrossOp::Fminnmv => false,
+                    _ => return Err(Uncovered),
+                };
+                self.extreme_across(largest, vd, vn);
+            }
+            Inst::VPair {
+                op,
+                esz: esz @ (Size::S | Size::D),
+                vd,
+                vn,
+            } => self.pair_to_one(op, esz, vd, vn)?,
+            Inst::Fcadd {
+                rot,
+                esz: esz @ (Size::S | Size::D),
+                q,
+                vd,
+                vn,
+                vm,
+            } => self.add_turned(
+                rot,
+                Shape {
+                    lanes: full(q),
+                    esz,
+                },
+                vd,
+                vn,
+                vm,
+            ),
+            Inst::Fcmla {
+                rot,
+                esz: esz @ (Size::S | Size::D),
+                q,
+                vd,
+                vn,
+                vm,
+            } => {
+                let shape = Shape {
+                    lanes: full(q),
+                    esz,
+                };
+                let [_, u, _] = self.vector_scratch();
+                let m = self.source(vm, shape, u);
+                self.accumulate_complex(rot, shape, vd, vn, m);
+            }
+            Inst::FcmlaElem {
+                rot,
+                esz: Size::S,
+                q,
+                vd,
+                vn,
+                vm,
+                idx,
+            } => {
+                let shape = Shape {
+                    lanes: full(q),
+                    esz: Size::S,
+                };
+                let [_, u, _] = self.vector_scratch();
+                // A complex number is as wide as a double.
+                self.spread_lane(Size::D, u, vm, idx);
+                if !q {
+                    self.vector1(VMOVQ, u, u);
+                }
+                self.accumulate_complex(rot, shape, vd, vn, u);
+            }
+            Inst::Fcvtl { esz, q, vd, vn } => self.lengthen_floats(esz, q, vd, vn),
+            Inst::VNarrow {
+                op: VNarrowOp::Fcvtn,
+                esz,
+                lanes,
+                vd,
+                vn,
+            } => self.shorten_floats(esz, lanes == Lanes::Full, vd, vn),
+            Inst::VFixed {
+                to_int: false,
+                signed,
+                esz: esz @ (Size::S | Size::D),
+                lanes,
+                vd,
+                vn,
+                fbits,
+            } => self.lanes_from_integers(signed, Shape { lanes, esz }, fbits, vd, vn),
+            _ => return self.rare_float(inst),
+        }
+        Ok(())
+    }
+
+    /// What the runtime does each time.
+    fn rare_float(&mut self, inst: &Inst) -> Done {
+        let known = match *inst {
+            Inst::V3 { op, .. } | Inst::VElem { op, .. } => matches!(
+                op,
+                V3Op::Fmaxnm
+                    | V3Op::Fminnm
+                    | V3Op::Fmaxnmp
+                    | V3Op::Fminnmp
+                    | V3Op::Fmla
+                    | V3Op::Fmls
+                    | V3Op::Fadd
+                    | V3Op::Fsub
+                    | V3Op::Faddp
+                    | V3Op::Fabd
+                    | V3Op::Fmulx
+                    | V3Op::Fmul
+                    | V3Op::Fdiv
+                    | V3Op::Fcmeq
+                    | V3Op::Fcmge
+                    | V3Op::Fcmgt
+                    | V3Op::Facge
+                    | V3Op::Facgt
+                    | V3Op::Fmax
+                    | V3Op::Fmin
+                    | V3Op::Fmaxp
+                    | V3Op::Fminp
+                    | V3Op::Frecps
+                    | V3Op::Frsqrts
+                    | V3Op::Bfdot
+                    | V3Op::Bfmmla
+                    | V3Op::Bfmlalb
+                    | V3Op::Bfmlalt
+                    | V3Op::Fmlal
+                    | V3Op::Fmlal2
+                    | V3Op::Fmlsl
+                    | V3Op::Fmlsl2
+            ),
+            Inst::V2 { op, .. } => is_float(op),
+            Inst::VNarrow { op, .. } => {
+                matches!(op, VNarrowOp::Fcvtn | VNarrowOp::Fcvtxn | VNarrowOp::Bfcvtn)
+            }
+            Inst::VAcross { op, .. } => matches!(
+                op,
+                VAcrossOp::Fmaxv | VAcrossOp::Fminv | VAcrossOp::Fmaxnmv | VAcrossOp::Fminnmv
+            ),
+            Inst::VPair { op, .. } => op != VPairOp::Addp,
+            Inst::VFixed { .. }
+            | Inst::Fcvtl { .. }
+            | Inst::Fcadd { .. }
+            | Inst::Fcmla { .. }
+            | Inst::FcmlaElem { .. } => true,
+            _ => false,
+        };
+        if !known {
+            return Err(Uncovered);
+        }
+        self.operate();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ operands and results
+
+    /// Whether the register is known to be zero above the lanes, or comes that way from the vCPU.
+    fn is_clear(&self, register: V, shape: Shape) -> bool {
+        match shape.lanes {
+            Lanes::Full => true,
+            Lanes::Low => {
+                self.vector_home(register).is_none() || self.vector_is_low(register, Size::D)
+            }
+            Lanes::One => self.is_clean(register, shape.esz),
+        }
+    }
+
+    /// A host register with the lanes: the register's home, not to be written, or `scratch`. Above 64
+    /// bits it is zero; above a single lane it may be anything.
+    fn source(&mut self, register: V, shape: Shape, scratch: Xmm) -> Xmm {
+        match shape.lanes {
+            Lanes::Full => self.vector_read(register, scratch),
+            Lanes::One => self.vector_read_low(register, shape.esz, scratch),
+            Lanes::Low if self.is_clear(register, shape) => {
+                self.vector_read_low(register, Size::D, scratch)
+            }
+            Lanes::Low => {
+                let from = self.vector_operand(register);
+                self.vector1(VMOVQ, scratch, from);
+                scratch
+            }
+        }
+    }
+
+    /// The same as an operand, which may be memory.
+    fn second(&mut self, register: V, shape: Shape, scratch: Xmm) -> Vm {
+        match shape.lanes {
+            Lanes::Low => self.source(register, shape, scratch).into(),
+            _ => self.vector_operand(register),
+        }
+    }
+
+    /// One lane of a register, in all lanes.
+    fn element(&mut self, shape: Shape, register: V, lane: u8, scratch: Xmm) -> Xmm {
+        match shape.lanes {
+            Lanes::One if lane == 0 => self.vector_read_low(register, shape.esz, scratch),
+            _ => {
+                self.spread_lane(shape.esz, scratch, register, lane);
+                if shape.lanes == Lanes::Low {
+                    self.vector1(VMOVQ, scratch, scratch);
+                }
+                scratch
+            }
+        }
+    }
+
+    /// Where a result can go: to its register, if it is `direct`, or a scratch register.
+    fn place_for(&self, vd: V, direct: bool) -> Xmm {
+        let [t, ..] = self.vector_scratch();
+        if direct { self.vector_dest(vd, t) } else { t }
+    }
+
+    /// The register = `value`, which is in a scratch register or already there. `clear`: it is zero
+    /// above the lanes.
+    fn write_lanes(&mut self, vd: V, shape: Shape, value: Xmm, clear: bool) {
+        let size = match shape.lanes {
+            Lanes::Full => Size::Q,
+            Lanes::Low => Size::D,
+            Lanes::One => shape.esz,
+        };
+        if clear {
+            self.vector_write_low(vd, size, value);
+        } else {
+            self.vector_end(vd, size, value);
+        }
+    }
+
+    /// `to` = ones where the comparison holds, a scratch register, as `a` and `b` have to be where there
+    /// are 32: the instruction knows 16.
+    fn compare_into(&mut self, shape: Shape, predicate: u8, to: Xmm, a: Xmm, b: impl Into<Vm>) {
+        self.asm.vector_imm(shape.of(CMP), to, a, b, predicate);
+    }
+
+    /// Leaves it to the runtime if any lane of `mask` is set.
+    fn rare_if_any(&mut self, shape: Shape, mask: Xmm) {
+        let op = shape.packed(VMOVMSKPS, VMOVMSKPD);
+        self.asm.general_from(op, Width::B32, RAX, mask);
+        if shape.lanes == Lanes::One {
+            self.asm.test_imm(Width::B32, RAX, 1);
+        } else {
+            self.asm.test(Width::B32, RAX, RAX);
+        }
+        self.rare_if(Cc::Ne);
+    }
+
+    /// Whether results are looked at: FPCR is not in its default state.
+    fn is_checked(&self) -> bool {
+        self.ctx.has(Ctx::FP_FLUSH) || self.ctx.has(Ctx::FP_ONE_NAN)
+    }
+
+    /// The checks of the module above, on a scratch register. `tiny`: a result may be the smallest
+    /// normal number. Overwrites the last two scratch registers.
+    fn check_lanes(&mut self, shape: Shape, value: Xmm, tiny: bool) {
+        let [_, u, _] = self.vector_scratch();
+        let tiny = tiny && self.flushes();
+        if shape.lanes == Lanes::One {
+            return match tiny {
+                true => self.check_result(shape.esz, value),
+                false => self.check_nan(shape.esz, value),
+            };
+        }
+        if tiny {
+            let digits = splat(shape.esz, sign(shape.esz) - 1);
+            let least = power(shape.esz, least(shape.esz));
+            let digits = self.asm.constant(digits);
+            let least = self.asm.constant(splat(shape.esz, least));
+            self.asm.vector(VANDPS, u, value, digits);
+            self.compare_into(shape, EQUAL_OR_UNORDERED, u, u, least);
+        } else if self.one_nan() {
+            self.compare_into(shape, UNORDERED, u, value, value);
+        } else {
+            return;
+        }
+        self.rare_if_any(shape, u);
+    }
+
+    /// Traps if a lane of either is a NaN, also a quiet one, where what x86 makes of it is not ARM's.
+    /// Overwrites `scratch`.
+    fn trap_nans(&mut self, shape: Shape, scratch: Xmm, a: Xmm, b: Vm) {
+        let high = matches!(b, Vm::Reg(b) if b.0 >= 16);
+        if a.0 < 16 && !high {
+            return self.compare_into(shape, LESS, scratch, a, b);
+        }
+        let op = shape.of(CMP).into_mask(shape.esz == Size::D);
+        self.asm.vector_mask_imm(op, a, b, LESS);
+    }
+
+    /// Traps for a denormal operand where the instructions for the operation don't. Overwrites the second
+    /// scratch register.
+    fn look_at_lanes(&mut self, shape: Shape, value: Xmm) {
+        let [_, u, _] = self.vector_scratch();
+        if !self.flushes() {
+            return;
+        }
+        if value.0 < 16 {
+            return self.compare_into(shape, EQUAL, u, value, value);
+        }
+        let op = shape.of(CMP).into_mask(shape.esz == Size::D);
+        self.asm.vector_mask_imm(op, value, value, EQUAL);
+    }
+
+    // ------------------------------------------------------------------ arithmetic
+
+    /// `op` of each two lanes. `clear`: `n` is zero above them.
+    fn calculate(&mut self, op: Float, shape: Shape, vd: V, n: Xmm, m: Vm, clear: bool) {
+        let checked = self.is_checked();
+        // Zeros of 64 bits stay zeros, but for a difference that is rounded down: that is -0.
+        let clear = match shape.lanes {
+            Lanes::Full => true,
+            Lanes::Low => op.all[0] != VSUBPS && op.all[0] != VDIVPS,
+            Lanes::One => clear,
+        };
+        let to = self.place_for(vd, clear && !checked);
+        self.asm.vector(shape.of(op), to, n, m);
+        self.check_lanes(shape, to, op.all[0] == VMULPS);
+        self.write_lanes(vd, shape, to, clear);
+    }
+
+    fn each(&mut self, op: Float, shape: Shape, vd: V, vn: V, vm: V) {
+        let [t, u, _] = self.vector_scratch();
+        if op.all[0] == VDIVPS && shape.lanes == Lanes::Low {
+            // Zero by zero is invalid.
+            let (n, m) = (self.vector_operand(vn), self.vector_operand(vm));
+            self.vector1(VMOVDDUP, t, n);
+            self.vector1(VMOVDDUP, u, m);
+            return self.calculate(op, shape, vd, t, u.into(), false);
+        }
+        let clear = self.is_clear(vn, shape);
+        let n = self.source(vn, shape, t);
+        let m = self.second(vm, shape, u);
+        self.calculate(op, shape, vd, n, m, clear);
+    }
+
+    /// FABD.
+    fn difference(&mut self, shape: Shape, vd: V, vn: V, vm: V) {
+        let [t, u, _] = self.vector_scratch();
+        let n = self.source(vn, shape, t);
+        let m = self.second(vm, shape, u);
+        self.asm.vector(shape.of(SUB), t, n, m);
+        self.check_lanes(shape, t, false);
+        // Of one lane, what is beside it goes too.
+        let digits = match shape.lanes {
+            Lanes::One => u128::from(sign(shape.esz) - 1),
+            _ => splat(shape.esz, sign(shape.esz) - 1),
+        };
+        let digits = self.asm.constant(digits);
+        let to = self.vector_dest(vd, t);
+        self.asm.vector(VANDPS, to, t, digits);
+        self.write_lanes(vd, shape, to, true);
+    }
+
+    /// Both ways round, for two zeros. A NaN is an invalid operand.
+    fn extreme_of(&mut self, largest: bool, shape: Shape, to: Xmm, n: Xmm, m: Xmm) {
+        let [_, u, w] = self.vector_scratch();
+        let op = shape.of(if largest { MAX } else { MIN });
+        self.asm.vector(op, w, n, m);
+        self.asm.vector(op, u, m, n);
+        self.asm
+            .vector(if largest { VANDPS } else { VORPS }, to, w, u);
+    }
+
+    fn extremes(&mut self, largest: bool, shape: Shape, vd: V, vn: V, vm: V) {
+        let [t, u, _] = self.vector_scratch();
+        let clear = match shape.lanes {
+            Lanes::One => {
+                let (n, m) = (self.is_clear(vn, shape), self.is_clear(vm, shape));
+                if largest { n || m } else { n && m }
+            }
+            _ => true,
+        };
+        let n = self.source(vn, shape, t);
+        let m = self.source(vm, shape, u);
+        let to = self.place_for(vd, clear);
+        self.extreme_of(largest, shape, to, n, m);
+        self.write_lanes(vd, shape, to, clear);
+    }
+
+    /// `n` as an operand, once a NaN in it or in the lanes of `a` has trapped, as ARM takes the addend's
+    /// first and x86 last. Overwrites the last scratch register, and may give it.
+    fn first_factor(&mut self, shape: Shape, a: Xmm, vn: V) -> Vm {
+        let [_, _, w] = self.vector_scratch();
+        let direct = shape.lanes != Lanes::Low
+            || self.vector_home(vn).is_some() && self.vector_is_low(vn, Size::D);
+        // The checks see any NaN.
+        let trapped = !self.is_checked();
+        let n = self.vector_operand(vn);
+        if direct {
+            if trapped {
+                self.trap_nans(shape, w, a, n);
+            }
+            return n;
+        }
+        if trapped {
+            self.vector1(VMOVQ, w, n);
+            self.trap_nans(shape, w, a, w.into());
+        }
+        self.vector1(VMOVQ, w, n);
+        w.into()
+    }
+
+    /// FMLA and FMLS. `m` is not the first or the last scratch register.
+    fn accumulate_lanes(&mut self, minus: bool, shape: Shape, vd: V, vn: V, m: Xmm) {
+        let [t, ..] = self.vector_scratch();
+        let clear = self.is_clear(vd, shape);
+        let a = self.source(vd, shape, t);
+        self.asm.vector_copy(t, a);
+        let n = self.first_factor(shape, t, vn);
+        let op = if minus { NMADD } else { MADD };
+        self.asm.vector(shape.of(op), t, m, n);
+        self.check_lanes(shape, t, true);
+        let clear = clear && !(minus && shape.lanes == Lanes::Low);
+        self.write_lanes(vd, shape, t, clear);
+    }
+
+    /// The constant for each lane that counts, and zeros elsewhere.
+    fn lanes_of(&mut self, shape: Shape, value: u64) -> Vm {
+        let all = splat(shape.esz, value);
+        let bits = match shape.lanes {
+            Lanes::Full => 128,
+            Lanes::Low => 64,
+            Lanes::One => shape.esz.bits(),
+        };
+        self.asm.constant(all & u128::MAX >> (128 - bits))
+    }
+
+    /// FRECPS: 2 - n * m. Zero times infinity is invalid for x86, and then the runtime makes it 0. A NaN
+    /// in `n` changes its sign on ARM.
+    fn reciprocal_step(&mut self, shape: Shape, vd: V, vn: V, vm: V) {
+        let [t, u, w] = self.vector_scratch();
+        let n = self.source(vn, shape, w);
+        let m = self.source(vm, shape, u);
+        self.trap_nans(shape, t, n, m.into());
+        let two = self.lanes_of(shape, power(shape.esz, 1));
+        self.vector1(VMOVAPS, t, two);
+        self.asm.vector(shape.of(NMADD), t, n, m);
+        self.write_lanes(vd, shape, t, shape.lanes != Lanes::Low);
+    }
+
+    /// FRSQRTS: half of 3 - n * m, rounded once. So it is 1.5 - n/2 * m, but where the half is a denormal
+    /// number, which can be short of a bit.
+    fn root_step(&mut self, shape: Shape, vd: V, vn: V, vm: V) {
+        let [t, u, w] = self.vector_scratch();
+        let n = self.source(vn, shape, w);
+        let m = self.source(vm, shape, u);
+        self.trap_nans(shape, t, n, m.into());
+        if !self.flushes() {
+            // The sign bit minus a magnitude, as numbers with a sign: 0 wraps to the least one, and the
+            // smallest magnitudes are above all others.
+            let sign = sign(shape.esz);
+            let digits = self.asm.constant(splat(shape.esz, sign - 1));
+            let minus_one = self.asm.constant(u128::MAX);
+            let normal = sign - power(shape.esz, least(shape.esz) + 1);
+            let normal = self.asm.constant(splat(shape.esz, normal));
+            self.asm.vector(VPANDN, t, n, digits);
+            let subtract = shape.packed(VPSUBD, VPSUBQ);
+            self.asm.vector(subtract, t, t, minus_one);
+            let greater = shape.packed(VPCMPGTD, VPCMPGTQ);
+            self.asm.vector(greater, t, t, normal);
+            self.rare_if_any(shape, t);
+        }
+        let half = self.lanes_of(shape, power(shape.esz, -1));
+        self.asm.vector(shape.of(MUL), w, n, half);
+        let from = self.lanes_of(shape, one_and_a_half(shape.esz));
+        self.vector1(VMOVAPS, t, from);
+        self.asm.vector(shape.of(NMADD), t, w, m);
+        self.write_lanes(vd, shape, t, shape.lanes != Lanes::Low);
+    }
+
+    // ------------------------------------------------------------------ neighbours
+
+    /// FADDP and its kind: `n`'s pairs, then `m`'s.
+    fn pairs(&mut self, op: V3Op, shape: Shape, vd: V, vn: V, vm: V) {
+        let [t, u, _] = self.vector_scratch();
+        let n = self.vector_read(vn, t);
+        let m = self.vector_operand(vm);
+        match (shape.esz, shape.lanes) {
+            (Size::D, _) => {
+                self.asm.vector(VUNPCKHPD, u, n, m);
+                self.asm.vector(VUNPCKLPD, t, n, m);
+            }
+            (_, Lanes::Full) => {
+                self.asm.vector_imm(VSHUFPS, u, n, m, 0b11_01_11_01);
+                self.asm.vector_imm(VSHUFPS, t, n, m, 0b10_00_10_00);
+            }
+            _ => {
+                self.asm.vector(VUNPCKLPS, t, n, m);
+                self.vector_shift(SRLDQ, u, t, 8);
+                self.vector1(VMOVQ, t, t);
+            }
+        }
+        if op == V3Op::Faddp {
+            return self.calculate(ADD, shape, vd, t, u.into(), true);
+        }
+        let largest = matches!(op, V3Op::Fmaxp | V3Op::Fmaxnmp);
+        let to = self.vector_dest(vd, t);
+        self.extreme_of(largest, shape, to, t, u);
+        self.write_lanes(vd, shape, to, true);
+    }
+
+    /// The two lanes of a register to one.
+    fn pair_to_one(&mut self, op: VPairOp, esz: Size, vd: V, vn: V) -> Done {
+        let [t, u, _] = self.vector_scratch();
+        let shape = Shape {
+            lanes: Lanes::One,
+            esz,
+        };
+        let largest = match op {
+            VPairOp::Faddp => None,
+            VPairOp::Fmaxp | VPairOp::Fmaxnmp => Some(true),
+            VPairOp::Fminp | VPairOp::Fminnmp => Some(false),
+            VPairOp::Addp => return Err(Uncovered),
+        };
+        let clear = self.is_clear(vn, shape);
+        let n = self.vector_read_low(vn, esz, t);
+        let from = self.vector_operand(vn);
+        match esz {
+            Size::S => self.vector1(VMOVSHDUP, u, from),
+            _ => self.vector1_imm(VPERMILPD, u, from, 0b11),
+        }
+        match largest {
+            None => self.calculate(ADD, shape, vd, n, u.into(), clear),
+            Some(largest) => {
+                self.extreme_of(largest, shape, t, n, u);
+                self.write_lanes(vd, shape, t, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// FMAXV and its kind, of four lanes: of neighbours first, as the architecture does it.
+    fn extreme_across(&mut self, largest: bool, vd: V, vn: V) {
+        let [t, u, _] = self.vector_scratch();
+        let shape = |lanes| Shape {
+            lanes,
+            esz: Size::S,
+        };
+        let n = self.vector_read(vn, t);
+        self.vector1(VMOVSHDUP, u, n);
+        self.extreme_of(largest, shape(Lanes::Full), t, n, u);
+        self.asm.vector(VUNPCKHPD, u, t, t);
+        self.extreme_of(largest, shape(Lanes::One), t, t, u);
+        self.write_lanes(vd, shape(Lanes::One), t, false);
+    }
+
+    // ------------------------------------------------------------------ complex numbers
+
+    /// The sign bits of every second lane, from `first` on.
+    fn alternate_signs(&mut self, shape: Shape, first: u32) -> Vm {
+        let bits = shape.esz.bits();
+        let pair = u128::from(sign(shape.esz)) << (first * bits);
+        let all = if bits == 32 { pair | pair << 64 } else { pair };
+        let mask = if shape.lanes == Lanes::Low {
+            u128::from(u64::MAX)
+        } else {
+            u128::MAX
+        };
+        self.asm.constant(all & mask)
+    }
+
+    /// `to` = `from` with real and imaginary parts exchanged.
+    fn exchange_parts(&mut self, shape: Shape, to: Xmm, from: impl Into<Vm>) {
+        match shape.esz {
+            Size::S => self.vector1_imm(VPERMILPS, to, from, 0b10_11_00_01),
+            _ => self.vector1_imm(VPERMILPD, to, from, 0b01),
+        }
+    }
+
+    /// FCADD: plus `m` times i, or times -i.
+    fn add_turned(&mut self, rot: u8, shape: Shape, vd: V, vn: V, vm: V) {
+        let [t, u, _] = self.vector_scratch();
+        let m = self.second(vm, shape, u);
+        self.exchange_parts(shape, u, m);
+        let signs = self.alternate_signs(shape, u32::from(rot == 3));
+        self.asm.vector(VXORPS, u, u, signs);
+        let n = self.source(vn, shape, t);
+        self.calculate(ADD, shape, vd, n, u.into(), true);
+    }
+
+    /// FCMLA: plus one part of `n` times `m`, or times `m` times i, with a sign. `m` is no scratch
+    /// register but the second.
+    fn accumulate_complex(&mut self, rot: u8, shape: Shape, vd: V, vn: V, m: Xmm) {
+        let [t, u, w] = self.vector_scratch();
+        let mut factor = m;
+        if rot & 1 != 0 {
+            self.exchange_parts(shape, u, factor);
+            factor = u;
+        }
+        let signs = match rot {
+            0 => None,
+            1 => Some(self.alternate_signs(shape, 0)),
+            2 => Some(self.lanes_of(shape, sign(shape.esz))),
+            _ => Some(self.alternate_signs(shape, 1)),
+        };
+        if let Some(signs) = signs {
+            self.asm.vector(VXORPS, u, factor, signs);
+            factor = u;
+        }
+        let a = self.source(vd, shape, t);
+        self.asm.vector_copy(t, a);
+        let n = self.first_factor(shape, t, vn);
+        match (shape.esz, rot & 1) {
+            (Size::S, 0) => self.vector1(VMOVSLDUP, w, n),
+            (Size::S, _) => self.vector1(VMOVSHDUP, w, n),
+            (_, 0) => self.vector1(VMOVDDUP, w, n),
+            _ => self.vector1_imm(VPERMILPD, w, n, 0b11),
+        }
+        self.asm.vector(shape.of(MADD), t, w, factor);
+        self.check_lanes(shape, t, true);
+        self.write_lanes(vd, shape, t, true);
+    }
+
+    // ------------------------------------------------------------------ comparisons
+
+    /// Two registers that the comparison knows, with their signs cleared if it is of magnitudes.
+    fn compare_floats(
+        &mut self,
+        order: Order,
+        magnitudes: bool,
+        shape: Shape,
+        vd: V,
+        vn: V,
+        vm: V,
+    ) {
+        let [t, u, _] = self.vector_scratch();
+        let mut n = self.source(vn, shape, t);
+        let mut m = self.source(vm, shape, u);
+        if magnitudes {
+            let digits = self.lanes_of(shape, sign(shape.esz) - 1);
+            self.asm.vector(VANDPS, t, n, digits);
+            self.asm.vector(VANDPS, u, m, digits);
+            (n, m) = (t, u);
+        }
+        self.write_comparison(order, shape, vd, n, m);
+    }
+
+    fn write_comparison(&mut self, order: Order, shape: Shape, vd: V, n: Xmm, m: Xmm) {
+        let [t, u, _] = self.vector_scratch();
+        let mut known = |from: Xmm, scratch: Xmm| {
+            if from.0 < 16 {
+                return from;
+            }
+            self.asm.vector_copy(scratch, from);
+            scratch
+        };
+        let (n, m) = (known(n, t), known(m, u));
+        let (predicate, zeros_differ) = match order {
+            Order::Equal => (EQUAL, false),
+            Order::GreaterOrEqual => (GREATER_OR_EQUAL, false),
+            Order::LessOrEqual => (LESS_OR_EQUAL, false),
+            Order::Greater => (GREATER, true),
+            Order::Less => (LESS, true),
+        };
+        let clear = match shape.lanes {
+            Lanes::Full => true,
+            Lanes::Low => zeros_differ,
+            Lanes::One => false,
+        };
+        let home = self.place_for(vd, clear);
+        let to = if home.0 < 16 { home } else { t };
+        self.compare_into(shape, predicate, to, n, m);
+        self.write_lanes(vd, shape, to, clear);
+    }
+
+    // ------------------------------------------------------------------ one vector
+
+    fn one_vector(&mut self, op: V2Op, shape: Shape, vd: V, vn: V) -> Done {
+        let order = match op {
+            V2Op::Fcmeq => Order::Equal,
+            V2Op::Fcmge => Order::GreaterOrEqual,
+            V2Op::Fcmgt => Order::Greater,
+            V2Op::Fcmle => Order::LessOrEqual,
+            V2Op::Fcmlt => Order::Less,
+            _ => return self.one_vector_computed(op, shape, vd, vn),
+        };
+        let [t, _, w] = self.vector_scratch();
+        let n = self.source(vn, shape, t);
+        self.zero(w);
+        self.write_comparison(order, shape, vd, n, w);
+        Ok(())
+    }
+
+    fn one_vector_computed(&mut self, op: V2Op, shape: Shape, vd: V, vn: V) -> Done {
+        match op {
+            V2Op::Fabs => {
+                let [t, ..] = self.vector_scratch();
+                let n = self.vector_read(vn, t);
+                let digits = self.lanes_of(shape, sign(shape.esz) - 1);
+                let to = self.vector_dest(vd, t);
+                self.asm.vector(VANDPS, to, n, digits);
+                self.write_lanes(vd, shape, to, true);
+            }
+            V2Op::Fneg => {
+                let [t, ..] = self.vector_scratch();
+                let clear = self.is_clear(vn, shape);
+                let n = self.source(vn, shape, t);
+                let signs = self.lanes_of(shape, sign(shape.esz));
+                let clear = clear || shape.lanes == Lanes::Low;
+                let to = self.place_for(vd, clear);
+                self.asm.vector(VXORPS, to, n, signs);
+                self.write_lanes(vd, shape, to, clear);
+            }
+            V2Op::Fsqrt => {
+                let [t, ..] = self.vector_scratch();
+                let n = self.second(vn, shape, t);
+                let to = self.place_for(vd, !self.is_checked());
+                self.vector1(shape.of(SQRT), to, n);
+                self.check_lanes(shape, to, false);
+                self.write_lanes(vd, shape, to, true);
+            }
+            V2Op::Frintn => self.round_lanes(TO_EVEN | QUIET, shape, vd, vn),
+            V2Op::Frintm => self.round_lanes(DOWN | QUIET, shape, vd, vn),
+            V2Op::Frintp => self.round_lanes(UP | QUIET, shape, vd, vn),
+            V2Op::Frintz => self.round_lanes(TO_ZERO, shape, vd, vn),
+            V2Op::Frintx => self.round_lanes(AS_MXCSR, shape, vd, vn),
+            V2Op::Frinti => self.round_lanes(AS_MXCSR | QUIET, shape, vd, vn),
+            V2Op::Frinta => {
+                let [t, _, w] = self.vector_scratch();
+                let n = self.source(vn, shape, w);
+                self.look_at_lanes(shape, n);
+                self.round_lanes_away(shape, t, n);
+                self.check_lanes(shape, t, false);
+                self.write_lanes(vd, shape, t, true);
+            }
+            V2Op::Fcvtzs => self.lanes_to_signed(None, shape, vd, vn),
+            V2Op::Fcvtns => self.lanes_to_signed(Some(TO_EVEN), shape, vd, vn),
+            V2Op::Fcvtms => self.lanes_to_signed(Some(DOWN), shape, vd, vn),
+            V2Op::Fcvtps => self.lanes_to_signed(Some(UP), shape, vd, vn),
+            V2Op::Fcvtas if shape.esz == Size::S => {
+                let [t, u, w] = self.vector_scratch();
+                let n = self.isolated(vn, shape, w);
+                self.look_at_lanes(shape, n);
+                // Tells of what is lost, and traps for what is out of reach.
+                self.vector1(VCVTTPS2DQ, u, n);
+                self.round_lanes_away(shape.packed_low(), t, n);
+                let to = self.vector_dest(vd, t);
+                self.vector1(VCVTTPS2DQ, to, t);
+                self.write_lanes(vd, shape, to, true);
+            }
+            V2Op::Fcvtzu if shape.esz == Size::S => self.lanes_to_unsigned(shape, vd, vn),
+            V2Op::Fcvtzu if shape.lanes == Lanes::One => {
+                let (_, n) = self.convertible(shape.esz, vn);
+                self.unsigned_to_general(true, Round::Z, Size::D, Size::D, n, RAX);
+                self.write_general_lanes(vd, None);
+            }
+            V2Op::Scvtf => self.lanes_from_integers(true, shape, 0, vd, vn),
+            V2Op::Ucvtf => self.lanes_from_integers(false, shape, 0, vd, vn),
+            _ if is_float(op) => self.operate(),
+            _ => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    fn round_lanes(&mut self, rounding: u8, shape: Shape, vd: V, vn: V) {
+        let [t, ..] = self.vector_scratch();
+        let n = self.source(vn, shape, t);
+        self.look_at_lanes(shape, n);
+        let to = self.place_for(vd, !self.is_checked());
+        self.vector1_imm(shape.of(ROUND), to, n, rounding);
+        self.check_lanes(shape, to, false);
+        self.write_lanes(vd, shape, to, true);
+    }
+
+    /// `t`, the first scratch register, = the integers nearest to `n`, ties away from zero: the integer
+    /// part, and one more if what is left is a half or more. Overwrites the others, but reads `n`, which
+    /// may be the last, before that.
+    fn round_lanes_away(&mut self, shape: Shape, t: Xmm, n: Xmm) {
+        // Doesn't trap for a quiet NaN.
+        const GREATER_OR_EQUAL_QUIET: u8 = 0x1d;
+        let [_, u, w] = self.vector_scratch();
+        let digits = self.lanes_of(shape, sign(shape.esz) - 1);
+        let signs = self.lanes_of(shape, sign(shape.esz));
+        let half = self.lanes_of(shape, power(shape.esz, -1));
+        let one = self.lanes_of(shape, power(shape.esz, 0));
+        self.vector1_imm(shape.of(ROUND), t, n, TO_ZERO);
+        self.asm.vector(shape.of(SUB), u, n, t);
+        self.asm.vector(VANDPS, u, u, digits);
+        self.compare_into(shape, GREATER_OR_EQUAL_QUIET, u, u, half);
+        self.asm.vector(VANDPS, u, u, one);
+        // With `n`'s sign, 0 too: so -0 stays what it is.
+        self.asm.vector(VANDPS, w, n, signs);
+        self.asm.vector(VORPS, u, u, w);
+        self.asm.vector(shape.of(ADD), t, t, u);
+    }
+
+    // ------------------------------------------------------------------ conversions
+
+    /// As [`Emitter::source`], with zeros above a single S too.
+    fn isolated(&mut self, register: V, shape: Shape, scratch: Xmm) -> Xmm {
+        let from = self.source(register, shape, scratch);
+        if shape.lanes != Lanes::One || self.is_clear(register, shape) {
+            return from;
+        }
+        self.asm.vector_imm(VINSERTPS, scratch, from, from, 0b1110);
+        scratch
+    }
+
+    /// The register = `rax`, and `high` above it.
+    fn write_general_lanes(&mut self, vd: V, high: Option<crate::asm::Gpr>) {
+        let [t, ..] = self.vector_scratch();
+        self.asm.low_from(t, RAX);
+        if let Some(high) = high {
+            self.asm.insert_high(t, high);
+            return self.vector_write(vd, t);
+        }
+        self.vector_write_low(vd, Size::D, t);
+    }
+
+    /// To zero, or first rounded to an integer.
+    fn lanes_to_signed(&mut self, rounding: Option<u8>, shape: Shape, vd: V, vn: V) {
+        let [t, u, _] = self.vector_scratch();
+        let mut n = match shape.esz {
+            Size::S => self.isolated(vn, shape, t),
+            _ => self.source(vn, shape, t),
+        };
+        self.look_at_lanes(shape, n);
+        if let Some(rounding) = rounding {
+            // All lanes of S, as the conversion below reads them.
+            let op = shape.packed(VROUNDPS, shape.of(ROUND));
+            self.vector1_imm(op, t, n, rounding);
+            n = t;
+        }
+        if shape.esz == Size::S {
+            let to = self.vector_dest(vd, t);
+            self.vector1(VCVTTPS2DQ, to, n);
+            return self.write_lanes(vd, shape, to, true);
+        }
+        if self.avx512() && shape.lanes == Lanes::Full {
+            let to = self.vector_dest(vd, t);
+            self.vector1(VCVTTPD2QQ, to, n);
+            return self.vector_write(vd, to);
+        }
+        self.cut(Size::D, Width::B64, RAX, n);
+        let mut high = None;
+        if shape.lanes == Lanes::Full {
+            self.asm.vector(VUNPCKHPD, u, n, n);
+            self.cut(Size::D, Width::B64, RCX, u);
+            high = Some(RCX);
+        }
+        self.write_general_lanes(vd, high);
+    }
+
+    /// FCVTZU to 32 bits. x86's conversion is to a signed integer: what is out of its reach is left to
+    /// the runtime above, and done here below, where programs count on getting 0.
+    fn lanes_to_unsigned(&mut self, shape: Shape, vd: V, vn: V) {
+        let [t, u, w] = self.vector_scratch();
+        let n = self.isolated(vn, shape, w);
+        let packed = shape.packed_low();
+        let n = if n.0 < 16 {
+            n
+        } else {
+            self.asm.vector_copy(w, n);
+            w
+        };
+        let minus_one = self
+            .asm
+            .constant(splat(Size::S, power(Size::S, 0) | sign(Size::S)));
+        self.compare_into(packed, LESS_OR_EQUAL, u, n, minus_one);
+        self.asm.general_from(VMOVMSKPS, Width::B32, RAX, u);
+        self.asm.vector(VANDNPS, t, u, n);
+        let to = self.vector_dest(vd, t);
+        self.vector1(VCVTTPS2DQ, to, t);
+        self.write_lanes(vd, shape, to, true);
+        // Only now that nothing traps any more: those were invalid.
+        let fpsr = Mem::state(core::mem::offset_of!(state::Cpu, fpsr));
+        self.asm.test(Width::B32, RAX, RAX);
+        self.asm.set(Cc::Ne, RAX);
+        self.asm.alu_to(Width::B32, Alu::Or, fpsr, RAX);
+    }
+
+    fn lanes_from_integers(&mut self, signed: bool, shape: Shape, fbits: u8, vd: V, vn: V) {
+        let [t, u, w] = self.vector_scratch();
+        let scaled = fbits != 0;
+        let to = self.place_for(vd, !scaled);
+        match (shape.esz, shape.lanes) {
+            (Size::S, _) if signed => {
+                let n = self.isolated(vn, shape, t);
+                self.vector1(VCVTDQ2PS, to, n);
+            }
+            (Size::S, Lanes::Full | Lanes::Low) => {
+                let n = self.source(vn, shape, t);
+                if self.avx512() {
+                    self.vector1(VCVTUDQ2PS, to, n);
+                } else {
+                    // Halves of 16 bits are exact, so there is one rounding.
+                    let low = self.asm.constant(splat(Size::S, 0xffff));
+                    let scale = self.asm.constant(splat(Size::S, power(Size::S, 16)));
+                    self.asm.vector(VPAND, u, n, low);
+                    self.vector_shift(SRLD, w, n, 16);
+                    self.vector1(VCVTDQ2PS, u, u);
+                    self.vector1(VCVTDQ2PS, w, w);
+                    self.asm.vector(VMULPS, w, w, scale);
+                    self.asm.vector(VADDPS, to, w, u);
+                }
+            }
+            (_, Lanes::Full) if self.avx512() => {
+                let op = if signed { VCVTQQ2PD } else { VCVTUQQ2PD };
+                let n = self.vector_operand(vn);
+                self.vector1(op, to, n);
+            }
+            (_, Lanes::Full) if signed => {
+                let n = self.vector_read(vn, t);
+                self.asm.low_half(RAX, n);
+                self.asm.high_half(RCX, n);
+                self.zero(w);
+                self.asm.vector_from(VCVTSI2SD, Width::B64, t, w, RAX);
+                self.asm.vector_from(VCVTSI2SD, Width::B64, u, w, RCX);
+                self.asm.vector(VUNPCKLPD, to, t, u);
+            }
+            (_, Lanes::Full) => {
+                let n = self.vector_read(vn, t);
+                // The halves as the last bits of 2^52 and of 2^84. Taking those away again is exact but
+                // for the last sum, and no result is a negative zero.
+                let low = self.asm.constant(splat(Size::D, 0xffff_ffff));
+                let first = self.asm.constant(splat(Size::D, power(Size::D, 52)));
+                let second = self.asm.constant(splat(Size::D, power(Size::D, 84)));
+                let both = power(Size::D, 84) | 1 << 20;
+                let both = self.asm.constant(splat(Size::D, both));
+                let digits = self.asm.constant(splat(Size::D, sign(Size::D) - 1));
+                self.asm.vector(VPAND, u, n, low);
+                self.vector_shift(SRLQ, w, n, 32);
+                self.asm.vector(VPOR, u, u, first);
+                self.asm.vector(VPOR, w, w, second);
+                self.asm.vector(VSUBPD, w, w, both);
+                self.asm.vector(VADDPD, w, w, u);
+                self.asm.vector(VANDPS, to, w, digits);
+            }
+            (esz, _) => {
+                // One lane, through a general register.
+                let sf = esz == Size::D;
+                self.zero(w);
+                match self.vector_home(vn) {
+                    None if signed => {
+                        let slot = Rm::Mem(Self::vector_slot(vn));
+                        self.signed_from_general(sf, esz, to, slot);
+                    }
+                    home => {
+                        match home {
+                            None => self.asm.mov(width(sf), RAX, Self::vector_slot(vn)),
+                            Some(home) => {
+                                self.asm.general_from_reg(VMOVD_STORE, width(sf), RAX, home);
+                            }
+                        }
+                        if signed {
+                            self.signed_from_general(sf, esz, to, RAX.into());
+                        } else {
+                            self.unsigned_from_general(sf, esz, to, RAX);
+                        }
+                    }
+                }
+            }
+        }
+        if scaled {
+            let scale = self.lanes_of(shape, power(shape.esz, -i32::from(fbits)));
+            let last = self.vector_dest(vd, t);
+            self.asm.vector(shape.of(MUL), last, to, scale);
+            return self.write_lanes(vd, shape, last, true);
+        }
+        self.write_lanes(vd, shape, to, true);
+    }
+
+    /// FCVTL: the lower half, or the upper with `q`, to lanes twice as wide.
+    fn lengthen_floats(&mut self, esz: Size, q: bool, vd: V, vn: V) {
+        let [t, ..] = self.vector_scratch();
+        if esz == Size::H && self.ctx.has(Ctx::FP_HALF) {
+            return self.operate();
+        }
+        let from = match self.vector_part(vn, if q { 8 } else { 0 }) {
+            Some(slot) => Vm::Mem(slot),
+            None if q => {
+                let n = self.vector_read(vn, t);
+                self.asm.vector(VUNPCKHPD, t, n, n);
+                t.into()
+            }
+            None => self.vector_operand(vn),
+        };
+        let shape = Shape {
+            lanes: Lanes::Full,
+            esz: if esz == Size::H { Size::S } else { Size::D },
+        };
+        let to = self.place_for(vd, !self.is_checked());
+        self.vector1(shape.packed(VCVTPH2PS, VCVTPS2PD), to, from);
+        self.check_lanes(shape, to, false);
+        self.write_lanes(vd, shape, to, true);
+    }
+
+    /// FCVTN: to lanes half as wide, in the lower half, or with `high` in the upper one of a register
+    /// whose lower one stays.
+    fn shorten_floats(&mut self, esz: Size, high: bool, vd: V, vn: V) {
+        let [t, u, _] = self.vector_scratch();
+        let shape = |lanes, esz| Shape { lanes, esz };
+        let to = self.place_for(vd, !high && !self.is_checked());
+        if esz == Size::H {
+            if self.ctx.has(Ctx::FP_HALF) {
+                return self.operate();
+            }
+            let mut n = self.vector_read(vn, t);
+            if self.one_nan() {
+                self.asm.vector_copy(t, n);
+                n = t;
+                self.check_lanes(shape(Lanes::Full, Size::S), n, false);
+            }
+            self.asm.vector_into(VCVTPS2PH, to, n, Some(AS_MXCSR));
+        } else {
+            let n = self.vector_operand(vn);
+            self.vector1(VCVTPD2PS, to, n);
+            self.check_lanes(shape(Lanes::Low, Size::S), to, true);
+        }
+        if high {
+            let old = self.vector_read(vd, u);
+            let to = self.vector_dest(vd, t);
+            self.asm.vector(VUNPCKLPD, to, old, t);
+            return self.vector_write(vd, to);
+        }
+        self.vector_write_low(vd, Size::D, to);
+    }
+}
+
+/// The exponent of the least normal number.
+const fn least(esz: Size) -> i32 {
+    match esz {
+        Size::D => -1022,
+        _ => -126,
+    }
+}
+
+const fn one_and_a_half(esz: Size) -> u64 {
+    match esz {
+        Size::D => power(esz, 0) | 1 << 51,
+        _ => power(esz, 0) | 1 << 22,
+    }
+}
+
+impl Shape {
+    /// The same with instructions for all lanes, for one that has zeros above.
+    const fn packed_low(self) -> Shape {
+        match self.lanes {
+            Lanes::One => Shape {
+                lanes: Lanes::Low,
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
+/// Whether the operation is one on floating-point numbers, or an estimate of one.
+const fn is_float(op: V2Op) -> bool {
+    use V2Op::*;
+    matches!(
+        op,
+        Fcmgt
+            | Fcmge
+            | Fcmeq
+            | Fcmle
+            | Fcmlt
+            | Fabs
+            | Fneg
+            | Fsqrt
+            | Frintn
+            | Frintm
+            | Frintp
+            | Frintz
+            | Frinta
+            | Frintx
+            | Frinti
+            | Frint32z
+            | Frint32x
+            | Frint64z
+            | Frint64x
+            | Fcvtns
+            | Fcvtnu
+            | Fcvtms
+            | Fcvtmu
+            | Fcvtps
+            | Fcvtpu
+            | Fcvtzs
+            | Fcvtzu
+            | Fcvtas
+            | Fcvtau
+            | Scvtf
+            | Ucvtf
+            | Urecpe
+            | Ursqrte
+            | Frecpe
+            | Frsqrte
+            | Frecpx
+    )
+}

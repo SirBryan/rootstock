@@ -20,14 +20,16 @@ use xlate::{Request, Translator, translate};
 /// done, in order but not at once, as other ARM CPUs may do too: a test at each such access would cost
 /// every program something, and none counts on the fault.
 ///
-/// The other two are bits of FPSR that docs/plan.md names: a product rounded up to the least normal
+/// The others are bits of FPSR that docs/plan.md names: a product rounded up to the least normal
 /// number, without its underflow; and a result flushed to zero, with an inexact result too many.
-const ACCEPTED: [(&str, usize); 5] = [
+const ACCEPTED: [(&str, usize); 7] = [
     ("LDLAR_LR64_ldstord", 1),
     ("LDAPURSW_64_ldapstl_unscaled", 1),
     ("STLUR_64_ldapstl_unscaled", 1),
     ("FMUL_D_floatdp2", 1),
+    ("FMUL_asimdelem_R_SD", 1),
     ("FCVT_SD_floatdp1", 1),
+    ("FMULX_asisdsame_only", 1),
 ];
 
 /// How many cases of a group are translated, at least. What is not is `Undefined`, and never a guess.
@@ -36,7 +38,7 @@ fn translated(group: Group) -> usize {
         Group::Integer => 4767,
         Group::Memory => 16176,
         Group::Float => 6697,
-        Group::Vector => 7586,
+        Group::Vector => 14346,
     }
 }
 

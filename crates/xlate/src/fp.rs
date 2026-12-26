@@ -15,6 +15,8 @@
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 
+mod lanes;
+
 use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Reg, Round, Size, V};
 use state::Flags;
 use unit::Ctx;
@@ -870,8 +872,24 @@ impl Emitter<'_> {
     /// x86 has only the conversion to a signed one. What is negative, a NaN or too large for that has
     /// larger upper bits than the limit.
     fn convert_to_unsigned(&mut self, sf: bool, round: Round, size: Size, rd: Reg, vn: V) {
+        let (inner, n) = self.convertible(size, vn);
+        let to = self.dest(rd, RAX);
+        self.unsigned_to_general(sf, round, size, inner, n, to);
+        self.write(rd, to);
+    }
+
+    /// `to` = `n`, which is an `inner` with the value of a `size`. Nothing is left to the runtime after
+    /// `to` is written.
+    fn unsigned_to_general(
+        &mut self,
+        sf: bool,
+        round: Round,
+        size: Size,
+        mut inner: Size,
+        mut n: Xmm,
+        to: Gpr,
+    ) {
         let [t, u, _] = self.vector_scratch();
-        let (mut inner, mut n) = self.convertible(size, vn);
         if round == Round::A && size == Size::S {
             self.widen_single(u, n);
             (inner, n) = (Size::D, u);
@@ -897,12 +915,10 @@ impl Emitter<'_> {
         let limit = power_top(inner, limit).cast_signed();
         self.asm.alu_imm(Width::B32, Alu::Cmp, RAX, limit);
         self.rare_if(Cc::Ae);
-        let to = self.dest(rd, RAX);
         self.cut(inner, Width::B64, to, rounded);
         if round != Round::Z {
             self.tell_inexact(inner, n);
         }
-        self.write(rd, to);
     }
 
     /// Times 2 to the power of `fbits`, towards 0. The product is exact, if it is in reach.
@@ -931,18 +947,45 @@ impl Emitter<'_> {
     fn convert_integer(&mut self, sf: bool, signed: bool, size: Size, fbits: u8, vd: V, rn: Reg) {
         let [t, _, w] = self.vector_scratch();
         let inner = if size == Size::H { Size::S } else { size };
-        let op = by(inner, VCVTSI2SS, VCVTSI2SD);
         let to = self.result(vd, fbits == 0 && size != Size::H);
         self.zero(w);
         if signed {
             let from = self.operand(rn, RAX);
-            self.asm.vector_from(op, width(sf), to, w, from);
-        } else if !sf {
-            // A copy of 32 bits clears the others.
-            self.copy(Width::B32, RAX, rn);
-            self.asm.vector_from(op, Width::B64, to, w, RAX);
+            self.signed_from_general(sf, inner, to, from);
         } else {
-            let from = self.read(rn, RAX);
+            let from = if sf {
+                self.read(rn, RAX)
+            } else {
+                // A copy of 32 bits clears the others.
+                self.copy(Width::B32, RAX, rn);
+                RAX
+            };
+            self.unsigned_from_general(sf, inner, to, from);
+        }
+        if size == Size::H {
+            return self.write_half(vd, to);
+        }
+        if fbits == 0 {
+            return self.vector_write_low(vd, size, to);
+        }
+        let factor = self.asm.constant(power(inner, -i32::from(fbits)).into());
+        let last = self.vector_dest(vd, t);
+        self.asm.vector(by(inner, VMULSS, VMULSD), last, to, factor);
+        self.vector_write_low(vd, size, last);
+    }
+
+    /// `to` = the integer, S or D, and zeros. The last scratch register is zero.
+    fn signed_from_general(&mut self, sf: bool, size: Size, to: Xmm, from: Rm) {
+        let [_, _, w] = self.vector_scratch();
+        let op = by(size, VCVTSI2SS, VCVTSI2SD);
+        self.asm.vector_from(op, width(sf), to, w, from);
+    }
+
+    /// The same without a sign; of 32 bits, the register's others are zero.
+    fn unsigned_from_general(&mut self, sf: bool, size: Size, to: Xmm, from: Gpr) {
+        let [_, _, w] = self.vector_scratch();
+        let op = by(size, VCVTSI2SS, VCVTSI2SD);
+        if sf {
             self.asm.test(Width::B64, from, from);
             let large = self.asm.skip_if(Cc::S);
             self.asm.vector_from(op, Width::B64, to, w, from);
@@ -955,19 +998,11 @@ impl Emitter<'_> {
             self.asm.shift(Width::B64, Shift::Shr, RAX, 1);
             self.asm.alu(Width::B64, Alu::Or, RAX, RCX);
             self.asm.vector_from(op, Width::B64, to, w, RAX);
-            self.asm.vector(by(inner, VADDSS, VADDSD), to, to, to);
+            self.asm.vector(by(size, VADDSS, VADDSD), to, to, to);
             self.asm.land(done);
+        } else {
+            self.asm.vector_from(op, Width::B64, to, w, from);
         }
-        if size == Size::H {
-            return self.write_half(vd, to);
-        }
-        if fbits == 0 {
-            return self.vector_write_low(vd, size, to);
-        }
-        let factor = self.asm.constant(power(inner, -i32::from(fbits)).into());
-        let last = self.vector_dest(vd, t);
-        self.asm.vector(by(inner, VMULSS, VMULSD), last, to, factor);
-        self.vector_write_low(vd, size, last);
     }
 
     /// FJCVTZS: the lowest 32 bits of the integer part. More than 64 bits of it are an invalid operation

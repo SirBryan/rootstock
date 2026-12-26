@@ -30,8 +30,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
   with every access done by hand. It names the few accepted differences, and holds how many cases are translated.
 - `tests/by_hand.rs` says what a device sees of an access done by hand, and what one that fails leaves behind.
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
-- `src/fp/tests.rs` runs short random programs of scalar floating point, in every mode of FPCR, and compares them with
-  `src/soft/`.
+- `src/fp/tests.rs` runs short random programs of floating point, scalar and on vectors, in every mode of FPCR, and
+  compares them with `src/soft/`, which `src/soft/lanes/tests.rs` compares with an ARM chip.
 - `tests/atomics.rs` runs several vCPUs on the same memory, and interrupts one at every host instruction.
 - `src/asm/tests.rs` has a disassembler read back what the assembler wrote. It needs GNU binutils, on Linux.
 

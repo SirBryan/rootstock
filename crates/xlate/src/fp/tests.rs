@@ -6,12 +6,13 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
+use std::{is_x86_feature_detected, println};
 
-use a64::{Cond, Fp1Op, Fp2Op, Inst, Reg, Size, V, decode};
+use a64::{Cond, Fp1Op, Fp2Op, Inst, Lanes, Reg, Size, V, V2Op, decode};
 use a64_tests::random::Random;
 use a64_tests::values::{Pair, float, integer, partner, product};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
-use run_user::Tester;
+use run_user::{Error, Tester};
 use state::{Cpu, Features, Flags, Plan, to_arm};
 use unit::{Ctx, FlagsAt, Unit};
 
@@ -30,7 +31,19 @@ const INPUT_DENORMAL: u32 = 1 << 7;
 #[derive(Clone, Copy)]
 enum Field {
     Vector(u32),
+    /// Of the lower half of the registers.
+    LowVector(u32),
     General(u32),
+}
+
+impl Field {
+    /// The field with the register's number in it.
+    fn with(self, register: u32) -> u32 {
+        match self {
+            Field::Vector(at) | Field::General(at) => register << at,
+            Field::LowVector(at) => (register & 15) << at,
+        }
+    }
 }
 
 /// The register fields of a scalar floating-point instruction. `None`: it is another one.
@@ -59,10 +72,7 @@ fn forms() -> BTreeMap<String, Vec<u32>> {
         let Some(fields) = fields(&inst) else {
             continue;
         };
-        let register = fields.iter().fold(0, |all, field| {
-            let (Field::Vector(at) | Field::General(at)) = *field;
-            all | 31 << at
-        });
+        let register = fields.iter().fold(0, |all, field| all | field.with(31));
         if word & register == 0 {
             let name = inst.to_string();
             let name = name.split(' ').next().unwrap_or_default();
@@ -77,6 +87,68 @@ fn forms() -> BTreeMap<String, Vec<u32>> {
         }
     }
     forms
+}
+
+/// The same of the instructions of the vector group, by their names and sizes. Those are the ones that
+/// `soft` knows.
+fn vector_forms() -> BTreeMap<String, Vec<u32>> {
+    let mut forms = BTreeMap::<String, Vec<u32>>::new();
+    for bits in 0..1u32 << 18 {
+        // Bits 30 to 28 and 24 to 10.
+        let word = (bits >> 15) << 28 | 7 << 25 | (bits & 0x7fff) << 10;
+        let inst = decode(word);
+        let Some(fields) = vector_fields(&inst) else {
+            continue;
+        };
+        let register = fields.iter().fold(0, |all, field| all | field.with(31));
+        if word & register == 0 && soft::operate(&mut Cpu::RESET.clone(), 0, word) {
+            let name = inst.to_string();
+            let name = name.split(' ').next().unwrap_or_default();
+            let (size, lanes) = lanes_of(&inst);
+            forms
+                .entry(format!("{name} {size:?} {lanes:?}"))
+                .or_default()
+                .push(word);
+        }
+    }
+    forms
+}
+
+/// The register fields of an instruction of the vector group.
+fn vector_fields(inst: &Inst) -> Option<Vec<Field>> {
+    use Field::{LowVector, Vector as D};
+    Some(match inst {
+        Inst::V3 { .. } | Inst::Fcadd { .. } | Inst::Fcmla { .. } => vec![D(0), D(5), D(16)],
+        Inst::VElem { esz: Size::H, .. } => vec![D(0), D(5), LowVector(16)],
+        Inst::VElem { .. } | Inst::FcmlaElem { .. } => vec![D(0), D(5), D(16)],
+        Inst::V2 { .. }
+        | Inst::VAcross { .. }
+        | Inst::VPair { .. }
+        | Inst::VNarrow { .. }
+        | Inst::VFixed { .. }
+        | Inst::Fcvtl { .. } => vec![D(0), D(5)],
+        _ => return None,
+    })
+}
+
+/// The size of the lanes that an instruction of the vector group reads, or the narrower ones that it
+/// writes, and which there are.
+fn lanes_of(inst: &Inst) -> (Size, Lanes) {
+    let full = |q| if q { Lanes::Full } else { Lanes::Low };
+    match *inst {
+        Inst::V3 { esz, lanes, .. }
+        | Inst::VElem { esz, lanes, .. }
+        | Inst::V2 { esz, lanes, .. }
+        | Inst::VNarrow { esz, lanes, .. }
+        | Inst::VFixed { esz, lanes, .. } => (esz, lanes),
+        Inst::Fcvtl { esz, q, .. }
+        | Inst::Fcadd { esz, q, .. }
+        | Inst::Fcmla { esz, q, .. }
+        | Inst::FcmlaElem { esz, q, .. } => (esz, full(q)),
+        Inst::VAcross { esz, .. } => (esz, Lanes::Full),
+        Inst::VPair { esz, .. } => (esz, Lanes::Low),
+        _ => (Size::D, Lanes::Low),
+    }
 }
 
 fn low(cpu: &Cpu, register: V, size: Size) -> u64 {
@@ -169,7 +241,23 @@ fn step(cpu: &mut Cpu, word: u32) -> u32 {
         };
         low(cpu, vd, size) & u64::MAX >> (65 - size.bits()) == least
     });
+    let least = least || vector_fields(&inst).is_some() && has_least(cpu, word);
     flushed | if least { UNDERFLOW } else { 0 }
+}
+
+/// Whether a lane of the result is the smallest normal number.
+fn has_least(cpu: &Cpu, word: u32) -> bool {
+    let (size, _) = lanes_of(&decode(word));
+    let digits = match size {
+        Size::H => 10,
+        Size::S => 23,
+        _ => 52,
+    };
+    let value = cpu.v[word as usize & 31];
+    (0..64 / size.bits()).any(|lane| {
+        let of = |half: u64| half >> (lane * size.bits()) & u64::MAX >> (65 - size.bits());
+        value.map(of).contains(&(1 << digits))
+    })
 }
 
 /// A few words in a row, on few registers, so that one reads what another wrote.
@@ -179,9 +267,14 @@ struct Program {
     generals: [u8; 3],
     /// The size to make numbers of.
     size: Size,
+    /// Numbers in all lanes.
+    packed: bool,
+    /// Or integers.
+    integers: bool,
 }
 
 fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
+    let (mut packed, mut integers) = (false, false);
     let vectors = [(); 4].map(|()| random.below(32) as u8);
     let generals = [random.below(31) as u8, random.below(31) as u8, 31];
     let mut size = Size::D;
@@ -202,10 +295,28 @@ fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
                 Inst::Bfcvt { .. } => Size::S,
                 _ => size,
             };
-            let fields = fields(&inst).unwrap_or_default();
-            fields.into_iter().fold(word, |word, field| match field {
-                Field::Vector(at) => word | u32::from(vectors[random.below(4) as usize]) << at,
-                Field::General(at) => word | u32::from(generals[random.below(3) as usize]) << at,
+            if vector_fields(&inst).is_some() {
+                packed = true;
+                size = lanes_of(&inst).0;
+                if let Inst::VNarrow { .. } = inst {
+                    size = if size == Size::H { Size::S } else { Size::D };
+                }
+                integers = matches!(
+                    inst,
+                    Inst::VFixed { to_int: false, .. }
+                        | Inst::V2 {
+                            op: V2Op::Scvtf | V2Op::Ucvtf | V2Op::Urecpe | V2Op::Ursqrte,
+                            ..
+                        }
+                );
+            }
+            let fields = fields(&inst).or(vector_fields(&inst)).unwrap_or_default();
+            fields.into_iter().fold(word, |word, field| {
+                let register = match field {
+                    Field::General(_) => generals[random.below(3) as usize],
+                    _ => vectors[random.below(4) as usize],
+                };
+                word | field.with(register.into())
             })
         })
         .collect();
@@ -214,7 +325,39 @@ fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
         vectors,
         generals,
         size,
+        packed,
+        integers,
     }
+}
+
+/// A normal number of a common magnitude.
+fn plain(random: &mut Random, size: Size) -> u64 {
+    let (digits, bias) = match size {
+        Size::H => (10, 15),
+        Size::S => (23, 127),
+        _ => (52, 1023),
+    };
+    let sign = random.below(2) << (size.bits() - 1);
+    sign | (bias - 3 + random.below(8)) << digits | random.below(1 << digits)
+}
+
+/// Numbers for the first registers of the program, in each of the lanes that count.
+fn values(random: &mut Random, program: &Program, ordinary: bool) -> [u64; 4] {
+    let size = program.size;
+    if program.integers && random.below(4) != 0 {
+        return [(); 4].map(|()| integer(random, size.bits()));
+    }
+    if ordinary {
+        return [(); 4].map(|()| plain(random, size));
+    }
+    let n = float(random, size);
+    let m = if random.below(2) == 0 {
+        float(random, size)
+    } else {
+        let pair = [Pair::Sum, Pair::Product, Pair::Quotient][random.below(3) as usize];
+        partner(random, size, pair, n)
+    };
+    [n, m, product(random, size, n, m), float(random, size)]
 }
 
 fn fpcr(random: &mut Random) -> u32 {
@@ -240,14 +383,23 @@ fn start(random: &mut Random, program: &Program) -> State {
         }
     }
     let size = program.size;
-    let n = float(random, size);
-    let m = if random.below(2) == 0 {
-        float(random, size)
-    } else {
-        let pair = [Pair::Sum, Pair::Product, Pair::Quotient][random.below(3) as usize];
-        partner(random, size, pair, n)
-    };
-    let values = [n, m, product(random, size, n, m), float(random, size)];
+    if program.packed {
+        // Few special numbers, as one of them is enough to leave the lanes to the runtime.
+        let special = random.below(4);
+        for lane in (0..128 / size.bits()).rev() {
+            let ordinary = random.below(4) >= special;
+            let values = values(random, program, ordinary);
+            for (register, value) in program.vectors.into_iter().zip(values) {
+                let v = &mut state.v[usize::from(register)];
+                *v = *v << size.bits() | u128::from(value);
+                if lane == 0 && random.below(4) == 0 {
+                    *v &= u128::from(u64::MAX);
+                }
+            }
+        }
+        return state;
+    }
+    let values = values(random, program, false);
     for (register, value) in program.vectors.into_iter().zip(values) {
         // What is beside the number is anything, or zero as behind another scalar instruction.
         let beside = !0 << size.bits();
@@ -281,17 +433,52 @@ fn expected(state: &State, words: &[u32]) -> (State, u32) {
 
 #[test]
 fn programs_give_what_arm_arithmetic_gives() {
-    const PROGRAMS: usize = 30_000;
     let forms = forms();
-    let names: Vec<&String> = forms.keys().collect();
     let all: Vec<&Vec<u32>> = forms.values().collect();
-    assert!(names.len() > 50, "{names:?}");
+    assert!(all.len() > 50, "{:?}", forms.keys());
+    run(&mut tester(Features::default()).unwrap(), &all, 30_000);
+}
+
+#[test]
+fn programs_on_vectors_give_what_arm_arithmetic_gives() {
+    let (scalar, vector) = (forms(), vector_forms());
+    assert!(vector.len() > 200, "{:?}", vector.keys());
+    let all: Vec<&Vec<u32>> = scalar.values().chain(vector.values()).collect();
+    run(&mut tester(Features::default()).unwrap(), &all, 60_000);
+}
+
+/// As the program that starts the translator finds them.
+#[test]
+fn programs_on_vectors_with_this_cpus_features_give_the_same() {
+    let vector = vector_forms();
+    let all: Vec<&Vec<u32>> = vector.values().collect();
+    // Of the CPUs with the first, all have the rest of the set.
+    let wide = is_x86_feature_detected!("avx512vbmi2") && is_x86_feature_detected!("avx512vl");
+    let features = if wide {
+        Features::AVX512
+    } else {
+        Features::default()
+    };
+    run(&mut tester(features).unwrap(), &all, 30_000);
+}
+
+/// With 16 vector registers, and what the `features` allow inside one ARM instruction.
+fn tester(features: Features) -> Result<Tester<Translator>, Error> {
     let plan = Plan::new(Features::default());
-    let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+    let inside = Plan {
+        features,
+        ..plan.clone()
+    };
+    Tester::new(Translator::new(inside), plan)
+}
+
+/// Runs random programs of the `forms`.
+fn run(tester: &mut Tester<Translator>, all: &[&Vec<u32>], programs: usize) {
     let mut random = Random(1);
     let mut window = Box::new([0; WINDOW_BYTES]);
-    for _ in 0..PROGRAMS {
-        let program = program(&mut random, &all);
+    let mut failed = BTreeMap::new();
+    for _ in 0..programs {
+        let program = program(&mut random, all);
         for _ in 0..6 {
             let before = start(&mut random, &program);
             let (after, loose) = expected(&before, &program.words);
@@ -301,35 +488,58 @@ fn programs_give_what_arm_arithmetic_gives() {
                 bytes: &mut window,
             };
             let outcome = tester.run(&program.words, &mut now, &mut memory);
-            let text: Vec<String> = program
-                .words
-                .iter()
-                .map(|&word| format!("{word:08x} {}", decode(word)))
-                .collect();
-            assert_eq!(outcome, Outcome::Done, "{text:#?}");
             now.fpsr = now.fpsr & !loose | after.fpsr & loose;
-            assert!(
-                now == after,
-                "{text:#?}\nbefore {before:x?}\nexpected {after:x?}\ncame {now:x?}"
-            );
+            if outcome != Outcome::Done || now != after {
+                let last = program.words.last().map_or(0, |word| word & 0xffff_fc00);
+                let wrong = failed.entry(last).or_insert((0, String::new()));
+                wrong.0 += 1;
+                if wrong.1.is_empty() {
+                    wrong.1 = format!("{outcome:?}\n{}", describe(&program, &before, &after, &now));
+                }
+            }
         }
     }
+    for (cases, first) in failed.values().take(12) {
+        println!("{cases} wrong, the first:\n{first}");
+    }
+    assert!(failed.is_empty(), "{} kinds are wrong", failed.len());
+}
+
+/// What went in and came out, of the registers that matter.
+fn describe(program: &Program, before: &State, expected: &State, came: &State) -> String {
+    let mut text = String::new();
+    for &word in &program.words {
+        text += &format!("  {word:08x} {}\n", decode(word));
+    }
+    let short = |state: &State| {
+        let vectors = program.vectors.map(|v| state.v[usize::from(v)]);
+        let generals = [0, 1].map(|n| state.x[usize::from(program.generals[n])]);
+        let State {
+            nzcv, fpcr, fpsr, ..
+        } = state;
+        format!("v {vectors:x?} x {generals:x?} nzcv {nzcv:x} fpcr {fpcr:x} fpsr {fpsr:x}")
+    };
+    for (name, state) in [("before", before), ("expected", expected), ("came", came)] {
+        text += &format!("  {name} {}\n", short(state));
+    }
+    text
 }
 
 /// The plan with 32 vector registers knows fewer instructions, and the assembler says so.
 #[test]
 fn every_form_has_code_for_every_register_and_mode() {
-    let forms = forms();
+    let mut forms = forms();
+    forms.extend(vector_forms());
     for features in [Features::default(), Features::AVX512] {
         let plan = Plan::new(features);
         for word in forms.values().flatten() {
-            let fields = fields(&decode(*word)).unwrap_or_default();
+            let inst = decode(*word);
+            let fields = fields(&inst).or(vector_fields(&inst)).unwrap_or_default();
             // V8 to V15 are the last to get a register: 31 is in one, and 15 in memory without AVX-512.
             for register in [0, 15, 31] {
-                let word = fields.iter().fold(*word, |word, field| {
-                    let (Field::Vector(at) | Field::General(at)) = *field;
-                    word | register << at
-                });
+                let word = fields
+                    .iter()
+                    .fold(*word, |word, field| word | field.with(register));
                 for ctx in [Ctx(0), Ctx::FP_FLUSH, Ctx::FP_ONE_NAN, Ctx::FP_HALF] {
                     let mut unit = Unit::default();
                     let request = Request {
