@@ -174,6 +174,7 @@ pub struct Request<'a> {
     pub words: &'a [u32],     // the ARM page (or a function that spans pages, when translating ahead of time)
     pub entry: u32,           // index to start from
     pub ctx: Ctx,
+    pub tagged: &'a [u16],    // words that have met addresses with a tag
     pub plan: &'a Plan,
     pub limit: u32,           // ARM instructions at most
 }
@@ -181,7 +182,7 @@ pub type Peek<'a> = dyn FnMut(i64, &mut [u8]) -> bool + 'a;           // reads g
 pub fn translate(r: &Request, peek: &mut Peek, out: &mut Unit);       // an unknown word becomes Stub::Undefined
 
 /// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
-#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi, single_step, three of FPCR, page size, the guest's feature set number
+#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi (TCR_EL1.TBI0: data addresses of the low half have a tag), single_step, three of FPCR, page size, the guest's feature set number
 
 pub struct Unit {
     pub code: Vec<u8>,
@@ -199,6 +200,10 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 - **What `peek` gives is a hint.** It is for the tables of a compiler's switches, whose cases then are in one unit. Memory may be another one a moment later, or in another space that shares the
   unit, so a unit is right whatever `peek` said: a branch compares the address it computed with those it knows, and looks up any other. What was peeked is no part of `used`, and the file
   keeps nothing of it. False for what would fault, for devices, and where there is no memory behind the words, as ahead of time.
+- **`tagged` is a hint too**: words of the page, in order, that have met addresses with a tag in the top byte. x86 has no page for these, so each such access is done by hand, which takes microseconds.
+  In a context with `tbi`, a unit takes the tag out before the accesses at these words, and before any other from the same base register. As most pointers have no tag, the others pay nothing.
+  Such a unit is right for an address without a tag as well, so `tagged` is part of no key, and nobody has to know which of the two a unit is. An address of the high half stays as it is, and what is
+  written back or noted as an exclusive's address has the tag.
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
   registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands: the same for the same ones, and otherwise different, as those who compare its results expect. The key is left out, as ring 3 has no address for it.
@@ -316,8 +321,12 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **A fault without an address.** x86 tells none (#GP) for an address that is not canonical, and for one that is not aligned for `cmpxchg16b` or `vmovdqa`. ARM needs it for FAR_EL1, so the
   runtime asks the translator what the ARM word accesses with the registers from before it (`Translate::reach`). If part of that is not canonical, it is a `data_fault` at the first such address;
   if not, it is `Exception::Unaligned`. So a unit uses an instruction that needs alignment only where ARM does too, or behind a test.
+- **An address with a tag** (TCR_EL1.TBI0) is such a one. `data_fault` gets it as it is, tag and all, as FAR_EL1 does. If the page is there the host says `Resume`, and the runtime has the instruction
+  done by hand, so `read`, `write` and `exchange` take tags too. The second time at the same word the unit is dropped (`Cache::met_tag`), and the next one takes the tag out;
+  the translation file is told that its units of that word are outdated (`Kept::outdate`), and gets the new ones. An access of that one that
+  fails is a `data_fault` at the address with its tag. The high half has no tags in macOS (TBI1 is 0); where it has, each access is done by hand.
 - **A fault with an address is ARM's, not x86's**: the runtime asks `reach` there too. An atomic faults as a write even where x86 only reads first, and an address below the one ARM has
-  (DC ZVA with an address inside its block) becomes that one. What is left to the host is ESR's WnR for an atomic: 0 if the page does not let it read either, else 1. Unaligned atomics arrive with
+  (DC ZVA with an address inside its block) becomes that one, and one whose tag the unit took out has it again. What is left to the host is ESR's WnR for an atomic: 0 if the page does not let it read either, else 1. Unaligned atomics arrive with
   `write` false, as ARM has it.
 - **Exclusives.** LDXR notes its address and what it read in `Cpu.excl_addr` and `excl_val`; STXR is a compare-and-exchange with that value, and then closes the monitor (`excl_addr` = `u64::MAX`), as
   CLREX does. So no store of another vCPU needs to know of a monitor. If others change the value and change it back in between, STXR succeeds, where ARM's would fail. What a host does for it:
@@ -345,6 +354,8 @@ impl Cache {
     pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for; GLOBAL's takes only units of GLOBAL
     pub fn origin(&self, host: u64) -> Option<Origin>;                       // the row at a host address, and all of the ARM state's places there
     pub fn behind(&self, o: &Origin) -> Option<Origin>;                      // the next row, where an instruction's code ends
+    pub fn met_tag(&self, o: &Origin) -> bool;                               // an access was done by hand for its tag; true: its unit is dropped, and others are to take the tag out
+    pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
     pub fn enter(&self, t: Table, pc: u64, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
     pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes changed: IC
@@ -395,6 +406,7 @@ multiple of 4096:
 - `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it for a unit that can be entered at a word before it translates, and hand it each new one. The file
   gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
   with `Kept::save` when the machine ends. While the host is not ready, up to 16 MiB wait, and what comes then is not kept.
+  Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
 
