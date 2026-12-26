@@ -14,13 +14,15 @@
 use core::ops::Range;
 use core::sync::atomic::Ordering::Release;
 
+use cache::Addresses;
 use state::{Cpu, Private, Shown, Vcpu};
+use unit::{Ctx, Stub};
 
 use crate::heap::{reach, zeroed};
 use crate::layout::{self, Layout, PAGE};
 use crate::lock::Once;
-use crate::log;
 use crate::paging::{DATA, Error, USER_CONSTANTS, USER_DATA, map};
+use crate::{code, log};
 
 /// Between one vCPU's place and the next.
 const STRIDE: u64 = 0x40000;
@@ -33,6 +35,12 @@ const RETURNS_LEN: u64 = 0x10000;
 pub(crate) enum El {
     El0,
     El1,
+}
+
+impl El {
+    pub(crate) fn of(ctx: Ctx) -> El {
+        if ctx.has(Ctx::EL1) { El::El1 } else { El::El0 }
+    }
 }
 
 /// Guest-physical addresses: of the [`Vcpu`]s, one after the other, and of the return stacks, EL0's
@@ -95,6 +103,37 @@ pub(crate) fn returns(number: u32, el: El) -> Range<u64> {
 pub(crate) fn last_pair(number: u32, el: El) -> *mut [u64; 2] {
     let end = (u64::from(number) * 2 + el as u64 + 1) * RETURNS_LEN;
     reach(MEMORY.get().returns + end - 16).cast()
+}
+
+/// `rsp` for an empty return stack: it points at a pair that no ARM address matches and whose code is
+/// `Lookup`. The pair is written here each time, as a program may have written over its own.
+pub(crate) fn empty(number: u32, el: El) -> u64 {
+    let ctx = match el {
+        El::El0 => Ctx(0),
+        El::El1 => Ctx::EL1,
+    };
+    let lookup = code::get().stub(Stub::Lookup, ctx).unwrap_or_default();
+    // SAFETY: the vCPU's own return stack, and it is in the monitor now.
+    unsafe { last_pair(number, el).write([1, lookup]) };
+    returns(number, el).end - 16
+}
+
+/// `rsp` for the same access to an emptied return stack, if `va` is in one of the pages around it and
+/// `rsp` got there too.
+///
+/// The stack holds whole pairs, so the first half of one is what finds no room, and starts over in an
+/// empty stack. `rsp` may already have moved for it.
+pub(crate) fn emptied(number: u32, el: El, va: u64, rsp: u64) -> Option<u64> {
+    let Range { start, end } = returns(number, el);
+    let near = |va: u64, of: u64| va.abs_diff(of) <= 16;
+    let edge = if va < start && near(va, start) && near(rsp, start) {
+        start
+    } else if va >= end && near(va, end) && near(rsp, end) {
+        end
+    } else {
+        return None;
+    };
+    Some(empty(number, el).wrapping_add(rsp).wrapping_sub(edge))
 }
 
 fn place(number: u32, el: El) -> u64 {

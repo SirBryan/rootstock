@@ -3,7 +3,14 @@ use core::arch::asm;
 
 pub(crate) const MSR_APIC_BASE: u32 = 0x1b;
 pub(crate) const MSR_TSC_DEADLINE: u32 = 0x6e0;
+pub(crate) const MSR_EFER: u32 = 0xc000_0080;
+pub(crate) const MSR_STAR: u32 = 0xc000_0081;
+pub(crate) const MSR_LSTAR: u32 = 0xc000_0082;
+pub(crate) const MSR_FMASK: u32 = 0xc000_0084;
 pub(crate) const MSR_GS_BASE: u32 = 0xc000_0101;
+
+/// `syscall` is on.
+pub(crate) const EFER_SCE: u64 = 1 << 0;
 
 pub(crate) const CR0_WP: u64 = 1 << 16;
 pub(crate) const CR4_PGE: u64 = 1 << 7;
@@ -110,6 +117,13 @@ pub(crate) fn call_vmm(call: abi::Call) {
 pub(crate) fn sleep() {
     // SAFETY: the interrupts' vectors have stacks of their own and keep every register.
     unsafe { asm!("sti", "hlt", "cli") };
+}
+
+/// Takes the interrupts that are waiting, and goes on. Interrupts are off before and after.
+#[cfg(feature = "selftest")]
+pub(crate) fn interrupts_for_a_moment() {
+    // SAFETY: as in `sleep`. The first instruction behind `sti` still runs before any of them.
+    unsafe { asm!("sti", "nop", "nop", "cli") };
 }
 
 /// This vCPU does nothing any more.

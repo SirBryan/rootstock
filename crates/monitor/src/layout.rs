@@ -9,6 +9,8 @@
 //! | 288 GiB | Each vCPU's own data and stacks ([`percpu`](crate::percpu)) |
 //! | 320 GiB | Ring 3's window: each vCPU's ARM registers and return stack ([`vcpus`](crate::vcpus)) |
 //! | 352 GiB | Ring 0's window: the same |
+//! | 384 GiB | EL0's stubs, translated code and lookup tables ([`code`](crate::code)) |
+//! | 416 GiB | EL1's |
 //!
 //! Each begins at a random distance from its place, and so does the slot, among those that Linux
 //! and macOS leave empty: Linux uses the high half's first slots for a map of memory and those from
@@ -37,6 +39,8 @@ pub(crate) struct Layout {
     pub(crate) percpu: u64,
     /// Ring 3's and ring 0's.
     pub(crate) windows: [u64; 2],
+    /// Where EL0's and EL1's translated code runs.
+    pub(crate) code: [u64; 2],
 }
 
 impl Layout {
@@ -44,14 +48,21 @@ impl Layout {
         let slot = FIRST + random() % SLOTS;
         let start = 0xffff << 48 | slot << SLOT_BITS;
         let page = || random() % (16 * GIB / PAGE) * PAGE;
+        let large = || random() % (16 * GIB / LARGE) * LARGE;
         Layout {
             slot: slot as usize,
             own: start + random() % 28 * GIB,
             ram: start + (32 + random() % 32) * GIB,
-            image: start + 256 * GIB + random() % (16 * GIB / LARGE) * LARGE,
+            image: start + 256 * GIB + large(),
             percpu: start + 288 * GIB + page(),
             windows: [320, 352].map(|at| start + at * GIB + page()),
+            code: [384, 416].map(|at| start + at * GIB + large()),
         }
+    }
+
+    /// Whether the address is in the monitor's slot.
+    pub(crate) fn holds(&self, va: u64) -> bool {
+        va >> SLOT_BITS == self.own >> SLOT_BITS
     }
 }
 

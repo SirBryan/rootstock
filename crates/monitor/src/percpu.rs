@@ -6,6 +6,7 @@
 )]
 use crate::layout::PAGE;
 use crate::paging::{self, DATA};
+use crate::way::Way;
 use crate::x86::*;
 use crate::{apic, heap};
 use core::arch::asm;
@@ -13,6 +14,7 @@ use core::arch::asm;
 use core::cell::Cell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use state::Features;
 
 /// Between one vCPU's area and the next.
 pub(crate) const STRIDE: u64 = 0x40000;
@@ -37,7 +39,10 @@ pub(crate) const IST_DOUBLE: u8 = 4;
 pub(crate) const IST_MACHINE: u8 = 5;
 
 pub(crate) const KERNEL_CODE: u16 = 0x08;
-const KERNEL_DATA: u16 = 0x10;
+pub(crate) const KERNEL_DATA: u16 = 0x10;
+/// Ring 3's, with its number in the low bits.
+pub(crate) const USER_DATA: u16 = 0x18 | 3;
+pub(crate) const USER_CODE: u16 = 0x20 | 3;
 const TASK: u16 = 0x28;
 
 /// x86's task-state segment, of which only the stacks matter.
@@ -63,6 +68,8 @@ pub(crate) struct PerCpu {
     pub(crate) number: u32,
     _zero: u32,
     pub(crate) crash_top: u64,
+    /// In and out of translated code.
+    pub(crate) way: Way,
     task: Task,
     descriptors: [u64; 7],
     /// The interrupts this vCPU has taken, by vector from 0xe0 on.
@@ -74,6 +81,7 @@ pub(crate) struct PerCpu {
 
 /// Offsets from `gs` for the vectors' code.
 pub(crate) const GS_IST_MAIN: usize = offset_of!(PerCpu, task) + offset_of!(Task, ist);
+pub(crate) const GS_WAY: usize = offset_of!(PerCpu, way);
 pub(crate) const GS_CRASH_TOP: usize = offset_of!(PerCpu, crash_top);
 const _: () = assert!(size_of::<PerCpu>() as u64 <= DATA_AT.1 && size_of::<Task>() == 104);
 
@@ -134,8 +142,7 @@ pub(crate) unsafe fn load(area: u64) {
     // A task descriptor: the base in four pieces, the limit, type 9, present.
     let low = limit | (task & 0xff_ffff) << 16 | 0x89 << 40 | (task >> 24 & 0xff) << 56;
     // SAFETY: the area is this vCPU's alone and nothing refers to it yet. The selectors are those
-    // of the table loaded here, whose first entries are the flat code and data segments; `sysret`
-    // asks for this order.
+    // of the table loaded here, whose first entries are the flat code and data segments.
     unsafe {
         (&raw mut (*data).crash_top).write(top(CRASH));
         (&raw mut (*data).task.ist).write_unaligned([
@@ -186,6 +193,8 @@ pub(crate) unsafe fn load(area: u64) {
     crate::traps::load();
     control();
     apic::init();
+    // SAFETY: all it needs has just been loaded.
+    unsafe { me().way.init(features().has(Features::AVX512)) };
 }
 
 /// What `lgdt` and `lidt` read.
@@ -207,6 +216,22 @@ fn control() {
         write_cr4(read_cr4() | more | if tags { CR4_PCIDE } else { 0 });
         write_xcr0(u64::from(sets));
     }
+}
+
+/// What the CPU has beyond the least that the start checked, for the register plan.
+pub(crate) fn features() -> Features {
+    let more = cpuid(7, 0);
+    let wide = 1 << 16 | 1 << 17 | 1 << 30 | 1 << 31;
+    // The CPU has the registers, and the VMM lets them be turned on.
+    let wide = more.ebx & wide == wide && cpuid(0xd, 0).eax & 0xe0 == 0xe0;
+    [
+        (wide, Features::AVX512),
+        (more.ebx & 1 << 29 != 0, Features::SHA),
+        (more.ecx & 1 << 8 != 0, Features::GFNI),
+    ]
+    .into_iter()
+    .filter(|(there, _)| *there)
+    .fold(Features::default(), |all, (_, one)| all.with(one))
 }
 
 /// How often this vCPU has taken `vector`.

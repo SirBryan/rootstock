@@ -1,5 +1,8 @@
 //! Tests of the monitor's own machinery, on the machine itself. `run-vm`'s tests start the monitor
 //! with [`ENTRY`] as the ARM entry and a test's number as X0, and read the log.
+mod units;
+mod ways;
+
 use crate::layout::PAGE;
 use crate::paging::{self, DATA, map};
 use crate::percpu::{me, taken};
@@ -22,6 +25,8 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
         4 => x86::halt(),
         5 => together(),
         6 => windows(number),
+        7 => ways::run(number),
+        8 => ways::wild_kernel(number),
         _ => log::crash(format_args!("no self-test {test}")),
     }
 }
@@ -34,6 +39,16 @@ fn meet() {
     while HERE.load(Acquire) / cpus == round {
         core::hint::spin_loop();
     }
+}
+
+/// The test went well, once all are here.
+fn end(number: u32) -> ! {
+    meet();
+    if number == 0 {
+        log::log!("all well");
+        x86::call_vmm(abi::Call::Off);
+    }
+    x86::halt()
 }
 
 macro_rules! same {
@@ -58,12 +73,7 @@ fn machinery(number: u32) -> ! {
     meet();
     timer();
     from_the_vmm(number);
-    meet();
-    if number == 0 {
-        log::log!("all well");
-        x86::call_vmm(abi::Call::Off);
-    }
-    x86::halt()
+    end(number)
 }
 
 /// One page of memory in the vCPU's own corner of the slot, between unmapped ones, which ARM code's
@@ -318,11 +328,7 @@ fn windows(number: u32) -> ! {
     // SAFETY: the VMM is told where the registers are, in the monitor's own memory.
     let vcpu = unsafe { &*heap::reach(told).cast::<Vcpu>() };
     same!(vcpu.cpu.x[3], u64::from(number) + 7);
-    meet();
-    if number == 0 {
-        x86::call_vmm(abi::Call::Off);
-    }
-    x86::halt()
+    end(number)
 }
 
 /// The 8 bytes at one of ring 3's addresses.

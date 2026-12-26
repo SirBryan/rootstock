@@ -5,7 +5,7 @@
 //! interrupts on theirs. While either is at work, exceptions go to the crash stack, for then the
 //! fault is the monitor's own.
 use crate::percpu::{self, GS_CRASH_TOP, GS_IST_MAIN, KERNEL_CODE, Pointer};
-use crate::{apic, log, x86};
+use crate::{apic, log, way, x86};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering::Relaxed;
@@ -170,6 +170,7 @@ extern "C" fn trap(f: &mut Frame) {
         vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER) => {
             me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
             apic::end();
+            way::interrupted(f);
         }
         apic::SPURIOUS => {}
         _ => {
@@ -179,7 +180,9 @@ extern "C" fn trap(f: &mut Frame) {
             {
                 return;
             }
-            broken(f, "in the monitor");
+            if !way::exception(f) {
+                broken(f, "in the monitor");
+            }
         }
     }
 }

@@ -8,9 +8,9 @@
     clippy::multiple_unsafe_ops_per_block,
     reason = "the image's own bounds and relocations are read as one table"
 )]
-use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
+use crate::layout::{LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
-use crate::{heap, layout, log, percpu, traps, vcpus, x86};
+use crate::{code, guest, heap, layout, log, percpu, traps, vcpus, x86};
 use abi::Boot;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -214,7 +214,17 @@ fn check(b: &Boot) {
         ("the TSC deadline timer", basic.ecx & 1 << 24),
         ("XSAVE", basic.ecx & 1 << 26),
         ("CMPXCHG16B", basic.ecx & 1 << 13),
+        // What translated code counts on.
+        ("SSE4.2", basic.ecx & 1 << 20),
+        ("POPCNT", basic.ecx & 1 << 23),
+        ("PCLMULQDQ", basic.ecx & 1 << 1),
+        ("AES", basic.ecx & 1 << 25),
+        ("FMA", basic.ecx & 1 << 12),
+        ("F16C", basic.ecx & 1 << 29),
+        ("MOVBE", basic.ecx & 1 << 22),
+        ("LZCNT", extended.ecx & 1 << 5),
         ("AVX2", more.ebx & 1 << 5),
+        ("BMI1", more.ebx & 1 << 3),
         ("BMI2", more.ebx & 1 << 8),
         ("FSGSBASE", more.ebx & 1),
         ("SMEP", more.ebx & 1 << 7),
@@ -245,12 +255,6 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
         // SAFETY: the tables are new, and the window is the monitor's alone.
         unsafe { map(bare, l.own + at, at, len, DATA)? };
     }
-    // The first 4 GiB of ARM-physical addresses lie apart from the rest.
-    let below = (4 * GIB).saturating_sub(b.ram.at).min(b.ram.len);
-    for (at, len) in [(b.ram.at, below), (b.ram.at + below, b.ram.len - below)] {
-        // SAFETY: as above.
-        unsafe { map(bare, l.ram + at, b.guest_physical(at), len, DATA)? };
-    }
     let part = |of: *const u8| of as u64 - image();
     let (constants, data) = (
         part(&raw const CONSTANTS_START),
@@ -269,6 +273,8 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
         percpu::make(bare, l.percpu + u64::from(cpu) * percpu::STRIDE, cpu)?;
     }
     vcpus::make(bare, l, b.cpus)?;
+    code::make(bare, l, b.cache)?;
+    guest::make(b, l, bare)?;
     BARE.store(bare, Relaxed);
     let slot = l.slot as u64 * 8;
     // SAFETY: both tables are ours, and the VMM's own is where CR3 says.

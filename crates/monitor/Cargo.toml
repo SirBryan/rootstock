@@ -17,4 +17,7 @@ selftest = []
 
 [target.'cfg(target_os = "none")'.dependencies]
 abi.workspace = true
+cache.workspace = true
+runtime.workspace = true
 state.workspace = true
+unit.workspace = true

@@ -5,6 +5,8 @@
 //! - `layout`: where things are in the one top-level slot of addresses the monitor keeps to itself.
 //! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
+//! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it.
+//! - `guest`: the ARM system's memory, as its code and the monitor reach it.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own.
@@ -20,11 +22,18 @@
     )
 )]
 
+#[cfg(target_os = "none")]
+extern crate alloc;
+
 #[cfg(any(target_os = "none", test))]
 mod frames;
 
 #[cfg(target_os = "none")]
 mod apic;
+#[cfg(target_os = "none")]
+mod code;
+#[cfg(target_os = "none")]
+mod guest;
 #[cfg(target_os = "none")]
 mod heap;
 #[cfg(target_os = "none")]
@@ -45,6 +54,8 @@ mod start;
 mod traps;
 #[cfg(target_os = "none")]
 mod vcpus;
+#[cfg(target_os = "none")]
+mod way;
 #[cfg(target_os = "none")]
 mod x86;
 

@@ -98,6 +98,30 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn code_of_both_rings_is_entered_and_left_with_exact_state() {
+        for cpus in [1, 2, 4, 16] {
+            let mut machine = selftest(7, cpus);
+            machine.limit = Duration::from_secs(60);
+            let outcome = machine.run().unwrap();
+            ends(&outcome, &End::Off);
+            println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_wild_pointer_of_the_arm_kernel_ends_the_machine_with_a_message() {
+        let outcome = selftest(8, 1).run().unwrap();
+        ends(&outcome, &End::Crash);
+        assert!(
+            outcome.log.contains("EL1 went to the monitor's memory"),
+            "{}",
+            outcome.log
+        );
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn a_machine_that_never_ends_is_stopped() {
         let mut machine = selftest(4, 2);
         machine.limit = Duration::from_millis(300);

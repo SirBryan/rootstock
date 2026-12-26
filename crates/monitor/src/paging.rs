@@ -20,6 +20,8 @@ pub(crate) const TEXT: u64 = PRESENT | GLOBAL;
 /// another address for each.
 pub(crate) const USER_DATA: u64 = DATA | USER;
 pub(crate) const USER_CONSTANTS: u64 = CONSTANTS | USER;
+/// What ring 3 may run. SMEP keeps ring 0 from it.
+pub(crate) const USER_TEXT: u64 = TEXT | USER;
 
 /// The entry for `va` in the table at `table`, which is of `level`: 4 at the top, 1 for pages.
 pub(crate) fn entry(table: u64, va: u64, level: u32) -> *mut u64 {

@@ -47,7 +47,10 @@ name = "monitor"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "cache",
+ "runtime",
  "state",
+ "unit",
 ]
 
 [[package]]

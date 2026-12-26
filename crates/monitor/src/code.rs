@@ -1,0 +1,179 @@
+//! The memory for translated code and lookup tables, and the stubs through which code leaves.
+//!
+//! EL0 and EL1 have a range each, as SMEP keeps ring 0 from running ring 3's pages: the stubs, then
+//! the code, then the tables, all within reach of 4 bytes of displacement. Where code runs, no ring
+//! can write it, and nobody can run the tables. The cache writes both through the monitor's window on
+//! its own memory.
+use core::ops::Range;
+use core::ptr::NonNull;
+
+use cache::{Addresses, Area, Level};
+use unit::{Ctx, Stub};
+
+use crate::heap::reach;
+use crate::layout::{LARGE, Layout};
+use crate::lock::Once;
+use crate::paging::{CONSTANTS, Error, TEXT, USER_CONSTANTS, USER_TEXT, map};
+use crate::vcpus::El;
+use crate::way;
+
+/// The stubs with a name, by their number.
+const NAMED: [Stub; 19] = [
+    Stub::Lookup,
+    Stub::Link,
+    Stub::Svc,
+    Stub::Hvc,
+    Stub::Brk,
+    Stub::Undefined,
+    Stub::Eret,
+    Stub::SysRead,
+    Stub::SysWrite,
+    Stub::Tlbi,
+    Stub::Ic,
+    Stub::Dc,
+    Stub::At,
+    Stub::DsbIsh,
+    Stub::Isb,
+    Stub::Wfi,
+    Stub::Wfe,
+    Stub::Sev,
+    Stub::Yield,
+];
+/// How many `Op`s and how many `Mem`s there can be. The translator has a few hundred at most.
+const RARE: u32 = 1024;
+/// The numbers of `Op(0)` and `Mem(0)`.
+const OP: u32 = 32;
+const MEM: u32 = OP + RARE;
+
+/// Bytes of one stub, and of all.
+const STUB: usize = 32;
+const STUBS: u64 = ((MEM + RARE) as usize * STUB).next_multiple_of(4096) as u64;
+/// A range is shorter than this, so that all of it is in reach.
+const RANGE_MAX: u64 = 1 << 30;
+
+fn number(stub: Stub) -> Option<u32> {
+    match stub {
+        Stub::Op(n) => (u32::from(n) < RARE).then_some(OP + u32::from(n)),
+        Stub::Mem(n) => (u32::from(n) < RARE).then_some(MEM + u32::from(n)),
+        named => (0..)
+            .zip(NAMED)
+            .find_map(|(number, stub)| (stub == named).then_some(number)),
+    }
+}
+
+/// The stub with this number.
+pub(crate) fn stub(number: u32) -> Option<Stub> {
+    match number {
+        0..OP => NAMED.get(number as usize).copied(),
+        OP..MEM => Some(Stub::Op((number - OP) as u16)),
+        _ => (number < MEM + RARE).then_some(Stub::Mem((number - MEM) as u16)),
+    }
+}
+
+/// One level's range.
+#[derive(Clone, Copy)]
+struct Part {
+    /// Where the stubs run; the code follows.
+    run: u64,
+    /// The same, guest-physical.
+    at: u64,
+    /// Bytes of the stubs and the code; the tables follow.
+    code: u64,
+    tables: u64,
+}
+
+/// Where translated code finds its stubs: [`cache::Addresses`].
+pub(crate) struct Code([Part; 2]);
+
+static CODE: Once<Code> = Once::new();
+
+pub(crate) fn get() -> &'static Code {
+    CODE.get()
+}
+
+/// Maps the code cache under the table `root`, and writes the stubs. `memory` is the VMM's to give.
+pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error> {
+    let half = (memory.len / 2).min(RANGE_MAX) / LARGE * LARGE;
+    // An entry of 16 bytes is worth a few instructions' code. Whole large pages for both.
+    let tables = (half / 4).next_multiple_of(LARGE);
+    if half < 2 * LARGE {
+        return Err(Error::Memory);
+    }
+    let part = |el: El| Part {
+        run: l.code[el as usize],
+        at: memory.at + el as u64 * half,
+        code: half - tables,
+        tables,
+    };
+    let code = Code([part(El::El0), part(El::El1)]);
+    let rights = [(USER_TEXT, USER_CONSTANTS), (TEXT, CONSTANTS)];
+    for (part, (text, constants)) in code.0.iter().zip(rights) {
+        // SAFETY: the tables are new. What can be run and read is code for that ring, and tables.
+        unsafe { map(root, part.run, part.at, part.code, text)? };
+        let (va, pa) = (part.run + part.code, part.at + part.code);
+        // SAFETY: as above.
+        unsafe { map(root, va, pa, part.tables, constants)? };
+    }
+    for (part, bytes) in code.0.iter().zip([way::stub_el0, way::stub_el1]) {
+        // `int3` between the stubs.
+        // SAFETY: the memory is ours, and nobody runs it yet.
+        unsafe { reach(part.at).write_bytes(0xcc, STUBS as usize) };
+        for number in 0..MEM + RARE {
+            let Some(stub) = stub(number) else { continue };
+            let to = reach(part.at + u64::from(number) * STUB as u64);
+            // SAFETY: as above, and inside the stubs' part.
+            unsafe { to.cast::<[u8; STUB]>().write(bytes(number, called(stub))) };
+        }
+    }
+    CODE.set(code);
+    Ok(())
+}
+
+/// Whether the stub is called, and not jumped to.
+fn called(stub: Stub) -> bool {
+    !matches!(stub, Stub::Lookup | Stub::Link)
+}
+
+/// Where code of `el` runs, its stubs included.
+pub(crate) fn range(el: El) -> Range<u64> {
+    let part = get().0[el as usize];
+    part.run..part.run + part.code
+}
+
+/// The stub of EL0 that `at` is in.
+pub(crate) fn stub_at(at: u64) -> Option<Stub> {
+    let offset = at.wrapping_sub(range(El::El0).start);
+    stub(u32::try_from(offset / STUB as u64).ok()?)
+}
+
+/// The cache's memory: EL0's, EL1's.
+///
+/// # Safety
+/// For one cache only.
+pub(crate) unsafe fn levels() -> Option<[Level; 2]> {
+    let area = |at: u64, run: u64, len: u64| {
+        let write = NonNull::new(reach(at))?;
+        // SAFETY: the monitor's own memory, mapped for good, and the caller's word that nobody else
+        // has it.
+        unsafe { Area::new(write, run, len as usize) }
+    };
+    let level = |p: Part| {
+        Some(Level {
+            code: area(p.at + STUBS, p.run + STUBS, p.code - STUBS)?,
+            tables: area(p.at + p.code, p.run + p.code, p.tables)?,
+        })
+    };
+    let [user, kernel] = get().0;
+    Some([level(user)?, level(kernel)?])
+}
+
+impl Addresses for Code {
+    fn stub(&self, stub: Stub, ctx: Ctx) -> Option<u64> {
+        let part = self.0[El::of(ctx) as usize];
+        Some(part.run + u64::from(number(stub)?) * STUB as u64)
+    }
+
+    fn known(&self, _: u32, _: Ctx) -> Option<u64> {
+        None
+    }
+}
