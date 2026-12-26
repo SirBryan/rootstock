@@ -3,8 +3,10 @@
 //!
 //! How a vCPU uses it, in the order that keeps rules 3 to 6 of section 9:
 //!
-//! 1. [`Cache::now`], then walk the ARM page tables and copy the page, then [`Cache::find`]; if there
-//!    is nothing, translate and [`Cache::place`]. If a drop overtook the copy, start again.
+//! 1. [`Cache::look_up`]: where translated code would go by itself, the vCPU can go as it is. If that
+//!    finds nothing, [`Cache::now`], then walk the ARM page tables and copy the page, then
+//!    [`Cache::find`]; if there is nothing, translate and [`Cache::place`]. If a drop overtook the
+//!    copy, start again.
 //! 2. [`Cache::enter`] or [`Cache::link`], so that translated code gets there by itself next time.
 //! 3. When asked, leave translated code, empty the return stacks and call [`Cache::quiet`]. From
 //!    then on it uses nothing it had from the cache before: no address, [`Found`], [`ExitId`] or
@@ -12,8 +14,9 @@
 //!    Before it runs translated code again, it runs a serializing instruction, as `iret` is.
 //!
 //! The locks inside are held with interrupts off in the monitor: its caller sees to that.
-//! Hot paths are [`Cache::find`], [`Cache::link`], [`Cache::enter`], and a drop that finds nothing,
-//! as nearly every one does. They don't allocate, and hold the lock for a few reads and writes.
+//! Hot paths are [`Cache::look_up`], which takes no lock, and [`Cache::find`], [`Cache::link`],
+//! [`Cache::enter`], and a drop that finds nothing, as nearly every one does. They don't allocate, and
+//! hold the lock for a few reads and writes.
 //! Whatever has more to do gives the lock up after each page's units, so that others get it.
 #![no_std]
 extern crate alloc;
@@ -38,6 +41,7 @@ use core::ops::{Bound, RangeInclusive};
 
 use unit::{Ctx, Malformed, RegisterMap, Row, SpaceId, Stub, Unit};
 
+use area::Entries;
 pub use area::{Area, Entry};
 use chunks::Chunks;
 use extents::{Extents, GRAIN};
@@ -145,6 +149,8 @@ pub struct Level {
 /// Translated code, for every vCPU of a machine.
 pub struct Cache {
     moments: Moments,
+    /// The memory of the tables for EL0 and EL1. It lives as long as `inner`, which has the areas.
+    entries: [Entries; 2],
     inner: Lock<Inner>,
 }
 
@@ -303,6 +309,7 @@ impl Cache {
         let entries = table_entries.clamp(4, 1 << 24).next_power_of_two();
         Cache {
             moments: Moments::new(cpus),
+            entries: [user.tables.entries(), kernel.tables.entries()],
             inner: Lock::new(Inner {
                 code: [Pool::new(user.code), Pool::new(kernel.code)],
                 tables: [Pool::new(user.tables), Pool::new(kernel.tables)],
@@ -411,6 +418,16 @@ impl Cache {
                 return table;
             }
         }
+    }
+
+    /// The host address that translated code would find for `pc` in a lookup table, if there is one. It is
+    /// good for as long as that code's own finds are: until this vCPU's next `quiet`.
+    #[must_use]
+    pub fn look_up(&self, table: Table, pc: u64) -> Option<u64> {
+        let at = table.at.wrapping_add(pc << 2 & table.mask);
+        // SAFETY: the area is this cache's, and lives as long.
+        let entry = unsafe { self.entries[level(table.ctx)].load(at) }?;
+        (entry.pc == pc).then_some(entry.host)
     }
 
     /// Writes `to` into a lookup table. False, and nothing changes, if the unit or the table is gone

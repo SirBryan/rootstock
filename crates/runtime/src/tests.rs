@@ -5,6 +5,7 @@ extern crate std;
 
 use alloc::vec;
 use core::ptr::NonNull;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -377,8 +378,10 @@ struct Machine<'a> {
     by_hand: usize,
     /// [`Host::read`] has just failed.
     failed: bool,
-    /// How often code was looked up.
-    lookups: u32,
+    /// How often the runtime was asked for the code of an address.
+    lookups: Cell<u32>,
+    /// How often it had the page copied for that.
+    copies: u32,
     /// Host instructions run, and at how many the interrupt comes.
     steps: u64,
     interrupt_at: u64,
@@ -503,6 +506,7 @@ impl Host for Machine<'_> {
     }
 
     fn space(&self, _: &Vcpu) -> SpaceId {
+        self.lookups.set(self.lookups.get() + 1);
         SpaceId(1)
     }
 
@@ -515,7 +519,7 @@ impl Host for Machine<'_> {
         if va & !0x3fff != PAGE {
             return Err(Fault(4));
         }
-        self.lookups += 1;
+        self.copies += 1;
         to[..PROGRAM.len()].copy_from_slice(&PROGRAM);
         Ok(CodePage {
             words: PAGE_WORDS,
@@ -688,7 +692,7 @@ fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32) {
                 setup.interrupt_at
             );
         }
-        (machine.steps, machine.lookups, made)
+        (machine.steps, machine.lookups.get(), made)
     })
 }
 
@@ -697,6 +701,19 @@ fn start<T>(
     setup: Setup,
     kept: Option<&Kept<'_>>,
     then: impl FnOnce(&Machine<'_>, &Vcpu, u64, u32) -> T,
+) -> T {
+    ready(setup, kept, |machine, vcpu, runtime, translator| {
+        let stopped = runtime.run(vcpu, machine, translator);
+        assert_eq!(stopped, Stopped::Left);
+        then(machine, vcpu, runtime.float_traps(), translator.made)
+    })
+}
+
+/// Has `run` do something with all that it takes to run the program.
+fn ready<T>(
+    setup: Setup,
+    kept: Option<&Kept<'_>>,
+    run: impl FnOnce(&mut Machine<'_>, &mut Vcpu, &mut Runtime<'_>, &mut Translator) -> T,
 ) -> T {
     let Setup {
         limit,
@@ -729,7 +746,8 @@ fn start<T>(
         device,
         by_hand: 0,
         failed: false,
-        lookups: 0,
+        lookups: Cell::new(0),
+        copies: 0,
         steps: 0,
         interrupt_at,
         interrupts: 0,
@@ -750,9 +768,44 @@ fn start<T>(
     if let Some(kept) = kept {
         runtime = runtime.keeping(kept);
     }
-    let stopped = runtime.run(&mut vcpu, &mut machine, &mut translator);
-    assert_eq!(stopped, Stopped::Left);
-    then(&machine, &vcpu, runtime.float_traps(), translator.made)
+    run(&mut machine, &mut vcpu, &mut runtime, &mut translator)
+}
+
+#[test]
+fn code_is_copied_only_where_translated_code_would_not_find_it_either() {
+    // The last part of the program: system calls, system registers and other contexts, and no TLBI.
+    let part = PAGE + 9 * 4;
+    for limit in 1..=PROGRAM.len() {
+        let setup = Setup {
+            limit,
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            let mut run = |machine: &mut Machine<'_>, from: &Seen| {
+                *vcpu = Vcpu::RESET;
+                vcpu.cpu.pc = from.0;
+                vcpu.cpu.x[..9].copy_from_slice(&from.1);
+                (machine.written, machine.copies) = (None, 0);
+                let stopped = runtime.run(vcpu, machine, translator);
+                assert_eq!(stopped, Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                machine.copies
+            };
+            let whole = machine.expected[0];
+            let last = *machine
+                .expected
+                .iter()
+                .find(|&&(pc, _)| pc == part)
+                .unwrap();
+            assert!(run(machine, &whole) > 0);
+            // The first time it enters here, and links what is left.
+            run(machine, &last);
+            assert_eq!(run(machine, &last), 0, "{limit} in a unit");
+            machine.cache.drop_frame(FRAME);
+            assert!(run(machine, &last) > 0, "{limit} in a unit, dropped");
+        });
+    }
 }
 
 #[test]

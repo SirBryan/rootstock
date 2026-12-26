@@ -3,6 +3,7 @@ extern crate std;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use unit::{EntryPoint, Exit, FlagsAt, Home, JMP, MapId, RegisterMap, Reloc};
@@ -16,7 +17,7 @@ pub(crate) fn area(len: usize) -> Area {
     #[derive(Clone)]
     struct Line([u8; 64]);
     let memory = Vec::leak(vec![Line([0; 64]); len / 64]);
-    let write = core::ptr::NonNull::from(&mut *memory).cast::<u8>();
+    let write = NonNull::from(&mut *memory).cast::<u8>();
     // SAFETY: leaked, so it lives for ever, and nothing else has it.
     unsafe { Area::new(write, write.as_ptr() as u64, len) }.unwrap()
 }
@@ -46,8 +47,9 @@ fn jump(host: u64) -> u64 {
 }
 
 fn lookup(table: Table, pc: u64) -> Entry {
+    let at = (table.at + (pc << 2 & table.mask)) as *mut Entry;
     // SAFETY: inside the table by its mask.
-    unsafe { load_16((table.at + (pc << 2 & table.mask)) as *const Entry) }
+    unsafe { load_16(NonNull::new(at).unwrap()) }
 }
 
 /// Whether translated code that looks for `pc` goes on by itself.
@@ -433,6 +435,49 @@ fn each_drop_takes_what_it_names() {
             *stay,
             "{name}"
         );
+    }
+}
+
+#[test]
+fn a_vcpu_finds_in_a_table_what_translated_code_would() {
+    type Act = fn(&Cache) -> Moment;
+    let cases: &[(&str, Act, bool)] = &[
+        ("its frame", |c| c.drop_frame(1), false),
+        ("its mapping", |c| c.drop_mapping(None, A..=A), false),
+        ("its space", |c| c.drop_space(SpaceId(5)), false),
+        ("its words", |c| c.drop_changed(|_, _, _| false), false),
+        ("another frame", |c| c.drop_frame(2), true),
+        (
+            "another space",
+            |c| c.drop_mapping(Some(SpaceId(6)), A..=A),
+            true,
+        ),
+    ];
+    for (name, act, stays) in cases {
+        let b = bench();
+        let found = b.place(key(1, A, 5), &piece(3, 0)).unwrap();
+        let [own, other] = [5, 6].map(|space| b.cache.table(SpaceId(space), EL0).unwrap());
+        let el1 = b.cache.table(SpaceId(5), EL1).unwrap();
+        assert_eq!(b.cache.look_up(own, found.pc), None);
+        assert!(b.cache.enter(own, found));
+        assert_eq!(b.cache.look_up(own, found.pc), Some(found.host));
+        assert_eq!(b.cache.look_up(other, found.pc), None);
+        assert_eq!(b.cache.look_up(el1, found.pc), None);
+        let kernel = Key {
+            ctx: EL1,
+            ..key(3, B, 5)
+        };
+        let kernel = b.place(kernel, &piece(0, 0)).unwrap();
+        assert!(b.cache.enter(el1, kernel));
+        assert_eq!(b.cache.look_up(el1, kernel.pc), Some(kernel.host));
+        for near in [1, 4, 64, 256, 1 << 47, 1 << 56] {
+            assert_eq!(b.cache.look_up(own, found.pc + near), None, "{near} on");
+        }
+        act(&b.cache);
+        // As every vCPU does after its `quiet`. A space that ends takes its tables along.
+        let own = b.cache.table(SpaceId(5), EL0).unwrap();
+        let still = b.cache.look_up(own, found.pc);
+        assert_eq!(still, stays.then_some(found.host), "{name}");
     }
 }
 

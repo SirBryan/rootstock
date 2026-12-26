@@ -58,6 +58,15 @@ impl Area {
         self.run
     }
 
+    /// Its entries, for whoever only reads them.
+    pub(crate) fn entries(&self) -> Entries {
+        Entries {
+            from: self.write,
+            run: self.run,
+            len: self.len,
+        }
+    }
+
     pub(crate) fn extents(&self) -> Extents {
         Extents::new(self.len)
     }
@@ -118,6 +127,82 @@ impl Area {
     }
 }
 
+/// The memory of an [`Area`] of tables, to read entries of while the area's holder and other CPUs write
+/// them.
+pub(crate) struct Entries {
+    from: NonNull<u8>,
+    run: u64,
+    len: u32,
+}
+
+// SAFETY: it has no tie to a thread, and reads with one atomic access what is written with one.
+unsafe impl Send for Entries {}
+// SAFETY: the same.
+unsafe impl Sync for Entries {}
+
+impl Entries {
+    /// The entry whose address for others is `run`, if the area has it.
+    ///
+    /// # Safety
+    ///
+    /// The area lives.
+    pub(crate) unsafe fn load(&self, run: u64) -> Option<Entry> {
+        let at = u32::try_from(run.checked_sub(self.run)?).ok()?;
+        if !at.is_multiple_of(16) || self.len.checked_sub(16)? < at {
+            return None;
+        }
+        // SAFETY: inside the area, by the check above.
+        let from = unsafe { self.from.add(at as usize) };
+        // SAFETY: it is aligned, as the area and `at` are, and the area lives by the caller's word.
+        Some(unsafe { read_16(from.cast()) })
+    }
+}
+
+/// Reads with `lock cmpxchg16b`, for the reason that [`store_16`] writes with it. Where it finds zeros, it
+/// writes them again.
+///
+/// # Safety
+///
+/// As for [`store_16`].
+#[cfg(target_arch = "x86_64")]
+unsafe fn read_16(from: NonNull<Entry>) -> Entry {
+    let (pc, host);
+    // SAFETY: the caller's word. `rbx`, which the compiler keeps for itself, gets its value back.
+    unsafe {
+        core::arch::asm!(
+            "xchg rsi, rbx",
+            "lock cmpxchg16b [rdi]",
+            "mov rbx, rsi",
+            in("rdi") from.as_ptr(),
+            inout("rsi") 0u64 => _,
+            in("rcx") 0u64,
+            inout("rax") 0u64 => pc,
+            inout("rdx") 0u64 => host,
+            options(nostack),
+        );
+    }
+    Entry { pc, host }
+}
+
+/// For the tests on an ARM host: one `ldp`, atomic with LSE2.
+///
+/// # Safety
+///
+/// `from` is aligned and good for reads.
+#[cfg(target_arch = "aarch64")]
+unsafe fn read_16(from: NonNull<Entry>) -> Entry {
+    let (pc, host);
+    // SAFETY: the caller's word. The barrier orders the entry before the code's bytes.
+    unsafe {
+        core::arch::asm!(
+            "ldp {pc}, {host}, [{from}]", "dmb ishld",
+            pc = out(reg) pc, host = out(reg) host, from = in(reg) from.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    Entry { pc, host }
+}
+
 /// `lock cmpxchg16b`, as the monitor is built without SSE: the guest's V registers are live in xmm.
 /// It is written out because `core::arch`'s function calls a library in builds without optimization.
 ///
@@ -168,27 +253,25 @@ unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
 ///
 /// `from` is aligned and good for reads.
 #[cfg(test)]
-pub(crate) unsafe fn load_16(from: *const Entry) -> Entry {
-    let mut entry = Entry::empty(0);
-    // SAFETY: the caller's word, and `entry` is aligned.
+pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!(
-            "movdqa {x}, [{from}]", "movdqa [{to}], {x}",
-            x = out(xmm_reg) _, from = in(reg) from, to = in(reg) &raw mut entry,
-            options(nostack, preserves_flags),
-        );
+    {
+        let mut entry = Entry::empty(0);
+        // SAFETY: the caller's word, and `entry` is aligned.
+        unsafe {
+            core::arch::asm!(
+                "movdqa {x}, [{from}]", "movdqa [{to}], {x}",
+                x = out(xmm_reg) _, from = in(reg) from.as_ptr(), to = in(reg) &raw mut entry,
+                options(nostack, preserves_flags),
+            );
+        }
+        entry
     }
     // SAFETY: the caller's word.
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        core::arch::asm!(
-            "ldp {pc}, {host}, [{from}]", "dmb ishld",
-            pc = out(reg) entry.pc, host = out(reg) entry.host, from = in(reg) from,
-            options(nostack, preserves_flags),
-        );
+        read_16(from)
     }
-    entry
 }
 
 #[cfg(test)]
@@ -202,7 +285,7 @@ mod tests {
     #[test]
     fn an_entry_is_never_seen_half_written() {
         let mut area = crate::tests::area(64);
-        let from = area.run(16);
+        let (from, entries) = (area.run(16), area.entries());
         area.store_entry(16, Entry { pc: 0, host: 0 });
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -210,7 +293,10 @@ mod tests {
                 scope.spawn(|| {
                     while !done.load(Ordering::Relaxed) {
                         // SAFETY: an entry of the area, which outlives the scope.
-                        let entry = unsafe { load_16(from as *const Entry) };
+                        let entry = unsafe { load_16(NonNull::new(from as *mut Entry).unwrap()) };
+                        assert_eq!(entry.pc, entry.host);
+                        // SAFETY: the same.
+                        let entry = unsafe { entries.load(from) }.unwrap();
                         assert_eq!(entry.pc, entry.host);
                     }
                 });

@@ -161,12 +161,21 @@ impl<'a> Runtime<'a> {
             return after(host.exception(vcpu, Exception::Misaligned), pc);
         }
         // An exit's number means nothing after a `quiet`.
-        if self.settle(host.space(vcpu)) {
+        let space = host.space(vcpu);
+        if self.settle(space) {
             exit = None;
         }
         let ctx = ctx(vcpu);
         let mut emptied = 0;
-        let (found, table) = loop {
+        let (start, table) = loop {
+            // Translated code would go there without asking, so the way back from a system call or an
+            // exception takes no walk and no copy either. An exit is to be linked, which needs the unit.
+            if exit.is_none()
+                && let Some(table) = self.table(space, ctx)
+                && let Some(start) = self.cache.look_up(table, pc)
+            {
+                break (start, table);
+            }
             let found = match self.code(vcpu, host, translator, &mut exit) {
                 Ok(Ok(found)) => found,
                 Ok(Err(fault)) => {
@@ -174,8 +183,13 @@ impl<'a> Runtime<'a> {
                 }
                 Err(stopped) => return Way::Stop(stopped),
             };
-            if let Some(table) = self.table(host.space(vcpu), ctx) {
-                break (found, table);
+            // Asked for again, as making room for the code lets go of it.
+            if let Some(table) = self.table(space, ctx) {
+                match exit {
+                    Some(exit) => drop(self.cache.link(exit, found)),
+                    None => drop(self.cache.enter(table, found)),
+                }
+                break (found.host, table);
             }
             if emptied == EMPTIED {
                 return Way::Stop(Stopped::NoRoom);
@@ -185,17 +199,13 @@ impl<'a> Runtime<'a> {
             let moment = self.cache.drop_tables();
             self.wait_for(moment, vcpu, host);
         };
-        match exit {
-            Some(exit) => drop(self.cache.link(exit, found)),
-            None => drop(self.cache.enter(table, found)),
-        }
         let el1 = ctx.has(Ctx::EL1);
         if el1 {
             (vcpu.private.lookup, vcpu.private.lookup_mask) = (table.at, table.mask);
         } else {
             (vcpu.shown.lookup, vcpu.shown.lookup_mask) = (table.at, table.mask);
         }
-        registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, found.host);
+        registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, start);
         let returns = self.returns[usize::from(el1)].filter(|&(its_ctx, _)| its_ctx == ctx);
         self.frame.gpr[usize::from(RETURNS)] =
             returns.map_or_else(|| host.empty_returns(el1), |(_, returns)| returns);

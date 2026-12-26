@@ -3,6 +3,7 @@
 //! a unit's stamp, follows its jump, and checks that what it is in is what it may be in.
 extern crate std;
 
+use core::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::vec;
 
@@ -172,16 +173,26 @@ impl Vcpu<'_> {
             self.quiet();
             let table = self.cache.table(SpaceId(self.space), Ctx(0)).unwrap();
             let mut pc = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
+            let entry = (table.at + (pc << 2 & table.mask)) as *mut Entry;
             // SAFETY: inside the table by its mask.
-            let entry = unsafe { load_16((table.at + (pc << 2 & table.mask)) as *const Entry) };
-            let mut host = entry.host;
-            if entry.pc == pc {
-                self.looked_up += 1;
+            let entry = unsafe { load_16(NonNull::new(entry).unwrap()) };
+            // As translated code does, or as the runtime does for it.
+            let known = if self.random.below(2) == 0 {
+                (entry.pc == pc).then_some(entry.host)
             } else {
-                let found = self.get(pc);
-                self.cache.enter(table, found);
-                host = found.host;
-            }
+                self.cache.look_up(table, pc)
+            };
+            let mut host = match known {
+                Some(host) => {
+                    self.looked_up += 1;
+                    host
+                }
+                None => {
+                    let found = self.get(pc);
+                    self.cache.enter(table, found);
+                    found.host
+                }
+            };
             for _ in 0..self.random.below(12) {
                 let next = self.run(host, pc);
                 // SAFETY: a stub's bytes, written before the unit could be found, or a unit's.
