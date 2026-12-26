@@ -359,6 +359,9 @@ FPCR's bits that trap exceptions read as zero, as the architecture allows, thoug
 
 - **QEMU's translator gets its cheap repairs now** (16 KiB page entries, no SVE, a cheap signature). They help users before M6, and it is the referee for this one.
 - **The research report's options E, F and G** build on M6. F's first step, macOS 27's x86-64 kernel in one of our VMs, needs none of this and can be tried any time.
+- **macOS on an ARMv8.0 host would meet torn pairs.** Apple's CPUs load and store 16 aligned bytes at once by LDP, STP and `Q` registers (FEAT_LSE2), and macOS counts on it. A Cortex-A72 doesn't: of 100 000 pairs loaded while another
+  vCPU stored them, about 1300 had halves of two stores. The Linux that [runs there now](arm64-host.md) is told that the CPU lacks it. ARMv8.0 has no plain load of 16 bytes at once: the ways are a loop of LDXP and STXP, which writes and so
+  needs the right to, one vCPU at a time, or finding the few places where macOS counts on it. Open: which places these are, and what each way costs. Hosts from ARMv8.4 on don't have the question.
 - **Intel programs in the guest, by Rosetta, need Apple's register S3_6_C15_C8_3.** The macOS kernel saves and loads it for each thread of
   such a program and does not ask first, so on a CPU without it the first one stops the kernel. Apple's published source doesn't name it. By
   measurement it holds two of Intel's flags that ARM has no place for, one of them parity: with the accesses taken out, parity reads 0 and a

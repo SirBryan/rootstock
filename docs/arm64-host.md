@@ -88,7 +88,7 @@ functions signed; the same machines, day and CPU, the best of four. *Without us*
 | Mean | | 98.6 % | 87.5 % | 87.0 % |
 
 So 1.4 % are the instructions that signing adds, and 0.6 % ours. The other 12 % any program pays that asks for new memory as often: this lua, with musl's allocator, takes about 60 000 new pages, and each costs
-two faults of the system's, two of ours to map what it did, and a `TLBI`, 15 µs together.
+two faults of the system's, two of ours to map what it did, and a `TLBI`, 15 µs together (section 8).
 
 ## 2. Stubs
 
@@ -270,6 +270,11 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 
 - The start of a Linux with 4 KiB pages takes 0.154 s to its first program, 1.53 times as long as the 0.101 s of an ordinary virtual machine. The mark was 1.3, and is missed. About 45 ms are the monitor's own part, 26
   of them the first run of about 1400 pages of code: 14 µs for one that runs itself, most of it for memory that nobody has touched before, and 30 to 60 for a copy. Many small steps would be needed for the rest.
+- A new page of a program costs 15 µs, which is most of what lua, sqlite and tcc lose (section 1). None of what was tried helps much:
+  - Letting a `TLBI` for one page drop one page of our tables, and not the 64 KiB around it: lua 4 % faster, nothing for tcc and python. Not done.
+  - Mapping what the system has just mapped at its `ERET`, before the access comes again: nothing at a start.
+  - Mapping 64 KiB at once: nothing, as the pages around are new as well.
+  - The kernel of the host tested has no huge pages, so its own mappings of the machine's memory are all of 4 KiB. Not measured on one that has them.
 - A kernel's loops that read constants from pages of its code take 1.25 to 1.5 times as long as elsewhere, as they are not done whole.
-- Whether `LDP` and `Q` loads are ever torn on the CPUs we meet. A litmus test tells, but no manual promises it.
+- `LDP` and `Q` loads are torn on a Cortex-A72 (section 4). What macOS would do there is open in [the plan](plan.md), section 7.
 - macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.
