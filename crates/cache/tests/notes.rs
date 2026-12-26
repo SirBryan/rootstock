@@ -116,6 +116,7 @@ mod tests {
             let words = vec![7; 4096];
             let before = BYTES.load(Relaxed);
             let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(most);
+            let mut rooms = 0;
             for n in 0..UNITS {
                 let page = n / u64::from(units_in_page);
                 let word = (n % u64::from(units_in_page)) as u32 * WORDS;
@@ -133,6 +134,7 @@ mod tests {
                     match cache.place(key, cache.now(), &words, None, &unit(word), &at) {
                         Ok(_) => break,
                         Err(PlaceError::Full) => {
+                            rooms += 1;
                             cache.make_room(key.ctx);
                             cache.quiet(0);
                         }
@@ -141,9 +143,8 @@ mod tests {
                 }
             }
             let took = MOST.swap(before, Relaxed) - before;
-            let gone = cache.tally().gone_for_notes;
-            println!("{units_in_page} units in a page: {took} of {most} bytes, {gone} units gone");
-            assert!(gone > 0, "{units_in_page}: the bound was not reached");
+            println!("{units_in_page} units in a page: {took} of {most} bytes, {rooms} times room");
+            assert!(rooms > 1, "{units_in_page}: the bound was not reached");
             assert!(took <= most, "{units_in_page}: {took} bytes of {most}");
             assert!(took > most / 2, "{units_in_page}: it could have kept more");
             drop(cache);

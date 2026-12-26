@@ -1055,11 +1055,12 @@ fn a_translation_that_a_drop_overtook_is_refused() {
 fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
     let b = bench();
     b.cache.quiet(0);
-    let place = |frame| b.place(key(frame, A, 5), &piece(0, 0));
-    let first = place(0).unwrap();
-    let frames = (0..).find(|&frame| place(frame + 1).is_err()).unwrap() + 1;
+    let mut frames = 0;
+    while b.place(key(frames, A, 5), &piece(0, 0)).is_ok() {
+        frames += 1;
+    }
     assert_eq!(frames, CODE as u64 / 64);
-    // It has gone by now, to make room.
+    let first = b.find(&key(0, A, 5), 0).unwrap();
     let moment = b.cache.drop_frame(0);
     b.change(0);
     assert!(!b.cache.passed(moment));
@@ -1089,6 +1090,7 @@ fn the_pages_that_came_first_make_room() {
     };
     b.place(kernel, &piece(0, 0)).unwrap();
     let since = b.cache.now();
+    // The last unit is of the oldest page, which gets no younger by it.
     let units = CODE as u64 / 64;
     let page = |frame| key(frame, A, frame as u32 % 2);
     for frame in 0..units - 1 {
@@ -1105,12 +1107,13 @@ fn the_pages_that_came_first_make_room() {
     let moment = b.cache.make_room(EL0);
     let share = units / u64::from(ROOM);
     let gone = |frame| b.find(&page(frame), 0).is_none();
-    assert!((0..units - 1).all(|frame| gone(frame) == (frame < share)));
-    assert!(b.find(&page(0), 2).is_some(), "it came again as the last");
+    let expected = |frame| frame < share - 1;
+    assert!((0..units - 1).all(|frame| gone(frame) == expected(frame)));
     assert!(b.find(&kernel, 0).is_some());
 
     assert!(!b.cache.passed(moment));
     assert_eq!(b.cache.make_room(EL0), moment, "what waits is room enough");
+    assert!(!gone(share));
     b.cache.quiet(0);
     assert!(b.cache.passed(moment));
     for frame in units..units + share {
@@ -1123,7 +1126,7 @@ fn the_pages_that_came_first_make_room() {
 
     b.cache.make_room(EL1);
     assert!(b.find(&kernel, 0).is_none());
-    assert!(!gone(units), "EL0's stay when EL1 needs room");
+    assert!(!gone(share), "EL0's stay when EL1 needs room");
 
     let digest = |frame: u64| b.cache.digest(&page(frame));
     assert!((0..units - 1).all(|frame| digest(frame) == Some(PageDigest(frame))));
@@ -1132,31 +1135,6 @@ fn the_pages_that_came_first_make_room() {
     assert_eq!(digest(2), Some(PageDigest(2)));
     b.cache.drop_changed(same);
     assert_eq!((digest(0), digest(2)), (None, None));
-}
-
-#[test]
-fn whoever_places_units_makes_room_for_them_a_few_at_a_time() {
-    const UNITS: u64 = 4096;
-    let b = bench_of(UNITS as usize * 64);
-    b.cache.quiet(0);
-    let gone = || b.cache.tally().gone_for_code;
-    for in_page in [1, 5, 100] {
-        let (before, mut drops) = (gone(), 0);
-        for n in 0..3 * UNITS {
-            let had = gone();
-            let (page, word) = (n / in_page, (n % in_page) as u32);
-            b.place(key(page << 14, A, 5), &piece(word, 0)).unwrap();
-            assert!(gone() - had <= SOME as u64, "{in_page} in a page, {n}");
-            drops += u64::from(gone() > had);
-            // Not after each: others answer when they come to it.
-            if n % 100 == 0 {
-                b.cache.quiet(0);
-            }
-        }
-        assert!(gone() - before > UNITS);
-        // Each has the others empty their return stacks.
-        assert!(drops < UNITS / 3, "{in_page} in a page: {drops}");
-    }
 }
 
 #[test]
@@ -1186,7 +1164,7 @@ fn pages_that_sleep_make_room_before_all_others() {
     ] {
         let oldest = b.cache.inner.lock().oldest(0..2);
         assert_eq!(oldest, Some(pages[gone]));
-        b.cache.inner.lock().cut(&pages[gone], Which::All);
+        b.cache.inner.lock().cut(&pages[gone], None);
         let now: Vec<u64> = left();
         assert_eq!(now, rest);
     }

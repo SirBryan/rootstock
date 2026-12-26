@@ -33,8 +33,8 @@ const FRAMES: u64 = 12;
 const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
 const CODE: usize = 64 * 60;
-/// Now this runs out first, now the code area. An eighth is left free, and the chunks take most of it.
-const NOTES: usize = (4 * CHUNK + BLOCK + 20 * 700) * 8 / 7;
+/// Now this runs out first, now the code area.
+const NOTES: usize = 4 * CHUNK + BLOCK + 20 * 700;
 
 /// The address of a page.
 fn va(page: u64) -> u64 {
