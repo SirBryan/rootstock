@@ -155,7 +155,7 @@ const LIBRARY: [Shared; 5] = [retain, release, allocate, give_back, matches];
 /// How code of library `L` calls function `N` of another: every library has its own, as a linker makes them.
 #[unsafe(naked)]
 unsafe extern "C" fn stub<const L: usize, const N: usize>(_: &World, _: &Object, _: u64) -> u64 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
     naked_asm!(
         "adrp x16, {to} + 8 * {n}",
         "ldr x16, [x16, :lo12:{to} + 8 * {n}]",
@@ -163,6 +163,16 @@ unsafe extern "C" fn stub<const L: usize, const N: usize>(_: &World, _: &Object,
         "// {l}",
         to = sym ELSEWHERE,
         n = const N,
+        l = const L,
+    );
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    naked_asm!(
+        "adrp x16, {to}@PAGE + {at}",
+        "ldr x16, [x16, {to}@PAGEOFF + {at}]",
+        "br x16",
+        "// {l}",
+        to = sym ELSEWHERE,
+        at = const 8 * N,
         l = const L,
     );
     #[cfg(target_arch = "x86_64")]
