@@ -104,7 +104,8 @@ impl Thread {
         empty_returns(&self.returns)
     }
 
-    /// [`runtime::Host::enter`]. [`Frame::TRAP`] is good for one entry and comes back clear.
+    /// [`runtime::Host::enter`]. It sets `rbp` itself, and leaves [`Frame::v`] alone from `xmm16` on.
+    /// [`Frame::TRAP`] is good for one entry and comes back clear.
     ///
     /// A fault whose address the CPU does not tell has [`u64::MAX`] for it, and counts as a load. x86
     /// tells none when the address is not canonical (bits 63 to 47 differ), nor when an instruction
@@ -116,10 +117,7 @@ impl Thread {
     /// is entered with. All it reads and writes beside the vCPU and the return stack is guest memory.
     pub unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let state = way::state(vcpu);
-        assert!(
-            frame.gpr[usize::from(state::host::STATE)] == state as u64,
-            "rbp is not the vCPU's"
-        );
+        frame.gpr[usize::from(state::host::STATE)] = state as u64;
         let trap = frame.eflags & Frame::TRAP != 0;
         // SAFETY: the vCPU is borrowed for the whole of this call.
         let way = unsafe { Way::prepare(state, frame, self.selectors) };

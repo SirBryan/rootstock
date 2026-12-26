@@ -15,6 +15,7 @@ repository = "https://github.com/steelbrain/rootstock"
 # takes it with `workspace = true`.
 [workspace.dependencies]
 abi = { path = "crates/abi" }
+a64-tests = { path = "crates/a64-tests" }
 cache = { path = "crates/cache" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }

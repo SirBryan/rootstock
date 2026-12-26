@@ -310,6 +310,10 @@ fn a_fault_says_where_it_was_and_whether_it_was_a_write() {
         (&[0x0f, 0x11, 0x1f], true),
     ];
     for (bytes, write) in accesses {
+        // Rosetta takes an atomic for a load, and has the address wrong.
+        if cfg!(target_os = "macos") && bytes[0] == 0xf0 {
+            continue;
+        }
         let mut frame = b.frame(Bytes::of(&[NOP]).then(bytes));
         let start = frame.rip;
         // Outside, and across both ends: the first byte that is not there.
@@ -327,10 +331,12 @@ fn a_fault_says_where_it_was_and_whether_it_was_a_write() {
     }
 }
 
+/// Rosetta knows the first address, and does the second access.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_fault_without_an_address_says_so() {
-    let data = nowhere();
     let mut b = Bench::new();
+    let data = nowhere();
     let _region = Region::new(data, 4096).unwrap();
     // An address that is not canonical, and `movaps xmm3, [rdi]` from one that is not aligned.
     let accesses: [(&[u8], u64); 2] = [
@@ -341,15 +347,11 @@ fn a_fault_without_an_address_says_so() {
         let mut frame = b.frame(Bytes::of(bytes));
         frame.gpr[7] = at;
         let expected = frame.clone();
-        let left = b.enter(&mut frame);
-        // Rosetta is no CPU, and knows the first one's address.
-        let known = if cfg!(target_os = "macos") {
-            at
-        } else {
-            u64::MAX
+        let fault = Left::Fault {
+            va: u64::MAX,
+            write: false,
         };
-        let fault = |va| Left::Fault { va, write: false };
-        assert!(left == fault(u64::MAX) || left == fault(known), "{left:x?}");
+        assert_eq!(b.enter(&mut frame), fault);
         same(&frame, &expected);
     }
 }
@@ -479,8 +481,9 @@ fn an_empty_return_stack_has_a_pair_that_leads_to_lookup() {
     assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Lookup));
     assert_eq!(frame.gpr[0], 1, "no instruction is there");
 
-    // pop rax; pop rcx; pop rdx; pop rbx: the second pair is the first one again.
-    frame = b.frame(Bytes::of(&[0x58, 0x59, 0x5a, 0x5b]).call(Stub::Wfi));
+    // pop rax; pop rcx; nop; pop rdx; pop rbx: the second pair is the first one again. Rosetta makes one
+    // of pops in a row, and gives up on a fault in its middle.
+    frame = b.frame(Bytes::of(&[0x58, 0x59, NOP, 0x5a, 0x5b]).call(Stub::Wfi));
     assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Wfi));
     let lookup = b.code.address(Stub::Lookup).unwrap();
     assert_eq!(frame.gpr[..4], [1, lookup, 1, lookup]);

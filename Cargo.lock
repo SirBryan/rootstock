@@ -38,6 +38,7 @@ dependencies = [
 name = "run-user"
 version = "0.1.0"
 dependencies = [
+ "a64-tests",
  "cache",
  "libc",
  "runtime",
