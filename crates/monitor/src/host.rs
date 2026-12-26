@@ -33,10 +33,16 @@ struct Machine {
     plan: Plan,
     blocks: Blocks,
     /// The translation file, where the VMM keeps one.
-    kept: Option<Kept<'static>>,
+    kept: Kept<'static>,
 }
 
 static MACHINE: Once<Machine> = Once::new();
+
+/// The units at hand, and those of earlier starts.
+#[cfg(feature = "counts")]
+pub(crate) fn kept() -> &'static Kept<'static> {
+    &MACHINE.get().kept
+}
 
 /// Entries of a lookup table: 64 KiB for each address space, and for EL1.
 const LOOKUP_ENTRIES: u32 = 4096;
@@ -80,10 +86,8 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     host.shadow.wake(&host.here);
     percpu::me().way.take_short(!host.is_alone());
     let mut runtime = Runtime::new(&machine.cache, code::get(), &machine.plan, number);
-    if let Some(kept) = &machine.kept
-        && !host.is_alone()
-    {
-        runtime = runtime.keeping(kept);
+    if !host.is_alone() {
+        runtime = runtime.keeping(&machine.kept);
     }
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
@@ -452,9 +456,7 @@ impl Monitor {
     fn end(&mut self, call: abi::Call) -> ! {
         self.shadow.sleep(&self.here);
         cache().away(self.here.number);
-        if let Some(kept) = &MACHINE.get().kept {
-            store::finish(kept);
-        }
+        store::finish(&MACHINE.get().kept);
         x86::call_vmm(call);
         x86::halt()
     }

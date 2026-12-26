@@ -33,7 +33,7 @@ use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit,
 };
 
-pub use kept::{Kept, Sink};
+pub use kept::{Kept, Sink, Tally};
 
 /// A batch starts with this. Its last byte is the version of the form.
 pub const MAGIC: [u8; 8] = *b"rootstk\x03";
@@ -99,9 +99,26 @@ impl Batch {
         if rows > MOST_ROWS || u32::try_from(len).is_err() {
             return false;
         }
+        let record = self.records.entry((page, ctx)).or_default();
+        if record.try_reserve(bytes.len()).is_err() {
+            return false;
+        }
+        record.extend(bytes);
         self.len += bytes.len();
-        self.records.entry((page, ctx)).or_default().extend(bytes);
         true
+    }
+
+    /// Takes records out until there are as many bytes as that, or all.
+    fn split(&mut self, bytes: usize) -> Batch {
+        let mut part = Batch::default();
+        while part.size() < bytes
+            && let Some((page, record)) = self.records.pop_first()
+        {
+            self.len -= record.len();
+            part.len += record.len();
+            part.records.insert(page, record);
+        }
+        part
     }
 
     fn is_empty(&self) -> bool {
@@ -114,9 +131,12 @@ impl Batch {
         (HEADER + self.records.len() * INDEX_ROW + self.len).next_multiple_of(ALIGN)
     }
 
-    /// The bytes to append, and an empty batch in this one's place.
-    pub fn take(&mut self, identity: &Identity, digest: impl Fn(&[u8]) -> Digest) -> Vec<u8> {
+    /// The bytes to append. None: there is no memory for them.
+    #[must_use]
+    pub fn bytes(&self, identity: &Identity, digest: impl Fn(&[u8]) -> Digest) -> Option<Vec<u8>> {
         let size = self.size();
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).ok()?;
         let mut head = Vec::with_capacity(FIXED + self.records.len() * INDEX_ROW);
         head.extend(MAGIC);
         put_identity(&mut head, identity);
@@ -128,7 +148,6 @@ impl Batch {
             head.extend((record.len() as u32).to_le_bytes());
             head.extend(digest(record));
         }
-        let mut bytes = Vec::with_capacity(size);
         bytes.extend(&head[..FIXED]);
         bytes.extend(digest(&head));
         bytes.extend(&head[FIXED..]);
@@ -136,8 +155,7 @@ impl Batch {
             .values()
             .for_each(|record| bytes.extend(record));
         bytes.resize(size, 0);
-        *self = Batch::default();
-        bytes
+        Some(bytes)
     }
 }
 
@@ -279,7 +297,9 @@ impl Store {
             if record.range.end > file.size() {
                 return None;
             }
-            let mut bytes = vec![0; record.range.len()];
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(record.range.len()).ok()?;
+            bytes.resize(record.range.len(), 0);
             let had = file.read(record.range.start, &mut bytes);
             (had && file.digest(&bytes) == record.digest).then_some(bytes)
         })
@@ -807,11 +827,8 @@ mod tests {
                 .all(|&(page, ctx, unit)| batch.add(page, ctx, unit, &WORDS))
         );
         let size = batch.size();
-        let bytes = batch.take(&IDENTITY, digest);
-        assert_eq!(
-            (bytes.len(), bytes.len() % ALIGN, batch.records.len()),
-            (size, 0, 0)
-        );
+        let bytes = batch.bytes(&IDENTITY, digest).unwrap();
+        assert_eq!((bytes.len(), bytes.len() % ALIGN), (size, 0));
         bytes
     }
 
@@ -963,7 +980,7 @@ mod tests {
         for other in others {
             let mut batch = Batch::default();
             batch.add(ONE, Ctx(0), &full(8), &WORDS);
-            let mut mixed = batch.take(&other, digest);
+            let mut mixed = batch.bytes(&other, digest).unwrap();
             mixed.extend(&bytes);
             assert_eq!(get(&mixed, ONE, Ctx(0)), [a.clone(), b.clone()]);
             assert_eq!(Store::open(&Bytes(&mixed), &other).records.len(), 1);
@@ -1049,7 +1066,7 @@ mod tests {
         let mut batch = Batch::default();
         batch.add(ONE, Ctx(0), &full(0), &WORDS);
         let used = HEADER + INDEX_ROW + batch.len;
-        let bytes = batch.take(&IDENTITY, |_| [0; 32]);
+        let bytes = batch.bytes(&IDENTITY, |_| [0; 32]).unwrap();
         for at in 0..used {
             for value in [0, 1, 0x7f, 0x80, 0xff] {
                 let mut changed = bytes.clone();

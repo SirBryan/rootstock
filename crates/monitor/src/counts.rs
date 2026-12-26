@@ -84,7 +84,7 @@ mod on {
     use unit::{Ctx, Stub, Unit};
 
     use super::What;
-    use crate::{log, percpu, start, x86};
+    use crate::{host, log, percpu, start, x86};
 
     /// Places for different things, more than there are.
     const SLOTS: usize = 512;
@@ -359,6 +359,7 @@ mod on {
                 name(number)
             );
         }
+        log::log!("counts: units {:?}", host::kept().tally());
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.
         let words = summed(TABLES.iter().flat_map(|table| &table.words));
         for (word, (times, cycles)) in words.into_iter().take(TOLD) {

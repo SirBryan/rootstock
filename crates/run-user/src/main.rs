@@ -99,12 +99,16 @@ mod host {
         store: Option<&OsStr>,
         os: &mut StdOs,
     ) -> Result<End, Box<dyn Error>> {
+        /// So many bytes of units stay in memory.
+        const AT_HAND: usize = 64 << 20;
         let plan = Plan::new(features());
         let store = store
             .map(|path| Ok((StoreFile::open(Path::new(path))?, identity(&plan, HWCAP)?)))
             .transpose()
             .map_err(|error: io::Error| format!("the translation file: {error}"))?;
-        let kept = store.as_ref().map(|(file, by)| Kept::open(file, *by));
+        let kept = store
+            .as_ref()
+            .map(|(file, by)| Kept::open(file, *by, AT_HAND, AT_HAND / 4));
         let mut translator = Translator::new(plan.clone());
         Ok(run_user::run(
             program,

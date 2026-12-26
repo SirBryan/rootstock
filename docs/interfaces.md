@@ -397,7 +397,7 @@ multiple of 4096:
 
 - **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then are its records read and checked, once in a run. The host brings the SHA-256.
 - **A unit is unpacked and placed when code goes there**, in each address space by itself. A new process wants a few of a page's units: to place all cost as much time as to translate those few.
-- **What was read, and what is translated in this run, stays at hand**, up to 16 MiB, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
+- **What was read, and what is translated in this run, stays at hand**, what was asked for longest ago going first, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
 - **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So a hash taken a little too early costs time and no more.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
 - **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
@@ -406,8 +406,11 @@ multiple of 4096:
 - **Code runs from the cache's memory, never from the file.**
 - `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it for a unit that can be entered at a word before it translates, and hand it each new one. The file
   gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
-  with `Kept::save` when the machine ends. While the host is not ready, up to 16 MiB wait, and what comes then is not kept.
+  with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
+- **What is kept in memory is bounded**, at hand and waiting for the host each, as `Kept::open` is told. What comes past that is not kept, nor is anything while `Sink::room` says that memory is short. The
+  monitor gives an eighth of its heap. No batch or record needs much more than 1 MiB in one piece.
+- **Without a file the units at hand are all there is.** The monitor has them always: a program that starts again, mostly at another address, takes its code from there.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
 

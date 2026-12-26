@@ -1121,7 +1121,7 @@ fn runs_in_a_row(limit: usize, code: usize) -> [Did; 3] {
         reads: AtomicU32::new(0),
     };
     [(); 3].map(|()| {
-        let kept = Kept::open(&disk, identity);
+        let kept = Kept::open(&disk, identity, 1 << 20, 1 << 20);
         disk.reads.store(0, Ordering::Relaxed);
         let setup = Setup {
             limit,
