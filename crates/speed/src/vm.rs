@@ -22,6 +22,9 @@ use crate::host::{child, mean};
 /// Turns of all three.
 const TURNS: u32 = 5;
 
+/// MiB of a machine's memory.
+const MEMORY: u64 = 256;
+
 /// The least nanoseconds of a program, by this CPU, translated in a process, and in the machine.
 type Best = [u64; 3];
 /// What programs said: by its name each one's result, or how often it did what it does, and nanoseconds.
@@ -97,7 +100,7 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
         .collect();
     let names: Vec<&str> = programs.iter().map(|(name, _)| *name).collect();
     let ours = Files::find(file, CPUS)?;
-    let other = Ordinary::find(small)?;
+    let other = Ordinary::find(small, |_| Ok(()))?;
     let mut best: BTreeMap<String, Best> = BTreeMap::new();
     println!("load before: {}", load());
     for _ in 0..TURNS {
@@ -139,6 +142,96 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
     Ok(())
 }
 
+/// Whole programs and what they are to do: `lines` is a file with a line for each, and `data` the directory
+/// that they run in, with those of this CPU in `x86_64` and those of the ARM system in `aarch64`.
+pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<(), String> {
+    const HERE: &str = "x86_64";
+    const THERE: &str = "aarch64";
+    /// Memory of the machines: the archive is in it twice while they start.
+    const MIB: u64 = 1024;
+    let more = |programs: &'static str| {
+        move |archive: &mut Archive| {
+            archive.file("loads", &read(lines.as_ref())?);
+            archive.directory("proc");
+            archive.link("dev/stdout", "/proc/self/fd/1");
+            archive.directory("data");
+            for part in ["src", "cc", "python", "text"] {
+                let from = Path::new(data).join(part);
+                if from.is_dir() {
+                    archive.tree(&format!("data/{part}"), &from)?;
+                } else {
+                    archive.file(&format!("data/{part}"), &read(&from)?);
+                }
+            }
+            archive.tree("data/programs", &Path::new(data).join(programs))
+        }
+    };
+    let mut ours = Files::find(file, 1)?;
+    ours.mib = MIB;
+    ours.archive = {
+        let mut archive = Archive::of(&read(file.as_ref())?);
+        more(THERE)(&mut archive)?;
+        archive.finish()
+    };
+    let mut other = Ordinary::find(small, more(HERE))?;
+    if let Some(other) = &mut other {
+        other.mib = MIB;
+    }
+    let out = format!("{small}.out");
+    let (lines, here) = (full(lines)?, format!("{HERE}/"));
+    let mut best: BTreeMap<String, Best> = BTreeMap::new();
+    println!("load before: {}", load());
+    for _ in 0..TURNS {
+        let here = run_here(small, &["--whole", &lines, data, &here, &out])?;
+        let ordinary = match &other {
+            Some(other) => other.run(&["--whole"], 1)?,
+            None => String::new(),
+        };
+        let places = [here, ordinary, ours.run(&["--whole"])?];
+        for (place, text) in places.iter().enumerate() {
+            let place_of = ["here", "in the ordinary machine", "on the monitor"][place];
+            for (name, nanoseconds) in times(text).map_err(|why| format!("{why}, {place_of}"))? {
+                let least = best.entry(name).or_insert([u64::MAX; 3]);
+                least[place] = least[place].min(nanoseconds);
+            }
+        }
+    }
+    println!("load after:  {}", load());
+    println!("least of {TURNS}, ms:      here    KVM guest         VM   of here   of guest");
+    for (name, [here, guest, vm]) in best {
+        let number = |n: u64| shown(n, |n| format!("{:.0}", n as f64 / 1e6));
+        let share = |n: u64| shown(n, |n| format!("{:.1} %", n as f64 / vm as f64 * 100.0));
+        println!(
+            "{name:<10} {:>16} {:>12} {:>10} {:>9} {:>10}",
+            number(here),
+            number(guest),
+            number(vm),
+            share(here),
+            share(guest)
+        );
+    }
+    Ok(())
+}
+
+/// The lines `time NAME NANOSECONDS STATUS`.
+fn times(text: &str) -> Result<Vec<(String, u64)>, String> {
+    let mut times = Vec::new();
+    for line in text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("time "))
+    {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words[..] {
+            [name, nanoseconds, "0"] => {
+                let nanoseconds = nanoseconds.parse().map_err(|_| line.to_owned())?;
+                times.push((name.to_owned(), nanoseconds));
+            }
+            _ => return Err(format!("a load failed: {line}")),
+        }
+    }
+    Ok(times)
+}
+
 /// A number that is [`u64::MAX`] is none.
 fn shown(n: u64, how: impl FnOnce(u64) -> String) -> String {
     if n == u64::MAX {
@@ -167,6 +260,11 @@ pub(crate) fn account(file: &str, small: &str, name: &str) -> Result<(), String>
     Ok(())
 }
 
+fn full(path: &str) -> Result<String, String> {
+    let path = fs::canonicalize(path).map_err(|error| format!("{path}: {error}"))?;
+    Ok(path.display().to_string())
+}
+
 /// What a program says in this machine.
 fn run_here(small: &str, arguments: &[&str]) -> Result<String, String> {
     let output = Command::new(small)
@@ -188,21 +286,30 @@ fn run_here(small: &str, arguments: &[&str]) -> Result<String, String> {
 struct Ordinary {
     kernel: PathBuf,
     archive: PathBuf,
+    mib: u64,
 }
 
 impl Ordinary {
-    /// `None` if there is no kernel for it.
-    fn find(small: &str) -> Result<Option<Ordinary>, String> {
+    /// `None` if there is no kernel for it. `more` goes into the archive beside `small`.
+    fn find(
+        small: &str,
+        more: impl FnOnce(&mut Archive) -> Result<(), String>,
+    ) -> Result<Option<Ordinary>, String> {
         let kernel = kernels_at()?.join("bzImage-x86");
         if !kernel.exists() {
             println!("no ordinary machine: there is no {}", kernel.display());
             return Ok(None);
         }
-        let files = Archive::of(&read(small.as_ref())?);
+        let mut files = Archive::of(&read(small.as_ref())?);
+        more(&mut files)?;
         let archive = PathBuf::from(format!("{small}.cpio"));
         fs::write(&archive, files.finish())
             .map_err(|error| format!("{}: {error}", archive.display()))?;
-        Ok(Some(Ordinary { kernel, archive }))
+        Ok(Some(Ordinary {
+            kernel,
+            archive,
+            mib: MEMORY,
+        }))
     }
 
     /// What the programs of these names say.
@@ -214,7 +321,7 @@ impl Ordinary {
                 "-cpu",
                 "host",
                 "-m",
-                "256",
+                &self.mib.to_string(),
                 "-smp",
                 &cpus.to_string(),
             ])
@@ -253,6 +360,7 @@ struct Files {
     kernel: Vec<u8>,
     archive: Vec<u8>,
     cpus: u32,
+    mib: u64,
 }
 
 impl Files {
@@ -264,6 +372,7 @@ impl Files {
             kernel: read(&kernels_at()?.join("Image-16k"))?,
             archive: Archive::of(&read(file.as_ref())?).finish(),
             cpus,
+            mib: MEMORY,
         })
     }
 
@@ -275,6 +384,7 @@ impl Files {
     fn start(&self, names: &[&str]) -> Result<Outcome, String> {
         let mut machine = Machine::new(self.monitor.clone());
         machine.cpus = self.cpus;
+        machine.ram.len = self.mib << 20;
         machine.limit = Duration::from_secs(300);
         let linux = Linux {
             kernel: self.kernel.clone(),
@@ -337,6 +447,29 @@ impl Archive {
 
     fn file(&mut self, name: &str, content: &[u8]) {
         self.add(name, 0o100_755, [0, 0], content);
+    }
+
+    fn link(&mut self, name: &str, to: &str) {
+        self.add(name, 0o120_777, [0, 0], to.as_bytes());
+    }
+
+    /// The directory `from` of this machine, as `name`, with all that is in it.
+    fn tree(&mut self, name: &str, from: &Path) -> Result<(), String> {
+        let failed = |error: std::io::Error| format!("{}: {error}", from.display());
+        self.directory(name);
+        let mut entries: Vec<_> = fs::read_dir(from)
+            .and_then(Iterator::collect::<Result<_, _>>)
+            .map_err(failed)?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let name = format!("{name}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type().map_err(failed)?.is_dir() {
+                self.tree(&name, &entry.path())?;
+            } else {
+                self.file(&name, &read(&entry.path())?);
+            }
+        }
+        Ok(())
     }
 
     fn add(&mut self, name: &str, mode: u32, device: [u32; 2], content: &[u8]) {

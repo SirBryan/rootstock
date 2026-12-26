@@ -1,6 +1,7 @@
 //! Linux's calls, without a library, on both CPUs.
 
 use core::arch::{asm, naked_asm};
+use core::ffi::CStr;
 
 macro_rules! numbers {
     ($($name:ident $arm:literal $x86:literal)*) => {
@@ -9,6 +10,13 @@ macro_rules! numbers {
 }
 // The number of each on arm64, and on x86-64.
 numbers! {
+    OPENAT 56 257
+    CLOSE 57 3
+    CHDIR 49 80
+    DUP3 24 292
+    FCHMOD 52 91
+    MOUNT 40 165
+    SETUID 146 105
     READ 63 0
     WRITE 64 1
     PIPE2 59 293
@@ -114,6 +122,18 @@ pub fn wait(process: u64) -> u32 {
     // SAFETY: it writes the status.
     unsafe { done(WAIT4, [process, (&raw mut status) as u64, 0, 0, 0, 0]) };
     status
+}
+
+/// Opens a file by its path, relative to where this process is.
+///
+/// # Errors
+/// Linux's number.
+pub fn open(path: &CStr, flags: u64) -> Result<u64, i64> {
+    const HERE: u64 = -100_i64 as u64;
+    const FOR_ALL: u64 = 0o666;
+    // SAFETY: it reads the path.
+    let file = unsafe { call(OPENAT, [HERE, path.as_ptr() as u64, flags, FOR_ALL, 0, 0]) };
+    u64::try_from(file).map_err(|_| file)
 }
 
 /// Fresh zeroed memory of this process.

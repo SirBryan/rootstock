@@ -43,6 +43,7 @@ pub(crate) fn main() -> ExitCode {
         [file, "--where", small, names @ ..] => names
             .iter()
             .try_for_each(|name| vm::account(file, small, name)),
+        [file, "--whole", small, lines, data] => vm::whole(file, small, lines, data),
         [file, "--kernel", small, names @ ..] => vm::kernels(file, small, names),
         [file, names @ ..] => compare(file, names),
         [] => Err("usage: speed ARM_FILE [--cost | --hot | --vm] [NAME...]".to_owned()),

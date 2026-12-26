@@ -4,8 +4,12 @@
 //! both CPUs: `NAME TIMES NANOSECONDS` is what it prints of them. `FILE --list` prints a line for each:
 //! `NAME CPUS WHAT IT DOES`.
 //!
+//! `FILE --whole LINES DATA PROGRAMS OUT` runs whole programs as [`whole`] says, and prints a line
+//! `time NAME NANOSECONDS STATUS` for each.
+//!
 //! As the first process of a machine it runs each program it is given the name of in a process of its own,
-//! prints `NAME RESULT NANOSECONDS` for the first kind too, and switches the machine off.
+//! prints `NAME RESULT NANOSECONDS` for the first kind too, and switches the machine off. `--whole` alone is
+//! for those in the machine's own files.
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::asm;
@@ -15,6 +19,7 @@ use core::fmt::{self, Write};
 
 use speed::kernel::{KERNEL, Kernel};
 use speed::sys::{self, exit};
+use speed::whole::{self, Places};
 #[cfg(target_arch = "aarch64")]
 use speed::{PROGRAMS, ROOM, Room};
 
@@ -88,12 +93,27 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
         b"--list" => KERNEL
             .iter()
             .for_each(|k| print(format_args!("{} {} {}\n", k.name, k.cpus, k.each))),
+        b"--whole" => {
+            let mut next = || names.next().unwrap_or_else(|| exit(2));
+            all_whole(Places {
+                lines: next(),
+                data: next(),
+                programs: next(),
+                out: next(),
+            });
+        }
         // What `exec` starts.
         b"nothing" => {}
         _ if kernel(path, name) => {}
         _ => one(name),
     }
     exit(0)
+}
+
+fn all_whole(places: Places<'_>) {
+    whole::run(places, |name, nanoseconds, status| {
+        print(format_args!("time {name} {nanoseconds} {status}\n"));
+    });
 }
 
 /// Runs one of [`KERNEL`], if it has this name. A `+` before it has the monitor count from its start to its end.
@@ -150,7 +170,19 @@ fn first_process(path: &CStr, names: impl Iterator<Item = &'static CStr>) -> ! {
     for name in names {
         let child = sys::fork();
         if child == 0 {
-            if !kernel(path, name) {
+            if name == c"--whole" {
+                // One of them opens its standard output by name, through this.
+                const PROC: &CStr = c"proc";
+                let what = PROC.as_ptr() as u64;
+                // SAFETY: it reads the names.
+                unsafe { sys::done(sys::MOUNT, [what, c"/proc".as_ptr() as u64, what, 0, 0, 0]) };
+                all_whole(Places {
+                    lines: c"/loads",
+                    data: c"/data",
+                    programs: c"programs/",
+                    out: c"/out",
+                });
+            } else if !kernel(path, name) {
                 timed(name);
             }
             exit(0);

@@ -20,7 +20,8 @@ commands:
   speed    how fast translated programs are beside this CPU's own, on x86-64 Linux: [NAME...] for some
            alone, --hot NAME for where one's time goes, --vm [NAME...] for Linux on the monitor as well,
            --kernel [NAME...] for what its kernel does beside that of an ordinary machine,
-           --where NAME... for what one of these leaves translated code for
+           --where NAME... for what one of these leaves translated code for,
+           --whole LINES DIRECTORY for whole programs
   vm       build the monitor and run its tests on KVM, on a Linux host with /dev/kvm
 ";
 

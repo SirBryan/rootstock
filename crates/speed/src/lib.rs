@@ -11,6 +11,8 @@ mod programs;
 mod room;
 #[cfg(target_os = "none")]
 pub mod sys;
+#[cfg(target_os = "none")]
+pub mod whole;
 
 pub use room::{ROOM, Room};
 

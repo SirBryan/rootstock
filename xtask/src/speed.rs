@@ -27,7 +27,7 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     };
     let mut programs = Command::new(this);
     programs.arg(arm);
-    if let [how @ ("--kernel" | "--where"), names @ ..] = arguments {
+    if let [how @ ("--kernel" | "--where" | "--whole"), names @ ..] = arguments {
         // No floating point: this target has it done by calls of a library.
         let flags = "-Ctarget-cpu=x86-64-v3 -Crelocation-model=static";
         let Some(small) = build(root, "x86_64-unknown-none", flags) else {
@@ -37,7 +37,7 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     } else {
         programs.args(arguments);
     }
-    if let ["--vm" | "--kernel" | "--where", ..] = arguments {
+    if let ["--vm" | "--kernel" | "--where" | "--whole", ..] = arguments {
         let counts = arguments.first() == Some(&"--where");
         let features: &[&str] = if counts { &["--features=counts"] } else { &[] };
         let target = "x86_64-unknown-none";
