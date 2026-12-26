@@ -88,16 +88,16 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 
 ## 4. Stages
 
-| | Done when | Needs |
+| | Done when | Where it stands, 2026-12-26 |
 |---|---|---|
-| **M1 Speed proof** | On Intel and Zen 4: the prototype's programs at 40 % of native or more in the middle, none below 20 %. Page churn (map, touch, drop, on 1 and 4 vCPUs) at 25 % of an x86-64 guest's rate or more | Prototype |
-| **M2 Instructions right** | Every recorded case equal to the real chip's, faults included. Every word in macOS 27's kernel and shared libraries is translated or on a list of those that need not be | `a64`, `xlate`, `a64-tests` |
-| **M3 Linux to a shell** | One vCPU in `run-vm`, then in QEMU with a disk and network. 100 starts, no failure | `cache`, monitor, QEMU side |
-| **M3b Translations kept** | A second start of the same guest takes its code from the translation file: less than a tenth of the first start's translations are made again. A start with the file cut short anywhere works | `cache::store`, monitor, QEMU side |
-| **M4 macOS 26 to SSH** | One vCPU, then again with 2. No unknown register or word in the log | M3, Ambrosia |
-| **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | M4 |
-| **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | M5 |
-| **M7 Ahead of time** | Kernel and libraries translated on the user's computer. Programs at 45 % in the middle. First start of an app within a fifth of its second | M6, careful compiler |
+| **M1 Speed proof** | On Intel and Zen 4: the 13 small programs of `cargo xtask speed` at 40 % of native or more in the middle, none below 20 %. Page churn (map, touch, drop, on 1 and 4 vCPUs) at 25 % of an x86-64 guest's rate or more | Passed: about 60 % in the middle; page churn at 65 % on 1 vCPU and 35 % on 4 |
+| **M2 Instructions right** | Every recorded case equal to the real chip's, faults included. Every word in macOS 27's kernel and shared libraries is translated or on a list of those that need not be | The recorded cases pass on Intel and AMD, but for the differences of section 6. Sequences and rare operands are being widened |
+| **M3 Linux to a shell** | One vCPU in `run-vm`, then in QEMU with a disk and network. 100 starts, no failure | 100 of 100 in `run-vm`, on 1 and 4 vCPUs. In QEMU it gets to its shell on 1 vCPU; disk and network are next |
+| **M3b Translations kept** | A second start of the same guest takes its code from the translation file: less than a tenth of the first start's translations are made again. A start with the file cut short anywhere works | Works on a branch: 73 translations in a second start, where the first made 5,146 |
+| **M4 macOS 26 to SSH** | One vCPU, then again with 2. No unknown register or word in the log | On 1 vCPU it gets to its services, some 40 of them after 130 s. Two calls to the hypervisor have no answer yet |
+| **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | |
+| **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | |
+| **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 56 % in the middle for ten real programs on Linux, each started with nothing translated. The careful compiler is not begun |
 
 ### What macOS's kernel asks of the CPU, for M4
 
@@ -137,19 +137,6 @@ monitor. In M4 the log has a line for each register, word and call that nothing 
 Then, in any order: native versions of known hot functions, x86-64 apps run directly, Windows on Hyper-V. **Windows starts beside M4**, as only QEMU's side differs: its first step is the monitor printing
 a line there.
 
-### Lanes that need not wait for each other
-
-| Lane | From today | Meets the others at |
-|---|---|---|
-| 1. Decoder and recorder | `a64`, `a64-tests` | M2 |
-| 2. Core | The prototype's figures, then `state` and `xlate` | M2 |
-| 3. Cache (this repository's own) | `cache` against made-up units; the file form | M3 |
-| 4. Monitor | `mmu` and `gic` as pure logic, `run-vm`, start, vectors, with a tiny stand-in for the translator (a dozen instructions) | M3 |
-| 5. QEMU (in QEMU's tree, not here) | The accelerator, with a stand-in monitor that prints, sleeps, touches a device and takes an interrupt | M3 |
-| 6. Block recordings (after lane 5's first step) | A recorder in QEMU's translator; the replay in `run-user` is this repository's own | M3 |
-
-**What a lane must not do**: wait for another's real part. Each has its stand-in from the interface file, and swaps it when the real one lands.
-
 ### What it takes of the lab
 
 - Everything but M5 runs without a GPU. M1 to M3 are short jobs: 2 to 4 CPUs, 1 to 4 GiB of memory, minutes.
@@ -164,7 +151,7 @@ a line there.
 | **1. Page-table upkeep eats the gain** | macOS maps and drops pages all the time. Our x86 tables follow by faults | The prototype's page churn (M1), times counts of faults, drops and switches a second taken from a TCG start. No macOS needed | Below 25 %: fill ahead in batches, or patch macOS's table changes to tell us. Below TCG: stop |
 | **2. Generated code is too slow** | 31 registers in 11, calls and returns, flags | The prototype's 13 programs (M1), with the spill counts | Bring the careful compiler forward. Below 30 % in the middle after that: the target falls to about TCG's best cases and the plan is not worth its price |
 | **3. Rare wrong state** | A fault, interrupt or page drop at one unlucky byte breaks macOS hours later | Force it: every memory access faults once, an interrupt at every host byte of a unit, drops from another vCPU in a loop. All in a process, before the first Linux start | Not a stop, but the reason M2 and the block comparison come before macOS |
-| **4. The VM layer under us** | We use KVM in a way few do: own page tables churned, much time in ring 0, interrupts at high rates. Hyper-V may be slower still | The stand-in monitor of lane 5: time of a device exit, an interrupt, a sleep and wake, a CR3 load, on Intel, Zen 4 and the Windows PC | Move that piece into the monitor (most already are), or batch it |
+| **4. The VM layer under us** | We use KVM in a way few do: own page tables churned, much time in ring 0, interrupts at high rates. Hyper-V may be slower still | The monitor under QEMU: time of a device exit, an interrupt, a sleep and wake, a CR3 load, on Intel, Zen 4 and the Windows PC | Move that piece into the monitor (most already are), or batch it |
 | **5. macOS asks for something undocumented** | A register, a timing, a check that TCG happens to answer | Read which registers and instructions macOS 27's kernel uses (being counted), and log each one a TCG start meets. macOS 26 and 27 start under TCG with standard ARM only, so a list exists | Each is small. A real unknown blocks one release, not the plan |
 
 **The order matters:** 1 and 2 decide whether we go on, and both are answered by the prototype within M1. 3 to 5 decide how long it takes.
