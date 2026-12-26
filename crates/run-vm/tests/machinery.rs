@@ -127,7 +127,8 @@ mod tests {
         for cpus in [1, 2, 4, 16] {
             let mut machine = selftest(10, cpus);
             machine.ram.len = 512 << 20;
-            machine.limit = Duration::from_secs(60);
+            // On a host with less than 16 CPUs to spare, vCPUs wait for others that the host has put off.
+            machine.limit = Duration::from_secs(100);
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
