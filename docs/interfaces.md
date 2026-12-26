@@ -225,6 +225,7 @@ pub trait Host {
     fn synchronize(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                      // dsb, isb
     fn wait(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                             // wfi, wfe, sev, yield
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next;
+    fn call_others(&mut self);                                                          // every other vCPU leaves translated code; does not wait for it
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;         // the error: the first address that failed
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
 }
@@ -234,6 +235,10 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read` and `write`, which
   can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume`. So a `dsb` may call
   `Cache::quiet` for its own vCPU, then wait for the others.
+- **Nobody waits for a vCPU that was not asked.** A full cache is emptied by dropping every unit, and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
+  is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
+  one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits, in the runtime or in a host's `dsb`, calls its own `quiet` again and again
+  meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call; `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.

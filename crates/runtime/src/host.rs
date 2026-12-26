@@ -192,6 +192,15 @@ pub trait Host {
     /// An interrupt or a request arrived. [`Next::Resume`]: go on where it was.
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next;
 
+    /// Has every other vCPU leave translated code, or not enter it before its next [`Host::interrupted`],
+    /// and does not wait for that. The [`crate::Runtime`] of each then calls [`cache::Cache::quiet`] by
+    /// itself. The vCPU is out of translated code here, too.
+    ///
+    /// Whoever waits for another vCPU's `quiet` calls its own again and again meanwhile, so that waits
+    /// don't add up, or go in a circle. A vCPU that is to sleep in the host calls [`cache::Cache::away`] first, and
+    /// `quiet` when it wakes up.
+    fn call_others(&mut self);
+
     /// Reads guest memory as the vCPU would.
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;
 

@@ -515,6 +515,9 @@ impl Host for Machine<'_> {
         Ok(())
     }
 
+    /// There is none.
+    fn call_others(&mut self) {}
+
     fn write(&mut self, _: &Vcpu, va: u64, _: &[u8]) -> Result<(), u64> {
         Err(va)
     }

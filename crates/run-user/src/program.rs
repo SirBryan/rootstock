@@ -286,6 +286,9 @@ impl<O: Os> Host for Running<'_, O> {
         Next::Resume
     }
 
+    /// A program has one thread.
+    fn call_others(&mut self) {}
+
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
         self.memory.guest.read(va, to)
     }

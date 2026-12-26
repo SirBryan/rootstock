@@ -14,7 +14,7 @@ use unit::{FlagsAt, SpaceId, Stub};
 
 use crate::guest::Guest;
 use crate::limit::Limit;
-use crate::{Code, Error, Thread};
+use crate::{Code, Error, Interrupter, Thread};
 
 /// Bytes for the units of one run, which need far less.
 const CODE: usize = 1 << 20;
@@ -48,6 +48,8 @@ struct Case<'a> {
     thread: &'a mut Thread,
     window: &'a mut Guest,
     limit: &'a Limit,
+    /// The other vCPUs of the cache.
+    others: &'a [Interrupter],
     /// How often it was interrupted for having taken too long.
     interruptions: u32,
     at: u64,
@@ -98,6 +100,7 @@ impl<T: Translate> Machine for Tester<T> {
             thread: &mut self.thread,
             window: &mut self.window,
             limit: &self.limit,
+            others: &[],
             interruptions: 0,
             at: state.pc,
             words,
@@ -268,6 +271,10 @@ impl Host for Case<'_> {
         }
     }
 
+    fn call_others(&mut self) {
+        self.others.iter().for_each(Interrupter::interrupt);
+    }
+
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
         self.window.read(va, to)
     }
@@ -279,7 +286,8 @@ impl Host for Case<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+    use std::thread;
 
     use a64_tests::CODE_AT;
     use runtime::Reach;
@@ -288,6 +296,7 @@ mod tests {
 
     use super::*;
     use crate::Small;
+    use crate::guest::tests::{data, nowhere};
     use crate::words::{add, b, ldr, ldrh, str, subs};
 
     struct Bench {
@@ -460,8 +469,8 @@ mod tests {
         drop(bench);
     }
 
-    /// One unit for whatever there is: this code, whose instruction must not be started again after its
-    /// first byte.
+    /// One unit for whatever there is: this code, which has no exit, and whose instruction must not be
+    /// started again after its first byte.
     struct Stuck(&'static [u8]);
 
     impl Translate for Stuck {
@@ -535,5 +544,105 @@ mod tests {
         };
         let outcome = tester.run(&[add(0, 0, 1)], &mut state, &mut memory);
         assert_eq!(outcome, Outcome::Endless);
+    }
+
+    /// Room for few units, for two vCPUs.
+    fn small_cache() -> (Code, Cache) {
+        let (code, [user, kernel]) = Code::new(4096, 4096).unwrap();
+        (code, Cache::new(user, kernel, 2, 16))
+    }
+
+    /// Runs `words`, with this in X1, as one of the vCPUs of `cache`. Each has its words at an address of
+    /// its own, as they are in one space.
+    fn run_beside(
+        (code, cache): &(Code, Cache),
+        number: usize,
+        (thread, others): (&mut Thread, &[Interrupter]),
+        (words, x1): (&[u32], u64),
+        translator: &mut impl Translate,
+    ) -> Outcome {
+        let mut vcpu = Box::new(Vcpu::RESET);
+        let at = CODE_AT + number as u64 * PAGE;
+        (vcpu.cpu.pc, vcpu.cpu.x[1]) = (at, x1);
+        let limit = Limit::new(LIMIT, thread.interrupter()).unwrap();
+        let mut case = Case {
+            thread,
+            window: &mut data(nowhere(), 4096),
+            limit: &limit,
+            others,
+            interruptions: 0,
+            at,
+            words,
+            outcome: Outcome::Done,
+        };
+        let plan = Plan::new(Features::default());
+        let mut runtime = Runtime::new(cache, code, &plan, number);
+        let stopped = runtime.run(&mut vcpu, &mut case, translator);
+        assert_eq!(stopped, Stopped::Left);
+        case.outcome
+    }
+
+    fn small() -> Small {
+        Small(Plan::new(Features::default()))
+    }
+
+    /// Each word is a unit, and together they are more than [`small_cache`] holds.
+    const MANY: [u32; 200] = [b(1); 200];
+
+    #[test]
+    fn a_full_cache_is_emptied_while_another_vcpu_loops_inside_a_unit() {
+        for _ in 0..5 {
+            let shared = small_cache();
+            let at = nowhere();
+            let page = data(at, 4096);
+            let (sender, receiver) = mpsc::channel();
+            thread::scope(|scope| {
+                let looping = scope.spawn(|| {
+                    let mut thread = Thread::new(shared.0).unwrap();
+                    sender.send(thread.interrupter()).unwrap();
+                    // Back: mov rax, [rbx]; jmp back. It ends when there is nothing to load any more. A
+                    // loop through an exit would end by itself, as a dropped unit's links are cut.
+                    let mut inside = Stuck(&[0x48, 0x8b, 0x03, 0xeb, 0xfb]);
+                    let from = (&[0][..], at);
+                    run_beside(&shared, 1, (&mut thread, &[]), from, &mut inside)
+                });
+                let others = [receiver.recv().unwrap()];
+                let mut thread = Thread::new(shared.0).unwrap();
+                for _ in 0..5 {
+                    let this = (&mut thread, &others[..]);
+                    let outcome = run_beside(&shared, 0, this, (&MANY, 0), &mut small());
+                    assert_eq!(outcome, Outcome::Done);
+                }
+                assert!(!looping.is_finished());
+                drop(page);
+                let fault = Outcome::Fault {
+                    va: at,
+                    write: false,
+                };
+                assert_eq!(looping.join().unwrap(), fault);
+            });
+        }
+    }
+
+    #[test]
+    fn two_vcpus_that_empty_one_cache_again_and_again_both_get_on() {
+        let shared = small_cache();
+        let shared = &shared;
+        let (senders, receivers): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+        thread::scope(|scope| {
+            for (number, others) in receivers.into_iter().enumerate() {
+                let to = senders[1 - number].clone();
+                scope.spawn(move || {
+                    let mut thread = Thread::new(shared.0).unwrap();
+                    to.send(thread.interrupter()).unwrap();
+                    let others = [others.recv().unwrap()];
+                    for _ in 0..30 {
+                        let this = (&mut thread, &others[..]);
+                        let outcome = run_beside(shared, number, this, (&MANY, 0), &mut small());
+                        assert_eq!(outcome, Outcome::Done);
+                    }
+                });
+            }
+        });
     }
 }

@@ -52,6 +52,10 @@ pub struct Runtime<'a> {
     float_traps: u64,
 }
 
+/// How often a unit finds the cache full, though it was just emptied, before there is no room for it.
+/// Once would do for a single vCPU; others may fill it again first.
+const EMPTIED: u32 = 16;
+
 /// Where translated code left for.
 enum Way {
     /// An ARM address, through this exit if it is one that can be linked.
@@ -199,7 +203,7 @@ impl<'a> Runtime<'a> {
         translator: &mut impl Translate,
         exit: &mut Option<ExitId>,
     ) -> Result<Result<Found, Fault>, Stopped> {
-        let mut emptied = false;
+        let mut emptied = 0;
         loop {
             let since = self.cache.now();
             let page = match host.code_page(vcpu, vcpu.cpu.pc, &mut self.words) {
@@ -220,26 +224,27 @@ impl<'a> Runtime<'a> {
                 return Ok(Ok(found));
             }
             clear(&mut self.unit);
-            let made = translator.translate(words, va_page, word, key.ctx, &mut self.unit);
-            let placed = if made {
-                self.cache
-                    .place(key, since, words, &self.unit, self.addresses)
-            } else {
-                Err(PlaceError::Full)
-            };
-            match placed {
+            if !translator.translate(words, va_page, word, key.ctx, &mut self.unit) {
+                return Err(Stopped::NoRoom);
+            }
+            if !self.unit.entries.iter().any(|entry| entry.word == word) {
+                return Err(Stopped::Unit(None));
+            }
+            match self
+                .cache
+                .place(key, since, words, &self.unit, self.addresses)
+            {
                 Ok(_) => {
-                    return self
-                        .cache
-                        .find(&key, word)
-                        .map(Ok)
-                        .ok_or(Stopped::Unit(None));
+                    if let Some(found) = self.cache.find(&key, word) {
+                        return Ok(Ok(found));
+                    }
+                    // Another vCPU has dropped it already.
                 }
                 Err(PlaceError::Overtaken) => {}
-                Err(PlaceError::Full) if !emptied => {
-                    emptied = true;
+                Err(PlaceError::Full) if emptied < EMPTIED => {
+                    emptied += 1;
                     *exit = None;
-                    self.empty(host.space(vcpu));
+                    self.empty(vcpu, host);
                 }
                 Err(PlaceError::Full) => return Err(Stopped::NoRoom),
                 Err(error) => return Err(Stopped::Unit(Some(error))),
@@ -248,10 +253,14 @@ impl<'a> Runtime<'a> {
     }
 
     /// Drops every unit, and waits until their memory can be used again.
-    fn empty(&mut self, space: SpaceId) {
+    fn empty(&mut self, vcpu: &Vcpu, host: &mut impl Host) {
         let moment = self.cache.drop_mapping(None, 0..=u64::MAX);
-        self.settle(space);
+        self.settle(host.space(vcpu));
+        host.call_others();
         while !self.cache.passed(moment) {
+            // Another vCPU may be waiting for this one, for what it dropped a little later. It need not
+            // wait until this one is done waiting.
+            self.cache.quiet(self.number);
             core::hint::spin_loop();
         }
     }
