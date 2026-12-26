@@ -46,7 +46,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `rbp` | `&Cpu + 128` |
 | `rax`, `rcx`, `rdx` | Scratch inside one ARM instruction |
 | the other 11 | ARM registers, as the `Plan` says |
-| `xmm0`, `xmm14`, `xmm15`, and `k1` with AVX-512 | Scratch inside one ARM instruction. Upper halves of `ymm` too |
+| `xmm0`, `xmm14`, `xmm15`, and `k1` with AVX-512 | Scratch inside one ARM instruction. Upper halves of `ymm` too. Their 128 bits may pass something from one instruction to the next in a straight run, so whoever goes on in a unit gives all of `Frame.v` back |
 | the other 13 `xmm` (29 with AVX-512) | ARM V registers, as the `Plan` says |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
 | `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 (section 8) |
