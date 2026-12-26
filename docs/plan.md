@@ -149,6 +149,7 @@ Accepted for now. None is a wrong number.
 |---|---|---|
 | An ordered access (LDAR, STLR, LDAPR and the like) is done, and not refused with an alignment fault | Its address is not aligned and it crosses 16 bytes. Its bytes are then not read or written at once | A test of the address at every such access |
 | NZCV has an older value in what an exception saves | A load or store faults, or an interrupt comes, where every way on sets the flags before it reads them. The program itself cannot tell; a debugger or a crash report can | The flags saved at every load and store behind a comparison |
+| FPSR already has the exceptions of the next instruction in what an interrupt saves | The interrupt comes between that instruction's operation and its end. It is started again and has the same exceptions | MXCSR saved before every operation |
 | Underflow (UFC) is not told of | A product, a multiply-add or a conversion to a narrower format is rounded up to exactly the least normal number. ARM looks before rounding, x86 after | In independent chains on Zen 4, 0.04 ns on 0.21 for a multiply-add and 0.07 ns on 0.20 for a multiplication with an addition; on a 13th-generation Intel Core 0.33 on 0.50 and 0.27 on 0.39. EFLAGS are overwritten |
 | Inexact (IXC) is told of too often | FPCR.FZ is set and a result is flushed to zero. x86 sets its flag before it traps | MXCSR saved before every operation |
 | Input Denormal (IDC) is not told of | FPCR.FZ is set and a denormal operand meets a quiet NaN | A comparison of each operand with itself |

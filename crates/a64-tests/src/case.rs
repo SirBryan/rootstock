@@ -70,7 +70,7 @@ const USER_OPS: [SysOp; 6] = [
 /// Whether the architecture says what the instruction does with these registers: a write-back of a
 /// register that is loaded or stored too, or a pair loaded into one register, may do anything. x18
 /// is left out besides, since macOS clears it at any time.
-fn predictable(inst: &Inst) -> bool {
+pub(crate) fn predictable(inst: &Inst) -> bool {
     let written_back = |rn: Reg, wb: Wb, data: &[Reg]| wb != Wb::No && data.contains(&rn);
     let base = |addr: Addr| match addr {
         Addr::Imm { rn, wb, .. } => (rn, wb),
@@ -236,7 +236,7 @@ fn relate(inst: &Inst, state: &mut State, random: &mut Random) {
 }
 
 /// FPCR's rounding modes, FZ16, FZ, DN and AHP.
-fn fpcr(random: &mut Random) -> u32 {
+pub(crate) fn fpcr(random: &mut Random) -> u32 {
     const FZ16: u32 = 1 << 19;
     const FZ: u32 = 1 << 24;
     const DN: u32 = 1 << 25;

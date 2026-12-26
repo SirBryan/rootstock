@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 pub mod answers;
+pub mod block;
 pub mod case;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[allow(unsafe_code, reason = "it runs words as they are")]
@@ -86,4 +87,30 @@ pub trait Machine {
     ///
     /// The run ends as soon as the next instruction is not one of `words`.
     fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome;
+}
+
+/// What happens to a run from outside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Disturbance {
+    /// An interrupt after this many host instructions.
+    Interrupt(u32),
+    /// Every access to the window faults once, and works when it is tried again.
+    Faults,
+}
+
+/// A [`Machine`] that can be disturbed while it runs, as by an interrupt of a real one or by a page that
+/// is not there yet.
+pub trait Disturbed: Machine {
+    /// Runs `words` as [`Machine::run`] does, with a disturbance. Each time it takes effect, `seen` gets
+    /// the registers and the window as the system that handles it would find them.
+    ///
+    /// A run that ends before the interrupt never calls `seen`.
+    fn run_disturbed(
+        &mut self,
+        words: &[u32],
+        state: &mut State,
+        memory: &mut Window<'_>,
+        disturbance: Disturbance,
+        seen: &mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
+    ) -> Outcome;
 }

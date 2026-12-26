@@ -2,18 +2,21 @@
 //!
 //! ```sh
 //! cargo run --release -p a64-tests --bin record NUMBERS [GROUP...]
+//! cargo run --release -p a64-tests --bin record show KIND NUMBER
 //! ```
 //!
 //! NUMBERS is how many case numbers each encoding gets, and GROUP a file of
-//! `crates/a64-tests/answers/`, such as `integer`: all of them, if none is named. It is an ordinary
-//! process: no privileges, a few seconds of one core. It prints the encodings without a recording,
+//! `crates/a64-tests/answers/`, such as `integer` or `blocks`: all of them, if none is named. It is an
+//! ordinary process: no privileges, a minute of one core. It prints the encodings without a recording,
 //! and why.
+//!
+//! The second form records nothing. It prints what each instruction of a block does, such as `Memory 7`.
 //!
 //! It holds the decoder to the chip as well, and writes nothing where one goes against the other.
 //! Every case runs three times. The second run must answer as the first. The third has other values
 //! in all that the instruction does not read, as the decoder says it, and must still write the same;
 //! so `uses` forgets nothing, and `defs` names nothing that is not written. And 100,000 words the
-//! decoder calls undefined must be so.
+//! decoder calls undefined must be so. A block must end as its instructions do one at a time.
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -33,6 +36,14 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     use a64_tests::{Machine, Outcome};
 
     let mut arguments = env::args().skip(1);
+    if env::args().nth(1).as_deref() == Some("show") {
+        let named = (env::args().nth(2), env::args().nth(3));
+        let (Some(kind), Some(number)) = named else {
+            return Err("record show KIND NUMBER".into());
+        };
+        println!("{}", show(&kind, number.parse()?)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     let numbers: u32 = arguments
         .next()
         .ok_or("record NUMBERS [GROUP...]")?
@@ -40,7 +51,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let named: Vec<String> = arguments.collect();
     if let Some(name) = named
         .iter()
-        .find(|name| Group::ALL.iter().all(|g| g.name() != **name))
+        .find(|name| *name != "blocks" && Group::ALL.iter().all(|g| g.name() != **name))
     {
         return Err(format!("there is no group {name}").into());
     }
@@ -129,6 +140,12 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             fs::write(Path::new(&file), bytes).map_err(|e| format!("writing {file}: {e}"))?;
         }
     }
+    if (named.is_empty() || named.iter().any(|name| name == "blocks"))
+        && let Some(complaint) = blocks(&mut chip)?
+    {
+        wrong += 1;
+        println!("WRONG {complaint}");
+    }
     if let Some(complaint) = reserved(&mut chip, &table) {
         wrong += 1;
         println!("WRONG {complaint}");
@@ -141,6 +158,91 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// What each instruction of a block does.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn show(kind: &str, number: u32) -> Result<String, Box<dyn Error>> {
+    use a64_tests::block::{Kind, Maker, trace};
+    use a64_tests::chip::Chip;
+    use a64_tests::table::Table;
+
+    let kind = Kind::ALL.into_iter().find(|k| format!("{k:?}") == kind);
+    let kind = kind.ok_or("there is no such kind")?;
+    let block = Maker::new(Box::leak(Box::new(Table::new()))).block(kind, number);
+    let trace = trace(&mut Chip::new()?, &block, true);
+    Ok(trace.map_or("it is not compared".into(), |trace| trace.tell()))
+}
+
+/// Records the blocks, or says what goes against what a block should be.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn blocks(chip: &mut dyn a64_tests::Machine) -> Result<Option<String>, Box<dyn Error>> {
+    use std::fs;
+
+    use a64::decode;
+    use a64_tests::block::{Kind, Maker, file, settled, trace};
+    use a64_tests::table::Table;
+    use a64_tests::{Outcome, WINDOW_AT, Window};
+
+    let maker = Maker::new(Box::leak(Box::new(Table::new())));
+    let mut all = Kind::ALL.map(|_| Vec::new());
+    for (kind, answers) in Kind::ALL.into_iter().zip(&mut all) {
+        let (mut words, mut length, mut without, mut faults) = (0, 0, 0, 0);
+        for number in 0..kind.blocks() {
+            let block = maker.block(kind, number);
+            let Some(trace) = trace(chip, &block, false) else {
+                without += 1;
+                answers.push(0);
+                continue;
+            };
+            let listing = || {
+                let words = block.words.iter();
+                let lines = words.map(|&word| format!("\n{word:08x} {}", decode(word)));
+                lines.collect::<String>()
+            };
+            if !matches!(trace.outcome, Outcome::Done | Outcome::Fault { .. }) {
+                let (outcome, pc) = (trace.outcome, trace.state.pc);
+                let text = format!("{kind:?} {number}: {outcome:x?} at {pc:#x}{}", listing());
+                return Ok(Some(text));
+            }
+            let (mut state, mut memory) = (block.state, block.memory.clone());
+            let mut window = Window {
+                at: WINDOW_AT,
+                bytes: &mut memory,
+            };
+            let outcome = chip.run(&block.words, &mut state, &mut window);
+            // What a load that faults left in its registers is undone for the first instruction only.
+            let last = (state.pc - block.state.pc) as usize / 4;
+            if let (Outcome::Fault { .. }, Some(&word)) = (outcome, block.words.get(last)) {
+                for n in (0..32).filter(|&n| decode(word).defs().v >> n & 1 != 0) {
+                    state.v[n] = trace.state.v[n];
+                }
+            }
+            let same = (outcome, &state) == (trace.outcome, &trace.state)
+                && settled(outcome, &memory) == settled(outcome, &trace.memory);
+            if !same {
+                return Ok(Some(format!(
+                    "{kind:?} {number} ends otherwise than its instructions: {outcome:x?} \
+                     {state:x?} {:x?} {:x?}{}",
+                    trace.outcome,
+                    trace.state,
+                    listing()
+                )));
+            }
+            words += block.words.len();
+            length += trace.length;
+            faults += u32::from(outcome != Outcome::Done);
+            answers.push(trace.hash.max(1));
+        }
+        let count = kind.blocks();
+        println!(
+            "{kind:?}: {count} blocks, {words} words, {length} instructions run, {faults} fault, \
+             {without} not compared"
+        );
+    }
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/answers/blocks.bin");
+    fs::write(path, file(&maker, &all)).map_err(|e| format!("writing {path}: {e}"))?;
+    Ok(None)
 }
 
 /// A word the decoder calls undefined, and the chip does not. Half of those tried are one bit from

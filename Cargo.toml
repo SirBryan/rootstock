@@ -76,6 +76,10 @@ opt-level = 3
 [profile.dev.package.a64]
 opt-level = 2
 
+# It makes and compares thousands of cases with 16 KiB of memory each.
+[profile.dev.package.a64-tests]
+opt-level = 2
+
 # The optimized build for everyday work and profiling: quick to rebuild.
 [profile.release]
 debug = "line-tables-only"

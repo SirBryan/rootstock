@@ -3,12 +3,15 @@
 use std::fmt::Write as _;
 use std::io::{self, Read};
 
-use a64::decode;
+use a64::{Flow, decode};
 
 use crate::answers::{Answer, Reader, run};
+use crate::block::{self, Kind, Maker, Trace};
 use crate::case::Case;
 use crate::table::Table;
-use crate::{Machine, Outcome};
+use crate::{
+    CODE_AT, Disturbance, Disturbed, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window,
+};
 
 /// How a machine did on one encoding.
 #[derive(Debug)]
@@ -134,11 +137,323 @@ fn describe(text: &mut String, case: &Case, chip: &Answer, other: &Answer) -> st
     Ok(())
 }
 
+/// How a machine did on blocks of one kind.
+#[derive(Debug, Default)]
+pub struct BlockScore {
+    /// How many were compared.
+    pub blocks: usize,
+    /// Those with an instruction that the machine calls undefined. They count as nothing else.
+    pub unknown: usize,
+    /// Those that came out otherwise.
+    pub wrong: usize,
+    /// Some of them, in words: the block without what the difference does not need.
+    pub examples: Vec<String>,
+}
+
+/// How many wrong blocks are made smaller and told. Each may be another mistake, but takes its time.
+const EXAMPLES: usize = 4;
+
+/// Runs a machine on recorded blocks, those with these numbers.
+///
+/// A block must do what its instructions do one at a time, and that must be what they did on the chip.
+///
+/// # Errors
+/// Where the recording cannot be read, or was made with other blocks.
+pub fn compare_blocks(
+    machine: &mut impl Machine,
+    maker: &Maker,
+    kind: Kind,
+    numbers: impl Iterator<Item = u32>,
+) -> io::Result<BlockScore> {
+    each_block(machine, maker, kind, numbers, |machine, block| {
+        whole(machine, block)
+    })
+}
+
+/// The same with every block disturbed: with an interrupt at each of its host instructions in turn, or
+/// with every access faulting once. What the disturbance finds must be the state between two
+/// instructions, and the end must be the same.
+///
+/// # Errors
+/// As [`compare_blocks`].
+pub fn compare_disturbed(
+    machine: &mut impl Disturbed,
+    maker: &Maker,
+    kind: Kind,
+    numbers: impl Iterator<Item = u32>,
+    faults: bool,
+) -> io::Result<BlockScore> {
+    each_block(machine, maker, kind, numbers, |machine, block| {
+        let trace = block::trace(machine, block, true)?;
+        if faults {
+            return disturbed(machine, block, &trace, Disturbance::Faults).1;
+        }
+        // Long runs repeat themselves: of those not every place is tried.
+        let places = (0..300).chain((300..).step_by(7));
+        for after in places {
+            match disturbed(machine, block, &trace, Disturbance::Interrupt(after)) {
+                (true, None) => {}
+                (_, wrong) => return wrong,
+            }
+        }
+        None
+    })
+}
+
+/// Calls `wrong` for each block whose instructions do alone what the chip did, and again for smaller
+/// ones once it said that something is.
+fn each_block<M: Machine>(
+    machine: &mut M,
+    maker: &Maker,
+    kind: Kind,
+    numbers: impl Iterator<Item = u32>,
+    mut wrong: impl FnMut(&mut M, &Case) -> Option<String>,
+) -> io::Result<BlockScore> {
+    let answers = block::recording(maker, kind)?;
+    let mut score = BlockScore::default();
+    for number in numbers {
+        let chip = answers.get(number as usize).copied().unwrap_or(0);
+        if chip == 0 {
+            continue;
+        }
+        let mut block = maker.block(kind, number);
+        score.blocks += 1;
+        let trace = block::trace(machine, &block, false);
+        let outcome = trace.as_ref().map(|trace| trace.outcome);
+        if outcome == Some(Outcome::Undefined) {
+            score.unknown += 1;
+            continue;
+        }
+        if trace.is_none_or(|trace| trace.hash.max(1) != chip) {
+            // Which one, the hash does not say.
+            score.wrong += 1;
+            if score.examples.len() < EXAMPLES {
+                let trace = block::trace(machine, &block, true);
+                let told = trace.map_or("no end".into(), |trace| trace.tell());
+                score.examples.push(format!(
+                    "{kind:?} {number}: an instruction by itself does not do what it did on the chip, \
+                     which `record show {kind:?} {number}` tells on an ARM Mac. Here:\n{told}"
+                ));
+            }
+            continue;
+        }
+        let Some(mut what) = wrong(machine, &block) else {
+            continue;
+        };
+        score.wrong += 1;
+        if score.examples.len() == EXAMPLES {
+            continue;
+        }
+        while let Some((smaller, still)) = smaller(&block, |block| wrong(machine, block)) {
+            (block, what) = (smaller, still);
+        }
+        let mut text = format!("{kind:?} {number}: {what}\n  from {:x?}\n", block.state);
+        for (at, &word) in (0..).step_by(4).zip(&block.words) {
+            // Writing to a string does not fail.
+            let _ = writeln!(text, "{at:4x}: {word:08x} {}", decode(word));
+        }
+        score.examples.push(text);
+    }
+    Ok(score)
+}
+
+/// The block without its last word, or with a NOP for one of the others, if it is wrong still.
+fn smaller(block: &Case, mut wrong: impl FnMut(&Case) -> Option<String>) -> Option<(Case, String)> {
+    const NOP: u32 = 0xd503_201f;
+    let mut shorter = block.clone();
+    shorter.words.pop();
+    if let Some(what) = wrong(&shorter) {
+        return Some((shorter, what));
+    }
+    let words = 0..block.words.len();
+    words.filter(|&at| block.words[at] != NOP).find_map(|at| {
+        let mut plainer = block.clone();
+        plainer.words[at] = NOP;
+        wrong(&plainer).map(|what| (plainer, what))
+    })
+}
+
+/// What a block run as a whole does otherwise than its instructions one at a time.
+fn whole(machine: &mut dyn Machine, block: &Case) -> Option<String> {
+    let trace = block::trace(machine, block, false)?;
+    let (mut state, mut memory) = (block.state, block.memory.clone());
+    let mut window = Window {
+        at: WINDOW_AT,
+        bytes: &mut memory,
+    };
+    let outcome = machine.run(&block.words, &mut state, &mut window);
+    let end = (state, memory);
+    unlike(block, &trace, outcome, &end)
+}
+
+/// How an end differs from the one a trace has.
+fn unlike(
+    block: &Case,
+    trace: &Trace,
+    outcome: Outcome,
+    end: &(State, Box<[u8; WINDOW_BYTES]>),
+) -> Option<String> {
+    if trace.outcome != outcome {
+        let (alone, pc) = (trace.outcome, trace.state.pc);
+        let at = end.0.pc;
+        return Some(format!(
+            "ends with {outcome:x?} at {at:#x}, not {alone:x?} at {pc:#x}"
+        ));
+    }
+    let [here, there] = [&end.1, &trace.memory].map(|memory| block::settled(outcome, memory));
+    let state = but_for_unread_flags(&live_flags(&block.words), &trace.state, &end.0);
+    differences(&trace.state, &state)
+        .map(|what| format!("ends with {what}"))
+        .or_else(|| {
+            let at = here.iter().zip(there).position(|(a, b)| a != b)?;
+            Some(format!("ends with other memory, first at byte {at:#x}"))
+        })
+}
+
+/// What differs between the state there should be and another.
+fn differences(right: &State, other: &State) -> Option<String> {
+    let mut text = String::new();
+    let mut add = |name: String, right: u128, other: u128| {
+        if right != other {
+            // Writing to a string does not fail.
+            let _ = write!(text, " {name} {other:#x} for {right:#x}");
+        }
+    };
+    for n in 0..31 {
+        add(format!("x{n}"), right.x[n].into(), other.x[n].into());
+    }
+    for n in 0..32 {
+        add(format!("v{n}"), right.v[n], other.v[n]);
+    }
+    add("sp".into(), right.sp.into(), other.sp.into());
+    add("pc".into(), right.pc.into(), other.pc.into());
+    add("nzcv".into(), right.nzcv.into(), other.nzcv.into());
+    add("fpcr".into(), right.fpcr.into(), other.fpcr.into());
+    add("fpsr".into(), right.fpsr.into(), other.fpsr.into());
+    (!text.is_empty()).then_some(text)
+}
+
+/// Runs a block with a disturbance. Says whether that took effect, and what was wrong.
+fn disturbed(
+    machine: &mut impl Disturbed,
+    block: &Case,
+    trace: &Trace,
+    disturbance: Disturbance,
+) -> (bool, Option<String>) {
+    let (mut state, mut memory) = (block.state, block.memory.clone());
+    let mut window = Window {
+        at: WINDOW_AT,
+        bytes: &mut memory,
+    };
+    let live = live_flags(&block.words);
+    let (mut count, mut wrong) = (0, None);
+    let mut seen = |state: &State, memory: &[u8; WINDOW_BYTES]| {
+        if wrong.is_none() {
+            wrong = between(trace, &live, state, memory, disturbance).map(|what| {
+                let pc = state.pc;
+                format!("{disturbance:x?}, the {count}. time finds at {pc:#x} {what}")
+            });
+        }
+        count += 1;
+    };
+    let outcome = machine.run_disturbed(
+        &block.words,
+        &mut state,
+        &mut window,
+        disturbance,
+        &mut seen,
+    );
+    let end = (state, memory);
+    let wrong = wrong.or_else(|| {
+        let what = unlike(block, trace, outcome, &end)?;
+        Some(format!("{disturbance:x?}, {count} times: {what}"))
+    });
+    (count != 0, wrong)
+}
+
+/// For each word of a block, the flags of NZCV that some way on from there may read before it writes them.
+/// Nothing is known of the ways that leave the block, or go to an address in a register or into a function.
+fn live_flags(words: &[u32]) -> Vec<u32> {
+    const ALL: u32 = 15 << 28;
+    let mut live = vec![0; words.len()];
+    loop {
+        let before = live.clone();
+        for (at, &word) in words.iter().enumerate().rev() {
+            let inst = decode(word);
+            let to = |offset: i64| {
+                let to = (at as i64).checked_add(offset / 4);
+                let to = to.and_then(|to| usize::try_from(to).ok());
+                to.and_then(|to| before.get(to)).copied().unwrap_or(ALL)
+            };
+            let after = match inst.flow() {
+                Flow::Next => to(4),
+                Flow::Jump(offset) => to(offset),
+                Flow::Cond(offset) => to(4) | to(offset),
+                _ => ALL,
+            };
+            let [uses, defs] = [inst.uses(), inst.defs()].map(|mask| u32::from(mask.nzcv) << 28);
+            live[at] = uses | after & !defs;
+        }
+        if live == before {
+            return live;
+        }
+    }
+}
+
+/// A state with the flags of the right one where nobody reads them any more. A translator may leave an
+/// older value there: docs/plan.md, section 6.
+fn but_for_unread_flags(live: &[u32], right: &State, state: &State) -> State {
+    let index = right.pc.wrapping_sub(CODE_AT) / 4;
+    let live = live.get(index as usize).copied().unwrap_or(u32::MAX);
+    State {
+        nzcv: state.nzcv & live | right.nzcv & !live,
+        ..*state
+    }
+}
+
+/// Whether a state is one between two instructions, but for flags that nobody reads. If not, what is unlike the nearest.
+fn between(
+    trace: &Trace,
+    live: &[u32],
+    state: &State,
+    memory: &[u8; WINDOW_BYTES],
+    disturbance: Disturbance,
+) -> Option<String> {
+    let ends = trace
+        .steps
+        .iter()
+        .map(|step| (&step.state, &step.memory))
+        .chain([(&trace.state, &trace.memory)]);
+    let ends: Vec<_> = ends.collect();
+    let mut what = "a place no instruction was at".into();
+    for (at, (right, before)) in ends.iter().enumerate() {
+        if right.pc != state.pc {
+            continue;
+        }
+        let mut state = but_for_unread_flags(live, right, state);
+        // An instruction that was interrupted may have told of its exceptions already. It will again.
+        let next = ends.get(at + 1).map_or(0, |(next, _)| next.fpsr);
+        state.fpsr &= right.fpsr | !next;
+        if let Some(differences) = differences(right, &state) {
+            what = differences;
+            continue;
+        }
+        // A store that faults may have done a part of what it does.
+        let after = ends
+            .get(at + 1)
+            .filter(|_| disturbance == Disturbance::Faults);
+        let after = after.map_or(before, |(_, after)| after);
+        let mut bytes = memory.iter().zip(before.iter().zip(after.iter()));
+        let at = bytes.position(|(now, (a, b))| now != a && now != b)?;
+        what = format!("other memory, first at byte {at:#x}");
+    }
+    Some(what)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::answers::{Group, recording};
-    use crate::{State, Window};
 
     /// Goes past the words, and does no more or calls them undefined.
     struct Idle(Outcome);

@@ -20,7 +20,15 @@ const CODE_BYTES: usize = 16384;
 /// BRK #0, which stands wherever there is no word of the case.
 const BRK: u32 = 0xd420_0000;
 /// What ends a case.
-const ENDS: [c_int; 4] = [libc::SIGTRAP, libc::SIGILL, libc::SIGSEGV, libc::SIGBUS];
+const ENDS: [c_int; 5] = [
+    libc::SIGTRAP,
+    libc::SIGILL,
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGALRM,
+];
+/// The seconds after which a case is taken to be endless. Others need far less than one.
+const LIMIT: u32 = 2;
 const STACK_BYTES: usize = 64 * 1024;
 
 unsafe extern "C" {
@@ -127,25 +135,26 @@ fn protect(writable: bool) {
     );
 }
 
-/// Writes words at the start of their page and lets them run.
-fn place(words: &[u32]) {
+/// Writes words at an address in their page and lets them run.
+fn place(words: &[u32], at: u64) {
+    let bytes = 4 * words.len() as u64;
+    let inside = at
+        .checked_sub(CODE_AT)
+        .is_some_and(|offset| offset.is_multiple_of(4) && offset + bytes < CODE_BYTES as u64);
+    assert!(inside, "{} words at {at:#x}", words.len());
     protect(true);
-    // SAFETY: the page is this module's alone and longer than any case's words.
-    unsafe { ptr::copy_nonoverlapping(words.as_ptr(), CODE_AT as *mut u32, words.len()) };
+    // SAFETY: the page is this module's alone, and they are inside it.
+    unsafe { ptr::copy_nonoverlapping(words.as_ptr(), at as *mut u32, words.len()) };
     protect(false);
     // SAFETY: the page is mapped.
-    unsafe { sys_icache_invalidate(CODE_AT as *mut c_void, 4 * words.len()) };
+    unsafe { sys_icache_invalidate(at as *mut c_void, 4 * words.len()) };
 }
 
 impl Machine for Chip {
     fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome {
-        assert_eq!(
-            (state.pc, memory.at),
-            (CODE_AT, WINDOW_AT),
-            "a case at other addresses"
-        );
-        assert!(words.len() < CODE_BYTES / 4, "too many words");
-        place(words);
+        assert_eq!(memory.at, WINDOW_AT, "a window at another address");
+        let at = state.pc;
+        place(words, at);
         // SAFETY: the window's page is mapped, writable, as long as the bytes, and not theirs.
         unsafe {
             ptr::copy_nonoverlapping(memory.bytes.as_ptr(), WINDOW_AT as *mut u8, WINDOW_BYTES)
@@ -158,8 +167,12 @@ impl Machine for Chip {
             esr: 0,
         };
         RUNNING.store(&raw mut running, Ordering::SeqCst);
+        // SAFETY: has the system send a signal this process handles.
+        unsafe { libc::alarm(LIMIT) };
         // SAFETY: raises a signal this process handles; its handler runs the case.
         unsafe { libc::raise(libc::SIGUSR1) };
+        // SAFETY: as above, takes it back.
+        unsafe { libc::alarm(0) };
         RUNNING.store(ptr::null_mut(), Ordering::SeqCst);
         // SAFETY: as above; the case has ended, so nothing writes the page now.
         unsafe {
@@ -169,13 +182,14 @@ impl Machine for Chip {
                 WINDOW_BYTES,
             )
         };
-        place(&vec![BRK; words.len()]);
+        place(&vec![BRK; words.len()], at);
 
         // The system clears x18 when it likes.
         running.case.x[18] = state.x[18];
         let before = std::mem::replace(state, running.case);
-        let inside = (CODE_AT..CODE_AT + 4 * words.len() as u64).contains(&state.pc);
+        let inside = (at..at + 4 * words.len() as u64).contains(&state.pc);
         match running.signal {
+            libc::SIGALRM => Outcome::Endless,
             _ if !inside => Outcome::Done,
             libc::SIGILL => Outcome::Undefined,
             libc::SIGTRAP => Outcome::Exception(running.esr),
@@ -186,7 +200,7 @@ impl Machine for Chip {
             _ => {
                 // Bit 6 of a data abort's syndrome is set for a write. Atomics have it clear where
                 // they could not even read; here they count as stores.
-                let inst = decode(words[(state.pc - CODE_AT) as usize / 4]);
+                let inst = decode(words[(state.pc - at) as usize / 4]);
                 let is_atomic = inst
                     .access()
                     .is_some_and(|access| access.load && access.store);
@@ -214,6 +228,10 @@ extern "C" fn on_signal(signal: c_int, _: *mut libc::siginfo_t, context: *mut c_
     // SAFETY: null, or the `Running` on the stack of the `run` that raised the first signal, which
     // does nothing until the handler has put it back.
     let Some(running) = (unsafe { RUNNING.load(Ordering::SeqCst).as_mut() }) else {
+        if signal == libc::SIGALRM {
+            // The case ended just before.
+            return;
+        }
         // A fault of the process's own: let it end as it would have.
         // SAFETY: SIG_DFL is a valid handler for any of these signals.
         unsafe { libc::signal(signal, libc::SIG_DFL) };

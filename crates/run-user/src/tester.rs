@@ -5,7 +5,7 @@ use std::arch::x86_64::_mm256_zeroupper;
 use std::ops::Range;
 use std::time::Duration;
 
-use a64_tests::{Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use a64_tests::{Disturbance, Disturbed, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use cache::Cache;
 use linux_user::Rights;
 use runtime::{
@@ -51,7 +51,7 @@ pub struct Tester<T> {
 }
 
 /// One run: the machine that has these words and this window, and nothing else.
-struct Case<'a> {
+struct Case<'a, 'd> {
     thread: &'a mut Thread,
     window: &'a mut Guest,
     /// The window's memory, if the CPU does not have it.
@@ -65,6 +65,25 @@ struct Case<'a> {
     at: u64,
     words: &'a [u32],
     outcome: Outcome,
+    disturbed: Option<Disturbing<'d>>,
+}
+
+/// What a run is disturbed with, and who is told.
+struct Disturbing<'a> {
+    seen: &'a mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
+    /// The host instructions until the interrupt.
+    steps: Option<u32>,
+    /// It came, and the runtime has not said yet where it took it.
+    pending: bool,
+    /// Whether the window faults, when no instruction is tried again.
+    faults: bool,
+    /// Whether it is open now.
+    open: bool,
+    /// Where the frame was when it last came out.
+    left_at: u64,
+    /// The host instruction that faulted, if it has not been tried again yet. The runtime starts the
+    /// ARM instruction again, so others may come first.
+    again: Option<u64>,
 }
 
 impl<T: Translate> Tester<T> {
@@ -122,6 +141,44 @@ impl<T: Translate> Tester<T> {
 
 impl<T: Translate> Machine for Tester<T> {
     fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome {
+        self.start(words, state, memory, None)
+    }
+}
+
+impl<T: Translate> Disturbed for Tester<T> {
+    fn run_disturbed(
+        &mut self,
+        words: &[u32],
+        state: &mut State,
+        memory: &mut Window<'_>,
+        disturbance: Disturbance,
+        seen: &mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
+    ) -> Outcome {
+        let steps = match disturbance {
+            Disturbance::Interrupt(after) => Some(after),
+            Disturbance::Faults => None,
+        };
+        let disturbing = Disturbing {
+            seen,
+            steps,
+            pending: false,
+            faults: disturbance == Disturbance::Faults,
+            open: true,
+            left_at: 0,
+            again: None,
+        };
+        self.start(words, state, memory, Some(disturbing))
+    }
+}
+
+impl<T: Translate> Tester<T> {
+    fn start(
+        &mut self,
+        words: &[u32],
+        state: &mut State,
+        memory: &mut Window<'_>,
+        disturbed: Option<Disturbing<'_>>,
+    ) -> Outcome {
         if (self.made_from.0, &*self.made_from.1) != (state.pc, words) {
             self.cache.drop_mapping(None, 0..=u64::MAX);
             self.made_from = (state.pc, words.to_vec());
@@ -143,6 +200,7 @@ impl<T: Translate> Machine for Tester<T> {
             at: state.pc,
             words,
             outcome: Outcome::Done,
+            disturbed,
         };
         let mut runtime = Runtime::new(&self.cache, &self.code, &self.plan, 0);
         self.limit.turn();
@@ -150,8 +208,9 @@ impl<T: Translate> Machine for Tester<T> {
         self.limit.turn();
         assert_eq!(stopped, Stopped::Left, "the translator's units don't run");
         let outcome = case.outcome;
+        case.open(true);
         self.interrupted = case.interrupted;
-        store(&self.vcpu, state);
+        *state = arm(&self.vcpu);
         if !self.by_hand {
             let copied = self.window.read(memory.at, memory.bytes);
             assert_eq!(copied, Ok(()), "the window went away");
@@ -181,9 +240,10 @@ fn load(vcpu: &mut Vcpu, state: &State) {
     cpu.set_fpsr(state.fpsr);
 }
 
-fn store(vcpu: &Vcpu, state: &mut State) {
+/// The ARM CPU's registers.
+fn arm(vcpu: &Vcpu) -> State {
     let cpu = &vcpu.cpu;
-    *state = State {
+    State {
         x: cpu.x,
         sp: cpu.sp,
         pc: cpu.pc,
@@ -193,7 +253,7 @@ fn store(vcpu: &Vcpu, state: &mut State) {
             .map(|[low, high]| u128::from(high) << 64 | u128::from(low)),
         fpcr: cpu.fpcr,
         fpsr: cpu.fpsr(),
-    };
+    }
 }
 
 /// ESR for an exception of this class, by a 32-bit instruction.
@@ -219,7 +279,7 @@ fn forget() {
     }
 }
 
-impl Case<'_> {
+impl Case<'_, '_> {
     /// Whether the instruction at `pc` is one of the words.
     fn has(&self, pc: u64) -> bool {
         let offset = pc.wrapping_sub(self.at);
@@ -230,12 +290,87 @@ impl Case<'_> {
         self.outcome = outcome;
         Next::Leave
     }
+
+    /// Lets accesses to the window work, or fault, in a run that is disturbed by that.
+    fn open(&mut self, open: bool) {
+        const CLOSED: Rights = Rights {
+            read: false,
+            write: false,
+            execute: false,
+        };
+        if let Some(disturbing) = &mut self.disturbed
+            && disturbing.faults
+            && disturbing.open != open
+        {
+            disturbing.open = open;
+            let rights = if open { Rights::READ_WRITE } else { CLOSED };
+            let done = self.window.protect(WINDOW, rights);
+            assert!(done.is_ok(), "the window's rights: {done:?}");
+        }
+    }
+
+    /// Tells what a disturbance found.
+    fn show(&mut self, vcpu: &Vcpu) {
+        self.open(true);
+        let Some(disturbing) = &mut self.disturbed else {
+            return;
+        };
+        let mut memory = [0; WINDOW_BYTES];
+        let copied = self.window.read(WINDOW_AT, &mut memory);
+        assert_eq!(copied, Ok(()), "the window went away");
+        (disturbing.seen)(&arm(vcpu), &memory);
+    }
+
+    /// Lets the frame run, one host instruction at a time while an interrupt is to come, or until an
+    /// access that faulted has been tried again.
+    ///
+    /// # Safety
+    /// That of [`Host::enter`].
+    unsafe fn step(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        loop {
+            let mut count = false;
+            if let Some(disturbing) = &mut self.disturbed {
+                match &mut disturbing.steps {
+                    Some(0) => {
+                        (disturbing.steps, disturbing.pending) = (None, true);
+                        return Left::Interrupted;
+                    }
+                    Some(steps) => {
+                        *steps -= 1;
+                        count = true;
+                    }
+                    None => {}
+                }
+            }
+            let again = self.disturbed.as_ref().and_then(|now| now.again);
+            if again.is_none() {
+                self.open(false);
+            }
+            let from = frame.rip;
+            let asked = frame.eflags & Frame::TRAP != 0;
+            if count || again.is_some() {
+                frame.eflags |= Frame::TRAP;
+            }
+            // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
+            let left = unsafe { self.thread.enter(vcpu, frame) };
+            if let Some(disturbing) = &mut self.disturbed {
+                disturbing.left_at = frame.rip;
+                if left != Left::Interrupted || again == Some(from) {
+                    disturbing.again = None;
+                }
+            }
+            let stepped = count || again.is_some();
+            if left != Left::Interrupted || asked || !stepped || self.limit.is_over() {
+                return left;
+            }
+        }
+    }
 }
 
-impl Host for Case<'_> {
+impl Host for Case<'_, '_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
-        // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
-        let left = unsafe { self.thread.enter(vcpu, frame) };
+        // SAFETY: the caller's word.
+        let left = unsafe { self.step(vcpu, frame) };
         if left == Left::Interrupted {
             self.interrupted = true;
             forget();
@@ -302,9 +437,17 @@ impl Host for Case<'_> {
         self.end(outcome)
     }
 
-    fn data_fault(&mut self, _: &mut Vcpu, va: u64, write: bool) -> AfterFault {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
         if self.by_hand.is_some() && WINDOW.contains(&va) {
             return AfterFault::ByHand;
+        }
+        let closed = |disturbing: &Disturbing| disturbing.faults && !disturbing.open;
+        if self.disturbed.as_ref().is_some_and(closed) && WINDOW.contains(&va) {
+            self.show(vcpu);
+            if let Some(disturbing) = &mut self.disturbed {
+                disturbing.again = Some(disturbing.left_at);
+            }
+            return Next::Resume.into();
         }
         self.end(Outcome::Fault { va, write }).into()
     }
@@ -334,12 +477,16 @@ impl Host for Case<'_> {
         Next::Resume
     }
 
-    fn interrupted(&mut self, _: &mut Vcpu) -> Next {
+    fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
         if self.limit.is_over() {
-            self.end(Outcome::Endless)
-        } else {
-            Next::Resume
+            return self.end(Outcome::Endless);
         }
+        if let Some(disturbing) = &mut self.disturbed
+            && std::mem::take(&mut disturbing.pending)
+        {
+            self.show(vcpu);
+        }
+        Next::Resume
     }
 
     fn call_others(&mut self) {
@@ -671,6 +818,7 @@ mod tests {
             at,
             words,
             outcome: Outcome::Done,
+            disturbed: None,
         };
         let plan = Plan::new(Features::default());
         let mut runtime = Runtime::new(cache, code, &plan, number);
