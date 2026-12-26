@@ -9,6 +9,8 @@
 //! taken back, the flags are saved, and it is emitted again. Flags that are overwritten before anything
 //! reads them are not kept, so an instruction that faults in between shows old ones.
 
+mod search;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::offset_of;
@@ -915,7 +917,7 @@ impl<'a> Emitter<'a> {
     pub(crate) fn home(&self, register: Reg) -> Option<Gpr> {
         match self.map().x.get(usize::from(register.0)) {
             Some(Home::Reg(home)) => Some(Gpr(*home)),
-            Some(Home::Slot) | None => None,
+            Some(Home::Slot | Home::Smallest(_)) | None => None,
         }
     }
 
@@ -1010,7 +1012,7 @@ impl<'a> Emitter<'a> {
     pub(crate) fn vector_home(&self, register: V) -> Option<Xmm> {
         match self.map().v[usize::from(register.0)] {
             Home::Reg(home) => Some(Xmm(home)),
-            Home::Slot => None,
+            Home::Slot | Home::Smallest(_) => None,
         }
     }
 

@@ -157,6 +157,7 @@ table! { MAP_0F, 1:
     VPADDQ        P66 0xd4 W0 E1,
     VPMULLW       P66 0xd5 W0 E0,
     VMOVQ_STORE   P66 0xd6 W0 E1,
+    VPMOVMSKB     P66 0xd7 W0 NO,
     VPSUBUSB      P66 0xd8 W0 E0,
     VPSUBUSW      P66 0xd9 W0 E0,
     VPMINUB       P66 0xda W0 E0,

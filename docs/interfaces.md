@@ -105,7 +105,7 @@ pub struct Private {
 /// Where each ARM register lives. Its number is part of every key and file.
 pub struct Plan { pub id: u32, pub map: RegisterMap, pub features: Features }
 pub struct RegisterMap { pub x: [Home; 32], pub v: [Home; 32] }  // of `unit`, as units have maps of their own
-pub enum Home { Reg(u8), Slot }           // Slot: its place in Cpu
+pub enum Home { Reg(u8), Slot, Smallest(u8) }   // Slot: its place in Cpu. Smallest: nowhere, it is the smallest byte in this register of the host, which a stop works out
 ```
 
 **One plan at a time per machine** in the first version. A unit may move registers about inside itself (loops, functions), but is entered and left in the plan, and its side

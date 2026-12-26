@@ -7,14 +7,22 @@ use crate::Frame;
 
 /// Every ARM register from the host's, where `map` says it is, and NZCV from where `flags` says.
 pub(crate) fn store(cpu: &mut Cpu, frame: &mut Frame, map: &RegisterMap, flags: FlagsAt) {
+    let smallest = |register: u8| -> u8 {
+        let bytes = frame.v[usize::from(register)].map(u64::to_le_bytes);
+        bytes.as_flattened().iter().copied().fold(u8::MAX, u8::min)
+    };
     for (at, home) in map.x.iter().enumerate() {
-        if let Home::Reg(register) = *home {
-            *general(cpu, at) = frame.gpr[usize::from(register)];
+        match *home {
+            Home::Reg(register) => *general(cpu, at) = frame.gpr[usize::from(register)],
+            Home::Smallest(register) => *general(cpu, at) = smallest(register).into(),
+            Home::Slot => {}
         }
     }
     for (value, home) in cpu.v.iter_mut().zip(&map.v) {
-        if let Home::Reg(register) = *home {
-            *value = frame.v[usize::from(register)];
+        match *home {
+            Home::Reg(register) => *value = frame.v[usize::from(register)],
+            Home::Smallest(register) => *value = [smallest(register).into(), 0],
+            Home::Slot => {}
         }
     }
     if flags != FlagsAt::Saved {
@@ -112,6 +120,17 @@ mod tests {
     use unit::HostFlags;
 
     use super::*;
+
+    #[test]
+    fn what_no_register_holds_is_worked_out() {
+        let mut map = Plan::new(Features::default()).map;
+        let mut frame = Frame::RESET;
+        (map.v[3], frame.v[7]) = (Home::Reg(7), [0x0908_0706_0504_0302, 0xffff_ffff_ffff_ffff]);
+        (map.x[2], map.v[1]) = (Home::Smallest(7), Home::Smallest(7));
+        let mut cpu = Cpu::RESET;
+        store(&mut cpu, &mut frame, &map, FlagsAt::Saved);
+        assert_eq!((cpu.x[2], cpu.v[1]), (2, [2, 0]));
+    }
 
     #[test]
     fn what_is_loaded_is_stored_back() {

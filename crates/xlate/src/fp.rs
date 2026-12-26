@@ -318,7 +318,7 @@ impl Emitter<'_> {
         self.vector_write_low(vd, size, to);
     }
 
-    fn float_to_general(&mut self, size: Size, top: bool, rd: Reg, vn: V) {
+    pub(crate) fn float_to_general(&mut self, size: Size, top: bool, rd: Reg, vn: V) {
         let to = self.dest(rd, RAX);
         match (self.vector_home(vn), size) {
             (Some(home), _) if top => self.asm.high_half(to, home),

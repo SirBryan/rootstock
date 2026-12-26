@@ -84,14 +84,15 @@ impl Places {
     }
 }
 
-/// The registers with their homes, by the numbers in [`Places::host`].
+/// The registers with their homes, by the numbers in [`Places::host`], but for those that are nowhere.
 fn homes(map: &RegisterMap) -> impl Iterator<Item = (usize, Option<usize>)> {
     let general = map.x.iter().map(|home| (home, 0));
     let vectors = map.v.iter().map(|home| (home, 16));
     let all = general.chain(vectors).enumerate();
-    all.map(|(register, (home, first))| match home {
-        Home::Reg(host) => (register, Some(first + usize::from(*host))),
-        Home::Slot => (register, None),
+    all.filter_map(|(register, (home, first))| match home {
+        Home::Reg(host) => Some((register, Some(first + usize::from(*host)))),
+        Home::Slot => Some((register, None)),
+        Home::Smallest(_) => None,
     })
 }
 
@@ -200,6 +201,23 @@ impl Check<'_> {
         })
     }
 
+    /// Whether the row is of a loop whose loads leave registers out: the first round, or all behind the loads. It
+    /// does several instructions, and those behind a branch in it only on some of its ways.
+    fn is_search(&self, row: &Row) -> bool {
+        let side = &self.unit.side;
+        let at = side.partition_point(|other| other.host < row.host);
+        let beside = [at.checked_sub(1), Some(at + 1)];
+        let mut beside = beside.into_iter().flatten().filter_map(|at| side.get(at));
+        let left_out = |row: &Row| homes(&self.map(row)).count() < 64;
+        row.len > 1 && !left_out(row) && beside.any(left_out)
+    }
+
+    /// The last row of one. It is never started again, so what its instructions write need not be in its place
+    /// before it ends.
+    fn ends_search(&self, row: &Row) -> bool {
+        row.commit == 0 && self.is_search(row)
+    }
+
     /// Whether the row's instruction is done in it, and not only prepared for or cleaned up after; and whether
     /// the runtime does it.
     fn does(&self, row: &Row) -> (bool, bool) {
@@ -211,7 +229,7 @@ impl Check<'_> {
         // That one leaves its value in `rax`.
         let does = |id: &Option<Stub>| !matches!(id, None | Some(Stub::SysRead));
         let by_runtime = self.calls.range(row.host..end).any(|(_, id)| does(id));
-        let by_code = row.commit != 0 && row.commit != NEVER;
+        let by_code = row.commit != 0 && row.commit != NEVER || self.ends_search(row);
         (by_code || by_runtime, by_runtime)
     }
 
@@ -253,8 +271,12 @@ impl Check<'_> {
         if done {
             let map = self.map(row);
             let defs = self.defs(row, end);
+            // One that was nowhere is in a home that the next row names.
+            let mut nowhere = defs;
             for (register, host) in homes(&map).filter(|(at, _)| defs >> at & 1 != 0) {
-                if places.written >> register & 1 != 0 {
+                nowhere &= !(1 << register);
+                let is_written = places.written >> register & 1 != 0;
+                if is_written || host.is_none() && self.is_search(row) {
                     continue;
                 }
                 places.forget(register);
@@ -264,6 +286,7 @@ impl Check<'_> {
                     None => places.new |= 1 << register,
                 }
             }
+            places.new |= nowhere;
         }
         places.written = 0;
     }
@@ -271,8 +294,18 @@ impl Check<'_> {
     /// Holds the places to the row's map.
     fn enter(&mut self, row: &Row, at: u32, places: &mut Places) {
         let mut host = [NOTHING; HOSTS];
-        for (register, home) in homes(&self.map(row)) {
+        let map = self.map(row);
+        let missing = if self.ends_search(row) {
+            self.defs(row, u32::MAX)
+        } else {
+            0
+        };
+        let mut nowhere: Set = !0;
+        for (register, home) in homes(&map) {
+            nowhere &= !(1 << register);
             match home {
+                Some(home) if missing >> register & 1 != 0 => host[home] = register as u8,
+                None if missing >> register & 1 != 0 => {}
                 Some(home) => {
                     if places.new >> register & 1 == 0 && usize::from(places.host[home]) != register
                     {
@@ -289,6 +322,8 @@ impl Check<'_> {
         // Whatever else there is may be overwritten. Each mistake is told where it is made, and once.
         places.host = host;
         places.new = 0;
+        // Of these the row says what they follow from.
+        places.vcpu &= !nowhere;
     }
 
     /// Control leaves the unit from here.

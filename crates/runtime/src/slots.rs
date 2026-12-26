@@ -62,13 +62,13 @@ impl Slots {
         };
         let map = origin.map.as_ref().unwrap_or(&plan.map);
         for (at, home) in map.x.iter().enumerate() {
-            if let Home::Reg(_) = home {
+            if *home != Home::Slot {
                 let slot = cpu.x.get_mut(at).unwrap_or(&mut cpu.sp);
                 *slot = old.map_or(rubbish(at), |old| old.x[at]);
             }
         }
         for (at, home) in map.v.iter().enumerate() {
-            if let Home::Reg(_) = home {
+            if *home != Home::Slot {
                 cpu.v[at] = old.map_or([rubbish(at); 2], |old| old.v[at]);
             }
         }

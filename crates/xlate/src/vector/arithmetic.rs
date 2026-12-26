@@ -39,6 +39,18 @@ impl Emitter<'_> {
                 vd,
                 vn,
             } => self.arithmetic_of_one(op, esz, lanes, vd, vn),
+            Inst::VAcross {
+                op: VAcrossOp::Uminv,
+                esz: Size::B,
+                q: true,
+                vd,
+                vn,
+            } => {
+                if !self.search(vd, vn) {
+                    self.smallest(0, Size::B, true, vd, vn);
+                }
+                Ok(())
+            }
             Inst::VAcross { op, esz, q, vd, vn } => self.across(op, esz, q, vd, vn),
             Inst::VPair {
                 op: VPairOp::Addp,
@@ -606,7 +618,7 @@ impl Emitter<'_> {
 
     /// The smallest of the elements, B or H, between two flips. One host instruction finds the smallest of
     /// eight unsigned H.
-    fn smallest(&mut self, flip: u64, esz: Size, q: bool, d: V, n: V) {
+    pub(crate) fn smallest(&mut self, flip: u64, esz: Size, q: bool, d: V, n: V) {
         let [t0, t1, _] = self.vector_scratch();
         let mut from = self.vector_operand(n);
         if !q {

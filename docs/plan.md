@@ -125,6 +125,8 @@ Every x86 instruction that ten real programs execute, by what it is there for, c
 The floor is native speed: ARM code has about as many instructions as x86-64 code for the same program, 0.93 to 1.12 for each one but in the hashes, which have the use of more registers and of better
 instructions. An ARM instruction's own work takes 1.0 to 1.1 of x86. What is above that is ours: registers that have no place in the CPU, 19 to 27 % of all in ordinary programs, then flags, and calls and returns.
 Behind them are single instructions: shifted operands and bit fields in `gzip` and `sha256`, and SHA256H, which makes 26 % of what the program with the CPU's own SHA-256 executes.
+Nothing is to be had there: each two of the 64 rounds wait 4 cycles for the two before, as in a native build. A block takes 24.7 ns on a Core Ultra 9, which is little more than that, and without the shuffle that brings half
+of the state into ARM's order it takes 23.8.
 
 **Where the code lies is worth little.** On a CPU whose cores have one thread each (Core Ultra 9), moving all units by up to 240 bytes, placing them at random, or moving the program's stack changes the user
 cycles of `interp` by at most 1 %, and those of `deep` by 0.3 %, but by up to 4 % in 3 of 14 random placements (2026-12-26, 24 to 119 runs of each). Differences of 10 to 30 % between equal code on the

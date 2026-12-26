@@ -431,7 +431,7 @@ impl Emitter<'_> {
     }
 
     /// The register = `value`.
-    fn write_constant(&mut self, rd: Reg, value: u64) {
+    pub(crate) fn write_constant(&mut self, rd: Reg, value: u64) {
         if rd != Reg::ZR
             && let Ok(value) = i32::try_from(value.cast_signed())
             && let Rm::Mem(slot) = self.operand(rd, RAX)
@@ -535,7 +535,15 @@ impl Emitter<'_> {
         self.write(rd, to);
     }
 
-    fn add_constant(&mut self, w: Width, sub: bool, s: bool, rd: Reg, rn: Reg, value: i32) {
+    pub(crate) fn add_constant(
+        &mut self,
+        w: Width,
+        sub: bool,
+        s: bool,
+        rd: Reg,
+        rn: Reg,
+        value: i32,
+    ) {
         if s && rd == Reg::ZR {
             return self.compare_constant(w, sub, rn, value);
         }

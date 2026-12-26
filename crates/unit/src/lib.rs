@@ -167,6 +167,10 @@ pub enum Home {
     Reg(u8),
     /// In its place in `Cpu`.
     Slot,
+    /// Nowhere: it is the smallest of the 16 bytes in the vector register of the host with this number, and
+    /// zeros above that. Whoever takes the registers from a stop works it out. A vCPU goes on in a row that
+    /// says so only with the host's registers as they were.
+    Smallest(u8),
 }
 
 /// Where every ARM register is at some point of a unit.

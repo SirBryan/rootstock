@@ -195,7 +195,7 @@ impl Translator {
     fn home(&self, register: u32) -> u8 {
         match self.plan.map.x[register as usize] {
             Home::Reg(register) => register,
-            Home::Slot => panic!("X{register} is in memory"),
+            _ => panic!("X{register} is in memory"),
         }
     }
 }

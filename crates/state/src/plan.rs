@@ -138,7 +138,7 @@ mod tests {
     fn registers(homes: &[Home; 32]) -> impl Iterator<Item = u8> {
         homes.iter().filter_map(|home| match home {
             Home::Reg(register) => Some(*register),
-            Home::Slot => None,
+            Home::Slot | Home::Smallest(_) => None,
         })
     }
 

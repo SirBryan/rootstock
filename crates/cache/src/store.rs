@@ -36,7 +36,7 @@ use unit::{
 pub use kept::{Kept, Room, Sink, Tally};
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x03";
+pub const MAGIC: [u8; 8] = *b"rootstk\x05";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -565,19 +565,22 @@ fn flags_of(tag: u8, value: u8) -> Option<FlagsAt> {
 
 /// No host has a register 255.
 const SLOT: u8 = u8::MAX;
+/// And none has one from here on: with the number of a vector register.
+const SMALLEST: u8 = 0x80;
 
 fn home_code(home: Home) -> u8 {
     match home {
         Home::Reg(number) => number,
         Home::Slot => SLOT,
+        Home::Smallest(register) => SMALLEST | register,
     }
 }
 
 fn home_of(code: u8) -> Home {
-    if code == SLOT {
-        Home::Slot
-    } else {
-        Home::Reg(code)
+    match code {
+        SLOT => Home::Slot,
+        SMALLEST.. => Home::Smallest(code & 31),
+        _ => Home::Reg(code),
     }
 }
 
@@ -825,6 +828,7 @@ mod tests {
         ]);
         let mut x = [Home::Slot; 32];
         x[0] = Home::Reg(3);
+        x[1] = Home::Smallest(31);
         Unit {
             code: vec![0, 0, 0, unit::JMP, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             used: vec![3..9, 9..11],

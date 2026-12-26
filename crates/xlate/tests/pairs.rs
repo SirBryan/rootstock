@@ -4,12 +4,16 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use a64_tests::case::Case;
+use a64_tests::compare::compare_program;
 use a64_tests::places::wrong;
-use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use a64_tests::{
+    CODE_AT, Disturbance, Disturbed, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window,
+};
 use run_user::{Error, Tester};
 use runtime::{Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
-use unit::{Ctx, Unit};
+use unit::{Ctx, Home, Unit};
 use xlate::{Request, Translator, translate};
 
 /// Translates as [`Translator`], or one instruction at a time where the last word is [`MARK`], which no
@@ -23,6 +27,8 @@ const MARK: u32 = 0xdead;
 
 /// How many instructions were taken into the one before them.
 static TAKEN_IN: AtomicU32 = AtomicU32::new(0);
+/// How many units leave the smallest byte to be worked out.
+static SEARCHES: AtomicU32 = AtomicU32::new(0);
 
 impl Translate for Either {
     fn translate(
@@ -49,6 +55,9 @@ impl Translate for Either {
                 .translate(words, entry, ctx, tagged, peek, out);
             let more = out.side.iter().map(|row| u32::from(row.len) - 1).sum();
             TAKEN_IN.fetch_add(more, Ordering::Relaxed);
+            let left_out = |home: &Home| matches!(home, Home::Smallest(_));
+            let search = out.maps.iter().any(|map| map.v.iter().any(left_out));
+            SEARCHES.fetch_add(search.into(), Ordering::Relaxed);
         }
         assert_eq!(out.check(), Ok(()));
         assert_eq!(wrong(out, words, &self.plan.map), [], "{words:#010x?}");
@@ -180,6 +189,204 @@ fn program(random: &mut Random) -> Vec<u32> {
         _ => words.push(0x2e20_1000 | low << 16 | high << 5 | random.register()),
     }
     words
+}
+
+/// The smallest of 16 bytes, its move to a general register and a branch over one instruction if it is zero
+/// or if it isn't, mostly with the right registers, and something between.
+fn searches(random: &mut Random) -> Vec<u32> {
+    let mut program = Vec::new();
+    let [bytes, smallest, result] = [0; 3].map(|_| random.register());
+    if random.below(2) == 0 {
+        // UMAX of two registers, so that mostly no byte is zero.
+        program.push(0x6e20_6400 | random.register() << 16 | bytes << 5 | bytes);
+    }
+    let mut register = |usual: u32| match random.below(12) {
+        0 => random.register(),
+        _ => usual,
+    };
+    let branch = register(result);
+    program.extend([
+        0x6e31_a800 | bytes << 5 | smallest,
+        0x1e26_0000 | register(smallest) << 5 | result,
+    ]);
+    if random.below(2) == 0 {
+        // ADD or SUB of a constant, of 32 bits or 64.
+        let op = 0x1100_0000 | random.below(4) << 30 | random.below(4096) << 10;
+        program.push(op | random.register() << 5 | random.register());
+    }
+    program.push(0x3400_0040 | random.below(2) << 24 | branch);
+    // ADD X5, X5, #1
+    program.push(0x9100_04a5);
+    program
+}
+
+#[test]
+fn a_search_for_a_zero_byte_does_together_what_it_does_alone() {
+    together_as_alone(searches, 6_000, Features::default()).unwrap();
+}
+
+/// A loop over 16 bytes at a time that ends at a zero byte or a difference, as strlen, memchr, memcmp and
+/// strcmp have it, in most of the registers there are. X1 and X2 are the addresses, 16 too low where the first
+/// is written back before the load, and X6 counts.
+fn search_loop(random: &mut Random) -> (Vec<u32>, bool) {
+    let a = random.register();
+    let b = (a + 1 + random.below(30)) % 31;
+    let other = random.below(31);
+    let smallest = [a, b, other][random.below(3) as usize];
+    let mut general = random.below(31);
+    if [1, 2, 5, 6].contains(&general) {
+        general = 9;
+    }
+    // LDR Q, [X1, #16]!, or behind the load
+    let before = random.below(2) == 0;
+    let mut body = vec![if before { 0x3cc1_0c20 } else { 0x3cc1_0420 } | a];
+    let mut bytes = a;
+    match random.below(5) {
+        // SUB of itself with a register that is zero, and EOR
+        0 => body.push(0x6e20_8400 | 31 << 16 | a << 5 | a),
+        1 => body.push(0x6e20_1c00 | 31 << 16 | a << 5 | a),
+        2 => {}
+        kind => {
+            // LDR Q, [X2], #16; CMEQ, and an AND of that with the first
+            body.push(0x3cc1_0440 | b);
+            body.push(0x6e20_8c00 | b << 16 | a << 5 | b);
+            if kind == 3 {
+                body.push(0x4e20_1c00 | b << 16 | a << 5 | a);
+            } else {
+                bytes = b;
+            }
+        }
+    }
+    body.extend([
+        0x6e31_a800 | bytes << 5 | smallest,
+        0x1e26_0000 | smallest << 5 | general,
+    ]);
+    // ADD X5, X5, #16
+    body.extend((0..random.below(3)).map(|_| 0x9100_40a5));
+    let back = |length: usize| -(length as i32) as u32 & 0x7_ffff;
+    if random.below(2) == 0 {
+        body.push(0x3500_0000 | back(body.len()) << 5 | general);
+    } else {
+        // CBZ over the next three, SUBS X6, X6, #16, and B.HI or B.NE
+        body.extend([0x3400_0080 | general, 0xf100_40c6]);
+        body.push(0x5400_0000 | back(body.len()) << 5 | [8, 1][random.below(2) as usize]);
+    }
+    // ADD X5, X5, #1, twice
+    body.extend([0x9100_04a5; 2]);
+    (body, before)
+}
+
+/// Whoever stops a program sees registers that it had between two instructions, and a load that is done by
+/// hand or faulted goes on in it.
+#[test]
+fn a_search_shows_the_smallest_byte_wherever_it_stops() {
+    const FIRST: usize = 4096 - 64;
+    const SECOND: usize = 8192 - 60;
+    let plan = Plan::new(Features::default());
+    let translator = || Either {
+        translator: Translator::new(plan.clone()),
+        plan: plan.clone(),
+    };
+    SEARCHES.store(0, Ordering::Relaxed);
+    for by_hand in [false, true] {
+        let mut tester = if by_hand {
+            Tester::by_hand(translator(), plan.clone())
+        } else {
+            Tester::new(translator(), plan.clone())
+        }
+        .unwrap();
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        for number in 0..300 {
+            let (mut words, before) = search_loop(&mut random);
+            let mut memory = Box::new([0; WINDOW_BYTES]);
+            // Twice the same bytes, but for one, over the ends of two pages.
+            let length = random.below(80) as usize;
+            for at in 0..length {
+                memory[FIRST + at] = 1 + random.below(255) as u8;
+                memory[SECOND + at] = memory[FIRST + at];
+            }
+            memory[SECOND + random.below(84) as usize] ^= 1;
+            let mut state = State {
+                x: [7; 31],
+                sp: 0,
+                pc: CODE_AT,
+                nzcv: 0,
+                v: std::array::from_fn(|_| random.vector()),
+                fpcr: 0,
+                fpsr: 0,
+            };
+            state.x[1] = WINDOW_AT + FIRST as u64 - if before { 16 } else { 0 };
+            state.x[2] = WINDOW_AT + SECOND as u64;
+            state.x[6] = 16 * (1 + u64::from(random.below(8)));
+            state.v[31] = 0;
+            // Around a word that is undefined.
+            words.extend([0x1400_0002, 0]);
+            let case = Case {
+                words,
+                state,
+                memory,
+            };
+            if let Some(wrong) = compare_program(&mut tester, &case) {
+                panic!("{number}, by hand {by_hand}: {wrong}");
+            }
+        }
+    }
+    let searches = SEARCHES.load(Ordering::Relaxed);
+    assert!(searches > 150, "{searches}");
+}
+
+/// The first load of a round overwrites the bytes that the last search was about. If it is done by hand, the
+/// vCPU goes on at the second one, where only a copy of the bytes tells what the search found.
+#[test]
+fn a_search_is_told_from_a_copy_of_its_bytes_between_two_loads() {
+    // ldr q0, [x1], #16; ldr q1, [x2], #16; uminv b2, v0.16b; fmov w9, s2; cbnz w9 to the first
+    let words = [
+        0x3cc1_0420,
+        0x3cc1_0441,
+        0x6e31_a802,
+        0x1e26_0049,
+        0x35ff_ff89,
+    ];
+    let mut memory = Box::new([0; WINDOW_BYTES]);
+    for (bytes, smallest) in memory.chunks_mut(16).zip([5, 6, 7, 8]) {
+        bytes.fill(smallest);
+    }
+    let mut state = State {
+        x: [WINDOW_AT; 31],
+        sp: 0,
+        pc: CODE_AT,
+        nzcv: 0,
+        v: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    state.x[2] = WINDOW_AT + 4096;
+    let case = Case {
+        words: words.to_vec(),
+        state,
+        memory,
+    };
+    let plan = Plan::new(Features::default());
+    let mut tester = Tester::by_hand(Translator::new(plan.clone()), plan).unwrap();
+    assert_eq!(compare_program(&mut tester, &case), None);
+    let mut told = Vec::new();
+    for after in 0..100 {
+        let (mut state, mut memory) = (case.state, case.memory.clone());
+        let mut window = Window {
+            at: WINDOW_AT,
+            bytes: &mut memory,
+        };
+        let mut seen = |state: &State, _: &[u8; WINDOW_BYTES]| {
+            // Behind the first load of the third round and of those after it.
+            if state.pc == CODE_AT + 4 && state.x[1] > WINDOW_AT + 32 {
+                told.push((state.x[1] - WINDOW_AT, state.x[9], state.v[2]));
+            }
+        };
+        let by = Disturbance::Interrupt(after);
+        tester.run_disturbed(&case.words, &mut state, &mut window, by, &mut seen);
+    }
+    told.dedup();
+    assert_eq!(told, [(48, 6, 6), (64, 7, 7), (80, 8, 8)]);
 }
 
 #[test]
