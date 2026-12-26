@@ -262,6 +262,10 @@ struct Bench {
 impl Bench {
     fn place(&self, template: &mut Unit, unit: usize) -> Duration {
         become_unit(template, unit);
+        self.put(template, unit)
+    }
+
+    fn put(&self, template: &Unit, unit: usize) -> Duration {
         let key = key(unit / UNITS_IN_PAGE);
         let start = Instant::now();
         loop {
@@ -383,6 +387,9 @@ fn main() {
     find_and_link(&b, &found);
     nothing_to_drop(&b);
     drops(&b);
+    for spaces in [1, 10, 100] {
+        flush_and_return(spaces);
+    }
 }
 
 std::thread_local! {
@@ -632,7 +639,8 @@ fn drops(b: &Bench) {
         |_, _| {
             b.cache.drop_frame(key(0).frame);
             b.cache.compare(key(0).frame, b.cache.now(), &COPY);
-            b.found(0);
+            // Not there if another thread has dropped it again by now.
+            let _: Option<Found> = b.cache.find(&key(0), 0, b.cache.now());
         },
     );
 
@@ -679,6 +687,70 @@ fn drops(b: &Bench) {
     });
     b.quiet();
     print_row("the first call after", &mut [timed(&next)]);
+}
+
+/// What macOS does at a switch between two programs with other libraries: a TLBI of 44 pages with code that
+/// all spaces share. Then a vCPU comes back to them, by 177 links and 105 entries of its table. All of the
+/// `spaces` have the same entries in theirs.
+fn flush_and_return(spaces: usize) {
+    const COUNT: usize = 44;
+    const LINKS: usize = 177;
+    const ENTRIES: usize = 105;
+    let (at, [user, kernel, user_tables, kernel_tables]) = areas([4, 1, 16, 1]);
+    let level = |code, tables| Level { code, tables };
+    let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
+    let b = Bench {
+        cache: Cache::new(user, kernel, 1, TABLE_ENTRIES),
+        at: At(at),
+    };
+    let first = KERNEL_PAGES * UNITS_IN_PAGE;
+    // Every unit's second exit goes to the same place in the next page.
+    let next = |n: usize| (n + UNITS_IN_PAGE) % (COUNT * UNITS_IN_PAGE);
+    let mut template = template();
+    for n in 0..COUNT * UNITS_IN_PAGE {
+        become_unit(&mut template, first + n);
+        let page = key((first + n) / UNITS_IN_PAGE).va_page;
+        let target = pc(first + next(n)).wrapping_sub(page);
+        template.exits[1].target = target.cast_signed();
+        b.put(&template, first + n);
+    }
+    let nth = |n: usize| n * 499 % (COUNT * UNITS_IN_PAGE);
+    let enter = |space| {
+        let table = b.table(space, Ctx(0));
+        for n in 0..ENTRIES {
+            if !b.cache.enter(table, b.found(first + nth(n))) {
+                fail("an entry is refused");
+            }
+        }
+    };
+    let links = || {
+        for n in 0..LINKS {
+            let (from, to) = (b.found(first + nth(n)), b.found(first + next(nth(n))));
+            if !b.cache.link(exit(from, 1), to) {
+                fail("a link is refused");
+            }
+        }
+    };
+    let (start, end) = (key(KERNEL_PAGES), key(KERNEL_PAGES + COUNT - 1));
+    let (mut flushes, mut returns) = (Vec::new(), Vec::new());
+    for round in 0..21 {
+        let begin = Instant::now();
+        links();
+        enter(0);
+        let back = begin.elapsed().as_nanos() as f64;
+        (1..spaces).for_each(enter);
+        b.cache.quiet(0);
+        let begin = Instant::now();
+        b.cache
+            .drop_mapping(None, start.va_page..=end.va_page + PAGE - 1);
+        if round > 0 {
+            flushes.push(begin.elapsed().as_nanos() as f64);
+            returns.push(back);
+        }
+        b.cache.quiet(0);
+    }
+    print_row(&format!("flush of 44 pages, {spaces} spaces"), &mut flushes);
+    print_row("the way back: 177 links, 105 entries", &mut returns);
 }
 
 fn print_row(name: &str, times: &mut [f64]) {
