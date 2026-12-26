@@ -52,6 +52,10 @@ Two more were tried on paper, over the same units and exact counts, and are left
 - **Joining a small function with its caller when both are on one page.** Of all calls, 5 % in Lua and at most 0.5 % in awk, the C compiler, Python, sort and SQLite go to a function that is on the caller's page, calls nothing and runs
   10 instructions or fewer. On whatever page, it is 21, 27, 11, 19, 19 and 6 %. So this belongs to the careful compiler, whose units may span pages.
 
+One was built, measured and left out:
+- **Moving a pair of registers with one move of 16 bytes**, through a vector register, for LDP and STP of two X registers. The programs execute 1.0 to 3.3 % fewer x86 instructions, and take no fewer cycles: the C compiler +0.2 %,
+  Python 0.0, Lua +5.6 %, awk −0.7 %, sort −0.6 % (Intel, `dist`, 26 December 2026). A pair is mostly saved with its higher register first, which needs a shuffle: 3 instructions and 16 bytes instead of 4 and 18.
+
 The register plan is data. A second plan for CPUs with 32 general registers is a new table and a few new encodings, not a new translator.
 
 ### 2.2 Monitor (`mmu`, `gic`, `monitor`)
