@@ -173,6 +173,7 @@ impl Translate for Small {
         (load || word >> 22 == STR_WORD).then(|| Reach {
             va: vcpu.cpu.x.get(n).copied().unwrap_or(vcpu.cpu.sp),
             bytes: 8,
+            read: load,
             write: !load,
         })
     }

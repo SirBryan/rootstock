@@ -393,7 +393,9 @@ impl<'a> Runtime<'a> {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
-                    let answer = if let Some(Access { va, write }) = access {
+                    let answer = if let Some(access) = access {
+                        let reach = translator.reach(vcpu, origin.instruction);
+                        let Access { va, write } = as_arm_has_it(access, reach);
                         host.data_fault(vcpu, va, write)
                     } else {
                         let Some(reach) = translator.reach(vcpu, origin.instruction) else {
@@ -609,15 +611,27 @@ fn by_hand(
     }
 }
 
+/// A fault of the host's instruction as one of ARM's. An atomic may read before it writes, and an
+/// instruction that clears a block may have an address inside of it.
+fn as_arm_has_it(Access { va, write }: Access, reach: Option<Reach>) -> Access {
+    reach.map_or(Access { va, write }, |reach| Access {
+        va: va.max(reach.va),
+        write: write || reach.write,
+    })
+}
+
 /// What a fault was for that the CPU told no address of.
 fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, reach: Reach) -> AfterFault {
-    let Reach { va, write, .. } = reach;
+    let Reach {
+        va, read, write, ..
+    } = reach;
     if let Some(end) = not_canonical(reach) {
         // x86 looks at all addresses of an access before the tables. ARM goes by the first that fails,
         // and that may be one before the end of the low half.
         let before = end != va && host.read(vcpu, va, &mut [0]).is_err();
         host.data_fault(vcpu, if before { va } else { end }, write)
     } else {
+        let write = write && !read;
         host.exception(vcpu, Exception::Unaligned(Access { va, write }))
             .into()
     }

@@ -33,8 +33,8 @@ const ACCEPTED: [(&str, usize); 5] = [
 /// How many cases of a group are translated, at least. What is not is `Undefined`, and never a guess.
 fn translated(group: Group) -> usize {
     match group {
-        Group::Integer => 4303,
-        Group::Memory => 10403,
+        Group::Integer => 4368,
+        Group::Memory => 15785,
         Group::Float => 6697,
         Group::Vector => 5970,
     }
@@ -120,11 +120,13 @@ fn alone() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// How a machine did, printed: whether as well as is known, with these exceptions.
+/// How a machine did, printed: whether as well as is known, with these exceptions. `missing`: cases that
+/// it alone has nothing for.
 fn judge(
     machine: &mut dyn Machine,
     groups: &[Group],
     accepted: &[(&str, usize)],
+    missing: usize,
 ) -> io::Result<bool> {
     let table = Table::new();
     let mut good = true;
@@ -136,7 +138,7 @@ fn judge(
         println!(
             "{group:?}: {encodings} encodings, {cases} cases, {unknown} unknown, {wrong} wrong"
         );
-        good &= cases - unknown >= translated(group);
+        good &= cases - unknown + missing >= translated(group);
         for score in scores {
             let accepted = accepted.iter().find(|(name, _)| *name == score.name);
             good &= score.wrong == accepted.map_or(0, |(_, cases)| *cases);
@@ -163,32 +165,32 @@ fn every_case_ends_as_on_the_chip_or_is_undefined() {
     let vectors = [Group::Memory, Group::Vector];
     let plain = Features::default();
     assert!(
-        judge(&mut tester(plain).unwrap(), &Group::ALL, &ACCEPTED).unwrap(),
+        judge(&mut tester(plain).unwrap(), &Group::ALL, &ACCEPTED, 0).unwrap(),
         "see above"
     );
     println!("With {:?}:", features());
     let wide = |features| Wide(tester(features).unwrap());
     assert!(
-        judge(&mut wide(features()), &vectors, &ACCEPTED).unwrap(),
+        judge(&mut wide(features()), &vectors, &ACCEPTED, 0).unwrap(),
         "see above"
     );
     println!("Interrupted after each host instruction:");
     let interrupted = |features| Interrupted(tester(features).unwrap(), 0);
     for features in [plain, features()] {
         assert!(
-            judge(&mut interrupted(features), &vectors, &ACCEPTED).unwrap(),
+            judge(&mut interrupted(features), &vectors, &ACCEPTED, 0).unwrap(),
             "see above"
         );
     }
 }
 
-/// Then no access is accepted that ends otherwise, and nothing that units do is missing. The other groups
-/// have no accesses.
+/// Then no access is accepted that ends otherwise, and all that is missing is atomics, exclusives and
+/// DC ZVA. The other groups have no accesses.
 #[test]
 fn so_does_every_case_whose_accesses_are_done_by_hand() {
     let _alone = alone();
     assert!(
-        judge(&mut by_hand().unwrap(), &[Group::Memory], &[]).unwrap(),
+        judge(&mut by_hand().unwrap(), &[Group::Memory], &[], 4780).unwrap(),
         "see above"
     );
 }

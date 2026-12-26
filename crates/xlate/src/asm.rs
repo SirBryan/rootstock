@@ -259,7 +259,8 @@ pub(crate) struct Asm {
     /// Displacements to constants: where they are, which constant, and the bytes between the
     /// displacement and the instruction's end.
     to_constants: Vec<(u32, u16, u8)>,
-    /// The vector registers that hold no ARM register.
+    /// The registers that hold no ARM register.
+    scratch: u32,
     vector_scratch: u32,
     /// The end of the first instruction that overwrote EFLAGS, and of the first that changed the ARM
     /// state.
@@ -340,6 +341,12 @@ const MASK: u8 = 1;
 const ESCAPE: u8 = 0x0f;
 const LOCK: u8 = 0xf0;
 
+/// The general registers that never hold an ARM one.
+const SCRATCH: u32 = {
+    let [a, b, c] = host::SCRATCH;
+    1 << a | 1 << b | 1 << c | 1 << RSP.0
+};
+
 /// What an encoding needs beside its opcode and operands.
 #[derive(Clone, Copy, Default)]
 struct Form {
@@ -356,6 +363,7 @@ impl Asm {
             code: Vec::with_capacity(1024),
             constants: Vec::new(),
             to_constants: Vec::new(),
+            scratch: SCRATCH,
             vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
             flags_lost: None,
             changed: None,
@@ -374,6 +382,7 @@ impl Asm {
     pub(crate) fn begin(&mut self) -> Mark {
         self.flags_lost = None;
         self.changed = None;
+        self.scratch = SCRATCH;
         self.started = self.position();
         Mark {
             code: self.code.len(),
@@ -421,8 +430,20 @@ impl Asm {
         }
     }
 
+    /// These hold no ARM register until the next [`Asm::begin`].
+    pub(crate) fn free(&mut self, registers: &[Gpr]) {
+        for register in registers {
+            self.scratch |= 1 << register.0;
+        }
+    }
+
+    /// What was just called has changed the ARM state.
+    pub(crate) fn changed_elsewhere(&mut self) {
+        self.change();
+    }
+
     fn wrote(&mut self, register: Gpr) {
-        if !host::SCRATCH.contains(&register.0) && register != RSP {
+        if self.scratch & 1 << register.0 == 0 {
             self.change();
         }
     }

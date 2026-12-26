@@ -64,6 +64,7 @@ impl Translate for Translator {
         Some(Reach {
             va: address(&vcpu.cpu, &inst)?,
             bytes: access.bytes.into(),
+            read: access.load,
             write: access.store,
         })
     }

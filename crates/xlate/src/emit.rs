@@ -14,7 +14,7 @@ use core::mem::offset_of;
 
 use a64::{Cond, Flow, Inst, Reg, V};
 use state::{Cpu, Plan, Vcpu};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, MapId, Reloc, Row, Stub, Unit};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, MapId, RegisterMap, Reloc, Row, Stub, Unit};
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RSP, Rm, Width, Xmm};
 use crate::region::{Step, after, find};
@@ -147,6 +147,11 @@ pub(crate) struct Emitter<'a> {
     /// Where the flags were as the row that is being written began, and how much of `cold` was there.
     row_flags: FlagsAt,
     row_cold: usize,
+    /// Where the registers were then, and where they are now.
+    row_map: MapId,
+    map: MapId,
+    /// The maps beside the plan's.
+    maps: Vec<RegisterMap>,
     /// Where each step's code is, once it is there.
     places: Vec<Option<u32>>,
     /// Jumps to steps.
@@ -172,6 +177,9 @@ impl<'a> Emitter<'a> {
             wants_saved: false,
             row_flags: FlagsAt::Saved,
             row_cold: 0,
+            row_map: MapId::PLAN,
+            map: MapId::PLAN,
+            maps: Vec::new(),
             places: alloc::vec![None; steps.len()],
             jumps: Vec::new(),
             cold: Vec::new(),
@@ -253,6 +261,7 @@ impl<'a> Emitter<'a> {
         self.wants_saved = false;
         self.row_flags = self.flags.at();
         self.row_cold = self.cold.len();
+        self.row_map = self.map;
         Before {
             asm: self.asm.begin(),
             flags: self.flags,
@@ -268,6 +277,7 @@ impl<'a> Emitter<'a> {
         self.asm.rewind(before.asm);
         self.flags = before.flags;
         self.zeros = before.zeros;
+        self.map = MapId::PLAN;
         self.relocs.truncate(before.relocs);
         self.cold.truncate(before.cold);
         self.rows.truncate(before.rows);
@@ -287,7 +297,7 @@ impl<'a> Emitter<'a> {
         };
         let commit = changed.map_or(NEVER, |at| (at - start).min(u32::from(NEVER)) as u16);
         if self.asm.position() != start {
-            self.push_row(start, word, self.row_flags, commit);
+            self.push_mapped(start, word, self.row_flags, self.row_map, commit);
         }
         let end = self.asm.position();
         for cold in &mut self.cold[self.row_cold..] {
@@ -302,13 +312,18 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// A row with every register where the plan has it.
     fn push_row(&mut self, host: u32, word: u32, flags: FlagsAt, commit: u16) {
+        self.push_mapped(host, word, flags, MapId::PLAN, commit);
+    }
+
+    fn push_mapped(&mut self, host: u32, word: u32, flags: FlagsAt, map: MapId, commit: u16) {
         self.rows.push(Row {
             host,
             word,
             len: self.fused,
             flags,
-            map: MapId::PLAN,
+            map,
             commit,
         });
     }
@@ -358,6 +373,7 @@ impl<'a> Emitter<'a> {
         }
         out.code = self.asm.finish();
         out.side = self.rows;
+        out.maps = self.maps;
         out.relocs = self.relocs;
         out.exits = self.exits;
     }
@@ -397,9 +413,56 @@ impl<'a> Emitter<'a> {
 
     /// The host register that holds an ARM one, if one does.
     pub(crate) fn home(&self, register: Reg) -> Option<Gpr> {
-        match self.plan.map.x.get(usize::from(register.0)) {
+        match self.registers().x.get(usize::from(register.0)) {
             Some(Home::Reg(home)) => Some(Gpr(*home)),
             Some(Home::Slot) | None => None,
+        }
+    }
+
+    fn registers(&self) -> &RegisterMap {
+        self.map
+            .index()
+            .map_or(&self.plan.map, |index| &self.maps[index])
+    }
+
+    /// Frees host registers that hold ARM ones until [`Emitter::put_back`], for instructions that need
+    /// more than the scratch ones. What is in them goes to its place in the vCPU, and a row of its own,
+    /// which begins here, says so. Comes before anything else that an emitter does.
+    pub(crate) fn displace(&mut self, registers: &[Gpr]) {
+        let mut map = self.plan.map.clone();
+        for (register, home) in (0..).map(Reg).zip(&mut map.x) {
+            if let Home::Reg(host) = *home
+                && registers.contains(&Gpr(host))
+            {
+                self.asm.store(Width::B64, Self::slot(register), Gpr(host));
+                *home = Home::Slot;
+            }
+        }
+        let word = self.word();
+        self.end(word);
+        let known = self.maps.iter().position(|known| *known == map);
+        let index = known.unwrap_or_else(|| {
+            self.maps.push(map);
+            self.maps.len() - 1
+        });
+        self.map = MapId(index as u16 + 1);
+        self.begin();
+        self.asm.free(registers);
+    }
+
+    /// The registers go back to where the plan has them. All that is left of the instruction is to
+    /// leave them alone.
+    pub(crate) fn put_back(&mut self) {
+        let displaced = core::mem::replace(&mut self.map, MapId::PLAN);
+        let Some(index) = displaced.index() else {
+            return;
+        };
+        for at in (0..32).map(Reg) {
+            if self.maps[index].x[usize::from(at.0)] == Home::Slot
+                && let Some(home) = self.home(at)
+            {
+                self.asm.mov(Width::B64, home, Self::slot(at));
+            }
         }
     }
 
@@ -695,6 +758,13 @@ impl<'a> Emitter<'a> {
         // It may change any register.
         self.zeros = Zeros::default();
         let call = self.asm.call();
+        if matches!(
+            id,
+            Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_)
+        ) {
+            // It goes on behind the call, and what it did is not to be done twice.
+            self.asm.changed_elsewhere();
+        }
         self.relocs.push(Reloc::Stub {
             at: Asm::displacement(call),
             id,

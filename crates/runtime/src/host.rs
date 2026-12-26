@@ -60,7 +60,8 @@ pub enum Left {
 pub struct Access {
     /// The first address that failed.
     pub va: u64,
-    /// An atomic counts as a write.
+    /// An atomic counts as a write. ARM's syndrome calls it a read where the page does not let it read
+    /// either.
     pub write: bool,
 }
 
@@ -70,6 +71,8 @@ pub struct Reach {
     /// The first address.
     pub va: u64,
     pub bytes: u64,
+    /// An atomic does both.
+    pub read: bool,
     pub write: bool,
 }
 
@@ -129,7 +132,8 @@ pub enum Exception {
     Fetch(Fault),
     /// [`Cpu::pc`] is not a multiple of 4.
     Misaligned,
-    /// The access is not aligned, and the instruction needs it to be. It did nothing.
+    /// The access is not aligned, and the instruction needs it to be. It did nothing. An atomic counts
+    /// as a read here, as in ARM's syndrome.
     Unaligned(Access),
 }
 

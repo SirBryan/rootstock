@@ -357,6 +357,7 @@ impl Translate for Translator {
         (word >> 24 == LOAD).then_some(Reach {
             va: vcpu.cpu.x[0],
             bytes: 8,
+            read: true,
             write: false,
         })
     }
@@ -874,11 +875,36 @@ fn a_second_run_translates_nothing_again() {
 }
 
 #[test]
+fn a_fault_is_told_as_the_arm_instruction_has_it() {
+    let fault = |va, write| Access { va, write };
+    let reach = |va, bytes, read, write| {
+        Some(Reach {
+            va,
+            bytes,
+            read,
+            write,
+        })
+    };
+    // A load across a page's end, an atomic that reads first, and a block that is cleared.
+    let load = as_arm_has_it(fault(0x1000, false), reach(0xffc, 8, true, false));
+    assert_eq!(load, fault(0x1000, false));
+    let atomic = as_arm_has_it(fault(0x1000, false), reach(0x1000, 8, true, true));
+    assert_eq!(atomic, fault(0x1000, true));
+    let block = as_arm_has_it(fault(0x1000, true), reach(0x100d, 64, false, true));
+    assert_eq!(block, fault(0x100d, true));
+    assert_eq!(
+        as_arm_has_it(fault(0x1000, false), None),
+        fault(0x1000, false)
+    );
+}
+
+#[test]
 fn an_access_that_is_not_canonical_faults_at_the_first_such_address() {
     let first = |va, bytes| {
         not_canonical(Reach {
             va,
             bytes,
+            read: true,
             write: false,
         })
     };

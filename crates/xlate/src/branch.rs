@@ -12,6 +12,7 @@ use unit::Stub;
 
 use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, RSP, Rm, Width};
 use crate::emit::{Away, Done, Emitter, Test, Uncovered};
+use crate::system::DC_ZVA;
 
 impl Emitter<'_> {
     /// The instructions of this module.
@@ -225,7 +226,6 @@ impl Emitter<'_> {
 /// Who does it, for the instructions for caches, address translation and TLBs. `None` for DC ZVA, which
 /// is a store, and for what has no name.
 fn maintenance(op: SysOp) -> Option<Stub> {
-    const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
     op.name()?;
     match (op.crn(), op.crm()) {
         _ if op == DC_ZVA => None,
@@ -265,16 +265,17 @@ mod tests {
     #[test]
     fn maintenance_goes_to_the_stub_of_its_kind() {
         for (word, stub) in [
-            (0xd50b_7523, Stub::Ic),        // ic ivau, x3
-            (0xd508_751f, Stub::Ic),        // ic iallu
-            (0xd50b_7b23, Stub::Dc),        // dc cvau, x3
-            (0xd50b_7e23, Stub::Dc),        // dc civac, x3
-            (0xd508_7803, Stub::At),        // at s1e1r, x3
-            (0xd508_831f, Stub::Tlbi),      // tlbi vmalle1is
-            (0xd508_8323, Stub::Tlbi),      // tlbi vae1is, x3
-            (0xd50b_7423, Stub::Undefined), // dc zva, x3
+            (0xd50b_7523, Stub::Ic),   // ic ivau, x3
+            (0xd508_751f, Stub::Ic),   // ic iallu
+            (0xd50b_7b23, Stub::Dc),   // dc cvau, x3
+            (0xd50b_7e23, Stub::Dc),   // dc civac, x3
+            (0xd508_7803, Stub::At),   // at s1e1r, x3
+            (0xd508_831f, Stub::Tlbi), // tlbi vmalle1is
+            (0xd508_8323, Stub::Tlbi), // tlbi vae1is, x3
         ] {
             assert_eq!(first_stub(word), Some(stub), "{word:#x}");
         }
+        // dc zva, x3
+        assert_eq!(first_stub(0xd50b_7423), None);
     }
 }

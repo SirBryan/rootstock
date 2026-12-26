@@ -9,7 +9,7 @@ use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
 use crate::asm::{Mem, RAX, RCX, RDX, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
 
-fn width(size: Size) -> Result<Width, Uncovered> {
+pub(crate) fn width(size: Size) -> Result<Width, Uncovered> {
     match size {
         Size::B => Ok(Width::B8),
         Size::H => Ok(Width::B16),
@@ -234,6 +234,11 @@ impl Emitter<'_> {
     /// Two registers of 32 bits, in one access of 8 bytes.
     fn load_words(&mut self, fill: Fill, rt: Reg, rt2: Reg, at: Mem) {
         self.asm.mov(Width::B64, RAX, at);
+        self.write_words(fill, rt, rt2);
+    }
+
+    /// The two registers = the halves of `rax`.
+    pub(crate) fn write_words(&mut self, fill: Fill, rt: Reg, rt2: Reg) {
         self.asm.rorx(Width::B64, RDX, RAX, 32);
         for (register, half) in [(rt, RAX), (rt2, RDX)] {
             let to = self.dest(register, half);

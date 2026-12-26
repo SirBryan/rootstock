@@ -2,7 +2,7 @@
 //!
 //! - `region`: which instructions a unit is made of, and which flags are still read.
 //! - `emit`: what every emitter works with: registers, flags, the side table, the ways out.
-//! - `integer`, `branch`, `memory`: one instruction each to host code.
+//! - `integer`, `branch`, `memory`, `atomics`, `system`: one instruction each to host code.
 //! - `fp`: the same for scalar floating point.
 //! - `vector`: the same for vector instructions.
 //! - `asm`: the host code's bytes; `vop`: the vector instructions it is given.
@@ -18,9 +18,10 @@ extern crate alloc;
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "for the atomic instructions, which come next")
+    expect(dead_code, reason = "for the system instructions, which come next")
 )]
 mod asm;
+mod atomics;
 mod branch;
 mod by_hand;
 mod emit;
@@ -29,6 +30,7 @@ mod integer;
 mod memory;
 mod region;
 mod soft;
+mod system;
 mod translator;
 mod vector;
 #[cfg_attr(
@@ -73,7 +75,6 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
     let modules = [
         Emitter::integer,
         Emitter::memory,
-        Emitter::branch,
         Emitter::scalar_float,
         Emitter::vector_memory,
         Emitter::vector_arithmetic,
@@ -81,6 +82,9 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::vector_shifts,
         Emitter::vector_products,
         Emitter::vector_hashes,
+        Emitter::atomics,
+        Emitter::system,
+        Emitter::branch,
     ];
     for module in modules {
         if module(emitter, inst).is_ok() {

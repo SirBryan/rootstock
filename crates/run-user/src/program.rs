@@ -188,14 +188,11 @@ impl<O> Running<'_, O> {
 
 /// The system registers a program may read that are no field of the vCPU.
 const CTR_EL0: SysReg = SysReg(0xd801);
-const DCZID_EL0: SysReg = SysReg(0xd807);
 const CNTFRQ_EL0: SysReg = SysReg(0xdf00);
 const CNTVCT_EL0: SysReg = SysReg(0xdf02);
 
 /// Lines of 64 bytes. New code needs `ic` (DIC is 0), but no `dc` (IDC is 1).
 const CACHES: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4;
-/// `dc zva` is not to be used.
-const NO_ZVA: u64 = 1 << 4;
 
 /// `ic ivau`, but for its register.
 const IC_IVAU: u32 = 0xd50b_7520;
@@ -289,7 +286,6 @@ impl<O: Os> Host for Running<'_, O> {
     fn sys_read(&mut self, _: &mut Vcpu, register: SysReg) -> Option<u64> {
         match register {
             CTR_EL0 => Some(CACHES),
-            DCZID_EL0 => Some(NO_ZVA),
             CNTFRQ_EL0 => Some(frequency()),
             CNTVCT_EL0 => Some(counter()),
             _ => None,
@@ -301,12 +297,11 @@ impl<O: Os> Host for Running<'_, O> {
     }
 
     fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next {
-        const ZVA: u32 = 0xd50b_7420;
         if word & !31 == IC_IVAU {
             // The runtime lets go of what this drops before it enters code again.
             let _ = self.memory.cache.drop_frame(value & !(PAGE - 1));
-        } else if word & !31 == ZVA || word >> 16 & 7 != 3 {
-            // Only those with op1 = 3 are for programs, and `NO_ZVA` rules that one out.
+        } else if word >> 16 & 7 != 3 {
+            // Only those with op1 = 3 are for programs.
             return self.signal(vcpu, SIGILL, None);
         }
         Next::Resume

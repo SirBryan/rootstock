@@ -16,6 +16,7 @@ unit = { workspace = true }
 
 [dev-dependencies]
 a64-tests = { workspace = true }
+cache = { workspace = true }
 run-user = { workspace = true }
 
 [lints]

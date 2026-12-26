@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 
 use a64::{Flow, HintOp, Inst, decode};
 
+use crate::system::DC_ZVA;
+
 /// The most words a request has: a page of 16 KiB.
 pub(crate) const MOST_WORDS: usize = 4096;
 
@@ -66,9 +68,8 @@ pub(crate) fn after(word: u32, inst: &Inst) -> After {
 fn comes_back(inst: &Inst) -> bool {
     use a64::BarrierOp::{Clrex, Dmb};
     match inst {
-        Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) | Inst::Sys { .. } | Inst::WaitUntil { .. } => {
-            false
-        }
+        Inst::Sys { op, .. } => *op == DC_ZVA,
+        Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) | Inst::WaitUntil { .. } => false,
         Inst::Barrier { op, .. } => matches!(op, Dmb | Clrex),
         Inst::Hint { op, .. } => !waits(*op),
         _ => true,

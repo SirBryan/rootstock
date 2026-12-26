@@ -348,13 +348,6 @@ fn a_second_run_takes_its_code_from_the_translation_file() {
 }
 
 #[test]
-fn a_program_may_not_use_dc_zva() {
-    // mrs x0, dczid_el0
-    let code = [&[0xd53b_00e0][..], &call(EXIT)].concat();
-    ended(&run_code("dczid", code, &[]), 1 << 4, "");
-}
-
-#[test]
 fn what_is_no_program_is_said_to_be_none() {
     ended(&start("text", b"#!/bin/sh\n", &[]), 125, "not an ELF file");
     let missing = Command::new(env!("CARGO_BIN_EXE_run-user"))
