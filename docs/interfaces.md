@@ -1,7 +1,7 @@
 # Interfaces
 
-How the parts of the translator meet. A change here is a commit of its own, agreed by the lanes on both sides of the call. Everything else inside a crate is its
-owner's to change. First version, 2026-12-26; **bold** marks what is fixed from today, the rest may move until its two sides run together.
+How the parts of the translator meet. A change here is a commit of its own, read by whoever works on either side of the call. Everything else inside a crate is
+free to change. First version, 2026-12-26; **bold** marks what is fixed from today, the rest may move until its two sides run together.
 
 ## 1. The whole in ten lines
 
@@ -13,21 +13,21 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 
 ## 2. Crates
 
-| Crate | Owns | `no_std` | Lane |
-|---|---|---|---|
-| `a64` | ARM word to typed instruction; what it reads, writes, and whether it can fault | yes | decoder |
-| `unit` | What passes from the translator to the cache and the monitor: `Unit` and all it is made of, `Ctx`, `SpaceId`, the ids of runtime entries. No logic but a structure check | yes, `alloc` | cache |
-| `state` | The guest CPU in memory, the register plan, flags forms | yes | translator |
-| `xlate` | Instructions in, a `Unit` out: x86 bytes, entries, side table, relocations | yes, `alloc` | translator |
-| `cache` | Units placed in memory: keys, lookup tables, links, dropping, reuse of space; the file form | yes, `alloc` | cache |
-| `runtime` | The loop around units: finds, makes, links and enters them, does what stubs ask for, turns faults and interrupts into the exact ARM state. The `Host` and `Translate` traits | yes, `alloc` | cache |
-| `mmu` | Reading ARM page tables; what to put in the x86 ones; TLBI and its generations. Pure logic over a memory trait | yes | monitor |
-| `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes | monitor |
-| `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator | monitor |
-| `abi` | What QEMU (or `run-vm`) and the monitor share; writes the C header | yes | QEMU |
-| `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs | no | tests |
-| `run-vm` | Test host: a small KVM machine for the monitor, with a UART and a timer, no QEMU | no | monitor |
-| `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no | decoder |
+| Crate | Owns | `no_std` |
+|---|---|---|
+| `a64` | ARM word to typed instruction; what it reads, writes, and whether it can fault | yes |
+| `unit` | What passes from the translator to the cache and the monitor: `Unit` and all it is made of, `Ctx`, `SpaceId`, the ids of runtime entries. No logic but a structure check | yes, `alloc` |
+| `state` | The guest CPU in memory, the register plan, flags forms | yes |
+| `xlate` | Instructions in, a `Unit` out: x86 bytes, entries, side table, relocations | yes, `alloc` |
+| `cache` | Units placed in memory: keys, lookup tables, links, dropping, reuse of space; the file form | yes, `alloc` |
+| `runtime` | The loop around units: finds, makes, links and enters them, does what stubs ask for, turns faults and interrupts into the exact ARM state. The `Host` and `Translate` traits | yes, `alloc` |
+| `mmu` | Reading ARM page tables; what to put in the x86 ones; TLBI and its generations. Pure logic over a memory trait | yes |
+| `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
+| `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator |
+| `abi` | What QEMU (or `run-vm`) and the monitor share; writes the C header | yes |
+| `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs | no |
+| `run-vm` | Test host: a small KVM machine for the monitor, with a UART and a timer, no QEMU | no |
+| `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no |
 
 `mmu`, `gic`, `cache` and `a64` have no unsafe entry to hardware, so their tests run in an ordinary process on any host.
 
@@ -348,6 +348,9 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    answers others meanwhile.
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
    since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
+   **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
+   the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Host::read` and `Host::write` do
+   that inside, so `Stub::Mem` goes through them alone.
 8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
    kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.

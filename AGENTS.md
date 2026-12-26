@@ -39,7 +39,7 @@ While working, `cargo nextest run -p <crate>` is quicker.
 
 | what | where |
 |---|---|
-| the crates, and which lane owns each | `crates/`, [docs/interfaces.md](docs/interfaces.md) section 2 |
+| the crates, and what each owns | `crates/`, [docs/interfaces.md](docs/interfaces.md) section 2 |
 | `cargo xtask` | `xtask/`, which takes no dependencies |
 | lints, profiles and every external dependency's version | `Cargo.toml` |
 | compiler flags and the build cache | `.cargo/config.toml`, `scripts/rustc-wrapper` |
@@ -85,8 +85,8 @@ of `crates/`.
 ## Working in parallel
 
 - Split work along crate and module boundaries, and settle the interface between the parts first. A
-  change to docs/interfaces.md is a commit of its own, agreed by the lanes on both sides of the call.
-- No lane waits for another's real part: build against a stand-in made from the interface.
+  change to docs/interfaces.md is a commit of its own, read by whoever works on either side of the call.
+- Nobody waits for another's real part: build against a stand-in made from the interface.
 - Each agent works in its own git worktree, on its own branch, and changes only the files its part
   covers.
 - Run independent builds, tests and investigations at the same time.
