@@ -337,7 +337,13 @@ fn a_second_descriptor_is_for_the_same_file() {
     assert_eq!(guest.call(number::FCNTL, &[fd, 0, 10]), 10);
     assert_eq!(guest.call(number::FCNTL, &[fd, 1030, 10]), 11);
     assert_eq!(guest.call(number::READ, &[11, guest.page, 100]), 10);
+    let closing =
+        |guest: &mut Guest| [3, 4, 7, 10, 11].map(|fd| guest.call(number::FCNTL, &[fd, 1]));
+    assert_eq!(closing(&mut guest), [0, 0, 0, 0, 1]);
     assert_eq!(guest.call(number::FCNTL, &[fd, 2, 1]), 0);
+    assert_eq!(guest.call(number::DUP3, &[11, 4, 0o2_000_000]), 4);
+    assert_eq!(guest.call(number::DUP3, &[fd, 11, 0]), 11);
+    assert_eq!(closing(&mut guest), [1, 1, 0, 0, 0]);
 
     assert_eq!(guest.call(number::DUP3, &[fd, fd, 0]), EINVAL);
     assert_eq!(guest.call(number::DUP3, &[fd, MOST_FILES, 0]), EBADF);

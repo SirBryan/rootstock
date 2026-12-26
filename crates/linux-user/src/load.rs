@@ -1,6 +1,6 @@
 //! Putting a program into memory, and the stack it starts with.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
@@ -107,6 +107,8 @@ pub struct Process {
     pub(crate) signals: Signals,
     /// When SIGALRM is due, by the monotonic clock.
     pub(crate) alarm: Option<Duration>,
+    /// The descriptors that would close if the program started another, which it can't: it can ask.
+    pub(crate) closing: BTreeSet<i32>,
     /// What is left to tell of each directory that is being read, by its descriptor.
     pub(crate) listings: BTreeMap<i32, VecDeque<Entry>>,
 }
@@ -157,6 +159,7 @@ impl Process {
             mappings_end: stack - page.bytes(),
             signals: Signals::new(),
             alarm: None,
+            closing: BTreeSet::new(),
             listings: BTreeMap::new(),
         };
         for segment in &image.segments {

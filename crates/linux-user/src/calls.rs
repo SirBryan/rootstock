@@ -162,9 +162,9 @@ impl Process {
                 Err(Errno::ENOTTY)
             }
             number::GETCWD => getcwd(memory, os, a, b),
-            number::DUP => Ok(os.duplicate(fd, 0)? as u64),
+            number::DUP => Ok(self.opened(os.duplicate(fd, 0)?, false)),
             number::DUP3 => self.dup3(os, fd, b as i32, c as u32),
-            number::FCNTL => fcntl(memory, os, fd, b as u32, c),
+            number::FCNTL => self.fcntl(memory, os, fd, b as u32, c),
             number::FACCESSAT => self.faccessat(memory, os, fd, b, c as u32, 0),
             number::FACCESSAT2 => self.faccessat(memory, os, fd, b, c as u32, d as u32),
             number::GETDENTS64 => self.getdents64(memory, os, fd, b, c as u32),
@@ -371,7 +371,7 @@ impl Process {
     }
 
     fn openat(
-        &self,
+        &mut self,
         memory: &mut impl Memory,
         os: &mut impl Os,
         dir: i32,
@@ -400,7 +400,22 @@ impl Process {
             os.close(fd)?;
             return Err(Errno::ENOTDIR);
         }
-        Ok(fd as u64)
+        Ok(self.opened(fd, flags & O_CLOEXEC != 0))
+    }
+
+    /// Notes a new descriptor, which the program gets to know.
+    fn opened(&mut self, fd: i32, closing: bool) -> u64 {
+        self.listings.remove(&fd);
+        self.close_on_start(fd, closing);
+        fd as u64
+    }
+
+    fn close_on_start(&mut self, fd: i32, closing: bool) {
+        if closing {
+            self.closing.insert(fd);
+        } else {
+            self.closing.remove(&fd);
+        }
     }
 
     fn dup3(&mut self, os: &mut impl Os, fd: i32, to: i32, flags: u32) -> Result<u64, Errno> {
@@ -411,8 +426,68 @@ impl Process {
             return Err(Errno::EBADF);
         }
         os.duplicate_to(fd, to)?;
-        self.listings.remove(&to);
-        Ok(to as u64)
+        Ok(self.opened(to, flags != 0))
+    }
+
+    fn fcntl(
+        &mut self,
+        memory: &mut impl Memory,
+        os: &mut impl Os,
+        fd: i32,
+        command: u32,
+        argument: u64,
+    ) -> Result<u64, Errno> {
+        const DUPLICATE: u32 = 0;
+        const GET_FLAGS: u32 = 1;
+        const SET_FLAGS: u32 = 2;
+        const HOW_OPENED: u32 = 3;
+        const FIND_LOCK: u32 = 5;
+        const LOCK: u32 = 6;
+        const LOCK_AND_WAIT: u32 = 7;
+        const FOR_BOTH: u64 = 2;
+        const LARGE: u64 = 0o400_000;
+        const FOR_READERS: u16 = 0;
+        const FOR_WRITERS: u16 = 1;
+        const UNLOCKED: u16 = 2;
+        const DUPLICATE_CLOEXEC: u32 = 1030;
+        match command {
+            DUPLICATE | DUPLICATE_CLOEXEC if argument >= MOST_FILES => Err(Errno::EINVAL),
+            DUPLICATE | DUPLICATE_CLOEXEC => {
+                let new = os.duplicate(fd, argument as i32)?;
+                Ok(self.opened(new, command == DUPLICATE_CLOEXEC))
+            }
+            // For reading, or as a terminal is: for writing too.
+            HOW_OPENED if os.is_stream(fd)? => Ok(LARGE | FOR_BOTH),
+            HOW_OPENED => Ok(LARGE),
+            // No other process holds a lock, and `struct flock` begins with the kind of the lock.
+            FIND_LOCK => {
+                os.status(fd)?;
+                Ok(memory
+                    .write(argument, &UNLOCKED.to_le_bytes())
+                    .map(|()| 0)?)
+            }
+            LOCK | LOCK_AND_WAIT => {
+                let writable = os.is_stream(fd)?;
+                let mut kind = [0; 2];
+                memory.read(argument, &mut kind)?;
+                match u16::from_le_bytes(kind) {
+                    FOR_WRITERS if !writable => Err(Errno::EBADF),
+                    FOR_READERS | FOR_WRITERS | UNLOCKED => Ok(0),
+                    _ => Err(Errno::EINVAL),
+                }
+            }
+            // The one flag is whether it closes when the program starts another.
+            GET_FLAGS => os.status(fd).map(|_| self.closing.contains(&fd).into()),
+            SET_FLAGS => {
+                os.status(fd)?;
+                self.close_on_start(fd, argument & 1 != 0);
+                Ok(0)
+            }
+            _ => unsupported(
+                os,
+                format_args!("fcntl {command} of descriptor {fd} with {argument:#x}"),
+            ),
+        }
     }
 
     /// Whether the program could read, write or run a file. As it runs with the rights of the process
@@ -1034,57 +1109,6 @@ fn getcwd(memory: &mut impl Memory, os: &mut impl Os, to: u64, size: u64) -> Res
     }
     memory.write(to, &path)?;
     Ok(path.len() as u64)
-}
-
-fn fcntl(
-    memory: &mut impl Memory,
-    os: &mut impl Os,
-    fd: i32,
-    command: u32,
-    argument: u64,
-) -> Result<u64, Errno> {
-    const DUPLICATE: u32 = 0;
-    const SET_FLAGS: u32 = 2;
-    const HOW_OPENED: u32 = 3;
-    const FIND_LOCK: u32 = 5;
-    const LOCK: u32 = 6;
-    const LOCK_AND_WAIT: u32 = 7;
-    const FOR_BOTH: u64 = 2;
-    const LARGE: u64 = 0o400_000;
-    const FOR_READERS: u16 = 0;
-    const FOR_WRITERS: u16 = 1;
-    const UNLOCKED: u16 = 2;
-    const DUPLICATE_CLOEXEC: u32 = 1030;
-    match command {
-        DUPLICATE | DUPLICATE_CLOEXEC if argument >= MOST_FILES => Err(Errno::EINVAL),
-        DUPLICATE | DUPLICATE_CLOEXEC => Ok(os.duplicate(fd, argument as i32)? as u64),
-        // The one flag is whether it closes when the program starts another, which it can't.
-        // For reading, or as a terminal is: for writing too.
-        HOW_OPENED if os.is_stream(fd)? => Ok(LARGE | FOR_BOTH),
-        HOW_OPENED => Ok(LARGE),
-        // No other process holds a lock, and `struct flock` begins with the kind of the lock.
-        FIND_LOCK => {
-            os.status(fd)?;
-            Ok(memory
-                .write(argument, &UNLOCKED.to_le_bytes())
-                .map(|()| 0)?)
-        }
-        LOCK | LOCK_AND_WAIT => {
-            let writable = os.is_stream(fd)?;
-            let mut kind = [0; 2];
-            memory.read(argument, &mut kind)?;
-            match u16::from_le_bytes(kind) {
-                FOR_WRITERS if !writable => Err(Errno::EBADF),
-                FOR_READERS | FOR_WRITERS | UNLOCKED => Ok(0),
-                _ => Err(Errno::EINVAL),
-            }
-        }
-        SET_FLAGS => os.status(fd).map(|_| 0),
-        _ => unsupported(
-            os,
-            format_args!("fcntl {command} of descriptor {fd} with {argument:#x}"),
-        ),
-    }
 }
 
 fn lseek(os: &mut impl Os, fd: i32, offset: i64, whence: u32) -> Result<u64, Errno> {
