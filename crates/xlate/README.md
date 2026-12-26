@@ -20,7 +20,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
   kind of instruction each.
 - `src/asm.rs`, `src/vop.rs`: x86's encodings.
 - `src/soft.rs` and `src/soft/`: instructions done in Rust, where x86 code would be long or give another answer.
-- `src/by_hand.rs`: loads and stores done in Rust, one call of the host each: for devices, and for pages that units must
+- `src/by_hand.rs`, `src/by_hand/`: loads, stores and atomics done in Rust, one call of the host each: for devices, and for pages that units must
   not reach.
 - `src/translator.rs`: `Translator`, which is what [`runtime`](../runtime) uses.
 

@@ -3,6 +3,8 @@
 #![no_std]
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
+mod exchange;
 mod host;
 mod registers;
 #[cfg(test)]
@@ -16,6 +18,8 @@ use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Ta
 use state::{Plan, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
 
+#[cfg(target_arch = "x86_64")]
+pub use exchange::exchange;
 pub use host::{
     Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Reach,
     SysReg, Translate, Undone,

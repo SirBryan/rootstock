@@ -10,7 +10,7 @@ use cache::Cache;
 use linux_user::Rights;
 use runtime::{
     Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime,
-    Stopped, SysReg, Translate,
+    Stopped, SysReg, Translate, Undone,
 };
 use state::{Flags, Plan, Vcpu, to_arm};
 use unit::{FlagsAt, SpaceId, Stub};
@@ -360,6 +360,28 @@ impl Host for Case<'_> {
         }
         Ok(())
     }
+
+    fn exchange(
+        &mut self,
+        _: &Vcpu,
+        va: u64,
+        bytes: usize,
+        old: u128,
+        new: u128,
+    ) -> Result<u128, Undone> {
+        let fault = |va| Undone::Fault(Access { va, write: true });
+        let Some(memory) = &mut self.by_hand else {
+            return self.window.exchange(va, bytes, old, new).map_err(fault);
+        };
+        // Nobody else has it.
+        let at = &mut memory[inside(va, bytes).map_err(fault)?];
+        let mut found = [0; 16];
+        found[..bytes].copy_from_slice(at);
+        if found == old.to_le_bytes() {
+            at.copy_from_slice(&new.to_le_bytes()[..bytes]);
+        }
+        Ok(u128::from_le_bytes(found))
+    }
 }
 
 #[cfg(test)]
@@ -368,7 +390,7 @@ mod tests {
     use std::thread;
 
     use a64_tests::CODE_AT;
-    use runtime::{Reach, Undone};
+    use runtime::Reach;
     use state::{Cpu, Features};
     use unit::{Ctx, EntryPoint, MapId, Row, Unit};
 

@@ -11,7 +11,7 @@ use cache::Cache;
 use run_user::{Code, Thread};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
-    SysReg,
+    SysReg, Undone,
 };
 use state::{Cpu, Features, Plan, Vcpu, to_arm};
 use unit::{FlagsAt, SpaceId};
@@ -393,6 +393,10 @@ impl Host for Vm<'_> {
 
     fn write(&mut self, _: &Vcpu, va: u64, _: &[u8]) -> Result<(), u64> {
         Err(va)
+    }
+
+    fn exchange(&mut self, _: &Vcpu, _: u64, _: usize, _: u128, _: u128) -> Result<u128, Undone> {
+        Err(Undone::Unknown)
     }
 }
 

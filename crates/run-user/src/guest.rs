@@ -105,6 +105,25 @@ impl Guest {
         Ok(())
     }
 
+    /// Stores the lowest `bytes` of `new` if memory has those of `old`, in one step. Returns what it had.
+    /// All of them lie inside 16 aligned ones.
+    ///
+    /// # Errors
+    /// The first address the guest may not write.
+    pub(crate) fn exchange(
+        &mut self,
+        va: u64,
+        bytes: usize,
+        old: u128,
+        new: u128,
+    ) -> Result<u128, u64> {
+        self.check(va, bytes, |rights| rights.write)?;
+        // SAFETY: mapped to be written, as was just checked, and so are the 16 bytes around it, which are
+        // on the same page. No reference points into guest memory. Translated code needs the instruction
+        // as well.
+        Ok(unsafe { runtime::exchange(va as *mut u8, bytes, old, new) })
+    }
+
     /// Copies the words of the page at `page`, if the guest may run them.
     ///
     /// # Errors

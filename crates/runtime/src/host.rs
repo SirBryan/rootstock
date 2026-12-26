@@ -245,13 +245,32 @@ pub trait Host {
     /// `quiet` when it wakes up.
     fn call_others(&mut self);
 
-    /// Reads guest memory as the vCPU would. The error is the first address that failed; then nothing
+    /// Reads guest memory as the vCPU would, with the rights of the instruction at [`Cpu::pc`]: of LDTR
+    /// and STTR these are EL0's. The error is the first address that failed; then nothing
     /// was read. Every call that [`Translate::access`] makes is one access of the ARM instruction, of 1,
     /// 2, 4 or 8 bytes, which a device sees as such.
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;
 
     /// Writes it, likewise.
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
+
+    /// In one step against other vCPUs: stores the lowest `bytes` of `new` if memory holds those of
+    /// `old`. Returns what memory held. Bytes above the lowest `bytes` are 0 in all three.
+    ///
+    /// `bytes` is 1, 2, 4, 8 or 16. For 16, `va` is a multiple of 16; for fewer, all of them lie inside
+    /// 16 aligned ones. For any other address the caller has said [`Undone::Unaligned`] before.
+    ///
+    /// It needs the right to write even where memory holds something else than `old`:
+    /// [`Undone::Fault`]. [`Undone::Unknown`] if there is no such step, as on a device; then nothing was
+    /// accessed.
+    fn exchange(
+        &mut self,
+        vcpu: &Vcpu,
+        va: u64,
+        bytes: usize,
+        old: u128,
+        new: u128,
+    ) -> Result<u128, Undone>;
 }
 
 /// The translator, or a stand-in for it.

@@ -20,5 +20,6 @@ what each call may do and what holds while it is made.
 ## Where things are
 
 - `src/lib.rs`: `Runtime`. `src/host.rs`: the traits and their types.
+- `src/exchange.rs`: a compare-and-exchange for hosts, of 1 to 16 bytes.
 - `src/registers.rs`: ARM registers between their place in memory and the host's registers.
 - `src/tests.rs`: units written by hand and interrupted at every host instruction, among others.

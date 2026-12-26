@@ -614,6 +614,10 @@ impl Host for Machine<'_> {
     fn write(&mut self, _: &Vcpu, va: u64, _: &[u8]) -> Result<(), u64> {
         Err(va)
     }
+
+    fn exchange(&mut self, _: &Vcpu, _: u64, _: usize, _: u128, _: u128) -> Result<u128, Undone> {
+        Err(Undone::Unknown)
+    }
 }
 
 fn area(len: usize) -> Area {

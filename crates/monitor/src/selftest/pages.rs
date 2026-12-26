@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use mmu::Registers;
-use runtime::{Host, Stopped};
+use runtime::{Access, Host, Stopped, Undone};
 
 use super::arm::*;
 use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};
@@ -326,6 +326,13 @@ fn refusals(t: &Test, b: &mut Bench) {
         assert_eq!(done, if read { Ok(()) } else { Err(va + 8) });
         let done = b.host.write(b.vcpu, va + 8, &bytes);
         assert_eq!(done, if write { Ok(()) } else { Err(va + 8) });
+        // It needs the right to write, though it may change nothing.
+        let done = b.host.exchange(b.vcpu, va + 8, 8, 0, 0);
+        let fault = Undone::Fault(Access {
+            va: va + 8,
+            write: true,
+        });
+        assert_eq!(done.err(), (!write).then_some(fault));
     }
     // A register of a device, and what the kernel wrote to its own page.
     let pc = t.program(b, 0, &[ldr_w(2, 0, FLAGS.0 as u32), svc(WELL)]);
@@ -335,7 +342,22 @@ fn refusals(t: &Test, b: &mut Bench) {
         let place = 128 + b.number * 8;
         let pc = t.program(b, 0, &[str(2, 0, place), svc(WELL)]);
         b.run(pc, &[(0, LOW + 3 * size), (2, asid)]);
-        assert_eq!(at(form.page(4) + u64::from(place)).load(SeqCst), asid);
+        let told = at(form.page(4) + u64::from(place));
+        assert_eq!(told.load(SeqCst), asid);
+        // An atomic and a pair of exclusives, beside those of other vCPUs.
+        let program = [
+            add(6, 0, place),
+            ldadd(2, 3, 6),
+            ldxr(4, 6),
+            add(5, 4, 1),
+            stxr(7, 5, 6),
+            svc(WELL),
+        ];
+        let pc = t.program(b, 0, &program);
+        b.run(pc, &[(0, LOW + 3 * size), (2, asid), (7, 1)]);
+        let x = &b.vcpu.cpu.x;
+        assert_eq!((x[3], x[4], x[7]), (asid, 2 * asid, 0));
+        assert_eq!(told.load(SeqCst), 2 * asid + 1);
     }
     // Over the end of what may be read, and written.
     let mut bytes = [0; 16];

@@ -10,8 +10,8 @@ use cache::Cache;
 use cache::store::Kept;
 use linux_user::{Ending, LoadError, Machine, Os, Outcome, PageSize, Process, Program};
 use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
-    SysReg, Translate,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime,
+    Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Vcpu};
 use unit::SpaceId;
@@ -328,5 +328,17 @@ impl<O: Os> Host for Running<'_, O> {
 
     fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
         self.memory.guest.write(va, from)
+    }
+
+    fn exchange(
+        &mut self,
+        _: &Vcpu,
+        va: u64,
+        bytes: usize,
+        old: u128,
+        new: u128,
+    ) -> Result<u128, Undone> {
+        let exchanged = self.memory.guest.exchange(va, bytes, old, new);
+        exchanged.map_err(|va| Undone::Fault(Access { va, write: true }))
     }
 }

@@ -10,7 +10,7 @@ use cache::{Cache, Moment};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
-    SysReg, Translate,
+    SysReg, Translate, Undone,
 };
 use state::{Plan, Vcpu};
 use unit::{Ctx, SpaceId};
@@ -245,8 +245,27 @@ impl Monitor {
         access: Access,
         mut each: impl FnMut(Piece, usize, usize),
     ) -> Result<(), u64> {
+        self.parts(vcpu, va, len, access, |start, from, to| {
+            let mut done = from;
+            while done < to {
+                let size = piece(va.wrapping_add(done as u64), to - done);
+                each(start.on(done - from), done, size);
+                done += size;
+            }
+        })
+    }
+
+    /// Calls `each` for the part of `len` bytes from `va` on that is on one x86 page, and for the one on
+    /// the next: where it starts, and how far from `va` that is and its end. The error as above.
+    fn parts(
+        &mut self,
+        vcpu: &Vcpu,
+        va: u64,
+        len: usize,
+        access: Access,
+        mut each: impl FnMut(Piece, usize, usize),
+    ) -> Result<(), u64> {
         assert!(len as u64 <= PAGE, "{len} bytes in one access");
-        // On an x86 page of its own, or two.
         let first = len.min((PAGE - va % PAGE) as usize);
         let user = self.as_user(vcpu, self.regime.untag(va, false));
         let regime = &self.regime;
@@ -264,12 +283,7 @@ impl Monitor {
                 }
             }
             for (start, (from, to)) in found.into_iter().flatten().zip(parts) {
-                let mut done = from;
-                while done < to {
-                    let size = piece(va.wrapping_add(done as u64), to - done);
-                    each(start.on(done - from), done, size);
-                    done += size;
-                }
+                each(start, from, to);
             }
             Ok(())
         })
@@ -522,6 +536,27 @@ impl Host for Monitor {
             value[..len].copy_from_slice(&from[at..][..len]);
             piece.store(len, u64::from_le_bytes(value));
         })
+    }
+
+    fn exchange(
+        &mut self,
+        vcpu: &Vcpu,
+        va: u64,
+        bytes: usize,
+        old: u128,
+        new: u128,
+    ) -> Result<u128, Undone> {
+        let mut found = Err(Undone::Unknown);
+        self.parts(vcpu, va, bytes, Access::Write, |piece, _, _| {
+            if let Piece::Ram(at) = piece {
+                // SAFETY: the RAM is mapped for good, and so are the 16 bytes around these, which are on
+                // the same page. It is the ARM system's memory, and no reference of ours is to it. A CPU
+                // that runs units has the instruction.
+                found = Ok(unsafe { runtime::exchange(at, bytes, old, new) });
+            }
+        })
+        .map_err(|va| Undone::Fault(runtime::Access { va, write: true }))?;
+        found
     }
 }
 

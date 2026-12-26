@@ -52,6 +52,17 @@ pub(super) const fn ldr_w(t: u32, n: u32, off: u32) -> u32 {
 pub(super) const fn str(t: u32, n: u32, off: u32) -> u32 {
     0xf900_0000 | (off / 8) << 10 | n << 5 | t
 }
+/// `xT` = what was at `xN`, to which `xS` is added.
+pub(super) const fn ldadd(s: u32, t: u32, n: u32) -> u32 {
+    0xf820_0000 | s << 16 | n << 5 | t
+}
+pub(super) const fn ldxr(t: u32, n: u32) -> u32 {
+    0xc85f_7c00 | n << 5 | t
+}
+/// `wS` = 0 if it stored.
+pub(super) const fn stxr(s: u32, t: u32, n: u32) -> u32 {
+    0xc800_7c00 | s << 16 | n << 5 | t
+}
 pub(super) const fn str_w(t: u32, n: u32) -> u32 {
     0xb900_0000 | n << 5 | t
 }

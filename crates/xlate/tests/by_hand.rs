@@ -16,6 +16,9 @@ type Seen = (u64, usize, Option<u64>);
 /// A device of a page: it notes every access, and each byte reads as the low one of its address.
 #[derive(Default)]
 struct Device {
+    /// What each exchange finds, one after the other, as if other vCPUs wrote in between. Then none can
+    /// be done any more, as on a device.
+    found: Vec<u128>,
     seen: Vec<Seen>,
 }
 
@@ -43,6 +46,21 @@ impl Host for Device {
         let value = u64::from_le_bytes(value);
         self.seen.push((va, from.len(), Some(value)));
         Ok(())
+    }
+
+    fn exchange(
+        &mut self,
+        _: &Vcpu,
+        va: u64,
+        bytes: usize,
+        _: u128,
+        new: u128,
+    ) -> Result<u128, Undone> {
+        if self.found.is_empty() {
+            return Err(Undone::Unknown);
+        }
+        self.seen.push((va, bytes, Some(new as u64)));
+        Ok(self.found.remove(0))
     }
 
     unsafe fn enter(&mut self, _: &mut Vcpu, _: &mut Frame) -> Left {
@@ -93,14 +111,25 @@ impl Host for Device {
 
 /// Does `word` with X2 and SP at `at` and X`n` = 0x101 * `n` otherwise. Returns what the device saw.
 fn done(word: u32, at: u64) -> (Vcpu, Vec<Seen>, Result<(), Undone>) {
-    let (mut vcpu, mut device) = (Vcpu::RESET, Device::default());
+    all_done(&[word], at, &[])
+}
+
+/// The same for several instructions, up to the first that fails, and with `found` for the exchanges.
+fn all_done(words: &[u32], at: u64, found: &[u128]) -> (Vcpu, Vec<Seen>, Result<(), Undone>) {
+    let mut vcpu = Vcpu::RESET;
+    let mut device = Device {
+        found: found.to_vec(),
+        ..Device::default()
+    };
     for (n, x) in (0..).zip(&mut vcpu.cpu.x) {
         *x = 0x101 * n;
     }
     (vcpu.cpu.x[2], vcpu.cpu.sp) = (at, at);
     vcpu.cpu.pc = DEVICE;
-    let done =
-        Translator::new(Plan::new(Features::default())).access(0, &mut vcpu, word, &mut device);
+    let mut translator = Translator::new(Plan::new(Features::default()));
+    let done = words
+        .iter()
+        .try_for_each(|&word| translator.access(0, &mut vcpu, word, &mut device));
     (vcpu, device.seen, done)
 }
 
@@ -162,14 +191,62 @@ fn what_is_not_known_or_not_aligned_accesses_nothing() {
     let write = false;
     let va = DEVICE + 14;
     let unaligned = Undone::Unaligned(Access { va, write });
-    // ldar w1, [x2]; ldxr w1, [x2]; ldtr w1, [x2]; add x0, x0, x0
+    let store = Undone::Unaligned(Access { va, write: true });
+    // ldar w1, [x2]; ldxr w1, [x2]; stxr w3, w4, [x2]; cas w1, w3, [x2]
+    // ld64b x0, [x2]; add x0, x0, x0
     for (word, error) in [
         (0x88df_fc41, unaligned),
-        (0x885f_7c41, Undone::Unknown),
-        (0xb840_0841, Undone::Unknown),
+        (0x885f_7c41, unaligned),
+        (0x8803_7c44, store),
+        (0x88a1_7c43, unaligned),
+        (0xf83f_d040, Undone::Unknown),
         (0x8b00_0000, Undone::Unknown),
     ] {
         let (_, seen, done) = done(word, va);
         assert_eq!((done, seen.len()), (Err(error), 0), "{word:08x}");
+    }
+}
+
+#[test]
+fn an_atomic_is_an_exchange_again_and_again_until_nobody_was_faster() {
+    let exchange = |new| (DEVICE, 8, Some(new));
+    // ldadd x1, x3, [x2]
+    let (vcpu, seen, done) = all_done(&[0xf821_0043], DEVICE, &[5, 9, 9]);
+    assert_eq!((vcpu.cpu.x[3], done), (9, Ok(())));
+    let each = [exchange(0x101), exchange(5 + 0x101), exchange(9 + 0x101)];
+    assert_eq!(seen, each);
+    // cas x1, x3, [x2]: one, whatever it finds.
+    let (vcpu, seen, done) = all_done(&[0xc8a1_7c43], DEVICE, &[7]);
+    assert_eq!((vcpu.cpu.x[1], done), (7, Ok(())));
+    assert_eq!(seen, [exchange(0x303)]);
+}
+
+#[test]
+fn a_store_exclusive_stores_only_where_and_what_was_loaded() {
+    // ldxr x1, [x2]; stxr w3, x4, [x2]; the same again
+    let pair = [0xc85f_7c41, 0xc803_7c44];
+    let there = 0x0706_0504_0302_0100;
+    for (words, found, status) in [
+        (&pair[..], &[there][..], 0),
+        (&pair, &[there + 1], 1),
+        (&pair[1..], &[there], 1),
+        // The first store has closed the monitor.
+        (&[pair[0], pair[1], pair[1]], &[there, there], 1),
+    ] {
+        let (vcpu, seen, done) = all_done(words, DEVICE, found);
+        assert_eq!((vcpu.cpu.x[3], done), (status, Ok(())), "{words:x?}");
+        assert_eq!(vcpu.cpu.excl_addr, u64::MAX);
+        let stored = seen.iter().filter(|(.., value)| value.is_some());
+        assert_eq!(stored.count(), found.len(), "it faults as a store does");
+    }
+}
+
+#[test]
+fn an_atomic_on_a_device_is_not_known_and_does_nothing() {
+    // ldadd x1, x3, [x2]; cas x1, x3, [x2]; stxr w3, x4, [x2]
+    for word in [0xf821_0043, 0xc8a1_7c43, 0xc803_7c44] {
+        let (vcpu, seen, done) = done(word, DEVICE);
+        assert_eq!((done, seen.len()), (Err(Undone::Unknown), 0), "{word:08x}");
+        assert_eq!((vcpu.cpu.x[1], vcpu.cpu.x[3]), (0x101, 0x303));
     }
 }

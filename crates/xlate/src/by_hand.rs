@@ -5,12 +5,16 @@
 //! A device sees every one of these calls, so each is one element of the instruction, in the
 //! architecture's order. All accesses come first, then the registers: one that fails changes none.
 //!
-//! What is here is what `memory` and `vector::memory` translate. Anything else is [`Undone::Unknown`].
+//! What is here is what `memory`, `vector::memory`, `atomics` and DC ZVA of `system` translate, with the
+//! forms that have EL0's rights. Anything else is [`Undone::Unknown`].
 
-use a64::{Addr, Fill, Inst, Order, Post, Reg, Size, V, Wb, decode};
+mod atomics;
+
+use a64::{Addr, Fill, Inst, Order, Post, Reg, Size, V, Wb, ZVA_BYTES, decode};
 use runtime::{Access, Host, Undone};
 use state::Vcpu;
 
+use crate::system::DC_ZVA;
 use crate::translator::{address, register};
 
 type Done<T = ()> = Result<T, Undone>;
@@ -32,11 +36,11 @@ pub(crate) fn access(vcpu: &mut Vcpu, word: u32, host: &mut dyn Host) -> Done {
             size,
             fill,
             order,
-            user: false,
             rt,
             addr,
+            ..
         } => {
-            aligned(order, size, va, false)?;
+            ordered(order, size, va, false)?;
             let value = hand.read(va, size)?;
             let back = hand.back(addr);
             hand.set(rt, filled(value, size, fill));
@@ -57,11 +61,11 @@ pub(crate) fn access(vcpu: &mut Vcpu, word: u32, host: &mut dyn Host) -> Done {
         Inst::Store {
             size,
             order,
-            user: false,
             rt,
             addr,
+            ..
         } => {
-            aligned(order, size, va, true)?;
+            ordered(order, size, va, true)?;
             hand.write(va, size, register(&hand.vcpu.cpu, rt))?;
             let back = hand.back(addr);
             hand.write_back(back);
@@ -210,8 +214,21 @@ pub(crate) fn access(vcpu: &mut Vcpu, word: u32, host: &mut dyn Host) -> Done {
             hand.set_structure(vt, regs, values);
             hand.step(rn, post, regs, esz);
         }
-        // LDTR and STTR among them: `Host::read` is not told that they have EL0's rights.
-        _ => return Err(Undone::Unknown),
+        Inst::Sys { op: DC_ZVA, .. } => {
+            let block = va & !(u64::from(ZVA_BYTES) - 1);
+            for n in 0..ZVA_BYTES / 8 {
+                let done = hand.write(nth(block, Size::D, n), Size::D, 0);
+                // ARM has the fault where the register points, not where the block starts.
+                done.map_err(|undone| match undone {
+                    Undone::Fault(Access { va: at, write }) => Undone::Fault(Access {
+                        va: at.max(va),
+                        write,
+                    }),
+                    other => other,
+                })?;
+            }
+        }
+        _ => atomics::access(&mut hand, &inst, va)?,
     }
     Ok(())
 }
@@ -221,10 +238,18 @@ fn nth(va: u64, size: Size, n: u8) -> u64 {
     va.wrapping_add(u64::from(n) * u64::from(size.bytes()))
 }
 
-/// An ordered access must lie within 16 bytes that are aligned, on a CPU with LSE2, which the guest is
+/// An ordered access must be [`aligned`].
+fn ordered(order: Order, size: Size, va: u64, write: bool) -> Done {
+    if order == Order::No {
+        return Ok(());
+    }
+    aligned(size.bytes(), va, write)
+}
+
+/// An access that must lie within 16 bytes that are aligned, as on a CPU with LSE2, which the guest is
 /// told it has.
-fn aligned(order: Order, size: Size, va: u64, write: bool) -> Done {
-    if order != Order::No && va % 16 + u64::from(size.bytes()) > 16 {
+fn aligned(bytes: u32, va: u64, write: bool) -> Done {
+    if va % 16 + u64::from(bytes) > 16 {
         return Err(Undone::Unaligned(Access { va, write }));
     }
     Ok(())
