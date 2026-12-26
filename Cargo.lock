@@ -87,5 +87,17 @@ name = "unit"
 version = "0.1.0"
 
 [[package]]
+name = "xlate"
+version = "0.1.0"
+dependencies = [
+ "a64",
+ "a64-tests",
+ "run-user",
+ "runtime",
+ "state",
+ "unit",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"

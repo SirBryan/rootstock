@@ -1,0 +1,1290 @@
+//! A small x86-64 assembler: the instructions the translator emits, and no others.
+//!
+//! Beside the bytes it keeps two facts about the ARM instruction being translated, so that no emitter
+//! has to: whether EFLAGS was overwritten, and where the ARM state first changed, which is the row's
+//! `commit`. Every method that writes a register or memory reports it, so an emitter that goes
+//! through the methods can't forget.
+//!
+//! Hot path: a byte vector and arithmetic, nothing else.
+
+use alloc::vec::Vec;
+use core::mem::offset_of;
+
+use state::{BIAS, Cpu, host};
+
+/// A general register, by its number in the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gpr(pub(crate) u8);
+
+pub(crate) const RAX: Gpr = Gpr(0);
+pub(crate) const RCX: Gpr = Gpr(1);
+pub(crate) const RDX: Gpr = Gpr(2);
+pub(crate) const RSP: Gpr = Gpr(host::RETURNS);
+pub(crate) const RBP: Gpr = Gpr(host::STATE);
+
+/// A vector register, by its number in the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Xmm(pub(crate) u8);
+
+/// How much of a register or of memory an instruction works on. Writing 32 bits of a register clears
+/// its upper half; writing 8 or 16 leaves the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Width {
+    B8,
+    B16,
+    B32,
+    B64,
+}
+
+/// `base + index * 2^scale + disp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mem {
+    pub(crate) base: Gpr,
+    pub(crate) index: Option<(Gpr, u8)>,
+    pub(crate) disp: i32,
+}
+
+impl Mem {
+    pub(crate) const fn at(base: Gpr, disp: i32) -> Mem {
+        Mem {
+            base,
+            index: None,
+            disp,
+        }
+    }
+
+    pub(crate) const fn indexed(base: Gpr, index: Gpr, scale: u8, disp: i32) -> Mem {
+        Mem {
+            base,
+            index: Some((index, scale)),
+            disp,
+        }
+    }
+
+    /// `offset` bytes into the vCPU.
+    pub(crate) const fn state(offset: usize) -> Mem {
+        Mem::at(RBP, offset as i32 - BIAS as i32)
+    }
+
+    /// Whether a store there changes nothing the ARM side can see: the return stack, whose pairs only
+    /// say what a register says too, and the scratch words.
+    fn is_private(self) -> bool {
+        let scratch = Mem::state(offset_of!(Cpu, scratch)).disp;
+        self.base == RSP
+            || self.base == RBP
+                && self.index.is_none()
+                && (scratch..scratch + 64).contains(&self.disp)
+    }
+}
+
+/// The operand of an instruction that takes a register or memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rm {
+    Reg(Gpr),
+    Mem(Mem),
+}
+
+impl From<Gpr> for Rm {
+    fn from(register: Gpr) -> Rm {
+        Rm::Reg(register)
+    }
+}
+
+impl From<Mem> for Rm {
+    fn from(memory: Mem) -> Rm {
+        Rm::Mem(memory)
+    }
+}
+
+/// The same for vector instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Vm {
+    Reg(Xmm),
+    Mem(Mem),
+    /// A constant of 16 bytes, from [`Asm::constant`], behind the unit's code.
+    Constant(u16),
+}
+
+impl From<Xmm> for Vm {
+    fn from(register: Xmm) -> Vm {
+        Vm::Reg(register)
+    }
+}
+
+impl From<Mem> for Vm {
+    fn from(memory: Mem) -> Vm {
+        Vm::Mem(memory)
+    }
+}
+
+/// A condition on EFLAGS, by its number in the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Cc {
+    O,
+    No,
+    B,
+    Ae,
+    E,
+    Ne,
+    Be,
+    A,
+    S,
+    Ns,
+    P,
+    Np,
+    L,
+    Ge,
+    Le,
+    G,
+}
+
+impl Cc {
+    pub(crate) fn not(self) -> Cc {
+        use Cc::{A, Ae, B, Be, E, G, Ge, L, Le, Ne, No, Np, Ns, O, P, S};
+        match self {
+            O => No,
+            No => O,
+            B => Ae,
+            Ae => B,
+            E => Ne,
+            Ne => E,
+            Be => A,
+            A => Be,
+            S => Ns,
+            Ns => S,
+            P => Np,
+            Np => P,
+            L => Ge,
+            Ge => L,
+            Le => G,
+            G => Le,
+        }
+    }
+}
+
+/// The arithmetic with two operands, by its number in the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Alu {
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+}
+
+/// The shifts, by their number in the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Shift {
+    Rol = 0,
+    Ror = 1,
+    Shl = 4,
+    Shr = 5,
+    Sar = 7,
+}
+
+/// The arithmetic on `rdx:rax`, by its number in the encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Wide {
+    Mul = 4,
+    Imul = 5,
+    Div = 6,
+    Idiv = 7,
+}
+
+/// Counts of bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Count {
+    Ones = 0xb8,
+    TrailingZeros = 0xbc,
+    LeadingZeros = 0xbd,
+}
+
+/// A vector instruction: its place in the VEX and EVEX opcode maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Vop {
+    /// 0: none, 1: 66, 2: F3, 3: F2.
+    pub(crate) prefix: u8,
+    /// 1: 0F, 2: 0F 38, 3: 0F 3A.
+    pub(crate) map: u8,
+    pub(crate) opcode: u8,
+    /// VEX.W.
+    pub(crate) w: bool,
+    /// EVEX.W, where there is an EVEX form for registers 16 to 31.
+    pub(crate) evex: Option<bool>,
+}
+
+/// A jump whose target is not known yet: the end of its displacement.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct Short(usize);
+
+/// The same, with a displacement of 32 bits.
+#[derive(Clone, Copy, Debug)]
+#[must_use]
+pub(crate) struct Near(usize);
+
+impl Near {
+    /// The end of the jump.
+    pub(crate) fn end(self) -> u32 {
+        self.0 as u32
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Asm {
+    code: Vec<u8>,
+    constants: Vec<u128>,
+    /// Displacements to constants: where they are, which constant, and the bytes between the
+    /// displacement and the instruction's end.
+    to_constants: Vec<(u32, u16, u8)>,
+    /// The vector registers that hold no ARM register.
+    vector_scratch: u32,
+    /// The end of the first instruction that overwrote EFLAGS, and of the first that changed the ARM
+    /// state.
+    flags_lost: Option<u32>,
+    changed: Option<u32>,
+    /// Where [`Asm::begin`] was last called.
+    started: u32,
+}
+
+/// A place to go back to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mark {
+    code: usize,
+    to_constants: usize,
+}
+
+/// `vmovdqa`, `vmovdqu` and back, `vmovq` to a vector register and from one, `vpextrq` and `vpinsrq`.
+const LOAD: Vop = Vop::new(1, 1, 0x6f, false, Some(true));
+const LOAD_ANY: Vop = Vop::new(2, 1, 0x6f, false, Some(true));
+const STORE: Vop = Vop::new(2, 1, 0x7f, false, Some(true));
+const TO_VECTOR: Vop = Vop::new(1, 1, 0x6e, true, Some(true));
+const MOVE_GENERAL: Vop = Vop::new(1, 1, 0x7e, true, Some(true));
+const EXTRACT: Vop = Vop::new(1, 3, 0x16, true, Some(true));
+const INSERT: Vop = Vop::new(1, 3, 0x22, true, Some(true));
+
+impl Vop {
+    pub(crate) const fn new(prefix: u8, map: u8, opcode: u8, w: bool, evex: Option<bool>) -> Vop {
+        Vop {
+            prefix,
+            map,
+            opcode,
+            w,
+            evex,
+        }
+    }
+}
+
+// Opcode bytes of the legacy instructions, in the form for 16 to 64 bits. The form for 8 is one less.
+const ESCAPE: u8 = 0x0f;
+const LOCK: u8 = 0xf0;
+
+/// What an encoding needs beside its opcode and operands.
+#[derive(Clone, Copy, Default)]
+struct Form {
+    prefix: Option<u8>,
+    w: bool,
+    /// The operand in the `reg` field, or the one in `rm`, is a byte register.
+    byte_reg: bool,
+    byte_rm: bool,
+}
+
+impl Asm {
+    pub(crate) fn new(vector_scratch: [u8; 3]) -> Asm {
+        Asm {
+            code: Vec::with_capacity(1024),
+            constants: Vec::new(),
+            to_constants: Vec::new(),
+            vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
+            flags_lost: None,
+            changed: None,
+            started: 0,
+        }
+    }
+
+    // ------------------------------------------------------------------ what emitters are told
+
+    /// Where the next byte goes.
+    pub(crate) fn position(&self) -> u32 {
+        self.code.len() as u32
+    }
+
+    /// Starts an ARM instruction.
+    pub(crate) fn begin(&mut self) -> Mark {
+        self.flags_lost = None;
+        self.changed = None;
+        self.started = self.position();
+        Mark {
+            code: self.code.len(),
+            to_constants: self.to_constants.len(),
+        }
+    }
+
+    /// Takes back everything since `mark`.
+    pub(crate) fn rewind(&mut self, mark: Mark) {
+        self.code.truncate(mark.code);
+        self.to_constants.truncate(mark.to_constants);
+        self.flags_lost = None;
+        self.changed = None;
+    }
+
+    /// The end of the first instruction since [`Asm::begin`] that overwrote EFLAGS.
+    pub(crate) fn flags_lost(&self) -> Option<u32> {
+        self.flags_lost
+    }
+
+    /// EFLAGS holds what is wanted: only what comes now can lose it.
+    pub(crate) fn keep_flags(&mut self) {
+        self.flags_lost = None;
+    }
+
+    pub(crate) fn started(&self) -> u32 {
+        self.started
+    }
+
+    /// Notes that EFLAGS is overwritten by what was just emitted.
+    fn lose_flags(&mut self) {
+        if self.flags_lost.is_none() {
+            self.flags_lost = Some(self.position());
+        }
+    }
+
+    /// The end of the first instruction since [`Asm::begin`] that changed what the ARM side sees.
+    pub(crate) fn changed(&self) -> Option<u32> {
+        self.changed
+    }
+
+    fn change(&mut self) {
+        if self.changed.is_none() {
+            self.changed = Some(self.position());
+        }
+    }
+
+    fn wrote(&mut self, register: Gpr) {
+        if !host::SCRATCH.contains(&register.0) && register != RSP {
+            self.change();
+        }
+    }
+
+    fn wrote_vector(&mut self, register: Xmm) {
+        if self.vector_scratch & 1 << register.0 == 0 {
+            self.change();
+        }
+    }
+
+    fn wrote_memory(&mut self, memory: Mem) {
+        if !memory.is_private() {
+            self.change();
+        }
+    }
+
+    fn wrote_rm(&mut self, operand: Rm) {
+        match operand {
+            Rm::Reg(register) => self.wrote(register),
+            Rm::Mem(memory) => self.wrote_memory(memory),
+        }
+    }
+
+    // ------------------------------------------------------------------ encoding
+
+    fn byte(&mut self, byte: u8) {
+        self.code.push(byte);
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    /// ModRM, SIB and displacement. `short`: whether a displacement may take one byte.
+    fn operand(&mut self, reg: u8, memory: Mem, short: bool) {
+        let reg = (reg & 7) << 3;
+        let base = memory.base.0 & 7;
+        let small = i8::try_from(memory.disp).ok().filter(|_| short);
+        // Base 5 without a displacement would mean something else.
+        let form = match small {
+            _ if memory.disp == 0 && base != 5 => 0x00,
+            Some(_) => 0x40,
+            None => 0x80,
+        };
+        match memory.index {
+            Some((index, scale)) => {
+                debug_assert!(index != RSP && scale < 4, "no such index: {memory:?}");
+                self.byte(form | reg | 4);
+                self.byte(scale << 6 | (index.0 & 7) << 3 | base);
+            }
+            None if base == 4 => self.bytes(&[form | reg | 4, 0x24]),
+            None => self.byte(form | reg | base),
+        }
+        match (form, small) {
+            (0x00, _) => {}
+            (0x40, Some(disp)) => self.byte(disp as u8),
+            _ => self.bytes(&memory.disp.to_le_bytes()),
+        }
+    }
+
+    /// An instruction in the encoding from before VEX.
+    fn legacy(&mut self, form: Form, opcode: &[u8], reg: u8, rm: Rm) {
+        if let Some(prefix) = form.prefix {
+            self.byte(prefix);
+        }
+        let (x, b) = match rm {
+            Rm::Reg(register) => (0, register.0 >> 3),
+            Rm::Mem(memory) => (
+                memory.index.map_or(0, |(index, _)| index.0 >> 3),
+                memory.base.0 >> 3,
+            ),
+        };
+        let rex = u8::from(form.w) << 3 | (reg >> 3) << 2 | x << 1 | b;
+        // Without a REX prefix, byte registers 4 to 7 are ah to bh.
+        let named = |byte: bool, register: u8| byte && (4..8).contains(&register);
+        let needed = named(form.byte_reg, reg)
+            || matches!(rm, Rm::Reg(register) if named(form.byte_rm, register.0));
+        if rex != 0 || needed {
+            self.byte(0x40 | rex);
+        }
+        self.bytes(opcode);
+        match rm {
+            Rm::Reg(register) => self.byte(0xc0 | (reg & 7) << 3 | register.0 & 7),
+            Rm::Mem(memory) => self.operand(reg, memory, true),
+        }
+    }
+
+    /// An instruction that exists in all four widths, its byte form one opcode lower. `reg` is a
+    /// register, or an opcode's extension.
+    fn sized(&mut self, width: Width, opcode: &[u8], reg: Result<Gpr, u8>, rm: Rm, lock: bool) {
+        if lock {
+            self.byte(LOCK);
+        }
+        let byte = width == Width::B8;
+        let form = Form {
+            prefix: (width == Width::B16).then_some(0x66),
+            w: width == Width::B64,
+            byte_reg: byte && reg.is_ok(),
+            byte_rm: byte,
+        };
+        let mut bytes = [0; 2];
+        let bytes = &mut bytes[..opcode.len()];
+        bytes.copy_from_slice(opcode);
+        if byte && let Some(last) = bytes.last_mut() {
+            *last &= !1;
+        }
+        self.legacy(
+            form,
+            bytes,
+            reg.map_or_else(|extension| extension, |r| r.0),
+            rm,
+        );
+    }
+
+    /// An instruction of 32 or 64 bits.
+    fn plain(&mut self, width: Width, opcode: &[u8], reg: u8, rm: Rm) {
+        debug_assert!(
+            matches!(width, Width::B32 | Width::B64),
+            "{opcode:x?} in {width:?}"
+        );
+        let form = Form {
+            w: width == Width::B64,
+            ..Form::default()
+        };
+        self.legacy(form, opcode, reg, rm);
+    }
+
+    /// An immediate as wide as the operand, but for 64 bits, which take 32 and extend the sign.
+    fn immediate(&mut self, width: Width, value: i32) {
+        let bytes = value.to_le_bytes();
+        self.bytes(match width {
+            Width::B8 => &bytes[..1],
+            Width::B16 => &bytes[..2],
+            Width::B32 | Width::B64 => &bytes,
+        });
+    }
+
+    // ------------------------------------------------------------------ moves
+
+    /// Loads, or copies a register. A copy of 32 bits clears the upper half; one of 64 to itself is
+    /// nothing.
+    pub(crate) fn mov(&mut self, width: Width, to: Gpr, from: impl Into<Rm>) {
+        let from = from.into();
+        if width == Width::B64 && from == Rm::Reg(to) {
+            return;
+        }
+        self.plain(width, &[0x8b], to.0, from);
+        self.wrote(to);
+    }
+
+    pub(crate) fn store(&mut self, width: Width, to: Mem, from: Gpr) {
+        self.sized(width, &[0x89], Ok(from), to.into(), false);
+        self.wrote_memory(to);
+    }
+
+    /// Stores a constant; one of 64 bits has its sign extended from 32.
+    pub(crate) fn store_imm(&mut self, width: Width, to: Mem, value: i32) {
+        self.sized(width, &[0xc7], Err(0), to.into(), false);
+        self.immediate(width, value);
+        self.wrote_memory(to);
+    }
+
+    /// Sets all 64 bits, in the shortest form, and leaves EFLAGS alone.
+    pub(crate) fn mov_imm(&mut self, to: Gpr, value: u64) {
+        if let Ok(value) = u32::try_from(value) {
+            if to.0 >= 8 {
+                self.byte(0x41);
+            }
+            self.byte(0xb8 | to.0 & 7);
+            self.bytes(&value.to_le_bytes());
+        } else if let Ok(value) = i32::try_from(value as i64) {
+            self.plain(Width::B64, &[0xc7], 0, to.into());
+            self.bytes(&value.to_le_bytes());
+        } else {
+            self.mov_imm64(to, value);
+        }
+        self.wrote(to);
+    }
+
+    /// Sets all 64 bits, always in ten bytes, and gives the place of the last eight.
+    pub(crate) fn mov_imm64(&mut self, to: Gpr, value: u64) -> u32 {
+        self.bytes(&[0x48 | to.0 >> 3, 0xb8 | to.0 & 7]);
+        let at = self.position();
+        self.bytes(&value.to_le_bytes());
+        self.wrote(to);
+        at
+    }
+
+    /// Puts 16 bits into the lowest of a register and leaves the others.
+    pub(crate) fn insert16(&mut self, to: Gpr, value: u16) {
+        self.sized(Width::B16, &[0xc7], Err(0), to.into(), false);
+        self.bytes(&value.to_le_bytes());
+        self.wrote(to);
+    }
+
+    /// Fills up to 64 bits with zeros.
+    pub(crate) fn zero_extend(&mut self, from_width: Width, to: Gpr, from: impl Into<Rm>) {
+        let opcode = match from_width {
+            Width::B8 => 0xb6,
+            Width::B16 => 0xb7,
+            Width::B32 | Width::B64 => return self.mov(from_width, to, from),
+        };
+        let form = Form {
+            byte_rm: from_width == Width::B8,
+            ..Form::default()
+        };
+        self.legacy(form, &[ESCAPE, opcode], to.0, from.into());
+        self.wrote(to);
+    }
+
+    /// Fills up to `width` with the sign, and above 32 bits with zeros.
+    pub(crate) fn sign_extend(
+        &mut self,
+        width: Width,
+        from_width: Width,
+        to: Gpr,
+        from: impl Into<Rm>,
+    ) {
+        let opcode: &[u8] = match (from_width, width) {
+            (Width::B8, _) => &[ESCAPE, 0xbe],
+            (Width::B16, _) => &[ESCAPE, 0xbf],
+            (Width::B32, Width::B64) => &[0x63],
+            _ => return self.mov(width, to, from),
+        };
+        let form = Form {
+            w: width == Width::B64,
+            byte_rm: from_width == Width::B8,
+            ..Form::default()
+        };
+        self.legacy(form, opcode, to.0, from.into());
+        self.wrote(to);
+    }
+
+    pub(crate) fn lea(&mut self, width: Width, to: Gpr, address: Mem) {
+        self.plain(width, &[0x8d], to.0, address.into());
+        self.wrote(to);
+    }
+
+    /// `to = index << scale`, which leaves EFLAGS alone.
+    pub(crate) fn lea_scaled(&mut self, width: Width, to: Gpr, index: Gpr, scale: u8) {
+        debug_assert!(index != RSP && scale < 4, "no such index");
+        let rex = u8::from(width == Width::B64) << 3 | (to.0 >> 3) << 2 | (index.0 >> 3) << 1;
+        if rex != 0 {
+            self.byte(0x40 | rex);
+        }
+        // Base 5 without a displacement byte: none, and 32 bits follow.
+        self.bytes(&[
+            0x8d,
+            (to.0 & 7) << 3 | 4,
+            scale << 6 | (index.0 & 7) << 3 | 5,
+        ]);
+        self.bytes(&[0; 4]);
+        self.wrote(to);
+    }
+
+    pub(crate) fn cmov(&mut self, width: Width, on: Cc, to: Gpr, from: impl Into<Rm>) {
+        self.plain(width, &[ESCAPE, 0x40 | on as u8], to.0, from.into());
+        self.wrote(to);
+    }
+
+    /// Sets the lowest byte to 0 or 1 and leaves the others.
+    pub(crate) fn set(&mut self, on: Cc, to: Gpr) {
+        let form = Form {
+            byte_rm: true,
+            ..Form::default()
+        };
+        self.legacy(form, &[ESCAPE, 0x90 | on as u8], 0, to.into());
+        self.wrote(to);
+    }
+
+    pub(crate) fn bswap(&mut self, width: Width, register: Gpr) {
+        let rex = u8::from(width == Width::B64) << 3 | register.0 >> 3;
+        if rex != 0 {
+            self.byte(0x40 | rex);
+        }
+        self.bytes(&[ESCAPE, 0xc8 | register.0 & 7]);
+        self.wrote(register);
+    }
+
+    // ------------------------------------------------------------------ arithmetic
+
+    /// `to = to op from`, or a comparison.
+    pub(crate) fn alu(&mut self, width: Width, op: Alu, to: Gpr, from: impl Into<Rm>) {
+        self.sized(width, &[(op as u8) << 3 | 3], Ok(to), from.into(), false);
+        self.lose_flags();
+        if op != Alu::Cmp {
+            self.wrote(to);
+        }
+    }
+
+    /// `to = to op from` on memory.
+    pub(crate) fn alu_to(&mut self, width: Width, op: Alu, to: Mem, from: Gpr) {
+        self.sized(width, &[(op as u8) << 3 | 1], Ok(from), to.into(), false);
+        self.lose_flags();
+        if op != Alu::Cmp {
+            self.wrote_memory(to);
+        }
+    }
+
+    /// `to = to op value`; 64 bits take the value's sign extended.
+    pub(crate) fn alu_imm(&mut self, width: Width, op: Alu, to: impl Into<Rm>, value: i32) {
+        let to = to.into();
+        if width != Width::B8
+            && let Ok(short) = i8::try_from(value)
+        {
+            self.sized(width, &[0x83], Err(op as u8), to, false);
+            self.byte(short as u8);
+        } else {
+            self.sized(width, &[0x81], Err(op as u8), to, false);
+            self.immediate(width, value);
+        }
+        self.lose_flags();
+        if op != Alu::Cmp {
+            self.wrote_rm(to);
+        }
+    }
+
+    /// Flags of `a & b`.
+    pub(crate) fn test(&mut self, width: Width, a: impl Into<Rm>, b: Gpr) {
+        self.sized(width, &[0x85], Ok(b), a.into(), false);
+        self.lose_flags();
+    }
+
+    pub(crate) fn test_imm(&mut self, width: Width, a: impl Into<Rm>, value: i32) {
+        self.sized(width, &[0xf7], Err(0), a.into(), false);
+        self.immediate(width, value);
+        self.lose_flags();
+    }
+
+    /// CF = that bit.
+    pub(crate) fn bit(&mut self, width: Width, a: impl Into<Rm>, number: u8) {
+        self.plain(width, &[ESCAPE, 0xba], 4, a.into());
+        self.byte(number);
+        self.lose_flags();
+    }
+
+    pub(crate) fn shift(&mut self, width: Width, op: Shift, register: Gpr, by: u8) {
+        self.sized(width, &[0xc1], Err(op as u8), register.into(), false);
+        self.byte(by);
+        self.lose_flags();
+        self.wrote(register);
+    }
+
+    /// By `cl`, taken modulo 32 or 64.
+    pub(crate) fn shift_cl(&mut self, width: Width, op: Shift, register: Gpr) {
+        self.sized(width, &[0xd3], Err(op as u8), register.into(), false);
+        self.lose_flags();
+        self.wrote(register);
+    }
+
+    /// `to` shifted right by `by`, filled from the low bits of `high`.
+    pub(crate) fn shift_pair(&mut self, width: Width, to: Gpr, high: Gpr, by: u8) {
+        self.plain(width, &[ESCAPE, 0xac], high.0, to.into());
+        self.byte(by);
+        self.lose_flags();
+        self.wrote(to);
+    }
+
+    /// Leaves EFLAGS alone.
+    pub(crate) fn not(&mut self, width: Width, to: impl Into<Rm>) {
+        let to = to.into();
+        self.sized(width, &[0xf7], Err(2), to, false);
+        self.wrote_rm(to);
+    }
+
+    pub(crate) fn neg(&mut self, width: Width, register: Gpr) {
+        self.sized(width, &[0xf7], Err(3), register.into(), false);
+        self.lose_flags();
+        self.wrote(register);
+    }
+
+    pub(crate) fn imul(&mut self, width: Width, to: Gpr, by: impl Into<Rm>) {
+        self.plain(width, &[ESCAPE, 0xaf], to.0, by.into());
+        self.lose_flags();
+        self.wrote(to);
+    }
+
+    /// `rdx:rax = rax * by`, or `rax` and `rdx` the quotient and the rest of `rdx:rax / by`.
+    pub(crate) fn wide(&mut self, width: Width, op: Wide, by: impl Into<Rm>) {
+        self.plain(width, &[0xf7], op as u8, by.into());
+        self.lose_flags();
+    }
+
+    /// Fills `rdx` with the sign of `rax`.
+    pub(crate) fn sign_to_rdx(&mut self, width: Width) {
+        if width == Width::B64 {
+            self.byte(0x48);
+        }
+        self.byte(0x99);
+    }
+
+    pub(crate) fn count(&mut self, width: Width, op: Count, to: Gpr, from: impl Into<Rm>) {
+        let form = Form {
+            prefix: Some(0xf3),
+            w: width == Width::B64,
+            ..Form::default()
+        };
+        self.legacy(form, &[ESCAPE, op as u8], to.0, from.into());
+        self.lose_flags();
+        self.wrote(to);
+    }
+
+    /// One step of CRC-32C over `from`'s bytes.
+    pub(crate) fn crc32c(&mut self, width: Width, to: Gpr, from: impl Into<Rm>) {
+        // The byte form ends in F0, the others in F1; the 16-bit form has a second prefix.
+        if width == Width::B16 {
+            self.byte(0x66);
+        }
+        let byte = width == Width::B8;
+        let form = Form {
+            prefix: Some(0xf2),
+            w: width == Width::B64,
+            byte_rm: byte,
+            ..Form::default()
+        };
+        let opcode = [ESCAPE, 0x38, if byte { 0xf0 } else { 0xf1 }];
+        self.legacy(form, &opcode, to.0, from.into());
+        self.wrote(to);
+    }
+
+    /// Rotates right and leaves EFLAGS alone.
+    pub(crate) fn rorx(&mut self, width: Width, to: Gpr, from: impl Into<Rm>, by: u8) {
+        self.vex_general(3, 3, 0xf0, width, to.0, 0, from.into(), 1);
+        self.byte(by);
+        self.wrote(to);
+    }
+
+    /// Shifts by a register, taken modulo 32 or 64, and leaves EFLAGS alone. Not for rotations.
+    pub(crate) fn shift_by(
+        &mut self,
+        width: Width,
+        op: Shift,
+        to: Gpr,
+        from: impl Into<Rm>,
+        by: Gpr,
+    ) {
+        let prefix = match op {
+            Shift::Shl => 1,
+            Shift::Sar => 2,
+            _ => 3,
+        };
+        debug_assert!(!matches!(op, Shift::Rol | Shift::Ror), "no such form");
+        self.vex_general(prefix, 2, 0xf7, width, to.0, by.0, from.into(), 0);
+        self.wrote(to);
+    }
+
+    /// `to = !inverted & from`.
+    pub(crate) fn andn(&mut self, width: Width, to: Gpr, inverted: Gpr, from: impl Into<Rm>) {
+        self.vex_general(0, 2, 0xf2, width, to.0, inverted.0, from.into(), 0);
+        self.lose_flags();
+        self.wrote(to);
+    }
+
+    /// `high:low = rdx * by`, unsigned, 64 bits each. Leaves EFLAGS alone.
+    pub(crate) fn mulx(&mut self, high: Gpr, low: Gpr, by: impl Into<Rm>) {
+        self.vex_general(3, 2, 0xf6, Width::B64, high.0, low.0, by.into(), 0);
+        self.wrote(high);
+        self.wrote(low);
+    }
+
+    // ------------------------------------------------------------------ flags
+
+    /// `ax` = the saved form of the flags a subtraction left. EFLAGS stays.
+    pub(crate) fn flags_to_ax(&mut self) {
+        self.byte(0x9f);
+        self.set(Cc::O, RAX);
+    }
+
+    /// The other way.
+    pub(crate) fn ax_to_flags(&mut self) {
+        self.bytes(&[0x04, 0x7f, 0x9e]);
+        self.lose_flags();
+    }
+
+    /// Inverts CF: between the forms after an addition and after a subtraction.
+    pub(crate) fn invert_carry(&mut self) {
+        self.byte(0xf5);
+        self.lose_flags();
+    }
+
+    /// CF = 1, and all other flags stay.
+    pub(crate) fn set_carry(&mut self) {
+        self.byte(0xf9);
+        self.lose_flags();
+    }
+
+    // ------------------------------------------------------------------ atomics and barriers
+
+    /// Exchanges, as one step that no other access passes.
+    pub(crate) fn xchg(&mut self, width: Width, memory: Mem, register: Gpr) {
+        self.sized(width, &[0x87], Ok(register), memory.into(), false);
+        self.wrote_memory(memory);
+        self.wrote(register);
+    }
+
+    /// `memory += register`, and `register` = what was there.
+    pub(crate) fn lock_xadd(&mut self, width: Width, memory: Mem, register: Gpr) {
+        self.sized(width, &[ESCAPE, 0xc1], Ok(register), memory.into(), true);
+        self.lose_flags();
+        self.wrote_memory(memory);
+        self.wrote(register);
+    }
+
+    pub(crate) fn lock_alu(&mut self, width: Width, op: Alu, memory: Mem, from: Gpr) {
+        debug_assert!(op != Alu::Cmp, "a comparison can't be locked");
+        self.sized(width, &[(op as u8) << 3 | 1], Ok(from), memory.into(), true);
+        self.lose_flags();
+        self.wrote_memory(memory);
+    }
+
+    /// If memory equals `rax`, it becomes `new` and ZF is set; else `rax` becomes memory.
+    pub(crate) fn lock_cmpxchg(&mut self, width: Width, memory: Mem, new: Gpr) {
+        self.sized(width, &[ESCAPE, 0xb1], Ok(new), memory.into(), true);
+        self.lose_flags();
+        self.wrote_memory(memory);
+    }
+
+    /// The same with `rdx:rax` and `rcx:rbx`, on 16 aligned bytes.
+    pub(crate) fn lock_cmpxchg16b(&mut self, memory: Mem) {
+        self.byte(LOCK);
+        self.plain(Width::B64, &[ESCAPE, 0xc7], 1, memory.into());
+        self.lose_flags();
+        self.wrote_memory(memory);
+    }
+
+    /// A full barrier that leaves EFLAGS alone.
+    pub(crate) fn barrier(&mut self) {
+        let scratch = Mem::state(offset_of!(Cpu, scratch));
+        self.sized(Width::B32, &[0xf7], Err(2), scratch.into(), true);
+    }
+
+    pub(crate) fn pause(&mut self) {
+        self.bytes(&[0xf3, 0x90]);
+    }
+
+    /// `edx:eax` = the time stamp counter.
+    pub(crate) fn rdtsc(&mut self) {
+        self.bytes(&[ESCAPE, 0x31]);
+    }
+
+    /// EFLAGS.AC in ring 0: whether the kernel may reach the pages of programs.
+    pub(crate) fn user_access(&mut self, open: bool) {
+        self.bytes(&[ESCAPE, 0x01, if open { 0xcb } else { 0xca }]);
+    }
+
+    // ------------------------------------------------------------------ control
+
+    pub(crate) fn push(&mut self, from: impl Into<Rm>) {
+        match from.into() {
+            Rm::Reg(register) => {
+                if register.0 >= 8 {
+                    self.byte(0x41);
+                }
+                self.byte(0x50 | register.0 & 7);
+            }
+            memory => self.legacy(Form::default(), &[0xff], 6, memory),
+        }
+    }
+
+    pub(crate) fn ret(&mut self) {
+        self.byte(0xc3);
+    }
+
+    pub(crate) fn jump_to(&mut self, target: impl Into<Rm>) {
+        self.legacy(Form::default(), &[0xff], 4, target.into());
+    }
+
+    pub(crate) fn call_to(&mut self, target: impl Into<Rm>) {
+        self.legacy(Form::default(), &[0xff], 2, target.into());
+    }
+
+    /// A jump over a few instructions, closed by [`Asm::land`].
+    pub(crate) fn skip_if(&mut self, on: Cc) -> Short {
+        self.bytes(&[0x70 | on as u8, 0]);
+        Short(self.code.len())
+    }
+
+    pub(crate) fn skip(&mut self) -> Short {
+        self.bytes(&[0xeb, 0]);
+        Short(self.code.len())
+    }
+
+    /// Jumps if `rcx` is 0, and leaves EFLAGS alone.
+    pub(crate) fn skip_if_rcx_zero(&mut self) -> Short {
+        self.bytes(&[0xe3, 0]);
+        Short(self.code.len())
+    }
+
+    /// Lets a [`Short`] jump end here.
+    pub(crate) fn land(&mut self, Short(from): Short) {
+        let distance = self.code.len() - from;
+        assert!(distance < 128, "a short jump over {distance} bytes");
+        self.code[from - 1] = distance as u8;
+    }
+
+    pub(crate) fn jump_if(&mut self, on: Cc) -> Near {
+        self.bytes(&[ESCAPE, 0x80 | on as u8, 0, 0, 0, 0]);
+        Near(self.code.len())
+    }
+
+    pub(crate) fn jump(&mut self) -> Near {
+        self.bytes(&[0xe9, 0, 0, 0, 0]);
+        Near(self.code.len())
+    }
+
+    pub(crate) fn call(&mut self) -> Near {
+        self.bytes(&[0xe8, 0, 0, 0, 0]);
+        Near(self.code.len())
+    }
+
+    /// A jump whose displacement the cache writes: it is 4-aligned. Gives its first byte.
+    pub(crate) fn exit(&mut self) -> u32 {
+        self.pad((3 + 4 - self.code.len() % 4) % 4);
+        let at = self.position();
+        self.bytes(&[0xe9, 0, 0, 0, 0]);
+        at
+    }
+
+    /// Where the displacement of a jump or a call is, for a relocation.
+    pub(crate) fn displacement(jump: Near) -> u32 {
+        jump.0 as u32 - 4
+    }
+
+    /// Lets a jump or a call go to `target`.
+    pub(crate) fn aim(&mut self, jump: Near, target: u32) {
+        let distance = (i64::from(target) - jump.0 as i64) as i32;
+        self.code[jump.0 - 4..jump.0].copy_from_slice(&distance.to_le_bytes());
+    }
+
+    /// Bytes that do nothing.
+    pub(crate) fn pad(&mut self, mut count: usize) {
+        const NOPS: [&[u8]; 8] = [
+            &[0x90],
+            &[0x66, 0x90],
+            &[0x0f, 0x1f, 0x00],
+            &[0x0f, 0x1f, 0x40, 0x00],
+            &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ];
+        while count > 0 {
+            let nop = NOPS[count.min(NOPS.len()) - 1];
+            self.bytes(nop);
+            count -= nop.len();
+        }
+    }
+
+    // ------------------------------------------------------------------ vectors
+
+    /// `to = op(a, b)` on 128 bits, the rest of the host register cleared. An instruction with one
+    /// source has it in `b`, and register 0 for `a`.
+    pub(crate) fn vector(&mut self, op: Vop, to: Xmm, a: Xmm, b: impl Into<Vm>) {
+        self.vex(op, to.0, a.0, b.into(), 0);
+        self.wrote_vector(to);
+    }
+
+    /// The same with an immediate.
+    pub(crate) fn vector_imm(&mut self, op: Vop, to: Xmm, a: Xmm, b: impl Into<Vm>, value: u8) {
+        self.vex(op, to.0, a.0, b.into(), 1);
+        self.byte(value);
+        self.wrote_vector(to);
+    }
+
+    /// A shift by an immediate, whose opcode is told apart by `extension` in the `reg` field.
+    pub(crate) fn vector_shift(&mut self, op: Vop, extension: u8, to: Xmm, from: Xmm, by: u8) {
+        self.vex(op, extension, to.0, from.into(), 1);
+        self.byte(by);
+        self.wrote_vector(to);
+    }
+
+    /// Stores all or a part of a vector register.
+    pub(crate) fn vector_store(&mut self, op: Vop, to: Mem, from: Xmm) {
+        self.vex(op, from.0, 0, to.into(), 0);
+        self.wrote_memory(to);
+    }
+
+    /// The same for a store that says in an immediate which part.
+    pub(crate) fn vector_store_imm(&mut self, op: Vop, to: Mem, from: Xmm, value: u8) {
+        self.vex(op, from.0, 0, to.into(), 1);
+        self.byte(value);
+        self.wrote_memory(to);
+    }
+
+    /// All 16 bytes at an aligned address, in one access.
+    pub(crate) fn vector_load(&mut self, to: Xmm, from: Mem) {
+        self.vector(LOAD, to, Xmm(0), from);
+    }
+
+    /// `to` = bits 0 to 63.
+    pub(crate) fn low_half(&mut self, to: Gpr, from: Xmm) {
+        self.general_from_reg(MOVE_GENERAL, Width::B64, to, from);
+    }
+
+    /// `to` = bits 64 to 127.
+    pub(crate) fn high_half(&mut self, to: Gpr, from: Xmm) {
+        self.vex(EXTRACT, from.0, 0, Vm::Reg(Xmm(to.0)), 1);
+        self.byte(1);
+        self.wrote(to);
+    }
+
+    /// Bits 0 to 63 of `to` = `from`, and the others 0.
+    pub(crate) fn low_from(&mut self, to: Xmm, from: impl Into<Rm>) {
+        self.vector_from(TO_VECTOR, Width::B64, to, Xmm(0), from);
+    }
+
+    /// Bits 64 to 127 of `to` = `from`; the others stay.
+    pub(crate) fn insert_high(&mut self, to: Xmm, from: impl Into<Rm>) {
+        let from = match from.into() {
+            Rm::Reg(register) => Vm::Reg(Xmm(register.0)),
+            Rm::Mem(memory) => Vm::Mem(memory),
+        };
+        self.vex(INSERT, to.0, to.0, from, 1);
+        self.byte(1);
+        self.wrote_vector(to);
+    }
+
+    /// Stores all 16 bytes, in one access where the address is aligned.
+    pub(crate) fn vector_store_all(&mut self, to: Mem, from: Xmm) {
+        self.vector_store(STORE, to, from);
+    }
+
+    /// Any address.
+    pub(crate) fn vector_load_all(&mut self, to: Xmm, from: Mem) {
+        self.vector(LOAD_ANY, to, Xmm(0), from);
+    }
+
+    /// A comparison that writes EFLAGS alone.
+    pub(crate) fn vector_flags(&mut self, op: Vop, a: Xmm, b: impl Into<Vm>) {
+        self.vex(op, a.0, 0, b.into(), 0);
+        self.lose_flags();
+    }
+
+    /// From a general register or a few bytes of memory to a vector register. `width` is the general
+    /// register's.
+    pub(crate) fn vector_from(
+        &mut self,
+        op: Vop,
+        width: Width,
+        to: Xmm,
+        a: Xmm,
+        from: impl Into<Rm>,
+    ) {
+        let from = match from.into() {
+            Rm::Reg(register) => Vm::Reg(Xmm(register.0)),
+            Rm::Mem(memory) => Vm::Mem(memory),
+        };
+        self.vex(widened(op, width), to.0, a.0, from, 0);
+        self.wrote_vector(to);
+    }
+
+    /// From a vector register or memory to a general register, the vector operand in `rm`.
+    pub(crate) fn general_from(&mut self, op: Vop, width: Width, to: Gpr, from: impl Into<Vm>) {
+        self.vex(widened(op, width), to.0, 0, from.into(), 0);
+        self.wrote(to);
+    }
+
+    /// The same for the moves that have the vector register in the `reg` field.
+    pub(crate) fn general_from_reg(&mut self, op: Vop, width: Width, to: Gpr, from: Xmm) {
+        self.vex(widened(op, width), from.0, 0, Vm::Reg(Xmm(to.0)), 0);
+        self.wrote(to);
+    }
+
+    /// A constant for [`Vm::Constant`]. The same value is kept once.
+    pub(crate) fn constant(&mut self, value: u128) -> Vm {
+        let known = self.constants.iter().position(|&known| known == value);
+        let index = known.unwrap_or_else(|| {
+            self.constants.push(value);
+            self.constants.len() - 1
+        });
+        Vm::Constant(index as u16)
+    }
+
+    /// `ldmxcsr` and `stmxcsr`.
+    pub(crate) fn load_mxcsr(&mut self, from: Mem) {
+        self.legacy(Form::default(), &[ESCAPE, 0xae], 2, from.into());
+    }
+
+    pub(crate) fn store_mxcsr(&mut self, to: Mem) {
+        self.legacy(Form::default(), &[ESCAPE, 0xae], 3, to.into());
+        self.wrote_memory(to);
+    }
+
+    /// `reg` and `v` are vector or general registers, or an extension.
+    fn vex(&mut self, op: Vop, reg: u8, v: u8, rm: Vm, immediate: u8) {
+        let high = match rm {
+            Vm::Reg(register) => register.0,
+            Vm::Mem(_) | Vm::Constant(_) => 0,
+        };
+        if (reg | v | high) >= 16 {
+            return self.evex(op, reg, v, rm, immediate);
+        }
+        let (x, b) = extension(rm);
+        self.vex_prefix(op.prefix, op.map, op.w, reg, v, x, b);
+        self.byte(op.opcode);
+        self.vector_operand(reg, rm, immediate, true);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one prefix, each a different one"
+    )]
+    fn vex_general(
+        &mut self,
+        prefix: u8,
+        map: u8,
+        opcode: u8,
+        width: Width,
+        reg: u8,
+        v: u8,
+        rm: Rm,
+        immediate: u8,
+    ) {
+        let rm = match rm {
+            Rm::Reg(register) => Vm::Reg(Xmm(register.0)),
+            Rm::Mem(memory) => Vm::Mem(memory),
+        };
+        let (x, b) = extension(rm);
+        self.vex_prefix(prefix, map, width == Width::B64, reg, v, x, b);
+        self.byte(opcode);
+        self.vector_operand(reg, rm, immediate, true);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one prefix, each a different one"
+    )]
+    fn vex_prefix(&mut self, prefix: u8, map: u8, w: bool, reg: u8, v: u8, x: u8, b: u8) {
+        let r = (reg >> 3 ^ 1) << 7;
+        let last = (!v & 15) << 3 | prefix;
+        if x == 0 && b == 0 && map == 1 && !w {
+            self.bytes(&[0xc5, r | last]);
+        } else {
+            self.bytes(&[
+                0xc4,
+                r | (x ^ 1) << 6 | (b ^ 1) << 5 | map,
+                u8::from(w) << 7 | last,
+            ]);
+        }
+    }
+
+    /// The form that reaches registers 16 to 31.
+    fn evex(&mut self, op: Vop, reg: u8, v: u8, rm: Vm, immediate: u8) {
+        assert!(op.evex.is_some(), "no form for 32 registers: {op:?}");
+        let (x, b) = match rm {
+            Vm::Reg(register) => (register.0 >> 4 & 1, register.0 >> 3 & 1),
+            Vm::Mem(_) | Vm::Constant(_) => extension(rm),
+        };
+        let not = |bit: u8| bit & 1 ^ 1;
+        self.bytes(&[
+            0x62,
+            not(reg >> 3) << 7 | not(x) << 6 | not(b) << 5 | not(reg >> 4) << 4 | op.map,
+            u8::from(op.evex == Some(true)) << 7 | (!v & 15) << 3 | 4 | op.prefix,
+            not(v >> 4) << 3,
+            op.opcode,
+        ]);
+        // One byte would count in units of the operand's size.
+        self.vector_operand(reg, rm, immediate, false);
+    }
+
+    fn vector_operand(&mut self, reg: u8, rm: Vm, immediate: u8, short: bool) {
+        match rm {
+            Vm::Reg(register) => self.byte(0xc0 | (reg & 7) << 3 | register.0 & 7),
+            Vm::Mem(memory) => self.operand(reg, memory, short),
+            Vm::Constant(index) => {
+                self.byte((reg & 7) << 3 | 5);
+                self.to_constants.push((self.position(), index, immediate));
+                self.bytes(&[0; 4]);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ the end
+
+    /// The finished code, with its constants behind it, at a multiple of 16. Units are placed at
+    /// multiples of 64, so that holds in memory too.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        if !self.to_constants.is_empty() {
+            self.code.resize(self.code.len().next_multiple_of(16), 0xcc);
+            let start = self.code.len();
+            for constant in &self.constants {
+                self.code.extend_from_slice(&constant.to_le_bytes());
+            }
+            for &(at, index, immediate) in &self.to_constants {
+                let at = at as usize;
+                let end = at + 4 + usize::from(immediate);
+                let distance = (start + usize::from(index) * 16 - end) as u32;
+                self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
+            }
+        }
+        self.code
+    }
+}
+
+/// The third bits of index and base.
+fn extension(rm: Vm) -> (u8, u8) {
+    match rm {
+        Vm::Reg(register) => (0, register.0 >> 3 & 1),
+        Vm::Mem(memory) => (
+            memory.index.map_or(0, |(index, _)| index.0 >> 3),
+            memory.base.0 >> 3,
+        ),
+        Vm::Constant(_) => (0, 0),
+    }
+}
+
+/// The form of a move or conversion for a general register of this width.
+fn widened(op: Vop, width: Width) -> Vop {
+    let w = width == Width::B64;
+    Vop {
+        w,
+        evex: op.evex.map(|_| w),
+        ..op
+    }
+}
+
+#[cfg(test)]
+mod tests;

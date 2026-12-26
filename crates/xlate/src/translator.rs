@@ -1,0 +1,114 @@
+//! The translator as the runtime asks for it.
+
+use a64::{Addr, Extend, Inst, Reg, Wb, decode};
+use runtime::{Host, Reach, Translate};
+use state::{Cpu, Plan, Vcpu};
+use unit::{Ctx, Unit};
+
+use crate::{Request, translate};
+
+/// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
+const LIMIT: u32 = 512;
+
+/// Translates for one machine's plan.
+#[derive(Clone, Debug)]
+pub struct Translator {
+    plan: Plan,
+}
+
+impl Translator {
+    #[must_use]
+    pub fn new(plan: Plan) -> Translator {
+        Translator { plan }
+    }
+}
+
+impl Translate for Translator {
+    fn translate(&mut self, words: &[u32], _: u64, entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+        let request = Request {
+            words,
+            entry,
+            ctx,
+            plan: &self.plan,
+            limit: LIMIT,
+        };
+        translate(&request, out);
+        true
+    }
+
+    fn operate(&mut self, number: u16, _: &mut Cpu, word: u32) {
+        unreachable!("no unit asks for Op({number}), yet {word:#010x} did");
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        _: &mut Vcpu,
+        word: u32,
+        _: &mut dyn Host,
+    ) -> Result<(), (u64, bool)> {
+        unreachable!("no unit asks for Mem({number}), yet {word:#010x} did");
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        let inst = decode(word);
+        let access = inst.access()?;
+        Some(Reach {
+            va: address(&vcpu.cpu, &inst)?,
+            bytes: access.bytes.into(),
+            write: access.store,
+        })
+    }
+}
+
+fn register(cpu: &Cpu, register: Reg) -> u64 {
+    match register {
+        Reg::SP => cpu.sp,
+        _ => cpu.x.get(usize::from(register.0)).copied().unwrap_or(0),
+    }
+}
+
+/// The first address that an instruction accesses. `None`: it is not one that takes it from a register.
+fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
+    let based = |rn: Reg, wb: Wb, off: i32| {
+        let off = if wb == Wb::Post { 0 } else { off };
+        register(cpu, rn).wrapping_add_signed(off.into())
+    };
+    Some(match *inst {
+        Inst::Load { addr, .. }
+        | Inst::Store { addr, .. }
+        | Inst::VLoad { addr, .. }
+        | Inst::VStore { addr, .. } => match addr {
+            Addr::Imm { rn, wb, off } => based(rn, wb, off),
+            Addr::Reg { rn, rm, ext, shift } => {
+                let index = register(cpu, rm);
+                let index = match ext {
+                    Extend::Uxtw => index & 0xffff_ffff,
+                    Extend::Sxtw => i64::from(index as i32) as u64,
+                    _ => index,
+                };
+                register(cpu, rn).wrapping_add(index << shift)
+            }
+        },
+        Inst::LoadPair { rn, wb, off, .. }
+        | Inst::StorePair { rn, wb, off, .. }
+        | Inst::VLoadPair { rn, wb, off, .. }
+        | Inst::VStorePair { rn, wb, off, .. }
+        | Inst::LoadAuth { rn, wb, off, .. } => based(rn, wb, off),
+        Inst::LoadEx { rn, .. }
+        | Inst::StoreEx { rn, .. }
+        | Inst::LoadExPair { rn, .. }
+        | Inst::StoreExPair { rn, .. }
+        | Inst::Cas { rn, .. }
+        | Inst::CasPair { rn, .. }
+        | Inst::Atomic { rn, .. }
+        | Inst::VMulti { rn, .. }
+        | Inst::VLane { rn, .. }
+        | Inst::VLoadDup { rn, .. }
+        | Inst::Load64 { rn, .. }
+        | Inst::Store64 { rn, .. }
+        | Inst::Store64Status { rn, .. } => register(cpu, rn),
+        Inst::Sys { rt, .. } => register(cpu, rt),
+        _ => return None,
+    })
+}

@@ -18,6 +18,7 @@ a64 = { path = "crates/a64" }
 a64-tests = { path = "crates/a64-tests" }
 abi = { path = "crates/abi" }
 cache = { path = "crates/cache" }
+run-user = { path = "crates/run-user" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
 unit = { path = "crates/unit" }

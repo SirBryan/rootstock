@@ -1,0 +1,236 @@
+//! Which ARM instructions a unit is made of, and which of the flags each one's successors read.
+
+use alloc::vec::Vec;
+
+use a64::{Flow, HintOp, Inst, decode};
+
+/// The most words a request has: a page of 16 KiB.
+pub(crate) const MOST_WORDS: usize = 4096;
+
+/// A set of words.
+#[derive(Clone)]
+struct Words([u64; MOST_WORDS / 64]);
+
+impl Words {
+    fn has(&self, word: u32) -> bool {
+        self.0[word as usize / 64] >> (word % 64) & 1 != 0
+    }
+
+    fn add(&mut self, word: u32) {
+        self.0[word as usize / 64] |= 1 << (word % 64);
+    }
+}
+
+/// One instruction of the region.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step {
+    /// Counted from the request's first.
+    pub(crate) word: u32,
+    pub(crate) inst: Inst,
+    /// Something but the instruction before it leads here, so it has an entry: registers in the plan,
+    /// flags saved.
+    pub(crate) leader: bool,
+    /// The flags that are read before they are written, once this instruction is done. One bit each, as
+    /// in [`a64::Mask::nzcv`].
+    pub(crate) live: u8,
+}
+
+/// Where control goes after an instruction, as far as the region is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct After {
+    /// To the next instruction.
+    pub(crate) next: bool,
+    /// To this word, which may be outside the request.
+    pub(crate) jump: Option<i64>,
+}
+
+/// All flags.
+pub(crate) const ALL: u8 = 15;
+
+/// What happens after `inst`, at `word`. An instruction whose stub never comes back has no successor: the
+/// vCPU goes on through a lookup.
+pub(crate) fn after(word: u32, inst: &Inst) -> After {
+    let to = |offset: i64| Some(i64::from(word) + offset / 4);
+    let (next, jump) = match inst.flow() {
+        Flow::Next => (comes_back(inst), None),
+        Flow::Jump(offset) => (false, to(offset)),
+        Flow::Cond(offset) => (true, to(offset)),
+        // The function called is another unit's. It comes back to the next instruction.
+        Flow::Call(_) | Flow::CallReg => (true, None),
+        Flow::JumpReg | Flow::Ret | Flow::Exception => (false, None),
+    };
+    After { next, jump }
+}
+
+/// Whether an instruction that branches nowhere is one the runtime goes on after by itself.
+fn comes_back(inst: &Inst) -> bool {
+    use a64::BarrierOp::{Clrex, Dmb};
+    match inst {
+        Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) | Inst::Sys { .. } | Inst::WaitUntil { .. } => {
+            false
+        }
+        Inst::Barrier { op, .. } => matches!(op, Dmb | Clrex),
+        Inst::Hint { op, .. } => !waits(*op),
+        _ => true,
+    }
+}
+
+/// The hints that aren't taken for nothing.
+pub(crate) fn waits(op: HintOp) -> bool {
+    matches!(
+        op,
+        HintOp::Yield | HintOp::Wfe | HintOp::Wfi | HintOp::Sev | HintOp::Sevl
+    )
+}
+
+/// Everything reached from `entry` without leaving `words`, up to `limit` instructions, in the order of
+/// their addresses.
+pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
+    let inside = |word: i64| {
+        u32::try_from(word)
+            .ok()
+            .filter(|&w| (w as usize) < words.len())
+    };
+    let mut seen = Words([0; MOST_WORDS / 64]);
+    let mut leaders = seen.clone();
+    leaders.add(entry);
+    let mut steps = Vec::new();
+    let mut open = Vec::from([entry]);
+    while let Some(start) = open.pop() {
+        let mut word = start;
+        while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
+            seen.add(word);
+            let inst = decode(words[word as usize]);
+            steps.push(Step {
+                word,
+                inst,
+                leader: false,
+                live: ALL,
+            });
+            let after = after(word, &inst);
+            if let Some(target) = after.jump.and_then(inside) {
+                leaders.add(target);
+                open.push(target);
+            }
+            if !after.next {
+                break;
+            }
+            word += 1;
+            let called = matches!(inst.flow(), Flow::Call(_) | Flow::CallReg);
+            if called && (word as usize) < words.len() {
+                leaders.add(word);
+            }
+        }
+    }
+    steps.sort_unstable_by_key(|step| step.word);
+    for step in &mut steps {
+        step.leader = leaders.has(step.word);
+    }
+    flags(&mut steps);
+    steps
+}
+
+/// The place of `word` in the region.
+pub(crate) fn find(steps: &[Step], word: i64) -> Option<usize> {
+    let word = u32::try_from(word).ok()?;
+    steps.binary_search_by_key(&word, |step| step.word).ok()
+}
+
+/// Fills in [`Step::live`]. Whoever comes after the region may read every flag.
+fn flags(steps: &mut [Step]) {
+    // A loop's end is met before its start, so what it needs shows in the round after.
+    let mut before = alloc::vec![0; steps.len()];
+    loop {
+        let mut changed = false;
+        for at in (0..steps.len()).rev() {
+            let Step { word, inst, .. } = steps[at];
+            let after = after(word, &inst);
+            let at_word = |word: i64| find(steps, word).map_or(ALL, |to| before[to]);
+            let next = match inst.flow() {
+                // What a called function does with them is not known.
+                Flow::Call(_) | Flow::CallReg => ALL,
+                _ if after.next => match steps.get(at + 1) {
+                    Some(step) if step.word == word + 1 => before[at + 1],
+                    _ => ALL,
+                },
+                _ if after.jump.is_none() => ALL,
+                _ => 0,
+            };
+            let live = next | after.jump.map_or(0, at_word);
+            let needed = inst.uses().nzcv | live & !inst.defs().nzcv;
+            changed |= needed != before[at];
+            before[at] = needed;
+            steps[at].live = live;
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RET: u32 = 0xd65f_03c0;
+    const NOP: u32 = 0xd503_201f;
+    /// `cmp x0, x1`
+    const CMP: u32 = 0xeb01_001f;
+    /// `b.eq`, `b` and `bl` by so many words.
+    const fn b_eq(words: i32) -> u32 {
+        0x5400_0000 | (words as u32 & 0x7_ffff) << 5
+    }
+    const fn b(words: i32) -> u32 {
+        0x1400_0000 | words as u32 & 0x03ff_ffff
+    }
+    const fn bl(words: i32) -> u32 {
+        0x9400_0000 | words as u32 & 0x03ff_ffff
+    }
+
+    fn words(steps: &[Step]) -> Vec<u32> {
+        steps.iter().map(|step| step.word).collect()
+    }
+    fn leaders(steps: &[Step]) -> Vec<u32> {
+        let leaders = steps.iter().filter(|step| step.leader);
+        leaders.map(|step| step.word).collect()
+    }
+
+    #[test]
+    fn a_region_is_what_the_entry_reaches_without_calls() {
+        //            0    1        2    3        4    5    6
+        let code = [RET, b_eq(3), NOP, bl(-3), RET, NOP, RET];
+        let steps = region(&code, 1, 100);
+        assert_eq!(words(&steps), [1, 2, 3, 4]);
+        assert_eq!(leaders(&steps), [1, 4]);
+        let steps = region(&code, 5, 100);
+        assert_eq!(words(&steps), [5, 6]);
+    }
+
+    #[test]
+    fn a_branch_out_of_the_words_ends_the_region() {
+        let steps = region(&[NOP, b_eq(100), b(-5)], 0, 100);
+        assert_eq!(words(&steps), [0, 1, 2]);
+        assert_eq!(leaders(&steps), [0]);
+        assert_eq!(words(&region(&[NOP, NOP], 1, 100)), [1]);
+    }
+
+    #[test]
+    fn the_limit_holds_however_long_the_code_is() {
+        assert_eq!(words(&region(&[NOP; 50], 3, 4)), [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn flags_live_from_their_writing_to_their_last_reading() {
+        let live = |code: &[u32]| -> Vec<u8> {
+            let steps = region(code, 0, 100);
+            steps.iter().map(|step| step.live).collect()
+        };
+        const Z: u8 = a64::Mask::Z;
+        // Both ways lead to another CMP.
+        assert_eq!(live(&[CMP, NOP, b_eq(1), CMP, RET])[..4], [Z, Z, 0, ALL]);
+        // One of them leaves.
+        assert_eq!(live(&[CMP, b_eq(9), CMP, RET])[..3], [ALL, ALL, ALL]);
+        // Around a loop: the second round reads what the first wrote.
+        assert_eq!(live(&[CMP, b_eq(2), b(-1), CMP, RET])[..3], [Z, Z, Z]);
+    }
+}

@@ -1,0 +1,712 @@
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use super::*;
+
+const SCRATCH: [u8; 3] = [13, 14, 15];
+const R8: Gpr = Gpr(8);
+const RSI: Gpr = Gpr(6);
+const GENERAL: [Width; 2] = [Width::B32, Width::B64];
+const WIDTHS: [Width; 4] = [Width::B8, Width::B16, Width::B32, Width::B64];
+
+fn name(width: Width, register: Gpr) -> String {
+    const OLD: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
+    let n = usize::from(register.0);
+    match (OLD.get(n), width) {
+        (Some(old), Width::B8) if n < 4 => format!("{}l", &old[..1]),
+        (Some(old), Width::B8) => format!("{old}l"),
+        (Some(old), Width::B16) => (*old).to_string(),
+        (Some(old), Width::B32) => format!("e{old}"),
+        (Some(old), Width::B64) => format!("r{old}"),
+        (None, Width::B8) => format!("r{n}b"),
+        (None, Width::B16) => format!("r{n}w"),
+        (None, Width::B32) => format!("r{n}d"),
+        (None, Width::B64) => format!("r{n}"),
+    }
+}
+
+fn address(m: Mem) -> String {
+    let base = name(Width::B64, m.base);
+    let index = m.index.map_or(String::new(), |(index, scale)| {
+        format!("+{}*{}", name(Width::B64, index), 1 << scale)
+    });
+    let disp = match m.disp {
+        0 if m.base.0 & 7 != 5 => String::new(),
+        disp if disp < 0 => format!("-{:#x}", disp.unsigned_abs()),
+        disp => format!("+{disp:#x}"),
+    };
+    format!("[{base}{index}{disp}]")
+}
+
+fn sized_address(size: &str, m: Mem) -> String {
+    format!("{size} PTR {}", address(m))
+}
+
+fn operand(width: Width, rm: Rm) -> String {
+    let size = match width {
+        Width::B8 => "BYTE",
+        Width::B16 => "WORD",
+        Width::B32 => "DWORD",
+        Width::B64 => "QWORD",
+    };
+    match rm {
+        Rm::Reg(register) => name(width, register),
+        Rm::Mem(m) => sized_address(size, m),
+    }
+}
+
+fn hex(width: Width, value: i32) -> String {
+    match width {
+        Width::B8 => format!("{:#x}", value as u8),
+        Width::B16 => format!("{:#x}", value as u16),
+        Width::B32 => format!("{value:#x}"),
+        Width::B64 => format!("{:#x}", i64::from(value)),
+    }
+}
+
+/// Memory operands with every shape the encoding treats differently.
+fn memories() -> Vec<Mem> {
+    let mut all = Vec::new();
+    for base in (0..16).map(Gpr) {
+        for disp in [0, 8, -128, 127, 128, -129, i32::MAX, i32::MIN] {
+            all.push(Mem::at(base, disp));
+        }
+        for index in (0..16).map(Gpr).filter(|&index| index != RSP) {
+            all.push(Mem::indexed(base, index, base.0 & 3, 0));
+            all.push(Mem::indexed(base, index, index.0 & 3, -8));
+        }
+    }
+    all
+}
+
+fn registers() -> impl Iterator<Item = Gpr> {
+    (0..16).map(Gpr)
+}
+
+fn operands() -> Vec<Rm> {
+    let memories = memories().into_iter().step_by(7).map(Rm::Mem);
+    registers().map(Rm::Reg).chain(memories).collect()
+}
+
+struct Listing {
+    asm: Asm,
+    expected: Vec<(u32, String)>,
+}
+
+impl Listing {
+    fn add(&mut self, text: impl Into<String>, emit: impl FnOnce(&mut Asm)) {
+        self.expected.push((self.asm.position(), text.into()));
+        emit(&mut self.asm);
+    }
+}
+
+fn moves(l: &mut Listing) {
+    for m in memories() {
+        let text = address(m);
+        l.add(format!("mov rax,QWORD PTR {text}"), |a| {
+            a.mov(Width::B64, RAX, m);
+        });
+        l.add(format!("lea r8d,{text}"), |a| a.lea(Width::B32, R8, m));
+    }
+    for rm in operands() {
+        for to in registers() {
+            let wide = name(Width::B64, to);
+            let half = name(Width::B32, to);
+            if rm != Rm::Reg(to) {
+                let text = format!("mov {wide},{}", operand(Width::B64, rm));
+                l.add(text, |a| a.mov(Width::B64, to, rm));
+            }
+            let text = format!("mov {half},{}", operand(Width::B32, rm));
+            l.add(text, |a| a.mov(Width::B32, to, rm));
+            for (from, zero, sign) in [
+                (Width::B8, "movzx", "movsx"),
+                (Width::B16, "movzx", "movsx"),
+            ] {
+                let source = operand(from, rm);
+                l.add(format!("{zero} {half},{source}"), |a| {
+                    a.zero_extend(from, to, rm);
+                });
+                l.add(format!("{sign} {half},{source}"), |a| {
+                    a.sign_extend(Width::B32, from, to, rm);
+                });
+                l.add(format!("{sign} {wide},{source}"), |a| {
+                    a.sign_extend(Width::B64, from, to, rm);
+                });
+            }
+            let text = format!("movsxd {wide},{}", operand(Width::B32, rm));
+            l.add(text, |a| a.sign_extend(Width::B64, Width::B32, to, rm));
+        }
+        if let Rm::Mem(m) = rm {
+            for width in WIDTHS {
+                for from in registers() {
+                    let text = format!("mov {},{}", operand(width, rm), name(width, from));
+                    l.add(text, |a| a.store(width, m, from));
+                }
+                let text = format!("mov {},{}", operand(width, rm), hex(width, -2));
+                l.add(text, |a| a.store_imm(width, m, -2));
+            }
+        }
+    }
+    for to in registers() {
+        let (wide, half) = (name(Width::B64, to), name(Width::B32, to));
+        l.add(format!("mov {half},0xffffffff"), |a| {
+            a.mov_imm(to, 0xffff_ffff);
+        });
+        l.add(format!("mov {wide},0xffffffff80000000"), |a| {
+            a.mov_imm(to, 0xffff_ffff_8000_0000);
+        });
+        l.add(format!("movabs {wide},0x100000000"), |a| {
+            a.mov_imm(to, 1 << 32);
+        });
+        l.add(format!("mov {},0x8001", name(Width::B16, to)), |a| {
+            a.insert16(to, 0x8001);
+        });
+        l.add(format!("bswap {half}"), |a| a.bswap(Width::B32, to));
+        l.add(format!("bswap {wide}"), |a| a.bswap(Width::B64, to));
+        for index in registers().filter(|&index| index != RSP) {
+            let text = format!("lea {wide},[{}*8+0x0]", name(Width::B64, index));
+            l.add(text, |a| a.lea_scaled(Width::B64, to, index, 3));
+        }
+    }
+}
+
+const CONDITIONS: [(Cc, &str); 16] = [
+    (Cc::O, "o"),
+    (Cc::No, "no"),
+    (Cc::B, "b"),
+    (Cc::Ae, "ae"),
+    (Cc::E, "e"),
+    (Cc::Ne, "ne"),
+    (Cc::Be, "be"),
+    (Cc::A, "a"),
+    (Cc::S, "s"),
+    (Cc::Ns, "ns"),
+    (Cc::P, "p"),
+    (Cc::Np, "np"),
+    (Cc::L, "l"),
+    (Cc::Ge, "ge"),
+    (Cc::Le, "le"),
+    (Cc::G, "g"),
+];
+
+fn arithmetic(l: &mut Listing) {
+    const ALU: [(Alu, &str); 8] = [
+        (Alu::Add, "add"),
+        (Alu::Or, "or"),
+        (Alu::Adc, "adc"),
+        (Alu::Sbb, "sbb"),
+        (Alu::And, "and"),
+        (Alu::Sub, "sub"),
+        (Alu::Xor, "xor"),
+        (Alu::Cmp, "cmp"),
+    ];
+    for rm in operands() {
+        for width in WIDTHS {
+            let there = operand(width, rm);
+            for (op, text) in ALU {
+                for register in [RAX, RSI, Gpr(13)] {
+                    let here = name(width, register);
+                    l.add(format!("{text} {here},{there}"), |a| {
+                        a.alu(width, op, register, rm);
+                    });
+                    if let Rm::Mem(m) = rm {
+                        l.add(format!("{text} {there},{here}"), |a| {
+                            a.alu_to(width, op, m, register);
+                        });
+                        if op != Alu::Cmp {
+                            l.add(format!("lock {text} {there},{here}"), |a| {
+                                a.lock_alu(width, op, m, register);
+                            });
+                        }
+                    }
+                }
+                for value in [1, -128, 0x1234] {
+                    l.add(format!("{text} {there},{}", hex(width, value)), |a| {
+                        a.alu_imm(width, op, rm, value);
+                    });
+                }
+            }
+            l.add(format!("test {there},{}", name(width, RSI)), |a| {
+                a.test(width, rm, RSI);
+            });
+            l.add(format!("test {there},{}", hex(width, 0x81)), |a| {
+                a.test_imm(width, rm, 0x81);
+            });
+            l.add(format!("not {there}"), |a| a.not(width, rm));
+        }
+        for width in GENERAL {
+            let there = operand(width, rm);
+            let here = name(width, R8);
+            l.add(format!("bt {there},0x1f"), |a| a.bit(width, rm, 31));
+            l.add(format!("imul {here},{there}"), |a| a.imul(width, R8, rm));
+            for (op, text) in [
+                (Wide::Mul, "mul"),
+                (Wide::Imul, "imul"),
+                (Wide::Div, "div"),
+                (Wide::Idiv, "idiv"),
+            ] {
+                l.add(format!("{text} {there}"), |a| a.wide(width, op, rm));
+            }
+            for (op, text) in [
+                (Count::Ones, "popcnt"),
+                (Count::TrailingZeros, "tzcnt"),
+                (Count::LeadingZeros, "lzcnt"),
+            ] {
+                l.add(format!("{text} {here},{there}"), |a| {
+                    a.count(width, op, R8, rm);
+                });
+            }
+            l.add(format!("rorx {here},{there},0x7"), |a| {
+                a.rorx(width, R8, rm, 7);
+            });
+            for (op, text) in [
+                (Shift::Shl, "shlx"),
+                (Shift::Shr, "shrx"),
+                (Shift::Sar, "sarx"),
+            ] {
+                let by = name(width, Gpr(9));
+                l.add(format!("{text} {here},{there},{by}"), |a| {
+                    a.shift_by(width, op, R8, rm, Gpr(9));
+                });
+            }
+            l.add(format!("andn {here},{},{there}", name(width, RSI)), |a| {
+                a.andn(width, R8, RSI, rm);
+            });
+            for (on, text) in CONDITIONS {
+                l.add(format!("cmov{text} {here},{there}"), |a| {
+                    a.cmov(width, on, R8, rm);
+                });
+            }
+        }
+        l.add(format!("mulx r8,rcx,{}", operand(Width::B64, rm)), |a| {
+            a.mulx(R8, RCX, rm);
+        });
+        for width in WIDTHS {
+            let to = if width == Width::B64 { "r8" } else { "r8d" };
+            l.add(format!("crc32 {to},{}", operand(width, rm)), |a| {
+                a.crc32c(width, R8, rm);
+            });
+        }
+    }
+    for register in registers() {
+        for width in WIDTHS {
+            let here = name(width, register);
+            for (op, text) in [
+                (Shift::Rol, "rol"),
+                (Shift::Ror, "ror"),
+                (Shift::Shl, "shl"),
+                (Shift::Shr, "shr"),
+                (Shift::Sar, "sar"),
+            ] {
+                l.add(format!("{text} {here},0x5"), |a| {
+                    a.shift(width, op, register, 5);
+                });
+                l.add(format!("{text} {here},cl"), |a| {
+                    a.shift_cl(width, op, register);
+                });
+            }
+            l.add(format!("neg {here}"), |a| a.neg(width, register));
+        }
+        for width in GENERAL {
+            let (here, high) = (name(width, register), name(width, R8));
+            l.add(format!("shrd {here},{high},0x9"), |a| {
+                a.shift_pair(width, register, R8, 9);
+            });
+        }
+        for (on, text) in CONDITIONS {
+            l.add(format!("set{text} {}", name(Width::B8, register)), |a| {
+                a.set(on, register);
+            });
+        }
+    }
+}
+
+fn atomics_and_control(l: &mut Listing) {
+    for m in memories().into_iter().step_by(3) {
+        for width in WIDTHS {
+            let there = operand(width, m.into());
+            for register in registers() {
+                let here = name(width, register);
+                l.add(format!("xchg {there},{here}"), |a| {
+                    a.xchg(width, m, register);
+                });
+                l.add(format!("lock xadd {there},{here}"), |a| {
+                    a.lock_xadd(width, m, register);
+                });
+                l.add(format!("lock cmpxchg {there},{here}"), |a| {
+                    a.lock_cmpxchg(width, m, register);
+                });
+            }
+        }
+        l.add(format!("lock cmpxchg16b XMMWORD PTR {}", address(m)), |a| {
+            a.lock_cmpxchg16b(m);
+        });
+        let quad = operand(Width::B64, m.into());
+        l.add(format!("push {quad}"), |a| a.push(m));
+        l.add(format!("jmp {quad}"), |a| a.jump_to(m));
+        l.add(format!("call {quad}"), |a| a.call_to(m));
+        let double = operand(Width::B32, m.into());
+        l.add(format!("ldmxcsr {double}"), |a| a.load_mxcsr(m));
+        l.add(format!("stmxcsr {double}"), |a| a.store_mxcsr(m));
+    }
+    for register in registers() {
+        let here = name(Width::B64, register);
+        l.add(format!("push {here}"), |a| a.push(register));
+        l.add(format!("jmp {here}"), |a| a.jump_to(register));
+        l.add(format!("call {here}"), |a| a.call_to(register));
+    }
+    l.add("cdq", |a| a.sign_to_rdx(Width::B32));
+    l.add("cqo", |a| a.sign_to_rdx(Width::B64));
+    l.add("lahf", |_| ());
+    l.asm.byte(0x9f);
+    l.add("cmc", Asm::invert_carry);
+    l.add("stc", Asm::set_carry);
+    let scratch = Mem::state(offset_of!(Cpu, scratch));
+    l.add(
+        format!("lock not {}", operand(Width::B32, scratch.into())),
+        Asm::barrier,
+    );
+    l.add("pause", Asm::pause);
+    l.add("rdtsc", Asm::rdtsc);
+    l.add("stac", |a| a.user_access(true));
+    l.add("clac", |a| a.user_access(false));
+    l.add("ret", Asm::ret);
+    for (on, text) in CONDITIONS {
+        // Over itself and one byte more.
+        let after = l.asm.position() + 2;
+        l.add(format!("j{text} {:#x}", after + 1), |a| {
+            let jump = a.skip_if(on);
+            a.pad(1);
+            a.land(jump);
+        });
+        l.expected.push((after, "nop".to_string()));
+        l.add(format!("j{text} 0x4"), |a| {
+            let jump = a.jump_if(on);
+            a.aim(jump, 4);
+        });
+    }
+    let after = l.asm.position() + 2;
+    l.add(format!("jrcxz {after:#x}"), |a| {
+        let jump = a.skip_if_rcx_zero();
+        a.land(jump);
+    });
+    l.add("jmp 0x4", |a| {
+        let jump = a.jump();
+        a.aim(jump, 4);
+    });
+    l.add("call 0x4", |a| {
+        let jump = a.call();
+        a.aim(jump, 4);
+    });
+}
+
+fn vectors(l: &mut Listing) {
+    const PADDQ: Vop = Vop {
+        prefix: 1,
+        map: 1,
+        opcode: 0xd4,
+        w: false,
+        evex: Some(true),
+    };
+    const PSHUFB: Vop = Vop {
+        prefix: 1,
+        map: 2,
+        opcode: 0x00,
+        w: false,
+        evex: Some(false),
+    };
+    const PALIGNR: Vop = Vop {
+        prefix: 1,
+        map: 3,
+        opcode: 0x0f,
+        w: false,
+        evex: Some(false),
+    };
+    const SHIFT_QUAD: Vop = Vop {
+        prefix: 1,
+        map: 1,
+        opcode: 0x73,
+        w: false,
+        evex: Some(true),
+    };
+    const MOVUPS_STORE: Vop = Vop {
+        prefix: 0,
+        map: 1,
+        opcode: 0x11,
+        w: false,
+        evex: Some(false),
+    };
+    const UCOMISD: Vop = Vop {
+        prefix: 1,
+        map: 1,
+        opcode: 0x2e,
+        w: false,
+        evex: Some(true),
+    };
+    const TO_VECTOR: Vop = Vop {
+        prefix: 1,
+        map: 1,
+        opcode: 0x6e,
+        w: false,
+        evex: Some(false),
+    };
+    const FROM_VECTOR: Vop = Vop {
+        prefix: 1,
+        map: 1,
+        opcode: 0x7e,
+        w: false,
+        evex: Some(false),
+    };
+    for to in (0..32).map(Xmm) {
+        for a in (0..32).map(Xmm) {
+            let b = Xmm(to.0 ^ a.0 ^ 21);
+            let (t, x, y) = (to.0, a.0, b.0);
+            l.add(format!("vpaddq xmm{t},xmm{x},xmm{y}"), |s| {
+                s.vector(PADDQ, to, a, b);
+            });
+            l.add(format!("vpshufb xmm{t},xmm{x},xmm{y}"), |s| {
+                s.vector(PSHUFB, to, a, b);
+            });
+            l.add(format!("vpalignr xmm{t},xmm{x},xmm{y},0x3"), |s| {
+                s.vector_imm(PALIGNR, to, a, b, 3);
+            });
+            l.add(format!("vpsrlq xmm{t},xmm{x},0x9"), |s| {
+                s.vector_shift(SHIFT_QUAD, 2, to, a, 9);
+            });
+            l.add(format!("vucomisd xmm{t},xmm{x}"), |s| {
+                s.vector_flags(UCOMISD, to, a);
+            });
+        }
+        for general in registers() {
+            let t = to.0;
+            for (width, name_, text) in [
+                (Width::B32, name(Width::B32, general), "vmovd"),
+                (Width::B64, name(Width::B64, general), "vmovq"),
+            ] {
+                l.add(format!("{text} xmm{t},{name_}"), |s| {
+                    s.vector_from(TO_VECTOR, width, to, Xmm(0), general);
+                });
+                l.add(format!("{text} {name_},xmm{t}"), |s| {
+                    s.general_from_reg(FROM_VECTOR, width, general, to);
+                });
+            }
+        }
+    }
+    for v in [2, 11, 20, 30].map(Xmm) {
+        let n = v.0;
+        // EVEX names the size of the elements, though all of them move.
+        let sized = if n < 16 { "" } else { "64" };
+        for m in memories() {
+            let there = sized_address("XMMWORD", m);
+            l.add(format!("vmovdqa{sized} xmm{n},{there}"), |s| {
+                s.vector_load(v, m);
+            });
+            l.add(format!("vmovdqu{sized} xmm{n},{there}"), |s| {
+                s.vector_load_all(v, m);
+            });
+            l.add(format!("vmovdqu{sized} {there},xmm{n}"), |s| {
+                s.vector_store_all(m, v);
+            });
+        }
+        for rm in operands() {
+            let there = operand(Width::B64, rm);
+            l.add(format!("vmovq xmm{n},{there}"), |s| s.low_from(v, rm));
+            l.add(format!("vpinsrq xmm{n},xmm{n},{there},0x1"), |s| {
+                s.insert_high(v, rm);
+            });
+        }
+        for register in registers() {
+            let here = name(Width::B64, register);
+            l.add(format!("vmovq {here},xmm{n}"), |s| s.low_half(register, v));
+            l.add(format!("vpextrq {here},xmm{n},0x1"), |s| {
+                s.high_half(register, v);
+            });
+        }
+    }
+    for m in memories() {
+        let there = sized_address("XMMWORD", m);
+        for register in [1, 9, 17, 25].map(Xmm) {
+            let r = register.0;
+            l.add(format!("vpaddq xmm{r},xmm2,{there}"), |s| {
+                s.vector(PADDQ, register, Xmm(2), m);
+            });
+            l.add(format!("vmovups {there},xmm{r}"), |s| {
+                s.vector_store(MOVUPS_STORE, m, register);
+            });
+        }
+    }
+}
+
+/// `objdump` reads back what was meant, for every register and every shape of an address.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disassembler_reads_what_was_meant() {
+    extern crate std;
+    use std::process::Command;
+
+    for (part, emit) in [
+        ("moves", moves as fn(&mut Listing)),
+        ("arithmetic", arithmetic),
+        ("control", atomics_and_control),
+        ("vectors", vectors),
+    ] {
+        let mut listing = Listing {
+            asm: Asm::new(SCRATCH),
+            expected: Vec::new(),
+        };
+        emit(&mut listing);
+        let name = format!("rootstock-asm-{}-{part}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, listing.asm.finish()).unwrap();
+        let output = Command::new("objdump")
+            .args(["-D", "-b", "binary", "-m", "i386:x86-64"])
+            .args(["-M", "intel", "--no-show-raw-insn"])
+            .arg(&file)
+            .output();
+        std::fs::remove_file(&file).unwrap();
+        let output = output.expect("objdump, of GNU binutils");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut read = text.lines().filter_map(|line| {
+            let (at, text) = line.split_once(":\t")?;
+            let at = u32::from_str_radix(at.trim(), 16).ok()?;
+            let words: Vec<&str> = text.split_whitespace().collect();
+            // Versions differ in what they call 16 bytes outside vector instructions.
+            Some((at, words.join(" ").replace(" OWORD ", " XMMWORD ")))
+        });
+        for (at, meant) in &listing.expected {
+            assert_eq!(read.next(), Some((*at, meant.clone())), "{part}");
+        }
+        assert_eq!(read.next(), None, "{part}");
+        assert!(listing.expected.len() > 100, "{part}");
+    }
+}
+
+/// What begins one ARM instruction, and says where it changed the ARM state.
+fn commit(emit: impl FnOnce(&mut Asm)) -> Option<u32> {
+    let mut asm = Asm::new(SCRATCH);
+    asm.pad(5);
+    asm.begin();
+    emit(&mut asm);
+    asm.changed().map(|at| at - 5)
+}
+
+#[test]
+fn scratch_registers_and_private_memory_are_no_change_of_the_arm_state() {
+    let nothing = commit(|a| {
+        for register in [RAX, RCX, RDX] {
+            a.mov_imm(register, 1);
+        }
+        a.push(RSI);
+        a.lea(Width::B64, RSP, Mem::at(RSP, 8));
+        a.store(Width::B64, Mem::state(offset_of!(Cpu, scratch)), RAX);
+        a.store(Width::B64, Mem::state(offset_of!(Cpu, scratch) + 56), RAX);
+        a.alu(Width::B64, Alu::Cmp, RSI, R8);
+        a.test(Width::B64, RSI, RSI);
+        a.barrier();
+        a.vector(
+            Vop {
+                prefix: 1,
+                map: 1,
+                opcode: 0xd4,
+                w: false,
+                evex: Some(true),
+            },
+            Xmm(13),
+            Xmm(1),
+            Xmm(2),
+        );
+    });
+    assert_eq!(nothing, None);
+}
+
+#[test]
+fn the_first_change_counts_and_is_behind_its_instruction() {
+    // mov rcx, rsi; mov rsi, r8; mov r8, rcx: 3 bytes each.
+    let exchange = commit(|a| {
+        a.mov(Width::B64, RCX, RSI);
+        a.mov(Width::B64, RSI, R8);
+        a.mov(Width::B64, R8, RCX);
+    });
+    assert_eq!(exchange, Some(6));
+    // An immediate belongs to its instruction.
+    assert_eq!(
+        commit(|a| a.alu_imm(Width::B32, Alu::Add, RSI, 0x1234)),
+        Some(6)
+    );
+    let slot = Mem::state(offset_of!(Cpu, x));
+    assert_eq!(commit(|a| a.store(Width::B64, slot, RAX)), Some(4));
+    let guest = Mem::at(RSI, 0);
+    assert_eq!(commit(|a| a.store(Width::B64, guest, RAX)), Some(3));
+    assert_eq!(commit(|a| a.lock_xadd(Width::B64, guest, RAX)), Some(5));
+    // Memory behind the scratch words is ARM state.
+    let past = Mem::state(offset_of!(Cpu, scratch) + 64);
+    assert!(commit(|a| a.store(Width::B64, past, RAX)).is_some());
+}
+
+#[test]
+fn what_overwrites_the_flags_is_known() {
+    let lost = |emit: fn(&mut Asm)| {
+        let mut asm = Asm::new(SCRATCH);
+        asm.begin();
+        emit(&mut asm);
+        asm.flags_lost().is_some()
+    };
+    assert!(lost(|a| a.alu(Width::B64, Alu::Add, RAX, RCX)));
+    assert!(lost(|a| a.shift(Width::B64, Shift::Shl, RAX, 1)));
+    assert!(!lost(|a| a.rorx(Width::B64, RAX, RCX, 1)));
+    assert!(!lost(|a| a.shift_by(Width::B64, Shift::Shl, RAX, RCX, RDX)));
+    assert!(!lost(|a| a.not(Width::B64, RAX)));
+    assert!(!lost(|a| {
+        a.lea(Width::B64, RAX, Mem::indexed(RCX, RDX, 0, 1));
+    }));
+    assert!(!lost(|a| a.mulx(RDX, RAX, RCX)));
+    assert!(!lost(Asm::barrier));
+    assert!(!lost(Asm::flags_to_ax));
+}
+
+#[test]
+fn an_exits_displacement_is_aligned_wherever_it_starts() {
+    for before in 0..8 {
+        let mut asm = Asm::new(SCRATCH);
+        asm.pad(before);
+        let at = asm.exit();
+        assert_eq!((at + 1) % 4, 0);
+        assert_eq!(asm.code[at as usize], unit::JMP);
+        assert_eq!(asm.position(), at + 5);
+    }
+}
+
+#[test]
+fn a_rewind_forgets_all_since_the_mark() {
+    let mut asm = Asm::new(SCRATCH);
+    asm.mov_imm(RSI, 1);
+    let mark = asm.begin();
+    asm.alu(Width::B64, Alu::Add, RSI, RAX);
+    asm.rewind(mark);
+    assert_eq!(asm.position(), mark.code as u32);
+    assert_eq!((asm.changed(), asm.flags_lost()), (None, None));
+}
+
+#[test]
+fn a_constant_is_read_from_behind_the_code() {
+    const PALIGNR: Vop = Vop {
+        prefix: 1,
+        map: 3,
+        opcode: 0x0f,
+        w: false,
+        evex: Some(false),
+    };
+    let mut asm = Asm::new(SCRATCH);
+    let first = asm.constant(1);
+    let second = asm.constant(2);
+    assert_eq!(asm.constant(1), first);
+    asm.vector_imm(PALIGNR, Xmm(0), Xmm(0), second, 7);
+    let end = asm.position() as usize;
+    let code = asm.finish();
+    let distance = u32::from_le_bytes(code[end - 5..end - 1].try_into().unwrap());
+    let at = end + distance as usize;
+    assert_eq!(at % 16, 0);
+    assert_eq!(code[at..at + 16], 2u128.to_le_bytes());
+    assert_eq!(code.len(), at + 16);
+}
