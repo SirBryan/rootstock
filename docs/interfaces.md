@@ -148,6 +148,19 @@ pub trait Machine { fn run(&mut self, words: &[u32], state: &mut State, memory: 
 runs them on a `Machine` and says for each encoding how many came out otherwise, with the first as text, and how many the machine calls undefined. The cases are made from the encoding's name and
 a number, so the file holds answers alone: a change to how they are made needs a new recording (`record`, on an ARM Mac), and a test says so. Recording holds `uses`, `defs` and `access` to the chip too.
 
+**Blocks** hold what a translator does between instructions: flags kept in EFLAGS or dropped, pairs done as one, branches, loops, the return stack. `block::Maker::block(kind, number)` makes a program of
+4 to about 45 instructions that share some registers, with loops, calls and accesses to the window. `block::trace` runs its instructions one at a time, and the recording has a hash of each trace as the chip
+made it, over the registers after every instruction. So a machine whose trace has that hash knows every state in between, and `compare_blocks` holds the block as a whole to it. A block that comes out otherwise
+is told without the instructions that the mistake does not need. `compare_disturbed` also interrupts it after each host instruction in turn, or has each access fault once: what is found then must be
+the state between two instructions. A `Machine` takes part in that as `Disturbed`:
+
+```rust
+pub enum Disturbance { Interrupt(u32), Faults }                                  // after so many host instructions; every access once
+pub trait Disturbed: Machine {
+    fn run_disturbed(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>, by: Disturbance, seen: &mut dyn FnMut(&State, &[u8; 16384])) -> Outcome;
+}
+```
+
 ## 5. Translator (`xlate`)
 
 ```rust
@@ -466,7 +479,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 | Part | Check |
 |---|---|
 | `a64` | Every encoding of a published ARM table decodes, and nothing the table lacks; registers and extensions are the table's; `against-llvm`: outside SVE, SME and AMX, each word prints as LLVM prints it |
-| `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault and then done by hand, which takes the state from before the instruction |
+| `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault and then done by hand, which takes the state from before the instruction. Blocks of many instructions too, also interrupted after every host instruction and with each access made to fault once, which must find the state between two instructions |
 | `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped, one that a drop overtook between copy and `place` among them |
 | `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; the race of rule 6, driven step by step |
 | Monitor | Bare ARM test programs in `run-vm`; the same ones run on real ARM hardware |
