@@ -67,6 +67,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "regions" 4
     "straddle-16k" 4
     "straddle-4k" 4
+    "signed" 1
 };
 
 /// The first line in which two answers differ.

@@ -11,6 +11,7 @@ mod recode;
 mod regions;
 mod registers;
 mod remap;
+mod signed;
 mod straddle;
 mod timers;
 
@@ -55,6 +56,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "interrupts" => interrupts::one(),
         "interrupts-smp" => interrupts::several(),
         "floating" => floating::run(),
+        "signed" => signed::run(),
         "paging-16k" => paging::run(Granule::K16),
         "paging-4k" => paging::run(Granule::K4),
         _ => say!("{name} is listed and not there"),

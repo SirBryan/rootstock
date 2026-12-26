@@ -89,7 +89,8 @@ pub struct Absent {
     /// FEAT_LSE2.
     pub lse2: bool,
     /// AES, PMULL and the SHA instructions. Where each would take a trap, the code that programs have for CPUs
-    /// without them is far faster. Some look for them by trying one, so they are undefined as well.
+    /// without them is far faster. Some look for them by trying one, so they are undefined as well. Those of FEAT_SHA3
+    /// are only not told of: compilers write EOR3 by themselves in code for Apple's CPUs, which doesn't ask.
     pub cryptography: bool,
 }
 
@@ -120,9 +121,14 @@ impl Absent {
             (MMFR1, 20) => self.pan,
             (MMFR2, 4) => self.uao,
             (MMFR2, 32) => self.lse2,
-            (ISAR0, 4 | 8 | 12 | 32) => self.cryptography,
+            (ISAR0, 4 | 8 | 12) => self.cryptography,
             _ => false,
         }
+    }
+
+    /// Whether the registers leave this claim out.
+    fn hides(self, claim: &Claim) -> bool {
+        self.has(claim) || self.cryptography && (claim.register, claim.at) == (ISAR0, 32)
     }
 
     pub(crate) fn offers(self, need: Need) -> bool {
@@ -235,7 +241,7 @@ impl Identity {
         (range && register.crm() != 0).then(|| {
             CLAIMS
                 .iter()
-                .filter(|claim| claim.register == register && !self.absent.has(claim))
+                .filter(|claim| claim.register == register && !self.absent.hides(claim))
                 .fold(self.basis(register), |value, claim| {
                     value | claim.value << claim.at
                 })
@@ -365,8 +371,14 @@ mod tests {
         let slow = Identity { absent, ..IDENTITY };
         assert_eq!(slow.read(ISAR0, 0), Some(0x0221_1000_1021_0000));
         assert_eq!(slow.read(ISAR1, 0), IDENTITY.read(ISAR1, 0));
-        assert!(slow.offers(Need::Crc32) && slow.offers(Need::Lse));
-        for need in [Need::Aes, Need::Pmull, Need::Sha1, Need::Sha256, Need::Sha3] {
+        assert!(slow.offers(Need::Crc32) && slow.offers(Need::Sha3));
+        for need in [
+            Need::Aes,
+            Need::Pmull,
+            Need::Sha1,
+            Need::Sha256,
+            Need::Sha512,
+        ] {
             assert!(!slow.offers(need), "{need:?}");
         }
     }

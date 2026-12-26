@@ -5,8 +5,8 @@
 mod aes;
 
 use a64::{
-    Cond, Crypto2Op, Crypto3Op, Crypto4Op, Inst, Lanes, Reg, Size, SysReg, V, V3LongOp, V3Op,
-    VImmOp, decode,
+    BarrierOp, Cond, Crypto2Op, Crypto3Op, Crypto4Op, Inst, Lanes, Reg, Size, SysReg, V, V3LongOp,
+    V3Op, VImmOp, decode,
 };
 use state::{Cpu, to_arm};
 use unit::FlagsAt;
@@ -36,9 +36,30 @@ pub fn operate(cpu: &mut Cpu, tags: bool, word: u32) -> bool {
             vn,
             ..
         } => set(cpu, rd, cpu.v[usize::from(vn.0)][0] & 0xffff),
+        // As its stub does.
+        Inst::Pacga { rd, rn, rm } => {
+            let of = |register| match register {
+                Reg::SP => cpu.sp,
+                _ => get(cpu, register),
+            };
+            let sum = checksum(checksum(0, of(rn)), of(rm));
+            set(cpu, rd, u64::from(sum) << 32);
+        }
+        // To come here and go back does more.
+        Inst::Barrier {
+            op: BarrierOp::Sb, ..
+        } => {}
         _ => return xlate::operate(cpu, if tags { xlate::TAGS } else { 0 }, word),
     }
     true
+}
+
+/// `CRC32CX`.
+pub(crate) fn checksum(before: u32, value: u64) -> u32 {
+    let sum = (0..64).fold(u64::from(before) ^ value, |sum, _| {
+        sum >> 1 ^ if sum & 1 != 0 { 0x82f6_3b78 } else { 0 }
+    });
+    sum as u32
 }
 
 fn get(cpu: &Cpu, register: Reg) -> u64 {
@@ -242,6 +263,8 @@ fn to_fixed(cpu: &mut Cpu, number: u16, signed: bool, fbits: u8) -> u16 {
 /// The sums of products of signed and unsigned bytes. None if this is not one of them.
 fn products(op: V3Op, lanes: Lanes, d: u128, n: u128, m: u128) -> Option<u128> {
     let (n_signed, m_signed, matrix) = match op {
+        V3Op::Sdot => (true, true, false),
+        V3Op::Udot => (false, false, false),
         V3Op::Usdot => (false, true, false),
         V3Op::Sudot => (true, false, false),
         V3Op::Smmla => (true, true, true),
