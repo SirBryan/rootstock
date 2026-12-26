@@ -99,7 +99,7 @@ pub(crate) fn shuffle(from: impl Fn(u8) -> u8) -> u128 {
 }
 
 /// `shuffle`'s value for a byte that becomes 0.
-const ZERO: u8 = 0x80;
+pub(crate) const ZERO: u8 = 0x80;
 
 /// Ones in the lanes that an operation covers.
 fn covered(lanes: Lanes, esz: Size) -> u128 {

@@ -51,9 +51,9 @@ float! {
 
 /// Which lanes an instruction works on.
 #[derive(Clone, Copy)]
-struct Shape {
-    lanes: Lanes,
-    esz: Size,
+pub(super) struct Shape {
+    pub(super) lanes: Lanes,
+    pub(super) esz: Size,
 }
 
 impl Shape {
@@ -127,9 +127,16 @@ impl Emitter<'_> {
                     V3Op::Fmaxp | V3Op::Fmaxnmp | V3Op::Fminp | V3Op::Fminnmp => {
                         self.pairs(op, shape, vd, vn, vm);
                     }
+                    V3Op::Bfdot | V3Op::Bfmmla | V3Op::Bfmlalb | V3Op::Bfmlalt => {
+                        return self.brain_float(inst);
+                    }
                     _ => return self.rare_float(inst),
                 }
             }
+            Inst::VElem {
+                op: V3Op::Bfdot | V3Op::Bfmlalb | V3Op::Bfmlalt,
+                ..
+            } => return self.brain_float(inst),
             Inst::VElem {
                 op: op @ (V3Op::Fmul | V3Op::Fmulx | V3Op::Fmla | V3Op::Fmls),
                 esz: esz @ (Size::S | Size::D),
@@ -406,13 +413,13 @@ impl Emitter<'_> {
     }
 
     /// Whether results are looked at: FPCR is not in its default state.
-    fn is_checked(&self) -> bool {
+    pub(super) fn is_checked(&self) -> bool {
         self.ctx.has(Ctx::FP_FLUSH) || self.ctx.has(Ctx::FP_ONE_NAN)
     }
 
     /// The checks of the module above, on a scratch register. `tiny`: a result may be the smallest
     /// normal number. Overwrites the last two scratch registers.
-    fn check_lanes(&mut self, shape: Shape, value: Xmm, tiny: bool) {
+    pub(super) fn check_lanes(&mut self, shape: Shape, value: Xmm, tiny: bool) {
         let [_, u, _] = self.vector_scratch();
         let tiny = tiny && self.flushes();
         if shape.lanes == Lanes::One {
@@ -438,7 +445,7 @@ impl Emitter<'_> {
 
     /// Traps if a lane of either is a NaN, also a quiet one, where what x86 makes of it is not ARM's.
     /// Overwrites `scratch`.
-    fn trap_nans(&mut self, shape: Shape, scratch: Xmm, a: Xmm, b: Vm) {
+    pub(super) fn trap_nans(&mut self, shape: Shape, scratch: Xmm, a: Xmm, b: Vm) {
         let high = matches!(b, Vm::Reg(b) if b.0 >= 16);
         if a.0 < 16 && !high {
             return self.compare_into(shape, LESS, scratch, a, b);

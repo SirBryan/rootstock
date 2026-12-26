@@ -1396,6 +1396,8 @@ impl Asm {
     /// `ldmxcsr` and `stmxcsr`.
     pub(crate) fn load_mxcsr(&mut self, from: Mem) {
         self.legacy(Form::default(), &[ESCAPE, 0xae], 2, from.into());
+        // It has the flags of FPSR.
+        self.change();
     }
 
     pub(crate) fn store_mxcsr(&mut self, to: Mem) {

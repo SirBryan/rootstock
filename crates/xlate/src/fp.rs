@@ -17,6 +17,7 @@ mod tests;
 
 mod halves;
 mod lanes;
+mod products;
 
 use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Reg, Round, Size, V};
 use state::Flags;

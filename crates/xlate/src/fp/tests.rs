@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 use std::{is_x86_feature_detected, println};
 
-use a64::{Cond, Fp1Op, Fp2Op, Inst, Lanes, Reg, Size, V, V2Op, decode};
+use a64::{Cond, Fp1Op, Fp2Op, Inst, Lanes, Reg, Size, V, V2Op, V3Op, decode};
 use a64_tests::random::Random;
 use a64_tests::values::{Pair, float, integer, partner, product};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
@@ -271,10 +271,12 @@ struct Program {
     packed: bool,
     /// Or integers.
     integers: bool,
+    /// Or two numbers of 16 bits with the exponent of 32-bit ones in each lane.
+    brain: bool,
 }
 
 fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
-    let (mut packed, mut integers) = (false, false);
+    let (mut packed, mut integers, mut brain) = (false, false, false);
     let vectors = [(); 4].map(|()| random.below(32) as u8);
     let generals = [random.below(31) as u8, random.below(31) as u8, 31];
     let mut size = Size::D;
@@ -301,6 +303,16 @@ fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
                 if let Inst::VNarrow { .. } = inst {
                     size = if size == Size::H { Size::S } else { Size::D };
                 }
+                brain = matches!(
+                    inst,
+                    Inst::V3 {
+                        op: V3Op::Bfdot | V3Op::Bfmmla | V3Op::Bfmlalb | V3Op::Bfmlalt,
+                        ..
+                    } | Inst::VElem {
+                        op: V3Op::Bfdot | V3Op::Bfmlalb | V3Op::Bfmlalt,
+                        ..
+                    }
+                );
                 integers = matches!(
                     inst,
                     Inst::VFixed { to_int: false, .. }
@@ -327,7 +339,19 @@ fn program(random: &mut Random, forms: &[&Vec<u32>]) -> Program {
         size,
         packed,
         integers,
+        brain,
     }
+}
+
+/// Two numbers of 16 bits whose products are far enough apart that their sum mostly loses something.
+fn brains(random: &mut Random) -> u64 {
+    let mut one = || {
+        let sign = random.below(2) << 15;
+        let exponent =
+            [127 - 9 + random.below(18), 127, 0][random.below(8).saturating_sub(5) as usize];
+        sign | exponent << 7 | (random.below(1 << 7) * exponent.min(1))
+    };
+    one() << 16 | one()
 }
 
 /// A normal number of a common magnitude.
@@ -346,6 +370,9 @@ fn values(random: &mut Random, program: &Program, ordinary: bool) -> [u64; 4] {
     let size = program.size;
     if program.integers && random.below(4) != 0 {
         return [(); 4].map(|()| integer(random, size.bits()));
+    }
+    if program.brain && (ordinary || random.below(2) == 0) {
+        return [(); 4].map(|()| brains(random));
     }
     if ordinary {
         return [(); 4].map(|()| plain(random, size));
@@ -445,6 +472,22 @@ fn programs_on_vectors_give_what_arm_arithmetic_gives() {
     assert!(vector.len() > 200, "{:?}", vector.keys());
     let all: Vec<&Vec<u32>> = scalar.values().chain(vector.values()).collect();
     run(&mut tester(Features::default()).unwrap(), &all, 60_000);
+}
+
+#[test]
+fn sums_of_products_of_short_numbers_are_rounded_as_on_arm() {
+    let forms = vector_forms();
+    let brain = |name: &&String| ["bfdot", "bfm"].iter().any(|start| name.starts_with(start));
+    let all: Vec<&Vec<u32>> = forms
+        .keys()
+        .filter(brain)
+        .map(|name| &forms[name])
+        .collect();
+    assert_eq!(all.len(), 5);
+    run(&mut tester(Features::default()).unwrap(), &all, 10_000);
+    if is_x86_feature_detected!("avx512vl") {
+        run(&mut tester(Features::AVX512).unwrap(), &all, 10_000);
+    }
 }
 
 /// As the program that starts the translator finds them.

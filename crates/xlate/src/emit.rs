@@ -1107,6 +1107,10 @@ impl<'a> Emitter<'a> {
             "{} would be started again on this way, behind a change: say what is done",
             self.steps[self.at].inst
         );
+        self.lead_out(from, to, changed);
+    }
+
+    fn lead_out(&mut self, from: Near, to: Away, changed: bool) {
         self.cold.push(Cold {
             from,
             to,
@@ -1123,6 +1127,12 @@ impl<'a> Emitter<'a> {
     pub(crate) fn rare_if(&mut self, cc: Cc) {
         let jump = self.asm.jump_if(cc);
         self.leave(jump, Away::Through(Stub::Op(0), 0), false);
+    }
+
+    /// The same behind changes that have all been put back, so that the instruction can be started again.
+    pub(crate) fn rare_if_put_back(&mut self, cc: Cc) {
+        let jump = self.asm.jump_if(cc);
+        self.lead_out(jump, Away::Through(Stub::Op(0), 0), false);
     }
 
     /// The same for an instruction that accesses memory: all of it is done by hand.
