@@ -1,0 +1,553 @@
+//! The page tables that guest code runs on: each vCPU has its own.
+//!
+//! The CPU sees both of the guest's levels as EL0, so each address space has a set of tables for either,
+//! with what that level may touch. Only the high half of EL1 is one for all spaces, as a kernel's is.
+//! Everything here comes from the guest's own tables, at an access that faulted, and can be thrown away at
+//! any time.
+//!
+//! A page has one of two forms: the memory itself, which can't be run, or a copy of its code
+//! ([`copies`](crate::copies)), which can be run and not read.
+//!
+//! A vCPU looks into the guest's tables, and maps or accesses what it found, with its own tables locked
+//! ([`of`]). So a `TLBI` or an `IC` that takes the mappings out of every vCPU's tables ([`all`]) leaves nothing
+//! behind that was found before it. Only the owner frees tables: the others' CPUs may be walking them.
+use alloc::alloc::{alloc_zeroed, dealloc};
+use alloc::vec::Vec;
+use core::alloc::Layout;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use mmu::{Leaf, Op, Regime};
+
+use crate::lock::Lock;
+use crate::memory::{PAGE, Rights};
+use crate::start::{self, CPUS, HERE, SLOT};
+use crate::{log, regions, way};
+
+/// An address space, for one of the guest's levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub(crate) el0: bool,
+    /// EL1 without what EL0 may touch.
+    pan: bool,
+    asid: u16,
+    /// The guest's first table of the low half; `u64::MAX` with its MMU off.
+    table: u64,
+}
+
+impl Key {
+    pub(crate) fn new(regime: &Regime, rights: Rights) -> Key {
+        Key {
+            el0: rights.user,
+            pan: rights.pan && !rights.user,
+            asid: regime.asid,
+            table: if regime.on {
+                regime.low.map_or(0, |half| half.table)
+            } else {
+                u64::MAX
+            },
+        }
+    }
+}
+
+const VALID: u64 = 1;
+/// Of a table's descriptor, and of a page's.
+const TABLE: u64 = 1 << 1;
+/// EL0 may load.
+const USER: u64 = 1 << 6;
+const READ_ONLY: u64 = 1 << 7;
+/// Normal memory, shared by all CPUs, accessed, of one address space, never run by EL1.
+const MEMORY: u64 = 3 << 8 | 1 << 10 | 1 << 11 | 1 << 53;
+const NEVER_RUNS: u64 = 1 << 54;
+const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
+
+const BLOCK_BITS: u32 = 21;
+/// The guest's largest page. What is dropped is never less.
+const LEAST: u64 = 1 << 16;
+const FRAME: Layout = match Layout::from_size_align(PAGE as usize, PAGE as usize) {
+    Ok(layout) => layout,
+    Err(_) => unreachable!(),
+};
+const SETS: usize = 32;
+/// The guest's mappings larger than [`LEAST`] that something here is a part of. With more, all goes.
+const LARGE: usize = 1024;
+
+/// A table: 512 entries, at an address of the monitor's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Frame(u64);
+
+impl Frame {
+    fn new() -> Frame {
+        // SAFETY: the layout has a size.
+        let at = unsafe { alloc_zeroed(FRAME) };
+        if at.is_null() {
+            log::crash(format_args!("no memory for page tables"));
+        }
+        Frame(at.addr() as u64)
+    }
+
+    fn physical(self) -> u64 {
+        self.0 - HERE
+    }
+
+    fn entry(self, index: u64) -> &'static AtomicU64 {
+        let at = (self.0 + index % 512 * 8) as *mut u64;
+        // SAFETY: inside the frame. The CPU's walks read it at any time, and so it is only accessed as an
+        // atomic. Nobody keeps an entry beyond the call that asked for it.
+        unsafe { AtomicU64::from_ptr(at) }
+    }
+
+    /// Of a table's descriptor.
+    fn under(entry: u64) -> Frame {
+        Frame((entry & ADDRESS) + HERE)
+    }
+
+    /// Gives back the frame, and with `level` those below it. The monitor's own slot is not among them.
+    fn free(self, level: u32) {
+        if level > 1 {
+            for index in 0..512 {
+                let entry = self.entry(index).load(Relaxed);
+                let own = level == 4 && index as usize == SLOT && entry == start::slot();
+                if entry & (VALID | TABLE) == VALID | TABLE && !own {
+                    Frame::under(entry).free(level - 1);
+                }
+            }
+        }
+        // SAFETY: it came from `new`, and no table leads to it any more.
+        unsafe { dealloc(self.0 as *mut u8, FRAME) };
+    }
+}
+
+fn shift(level: u32) -> u32 {
+    12 + 9 * (level - 1)
+}
+
+fn is_high(va: u64) -> bool {
+    va >> 63 != 0
+}
+
+struct Set {
+    key: Key,
+    low: Frame,
+    high: Frame,
+    /// When it was last put to use.
+    used: u64,
+}
+
+static EVERY: [Lock<Option<Tables>>; CPUS] = [const { Lock::new(None) }; CPUS];
+
+/// vCPU `number` has tables from now on.
+pub(crate) fn begin(number: usize) {
+    *EVERY[number].lock() = Some(Tables::new(number));
+}
+
+/// Works on the tables of vCPU `number`, which is this one, with all others kept off.
+pub(crate) fn of<T>(number: usize, work: impl FnOnce(&mut Tables) -> T) -> T {
+    match &mut *EVERY[number].lock() {
+        Some(tables) => work(tables),
+        None => log::crash(format_args!("vCPU {number} has no tables")),
+    }
+}
+
+/// Works on the tables of every vCPU, one after the other.
+pub(crate) fn all(mut work: impl FnMut(&mut Tables)) {
+    for one in &EVERY {
+        if let Some(tables) = &mut *one.lock() {
+            work(tables);
+        }
+    }
+}
+
+pub(crate) struct Tables {
+    /// The place in it is a part of the space's number for the TLB.
+    sets: [Option<Set>; SETS],
+    now: usize,
+    /// Whether the CPU uses the set at `now`.
+    entered: bool,
+    clock: u64,
+    /// The high half of EL1.
+    kernel: Frame,
+    /// The space that `kernel` is of, if it has mappings that are not global.
+    private: Option<u16>,
+    large: Vec<(u64, u32)>,
+    number: usize,
+}
+
+fn high_half() -> Frame {
+    let root = Frame::new();
+    root.entry(SLOT as u64).store(start::slot(), Relaxed);
+    root
+}
+
+/// What is mapped at an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mapped {
+    Nothing,
+    /// The memory itself.
+    Memory,
+    /// A copy of its code.
+    Copy,
+}
+
+impl Tables {
+    pub(crate) fn new(number: usize) -> Tables {
+        Tables {
+            sets: [const { None }; SETS],
+            now: 0,
+            entered: false,
+            clock: 0,
+            kernel: high_half(),
+            private: None,
+            large: Vec::new(),
+            number,
+        }
+    }
+
+    /// The number that the TLB knows set `place` by: another one on each vCPU, as two may share a CPU.
+    fn asid(&self, place: usize) -> u16 {
+        (1 + self.number * SETS + place) as u16
+    }
+
+    /// Has the CPU use the tables of `key`.
+    pub(crate) fn enter(&mut self, key: Key) {
+        if self.entered
+            && self.sets[self.now]
+                .as_ref()
+                .is_some_and(|set| set.key == key)
+        {
+            return;
+        }
+        self.clock += 1;
+        if self.private.is_some_and(|asid| asid != key.asid) {
+            self.drop_kernel();
+        }
+        let known = |set: &Option<Set>| set.as_ref().is_some_and(|set| set.key == key);
+        let place = self.sets.iter().position(known).unwrap_or_else(|| {
+            let used = |set: &Option<Set>| set.as_ref().map_or(0, |set| set.used);
+            let place = (0..SETS).min_by_key(|&n| used(&self.sets[n])).unwrap_or(0);
+            // The CPU must not use what goes now.
+            self.leave();
+            self.discard(place);
+            self.sets[place] = Some(Set {
+                key,
+                low: Frame::new(),
+                high: if key.el0 { high_half() } else { self.kernel },
+                used: 0,
+            });
+            place
+        });
+        let asid = self.asid(place);
+        if let Some(set) = &mut self.sets[place] {
+            set.used = self.clock;
+            let (low, high) = (set.low.physical(), set.high.physical());
+            self.now = place;
+            // SAFETY: it has only what this level of the guest may touch.
+            unsafe { way::write!("ttbr0_el1", low | u64::from(asid) << 48) };
+            // SAFETY: the same, and the monitor's slot.
+            unsafe { way::write!("ttbr1_el1", high) };
+            way::synchronize();
+            self.entered = true;
+        }
+    }
+
+    /// Has the CPU use no low half and only the monitor's own of the high one.
+    fn leave(&mut self) {
+        self.entered = false;
+        // SAFETY: the monitor needs nothing of the low half.
+        unsafe { way::write!("ttbr0_el1", start::nothing()) };
+        // SAFETY: the monitor runs in its slot, which `kernel` has.
+        unsafe { way::write!("ttbr1_el1", self.kernel.physical()) };
+        way::synchronize();
+    }
+
+    fn discard(&mut self, place: usize) {
+        if let Some(set) = self.sets[place].take() {
+            way::forget_space(self.asid(place));
+            set.low.free(4);
+            if set.key.el0 {
+                set.high.free(4);
+            }
+        }
+    }
+
+    fn drop_kernel(&mut self) {
+        self.private = None;
+        for index in 256..512 {
+            let entry = self.kernel.entry(index);
+            let before = entry.swap(0, Relaxed);
+            if before & VALID != 0 {
+                way::forget_all();
+                Frame::under(before).free(3);
+            }
+        }
+    }
+
+    /// Every mapping goes. The tables stay.
+    pub(crate) fn clear(&mut self) {
+        clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
+        for set in self.sets.iter().flatten() {
+            clear(set.low, 4, 0, u64::MAX, &mut |_| {});
+            if set.key.el0 {
+                clear(set.high, 4, 0, u64::MAX, &mut |_| {});
+            }
+        }
+        self.large.clear();
+        way::forget_everywhere();
+    }
+
+    /// Everything goes, tables and all. [`Tables::enter`] has to follow. Only for the vCPU whose they are.
+    pub(crate) fn drop_all(&mut self) {
+        self.leave();
+        for place in 0..SETS {
+            self.discard(place);
+        }
+        self.drop_kernel();
+        self.large.clear();
+    }
+
+    /// The root for an address in the tables in use.
+    fn root(&self, va: u64) -> Frame {
+        let set = self.sets[self.now].as_ref();
+        let Some(set) = set else {
+            log::crash(format_args!("no address space is in use"))
+        };
+        if is_high(va) { set.high } else { set.low }
+    }
+
+    /// The entry for `va` of the table of `level`, 1 being the last, if there is one down to it, and whether
+    /// that is a block above.
+    fn find(&self, va: u64) -> (u64, u32) {
+        let mut table = self.root(va);
+        let mut level = 4;
+        loop {
+            let entry = table.entry(va >> shift(level)).load(Relaxed);
+            if level == 1 || entry & (VALID | TABLE) != VALID | TABLE {
+                return (entry, level);
+            }
+            table = Frame::under(entry);
+            level -= 1;
+        }
+    }
+
+    pub(crate) fn mapped(&self, va: u64) -> Mapped {
+        let (entry, _) = self.find(va);
+        match (entry & VALID != 0, entry & NEVER_RUNS != 0) {
+            (false, _) => Mapped::Nothing,
+            (true, true) => Mapped::Memory,
+            (true, false) => Mapped::Copy,
+        }
+    }
+
+    /// The table of `level` for `va`, made with those above it. A block in the way becomes pages.
+    fn table(&mut self, va: u64, level: u32) -> Frame {
+        let mut table = self.root(va);
+        for at in (level + 1..=4).rev() {
+            let place = table.entry(va >> shift(at));
+            let entry = place.load(Relaxed);
+            if entry & (VALID | TABLE) == VALID | TABLE {
+                table = Frame::under(entry);
+                continue;
+            }
+            let new = Frame::new();
+            if entry & VALID != 0 {
+                for n in 0..512 {
+                    let page = (entry + n * PAGE) | TABLE;
+                    new.entry(n).store(page, Relaxed);
+                }
+                place.store(0, Relaxed);
+                way::forget(va);
+            }
+            place.store(new.physical() | VALID | TABLE, Relaxed);
+            table = new;
+        }
+        table
+    }
+
+    /// Notes a mapping of the guest's that is about to have a part here.
+    fn note(&mut self, leaf: &Leaf) {
+        if is_high(leaf.va)
+            && !leaf.allows.global
+            && let Some(set) = &self.sets[self.now]
+            && !set.key.el0
+        {
+            self.private = Some(set.key.asid);
+        }
+        let mapping = (leaf.va, leaf.bits);
+        if 1 << leaf.bits > LEAST && !self.large.contains(&mapping) {
+            if self.large.len() == LARGE {
+                let key = self.sets[self.now].as_ref().map(|set| set.key);
+                self.drop_all();
+                if let Some(key) = key {
+                    self.enter(key);
+                }
+            }
+            self.large.push(mapping);
+        }
+    }
+
+    /// Maps the memory at `va`, whose mapping is `leaf`, with the rights that `leaf` gives the present level:
+    /// 2 MiB of it where that much is one piece, or the guest's page. Copies in it stay.
+    pub(crate) fn map(&mut self, va: u64, leaf: &Leaf, user: bool) {
+        self.note(leaf);
+        let mut flags = VALID | MEMORY | NEVER_RUNS | USER;
+        if !leaf.allows.write || user && !leaf.allows.user {
+            flags |= READ_ONLY;
+        }
+        let writes = flags & READ_ONLY == 0;
+        let block = va & !((1 << BLOCK_BITS) - 1);
+        if leaf.bits >= BLOCK_BITS
+            && !(writes && regions::any_watched(leaf.at(block), 1 << BLOCK_BITS))
+            && crate::memory::ram(leaf.at(block) + (1 << BLOCK_BITS) - 1).is_some()
+        {
+            let place = self.table(va, 2).entry(va >> BLOCK_BITS);
+            if place.load(Relaxed) & VALID == 0 {
+                place.store(leaf.at(block) | flags, Relaxed);
+                way::store_is_seen();
+                return;
+            }
+        }
+        let bits = leaf.bits.min(14);
+        let first = va & !((1 << bits) - 1);
+        let table = self.table(va, 1);
+        for page in (first..).step_by(PAGE as usize).take(1 << (bits - 12)) {
+            let place = table.entry(page >> 12);
+            let before = place.load(Relaxed);
+            if before & VALID != 0 && before & NEVER_RUNS == 0 {
+                continue;
+            }
+            let mut new = leaf.at(page) | flags | TABLE;
+            if writes && regions::is_watched(leaf.at(page)) {
+                new |= READ_ONLY;
+            }
+            if before != 0 && before != new {
+                place.store(0, Relaxed);
+                way::forget(page);
+            }
+            place.store(new, Relaxed);
+        }
+        way::store_is_seen();
+    }
+
+    /// Maps the copy at physical address `copy` at the page of `va`, whose mapping is `leaf`.
+    pub(crate) fn map_copy(&mut self, va: u64, leaf: &Leaf, copy: u64) {
+        self.note(leaf);
+        let place = self.table(va, 1).entry(va >> 12);
+        if place.swap(0, Relaxed) & VALID != 0 {
+            way::forget(va);
+        }
+        // Without `USER`, EL0 may not load, and yet run it.
+        place.store(copy | VALID | TABLE | MEMORY | READ_ONLY, Relaxed);
+        way::store_is_seen();
+    }
+
+    /// Maps a page of the monitor's own at `va`, where the system has nothing: to be run, or to be loaded and stored.
+    pub(crate) fn map_own(&mut self, va: u64, page: u64, run: bool) {
+        let rights = if run { READ_ONLY } else { USER | NEVER_RUNS };
+        let new = page | VALID | TABLE | MEMORY | rights;
+        let place = self.table(va, 1).entry(va >> 12);
+        let before = place.load(Relaxed);
+        if before == new {
+            return;
+        }
+        if before & VALID != 0 {
+            place.store(0, Relaxed);
+            way::forget(va);
+        }
+        place.store(new, Relaxed);
+        way::store_is_seen();
+    }
+
+    /// Drops what a `TLBI` names, before the next guest instruction.
+    pub(crate) fn invalidate(&mut self, op: Op) {
+        match op {
+            Op::All => self.clear(),
+            Op::Space(asid) => {
+                if self.private == Some(asid) {
+                    clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
+                    way::forget_everywhere();
+                }
+                for place in 0..SETS {
+                    if let Some(set) = &self.sets[place]
+                        && set.key.asid == asid
+                    {
+                        clear(set.low, 4, 0, u64::MAX, &mut |_| {});
+                        way::forget_space(self.asid(place));
+                    }
+                }
+            }
+            Op::Range { asid, va, len } => {
+                let mut range = (va & !(LEAST - 1), va.saturating_add(len - 1) | (LEAST - 1));
+                self.large.retain(|&(at, bits)| {
+                    let last = at + ((1 << bits) - 1);
+                    let inside = at <= va.saturating_add(len - 1) && last >= va;
+                    if inside {
+                        range = (range.0.min(at), range.1.max(last));
+                    }
+                    !inside
+                });
+                self.drop_range(asid, range.0, range.1);
+            }
+        }
+    }
+
+    fn drop_range(&mut self, asid: Option<u16>, first: u64, last: u64) {
+        let mut count = 0;
+        let mut forget = |va| {
+            count += 1;
+            if count <= 64 {
+                way::forget(va);
+            }
+        };
+        if is_high(first) {
+            clear(self.kernel, 4, first, last, &mut forget);
+        }
+        for set in self.sets.iter().flatten() {
+            if is_high(first) {
+                if set.key.el0 {
+                    clear(set.high, 4, first, last, &mut forget);
+                }
+            } else if asid.is_none_or(|asid| asid == set.key.asid) {
+                clear(set.low, 4, first, last, &mut forget);
+            }
+        }
+        if count > 64 {
+            way::forget_everywhere();
+        }
+    }
+
+    /// Drops the page at `va` wherever it is mapped: its copy is gone.
+    pub(crate) fn drop_page(&mut self, va: u64) {
+        self.drop_range(None, va, va + (PAGE - 1));
+    }
+}
+
+/// Takes out the mappings of `first..=last`, and tells the address of each. The tables stay.
+fn clear(table: Frame, level: u32, first: u64, last: u64, gone: &mut impl FnMut(u64)) {
+    let size = 1 << shift(level);
+    let mut at = first & !(size - 1);
+    // Beyond the table's own part of the addresses is another table's.
+    for _ in 0..512 {
+        let entry = table.entry(at >> shift(level));
+        let value = entry.load(Relaxed);
+        if value & VALID != 0 {
+            if level > 1 && value & TABLE != 0 {
+                if !(level == 4 && value == start::slot()) {
+                    let end = at + (size - 1);
+                    clear(
+                        Frame::under(value),
+                        level - 1,
+                        at.max(first),
+                        end.min(last),
+                        gone,
+                    );
+                }
+            } else {
+                entry.store(0, Relaxed);
+                gone(at);
+            }
+        }
+        match at.checked_add(size) {
+            Some(next) if next <= last => at = next,
+            _ => return,
+        }
+    }
+}

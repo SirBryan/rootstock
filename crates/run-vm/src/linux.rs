@@ -24,15 +24,18 @@ pub struct Linux {
 
 /// Where everything goes: what to load, the first instruction, and x0 there.
 #[derive(Debug)]
-pub(crate) struct Placed {
-    pub(crate) load: Vec<(u64, Vec<u8>)>,
-    pub(crate) entry: u64,
-    pub(crate) x0: u64,
+pub struct Placed {
+    pub load: Vec<(u64, Vec<u8>)>,
+    pub entry: u64,
+    pub x0: u64,
 }
 
 impl Linux {
     /// The device tree goes first, then the kernel, then the first programs.
-    pub(crate) fn place(self, cpus: u32, ram: Span) -> Result<Placed, Error> {
+    ///
+    /// # Errors
+    /// The file is no kernel, or it does not fit.
+    pub fn place(self, cpus: u32, ram: Span) -> Result<Placed, Error> {
         let number = |at: usize| {
             self.kernel
                 .get(at..at + 8)

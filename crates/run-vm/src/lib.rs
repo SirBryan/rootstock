@@ -26,7 +26,7 @@ mod serial;
 mod tree;
 
 pub use image::flat;
-pub use linux::Linux;
+pub use linux::{Linux, Placed};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machine::{Control, End, Machine, Outcome};
 

@@ -1,5 +1,6 @@
 //! The repository's tooling, run as `cargo xtask <command>`.
 
+mod arm64;
 mod check;
 mod manifests;
 mod programs;
@@ -14,6 +15,7 @@ const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
+  arm64    build the tests that need an arm64 Linux machine; [HOST [NAME...]] runs them there, by ssh
   check    format, lints, docs and every test, side by side: what a commit must pass
   programs real programs through run-user: `make DIR` on an ARM host, then `run DIR` or `speed DIR`
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
@@ -33,6 +35,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     match args.as_slice() {
+        ["arm64", args @ ..] => arm64::run(root, args),
         ["check"] => check::run(root),
         ["programs", args @ ..] => programs::run(root, args),
         ["referee", args @ ..] => referee::run(root, args),

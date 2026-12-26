@@ -133,6 +133,19 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-bare",
         env: &[],
     },
+    Step {
+        name: "monitor-arm64",
+        args: &[
+            "clippy",
+            "--locked",
+            "--target=aarch64-unknown-none-softfloat",
+            "--package=monitor-arm64",
+        ],
+        packages: Packages::Named,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-bare",
+        env: &[],
+    },
     // `cargo xtask speed --cost` alone builds it.
     Step {
         name: "count",

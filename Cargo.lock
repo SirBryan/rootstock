@@ -145,6 +145,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "monitor-arm64"
+version = "0.1.0"
+dependencies = [
+ "a64",
+ "abi",
+ "bare",
+ "el1",
+ "gic",
+ "inplace",
+ "mmu",
+ "run-vm",
+ "runtime",
+ "state",
+ "unit",
+ "xlate",
+]
+
+[[package]]
 name = "run-hv"
 version = "0.1.0"
 dependencies = [

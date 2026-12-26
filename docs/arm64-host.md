@@ -85,8 +85,12 @@ other `MRS`.
 So a stub has all its memory accesses that can fault before `commit`, and changes no guest register, flag or FPSR before it. An interrupt is taken with the PC in a stub only through `leave`. No address
 of a stub is ever seen by the guest: `ELR`, `X30` and `ADR` hold guest addresses, as the calls and branches themselves are never moved into a stub.
 
-**Where stubs live.** Within 128 MiB of their page, at addresses the guest has mapped nothing at. If the guest maps something there later, the stubs move. Where no room is found the word is Trap: slower,
-and as right.
+**Where stubs live.** Within 128 MiB of their page, in regions of 2 MiB at which the guest has mapped nothing. The first two pages of a region are each vCPU's own: its save area, one for each level, and room to
+finish a stub in. Address spaces that have the same place free share a region, and with it the copies that branch there. Where no room is found the word is Trap: slower, and as right.
+
+**When the guest maps something there later**, no `TLBI` tells, as nothing was mapped before. So the entries of its page tables that say so are watched: their pages are mapped read-only, and before a write to one
+of these entries is done the region is given up for that address space. Its mappings go, and every vCPU has to leave guest code once, so that none is in a stub any more. The code there gets another region when
+it next runs. The place is chosen where not even a table is, so this happens when a process ends and seldom before.
 
 **The check behind an authentication.** Without FEAT_FPAC a failed `AUT` gives a wrong pointer, and compilers find out by `MOV b, a`, `XPAC b`, `CMP a, b`. No `AUT` fails here, so in just this sequence, on
 these registers and with no branch of its page into the middle, `XPAC` is a `NOP`. So a pointer whose upper bits are junk passes the compiler's check, and faults only where it is used: that is the protection that was
@@ -94,7 +98,7 @@ given up. Any other `XPAC` is done exactly, tags included.
 
 ## 3. Pages
 
-**Two views.** The guest's addresses have 47 bits in each half and the CPU's 48, so everything the guest has mapped can be reached a second time, with bit 47 inverted.
+**Two views**, of which the monitor has only the first so far, and does each load from a copied page by hand. The guest's addresses have 47 bits in each half and the CPU's 48, so everything the guest has mapped can be reached a second time, with bit 47 inverted.
 
 | View | A page that the guest runs | Any other page |
 |---|---|---|
@@ -106,13 +110,15 @@ given up. Any other `XPAC` is done exactly, tags included.
   between functions are reached this way. What it reads is always the guest's own bytes.
 - **This is the price of being exact**: nothing for code that reads no code pages; 12 cycles for each load by an instruction that has done so. The cheaper way, copies that can be read, would save those 12
   and give wrong bytes wherever a constant looks like an instruction that is replaced.
-- **Changed code is seen by `ic`**, as in rule 8: `IC IVAU` traps, and the copies of that frame go, once every vCPU has let go of them.
+- **Changed code is seen by `ic`**, as in rule 8: `IC IVAU` traps, and the copies of that frame go, once they are out of every vCPU's tables.
+- **Copies are all vCPUs'**, and the page tables each vCPU's own. A vCPU looks into the guest's tables, and maps or does what it found, with its own tables locked; a `TLBI` for others goes through all of theirs. So
+  nothing that was found before a `TLBI` is used behind it.
 - **A known difference from an ARM CPU.** A guest that uses an address with bit 47 inverted should get a translation fault. Where the other view of a page is mapped it reaches that page, with the rights it
   has there anyway. The other view of a page is made only when a stub asks for it, and only instructions that have hit a copy get such a stub, so nearly all such addresses fault as they should.
 - A copy belongs to a frame, an address and a level, as its branches to stubs are relative.
 
 **Levels.** The guest's EL0 and EL1 have a set of tables each per address space, since the CPU sees both as EL0: a program's has only what programs may touch. A switch writes TTBR0 and TTBR1. `LDTR` and
-`STTR` of the guest's kernel check the half of the address in a stub.
+`STTR` of the guest's kernel trap so far; a stub that checks the half of the address is to do them.
 
 **16 KiB pages** are four entries of 4 KiB, as on x86, by the same `mmu`. It needs the entries' form as a parameter.
 
@@ -122,13 +128,20 @@ given up. Any other `XPAC` is done exactly, tags included.
 
 | Not offered | Why |
 |---|---|
-| PAN, UAO | Each switch would be a change of tables, about 200 cycles, twice for each copy between kernel and program |
-| LSE2 | ARMv8.0 does not promise that `LDP` or a `Q` load is done at once. macOS counts on it, so macOS on such a host needs an answer first |
+| PAN, UAO | Each switch would be a change of tables, about 200 cycles, twice for each copy between kernel and program. Whoever starts the monitor can ask for them, as the tests do |
+| LSE2 | ARMv8.0 does not promise that `LDP` or a `Q` load is done at once, and a Cortex-A72 doesn't: of 100000 pairs loaded while another vCPU stored them, about 1300 were torn. macOS counts on it, so macOS on such a host needs an answer first |
 
 Everything else that Apple's CPUs have and `el1` offers is there, by one of the four fates.
 
 **What the CPU does without a trap, and otherwise than the guest's**, is what a list of undefined words would miss, so it is named here and in `inplace`: `XPACLRI` (a `NOP` here), all of TPIDR_EL0 and
 TPIDRRO_EL0, FPCR's bits for half precision, the identity, cache and counter registers EL0 can read, `IC IVAU` and `DC CVAU` where the host lets EL0 use them, and `LDTR` and `STTR` at the guest's EL1.
+
+**The counter** is the host's, which programs then read without a trap. Whoever starts the monitor can ask for a slower one, for a system that expects Apple's 24 MHz; then each read traps.
+
+**With the guest's MMU off** all memory is a device's, which the monitor's tables don't say. The CPU checks alignment then, and `DC ZVA` traps, so that both fault as they should.
+
+**Known differences.** A branch to an address with a tag, where TBID says that code has none, goes on without the tag instead of faulting; an `ERET` there faults as it should. The stack pointer's alignment is not
+checked for an instruction that traps. A guest that reads or runs an address of a region of stubs (section 2) may not get its translation fault.
 
 **What traps is done in Rust.** `inplace::operate` has the instructions on registers and falls back on the one that `xlate` has for x86. `xlate::access` has the loads and stores, also for one that faults here
 and not on Apple's CPUs: ordered, exclusive and atomic accesses at an address that is no multiple of their size. An exclusive load done that way leaves its reservation in `Cpu::excl_addr`, which the CPU
@@ -148,9 +161,18 @@ The same crate serves a Linux process, which is where instructions and programs 
 ## 6. In a virtual machine
 
 The monitor (crate `monitor-arm64`) is a flat file that QEMU starts with KVM on its plain `virt` machine, in place of a kernel. It runs at EL1 with 4 KiB pages. The guest's machine is in it: `el1` for registers,
-exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk and the shadow tables. The serial port is QEMU's. The host's own interrupt controller only has to deliver the monitor's interrupts.
+exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial port is QEMU's. The host's own interrupt controller, a GICv2, only has to deliver the monitor's interrupts.
+
+- **Memory.** The system has the machine's memory from its start, at the same physical addresses, and the monitor the rest above it. The monitor is in one slot of 512 GiB of the high half, where a guest whose
+  addresses have 47 bits has nothing; that slot is in every table, for EL1 alone.
+- **The tables that guest code runs on** are made at the accesses that fault, from the guest's own as `mmu` reads them, and can be thrown away at any time. They are simpler than x86's `Shadow`, which this may use
+  later.
+- **What is still to do for speed**: the kernel's own registers (DAIF, SP_EL0, TPIDR_EL1, `ERET` and more) trap at about 1 µs each. A system starts, and its programs run at the speed of section 5, but what the
+  kernel does is slow.
 
 ## 7. How it is checked
+
+`cargo xtask arm64 HOST` builds everything on any machine and runs it on an arm64 Linux one, by `ssh`. The monitor's own tests need QEMU and `/dev/kvm` there.
 
 | What | How |
 |---|---|
@@ -158,11 +180,12 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk and the shado
 | Instructions | `a64-tests`: the recorded answers of an Apple chip, on the ARMv8.0 CPU itself |
 | Stubs | The same recorded instructions, interrupted at each word of their stubs: each must still end as the chip did |
 | Programs | Built for `apple-m1` with signed returns and pointers; without us they end with SIGILL |
-| The guest | Bare programs, then a Linux of 16 KiB pages that needs LSE and pointer authentication |
+| The guest | Bare programs against what an Apple chip answered, on one vCPU and four, then Linux with pages of 16 KiB and of 4, which finds LSE and pointer authentication and uses them, with its own tests |
 | Speed | The same program built for ARMv8.0 natively, against the arm64e build through us |
 
 ## 8. Open
 
 - The time to copy and vet a page, and the memory the copies take.
 - Whether `LDP` and `Q` loads are ever torn on the CPUs we meet. A litmus test tells, but no manual promises it.
+- Loops that are a few words long around one replaced word pay for its registers each time. With the whole loop in the stub they would be borrowed once.
 - macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.

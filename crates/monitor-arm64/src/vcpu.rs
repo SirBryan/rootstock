@@ -1,0 +1,780 @@
+//! One vCPU: runs guest code, and does what it stopped for.
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU64, Ordering::*, fence};
+
+use a64::{ExcOp, HintOp, Inst, Reg, SysOp, decode};
+use el1::psci::{self, Call};
+use el1::{Effect, Trap};
+use inplace::{Guest, Place, Restore, Tags, Thread, Way, save};
+use mmu::{Access, Fault, Refused, Regime};
+use runtime::Undone;
+use state::{Flags, Vcpu};
+use unit::Ctx;
+
+use crate::copies::{Stubs, TRAP, Words};
+use crate::memory::{self, ByHand, PAGE, Rights, at_el0, instruction, ram, walk};
+use crate::regions::{self, Inside, Owner};
+use crate::start::CPUS;
+use crate::system::{self, Said, System};
+use crate::tables::{self, Key, Mapped};
+use crate::way::{self, Allowed, Stop};
+use crate::{copies, log, start};
+
+/// ESR_EL1: the class of an exception, and of a data abort whether it was a write.
+mod class {
+    pub(super) const UNKNOWN: u64 = 0x00;
+    pub(super) const WAIT: u64 = 0x01;
+    pub(super) const FP: u64 = 0x07;
+    pub(super) const SVC: u64 = 0x15;
+    pub(super) const SYSTEM: u64 = 0x18;
+    pub(super) const FETCH: u64 = 0x20;
+    pub(super) const MISALIGNED_PC: u64 = 0x22;
+    pub(super) const DATA: u64 = 0x24;
+    pub(super) const MISALIGNED_SP: u64 = 0x26;
+    pub(super) const BRK: u64 = 0x3c;
+}
+const WRITE: u64 = 1 << 6;
+/// The status of an abort: the address is not aligned.
+const UNALIGNED: u64 = 0x21;
+/// ARM's code for an external abort: nothing answers at the physical address.
+const NOTHING_THERE: u8 = 0b01_0000;
+
+/// Odd while the vCPU of this number runs guest code or is on its way out of a stub.
+static INSIDE: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
+
+/// Waits until each vCPU has been out of guest code, and out of its stubs, at least for a moment. The caller is in
+/// neither.
+pub(crate) fn all_have_left() {
+    for (cpu, inside) in INSIDE.iter().enumerate() {
+        let before = inside.load(Acquire);
+        if before % 2 == 0 {
+            continue;
+        }
+        system::wake(cpu);
+        while inside.load(Acquire) == before {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// A vCPU and all that is its own.
+struct Runner {
+    vcpu: Vcpu,
+    system: System,
+    regime: Regime,
+    /// What copies of its code depend on.
+    guest: Guest,
+    /// What the CPU was told last.
+    allowed: Allowed,
+    /// The save areas of stubs, for EL1 and for EL0, which must not see the other's.
+    saves: [Box<Words>; 2],
+    /// Room to finish a stub in.
+    finish: Box<Words>,
+}
+
+/// Runs the system on this vCPU, for good.
+pub(crate) fn boot(number: usize) -> ! {
+    let boot = start::boot();
+    if number == 0 {
+        system::make();
+    }
+    tables::begin(number);
+    let system = System::new();
+    let mut runner = Runner {
+        vcpu: Vcpu::RESET,
+        regime: regime_of(&mmu::Registers::default()),
+        guest: guest_of(0),
+        allowed: Allowed::of(0, false),
+        saves: [(); 2].map(|()| Box::new(Words([TRAP; PAGE as usize / 4]))),
+        finish: Box::new(Words([TRAP; PAGE as usize / 4])),
+        system,
+    };
+    if number == 0 {
+        for cpu in 1..boot.cpus {
+            const CPU_ON: u64 = 0xc400_0003;
+            let entry = start::physical(start::other_start as *const u8);
+            let answer = way::firmware(CPU_ON, [cpu, entry, cpu]);
+            assert!(answer == 0, "vCPU {cpu} does not start: {answer:#x}");
+        }
+        runner.start(boot.entry, boot.x0);
+    } else {
+        let (pc, x0) = runner.wait_for_orders();
+        runner.start(pc, x0);
+    }
+    runner.run()
+}
+
+fn regime_of(registers: &mmu::Registers) -> Regime {
+    Regime::new(registers).unwrap_or_else(|refused: Refused| {
+        log::crash(format_args!(
+            "page tables that this machine has not: {refused:?}"
+        ))
+    })
+}
+
+fn guest_of(tcr: u64) -> Guest {
+    let bit = |bit: u32| tcr >> bit & 1 != 0;
+    let (low, high) = (bit(37), bit(38));
+    Guest {
+        thread: Thread::ReadOnly,
+        code_tags: Tags {
+            low: low && !bit(51),
+            high: high && !bit(52),
+        },
+        data_tags: Tags { low, high },
+    }
+}
+
+impl Runner {
+    fn start(&mut self, pc: u64, x0: u64) {
+        self.system.start(&mut self.vcpu, pc, x0);
+        way::load_vectors(&self.vcpu.cpu);
+        self.translate();
+    }
+
+    fn run(&mut self) -> ! {
+        let mut in_stub = false;
+        loop {
+            // In a stub the registers are not the guest's.
+            if !in_stub {
+                self.system.interrupt(&mut self.vcpu);
+                if !self.can_be_run_from() {
+                    // The CPU would leave out the tag.
+                    self.fetch();
+                    continue;
+                }
+                self.prepare();
+            }
+            let inside = &INSIDE[self.system.number];
+            inside.fetch_add(1, AcqRel);
+            // Whoever has cleared a table and then finds this vCPU outside may count on it.
+            fence(SeqCst);
+            // SAFETY: `prepare` has made the CPU the guest's.
+            let stop = unsafe { way::enter(&mut self.vcpu) };
+            in_stub = self.leave_stub(stop);
+            inside.fetch_add(1, AcqRel);
+            match stop {
+                _ if in_stub => {}
+                Stop::Interrupt => self.system.attend(&mut self.vcpu),
+                Stop::Exception { esr, far } => self.exception(esr, far),
+            }
+        }
+    }
+
+    /// Brings the vCPU out of a stub, if that is where it stopped, to the state before the word that the stub is for or
+    /// behind it. True: it only lacked a page of the region, and can go on in the stub.
+    fn leave_stub(&mut self, stop: Stop) -> bool {
+        let pc = self.vcpu.cpu.pc;
+        let el0 = at_el0(&self.vcpu);
+        let Some(owner) = Owner::of(&self.regime, pc, el0) else {
+            return false;
+        };
+        let Some(inside) = regions::stub_at(owner, pc) else {
+            return false;
+        };
+        if let Stop::Exception { esr, far } = stop {
+            let class = esr >> 26 & 63;
+            let own = far & !(PAGE - 1) == inside.region;
+            if inside.open && (class == class::FETCH || class == class::DATA && own) {
+                return self.map_stubs(owner, pc);
+            }
+        }
+        let register = |register: Reg| {
+            let x = self.vcpu.cpu.x.get(usize::from(register.0));
+            x.copied().unwrap_or(0)
+        };
+        match inside.stub.leave(inside.index, register) {
+            Some(Way::Back(restore)) => {
+                self.restore(&restore, el0);
+                self.vcpu.cpu.pc = inside.of;
+            }
+            Some(Way::Finish) => self.finish_stub(&inside, el0),
+            None => {}
+        }
+        false
+    }
+
+    /// Maps the page of stubs at `pc`, and the save area of its region. False: there is none any more.
+    fn map_stubs(&mut self, owner: Owner, pc: u64) -> bool {
+        let save = self.saves[usize::from(at_el0(&self.vcpu))].physical();
+        let region = pc & !(regions::REGION - 1);
+        tables::of(self.system.number, |tables| {
+            let Some(page) = regions::page(owner, pc) else {
+                return false;
+            };
+            tables.map_own(region, save, false);
+            tables.map_own(pc & !(PAGE - 1), page, true);
+            true
+        })
+    }
+
+    /// Gives back the registers that a stub had borrowed.
+    fn restore(&mut self, restore: &Restore, el0: bool) {
+        let (words, _) = self.saves[usize::from(el0)].0.as_chunks::<2>();
+        let saved = |at: usize| {
+            let [low, high] = words[at / 8];
+            u64::from(high) << 32 | u64::from(low)
+        };
+        let cpu = &mut self.vcpu.cpu;
+        if let Some(flags) = restore.flags() {
+            cpu.flags = Flags::from_arm(cpu.x[usize::from(flags.0)] as u32);
+        }
+        if let Some(first) = restore.first() {
+            cpu.x[usize::from(first.0)] = way::lent(cpu);
+        }
+        for (register, n) in restore.others().iter().zip(0..) {
+            cpu.x[usize::from(register.0)] = saved(save::GENERAL + 8 * n);
+        }
+        if !restore.vectors().is_empty() {
+            way::store_vectors(cpu);
+            for (register, n) in restore.vectors().iter().zip(0..) {
+                let at = save::VECTOR + 16 * n;
+                cpu.v[usize::from(register.0)] = [saved(at), saved(at + 8)];
+            }
+            way::load_vectors(cpu);
+        }
+    }
+
+    /// Runs the rest of a stub, whose instruction has had its effect, apart from the others and up to its end.
+    fn finish_stub(&mut self, inside: &Inside, el0: bool) {
+        let save = self.saves[usize::from(el0)].physical();
+        let page = self.finish.physical();
+        let at = inside.region + PAGE;
+        let place = Place {
+            at,
+            back: inside.of + 4,
+            save: inside.region,
+        };
+        let words = self.finish.0.iter_mut().take(inside.stub.len());
+        for (index, to) in words.enumerate() {
+            let back = inside.stub.goes_back(index);
+            let word = inside.stub.word(index, &place).filter(|_| !back);
+            *to = word.unwrap_or(TRAP);
+        }
+        // SAFETY: the monitor's own memory.
+        unsafe { way::fetch_again(self.finish.0.as_ptr().cast(), 4 * inside.stub.len()) };
+        self.vcpu.cpu.pc = at + 4 * inside.index as u64;
+        loop {
+            tables::of(self.system.number, |tables| {
+                tables.map_own(inside.region, save, false);
+                tables.map_own(at, page, true);
+            });
+            // SAFETY: the CPU is the guest's still. The words are the stub's own, and end in one that traps.
+            let stop = unsafe { way::enter_masked(&mut self.vcpu, true) };
+            // Another vCPU may have cleared these tables meanwhile. Else that was the end.
+            let lacks = |esr: u64| matches!(esr >> 26 & 63, class::FETCH | class::DATA);
+            if !matches!(stop, Stop::Exception { esr, .. } if lacks(esr)) {
+                break;
+            }
+        }
+        self.vcpu.cpu.pc = inside.of + 4;
+        // The place may be the system's soon.
+        tables::of(self.system.number, |tables| {
+            tables.drop_page(at);
+            if !inside.open {
+                tables.drop_page(inside.region);
+            }
+        });
+    }
+
+    /// Those of the vCPU's level.
+    fn rights(&self) -> Rights {
+        Rights::of(&self.regime, &self.vcpu)
+    }
+
+    /// Whether the PC is without a tag, or has one that counts for nothing (`TBID`).
+    fn can_be_run_from(&self) -> bool {
+        let pc = self.vcpu.cpu.pc;
+        let high = pc >> 55 & 1 != 0;
+        let of = |tags: Tags| if high { tags.high } else { tags.low };
+        !of(self.guest.data_tags) || of(self.guest.code_tags) || (pc << 8) as i64 >> 8 == pc as i64
+    }
+
+    /// The registers of the CPU that depend on the guest's level, and on its own registers.
+    fn prepare(&mut self) {
+        let key = Key::new(&self.regime, self.rights());
+        tables::of(self.system.number, |tables| tables.enter(key));
+        let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
+        let allowed = Allowed::of(sctlr, at_el0(&self.vcpu));
+        if self.allowed != allowed {
+            self.allowed = allowed;
+            allowed.set();
+        }
+        let trapped = self.vcpu.private.ctx.has(Ctx::FP_TRAPPED);
+        let fpen = if trapped { 0b01 } else { 0b11 };
+        // SAFETY: the monitor itself may use the vector registers either way.
+        unsafe { way::write!("cpacr_el1", fpen << 20) };
+        // SAFETY: only the guest's code reads it.
+        unsafe { way::write!("tpidrro_el0", self.vcpu.cpu.tpidr_el0) };
+        let counter = self.counter();
+        // SAFETY: the counter is the guest's as well.
+        unsafe { way::write!("cntkctl_el1", counter) };
+    }
+
+    /// CNTKCTL_EL1: whether the virtual counter can be read. Everything else of the timers traps.
+    fn counter(&mut self) -> u64 {
+        const VIRTUAL: u64 = 1 << 1;
+        let allowed = !at_el0(&self.vcpu)
+            || self.vcpu.private.regs[el1::Place::Cntkctl as usize] & VIRTUAL != 0;
+        if allowed && system::has_the_counter() {
+            VIRTUAL
+        } else {
+            0
+        }
+    }
+
+    /// The registers that say how addresses are translated have changed.
+    fn translate(&mut self) {
+        let registers = system::paging(&self.vcpu);
+        let regime = regime_of(&registers);
+        let before = core::mem::replace(&mut self.regime, regime);
+        let mut drop = common(&before) != common(&regime);
+        self.guest = guest_of(registers.tcr);
+        let tags =
+            u64::from(self.guest.data_tags.low) << 37 | u64::from(self.guest.data_tags.high) << 38;
+        let tcr = start::TCR | tags;
+        let other_tags = way::read!("tcr_el1") != tcr;
+        drop |= other_tags;
+        if drop {
+            tables::of(self.system.number, tables::Tables::drop_all);
+        }
+        if other_tags {
+            // SAFETY: the tables in use have the monitor alone, whose addresses have no tag.
+            unsafe { way::write!("tcr_el1", tcr) };
+            way::synchronize();
+            way::forget_all();
+        }
+    }
+
+    fn exception(&mut self, esr: u64, far: u64) {
+        match esr >> 26 & 63 {
+            class::SVC => {
+                // The CPU's address is the one behind it.
+                self.vcpu.cpu.pc = self.vcpu.cpu.pc.wrapping_sub(4);
+                self.raise(Trap::Svc(esr as u16));
+            }
+            class::BRK => self.raise(Trap::Brk(esr as u16)),
+            class::MISALIGNED_PC => self.raise(Trap::MisalignedPc),
+            class::MISALIGNED_SP => self.raise(Trap::MisalignedSp),
+            class::FETCH => self.fetch(),
+            class::DATA => self.data(esr, far),
+            class::UNKNOWN | class::WAIT | class::FP | class::SYSTEM => {
+                match instruction(&self.regime, &self.vcpu) {
+                    Some(word) => self.instruct(word),
+                    // It is gone meanwhile, or nothing was ever there and this is among the monitor's own words.
+                    None => self.fetch(),
+                }
+            }
+            other => log::crash(format_args!(
+                "the guest stopped at {:#x} for {other:#x}: ESR {esr:#x}, FAR {far:#x}",
+                self.vcpu.cpu.pc
+            )),
+        }
+    }
+
+    fn raise(&mut self, trap: Trap) {
+        // The address is in `cpu.pc` as well.
+        let _ = el1::raise(&mut self.vcpu, trap);
+    }
+
+    /// There is no code at the PC yet.
+    fn fetch(&mut self) {
+        let (el0, rights) = (at_el0(&self.vcpu), self.rights());
+        let pc = self.regime.untag(self.vcpu.cpu.pc, true);
+        let va = pc & !(PAGE - 1);
+        copies::make_room();
+        let owner = Owner::of(&self.regime, pc, el0);
+        let known = owner.and_then(|owner| regions::known(owner, va));
+        let mut stubs = known.map_or(Stubs::Unasked, Stubs::At);
+        loop {
+            let done = tables::of(self.system.number, |tables| {
+                let leaf = walk(&self.regime, pc, Access::Fetch, rights).map_err(|f| f.status())?;
+                let frame = leaf.at(pc) & !(PAGE - 1);
+                ram(frame).ok_or(NOTHING_THERE)?;
+                if let (Stubs::At(at), Some(owner)) = (stubs, owner)
+                    && !regions::is_open(owner, at)
+                {
+                    return Ok(false);
+                }
+                let copy = copies::get(frame, va, el0, self.guest, stubs);
+                if let Ok(copy) = copy {
+                    tables.map_copy(va, &leaf, copy);
+                }
+                Ok(copy.is_ok())
+            });
+            match done {
+                Ok(true) => return,
+                Ok(false) => {
+                    let near = owner.and_then(|owner| regions::near(&self.regime, owner, va));
+                    stubs = near.map_or(Stubs::Nowhere, Stubs::At);
+                }
+                Err(status) => return self.raise(Trap::Fetch(status)),
+            }
+        }
+    }
+
+    /// A load or a store did not go through.
+    fn data(&mut self, esr: u64, far: u64) {
+        let Some(word) = instruction(&self.regime, &self.vcpu) else {
+            return;
+        };
+        let rights = Rights::of_word(&self.regime, &self.vcpu, word);
+        let write = esr & WRITE != 0;
+        let access = if write { Access::Write } else { Access::Read };
+        let at = self.regime.untag(far, false);
+        let el0 = at_el0(&self.vcpu);
+        let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
+        let found = tables::of(self.system.number, |tables| {
+            let leaf = walk(&self.regime, at, access, rights)?;
+            // The high half of EL1's tables is the same with PAN.
+            let shared = at >> 63 != 0 && leaf.allows.user && !rights.user;
+            let plain = !leaf.allows.device && !shared && ram(leaf.at(at)).is_some();
+            let map = plain
+                && esr & 0x3f != UNALIGNED
+                && tables.mapped(at) != Mapped::Copy
+                && !(write && regions::is_watched(leaf.at(at)));
+            if map {
+                tables.map(at, &leaf, el0);
+            }
+            Ok((leaf, map))
+        });
+        let unaligned = esr & 0x3f == UNALIGNED;
+        // What the CPU alone would not do: an ordered access that is not aligned. The rest is the guest's wish.
+        let strict = sctlr & 2 != 0 || !self.regime.on;
+        match found {
+            Err(_) if unaligned && strict => self.raise(Trap::Unaligned { va: far, write }),
+            Err(fault) => self.refuse(word, far, write, Some(fault)),
+            Ok((_, true)) => {}
+            Ok((leaf, false))
+                if unaligned && strict
+                    || leaf.allows.device && !at.is_multiple_of(alignment(word)) =>
+            {
+                self.raise(Trap::Unaligned { va: far, write });
+            }
+            Ok((leaf, false)) if memory::answers(leaf.at(at)) => self.access(word),
+            Ok(_) => self.raise(Trap::External { va: far, write }),
+        }
+    }
+
+    /// Does a load or store by hand.
+    fn access(&mut self, word: u32) {
+        let vectors = decode(word).uses().v | decode(word).defs().v != 0;
+        if vectors {
+            way::store_vectors(&mut self.vcpu.cpu);
+        }
+        let rights = Rights::of_word(&self.regime, &self.vcpu, word);
+        let mut memory = ByHand {
+            regime: &self.regime,
+            rights,
+            held_up: None,
+        };
+        let done = loop {
+            // No other vCPU gets past a `TLBI` between a walk of this and its access.
+            let done = tables::of(self.system.number, |_| {
+                xlate::access(&mut self.vcpu, word, &mut memory)
+            });
+            let Some((pa, len)) = memory.held_up.take() else {
+                break done;
+            };
+            regions::before_write(pa, len);
+        };
+        if vectors {
+            way::load_vectors(&self.vcpu.cpu);
+        }
+        // The interrupt controller may have been written.
+        self.vcpu.private.pending |= el1::LOOK;
+        match done {
+            Ok(()) => self.go_on(),
+            Err(Undone::Fault(runtime::Access { va, write })) => {
+                let access = if write { Access::Write } else { Access::Read };
+                let at = self.regime.untag(va, false);
+                let fault = walk(&self.regime, at, access, rights).err();
+                self.refuse(word, va, write, fault);
+            }
+            Err(Undone::Unaligned(runtime::Access { va, write })) => {
+                self.raise(Trap::Unaligned { va, write });
+            }
+            Err(Undone::Unknown) => self.unknown(word),
+        }
+    }
+
+    /// `word` cannot access `va`. Without a `fault`, nothing answers there.
+    fn refuse(&mut self, word: u32, va: u64, write: bool, fault: Option<Fault>) {
+        let Some(fault) = fault else {
+            return self.raise(Trap::External { va, write });
+        };
+        // An atomic that could not even read fails as a load.
+        let first = decode(word)
+            .access()
+            .filter(|asked| write && asked.load)
+            .and_then(|_| {
+                let at = self.regime.untag(va, false);
+                let rights = Rights::of_word(&self.regime, &self.vcpu, word);
+                walk(&self.regime, at, Access::Read, rights).err()
+            });
+        self.raise(Trap::Data {
+            va,
+            write: write && first.is_none(),
+            fault: first.unwrap_or(fault),
+        });
+    }
+
+    /// On behind the instruction.
+    fn go_on(&mut self) {
+        self.vcpu.cpu.pc = self.vcpu.cpu.pc.wrapping_add(4);
+    }
+
+    fn unknown(&mut self, word: u32) {
+        let (inst, pc) = (decode(word), self.vcpu.cpu.pc);
+        if !matches!(inst, Inst::Undefined(_)) {
+            system::once(
+                Said::Word(word),
+                format_args!("{inst:?} is not known, at {pc:#x}"),
+            );
+        }
+        self.raise(Trap::Undefined(word));
+    }
+
+    /// Does the instruction `word`, which the CPU did not.
+    fn instruct(&mut self, word: u32) {
+        let inst = decode(word);
+        let float = match inst {
+            Inst::Mrs { reg, .. } | Inst::Msr { reg, .. } => {
+                matches!(reg, a64::SysReg::FPCR | a64::SysReg::FPSR)
+            }
+            _ => inst.uses().v | inst.defs().v != 0,
+        };
+        if float && self.vcpu.private.ctx.has(Ctx::FP_TRAPPED) {
+            return self.raise(Trap::FloatTrapped);
+        }
+        match inst {
+            Inst::Undefined(_) => self.raise(Trap::Undefined(word)),
+            _ if !system::identity().offers(inst.need()) => self.raise(Trap::Undefined(word)),
+            Inst::Exc {
+                op: ExcOp::Hvc,
+                imm,
+            } => self.hvc(imm),
+            Inst::Exc { .. } => self.raise(Trap::Undefined(word)),
+            Inst::Eret { .. } => {
+                let regime = &self.regime;
+                let _ = el1::eret(&mut self.vcpu, |vcpu, pc| {
+                    let pc = regime.untag(pc, true);
+                    let found = walk(regime, pc, Access::Fetch, Rights::of(regime, vcpu));
+                    found.map(|_| ()).map_err(|fault| fault.status())
+                });
+            }
+            Inst::Mrs { rt, reg } if !in_the_cpu(reg) => {
+                match self.system.read(&mut self.vcpu, reg) {
+                    Some(value) => {
+                        if let Some(x) = self.vcpu.cpu.x.get_mut(usize::from(rt.0)) {
+                            *x = value;
+                        }
+                        self.go_on();
+                    }
+                    None => self.raise(Trap::Undefined(word)),
+                }
+            }
+            Inst::Msr { reg, rt } if !in_the_cpu(reg) => self.write(word, reg, self.value(rt)),
+            Inst::MsrImm { .. } => self.write(word, a64::SysReg((word >> 5) as u16), 0),
+            Inst::Hint {
+                op: HintOp::Wfi, ..
+            } => {
+                if el1::allows(&self.vcpu, word) {
+                    self.go_on();
+                    self.sleep(|system, vcpu| system.wakes(vcpu).then_some(()));
+                } else {
+                    self.raise(Trap::Undefined(word));
+                }
+            }
+            Inst::Hint {
+                op: HintOp::Wfe, ..
+            } => {
+                if el1::allows(&self.vcpu, word) {
+                    self.go_on();
+                } else {
+                    self.raise(Trap::Undefined(word));
+                }
+            }
+            Inst::Sys { op, rt } => self.operate(word, op, self.value(rt)),
+            _ if inst.access().is_some() => self.access(word),
+            _ => {
+                way::store_vectors(&mut self.vcpu.cpu);
+                let tags = self.guest.data_tags.low;
+                if inplace::operate(&mut self.vcpu.cpu, tags, word) {
+                    way::load_vectors(&self.vcpu.cpu);
+                    self.go_on();
+                } else {
+                    self.unknown(word);
+                }
+            }
+        }
+    }
+
+    fn value(&self, register: Reg) -> u64 {
+        let x = self.vcpu.cpu.x.get(usize::from(register.0));
+        x.copied().unwrap_or(0)
+    }
+
+    fn write(&mut self, word: u32, register: a64::SysReg, value: u64) {
+        match self.system.write(&mut self.vcpu, register, value) {
+            Some(effect) => {
+                if effect == Effect::Paging {
+                    self.translate();
+                }
+                self.go_on();
+            }
+            None => self.raise(Trap::Undefined(word)),
+        }
+    }
+
+    /// `TLBI`, `IC`, `DC` and `AT`.
+    fn operate(&mut self, word: u32, op: SysOp, value: u64) {
+        const CACHES: u16 = 7;
+        const TLBI: u16 = 8;
+        const TLBI_NXS: u16 = 9;
+        if !el1::allows(&self.vcpu, word) {
+            return self.raise(Trap::Undefined(word));
+        }
+        if let Some((access, user, pan)) = el1::at(&self.vcpu, op) {
+            let at = self.regime.untag(value, false);
+            let rights = Rights {
+                user,
+                pan: pan && self.regime.on,
+            };
+            let found = walk(&self.regime, at, access, rights);
+            el1::set_par(&mut self.vcpu, at, found);
+            return self.go_on();
+        }
+        match (op.op1(), op.crn(), op.crm(), op.op2()) {
+            // IC IVAU
+            (3, CACHES, 5, 1) => {
+                let Some(pa) = self.maintained(value) else {
+                    return;
+                };
+                copies::forget(pa & !(PAGE - 1));
+            }
+            // IC IALLUIS, IC IALLU
+            (0, CACHES, 1 | 5, 0) => copies::forget_all(),
+            // DC ZVA, which goes through where it is allowed and the memory is there.
+            (3, CACHES, 4, 1) if self.regime.on => return self.access(word),
+            (3, CACHES, 4, 1) => {
+                return self.raise(Trap::Unaligned {
+                    va: value,
+                    write: true,
+                });
+            }
+            // DC by address, and by set and way: the machine's caches are one with those of its devices.
+            (0, CACHES, 6, 1) | (3, CACHES, 10..=14, 1) => {
+                if self.maintained(value).is_none() {
+                    return;
+                }
+            }
+            (0, CACHES, 6 | 10 | 14, 2) => {}
+            (0, TLBI | TLBI_NXS, crm, op2) => {
+                let Some((op, all)) = mmu::tlbi(crm, op2, value, &self.regime) else {
+                    return self.unknown(word);
+                };
+                if all {
+                    tables::all(|tables| tables.invalidate(op));
+                } else {
+                    tables::of(self.system.number, |tables| tables.invalidate(op));
+                }
+            }
+            _ => return self.unknown(word),
+        }
+        self.go_on();
+    }
+
+    /// Where the memory at `va` is, for the maintenance of a cache, which needs the right to read it. `None`:
+    /// the vCPU has an exception instead.
+    fn maintained(&mut self, va: u64) -> Option<u64> {
+        let at = self.regime.untag(va, false);
+        match walk(&self.regime, at, Access::Read, self.rights()) {
+            Ok(leaf) => Some(leaf.at(at)),
+            Err(fault) => {
+                self.raise(Trap::Maintenance { va, fault });
+                None
+            }
+        }
+    }
+
+    /// Sleeps until `found` has something: it is asked now, and after every interrupt.
+    fn sleep<T>(&mut self, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
+        loop {
+            self.system.attend(&mut self.vcpu);
+            if let Some(found) = found(&self.system, &mut self.vcpu) {
+                return found;
+            }
+            way::sleep();
+        }
+    }
+
+    fn wait_for_orders(&mut self) -> (u64, u64) {
+        let power = &system::power()[self.system.number];
+        self.sleep(|_, _| power.orders())
+    }
+
+    fn hvc(&mut self, immediate: u16) {
+        const SYSTEM_RESET: u64 = 0x8400_0009;
+        let power = system::power();
+        match psci::hvc(&mut self.vcpu, immediate, power) {
+            Call::Done => {}
+            Call::Goto(_) => return,
+            Call::Wake(cpu) => system::wake(cpu),
+            Call::Suspend => self.sleep(|system, vcpu| system.wakes(vcpu).then_some(())),
+            Call::Off => {
+                power[self.system.number].set_off();
+                let (pc, x0) = self.wait_for_orders();
+                return self.start(pc, x0);
+            }
+            Call::SystemSuspend { entry, context } => {
+                self.sleep(|system, vcpu| system.wakes(vcpu).then_some(()));
+                return self.start(entry, context);
+            }
+            Call::Unknown(function) => system::once(
+                Said::Call(function),
+                format_args!("hvc with function {function:#x}, which there is none of"),
+            ),
+            Call::SystemOff => way::off(),
+            Call::SystemReset => {
+                way::firmware(SYSTEM_RESET, [0; 3]);
+            }
+        }
+        self.go_on();
+    }
+}
+
+/// What the address of `word` has to be a multiple of in a device's memory. A block can't be zeroed there.
+fn alignment(word: u32) -> u64 {
+    let inst = decode(word);
+    let bytes = inst.access().map_or(1, |access| u64::from(access.bytes));
+    match inst {
+        Inst::LoadPair { .. }
+        | Inst::StorePair { .. }
+        | Inst::VLoadPair { .. }
+        | Inst::VStorePair { .. } => bytes / 2,
+        Inst::VMulti { esz, .. } | Inst::VLane { esz, .. } | Inst::VLoadDup { esz, .. } => {
+            esz.bytes().into()
+        }
+        Inst::Sys { .. } if bytes != 0 => u64::MAX,
+        _ => bytes.max(1),
+    }
+}
+
+/// The registers that the CPU has the truth of, or [`inplace::operate`].
+fn in_the_cpu(register: a64::SysReg) -> bool {
+    use a64::SysReg;
+    matches!(register, SysReg::FPCR | SysReg::FPSR | SysReg::NZCV)
+}
+
+/// What must not change under the mappings that a vCPU keeps. For a table's address, ARM asks for a new ASID
+/// or a TLBI.
+fn common(regime: &Regime) -> Regime {
+    let of = |half: Option<mmu::Half>| half.map(|half| mmu::Half { table: 0, ..half });
+    Regime {
+        asid: 0,
+        low: of(regime.low),
+        high: of(regime.high),
+        ..*regime
+    }
+}
