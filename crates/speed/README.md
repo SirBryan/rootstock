@@ -32,6 +32,7 @@ for one CPU helps it.
 | `hash` | A hash table |
 | `interp` | An interpreter: a branch through a table for each instruction |
 | `json` | A parser |
+| `library` | Copies, fills, lengths and comparisons of bytes with vector registers, as C libraries have them |
 | `lz` | A compressor of bytes |
 | `msort` | A merge sort with a comparison called through a pointer |
 | `nbody` | Bodies that attract each other, in `f64` |
