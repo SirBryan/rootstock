@@ -10,6 +10,9 @@ use crate::system::DC_ZVA;
 
 /// The most words a request has: a page of 16 KiB.
 pub(crate) const MOST_WORDS: usize = 4096;
+/// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
+/// target to its last.
+const MOST_PLACES: u32 = 1024;
 
 /// A set of words.
 #[derive(Clone)]
@@ -53,7 +56,8 @@ pub(crate) struct Step {
 pub(crate) struct Region {
     /// In the order of their addresses.
     pub(crate) steps: Vec<Step>,
-    /// The places of the steps that a branch through a register may go to. Never empty.
+    /// The places of the steps that a branch through a register may go to, sorted. No step has the
+    /// number of an empty one.
     pub(crate) switches: Vec<Vec<u32>>,
 }
 
@@ -196,6 +200,12 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32, peek: &mut Peek<'_>)
         // Some may have been too many for the limit.
         let places = targets.iter().filter_map(|&to| find(&steps, to.into()));
         *targets = places.map(|place| place as u32).collect();
+        // They are sorted. A branch over more than that goes by a lookup, and so is no switch to anyone: what
+        // comes before it has to leave the registers where a lookup's target has them.
+        let word = |at: Option<&u32>| at.map_or(0, |&at| steps[at as usize].word);
+        if word(targets.last()) - word(targets.first()) >= MOST_PLACES {
+            targets.clear();
+        }
     }
     for step in &mut steps {
         let targets = step.switch.and_then(|at| switches.get(usize::from(at)));

@@ -114,10 +114,6 @@ struct Before {
     rows: usize,
 }
 
-/// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
-/// target to its last.
-const MOST_PLACES: u32 = 1024;
-
 /// A branch to one of several places in the unit.
 #[derive(Debug)]
 struct Switch {
@@ -1080,7 +1076,6 @@ impl<'a> Emitter<'a> {
             let word = |&at: &u32| self.steps[at as usize].word;
             Some((number, word(first), word(last)))
         });
-        let words = words.filter(|(_, first, last)| last - first < MOST_PLACES);
         let Some((number, first, last)) = words else {
             let to = self.read(register, RAX);
             return self.look_up(to);
