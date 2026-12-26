@@ -3,6 +3,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::*;
+use crate::vop::{MAP_0F, MAP_0F3A, MAP_0F38};
 
 const SCRATCH: [u8; 3] = [13, 14, 15];
 const R8: Gpr = Gpr(8);
@@ -540,11 +541,99 @@ fn vectors(l: &mut Listing) {
 
 /// `objdump` reads back what was meant, for every register and every shape of an address.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_disassembler_reads_what_was_meant() {
+/// What a disassembler makes of code: where each instruction starts, and its text.
+fn disassembled(name: &str, code: Vec<u8>) -> Vec<(u32, String)> {
     extern crate std;
     use std::process::Command;
 
+    let name = format!("rootstock-asm-{}-{name}", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    std::fs::write(&file, code).unwrap();
+    let output = Command::new("objdump")
+        .args(["-D", "-b", "binary", "-m", "i386:x86-64"])
+        .args(["-M", "intel", "--no-show-raw-insn"])
+        .arg(&file)
+        .output();
+    std::fs::remove_file(&file).unwrap();
+    let output = output.expect("objdump, of GNU binutils");
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.lines()
+        .filter_map(|line| {
+            let (at, text) = line.split_once(":\t")?;
+            let at = u32::from_str_radix(at.trim(), 16).ok()?;
+            let words: Vec<&str> = text.split_whitespace().collect();
+            // Versions differ in what they call 16 bytes outside vector instructions.
+            Some((at, words.join(" ").replace(" OWORD ", " XMMWORD ")))
+        })
+        .collect()
+}
+
+/// Each of [`crate::vop`]'s opcodes, with memory for its last operand, is the instruction of its name.
+#[test]
+fn a_disassembler_gives_every_opcode_its_name() {
+    let mut asm = Asm::new(SCRATCH);
+    let mut expected = Vec::new();
+    for &(name, op) in [MAP_0F, MAP_0F38, MAP_0F3A].into_iter().flatten() {
+        let memory = Vm::Mem(Mem::at(RSI, 0));
+        // A shift's name ends with the extension, a store's says that it is one.
+        let (plain, extension) = match name.rsplit_once('_') {
+            Some((plain, "STORE")) => (plain, None),
+            Some((plain, extension)) => (plain, extension.parse::<u8>().ok()),
+            None => (name, None),
+        };
+        let plain = plain.to_lowercase();
+        let immediate = op.map == 3
+            || extension.is_some()
+            || [
+                "vcmp", "vshuf", "vpshufd", "vpshuflw", "vpshufhw", "vpinsrw",
+            ]
+            .iter()
+            .any(|start| plain.starts_with(start));
+        let to_general = plain.ends_with("2si");
+        for high in [false, true] {
+            // No general register is that high, and VEX has no shift of memory.
+            if high && (op.evex.is_none() || to_general) {
+                continue;
+            }
+            expected.push((asm.position(), high, plain.clone()));
+            let register = if high { 17 } else { 1 };
+            match extension {
+                Some(extension) => {
+                    let from = Vm::Reg(Xmm(register));
+                    asm.vex(op, extension, 2, from, 1);
+                }
+                None => asm.vex(op, register, 0, memory, immediate.into()),
+            }
+            if immediate {
+                // 0 and 1 have names of their own in some.
+                asm.byte(2);
+            }
+        }
+    }
+    let read = disassembled("opcodes", asm.finish());
+    assert_eq!(read.len(), expected.len());
+    for ((at, text), (meant_at, high, name)) in read.into_iter().zip(expected) {
+        let mut read = text.split(' ').next().unwrap_or_default();
+        if read.starts_with("vpclmul") {
+            // Its immediate gives it other names too.
+            read = "vpclmulqdq";
+        }
+        // EVEX names the elements where a mask could tell them apart.
+        let evex = match name.as_str() {
+            "vmovdqa" | "vmovdqu" => format!("{name}64"),
+            "vpand" | "vpandn" | "vpor" | "vpxor" => format!("{name}d"),
+            _ => name.replace("vround", "vrndscale"),
+        };
+        let mut name = if high { evex } else { name };
+        if let Some(format) = name.strip_prefix("vcmp") {
+            name = format!("vcmple{format}");
+        }
+        assert_eq!((at, read), (meant_at, name.as_str()), "{text}");
+    }
+}
+
+#[test]
+fn a_disassembler_reads_what_was_meant() {
     for (part, emit) in [
         ("moves", moves as fn(&mut Listing)),
         ("arithmetic", arithmetic),
@@ -556,24 +645,7 @@ fn a_disassembler_reads_what_was_meant() {
             expected: Vec::new(),
         };
         emit(&mut listing);
-        let name = format!("rootstock-asm-{}-{part}", std::process::id());
-        let file = std::env::temp_dir().join(name);
-        std::fs::write(&file, listing.asm.finish()).unwrap();
-        let output = Command::new("objdump")
-            .args(["-D", "-b", "binary", "-m", "i386:x86-64"])
-            .args(["-M", "intel", "--no-show-raw-insn"])
-            .arg(&file)
-            .output();
-        std::fs::remove_file(&file).unwrap();
-        let output = output.expect("objdump, of GNU binutils");
-        let text = String::from_utf8(output.stdout).unwrap();
-        let mut read = text.lines().filter_map(|line| {
-            let (at, text) = line.split_once(":\t")?;
-            let at = u32::from_str_radix(at.trim(), 16).ok()?;
-            let words: Vec<&str> = text.split_whitespace().collect();
-            // Versions differ in what they call 16 bytes outside vector instructions.
-            Some((at, words.join(" ").replace(" OWORD ", " XMMWORD ")))
-        });
+        let mut read = disassembled(part, listing.asm.finish()).into_iter();
         for (at, meant) in &listing.expected {
             assert_eq!(read.next(), Some((*at, meant.clone())), "{part}");
         }

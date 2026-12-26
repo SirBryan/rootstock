@@ -3,7 +3,7 @@
 //! - `region`: which instructions a unit is made of, and which flags are still read.
 //! - `emit`: what every emitter works with: registers, flags, the side table, the ways out.
 //! - `integer`, `branch`, `memory`: one instruction each to host code.
-//! - `asm`: the host code's bytes.
+//! - `asm`: the host code's bytes; `vop`: the vector instructions it is given.
 //! - `soft`: instructions done in Rust, where host code would be long or its answer another one.
 //! - `translator`: all of it as `runtime` asks for it.
 //!
@@ -29,6 +29,11 @@ mod memory;
 mod region;
 mod soft;
 mod translator;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "for the vector instructions, which come next")
+)]
+mod vop;
 
 use a64::Inst;
 use state::Plan;
