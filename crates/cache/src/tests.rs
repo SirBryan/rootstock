@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use unit::{EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc};
+use unit::{EntryPoint, Exit, FlagsAt, Home, JMP, MapId, RegisterMap, Reloc};
 
 use super::*;
 use crate::area::load_16;
@@ -472,8 +472,8 @@ fn only_a_units_own_code_has_rows() {
 fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
     let b = bench();
     let mut unit = piece(6, 0);
-    let homes = [unit::Home::Reg(3); 32];
-    unit.maps = vec![unit::RegisterMap { x: homes, v: homes }];
+    let homes = [Home::Reg(3); 32];
+    unit.maps = vec![RegisterMap { x: homes, v: homes }];
     unit.side[1].map = MapId(1);
     let mut words = WORDS;
     words[7] = 0xd503_201f;
