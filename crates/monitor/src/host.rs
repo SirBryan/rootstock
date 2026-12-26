@@ -194,15 +194,11 @@ impl Monitor {
         }
     }
 
-    /// Whether an access to `va`, by the instruction at `pc`, has EL0's rights: as a program's, or as one
+    /// Whether an access of the instruction at `pc` has EL0's rights: as a program's, or as one
     /// of EL1's such as LDTR.
-    fn as_user(&mut self, vcpu: &Vcpu, va: u64) -> bool {
+    fn as_user(&mut self, vcpu: &Vcpu) -> bool {
         if El::of(vcpu.private.ctx) == El::El0 {
             return true;
-        }
-        // Those check by themselves that their address is in the low half.
-        if va >> 63 != 0 {
-            return false;
         }
         let access = self.instruction(vcpu).and_then(|inst| inst.access());
         access.is_some_and(|access| access.user)
@@ -332,7 +328,7 @@ impl Monitor {
     ) -> Result<(), u64> {
         assert!(len as u64 <= PAGE, "{len} bytes in one access");
         let first = len.min((PAGE - va % PAGE) as usize);
-        let user = self.as_user(vcpu, self.regime.untag(va, false));
+        let user = self.as_user(vcpu);
         let regime = &self.regime;
         self.shadow.by_hand(&self.here, |here| {
             let find = |va: u64| {
@@ -498,7 +494,7 @@ impl Host for Monitor {
     fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
         let at = self.regime.untag(va, false);
         let access = if write { Access::Write } else { Access::Read };
-        let user = self.as_user(vcpu, at);
+        let user = self.as_user(vcpu);
         let pan = pan(&self.regime, vcpu);
         let filled = self
             .shadow

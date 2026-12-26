@@ -293,27 +293,51 @@ fn refusals(t: &Test, b: &mut Bench) {
         (1, form.page(1), USER | READ_ONLY | NOT_GLOBAL),
         (3, form.page(4), NOT_GLOBAL),
         (4, SERIAL, USER | READ_ONLY | NOT_GLOBAL | DEVICE),
+        (5, form.page(1), USER | READ_ONLY | NOT_GLOBAL),
     ] {
         low.map(LOW + n * size, pa, size, form.page, rights);
     }
     t.space(b, asid, low.root);
     let kernel = form.all(form.page(3));
     let el1 = b.el == El::El1;
-    // Whether each may be read, and written.
-    for (va, read, write) in [
-        (LOW, true, true),
-        (LOW + size, true, false),
-        (LOW + 2 * size, false, false),
+    if el1 {
+        // LDTR alone may read a page of a program, also as the first one ever to do so.
+        b.vcpu.private.pan = 1;
+        let pc = t.program(b, 0, &[ISB, ldtr(2, 0, 8), ldr(2, 0, 8), svc(WELL)]);
+        assert_eq!(b.start(pc, &[(0, LOW + 5 * size)]), Stopped::Left);
+        assert_eq!(b.vcpu.cpu.pc, pc + 8);
+        b.vcpu.private.pan = 0;
+    }
+    // Whether each may be read, and written, and whether that goes for EL1 alone.
+    for (va, read, write, kernels) in [
+        (LOW, true, true, false),
+        (LOW + size, true, false, false),
+        (LOW + 2 * size, false, false, false),
         // The kernel's own in the low half: no x86 mapping stands for it.
-        (LOW + 3 * size, el1, el1),
-        (LOW + 4 * size, true, false),
-        (kernel, el1, el1),
-        (form.code(form.page(3)), true, false),
+        (LOW + 3 * size, true, true, true),
+        (LOW + 4 * size, true, false, false),
+        (kernel, true, true, true),
+        (form.code(form.page(3)), true, false, false),
         // Between the halves, and in the high one where nothing is.
-        (1 << 47, false, false),
-        (1 << 63, false, false),
-        (form.all(0), false, false),
+        (1 << 47, false, false, false),
+        (1 << 63, false, false, false),
+        (form.all(0), false, false, false),
     ] {
+        // With EL0's rights, whatever PAN says.
+        for (pan, word, allowed) in [
+            (0, ldtr(2, 0, 8), read && !kernels),
+            (1, ldtr(2, 0, 8), read && !kernels),
+            (0, sttr(2, 0, 8), write && !kernels),
+            (1, sttr(2, 0, 8), write && !kernels),
+        ] {
+            b.vcpu.private.pan = if el1 { pan } else { 0 };
+            let pc = t.program(b, 0, &[ISB, word, svc(WELL)]);
+            assert_eq!(b.start(pc, &[(0, va), (2, 0)]), Stopped::Left);
+            let at = if allowed { 8 } else { 4 };
+            assert_eq!(b.vcpu.cpu.pc, pc + at, "{word:#x} of {va:#x}, PAN {pan}");
+        }
+        b.vcpu.private.pan = 0;
+        let (read, write) = (read && (el1 || !kernels), write && (el1 || !kernels));
         for (word, allowed) in [(ldr(2, 0, 8), read), (str(2, 0, 8), write)] {
             // The access is alone in its unit's row of three, so that it is clear where it stops.
             let pc = t.program(b, 0, &[ISB, word, svc(WELL)]);

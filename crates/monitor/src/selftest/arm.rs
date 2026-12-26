@@ -69,6 +69,13 @@ pub(super) const fn stxr(s: u32, t: u32, n: u32) -> u32 {
 pub(super) const fn str_w(t: u32, n: u32) -> u32 {
     0xb900_0000 | n << 5 | t
 }
+/// With EL0's rights.
+pub(super) const fn ldtr(t: u32, n: u32, off: u32) -> u32 {
+    0xf840_0800 | off << 12 | n << 5 | t
+}
+pub(super) const fn sttr(t: u32, n: u32, off: u32) -> u32 {
+    0xf800_0800 | off << 12 | n << 5 | t
+}
 pub(super) const fn ic_ivau(t: u32) -> u32 {
     0xd50b_7520 | t
 }
