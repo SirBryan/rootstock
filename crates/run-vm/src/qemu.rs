@@ -234,6 +234,9 @@ fn options(
     let mut options: Vec<OsString> = [
         "-M",
         "virt",
+        // The counter runs as fast as an Apple chip's, not as `virt`'s own.
+        "-cpu",
+        "max,cntfrq=24000000",
         "-nodefaults",
         // Until `control` has the interrupt lines.
         "-S",
