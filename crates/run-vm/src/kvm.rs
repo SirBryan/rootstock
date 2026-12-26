@@ -175,6 +175,7 @@ pub(crate) struct Io {
 
 pub(crate) struct Mmio {
     pub(crate) at: u64,
+    /// What is written, in as many bytes as the access has.
     pub(crate) data: u64,
     pub(crate) write: bool,
 }
@@ -193,9 +194,11 @@ impl Run {
 
     pub(crate) fn mmio(&self) -> Mmio {
         let [at, data, more, ..] = self.words;
+        // Its length is 1 to 8.
+        let bits = 8 * (more as u32).clamp(1, 8);
         Mmio {
             at,
-            data,
+            data: data & u64::MAX >> (64 - bits),
             write: more >> 32 & 0xff != 0,
         }
     }

@@ -1,6 +1,8 @@
 //! The machine: what `abi` asks of a VMM, and nothing more.
-use crate::Error;
 use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
+use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
+use crate::serial::Serial;
+use crate::{Error, Linux};
 use abi::{Boot, Call, Shared, Span};
 use std::collections::BTreeMap;
 use std::ffi::c_ulong;
@@ -20,13 +22,6 @@ const SHARED: u64 = 0xc000;
 const IMAGE: u64 = 2 * MIB;
 /// Where the ARM machine's first 4 GiB are.
 const LOW_BASE: u64 = 1 << 38;
-/// A serial port as ARM's PL011 has it: its data and flag registers.
-const SERIAL: u64 = 0x0900_0000;
-const SERIAL_IDLE: u64 = 0x90;
-/// The interrupt controller, which the monitor answers for.
-const GICD: u64 = 0x0800_0000;
-const GICR: u64 = 0x080a_0000;
-
 type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 
 /// What to run. [`Machine::new`] has a default for all but the monitor.
@@ -45,6 +40,7 @@ pub struct Machine<'a> {
     pub limit: Duration,
     monitor: Vec<u8>,
     watcher: Watcher<'a>,
+    listener: Watcher<'a>,
 }
 
 /// How a run ended.
@@ -77,6 +73,7 @@ pub struct Outcome {
 pub struct Control<'a> {
     vm: &'a Fd,
     shared: &'a Shared,
+    serial: &'a Mutex<Serial>,
 }
 
 impl Control<'_> {
@@ -94,6 +91,26 @@ impl Control<'_> {
         }
         self.vm
             .interrupt(self.shared.irq_cpu.load(SeqCst), abi::VECTOR)
+    }
+
+    /// Types something into the serial port.
+    ///
+    /// # Errors
+    /// KVM refused the interrupt that tells the ARM system.
+    pub fn send(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.serial(|serial| serial.typed(bytes))
+    }
+
+    /// Does something with the serial port, and moves its interrupt line if that changed.
+    fn serial<T>(&self, what: impl FnOnce(&mut Serial) -> T) -> Result<T, Error> {
+        // Held until the line has moved, so that its changes arrive in their order.
+        let mut serial = lock(self.serial);
+        let before = serial.line();
+        let answer = what(&mut serial);
+        if serial.line() != before {
+            self.line(SERIAL_SPI as usize, serial.line())?;
+        }
+        Ok(answer)
     }
 }
 
@@ -179,6 +196,7 @@ struct Common<'a> {
     run_size: usize,
     /// Set at the end; every vCPU then leaves.
     stop: AtomicBool,
+    serial: Mutex<Serial>,
     text: Mutex<Text<'a>>,
     end: Mutex<Option<End>>,
     ended: Condvar,
@@ -192,8 +210,11 @@ struct Text<'a> {
     /// How much of `log` the watcher has seen.
     seen: usize,
     console: Vec<u8>,
+    /// How much of `console` the listener has heard.
+    heard: usize,
     cpus: BTreeMap<u32, String>,
     watcher: Watcher<'a>,
+    listener: Watcher<'a>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -204,6 +225,25 @@ impl Common<'_> {
     fn end(&self, how: End) {
         lock(&self.end).get_or_insert(how);
         self.ended.notify_all();
+    }
+
+    fn control(&self) -> Control<'_> {
+        Control {
+            vm: &self.vm,
+            shared: self.low.shared(),
+            serial: &self.serial,
+        }
+    }
+
+    /// A byte from the serial port. The listener hears of each whole line.
+    fn sent(&self, byte: u8) {
+        let text = &mut *lock(&self.text);
+        text.console.push(byte);
+        if byte == b'\n' {
+            let line = String::from_utf8_lossy(&text.console[text.heard..]);
+            (text.listener)(line.trim_end(), &self.control());
+            text.heard = text.console.len();
+        }
     }
 
     /// Takes what is new in the log and shows the watcher each whole line.
@@ -224,13 +264,7 @@ impl Common<'_> {
         while let Some(len) = text.log[text.seen..].iter().position(|b| *b == b'\n') {
             let line = String::from_utf8_lossy(&text.log[text.seen..text.seen + len]).into_owned();
             text.seen += len + 1;
-            (text.watcher)(
-                &line,
-                &Control {
-                    vm: &self.vm,
-                    shared,
-                },
-            );
+            (text.watcher)(&line, &self.control());
         }
     }
 }
@@ -253,13 +287,35 @@ impl<'a> Machine<'a> {
             limit: Duration::from_secs(10),
             monitor,
             watcher: Box::new(|_, _| ()),
+            listener: Box::new(|_, _| ()),
         }
+    }
+
+    /// Loads a kernel, to be started in place of what `arm_entry` said. The number of vCPUs and the
+    /// memory must be set before.
+    ///
+    /// # Errors
+    /// It is no arm64 kernel, or doesn't fit into the memory.
+    pub fn boot(&mut self, linux: Linux) -> Result<(), Error> {
+        let placed = linux.place(self.cpus, self.ram)?;
+        self.load.extend(placed.load);
+        self.arm_entry = placed.entry;
+        self.arm_x0 = placed.x0;
+        Ok(())
     }
 
     /// Calls `watcher` with each line of the log while the vCPU that wrote it waits.
     #[must_use]
     pub fn watch(mut self, watcher: impl FnMut(&str, &Control) + Send + 'a) -> Machine<'a> {
         self.watcher = Box::new(watcher);
+        self
+    }
+
+    /// Calls `listener` with each line that the ARM system writes to its serial port, while the vCPU
+    /// that wrote it waits. It can answer with [`Control::send`].
+    #[must_use]
+    pub fn listen(mut self, listener: impl FnMut(&str, &Control) + Send + 'a) -> Machine<'a> {
+        self.listener = Box::new(listener);
         self
     }
 
@@ -321,14 +377,17 @@ impl<'a> Machine<'a> {
             taken: 0,
             seen: 0,
             console: Vec::new(),
+            heard: 0,
             cpus: BTreeMap::new(),
             watcher: self.watcher,
+            listener: self.listener,
         };
         let common = Common {
             vm,
             low,
             run_size,
             stop: AtomicBool::new(false),
+            serial: Mutex::new(Serial::new()),
             text: Mutex::new(text),
             end: Mutex::new(None),
             ended: Condvar::new(),
@@ -601,7 +660,7 @@ fn run_loop(common: &Common, vcpu: &Fd, page: *mut u8) -> Result<(), Error> {
             }
             kvm::EXIT_MMIO => {
                 let m = state.mmio();
-                let answer = device(common, m.at, m.write.then_some(m.data));
+                let answer = device(common, m.at, m.write.then_some(m.data))?;
                 if !m.write {
                     // SAFETY: the value's place in this kind of exit.
                     let data = unsafe { page.add(40) };
@@ -642,16 +701,24 @@ fn call(common: &Common, value: u32) {
 }
 
 /// An access outside of memory: `value` is what is written, the result what is read.
-fn device(common: &Common, at: u64, value: Option<u64>) -> u64 {
-    match (at.wrapping_sub(LOW_BASE + SERIAL), value) {
-        (0, Some(value)) => lock(&common.text).console.push(value as u8),
-        (0x18, None) => return SERIAL_IDLE,
-        (0..0x1000, _) => (),
-        _ => common.end(End::Broken(format!(
-            "nothing is at {at:#x} (written: {value:x?})"
-        ))),
+fn device(common: &Common, at: u64, value: Option<u64>) -> Result<u64, Error> {
+    let offset = at.wrapping_sub(LOW_BASE + SERIAL);
+    if offset >= SERIAL_LEN {
+        let what = value.map_or("read".to_owned(), |v| format!("written: {v:#x}"));
+        let arm = at.wrapping_sub(LOW_BASE);
+        common.end(End::Broken(format!(
+            "no device is at {at:#x}, ARM's {arm:#x} ({what})"
+        )));
+        return Ok(0);
     }
-    0
+    let control = common.control();
+    let Some(value) = value else {
+        return Ok(control.serial(|serial| serial.read(offset))?.into());
+    };
+    if let Some(byte) = control.serial(|serial| serial.write(offset, value as u32))? {
+        common.sent(byte);
+    }
+    Ok(0)
 }
 
 fn registers(number: u32, vcpu: &Fd) -> Result<String, Error> {

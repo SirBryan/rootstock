@@ -7,23 +7,26 @@ const TARGET: &str = "x86_64-unknown-none";
 /// Of the ARM programs in `bare`.
 pub(crate) const GUEST_TARGET: &str = "aarch64-unknown-none-softfloat";
 
-/// Builds the monitor with its self-tests and runs the ignored tests of run-vm on it. `tests` go to
-/// nextest as they are: a filter, or its options.
+/// Builds the monitor with its self-tests and the ARM programs of `bare`, and runs the ignored tests of run-vm on them.
+/// `tests` go to nextest as they are: a filter, or its options.
 pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
     let target = root.join("target");
-    let build = Command::new("cargo")
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--package=monitor",
-            "--features=selftest",
-        ])
-        .arg(format!("--target={TARGET}"))
-        .env("CARGO_TARGET_DIR", &target)
-        .current_dir(root)
-        .status();
-    if !succeeded("building the monitor", build) {
+    let build = |what: &str, args: &[&str]| {
+        let status = Command::new("cargo")
+            .args(["build", "--release", "--locked"])
+            .args(args)
+            .env("CARGO_TARGET_DIR", &target)
+            .current_dir(root)
+            .status();
+        succeeded(what, status)
+    };
+    let monitor = [
+        "--package=monitor",
+        "--features=selftest",
+        &format!("--target={TARGET}"),
+    ];
+    let programs = ["--package=bare", &format!("--target={GUEST_TARGET}")];
+    if !build("building the monitor", &monitor) || !build("building the ARM programs", &programs) {
         return ExitCode::FAILURE;
     }
     let tests = Command::new("cargo")
@@ -39,6 +42,10 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         .env(
             "ROOTSTOCK_MONITOR",
             target.join(TARGET).join("release/monitor"),
+        )
+        .env(
+            "ROOTSTOCK_BARE",
+            target.join(GUEST_TARGET).join("release/bare"),
         )
         .current_dir(root)
         .status();

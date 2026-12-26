@@ -2,16 +2,36 @@
 //! lines, and an end that is always reached. The monitor's tests run in it.
 //!
 //! It keeps `abi`'s side of the start and the calls. [`flat`] makes the monitor's file from the
-//! linker's.
+//! linker's. [`Linux`] is a kernel with its first programs, put into memory as arm64's boot protocol
+//! asks, with a device tree of this machine.
 mod image;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod kvm;
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code, reason = "only its tests run without the machine")
+)]
+mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod machine;
+mod places;
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code, reason = "only its tests run without the machine")
+)]
+mod serial;
+mod tree;
 
 pub use image::flat;
+pub use linux::Linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machine::{Control, End, Machine, Outcome};
+
+/// The device tree that a kernel gets in this machine, without first programs.
+#[must_use]
+pub fn device_tree(cpus: u32, ram: abi::Span, command_line: &str) -> Vec<u8> {
+    tree::of_machine(cpus, ram, command_line, None)
+}
 
 /// What was attempted, and why it failed.
 #[derive(Debug)]

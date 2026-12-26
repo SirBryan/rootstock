@@ -12,6 +12,10 @@ let outcome = machine.run()?;       // how it ended, its log, and how long it to
 Every run ends: the machine is stopped once `limit` has passed. It keeps to [`abi`](../abi) and offers nothing beyond
 it, so what works here is what QEMU has to provide as well.
 
+It also starts ARM systems. A flat program goes into `load`, with its first instruction in `arm_entry`. A Linux kernel
+(`Linux`, `Machine::boot`) is placed as arm64's boot protocol asks, with a device tree of this machine and an archive of
+first programs. `Machine::listen` hears each line of the serial port, and `Control::send` types into it.
+
 ## Tests
 
 They need Linux on x86-64 with `/dev/kvm`, and a monitor built with its self-tests, so `cargo xtask check` skips them:
@@ -21,8 +25,19 @@ cargo xtask vm                  # all of them
 cargo xtask vm code_of_both     # those with this in their names
 ```
 
+`tests/guests.rs` runs the ARM programs of [`bare`](../bare) and compares with a real chip's answers. With
+`ROOTSTOCK_LINUX` naming a directory with `Image-*` kernels and an `initramfs.cpio`, it starts these too, on
+`ROOTSTOCK_LINUX_CPUS` vCPUs. No kernel is part of this repository. What a kernel needs built in: PL011, GICv3, the
+architected timer, PSCI, an initramfs, and 47 bits of address with 16 KiB pages or 39 with 4 KiB. The archive's last
+line on the console is to be `guest: all is well`, and then the machine is switched off.
+
+`cargo run -p run-vm --example device-tree 1 256 "console=ttyAMA0" > tree.dtb` writes the device tree, with which the
+same kernel starts in QEMU's `virt` machine.
+
 ## Where things are
 
 - `src/machine.rs`: the machine, its calls and its serial port. `src/kvm.rs`: KVM's interface.
+- `src/linux.rs`: where a kernel goes. `src/tree.rs`: the device tree. `src/serial.rs`: the PL011. `src/places.rs`: where
+  devices are.
 - `src/image.rs`: `flat`, which makes the monitor's flat file from the linker's ELF file.
-- `tests/machinery.rs`: the tests.
+- `tests/machinery.rs`: the monitor's own tests. `tests/guests.rs`: ARM guests.

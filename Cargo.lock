@@ -152,6 +152,7 @@ name = "run-vm"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "bare",
  "libc",
 ]
 
