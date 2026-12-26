@@ -733,7 +733,10 @@ impl<'a> Emitter<'a> {
     fn finish(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
         self.fused = 1;
         self.again = true;
-        for cold in core::mem::take(&mut self.cold) {
+        // The other way of doing an instruction may leave some to the runtime, and adds that here.
+        let mut at = 0;
+        while let Some(&cold) = self.cold.get(at) {
+            at += 1;
             let start = self.asm.position();
             let (mut word, commit) = (cold.word, if cold.changed { 0 } else { NEVER });
             (self.now, self.flags, self.open) = (cold.map, cold.flags, cold.open);

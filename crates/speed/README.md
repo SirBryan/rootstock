@@ -74,6 +74,7 @@ for one CPU helps it.
 | `msort` | A merge sort with a comparison called through a pointer |
 | `nbody` | Bodies that attract each other, in `f64` |
 | `objc` | Methods found by name, and counts of references |
+| `script` | A hash as a JavaScript engine makes it without a compiler: doubles, each tested for an integer of 32 bits |
 | `sha256` | SHA-256 in plain arithmetic: more values at once than x86-64 has registers |
 | `simd` | Loops that a compiler makes vectors of |
 | `sort` | A quicksort |

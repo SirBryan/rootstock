@@ -603,6 +603,116 @@ fn programs_on_vectors_with_this_cpus_features_give_the_same() {
     run(&mut tester(features).unwrap(), &all, 30_000, 3);
 }
 
+/// Some at once are seen to by other code than one alone, so every lane has another one.
+#[test]
+fn conversions_to_integers_end_where_those_of_arm_do() {
+    let (scalar, vector) = (forms(), vector_forms());
+    let all = scalar.iter().chain(&vector);
+    let words = all
+        .filter(|(name, _)| name.starts_with("fcvt") || name.starts_with("fjcvt"))
+        .flat_map(|(_, words)| words)
+        .filter(|&&word| match decode(word) {
+            Inst::FpToInt { .. } | Inst::Fjcvtzs { .. } => true,
+            Inst::VFixed { to_int, .. } => to_int,
+            Inst::V2 { .. } => true,
+            _ => false,
+        });
+    let mut tester = tester(Features::default()).unwrap();
+    let mut random = Random(7);
+    let mut window = Box::new([0; WINDOW_BYTES]);
+    let mut wrong = String::new();
+    for &word in words {
+        let inst = decode(word);
+        let (size, fbits) = match inst {
+            Inst::FpToInt { size, fbits, .. } => (size, fbits),
+            Inst::VFixed { esz, fbits, .. } => (esz, fbits),
+            Inst::Fjcvtzs { .. } => (Size::D, 0),
+            _ => (lanes_of(&inst).0, 0),
+        };
+        // Vd or Rd is 2, and the source V1.
+        let word = word | 1 << 5 | 2;
+        let program = Program {
+            words: vec![word],
+            vectors: [1, 2, 1, 2],
+            generals: [2, 2, 31],
+            size,
+            packed: true,
+            integers: false,
+            brain: false,
+            shortened: false,
+        };
+        let numbers = borders(size, fbits.into());
+        for turn in 0..numbers.len() {
+            let mut before = start(&mut random, &program);
+            before.fpcr = 0;
+            before.v[1] = (0..128 / size.bits()).fold(0, |all, lane| {
+                let number = match lane {
+                    // Mostly beside an ordinary one.
+                    0 => power_of_two(size, 3),
+                    _ => numbers[(turn + lane as usize * 5) % numbers.len()],
+                };
+                all << size.bits() | u128::from(number)
+            });
+            let (after, loose) = expected(&before, &program.words);
+            let mut now = before;
+            let mut memory = Window {
+                at: WINDOW_AT,
+                bytes: &mut window,
+            };
+            let outcome = tester.run(&program.words, &mut now, &mut memory);
+            now.fpsr = now.fpsr & !loose | after.fpsr & loose;
+            if outcome != Outcome::Done || now != after {
+                wrong += &format!("{outcome:?}\n{}", describe(&program, &before, &after, &now));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+fn power_of_two(size: Size, exponent: i32) -> u64 {
+    match size {
+        Size::H => ((15 + exponent) as u64) << 10,
+        Size::S => ((127 + exponent) as u64) << 23,
+        _ => ((1023 + exponent) as u64) << 52,
+    }
+}
+
+/// The ends of the integers that have `fbits` bits behind the point, with their neighbours, what rounds to them, and
+/// what is no number.
+fn borders(size: Size, fbits: i32) -> Vec<u64> {
+    let bias = match size {
+        Size::H => 15,
+        Size::S => 127,
+        _ => 1023,
+    };
+    let mut numbers = vec![0, 1];
+    for whole in [0, 15, 16, 31, 32, 63, 64, 84] {
+        let exponent = whole - fbits;
+        if exponent.abs() >= bias {
+            continue;
+        }
+        let end = power_of_two(size, exponent);
+        numbers.extend([end - 1, end, end + 1]);
+        if size == Size::D && whole <= 32 {
+            // A half and one before and behind it.
+            let half = 1 << (51 - whole);
+            numbers.extend([
+                end - half,
+                end - half / 2,
+                end + half,
+                end + half + 1,
+                end + 2 * half,
+            ]);
+        }
+    }
+    let infinite = power_of_two(size, bias + 1);
+    let quiet = infinite | infinite >> 1 & !infinite;
+    numbers.extend([infinite - 1, infinite, infinite + 1, quiet, quiet + 1]);
+    let sign = 1 << (size.bits() - 1);
+    numbers.iter().flat_map(|&n| [n, n | sign]).collect()
+}
+
 /// x86's estimates, which this starts from, differ between CPUs. ARM's depend on the sign, the exponent and
 /// the first 8 digits: these are all of them, with anything behind.
 #[test]

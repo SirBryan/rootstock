@@ -1153,12 +1153,12 @@ impl Emitter<'_> {
         let n = self.source(vn, shape, w);
         self.look_at_lanes(shape, n);
         if shape.lanes == Lanes::One {
-            self.unsigned_to_general(true, round, Size::D, Size::D, n, RAX);
+            self.unsigned_to_general(true, round, Size::D, (Size::D, n), RAX, Emitter::rare_if);
             return self.write_general_lanes(vd, None);
         }
-        self.unsigned_to_general(true, round, Size::D, Size::D, n, RDX);
+        self.unsigned_to_general(true, round, Size::D, (Size::D, n), RDX, Emitter::rare_if);
         self.asm.vector(VUNPCKHPD, w, n, n);
-        self.unsigned_to_general(true, round, Size::D, Size::D, w, RAX);
+        self.unsigned_to_general(true, round, Size::D, (Size::D, w), RAX, Emitter::rare_if);
         self.asm.low_from(t, RDX);
         self.asm.insert_high(t, RAX);
         self.vector_write(vd, t);
