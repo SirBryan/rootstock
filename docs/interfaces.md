@@ -89,6 +89,7 @@ pub struct Private {
     pub tpidr_el1: u64,
     pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
     pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
+    pub recalled: u64,                    // the page of EL1's last `ic ivau`, if no `dsb` came since (rule 8), or 1
     pub ready: [Ready; 2],                // of EL0 and EL1: what a host needs to go there by itself (section 6)
     pub regs: [u64; 256],                 // all other system registers, by `el1::Place`
 }
@@ -539,6 +540,9 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
    kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
+   **One `ic ivau` does for the others of its page** until the next `dsb`. ARM puts an `ic` in no order with stores and other `ic`s but by a `dsb` between them, so the later ones may as well have been done with
+   the first; whoever makes units of the page from then on has a copy of it that is no older. A kernel does 64 to 256 in a row. The host notes the page, by its address, in `Private.recalled`, and takes that back at a
+   `dsb` and when the page tables become others; units of EL1 leave only for another page.
 9. **Order of memory.** Plain loads and stores are plain. LDAR and LDAPR are plain loads. STLR is `xchg`, or a store and a locked operation. DMB ISHLD and ISHST keep the compiler from
    moving accesses and emit nothing. DMB ISH and DSB are a locked operation. **The translator never moves, joins or drops a guest memory access**, except that all that one instruction
    accesses may be one access. Where such a store crosses into a page that faults, nothing is stored, and the instruction starts again. By-hand accesses to devices keep ARM's sizes.
