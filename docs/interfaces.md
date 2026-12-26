@@ -25,6 +25,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
 | `inplace` | For arm64 hosts ([how](arm64-host.md)): which instructions the host's CPU can't do, and what takes their place. Pure logic | yes |
 | `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator |
+| `monitor-arm64` | The same program for arm64 hosts, by `inplace` instead of the translator: start, page tables, copies of code and their stubs, all vCPUs | the program |
 | `abi` | What QEMU (or `run-vm`) and the monitor share; writes the C header | yes |
 | `linux-user` | What a static arm64 Linux program needs around its code: loading its file, its first stack, the answers to its system calls | no |
 | `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs. On an arm64 host it runs them in place, by `inplace` | no |
