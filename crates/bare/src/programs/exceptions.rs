@@ -68,7 +68,8 @@ fn el1_on_el0s_stack() {
             // SAFETY: the stack pointer is EL1's own again behind the block, and the instruction
             // changes `x0` alone.
             unsafe {
-                asm!("msr sp_el0, {sp}", "adr {at}, 2f", "msr nzcv, {flags}", "msr spsel, #0",
+                asm!(".arch_extension lse", ".arch_extension rcpc",
+                    "msr sp_el0, {sp}", "adr {at}, 2f", "msr nzcv, {flags}", "msr spsel, #0",
                     "2:", $code, "msr spsel, #1",
                     sp = in(reg) $sp, at = out(reg) at, flags = in(reg) FLAGS, out("x0") _)
             };
@@ -79,6 +80,9 @@ fn el1_on_el0s_stack() {
     with_sp!("sp_el0", "brk #1", LINE);
     with_sp!("a misaligned sp_el0", "ldr x0, [sp]", LINE + 8);
     with_sp!("a misaligned sp_el0", "add x0, sp, #16", LINE + 8);
+    // Newer instructions, which a machine may do by other means.
+    with_sp!("a misaligned sp_el0", "ldadd x0, x0, [sp]", LINE + 8);
+    with_sp!("a misaligned sp_el0", "ldapr x0, [sp]", LINE + 8);
     // The stack pointer in use has no name of its own.
     with_sp!("sp_el0", "mrs x0, sp_el0", LINE);
     with_sp!("sp_el0", "msr sp_el0, x0", LINE);
@@ -121,6 +125,13 @@ fn el0() {
         enter(&mut frame);
         frame.x[0] = 0;
         crate::cpu::tell_el0("ldr x0, [sp] with sp misaligned", at, &frame);
+        if sa0 != 0 {
+            let at = el0_code!("ldadd x0, x0, [sp]");
+            frame = user(at, 0, 0);
+            frame.sp -= 24;
+            enter(&mut frame);
+            crate::cpu::tell_el0("ldadd x0, x0, [sp] with sp misaligned", at, &frame);
+        }
     }
     set!("sctlr_el1", sctlr);
 }

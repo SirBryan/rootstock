@@ -224,12 +224,11 @@ TPIDRRO_EL0, FPCR's bits for half precision, the identity, cache and counter reg
 
 **With the guest's MMU off** all memory is a device's, which the monitor's tables don't say. The CPU checks alignment then, and `DC ZVA` traps, so that both fault as they should.
 
-**Known differences.** A branch to an address with a tag, where TBID says that code has none, goes on without the tag instead of faulting; an `ERET` there faults as it should. The stack pointer's alignment is not
-checked for an instruction that traps. A guest that reads or runs an address of a region of stubs (section 2) may not get its translation fault.
+**Known differences.** A branch to an address with a tag, where TBID says that code has none, goes on without the tag instead of faulting; an `ERET` there faults as it should. A guest that reads or runs an address of a region of stubs (section 2) may not get its translation fault.
 
 **What traps is done in Rust.** `inplace::operate` has the instructions on registers and falls back on the one that `xlate` has for x86. `xlate::access` has the loads and stores, also for one that faults here
 and not on Apple's CPUs: ordered, exclusive and atomic accesses at an address that is no multiple of their size. An exclusive load done that way leaves its reservation in `Cpu::excl_addr`, which the CPU
-knows nothing of, so from the first of them on each `CLREX` traps too.
+knows nothing of, so from the first of them on each `CLREX` traps too. The stack pointer's alignment, which the CPU looks at before it does an access, is looked at here for one that it can't do.
 
 ## 5. In a process
 

@@ -762,6 +762,10 @@ impl Runner {
                 }
             }
             Inst::Sys { op, rt } => self.operate(word, op, self.value(rt)),
+            // For what it does itself, the CPU has looked at the stack pointer.
+            _ if inst.access().is_some() && self.has_bad_stack(&inst) => {
+                self.raise(Trap::MisalignedSp);
+            }
             _ if inst.access().is_some() => self.access(word),
             Inst::Barrier {
                 op: BarrierOp::Clrex,
@@ -784,6 +788,15 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Whether the address of this access is the stack pointer's, which has to be a multiple of 16 and isn't.
+    fn has_bad_stack(&self, inst: &Inst) -> bool {
+        const SA: u64 = 1 << 3;
+        const SA0: u64 = 1 << 4;
+        let sctlr = self.vcpu.private.regs[el1::Place::Sctlr as usize];
+        let looks = sctlr & if at_el0(&self.vcpu) { SA0 } else { SA } != 0;
+        looks && inst.uses().x >> Reg::SP.0 & 1 != 0 && self.vcpu.cpu.sp & 15 != 0
     }
 
     fn value(&self, register: Reg) -> u64 {

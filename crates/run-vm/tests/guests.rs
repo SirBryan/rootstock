@@ -21,7 +21,7 @@ mod tests {
     /// pointer's alignment is not checked, nor an address's while the MMU is off, and programs may always
     /// zero blocks and read the counter.
     const KNOWN: &[&str] = &[
-        "a misaligned sp_el0, ldr",
+        "a misaligned sp_el0, ld",
         "with sp misaligned",
         "ldr q0, [x0] at 8",
         "el0 dc zva",

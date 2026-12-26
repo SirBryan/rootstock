@@ -15,6 +15,8 @@ sp_el0, svc #1: vector 000 esr 56000001 spsr 600003c4 elr +4 then 000003c5
 sp_el0, brk #1: vector 000 esr f2000001 spsr 600003c4 elr +0 then 000003c5
 a misaligned sp_el0, ldr x0, [sp]: vector 000 esr 9a000000 spsr 600003c4 elr +0 then 000003c5
 a misaligned sp_el0, add x0, sp, #16: nothing, x0 0x0
+a misaligned sp_el0, ldadd x0, x0, [sp]: vector 000 esr 9a000000 spsr 600003c4 elr +0 then 000003c5
+a misaligned sp_el0, ldapr x0, [sp]: vector 000 esr 9a000000 spsr 600003c4 elr +0 then 000003c5
 sp_el0, mrs x0, sp_el0: vector 000 esr 02000000 spsr 600003c4 elr +0 then 000003c5
 sp_el0, msr sp_el0, x0: vector 000 esr 02000000 spsr 600003c4 elr +0 then 000003c5
 a misaligned sp_el0 and no check, ldr x0, [sp]: nothing, x0 0x0
@@ -31,6 +33,7 @@ el0 br x0: vector 400 esr 8a000000 spsr 60000000 elr 40200002 far 40200002 then 
 el0 br x0: vector 400 esr 8a000000 spsr 60000000 elr 40200001 far 40200001 then 000003c5
 el0 ldr x1, [x0]: nothing, x0 0x41000000
 el0 ldr x0, [sp] with sp misaligned: vector 400 esr 9a000000 spsr 60000000 elr +0 then 000003c5
+el0 ldadd x0, x0, [sp] with sp misaligned: vector 400 esr 9a000000 spsr 60000000 elr +0 then 000003c5
 el0 ldr x0, [sp] with sp misaligned: nothing, x0 0x0
 el0 mrs x0, ttbr0_el1: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
 el0 msr vbar_el1, x0: vector 400 esr 02000000 spsr 60000000 elr +0 then 000003c5
