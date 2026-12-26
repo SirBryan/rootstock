@@ -237,8 +237,13 @@ fn interrupted() {
     COUNT.store(0, SeqCst);
     // At EL1, ended by the handler alone.
     fn leave(frame: &mut Frame) {
+        let last = COUNT.load(SeqCst) == 49;
+        if last {
+            // Another could come before the loop's end masks it again.
+            AGAIN.store(0, SeqCst);
+        }
         tick(frame);
-        if COUNT.load(SeqCst) == 50 {
+        if last {
             frame.elr = frame.x[30];
         }
     }
@@ -252,6 +257,7 @@ fn interrupted() {
     say!("an endless loop at el1: {} interrupts", COUNT.load(SeqCst));
 
     COUNT.store(0, SeqCst);
+    AGAIN.store(1000, SeqCst);
     hook(Some(tick));
     next();
     let (mut a, mut b, mut c, mut rounds) = (0_u64, 1_u64, 0_u64, 0_u64);
