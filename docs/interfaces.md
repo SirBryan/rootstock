@@ -118,7 +118,9 @@ pub struct SysReg(pub u16);                   // op0:op1:CRn:CRm:op2 as in the e
 impl Inst {
     pub fn flow(&self) -> Flow;               // Next, Jump(i64), Cond(i64), Call(i64), JumpReg, CallReg, Ret, Exception
     pub fn uses(&self) -> Mask; pub fn defs(&self) -> Mask;   // X0-X30, SP, V0-V31, and each of N Z C V
+    pub fn conditions(&self) -> u16;          // the conditions read, by number; ADC and SBC count as Cs
     pub fn access(&self) -> Option<Access>;   // bytes, load or store, write-back, ordered, as-user; None: cannot fault on data
+                                              // DC ZVA: 64 bytes (`ZVA_BYTES`), so the guest's DCZID_EL0 says 64. DC and IC by address: 0
     pub fn need(&self) -> Need;               // LSE, PAuth, FP16, ...: undefined where the guest's ID registers lack it
 }
 ```
@@ -380,7 +382,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 
 | Part | Check |
 |---|---|
-| `a64` | Every word of a published ARM table decodes to the named operation; no word is claimed twice |
+| `a64` | Every encoding of a published ARM table decodes, and nothing the table lacks; registers and extensions are the table's; `against-llvm`: outside SVE, SME and AMX, each word prints as LLVM prints it |
 | `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault once, which must give the state from before the instruction |
 | `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped, one that a drop overtook between copy and `place` among them |
 | `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; the race of rule 6, driven step by step |
