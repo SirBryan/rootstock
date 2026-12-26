@@ -759,6 +759,15 @@ impl<'a> Emitter<'a> {
         self.done = instructions;
     }
 
+    /// The place of this instruction's step.
+    pub(crate) fn here(&self) -> usize {
+        self.at
+    }
+
+    pub(crate) fn steps(&self) -> &'a [Step] {
+        self.steps
+    }
+
     /// This instruction's word.
     pub(crate) fn word(&self) -> u32 {
         self.steps[self.at].word

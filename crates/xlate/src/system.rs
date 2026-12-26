@@ -6,7 +6,7 @@
 
 use core::mem::offset_of;
 
-use a64::{FlagOp, Inst, PstateField, Reg, Size, SysOp, SysReg};
+use a64::{BarrierOp, FlagOp, Inst, PstateField, Reg, Size, SysOp, SysReg};
 use el1::{Absent, Place};
 use state::{Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
@@ -346,9 +346,17 @@ impl Emitter<'_> {
     }
 
     /// `(time stamp counter * cntvct_mul >> 32) + cntvct_offset`.
+    ///
+    /// The CPU may read its counter before an earlier load, and after a later one. ARM's may as well, but
+    /// not over an ISB. So LFENCE stands before each reading, whether or not there is an ISB, and behind a
+    /// reading at the next ISB.
     fn virtual_counter(&mut self, rt: Reg) {
-        // An ISB before it is to keep the reading from coming too early, and does nothing itself.
-        self.asm.wait_for_all();
+        let before = self.here().checked_sub(1);
+        if !before
+            .is_some_and(|before| self.is_isb_before(before) && self.orders_the_counter(before))
+        {
+            self.asm.wait_for_all();
+        }
         self.asm.rdtsc();
         self.asm.shift(Width::B64, Shift::Shl, RDX, 32);
         self.asm.alu(Width::B64, Alu::Or, RAX, RDX);
@@ -358,6 +366,37 @@ impl Emitter<'_> {
         let offset = shown(offset_of!(Shown, cntvct_offset));
         self.asm.alu(Width::B64, Alu::Add, RAX, offset);
         self.write(rt, RAX);
+    }
+
+    /// Whether the ISB at this step may be the first behind a reading of the counter. What came before the
+    /// block is not known: it may be another unit's.
+    pub(crate) fn orders_the_counter(&self, isb: usize) -> bool {
+        let mut at = isb;
+        while let Some(before) = at.checked_sub(1).filter(|_| !self.steps()[at].leader) {
+            match self.steps()[before].inst {
+                Inst::Mrs {
+                    reg: SysReg::CNTVCT_EL0,
+                    ..
+                } => return true,
+                Inst::Barrier {
+                    op: BarrierOp::Isb, ..
+                } => return false,
+                _ => at = before,
+            }
+        }
+        true
+    }
+
+    /// Whether this step is an ISB that nothing but the next one follows.
+    fn is_isb_before(&self, at: usize) -> bool {
+        let isb = matches!(
+            self.steps()[at].inst,
+            Inst::Barrier {
+                op: BarrierOp::Isb,
+                ..
+            }
+        );
+        isb && !self.steps()[at + 1].leader
     }
 
     /// XPACI and XPACD: bits 63 to 47 become bit 55, but for a tag of data in the low half, which stays.
@@ -456,5 +495,73 @@ mod crc {
             bit += 1;
         }
         quotient
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use state::{Features, Plan};
+    use unit::Unit;
+
+    use super::*;
+    use crate::{Request, translate};
+
+    const LFENCE: &[u8] = &[0x0f, 0xae, 0xe8];
+    const RDTSC: &[u8] = &[0x0f, 0x31];
+
+    /// The two instructions in the order in which a unit of these words has them: `F` and `R`.
+    fn fences_and_readings(words: &[u32]) -> String {
+        let mut unit = Unit::default();
+        let request = Request {
+            words,
+            entry: 0,
+            ctx: Ctx(0),
+            tagged: &[],
+            plan: &Plan::new(Features::default()),
+            limit: 100,
+        };
+        translate(&request, &mut |_, _| false, &mut unit);
+        let from = |at: usize| &unit.code[at..];
+        let places = 0..unit.code.len();
+        let seen = places.filter_map(|at| match from(at) {
+            code if code.starts_with(LFENCE) => Some('F'),
+            code if code.starts_with(RDTSC) => Some('R'),
+            _ => None,
+        });
+        seen.collect()
+    }
+
+    /// No timing shows it: what would go wrong is some ten cycles long.
+    #[test]
+    fn a_reading_of_the_counter_stays_between_the_isbs_around_it() {
+        const READ: u32 = 0xd53b_e040; // mrs x0, CNTVCT_EL0
+        const ISB: u32 = 0xd503_3fdf;
+        const LOAD: u32 = 0xf940_0022; // ldr x2, [x1]
+        const DMB: u32 = 0xd503_39bf; // dmb ishld
+        const SKIP: u32 = 0xb400_0040; // cbz x0, 2
+        const CALL: u32 = 0x9400_0004; // bl 4
+        const RET: u32 = 0xd65f_03c0;
+        for (words, seen) in [
+            // A load before it: the reading waits, with an ISB or without.
+            (&[LOAD, READ, RET][..], "FR"),
+            (&[LOAD, ISB, READ, RET], "FR"),
+            // A load behind it, and an ISB between.
+            (&[READ, ISB, LOAD, RET], "FRF"),
+            (&[READ, DMB, LOAD, ISB, LOAD, RET], "FRF"),
+            (&[READ, LOAD, RET], "FR"),
+            // Of several, the first is enough.
+            (&[READ, ISB, LOAD, ISB, LOAD, RET], "FRF"),
+            // The second reading has the ISB's.
+            (&[READ, ISB, READ, RET], "FRFR"),
+            (&[LOAD, ISB, ISB, READ, RET], "FFR"),
+            // Behind a branch, a call or an entry, another block may have read it.
+            (&[READ, SKIP, LOAD, ISB, LOAD, RET], "FRF"),
+            (&[CALL, ISB, LOAD, RET, RET], "F"),
+            (&[ISB, LOAD, RET], "F"),
+        ] {
+            assert_eq!(fences_and_readings(words), seen, "{words:08x?}");
+        }
     }
 }
