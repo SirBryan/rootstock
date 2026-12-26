@@ -3,12 +3,17 @@
 //! ```sh
 //! cargo build --release -p a64-tests --bin replay --target aarch64-unknown-linux-musl
 //! replay [EVERY [FIRST]]
+//! replay code EVERY FIRST PER_LINE FILE...
 //! ```
 //!
 //! It is one file that needs nothing of the system it runs on, which is Linux or macOS on ARM. In a guest it
 //! tests what no test of the translator alone does: the machine's own page tables, and a system that
 //! interrupts and takes pages away. Each case's window loses its rights and gets them back first, so its
 //! first access finds no translation.
+//!
+//! With `code` it runs the code in files as `found` says, of every EVERYth page from FIRST on, and
+//! writes a hash of what came out for each PER_LINE pages: for a comparison with another machine. With
+//! PER_LINE 0 it writes one for each stop.
 //!
 //! One in EVERY of the forms and blocks is run, from the number FIRST on, and all other cases. It ends with
 //! 0 if all was right but for what `docs/plan.md`, section 6, says.
@@ -27,6 +32,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     use a64_tests::forms;
     use a64_tests::table::Table;
 
+    if env::args().nth(1).is_some_and(|what| what == "code") {
+        return code(&env::args().skip(2).collect::<Vec<_>>());
+    }
     let mut numbers = env::args().skip(1).map(|number| number.parse::<u32>());
     let every = numbers.next().transpose()?.unwrap_or(1).max(1);
     let first = numbers.next().transpose()?.unwrap_or(0);
@@ -77,6 +85,50 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
+fn code(arguments: &[String]) -> Result<ExitCode, Box<dyn Error>> {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+
+    use a64_tests::case::Hash;
+    use a64_tests::chip::Chip;
+    use a64_tests::found::{PAGE, Pages};
+
+    let [every, first, per_line, files @ ..] = arguments else {
+        return Err("replay code EVERY FIRST PER_LINE FILE...".into());
+    };
+    let [every, first, per_line]: [u64; 3] = [every.parse()?, first.parse()?, per_line.parse()?];
+    let mut pages = Pages::new(Chip::new()?);
+    let mut bytes = vec![0; PAGE];
+    for (number, path) in files.iter().enumerate() {
+        let file = File::open(path)?;
+        let count = file.metadata()?.len() / PAGE as u64;
+        let (mut line, mut done, mut from) = (Hash(0), 0, first);
+        for page in (first..count).step_by(every.max(1) as usize) {
+            file.read_exact_at(&mut bytes, page * PAGE as u64)?;
+            let mut tell = |start: usize, at: u64, hash: u64| {
+                if per_line == 0 {
+                    println!("{number} {page} {start} {at:#x}: {hash:016x}");
+                }
+            };
+            let Some(hash) = pages.run(&bytes, page, &mut tell) else {
+                continue;
+            };
+            line.add(hash);
+            done += 1;
+            if done == per_line {
+                println!("{number} {from} to {page}: {:016x}", line.0);
+                (line, done, from) = (Hash(0), 0, page + 1);
+            }
+        }
+        if done != 0 {
+            println!("{number} {from} to the end: {:016x}", line.0);
+        }
+    }
+    println!("replay: {}", pages.told());
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(not(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64")))]

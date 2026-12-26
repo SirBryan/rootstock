@@ -121,7 +121,7 @@ impl Chip {
 }
 
 /// Takes the window's rights and gives them back.
-fn chill() {
+pub(crate) fn chill() {
     for access in [libc::PROT_NONE, libc::PROT_READ | libc::PROT_WRITE] {
         // SAFETY: this is the window `Chip::new` mapped; nothing uses it now.
         let result = unsafe { libc::mprotect(WINDOW_AT as *mut c_void, WINDOW_BYTES, access) };
@@ -162,22 +162,28 @@ fn place(words: &[u32], at: u64) {
     unsafe { system::written(at as *mut c_void, 4 * words.len()) };
 }
 
-impl Machine for Chip {
-    fn loads_in_part(&self) -> bool {
-        true
+/// What ended a run: the signal, and the address and syndrome of a fault.
+pub(crate) struct Stop {
+    pub(crate) signal: c_int,
+    pub(crate) far: u64,
+    pub(crate) esr: u32,
+}
+
+impl Chip {
+    /// Has the words of a whole page run from now on, from [`CODE_AT`] on. All but the last word are its.
+    pub(crate) fn fill(&mut self, words: &[u32]) {
+        place(&words[..words.len().min(CODE_BYTES / 4 - 1)], CODE_AT);
     }
 
-    fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome {
-        assert_eq!(memory.at, WINDOW_AT, "a window at another address");
-        let at = state.pc;
-        place(words, at);
-        // SAFETY: the window's page is mapped, writable, as long as the bytes, and not theirs.
-        unsafe {
-            ptr::copy_nonoverlapping(memory.bytes.as_ptr(), WINDOW_AT as *mut u8, WINDOW_BYTES)
-        };
-        if self.cold {
-            chill();
-        }
+    /// The window, which the words that run change.
+    pub(crate) fn window(&mut self) -> &mut [u8; WINDOW_BYTES] {
+        // SAFETY: the window's page is mapped, writable and as long, and nothing else has it while `self`
+        // is borrowed.
+        unsafe { &mut *(WINDOW_AT as *mut [u8; WINDOW_BYTES]) }
+    }
+
+    /// Runs the words that are at the state's PC until something ends it.
+    pub(crate) fn go(&mut self, state: &mut State) -> Stop {
         let mut running = Running {
             case: *state,
             own: None,
@@ -193,28 +199,44 @@ impl Machine for Chip {
         // SAFETY: as above, takes it back.
         unsafe { libc::alarm(0) };
         RUNNING.store(ptr::null_mut(), Ordering::SeqCst);
-        // SAFETY: as above; the case has ended, so nothing writes the page now.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                WINDOW_AT as *const u8,
-                memory.bytes.as_mut_ptr(),
-                WINDOW_BYTES,
-            )
-        };
-        place(&vec![BRK; words.len()], at);
-
         // The system clears x18 when it likes.
         running.case.x[18] = state.x[18];
-        let before = std::mem::replace(state, running.case);
+        *state = running.case;
+        Stop {
+            signal: running.signal,
+            far: running.far,
+            esr: running.esr,
+        }
+    }
+}
+
+impl Machine for Chip {
+    fn loads_in_part(&self) -> bool {
+        true
+    }
+
+    fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome {
+        assert_eq!(memory.at, WINDOW_AT, "a window at another address");
+        let at = state.pc;
+        place(words, at);
+        self.window().copy_from_slice(memory.bytes);
+        if self.cold {
+            chill();
+        }
+        let before = *state;
+        let stop = self.go(state);
+        memory.bytes.copy_from_slice(self.window());
+        place(&vec![BRK; words.len()], at);
+
         let inside = (at..at + 4 * words.len() as u64).contains(&state.pc);
-        match running.signal {
+        match stop.signal {
             libc::SIGALRM => Outcome::Endless,
             _ if !inside => Outcome::Done,
             libc::SIGILL => Outcome::Undefined,
-            libc::SIGTRAP => Outcome::Exception(running.esr),
+            libc::SIGTRAP => Outcome::Exception(stop.esr),
             // DFSC says "alignment"; only what `Outcome` promises is kept.
-            _ if running.esr & 0x3f == 0x21 => {
-                Outcome::Exception(running.esr & (0x3f << 26 | 1 << 25 | 1 << 6 | 0x3f))
+            _ if stop.esr & 0x3f == 0x21 => {
+                Outcome::Exception(stop.esr & (0x3f << 26 | 1 << 25 | 1 << 6 | 0x3f))
             }
             _ => {
                 // Bit 6 of a data abort's syndrome is set for a write. Atomics have it clear where
@@ -230,8 +252,8 @@ impl Machine for Chip {
                     state.v[n] = before.v[n];
                 }
                 Outcome::Fault {
-                    va: running.far,
-                    write: is_atomic || running.esr >> 6 & 1 != 0,
+                    va: stop.far,
+                    write: is_atomic || stop.esr >> 6 & 1 != 0,
                 }
             }
         }
