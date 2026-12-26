@@ -553,7 +553,10 @@ impl Host for Machine<'_> {
         );
         let map = Plan::new(Features::default()).map;
         for (old, home) in vcpu.cpu.x.iter().zip(&map.x) {
-            if let Home::Reg(home) = *home {
+            // Without debug assertions the right values stay there.
+            if cfg!(debug_assertions)
+                && let Home::Reg(home) = *home
+            {
                 let now = frame.gpr[usize::from(home)];
                 assert_ne!(*old, now, "a unit could count on what the runtime stored");
             }
