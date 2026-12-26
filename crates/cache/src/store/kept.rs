@@ -671,7 +671,8 @@ mod tests {
     #[test]
     fn many_vcpus_lose_no_unit() {
         let disk = Disk::default();
-        let kept = Kept::open(&disk, IDENTITY, AT_HAND, WAITING);
+        // They may be faster than the batches are written, so there is room for all.
+        let kept = Kept::open(&disk, IDENTITY, AT_HAND, 400 * BATCH / 50);
         let mut unit = full(0);
         unit.code.resize(BATCH / 50, 0x90);
         std::thread::scope(|scope| {
