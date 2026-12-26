@@ -353,7 +353,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: SpaceId }   // SpaceId::GLOBAL for the kernel and Apple's shared region
 impl Cache {
     pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
-    pub fn find(&self, k: &Key, word: u32) -> Option<Found>;                 // the unit and the host address
+    pub fn find(&self, k: &Key, word: u32, since: Moment) -> Option<Found>;  // the unit and the host address; `None` if the page was put to sleep after `since`, or waits for `compare`
+    pub fn compare(&self, frame: u64, since: Moment, words: &[u32]);         // after an `ic`, with a copy taken since then: `find` finds again what was made from the same words
     pub fn place(&self, k: Key, since: Moment, words: &[u32], u: &Unit, at: &dyn Addresses) -> Result<UnitId, PlaceError>;
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for; GLOBAL's takes only units of GLOBAL
@@ -363,15 +364,17 @@ impl Cache {
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
     pub fn enter(&self, t: Table, pc: u64, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
-    pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes changed: IC
+    pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes may have changed: IC
+    pub fn drop_frames(&self, frames: RangeInclusive<u64>) -> Moment;        // the same for all that begin in a range
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment;
     pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
     pub fn drop_space(&self, space: SpaceId) -> Moment;                      // the space's addresses mean something else now: its own units
     pub fn drop_tables(&self) -> Moment;                                     // every lookup table, when there is no room for one more
-    /// No room: drops the pages that have been there longest, an eighth of the level's code area with what still waits to be freed. Nothing they
-    /// were made from has changed, so it overtakes no translation.
+    /// No room, in the code area or in the bytes that the cache may take from the allocator for what it keeps about units (`Cache::taking`): drops an
+    /// eighth of it, with what still waits to be freed. The pages that have been asleep for longest go first, then those awake for longest.
+    /// Nothing they were made from has changed, so it overtakes no translation.
     pub fn make_room(&self, ctx: Ctx) -> Moment;
     pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
                                                                              // from here on it uses no address, Found, ExitId or Table from before
@@ -384,6 +387,9 @@ impl Cache {
 Each address space and context has its own lookup table (`Entry`), and `lookup` points at the current one. For EL1 all spaces share the one of `GLOBAL`, so a new ASID starts with every address of the
 kernel that is known. It takes no other units: where EL1 runs one that is its space's own, the vCPU goes on with the table of that space, until it next lets go. With the MMU off, `space` is `FLAT`, and
 the shared table is not for it: an address means itself there.
+**A TLBI or an `ic` drops no unit, it puts its page to sleep**: the links from other pages, the table entries and every `Found` of it are cut, and the vCPUs let go of it, as if it were dropped. After a TLBI
+a walk that finds the same frame at the same address finds the units again. After an `ic` the first to come there compares the words that each was made from with a new copy of the page, for all
+that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `drop_mapping` alone is for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.
 Dropping a space takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
@@ -513,7 +519,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    After a fault that the host has mended, the row starts again from its first byte unless `commit` is past, for the same reason.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
    walk of that space's tables, with execute permission, under rule 6. The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
-4. **Links** join two units only when both are in the same space, or the target is global. Dropping a mapping or a frame first cuts every link into it, then its table entries, then the unit.
+4. **Links** join two units only when both are in the same space, or the target is global. A drop first cuts every link into a unit, then its table entries. Only links inside a page that goes to sleep stay, as its units come back together.
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
@@ -537,7 +543,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
    the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Memory::read` and `Memory::write` do
    that inside, so `Stub::Mem` goes through them alone.
-8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
+8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` puts the units of the frame to sleep that the address is on, whatever address it was reached by, until they are compared (section 7). It is the common form: macOS's
    kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
    **One `ic ivau` does for the others of its page** until the next `dsb`. ARM puts an `ic` in no order with stores and other `ic`s but by a `dsb` between them, so the later ones may as well have been done with
