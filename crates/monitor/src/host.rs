@@ -469,6 +469,29 @@ impl Host for Monitor {
         })
     }
 
+    fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool {
+        let el0 = El::of(vcpu.private.ctx) == El::El0;
+        let regime = &self.regime;
+        self.shadow.by_hand(&self.here, |here| {
+            let mut done = 0;
+            while done < to.len() {
+                let at = regime.untag(va.wrapping_add(done as u64), false);
+                let Ok(leaf) = walk(here, regime, vcpu, at, Access::Read, el0) else {
+                    return false;
+                };
+                let len = (to.len() - done).min((PAGE - at % PAGE) as usize);
+                for (at, to) in (leaf.at(at)..).zip(&mut to[done..][..len]) {
+                    let Some(word) = word(at & !3) else {
+                        return false;
+                    };
+                    *to = word.to_le_bytes()[at as usize % 4];
+                }
+                done += len;
+            }
+            true
+        })
+    }
+
     fn target(&self, _: &Vcpu, pc: u64) -> u64 {
         self.regime.untag(pc, true)
     }

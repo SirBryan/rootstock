@@ -1,7 +1,7 @@
 //! The translator as the runtime asks for it.
 
 use a64::{Addr, Extend, Inst, Reg, Wb, decode};
-use runtime::{Host, Reach, Translate, Undone};
+use runtime::{Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
 
@@ -24,7 +24,14 @@ impl Translator {
 }
 
 impl Translate for Translator {
-    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        _: &mut Peek<'_>,
+        out: &mut Unit,
+    ) -> bool {
         let request = Request {
             words,
             entry,

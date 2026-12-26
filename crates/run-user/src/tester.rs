@@ -538,7 +538,7 @@ mod tests {
     use std::thread;
 
     use a64_tests::CODE_AT;
-    use runtime::Reach;
+    use runtime::{Peek, Reach};
     use state::{Cpu, Features};
     use unit::{Ctx, EntryPoint, MapId, Row, Unit};
 
@@ -722,7 +722,14 @@ mod tests {
     struct Stuck(&'static [u8]);
 
     impl Translate for Stuck {
-        fn translate(&mut self, _: &[u32], entry: u32, _: Ctx, out: &mut Unit) -> bool {
+        fn translate(
+            &mut self,
+            _: &[u32],
+            entry: u32,
+            _: Ctx,
+            _: &mut Peek<'_>,
+            out: &mut Unit,
+        ) -> bool {
             out.code.extend(self.0);
             out.used.push(entry..entry + 1);
             out.entries.push(EntryPoint {

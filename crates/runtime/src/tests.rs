@@ -218,8 +218,19 @@ fn exit(out: &mut Unit, to: u32) {
 }
 
 impl Translate for Translator {
-    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        peek: &mut Peek<'_>,
+        out: &mut Unit,
+    ) -> bool {
         self.made += 1;
+        // The offset is from the first word, whatever the entry, and may be before it.
+        let mut found = [0; 8];
+        assert!(peek(-16, &mut found));
+        assert_eq!(u64::from_le_bytes(found), memory(PAGE - 16));
         assert_eq!(ctx.has(Ctx::FP_ONE_NAN), entry > FPCR_AT, "at {entry}");
         out.entries.push(EntryPoint {
             word: entry,
@@ -546,6 +557,11 @@ impl Host for Machine<'_> {
             frame: FRAME,
             space: SpaceId(1),
         })
+    }
+
+    fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
+        to.copy_from_slice(&memory(va).to_le_bytes());
+        true
     }
 
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {

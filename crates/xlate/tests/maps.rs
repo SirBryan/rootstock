@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
-use runtime::{Host, Reach, Translate, Undone};
+use runtime::{Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
 use xlate::{Request, Translator, translate};
@@ -24,7 +24,14 @@ const MARK: u32 = 0xdead;
 static MAPPED: AtomicU32 = AtomicU32::new(0);
 
 impl Translate for Either {
-    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        peek: &mut Peek<'_>,
+        out: &mut Unit,
+    ) -> bool {
         if words.contains(&MARK) {
             let request = Request {
                 words,
@@ -35,7 +42,7 @@ impl Translate for Either {
             };
             translate(&request, out);
         } else {
-            self.translator.translate(words, entry, ctx, out);
+            self.translator.translate(words, entry, ctx, peek, out);
             MAPPED.fetch_add(u32::from(out.maps.len() > 1), Ordering::Relaxed);
         }
         assert_eq!(out.check(), Ok(()));

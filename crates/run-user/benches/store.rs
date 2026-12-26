@@ -124,7 +124,13 @@ mod bench {
             let units: Vec<Unit> = timed(&mut translate, || {
                 let one = |at: usize| {
                     let mut unit = Unit::default();
-                    translator.translate(words, (at * APART) as u32, Ctx(0), &mut unit);
+                    translator.translate(
+                        words,
+                        (at * APART) as u32,
+                        Ctx(0),
+                        &mut |_, _| false,
+                        &mut unit,
+                    );
                     unit
                 };
                 (0..UNITS).map(one).collect()

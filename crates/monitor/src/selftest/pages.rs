@@ -349,6 +349,9 @@ fn refusals(t: &Test, b: &mut Bench) {
         let mut bytes = [0; 8];
         let done = b.host.read(b.vcpu, va + 8, &mut bytes);
         assert_eq!(done, if read { Ok(()) } else { Err(va + 8) });
+        // The translator may look at the same, but not at the device.
+        let peeked = b.host.peek(b.vcpu, va + 8, &mut [0; 8]);
+        assert_eq!(peeked, read && va != LOW + 4 * size, "{va:#x}");
         let done = b.host.write(b.vcpu, va + 8, &bytes);
         assert_eq!(done, if write { Ok(()) } else { Err(va + 8) });
         // It needs the right to write, though it may change nothing.
@@ -389,10 +392,18 @@ fn refusals(t: &Test, b: &mut Bench) {
     let end = LOW + 2 * size;
     let done = b.host.read(b.vcpu, end - 8, &mut bytes);
     assert_eq!(done, Err(end));
+    assert!(!b.host.peek(b.vcpu, end - 8, &mut bytes));
     let done = b.host.write(b.vcpu, LOW + size - 8, &bytes);
     assert_eq!(done, Err(LOW + size));
     let done = b.host.read(b.vcpu, LOW + size - 8, &mut bytes);
     assert_eq!(done, Ok(()));
+    // From an odd address, of code, which nobody writes now; and over the end of a page.
+    let code = form.code(form.page(3)) + 1;
+    let (mut peeked, mut read) = ([0; 7], [0; 7]);
+    assert!(b.host.peek(b.vcpu, code, &mut peeked));
+    assert_eq!(b.host.read(b.vcpu, code, &mut read), Ok(()));
+    assert_eq!(peeked, read);
+    assert!(b.host.peek(b.vcpu, LOW + size - 3, &mut peeked));
     if el1 {
         // PAN keeps EL1 from EL0's pages, and from no other.
         b.vcpu.private.pan = 1;

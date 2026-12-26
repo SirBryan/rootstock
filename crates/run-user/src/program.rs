@@ -255,6 +255,10 @@ impl<O: Os> Host for Running<'_, O> {
         })
     }
 
+    fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
+        self.memory.guest.read(va, to).is_ok()
+    }
+
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
         let (number, va) = match exception {
             Exception::Svc(_) => {

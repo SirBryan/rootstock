@@ -203,6 +203,13 @@ pub trait Host {
         to: &mut [u32; PAGE_WORDS],
     ) -> Result<CodePage, Fault>;
 
+    /// Reads memory for [`Peek`], with the rights of the current context for data. False if any of it
+    /// can't be read without a fault or a side effect, as a device can't; `to` is then of no use.
+    fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool {
+        let _ = (vcpu, va, to);
+        false
+    }
+
     /// What the PC is after a jump to `pc`: without a tag, where addresses of code can have one.
     fn target(&self, vcpu: &Vcpu, pc: u64) -> u64 {
         let _ = vcpu;
@@ -283,13 +290,24 @@ pub trait Host {
     ) -> Result<u128, Undone>;
 }
 
+/// Reads guest memory at so many bytes from the first of the words that are translated. False: it can't
+/// be read. What it gives is a hint: a unit is right whatever memory holds, then or later.
+pub type Peek<'a> = dyn FnMut(i64, &mut [u8]) -> bool + 'a;
+
 /// The translator, or a stand-in for it.
 pub trait Translate {
     /// Makes the unit entered at `words[entry]`. `out` is empty. False: there is no room.
     ///
     /// The address of the words is not told: a unit is kept across runs, and is good wherever the same
     /// words are. What needs it has a [`unit::Reloc::GuestPc`].
-    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool;
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        peek: &mut Peek<'_>,
+        out: &mut Unit,
+    ) -> bool;
 
     /// [`Stub::Op`]: does the instruction `word` on the registers, or the part of it that `number`
     /// stands for. 0 is all of it, and what the runtime asks for after [`Left::Float`] too.

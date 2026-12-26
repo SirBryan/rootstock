@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cache::Cache;
 use linux_user::{Program, StdOs};
 use run_user::{End, features, run_then};
-use runtime::{Host, Reach, Translate, Undone};
+use runtime::{Host, Peek, Reach, Translate, Undone};
 use speed::{PROGRAMS, ROOM, Room};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
@@ -160,10 +160,19 @@ pub(crate) fn translated<T>(
     Ok((run, seen))
 }
 
+/// What a unit was made from.
+struct Asked {
+    words: Vec<u32>,
+    entry: u32,
+    ctx: Ctx,
+    /// What each read of memory gave, in order.
+    peeked: Vec<Option<Vec<u8>>>,
+}
+
 /// A translator that remembers what it was asked for.
 struct Watched {
     translator: Translator,
-    asked: Vec<(Vec<u32>, u32, Ctx)>,
+    asked: Vec<Asked>,
     words: u64,
     bytes: u64,
 }
@@ -175,9 +184,23 @@ impl Watched {
         let mut unit = Unit::default();
         let mut all = || {
             let start = Instant::now();
-            for (words, entry, ctx) in &self.asked {
+            for asked in &self.asked {
                 unit = Unit::default();
-                self.translator.translate(words, *entry, *ctx, &mut unit);
+                let mut peeked = asked.peeked.iter();
+                let mut peek = |_: i64, to: &mut [u8]| match peeked.next() {
+                    Some(Some(from)) if from.len() == to.len() => {
+                        to.copy_from_slice(from);
+                        true
+                    }
+                    _ => false,
+                };
+                self.translator.translate(
+                    &asked.words,
+                    asked.entry,
+                    asked.ctx,
+                    &mut peek,
+                    &mut unit,
+                );
             }
             start.elapsed()
         };
@@ -186,9 +209,29 @@ impl Watched {
 }
 
 impl Translate for Watched {
-    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
-        self.asked.push((words.to_vec(), entry, ctx));
-        let done = self.translator.translate(words, entry, ctx, out);
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        peek: &mut Peek<'_>,
+        out: &mut Unit,
+    ) -> bool {
+        let mut peeked = Vec::new();
+        let mut noting = |offset: i64, to: &mut [u8]| {
+            let read = peek(offset, to);
+            peeked.push(read.then(|| to.to_vec()));
+            read
+        };
+        let done = self
+            .translator
+            .translate(words, entry, ctx, &mut noting, out);
+        self.asked.push(Asked {
+            words: words.to_vec(),
+            entry,
+            ctx,
+            peeked,
+        });
         self.words += out
             .used
             .iter()
