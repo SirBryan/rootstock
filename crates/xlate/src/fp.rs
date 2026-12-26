@@ -235,7 +235,7 @@ impl Emitter<'_> {
     /// The register = a single, with nothing beside it, rounded to a half.
     fn write_half(&mut self, vd: V, from: Xmm) {
         let to = self.vector_dest(vd, from);
-        self.asm.vector_into(VCVTPS2PH, to, from, AS_MXCSR);
+        self.asm.vector_into(VCVTPS2PH, to, from, Some(AS_MXCSR));
         self.vector_write_low(vd, Size::H, to);
     }
 
@@ -432,7 +432,7 @@ impl Emitter<'_> {
             self.check_nan(Size::S, t);
             if negate {
                 // After it is rounded, and that depends on the sign.
-                self.asm.vector_into(VCVTPS2PH, t, t, AS_MXCSR);
+                self.asm.vector_into(VCVTPS2PH, t, t, Some(AS_MXCSR));
                 let sign = self.asm.constant(sign(size));
                 let to = self.vector_dest(vd, t);
                 self.asm.vector(VPXOR, to, t, sign);
@@ -683,7 +683,7 @@ impl Emitter<'_> {
                 }
                 self.check_nan(from, n);
                 let to = self.vector_dest(vd, t);
-                self.asm.vector_into(VCVTPS2PH, to, n, AS_MXCSR);
+                self.asm.vector_into(VCVTPS2PH, to, n, Some(AS_MXCSR));
                 self.vector_write_low(vd, Size::H, to);
             }
             (Size::D, Size::H) => {

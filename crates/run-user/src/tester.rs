@@ -1,5 +1,7 @@
 //! A translator in the instruction tests: it runs their words on this host's CPU.
 
+use std::arch::asm;
+use std::arch::x86_64::_mm256_zeroupper;
 use std::time::Duration;
 
 use a64_tests::{Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
@@ -42,6 +44,7 @@ pub struct Tester<T> {
     limit: Limit,
     /// What the units in the cache were made from: the address, and the words.
     made_from: (u64, Vec<u32>),
+    interrupted: bool,
 }
 
 /// One run: the machine that has these words and this window, and nothing else.
@@ -53,6 +56,7 @@ struct Case<'a> {
     others: &'a [Interrupter],
     /// How often it was interrupted for having taken too long.
     interruptions: u32,
+    interrupted: bool,
     at: u64,
     words: &'a [u32],
     outcome: Outcome,
@@ -84,7 +88,19 @@ impl<T: Translate> Tester<T> {
             vcpu: Box::new(Vcpu::RESET),
             window,
             made_from: (0, Vec::new()),
+            interrupted: false,
         })
+    }
+
+    /// Interrupts the next run after this many host instructions, if it gets that far.
+    pub fn interrupt_after(&mut self, instructions: u32) {
+        self.thread.interrupt_after(instructions);
+    }
+
+    /// Whether the last run was interrupted.
+    #[must_use]
+    pub fn was_interrupted(&self) -> bool {
+        self.interrupted
     }
 }
 
@@ -103,6 +119,7 @@ impl<T: Translate> Machine for Tester<T> {
             limit: &self.limit,
             others: &[],
             interruptions: 0,
+            interrupted: false,
             at: state.pc,
             words,
             outcome: Outcome::Done,
@@ -113,6 +130,7 @@ impl<T: Translate> Machine for Tester<T> {
         self.limit.turn();
         assert_eq!(stopped, Stopped::Left, "the translator's units don't run");
         let outcome = case.outcome;
+        self.interrupted = case.interrupted;
         store(&self.vcpu, state);
         let copied = self.window.read(memory.at, memory.bytes);
         assert_eq!(copied, Ok(()), "the window went away");
@@ -157,6 +175,17 @@ const fn unaligned(access: Access) -> u32 {
 const SVC: u32 = 0x15;
 const BRK: u32 = 0x3c;
 
+/// Clears what a unit may have had in registers and [`Frame`] has no room for. Another host's way out
+/// may lose it, though this one's does not.
+fn forget() {
+    // SAFETY: every host has AVX, as units use it, and Rust keeps nothing in these halves across a call.
+    unsafe { _mm256_zeroupper() };
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: it has the register, which is named as changed.
+        unsafe { asm!("kxorw k1, k1, k1", out("k1") _, options(nomem, nostack, preserves_flags)) };
+    }
+}
+
 impl Case<'_> {
     /// Whether the instruction at `pc` is one of the words.
     fn has(&self, pc: u64) -> bool {
@@ -174,6 +203,10 @@ impl Host for Case<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
         let left = unsafe { self.thread.enter(vcpu, frame) };
+        if left == Left::Interrupted {
+            self.interrupted = true;
+            forget();
+        }
         if left == Left::Interrupted && self.limit.is_over() {
             self.interruptions += 1;
             // The runtime steps to the next instruction before it takes an interruption. Where there is
@@ -567,6 +600,7 @@ mod tests {
             limit: &limit,
             others,
             interruptions: 0,
+            interrupted: false,
             at,
             words,
             outcome: Outcome::Done,

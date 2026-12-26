@@ -3,7 +3,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::*;
-use crate::vop::{MAP_0F, MAP_0F3A, MAP_0F38};
+use crate::vop::*;
 
 const SCRATCH: [u8; 3] = [13, 14, 15];
 const R8: Gpr = Gpr(8);
@@ -403,62 +403,14 @@ fn atomics_and_control(l: &mut Listing) {
 }
 
 fn vectors(l: &mut Listing) {
-    const PADDQ: Vop = Vop {
-        prefix: 1,
-        map: 1,
-        opcode: 0xd4,
-        w: false,
-        evex: Some(true),
-    };
-    const PSHUFB: Vop = Vop {
-        prefix: 1,
-        map: 2,
-        opcode: 0x00,
-        w: false,
-        evex: Some(false),
-    };
-    const PALIGNR: Vop = Vop {
-        prefix: 1,
-        map: 3,
-        opcode: 0x0f,
-        w: false,
-        evex: Some(false),
-    };
-    const SHIFT_QUAD: Vop = Vop {
-        prefix: 1,
-        map: 1,
-        opcode: 0x73,
-        w: false,
-        evex: Some(true),
-    };
-    const MOVUPS_STORE: Vop = Vop {
-        prefix: 0,
-        map: 1,
-        opcode: 0x11,
-        w: false,
-        evex: Some(false),
-    };
-    const UCOMISD: Vop = Vop {
-        prefix: 1,
-        map: 1,
-        opcode: 0x2e,
-        w: false,
-        evex: Some(true),
-    };
-    const TO_VECTOR: Vop = Vop {
-        prefix: 1,
-        map: 1,
-        opcode: 0x6e,
-        w: false,
-        evex: Some(false),
-    };
-    const FROM_VECTOR: Vop = Vop {
-        prefix: 1,
-        map: 1,
-        opcode: 0x7e,
-        w: false,
-        evex: Some(false),
-    };
+    const PADDQ: Vop = Vop::new(1, 1, 0xd4, false, Some(true));
+    const PSHUFB: Vop = Vop::new(1, 2, 0x00, false, Some(false));
+    const PALIGNR: Vop = Vop::new(1, 3, 0x0f, false, Some(false));
+    const SHIFT_QUAD: Vop = Vop::new(1, 1, 0x73, false, Some(true));
+    const MOVUPS_STORE: Vop = Vop::new(0, 1, 0x11, false, Some(false));
+    const UCOMISD: Vop = Vop::new(1, 1, 0x2e, false, Some(true));
+    const TO_VECTOR: Vop = Vop::new(1, 1, 0x6e, false, Some(false));
+    const FROM_VECTOR: Vop = Vop::new(1, 1, 0x7e, false, Some(false));
     for to in (0..32).map(Xmm) {
         for a in (0..32).map(Xmm) {
             let b = Xmm(to.0 ^ a.0 ^ 21);
@@ -577,7 +529,10 @@ fn a_disassembler_gives_every_opcode_its_name() {
     }
     let mut asm = Asm::new(SCRATCH);
     let mut expected = Vec::new();
-    for &(name, op) in [MAP_0F, MAP_0F38, MAP_0F3A].into_iter().flatten() {
+    for &(name, op) in [MAP_0F, MAP_0F38, MAP_0F3A, WIDE, EVEX]
+        .into_iter()
+        .flatten()
+    {
         let memory = Vm::Mem(Mem::at(RSI, 0));
         // A shift's name ends with the extension, a store's says that it is one.
         let (plain, extension) = match name.rsplit_once('_') {
@@ -599,8 +554,18 @@ fn a_disassembler_gives_every_opcode_its_name() {
             if high && (op.evex.is_none() || to_general) {
                 continue;
             }
-            expected.push((asm.position(), high, plain.clone()));
+            // Of AVX-512's, the one form there is.
+            let evex = high || EVEX.iter().any(|(known, _)| *known == name);
+            expected.push((asm.position(), evex, plain.clone()));
             let register = if high { 17 } else { 1 };
+            let from_mask = plain.starts_with("vpmovm2");
+            let memory = match plain.ends_with("2m") {
+                _ if from_mask => Vm::Reg(Xmm(1)),
+                // A mask register is the destination, and a vector register the source.
+                true => Vm::Reg(Xmm(register)),
+                false => memory,
+            };
+            let register = if plain.ends_with("2m") { 1 } else { register };
             match extension {
                 Some(extension) => {
                     let from = Vm::Reg(Xmm(register));
@@ -626,14 +591,78 @@ fn a_disassembler_gives_every_opcode_its_name() {
         let evex = match name.as_str() {
             "vmovdqa" | "vmovdqu" => format!("{name}64"),
             "vpand" | "vpandn" | "vpor" | "vpxor" => format!("{name}d"),
+            "vbroadcasti128" | "vinserti128" | "vextracti128" => name.replace("128", "32x4"),
             _ => name.replace("vround", "vrndscale"),
         };
         let mut name = if high { evex } else { name };
         if let Some(format) = name.strip_prefix("vcmp") {
             name = format!("vcmple{format}");
+        } else if let Some(format) = name.strip_prefix("vpcmp").filter(|_| high)
+            && EVEX.iter().any(|(known, _)| known.to_lowercase() == name)
+        {
+            name = format!("vpcmple{format}");
         }
         assert_eq!((at, read), (meant_at, name.as_str()), "{text}");
     }
+}
+
+/// 256 bits, the mask register, and the instructions of SHA.
+#[test]
+fn a_disassembler_reads_the_rarer_forms() {
+    if !OBJDUMP {
+        return;
+    }
+    let mut asm = Asm::new(SCRATCH);
+    let mut expected = Vec::new();
+    let mut add = |asm: &mut Asm, emit: &dyn Fn(&mut Asm), text: String| {
+        expected.push((asm.position(), text));
+        emit(asm);
+    };
+    for (to, a) in [(0, 14), (15, 7), (17, 3), (2, 30), (31, 16)] {
+        let (d, n, m) = (Xmm(to), Xmm(a), Xmm(to ^ a));
+        let b = to ^ a;
+        let text = format!("vpaddb ymm{to},ymm{a},ymm{b}");
+        add(&mut asm, &|asm| asm.vector(VPADDB.wide(), d, n, m), text);
+        for (compare, w, name) in [(VPCMPEQB, false, "eqb"), (VPCMPGTQ, true, "gtq")] {
+            let text = format!("vpcmp{name} k1,xmm{a},xmm{b}");
+            add(
+                &mut asm,
+                &|asm| asm.vector_mask(compare.into_mask(w), n, m),
+                text,
+            );
+        }
+        let text = format!("vpcmpnleuw k1,xmm{a},xmm{b}");
+        add(&mut asm, &|asm| asm.vector_mask_imm(VPCMPUW, n, m, 6), text);
+        let text = format!("vpmovm2d xmm{to},k1");
+        add(&mut asm, &|asm| asm.vector_from_mask(VPMOVM2D, d), text);
+        for (off, text) in [(Off::Stays, ""), (Off::Zero, "{z}")] {
+            let text = format!("vpermi2b xmm{to}{{k1}}{text},xmm{a},xmm{b}");
+            add(
+                &mut asm,
+                &|asm| asm.vector(VPERMI2B.masked(off), d, n, m),
+                text,
+            );
+        }
+        let text = format!("vpmovdw xmm{to},ymm{a}");
+        add(
+            &mut asm,
+            &|asm| asm.vector_into(VPMOVDW.wide(), d, n, None),
+            text,
+        );
+        if to | a < 16 {
+            let text = format!("vextracti128 xmm{to},ymm{a},0x1");
+            add(
+                &mut asm,
+                &|asm| asm.vector_into(VEXTRACTI128, d, n, Some(1)),
+                text,
+            );
+            let text = format!("sha256msg1 xmm{to},xmm{a}");
+            add(&mut asm, &|asm| asm.sha(0x38, 0xcc, d, n, None), text);
+            let text = format!("sha1rnds4 xmm{to},xmm{a},0x2");
+            add(&mut asm, &|asm| asm.sha(0x3a, 0xcc, d, n, Some(2)), text);
+        }
+    }
+    assert_eq!(disassembled("rarer", asm.finish()), expected);
 }
 
 /// For every register and every shape of an address.
@@ -685,13 +714,7 @@ fn scratch_registers_and_private_memory_are_no_change_of_the_arm_state() {
         a.test(Width::B64, RSI, RSI);
         a.barrier();
         a.vector(
-            Vop {
-                prefix: 1,
-                map: 1,
-                opcode: 0xd4,
-                w: false,
-                evex: Some(true),
-            },
+            Vop::new(1, 1, 0xd4, false, Some(true)),
             Xmm(13),
             Xmm(1),
             Xmm(2),
@@ -770,13 +793,7 @@ fn a_rewind_forgets_all_since_the_mark() {
 
 #[test]
 fn a_constant_is_read_from_behind_the_code() {
-    const PALIGNR: Vop = Vop {
-        prefix: 1,
-        map: 3,
-        opcode: 0x0f,
-        w: false,
-        evex: Some(false),
-    };
+    const PALIGNR: Vop = Vop::new(1, 3, 0x0f, false, Some(false));
     let mut asm = Asm::new(SCRATCH);
     let first = asm.constant(1);
     let second = asm.constant(2);

@@ -74,6 +74,8 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::branch,
         Emitter::scalar_float,
         Emitter::vector_memory,
+        Emitter::vector_arithmetic,
+        Emitter::vector_lanes,
     ];
     for module in modules {
         if module(emitter, inst).is_ok() {

@@ -250,10 +250,10 @@ table! { MAP_0F38, 2:
     VFNMSUB231SS    P66 0xbf W0 E0,
     VFNMSUB231SD    P66 0xbf W1 E1,
     VAESIMC         P66 0xdb W0 NO,
-    VAESENC         P66 0xdc W0 NO,
-    VAESENCLAST     P66 0xdd W0 NO,
-    VAESDEC         P66 0xde W0 NO,
-    VAESDECLAST     P66 0xdf W0 NO,
+    VAESENC         P66 0xdc W0 E0,
+    VAESENCLAST     P66 0xdd W0 E0,
+    VAESDEC         P66 0xde W0 E0,
+    VAESDECLAST     P66 0xdf W0 E0,
 }
 
 // 0F 3A, all with an immediate. The roundings are `vrndscale` in EVEX, which means the same by the
@@ -275,9 +275,81 @@ table! { MAP_0F3A, 3:
     VINSERTPS        P66 0x21 W0 E0,
     VPINSRD          P66 0x22 W0 E0,
     VPINSRQ          P66 0x22 W1 E1,
-    VPCLMULQDQ       P66 0x44 W0 NO,
+    VPCLMULQDQ       P66 0x44 W0 E0,
     VBLENDVPS        P66 0x4a W0 NO,
     VBLENDVPD        P66 0x4b W0 NO,
     VPBLENDVB        P66 0x4c W0 NO,
     VGF2P8AFFINEQB   P66 0xce W1 E1,
+}
+
+// Instructions of 256 bits alone. In EVEX they are named after four elements of 32 bits.
+pub(crate) const VBROADCASTI128: Vop = Vop::new(P66, 2, 0x5a, W0, E0).wide();
+pub(crate) const VPERMQ: Vop = Vop::new(P66, 3, 0x00, W1, E1).wide();
+pub(crate) const VINSERTI128: Vop = Vop::new(P66, 3, 0x38, W0, E0).wide();
+pub(crate) const VEXTRACTI128: Vop = Vop::new(P66, 3, 0x39, W0, E0).wide();
+#[cfg(test)]
+pub(crate) const WIDE: &[(&str, Vop)] = &[
+    ("VBROADCASTI128", VBROADCASTI128),
+    ("VPERMQ", VPERMQ),
+    ("VINSERTI128", VINSERTI128),
+    ("VEXTRACTI128", VEXTRACTI128),
+];
+
+macro_rules! evex {
+    ($($name:ident $prefix:ident $map:literal $opcode:literal $w:ident,)*) => {
+        $(pub(crate) const $name: Vop = Vop::new_evex($prefix, $map, $opcode, $w);)*
+        #[cfg(test)]
+        pub(crate) const EVEX: &[(&str, Vop)] = &[$((stringify!($name), $name)),*];
+    };
+}
+
+// What AVX-512 adds, with the opcode map in front of the opcode. The comparisons and tests write a mask
+// register, and so do the moves whose names end in `2M`.
+evex! {
+    VPRORD_0      P66 1 0x72 W0,
+    VPRORQ_0      P66 1 0x72 W1,
+    VPROLD_1      P66 1 0x72 W0,
+    VPROLQ_1      P66 1 0x72 W1,
+    VPSRAQ_4      P66 1 0x72 W1,
+    VPSRLVW       P66 2 0x10 W1,
+    VPSRAVW       P66 2 0x11 W1,
+    VPSLLVW       P66 2 0x12 W1,
+    VPMOVUSQD     PF3 2 0x15 W0,
+    VPABSQ        P66 2 0x1f W1,
+    VPMOVSQD      PF3 2 0x25 W0,
+    VPTESTMB      P66 2 0x26 W0,
+    VPTESTMW      P66 2 0x26 W1,
+    VPTESTMD      P66 2 0x27 W0,
+    VPTESTMQ      P66 2 0x27 W1,
+    VPMOVM2B      PF3 2 0x28 W0,
+    VPMOVM2W      PF3 2 0x28 W1,
+    VPMOVB2M      PF3 2 0x29 W0,
+    VPMOVW2M      PF3 2 0x29 W1,
+    VPMOVWB       PF3 2 0x30 W0,
+    VPMOVDW       PF3 2 0x33 W0,
+    VPMOVM2D      PF3 2 0x38 W0,
+    VPMOVM2Q      PF3 2 0x38 W1,
+    VPMINUQ       P66 2 0x3b W1,
+    VPMOVD2M      PF3 2 0x39 W0,
+    VPMOVQ2M      PF3 2 0x39 W1,
+    VPMAXSQ       P66 2 0x3d W1,
+    VPMAXUQ       P66 2 0x3f W1,
+    VPLZCNTD      P66 2 0x44 W0,
+    VPSRAVQ       P66 2 0x46 W1,
+    VPDPBUSD      P66 2 0x50 W0,
+    VPOPCNTB      P66 2 0x54 W0,
+    VPBLENDMD     P66 2 0x64 W0,
+    VPBLENDMQ     P66 2 0x64 W1,
+    VPBLENDMB     P66 2 0x66 W0,
+    VPBLENDMW     P66 2 0x66 W1,
+    VPERMI2B      P66 2 0x75 W0,
+    VPCMPUD       P66 3 0x1e W0,
+    VPCMPUQ       P66 3 0x1e W1,
+    VPCMPD        P66 3 0x1f W0,
+    VPCMPQ        P66 3 0x1f W1,
+    VPTERNLOGQ    P66 3 0x25 W1,
+    VPCMPUB       P66 3 0x3e W0,
+    VPCMPUW       P66 3 0x3e W1,
+    VPCMPB        P66 3 0x3f W0,
+    VPCMPW        P66 3 0x3f W1,
 }

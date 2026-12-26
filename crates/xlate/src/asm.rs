@@ -219,6 +219,20 @@ pub(crate) struct Vop {
     pub(crate) w: bool,
     /// EVEX.W, where there is an EVEX form for registers 16 to 31.
     pub(crate) evex: Option<bool>,
+    /// There is a VEX form.
+    vex: bool,
+    /// 256 bits instead of 128.
+    wide: bool,
+    /// Under the mask register `k1`: what its lanes do that are off.
+    masked: Option<Off>,
+}
+
+/// What happens to a lane whose bit in the mask is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Off {
+    /// It stays; of a blend, it comes from the first source.
+    Stays,
+    Zero,
 }
 
 /// A jump whose target is not known yet: the end of its displacement.
@@ -279,9 +293,48 @@ impl Vop {
             opcode,
             w,
             evex,
+            vex: true,
+            wide: false,
+            masked: None,
+        }
+    }
+
+    /// An instruction that only AVX-512 has.
+    pub(crate) const fn new_evex(prefix: u8, map: u8, opcode: u8, w: bool) -> Vop {
+        Vop {
+            vex: false,
+            ..Vop::new(prefix, map, opcode, w, Some(w))
+        }
+    }
+
+    /// The same on 256 bits. Constants for it come from [`Asm::constant_twice`].
+    pub(crate) const fn wide(self) -> Vop {
+        self.wide_if(true)
+    }
+
+    pub(crate) const fn wide_if(self, wide: bool) -> Vop {
+        Vop { wide, ..self }
+    }
+
+    /// A comparison in the form that writes the mask register.
+    pub(crate) const fn into_mask(self, w: bool) -> Vop {
+        Vop {
+            evex: Some(w),
+            ..self
+        }
+    }
+
+    /// The same under the mask register, in EVEX.
+    pub(crate) const fn masked(self, off: Off) -> Vop {
+        Vop {
+            masked: Some(off),
+            ..self
         }
     }
 }
+
+/// The mask register that is free inside one ARM instruction: `k1`.
+const MASK: u8 = 1;
 
 // Opcode bytes of the legacy instructions, in the form for 16 to 64 bits. The form for 8 is one less.
 const ESCAPE: u8 = 0x0f;
@@ -1055,9 +1108,11 @@ impl Asm {
     }
 
     /// The same between registers, for an instruction whose destination is where others have a source.
-    pub(crate) fn vector_into(&mut self, op: Vop, to: Xmm, from: Xmm, value: u8) {
-        self.vex(op, from.0, 0, to.into(), 1);
-        self.byte(value);
+    pub(crate) fn vector_into(&mut self, op: Vop, to: Xmm, from: Xmm, value: Option<u8>) {
+        self.vex(op, from.0, 0, to.into(), value.is_some().into());
+        if let Some(value) = value {
+            self.byte(value);
+        }
         self.wrote_vector(to);
     }
 
@@ -1147,6 +1202,53 @@ impl Asm {
         self.wrote(to);
     }
 
+    /// A lane into a general register, with zeros above it.
+    pub(crate) fn general_from_lane(&mut self, op: Vop, to: Gpr, from: Xmm, lane: u8) {
+        self.vex(op, from.0, 0, Vm::Reg(Xmm(to.0)), 1);
+        self.byte(lane);
+        self.wrote(to);
+    }
+
+    /// A comparison, test or move whose result is a bit for each lane, in the mask register.
+    pub(crate) fn vector_mask(&mut self, op: Vop, a: Xmm, b: impl Into<Vm>) {
+        self.evex(op, MASK, a.0, b.into(), 0);
+    }
+
+    /// The same with an immediate.
+    pub(crate) fn vector_mask_imm(&mut self, op: Vop, a: Xmm, b: impl Into<Vm>, value: u8) {
+        self.evex(op, MASK, a.0, b.into(), 1);
+        self.byte(value);
+    }
+
+    /// From the mask register: all ones or zeros in each lane.
+    pub(crate) fn vector_from_mask(&mut self, op: Vop, to: Xmm) {
+        self.evex(op, to.0, 0, Vm::Reg(Xmm(MASK)), 0);
+        self.wrote_vector(to);
+    }
+
+    /// `to = op(to, from)`, one of the SHA instructions, which have no VEX form and so neither registers
+    /// 16 to 31 nor memory that is not aligned. `map` is 0F's third byte.
+    pub(crate) fn sha(&mut self, map: u8, opcode: u8, to: Xmm, from: Xmm, value: Option<u8>) {
+        assert!(to.0 | from.0 < 16, "no form for 32 registers");
+        let from = Rm::Reg(Gpr(from.0));
+        self.legacy(Form::default(), &[ESCAPE, map, opcode], to.0, from);
+        if let Some(value) = value {
+            self.byte(value);
+        }
+        self.wrote_vector(to);
+    }
+
+    /// A constant for a source of 256 bits: this one in both halves.
+    pub(crate) fn constant_twice(&mut self, value: u128) -> Vm {
+        let twice = [value; 2];
+        let known = self.constants.windows(2).position(|pair| pair == twice);
+        let index = known.unwrap_or_else(|| {
+            self.constants.extend(twice);
+            self.constants.len() - 2
+        });
+        Vm::Constant(index as u16)
+    }
+
     /// A constant for [`Vm::Constant`]. The same value is kept once.
     pub(crate) fn constant(&mut self, value: u128) -> Vm {
         let known = self.constants.iter().position(|&known| known == value);
@@ -1173,11 +1275,17 @@ impl Asm {
             Vm::Reg(register) => register.0,
             Vm::Mem(_) | Vm::Constant(_) => 0,
         };
-        if (reg | v | high) >= 16 {
+        if let Vm::Constant(index) = rm {
+            let index = usize::from(index);
+            let twice = self.constants.get(index) == self.constants.get(index + 1);
+            debug_assert!(!op.wide || twice || is_half(op), "half a constant: {op:?}");
+        }
+        if (reg | v | high) >= 16 || !op.vex || op.masked.is_some() {
             return self.evex(op, reg, v, rm, immediate);
         }
         let (x, b) = extension(rm);
-        self.vex_prefix(op.prefix, op.map, op.w, reg, v, x, b);
+        let prefix = u8::from(op.wide) << 2 | op.prefix;
+        self.vex_prefix(prefix, op.map, op.w, reg, v, x, b);
         self.byte(op.opcode);
         self.vector_operand(reg, rm, immediate, true);
     }
@@ -1211,6 +1319,7 @@ impl Asm {
         clippy::too_many_arguments,
         reason = "the fields of one prefix, each a different one"
     )]
+    /// `prefix` with the length above it.
     fn vex_prefix(&mut self, prefix: u8, map: u8, w: bool, reg: u8, v: u8, x: u8, b: u8) {
         let r = (reg >> 3 ^ 1) << 7;
         let last = (!v & 15) << 3 | prefix;
@@ -1237,7 +1346,10 @@ impl Asm {
             0x62,
             not(reg >> 3) << 7 | not(x) << 6 | not(b) << 5 | not(reg >> 4) << 4 | op.map,
             u8::from(op.evex == Some(true)) << 7 | (!v & 15) << 3 | 4 | op.prefix,
-            not(v >> 4) << 3,
+            u8::from(op.masked == Some(Off::Zero)) << 7
+                | u8::from(op.wide) << 5
+                | not(v >> 4) << 3
+                | (u8::from(op.masked.is_some()) * MASK),
             op.opcode,
         ]);
         // One byte would count in units of the operand's size.
@@ -1276,6 +1388,12 @@ impl Asm {
         }
         self.code
     }
+}
+
+/// Whether an instruction for 256 bits reads 128 of memory.
+fn is_half(op: Vop) -> bool {
+    op.map == 2 && matches!(op.opcode, 0x20..=0x35)
+        || op.map == 3 && matches!(op.opcode, 0x38 | 0x39)
 }
 
 /// The third bits of index and base.

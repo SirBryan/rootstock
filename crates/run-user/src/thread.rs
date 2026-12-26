@@ -10,6 +10,7 @@ mod tests;
 mod way;
 
 use std::marker::PhantomData;
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -34,6 +35,8 @@ pub struct Thread {
     returns: Mapping,
     selectors: [u64; 2],
     shared: Arc<Shared>,
+    /// See [`Thread::interrupt_after`].
+    interrupt_after: u32,
     /// The signals' stack, and the thread to interrupt, are the current thread's.
     this_thread_only: PhantomData<*const ()>,
 }
@@ -98,6 +101,7 @@ impl Thread {
                 interrupt: AtomicBool::new(false),
                 thread: Mutex::new(Some(this)),
             }),
+            interrupt_after: 0,
             this_thread_only: PhantomData,
         })
     }
@@ -105,6 +109,12 @@ impl Thread {
     #[must_use]
     pub fn interrupter(&self) -> Interrupter {
         Interrupter(Arc::clone(&self.shared))
+    }
+
+    /// Makes the next [`Thread::enter`] return [`Left::Interrupted`] once this many host instructions of
+    /// units have run, unless it returns for another reason before. 0 is none.
+    pub fn interrupt_after(&mut self, instructions: u32) {
+        self.interrupt_after = instructions;
     }
 
     /// [`runtime::Host::empty_returns`], for the one stack there is.
@@ -122,10 +132,17 @@ impl Thread {
     pub unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         let state = way::state(vcpu);
         frame.gpr[usize::from(state::host::STATE)] = state as u64;
-        let trap = frame.eflags & Frame::TRAP != 0;
+        let traps = match mem::take(&mut self.interrupt_after) {
+            _ if frame.eflags & Frame::TRAP != 0 => 1,
+            0 => 0,
+            count => {
+                frame.eflags |= Frame::TRAP;
+                count
+            }
+        };
         // SAFETY: the vCPU is borrowed for the whole of this call.
         let way = unsafe { Way::prepare(state, frame, self.selectors) };
-        let inside = Inside::new(self, way, trap);
+        let inside = Inside::new(self, way, traps);
         inside.publish();
         // An interruption that comes later finds `inside`, and turns the thread back on its way in.
         if !self.shared.interrupt.load(Ordering::SeqCst) {

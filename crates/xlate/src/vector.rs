@@ -4,13 +4,105 @@
 //! An emitter reads its sources where they are, in a host register or in the vCPU, works in the three
 //! scratch registers, and writes the destination last, since that may be one of the sources.
 
+mod arithmetic;
+mod lanes;
 mod memory;
 
-use a64::{Size, V};
+use a64::{Lanes, Size, V};
 
-use crate::asm::{Vm, Xmm};
+use crate::asm::{Mem, Off, Vm, Vop, Xmm};
 use crate::emit::Emitter;
-use crate::vop::{VINSERTPS, VMOVD, VMOVQ};
+use crate::memory::above;
+use crate::vop::*;
+
+/// A shift by an immediate: the opcode, and its extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ByImmediate(Vop, u8);
+
+/// An instruction for each size of element.
+pub(crate) type Sizes = [Vop; 4];
+
+pub(crate) const PADD: Sizes = [VPADDB, VPADDW, VPADDD, VPADDQ];
+pub(crate) const PSUB: Sizes = [VPSUBB, VPSUBW, VPSUBD, VPSUBQ];
+pub(crate) const PCMPEQ: Sizes = [VPCMPEQB, VPCMPEQW, VPCMPEQD, VPCMPEQQ];
+pub(crate) const PCMPGT: Sizes = [VPCMPGTB, VPCMPGTW, VPCMPGTD, VPCMPGTQ];
+// The last of each of these is AVX-512's.
+const PMAXS: Sizes = [VPMAXSB, VPMAXSW, VPMAXSD, VPMAXSQ];
+const PMAXU: Sizes = [VPMAXUB, VPMAXUW, VPMAXUD, VPMAXUQ];
+const PMINU: Sizes = [VPMINUB, VPMINUW, VPMINUD, VPMINUQ];
+const PABS: Sizes = [VPABSB, VPABSW, VPABSD, VPABSQ];
+const PMINS: [Vop; 3] = [VPMINSB, VPMINSW, VPMINSD];
+const PUNPCKL: Sizes = [VPUNPCKLBW, VPUNPCKLWD, VPUNPCKLDQ, VPUNPCKLQDQ];
+const PUNPCKH: Sizes = [VPUNPCKHBW, VPUNPCKHWD, VPUNPCKHDQ, VPUNPCKHQDQ];
+const PBROADCAST: Sizes = [VPBROADCASTB, VPBROADCASTW, VPBROADCASTD, VPBROADCASTQ];
+// There are no shifts of bytes: those of words, whose user sees to the bits that change bytes.
+pub(crate) const PSLL: [ByImmediate; 4] = [SLLW, SLLW, SLLD, SLLQ];
+pub(crate) const PSRL: [ByImmediate; 4] = [SRLW, SRLW, SRLD, SRLQ];
+/// The last one is AVX-512's.
+pub(crate) const PSRA: [ByImmediate; 4] = [SRAW, SRAW, SRAD, SRAQ];
+
+const SLLW: ByImmediate = ByImmediate(VPSLLW_6, 6);
+pub(crate) const SLLD: ByImmediate = ByImmediate(VPSLLD_6, 6);
+pub(crate) const SLLQ: ByImmediate = ByImmediate(VPSLLQ_6, 6);
+const SRLW: ByImmediate = ByImmediate(VPSRLW_2, 2);
+pub(crate) const SRLD: ByImmediate = ByImmediate(VPSRLD_2, 2);
+pub(crate) const SRLQ: ByImmediate = ByImmediate(VPSRLQ_2, 2);
+const SRAW: ByImmediate = ByImmediate(VPSRAW_4, 4);
+pub(crate) const SRAD: ByImmediate = ByImmediate(VPSRAD_4, 4);
+const SRAQ: ByImmediate = ByImmediate(VPSRAQ_4, 4);
+/// Of all 16 bytes, by bytes.
+const SRLDQ: ByImmediate = ByImmediate(VPSRLDQ_3, 3);
+
+impl ByImmediate {
+    const fn wide_if(self, wide: bool) -> ByImmediate {
+        ByImmediate(self.0.wide_if(wide), self.1)
+    }
+}
+
+/// The instruction for elements of this size.
+pub(crate) fn of<T: Copy, const N: usize>(table: [T; N], esz: Size) -> T {
+    table[esz as usize]
+}
+
+/// The next larger size.
+pub(crate) fn wider(esz: Size) -> Size {
+    Size::of(esz.log2() + 1)
+}
+
+/// The sign bit of an element.
+pub(crate) fn sign(esz: Size) -> u64 {
+    1 << (esz.bits() - 1)
+}
+
+/// All bits of an element.
+pub(crate) fn ones(esz: Size) -> u64 {
+    !0 >> (64 - esz.bits())
+}
+
+/// `value` in every element.
+pub(crate) fn splat(esz: Size, value: u64) -> u128 {
+    let value = u128::from(value & ones(esz));
+    (0..128)
+        .step_by(esz.bits() as usize)
+        .fold(0, |all, at| all | value << at)
+}
+
+/// A mask for `VPSHUFB`: to each byte `i` the byte `from(i)`, and 0 from 0x80 on.
+pub(crate) fn shuffle(from: impl Fn(u8) -> u8) -> u128 {
+    u128::from_le_bytes(core::array::from_fn(|i| from(i as u8)))
+}
+
+/// `shuffle`'s value for a byte that becomes 0.
+const ZERO: u8 = 0x80;
+
+/// Ones in the lanes that an operation covers.
+fn covered(lanes: Lanes, esz: Size) -> u128 {
+    match lanes {
+        Lanes::Full => !0,
+        Lanes::Low => u128::from(!0u64),
+        Lanes::One => u128::from(ones(esz)),
+    }
+}
 
 /// Which vector registers are known to be zero from some bit on, a bit for each. It holds inside a
 /// straight run of code: whoever enters it elsewhere may bring anything.
@@ -81,6 +173,11 @@ impl Emitter<'_> {
             Some(home) => self.asm.vector_copy(home, from),
             None => self.asm.vector_store_all(Self::vector_slot(register), from),
         }
+        self.vector_is_now(register, size);
+    }
+
+    /// The register's home has been changed; its bits are zero from `size` on.
+    pub(crate) fn vector_is_now(&mut self, register: V, size: Size) {
         let bit = 1 << register.0;
         self.zeros.from_32 &= !bit;
         self.zeros.from_64 &= !bit;
@@ -101,5 +198,141 @@ impl Emitter<'_> {
             _ => return self.vector_write(register, from),
         }
         self.vector_write_low(register, size, to);
+    }
+
+    /// Whether the host has AVX-512, with all that [`state::Features::AVX512`] says.
+    pub(crate) fn avx512(&self) -> bool {
+        self.plan.features.has(state::Features::AVX512)
+    }
+
+    // ------------------------------------------------------------------ elements
+
+    /// A part of a vector register that is in the vCPU, from its byte `at` on.
+    pub(crate) fn vector_part(&self, register: V, at: u8) -> Option<Mem> {
+        let slot = above(Self::vector_slot(register), at.into());
+        self.vector_home(register).is_none().then_some(slot)
+    }
+
+    /// The operands of a commutative operation, with the one in the vCPU second.
+    pub(crate) fn vector_either(&mut self, a: V, b: V, scratch: Xmm) -> (Xmm, Vm) {
+        match (self.vector_home(a), self.vector_home(b)) {
+            (None, Some(b)) => (b, self.vector_operand(a)),
+            _ => (self.vector_read(a, scratch), self.vector_operand(b)),
+        }
+    }
+
+    /// Where the last instruction may put its result: into the register's home if it covers all of it.
+    pub(crate) fn vector_target(&self, register: V, lanes: Lanes, scratch: Xmm) -> Xmm {
+        match lanes {
+            Lanes::Full => self.vector_dest(register, scratch),
+            Lanes::Low | Lanes::One => scratch,
+        }
+    }
+
+    /// The register = the lanes of `from`, and zeros. May change `from`.
+    pub(crate) fn vector_finish(&mut self, register: V, lanes: Lanes, esz: Size, from: Xmm) {
+        match (lanes, esz) {
+            (Lanes::Full, _) => self.vector_write(register, from),
+            (Lanes::Low, _) => self.vector_end(register, Size::D, from),
+            (Lanes::One, Size::B | Size::H) => {
+                let to = self.vector_dest(register, from);
+                let mask = self.asm.constant(covered(lanes, esz));
+                self.asm.vector(VPAND, to, from, mask);
+                self.vector_write_low(register, esz, to);
+            }
+            (Lanes::One, _) => self.vector_end(register, esz, from),
+        }
+    }
+
+    // ------------------------------------------------------------------ instructions
+    //
+    // Thin layers over the assembler's, for what has no form for registers 16 to 31.
+
+    pub(crate) fn vector1(&mut self, op: Vop, to: Xmm, from: impl Into<Vm>) {
+        self.asm.vector(op, to, Xmm(0), from);
+    }
+
+    pub(crate) fn vector1_imm(&mut self, op: Vop, to: Xmm, from: impl Into<Vm>, value: u8) {
+        self.asm.vector_imm(op, to, Xmm(0), from, value);
+    }
+
+    pub(crate) fn vector_shift(&mut self, op: ByImmediate, to: Xmm, from: Xmm, by: u8) {
+        self.asm.vector_shift(op.0, op.1, to, from, by);
+    }
+
+    /// Ones where `a` and `b` are equal, or `a` is greater: one of [`PCMPEQ`] and [`PCMPGT`].
+    pub(crate) fn vector_compare(
+        &mut self,
+        table: Sizes,
+        esz: Size,
+        to: Xmm,
+        a: Xmm,
+        b: impl Into<Vm>,
+    ) {
+        let (op, b) = (of(table, esz), b.into());
+        let high = matches!(b, Vm::Reg(b) if b.0 >= 16);
+        if to.0 | a.0 < 16 && !high {
+            return self.asm.vector(op, to, a, b);
+        }
+        self.asm.vector_mask(op.into_mask(esz == Size::D), a, b);
+        self.vector_from_mask(esz, to);
+    }
+
+    /// Ones in the lanes whose bit in the mask register is set.
+    pub(crate) fn vector_from_mask(&mut self, esz: Size, to: Xmm) {
+        let op = of([VPMOVM2B, VPMOVM2W, VPMOVM2D, VPMOVM2Q], esz);
+        self.asm.vector_from_mask(op, to);
+    }
+
+    /// `to` = `b` where the top bit of `mask`'s element is set, and else `a`. `mask` is a scratch
+    /// register.
+    pub(crate) fn vector_blend(&mut self, esz: Size, to: Xmm, a: Xmm, b: impl Into<Vm>, mask: Xmm) {
+        let b = b.into();
+        let high = matches!(b, Vm::Reg(b) if b.0 >= 16);
+        if to.0 | a.0 < 16 && !high {
+            let op = of([VPBLENDVB, VPBLENDVB, VBLENDVPS, VBLENDVPD], esz);
+            return self.asm.vector_imm(op, to, a, b, mask.0 << 4);
+        }
+        let to_mask = of([VPMOVB2M, VPMOVW2M, VPMOVD2M, VPMOVQ2M], esz);
+        self.asm.vector_mask(to_mask, Xmm(0), mask);
+        let blend = of([VPBLENDMB, VPBLENDMW, VPBLENDMD, VPBLENDMQ], esz);
+        self.asm.vector(blend.masked(Off::Stays), to, a, b);
+    }
+
+    /// `to = from ^ value`.
+    pub(crate) fn vector_flip(&mut self, to: Xmm, from: Vm, value: u128) {
+        let value = self.asm.constant(value);
+        match from {
+            Vm::Reg(from) => self.asm.vector(VPXOR, to, from, value),
+            from => {
+                self.vector1(VMOVDQA, to, value);
+                self.asm.vector(VPXOR, to, to, from);
+            }
+        }
+    }
+
+    /// `to = from & value`.
+    pub(crate) fn vector_keep(&mut self, to: Xmm, from: Vm, value: u128) {
+        let value = self.asm.constant(value);
+        match from {
+            Vm::Reg(from) => self.asm.vector(VPAND, to, from, value),
+            from => {
+                self.vector1(VMOVDQA, to, value);
+                self.asm.vector(VPAND, to, to, from);
+            }
+        }
+    }
+
+    /// `to` = a constant.
+    pub(crate) fn vector_set(&mut self, to: Xmm, value: u128) {
+        match value {
+            0 => self.asm.vector(VPXOR, to, to, to),
+            // On AVX-512's registers a comparison goes the long way.
+            u128::MAX if to.0 < 16 => self.asm.vector(VPCMPEQD, to, to, to),
+            _ => {
+                let value = self.asm.constant(value);
+                self.vector1(VMOVDQA, to, value);
+            }
+        }
     }
 }

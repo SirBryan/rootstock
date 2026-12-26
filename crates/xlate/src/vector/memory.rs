@@ -11,14 +11,11 @@ use crate::emit::{Done, Emitter, Uncovered};
 use crate::memory::{above, is_stack};
 use crate::vop::*;
 
+use super::{ZERO, shuffle};
+
 /// The registers of a structure, whose numbers wrap from 31 to 0.
 fn nth(first: V, n: u8) -> V {
     V((first.0 + n) % 32)
-}
-
-/// A mask for `VPSHUFB`: the byte `from(i)` to each place `i`, and 0 where that is `None`.
-pub(super) fn shuffle(from: impl Fn(u8) -> Option<u8>) -> u128 {
-    u128::from_le_bytes(core::array::from_fn(|i| from(i as u8).unwrap_or(0x80)))
 }
 
 impl Emitter<'_> {
@@ -318,7 +315,7 @@ impl Emitter<'_> {
                     let mask = shuffle(|i| {
                         let from = (i / bytes * 3 + r) * bytes + i % bytes;
                         let here = i < size.bytes() as u8 && from / 16 == n;
-                        here.then_some(from % 16)
+                        if here { from % 16 } else { ZERO }
                     });
                     let to = if n == 0 { t0 } else { t1 };
                     self.asm.vector_load_all(to, Self::waiting(n));
@@ -334,7 +331,7 @@ impl Emitter<'_> {
         }
         // Within each block, the elements of one register next to each other.
         let group = 16 / regs;
-        let sorted = shuffle(|i| Some((i % group / bytes * regs + i / group) * bytes + i % bytes));
+        let sorted = shuffle(|i| (i % group / bytes * regs + i / group) * bytes + i % bytes);
         let sort = esz != Size::D && group != bytes;
         for n in 0..blocks {
             let to = [t0, t1, t0, t0][usize::from(n)];
@@ -412,7 +409,8 @@ impl Emitter<'_> {
                         let element = (n * 16 + i) / bytes;
                         let here = element % 3 == r;
                         // Of the last half block, whatever.
-                        here.then_some((element / 3 * bytes + i % bytes) % 16)
+                        let from = (element / 3 * bytes + i % bytes) % 16;
+                        if here { from } else { ZERO }
                     });
                     let to = if r == 0 { t0 } else { t1 };
                     let from = self.vector_read(nth(vt, r), to);
