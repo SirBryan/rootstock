@@ -13,6 +13,9 @@ use crate::vop::*;
 
 use super::{ZERO, shuffle};
 
+/// For `VPERMQ`: the two quadwords in the middle change places.
+const MIDDLE_CHANGED: u8 = 0b11_01_10_00;
+
 /// The registers of a structure, whose numbers wrap from 31 to 0.
 fn nth(first: V, n: u8) -> V {
     V((first.0 + n) % 32)
@@ -344,15 +347,16 @@ impl Emitter<'_> {
         let group = 16 / regs;
         let sorted = shuffle(|i| (i % group / bytes * regs + i / group) * bytes + i % bytes);
         let sort = esz != Size::D && group != bytes;
+        if q {
+            let sorted = sort.then_some(sorted);
+            return self.load_whole_structures(esz, sorted, regs == 4, vt, at);
+        }
         for n in 0..blocks {
-            let to = [t0, t1, t0, t0][usize::from(n)];
+            let to = if n == 0 { t0 } else { t1 };
             self.asm.vector_load_all(to, above(at, i32::from(n) * 16));
             if sort {
                 let mask = self.asm.constant(sorted);
                 self.asm.vector(VPSHUFB, to, to, mask);
-            }
-            if blocks == 4 {
-                self.asm.vector_store_all(Self::waiting(n), to);
             }
         }
         if blocks == 1 {
@@ -363,47 +367,68 @@ impl Emitter<'_> {
             self.vector_write_low(second, Size::D, to);
             return self.vector_end(vt, Size::D, t0);
         }
-        if regs == 2 {
-            for (n, op) in [(0, VPUNPCKLQDQ), (1, VPUNPCKHQDQ)] {
-                let to = self.vector_dest(nth(vt, n), t2);
-                self.asm.vector(op, to, t0, t1);
-                self.vector_write(nth(vt, n), to);
-            }
-            return;
+        // Four registers of 64 bits, half of each in either block.
+        self.asm.vector(VPUNPCKHDQ, t2, t0, t1);
+        self.asm.vector(VPUNPCKLDQ, t0, t0, t1);
+        for (r, from) in [(0, t0), (2, t2)] {
+            let to = self.vector_dest(nth(vt, r + 1), t1);
+            self.asm.vector_shift(VPSRLDQ_3, 3, to, from, 8);
+            self.vector_write_low(nth(vt, r + 1), Size::D, to);
+            self.vector_end(nth(vt, r), Size::D, from);
         }
-        if blocks == 2 {
-            // Four registers of 64 bits, half of each in either block.
-            self.asm.vector(VPUNPCKHDQ, t2, t0, t1);
-            self.asm.vector(VPUNPCKLDQ, t0, t0, t1);
-            for (r, from) in [(0, t0), (2, t2)] {
-                let to = self.vector_dest(nth(vt, r + 1), t1);
-                self.asm.vector_shift(VPSRLDQ_3, 3, to, from, 8);
-                self.vector_write_low(nth(vt, r + 1), Size::D, to);
-                self.vector_end(nth(vt, r), Size::D, from);
+    }
+
+    /// LD2 and LD4 of whole registers, by 256 bits. `sorted` puts the elements of one register next to
+    /// each other within 128 bits, if they are not already.
+    fn load_whole_structures(
+        &mut self,
+        esz: Size,
+        sorted: Option<u128>,
+        four: bool,
+        vt: V,
+        at: Mem,
+    ) {
+        let [t0, t1, t2] = self.vector_scratch();
+        for (n, to) in (0..if four { 2 } else { 1 }).zip([t0, t1]) {
+            self.vector1(VMOVUPS.wide(), to, above(at, n * 32));
+            if let Some(sorted) = sorted {
+                let mask = self.asm.constant_twice(sorted);
+                self.asm.vector(VPSHUFB.wide(), to, to, mask);
             }
-            return;
-        }
-        for r in [0, 2] {
-            let halves = if esz == Size::D {
-                // Blocks 0 and 2 have two of the registers, 1 and 3 the others.
-                self.asm.vector_load_all(t0, Self::waiting(r / 2));
-                self.asm.vector_load_all(t1, Self::waiting(r / 2 + 2));
-                [t0, t1]
-            } else {
-                let op = if r == 0 { VPUNPCKLDQ } else { VPUNPCKHDQ };
-                for (to, n) in [(t0, 0), (t1, 2)] {
-                    self.asm.vector_load_all(to, Self::waiting(n));
-                    self.asm.vector(op, to, to, Self::waiting(n + 1));
-                }
-                [t0, t1]
-            };
-            for (n, op) in [(0, VPUNPCKLQDQ), (1, VPUNPCKHQDQ)] {
-                let register = nth(vt, r + n);
-                let to = self.vector_dest(register, t2);
-                self.asm.vector(op, to, halves[0], halves[1]);
-                self.vector_write(register, to);
+            if !four || esz != Size::D {
+                self.vector1_imm(VPERMQ, to, to, MIDDLE_CHANGED);
             }
         }
+        if !four {
+            self.upper_to(nth(vt, 1), t0);
+            return self.vector_write(vt, t0);
+        }
+        // The first and third register, and the others.
+        if esz == Size::D {
+            self.asm.vector(VPUNPCKLQDQ.wide(), t2, t0, t1);
+            self.asm.vector(VPUNPCKHQDQ.wide(), t1, t0, t1);
+        } else {
+            self.asm.vector_imm(VSHUFPS.wide(), t2, t0, t1, 0b1000_1000);
+            self.asm.vector_imm(VSHUFPS.wide(), t1, t0, t1, 0b1101_1101);
+        }
+        // Both upper halves, before the first register changes.
+        self.asm.vector_into(VEXTRACTI128, t0, t2, Some(1));
+        self.upper_to(nth(vt, 3), t1);
+        for (r, from) in (0..).zip([t2, t1, t0]) {
+            self.vector_write(nth(vt, r), from);
+        }
+    }
+
+    /// The register = the upper half of `from`.
+    fn upper_to(&mut self, register: V, from: Xmm) {
+        match self.vector_home(register) {
+            Some(home) => self.asm.vector_into(VEXTRACTI128, home, from, Some(1)),
+            None => {
+                let slot = Self::vector_slot(register);
+                self.asm.vector_store_imm(VEXTRACTI128, slot, from, 1);
+            }
+        }
+        self.vector_is_now(register, Size::Q);
     }
 
     /// ST2, ST3 and ST4.
@@ -437,23 +462,63 @@ impl Emitter<'_> {
             }
             return;
         }
+        if q && regs == 4 {
+            return self.store_whole_structures(esz, vt, at);
+        }
         let low = [VPUNPCKLBW, VPUNPCKLWD, VPUNPCKLDQ, VPUNPCKLQDQ][esz as usize % 4];
         let high = [VPUNPCKHBW, VPUNPCKHWD, VPUNPCKHDQ, VPUNPCKHQDQ][esz as usize % 4];
-        let halves: &[_] = if q { &[low, high] } else { &[low] };
-        for (n, &op) in (0..).zip(halves) {
-            if regs == 2 {
-                self.interleave(op, t0, vt, nth(vt, 1));
-                self.asm.vector_store_all(block(n), t0);
-                continue;
+        if regs == 2 {
+            self.interleave(low, t0, vt, nth(vt, 1));
+            if q {
+                self.interleave(high, t1, vt, nth(vt, 1));
+                return self.store_both(at, t0, t1);
             }
-            // The first with the third and the second with the fourth, then these.
-            self.interleave(op, t0, vt, nth(vt, 2));
-            self.interleave(op, t1, nth(vt, 1), nth(vt, 3));
-            self.asm.vector(low, t2, t0, t1);
-            self.asm.vector_store_all(block(2 * n), t2);
-            self.asm.vector(high, t2, t0, t1);
-            self.asm.vector_store_all(block(2 * n + 1), t2);
+            return self.asm.vector_store_all(at, t0);
         }
+        // The first with the third and the second with the fourth, then these.
+        self.interleave(low, t0, vt, nth(vt, 2));
+        self.interleave(low, t1, nth(vt, 1), nth(vt, 3));
+        self.asm.vector(high, t2, t0, t1);
+        self.asm.vector(low, t0, t0, t1);
+        self.store_both(at, t0, t2);
+    }
+
+    /// ST4 of whole registers, by 256 bits.
+    fn store_whole_structures(&mut self, esz: Size, vt: V, at: Mem) {
+        let [t0, t1, t2] = self.vector_scratch();
+        // The first and third register, and the others.
+        for (n, to) in (0..).zip([t0, t1]) {
+            let first = self.vector_read(nth(vt, n), to);
+            let second = self.vector_operand(nth(vt, n + 2));
+            self.asm.vector_imm(VINSERTI128, to, first, second, 1);
+        }
+        let (low, high) = if esz == Size::D {
+            (VPUNPCKLQDQ, VPUNPCKHQDQ)
+        } else {
+            (VPUNPCKLDQ, VPUNPCKHDQ)
+        };
+        self.asm.vector(low.wide(), t2, t0, t1);
+        self.asm.vector(high.wide(), t0, t0, t1);
+        let bytes = esz.bytes() as u8;
+        for from in [t2, t0] {
+            if esz != Size::D {
+                self.vector1_imm(VPERMQ, from, from, MIDDLE_CHANGED);
+            }
+            if esz < Size::S {
+                // Within each block, 32 bits of each register are next to each other.
+                let mask = shuffle(|i| {
+                    let element = i / bytes;
+                    (element % 4) * 4 + element / 4 * bytes + i % bytes
+                });
+                let mask = self.asm.constant_twice(mask);
+                self.asm.vector(VPSHUFB.wide(), from, from, mask);
+            }
+        }
+        // Once something is stored, the upper halves of the CPU's registers may be lost.
+        self.asm.vector_into(VEXTRACTI128, t1, t0, Some(1));
+        self.asm.vector_store(VMOVUPS_STORE.wide(), at, t2);
+        self.asm.vector_store_all(above(at, 32), t0);
+        self.asm.vector_store_all(above(at, 48), t1);
     }
 
     fn store_two(&mut self, first: V, second: V, at: Mem) {
