@@ -6,7 +6,7 @@
 
 use core::mem::offset_of;
 
-use a64::{Auth, BarrierOp, BranchOp, ExcOp, HintOp, Inst, Reg, SysReg};
+use a64::{Auth, BarrierOp, BranchOp, ExcOp, HintOp, Inst, Reg, SysOp, SysReg};
 use state::{Cpu, Shown, Vcpu};
 use unit::Stub;
 
@@ -107,6 +107,11 @@ impl Emitter<'_> {
             },
             Inst::Mrs { rt, reg } => return self.read_system(rt, reg),
             Inst::Msr { reg, rt } => return self.write_system(reg, rt),
+            Inst::Sys { op, rt } => {
+                let stub = maintenance(op).ok_or(Uncovered)?;
+                self.copy(Width::B64, RAX, rt);
+                self.stub(stub);
+            }
             _ => return Err(Uncovered),
         }
         Ok(())
@@ -214,5 +219,62 @@ impl Emitter<'_> {
         self.asm.shift(Width::B32, Shr, RCX, 28);
         self.asm.alu_imm(Width::B32, Alu::And, RCX, 1);
         self.asm.alu(Width::B32, Alu::Or, RAX, RCX);
+    }
+}
+
+/// Who does it, for the instructions for caches, address translation and TLBs. `None` for DC ZVA, which
+/// is a store, and for what has no name.
+fn maintenance(op: SysOp) -> Option<Stub> {
+    const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
+    op.name()?;
+    match (op.crn(), op.crm()) {
+        _ if op == DC_ZVA => None,
+        (7, 1 | 5) => Some(Stub::Ic),
+        (7, 8 | 9) => Some(Stub::At),
+        (7, 4 | 6 | 10..=14) => Some(Stub::Dc),
+        (8 | 9, _) => Some(Stub::Tlbi),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use state::{Features, Plan};
+    use unit::{Ctx, Reloc, Unit};
+
+    use super::*;
+    use crate::{Request, translate};
+
+    /// The first stub that the unit of one word calls.
+    fn first_stub(word: u32) -> Option<Stub> {
+        let mut unit = Unit::default();
+        let request = Request {
+            words: &[word],
+            entry: 0,
+            ctx: Ctx::EL1,
+            plan: &Plan::new(Features::default()),
+            limit: 1,
+        };
+        translate(&request, &mut unit);
+        unit.relocs.iter().find_map(|reloc| match reloc {
+            Reloc::Stub { id, .. } => Some(*id),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn maintenance_goes_to_the_stub_of_its_kind() {
+        for (word, stub) in [
+            (0xd50b_7523, Stub::Ic),        // ic ivau, x3
+            (0xd508_751f, Stub::Ic),        // ic iallu
+            (0xd50b_7b23, Stub::Dc),        // dc cvau, x3
+            (0xd50b_7e23, Stub::Dc),        // dc civac, x3
+            (0xd508_7803, Stub::At),        // at s1e1r, x3
+            (0xd508_831f, Stub::Tlbi),      // tlbi vmalle1is
+            (0xd508_8323, Stub::Tlbi),      // tlbi vae1is, x3
+            (0xd50b_7423, Stub::Undefined), // dc zva, x3
+        ] {
+            assert_eq!(first_stub(word), Some(stub), "{word:#x}");
+        }
     }
 }
