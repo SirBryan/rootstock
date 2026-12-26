@@ -24,6 +24,7 @@ gic = { path = "crates/gic" }
 linux-user = { path = "crates/linux-user" }
 mmu = { path = "crates/mmu" }
 run-user = { path = "crates/run-user" }
+run-vm = { path = "crates/run-vm" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
 unit = { path = "crates/unit" }

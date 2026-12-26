@@ -15,7 +15,15 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     let Some(this) = build(root, "x86_64-unknown-linux-gnu", "-Ctarget-cpu=x86-64-v3") else {
         return ExitCode::FAILURE;
     };
-    match Command::new(this).arg(arm).args(arguments).status() {
+    let mut programs = Command::new(this);
+    programs.arg(arm).args(arguments);
+    if arguments.contains(&"--vm") {
+        let Some(monitor) = build_package(root, "monitor", "x86_64-unknown-none", None) else {
+            return ExitCode::FAILURE;
+        };
+        programs.env("ROOTSTOCK_MONITOR", monitor);
+    }
+    match programs.status() {
         Ok(status) if status.success() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(error) => {
@@ -27,24 +35,24 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
 
 /// The binary, if it was built.
 fn build(root: &Path, target: &str, flags: &str) -> Option<PathBuf> {
+    build_package(root, "speed", target, Some(flags))
+}
+
+/// `flags` in place of those the target has in `.cargo/config.toml`.
+fn build_package(root: &Path, package: &str, target: &str, flags: Option<&str>) -> Option<PathBuf> {
     let directory = root.join("target/speed");
     let status = Command::new("cargo")
-        .args([
-            "build",
-            "--quiet",
-            "--locked",
-            "--profile=dist",
-            "--package=speed",
-        ])
+        .args(["build", "--quiet", "--locked", "--profile=dist"])
+        .arg(format!("--package={package}"))
         .arg(format!("--target={target}"))
         .env("CARGO_TARGET_DIR", &directory)
-        .env("RUSTFLAGS", flags)
+        .envs(flags.map(|flags| ("RUSTFLAGS", flags)))
         .current_dir(root)
         .status();
     match status {
-        Ok(status) if status.success() => Some(directory.join(target).join("dist/speed")),
+        Ok(status) if status.success() => Some(directory.join(target).join("dist").join(package)),
         Ok(status) => {
-            eprintln!("xtask: building the programs for {target}: {status}");
+            eprintln!("xtask: building {package} for {target}: {status}");
             None
         }
         Err(error) => {

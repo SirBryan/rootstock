@@ -187,6 +187,7 @@ dependencies = [
  "libc",
  "linux-user",
  "run-user",
+ "run-vm",
  "runtime",
  "state",
  "unit",

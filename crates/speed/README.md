@@ -1,7 +1,7 @@
 # speed
 
 How fast translated code is beside this CPU's own: small programs, compiled from one Rust source for x86-64 and for
-ARM, run both ways.
+ARM, run both ways, and in Linux on the monitor too.
 
 `cargo xtask speed` builds both and compares them. It needs Linux on x86-64.
 
@@ -10,6 +10,10 @@ ARM, run both ways.
 | `cargo xtask speed` | For each program the best time of either side, the share of native speed by time and by cycles, how many instructions the CPU does for each native one, and what translating cost |
 | `cargo xtask speed NAME...` | The same for these programs |
 | `cargo xtask speed --hot NAME` | Where the time of the translated program goes: ARM beside x86-64, with the share of the cycles at each ARM instruction. It needs `objdump` |
+| `cargo xtask speed --vm [NAME...]` | The least time of each by this CPU, translated in a process, and in a virtual machine: Linux on the monitor, with the ARM file as its only program. It needs `/dev/kvm`, and `ROOTSTOCK_LINUX` naming a directory with an arm64 kernel, `Image-16k` (what one needs: [run-vm](../run-vm)) |
+
+In the machine each run is a process of its own, and its time has that kernel's page faults in it, as the native one has
+this kernel's.
 
 Cycles and instructions are the CPU's own counts of this process outside the kernel, by `perf_event_open`. On a machine
 that does other work too, trust them more than the times.
@@ -39,4 +43,5 @@ for one CPU helps it.
 
 - `src/programs/`: a file for each; `src/room.rs`: what they have in place of a C library.
 - `src/host.rs`: runs and compares; `src/count.rs`: the CPU's counters; `src/hot.rs`: where time goes.
-- `src/arm.rs`: the ARM side's start and end.
+- `src/vm.rs`: the third place, a virtual machine.
+- `src/arm.rs`: the ARM side's start and end, as a process and as the first one of a machine.

@@ -18,7 +18,7 @@ use unit::{Ctx, Unit};
 use xlate::Translator;
 
 use crate::count::{CYCLES, Counter, INSTRUCTIONS};
-use crate::hot;
+use crate::{hot, vm};
 
 /// Runs of each side.
 const TURNS: u32 = 7;
@@ -32,8 +32,9 @@ pub(crate) fn main() -> ExitCode {
         ["--native", name] => native(name),
         ["--translated", file, name] => translated(file, name, |_| ()).map(|(run, _)| run.print()),
         [file, "--hot", name] => hot::show(file, name),
+        [file, "--vm", names @ ..] => vm::compare(file, names),
         [file, names @ ..] => compare(file, names),
-        [] => Err("usage: speed ARM_FILE [--hot] [NAME...]".to_owned()),
+        [] => Err("usage: speed ARM_FILE [--hot | --vm] [NAME...]".to_owned()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -49,7 +50,7 @@ pub(crate) fn main() -> ExitCode {
 /// What one run took. Counts are 0 where the system gives none.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Run {
-    nanoseconds: u64,
+    pub(crate) nanoseconds: u64,
     cycles: u64,
     instructions: u64,
     /// Of the translator: its time once it is warm, the ARM instructions it got, and the bytes it made.
@@ -219,7 +220,7 @@ impl Translate for Watched {
 // ---------------------------------------------------------------------- all of them
 
 /// Runs this program again with these arguments: the program's result, and what it took.
-fn child(arguments: &[&str]) -> Result<(String, Run), String> {
+pub(crate) fn child(arguments: &[&str]) -> Result<(String, Run), String> {
     let this = env::current_exe().map_err(|error| error.to_string())?;
     let output = Command::new(this)
         .args(arguments.iter().map(OsStr::new))
@@ -278,9 +279,6 @@ fn compare(file: &str, names: &[&str]) -> Result<(), String> {
         all.words += ours.words;
         all.bytes += ours.bytes;
     }
-    let mean = |shares: &[f64]| {
-        100.0 * (shares.iter().map(|share| share.ln()).sum::<f64>() / shares.len() as f64).exp()
-    };
     println!(
         "geometric mean of {:<2}         {:6.1} % {:7.1} %",
         shares.len(),
@@ -293,4 +291,9 @@ fn compare(file: &str, names: &[&str]) -> Result<(), String> {
         all.bytes as f64 / all.words as f64 / 4.0
     );
     Ok(())
+}
+
+/// The geometric mean, in per cent.
+pub(crate) fn mean(shares: &[f64]) -> f64 {
+    100.0 * (shares.iter().map(|share| share.ln()).sum::<f64>() / shares.len() as f64).exp()
 }
