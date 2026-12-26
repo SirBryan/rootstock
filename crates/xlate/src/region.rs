@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use a64::{Flow, HintOp, Inst, Mask, Reg, Wb, decode};
 use runtime::Peek;
+use unit::Ctx;
 
 use crate::switch::targets;
 use crate::system::DC_ZVA;
@@ -75,10 +76,10 @@ pub(crate) const ALL: u8 = 15;
 
 /// What happens after `inst`, at `word`. An instruction whose stub never comes back has no successor: the
 /// vCPU goes on through a lookup.
-pub(crate) fn after(word: u32, inst: &Inst) -> After {
+pub(crate) fn after(word: u32, inst: &Inst, ctx: Ctx) -> After {
     let to = |offset: i64| Some(i64::from(word) + offset / 4);
     let (next, jump) = match inst.flow() {
-        Flow::Next => (comes_back(inst), None),
+        Flow::Next => (comes_back(inst, ctx), None),
         Flow::Jump(offset) => (false, to(offset)),
         Flow::Cond(offset) => (true, to(offset)),
         // The function called is another unit's. It comes back to the next instruction.
@@ -89,12 +90,15 @@ pub(crate) fn after(word: u32, inst: &Inst) -> After {
 }
 
 /// Whether an instruction that branches nowhere is one the runtime goes on after by itself.
-fn comes_back(inst: &Inst) -> bool {
-    use a64::BarrierOp::{Clrex, Dmb, Isb, Sb};
+fn comes_back(inst: &Inst, ctx: Ctx) -> bool {
+    use a64::BarrierOp::{Clrex, Dmb, Dsb, DsbNxs, Isb, Sb};
     match inst {
         Inst::Sys { op, .. } => *op == DC_ZVA,
         Inst::Sve(_) | Inst::Sme(_) | Inst::Amx(_) | Inst::WaitUntil { .. } => false,
-        Inst::Barrier { op, .. } => matches!(op, Dmb | Clrex | Isb | Sb),
+        Inst::Barrier { op, .. } => match op {
+            Dmb | Clrex | Isb | Sb => true,
+            Dsb | DsbNxs => ctx.has(Ctx::EL1),
+        },
         Inst::Hint { op, .. } => !waits(*op),
         _ => true,
     }
@@ -133,7 +137,13 @@ fn begins_function(inst: &Inst) -> bool {
 }
 
 /// Everything reached from `entry` without leaving `words`, up to `limit` instructions.
-pub(crate) fn region(words: &[u32], entry: u32, limit: u32, peek: &mut Peek<'_>) -> Region {
+pub(crate) fn region(
+    words: &[u32],
+    entry: u32,
+    limit: u32,
+    ctx: Ctx,
+    peek: &mut Peek<'_>,
+) -> Region {
     let inside = |word: i64| {
         u32::try_from(word)
             .ok()
@@ -150,7 +160,7 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32, peek: &mut Peek<'_>)
         while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
             seen.add(word);
             let inst = decode(words[word as usize]);
-            let after = after(word, &inst);
+            let after = after(word, &inst, ctx);
             let mut switch = None;
             if inst.flow() == Flow::JumpReg {
                 let targets = targets(words, word, peek);
@@ -262,7 +272,7 @@ mod tests {
     use super::*;
 
     fn reach(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
-        region(words, entry, limit, &mut |_, _| false).steps
+        region(words, entry, limit, Ctx::EL1, &mut |_, _| false).steps
     }
 
     const RET: u32 = 0xd65f_03c0;

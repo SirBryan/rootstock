@@ -465,6 +465,68 @@ impl Monitor {
         Next::Goto(pc)
     }
 
+    /// Maintenance of a TLB or a cache, and `AT`. What it leaves for a DSB is in `queued` and `shadow`.
+    fn maintenance(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next {
+        /// `IC`, `DC` and `AT`.
+        const IC: u16 = 7;
+        const TLBI: u16 = 8;
+        const TLBI_NXS: u16 = 9;
+        if !el1::allows(vcpu, word) {
+            return self.raise(vcpu, Trap::Undefined(word));
+        }
+        let op = SysOp((word >> 5) as u16 & 0x3fff);
+        counts::about(What::Maintain(op.0));
+        if let Some((access, user, pan)) = el1::at(vcpu, op) {
+            let regime = &self.regime;
+            let at = regime.untag(value, false);
+            let found = self.shadow.by_hand(&self.here, |here| {
+                let leaf = mmu::walk(here, regime, at, user)?;
+                // Without the MMU nothing is EL0's.
+                leaf.check(access, user, pan && regime.on).map(|()| leaf)
+            });
+            el1::set_par(vcpu, at, found);
+            return Next::Resume;
+        }
+        match (op.op1(), op.crn(), op.crm(), op.op2()) {
+            // IC IVAU
+            (3, IC, 5, 1) => {
+                let pa = match self.maintained(vcpu, value) {
+                    Ok(pa) => pa,
+                    Err(next) => return next,
+                };
+                // Pages of either size may have been copied from there.
+                let [small, large] = [PAGE, cache::PAGE].map(|size| pa & !(size - 1));
+                self.queue(cache().drop_frame(large));
+                if small != large {
+                    self.queue(cache().drop_frame(small));
+                }
+            }
+            // IC IALLUIS, IC IALLU
+            (0, IC, 1 | 5, 0) => self.queue(cache().drop_changed(|key, first, words| {
+                (key.frame + u64::from(first) * 4..)
+                    .step_by(4)
+                    .zip(words)
+                    .all(|(at, was)| self::word(at) == Some(*was))
+            })),
+            // DC by address, and by set and way: data and instructions are coherent, as they are on the
+            // host.
+            (0, IC, 6, 1) | (3, IC, 10..=14, 1) => {
+                if let Err(next) = self.maintained(vcpu, value) {
+                    return next;
+                }
+            }
+            (0, IC, 6 | 10 | 14, 2) => {}
+            (0, TLBI | TLBI_NXS, crm, op2) => {
+                let Some((op, all)) = mmu::tlbi(crm, op2, value, &self.regime) else {
+                    return self.unknown(vcpu, word);
+                };
+                self.unmap(op, all);
+            }
+            _ => return self.unknown(vcpu, word),
+        }
+        Next::Resume
+    }
+
     fn hvc(&mut self, vcpu: &mut Vcpu, immediate: u16) -> Next {
         let power = system::power();
         match psci::hvc(vcpu, immediate, power) {
@@ -717,67 +779,13 @@ impl Host for Monitor {
     }
 
     fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next {
-        /// `IC`, `DC` and `AT`.
-        const IC: u16 = 7;
-        const TLBI: u16 = 8;
-        const TLBI_NXS: u16 = 9;
-        if !el1::allows(vcpu, word) {
-            return self.raise(vcpu, Trap::Undefined(word));
-        }
-        let op = SysOp((word >> 5) as u16 & 0x3fff);
-        counts::about(What::Maintain(op.0));
-        if let Some((access, user, pan)) = el1::at(vcpu, op) {
-            let regime = &self.regime;
-            let at = regime.untag(value, false);
-            let found = self.shadow.by_hand(&self.here, |here| {
-                let leaf = mmu::walk(here, regime, at, user)?;
-                // Without the MMU nothing is EL0's.
-                leaf.check(access, user, pan && regime.on).map(|()| leaf)
-            });
-            el1::set_par(vcpu, at, found);
-            return Next::Resume;
-        }
-        match (op.op1(), op.crn(), op.crm(), op.op2()) {
-            // IC IVAU
-            (3, IC, 5, 1) => {
-                let pa = match self.maintained(vcpu, value) {
-                    Ok(pa) => pa,
-                    Err(next) => return next,
-                };
-                // Pages of either size may have been copied from there.
-                let [small, large] = [PAGE, cache::PAGE].map(|size| pa & !(size - 1));
-                self.queue(cache().drop_frame(large));
-                if small != large {
-                    self.queue(cache().drop_frame(small));
-                }
-            }
-            // IC IALLUIS, IC IALLU
-            (0, IC, 1 | 5, 0) => self.queue(cache().drop_changed(|key, first, words| {
-                (key.frame + u64::from(first) * 4..)
-                    .step_by(4)
-                    .zip(words)
-                    .all(|(at, was)| self::word(at) == Some(*was))
-            })),
-            // DC by address, and by set and way: data and instructions are coherent, as they are on the
-            // host.
-            (0, IC, 6, 1) | (3, IC, 10..=14, 1) => {
-                if let Err(next) = self.maintained(vcpu, value) {
-                    return next;
-                }
-            }
-            (0, IC, 6 | 10 | 14, 2) => {}
-            (0, TLBI | TLBI_NXS, crm, op2) => {
-                let Some((op, all)) = mmu::tlbi(crm, op2, value, &self.regime) else {
-                    return self.unknown(vcpu, word);
-                };
-                self.unmap(op, all);
-            }
-            _ => return self.unknown(vcpu, word),
-        }
-        Next::Resume
+        let next = self.maintenance(vcpu, word, value);
+        let unfinished = self.queued.is_some() || self.shadow.unfinished();
+        vcpu.private.unfinished = unfinished.into();
+        next
     }
 
-    fn synchronize(&mut self, _: &mut Vcpu, word: u32) -> Next {
+    fn synchronize(&mut self, vcpu: &mut Vcpu, word: u32) -> Next {
         // An ISB has nothing to wait for: leaving translated code was all it takes.
         const ISB: u32 = 6;
         if word >> 5 & 7 == ISB {
@@ -794,6 +802,7 @@ impl Host for Monitor {
         if let Some(moment) = self.queued.take() {
             self.finish(moment);
         }
+        vcpu.private.unfinished = 0;
         Next::Resume
     }
 

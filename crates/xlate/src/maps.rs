@@ -506,6 +506,7 @@ impl Class<'_> {
 #[cfg(test)]
 mod tests {
     use state::{Features, Plan};
+    use unit::Ctx;
 
     use super::*;
     use crate::region::region;
@@ -522,7 +523,7 @@ mod tests {
     }
 
     fn reach(code: &[u32]) -> Region {
-        region(code, 0, 100, &mut |_, _| false)
+        region(code, 0, 100, Ctx(0), &mut |_, _| false)
     }
 
     /// The blocks and the parts.

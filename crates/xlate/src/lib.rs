@@ -73,7 +73,8 @@ pub struct Request<'a> {
 ///
 /// `peek` reads the tables of the code's switches. The unit is right whatever it gives.
 pub fn translate(request: &Request<'_>, peek: &mut Peek<'_>, out: &mut Unit) {
-    let region = region::region(request.words, request.entry, request.limit.max(1), peek);
+    let limit = request.limit.max(1);
+    let region = region::region(request.words, request.entry, limit, request.ctx, peek);
     Emitter::new(request.plan, request.ctx, &region, request.entry).run(emit, out);
 }
 

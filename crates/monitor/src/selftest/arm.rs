@@ -11,6 +11,9 @@ pub(super) const HVC: u32 = 0xd400_0002;
 /// `msr PAN, #1` and `msr PAN, #0`
 pub(super) const PAN_ON: u32 = 0xd500_419f;
 pub(super) const PAN_OFF: u32 = 0xd500_409f;
+pub(super) const CMP_X0_X1: u32 = 0xeb01_001f;
+pub(super) const CSET_X3_EQ: u32 = 0x9a9f_17e3;
+pub(super) const CSET_X4_EQ: u32 = 0x9a9f_17e4;
 /// `msr DIT, #1`
 pub(super) const MSR_DIT_1: u32 = 0xd503_415f;
 

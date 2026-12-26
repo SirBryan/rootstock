@@ -76,6 +76,8 @@ pub struct Private {
     pub tpidr_el1: u64,
     /// Units do LDTR and STTR of addresses below it: 0, or the end of the low half. The others go by hand.
     pub low_end: u64,
+    /// Not 0 while the vCPU has asked for maintenance that a DSB has to finish: such a DSB leaves the unit.
+    pub unfinished: u64,
     /// For EL0 and EL1: whether code of that level can be entered without the runtime.
     pub ready: [Ready; 2],
     /// The host's own, numbered as it likes.
@@ -119,6 +121,7 @@ impl Vcpu {
             lookup_mask: 0,
             tpidr_el1: 0,
             low_end: 0,
+            unfinished: 0,
             ready: [Ready::NOT; 2],
             regs: [0; HOST_REGS],
         },

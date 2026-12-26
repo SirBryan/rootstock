@@ -7,8 +7,8 @@
 use core::mem::offset_of;
 
 use a64::{Auth, BarrierOp, BranchOp, ExcOp, HintOp, Inst, Reg, SysOp, SysReg};
-use state::{Cpu, Shown, Vcpu};
-use unit::Stub;
+use state::{Cpu, Private, Shown, Vcpu};
+use unit::{Ctx, Stub};
 
 use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, RSP, Rm, Width};
 use crate::emit::{Away, Done, Emitter, Test, Uncovered};
@@ -103,6 +103,9 @@ impl Emitter<'_> {
                 // x86 keeps the order of loads, and of stores: only a store before a load needs help.
                 BarrierOp::Dmb if matches!(option & 3, 1 | 2) => {}
                 BarrierOp::Dmb => self.asm.barrier(),
+                BarrierOp::Dsb | BarrierOp::DsbNxs if self.ctx.has(Ctx::EL1) => {
+                    self.finish_or_go_on()
+                }
                 BarrierOp::Dsb | BarrierOp::DsbNxs => self.stub(Stub::DsbIsh),
                 // Nothing is left to do: a write of a register that changes how code runs leaves the unit,
                 // and so does a DSB that has waited for dropped code, on every vCPU that may be in it. A
@@ -123,6 +126,18 @@ impl Emitter<'_> {
             _ => return Err(Uncovered),
         }
         Ok(())
+    }
+
+    /// `DSB` at EL1, where nearly all have only the order of memory to see to: a TLBI or an IC that waits for
+    /// one, from whichever level, is the host's.
+    fn finish_or_go_on(&mut self) {
+        self.asm.barrier();
+        let unfinished = offset_of!(Vcpu, private) + offset_of!(Private, unfinished);
+        self.asm.mov(Width::B64, RCX, Mem::state(unfinished));
+        let none = self.asm.skip_if_rcx_zero();
+        let jump = self.asm.jump();
+        self.leave(jump, Away::For(Stub::DsbIsh), false);
+        self.asm.land(none);
     }
 
     /// The word that a branch by `off` bytes goes to.

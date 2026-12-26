@@ -113,6 +113,7 @@ pub(super) fn run(number: u32) -> ! {
     }
     kernel_state(&mut b);
     kernel_registers(&mut b);
+    barriers(&mut b);
     noted(&mut b);
     meet();
     if number != 0 {
@@ -269,6 +270,30 @@ fn kernel_registers(b: &mut Bench) {
     assert_eq!([x[18], x[19]], [0x3c0, 0x340]);
     assert_eq!([x[20], x[21], x[22]], [NUMBER & 0x3c0, 0, NUMBER]);
     assert_eq!([x[23], x[24]], [1 << 24, 0]);
+}
+
+/// A DSB finishes what waits for it, and the flags outlive it either way.
+fn barriers(b: &mut Bench) {
+    let at = own(b.number);
+    for maintenance in [TLBI_VAAE1IS | 2, ic_ivau(6)] {
+        let mut waits = |program: &[u32]| {
+            load(at, program);
+            b.run(at, &[(0, 5), (1, 5), (2, 0), (6, at)]);
+            let x = &b.vcpu.cpu.x;
+            (x[3], x[4], b.vcpu.private.unfinished)
+        };
+        waits(&[movz(3, 0, 0), movz(4, 0, 0), maintenance, svc(WELL)]);
+        assert_eq!(waits(&[svc(WELL)]), (0, 0, 1));
+        let compares = [
+            CMP_X0_X1,
+            DSB_ISH,
+            CSET_X3_EQ,
+            DSB_ISH,
+            CSET_X4_EQ,
+            svc(WELL),
+        ];
+        assert_eq!(waits(&compares), (1, 1, 0));
+    }
 }
 
 /// An interrupt that came on the way out of EL1's code is told of before a program runs on.

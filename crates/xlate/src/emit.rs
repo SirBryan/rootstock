@@ -159,6 +159,8 @@ pub(crate) enum Away {
     /// To a stub that does the instruction, then back into the unit at this position. 0 is for what
     /// follows the instruction.
     Through(Stub, u32),
+    /// To a stub that does the instruction, after which the vCPU goes on through a lookup.
+    For(Stub),
     /// To other code for the instruction, the step with this number, and back to what follows it.
     Again(usize, u32),
 }
@@ -591,6 +593,11 @@ impl<'a> Emitter<'a> {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
+                }
+                Away::For(stub) => {
+                    self.save(word, 1);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
+                    self.stub(stub);
                 }
                 Away::Again(step, back) => {
                     (self.at, self.flags, self.zeros) = (step, Flags::SAVED, Zeros::default());
