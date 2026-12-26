@@ -3,7 +3,7 @@
 //!
 //! - `start`: from the VMM's first instruction to every vCPU on the monitor's own page tables.
 //! - `layout`: where things are in the one top-level slot of addresses the monitor keeps to itself.
-//! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables.
+//! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables. `copies`: `memcpy` and its kin.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it.
 //! - `host`: what the runtime asks of the machine around translated code. `system`: the part of it that an ARM kernel
@@ -16,7 +16,7 @@
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames`, `blocks` and `sha256` are tested there.
+//! `frames`, `blocks`, `copies` and `sha256` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]
@@ -24,6 +24,8 @@ extern crate alloc;
 
 #[cfg(any(target_os = "none", test))]
 mod blocks;
+#[cfg(any(target_os = "none", all(test, target_arch = "x86_64")))]
+mod copies;
 #[cfg(any(target_os = "none", test))]
 mod frames;
 #[cfg(any(target_os = "none", test))]
