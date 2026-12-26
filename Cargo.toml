@@ -14,6 +14,8 @@ repository = "https://github.com/steelbrain/rootstock"
 # Every external dependency is declared here once, with a comment saying what it is for. A crate
 # takes it with `workspace = true`.
 [workspace.dependencies]
+cache = { path = "crates/cache" }
+runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
 unit = { path = "crates/unit" }
 
