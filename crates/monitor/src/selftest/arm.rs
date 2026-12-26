@@ -46,6 +46,9 @@ pub(super) const fn sign(d: u32, n: u32) -> u32 {
 pub(super) const fn ldr(t: u32, n: u32, off: u32) -> u32 {
     0xf940_0000 | (off / 8) << 10 | n << 5 | t
 }
+pub(super) const fn ldr_w(t: u32, n: u32, off: u32) -> u32 {
+    0xb940_0000 | (off / 4) << 10 | n << 5 | t
+}
 pub(super) const fn str(t: u32, n: u32, off: u32) -> u32 {
     0xf900_0000 | (off / 8) << 10 | n << 5 | t
 }

@@ -19,8 +19,8 @@ pub(super) const WELL: u32 = 7;
 pub(super) const WRONG: u32 = 1;
 
 /// run-vm's serial port, and a register of it that always says the same.
-const SERIAL: u64 = 0x0900_0000;
-const FLAGS: (u64, u64) = (0x18, 0x90);
+pub(super) const SERIAL: u64 = 0x0900_0000;
+pub(super) const FLAGS: (u64, u64) = (0x18, 0x90);
 
 pub(super) struct Bench {
     pub(super) number: u32,

@@ -6,7 +6,7 @@ use mmu::Registers;
 use runtime::{Host, Stopped};
 
 use super::arm::*;
-use super::programs::{self, Bench, WELL, WRONG, load, own, shared};
+use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};
 use super::{end, meet};
 use crate::vcpus::El;
 use crate::{apic, guest, host, log, start, x86};
@@ -16,6 +16,8 @@ const MIB: u64 = 1 << 20;
 // An entry of the ARM tables: what is not said is that EL1 alone reads and writes, and anyone runs.
 const BLOCK: u64 = 1;
 const TABLE: u64 = 3;
+/// Of the memory attributes, those in MAIR_EL1's second byte: a device's.
+const DEVICE: u64 = 1 << 2;
 const USER: u64 = 1 << 6;
 const READ_ONLY: u64 = 1 << 7;
 const NOT_GLOBAL: u64 = 1 << 11;
@@ -288,6 +290,8 @@ fn refusals(t: &Test, b: &mut Bench) {
     for (n, pa, rights) in [
         (0, form.page(0), USER | NOT_GLOBAL),
         (1, form.page(1), USER | READ_ONLY | NOT_GLOBAL),
+        (3, form.page(4), NOT_GLOBAL),
+        (4, SERIAL, USER | READ_ONLY | NOT_GLOBAL | DEVICE),
     ] {
         low.map(LOW + n * size, pa, size, form.page, rights);
     }
@@ -299,6 +303,9 @@ fn refusals(t: &Test, b: &mut Bench) {
         (LOW, true, true),
         (LOW + size, true, false),
         (LOW + 2 * size, false, false),
+        // The kernel's own in the low half: no x86 mapping stands for it.
+        (LOW + 3 * size, el1, el1),
+        (LOW + 4 * size, true, false),
         (kernel, el1, el1),
         (form.code(form.page(3)), true, false),
         // Between the halves, and in the high one where nothing is.
@@ -319,6 +326,16 @@ fn refusals(t: &Test, b: &mut Bench) {
         assert_eq!(done, if read { Ok(()) } else { Err(va + 8) });
         let done = b.host.write(b.vcpu, va + 8, &bytes);
         assert_eq!(done, if write { Ok(()) } else { Err(va + 8) });
+    }
+    // A register of a device, and what the kernel wrote to its own page.
+    let pc = t.program(b, 0, &[ldr_w(2, 0, FLAGS.0 as u32), svc(WELL)]);
+    b.run(pc, &[(0, LOW + 4 * size)]);
+    assert_eq!(b.vcpu.cpu.x[2], FLAGS.1);
+    if el1 {
+        let place = 128 + b.number * 8;
+        let pc = t.program(b, 0, &[str(2, 0, place), svc(WELL)]);
+        b.run(pc, &[(0, LOW + 3 * size), (2, asid)]);
+        assert_eq!(at(form.page(4) + u64::from(place)).load(SeqCst), asid);
     }
     // Over the end of what may be read, and written.
     let mut bytes = [0; 16];
