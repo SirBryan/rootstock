@@ -417,23 +417,37 @@ fn longest_sum(log: &str) -> Vec<&str> {
     longest.1
 }
 
-/// Says where the time of whole programs goes, from the start of each to its end.
-pub(crate) fn account_whole(file: &str, lines: &str, data: &str) -> Result<(), String> {
+/// Says where the time of whole programs goes, from the start of each to its end: of a start with an empty translation
+/// file, and of one with what that left.
+pub(crate) fn account_whole(
+    file: &str,
+    small: &str,
+    [lines, data]: [&str; 2],
+    wanted: &[&str],
+) -> Result<(), String> {
     /// Of a program's lines, those with the most time.
     const MOST: usize = 24;
     let machine = with_whole(file, lines, data)?;
+    let store = PathBuf::from(format!("{small}.store"));
     for name in names_in(lines)? {
-        let outcome = machine.start(&["+--whole", &name], None, |_| ())?;
-        let took = ended(&outcome.console)?;
-        println!(
-            "{name}: {} ms, load {}",
-            (took.passed / 1e6).round(),
-            load()
-        );
-        let counts = longest_sum(&outcome.log).into_iter();
-        let counts = counts.filter(|line| line.contains("times"));
-        counts.take(MOST).for_each(|line| println!("{line}"));
+        if !wanted.is_empty() && !wanted.contains(&name.as_str()) {
+            continue;
+        }
+        let _ = fs::remove_file(&store);
+        for start in ["first", "second"] {
+            let outcome = machine.start(&["+--whole", &name], Some(&store), |_| ())?;
+            let took = ended(&outcome.console)?;
+            println!(
+                "{name}, {start} start: {} ms, load {}",
+                (took.passed / 1e6).round(),
+                load()
+            );
+            let counts = longest_sum(&outcome.log).into_iter();
+            let counts = counts.filter(|line| line.contains("times"));
+            counts.take(MOST).for_each(|line| println!("{line}"));
+        }
     }
+    let _ = fs::remove_file(&store);
     Ok(())
 }
 
