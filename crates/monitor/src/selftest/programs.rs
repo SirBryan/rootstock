@@ -116,9 +116,12 @@ pub(super) fn run(number: u32) -> ! {
         x86::halt();
     }
     log::log!("all well");
-    // PSCI's SYSTEM_OFF.
-    load(own(0), &[movz(0, 0x8400, 16), add(0, 0, 8), HVC]);
-    b.run(own(0), &[]);
+    // PSCI's SYSTEM_SUSPEND, which a timer's interrupt ends. The program goes on at another address with
+    // SYSTEM_OFF in X0, by which it switches the machine off.
+    load(own(0), &[HVC, svc(WRONG), HVC, svc(WRONG)]);
+    apic::ticks(true);
+    let registers = [(0, 0xc400_000e), (1, own(0) + 8), (2, 0x8400_0008)];
+    b.run(own(0), &registers);
     log::crash(format_args!("the machine is still on"))
 }
 

@@ -407,6 +407,13 @@ impl Monitor {
         x86::halt()
     }
 
+    /// Goes on at `pc` as a vCPU that was just switched on.
+    fn start(&mut self, vcpu: &mut Vcpu, pc: u64, x0: u64) -> Next {
+        self.system.start(vcpu, pc, x0);
+        self.translate(&system::paging(vcpu));
+        Next::Goto(pc)
+    }
+
     fn hvc(&mut self, vcpu: &mut Vcpu, immediate: u16) -> Next {
         let power = system::power();
         match psci::hvc(vcpu, immediate, power) {
@@ -418,10 +425,16 @@ impl Monitor {
                 let own = &power[self.here.number];
                 own.set_off();
                 let (pc, x0) = self.sleep(vcpu, |_, _| own.orders());
-                self.system.start(vcpu, pc, x0);
-                self.translate(&system::paging(vcpu));
-                return Next::Goto(pc);
+                return self.start(vcpu, pc, x0);
             }
+            Call::SystemSuspend { entry, context } => {
+                self.sleep_until_interrupted(vcpu);
+                return self.start(vcpu, entry, context);
+            }
+            Call::Unknown(function) => system::once(
+                Said::Call(function),
+                format_args!("hvc with function {function:#x}, which there is none of"),
+            ),
             Call::SystemOff => self.end(abi::Call::Off),
             Call::SystemReset => self.end(abi::Call::Reset),
         }

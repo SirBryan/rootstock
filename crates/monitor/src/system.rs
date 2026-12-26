@@ -284,6 +284,8 @@ pub(crate) enum Said {
     Unmet(SysReg),
     Memory(u64, bool),
     Word(u32),
+    /// Of `hvc`.
+    Call(u32),
     /// The vector, whose code cannot be fetched.
     Vector(u64),
 }

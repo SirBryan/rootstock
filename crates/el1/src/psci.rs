@@ -1,5 +1,10 @@
 //! PSCI, by which a kernel switches CPUs and the machine on and off: `hvc #0`, with the function's number
 //! in W0 and its arguments behind it (Arm's DEN0022, version 1.1, and the call convention DEN0028).
+//!
+//! macOS calls two more services the same way. One sets the keys of pointer signatures, as a virtual
+//! machine of Apple's gives a kernel none of its own: signatures are not checked here, so there is nothing
+//! to do, but the kernel stops for good if it is refused. The other one is a convenience that it asks for
+//! and does without ([`Call::Unknown`]).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
@@ -26,11 +31,20 @@ pub enum Call {
     Off,
     SystemOff,
     SystemReset,
+    /// The machine sleeps: this vCPU, the only one that is on, waits as for `wfi`. Then it starts anew
+    /// by [`crate::reset`], with these.
+    SystemSuspend {
+        entry: u64,
+        context: u64,
+    },
+    /// There is no such function, and X0 says so: on after the instruction. For the log.
+    Unknown(u32),
 }
 
 const SUCCESS: u64 = 0;
 const NOT_SUPPORTED: u64 = -1i64 as u64;
 const INVALID_PARAMETERS: u64 = -2i64 as u64;
+const DENIED: u64 = -3i64 as u64;
 const ALREADY_ON: u64 = -4i64 as u64;
 const ON_PENDING: u64 = -5i64 as u64;
 const INVALID_ADDRESS: u64 = -9i64 as u64;
@@ -46,8 +60,24 @@ const MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
 const SYSTEM_OFF: u32 = 0x8400_0008;
 const SYSTEM_RESET: u32 = 0x8400_0009;
 const FEATURES: u32 = 0x8400_000a;
-/// The call convention's own version.
+const SYSTEM_SUSPEND: u32 = 0x8400_000e;
+/// The call convention's own version, and whether there is one of its functions.
 const SMCCC_VERSION: u32 = 0x8000_0000;
+const SMCCC_FEATURES: u32 = 0x8000_0001;
+
+/// The calls by which a macOS kernel sets its keys: to what they are at the start, the two pairs of
+/// both levels, what EL0's differ by (two forms), PACGA's, and one that does nothing. The answer is 0, and
+/// the kernel counts on its arguments staying as they are. The one missing number, 1, asks for keys and
+/// not for a change: that kernel doesn't call it.
+const KEYS: [u32; 7] = [
+    0xc100_0000,
+    0xc100_0002,
+    0xc100_0003,
+    0xc100_0004,
+    0xc100_0005,
+    0xc100_0006,
+    0xc100_00f0,
+];
 
 /// Whether a vCPU runs, for all of them to see, and where it is to start.
 #[derive(Debug)]
@@ -174,14 +204,34 @@ pub fn hvc(vcpu: &mut Vcpu, immediate: u16, power: &[Power]) -> Call {
             call = Call::SystemReset;
             SUCCESS
         }
-        Some(FEATURES) => {
+        Some(SYSTEM_SUSPEND) => {
+            let on = power.iter().filter(|power| power.info() != 1).count();
+            if !first.is_multiple_of(4) {
+                INVALID_ADDRESS
+            } else if on != 1 {
+                DENIED
+            } else {
+                call = Call::SystemSuspend {
+                    entry: first,
+                    context: second,
+                };
+                // Never seen, as above.
+                SUCCESS
+            }
+        }
+        // Each is there for its own specification's functions, and tells of the other's as well.
+        Some(FEATURES | SMCCC_FEATURES) => {
             if base(first as u32).is_some() {
                 SUCCESS
             } else {
                 NOT_SUPPORTED
             }
         }
-        _ => NOT_SUPPORTED,
+        _ if KEYS.contains(&function) => SUCCESS,
+        _ => {
+            call = Call::Unknown(function);
+            NOT_SUPPORTED
+        }
     };
     call
 }
@@ -190,9 +240,9 @@ pub fn hvc(vcpu: &mut Vcpu, immediate: u16, power: &[Power]) -> Call {
 fn base(function: u32) -> Option<u32> {
     let narrow = function & !WIDE;
     match narrow {
-        CPU_SUSPEND | CPU_ON | AFFINITY_INFO => Some(narrow),
+        CPU_SUSPEND | CPU_ON | AFFINITY_INFO | SYSTEM_SUSPEND => Some(narrow),
         VERSION | CPU_OFF | MIGRATE_INFO_TYPE | SYSTEM_OFF | SYSTEM_RESET | FEATURES
-        | SMCCC_VERSION => (function == narrow).then_some(narrow),
+        | SMCCC_VERSION | SMCCC_FEATURES => (function == narrow).then_some(narrow),
         _ => None,
     }
 }

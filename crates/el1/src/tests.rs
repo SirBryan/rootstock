@@ -1342,6 +1342,53 @@ fn an_interrupt_is_taken_once_it_is_let_in() {
     }
 }
 
+/// As macOS does it: the kernel runs on EL0's stack pointer, sets the virtual timer by its distance, and
+/// takes it in group 0. The handler moves the timer on between the acknowledgement and the end.
+#[test]
+fn a_timer_in_group_0_interrupts_a_kernel_on_the_stack_pointer_of_el0() {
+    let mut fixture = Fixture::new();
+    fixture.vcpu.cpu.sp = 0x9000;
+    fixture.set(SysReg::SP_EL0, 0x8000);
+    fixture.listen(timer::VIRTUAL, false);
+    fixture.set(SysReg::CNTV_CTL_EL0, 1);
+    fixture.set(SysReg::SPSR_EL1, 0b0_0100);
+    fixture.set(SysReg::ELR_EL1, 0x5000);
+    assert_eq!(fixture.eret(), 0x5000);
+    for round in 0..3 {
+        assert_eq!(fixture.vcpu.cpu.sp, 0x8000);
+        assert_eq!(fixture.get(SysReg::SPSEL), 0);
+        fixture.set(SysReg::CNTV_TVAL_EL0, 100);
+        assert_eq!(fixture.interrupt(), None);
+        fixture.now += 100;
+        assert_eq!(fixture.update(), None);
+        assert_eq!(fixture.interrupt(), Some(VECTORS + 0x100), "{round}");
+        assert_eq!(fixture.vcpu.cpu.sp, 0x9000);
+        assert_eq!(fixture.get(SysReg::CNTV_CTL_EL0), 0b101);
+        assert_eq!(fixture.get(SysReg::ICC_IAR0_EL1), 27);
+        fixture.set(SysReg::CNTV_TVAL_EL0, 0x7fff_ffff);
+        fixture.set(SysReg::ICC_EOIR0_EL1, 27);
+        assert_eq!(fixture.get(SysReg::ISR_EL1), 0);
+        assert_eq!(fixture.eret(), 0x5000);
+        assert_eq!(fixture.interrupt(), None);
+    }
+}
+
+/// The controller kicks nobody who has seen the interrupt already, be it in ISR_EL1.
+#[test]
+fn an_interrupt_seen_in_isr_is_taken_without_a_kick() {
+    let mut fixture = Fixture::new();
+    fixture.listen(timer::VIRTUAL, true);
+    assert_eq!(fixture.interrupt(), None);
+    fixture.vcpu.private.pending = 0;
+    let _ = fixture.gic.set_ppi(0, timer::VIRTUAL, true);
+    assert_eq!(fixture.get(SysReg::ISR_EL1), 1 << 7);
+    assert_eq!(
+        fixture.immediate(DAIF_CLR.0, DAIF_CLR.1, 0b0010),
+        Ok(Effect::Nothing)
+    );
+    assert!(due(&fixture.vcpu));
+}
+
 #[test]
 fn the_priority_mask_holds_an_interrupt_back() {
     let mut fixture = Fixture::new();
@@ -1598,14 +1645,12 @@ fn psci_refuses_what_does_not_exist() {
         ([0x8400_0000, 0, 0, 0], 0x1_0001),
         ([0x8000_0000, 0, 0, 0], 0x1_0001),
         ([0x8400_0006, 0, 0, 0], 2),
-        // There are no 64-bit forms of these.
-        ([0xc400_0000, 0, 0, 0], NOT_SUPPORTED),
-        ([0xc400_0008, 0, 0, 0], NOT_SUPPORTED),
-        ([0x8400_000e, 0, 0, 0], NOT_SUPPORTED),
-        ([0xc100_0000, 0, 0, 0], NOT_SUPPORTED),
         ([0x8400_000a, 0xc400_0003, 0, 0], 0),
+        ([0x8400_000a, 0xc400_000e, 0, 0], 0),
         ([0x8400_000a, 0x8000_0000, 0, 0], 0),
-        ([0x8400_000a, 0x8400_000e, 0, 0], NOT_SUPPORTED),
+        ([0x8000_0001, 0x8000_0001, 0, 0], 0),
+        ([0x8400_000a, 0x8400_000c, 0, 0], NOT_SUPPORTED),
+        ([0x8000_0001, 0x8000_8000, 0, 0], NOT_SUPPORTED),
     ] {
         assert_eq!(
             call(&mut fixture, &power, x),
@@ -1613,7 +1658,72 @@ fn psci_refuses_what_does_not_exist() {
             "{x:x?}"
         );
     }
+    // The first two have no 64-bit form. What macOS asks for and does without: a hypervisor's name and its
+    // list of functions, and the wait for another vCPU.
+    for function in [
+        0xc400_0000,
+        0xc400_0008,
+        0x8400_000c,
+        0x8300_ff01,
+        0x8300_feff,
+        0xc300_0005,
+    ] {
+        assert_eq!(
+            call(&mut fixture, &power, [function, 0, 0, 0]),
+            (Call::Unknown(function as u32), NOT_SUPPORTED)
+        );
+    }
     assert_eq!(power[1].orders(), None);
+}
+
+/// A macOS kernel stops for good if one of these fails, and uses X1 to X3 behind them ([`call`] sees to
+/// those).
+#[test]
+fn a_kernel_may_set_the_keys_of_signatures() {
+    let mut fixture = Fixture::new();
+    for number in [0, 2, 3, 4, 5, 6, 0xf0] {
+        assert_eq!(
+            call(&mut fixture, &[], [0xc100_0000 | number, 1, 2, 3]),
+            (Call::Done, 0)
+        );
+    }
+    for number in [1, 7, 0xff] {
+        let function = 0xc100_0000 | number;
+        assert_eq!(
+            call(&mut fixture, &[], [function, 1, 2, 3]),
+            (Call::Unknown(function as u32), NOT_SUPPORTED)
+        );
+    }
+}
+
+#[test]
+fn the_machine_sleeps_when_one_vcpu_alone_is_on() {
+    const SUSPEND: u64 = 0xc400_000e;
+    let mut fixture = Fixture::new();
+    let power = [Power::new(true), Power::new(true), Power::new(false)];
+    let (entry, context) = (0x4000_1004, 0xffff_0000_1234_5678);
+    let x = [SUSPEND, entry, context, 0];
+    let denied = (Call::Done, -3i64 as u64);
+    assert_eq!(call(&mut fixture, &power, x), denied);
+    power[1].set_off();
+    let sleeps = |entry, context| (Call::SystemSuspend { entry, context }, 0);
+    assert_eq!(call(&mut fixture, &power, x), sleeps(entry, context));
+    assert_eq!(
+        call(
+            &mut fixture,
+            &power,
+            [SUSPEND & !(1 << 30), entry, context, 0]
+        ),
+        sleeps(entry, 0x1234_5678)
+    );
+    assert_eq!(
+        call(&mut fixture, &power, [SUSPEND, entry + 1, 0, 0]),
+        (Call::Done, -9i64 as u64)
+    );
+    // Whoever has been told to start is as good as on.
+    let on = [0xc400_0003, 2, entry, 0];
+    assert_eq!(call(&mut fixture, &power, on), (Call::Wake(2), 0));
+    assert_eq!(call(&mut fixture, &power, x), denied);
 }
 
 #[test]
