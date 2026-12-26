@@ -10,7 +10,7 @@ use crate::memory::Rights;
 
 /// The mapped areas, by start. They don't overlap, and neighbours differ in their rights.
 #[derive(Debug, Default)]
-pub(crate) struct Space {
+pub struct Space {
     areas: BTreeMap<u64, Area>,
 }
 
@@ -22,7 +22,7 @@ struct Area {
 
 impl Space {
     /// Notes that `range` has these rights now, or, without any, that it is no longer mapped.
-    pub(crate) fn set(&mut self, range: Range<u64>, rights: Option<Rights>) {
+    pub fn set(&mut self, range: Range<u64>, rights: Option<Rights>) {
         self.split(range.start);
         self.split(range.end);
         self.areas.retain(|start, _| !range.contains(start));
@@ -61,7 +61,8 @@ impl Space {
     }
 
     /// The mapped parts of `range`.
-    pub(crate) fn mapped(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+    #[must_use]
+    pub fn mapped(&self, range: &Range<u64>) -> Vec<Range<u64>> {
         let first = self
             .areas
             .range(..=range.start)
@@ -75,12 +76,8 @@ impl Space {
     }
 
     /// How many of the `length` bytes from `address` on can be used before the first that can't.
-    pub(crate) fn usable(
-        &self,
-        address: u64,
-        length: u64,
-        allowed: impl Fn(Rights) -> bool,
-    ) -> u64 {
+    #[must_use]
+    pub fn usable(&self, address: u64, length: u64, allowed: impl Fn(Rights) -> bool) -> u64 {
         let end = address.saturating_add(length);
         let mut at = address;
         while at < end

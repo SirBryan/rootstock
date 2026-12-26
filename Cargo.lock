@@ -61,6 +61,7 @@ dependencies = [
  "a64-tests",
  "cache",
  "libc",
+ "linux-user",
  "runtime",
  "state",
  "unit",

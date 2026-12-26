@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use runtime::{Frame, Left};
-use state::Vcpu;
+use state::{Features, Plan, Vcpu};
 use unit::Stub;
 
 use crate::code::{self, Code};
@@ -64,6 +64,15 @@ impl Interrupter {
 impl Thread {
     /// How many of a vCPU's [`state::Private::regs`] this takes, from the end.
     pub const REGS: usize = way::REGS;
+
+    /// # Panics
+    /// If a unit could hold something in a register that [`Thread::enter`] doesn't move.
+    pub(crate) fn fits(plan: &Plan) {
+        assert!(
+            !plan.features.has(Features::AVX512),
+            "a plan with 32 vector registers"
+        );
+    }
 
     /// For the current thread and the units in `code`.
     ///

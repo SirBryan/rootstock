@@ -27,4 +27,5 @@ pub use elf::{ElfError, Image, Segment};
 pub use load::{LoadError, Machine, Process, Program, Start};
 pub use memory::{ADDRESS_LIMIT, Fault, Memory, PageSize, Refused, Rights};
 pub use os::{Clock, Errno, Os, Status};
+pub use space::Space;
 pub use std_os::StdOs;

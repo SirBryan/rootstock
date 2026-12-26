@@ -1,0 +1,296 @@
+//! Running a static arm64 Linux program.
+
+use std::arch::x86_64::_rdtsc;
+use std::fmt;
+use std::ops::Range;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cache::Cache;
+use linux_user::{Ending, LoadError, Machine, Os, Outcome, PageSize, Process, Program};
+use runtime::{
+    CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped, SysReg,
+    Translate,
+};
+use state::{Plan, Vcpu};
+use unit::SpaceId;
+
+use crate::guest::{Guest, Translated};
+use crate::{Code, Error, Thread};
+
+/// Where a program's memory is, but for what its file puts elsewhere: 64 GiB where neither Linux nor
+/// macOS puts anything of a process. Lower down, macOS keeps addresses for itself.
+const ARENA: Range<u64> = 0x180_0000_0000..0x190_0000_0000;
+const CODE: usize = 256 << 20;
+const TABLES: usize = 4 << 20;
+const TABLE_ENTRIES: u32 = 1 << 16;
+/// There is one process, so one address space.
+const SPACE: SpaceId = SpaceId(0);
+const PAGE: u64 = PageSize::K16.bytes();
+const _: () = assert!(PAGE == PAGE_WORDS as u64 * 4);
+
+/// How a program ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// It exited with this status.
+    Status(u8),
+    /// It got this signal. Handlers a program sets are never run.
+    Signal {
+        number: u8,
+        /// The instruction it came from.
+        pc: u64,
+        /// The address that instruction could not access.
+        va: Option<u64>,
+    },
+}
+
+/// arm64 Linux's numbers.
+const SIGILL: u8 = 4;
+const SIGTRAP: u8 = 5;
+const SIGBUS: u8 = 7;
+const SIGSEGV: u8 = 11;
+
+impl fmt::Display for End {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            End::Status(status) => write!(f, "exited with status {status}"),
+            End::Signal { number, pc, va } => {
+                write!(f, "ended by signal {number} at {pc:#x}")?;
+                va.map_or(Ok(()), |va| write!(f, ", accessing {va:#x}"))
+            }
+        }
+    }
+}
+
+/// Why a program did not run to its end.
+#[derive(Debug)]
+pub enum RunError {
+    /// This process could not make room for it.
+    Host(Error),
+    /// Its file can't be loaded.
+    Load(LoadError),
+    /// The translator's units don't run.
+    Stopped(Stopped),
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RunError::Host(error) => error.fmt(f),
+            RunError::Load(error) => error.fmt(f),
+            RunError::Stopped(stopped) => {
+                write!(f, "the translated code does not run: {stopped:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<Error> for RunError {
+    fn from(error: Error) -> RunError {
+        RunError::Host(error)
+    }
+}
+
+/// Runs a program to its end.
+///
+/// `plan` is the one `translator` keeps to, with 16 vector registers. `hwcap` is AT_HWCAP and
+/// AT_HWCAP2: what it can translate. A process runs one program at a time, as the addresses are fixed.
+///
+/// # Errors
+/// The program does not start, or its translation does not run.
+pub fn run(
+    program: &Program<'_>,
+    hwcap: [u64; 2],
+    os: &mut impl Os,
+    translator: &mut impl Translate,
+    plan: &Plan,
+) -> Result<End, RunError> {
+    Thread::fits(plan);
+    let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
+    let cache = Cache::new(user, kernel, 1, TABLE_ENTRIES);
+    let mut memory = Translated {
+        guest: Guest::new(ARENA)?,
+        cache: &cache,
+    };
+    let machine = Machine {
+        page: PageSize::K16,
+        arena: ARENA,
+        hwcap: hwcap[0],
+        hwcap2: hwcap[1],
+    };
+    let (process, start) =
+        Process::load(&machine, program, &mut memory, os).map_err(RunError::Load)?;
+    let mut vcpu = Box::new(Vcpu::RESET);
+    (vcpu.cpu.pc, vcpu.cpu.sp) = (start.pc, start.sp);
+    // The virtual counter is the time stamp counter.
+    vcpu.shown.cntvct_mul = 1 << 32;
+    let mut running = Running {
+        thread: Thread::new(code)?,
+        memory,
+        process,
+        os,
+        end: None,
+    };
+    let stopped = Runtime::new(&cache, &code, plan, 0).run(&mut vcpu, &mut running, translator);
+    match (stopped, running.end) {
+        (Stopped::Left, Some(end)) => Ok(end),
+        (stopped, _) => Err(RunError::Stopped(stopped)),
+    }
+}
+
+/// The kernel and the CPU around the program.
+struct Running<'a, O> {
+    thread: Thread,
+    memory: Translated<'a>,
+    process: Process,
+    os: &'a mut O,
+    end: Option<End>,
+}
+
+impl<O> Running<'_, O> {
+    fn signal(&mut self, vcpu: &Vcpu, number: u8, va: Option<u64>) -> Next {
+        let pc = vcpu.cpu.pc;
+        self.end = Some(End::Signal { number, pc, va });
+        Next::Leave
+    }
+}
+
+/// The system registers a program may read that are no field of the vCPU.
+const CTR_EL0: SysReg = SysReg(0xd801);
+const DCZID_EL0: SysReg = SysReg(0xd807);
+const CNTFRQ_EL0: SysReg = SysReg(0xdf00);
+const CNTVCT_EL0: SysReg = SysReg(0xdf02);
+
+/// Lines of 64 bytes. New code needs `ic` (DIC is 0), but no `dc` (IDC is 1).
+const CACHES: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4;
+/// `dc zva` is not to be used.
+const NO_ZVA: u64 = 1 << 4;
+
+/// `ic ivau`, but for its register.
+const IC_IVAU: u32 = 0xd50b_7520;
+
+fn counter() -> u64 {
+    // SAFETY: every x86-64 CPU has it, and Linux and macOS let programs use it.
+    unsafe { _rdtsc() }
+}
+
+/// How often the time stamp counter counts in a second.
+fn frequency() -> u64 {
+    let (start, before) = (Instant::now(), counter());
+    thread::sleep(Duration::from_millis(20));
+    let (count, time) = (counter() - before, start.elapsed());
+    (u128::from(count) * 1_000_000_000 / time.as_nanos().max(1)) as u64
+}
+
+impl<O: Os> Host for Running<'_, O> {
+    unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        // SAFETY: the caller's word. A wild access of the program can hit this process's own memory,
+        // whose addresses it has no way to know: this is a test host, and no sandbox.
+        unsafe { self.thread.enter(vcpu, frame) }
+    }
+
+    fn empty_returns(&self, _: bool) -> u64 {
+        self.thread.empty_returns()
+    }
+
+    fn space(&self, _: &Vcpu) -> SpaceId {
+        SPACE
+    }
+
+    fn code_page(
+        &mut self,
+        _: &Vcpu,
+        va: u64,
+        to: &mut [u32; PAGE_WORDS],
+    ) -> Result<CodePage, Fault> {
+        let page = va & !(PAGE - 1);
+        self.memory.guest.code(page, to).map_err(|_| Fault(0))?;
+        Ok(CodePage {
+            words: PAGE_WORDS,
+            frame: page,
+            space: SPACE,
+        })
+    }
+
+    fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
+        let (number, va) = match exception {
+            Exception::Svc(_) => {
+                let x = &mut vcpu.cpu.x;
+                let arguments = [x[0], x[1], x[2], x[3], x[4], x[5]];
+                let outcome = self
+                    .process
+                    .call(&mut self.memory, self.os, x[8], arguments);
+                match outcome {
+                    Outcome::Return(value) => {
+                        x[0] = value;
+                        return Next::Resume;
+                    }
+                    Outcome::Ended(Ending::Status(status)) => {
+                        self.end = Some(End::Status(status));
+                        return Next::Leave;
+                    }
+                    Outcome::Ended(Ending::Signal(number)) => (number, None),
+                }
+            }
+            Exception::Brk(_) => (SIGTRAP, None),
+            Exception::Hvc(_) | Exception::Undefined(_) | Exception::Eret => (SIGILL, None),
+            Exception::Fetch(_) => (SIGSEGV, Some(vcpu.cpu.pc)),
+            Exception::Misaligned => (SIGBUS, Some(vcpu.cpu.pc)),
+            Exception::Unaligned(access) => (SIGBUS, Some(access.va)),
+        };
+        self.signal(vcpu, number, va)
+    }
+
+    /// The pages have the guest's own rights, so what the CPU refuses, arm64 Linux refuses too.
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, _: bool) -> Next {
+        self.signal(vcpu, SIGSEGV, Some(va))
+    }
+
+    fn sys_read(&mut self, _: &mut Vcpu, register: SysReg) -> Option<u64> {
+        match register {
+            CTR_EL0 => Some(CACHES),
+            DCZID_EL0 => Some(NO_ZVA),
+            CNTFRQ_EL0 => Some(frequency()),
+            CNTVCT_EL0 => Some(counter()),
+            _ => None,
+        }
+    }
+
+    fn sys_write(&mut self, _: &mut Vcpu, _: SysReg, _: u64) -> Option<Next> {
+        None
+    }
+
+    fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, value: u64) -> Next {
+        const ZVA: u32 = 0xd50b_7420;
+        if word & !31 == IC_IVAU {
+            // The runtime lets go of what this drops before it enters code again.
+            let _ = self.memory.cache.drop_frame(value & !(PAGE - 1));
+        } else if word & !31 == ZVA || word >> 16 & 7 != 3 {
+            // Only those with op1 = 3 are for programs, and `NO_ZVA` rules that one out.
+            return self.signal(vcpu, SIGILL, None);
+        }
+        Next::Resume
+    }
+
+    fn synchronize(&mut self, _: &mut Vcpu, _: u32) -> Next {
+        Next::Resume
+    }
+
+    fn wait(&mut self, _: &mut Vcpu, _: u32) -> Next {
+        Next::Resume
+    }
+
+    fn interrupted(&mut self, _: &mut Vcpu) -> Next {
+        Next::Resume
+    }
+
+    fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
+        self.memory.guest.read(va, to)
+    }
+
+    fn write(&mut self, _: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64> {
+        self.memory.guest.write(va, from)
+    }
+}

@@ -2,24 +2,36 @@
 //! sections 2 and 6).
 //!
 //! `Code` is the memory units are placed in, with the stubs they call. A `Thread` enters them and
-//! says why they left. A `Region` is guest memory, at the address the guest knows it by.
-//! `Tester` puts them together for the instruction tests.
+//! says why they left. `Tester` puts them together for the instruction tests, and `run` for a whole
+//! program, which `run-user FILE [ARGS...]` starts.
 //!
 //! On any other host the crate is empty: there is nothing in it that such a CPU could run.
 
 #[cfg(target_arch = "x86_64")]
 mod code;
 #[cfg(target_arch = "x86_64")]
+mod guest;
+#[cfg(target_arch = "x86_64")]
 mod memory;
+#[cfg(target_arch = "x86_64")]
+mod program;
+#[cfg(target_arch = "x86_64")]
+mod small;
 #[cfg(target_arch = "x86_64")]
 mod tester;
 #[cfg(target_arch = "x86_64")]
 mod thread;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod words;
 
 #[cfg(target_arch = "x86_64")]
 pub use code::Code;
 #[cfg(target_arch = "x86_64")]
-pub use memory::{Error, Region};
+pub use memory::Error;
+#[cfg(target_arch = "x86_64")]
+pub use program::{End, RunError, run};
+#[cfg(target_arch = "x86_64")]
+pub use small::Small;
 #[cfg(target_arch = "x86_64")]
 pub use tester::Tester;
 #[cfg(target_arch = "x86_64")]

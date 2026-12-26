@@ -2,14 +2,16 @@
 
 use a64_tests::{Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use cache::Cache;
+use linux_user::Rights;
 use runtime::{
     Access, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
     SysReg, Translate,
 };
-use state::{Features, Flags, Plan, Vcpu, to_arm};
+use state::{Flags, Plan, Vcpu, to_arm};
 use unit::{FlagsAt, SpaceId};
 
-use crate::{Code, Error, Region, Thread};
+use crate::guest::Guest;
+use crate::{Code, Error, Thread};
 
 /// Bytes for the units of one run, which need far less.
 const CODE: usize = 1 << 20;
@@ -28,7 +30,7 @@ pub struct Tester<T> {
     cache: Cache,
     thread: Thread,
     vcpu: Box<Vcpu>,
-    window: Region,
+    window: Guest,
     /// What the units in the cache were made from: the address, and the words.
     made_from: (u64, Vec<u32>),
 }
@@ -36,7 +38,7 @@ pub struct Tester<T> {
 /// One run: the machine that has these words and this window, and nothing else.
 struct Case<'a> {
     thread: &'a mut Thread,
-    window: &'a mut Region,
+    window: &'a mut Guest,
     at: u64,
     words: &'a [u32],
     outcome: Outcome,
@@ -48,11 +50,10 @@ impl<T: Translate> Tester<T> {
     /// # Errors
     /// [`Error::Taken`] if there is another one in this process, or what the system says.
     pub fn new(translator: T, plan: Plan) -> Result<Tester<T>, Error> {
-        assert!(
-            !plan.features.has(Features::AVX512),
-            "a plan with 32 vector registers"
-        );
-        let window = Region::new(WINDOW_AT, WINDOW_BYTES)?;
+        Thread::fits(&plan);
+        let range = WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64;
+        let mut window = Guest::new(range.clone())?;
+        window.map(range, Rights::READ_WRITE)?;
         let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
         Ok(Tester {
             translator,
@@ -247,170 +248,11 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use a64_tests::CODE_AT;
-    use runtime::Reach;
-    use state::Cpu;
-    use unit::{Ctx, EntryPoint, Exit, Home, JMP, MapId, Reloc, Row, Stub, Unit};
+    use state::Features;
 
     use super::*;
-
-    /// `add xD, xN, #immediate`
-    const fn add(d: u32, n: u32, immediate: u32) -> u32 {
-        0x9100_0000 | immediate << 10 | n << 5 | d
-    }
-    /// `ldr xT, [xN]`
-    const fn ldr(t: u32, n: u32) -> u32 {
-        0xf940_0000 | n << 5 | t
-    }
-    /// `str xT, [xN]`
-    const fn str(t: u32, n: u32) -> u32 {
-        0xf900_0000 | n << 5 | t
-    }
-    /// `ldrh wT, [xN]`, which this translator leaves to `Stub::Mem`.
-    const fn ldrh(t: u32, n: u32) -> u32 {
-        0x7940_0000 | n << 5 | t
-    }
-    /// `subs xD, xN, #0`, which it leaves to `Stub::Op`.
-    const fn subs(d: u32, n: u32) -> u32 {
-        0xf100_0000 | n << 5 | d
-    }
-    /// `b`, by so many words.
-    const fn b(words: i32) -> u32 {
-        0x1400_0000 | words as u32 & 0x03ff_ffff
-    }
-
-    /// Knows the instructions above, SVC, HVC and BRK, on registers the plan has in the host's.
-    struct Small(Plan);
-
-    impl Small {
-        fn home(&self, register: u32) -> u8 {
-            match self.0.map.x[(register & 31) as usize] {
-                // The others need more than ModRM.
-                Home::Reg(home) if home & 7 != 4 => home,
-                home => panic!("X{} is in {home:?}", register & 31),
-            }
-        }
-
-        /// `opcode`, with `register` and what `[base]` or, with `memory` false, `base` holds.
-        fn operation(memory: bool, opcode: u8, register: u8, base: u8) -> Vec<u8> {
-            let rex = 0x48 | register >> 3 << 2 | base >> 3;
-            let operands = (register & 7) << 3 | base & 7;
-            if memory {
-                vec![rex, opcode, 0x40 | operands, 0]
-            } else {
-                vec![rex, opcode, 0xc0 | operands]
-            }
-        }
-    }
-
-    impl Translate for Small {
-        fn translate(&mut self, words: &[u32], _: u64, entry: u32, _: Ctx, out: &mut Unit) -> bool {
-            out.entries.push(EntryPoint {
-                word: entry,
-                host: 0,
-            });
-            let mut at = entry;
-            let mut to = None;
-            while to.is_none() && at < words.len() as u32 {
-                let word = words[at as usize];
-                let host = out.code.len() as u32;
-                let mut stub = None;
-                match word {
-                    _ if word >> 22 == 0x244 => {
-                        let (d, n) = (self.home(word), self.home(word >> 5));
-                        // mov eax, immediate; lea d, [n + rax]
-                        out.code.push(0xb8);
-                        out.code.extend((word >> 10 & 0xfff).to_le_bytes());
-                        let rex = 0x48 | d >> 3 << 2 | n >> 3;
-                        out.code.extend([rex, 0x8d, 0x44 | (d & 7) << 3, n & 7, 0]);
-                    }
-                    _ if word >> 22 == 0x3e5 => {
-                        let (t, n) = (self.home(word), self.home(word >> 5));
-                        out.code.extend(Small::operation(true, 0x8b, t, n));
-                    }
-                    _ if word >> 22 == 0x3e4 => {
-                        let (t, n) = (self.home(word), self.home(word >> 5));
-                        out.code.extend(Small::operation(true, 0x89, t, n));
-                    }
-                    _ if word >> 22 == 0x1e5 => stub = Some(Stub::Mem(2)),
-                    _ if word >> 22 == 0x3c4 => stub = Some(Stub::Op(1)),
-                    _ if word >> 26 == 5 => {
-                        to = Some(at as i32 + ((word << 6).cast_signed() >> 6));
-                    }
-                    _ => {
-                        stub = Some(match word & 0xffe0_001f {
-                            0xd400_0001 => Stub::Svc,
-                            0xd400_0002 => Stub::Hvc,
-                            0xd420_0000 => Stub::Brk,
-                            _ => Stub::Undefined,
-                        });
-                        to = Some(at as i32 + 1);
-                    }
-                }
-                let commit = out.code.len() as u32 - host;
-                if let Some(id) = stub {
-                    out.code.push(0xe8);
-                    out.relocs.push(Reloc::Stub {
-                        at: out.code.len() as u32,
-                        id,
-                    });
-                    out.code.extend([0; 4]);
-                }
-                out.code.push(0x90);
-                out.side.push(Row {
-                    host,
-                    word: at,
-                    len: 1,
-                    flags: FlagsAt::Saved,
-                    map: MapId::PLAN,
-                    commit: commit as u16,
-                });
-                at += 1;
-            }
-            while out.code.len() % 4 != 3 {
-                out.code.push(0x90);
-            }
-            out.exits.push(Exit {
-                host: out.code.len() as u32,
-                target: i64::from(to.unwrap_or(at as i32)) * 4,
-            });
-            out.code.extend([JMP, 0, 0, 0, 0]);
-            out.used = std::iter::once(entry..at).collect();
-            true
-        }
-
-        fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
-            assert_eq!(number, 1);
-            let value = cpu.x[(word >> 5 & 31) as usize];
-            cpu.x[(word & 31) as usize] = value;
-            let sign = u32::from(value >> 63 != 0);
-            let zero = u32::from(value == 0);
-            cpu.flags = Flags::from_arm(sign << 31 | zero << 30 | 1 << 29);
-        }
-
-        fn access(
-            &mut self,
-            number: u16,
-            vcpu: &mut Vcpu,
-            word: u32,
-            host: &mut dyn Host,
-        ) -> Result<(), (u64, bool)> {
-            assert_eq!(number, 2);
-            let mut value = [0; 2];
-            let va = vcpu.cpu.x[(word >> 5 & 31) as usize];
-            host.read(vcpu, va, &mut value).map_err(|va| (va, false))?;
-            vcpu.cpu.x[(word & 31) as usize] = u16::from_le_bytes(value).into();
-            Ok(())
-        }
-
-        fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
-            let load = word >> 22 == 0x3e5;
-            (load || word >> 22 == 0x3e4).then_some(Reach {
-                va: vcpu.cpu.x[(word >> 5 & 31) as usize],
-                bytes: 8,
-                write: !load,
-            })
-        }
-    }
+    use crate::Small;
+    use crate::words::{add, b, ldr, ldrh, str, subs};
 
     struct Bench {
         tester: Tester<Small>,

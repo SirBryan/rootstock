@@ -11,7 +11,7 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Unit
 use runtime::Access;
 
 use super::*;
-use crate::memory::{Region, tests::nowhere};
+use crate::guest::tests::{data as mapped, nowhere};
 
 /// Flags that programs can set: CF, PF, AF, ZF, SF, DF and OF.
 const FLAGS: [u32; 7] = [0, 2, 4, 6, 7, 10, 11];
@@ -292,7 +292,7 @@ fn a_fault_has_the_state_from_before_its_instruction_and_can_go_on_from_there() 
         same(&frame, &expected);
         assert_eq!(mxcsr(), host);
     }
-    let mut region = Region::new(data, 4096).unwrap();
+    let mut region = mapped(data, 4096);
     region.write(data + 8, &99u64.to_le_bytes()).unwrap();
     assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
     assert_eq!(frame.gpr[..2], [99, 7]);
@@ -302,7 +302,7 @@ fn a_fault_has_the_state_from_before_its_instruction_and_can_go_on_from_there() 
 fn a_fault_says_where_it_was_and_whether_it_was_a_write() {
     let data = nowhere();
     let mut b = Bench::new();
-    let mut region = Region::new(data, 4096).unwrap();
+    let mut region = mapped(data, 4096);
     region.write(data + 4095, &[5]).unwrap();
     // Load, store and `lock xadd [rdi], rax`; `movups` from and to xmm3.
     let accesses: [(&[u8], bool); 5] = [
@@ -340,7 +340,7 @@ fn a_fault_says_where_it_was_and_whether_it_was_a_write() {
 fn a_fault_without_an_address_says_so() {
     let mut b = Bench::new();
     let data = nowhere();
-    let _region = Region::new(data, 4096).unwrap();
+    let _region = mapped(data, 4096);
     // An address that is not canonical, and `movaps xmm3, [rdi]` from one that is not aligned.
     let accesses: [(&[u8], u64); 2] = [
         (&LOAD, 0x8000_0000_0000_1234),
@@ -423,7 +423,7 @@ fn the_trap_flag_lets_one_instruction_run() {
         write: false,
     }));
     assert_eq!(step(&mut frame), (fault, 10));
-    let _region = Region::new(data, 4096).unwrap();
+    let _region = mapped(data, 4096);
     assert_eq!(step(&mut frame), (Left::Interrupted, 13));
     assert_eq!(step(&mut frame), (Left::Stub(Stub::Op(3)), 18));
 }
