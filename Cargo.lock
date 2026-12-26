@@ -21,6 +21,9 @@ version = "0.1.0"
 [[package]]
 name = "bare"
 version = "0.1.0"
+dependencies = [
+ "litmus",
+]
 
 [[package]]
 name = "block-buffer"
@@ -115,6 +118,10 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux-user"
+version = "0.1.0"
+
+[[package]]
+name = "litmus"
 version = "0.1.0"
 
 [[package]]
@@ -232,6 +239,7 @@ dependencies = [
  "a64-tests",
  "cache",
  "el1",
+ "litmus",
  "run-user",
  "runtime",
  "state",

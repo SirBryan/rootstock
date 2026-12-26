@@ -18,6 +18,7 @@ unit = { workspace = true }
 [dev-dependencies]
 a64-tests = { workspace = true }
 cache = { workspace = true }
+litmus = { workspace = true }
 run-user = { workspace = true }
 
 [features]

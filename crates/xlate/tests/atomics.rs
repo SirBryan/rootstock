@@ -1,21 +1,18 @@
 //! Several vCPUs on the same memory, and one that is interrupted at every host instruction.
 //!
 //! X0 points to memory, and X1 is how many rounds each vCPU does. A program that finds something wrong
-//! ends before X1 is 0.
+//! ends before X1 is 0. The order of memory is `litmus`'s.
 #![cfg(target_arch = "x86_64")]
+
+mod several;
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::thread;
 
-use cache::Cache;
-use run_user::{Code, Thread};
-use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
-    Stopped, SysReg, Undone,
-};
-use state::{Cpu, Features, Plan, Vcpu, to_arm};
-use unit::{FlagsAt, SpaceId};
-use xlate::Translator;
+use state::{Cpu, to_arm};
+use unit::FlagsAt;
+
+use several::{CODE_AT, Machine, VCPUS, starting_at};
 
 /// Adds one, in several sizes: twice at X0, then two bytes at X0 + 16, then 8 bytes at X0 + 24.
 const ADD: &[u32] = &[
@@ -145,38 +142,6 @@ const BITS: &[u32] = &[
     0x54ff_fe61, // b.ne -13
 ];
 
-/// Stores to X0, then loads from X2, where another vCPU does the reverse; what it found goes to X6 on.
-/// The rounds start together, by the turns at X4 and X5.
-const STORE_THEN_LOAD: &[u32] = &[
-    0xaa1f_03e3, // mov x3, xzr
-    0x9100_0463, // add x3, x3, #1
-    0xc89f_fc83, // stlr x3, [x4]
-    0xc8df_fca7, // ldar x7, [x5]
-    0xeb03_00ff, // cmp x7, x3
-    0x54ff_ffc3, // b.lo -2
-    0xf900_0003, // str x3, [x0]
-    0xd503_3bbf, // dmb ish
-    0xf940_0048, // ldr x8, [x2]
-    0xf800_84c8, // str x8, [x6], #8
-    0xeb01_007f, // cmp x3, x1
-    0x54ff_fec1, // b.ne -10
-];
-
-/// The same with STLR and LDAR, without a barrier.
-const RELEASE_THEN_ACQUIRE: &[u32] = &[
-    0xaa1f_03e3, // mov x3, xzr
-    0x9100_0463, // add x3, x3, #1
-    0xc89f_fc83, // stlr x3, [x4]
-    0xc8df_fca7, // ldar x7, [x5]
-    0xeb03_00ff, // cmp x7, x3
-    0x54ff_ffc3, // b.lo -2
-    0xc89f_fc03, // stlr x3, [x0]
-    0xc8df_fc48, // ldar x8, [x2]
-    0xf800_84c8, // str x8, [x6], #8
-    0xeb01_007f, // cmp x3, x1
-    0x54ff_fee1, // b.ne -9
-];
-
 /// Each form of an atomic, with addresses in registers of all kinds.
 const ALL: &[u32] = &[
     0xf822_0003, // ldadd x2, x3, [x0]
@@ -250,9 +215,6 @@ const EXCLUSIVES: &[u32] = &[
     0xc823_14e4, // stxp w3, x4, x5, [x7]
 ];
 
-const CODE_AT: u64 = 0x100_0000_0000;
-const SPACE: SpaceId = SpaceId(0);
-
 /// Memory of the vCPUs, on cache lines of its own. Its address here is the one there.
 #[repr(align(128))]
 struct Shared([AtomicU64; 64]);
@@ -275,172 +237,6 @@ impl Shared {
     }
 }
 
-/// What the vCPUs have in common: they run the same units.
-struct Machine {
-    words: &'static [u32],
-    code: Code,
-    cache: Cache,
-    plan: Plan,
-}
-
-/// One vCPU's host.
-struct Vm<'a> {
-    machine: &'a Machine,
-    thread: Thread,
-    /// Host instructions until an interrupt. Without it there is none, and nothing is stepped.
-    interrupt_in: Option<u64>,
-    interrupted: bool,
-    /// What is to be true where the interrupt is taken.
-    check: &'a dyn Fn(&Cpu),
-}
-
-#[expect(clippy::unwrap_used, reason = "a helper of the tests here")]
-impl Machine {
-    fn new(words: &'static [u32]) -> Machine {
-        let (code, [user, kernel]) = Code::new(1 << 16, 1 << 16).unwrap();
-        Machine {
-            words,
-            code,
-            cache: Cache::new(user, kernel, VCPUS, 1 << 10),
-            plan: Plan::new(Features::default()),
-        }
-    }
-
-    /// Runs from the first word until it goes past the last. Whether an interrupt came is the answer.
-    fn run(
-        &self,
-        number: usize,
-        vcpu: &mut Vcpu,
-        interrupt_in: Option<u64>,
-        check: &dyn Fn(&Cpu),
-    ) -> bool {
-        vcpu.cpu.pc = CODE_AT;
-        let mut vm = Vm {
-            machine: self,
-            thread: Thread::new(self.code, &self.plan).unwrap(),
-            interrupt_in,
-            interrupted: false,
-            check,
-        };
-        let mut translator = Translator::new(self.plan.clone());
-        let stopped = Runtime::new(&self.cache, &self.code, &self.plan, number).run(
-            vcpu,
-            &mut vm,
-            &mut translator,
-        );
-        assert_eq!(stopped, Stopped::Left);
-        assert_eq!(vcpu.cpu.pc, self.end(), "it stopped at a word");
-        vm.interrupted
-    }
-
-    fn end(&self) -> u64 {
-        CODE_AT + 4 * self.words.len() as u64
-    }
-}
-
-impl Host for Vm<'_> {
-    unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
-        // SAFETY: the caller's word, here and below. The programs reach nothing but a `Shared`.
-        let mut enter = |frame: &mut Frame| unsafe { self.thread.enter(vcpu, frame) };
-        let asked = frame.eflags & Frame::TRAP != 0;
-        while let Some(left) = self.interrupt_in {
-            if left == 0 && !asked {
-                self.interrupt_in = None;
-                return Left::Interrupted;
-            }
-            self.interrupt_in = Some(left.saturating_sub(1));
-            frame.eflags |= Frame::TRAP;
-            let left = enter(frame);
-            if left != Left::Interrupted || asked {
-                return left;
-            }
-        }
-        enter(frame)
-    }
-
-    fn empty_returns(&self, _: bool) -> u64 {
-        self.thread.empty_returns()
-    }
-
-    fn space(&self, _: &Vcpu) -> SpaceId {
-        SPACE
-    }
-
-    fn code_page(&mut self, _: &Vcpu, va: u64) -> Result<CodePage, Fault> {
-        if va == self.machine.end() {
-            return Err(Fault(0));
-        }
-        Ok(CodePage {
-            words: PAGE_WORDS,
-            frame: 0,
-            space: SPACE,
-        })
-    }
-
-    fn copy_code(
-        &mut self,
-        _: &Vcpu,
-        _: &CodePage,
-        to: &mut [u32; PAGE_WORDS],
-    ) -> Result<(), Fault> {
-        to.fill(0);
-        to[..self.machine.words.len()].copy_from_slice(self.machine.words);
-        Ok(())
-    }
-
-    fn exception(&mut self, _: &mut Vcpu, _: Exception) -> Next {
-        Next::Leave
-    }
-
-    fn data_fault(&mut self, _: &mut Vcpu, _: u64, _: bool) -> AfterFault {
-        Next::Leave.into()
-    }
-
-    fn sys_read(&mut self, _: &mut Vcpu, _: SysReg) -> Option<u64> {
-        None
-    }
-
-    fn sys_write(&mut self, _: &mut Vcpu, _: SysReg, _: u64) -> Option<Next> {
-        None
-    }
-
-    fn maintain(&mut self, _: &mut Vcpu, _: u32, _: u64) -> Next {
-        Next::Leave
-    }
-
-    fn synchronize(&mut self, _: &mut Vcpu, _: u32) -> Next {
-        Next::Leave
-    }
-
-    fn wait(&mut self, _: &mut Vcpu, _: u32) -> Next {
-        Next::Leave
-    }
-
-    fn call_others(&mut self) {}
-
-    fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
-        self.interrupted = true;
-        (self.check)(&vcpu.cpu);
-        Next::Resume
-    }
-}
-
-impl Memory for Vm<'_> {
-    fn read(&mut self, _: &Vcpu, va: u64, _: &mut [u8]) -> Result<(), u64> {
-        Err(va)
-    }
-
-    fn write(&mut self, _: &Vcpu, va: u64, _: &[u8]) -> Result<(), u64> {
-        Err(va)
-    }
-
-    fn exchange(&mut self, _: &Vcpu, _: u64, _: usize, _: u128, _: u128) -> Result<u128, Undone> {
-        Err(Undone::Unknown)
-    }
-}
-
-const VCPUS: usize = 4;
-
 /// Runs a program on this many vCPUs at once. `registers` are X0 and on for each of them.
 fn together<const N: usize>(
     words: &'static [u32],
@@ -452,7 +248,7 @@ fn together<const N: usize>(
         for number in 0..vcpus {
             let (machine, first) = (&machine, registers(number as u64));
             scope.spawn(move || {
-                let mut vcpu = Box::new(Vcpu::RESET);
+                let mut vcpu = starting_at(0);
                 vcpu.cpu.x[..N].copy_from_slice(&first);
                 machine.run(number, &mut vcpu, None, &|_| ());
                 assert_eq!(vcpu.cpu.x[1], 0, "vCPU {number} found something wrong");
@@ -537,38 +333,6 @@ fn bits_and_bounds_of_several_vcpus_dont_disturb_each_other() {
     assert_eq!(memory.all()[..3], [0, ROUNDS, 1]);
 }
 
-/// ARM forbids that both of two vCPUs store, and then load the value from before the other's store. An
-/// x86 CPU does it all the time where nothing keeps it from it.
-#[test]
-fn a_store_is_seen_before_a_later_load() {
-    for words in [STORE_THEN_LOAD, RELEASE_THEN_ACQUIRE] {
-        let memory = Shared::new();
-        let found: [Vec<AtomicU64>; 2] =
-            [(); 2].map(|()| (0..ROUNDS).map(|_| AtomicU64::new(0)).collect());
-        let machine = Machine::new(words);
-        thread::scope(|scope| {
-            for (number, found) in found.iter().enumerate() {
-                let (machine, memory) = (&machine, &memory);
-                scope.spawn(move || {
-                    let mut vcpu = Box::new(Vcpu::RESET);
-                    let cell = |vcpu: usize| memory.at(16 * vcpu);
-                    let turn = |vcpu: usize| memory.at(32 + 16 * vcpu);
-                    let other = 1 - number;
-                    vcpu.cpu.x[..3].copy_from_slice(&[cell(number), ROUNDS, cell(other)]);
-                    let results = found[0].as_ptr() as u64;
-                    vcpu.cpu.x[4..7].copy_from_slice(&[turn(number), turn(other), results]);
-                    machine.run(number, &mut vcpu, None, &|_| ());
-                });
-            }
-        });
-        let [a, b] = &found;
-        for (round, (a, b)) in (1..).zip(a.iter().zip(b)) {
-            let (a, b) = (a.load(SeqCst), b.load(SeqCst));
-            assert!(a >= round || b >= round, "round {round}: found {a} and {b}");
-        }
-    }
-}
-
 /// What a program without a branch leaves, all of it.
 #[derive(Debug, PartialEq)]
 struct After {
@@ -597,7 +361,7 @@ fn interrupt_everywhere(words: &'static [u32]) {
         for (index, cell) in (0..).zip(&memory.0) {
             cell.store(0x8182_8384_8586_8788 + index * 0x0101_0101, SeqCst);
         }
-        let mut vcpu = Box::new(Vcpu::RESET);
+        let mut vcpu = starting_at(0);
         vcpu.cpu.x = std::array::from_fn(|at| 0x0123_4567_89ab_cdef * (at as u64 + 1));
         (vcpu.cpu.x[0], vcpu.cpu.x[1]) = (memory.at(0), memory.at(16));
         (vcpu.cpu.x[7], vcpu.cpu.sp) = (memory.at(32), memory.at(48));
