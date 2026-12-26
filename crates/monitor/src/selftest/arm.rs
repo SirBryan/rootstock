@@ -96,6 +96,9 @@ pub(super) const fn xpaci(d: u32) -> u32 {
     0xdac1_43e0 | d
 }
 /// Branches go `by` words on.
+pub(super) const fn branch(by: i32) -> u32 {
+    0x1400_0000 | by as u32 & 0x3ff_ffff
+}
 pub(super) const fn bl(by: i32) -> u32 {
     0x9400_0000 | by as u32 & 0x3ff_ffff
 }

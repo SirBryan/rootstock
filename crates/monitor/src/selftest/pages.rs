@@ -220,12 +220,18 @@ pub(super) fn run(number: u32) -> ! {
             form,
             high: HIGH.load(SeqCst),
         };
+        // Many vCPUs take turns on fewer CPUs, so each level gets one form of tables there.
+        let many = start::boot().cpus > 4;
         for el in [El::El0, El::El1] {
+            if many && (el == El::El0) != (form.page == FORMS[0].page) {
+                continue;
+            }
             b.el = el;
             for (name, test) in [
                 ("refusals", refusals as fn(&Test, &mut Bench)),
                 ("tags", tags),
                 ("spaces", spaces),
+                ("two spaces", two_spaces),
                 ("own mappings", own_mappings),
                 ("blocks", blocks),
                 ("many tables", many_tables),
@@ -404,6 +410,15 @@ fn refusals(t: &Test, b: &mut Bench) {
     assert_eq!(b.host.read(b.vcpu, code, &mut read), Ok(()));
     assert_eq!(peeked, read);
     assert!(b.host.peek(b.vcpu, LOW + size - 3, &mut peeked));
+    // The same tables, but the walks of the low half turned off (EPD0), and on again.
+    let read = t.program(b, 0, &[ISB, ldr(2, 0, 8), svc(WELL)]);
+    for off in [false, true, false] {
+        let mut registers = registers(form, asid, low.root, t.high);
+        registers.tcr |= u64::from(off) << 7;
+        b.host.translate_at_rest(&registers);
+        assert_eq!(b.start(read, &[(0, LOW)]), Stopped::Left);
+        assert_eq!(b.vcpu.cpu.pc, read + if off { 4 } else { 8 });
+    }
     if el1 {
         // PAN keeps EL1 from EL0's pages, and from no other.
         b.vcpu.private.pan = 1;
@@ -511,6 +526,65 @@ fn spaces(t: &Test, b: &mut Bench) {
                     );
                 }
                 look(b, looks, LOW, page);
+            }
+        }
+    }
+}
+
+/// Of two address spaces, each changed while the vCPU is in the other, by each TLBI that can name it.
+/// Both have the same page of code at one address, which goes on in a page that they don't share.
+fn two_spaces(t: &Test, b: &mut Bench) {
+    let form = t.form;
+    let size = form.size();
+    let look = [blr(10), ldr(2, 11, DATA), svc(WELL)];
+    let look = t.program(b, 1, &look);
+    let first = own(b.number) + 3 * cache::PAGE;
+    load(first, &[branch((size / 4) as i32)]);
+    let rights = USER | READ_ONLY | NOT_GLOBAL;
+    let mut next = own_tables(b.number);
+    let spaces = [4, 5].map(|n| {
+        let mut low = Tables::new(form, next);
+        low.map(LOW, first, size, form.page, rights);
+        let entry = low.entry(LOW + size, form.page);
+        next = low.next;
+        (t.asid(b, n), low.root, entry)
+    });
+    let mut pages = [0, 0];
+    for (round, tlbi) in (1..).zip([
+        TLBI_VMALLE1IS,
+        TLBI_ASIDE1IS,
+        TLBI_VAE1IS,
+        TLBI_VAAE1IS,
+        TLBI_RVAE1IS,
+        TLBI_VMALLE1,
+        TLBI_ASIDE1,
+        TLBI_VAE1,
+        TLBI_VAAE1,
+        TLBI_RVAE1,
+    ]) {
+        for time in 0..rounds(8) {
+            let here = time as usize % 2;
+            let other = spaces[1 - here];
+            t.space(b, spaces[here].0, spaces[here].1);
+            let page = (round * 8 + time) % PAGES;
+            pages[1 - here] = page;
+            let value = form.value(form.page(page), form.page, rights);
+            let operand = match tlbi {
+                TLBI_ASIDE1IS | TLBI_ASIDE1 => other.0 << 48,
+                TLBI_RVAE1IS | TLBI_RVAE1 => by_range(form, other.0, LOW + size),
+                _ => by_address(other.0, LOW + size),
+            };
+            let registers = [(2, value), (4, form.all(other.2)), (5, operand)];
+            t.kernel(b, &change(tlbi), &registers);
+            for (space, page) in spaces.iter().zip(pages).cycle().skip(1 - here).take(2) {
+                if round * 8 + time == 8 && space.0 == spaces[here].0 {
+                    // It has no page yet.
+                    continue;
+                }
+                t.space(b, space.0, space.1);
+                b.run(look, &[(10, LOW), (11, LOW + size)]);
+                let seen = (b.vcpu.cpu.x[1], b.vcpu.cpu.x[2]);
+                assert_eq!(seen, (page, page), "ASID {}", space.0);
             }
         }
     }
