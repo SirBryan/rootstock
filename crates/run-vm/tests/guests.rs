@@ -441,8 +441,18 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    /// Types a command to the shell of the initramfs, and reads the answer. `ROOTSTOCK_LINUX_STARTS` says how
+    /// How often Linux has taken the serial port's interrupt, from that line of `/proc/interrupts`: the interrupt's
+    /// number, a count for each vCPU, and names.
+    fn taken(line: &str) -> Option<u64> {
+        let counts = line.strip_suffix("uart-pl011")?.split_whitespace().skip(1);
+        Some(counts.map_while(|count| count.parse::<u64>().ok()).sum())
+    }
+
+    /// Types commands to the shell of the initramfs, and reads the answers. `ROOTSTOCK_LINUX_STARTS` says how
     /// often each kernel starts with each number of vCPUs; what one that fails has said is shown.
+    ///
+    /// The second answer says how often the serial port's interrupt was taken. Its line is high until the driver has
+    /// read what came, so a machine that misses the fall takes it for ever: a handful is right, not thousands.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_starts_to_a_shell_that_answers() {
@@ -458,20 +468,23 @@ mod tests {
             for n in 1..=starts {
                 let machine = start(&monitor, &guest, &initramfs, " guest.shell");
                 let began = Instant::now();
-                let (mut asked, mut answered) = (None, None);
+                let (mut asked, mut answered, mut interrupts) = (None, None, None);
                 let listening = machine.listen(|line, control| match line {
                     "guest: shell" => {
                         asked = Some(began.elapsed());
-                        control.send(b"echo $((6 * 7))\rexit\r").unwrap();
+                        let typed = b"echo $((6 * 7))\rgrep pl011 /proc/interrupts\rexit\r";
+                        control.send(typed).unwrap();
                     }
                     "42" => answered = Some(began.elapsed()),
-                    _ => (),
+                    _ => interrupts = interrupts.or_else(|| taken(line)),
                 });
                 let outcome = listening.run().unwrap();
                 match answered {
-                    Some(time) if outcome.end == End::Off => {
+                    Some(time)
+                        if outcome.end == End::Off && interrupts.is_some_and(|n| n < 1000) =>
+                    {
                         println!(
-                            "{name}, start {n}: a shell after {asked:.2?}, its answer after {time:.2?}"
+                            "{name}, start {n}: a shell after {asked:.2?}, its answer after {time:.2?}, {interrupts:?} interrupts"
                         );
                         times.push(time);
                         show_counts(&outcome.log);
@@ -479,7 +492,7 @@ mod tests {
                     _ => {
                         failed += 1;
                         println!(
-                            "{name}, start {n} FAILED: {:?} after {:?}\n{}\n{}\n{}",
+                            "{name}, start {n} FAILED: {:?} after {:?}, {interrupts:?} interrupts\n{}\n{}\n{}",
                             outcome.end, outcome.took, outcome.console, outcome.log, outcome.cpus
                         );
                     }
