@@ -91,6 +91,8 @@ pub struct Private {
     pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
     pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
     pub recalled: u64,                    // the page of EL1's last `ic ivau`, if no `dsb` came since (rule 8), or 1
+    pub may_switch: u64,                  // 1: units of EL1 may note a write of a TTBR and go on, if PAN is set (section 8)
+    pub switched: u64,                    // 1: one has, and the host has not seen to it yet
     pub ready: [Ready; 2],                // of EL0 and EL1: what a host needs to go there by itself (section 6)
     pub regs: [u64; 256],                 // all other system registers, by `el1::Place`
 }
@@ -465,6 +467,12 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
   have rows of their own. **PAN holds inside**: a plain access first tests that its address is in the high half, and is done by hand if not, where the host sees to PAN.
 - **One test does for what follows it** in the stretch: an access by the same base, from the tested address up to 4 KiB on, as the hole between the halves is larger. The high half has no such hole behind
   it, so there the test fails in the last 4 KiB too. Code behind a test counts on it, so a vCPU whose access failed one goes on through a lookup.
+- **A write of TTBR0_EL1 or TTBR1_EL1 may be noted and done later.** Linux writes three for one switch between programs, with an empty table in the middle, and each would cost a way out and
+  a CR3. With PAN set, EL1 reaches no page of the low half that programs may reach too. So while the tables in use have no other there, no mapping of the high half is for one ASID
+  alone, and EL1 runs only code that all spaces share, the host sets `Private.may_switch`. Such a unit then stores the register and `Private.switched`, and goes on with the CPU's tables of before.
+  **Whatever could reach the low half asks the host first**: `low_end` is 0 from the write on, so each `LDTR` and `STTR` goes by hand; `MSR PAN, #0` and the short way of `ERET` leave if `switched` is set;
+  everything else is a fault or a stub. The host changes the tables as soon as `enter` is over, before it does anything else. In the high half nothing has to wait for that: what is mapped there stays until
+  a TLBI anyway, and what is not is a fault. The unit writes the register first and `switched` right behind it, so that the host never sees to half of a write that an interrupt stopped.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
 
