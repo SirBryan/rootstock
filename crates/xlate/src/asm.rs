@@ -105,6 +105,15 @@ pub(crate) enum Vm {
     Constant(u16),
 }
 
+impl Vm {
+    fn register(self) -> Option<Xmm> {
+        match self {
+            Vm::Reg(register) => Some(register),
+            Vm::Mem(_) | Vm::Constant(_) => None,
+        }
+    }
+}
+
 impl From<Xmm> for Vm {
     fn from(register: Xmm) -> Vm {
         Vm::Reg(register)
@@ -271,6 +280,10 @@ pub(crate) struct Asm {
     /// state.
     flags_lost: Option<u32>,
     changed: Option<u32>,
+    /// The vector registers whose upper half was written since [`Asm::begin`], and where the last
+    /// instruction begins that reads one of those halves or the mask register.
+    halves: u32,
+    unkept: Option<u32>,
     /// Where [`Asm::begin`] was last called.
     started: u32,
 }
@@ -375,6 +388,8 @@ impl Asm {
             scratch_writes: 0,
             flags_lost: None,
             changed: None,
+            halves: 0,
+            unkept: None,
             started: 0,
         }
     }
@@ -390,6 +405,7 @@ impl Asm {
     pub(crate) fn begin(&mut self) -> Mark {
         self.flags_lost = None;
         self.changed = None;
+        (self.halves, self.unkept) = (0, None);
         self.scratch = SCRATCH;
         self.started = self.position();
         Mark {
@@ -404,6 +420,7 @@ impl Asm {
         self.to_constants.truncate(mark.to_constants);
         self.flags_lost = None;
         self.changed = None;
+        (self.halves, self.unkept) = (0, None);
     }
 
     /// The end of the first instruction since [`Asm::begin`] that overwrote EFLAGS.
@@ -430,6 +447,30 @@ impl Asm {
     /// The end of the first instruction since [`Asm::begin`] that changed what the ARM side sees.
     pub(crate) fn changed(&self) -> Option<u32> {
         self.changed
+    }
+
+    /// Where the last instruction since [`Asm::begin`] begins that reads what an interrupt does not keep:
+    /// the upper half of a vector register, or the mask register.
+    pub(crate) fn unkept(&self) -> Option<u32> {
+        self.unkept
+    }
+
+    /// Notes what an instruction of vectors reads and writes beyond 128 bits, before it is emitted.
+    /// `to` is the register it writes, if it writes one, and `from` those it may read.
+    fn beyond(&mut self, op: Vop, to: Option<Xmm>, from: [Option<Xmm>; 2]) {
+        let set = |register: Option<Xmm>| register.map_or(0u32, |register| 1 << register.0);
+        // One that puts two halves together, or takes one out, has only one register of 256 bits.
+        let [first, second] = from.map(set);
+        let read = first | if is_half(op) { 0 } else { second };
+        if op.masked.is_some() || op.wide && read & self.halves != 0 {
+            self.unkept = Some(self.position());
+        }
+        let takes_half = is_half(op) && op.opcode == 0x39 && op.map == 3;
+        if op.wide && !takes_half {
+            self.halves |= set(to);
+        } else {
+            self.halves &= !set(to);
+        }
     }
 
     fn change(&mut self) {
@@ -1121,19 +1162,24 @@ impl Asm {
     /// `to = op(a, b)` on 128 bits, the rest of the host register cleared. An instruction with one
     /// source has it in `b`, and register 0 for `a`.
     pub(crate) fn vector(&mut self, op: Vop, to: Xmm, a: Xmm, b: impl Into<Vm>) {
-        self.vex(op, to.0, a.0, b.into(), 0);
+        let b = b.into();
+        self.beyond(op, Some(to), [Some(a), b.register()]);
+        self.vex(op, to.0, a.0, b, 0);
         self.wrote_vector(to);
     }
 
     /// The same with an immediate.
     pub(crate) fn vector_imm(&mut self, op: Vop, to: Xmm, a: Xmm, b: impl Into<Vm>, value: u8) {
-        self.vex(op, to.0, a.0, b.into(), 1);
+        let b = b.into();
+        self.beyond(op, Some(to), [Some(a), b.register()]);
+        self.vex(op, to.0, a.0, b, 1);
         self.byte(value);
         self.wrote_vector(to);
     }
 
     /// A shift by an immediate, whose opcode is told apart by `extension` in the `reg` field.
     pub(crate) fn vector_shift(&mut self, op: Vop, extension: u8, to: Xmm, from: Xmm, by: u8) {
+        self.beyond(op, Some(to), [Some(from), None]);
         self.vex(op, extension, to.0, from.into(), 1);
         self.byte(by);
         self.wrote_vector(to);
@@ -1141,12 +1187,14 @@ impl Asm {
 
     /// Stores all or a part of a vector register.
     pub(crate) fn vector_store(&mut self, op: Vop, to: Mem, from: Xmm) {
+        self.beyond(op, None, [Some(from), None]);
         self.vex(op, from.0, 0, to.into(), 0);
         self.wrote_memory(to);
     }
 
     /// The same for a store that says in an immediate which part.
     pub(crate) fn vector_store_imm(&mut self, op: Vop, to: Mem, from: Xmm, value: u8) {
+        self.beyond(op, None, [Some(from), None]);
         self.vex(op, from.0, 0, to.into(), 1);
         self.byte(value);
         self.wrote_memory(to);
@@ -1154,6 +1202,7 @@ impl Asm {
 
     /// The same between registers, for an instruction whose destination is where others have a source.
     pub(crate) fn vector_into(&mut self, op: Vop, to: Xmm, from: Xmm, value: Option<u8>) {
+        self.beyond(op, Some(to), [Some(from), None]);
         self.vex(op, from.0, 0, to.into(), value.is_some().into());
         if let Some(value) = value {
             self.byte(value);
@@ -1213,7 +1262,9 @@ impl Asm {
 
     /// A comparison that writes EFLAGS alone.
     pub(crate) fn vector_flags(&mut self, op: Vop, a: Xmm, b: impl Into<Vm>) {
-        self.vex(op, a.0, 0, b.into(), 0);
+        let b = b.into();
+        self.beyond(op, None, [Some(a), b.register()]);
+        self.vex(op, a.0, 0, b, 0);
         self.lose_flags();
     }
 
@@ -1237,7 +1288,9 @@ impl Asm {
 
     /// From a vector register or memory to a general register, the vector operand in `rm`.
     pub(crate) fn general_from(&mut self, op: Vop, width: Width, to: Gpr, from: impl Into<Vm>) {
-        self.vex(widened(op, width), to.0, 0, from.into(), 0);
+        let from = from.into();
+        self.beyond(op, None, [from.register(), None]);
+        self.vex(widened(op, width), to.0, 0, from, 0);
         self.wrote(to);
     }
 
@@ -1256,17 +1309,22 @@ impl Asm {
 
     /// A comparison, test or move whose result is a bit for each lane, in the mask register.
     pub(crate) fn vector_mask(&mut self, op: Vop, a: Xmm, b: impl Into<Vm>) {
-        self.evex(op, MASK, a.0, b.into(), 0);
+        let b = b.into();
+        self.beyond(op, None, [Some(a), b.register()]);
+        self.evex(op, MASK, a.0, b, 0);
     }
 
     /// The same with an immediate.
     pub(crate) fn vector_mask_imm(&mut self, op: Vop, a: Xmm, b: impl Into<Vm>, value: u8) {
-        self.evex(op, MASK, a.0, b.into(), 1);
+        let b = b.into();
+        self.beyond(op, None, [Some(a), b.register()]);
+        self.evex(op, MASK, a.0, b, 1);
         self.byte(value);
     }
 
     /// From the mask register: all ones or zeros in each lane.
     pub(crate) fn vector_from_mask(&mut self, op: Vop, to: Xmm) {
+        self.unkept = Some(self.position());
         self.evex(op, to.0, 0, Vm::Reg(Xmm(MASK)), 0);
         self.wrote_vector(to);
     }

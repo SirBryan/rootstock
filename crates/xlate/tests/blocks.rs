@@ -33,9 +33,11 @@ enum By {
 }
 
 /// Blocks that were wrong once when they were interrupted: they always run.
-const ONCE_WRONG: [(Kind, u32); 1] = [
+const ONCE_WRONG: [(Kind, u32); 2] = [
     // A CCMP and the branch behind it, which goes to other registers.
     (Kind::Integer, 3489),
+    // An instruction that has halves in a `ymm`, behind flags that nobody reads.
+    (Kind::Vector, 3835),
 ];
 
 /// Compares one block in `every`, or in as many as the environment's `BLOCKS_EVERY` says. At least one

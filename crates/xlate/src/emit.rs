@@ -340,6 +340,10 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        if step.needs == 0 {
+            // Nobody reads the flags there are, so losing them is no reason not to start again.
+            self.flags = Flags::SAVED;
+        }
         let before = self.begin();
         let mut result = emit(self, &step.inst);
         let lost = self.lost.or(self.asm.flags_lost()).is_some();
@@ -508,6 +512,13 @@ impl<'a> Emitter<'a> {
             (a, b) => a.or(b),
         };
         let commit = changed.map_or(NEVER, |at| (at - start).min(u32::from(NEVER)) as u16);
+        // From there on it goes one step at a time, and a step keeps neither.
+        let kept = |at| commit == NEVER || at < start + u32::from(commit);
+        debug_assert!(
+            self.asm.unkept().is_none_or(kept),
+            "{} reads the upper half of a ymm or k1 behind a change: save the flags first",
+            self.steps[self.at].inst
+        );
         if self.asm.position() != start {
             self.push_mapped(start, word, self.row_flags, self.row_map, commit);
         }
