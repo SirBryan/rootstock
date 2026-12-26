@@ -6,7 +6,8 @@
 //! From `enter` to `left` it is translated code's own, with the way in and out.
 //!
 //! The log gets the sum of all vCPUs when the ARM system switches itself off, and when a program asks for it
-//! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing.
+//! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing. For a system whose programs don't,
+//! it gets the sum since the start every 10 seconds, and with it the ARM instructions that Rust did the most for.
 #[cfg(not(feature = "counts"))]
 pub(crate) use off::*;
 #[cfg(feature = "counts")]
@@ -72,7 +73,7 @@ mod on {
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
     use core::cell::Cell;
-    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
     use a64::{SysOp, SysReg};
     use runtime::{Host, Left, Peek, Reach, Translate, Undone};
@@ -84,11 +85,19 @@ mod on {
 
     /// Places for different things, more than there are.
     const SLOTS: usize = 512;
+    /// Places for instructions that Rust does, or has a part in. Those that come when all are taken are not told.
+    const WORDS: usize = 2048;
+    /// So many of them the log gets.
+    const TOLD: usize = 30;
+    const SECONDS: u64 = 10;
+
+    /// What it is for, how often that came, and its cycles.
+    type Slot = (AtomicU64, AtomicU64, AtomicU64);
 
     /// One vCPU's. Only it writes, and any may read.
     struct Table {
-        /// What each slot is for, how often it came, and its cycles.
-        slots: [(AtomicU64, AtomicU64, AtomicU64); SLOTS],
+        slots: [Slot; SLOTS],
+        words: [Slot; WORDS],
         now: Cell<Now>,
     }
 
@@ -106,6 +115,7 @@ mod on {
     static TABLES: [Table; abi::MAX_CPUS as usize] = [const {
         Table {
             slots: [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; SLOTS],
+            words: [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; WORDS],
             now: Cell::new(Now {
                 what: What::Interrupted,
                 since: 0,
@@ -113,6 +123,11 @@ mod on {
             }),
         }
     }; abi::MAX_CPUS as usize];
+
+    /// When the log gets the next sum, in cycles, or 0 before the first is due.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// Whether a program has asked for sums, so that they are its own.
+    static ASKED: AtomicBool = AtomicBool::new(false);
 
     fn mine() -> &'static Table {
         &TABLES[percpu::me().number as usize]
@@ -207,16 +222,19 @@ mod on {
         }
     }
 
+    fn add(slots: &[Slot], number: u64, cycles: u64) {
+        let first = (number ^ number >> 7 ^ number >> 14) as usize;
+        let mut at = (first..first + slots.len()).map(|at| &slots[at % slots.len()]);
+        let found = at.find(|slot| [0, number].contains(&slot.0.load(Relaxed)));
+        let Some(slot) = found else { return };
+        slot.0.store(number, Relaxed);
+        slot.1.store(slot.1.load(Relaxed) + 1, Relaxed);
+        slot.2.store(slot.2.load(Relaxed) + cycles, Relaxed);
+    }
+
     impl Table {
         fn add(&self, what: What, cycles: u64) {
-            let number = number(what);
-            let first = (number ^ number >> 7 ^ number >> 14) as usize;
-            let mut at = (first..first + SLOTS).map(|at| &self.slots[at % SLOTS]);
-            let found = at.find(|slot| [0, number].contains(&slot.0.load(Relaxed)));
-            let Some(slot) = found else { return };
-            slot.0.store(number, Relaxed);
-            slot.1.store(slot.1.load(Relaxed) + 1, Relaxed);
-            slot.2.store(slot.2.load(Relaxed) + cycles, Relaxed);
+            add(&self.slots, number(what), cycles);
         }
 
         /// What was going on is over, and `next` begins.
@@ -229,6 +247,13 @@ mod on {
             });
             if before.since != 0 {
                 self.add(before.what, now - before.since - before.parts);
+            }
+            let due = NEXT.load(Relaxed);
+            if now >= due && !ASKED.load(Relaxed) {
+                let next = now + SECONDS * start::boot().tsc_hz;
+                if NEXT.compare_exchange(due, next, Relaxed, Relaxed).is_ok() && due != 0 {
+                    tell();
+                }
             }
         }
     }
@@ -280,9 +305,10 @@ mod on {
             _ if word == HLT | 0x7a12 << 5 => tell(),
             _ => return false,
         }
+        ASKED.store(true, Relaxed);
         // Another vCPU may be adding to its own meanwhile, and then keeps a count that was to go.
         for table in &TABLES {
-            for slot in &table.slots {
+            for slot in table.slots.iter().chain(&table.words) {
                 slot.1.store(0, Relaxed);
                 slot.2.store(0, Relaxed);
             }
@@ -290,10 +316,10 @@ mod on {
         true
     }
 
-    /// Writes all counts to the log, those that took the most time first.
-    pub(crate) fn tell() {
+    /// Over all vCPUs, what took the most time first.
+    fn summed(slots: impl Iterator<Item = &'static Slot>) -> Vec<(u64, (u64, u64))> {
         let mut all = BTreeMap::new();
-        for slot in TABLES.iter().flat_map(|table| &table.slots) {
+        for slot in slots {
             let [number, times, cycles] = [&slot.0, &slot.1, &slot.2].map(|n| n.load(Relaxed));
             if times != 0 {
                 let sum = all.entry(number).or_insert((0, 0));
@@ -302,6 +328,12 @@ mod on {
         }
         let mut all: Vec<_> = all.into_iter().collect();
         all.sort_by_key(|&(_, (_, cycles))| core::cmp::Reverse(cycles));
+        all
+    }
+
+    /// Writes all counts to the log.
+    pub(crate) fn tell() {
+        let all = summed(TABLES.iter().flat_map(|table| &table.slots));
         let total: u64 = all.iter().map(|&(_, (_, cycles))| cycles).sum();
         let mhz = start::boot().tsc_hz / 1_000_000;
         log::log!(
@@ -316,6 +348,24 @@ mod on {
                 name(number)
             );
         }
+        // These are parts of the above, and of what is their own time: walks and pages found on the way too.
+        let words = summed(TABLES.iter().flat_map(|table| &table.words));
+        for (word, (times, cycles)) in words.into_iter().take(TOLD) {
+            log::log!(
+                "counts: of it {:6.2} % {times:>10} times {:>8} ns  {word:08x} {:?}",
+                cycles as f64 * 100.0 / total as f64,
+                cycles * 1000 / times / mhz.max(1),
+                a64::decode(word as u32)
+            );
+        }
+    }
+
+    /// Runs what Rust does for the instruction `word`.
+    fn for_word<T>(word: u32, run: impl FnOnce() -> T) -> T {
+        let from = x86::rdtsc();
+        let result = run();
+        add(&mine().words, word.into(), x86::rdtsc() - from);
+        result
     }
 
     /// A translator whose time counts as [`What::Translate`].
@@ -336,7 +386,7 @@ mod on {
         }
 
         fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
-            self.0.operate(number, cpu, word);
+            for_word(word, || self.0.operate(number, cpu, word));
         }
 
         fn access(
@@ -346,7 +396,7 @@ mod on {
             word: u32,
             host: &mut dyn Host,
         ) -> Result<(), Undone> {
-            self.0.access(number, vcpu, word, host)
+            for_word(word, || self.0.access(number, vcpu, word, host))
         }
 
         fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
