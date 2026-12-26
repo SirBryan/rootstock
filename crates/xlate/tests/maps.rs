@@ -477,3 +477,87 @@ fn a_switch_keeps_its_registers_however_far_apart_its_cases_are() {
         );
     }
 }
+
+/// What makes an instruction that adds something to a register, and one that puts it in a general register.
+type Words = (fn(u32) -> u32, fn(u32, u32) -> u32);
+
+/// A loop that hardly uses `register`, so that it stays in the vCPU there, and in it one that reads it and calls a
+/// function that writes it. The inner loop gives it the host register that it has in the plan: whoever comes back
+/// from the function finds it there, and the inner loop counts on the vCPU to have it as well.
+///
+/// `often` is what the outer loop uses instead, and `others` are those that have a host register in the plan, but
+/// for X20, which counts.
+fn loop_that_gives_a_register_back(
+    register: u32,
+    (add, read): Words,
+    often: u32,
+    others: &[u32],
+) -> Vec<u32> {
+    let mut words = vec![0xd280_0075]; // mov x21, #3
+    let outer = words.len();
+    for &other in others {
+        words.extend([add(other); 6]);
+    }
+    words.extend([add(often); 24]);
+    let skip = words.len();
+    words.extend([0, 0xd280_0094]); // tbnz x21, #5, over the inner loop; mov x20, #4
+    let inner = words.len();
+    words.extend([0, read(register, 4), read(register, 5)]); // bl
+    // These keep their places, so that `often` has the first of those that the inner loop does without.
+    let first = others.iter().filter(|&&other| other < often);
+    words.extend(first.zip(6..).map(|(&other, to)| read(other, to)));
+    let back = |from: usize, to: usize| (to as i32 - from as i32) as u32 & 0x7_ffff;
+    words.push(0xd100_0694); // sub x20, x20, #1
+    words.push(0xb500_0014 | back(words.len(), inner) << 5); // cbnz x20, inner
+    words[skip] = 0x3728_0015 | ((words.len() - skip) as u32 & 0x3fff) << 5;
+    words.push(read(register, 4));
+    words.push(0xd100_06b5); // sub x21, x21, #1
+    words.push(0xb500_0015 | back(words.len(), outer) << 5); // cbnz x21, outer
+    words.push(0x1400_0003); // b, to the end
+    words[inner] = 0x9400_0000 | (words.len() - inner) as u32;
+    words.extend([add(register), 0xd65f_03c0]); // ret
+    words
+}
+
+#[test]
+fn a_loop_finds_what_a_function_wrote_to_a_register_that_only_the_outer_one_keeps_in_the_vcpu() {
+    let plan = Plan::new(Features::default());
+    let either = Either {
+        translator: Translator::new(plan.clone()),
+        plan: plan.clone(),
+    };
+    let mut tester = Tester::new(either, plan).unwrap();
+    let general: Words = (
+        |n| 0x9100_4000 | n << 5 | n,      // add n, n, #16
+        |n, to| 0x9100_0000 | n << 5 | to, // add to, n, #0
+    );
+    let vector: Words = (
+        |n| 0x4ee0_8400 | n << 16 | n << 5 | n, // add n.2d, n.2d, n.2d
+        |n, to| 0x4e08_3c00 | n << 5 | to,      // umov to, n.d[0]
+    );
+    let homes = [0, 1, 2, 8, 9, 16, 19, 29, 30, 31];
+    let without = |homes: &[u32], register| -> Vec<u32> {
+        let others = homes.iter().copied();
+        others.filter(|&other| other != register).collect()
+    };
+    let vectors = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20];
+    let cases = [
+        loop_that_gives_a_register_back(19, general, 3, &without(&homes, 19)),
+        loop_that_gives_a_register_back(31, general, 3, &without(&homes, 31)),
+        loop_that_gives_a_register_back(16, vector, 8, &without(&vectors, 16)),
+    ];
+    for (case, mut words) in cases.into_iter().enumerate() {
+        let mut marked = words.clone();
+        marked.extend([0, MARK]);
+        words.push(0xd503_201f); // nop
+        let expected = run(&mut tester, (&marked, &[]), 1);
+        let result = run(&mut tester, (&words, &[]), 1);
+        assert_eq!(expected.0, Outcome::Undefined, "case {case}");
+        assert_eq!(result.0, Outcome::Done, "case {case}");
+        assert_eq!(
+            (result.1.x, result.1.sp, result.1.v),
+            (expected.1.x, expected.1.sp, expected.1.v),
+            "case {case}"
+        );
+    }
+}

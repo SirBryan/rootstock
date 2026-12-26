@@ -510,6 +510,9 @@ impl<'a> Emitter<'a> {
     ///
     /// First all stores, which change nothing that the map before them speaks of; then all loads, while a
     /// third map says that none of these registers holds anything.
+    ///
+    /// A register that stays where it is may still have to be stored: when the map `to` counts on its place
+    /// in the vCPU, as a loop does that never writes it, and the map before it does not.
     fn rearrange(&mut self, to: u16, word: u32, commit: u16) {
         if to == self.now {
             return;
@@ -522,32 +525,40 @@ impl<'a> Emitter<'a> {
         let stored = |old: u32, wanted: u32, same: bool, at: usize| {
             old >> at & 1 != 0 && !(same && wanted >> at & 1 != 0)
         };
-        for at in members(from.moved.x | there.moved.x) {
+        let mut kept = from.current();
+        for at in members(from.moved.x | there.moved.x | from.stale.x & !there.stale.x) {
             let same = from.map.x[at] == there.map.x[at];
             if let Home::Reg(home) = from.map.x[at]
                 && stored(from.stale.x, there.stale.x, same, at)
             {
                 let slot = Self::slot(Reg(at as u8));
                 self.asm.store(Width::B64, slot, Gpr(home));
+                kept.x |= 1 << at;
             }
             if !same {
                 between.x[at] = Home::Slot;
                 loads.x |= 1 << at;
             }
         }
-        for at in members(from.moved.v | there.moved.v) {
+        for at in members(from.moved.v | there.moved.v | from.stale.v & !there.stale.v) {
             let same = from.map.v[at] == there.map.v[at];
             if let Home::Reg(home) = from.map.v[at]
                 && stored(from.stale.v, there.stale.v, same, at)
             {
                 let slot = Self::vector_slot(V(at as u8));
                 self.asm.vector_store_all(slot, Xmm(home));
+                kept.v |= 1 << at;
             }
             if !same {
                 between.v[at] = Home::Slot;
                 loads.v |= 1 << at;
             }
         }
+        let wanted = there.current();
+        debug_assert!(
+            wanted.x & !kept.x == 0 && wanted.v & !kept.v == 0,
+            "word {word}: {wanted:x?} are to be in the vCPU, and only {kept:x?} are"
+        );
         let flags = self.flags.at();
         if self.asm.position() != start {
             self.push_row(start, word, flags, commit);

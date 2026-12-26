@@ -52,6 +52,21 @@ pub(crate) struct Kept {
     pub(crate) stale: Set,
 }
 
+impl Kept {
+    /// The registers whose place in the vCPU has their value, by this map.
+    pub(crate) fn current(&self) -> Set {
+        let slots = |homes: &[Home; 32]| {
+            (0..32).fold(0, |slots, at| {
+                slots | u32::from(homes[at] == Home::Slot) << at
+            })
+        };
+        Set {
+            x: !self.stale.x | slots(&self.map.x),
+            v: !self.stale.v | slots(&self.map.v),
+        }
+    }
+}
+
 /// The maps of a region. The first is the plan's.
 #[derive(Debug)]
 pub(crate) struct Maps {
