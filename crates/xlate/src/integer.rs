@@ -4,10 +4,9 @@ use a64::{
     BitfieldOp, Cond, Extend, Inst, LogicOp, MinMaxOp, MovOp, Reg, SelOp, Shift as ArmShift, Size,
     UnaryOp,
 };
-use state::Flags;
 
 use crate::asm::{Alu, Cc, Count, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Short, Wide, Width};
-use crate::emit::{Done, Emitter, Form, Test, Uncovered};
+use crate::emit::{Done, Emitter, Form, Test, Uncovered, saved};
 
 const fn width(sf: bool) -> Width {
     if sf { Width::B64 } else { Width::B32 }
@@ -1203,7 +1202,6 @@ impl Emitter<'_> {
 
     /// The flags of a comparison where the condition holds, else these.
     fn compare_if(&mut self, step: CompareIf) {
-        let otherwise = u64::from(Flags::from_arm(u32::from(step.nzcv) << 28).0);
         let not = match self.test(step.cond) {
             Test::Always => return self.compare_as(step),
             test => self.skip_unless(test),
@@ -1215,7 +1213,7 @@ impl Emitter<'_> {
         for not in not.into_iter().flatten() {
             self.asm.land(not);
         }
-        self.asm.mov_imm(RAX, otherwise);
+        self.asm.mov_imm(RAX, saved(step.nzcv).into());
         self.asm.ax_to_flags();
         self.asm.land(done);
         self.set_flags(Form::Borrow);
@@ -1250,14 +1248,15 @@ impl Emitter<'_> {
         }
     }
 
-    /// CCMP, or up to three of them, and the B.cond behind them: a comparison and a branch for each, and
-    /// flags are never made from a constant. False, and nothing is done, if that is not what comes.
+    /// CCMP, or up to three of them, and the B.cond behind them: a comparison and a branch for each. Flags
+    /// are made from a constant only where someone may read them later. False, and nothing is done, if
+    /// that is not what comes.
     fn compare_and_go(&mut self, first: CompareIf) -> bool {
         let mut chain = [first; 3];
         let mut length = 1;
-        let (cond, off) = loop {
+        let (cond, off, live) = loop {
             match self.ahead(length as u8 - 1) {
-                Some((Inst::BCond { cond, off, .. }, 0)) => break (cond, off),
+                Some((Inst::BCond { cond, off, .. }, live)) => break (cond, off, live != 0),
                 Some((next, _)) if length < chain.len() => match CompareIf::of(&next) {
                     Some(next) => chain[length] = next,
                     None => return false,
@@ -1266,7 +1265,9 @@ impl Emitter<'_> {
             }
             length += 1;
         };
-        let to = i64::from(self.word()) + length as i64 + i64::from(off / 4);
+        let branch = self.word() + length as u32;
+        let to = i64::from(branch) + i64::from(off / 4);
+        let next = i64::from(branch) + 1;
         for _ in 0..length {
             self.fuse();
         }
@@ -1287,7 +1288,13 @@ impl Emitter<'_> {
             });
             let nzcv = rest.last().unwrap_or(step).nzcv;
             match compares {
-                None if holds(cond, nzcv) => self.go_if(test.not(), to),
+                None if holds(cond, nzcv) => {
+                    self.go_with(test.not(), to, live.then_some((nzcv, branch)));
+                }
+                None if live && self.is_inside(next) => {
+                    self.go_with(test.not(), next, Some((nzcv, branch)));
+                }
+                None if live => self.skip_with(test.not(), nzcv),
                 _ => {
                     let place = compares.map_or(length, |skipped| number + 1 + skipped);
                     let new = self.skip_unless(test).into_iter().flatten();
@@ -1305,6 +1312,7 @@ impl Emitter<'_> {
             self.compare_as(*step);
         }
         self.done(length as u8);
+        self.land_with_flags();
         let test = self.test(cond);
         self.go_if(test, to);
         self.land_at(length, &mut jumps);

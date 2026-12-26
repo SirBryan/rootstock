@@ -149,6 +149,8 @@ struct Cold {
     flags: Flags,
     /// Whether the pages of programs are open by then.
     open: bool,
+    /// The NZCV that this way brings in place of those, to the instruction at a word.
+    brings: Option<(u8, u32)>,
 }
 
 /// A way out of the unit.
@@ -169,6 +171,9 @@ pub(crate) enum Away {
     ByHand,
     /// To other code for the instruction, the step with this number, and back to what follows it.
     Again(usize, u32),
+    /// Into the middle of the same row at this position, with this NZCV in EFLAGS. See
+    /// [`Emitter::land_with_flags`].
+    Flags(u8, u32),
 }
 
 pub(crate) struct Emitter<'a> {
@@ -186,6 +191,8 @@ pub(crate) struct Emitter<'a> {
     fused: u8,
     /// How many of them are done where the code is now, with the registers and flags they leave.
     done: u8,
+    /// How many of them have their code in a row already.
+    rowed: u8,
     maps: Maps,
     /// The number of the map that says where the registers are.
     now: u16,
@@ -229,6 +236,11 @@ pub(crate) struct Emitter<'a> {
     out: &'a mut Unit,
 }
 
+/// The saved form of NZCV.
+pub(crate) fn saved(nzcv: u8) -> u32 {
+    state::Flags::from_arm(u32::from(nzcv) << 28).0
+}
+
 impl<'a> Emitter<'a> {
     /// `out` is empty, and has the vectors to use.
     pub(crate) fn new(
@@ -251,6 +263,7 @@ impl<'a> Emitter<'a> {
             at: 0,
             fused: 1,
             done: 0,
+            rowed: 0,
             maps,
             now: PLAN,
             flags: Flags::SAVED,
@@ -584,7 +597,7 @@ impl<'a> Emitter<'a> {
 
     /// Starts the row of an instruction.
     fn begin(&mut self) -> Before {
-        (self.fused, self.done) = (1, 0);
+        (self.fused, self.done, self.rowed) = (1, 0, 0);
         self.lost = None;
         self.made_flags = false;
         self.wants_saved = false;
@@ -620,6 +633,12 @@ impl<'a> Emitter<'a> {
 
     /// Writes the row of what was emitted since [`Emitter::begin`], if that is anything.
     fn end(&mut self, word: u32) {
+        self.end_row(word, self.fused);
+    }
+
+    /// The same where only the first `done` of the instructions done together have their code by now. The code
+    /// of the others gets a row of its own, for ways that come in there with the state before them.
+    fn end_row(&mut self, word: u32, done: u8) {
         let start = self.asm.started();
         let lost = self.lost.or(self.asm.flags_lost());
         // With the flags in EFLAGS alone, overwriting them is a change like any other.
@@ -637,7 +656,14 @@ impl<'a> Emitter<'a> {
             self.steps[self.at].inst
         );
         if self.asm.position() != start {
-            self.push_mapped(start, word, self.row_flags, self.row_map, commit);
+            self.out.side.push(Row {
+                host: start,
+                word: word + u32::from(self.rowed),
+                len: done - self.rowed,
+                flags: self.row_flags,
+                map: self.maps.kept[usize::from(self.row_map)].id,
+                commit,
+            });
         }
         let end = self.asm.position();
         for cold in &mut self.cold[self.row_cold..] {
@@ -681,8 +707,14 @@ impl<'a> Emitter<'a> {
         self.again = true;
         for cold in core::mem::take(&mut self.cold) {
             let start = self.asm.position();
-            let (word, commit) = (cold.word, if cold.changed { 0 } else { NEVER });
+            let (mut word, commit) = (cold.word, if cold.changed { 0 } else { NEVER });
             (self.now, self.flags, self.open) = (cold.map, cold.flags, cold.open);
+            if let Some((nzcv, next)) = cold.brings {
+                let flags = Mem::state(offset_of!(Cpu, flags));
+                self.asm.store_imm(Width::B32, flags, saved(nzcv) as i32);
+                self.push_row(start, word, cold.flags.at(), 1);
+                (self.flags, word) = (Flags::SAVED, next);
+            }
             // An address to go to is in `rax` or in no scratch register.
             self.count(word, [RDX, RCX]);
             match cold.to {
@@ -723,6 +755,17 @@ impl<'a> Emitter<'a> {
                     self.open_users(false, word, 0);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     self.exit(i64::from(word) + 1);
+                }
+                Away::Flags(nzcv, back) => {
+                    // This leaves the flags alone, and the addition does not.
+                    self.asm.mov_imm(RAX, saved(nzcv).into());
+                    let lost = (self.asm.position() - start) as u16;
+                    self.asm.ax_to_flags();
+                    let jump = self.asm.jump();
+                    self.asm.aim(jump, back);
+                    let at = cold.flags.at();
+                    let commit = if at == FlagsAt::Saved { NEVER } else { lost };
+                    self.push_row(start, word, at, commit);
                 }
                 Away::Again(step, back) => {
                     (self.at, self.flags, self.zeros) = (step, Flags::SAVED, Zeros::default());
@@ -1139,40 +1182,72 @@ impl<'a> Emitter<'a> {
 
     /// Goes to an ARM word if `test` holds. Flags are where that word expects them.
     pub(crate) fn go_if(&mut self, test: Test, word: i64) {
+        let direct = self.now == PLAN && self.flags.are_saved() && !self.open;
+        if test == Test::Always && direct && !self.is_inside(word) {
+            return self.exit(word);
+        }
+        self.go_with(test, word, None);
+    }
+
+    /// The same, where the way there brings this NZCV to the instruction at a word, which is a branch.
+    pub(crate) fn go_with(&mut self, test: Test, word: i64, brings: Option<(u8, u32)>) {
+        for jump in self.jumps_if(test).into_iter().flatten() {
+            self.go(jump, word, brings);
+        }
+    }
+
+    /// Jumps that are taken if the test holds.
+    fn jumps_if(&mut self, test: Test) -> [Option<Near>; 2] {
         match test {
-            Test::Never => {}
-            Test::Always => {
-                let inside = self
-                    .region
-                    .find(word)
-                    .is_some_and(|step| self.steps[step].leader);
-                if !inside && self.now == PLAN && self.flags.are_saved() && !self.open {
-                    return self.exit(word);
-                }
-                let jump = self.asm.jump();
-                self.go(jump, word);
-            }
-            Test::One(cc) => {
-                let jump = self.asm.jump_if(cc);
-                self.go(jump, word);
-            }
-            Test::Either(a, b) => {
-                for cc in [a, b] {
-                    let jump = self.asm.jump_if(cc);
-                    self.go(jump, word);
-                }
-            }
+            Test::Never => [None, None],
+            Test::Always => [Some(self.asm.jump()), None],
+            Test::One(cc) => [Some(self.asm.jump_if(cc)), None],
+            Test::Either(a, b) => [a, b].map(|cc| Some(self.asm.jump_if(cc))),
             Test::Both(a, b) => {
                 let not = self.asm.skip_if(a.not());
                 let jump = self.asm.jump_if(b);
-                self.go(jump, word);
                 self.asm.land(not);
+                [Some(jump), None]
             }
         }
     }
 
+    /// Goes with this NZCV to where [`Emitter::land_with_flags`] comes next in this instruction, if the test
+    /// holds.
+    pub(crate) fn skip_with(&mut self, test: Test, nzcv: u8) {
+        for jump in self.jumps_if(test).into_iter().flatten() {
+            self.leave(jump, Away::Flags(nzcv, 0), false);
+        }
+    }
+
+    /// Where the ways of [`Emitter::skip_with`] come in, if there were any.
+    pub(crate) fn land_with_flags(&mut self) {
+        let skips = |cold: &Cold| matches!(cold.to, Away::Flags(..));
+        if !self.cold[self.row_cold..].iter().any(skips) {
+            return;
+        }
+        // All ways end in one form.
+        self.borrow_form();
+        // They bring the state before the branch, which is not the one that the row until here began with.
+        self.end_row(self.steps[self.at].word, self.done);
+        let _: Mark = self.asm.begin();
+        (self.rowed, self.lost, self.row_flags) = (self.done, None, self.flags.at());
+        let here = self.asm.position();
+        for cold in &mut self.cold[self.row_cold..] {
+            if let Away::Flags(_, back) = &mut cold.to {
+                *back = here;
+            }
+        }
+    }
+
+    /// Whether a word begins code of this unit that jumps may lead to.
+    pub(crate) fn is_inside(&self, word: i64) -> bool {
+        let step = self.region.find(word);
+        step.is_some_and(|step| self.steps[step].leader)
+    }
+
     /// Lets a jump lead to an ARM word, in this unit or not.
-    fn go(&mut self, jump: Near, word: i64) {
+    fn go(&mut self, jump: Near, word: i64, brings: Option<(u8, u32)>) {
         // A step that is a part of a fused one has no code of its own, but then it is no leader.
         match self
             .region
@@ -1182,12 +1257,27 @@ impl<'a> Emitter<'a> {
             Some(step)
                 if self.maps.of[step] == self.now
                     && self.steps[step].open == self.open
-                    && (self.steps[step].needs == 0 || self.flags.are_saved()) =>
+                    && (self.steps[step].needs == 0
+                        || self.flags.are_saved() && brings.is_none()) =>
             {
                 self.jumps.push((jump, step));
             }
-            Some(step) => self.leave(jump, Away::Step(step), false),
-            None => self.leave(jump, Away::Word(word), false),
+            Some(step) => {
+                let reads = self.steps[step].needs != 0;
+                self.leave(jump, Away::Step(step), false);
+                self.bring(brings.filter(|_| reads));
+            }
+            None => {
+                self.leave(jump, Away::Word(word), false);
+                self.bring(brings);
+            }
+        }
+    }
+
+    /// Has the last way out bring this.
+    fn bring(&mut self, brings: Option<(u8, u32)>) {
+        if let Some(cold) = self.cold.last_mut() {
+            cold.brings = brings;
         }
     }
 
@@ -1211,6 +1301,7 @@ impl<'a> Emitter<'a> {
             map: self.now,
             flags: self.flags,
             open: self.open,
+            brings: None,
         });
     }
 

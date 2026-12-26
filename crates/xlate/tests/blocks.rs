@@ -40,11 +40,13 @@ enum By {
 }
 
 /// Blocks that were wrong once when they were interrupted: they always run.
-const ONCE_WRONG: [(Kind, u32); 2] = [
+const ONCE_WRONG: [(Kind, u32); 3] = [
     // A CCMP and the branch behind it, which goes to other registers.
     (Kind::Integer, 3489),
     // An instruction that has halves in a `ymm`, behind flags that nobody reads.
     (Kind::Vector, 3835),
+    // Flags from CCMP's constant, brought to the branch behind it in a unit that begins with the CCMP.
+    (Kind::Memory, 12731),
 ];
 
 fn number(name: &str) -> Result<Option<u32>, Box<dyn Error>> {

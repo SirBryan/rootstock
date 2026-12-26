@@ -256,9 +256,18 @@ impl Program {
 
     /// A branch over a block, on a condition or a register.
     fn skip(&mut self, depth: usize) {
-        let at = self.words.len();
         let (condition, register) = (self.random.below(14), self.register());
         let on_flags = self.random.below(2) == 0;
+        if on_flags {
+            for _ in 0..self.random.below(4) {
+                let (n, m) = (self.register(), self.register());
+                let rest = self.random.below(14) << 12 | n << 5 | self.random.below(16);
+                // ccmp x, ccmp w with a constant, or ccmn x
+                let kind = [0xfa40_0000, 0x7a40_0800, 0xba40_0000][self.random.below(3) as usize];
+                self.words.push(kind | m << 16 | rest);
+            }
+        }
+        let at = self.words.len();
         self.words.push(0);
         self.block(depth);
         let over = (self.words.len() - at) as u32;
