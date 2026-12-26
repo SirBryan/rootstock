@@ -79,7 +79,7 @@ impl Moments {
 /// What a drop was for.
 #[derive(Clone, Debug)]
 pub(crate) enum Dropped {
-    Frame(u64),
+    Frames(RangeInclusive<u64>),
     /// In one space and the global one, or in all of them.
     Mapping(Option<SpaceId>, RangeInclusive<u64>),
     Space(SpaceId),
@@ -90,7 +90,7 @@ impl Dropped {
     /// Whether the drop is for what `key` was translated from.
     pub(crate) fn hits(&self, key: &Key) -> bool {
         match self {
-            Dropped::Frame(frame) => *frame == key.frame,
+            Dropped::Frames(frames) => frames.contains(&key.frame),
             Dropped::Mapping(space, va) => {
                 space.is_none_or(|space| key.space == space || key.space == SpaceId::GLOBAL)
                     && key.va_page <= *va.end()

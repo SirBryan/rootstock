@@ -291,7 +291,7 @@ impl<'a> Runtime<'a> {
                 ctx: ctx(vcpu),
                 space,
             };
-            if let Some(found) = self.cache.find(&key, word) {
+            if let Some(found) = self.cache.find(&key, word, since) {
                 return Ok(Ok(found));
             }
             // A change after the walk is one after `since` as well, so `place` refuses what is made of
@@ -300,6 +300,10 @@ impl<'a> Runtime<'a> {
                 return Ok(Err(fault));
             }
             let words = &self.words[..page.words];
+            self.cache.compare(frame, since, words);
+            if let Some(found) = self.cache.find(&key, word, since) {
+                return Ok(Ok(found));
+            }
             let place = |unit: &Unit| {
                 let (cache, addresses) = (self.cache, self.addresses);
                 cache.place(key, since, words, unit, addresses)
@@ -342,7 +346,7 @@ impl<'a> Runtime<'a> {
                     if let Some((_, digest)) = kept {
                         self.cache.set_digest(&key, digest);
                     }
-                    if let Some(found) = self.cache.find(&key, word) {
+                    if let Some(found) = self.cache.find(&key, word, since) {
                         return Ok(Ok(found));
                     }
                     // Another vCPU has dropped it already.

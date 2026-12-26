@@ -793,7 +793,7 @@ fn start<T>(
 }
 
 #[test]
-fn a_page_is_copied_only_to_make_a_unit_of_it() {
+fn a_page_is_copied_only_to_make_a_unit_of_it_or_to_compare_it() {
     for limit in 1..=PROGRAM.len() {
         let setup = Setup {
             limit,
@@ -801,7 +801,8 @@ fn a_page_is_copied_only_to_make_a_unit_of_it() {
             ..DEVICE
         };
         start(setup, None, |machine, _, _, made| {
-            assert_eq!(machine.copies, made, "{limit} in a unit");
+            // The program has its page dropped twice.
+            assert_eq!(machine.copies, made + 2, "{limit} in a unit");
         });
     }
 }
@@ -911,6 +912,42 @@ fn no_table_is_walked_where_translated_code_would_not_ask_either() {
             assert_eq!(machine.copies, 0, "{limit} in a unit, no table");
             machine.cache.drop_frame(FRAME);
             assert!(run(machine, &last) > 0, "{limit} in a unit, dropped");
+        });
+    }
+}
+
+#[test]
+fn a_page_said_to_change_costs_one_copy_if_its_bytes_are_the_same() {
+    let start = |machine: &Machine<'_>| {
+        let mut expected = machine.expected.iter();
+        *expected.find(|&&(pc, _)| pc == PAGE + 9 * 4).unwrap()
+    };
+    for (limit, same) in (1..=PROGRAM.len()).flat_map(|limit| [(limit, true), (limit, false)]) {
+        let setup = Setup {
+            limit,
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            let mut run = |machine: &mut Machine<'_>| {
+                *vcpu = Vcpu::RESET;
+                (vcpu.cpu.pc, machine.written, machine.copies) = (start(machine).0, None, 0);
+                vcpu.cpu.x[..9].copy_from_slice(&start(machine).1);
+                let before = translator.made;
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                (translator.made - before, machine.copies)
+            };
+            let made = run(machine);
+            // Of every line of the page, as kernels do it.
+            for _ in 0..PAGE / 64 {
+                machine.cache.drop_frame(FRAME);
+            }
+            if !same {
+                machine.cache.compare(FRAME, machine.cache.now(), &[]);
+            }
+            // The program runs in two contexts, and each has a page of its own.
+            assert_eq!(run(machine), if same { (0, 1) } else { made }, "{limit}");
         });
     }
 }
@@ -1034,8 +1071,10 @@ fn a_load_done_by_hand_is_like_any_other_wherever_its_unit_ends() {
             device,
             ..DEVICE
         });
-        // In a unit that ends with the load, the way on is its exit, which gets linked as always.
-        assert_eq!(by_hand, by_cpu, "the vCPU stays in its unit");
+        // Alone in its unit it has no row behind it, so the way on is looked up in each of the two rounds,
+        // where the CPU's own goes by a link.
+        let more = if limit == 1 { 2 } else { 0 };
+        assert_eq!(by_hand, by_cpu + more, "the vCPU stays in its unit");
     }
 }
 

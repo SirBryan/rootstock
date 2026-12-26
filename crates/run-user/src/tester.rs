@@ -181,7 +181,9 @@ impl<T: Translate> Tester<T> {
         disturbed: Option<Disturbing<'_>>,
     ) -> Outcome {
         if (self.made_from.0, &*self.made_from.1) != (state.pc, words) {
-            self.cache.drop_mapping(None, 0..=u64::MAX);
+            // Translated afresh, also where the words are the same: that they are to be translated in another
+            // way may be all that the others say.
+            self.cache.drop_changed(|_, _, _| false);
             self.made_from = (state.pc, words.to_vec());
         }
         assert_eq!(memory.at, WINDOW_AT, "where every case has it");

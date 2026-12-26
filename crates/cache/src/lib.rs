@@ -48,7 +48,7 @@ use extents::{Extents, GRAIN};
 use lock::Lock;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
-use side::Side;
+use side::{Side, block};
 use store::Digest;
 use x86::{EXIT_STUB_LEN, displacement, relocate, write_exit};
 
@@ -197,14 +197,18 @@ struct Inner {
     /// The keys of `pages`: (address, space, frame, context), and with the space first.
     by_va: BTreeSet<(u64, SpaceId, u64, Ctx)>,
     by_space: BTreeSet<(SpaceId, u64, u64, Ctx)>,
-    /// For EL0 and EL1, the keys of `pages` in the order they came.
-    by_age: [BTreeMap<u64, Key>; 2],
-    /// How many pages there have been.
-    pages_met: u64,
+    /// The keys of `pages`, for those awake and those asleep, of EL0 and EL1, in the order they came, woke or
+    /// fell asleep.
+    by_age: [[BTreeMap<u64, Key>; 2]; 2],
+    /// How often a page has.
+    ages: u64,
     /// The digests of pages that `make_room` or `met_tag` dropped, until their frames change.
     made_room: BTreeMap<Key, Digest>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: BTreeMap<u64, Vec<u16>>,
+    /// The frames with units whose bytes may be others since then. The units are right only for whoever finds
+    /// that they are not, and all of their pages are asleep until then.
+    changed: BTreeMap<u64, Changed>,
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
     met: Box<[u64]>,
     /// The slot of the unit that last had each [`GRAIN`] of the code areas. It may be gone.
@@ -216,7 +220,22 @@ struct Inner {
     retired: VecDeque<(Moment, Retired)>,
     /// The bytes its units take in the code areas of EL0 and EL1.
     unfreed: [u32; 2],
+    /// Units that have a slot.
+    units: usize,
+    /// The bytes of what is kept about pages and units, but for the [`Chunks`], and how many of these are of
+    /// units in `retired`.
+    notes: usize,
+    unfreed_notes: usize,
+    /// What [`Inner::noted`] is to stay below.
+    most_notes: usize,
     recent: Recent,
+}
+
+struct Changed {
+    /// The last time that was said.
+    since: Moment,
+    /// The drop has been through all of its pages, so the next one need not.
+    all_asleep: bool,
 }
 
 struct Lookup {
@@ -241,6 +260,10 @@ struct Page {
     digest: Option<Digest>,
     /// Its place in `by_age`.
     age: u64,
+    /// Its address, or its space, was dropped, and nothing leads to its units. They are right for whoever
+    /// finds the same frame there again, in a walk begun after every drop of it. Until then a TLBI
+    /// passes it by, as it is in neither `by_va` nor `by_space`.
+    asleep: bool,
 }
 
 /// Where a live unit can be entered.
@@ -270,6 +293,8 @@ struct Placed {
     exits: u32,
     /// The first of the exits linked to it, or [`NONE`].
     linked_here: u32,
+    /// The bytes of its own allocations.
+    notes: u32,
     side: Side,
     maps: Box<[RegisterMap]>,
     source: Source,
@@ -284,7 +309,7 @@ struct Source {
 
 /// Dropped, with memory that a vCPU may still be using.
 enum Retired {
-    /// Of one key.
+    /// Of one key. None, if its page only fell asleep.
     Units(Key, Vec<u32>),
     Table {
         level: usize,
@@ -323,6 +348,13 @@ impl Source {
         }
     }
 
+    /// Whether `page` has the same words where these are from.
+    fn is_of(&self, page: &[u32]) -> bool {
+        self.ranges().all(|(start, words)| {
+            page.get(start as usize..start as usize + words.len()) == Some(words)
+        })
+    }
+
     /// The first word of each range, and what the words are.
     fn ranges(&self) -> impl Iterator<Item = (u32, &[u32])> {
         let (ranges, mut words) = self.data.split_at(self.ranges as usize * 2);
@@ -334,11 +366,19 @@ impl Source {
     }
 }
 
-/// The share of the code area that is made free at once. Each time every vCPU is asked to let go, so it
+/// The bytes that a unit takes besides its own allocations: in the trees of free ranges, and as it is dropped.
+const UNIT_NOTES: usize = 64;
+
+/// The bytes that a page takes besides its units': in five trees, whose nodes may be half empty, and the
+/// first of its entries.
+const PAGE_NOTES: usize = 512;
+
+/// The share of the code area, or of the bytes for notes, that is made free at once. Each time every vCPU is asked to let go, so it
 /// is not to be often.
 const ROOM: u32 = 8;
 
-/// How many digests of dropped pages are kept, in some 5 MiB. Past that all are forgotten.
+/// How many digests of dropped pages are kept at most, in some 5 MiB, and how many frames' words that met tags.
+/// Past that all are forgotten. Neither takes more than a 16th of the bytes for notes.
 const REMEMBERED: usize = 1 << 16;
 
 /// The places in [`Inner::met`]. Two words at one place that take turns are met for ever, so there are more
@@ -372,19 +412,32 @@ impl Cache {
                 pages: BTreeMap::new(),
                 by_va: BTreeSet::new(),
                 by_space: BTreeSet::new(),
-                by_age: [BTreeMap::new(), BTreeMap::new()],
-                pages_met: 0,
+                by_age: Default::default(),
+                ages: 0,
                 made_room: BTreeMap::new(),
                 tagged: BTreeMap::new(),
+                changed: BTreeMap::new(),
                 met: alloc::vec![0; MET].into(),
                 by_host: [Chunks::new(), Chunks::new()],
                 lookup: BTreeMap::new(),
                 idle: [BTreeSet::new(), BTreeSet::new()],
                 retired: VecDeque::new(),
                 unfreed: [0; 2],
+                units: 0,
+                notes: 0,
+                unfreed_notes: 0,
+                most_notes: usize::MAX,
                 recent: Recent::new(),
             }),
         }
+    }
+
+    /// The same cache, but what it keeps about units takes no more than about `bytes` from the allocator: past
+    /// that, pages make room.
+    #[must_use]
+    pub fn taking(self, bytes: usize) -> Cache {
+        self.inner.lock().most_notes = bytes;
+        self
     }
 
     /// The moment to give [`Cache::place`]. Take it before the walk and the copy of the page.
@@ -393,10 +446,42 @@ impl Cache {
         self.moments.now()
     }
 
-    /// The code of a page's word, counted from the page's first.
+    /// The code of a page's word, counted from the page's first. `key` comes from a walk begun after
+    /// `since`: an older one may tell of a mapping that is gone.
     #[must_use]
-    pub fn find(&self, key: &Key, word: u32) -> Option<Found> {
-        self.inner.lock().find(key, word)
+    pub fn find(&self, key: &Key, word: u32, since: Moment) -> Option<Found> {
+        self.inner.lock().find(key, word, since)
+    }
+
+    /// Compares what was made from a frame, if its bytes were said to change, with `words`, a copy taken
+    /// after `since`: drops the units that were made from others, and [`Cache::find`] finds those that
+    /// are left. A kernel says so of each page of code it brings in, and most have the bytes they had.
+    pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) {
+        let mut inner = self.inner.lock();
+        if inner
+            .changed
+            .get(&frame)
+            .is_none_or(|changed| since < changed.since)
+        {
+            return;
+        }
+        inner.changed.remove(&frame);
+        let mut last = Bound::Included(first_of(frame));
+        while let Some((&key, page)) = inner.pages.range((last, Bound::Unbounded)).next()
+            && key.frame == frame
+        {
+            last = Bound::Excluded(key);
+            let mut slots: Vec<u32> = page.starts.iter().map(|start| start.unit.slot).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            for slot in slots {
+                if inner.unit(slot).source.is_of(words) {
+                    continue;
+                }
+                inner.tagged.remove(&frame);
+                self.cut(&mut inner, key, Some(slot));
+            }
+        }
     }
 
     /// Copies a unit into memory. `words` is the copy of the page it was made from, taken after
@@ -419,13 +504,22 @@ impl Cache {
         }
         let ready = Ready::new(unit, words).ok_or(PlaceError::Full)?;
         let mut inner = self.inner.lock();
-        if inner.recent.overtook(&key, since) {
+        // Units of a frame that nobody has compared since are asleep, all of them.
+        if inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, since) {
             return Err(PlaceError::Overtaken);
         }
         self.reclaim(&mut inner);
         let level = level(key.ctx);
         let at = loop {
-            match inner.code[level].extents.take(ready.len) {
+            let extents = &mut inner.code[level].extents;
+            let at = extents.take(ready.len);
+            // One alone may take more than there is for all.
+            let much =
+                inner.units > 0 && inner.noted() + ready.notes + PAGE_NOTES > inner.most_notes;
+            if let (Some(at), true) = (at, much) {
+                inner.code[level].extents.give(at, ready.len);
+            }
+            match at.filter(|_| !much) {
                 Some(at) => break at,
                 None if self.reclaim(&mut inner) => {}
                 None => return Err(PlaceError::Full),
@@ -483,7 +577,7 @@ impl Cache {
             if last != at | 1 {
                 return false;
             }
-            if inner.tagged.len() >= REMEMBERED {
+            if inner.tagged.len() >= inner.most_remembered() {
                 inner.tagged.clear();
             }
             let words = inner.tagged.entry(frame).or_default();
@@ -556,19 +650,21 @@ impl Cache {
         self.inner.lock().enter(table, to)
     }
 
-    /// The bytes of a frame changed (`ic ivau`): drops what was made from it.
+    /// The bytes of a frame may have changed (`ic ivau`): what was made from it is not found any more
+    /// before [`Cache::compare`] has said that it is still right.
     pub fn drop_frame(&self, frame: u64) -> Moment {
-        let first = first_of(frame);
-        let last = Key {
-            frame,
-            va_page: u64::MAX,
-            ctx: Ctx(u32::MAX),
-            space: SpaceId(u32::MAX),
-        };
-        self.drop_pages(&Dropped::Frame(frame), |inner, after| {
+        self.drop_frames(frame..=frame)
+    }
+
+    /// The same for every frame that begins in a range.
+    pub fn drop_frames(&self, frames: RangeInclusive<u64>) -> Moment {
+        let (first, last) = (first_of(*frames.start()), *frames.end());
+        self.drop_pages(&Dropped::Frames(frames), |inner, after| {
             let from = after.map_or(Bound::Included(first), Bound::Excluded);
-            let mut keys = inner.pages.range((from, Bound::Included(last)));
-            keys.next().map(|(&key, _)| key)
+            let mut keys = inner.pages.range((from, Bound::Unbounded));
+            keys.next()
+                .map(|(&key, _)| key)
+                .filter(|key| key.frame <= last)
         })
     }
 
@@ -661,9 +757,16 @@ impl Cache {
     pub fn make_room(&self, ctx: Ctx) -> Moment {
         let level = level(ctx);
         let mut inner = self.inner.lock();
-        let enough = inner.code[level].area.len() / ROOM;
-        while inner.unfreed[level] < enough.max(1)
-            && let Some((_, &key)) = inner.by_age[level].first_key_value()
+        let enough = (inner.code[level].area.len() / ROOM).max(1);
+        let enough_notes = (inner.most_notes / ROOM as usize).max(1);
+        // Which of the two ran out. Notes are those of both levels.
+        let notes = inner.noted() - inner.unfreed_notes > inner.most_notes - enough_notes;
+        let levels = if notes { 0..2 } else { level..level + 1 };
+        while if notes {
+            inner.unfreed_notes < enough_notes
+        } else {
+            inner.unfreed[level] < enough
+        } && let Some(key) = inner.oldest(levels.clone())
         {
             inner.remember(&key);
             self.cut(&mut inner, key, None);
@@ -705,37 +808,78 @@ impl Cache {
         moment
     }
 
-    /// Drops the pages that `next` names, each the first after the one it is given. Returns the
-    /// moment every vCPU must be quiet after: that of the last unit cut that `dropped` is for. It may
-    /// have been cut earlier, to make room, with a vCPU still in it.
+    /// Puts the pages to sleep that `next` names, each the first after the one it is given. Returns the
+    /// moment every vCPU must be quiet after: that of the last unit cut or put to sleep that `dropped`
+    /// is for. It may have been earlier, for another reason, with a vCPU still in it.
     fn drop_pages(
         &self,
         dropped: &Dropped,
         next: impl Fn(&Inner, Option<Key>) -> Option<Key>,
     ) -> Moment {
         let mut inner = self.inner.lock();
-        match *dropped {
-            Dropped::Frame(frame) => inner.forget(frame),
+        match dropped {
+            Dropped::Frames(frames) => inner.forget(frames),
             Dropped::Space(space) => inner
-                .tables_of(space)
+                .tables_of(*space)
                 .for_each(|(_, table)| table.used = false),
             _ => {}
         }
         let moment = self.moments.next();
         // First: a unit placed from here on was translated after the change this drop is for.
         inner.recent.note(moment, dropped.clone());
-        let mut last = None;
+        // A kernel says it of each line of a page.
+        if let Dropped::Frames(frames) = dropped
+            && frames.start() == frames.end()
+            && let Some(changed) = inner.changed.get_mut(frames.start())
+            && changed.all_asleep
+        {
+            changed.since = moment;
+            return inner.last_retired(dropped);
+        }
+        let (mut last, mut passed_by) = (None, 0);
+        // Whether nobody has compared the last page's frame since the drop came to it.
+        let mut unseen = false;
         loop {
             self.reclaim(&mut inner);
-            let Some(key) = next(&inner, last) else {
+            let to = next(&inner, last);
+            if let (Dropped::Frames(_), Some(Key { frame, .. })) = (dropped, last)
+                && to.is_none_or(|key| key.frame != frame)
+                && let Some(changed) = inner.changed.get_mut(&frame)
+            {
+                changed.all_asleep = unseen;
+            }
+            let Some(key) = to else {
                 if let Dropped::Space(space) = *dropped {
-                    // A new moment: some vCPU may have asked for a table since the last one.
-                    inner.rest_tables(space, self.moments.next());
+                    // Who asked for one of its tables before `moment` has not been quiet since then, or has
+                    // it no more. Who asked later has marked it as used.
+                    inner.rest_tables(space, moment);
                 }
                 return inner.last_retired(dropped);
             };
-            self.cut(&mut inner, key, None);
+            let first = last.is_none_or(|last| last.frame != key.frame);
             last = Some(key);
+            if let (Dropped::Frames(_), Some(page)) = (dropped, inner.pages.get_mut(&key)) {
+                page.digest = None;
+                let changed = Changed {
+                    since: moment,
+                    all_asleep: false,
+                };
+                let there = inner.changed.insert(key.frame, changed).is_some();
+                unseen = first || unseen && there;
+            }
+            if inner.pages.get(&key).is_some_and(|page| page.asleep) {
+                passed_by += 1;
+                if passed_by % COMPARED_AT_ONCE != 0 {
+                    continue;
+                }
+            } else if inner.sleep(&key) {
+                // When all is written, as for a cut. There is nothing to free then.
+                let moment = self.moments.next();
+                let slept = Retired::Units(key, Vec::new());
+                inner.retired.push_back((moment, slept));
+            } else {
+                self.cut(&mut inner, key, None);
+            }
             inner = inner.give_way();
         }
     }
@@ -753,14 +897,16 @@ impl Cache {
     /// Frees the memory of the units dropped first, one page's, if every vCPU has been quiet since.
     /// Whoever drops a page or places a unit calls this, so what waits to be freed does not pile up.
     fn reclaim(&self, inner: &mut Inner) -> bool {
-        let Some(&(moment, _)) = inner.retired.front() else {
-            return false;
-        };
-        let passed = self.moments.passed(moment);
-        if passed {
+        while let Some((moment, first)) = inner.retired.front()
+            && self.moments.passed(*moment)
+        {
+            let frees = !matches!(first, Retired::Units(_, slots) if slots.is_empty());
             inner.reclaim_first();
+            if frees {
+                return true;
+            }
         }
-        passed
+        false
     }
 
     /// This vCPU is in no translated code, and its return stacks are empty.
@@ -851,8 +997,23 @@ impl Inner {
         }
     }
 
-    fn find(&self, key: &Key, word: u32) -> Option<Found> {
-        let starts = &self.pages.get(key)?.starts;
+    fn find(&mut self, key: &Key, word: u32, since: Moment) -> Option<Found> {
+        let page = self.pages.get_mut(key)?;
+        if page.asleep
+            && (self.changed.contains_key(&key.frame) || self.recent.overtook(key, since))
+        {
+            return None;
+        }
+        if core::mem::take(&mut page.asleep) {
+            let [awake, asleep] = &mut self.by_age;
+            let from = core::mem::replace(&mut page.age, self.ages);
+            asleep[level(key.ctx)].remove(&from);
+            awake[level(key.ctx)].insert(self.ages, *key);
+            self.ages += 1;
+            self.by_va.insert(by_va(key));
+            self.by_space.insert(by_space(key));
+        }
+        let starts = &page.starts;
         let start = starts.get(starts.partition_point(|start| start.word < word))?;
         (start.word == word).then(|| Found {
             unit: start.unit,
@@ -874,6 +1035,7 @@ impl Inner {
         let Ready {
             mut code,
             len,
+            notes,
             side,
             maps,
             source,
@@ -914,6 +1076,8 @@ impl Inner {
             slot,
             generation: self.slots[slot].generation,
         };
+        self.units += 1;
+        self.notes += notes;
         self.slots[slot].unit = Some(Placed {
             key,
             live: true,
@@ -922,6 +1086,7 @@ impl Inner {
             code_len,
             exits,
             linked_here: NONE,
+            notes: notes as u32,
             side,
             maps,
             source,
@@ -929,9 +1094,10 @@ impl Inner {
         let page = self.pages.entry(key).or_default();
         let starts = &mut page.starts;
         if starts.is_empty() {
-            page.age = self.pages_met;
-            self.pages_met += 1;
-            self.by_age[level].insert(page.age, key);
+            page.age = self.ages;
+            self.ages += 1;
+            self.by_age[0][level].insert(page.age, key);
+            self.notes += PAGE_NOTES;
             self.by_va.insert(by_va(&key));
             self.by_space.insert(by_space(&key));
         }
@@ -1101,24 +1267,60 @@ impl Inner {
             .collect()
     }
 
+    /// The bytes that everything kept about units takes from the allocator.
+    fn noted(&self) -> usize {
+        let [user, kernel] = &self.by_host;
+        self.notes + self.slots.bytes() + self.exits.bytes() + user.bytes() + kernel.bytes()
+    }
+
+    fn most_remembered(&self) -> usize {
+        /// Of one digest or list, and its key.
+        const EACH: usize = 128;
+        REMEMBERED.min(self.most_notes / 16 / EACH)
+    }
+
+    /// The page to make room first, of these levels: the one that has been asleep for longest, or if none is,
+    /// awake.
+    fn oldest(&self, levels: core::ops::Range<usize>) -> Option<Key> {
+        let [awake, asleep] = &self.by_age;
+        [asleep, awake].into_iter().find_map(|by_age| {
+            let firsts = by_age[levels.clone()]
+                .iter()
+                .filter_map(BTreeMap::first_key_value);
+            firsts.min_by_key(|&(age, _)| age).map(|(_, key)| *key)
+        })
+    }
+
     /// Keeps the digest of a page whose units are about to go, though its words stay.
     fn remember(&mut self, key: &Key) {
         if let Some(digest) = self.pages.get(key).and_then(|page| page.digest) {
-            if self.made_room.len() >= REMEMBERED {
+            if self.made_room.len() >= self.most_remembered() {
                 self.made_room.clear();
             }
             self.made_room.insert(*key, digest);
         }
     }
 
-    /// Forgets the digests that a frame's pages left behind: a few, one for each place it is mapped at. And
-    /// which of its words met tags.
-    fn forget(&mut self, frame: u64) {
-        self.tagged.remove(&frame);
-        while let Some((&key, _)) = self.made_room.range(first_of(frame)..).next()
-            && key.frame == frame
+    /// Whether anything is made from a frame.
+    fn has_page(&self, frame: u64) -> bool {
+        let page = self.pages.range(first_of(frame)..).next();
+        page.is_some_and(|(key, _)| key.frame == frame)
+    }
+
+    /// Forgets the digests that the frames' pages left behind: a few for each, one for each place it is
+    /// mapped at. And which of its words met tags, if no unit is there whose words will be compared.
+    fn forget(&mut self, frames: &RangeInclusive<u64>) {
+        let first = first_of(*frames.start());
+        while let Some((&key, _)) = self.made_room.range(first..).next()
+            && key.frame <= *frames.end()
         {
             self.made_room.remove(&key);
+        }
+        let met: Vec<u64> = self.tagged.range(frames.clone()).map(|(&f, _)| f).collect();
+        for frame in met {
+            if !self.has_page(frame) {
+                self.tagged.remove(&frame);
+            }
         }
     }
 
@@ -1150,47 +1352,102 @@ impl Inner {
     /// table entries, then themselves. Their memory stays as it is. Returns their slots.
     fn cut(&mut self, key: &Key, only: Option<u32>) -> Vec<u32> {
         let level = level(key.ctx);
-        let Some(Page { starts, age, .. }) = self.pages.get_mut(key) else {
+        let Some(page) = self.pages.get_mut(key) else {
             return Vec::new();
         };
         let cut: Vec<Start> = match only {
-            None => core::mem::take(starts),
-            Some(slot) => starts
+            None => core::mem::take(&mut page.starts),
+            Some(slot) => page
+                .starts
                 .extract_if(.., |start| start.unit.slot == slot)
                 .collect(),
         };
-        if starts.is_empty() {
-            self.by_age[level].remove(age);
+        if page.starts.is_empty() {
+            self.by_age[usize::from(page.asleep)][level].remove(&page.age);
+            self.notes -= PAGE_NOTES;
             self.pages.remove(key);
             self.by_va.remove(&by_va(key));
             self.by_space.remove(&by_space(key));
+            if self.changed.contains_key(&key.frame) && !self.has_page(key.frame) {
+                self.changed.remove(&key.frame);
+            }
         }
         let mut slots: Vec<u32> = cut.iter().map(|start| start.unit.slot).collect();
         slots.sort_unstable();
         slots.dedup();
 
         for &slot in &slots {
+            self.cut_links(slot, None);
             let unit = self.unit(slot);
             assert!(unit.live, "a unit was dropped twice");
             unit.live = false;
-            let len = unit.len;
-            let mut linked = core::mem::replace(&mut unit.linked_here, NONE);
-            let mut own = unit.exits;
+            let (len, notes, mut own) = (unit.len, unit.notes, unit.exits);
             self.unfreed[level] += len.next_multiple_of(GRAIN);
-            while linked != NONE {
-                let record = &mut self.exits[linked];
-                record.to = NONE;
-                linked = record.after;
-                // Both are in one area, less than 2 GiB long.
-                let distance = record.stub.wrapping_sub(record.displacement + 4);
-                self.code[level].area.store(record.displacement, distance);
-            }
+            self.unfreed_notes += notes as usize;
             while own != NONE {
                 self.unlink(own);
                 own = self.exits[own].next;
             }
         }
+        self.clear_entries(key, &cut);
+        slots
+    }
 
+    /// Makes the units of a page impossible to reach, but for whoever finds them again by a walk. False,
+    /// and nothing changes, if that can't be.
+    fn sleep(&mut self, key: &Key) -> bool {
+        let Some(page) = self.pages.get_mut(key) else {
+            return false;
+        };
+        let mut starts = core::mem::take(&mut page.starts);
+        let next = |start: &Start| start.unit.generation.checked_add(1);
+        let can = starts.iter().all(|start| next(start).is_some());
+        if can {
+            for start in &mut starts {
+                self.cut_links(start.unit.slot, Some(key));
+                // What was found by an older walk is not to be linked or entered any more.
+                start.unit.generation += 1;
+                self.slots[start.unit.slot].generation = start.unit.generation;
+            }
+            self.clear_entries(key, &starts);
+        }
+        let Some(page) = self.pages.get_mut(key) else {
+            return false;
+        };
+        (page.starts, page.asleep) = (starts, can);
+        if can {
+            let [awake, asleep] = &mut self.by_age;
+            let from = core::mem::replace(&mut page.age, self.ages);
+            awake[level(key.ctx)].remove(&from);
+            asleep[level(key.ctx)].insert(self.ages, *key);
+            self.ages += 1;
+            self.by_va.remove(&by_va(key));
+            self.by_space.remove(&by_space(key));
+        }
+        can
+    }
+
+    /// Has the exits that are linked to a unit ask again, but for those of the page `but`.
+    fn cut_links(&mut self, slot: u32, but: Option<&Key>) {
+        let mut linked = self.unit(slot).linked_here;
+        while linked != NONE {
+            let record = &self.exits[linked];
+            let (from, next) = (record.slot, record.after);
+            let (at, stub) = (record.displacement, record.stub);
+            let from = self.unit(from).key;
+            if Some(&from) != but {
+                self.unlink(linked);
+                // Both are in one area, less than 2 GiB long.
+                let distance = stub.wrapping_sub(at + 4);
+                self.code[level(from.ctx)].area.store(at, distance);
+            }
+            linked = next;
+        }
+    }
+
+    /// Takes a page's units out of the lookup tables.
+    fn clear_entries(&mut self, key: &Key, starts: &[Start]) {
+        let level = level(key.ctx);
         let mask = u64::from(self.table_len - size_of::<Entry>() as u32);
         // Those of all spaces, or its own alone.
         let first = if key.space == SpaceId::GLOBAL {
@@ -1205,7 +1462,7 @@ impl Inner {
             if ctx != key.ctx {
                 continue;
             }
-            for start in &cut {
+            for start in starts {
                 let entry = Entry {
                     pc: key.pc(start.word),
                     host: self.code[level].area.run(start.host),
@@ -1215,7 +1472,6 @@ impl Inner {
                 area.clear_entry(lookup.at + offset, entry, Entry::empty(offset));
             }
         }
-        slots
     }
 
     /// When the last unit or table that `dropped` is for was cut, of those that still have their
@@ -1245,6 +1501,9 @@ impl Inner {
             let level = level(unit.key.ctx);
             self.code[level].extents.give(unit.at, unit.len);
             self.unfreed[level] -= unit.len.next_multiple_of(GRAIN);
+            self.units -= 1;
+            self.notes -= unit.notes as usize;
+            self.unfreed_notes -= unit.notes as usize;
             let mut exit = unit.exits;
             while exit != NONE {
                 let next = core::mem::replace(&mut self.exits[exit].next, self.free_exits);
@@ -1289,6 +1548,8 @@ struct Ready {
     code: Vec<u8>,
     /// The length with them.
     len: u32,
+    /// The bytes of the allocations that stay.
+    notes: usize,
     side: Side,
     maps: Box<[RegisterMap]>,
     source: Source,
@@ -1302,12 +1563,18 @@ impl Ready {
         let len = (unit.code.len() as u32).checked_add(stubs)?;
         let mut code = Vec::with_capacity(len as usize);
         code.extend(&unit.code);
+        let side = Side::new(&unit.side);
+        let maps: Box<[RegisterMap]> = unit.maps.as_slice().into();
+        let source = Source::new(unit, words);
+        // A vector that grows has up to twice what it needs.
+        let starts = 2 * unit.entries.len() * size_of::<Start>();
         Some(Ready {
             code,
             len,
-            side: Side::new(&unit.side),
-            maps: unit.maps.as_slice().into(),
-            source: Source::new(unit, words),
+            notes: UNIT_NOTES + side.bytes() + block(&*maps) + block(&*source.data) + starts,
+            side,
+            maps,
+            source,
         })
     }
 }

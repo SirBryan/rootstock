@@ -277,7 +277,7 @@ impl Bench {
 
     fn found(&self, unit: usize) -> Found {
         let (page, word) = position(unit);
-        match self.cache.find(&key(page), word) {
+        match self.cache.find(&key(page), word, self.cache.now()) {
             Some(found) => found,
             None => fail("a unit is not found"),
         }
@@ -443,7 +443,7 @@ fn find_and_link(b: &Bench, found: &[Found]) {
             } else {
                 absent
             };
-            assert!(b.cache.find(&key, word + 1).is_none());
+            assert!(b.cache.find(&key, word + 1, b.cache.now()).is_none());
         },
     );
     let tables: Vec<[Table; 2]> = (0..SPACES)
@@ -554,7 +554,9 @@ fn nothing_to_drop(b: &Bench) {
         scope.spawn(|| {
             let mut template = template();
             for page in (PAGES - SPACE_PAGES..PAGES).cycle() {
-                b.cache.drop_frame(key(page).frame);
+                let frame = key(page).frame;
+                b.cache.drop_frame(frame);
+                b.cache.compare(frame, b.cache.now(), &[]);
                 b.quiet();
                 for unit in 0..UNITS_IN_PAGE {
                     b.place(&mut template, page * UNITS_IN_PAGE + unit);
@@ -579,7 +581,7 @@ fn nothing_to_drop(b: &Bench) {
             .drop_mapping(Some(SpaceId(space as u32)), 0x1_0000_0000..=0x1_7fff_ffff);
     }
     // vCPU 8 is not quiet.
-    let name = "the same, 10,500 units just thrown away";
+    let name = "the same, 10,500 units just put to sleep";
     b.time(
         name,
         (THREADS, 20, 50),
@@ -607,6 +609,25 @@ fn drops(b: &Bench) {
         |_, n| {
             b.cache
                 .drop_frame(key(GLOBAL_PAGES + n * 1009 % (60 * SPACE_PAGES)).frame);
+        },
+    );
+    // As a kernel does it: each line of the page, then someone runs it, and nothing has changed.
+    b.time(
+        "drop_frame, 50 units asleep",
+        (THREADS, 10, 1000),
+        quiet,
+        |_, _| {
+            b.cache.drop_frame(key(0).frame);
+        },
+    );
+    b.time(
+        "drop_frame and compare, 50 units of the same words",
+        (THREADS, 10, 100),
+        quiet,
+        |_, _| {
+            b.cache.drop_frame(key(0).frame);
+            b.cache.compare(key(0).frame, b.cache.now(), &COPY);
+            b.found(0);
         },
     );
 

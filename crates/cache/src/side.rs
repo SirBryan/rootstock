@@ -18,6 +18,14 @@ pub(crate) struct Side {
     bytes: Box<[u8]>,
 }
 
+/// What an allocation takes, by an allocator that rounds up to a power of two.
+pub(crate) fn block<T: ?Sized>(of: &T) -> usize {
+    match size_of_val(of) {
+        0 => 0,
+        bytes => bytes.next_power_of_two().max(16),
+    }
+}
+
 /// Where a run of [`BLOCK`] rows starts, so that a search reads one run alone.
 struct Block {
     /// Its first row's host offset and word.
@@ -79,23 +87,28 @@ impl Side {
         }
     }
 
+    /// The bytes of its allocations.
+    pub(crate) fn bytes(&self) -> usize {
+        block(&*self.blocks) + block(&*self.kinds) + block(&*self.whole) + block(&*self.bytes)
+    }
+
     /// The row that holds the host offset `host`: what [`unit::locate`] finds in the rows.
     pub(crate) fn locate(&self, host: u32) -> Option<Row> {
-        self.run(self.block(host)?)
+        self.run(self.block_of(host)?)
             .take_while(|row| row.host <= host)
             .last()
     }
 
     /// The first row that starts behind `host`.
     pub(crate) fn behind(&self, host: u32) -> Option<Row> {
-        let block = self.block(host);
+        let block = self.block_of(host);
         block
             .and_then(|block| self.run(block).find(|row| row.host > host))
             .or_else(|| self.run(block.map_or(0, |block| block + 1)).next())
     }
 
     /// The last block that starts no later.
-    fn block(&self, host: u32) -> Option<usize> {
+    fn block_of(&self, host: u32) -> Option<usize> {
         self.blocks
             .partition_point(|block| block.host <= host)
             .checked_sub(1)

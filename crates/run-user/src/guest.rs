@@ -213,7 +213,8 @@ fn fresh(range: &Range<u64>, access: i32) -> Result<(), Error> {
     Ok(())
 }
 
-/// Guest memory whose code is translated: a change of what an address means drops what was made of it.
+/// Guest memory whose code is translated. An address is its page's frame as well, so whoever changes what
+/// one means says that its bytes may have changed.
 #[cfg(target_arch = "x86_64")]
 pub(crate) struct Translated<'a> {
     pub(crate) guest: Guest,
@@ -224,7 +225,9 @@ pub(crate) struct Translated<'a> {
 impl Translated<'_> {
     fn changed(&self, range: &Range<u64>) {
         // Nobody waits for the units to be free: the vCPU is out of them until it asks for one again.
-        let _ = self.cache.drop_mapping(None, range.start..=range.end - 1);
+        let _ = self
+            .cache
+            .drop_frames(range.start & !(cache::PAGE - 1)..=range.end - 1);
     }
 }
 

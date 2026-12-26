@@ -125,10 +125,21 @@ fn key(frame: u64, va_page: u64, space: u32) -> Key {
 }
 
 impl Bench {
+    /// What a walk begun now finds.
+    fn find(&self, key: &Key, word: u32) -> Option<Found> {
+        self.cache.find(key, word, self.cache.now())
+    }
+
+    /// The bytes of a frame change, and someone comes there who sees that.
+    fn change(&self, frame: u64) {
+        self.cache.drop_frame(frame);
+        self.cache.compare(frame, self.cache.now(), &[]);
+    }
+
     fn place(&self, key: Key, unit: &Unit) -> Result<Found, PlaceError> {
         self.cache
             .place(key, self.cache.now(), &WORDS, unit, &self.at)?;
-        Ok(self.cache.find(&key, unit.entries[0].word).unwrap())
+        Ok(self.find(&key, unit.entries[0].word).unwrap())
     }
 
     /// The exit whose stub the unit's jump goes to.
@@ -148,7 +159,7 @@ fn a_unit_is_found_by_the_words_it_can_be_entered_at() {
     let b = bench();
     let found = b.place(key(1, A, 5), &piece(4, 0)).unwrap();
     assert_eq!(found.pc, A + 16);
-    assert_eq!(b.cache.find(&key(1, A, 5), 5), None);
+    assert_eq!(b.find(&key(1, A, 5), 5), None);
     for other in [
         key(2, A, 5),
         key(1, B, 5),
@@ -158,7 +169,7 @@ fn a_unit_is_found_by_the_words_it_can_be_entered_at() {
             ..key(1, A, 5)
         },
     ] {
-        assert_eq!(b.cache.find(&other, 4), None);
+        assert_eq!(b.find(&other, 4), None);
     }
 }
 
@@ -200,9 +211,68 @@ fn a_link_is_cut_when_its_target_goes() {
     assert_eq!(b.cache.target(exit), Some(B));
     assert!(b.cache.link(exit, to));
     assert_eq!(jump(from.host + 3), to.host);
-    b.cache.drop_frame(2);
+    b.change(2);
     assert_eq!(b.asked(from), exit);
     assert!(!b.cache.link(exit, to));
+}
+
+#[test]
+fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
+    type Act = fn(&Cache) -> Moment;
+    let cases: [Act; 3] = [
+        |c| c.drop_mapping(Some(SpaceId(5)), B..=B),
+        |c| c.drop_mapping(None, B..=B),
+        |c| c.drop_space(SpaceId(5)),
+    ];
+    for (case, act) in cases.into_iter().enumerate() {
+        let b = bench();
+        b.cache.quiet(0);
+        let table = b.cache.table(SpaceId(5), EL0).unwrap();
+        // One of another page goes to the first word of this one, whose units go to each other.
+        let far = piece(0, B.wrapping_sub(A).cast_signed());
+        let from = b.place(key(1, A, 5), &far).unwrap();
+        let to = b.place(key(2, B, 5), &piece(0, 8)).unwrap();
+        let near = b.place(key(2, B, 5), &piece(2, 0)).unwrap();
+        for (exit, to) in [(from, to), (to, near), (near, to)] {
+            assert!(b.cache.link(b.asked(exit), to));
+        }
+        assert!(b.cache.enter(table, to));
+
+        let first = b.cache.now();
+        let moment = act(&b.cache);
+        assert!(!b.cache.passed(moment), "case {case}: vCPU 0 may be in it");
+        let between = b.cache.now();
+        let same = act(&b.cache) == moment;
+        assert!(same, "case {case}: nothing new to wait for");
+        let of_it = |inner: &Inner| inner.by_space.iter().filter(|page| page.2 == 2).count();
+        assert_eq!(
+            of_it(&b.cache.inner.lock()),
+            0,
+            "case {case}: a drop passes it by"
+        );
+        assert_eq!(b.cache.look_up(table, to.pc), None, "case {case}");
+        let exit = b.asked(from);
+        assert_eq!(jump(to.host + 3), near.host, "case {case}: of one page");
+
+        for since in [first, between] {
+            assert_eq!(b.cache.find(&key(2, B, 5), 0, since), None, "case {case}");
+        }
+        assert!(!b.cache.enter(table, to) && !b.cache.link(exit, to));
+        let again = b.find(&key(2, B, 5), 0).unwrap();
+        assert_eq!((again.host, again.pc), (to.host, to.pc), "case {case}");
+        assert!(!b.cache.enter(table, to), "case {case}: found before");
+        let table = b.cache.table(SpaceId(5), EL0).unwrap();
+        assert!(b.cache.enter(table, again) && b.cache.link(b.asked(from), again));
+        assert!(b.cache.find(&key(2, B, 5), 0, first).is_some());
+
+        let next = act(&b.cache);
+        assert!(next > moment, "case {case}: it was reached again");
+        b.asked(from);
+        b.cache.quiet(0);
+        assert!(b.cache.passed(next));
+        b.change(2);
+        assert_eq!(b.find(&key(2, B, 5), 0), None, "case {case}");
+    }
 }
 
 #[test]
@@ -211,7 +281,7 @@ fn a_unit_linked_to_itself_can_be_dropped() {
     let unit = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
     assert!(b.cache.link(b.asked(unit), unit));
     assert_eq!(jump(unit.host + 3), unit.host);
-    b.cache.drop_frame(1);
+    b.change(1);
     b.asked(unit);
 }
 
@@ -234,15 +304,15 @@ fn a_unit_that_goes_leaves_the_other_links_to_its_target() {
         if moves_first {
             assert!(b.cache.link(exits[moved], other));
         }
-        b.cache.drop_frame(gone as u64);
+        b.change(gone as u64);
         if !moves_first {
             assert!(b.cache.link(exits[moved], other));
         }
         assert_eq!(jump(callers[left].host + 3), to.host, "case {case}");
-        b.cache.drop_frame(9);
+        b.change(9);
         assert_eq!(b.asked(callers[left]), exits[left], "case {case}");
         assert_eq!(jump(callers[moved].host + 3), other.host, "case {case}");
-        b.cache.drop_frame(8);
+        b.change(8);
         assert_eq!(b.asked(callers[moved]), exits[moved], "case {case}");
     }
 }
@@ -257,14 +327,14 @@ fn a_unit_goes_from_all_of_its_entries() {
     let mut hosts = Vec::new();
     for _ in 0..2 {
         let first = b.place(key(1, A, 5), &unit).unwrap();
-        let second = b.cache.find(&key(1, A, 5), 5).unwrap();
+        let second = b.find(&key(1, A, 5), 5).unwrap();
         assert_eq!((second.unit, second.host), (first.unit, first.host + 3));
         assert!(b.cache.enter(table, first) && b.cache.enter(table, second));
-        b.cache.drop_frame(1);
+        b.change(1);
         for found in [first, second] {
             assert!(!hits(table, found.pc));
             let word = (found.pc % PAGE / 4) as u32;
-            assert_eq!(b.cache.find(&key(1, A, 5), word), None);
+            assert_eq!(b.find(&key(1, A, 5), word), None);
         }
         b.cache.quiet(0);
         hosts.push(first.host);
@@ -387,31 +457,36 @@ fn each_drop_takes_what_it_names() {
         key(4, 0u64.wrapping_sub(PAGE), 5),
     ];
     type Act = fn(&Cache) -> Moment;
-    let cases: &[(&str, Act, [bool; 5])] = &[
+    let cases: &[(&str, Act, [bool; 5], bool)] = &[
         (
             "frame",
             |c| c.drop_frame(1),
             [false, false, true, true, true],
+            false,
         ),
         (
             "a page of a space",
             |c| c.drop_mapping(Some(SpaceId(5)), A + 8..=A + 11),
             [false, true, true, false, true],
+            true,
         ),
         (
             "a page of all",
             |c| c.drop_mapping(None, A..=A),
             [false, true, false, false, true],
+            true,
         ),
         (
             "the last page",
             |c| c.drop_mapping(None, B + PAGE..=u64::MAX),
             [true, true, true, true, false],
+            true,
         ),
         (
             "a space",
             |c| c.drop_space(SpaceId(6)),
             [true, false, false, true, true],
+            true,
         ),
         (
             "changed",
@@ -422,19 +497,21 @@ fn each_drop_takes_what_it_names() {
                 })
             },
             [true, true, false, true, true],
+            false,
         ),
     ];
-    for (name, act, stay) in cases {
+    for (name, act, stay, sleep) in cases {
         let b = bench();
         for key in keys {
             b.place(key, &piece(0, 0)).unwrap();
         }
+        let before = b.cache.now();
         act(&b.cache);
-        assert_eq!(
-            keys.map(|key| b.cache.find(&key, 0).is_some()),
-            *stay,
-            "{name}"
-        );
+        let found = |since| keys.map(|key| b.cache.find(&key, 0, since).is_some());
+        assert_eq!(found(before), *stay, "{name}");
+        // Who walks the ARM tables only now gets the same frame, or another key.
+        let again = if *sleep { [true; 5] } else { *stay };
+        assert_eq!(found(b.cache.now()), again, "{name}, by a new walk");
     }
 }
 
@@ -529,15 +606,17 @@ fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
         frames += 1;
     }
     assert_eq!(frames, CODE as u64 / 64);
-    let first = b.cache.find(&key(0, A, 5), 0).unwrap();
+    let first = b.find(&key(0, A, 5), 0).unwrap();
     let moment = b.cache.drop_frame(0);
+    b.change(0);
     assert!(!b.cache.passed(moment));
     assert_eq!(
         b.place(key(frames, A, 5), &piece(0, 0)),
         Err(PlaceError::Full)
     );
     let (id, row) = b.cache.find_host(first.host + 4).unwrap();
-    assert_eq!((id, row.word), (first.unit, 1), "a vCPU may still be in it");
+    assert_eq!(b.cache.key(id), Some(key(0, A, 5)));
+    assert_eq!(row.word, 1, "a vCPU may still be in it");
 
     b.cache.quiet(0);
     assert!(b.cache.passed(moment));
@@ -573,10 +652,10 @@ fn the_pages_that_came_first_make_room() {
 
     let moment = b.cache.make_room(EL0);
     let share = units / u64::from(ROOM);
-    let gone = |frame| b.cache.find(&page(frame), 0).is_none();
+    let gone = |frame| b.find(&page(frame), 0).is_none();
     let expected = |frame| frame < share - 1;
     assert!((0..units - 1).all(|frame| gone(frame) == expected(frame)));
-    assert!(b.cache.find(&kernel, 0).is_some());
+    assert!(b.find(&kernel, 0).is_some());
 
     assert!(!b.cache.passed(moment));
     assert_eq!(b.cache.make_room(EL0), moment, "what waits is room enough");
@@ -592,16 +671,49 @@ fn the_pages_that_came_first_make_room() {
     }
 
     b.cache.make_room(EL1);
-    assert!(b.cache.find(&kernel, 0).is_none());
+    assert!(b.find(&kernel, 0).is_none());
     assert!(!gone(share), "EL0's stay when EL1 needs room");
 
     let digest = |frame: u64| b.cache.digest(&page(frame));
     assert!((0..units - 1).all(|frame| digest(frame) == Some([frame as u8; 32])));
-    b.cache.drop_frame(1);
+    b.change(1);
     assert_eq!((digest(0), digest(1)), (Some([0; 32]), None));
     assert_eq!(digest(2), Some([2; 32]));
     b.cache.drop_changed(|_, _, _| true);
     assert_eq!((digest(0), digest(2)), (None, None));
+}
+
+#[test]
+fn pages_that_sleep_make_room_before_all_others() {
+    let b = bench();
+    let pages: Vec<Key> = (0..6).map(|n| key(n, A + n * PAGE, 5)).collect();
+    for &page in &pages {
+        b.place(page, &piece(0, 0)).unwrap();
+    }
+    // The third falls asleep, the second does and wakes, the fifth falls asleep.
+    for (n, wakes) in [(2, false), (1, true), (4, false)] {
+        let va = pages[n].va_page;
+        b.cache.drop_mapping(None, va..=va);
+        assert!(!wakes || b.find(&pages[n], 0).is_some());
+    }
+    let left = || {
+        let inner = b.cache.inner.lock();
+        let there = |page: &&Key| inner.pages.contains_key(page);
+        pages.iter().filter(there).map(|page| page.frame).collect()
+    };
+    for (gone, rest) in [
+        (2, vec![0, 1, 3, 4, 5]),
+        (4, vec![0, 1, 3, 5]),
+        (0, vec![1, 3, 5]),
+        (3, vec![1, 5]),
+        (5, vec![1]),
+    ] {
+        let oldest = b.cache.inner.lock().oldest(0..2);
+        assert_eq!(oldest, Some(pages[gone]));
+        b.cache.inner.lock().cut(&pages[gone], None);
+        let now: Vec<u64> = left();
+        assert_eq!(now, rest);
+    }
 }
 
 #[test]
@@ -643,8 +755,111 @@ fn a_page_has_a_digest_as_long_as_it_has_units() {
     let other = Key { frame: 2, ..key };
     assert_eq!(b.cache.digest(&other), None);
     b.cache.drop_frame(1);
-    b.place(key, &piece(0, 0)).unwrap();
-    assert_eq!(b.cache.digest(&key), None);
+    assert_eq!(b.cache.digest(&key), None, "it may have changed");
+    b.cache.compare(1, b.cache.now(), &WORDS);
+    assert!(b.find(&key, 0).is_some());
+    assert_eq!(b.cache.digest(&key), None, "where it has no units");
+}
+
+#[test]
+fn units_of_the_same_bytes_stay_when_their_frame_is_said_to_change() {
+    let b = bench();
+    b.cache.quiet(0);
+    let [here, there] = [key(1, A, 5), key(1, B, 6)];
+    // Of words 0 and 1, and of 8 and 9.
+    let units = [(here, 0), (here, 8), (there, 0), (there, 8)];
+    let hosts = units.map(|(key, word)| b.place(key, &piece(word, 0)).unwrap().host);
+    let found = |since| units.map(|(key, word)| b.cache.find(&key, word, since).map(|f| f.host));
+    let moment = b.cache.drop_frame(1);
+    assert!(!b.cache.passed(moment), "vCPU 0 may be in one");
+    let old = b.cache.now();
+    assert_eq!(b.cache.drop_frame(1), moment, "nothing new to wait for");
+    assert_eq!(found(b.cache.now()), [None; 4], "nobody has compared them");
+    b.cache.compare(1, old, &WORDS);
+    assert_eq!(
+        found(b.cache.now()),
+        [None; 4],
+        "the copy was from between the two"
+    );
+    b.cache.compare(2, b.cache.now(), &WORDS);
+    assert_eq!(found(b.cache.now()), [None; 4], "it was of another frame");
+    let new = b
+        .cache
+        .place(here, b.cache.now(), &WORDS, &piece(4, 0), &b.at);
+    assert_eq!(
+        new,
+        Err(PlaceError::Overtaken),
+        "beside units that may be wrong"
+    );
+    let mut words = WORDS;
+    words[9] = 0;
+    b.cache.compare(1, b.cache.now(), &words);
+    let [first, _, third, _] = hosts.map(Some);
+    assert_eq!(found(b.cache.now()), [first, None, third, None]);
+    // A frame without units is not remembered as changed.
+    b.cache.drop_frame(1);
+    b.cache.make_room(EL0);
+    assert!(b.cache.inner.lock().changed.is_empty());
+}
+
+#[test]
+fn a_vcpu_in_code_that_changed_goes_on_there_until_it_is_quiet() {
+    let b = bench();
+    let (here, elsewhere) = (key(1, A, 5), key(2, B, 5));
+    let table = b.cache.table(here.space, EL0).unwrap();
+    // A loop in the page, and a way to it from another page.
+    let first = b.place(here, &piece(0, 32)).unwrap();
+    let second = b.place(here, &piece(8, 0)).unwrap();
+    let before = b.place(elsewhere, &piece(0, A as i64 - B as i64)).unwrap();
+    let [out, back, way] = [first, second, before].map(|found| b.asked(found));
+    assert!(b.cache.link(out, second) && b.cache.link(back, first) && b.cache.link(way, first));
+    b.cache.enter(table, first);
+    let stays = || jump(first.host + 3) == second.host && jump(second.host + 3) == first.host;
+
+    // vCPU 0 is in the loop, and another one changes it.
+    b.cache.quiet(0);
+    let moment = b.cache.drop_frame(1);
+    assert!(stays() && !b.cache.passed(moment), "the `dsb` waits for it");
+    let ways = |to| jump(before.host + 3) == to || hits(table, A);
+    assert!(!ways(first.host), "nobody comes there any more");
+    // A third one comes there before vCPU 0 is quiet.
+    let mut words = WORDS;
+    words[8] = 0;
+    b.cache.compare(1, b.cache.now(), &words);
+    assert!(!b.cache.passed(moment));
+    assert!(
+        !b.cache.reclaim(&mut b.cache.inner.lock()),
+        "vCPU 0 may be in it"
+    );
+    assert_eq!(read::<3>(second.host), [0x90; 3]);
+
+    b.cache.quiet(0);
+    assert!(b.cache.passed(moment));
+    let again = b.find(&here, 0).unwrap();
+    assert_eq!((again.host, b.find(&here, 8)), (first.host, None));
+    assert_eq!(b.asked(again), out, "what it led to is gone");
+    // What was found before is no way back.
+    b.cache.enter(table, first);
+    b.cache.enter(table, second);
+    assert!(!b.cache.link(b.asked(before), first) && !b.cache.link(out, second));
+    assert!(!ways(first.host) && !hits(table, A + 32));
+}
+
+#[test]
+fn code_that_changed_and_changed_back_is_only_what_was_made_of_the_last_words() {
+    let b = bench();
+    let key = key(1, A, 5);
+    let first = b.place(key, &piece(0, 0)).unwrap();
+    // The guest writes others and runs them, which is allowed to run the old ones.
+    let mut others = WORDS;
+    (others[0], others[1], others[8]) = (1, 2, 3);
+    let place = |unit| b.cache.place(key, b.cache.now(), &others, unit, &b.at);
+    place(&piece(8, 0)).unwrap();
+    // It writes the first ones again, and only now says so.
+    b.cache.drop_frame(1);
+    b.cache.compare(1, b.cache.now(), &WORDS);
+    assert_eq!(b.find(&key, 0).map(|found| found.host), Some(first.host));
+    assert_eq!(b.find(&key, 8), None, "it was made of the others");
 }
 
 #[test]
@@ -664,24 +879,21 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
     // Its second word: the first time may be the last.
     let met = origin(first);
     assert!(!b.cache.met_tag(&met));
-    assert_eq!(
-        (b.cache.find(&here, 4), tagged(0x4000)),
-        (Some(first), vec![])
-    );
+    assert_eq!((b.find(&here, 4), tagged(0x4000)), (Some(first), vec![]));
     assert!(b.cache.met_tag(&met));
-    assert_eq!((b.cache.find(&here, 4), tagged(0x4000)), (None, vec![5]));
-    assert_eq!(b.cache.find(&here, 8), Some(other), "met none");
+    assert_eq!((b.find(&here, 4), tagged(0x4000)), (None, vec![5]));
+    assert_eq!(b.find(&here, 8), Some(other), "met none");
     // Another vCPU may still be in the unit, whose slot may be another's by then.
     let again = b.place(here, &piece(4, 0)).unwrap();
     assert!(b.cache.met_tag(&met));
-    assert_eq!(b.cache.find(&here, 4), Some(again));
+    assert_eq!(b.find(&here, 4), Some(again));
 
     // One of a translation from before drops at once, and takes the page along.
     let there = key(0x4000, 0xc000, 2);
     let late = b.place(there, &piece(4, 0)).unwrap();
     b.cache.set_digest(&there, digest);
     assert!(b.cache.met_tag(&origin(late)));
-    assert_eq!(b.cache.find(&there, 4), None);
+    assert_eq!(b.find(&there, 4), None);
     assert_eq!(b.cache.digest(&there), Some(digest), "for the file");
 
     for _ in 0..2 {
@@ -692,7 +904,21 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
     let _ = b.cache.drop_frame(0x8000);
     assert_eq!(tagged(0x4000), [5, 9]);
     let _ = b.cache.drop_frame(0x4000);
+    b.cache.compare(0x4000, b.cache.now(), &WORDS);
+    assert_eq!(
+        tagged(0x4000),
+        [5, 9],
+        "the unit that is left is of the same words"
+    );
+    b.change(0x4000);
     assert_eq!(tagged(0x4000), [], "they are other words now");
+
+    // Where no unit is left to compare, they may be.
+    let last = origin(b.place(here, &piece(4, 0)).unwrap());
+    assert!(b.cache.met_tag(&last), "it was met before");
+    assert_eq!((b.find(&here, 4), tagged(0x4000)), (None, vec![5]));
+    let _ = b.cache.drop_frame(0x4000);
+    assert_eq!(tagged(0x4000), []);
 }
 
 #[test]
@@ -708,7 +934,9 @@ fn slots_and_exits_are_used_again() {
         for frame in 0..3 {
             b.place(key(frame, A, 5), &unit).unwrap();
         }
-        b.cache.drop_mapping(None, 0..=u64::MAX);
+        for frame in 0..3 {
+            b.change(frame);
+        }
     }
     // Nobody is waited for, so each page is freed before the next is cut, but for the last.
     let inner = b.cache.inner.lock();
@@ -722,7 +950,7 @@ fn a_drop_waits_for_a_unit_that_was_dropped_for_another_reason() {
     b.cache.quiet(0);
     b.place(key(1, A, 5), &piece(0, 0)).unwrap();
     // Dropped to make room, with vCPU 0 still in it; then its bytes change.
-    let room = b.cache.drop_mapping(None, 0..=u64::MAX);
+    let room = b.cache.make_room(EL0);
     assert_eq!(b.cache.drop_frame(1), room);
     assert_eq!(b.cache.drop_changed(|_, _, _| true), room);
     assert!(!b.cache.passed(room));
@@ -761,7 +989,7 @@ fn a_search_for_changed_units_waits_for_what_others_dropped_meanwhile() {
             key.frame != last
         })
     });
-    assert!(b.cache.find(&key(last, A, 5), 0).is_none());
+    assert!(b.find(&key(last, A, 5), 0).is_none());
     assert!(!b.cache.passed(moment), "vCPU 0 may still be in it");
     b.cache.quiet(0);
     assert!(b.cache.passed(moment));
@@ -872,7 +1100,7 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
     b.cache
         .place(key, b.cache.now(), &words, &unit, &b.at)
         .unwrap();
-    let host = b.cache.find(&key, 6).unwrap().host;
+    let host = b.find(&key, 6).unwrap().host;
     let first = b.cache.origin(host + 2).unwrap();
     assert_eq!(
         (first.start, first.pc, first.instruction),

@@ -4,11 +4,19 @@
 use alloc::vec::Vec;
 use core::ops::{Index, IndexMut};
 
-const CHUNK: usize = 1024;
+/// Bytes at a time: a power of two, as an allocator may give one in any case.
+pub(crate) const CHUNK: usize = 1 << 16;
 
 pub(crate) struct Chunks<T>(Vec<Vec<T>>);
 
 impl<T> Chunks<T> {
+    const EACH: usize = CHUNK / size_of::<T>();
+
+    /// How many bytes it takes, which only grow.
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.len() * CHUNK
+    }
+
     pub(crate) const fn new() -> Chunks<T> {
         Chunks(Vec::new())
     }
@@ -16,36 +24,36 @@ impl<T> Chunks<T> {
     pub(crate) fn len(&self) -> usize {
         self.0
             .last()
-            .map_or(0, |last| (self.0.len() - 1) * CHUNK + last.len())
+            .map_or(0, |last| (self.0.len() - 1) * Self::EACH + last.len())
     }
 
     /// Adds `value`, and returns its index.
     pub(crate) fn push(&mut self, value: T) -> u32 {
         let index = self.len();
-        if index.is_multiple_of(CHUNK) {
-            self.0.push(Vec::with_capacity(CHUNK));
+        if index.is_multiple_of(Self::EACH) {
+            self.0.push(Vec::with_capacity(Self::EACH));
         }
-        self.0[index / CHUNK].push(value);
+        self.0[index / Self::EACH].push(value);
         index as u32
     }
 
     pub(crate) fn get(&self, index: u32) -> Option<&T> {
         self.0
-            .get(index as usize / CHUNK)?
-            .get(index as usize % CHUNK)
+            .get(index as usize / Self::EACH)?
+            .get(index as usize % Self::EACH)
     }
 }
 
 impl<T> Index<u32> for Chunks<T> {
     type Output = T;
     fn index(&self, index: u32) -> &T {
-        &self.0[index as usize / CHUNK][index as usize % CHUNK]
+        &self.0[index as usize / Self::EACH][index as usize % Self::EACH]
     }
 }
 
 impl<T> IndexMut<u32> for Chunks<T> {
     fn index_mut(&mut self, index: u32) -> &mut T {
-        &mut self.0[index as usize / CHUNK][index as usize % CHUNK]
+        &mut self.0[index as usize / Self::EACH][index as usize % Self::EACH]
     }
 }
 
@@ -56,16 +64,16 @@ mod tests {
     #[test]
     fn what_was_pushed_is_where_it_was_said_to_be() {
         let mut chunks = Chunks::new();
-        assert_eq!((chunks.len(), chunks.get(0)), (0, None));
-        for value in 0..CHUNK as u32 * 2 + 1 {
+        assert_eq!((chunks.len(), chunks.get(0), chunks.bytes()), (0, None, 0));
+        for value in 0..16384 * 2 + 1 {
             assert_eq!(chunks.push(value), value);
             assert_eq!(chunks.len(), value as usize + 1);
         }
-        chunks[1024] = 7;
+        chunks[16384] = 7;
         assert_eq!(
-            [0, 1023, 1024, 2048].map(|at| chunks[at]),
-            [0, 1023, 7, 2048]
+            [0, 16383, 16384, 32768].map(|at| chunks[at]),
+            [0, 16383, 7, 32768]
         );
-        assert_eq!(chunks.get(2049), None);
+        assert_eq!((chunks.get(32769), chunks.bytes()), (None, 3 * CHUNK));
     }
 }

@@ -4,6 +4,7 @@
 extern crate std;
 
 use core::ptr::NonNull;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::vec;
 
@@ -11,6 +12,7 @@ use unit::{EntryPoint, Exit, JMP, Reloc};
 
 use super::*;
 use crate::area::load_16;
+use crate::chunks::CHUNK;
 use crate::tests::{At, area};
 
 const VCPUS: usize = 4;
@@ -23,6 +25,8 @@ const FRAMES: u64 = 12;
 const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
 const CODE: usize = 64 * 40;
+/// Now this runs out first, now the code area.
+const NOTES: usize = 3 * CHUNK + 20 * 700;
 
 /// A page's mapping: how often it changed, and the frame.
 fn mapping(generation: u64, frame: u64) -> u64 {
@@ -35,6 +39,8 @@ struct Guest {
     bytes_settled: [AtomicU32; FRAMES as usize],
     maps: [[AtomicU64; PAGES as usize]; SPACES as usize],
     maps_settled: [[AtomicU64; PAGES as usize]; SPACES as usize],
+    /// The frame of each generation of a mapping.
+    frames: [[Mutex<Vec<u64>>; PAGES as usize]; SPACES as usize],
     stop: AtomicBool,
     /// vCPUs that have run enough, or failed.
     enough: AtomicUsize,
@@ -52,12 +58,12 @@ impl Random {
     }
 }
 
-/// 8 bytes ARM address, 8 bytes mapping, 4 bytes of the frame's version, `nop`s, `jmp`.
+/// 8 bytes ARM address, 8 bytes frame and space, 4 bytes of the frame's version, `nop`s, `jmp`.
 const STAMP: u32 = 27;
 
-fn translate(word: u32, target: i64, map: u64, version: u32) -> Unit {
+fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
     let mut code = vec![0; 8];
-    code.extend(map.to_le_bytes());
+    code.extend(from.to_le_bytes());
     code.extend(version.to_le_bytes());
     code.extend([0x90; 7]);
     code.extend([JMP, 0, 0, 0, 0]);
@@ -86,6 +92,7 @@ struct Vcpu<'a> {
     random: Random,
     linked: u64,
     looked_up: u64,
+    kept: u64,
 }
 
 impl Vcpu<'_> {
@@ -107,7 +114,13 @@ impl Vcpu<'_> {
                 ctx: Ctx(0),
                 space: SpaceId(self.space),
             };
-            if let Some(found) = self.cache.find(&key, word) {
+            if let Some(found) = self.cache.find(&key, word, since) {
+                return found;
+            }
+            self.cache
+                .compare(key.frame, since, &[version; WORDS as usize]);
+            if let Some(found) = self.cache.find(&key, word, since) {
+                self.kept += 1;
                 return found;
             }
             if self.random.below(4) == 0 {
@@ -115,10 +128,11 @@ impl Vcpu<'_> {
             }
             let next = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
             let target = next.wrapping_sub(key.va_page).cast_signed();
-            let unit = translate(word, target, map, version);
+            let from = u64::from(self.space) << 8 | frame;
+            let unit = translate(word, target, from, version);
             match self
                 .cache
-                .place(key, since, &[0; WORDS as usize], &unit, &self.at)
+                .place(key, since, &[version; WORDS as usize], &unit, &self.at)
             {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
@@ -148,13 +162,14 @@ impl Vcpu<'_> {
             .each_ref()
             .map(|v| v.load(Ordering::SeqCst));
         // SAFETY: a unit's stamp. If the cache is right nobody writes it while this vCPU is here.
-        let (at, map, version) = unsafe { (host as *const (u64, u64, u32)).read_volatile() };
+        let (at, from, version) = unsafe { (host as *const (u64, u64, u32)).read_volatile() };
         assert_eq!(at, pc, "another unit's code");
-        assert!(map >> 8 >= map_floor, "an old mapping's code");
-        assert!(
-            version >= versions[(map & 0xff) as usize],
-            "old bytes' code"
-        );
+        let frame = from & 0xff;
+        assert_eq!(from >> 8, self.space.into(), "another space's code");
+        let frames = self.guest.frames[self.space as usize][page].lock().unwrap();
+        let now = &frames[map_floor as usize..];
+        assert!(now.contains(&frame), "an old mapping's code");
+        assert!(version >= versions[frame as usize], "old bytes' code");
         // SAFETY: the jump's displacement, which the cache writes with atomic stores.
         let distance = unsafe { &*((host + u64::from(STAMP) + 1) as *const AtomicU32) };
         let distance = distance.load(Ordering::Acquire).cast_signed();
@@ -164,7 +179,7 @@ impl Vcpu<'_> {
     fn go(&mut self) {
         let mut enough = false;
         for turn in 0.. {
-            if !enough && self.linked >= 100 && self.looked_up >= 100 {
+            if !enough && self.linked >= 100 && self.looked_up >= 100 && self.kept >= 10 {
                 enough = true;
                 self.guest.enough.fetch_add(1, Ordering::Relaxed);
             }
@@ -209,6 +224,7 @@ impl Vcpu<'_> {
                     assert_eq!(stub[0], 0xb8);
                     let exit = ExitId(u32::from_le_bytes(stub[1..].try_into().unwrap()));
                     pc = self.cache.target(exit).unwrap();
+                    let since = self.cache.now();
                     let page = pc & !(PAGE - 1);
                     let map = &self.guest.maps[self.space as usize][(page / PAGE) as usize];
                     let frame = map.load(Ordering::SeqCst) & 0xff;
@@ -220,7 +236,7 @@ impl Vcpu<'_> {
                         space,
                     };
                     // Making it might be quiet, after which the exit has no meaning.
-                    match self.cache.find(&key, (pc % PAGE / 4) as u32) {
+                    match self.cache.find(&key, (pc % PAGE / 4) as u32, since) {
                         Some(to) => {
                             self.linked += u64::from(self.cache.link(exit, to));
                             host = to.host;
@@ -258,7 +274,9 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
         }
         if random.below(2) == 0 {
             let frame = random.below(FRAMES) as usize;
-            let version = guest.bytes[frame].fetch_add(1, Ordering::SeqCst) + 1;
+            // Every other time the same bytes are written again.
+            let new = random.below(2) as u32;
+            let version = guest.bytes[frame].fetch_add(new, Ordering::SeqCst) + new;
             if random.below(4) == 0 {
                 finish(cache.drop_changed(|key, _, _| key.frame != frame as u64));
             } else {
@@ -269,7 +287,10 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             let (space, page) = (random.below(SPACES.into()) as u32, random.below(PAGES));
             let map = &guest.maps[space as usize][page as usize];
             let generation = (map.load(Ordering::SeqCst) >> 8) + 1;
-            map.store(mapping(generation, random.below(FRAMES)), Ordering::SeqCst);
+            let frame = random.below(FRAMES);
+            let frames = &guest.frames[space as usize][page as usize];
+            frames.lock().unwrap().push(frame);
+            map.store(mapping(generation, frame), Ordering::SeqCst);
             finish(match random.below(8) {
                 0 => cache.drop_space(SpaceId(space)),
                 1 => cache.drop_mapping(None, page * PAGE..=page * PAGE + 3),
@@ -291,13 +312,16 @@ fn no_vcpu_runs_what_was_dropped() {
     };
     let (user, kernel) = (level(), level());
     let link = user.code.run(0);
-    let cache = Cache::new(user, kernel, VCPUS, ENTRIES);
+    let cache = Cache::new(user, kernel, VCPUS, ENTRIES).taking(NOTES);
     let map = || core::array::from_fn(|page| AtomicU64::new(mapping(0, page as u64)));
     let guest = Guest {
         bytes: Default::default(),
         bytes_settled: Default::default(),
         maps: core::array::from_fn(|_| map()),
         maps_settled: Default::default(),
+        frames: core::array::from_fn(|_| {
+            core::array::from_fn(|page| Mutex::new(vec![page as u64]))
+        }),
         stop: AtomicBool::new(false),
         enough: AtomicUsize::new(0),
     };
@@ -317,6 +341,7 @@ fn no_vcpu_runs_what_was_dropped() {
                     random,
                     linked,
                     looked_up,
+                    kept: 0,
                 };
                 // A failed vCPU must not leave the others waiting for its `quiet`.
                 let went = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| vcpu.go()));

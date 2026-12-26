@@ -119,7 +119,7 @@ impl Bench {
         self.cache
             .place(key, since, &[0], &unit, &self.code)
             .unwrap();
-        self.cache.find(&key, 0).unwrap()
+        self.cache.find(&key, 0, since).unwrap()
     }
 
     /// A frame with a value of its own in every register, for the unit made of `bytes`.
@@ -652,6 +652,8 @@ fn code_that_is_written_over_or_linked_runs_as_it_is_now() {
         frame.rip = start;
         assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Link), "cut again");
         b.cache.drop_frame(page);
+        // Whoever comes there next sees that it did change.
+        b.cache.compare(page, b.cache.now(), &[]);
         b.cache.quiet(0);
         starts.insert(start);
     }

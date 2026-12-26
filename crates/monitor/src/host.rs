@@ -25,7 +25,7 @@ use crate::lock::Once;
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
-use crate::{apic, code, counts, guest, log, percpu, start, store, way, x86};
+use crate::{apic, code, counts, guest, heap, log, percpu, start, store, way, x86};
 
 /// What all vCPUs share.
 struct Machine {
@@ -63,8 +63,10 @@ pub(crate) fn make() {
     system::make();
     let plan = Plan::new(percpu::features());
     assert!(plan.map.x[31] == way::SP_HOME, "SP is not in r11");
+    // Half of what the page tables have left. The units at hand get no more than the other half.
+    let notes = (heap::left() * PAGE / 2) as usize;
     MACHINE.set(Machine {
-        cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES),
+        cache: Cache::new(user, kernel, cpus, LOOKUP_ENTRIES).taking(notes),
         kept: store::open(&plan),
         plan,
         blocks: Blocks::new(),
