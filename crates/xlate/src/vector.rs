@@ -5,6 +5,7 @@
 //! scratch registers, and writes the destination last, since that may be one of the sources.
 
 mod arithmetic;
+mod hash;
 mod lanes;
 mod memory;
 mod multiply;
@@ -54,6 +55,7 @@ pub(crate) const SRAD: ByImmediate = ByImmediate(VPSRAD_4, 4);
 const SRAQ: ByImmediate = ByImmediate(VPSRAQ_4, 4);
 /// Of all 16 bytes, by bytes.
 const SRLDQ: ByImmediate = ByImmediate(VPSRLDQ_3, 3);
+const SLLDQ: ByImmediate = ByImmediate(VPSLLDQ_7, 7);
 
 impl ByImmediate {
     const fn wide_if(self, wide: bool) -> ByImmediate {

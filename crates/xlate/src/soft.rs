@@ -3,6 +3,7 @@
 
 mod float;
 mod fp;
+mod vector;
 
 use state::Cpu;
 
@@ -10,5 +11,6 @@ use state::Cpu;
 /// what the runtime does after a floating-point exception of the host's CPU. False if there is no
 /// code for it here; then nothing has changed.
 pub(crate) fn operate(cpu: &mut Cpu, word: u32) -> bool {
-    fp::operate(cpu, &a64::decode(word))
+    let inst = a64::decode(word);
+    fp::operate(cpu, &inst) || vector::operate(cpu, &inst)
 }

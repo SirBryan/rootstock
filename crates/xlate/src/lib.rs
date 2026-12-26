@@ -80,6 +80,7 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::vector_lanes,
         Emitter::vector_shifts,
         Emitter::vector_products,
+        Emitter::vector_hashes,
     ];
     for module in modules {
         if module(emitter, inst).is_ok() {

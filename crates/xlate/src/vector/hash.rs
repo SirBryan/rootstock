@@ -1,0 +1,381 @@
+//! AES, SHA-1, SHA-2, SHA-3 and the products of polynomials.
+//!
+//! x86's instructions for AES and SHA do the same steps as ARM's, but cut elsewhere, and SHA's have the
+//! words in another order. The round functions of SHA-1 and SHA-256 are the runtime's where the host has
+//! no such instructions, and those of SHA-512 always.
+
+use a64::{Crypto2Op, Crypto3Op, Crypto4Op, Inst, Lanes, Size, V, V3LongOp, V3Op};
+
+use crate::asm::{RAX, Rm, Vm, Vop, Width, Xmm};
+use crate::emit::{Done, Emitter, Uncovered};
+use crate::vop::*;
+
+use super::{ByImmediate, PSLL, PSRL, SLLD, SLLDQ, SLLQ, SRLD, SRLDQ, SRLQ, of, shuffle, splat};
+
+const RORD: ByImmediate = ByImmediate(VPRORD_0, 0);
+const RORQ: ByImmediate = ByImmediate(VPRORQ_0, 0);
+const ROLD: ByImmediate = ByImmediate(VPROLD_1, 1);
+const ROLQ: ByImmediate = ByImmediate(VPROLQ_1, 1);
+
+/// SHA's instructions: the map, and the opcode in it.
+type Sha = (u8, u8);
+const SHA1RNDS4: Sha = (0x3a, 0xcc);
+/// It reads `xmm0` too.
+const SHA256RNDS2: Sha = (0x38, 0xcb);
+const SHA256MSG1: Sha = (0x38, 0xcc);
+const SHA256MSG2: Sha = (0x38, 0xcd);
+
+/// The words in the other order, for `VPSHUFD`.
+const BACKWARDS: u8 = 0b00_01_10_11;
+/// `a ^ b ^ c`, for `VPTERNLOGQ`.
+const XOR3: u8 = 0b1001_0110;
+
+impl Emitter<'_> {
+    /// The instructions of this module.
+    pub(crate) fn vector_hashes(&mut self, inst: &Inst) -> Done {
+        let [t0, ..] = self.vector_scratch();
+        match *inst {
+            Inst::Crypto2 { op, vd, vn } => return self.hash_of_two(op, vd, vn),
+            Inst::Crypto3 { op, vd, vn, vm } => return self.hash_of_three(op, [vd, vn, vm]),
+            Inst::Crypto4 {
+                op: op @ (Crypto4Op::Eor3 | Crypto4Op::Bcax),
+                vd,
+                vn,
+                vm,
+                va,
+            } => {
+                let to = self.vector_dest(vd, t0);
+                let last = if op == Crypto4Op::Eor3 {
+                    let (a, b) = self.vector_either(vn, vm, t0);
+                    self.asm.vector(VPXOR, t0, a, b);
+                    va
+                } else {
+                    let (a, b) = (self.vector_read(va, t0), self.vector_operand(vm));
+                    self.asm.vector(VPANDN, t0, a, b);
+                    vn
+                };
+                let last = self.vector_operand(last);
+                self.asm.vector(VPXOR, to, t0, last);
+                self.vector_write(vd, to);
+            }
+            Inst::Xar { vd, vn, vm, rotate } => {
+                let (a, b) = self.vector_either(vn, vm, t0);
+                self.asm.vector(VPXOR, t0, a, b);
+                let to = self.vector_dest(vd, t0);
+                self.rotate_quads(to, t0, rotate);
+                self.vector_write(vd, to);
+            }
+            Inst::V3Long {
+                op: V3LongOp::Pmull,
+                esz: Size::D,
+                lanes,
+                vd,
+                vn,
+                vm,
+            } => {
+                let to = self.vector_dest(vd, t0);
+                let halves = if lanes == Lanes::Full { 0x11 } else { 0 };
+                let (a, b) = self.vector_either(vn, vm, t0);
+                self.asm.vector_imm(VPCLMULQDQ, to, a, b, halves);
+                self.vector_write(vd, to);
+            }
+            Inst::V3Long {
+                op: V3LongOp::Pmull,
+                ..
+            }
+            | Inst::V3 { op: V3Op::Pmul, .. } => self.operate(),
+            _ => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    /// `to = from ror by`. Changes the second scratch register; `from` may be the first.
+    fn rotate_quads(&mut self, to: Xmm, from: Xmm, by: u8) {
+        let [_, t1, _] = self.vector_scratch();
+        if by == 0 {
+            self.asm.vector_copy(to, from);
+        } else if self.avx512() {
+            self.vector_shift(RORQ, to, from, by);
+        } else if by.is_multiple_of(8) {
+            let bytes = shuffle(|i| i & 8 | (i + by / 8) & 7);
+            let bytes = self.asm.constant(bytes);
+            self.asm.vector(VPSHUFB, to, from, bytes);
+        } else {
+            self.vector_shift(SRLQ, t1, from, by);
+            self.vector_shift(SLLQ, to, from, 64 - by);
+            self.asm.vector(VPOR, to, to, t1);
+        }
+    }
+
+    /// A register that instructions without EVEX can name: the value's, or `scratch`.
+    fn vector_low(&mut self, from: V, scratch: Xmm) -> Xmm {
+        let home = self.vector_read(from, scratch);
+        if home.0 < 16 {
+            return home;
+        }
+        self.asm.vector_copy(scratch, home);
+        scratch
+    }
+
+    fn sha(&mut self, (map, opcode): Sha, to: Xmm, from: Xmm) {
+        self.asm.sha(map, opcode, to, from, None);
+    }
+
+    // ------------------------------------------------------------------ AES, and two operands
+
+    /// One of x86's rounds with ARM's place for the key, which is before it.
+    fn aes_round(&mut self, op: Vop, d: V, n: V) {
+        let [t0, ..] = self.vector_scratch();
+        let to = self.vector_dest(d, t0);
+        let (a, b) = self.vector_either(d, n, t0);
+        self.asm.vector(VPXOR, t0, a, b);
+        let zero = self.asm.constant(0);
+        // The mixing of columns that follows all rounds but the last is a part of x86's round.
+        let op = match self.next() {
+            Some(Inst::Crypto2 { op: mix, vd, vn }) if vd == d && vn == d => match (op, mix) {
+                (VAESENCLAST, Crypto2Op::Aesmc) => VAESENC,
+                (VAESDECLAST, Crypto2Op::Aesimc) => VAESDEC,
+                _ => op,
+            },
+            _ => op,
+        };
+        if op == VAESENC || op == VAESDEC {
+            self.fuse();
+        }
+        self.asm.vector(op, to, t0, zero);
+        self.vector_write(d, to);
+    }
+
+    fn hash_of_two(&mut self, op: Crypto2Op, d: V, n: V) -> Done {
+        use Crypto2Op::*;
+        let [t0, t1, t2] = self.vector_scratch();
+        let to = self.vector_dest(d, t0);
+        match op {
+            Aese => self.aes_round(VAESENCLAST, d, n),
+            Aesd => self.aes_round(VAESDECLAST, d, n),
+            Aesmc => {
+                // The last round of decryption undoes all but the mixing of a round of encryption.
+                let from = self.vector_read(n, t0);
+                let zero = self.asm.constant(0);
+                self.asm.vector(VAESDECLAST, t0, from, zero);
+                self.asm.vector(VAESENC, to, t0, zero);
+                self.vector_write(d, to);
+            }
+            Aesimc => {
+                let from = self.vector_low(n, t0);
+                let to = if to.0 < 16 { to } else { t0 };
+                self.vector1(VAESIMC, to, from);
+                self.vector_write(d, to);
+            }
+            Sha1h => {
+                match self.vector_operand(n) {
+                    Vm::Mem(slot) => self.asm.rorx(Width::B32, RAX, slot, 2),
+                    _ => {
+                        let from = self.vector_read(n, t0);
+                        let low = VMOVD_STORE;
+                        self.asm.general_from_reg(low, Width::B32, RAX, from);
+                        self.asm.rorx(Width::B32, RAX, RAX, 2);
+                    }
+                }
+                self.asm
+                    .vector_from(VMOVD, Width::B32, to, Xmm(0), Rm::Reg(RAX));
+                self.vector_write_low(d, Size::S, to);
+            }
+            Sha1su1 => {
+                // d ^ n >> 32, each word rotated by 1; the last word also gets the first one's result,
+                // rotated by 1 more.
+                let from = self.vector_read(n, t0);
+                self.vector_shift(SRLDQ, t0, from, 4);
+                let old = self.vector_operand(d);
+                self.asm.vector(VPXOR, t0, t0, old);
+                self.vector_shift(SLLDQ, t2, t0, 12);
+                if self.avx512() {
+                    self.vector_shift(ROLD, t0, t0, 1);
+                    self.vector_shift(ROLD, t2, t2, 2);
+                } else {
+                    self.vector_shift(SRLD, t1, t0, 31);
+                    self.asm.vector(VPADDD, t0, t0, t0);
+                    self.asm.vector(VPOR, t0, t0, t1);
+                    self.vector_shift(SLLD, t1, t2, 2);
+                    self.vector_shift(SRLD, t2, t2, 30);
+                    self.asm.vector(VPXOR, t0, t0, t1);
+                }
+                self.asm.vector(VPXOR, to, t0, t2);
+                self.vector_write(d, to);
+            }
+            Sha256su0 if self.plan.features.has(state::Features::SHA) => {
+                let from = self.vector_low(n, t1);
+                let old = self.vector_read(d, t0);
+                self.asm.vector_copy(t0, old);
+                self.sha(SHA256MSG1, t0, from);
+                self.vector_write(d, t0);
+            }
+            Sha256su0 | Sha512su0 => {
+                let (esz, add, by) = if op == Sha256su0 {
+                    (Size::S, VPADDD, [7, 18, 3])
+                } else {
+                    (Size::D, VPADDQ, [1, 8, 7])
+                };
+                let (high, low) = (self.vector_read(n, t0), self.vector_operand(d));
+                self.asm
+                    .vector_imm(VPALIGNR, t0, high, low, esz.bytes() as u8);
+                self.sigma(esz, by);
+                let old = self.vector_operand(d);
+                self.asm.vector(add, to, t1, old);
+                self.vector_write(d, to);
+            }
+            Sm4e => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    /// `t1` = SHA-2's lower-case sigma of `t0`: it rotated by `a`, by `b`, and shifted by `c`.
+    fn sigma(&mut self, esz: Size, [a, b, c]: [u8; 3]) {
+        let [t0, t1, t2] = self.vector_scratch();
+        self.vector_shift(of(PSRL, esz), t1, t0, c);
+        if self.avx512() {
+            let rotate = if esz == Size::S { RORD } else { RORQ };
+            self.vector_shift(rotate, t2, t0, a);
+            self.vector_shift(rotate, t0, t0, b);
+            return self.asm.vector_imm(VPTERNLOGQ, t1, t2, t0, XOR3);
+        }
+        for by in [a, b] {
+            self.vector_shift(of(PSRL, esz), t2, t0, by);
+            self.asm.vector(VPXOR, t1, t1, t2);
+            self.vector_shift(of(PSLL, esz), t2, t0, esz.bits() as u8 - by);
+            self.asm.vector(VPXOR, t1, t1, t2);
+        }
+    }
+
+    // ------------------------------------------------------------------ three operands
+
+    fn hash_of_three(&mut self, op: Crypto3Op, [d, n, m]: [V; 3]) -> Done {
+        use Crypto3Op::*;
+        let [t0, t1, t2] = self.vector_scratch();
+        let to = self.vector_dest(d, t0);
+        let sha = self.plan.features.has(state::Features::SHA);
+        match op {
+            Sha1su0 => {
+                let (high, low) = (self.vector_read(n, t0), self.vector_operand(d));
+                self.asm.vector_imm(VPALIGNR, t0, high, low, 8);
+                self.asm.vector(VPXOR, t0, t0, low);
+                let last = self.vector_operand(m);
+                self.asm.vector(VPXOR, to, t0, last);
+            }
+            Rax1 => {
+                if self.avx512() {
+                    let from = self.vector_read(m, t0);
+                    self.vector_shift(ROLQ, t0, from, 1);
+                } else {
+                    let from = self.vector_read(m, t0);
+                    self.vector_shift(SRLQ, t1, from, 63);
+                    self.asm.vector(VPADDQ, t0, from, from);
+                    self.asm.vector(VPOR, t0, t0, t1);
+                }
+                let last = self.vector_operand(n);
+                self.asm.vector(VPXOR, to, t0, last);
+            }
+            Sha1c | Sha1p | Sha1m if sha => {
+                let (function, key) = match op {
+                    Sha1c => (0, 0x5a82_7999),
+                    Sha1p => (1, 0x6ed9_eba1),
+                    _ => (2, 0x8f1b_bcdc),
+                };
+                // x86 has the words the other way round, adds the constant itself, and takes E with the
+                // first word.
+                let words = self.vector_operand(m);
+                self.vector1_imm(VPSHUFD, t1, words, BACKWARDS);
+                let key = self.asm.constant(splat(Size::S, key));
+                self.asm.vector(VPSUBD, t1, t1, key);
+                let e = self.vector_read(n, t2);
+                self.vector_shift(SLLDQ, t2, e, 12);
+                self.asm.vector(VPADDD, t1, t1, t2);
+                let abcd = self.vector_operand(d);
+                self.vector1_imm(VPSHUFD, t0, abcd, BACKWARDS);
+                let (map, opcode) = SHA1RNDS4;
+                self.asm.sha(map, opcode, t0, t1, Some(function));
+                self.vector1_imm(VPSHUFD, to, t0, BACKWARDS);
+            }
+            Sha256h | Sha256h2 if sha => {
+                // From abcd and efgh to ABEF and CDGH, and one of them back.
+                const FIRST: u8 = 0b10_11_10_11;
+                const SECOND: u8 = 0b00_01_00_01;
+                let (abcd, efgh) = if op == Sha256h { (d, n) } else { (n, d) };
+                let (low, high) = (self.vector_read(efgh, t1), self.vector_operand(abcd));
+                self.asm.vector_imm(VSHUFPS, t2, low, high, FIRST);
+                self.asm.vector_imm(VSHUFPS, t1, low, high, SECOND);
+                let words = self.vector_operand(m);
+                self.vector1(VMOVDQA, t0, words);
+                self.sha(SHA256RNDS2, t2, t1);
+                self.vector1_imm(VPSHUFD, t0, t0, 0b1110);
+                self.sha(SHA256RNDS2, t1, t2);
+                let back = if op == Sha256h { FIRST } else { SECOND };
+                self.asm.vector_imm(VSHUFPS, to, t1, t2, back);
+            }
+            Sha256su1 => {
+                let (high, low) = (self.vector_read(m, t1), self.vector_operand(n));
+                self.asm.vector_imm(VPALIGNR, t0, high, low, 4);
+                let old = self.vector_operand(d);
+                self.asm.vector(VPADDD, t0, t0, old);
+                if sha {
+                    let last = self.vector_low(m, t1);
+                    self.sha(SHA256MSG2, t0, last);
+                    self.vector_write(d, t0);
+                } else {
+                    self.schedule_words(d, m);
+                }
+                return Ok(());
+            }
+            Sha512su1 => {
+                let from = self.vector_read(n, t0);
+                self.asm.vector_copy(t0, from);
+                self.sigma(Size::D, [19, 61, 6]);
+                let words = self.vector_operand(m);
+                self.asm.vector(VPADDQ, t1, t1, words);
+                let old = self.vector_operand(d);
+                self.asm.vector(VPADDQ, to, t1, old);
+            }
+            Sha1c | Sha1p | Sha1m | Sha256h | Sha256h2 | Sha512h | Sha512h2 => {
+                self.operate();
+                return Ok(());
+            }
+            Sm3partw1 | Sm3partw2 | Sm4ekey => return Err(Uncovered),
+        }
+        self.vector_write(d, to);
+        Ok(())
+    }
+
+    /// The end of SHA256SU1 without x86's instruction: `d` = t0 and the sigma of two words of `m` and
+    /// then of the two that this gives.
+    fn schedule_words(&mut self, d: V, m: V) {
+        let [t0, t1, _] = self.vector_scratch();
+        let waiting = Self::waiting(0);
+        self.asm.vector_store_all(waiting, t0);
+        let last = self.vector_operand(m);
+        self.vector1_imm(VPSHUFD, t0, last, 0b11_11_10_10);
+        self.sigma_of_even_words();
+        self.vector1_imm(VPSHUFD, t0, t1, 0b11_10_10_00);
+        self.vector1(VMOVQ, t0, t0);
+        self.asm.vector(VPADDD, t0, t0, waiting);
+        self.asm.vector_store_all(waiting, t0);
+        self.vector1_imm(VPSHUFD, t0, t0, 0b01_01_00_00);
+        self.sigma_of_even_words();
+        self.vector1_imm(VPSHUFD, t0, t1, 0b10_00_00_00);
+        self.vector_shift(SRLDQ, t0, t0, 8);
+        self.vector_shift(SLLDQ, t0, t0, 8);
+        let to = self.vector_dest(d, t0);
+        self.asm.vector(VPADDD, to, t0, waiting);
+        self.vector_write(d, to);
+    }
+
+    /// `t1` = SHA-256's second lower-case sigma of the even words of `t0`, each of which has a copy above
+    /// it: so a shift of 64 bits rotates.
+    fn sigma_of_even_words(&mut self) {
+        let [t0, t1, t2] = self.vector_scratch();
+        self.vector_shift(SRLD, t1, t0, 10);
+        for by in [17, 19] {
+            self.vector_shift(SRLQ, t2, t0, by);
+            self.asm.vector(VPXOR, t1, t1, t2);
+        }
+    }
+}

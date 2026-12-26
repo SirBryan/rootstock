@@ -246,7 +246,7 @@ impl Emitter<'_> {
     }
 
     /// A part of the vCPU's scratch words.
-    fn waiting(n: u8) -> Mem {
+    pub(super) fn waiting(n: u8) -> Mem {
         Mem::state(core::mem::offset_of!(state::Cpu, scratch) + 16 * usize::from(n))
     }
 
