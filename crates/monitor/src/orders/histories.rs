@@ -207,6 +207,41 @@ fn a_page_that_was_another_before_a_vcpu_first_came_is_looked_at() {
     });
 }
 
+/// A `TLBI` for an address drops what is global there for every ASID, also if it names another one. So do those for the
+/// last level alone. The other program has a page of its own there, and neither shares any.
+#[test]
+fn a_global_page_goes_with_a_tlbi_that_names_another_asid() {
+    for (asid, last_level) in [(2, false), (3, true)] {
+        for all in [EVERYWHERE, All::Here] {
+            let drop = Drop::Page {
+                va: 0,
+                asid: Some(asid),
+                last: last_level,
+            };
+            let change = [
+                Write(last(0), page(frame(9), GLOBAL)),
+                Dsb,
+                Tlbi(drop, all),
+                Dsb,
+            ];
+            let other = if all == EVERYWHERE {
+                vec![Run(0), Loop(0)]
+            } else {
+                vec![Run(0), Run(PAGE)]
+            };
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL),
+                cpus: vec![
+                    (A, [&[Run(0)][..], &change, &[Run(0)]].concat()),
+                    (B, vec![Run(0), Run(PAGE)]),
+                    (A, other),
+                ],
+                room: (32, 4),
+            });
+        }
+    }
+}
+
 #[test]
 fn a_table_that_is_used_again_while_no_vcpu_has_it_is_looked_at() {
     // No program that leads to the table is on a vCPU at the TLBI. Then its memory is another table, and it is back, in
@@ -303,6 +338,28 @@ fn who_gives_its_program_another_table_runs_no_more_of_the_last_one() {
             cpus: vec![
                 (A, [&[Run(0), Run(PART)], &other[..], &then].concat()),
                 (B, vec![Run(PART), Loop(PART)]),
+            ],
+            room: (32, 4),
+        });
+    }
+}
+
+/// Two programs share both tables, and the first vCPU to come has its own as they were.
+#[test]
+fn who_is_given_another_table_by_another_vcpu_runs_no_more_of_the_last_one() {
+    for drop in [all_at(PART, EVERYWHERE), Tlbi(Drop::All, EVERYWHERE)] {
+        let other = [Write(root(0) + 8, to(Some(2))), Dsb, drop, Dsb];
+        hold(&History {
+            words: tables(&[&[Some(0), Some(1)], &[Some(0), Some(1)]], GLOBAL)
+                .into_iter()
+                .chain([(last(2), page(frame(9), GLOBAL))])
+                .collect(),
+            cpus: vec![
+                (
+                    B,
+                    [&[Run(PART), Await(1)][..], &other, &[Run(PART), Run(0)]].concat(),
+                ),
+                (A, vec![Run(0), Run(PART), Tell, Run(PART), Loop(PART)]),
             ],
             room: (32, 4),
         });
@@ -526,23 +583,23 @@ fn el1_goes_on_with_its_own_programs_code() {
     });
 }
 
-/// The kernel's own page is dropped while EL1 finds it. EL1 is not to go on with its program's table for that: at the next
-/// program it would be the last one's.
+/// The kernel's page is dropped, and once more while EL1 finds code in it for the first drop. The lookup table that EL1
+/// shares with everybody refuses that code, but EL1 is not to go on with the table of one program for it: that is of
+/// the program that EL0 ran last, and stays when EL1 goes to another one.
 #[test]
 fn el1_finds_its_own_programs_code_though_the_kernels_was_dropped() {
     let ic = Tlbi(Drop::Code(KERNEL_FRAME), EVERYWHERE);
-    let kernel = [Do::Program(A), Await(1), Do::Program(B), Call(0)];
-    hold(&History {
+    let history = History {
         words: tables(&[&[Some(0)], &[Some(1)], &[Some(2)]], false),
         cpus: vec![
-            (
-                A,
-                [&[Call(0), Do::Program(C), Run(0)], &kernel[..]].concat(),
-            ),
-            (C, vec![ic, ic, Dsb, ic, ic, Tell, Dsb]),
+            (C, vec![Run(0), Tell, Await(2), Do::Program(B), Call(0)]),
+            // EL1 has code of the last program in its table then, and this vCPU needs none of the kernel's page.
+            (C, vec![Run(0), Call(0), Await(1), Start, ic, Dsb, ic, Dsb]),
         ],
         room: (32, 6),
-    });
+    };
+    hold(&history);
+    hold_stops(&history, &[(1, 40, 121), (0, 1, 150)], &[1, 0]);
 }
 
 /// xorshift64.
@@ -660,14 +717,15 @@ fn random(number: u64) -> History {
 fn no_vcpu_runs_what_it_may_not_in_random_histories() {
     let (first, seconds) = (number("ORDERS_FIRST"), number("ORDERS_SECONDS"));
     let end = Instant::now() + Duration::from_secs(seconds.unwrap_or(3));
-    let mut at = first.unwrap_or(0) << 32;
+    let mut at = number("ORDERS_AT").unwrap_or(first.unwrap_or(0) << 32);
+    let first = at;
     let mut fault = None;
     while fault.is_none() && Instant::now() < end {
         let history = random(at);
         fault = search(&history, 0..8).map(|fault| (at, shrink(history, fault)));
         at += 1;
     }
-    std::println!("{} histories", at - (first.unwrap_or(0) << 32));
+    std::println!("{} histories", at - first);
     if let Some((at, fault)) = fault {
         panic!("history {at}, {fault}");
     }

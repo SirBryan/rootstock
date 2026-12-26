@@ -11,7 +11,7 @@ use runtime::{CodePage, PAGE_WORDS};
 use state::{Parts, Ready};
 use unit::SpaceId;
 
-use crate::blocks::Blocks;
+use crate::blocks::{Alone, Blocks};
 use crate::lock::Lock;
 use crate::regions::{Code, Member, REGIONS, Regions};
 use crate::spaces::{Program, Spaces};
@@ -20,6 +20,7 @@ use crate::spaces::{Program, Spaces};
 pub(crate) struct Shared {
     pub(crate) cache: Cache,
     pub(crate) blocks: Blocks,
+    alone: Alone,
     spaces: Lock<Spaces>,
     regions: Regions,
 }
@@ -68,6 +69,7 @@ impl Shared {
         Shared {
             cache,
             blocks: Blocks::new(),
+            alone: Alone::new(),
             spaces: Lock::new(Spaces::new()),
             regions: Regions::new(REGIONS),
         }
@@ -139,41 +141,48 @@ impl Codes {
         /// What the code cache itself sees as one page.
         const KNOWN: u32 = cache::PAGE.ilog2();
         let member = &self.member;
-        let mut page = around.by_hand(|tables| {
-            let walk = || loop {
-                let (leaf, place) = Walker::new(tables, regime)
-                    .walk_in_last(at, el0)
-                    .and_then(|found| check(&found.0).map(|()| found))?;
-                if leaf.bits <= KNOWN || shared.blocks.note(at, leaf.bits) {
-                    return Ok::<(Leaf, Option<(LastTable, u64)>), Fault>((leaf, place));
-                }
-            };
-            let (leaf, is_shared) = if el0 && regime.on && is_low(at) {
-                let code = &shared.cache;
-                shared.regions.find(member, at, tables, walk, code)?
-            } else {
-                (walk()?.0, false)
-            };
-            // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
-            let words = if leaf.bits < KNOWN && regime.on {
-                PAGE_WORDS / 4
-            } else {
-                PAGE_WORDS
-            };
-            Ok(CodePage {
-                words,
-                frame: leaf.at(at) & !(words as u64 * 4 - 1),
-                space: if !regime.on {
-                    SpaceId::FLAT
-                } else if is_shared {
-                    SpaceId::region(member.region())
-                } else if leaf.allows.global && !is_low(at) {
-                    SpaceId::GLOBAL
+        let mut page = loop {
+            let (page, is_alone) = around.by_hand(|tables| {
+                let walk = || loop {
+                    let (leaf, place) = Walker::new(tables, regime)
+                        .walk_in_last(at, el0)
+                        .and_then(|found| check(&found.0).map(|()| found))?;
+                    if leaf.bits <= KNOWN || shared.blocks.note(at, leaf.bits) {
+                        return Ok::<(Leaf, Option<(LastTable, u64)>), Fault>((leaf, place));
+                    }
+                };
+                let (leaf, is_shared) = if el0 && regime.on && is_low(at) {
+                    let code = &shared.cache;
+                    shared.regions.find(member, at, tables, walk, code)?
                 } else {
-                    OWN
-                },
-            })
-        })?;
+                    (walk()?.0, false)
+                };
+                let is_alone = leaf.allows.global && is_low(at) && regime.on && !is_shared;
+                // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
+                let words = if leaf.bits < KNOWN && regime.on {
+                    PAGE_WORDS / 4
+                } else {
+                    PAGE_WORDS
+                };
+                let page = CodePage {
+                    words,
+                    frame: leaf.at(at) & !(words as u64 * 4 - 1),
+                    space: if !regime.on {
+                        SpaceId::FLAT
+                    } else if is_shared {
+                        SpaceId::region(member.region())
+                    } else if leaf.allows.global && !is_low(at) {
+                        SpaceId::GLOBAL
+                    } else {
+                        OWN
+                    },
+                };
+                Ok((page, is_alone))
+            })?;
+            if !is_alone || shared.alone.note(at) {
+                break page;
+            }
+        };
         if page.space == OWN {
             page.space = self.enter_own(shared, regime).within(self.member.region());
         }
@@ -289,10 +298,15 @@ impl Codes {
             Op::Range { asid, va, len } => {
                 let last = va.saturating_add(len - 1);
                 let (first, last) = shared.blocks.around(va, last);
+                let mut spaces = asid.map(SpaceId::all_of);
                 if is_low(first) {
                     self.unshare(shared, around, (&(first..=last), None, all), ready);
+                    // It is for what is global there too.
+                    if spaces.is_some() && shared.alone.is_any(first, last) {
+                        spaces = None;
+                    }
                 }
-                cache.drop_mapping(asid.map(SpaceId::all_of), first..=last)
+                cache.drop_mapping(spaces, first..=last)
             }
         };
         self.queue(dropped);

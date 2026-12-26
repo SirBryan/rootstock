@@ -160,23 +160,26 @@ struct Before {
     by: Option<usize>,
     /// In a program's first table: which entry it is.
     part: Option<u64>,
-    /// The ASIDs for which a CPU could find it when it was written, if nobody has done a `TLBI` for it since.
-    asids: BTreeSet<u16>,
+    /// For which ASIDs, and through which entry of the first table, a CPU could find it when it was written, if nobody
+    /// has done a `TLBI` for it since.
+    asids: BTreeSet<(u16, u64)>,
 }
 
 impl Before {
-    /// Whether a `TLBI` is for it. The address is not known, but for its last bits.
+    /// Whether a `TLBI` is for it, at all addresses where it could be found.
     fn is_for(&self, drop: Drop) -> bool {
         if let Some(part) = self.part {
-            return self.asids.iter().all(|&asid| drop.table(asid, part));
+            return self.asids.iter().all(|&(asid, _)| drop.table(asid, part));
         }
         let is_global = self.entry & NOT_GLOBAL == 0;
-        let only = |asid| self.asids.iter().all(|&its| its == asid);
+        let only = |asid| self.asids.iter().all(|&(its, _)| its == asid);
+        let is_there = |va| self.asids.iter().all(|&(_, part)| part == va / PART);
         match drop {
             Drop::All => true,
             Drop::Asid(asid) => !is_global && only(asid),
             Drop::Page { va, asid, .. } => {
                 va / PAGE % PAGES == self.at / 8 % PAGES
+                    && is_there(va)
                     && asid.is_none_or(|asid| is_global || only(asid))
             }
             Drop::Code(_) => false,
@@ -251,7 +254,7 @@ impl Cpus {
             Some(part) => its.contains(&asid) && of == part && leads_to(before) == Some(to),
             None => to == table,
         });
-        let asids = found.map(|entry| entry.0).collect();
+        let asids = found.map(|&(asid, of, _)| (asid, of)).collect();
         self.words.before.push(Before {
             number: self.words.written,
             at,
