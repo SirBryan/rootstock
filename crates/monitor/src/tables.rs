@@ -39,11 +39,11 @@ pub(crate) fn make(cpus: usize) {
         .checked_ilog2()
         .unwrap_or_default()
         .min(MOST);
-    // Each vCPU has a power of two of frames, of which the first few hold the others' links.
+    // Each vCPU has a power of two of frames, of which the first few hold two words for each of the others.
     let all = 1usize << order;
     let shape = Shape {
         cpus,
-        frames: all - all.div_ceil(512),
+        frames: all - all.div_ceil(256),
         sets: SETS,
         log: LOG,
     };

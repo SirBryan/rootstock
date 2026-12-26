@@ -110,6 +110,10 @@ const IN_USE: usize = 1;
 /// Odd while the vCPU does an ARM access by hand.
 const BY_HAND: usize = 2;
 const WORDS: usize = 512;
+/// Entries that lie in one cache line.
+const LINE: usize = 8;
+/// The bits of [`Shape::filled`] for a table's upper half.
+const UPPER: u64 = !0 << 32;
 
 impl Shape {
     /// Words before the first vCPU's frames: whole frames, zero at the start.
@@ -117,9 +121,9 @@ impl Shape {
         (self.cpu(self.cpus, 0)).next_multiple_of(WORDS)
     }
 
-    /// Words of a vCPU: links between its frames, then the frames. Physically contiguous.
+    /// Words of a vCPU: two for each frame, then the frames. Physically contiguous.
     pub const fn cpu_words(&self) -> usize {
-        (self.frames.div_ceil(WORDS) + self.frames) * WORDS
+        ((2 * self.frames).div_ceil(WORDS) + self.frames) * WORDS
     }
 
     /// All words.
@@ -131,12 +135,19 @@ impl Shape {
         ENTRIES + self.log * LOG_WORDS + cpu * CPU_WORDS + word
     }
 
+    /// For each frame the next one of its list.
     fn links(&self, cpu: usize) -> usize {
         self.shared_words() + cpu * self.cpu_words()
     }
 
+    /// For each frame which [`LINE`]s of it have had an entry since it was empty, one bit each. So nobody has
+    /// to read 4 KiB to find a few.
+    fn filled(&self, cpu: usize) -> usize {
+        self.links(cpu) + self.frames
+    }
+
     fn pool(&self, cpu: usize) -> usize {
-        self.links(cpu) + self.frames.div_ceil(WORDS) * WORDS
+        self.links(cpu) + (2 * self.frames).div_ceil(WORDS) * WORDS
     }
 }
 
@@ -415,7 +426,23 @@ impl Shadow {
         let frame = self.free as usize;
         self.free = h.load(self.shape.links(self.cpu) + frame);
         h.clear(self.word(frame, 0), WORDS);
+        h.store(self.filled(frame), 0);
         Ok(frame)
+    }
+
+    /// The word that says which parts of a frame have entries.
+    fn filled(&self, frame: usize) -> usize {
+        self.shape.filled(self.cpu) + frame
+    }
+
+    /// Writes an entry. Whoever finds it also finds that there is something in its line.
+    fn put<H: Hardware>(&self, h: &H, table: usize, index: usize, entry: u64) {
+        let word = self.filled(table);
+        let (filled, line) = (h.load(word), 1 << (index / LINE));
+        if filled & line == 0 {
+            h.store(word, filled | line);
+        }
+        h.store(self.word(table, index), entry);
     }
 
     /// Gives back a list of frames.
@@ -438,6 +465,7 @@ impl Shadow {
     fn empty<H: Hardware>(&mut self, h: &H, set: usize) {
         let root = self.sets[set].root;
         h.clear(self.word(root, 0), WORDS / 2);
+        h.store(self.filled(root), h.load(self.filled(root)) & UPPER);
         let list = core::mem::replace(&mut self.sets[set].frames, NONE);
         self.release_all(h, list);
         self.sets[set].kernels = false;
@@ -451,6 +479,7 @@ impl Shadow {
         h.clear(self.word(self.high_root, WORDS / 2), reserved - WORDS / 2);
         let after = (reserved + 1).min(WORDS);
         h.clear(self.word(self.high_root, after), WORDS - after);
+        h.store(self.filled(self.high_root), 0);
         self.high_time += 1;
         self.high_private = None;
         if self.sets[self.now].key.is_some() {
@@ -464,6 +493,9 @@ impl Shadow {
     /// Gives a root the high half's present entries.
     fn renew_high<H: Hardware>(&mut self, h: &H, set: usize) {
         let root = self.sets[set].root;
+        let upper = h.load(self.filled(self.high_root)) & UPPER;
+        let lower = h.load(self.filled(root)) & !UPPER;
+        h.store(self.filled(root), upper | lower);
         h.copy(
             self.word(self.high_root, WORDS / 2),
             self.word(root, WORDS / 2),
@@ -805,6 +837,7 @@ impl Shadow {
                 let first = h.frame(pool);
                 let view = View {
                     pool,
+                    filled: self.shape.filled(cpu),
                     first,
                     frames: self.shape.frames,
                 };
@@ -858,6 +891,7 @@ impl Shadow {
         let pool = self.shape.pool(self.cpu);
         View {
             pool,
+            filled: self.shape.filled(self.cpu),
             first: h.frame(pool),
             frames: self.shape.frames,
         }
@@ -1101,9 +1135,9 @@ impl Shadow {
         }
         let (mut replaced, mut table_replaced) = (0, false);
         for n in 0..1usize << (leaf.bits - own) {
-            let word = self.word(table, first + n);
-            let old = h.load(word);
-            h.store(word, value(h, leaf, leaf.va + ((n as u64) << own), own));
+            let old = h.load(self.word(table, first + n));
+            let new = value(h, leaf, leaf.va + ((n as u64) << own), own);
+            self.put(h, table, first + n, new);
             // An entry with other rights, or a table of smaller pages, may be in the TLB.
             if old & PRESENT != 0 {
                 table_replaced |= own == LARGE_BITS && old & LARGE == 0;
@@ -1151,10 +1185,10 @@ impl Shadow {
             let next = core::mem::replace(list, new as u64);
             h.store(self.shape.links(self.cpu) + new, next);
             let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
-            h.store(word, value);
+            self.put(h, table, index, value);
             if high && at == TOP {
                 // The root in use has the high half's entries copied.
-                h.store(self.word(self.sets[self.now].root, index), value);
+                self.put(h, self.sets[self.now].root, index, value);
                 self.high_time += 1;
                 self.sets[self.now].high = self.high_time;
             }
@@ -1169,6 +1203,7 @@ impl Shadow {
 /// than that the vCPU may use a mapping, or that it was in the monitor and did not.
 struct View {
     pool: usize,
+    filled: usize,
     first: u64,
     frames: usize,
 }
@@ -1189,24 +1224,29 @@ impl View {
             return;
         }
         let shift = shift(level);
-        let size = 1u64 << shift;
-        let mut at = va & !(size - 1);
-        loop {
-            let word = self.pool + table * WORDS + (at >> shift & 511) as usize;
-            let entry = h.load(word);
-            if entry & PRESENT != 0 {
+        let index = |va: u64| (va >> shift) as usize % WORDS;
+        let (first, end) = (index(va), index(last) + 1);
+        let start = va >> shift >> 9 << 9 << shift;
+        let lines = !0 << (first / LINE) & !0 >> (63 - (end - 1) / LINE);
+        let mut filled = h.load(self.filled + table) & lines;
+        while filled != 0 {
+            let line = filled.trailing_zeros() as usize * LINE;
+            filled &= filled - 1;
+            for index in line.max(first)..(line + LINE).min(end) {
+                let word = self.pool + table * WORDS + index;
+                let entry = h.load(word);
+                if entry & PRESENT == 0 {
+                    continue;
+                }
+                let at = start | (index as u64) << shift;
                 if level == 1 || entry & LARGE != 0 {
                     with(word, entry, at);
                 } else {
                     let next = (entry & ADDRESS).wrapping_sub(self.first) >> PAGE_BITS;
-                    let (from, to) = (at.max(va), (at + (size - 1)).min(last));
+                    let (from, to) = (at.max(va), (at | ((1 << shift) - 1)).min(last));
                     self.visit(h, next as usize, level - 1, from, to, with);
                 }
             }
-            if at + (size - 1) >= last {
-                return;
-            }
-            at += size;
         }
     }
 }
