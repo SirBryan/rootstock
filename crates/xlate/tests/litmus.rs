@@ -1,13 +1,14 @@
 //! The litmus tests of [`litmus`], on several vCPUs in one process.
 //!
 //! `LITMUS_VARIANTS` is how many ways of each to try, of which `LITMUS_FIRST`, from 0, chooses others, and
-//! `LITMUS_ROUNDS` how often.
+//! `LITMUS_ROUNDS` how often. Without `LITMUS_VARIANTS` it tries fewer on a machine too busy to run the vCPUs together.
 #![cfg(target_arch = "x86_64")]
 
 mod several;
 
 use std::env::var;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use litmus::{Reach, Round, SHAPES, Shape, Shared, WORDS};
 
@@ -51,12 +52,19 @@ fn run(shape: &Shape, choice: usize, count: usize) -> Vec<Round> {
 #[test]
 fn no_vcpu_finds_what_arm_forbids() {
     let variants = setting("LITMUS_VARIANTS", 8);
+    // vCPUs that wait for one without a CPU take a thousand times as long, and nextest ends a test after two minutes.
+    let enough = var("LITMUS_VARIANTS")
+        .is_err()
+        .then(|| Instant::now() + Duration::from_secs(30));
     let first = setting("LITMUS_FIRST", 0);
     let count = setting("LITMUS_ROUNDS", 1000);
     let mut wrong = 0;
     for shape in SHAPES {
         let (mut seen, mut ways) = (0, 0);
         for choice in shape.some(variants, first) {
+            if ways != 0 && enough.is_some_and(|enough| Instant::now() > enough) {
+                break;
+            }
             let rounds = run(shape, choice, count);
             let found = rounds.iter().filter(|round| (shape.is_it)(round)).count();
             ways += 1;

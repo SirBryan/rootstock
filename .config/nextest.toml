@@ -3,6 +3,11 @@
 slow-timeout = { period = "30s", terminate-after = 4 }
 fail-fast = false
 
+# Up to four vCPUs that wait for each other at each step.
+[[profile.default.overrides]]
+filter = "binary(litmus)"
+threads-required = 4
+
 # For runs over everything there is, which take minutes: `--profile long`.
 [profile.long]
 slow-timeout = { period = "60s", terminate-after = 15 }
