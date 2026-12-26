@@ -115,7 +115,7 @@ monitor. In M4 the log has a line for each register, word and call that nothing 
 | ICC registers of group 1, SGIs | Devices' interrupts and those between vCPUs, by a driver that is not in the kernel's own file and so not in the count | Done as Arm's manual has them |
 | CNTV_TVAL, CNTV_CTL | The only timer | Done |
 | CNTP_CTL | Written, to keep the physical timer quiet | Done |
-| CNTKCTL_EL1 | The clock for programs; an event for `wfe` every microsecond or so | Kept. `wfe` is a short pause that always ends, so no event is needed |
+| CNTKCTL_EL1 | The clock for programs; an event for `wfe` every microsecond or so | Kept. `wfe` ends after a microsecond by itself, so no event is needed |
 | ISR_EL1, `wfi` | Idle with interrupts masked, woken by one that waits | Done |
 | SPSel, SP_EL0, SP_EL1 | The kernel runs on SP_EL0; SP_EL1 is for exceptions, whose vectors are then the first four | Done |
 | ACTLR_EL1 | Read, changed and written back for each thread: x86's memory order, Apple's floating point | Reads 0, writes are dropped. AIDR_EL1 is 0, which says that there is none of it |

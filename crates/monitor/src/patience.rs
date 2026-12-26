@@ -117,8 +117,14 @@ pub(crate) fn pause_for_holder(holder: u32) {
 /// One turn of a loop that waits for some vCPU, which does not wait itself.
 pub(crate) fn pause_for_unknown() {
     if turn() {
-        nap_for(|_, seen| !seen.waiting.load(Relaxed));
+        nap_for_unknown();
     }
+}
+
+/// Naps if some vCPU that does not wait itself has something to do but no CPU, for one that has already waited for an
+/// unknown one.
+pub(crate) fn nap_for_unknown() {
+    nap_for(|_, seen| !seen.waiting.load(Relaxed));
 }
 
 /// Whether it is time to see who runs.

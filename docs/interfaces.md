@@ -337,7 +337,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   CLREX does. So no store of another vCPU needs to know of a monitor. If others change the value and change it back in between, STXR succeeds, where ARM's would fail. What a host does for it:
   - **ERET sets `excl_addr` to `u64::MAX`**, as ARM's clears the monitor. Without it a thread that comes back between its LDXR and its STXR could succeed by the value that another thread read.
     Taking an exception or an interrupt changes nothing, and neither does an interrupt that the guest does not see.
-  - **WFE returns soon by itself.** ARM wakes it when another CPU writes to the address of the last LDXR, and kernels wait for a lock that way. Here nothing tells.
+  - **WFE returns soon by itself.** ARM wakes it when another CPU writes to the address of the last LDXR, and kernels wait for a lock that way. Here nothing tells:
+    the monitor compares what is at `excl_addr` with `excl_val` until it differs, a vCPU does SEV or a microsecond is over. Then it lets another vCPU run that has no CPU.
 - **Floating-point exceptions (#XM) are how x86 says that ARM's answer is another one.** MXCSR leaves unmasked what leads there: an invalid operation, as the NaN it makes differs in sign and the
   one it takes over may be the other operand's; and with FPCR.FZ set also denormal operands, underflow and a division by zero, so x86's own modes for denormal numbers stay off. The CPU does
   not do such an instruction, and the host says `Left::Float` with `rip` at it. The runtime then has `Translate::operate(0, ...)` do the ARM instruction of that row, forgets MXCSR's flags for

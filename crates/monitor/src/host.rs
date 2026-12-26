@@ -54,6 +54,9 @@ const NO_MEMORY: Fault = Fault(0b01_0000);
 /// An x86 page.
 const PAGE: u64 = 4096;
 
+/// How often a vCPU has done `sev`.
+static EVENTS: AtomicU32 = AtomicU32::new(0);
+
 /// Makes the shared part. The first vCPU calls it once, on the monitor's own tables.
 pub(crate) fn make() {
     // SAFETY: the machine's one cache.
@@ -151,6 +154,8 @@ pub(crate) struct Monitor {
     /// The last access that the ARM system was told it may not do, until that comes again.
     aborted: Option<Aborted>,
     system: System,
+    /// How many of [`EVENTS`] this vCPU knows of. Another number: its event register is set.
+    events: u32,
     /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
     #[cfg(feature = "selftest")]
     pub(crate) alone: bool,
@@ -215,6 +220,7 @@ impl Monitor {
             queued: None,
             aborted: None,
             system: System::new(number as usize),
+            events: EVENTS.load(Relaxed),
             #[cfg(feature = "selftest")]
             alone: false,
         };
@@ -363,6 +369,39 @@ impl Monitor {
         cache().quiet(self.here.number);
         self.shadow.wake(&self.here);
         found
+    }
+
+    /// `wfe`: waits for a `sev`, or for a store to where the vCPU's last load-exclusive was, which is how
+    /// kernels wait for a lock. ARM lets it end at any time, so it does after a microsecond: only then does
+    /// an interrupt come through. Then it is also time to let another vCPU run that has no CPU, as the lock may be
+    /// that one's.
+    fn wait_for_event(&mut self, vcpu: &Vcpu) {
+        let (address, first) = (vcpu.cpu.excl_addr, vcpu.cpu.excl_val[0] as u8);
+        let mut watched = None;
+        if address != state::Cpu::RESET.excl_addr {
+            // How many bytes it read is not known. A lock's lowest one changes with every owner.
+            let _ = self.parts(vcpu, address, 1, Access::Read, |piece, _, _| {
+                if let Piece::Ram(at) = piece {
+                    watched = Some(Piece::Ram(at));
+                }
+            });
+        }
+        // A microsecond.
+        let until = x86::rdtsc() + start::boot().tsc_hz / 1_000_000;
+        loop {
+            let events = EVENTS.load(Relaxed);
+            if events != self.events {
+                self.events = events;
+                return;
+            }
+            if watched.is_some_and(|piece| piece.load(1) as u8 != first) {
+                return;
+            }
+            if x86::rdtsc() >= until {
+                return patience::nap_for_unknown();
+            }
+            core::hint::spin_loop();
+        }
     }
 
     fn sleep_until_interrupted(&mut self, vcpu: &mut Vcpu) {
@@ -915,17 +954,34 @@ impl Host for Monitor {
         if !el1::allows(vcpu, word) {
             return self.raise(vcpu, Trap::Undefined(word));
         }
-        // The hint's number: CRm:op2. WFE and YIELD may end at any time, so they are a pause.
+        // The hint's number: CRm:op2.
+        const YIELD: u32 = 1;
+        const WFE: u32 = 2;
         const WFI: u32 = 3;
-        if word >> 5 & 0x7f != WFI {
-            counts::about(What::Pause);
-            patience::pause_for_unknown();
-            return Next::Resume;
+        const SEV: u32 = 4;
+        const SEVL: u32 = 5;
+        match word >> 5 & 0x7f {
+            WFI => {
+                counts::about(What::Wfi);
+                let behind = vcpu.cpu.pc.wrapping_add(4);
+                self.sleep_until_interrupted(vcpu);
+                return self.system.go_on(vcpu, behind, Next::Resume);
+            }
+            WFE => {
+                counts::about(What::Pause);
+                self.wait_for_event(vcpu);
+            }
+            SEV => {
+                EVENTS.fetch_add(1, Relaxed);
+            }
+            SEVL => self.events = EVENTS.load(Relaxed).wrapping_sub(1),
+            YIELD => {
+                counts::about(What::Pause);
+                patience::pause_for_unknown();
+            }
+            _ => {}
         }
-        counts::about(What::Wfi);
-        let behind = vcpu.cpu.pc.wrapping_add(4);
-        self.sleep_until_interrupted(vcpu);
-        self.system.go_on(vcpu, behind, Next::Resume)
+        Next::Resume
     }
 
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
