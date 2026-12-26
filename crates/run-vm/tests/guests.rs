@@ -10,7 +10,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Programs of which the monitor cannot do everything yet. Where each stops is told, and is no failure.
-    const NOT_YET: &[&str] = &["paging-16k", "paging-4k", "timers"];
+    const NOT_YET: &[&str] = &["paging-16k", "paging-4k"];
 
     /// What is in the lines in which the monitor differs on purpose (docs/plan.md, section 6): the stack
     /// pointer's alignment is not checked, nor an address's while the MMU is off, and programs may always
