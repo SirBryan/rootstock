@@ -172,10 +172,14 @@ impl Vcpu<'_> {
             let target = next.wrapping_sub(key.va_page).cast_signed();
             let from = (owner as u64) << 8 | frame;
             let unit = translate(word, target, from, version);
-            match self
-                .cache
-                .place(key, since, &[version; WORDS as usize], &unit, &self.at)
-            {
+            match self.cache.place(
+                key,
+                since,
+                &[version; WORDS as usize],
+                None,
+                &unit,
+                &self.at,
+            ) {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
                     self.cache.make_room(Ctx(0));

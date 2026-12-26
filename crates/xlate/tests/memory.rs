@@ -139,7 +139,7 @@ mod tests {
         let mut unit = Unit::default();
         assert!(translator.translate(words, 0, ctx, &tagged, &mut peek, &mut unit));
         cache
-            .place(key, cache.now(), words, &unit, &At(memory.at()))
+            .place(key, cache.now(), words, None, &unit, &At(memory.at()))
             .unwrap();
         kept.add(PageDigest(0), ctx, 0, &unit, words);
         MOST.load(Relaxed) - before

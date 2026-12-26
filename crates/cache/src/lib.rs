@@ -577,15 +577,16 @@ impl Cache {
 
     /// Compares what was made from a frame, if its bytes were said to change, with `words`, a copy taken
     /// after `since`: drops the units that were made from others, and [`Cache::find`] finds those that
-    /// are left. A kernel says so of each page of code it brings in, and most have the bytes they had.
-    pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) {
+    /// are left. A kernel says so of each page of code it brings in, and most have the bytes they had. False if
+    /// nobody said so, or somebody else has compared them, and there is nothing new to find.
+    pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool {
         let mut inner = self.inner.lock();
         if inner
             .changed
             .get(&frame)
             .is_none_or(|changed| since < changed.since)
         {
-            return;
+            return false;
         }
         inner.changed.remove(&frame);
         let mut last = Bound::Included(first_of(frame));
@@ -601,18 +602,21 @@ impl Cache {
                 self.cut(&mut inner, key, Which::One(slot), Why::Changed);
             }
         }
+        true
     }
 
     /// Copies a unit into memory. `words` is the copy of the page it was made from, taken after
-    /// `since`.
+    /// `since`, and `digest` is theirs, if anybody will ask for it. Returns the unit and the address of its first
+    /// byte, which is where a vCPU that has found nothing may go.
     pub fn place(
         &self,
         key: Key,
         since: Moment,
         words: &[u32],
+        digest: Option<PageDigest>,
         unit: &Unit,
         addresses: &dyn Addresses,
-    ) -> Result<UnitId, PlaceError> {
+    ) -> Result<(UnitId, u64), PlaceError> {
         unit.check().map_err(PlaceError::Malformed)?;
         if unit
             .used
@@ -651,14 +655,20 @@ impl Cache {
         };
         let len = ready.len;
         let placed = inner.place(key, at, ready, unit, addresses);
-        if placed.is_none() {
+        let Some(placed) = placed else {
             inner.code[level].extents.give(at, len);
+            return Err(PlaceError::OutOfReach);
+        };
+        inner.wake(&key);
+        if let Some(page) = inner.pages.get_mut(&key) {
+            page.digest = digest.or(page.digest);
         }
-        placed.ok_or(PlaceError::OutOfReach)
+        Ok((placed, inner.code[level].area.run(at)))
     }
 
-    /// What [`Cache::set_digest`] was given for a page, here or in another space, as long as the page has
-    /// units, and mostly also once they had to make room: until its frame changes.
+    /// The digest of a page's words that came with its units, here or in another space, as long as it has some,
+    /// and mostly also once they had to make room: until its frame changes. Someone may have changed the words
+    /// since, so it says where to look for units, and not whether they are the right ones.
     #[must_use]
     pub fn digest(&self, key: &Key) -> Option<PageDigest> {
         let inner = self.inner.lock();
@@ -670,14 +680,6 @@ impl Cache {
             let (its_key, digest) = inner.made_room.range(first..).next()?;
             same(its_key).then_some(*digest)
         })
-    }
-
-    /// Notes the digest of a page's words, if the page has units. Someone may have changed the words
-    /// since, so it says where to look for units, and not whether they are the right ones.
-    pub fn set_digest(&self, key: &Key, digest: PageDigest) {
-        if let Some(page) = self.inner.lock().pages.get_mut(key) {
-            page.digest = Some(digest);
-        }
     }
 
     /// An access of the instruction `origin` was done by hand for nothing but a tag in its address. True:
@@ -1180,12 +1182,20 @@ impl Inner {
     }
 
     fn find(&mut self, key: &Key, word: u32, since: Moment) -> Option<Found> {
-        let page = self.pages.get_mut(key)?;
-        if page.asleep
+        if self.pages.get(key)?.asleep
             && (self.changed.contains_key(&key.frame) || self.recent.overtook(key, since))
         {
             return None;
         }
+        self.wake(key);
+        self.start(key, word)
+    }
+
+    /// Lets addresses lead to a page's units again, if it is asleep.
+    fn wake(&mut self, key: &Key) {
+        let Some(page) = self.pages.get_mut(key) else {
+            return;
+        };
         if core::mem::take(&mut page.asleep) {
             let [awake, asleep] = &mut self.by_age;
             let from = core::mem::replace(&mut page.age, self.ages);
@@ -1194,7 +1204,11 @@ impl Inner {
             self.ages += 1;
             self.places.list(key);
         }
-        let starts = &page.starts;
+    }
+
+    /// The code of a page's word, whether the page is awake or not.
+    fn start(&self, key: &Key, word: u32) -> Option<Found> {
+        let starts = &self.pages.get(key)?.starts;
         let start = starts.get(starts.partition_point(|start| start.word < word))?;
         (start.word == word).then(|| Found {
             unit: UnitId {

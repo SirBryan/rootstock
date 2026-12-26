@@ -117,7 +117,7 @@ impl Bench {
         self.next += cache::PAGE;
         let since = self.cache.now();
         self.cache
-            .place(key, since, &[0], &unit, &self.code)
+            .place(key, since, &[0], None, &unit, &self.code)
             .unwrap();
         self.cache.find(&key, 0, since).unwrap()
     }

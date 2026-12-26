@@ -373,8 +373,8 @@ pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: Spac
 impl Cache {
     pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
     pub fn find(&self, k: &Key, word: u32, since: Moment) -> Option<Found>;  // the unit and the host address; `None` if the page was put to sleep after `since`, or waits for `compare`
-    pub fn compare(&self, frame: u64, since: Moment, words: &[u32]);         // after an `ic`, with a copy taken since then: `find` finds again what was made from the same words
-    pub fn place(&self, k: Key, since: Moment, words: &[u32], u: &Unit, at: &dyn Addresses) -> Result<UnitId, PlaceError>;
+    pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
+    pub fn place(&self, k: Key, since: Moment, words: &[u32], digest: Option<PageDigest>, u: &Unit, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     /// From then on vCPU `cpu` uses no other table of this level: a drop clears the tables in use, and the others when a vCPU asks for them again.
     pub fn table(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<Table>;   // address and mask for `lookup`; made when first asked for; GLOBAL's takes only units of GLOBAL

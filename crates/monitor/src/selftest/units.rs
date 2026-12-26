@@ -83,7 +83,7 @@ pub(super) fn place(el: El, frame: u64, bytes: Bytes) -> Found {
         space: SpaceId(0),
     };
     let since = cache().now();
-    let placed = cache().place(key, since, &[0], &unit, code::get());
+    let placed = cache().place(key, since, &[0], None, &unit, code::get());
     match (placed, cache().find(&key, 0, since)) {
         (Ok(_), Some(found)) => found,
         (error, _) => log::crash(format_args!("a unit was not placed: {error:?}")),

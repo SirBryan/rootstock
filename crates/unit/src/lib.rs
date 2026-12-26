@@ -121,7 +121,7 @@ impl SpaceId {
     #[must_use]
     pub const fn leads_to(self, to: SpaceId) -> bool {
         self.0 == to.0
-            || to.0 == SpaceId::GLOBAL.0
+            || to.0 == SpaceId::GLOBAL.0 && self.0 != SpaceId::FLAT.0
             || self.0 < SpaceId::FLAT.0
                 && to.0 == SpaceId::FIRST_SHARED | self.0 & SpaceId::LAST_REGION
                 && self.0 & SpaceId::LAST_REGION != 0
@@ -420,6 +420,7 @@ mod tests {
             (global, own),
             (SpaceId::region(2), region),
             (SpaceId::FLAT, region),
+            (SpaceId::FLAT, global),
         ] {
             assert!(!from.leads_to(to), "{from:?} to {to:?}");
         }

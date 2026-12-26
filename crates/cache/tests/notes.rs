@@ -130,7 +130,7 @@ mod tests {
                     cache.drop_spaces(key.space..=key.space);
                 }
                 loop {
-                    match cache.place(key, cache.now(), &words, &unit(word), &at) {
+                    match cache.place(key, cache.now(), &words, None, &unit(word), &at) {
                         Ok(_) => break,
                         Err(PlaceError::Full) => {
                             cache.make_room(key.ctx);
@@ -172,7 +172,9 @@ mod tests {
                         space: SpaceId(1),
                     };
                     let unit = unit((n % units_in_page) as u32 * WORDS);
-                    cache.place(key, cache.now(), &words, &unit, &at).unwrap();
+                    cache
+                        .place(key, cache.now(), &words, None, &unit, &at)
+                        .unwrap();
                 }
                 cache.drop_changed(|_, _, _| false);
                 cache.quiet(0);

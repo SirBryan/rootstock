@@ -271,7 +271,7 @@ impl Bench {
         loop {
             match self
                 .cache
-                .place(key, self.cache.now(), &COPY, template, &self.at)
+                .place(key, self.cache.now(), &COPY, None, template, &self.at)
             {
                 Ok(_) => return start.elapsed(),
                 Err(PlaceError::Overtaken) => {}

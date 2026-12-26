@@ -112,7 +112,7 @@ mod bench {
                 ctx,
                 space,
             };
-            cache.place(key, cache.now(), &pages[page], unit, &code)
+            cache.place(key, cache.now(), &pages[page], None, unit, &code)
         };
 
         let path = std::env::temp_dir().join(format!("rootstock-bench-{}", std::process::id()));

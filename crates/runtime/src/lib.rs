@@ -339,8 +339,9 @@ impl<'a> Runtime<'a> {
                 return Ok(Err(fault));
             }
             let words = &self.words[..page.words];
-            self.cache.compare(frame, since, words);
-            if let Some(found) = self.cache.find(&key, word, since) {
+            if self.cache.compare(frame, since, words)
+                && let Some(found) = self.cache.find(&key, word, since)
+            {
                 return Ok(Ok((found, space)));
             }
             // Nothing that follows can do with less than it asks for. Once is enough: what has gone by then is more
@@ -352,14 +353,21 @@ impl<'a> Runtime<'a> {
                 self.wait_for(moment, vcpu, host);
                 continue;
             }
-            let place = |unit: &Unit| {
-                let (cache, addresses) = (self.cache, self.addresses);
-                cache.place(key, since, words, unit, addresses)
-            };
             let kept = self.kept.map(|kept| {
                 let known = self.cache.digest(&key);
                 (kept, known.unwrap_or_else(|| PageDigest::of(words)))
             });
+            let place = |unit: &Unit| {
+                let (cache, addresses) = (self.cache, self.addresses);
+                let digest = kept.map(|(_, digest)| digest);
+                let (id, start) = cache.place(key, since, words, digest, unit, addresses)?;
+                let entry = unit.entries.iter().find(|entry| entry.word == word);
+                Ok(entry.map(|entry| Found {
+                    unit: id,
+                    pc: vcpu.cpu.pc,
+                    host: start + u64::from(entry.host),
+                }))
+            };
             let unit = kept.and_then(|(kept, digest)| kept.unit(digest, key.ctx, word, words));
             let placed = match unit.as_ref().map(place) {
                 // What the file has wrong is translated again.
@@ -390,15 +398,10 @@ impl<'a> Runtime<'a> {
                 Some(placed) => placed,
             };
             match placed {
-                Ok(_) => {
-                    if let Some((_, digest)) = kept {
-                        self.cache.set_digest(&key, digest);
-                    }
-                    if let Some(found) = self.cache.find(&key, word, since) {
-                        return Ok(Ok((found, space)));
-                    }
-                    // Another vCPU has dropped it already.
-                }
+                // If another vCPU has dropped it already, it is not linked or entered, and this one leaves it when it
+                // is asked to.
+                Ok(Some(found)) => return Ok(Ok((found, space))),
+                Ok(None) => return Err(Stopped::Unit(None)),
                 Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) if tries < TRIES => {
                     tries += 1;

@@ -141,6 +141,11 @@ impl Bench {
         self.cache.find(key, word, self.cache.now())
     }
 
+    /// As if the digest had come with the page's last unit.
+    fn set_digest(&self, key: &Key, digest: PageDigest) {
+        self.cache.inner.lock().pages.get_mut(key).unwrap().digest = Some(digest);
+    }
+
     /// The bytes of a frame change, and someone comes there who sees that.
     fn change(&self, frame: u64) {
         self.cache.drop_frame(frame);
@@ -149,7 +154,7 @@ impl Bench {
 
     fn place(&self, key: Key, unit: &Unit) -> Result<Found, PlaceError> {
         self.cache
-            .place(key, self.cache.now(), &WORDS, unit, &self.at)?;
+            .place(key, self.cache.now(), &WORDS, None, unit, &self.at)?;
         Ok(self.find(&key, unit.entries[0].word).unwrap())
     }
 
@@ -212,9 +217,14 @@ fn relocations_get_the_address_the_unit_is_at() {
     unit.relocs[2] = Reloc::Known { at: 20, id: 1 };
     assert_eq!(b.place(key(1, B, 5), &unit), Err(PlaceError::OutOfReach));
     let far = At(b.at.0 ^ 1 << 40);
-    let placed = b
-        .cache
-        .place(key(1, B, 5), b.cache.now(), &WORDS, &piece(0, 0), &far);
+    let placed = b.cache.place(
+        key(1, B, 5),
+        b.cache.now(),
+        &WORDS,
+        None,
+        &piece(0, 0),
+        &far,
+    );
     assert_eq!(placed, Err(PlaceError::OutOfReach));
 }
 
@@ -719,7 +729,7 @@ fn a_translation_that_a_drop_overtook_is_refused() {
         act(&b.cache);
         let placed = b
             .cache
-            .place(key(1, A, 5), since, &WORDS, &piece(0, 0), &b.at);
+            .place(key(1, A, 5), since, &WORDS, None, &piece(0, 0), &b.at);
         assert_eq!(placed == Err(PlaceError::Overtaken), *refused, "case {at}");
         assert!(
             b.place(key(1, A, 5), &piece(8, 0)).is_ok(),
@@ -733,7 +743,7 @@ fn a_translation_that_a_drop_overtook_is_refused() {
     }
     let placed = b
         .cache
-        .place(key(1, A, 5), since, &WORDS, &piece(0, 0), &b.at);
+        .place(key(1, A, 5), since, &WORDS, None, &piece(0, 0), &b.at);
     assert_eq!(placed, Err(PlaceError::Overtaken), "too long ago to know");
 }
 
@@ -779,7 +789,7 @@ fn the_pages_that_came_first_make_room() {
     let page = |frame| key(frame, A, frame as u32 % 2);
     for frame in 0..units - 1 {
         b.place(page(frame), &piece(0, 0)).unwrap();
-        b.cache.set_digest(&page(frame), PageDigest(frame));
+        b.set_digest(&page(frame), PageDigest(frame));
     }
     b.place(page(0), &piece(2, 0)).unwrap();
     assert_eq!(
@@ -803,7 +813,7 @@ fn the_pages_that_came_first_make_room() {
         // Nothing the units are made from has changed, so what was copied before is still good.
         let placed = b
             .cache
-            .place(page(frame), since, &WORDS, &piece(0, 0), &b.at);
+            .place(page(frame), since, &WORDS, None, &piece(0, 0), &b.at);
         assert!(placed.is_ok(), "{frame}: {placed:?}");
     }
 
@@ -902,11 +912,20 @@ fn making_room_again_and_again_drops_everything() {
 fn a_page_has_a_digest_as_long_as_it_has_units() {
     let b = bench();
     let key = key(1, A, 5);
-    b.cache.set_digest(&key, PageDigest(1));
     assert_eq!(b.cache.digest(&key), None);
     b.place(key, &piece(0, 0)).unwrap();
     assert_eq!(b.cache.digest(&key), None);
-    b.cache.set_digest(&key, PageDigest(1));
+    b.cache
+        .place(
+            key,
+            b.cache.now(),
+            &WORDS,
+            Some(PageDigest(1)),
+            &piece(2, 0),
+            &b.at,
+        )
+        .unwrap();
+    assert_eq!(b.cache.digest(&key), Some(PageDigest(1)));
     b.place(key, &piece(4, 0)).unwrap();
     assert_eq!(b.cache.digest(&key), Some(PageDigest(1)));
     let elsewhere = Key {
@@ -951,7 +970,7 @@ fn units_of_the_same_bytes_stay_when_their_frame_is_said_to_change() {
     assert_eq!(found(b.cache.now()), [None; 4], "it was of another frame");
     let new = b
         .cache
-        .place(here, b.cache.now(), &WORDS, &piece(4, 0), &b.at);
+        .place(here, b.cache.now(), &WORDS, None, &piece(4, 0), &b.at);
     assert_eq!(
         new,
         Err(PlaceError::Overtaken),
@@ -1019,7 +1038,10 @@ fn code_that_changed_and_changed_back_is_only_what_was_made_of_the_last_words() 
     // The guest writes others and runs them, which is allowed to run the old ones.
     let mut others = WORDS;
     (others[0], others[1], others[8]) = (1, 2, 3);
-    let place = |unit| b.cache.place(key, b.cache.now(), &others, unit, &b.at);
+    let place = |unit| {
+        b.cache
+            .place(key, b.cache.now(), &others, None, unit, &b.at)
+    };
     place(&piece(8, 0)).unwrap();
     // It writes the first ones again, and only now says so.
     b.cache.drop_frame(1);
@@ -1040,7 +1062,7 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
     let here = key(0x4000, 0x8000, 1);
     let digest = PageDigest(1);
     let [first, other] = [4, 8].map(|word| b.place(here, &piece(word, 0)).unwrap());
-    b.cache.set_digest(&here, digest);
+    b.set_digest(&here, digest);
 
     // Its second word: the first time may be the last.
     let met = origin(first);
@@ -1057,7 +1079,7 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
     // One of a translation from before drops at once, and takes the page along.
     let there = key(0x4000, 0xc000, 2);
     let late = b.place(there, &piece(4, 0)).unwrap();
-    b.cache.set_digest(&there, digest);
+    b.set_digest(&there, digest);
     assert!(b.cache.met_tag(&origin(late)));
     assert_eq!(b.find(&there, 4), None);
     assert_eq!(b.cache.digest(&there), Some(digest), "for the file");
@@ -1264,7 +1286,7 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
     words[7] = 0xd503_201f;
     let key = key(1, A, 5);
     b.cache
-        .place(key, b.cache.now(), &words, &unit, &b.at)
+        .place(key, b.cache.now(), &words, None, &unit, &b.at)
         .unwrap();
     let host = b.find(&key, 6).unwrap().host;
     let first = b.origin(host + 2).unwrap();
@@ -1294,6 +1316,7 @@ fn a_vcpu_learns_where_it_left_a_unit_while_others_place_and_drop_units() {
                     key(frame, A, 5),
                     b.cache.now(),
                     &WORDS,
+                    None,
                     &piece(frame as u32, 0),
                     &b.at,
                 ) {
@@ -1425,7 +1448,7 @@ fn a_drop_for_an_asid_is_for_all_tables_it_is_used_for() {
         let gone = |key: &Key| {
             // Neither is a unit placed that an older walk is for.
             let words = &WORDS;
-            let late = b.cache.place(*key, since, words, &piece(1, 0), &b.at);
+            let late = b.cache.place(*key, since, words, None, &piece(1, 0), &b.at);
             let gone = b.cache.find(key, 0, since).is_none();
             assert_eq!(gone, late == Err(PlaceError::Overtaken), "{n}: {key:?}");
             gone
