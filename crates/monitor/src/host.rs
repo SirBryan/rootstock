@@ -353,14 +353,16 @@ impl Monitor {
 
     /// Drops mappings, `all` vCPUs' or this one's, and the code that was reached by them.
     fn unmap(&mut self, op: Op, all: bool) {
-        if all {
-            self.shadow.invalidate(&self.here, op);
-        } else {
-            self.shadow.invalidate_here(&self.here, op);
-        }
+        counts::part(What::Unmap, || {
+            if all {
+                self.shadow.invalidate(&self.here, op);
+            } else {
+                self.shadow.invalidate_here(&self.here, op);
+            }
+        });
         let cache = cache();
         // Translated code is every vCPU's, so it goes for all.
-        self.queue(match op {
+        let dropped = counts::part(What::Uncache, || match op {
             Op::All => cache.drop_mapping(None, 0..=u64::MAX),
             Op::Space(asid) => cache.drop_space(SpaceId(asid.into())),
             Op::Range { asid, va, len } => {
@@ -369,6 +371,7 @@ impl Monitor {
                 cache.drop_mapping(asid.map(|asid| SpaceId(asid.into())), first..=last)
             }
         });
+        self.queue(dropped);
     }
 
     /// Calls `each` with every aligned piece of `len` bytes from `va` on: where it is, how far that is from `va`, and its length of 1, 2, 4 or 8 bytes. An access of such a size to a multiple
