@@ -30,11 +30,14 @@ const WIDE: u8 = 1 << 3;
 /// Stands for `u16::MAX` in a byte for `commit`: the instruction may always be started again.
 const NEVER: u8 = u8::MAX;
 
-/// What an allocation takes, by an allocator that rounds up to a power of two.
+/// What an allocation takes by the monitor's allocator: up to 2048 bytes it has four sizes between one power of two and the
+/// next, and above that powers of two.
 pub(crate) fn block<T: ?Sized>(of: &T) -> usize {
     match size_of_val(of) {
         0 => 0,
-        bytes => bytes.next_power_of_two().max(16),
+        bytes @ 1..=64 => bytes.next_multiple_of(16),
+        bytes @ ..=2048 => bytes.next_multiple_of(1 << ((bytes - 1).ilog2() - 2)),
+        bytes => bytes.next_power_of_two(),
     }
 }
 

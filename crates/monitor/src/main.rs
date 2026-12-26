@@ -3,8 +3,8 @@
 //!
 //! - `start`: from the VMM's first instruction to every vCPU on the monitor's own page tables.
 //! - `layout`: where things are in the one top-level slot of addresses the monitor keeps to itself.
-//! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables. `copies`: `memcpy` and its kin.
-//! - `shares`: who may take how much of the heap.
+//! - `frames`, `slabs`, `sizes`, `heap`: the monitor's memory. `shares`: who may take how much of it. `paging`: its own
+//!   x86 page tables. `copies`: `memcpy` and its kin.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it. `codes`: which of
 //!   it a vCPU may run.
@@ -20,7 +20,7 @@
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames`, `blocks`, `copies`, `spaces` and `regions` are tested there.
+//! `frames`, `slabs`, `sizes`, `blocks`, `copies`, `spaces` and `regions` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(any(target_os = "none", test))]
@@ -39,6 +39,10 @@ mod lock;
 mod regions;
 #[cfg(any(target_os = "none", test))]
 mod shares;
+#[cfg(any(target_os = "none", test))]
+mod sizes;
+#[cfg(any(target_os = "none", test))]
+mod slabs;
 #[cfg(any(target_os = "none", test))]
 mod spaces;
 

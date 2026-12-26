@@ -53,6 +53,12 @@ mod heap;
 #[expect(dead_code, reason = "the other monitor has a use for the rest")]
 #[path = "../../monitor/src/lock.rs"]
 mod lock;
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[path = "../../monitor/src/sizes.rs"]
+mod sizes;
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+#[path = "../../monitor/src/slabs.rs"]
+mod slabs;
 
 #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
 fn main() {

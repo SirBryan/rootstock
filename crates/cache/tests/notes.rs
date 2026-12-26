@@ -15,13 +15,13 @@ static LARGEST: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// A block is a power of two, of 16 bytes at least.
+/// The monitor has four sizes of blocks between one power of two and the next, and above 2048 bytes powers of two.
 fn block(layout: Layout) -> usize {
-    layout
-        .size()
-        .max(layout.align())
-        .max(16)
-        .next_power_of_two()
+    match layout.size() {
+        bytes @ ..=64 => bytes.max(1).next_multiple_of(16),
+        bytes @ ..=2048 => bytes.next_multiple_of(1 << ((bytes - 1).ilog2() - 2)),
+        bytes => bytes.next_power_of_two(),
+    }
 }
 
 // SAFETY: the system's allocator does it all.

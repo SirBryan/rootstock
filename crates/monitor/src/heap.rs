@@ -4,6 +4,8 @@
 //! number on the VMM's page tables, in the window for our own memory on ours.
 use crate::frames::{FRAME, Frames};
 use crate::lock::Lock;
+use crate::sizes::{self, CLASSES};
+use crate::slabs::Slabs;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -30,8 +32,14 @@ pub(crate) fn moved(own: u64) {
 /// # Safety
 /// The span is the monitor's alone, and [`reach`] works on it.
 pub(crate) unsafe fn init(span: abi::Span) {
-    let start = span.at.next_multiple_of(FRAME);
+    let table = span.at.next_multiple_of(FRAME);
     let end = (span.at + span.len) / FRAME * FRAME;
+    let len = Slabs::table_len((end - table) / FRAME);
+    let start = table + len.next_multiple_of(FRAME);
+    for slabs in &HEAP.small {
+        // SAFETY: the table lies before the frames, and has room for more than there are.
+        unsafe { slabs.lock().init(start, table) };
+    }
     // SAFETY: the caller's.
     *FRAMES.lock() = unsafe { Frames::new(start, end, reach) };
 }
@@ -49,25 +57,27 @@ pub(crate) fn zeroed(order: usize) -> Option<u64> {
     Some(at)
 }
 
-/// Small blocks come in powers of two from 16 to 2048 bytes, each cut from frames that stay with
-/// their size for good. Anything larger is whole frames.
+/// Small blocks come in a few [`sizes`]. Anything larger is whole frames.
 struct Heap {
-    free: [Lock<Free>; 8],
+    small: [Lock<Slabs>; CLASSES],
 }
-
-struct Free(*mut u8);
-// SAFETY: a list of free blocks belongs to whoever holds its lock.
-unsafe impl Send for Free {}
 
 #[global_allocator]
 static HEAP: Heap = Heap {
-    free: [const { Lock::new(Free(null_mut())) }; 8],
+    small: {
+        let mut small = [const { Lock::new(Slabs::new(16)) }; CLASSES];
+        let mut class = 0;
+        while class < small.len() {
+            small[class] = Lock::new(Slabs::new(sizes::size(class) as u64));
+            class += 1;
+        }
+        small
+    },
 };
 
-/// Which list serves the layout; none: whole frames.
+/// Which of the small sizes serves the layout; none: whole frames.
 fn class(l: Layout) -> Option<usize> {
-    let size = l.size().max(l.align()).max(16).next_power_of_two();
-    (size <= 2048).then(|| size.ilog2() as usize - 4)
+    sizes::class(l.size(), l.align())
 }
 
 fn order(l: Layout) -> usize {
@@ -77,8 +87,8 @@ fn order(l: Layout) -> usize {
         .ilog2() as usize
 }
 
-// SAFETY: a block is on a free list or with one caller, never both; its size covers the layout's
-// size, and it is aligned to its size, or to a frame.
+// SAFETY: a block is free or with one caller, never both; its size covers the layout's size, and it is aligned as
+// `sizes` says, or to a frame.
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let Some(class) = class(l) else {
@@ -90,35 +100,31 @@ unsafe impl GlobalAlloc for Heap {
                 .take(order(l), reach)
                 .map_or(null_mut(), reach);
         };
-        let mut free = self.free[class].lock();
-        if free.0.is_null() {
-            let Some(frame) = FRAMES.lock().take(0, reach) else {
-                return null_mut();
+        let mut small = self.small[class].lock();
+        let block = small.take(reach).or_else(|| {
+            let run = small.order();
+            let (at, order) = {
+                let mut frames = FRAMES.lock();
+                let many = frames.take(run, reach).map(|at| (at, run));
+                many.or_else(|| Some((frames.take(0, reach)?, 0)))?
             };
-            let size = 16usize << class;
-            for at in (0..FRAME as usize).step_by(size) {
-                let block = reach(frame + at as u64);
-                // SAFETY: a free block's first bytes hold the next one.
-                unsafe { block.cast::<*mut u8>().write(free.0) };
-                free.0 = block;
-            }
-        }
-        let block = free.0;
-        // SAFETY: the block is on the list, so it holds the next.
-        free.0 = unsafe { block.cast::<*mut u8>().read() };
-        block
+            // SAFETY: the frames were just taken.
+            unsafe { small.add(at, order, reach) };
+            small.take(reach)
+        });
+        block.map_or(null_mut(), reach)
     }
 
     unsafe fn dealloc(&self, block: *mut u8, l: Layout) {
+        let at = physical(block);
         let Some(class) = class(l) else {
-            FRAMES
-                .lock()
-                .give(block as u64 - OWN.load(Relaxed), order(l), reach);
+            FRAMES.lock().give(at, order(l), reach);
             return;
         };
-        let mut free = self.free[class].lock();
-        // SAFETY: the caller gives the block back, so its bytes are the list's.
-        unsafe { block.cast::<*mut u8>().write(free.0) };
-        free.0 = block;
+        // SAFETY: the caller gives the block back, and it was one of this size.
+        let empty = unsafe { self.small[class].lock().give(at, reach) };
+        if let Some((slab, order)) = empty {
+            FRAMES.lock().give(slab, order, reach);
+        }
     }
 }
