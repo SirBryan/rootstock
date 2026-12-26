@@ -25,6 +25,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
 | `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator |
 | `abi` | What QEMU (or `run-vm`) and the monitor share; writes the C header | yes |
+| `linux-user` | What a static arm64 Linux program needs around its code: loading its file, its first stack, the answers to its system calls | no |
 | `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs | no |
 | `run-vm` | Test host: a small KVM machine for the monitor, with a UART and a timer, no QEMU | no |
 | `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no |
