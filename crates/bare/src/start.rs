@@ -176,6 +176,7 @@ global_asm!(
     "ldr x30, [x0, #240]",
     ".endm",
     ".balign 4096",
+    ".global vectors",
     "vectors:",
     ".irp offset, 0x000, 0x080, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380",
     "at_el1 \\offset",

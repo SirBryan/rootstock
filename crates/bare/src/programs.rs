@@ -1,9 +1,13 @@
 //! The programs, one to a file.
+mod code;
 mod exceptions;
+mod exclusives;
 mod floating;
+mod interrupts;
 mod paging;
 mod psci;
 mod registers;
+mod timers;
 
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -22,6 +26,11 @@ pub(crate) fn run(number: usize, name: &str) {
         "exceptions" => exceptions::run(),
         "registers" => registers::run(),
         "psci" => psci::run(),
+        "exclusives" => exclusives::run(),
+        "code" => code::run(),
+        "timers" => timers::run(),
+        "interrupts" => interrupts::one(),
+        "interrupts-smp" => interrupts::several(),
         "floating" => floating::run(),
         "paging-16k" => paging::run(Granule::K16),
         "paging-4k" => paging::run(Granule::K4),
@@ -33,6 +42,9 @@ pub(crate) fn run(number: usize, name: &str) {
 pub(crate) fn other(number: usize, started: &Started) -> ! {
     match PROGRAMS[RUNNING.load(SeqCst)].name {
         "psci" => psci::other(number, started),
+        "exclusives" => exclusives::other(number),
+        "code" => code::other(number),
+        "interrupts-smp" => interrupts::other(number),
         name => {
             say!("{name} has nothing to do for vCPU {number}");
             crate::psci::off()

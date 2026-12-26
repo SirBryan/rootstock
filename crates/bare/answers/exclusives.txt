@@ -1,0 +1,27 @@
+stxr alone: 1
+ldxr, stxr: (0, 5), now 7
+  a second stxr: 1
+  with clrex between: 1
+ldxp, stxp: (0, 0)
+  now 7 7
+ldaxrb, stlxrb: (0, 7)
+ldxrh, stxrh: (0, 7)
+ldxr, svc and back, stxr: 1
+# ldxr, svc, stxr in the handler: 0
+# a store of its own between: 1
+# a load of its own between: 0
+# stxr elsewhere: 1
+add by ldxr and stxr: 80000 0, wrong 0
+add by ldaxr and stlxr, 32 bits: 240000 0, wrong 0
+neighbouring bytes by ldxrb and stxrb: 538976288 0, wrong 0
+add to a pair by ldxp and stxp: 80000 160000, wrong 0
+add by ldadd: 80000 0, wrong 0
+add by cas: 80000 0, wrong 0
+add to a pair by casp: 80000 160000, wrong 0
+add behind a lock of swpa and stlr: 80000 0, wrong 0
+add behind a ticket lock with wfe: 80000 0, wrong 0
+a count told by sev: 20000 0, wrong 0
+a message by stlr and ldar: 100000 0, wrong 0
+a message by dmb ishst and dmb ishld: 100000 0, wrong 0
+both stores before both loads, with dmb ish: 20000 0, wrong 0
+a pair stored and loaded at once: 100000 100000, wrong 0

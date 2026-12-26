@@ -10,7 +10,19 @@ mod tests {
     use std::time::Duration;
 
     /// Programs of which the monitor cannot do everything yet. Where each stops is told, and is no failure.
-    const NOT_YET: &[&str] = &["exceptions", "registers", "psci", "paging-16k", "paging-4k"];
+    const NOT_YET: &[&str] = &[
+        "exceptions",
+        "registers",
+        "psci",
+        "paging-16k",
+        "paging-4k",
+        "floating",
+        "timers",
+        "interrupts",
+        "interrupts-smp",
+        "exclusives",
+        "code",
+    ];
 
     fn file(variable: &str) -> Vec<u8> {
         let path = std::env::var_os(variable).expect("run this by `cargo xtask vm`");

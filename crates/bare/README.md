@@ -9,7 +9,11 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `registers` | Which bits of each system register keep what is written |
 | `psci` | vCPUs switched on and off |
 | `floating` | Floating point switched off and on, and at its first use, as kernels do |
-| `paging-16k`, `paging-4k` | Page tables with either granule: rights with PAN, blocks and contiguous runs, faults and their addresses, memory types, TLBI, address spaces, AT |
+| `paging-16k`, `paging-4k` | Page tables with either granule: rights, sizes, faults, memory types, TLBI, address spaces, AT |
+| `timers` | Both timers, their interrupts, and loops that are interrupted |
+| `interrupts`, `interrupts-smp` | The GICv3: priorities, preemption, both ways to end an interrupt, groups, SGIs between vCPUs |
+| `exclusives` | Exclusive and atomic instructions, locks, `wfe` and the order of memory, on 4 vCPUs |
+| `code` | Code that changes, at both levels, under another address and by another vCPU |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it
 there with a program's number in `x0`. The program writes lines to the serial port and switches the machine off. The
@@ -27,6 +31,8 @@ cargo xtask referee --record psci       # record it anew
 ```
 
 The machine around the CPU is [`run-hv`](../run-hv)'s, so PSCI's answers are by Arm's specification and not the chip's.
+The interrupt controller is the framework's, in software: where it isn't what the specification says, the program leaves
+that out.
 Lines that begin with `#` are remarks and never compared. What else the architecture leaves open is said at the top of
 each program, and left out of what it writes.
 

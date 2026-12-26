@@ -1,0 +1,382 @@
+//! Memory shared by several vCPUs: exclusive and atomic instructions, order, sleep until a store.
+//!
+//! **Choices.** Whether an exclusive store succeeds behind other accesses of the same vCPU, or behind
+//! one to another address, is up to the machine and only remarked. The machine has 16-byte accesses
+//! that are single (FEAT_LSE2), as every Mac has.
+use core::arch::asm;
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+use crate::cpu::{Frame, forget, hook, step_over};
+use crate::mmu::{Granule, climb};
+use crate::psci::cpu_off;
+use crate::start::number;
+
+const CPUS: usize = 4;
+const ROUNDS: u64 = 20_000;
+
+/// Memory of its own cache lines.
+#[repr(C, align(128))]
+struct Line([AtomicU64; 2]);
+impl Line {
+    const fn new() -> Line {
+        Line([const { AtomicU64::new(0) }; 2])
+    }
+    fn at(&self) -> *mut u64 {
+        self.0[0].as_ptr()
+    }
+    fn get(&self) -> u64 {
+        self.0[0].load(SeqCst)
+    }
+    fn set(&self, value: u64) {
+        self.0[0].store(value, SeqCst);
+    }
+}
+
+static A: Line = Line::new();
+static B: Line = Line::new();
+static LOCK: Line = Line::new();
+static WRONG: Line = Line::new();
+/// The step that all vCPUs are at, and how many have done it.
+static STEP: Line = Line::new();
+static DONE: Line = Line::new();
+
+pub(crate) fn run() -> ! {
+    climb(Granule::K16, main)
+}
+
+/// Runs instructions on `A` with fixed registers: x0 its address, x1 a value, w2 and w3 answers.
+macro_rules! on_a {
+    ($($code:literal),+) => {{
+        let (first, second): (u64, u64);
+        // SAFETY: the code touches `A` and `B` alone, and the handler keeps all registers.
+        unsafe {
+            asm!($($code),+, in("x0") A.at(), in("x1") 7_u64, inout("x2") 9_u64 => first,
+                inout("x3") 9_u64 => second, in("x4") B.at(), clobber_abi("C"))
+        };
+        (first, second)
+    }};
+}
+
+extern "C" fn main() {
+    alone();
+    for cpu in 1..CPUS as u64 {
+        crate::psci::start(cpu);
+    }
+    for (step, (name, _)) in (1..).zip(STEPS) {
+        A.set(0);
+        A.0[1].store(0, SeqCst);
+        B.set(0);
+        DONE.set(0);
+        WRONG.set(0);
+        LOCK.set(0);
+        STEP.set(step);
+        run_step(0, step);
+        while DONE.get() != CPUS as u64 {
+            spin_loop();
+        }
+        say!(
+            "{name}: {} {}, wrong {}",
+            A.get(),
+            A.0[1].load(SeqCst),
+            WRONG.get()
+        );
+    }
+    STEP.set(STEPS.len() as u64 + 1);
+}
+
+fn alone() {
+    A.set(5);
+    say!("stxr alone: {}", on_a!("clrex", "stxr w2, x1, [x0]").0);
+    say!(
+        "ldxr, stxr: {:?}, now {}",
+        on_a!("ldxr x3, [x0]", "stxr w2, x1, [x0]"),
+        A.get()
+    );
+    say!(
+        "  a second stxr: {}",
+        on_a!("ldxr x3, [x0]", "stxr w2, x1, [x0]", "stxr w2, x1, [x0]").0
+    );
+    say!(
+        "  with clrex between: {}",
+        on_a!("ldxr x3, [x0]", "clrex", "stxr w2, x1, [x0]").0
+    );
+    say!(
+        "ldxp, stxp: {:?}",
+        on_a!("ldxp x2, x3, [x0]", "stxp w2, x1, x1, [x0]")
+    );
+    say!("  now {} {}", A.get(), A.0[1].load(SeqCst));
+    say!(
+        "ldaxrb, stlxrb: {:?}",
+        on_a!("ldaxrb w3, [x0]", "stlxrb w2, w1, [x0]")
+    );
+    say!(
+        "ldxrh, stxrh: {:?}",
+        on_a!("ldxrh w3, [x0]", "stxrh w2, w1, [x0]")
+    );
+    // `eret` ends the exclusive state, an exception alone need not.
+    hook(Some(step_over));
+    say!(
+        "ldxr, svc and back, stxr: {}",
+        on_a!("ldxr x3, [x0]", "svc #1", "stxr w2, x1, [x0]").0
+    );
+    fn store(frame: &mut Frame) {
+        let failed: u64;
+        // SAFETY: a store to `A`, whose address the code before had in x0.
+        unsafe {
+            asm!("stxr {f:w}, xzr, [{a}]", "clrex", f = out(reg) failed, a = in(reg) frame.x[0])
+        };
+        frame.x[2] = failed & 1;
+        step_over(frame);
+    }
+    hook(Some(store));
+    say!(
+        "# ldxr, svc, stxr in the handler: {}",
+        on_a!("ldxr x3, [x0]", "svc #1").0
+    );
+    hook(None);
+    forget();
+    say!(
+        "# a store of its own between: {}",
+        on_a!("ldxr x3, [x0]", "str x1, [x0]", "stxr w2, x1, [x0]").0
+    );
+    say!(
+        "# a load of its own between: {}",
+        on_a!("ldxr x3, [x0]", "ldr x3, [x0]", "stxr w2, x1, [x0]").0
+    );
+    say!(
+        "# stxr elsewhere: {}",
+        on_a!("ldxr x3, [x0]", "stxr w2, x1, [x4]").0
+    );
+}
+
+type Step = fn(cpu: usize);
+/// What all vCPUs do at once. Each step has the memory zeroed before.
+const STEPS: [(&str, Step); 14] = [
+    ("add by ldxr and stxr", |_| {
+        repeat(|| {
+            // SAFETY: an addition to `A`, here and in the steps below.
+            unsafe {
+                asm!("2: ldxr {v}, [{a}]", "add {v}, {v}, #1", "stxr {f:w}, {v}, [{a}]", "cbnz {f:w}, 2b",
+                    a = in(reg) A.at(), v = out(reg) _, f = out(reg) _)
+            };
+        });
+    }),
+    ("add by ldaxr and stlxr, 32 bits", |_| {
+        repeat(|| {
+            // SAFETY: as above.
+            unsafe {
+                asm!("2: ldaxr {v:w}, [{a}]", "add {v:w}, {v:w}, #3", "stlxr {f:w}, {v:w}, [{a}]", "cbnz {f:w}, 2b",
+                    a = in(reg) A.at(), v = out(reg) _, f = out(reg) _)
+            };
+        });
+    }),
+    ("neighbouring bytes by ldxrb and stxrb", |cpu| {
+        repeat(|| {
+            // SAFETY: as above, to the vCPU's own byte, so that the neighbours' stores come between.
+            unsafe {
+                asm!("2: ldxrb {v:w}, [{a}]", "add {v:w}, {v:w}, #1", "stxrb {f:w}, {v:w}, [{a}]", "cbnz {f:w}, 2b",
+                    a = in(reg) A.at().cast::<u8>().wrapping_add(cpu), v = out(reg) _, f = out(reg) _)
+            };
+        });
+    }),
+    ("add to a pair by ldxp and stxp", |_| {
+        repeat(|| {
+            // SAFETY: as above.
+            unsafe {
+                asm!("2: ldaxp {v}, {w}, [{a}]", "add {v}, {v}, #1", "add {w}, {w}, #2",
+                    "stlxp {f:w}, {v}, {w}, [{a}]", "cbnz {f:w}, 2b",
+                    a = in(reg) A.at(), v = out(reg) _, w = out(reg) _, f = out(reg) _)
+            };
+        });
+    }),
+    ("add by ldadd", |_| {
+        repeat(|| {
+            // SAFETY: as above.
+            unsafe {
+                asm!(".arch_extension lse", "ldadd {o}, {o}, [{a}]", a = in(reg) A.at(), o = inout(reg) 1_u64 => _)
+            };
+        });
+    }),
+    ("add by cas", |_| {
+        repeat(|| {
+            // SAFETY: as above.
+            unsafe {
+                asm!(".arch_extension lse", "ldr {v}, [{a}]", "2: mov {e}, {v}", "add {n}, {v}, #1", "casal {v}, {n}, [{a}]",
+                    "cmp {v}, {e}", "b.ne 2b",
+                    a = in(reg) A.at(), v = out(reg) _, e = out(reg) _, n = out(reg) _)
+            };
+        });
+    }),
+    ("add to a pair by casp", |_| {
+        repeat(|| {
+            // SAFETY: as above.
+            unsafe {
+                asm!(".arch_extension lse", "ldp x2, x3, [{a}]", "2: mov {e}, x2", "mov {g}, x3", "add x4, x2, #1", "add x5, x3, #2",
+                    "caspal x2, x3, x4, x5, [{a}]", "cmp x2, {e}", "ccmp x3, {g}, #0, eq", "b.ne 2b",
+                    a = in(reg) A.at(), e = out(reg) _, g = out(reg) _, out("x2") _, out("x3") _,
+                    out("x4") _, out("x5") _)
+            };
+        });
+    }),
+    ("add behind a lock of swpa and stlr", |_| {
+        repeat(|| {
+            // SAFETY: as above, and only by who has the lock.
+            unsafe {
+                asm!(".arch_extension lse", "2: mov {v:w}, #1", "swpa {v:w}, {v:w}, [{l}]", "cbnz {v:w}, 2b", "ldr {v}, [{a}]",
+                    "add {v}, {v}, #1", "str {v}, [{a}]", "stlr wzr, [{l}]",
+                    a = in(reg) A.at(), l = in(reg) LOCK.at(), v = out(reg) _)
+            };
+        });
+    }),
+    // As kernels do it: a waiting vCPU sleeps until the lock's word is written.
+    ("add behind a ticket lock with wfe", |_| {
+        repeat(|| {
+            // SAFETY: as above.
+            unsafe {
+                asm!(".arch_extension lse", "mov {t:w}, #0x10000", "ldadda {t:w}, {t:w}, [{l}]", "lsr {m:w}, {t:w}, #16",
+                    "cmp {m:w}, {t:w}, uxth", "b.eq 3f", "sevl",
+                    "2: wfe", "ldaxrh {t:w}, [{l}]", "cmp {t:w}, {m:w}", "b.ne 2b",
+                    "3: ldr {v}, [{a}]", "add {v}, {v}, #1", "str {v}, [{a}]",
+                    "ldrh {t:w}, [{l}]", "add {t:w}, {t:w}, #1", "stlrh {t:w}, [{l}]",
+                    a = in(reg) A.at(), l = in(reg) LOCK.at(), v = out(reg) _, t = out(reg) _, m = out(reg) _)
+            };
+        });
+    }),
+    // The first counts, the others sleep until it says so.
+    ("a count told by sev", |cpu| {
+        for n in 1..=ROUNDS {
+            if cpu == 0 {
+                A.set(n);
+                // SAFETY: only wakes the others.
+                unsafe { asm!("dsb ish", "sev") };
+                while n % 1000 == 0 && B.get() < n / 1000 * (CPUS as u64 - 1) {
+                    spin_loop();
+                }
+                continue;
+            }
+            while A.get() < n {
+                // SAFETY: only waits. An event that came since the look at the count ends it at once.
+                unsafe { asm!("wfe") };
+            }
+            if n % 1000 == 0 {
+                B.0[0].fetch_add(1, SeqCst);
+            }
+        }
+    }),
+    // One writes a number and then another with stlr, or behind dmb: who sees the second sees the first.
+    ("a message by stlr and ldar", |cpu| message(cpu, true)),
+    ("a message by dmb ishst and dmb ishld", |cpu| {
+        message(cpu, false)
+    }),
+    ("both stores before both loads, with dmb ish", |cpu| {
+        // Two pairs of vCPUs would disturb each other, so two of them look on.
+        if cpu > 1 {
+            return;
+        }
+        let (own, others) = if cpu == 0 { (&A, &B) } else { (&B, &A) };
+        for n in 1..=ROUNDS {
+            meet(n * 2 - 1);
+            let seen: u64;
+            // SAFETY: a store to one line and a load of another.
+            unsafe {
+                asm!("str {n}, [{own}]", "dmb ish", "ldr {seen}, [{others}]", n = in(reg) n,
+                    own = in(reg) own.at(), others = in(reg) others.at(), seen = out(reg) seen)
+            };
+            SEEN[cpu].set(seen);
+            meet(n * 2);
+            if cpu == 0 && SEEN[0].get() < n && SEEN[1].get() < n {
+                WRONG.set(WRONG.get() + 1);
+            }
+        }
+    }),
+    ("a pair stored and loaded at once", |cpu| {
+        for n in 1..=ROUNDS * 5 {
+            if cpu == 0 {
+                // SAFETY: 16 aligned bytes of `A`.
+                unsafe { asm!("stp {n}, {n}, [{a}]", n = in(reg) n, a = in(reg) A.at()) };
+                continue;
+            }
+            let (x, y): (u64, u64);
+            // SAFETY: as above.
+            unsafe {
+                asm!("ldp {x}, {y}, [{a}]", x = out(reg) x, y = out(reg) y, a = in(reg) A.at())
+            };
+            if x != y {
+                wrong();
+            }
+        }
+    }),
+];
+
+static SEEN: [Line; 2] = [const { Line::new() }; 2];
+static HERE: [Line; 2] = [const { Line::new() }; 2];
+
+/// Waits until both of the first two vCPUs are at a point.
+fn meet(point: u64) {
+    HERE[number()].set(point);
+    while HERE[1 - number()].get() < point {
+        spin_loop();
+    }
+}
+
+fn message(cpu: usize, ordered: bool) {
+    for n in 1..=ROUNDS * 5 {
+        if cpu == 0 {
+            if ordered {
+                // SAFETY: stores to `A` and `B`.
+                unsafe {
+                    asm!("str {n}, [{a}]", "stlr {n}, [{b}]", n = in(reg) n, a = in(reg) A.at(), b = in(reg) B.at())
+                };
+            } else {
+                // SAFETY: as above.
+                unsafe {
+                    asm!("str {n}, [{a}]", "dmb ishst", "str {n}, [{b}]", n = in(reg) n, a = in(reg) A.at(), b = in(reg) B.at())
+                };
+            }
+            continue;
+        }
+        let (first, second): (u64, u64);
+        if ordered {
+            // SAFETY: as above.
+            unsafe {
+                asm!("ldar {s}, [{b}]", "ldr {f}, [{a}]", s = out(reg) second, f = out(reg) first,
+                    a = in(reg) A.at(), b = in(reg) B.at())
+            };
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                asm!("ldr {s}, [{b}]", "dmb ishld", "ldr {f}, [{a}]", s = out(reg) second, f = out(reg) first,
+                    a = in(reg) A.at(), b = in(reg) B.at())
+            };
+        }
+        if first < second {
+            wrong();
+        }
+    }
+}
+
+fn wrong() {
+    WRONG.0[0].fetch_add(1, SeqCst);
+}
+
+fn repeat(what: impl Fn()) {
+    (0..ROUNDS).for_each(|_| what());
+}
+
+fn run_step(cpu: usize, step: u64) {
+    if let Some((_, what)) = STEPS.get(step as usize - 1) {
+        what(cpu);
+    }
+    DONE.0[0].fetch_add(1, SeqCst);
+}
+
+pub(crate) fn other(cpu: usize) -> ! {
+    for step in 1..=STEPS.len() as u64 {
+        while STEP.get() < step {
+            spin_loop();
+        }
+        run_step(cpu, step);
+    }
+    cpu_off()
+}

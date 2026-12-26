@@ -55,6 +55,11 @@ pub const PROGRAMS: &[Program] = programs! {
     "paging-16k" 1
     "paging-4k" 1
     "floating" 1
+    "timers" 1
+    "interrupts" 1
+    "interrupts-smp" 4
+    "exclusives" 4
+    "code" 4
 };
 
 /// The first line in which two answers differ.

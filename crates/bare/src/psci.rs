@@ -24,6 +24,16 @@ pub(crate) fn off() -> ! {
     rest()
 }
 
+/// Switches on another vCPU, which finds its way by [`programs::other`](crate::programs::other).
+pub(crate) fn start(cpu: u64) {
+    // It starts with the MMU off.
+    let entry = crate::mmu::physical(crate::start::other_start as *const ());
+    let answer = call(CPU_ON, [cpu, entry, cpu]);
+    if answer != 0 {
+        say!("switching on vCPU {cpu}: {:x}", answer);
+    }
+}
+
 /// Switches this vCPU off.
 pub(crate) fn cpu_off() -> ! {
     call(CPU_OFF, [0; 3]);

@@ -1,0 +1,45 @@
+cntfrq_el0: 24000000
+the counter went backwards 0 times
+virtual:
+#   enable 0 imask 0: 0 before the deadline, 4 behind it
+#   enable 0 imask 1: 2 before the deadline, 6 behind it
+  enable 1 imask 0: 1 before the deadline, 5 behind it
+  enable 1 imask 1: 3 before the deadline, 7 behind it
+  tval sets the deadline from now: true
+  and reads what is left: true, status 3
+  a negative one is over: true, status 7
+  and reads negative: true
+  deadline 0: status 7
+  the last deadline: status 3
+physical:
+#   enable 0 imask 0: 0 before the deadline, 4 behind it
+#   enable 0 imask 1: 2 before the deadline, 6 behind it
+  enable 1 imask 0: 1 before the deadline, 5 behind it
+  enable 1 imask 1: 3 before the deadline, 7 behind it
+  tval sets the deadline from now: true
+  and reads what is left: true, status 3
+  a negative one is over: true, status 7
+  and reads negative: true
+  deadline 0: status 7
+  the last deadline: status 3
+virtual at first: (0, 0)
+  over and masked: (0, 0)
+  over: (1, 0)
+  acknowledged 27, then 1023
+  off and ended: (0, 0)
+  gone again: (0, 0), true
+physical at first: (0, 0)
+  over and masked: (0, 0)
+  over: (1, 0)
+  pending true
+  acknowledged 30, then 1023
+  off and ended: (0, 0)
+  gone again: (0, 0), true
+wfi, masked: count 0, too early false
+  let in: count 1 interrupt 27 vector 280
+20 ticks, too early false
+wfe with an event stream ends
+an endless loop at el1: 50 interrupts
+a loop at el1: true true true
+a loop at el0: esr 56000fff, true true
+  interrupted often enough true, elsewhere 0

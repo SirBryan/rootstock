@@ -1,0 +1,67 @@
+# distributor 00000053 0478001f, iidr 00000000
+# icc_ctlr 4400 icc_sre 7
+at first: (0, 0) iar 1023 hppir 1023 rpr ff
+interrupt 5: priority e0 60
+  enabled true true
+  enabled false false
+  pending (true, true), then false
+  active true, then false
+interrupt 27: priority e0 60
+  enabled true true
+  enabled false false
+  pending (true, true), then false
+  active true, then false
+interrupt 40: priority e0 60
+  enabled true true
+  enabled false false
+  pending (true, true), then false
+  active true, then false
+interrupt 75: priority e0 60
+  enabled true true
+  enabled false false
+  pending (true, true), then false
+  active true, then false
+# configuration of the sgis: 0
+configuration of 40: 2
+configuration of 40: 0
+sent 1 at c0, 2 at 40, 3 at 80, 4 at 20; the mask at 80
+  (1, 0) hppir 4, iar 4, rpr 20
+  (1, 0) hppir 2, iar 2, rpr 40
+  (0, 0) hppir 3, iar 1023, rpr ff
+  without it: iar 3, rpr 80
+  without it: iar 1, rpr c0
+  without it: iar 1023, rpr ff
+1 runs at 60; 2 at 80 waits: (0, 0) hppir 2 iar 1023
+  3 at 40 goes before: rpr 40
+  ended: rpr 60 (0, 0)
+  ended: rpr ff (1, 0) iar 2
+binary point 5: 40 before 60 (1, 0), rpr 60
+  then 3
+binary point 6: 40 before 60 (0, 0), rpr 60
+  then 3
+binary point 7: 40 before 60 (0, 0), rpr 60
+  then 3
+split: 1 dropped, rpr ff, active true
+  sent again: (0, 0) iar 1023
+  another of the same priority: 2
+  ended: active true, iar 1
+  at the end: active false, (0, 0)
+off: (0, 0) iar 1023
+  on: (1, 0)
+  its group off: (0, 0)
+  off again: iar 1023
+  taken back: (0, 0) iar 1023
+served: pending and active (false, true), sent again (true, true)
+  comes again: 1, then 1023
+shared, configured 2: 40 (false, true), then (0, 0) 1023
+  taken back: 1023
+shared, configured 0: 40 (false, true), then (0, 0) 1023
+  taken back: 1023
+handlers inside handlers:
+  depth 1: 1, vector 280 spsr 305, rpr 80
+  depth 2: 2, vector 280 spsr 305, rpr 60
+  depth 3: 3, vector 280 spsr 305, rpr 40
+  depth 1: 3, vector 280 spsr 5, rpr 40
+  back at depth 0, rpr ff
+group 0: iar1 1023, iar0 6, rpr 60
+  ended: (0, 0) rpr ff
