@@ -6,6 +6,9 @@
 //! ```sh
 //! BLOCKS_EVERY=1 cargo nextest run --profile long --release -p xlate --test blocks
 //! ```
+//!
+//! `BLOCKS_EVERY=10 BLOCKS_FIRST=3` takes blocks 3, 13, 23 and so on: a tenth of the work, and ten runs
+//! with other firsts do all of it.
 #![cfg(target_arch = "x86_64")]
 
 use std::env;
@@ -56,7 +59,10 @@ fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Erro
             _ => Tester::new(translator, plan),
         }?;
         let (first, step) = match env::var("BLOCKS_EVERY") {
-            Ok(every) => (0, every.parse()?),
+            Ok(every) => {
+                let first = env::var("BLOCKS_FIRST").map_or(Ok(0), |first| first.parse());
+                (first?, every.parse()?)
+            }
             Err(_) => (turn * every, turns * every),
         };
         let numbers = (first..kind.blocks()).step_by(step as usize);
