@@ -3,6 +3,8 @@
 //! The code gives two numbers and jumps to a second page and back in between. That page never changes. Once
 //! a change is announced, both numbers are the new ones, until the next change begins.
 //!
+//! Then the three are in a loop that has no end, until its code gets one, or goes.
+//!
 //! **Choices.** The first vCPU changes instructions that others may be running, which ARM only defines for a
 //! few. What they get meanwhile is not looked at.
 use core::arch::asm;
@@ -28,6 +30,9 @@ const AT: u64 = 0x1040;
 /// EL0's code in the same page.
 const USERS_AT: u64 = 0x2000;
 
+/// The loop in the same page.
+const LOOP_AT: u64 = 0x3000;
+
 const RET: u32 = 0xd65f_03c0;
 /// `mov w0, #n`.
 fn first(n: u64) -> u32 {
@@ -37,6 +42,9 @@ fn first(n: u64) -> u32 {
 fn second(n: u64) -> u32 {
     first(n) | 1
 }
+const NOP: u32 = 0xd503_201f;
+/// `ldadd x0, x1, [x2]`, which some CPUs lack.
+const ADD: u32 = 0xf820_0041;
 /// `b` by so many bytes.
 fn branch(bytes: i64) -> u32 {
     0x1400_0000 | (bytes / 4) as u32 & 0x03ff_ffff
@@ -60,12 +68,13 @@ impl Line {
     }
 }
 
-/// What the others do now, in the last two bits, and which step this is, in the others.
+/// What the others do now, in the last three bits, and which step this is, in the others.
 static STEP: Line = Line::new();
 const NOTHING: u64 = 0;
 const CALL: u64 = 1;
 const SWITCH: u64 = 2;
 const END: u64 = 3;
+const LOOP: u64 = 4;
 /// The code, and the two sets of tables for the low half, which have other pages for it.
 static CODE: Line = Line::new();
 static ROOTS: [Line; 2] = [const { Line::new() }; 2];
@@ -80,6 +89,8 @@ static CALLS: [Line; CPUS] = [const { Line::new() }; CPUS];
 static OLD: Line = Line::new();
 static FAULTS: Line = Line::new();
 static LEFT: Line = Line::new();
+/// What the loop of each vCPU adds to.
+static ADDED: [Line; CPUS] = [const { Line::new() }; CPUS];
 /// When the others began, by the counter.
 static START: Line = Line::new();
 
@@ -207,11 +218,89 @@ extern "C" fn main() {
         switch(0, kind);
         end(&format_args!("{name}"));
     }
+    leave_loops(&lows[0], frames);
     next(END);
 }
 
+/// Has the others go into a loop, and ends it for them: its last word becomes another, or its page.
+fn leave_loops(tables: &Tables, frames: [u64; 2]) {
+    let [frame, open] = frames;
+    let last = LOOP_AT + 4;
+    let end_it = |word| {
+        put(frame, last, word);
+        maintain!("dc cvau", reach::<u8>(frame + last) as u64);
+    };
+    for (frame, last_word) in [(frame, branch(-4)), (open, NOP)] {
+        put(frame, LOOP_AT, ADD);
+        put(frame, last, last_word);
+        put(frame, last + 4, RET);
+        maintain!("dc cvau", reach::<u8>(frame + LOOP_AT) as u64);
+    }
+    maintain!("ic ialluis");
+    let page = LOW >> 12;
+    for (kind, name) in (0..).zip([
+        "its line is dropped",
+        "all code is dropped",
+        "its page goes",
+        "its page becomes another",
+    ]) {
+        KIND.set(kind);
+        begin(LOOP, LOW + LOOP_AT);
+        for n in 1..=rounds() {
+            ANNOUNCED.set(n);
+            // All are in the loop.
+            let before = [1, 2, 3].map(|cpu| ADDED[cpu].get());
+            while (1..CPUS).any(|cpu| ADDED[cpu].get() < before[cpu - 1] + 20) {
+                spin_loop();
+            }
+            match kind {
+                0 => {
+                    end_it(NOP);
+                    maintain!("ic ivau", reach::<u8>(frame + last) as u64);
+                }
+                1 => {
+                    end_it(NOP);
+                    maintain!("ic ialluis");
+                }
+                2 => {
+                    tables.set(LOW, 3, 0);
+                    maintain!("tlbi vaae1is", page);
+                }
+                _ => {
+                    tables.set(LOW, 3, 0);
+                    maintain!("tlbi vmalle1is");
+                    tables.map(LOW, 3, open, MEMORY | NOT_GLOBAL);
+                }
+            }
+            while (1..CPUS).any(|cpu| CALLS[cpu].get() != n) {
+                spin_loop();
+            }
+            // As it was, for the next time.
+            if kind < 2 {
+                end_it(branch(-4));
+                maintain!("ic ivau", reach::<u8>(frame + last) as u64);
+            } else {
+                tables.set(LOW, 3, 0);
+                maintain!("tlbi vaae1is", page);
+                tables.map(LOW, 3, frame, MEMORY | NOT_GLOBAL);
+            }
+        }
+        let took = each_took(START.get(), rounds());
+        next(NOTHING);
+        let faults = FAULTS.get();
+        let wrong = match kind {
+            0 | 1 => faults,
+            2 => rounds() * (CPUS as u64 - 1) - faults,
+            // Between the two pages there is none.
+            _ => 0,
+        };
+        say!("a loop without end, and {name}: {wrong} ended in another way");
+        say!("# {took} ns each time");
+    }
+}
+
 fn next(what: u64) {
-    STEP.set(((STEP.get() >> 2) + 1) << 2 | what);
+    STEP.set(((STEP.get() >> 3) + 1) << 3 | what);
 }
 
 /// Has the others call the code at this address.
@@ -263,6 +352,18 @@ fn call(code: u64) -> Option<[u64; 2]> {
             out("x9") faulted, clobber_abi("C"))
     };
     (faulted == 0).then_some([a, b])
+}
+
+/// Runs the loop until it ends. False: by a fault, as the code is not there.
+fn is_left(code: u64, count: &Line) -> bool {
+    let faulted: u64;
+    // SAFETY: the loop adds x0 to the counter and changes x1. If its page is not there, the handler comes back from
+    // the call with x9 set.
+    unsafe {
+        asm!("isb", "mov x9, #0", "blr {code}", code = in(reg) code, in("x0") 1, out("x1") _,
+            in("x2") count.0.as_ptr(), out("x9") faulted, clobber_abi("C"))
+    };
+    faulted == 0
 }
 
 fn count(cpu: usize, got: Option<[u64; 2]>, number: u64) {
@@ -343,7 +444,7 @@ pub(crate) fn other(cpu: usize) -> ! {
             continue;
         }
         done = step;
-        match step & 3 {
+        match step & 7 {
             CALL => {
                 while STEP.get() == step {
                     let (announced, number) = (ANNOUNCED.get(), NUMBER.get());
@@ -354,6 +455,21 @@ pub(crate) fn other(cpu: usize) -> ! {
                 }
             }
             SWITCH => switch(cpu, KIND.get()),
+            LOOP => {
+                for n in 1..=rounds() {
+                    while ANNOUNCED.get() != n {
+                        spin_loop();
+                    }
+                    if !is_left(CODE.get(), &ADDED[cpu]) {
+                        FAULTS.add();
+                    }
+                    CALLS[cpu].add();
+                }
+                // `begin` of the next one waits for nobody.
+                while STEP.get() == step {
+                    spin_loop();
+                }
+            }
             END => cpu_off(),
             _ => continue,
         }

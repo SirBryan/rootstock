@@ -16,7 +16,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `code` | Code that changes, at both levels, under another address and by another vCPU |
 | `order` | The [litmus tests](../litmus) of the order of memory, on up to 4 vCPUs, by two mappings |
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
-| `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it |
+| `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it
