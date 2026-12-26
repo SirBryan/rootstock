@@ -25,6 +25,7 @@ mod area;
 mod chunks;
 mod extents;
 mod lock;
+mod lookups;
 #[cfg(test)]
 mod model;
 mod moments;
@@ -51,6 +52,7 @@ pub use area::{Area, Entry};
 use chunks::Chunks;
 use extents::{Extents, GRAIN};
 use lock::{Guard, Lock};
+use lookups::{Lookup, Lookups, Whose};
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
@@ -128,6 +130,8 @@ pub struct Table {
     pub mask: u64,
     space: SpaceId,
     ctx: Ctx,
+    /// Of its record in [`Lookups`].
+    number: u32,
 }
 
 impl Table {
@@ -230,7 +234,7 @@ struct Inner {
     changed: BTreeMap<u64, Changed>,
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
     met: Box<[u64]>,
-    lookup: BTreeMap<(SpaceId, Ctx), Lookup>,
+    lookup: Lookups,
     /// How often a table was asked for.
     asked: u64,
     /// For EL0 and EL1, the tables that are idle, those first that were first.
@@ -372,20 +376,6 @@ impl Places {
     }
 }
 
-struct Lookup {
-    /// Offset in the area.
-    at: u32,
-    /// Units that are not its own have been written to it, so it may hold something when its space has no units.
-    shared: bool,
-    /// The last drop of its space that began, if nobody has asked for it or written to it since.
-    unused_since: Option<Moment>,
-    /// Which of all the times that a table was asked for was the last one for it.
-    asked: u64,
-    /// Its space was dropped then, and it has not been used since. So no vCPU that has been quiet after
-    /// that has it.
-    idle: Option<Moment>,
-}
-
 /// No exit, or no slot.
 const NONE: u32 = u32::MAX;
 
@@ -511,7 +501,7 @@ impl Cache {
                 tagged: BTreeMap::new(),
                 changed: BTreeMap::new(),
                 met: alloc::vec![0; MET].into(),
-                lookup: BTreeMap::new(),
+                lookup: Lookups::new(),
                 asked: 0,
                 idle: [BTreeSet::new(), BTreeSet::new()],
                 retired: Queue::new(),
@@ -916,9 +906,10 @@ impl Cache {
         let moment = self.moments.next();
         match dropped {
             Dropped::Frames(frames) => inner.forget(frames),
-            Dropped::Spaces(spaces) => inner
-                .tables_of(spaces)
-                .for_each(|(_, table)| table.unused_since = Some(moment)),
+            Dropped::Spaces(spaces) => {
+                let begun = |table: &mut Lookup| table.unused_since = Some(moment);
+                inner.lookup.for_each_of(spaces, begun);
+            }
             _ => {}
         }
         // First: a unit placed from here on was translated after the change this drop is for.
@@ -1316,12 +1307,9 @@ impl Inner {
 
     fn table(&mut self, space: SpaceId, ctx: Ctx, moments: &Moments) -> Option<Table> {
         let len = self.table_len;
-        self.use_table(space, ctx);
         self.asked += 1;
-        let asked = self.asked;
-        let at = if let Some(lookup) = self.lookup.get_mut(&(space, ctx)) {
-            lookup.asked = asked;
-            lookup.at
+        let number = if let Some(number) = self.lookup.number((space, ctx)) {
+            number
         } else {
             let level = level(ctx);
             let (at, empty) = match self.take_idle(level, moments) {
@@ -1331,58 +1319,52 @@ impl Inner {
             if !empty {
                 self.tables[level].area.empty_entries(at, len);
             }
-            let lookup = Lookup {
+            self.lookup.add(Lookup {
+                whose: (space, ctx),
                 at,
                 shared: false,
                 unused_since: None,
-                asked,
+                asked: 0,
                 idle: None,
-            };
-            self.lookup.insert((space, ctx), lookup);
-            at
+            })
         };
+        let asked = self.asked;
+        let lookup = self.use_table(number, (space, ctx))?;
+        lookup.asked = asked;
+        let at = lookup.at;
         let mask = u64::from(len - size_of::<Entry>() as u32);
         Some(Table {
             at: self.tables[level(ctx)].area.run(at),
             mask,
             space,
             ctx,
+            number,
         })
-    }
-
-    fn tables_of(
-        &mut self,
-        spaces: &RangeInclusive<SpaceId>,
-    ) -> impl Iterator<Item = ((SpaceId, Ctx), &mut Lookup)> {
-        let of = (*spaces.start(), Ctx(0))..=(*spaces.end(), Ctx(u32::MAX));
-        self.lookup.range_mut(of).map(|(&of, lookup)| (of, lookup))
     }
 
     /// The end of a drop of spaces, whose tables may not be needed again: an ASID is given to one program
     /// after the other, and nothing says which drop is a program's end. If another drop of a space has begun
     /// meanwhile, there may still be something in its table, and that one sees to it.
     fn rest_tables(&mut self, spaces: &RangeInclusive<SpaceId>, since: Moment) {
-        let mut idle = Vec::new();
-        for (of, lookup) in self.tables_of(spaces) {
+        let idle = &mut self.idle;
+        self.lookup.for_each_of(spaces, |lookup| {
             if lookup.unused_since == Some(since) && lookup.idle.is_none() {
                 lookup.idle = Some(since);
-                idle.push(of);
+                let (space, ctx) = lookup.whose;
+                idle[level(ctx)].insert((since, space, ctx));
             }
-        }
-        for (space, ctx) in idle {
-            self.idle[level(ctx)].insert((since, space, ctx));
-        }
+        });
     }
 
     /// Someone uses a table, if there is one.
-    fn use_table(&mut self, space: SpaceId, ctx: Ctx) {
-        let Some(lookup) = self.lookup.get_mut(&(space, ctx)) else {
-            return;
-        };
+    fn use_table(&mut self, number: u32, whose: Whose) -> Option<&mut Lookup> {
+        let lookup = self.lookup.get(number, whose)?;
         lookup.unused_since = None;
         if let Some(since) = lookup.idle.take() {
+            let (space, ctx) = whose;
             self.idle[level(ctx)].remove(&(since, space, ctx));
         }
+        Some(lookup)
     }
 
     /// Takes the table that has been idle for longest out of use, if no vCPU has it.
@@ -1392,7 +1374,7 @@ impl Inner {
             return None;
         }
         self.idle[level].pop_first();
-        self.lookup.remove(&(space, ctx))
+        self.lookup.remove((space, ctx))
     }
 
     /// Takes a part of each level's lookup tables out of use: first those of spaces that were dropped, then
@@ -1400,17 +1382,15 @@ impl Inner {
     fn take_oldest_tables(&mut self) -> Vec<Retired> {
         let mut taken = Vec::new();
         for level in 0..self.tables.len() {
-            let its = self
-                .lookup
-                .iter()
-                .filter(|((_, ctx), _)| self::level(*ctx) == level);
+            let its = self.lookup.iter();
             let mut by_age: Vec<_> = its
-                .map(|(&of, lookup)| (lookup.idle.is_none(), lookup.asked, of))
+                .filter(|lookup| self::level(lookup.whose.1) == level)
+                .map(|lookup| (lookup.idle.is_none(), lookup.asked, lookup.whose))
                 .collect();
             by_age.sort_unstable();
             by_age.truncate(by_age.len().div_ceil(ROOM as usize));
             for (_, _, (space, ctx)) in by_age {
-                if let Some(Lookup { at, idle, .. }) = self.lookup.remove(&(space, ctx)) {
+                if let Some(Lookup { at, idle, .. }) = self.lookup.remove((space, ctx)) {
                     if let Some(since) = idle {
                         self.idle[level].remove(&(since, space, ctx));
                     }
@@ -1492,23 +1472,26 @@ impl Inner {
         let Some(key) = self.live(to.unit).map(|unit| unit.key) else {
             return false;
         };
-        let reachable = table.space.leads_to(key.space);
-        let Some(lookup) = self.lookup.get_mut(&(table.space, table.ctx)) else {
+        let whose = (table.space, table.ctx);
+        let level = level(table.ctx);
+        if key.ctx != table.ctx || !table.space.leads_to(key.space) {
+            return false;
+        }
+        // One that went is another's by now, or its space has got another.
+        let Some(lookup) = self.lookup.get(table.number, whose) else {
             return false;
         };
-        let area = &mut self.tables[level(table.ctx)].area;
-        if key.ctx != table.ctx || !reachable || area.run(lookup.at) != table.at {
+        let (at, area) = (lookup.at, &mut self.tables[level].area);
+        if area.run(at) != table.at {
             return false;
         }
         lookup.shared |= key.space != table.space;
-        area.store_entry(
-            lookup.at + entry_offset(to.pc, table.mask),
-            Entry {
-                pc: to.pc,
-                host: to.host,
-            },
-        );
-        self.use_table(table.space, table.ctx);
+        let entry = Entry {
+            pc: to.pc,
+            host: to.host,
+        };
+        area.store_entry(at + entry_offset(to.pc, table.mask), entry);
+        self.use_table(table.number, whose);
         true
     }
 
@@ -1618,10 +1601,8 @@ impl Inner {
         } else {
             key.space
         };
-        for (&(space, ctx), lookup) in self
-            .lookup
-            .range((first, Ctx(0))..=(key.space, Ctx(u32::MAX)))
-        {
+        for lookup in self.lookup.of(&(first..=key.space)) {
+            let (space, ctx) = lookup.whose;
             if ctx != key.ctx || !space.leads_to(key.space) {
                 continue;
             }
