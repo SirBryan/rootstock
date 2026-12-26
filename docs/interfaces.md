@@ -479,8 +479,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
 9. **Order of memory.** Plain loads and stores are plain. LDAR and LDAPR are plain loads. STLR is `xchg`, or a store and a locked operation. DMB ISHLD and ISHST keep the compiler from
-   moving accesses and emit nothing. DMB ISH and DSB are a locked operation. **The translator never moves, joins or drops a guest memory access**, except that a pair may be one access when
-   aligned.
+   moving accesses and emit nothing. DMB ISH and DSB are a locked operation. **The translator never moves, joins or drops a guest memory access**, except that all that one instruction
+   accesses may be one access. Where such a store crosses into a page that faults, nothing is stored, and the instruction starts again. By-hand accesses to devices keep ARM's sizes.
    **16 bytes at once.** The guest is told LSE2 (ID_AA64MMFR2_EL1.AT = 1), as every Mac has it and Apple's Objective-C runtime counts on it for its method caches. An aligned 16-byte
    `vmovdqa` (or `vmovdqu` to an aligned address) is atomic on every Intel and AMD CPU with AVX, by both makers' manuals. So LDP, STP and Q loads and stores use one 16-byte access, but for a base of SP or
    X29, which use two 8-byte moves: no other CPU reads a stack slot pair it was not given by an ordered store. An LDP of two 8-byte registers also uses two where bit 3 of its address is
