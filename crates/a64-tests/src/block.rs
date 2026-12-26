@@ -66,7 +66,7 @@ struct Group {
 }
 
 /// The fields that name a register, with their lowest bit: `Rn` and 5.
-fn registers(leaf: &Leaf) -> impl Iterator<Item = (&'static str, u32)> {
+pub(crate) fn registers(leaf: &Leaf) -> impl Iterator<Item = (&'static str, u32)> {
     let fields = leaf.fields.split(' ');
     fields.filter_map(|field| {
         let mut parts = field.split(':');
@@ -84,7 +84,7 @@ pub struct Maker {
 }
 
 /// Whether the chip the recordings are from has it.
-const fn on_chip(need: Need) -> bool {
+pub(crate) const fn on_chip(need: Need) -> bool {
     !matches!(
         need,
         Need::Cssc
@@ -844,7 +844,7 @@ pub fn settled(outcome: Outcome, memory: &[u8; WINDOW_BYTES]) -> &[u8] {
 }
 
 /// The address an instruction accesses first. `None`: it accesses nothing.
-fn reach(inst: &Inst, state: &State) -> Option<u64> {
+pub(crate) fn reach(inst: &Inst, state: &State) -> Option<u64> {
     let read = |r: Reg| match r {
         Reg::SP => state.sp,
         Reg(n) => state.x.get(usize::from(n)).copied().unwrap_or(0),

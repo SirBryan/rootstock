@@ -13,6 +13,24 @@ use crate::{
     CODE_AT, Disturbance, Disturbed, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window,
 };
 
+/// What is known to end otherwise than on the chip where the translator does it, and in how many cases.
+///
+/// An ordered access that is not aligned and crosses 16 bytes gets an alignment fault there. Here it is
+/// done, in order but not at once, as other ARM CPUs may do too: a test at each such access would cost
+/// every program something, and none counts on the fault.
+///
+/// The others are bits of FPSR that docs/plan.md names: a product rounded up to the least normal
+/// number, without its underflow; and a result flushed to zero, with an inexact result too many.
+pub const ACCEPTED: [(&str, usize); 7] = [
+    ("LDLAR_LR64_ldstord", 1),
+    ("LDAPURSW_64_ldapstl_unscaled", 1),
+    ("STLUR_64_ldapstl_unscaled", 1),
+    ("FMUL_D_floatdp2", 1),
+    ("FMUL_asimdelem_R_SD", 1),
+    ("FCVT_SD_floatdp1", 1),
+    ("FMULX_asisdsame_only", 1),
+];
+
 /// How a machine did on one encoding.
 #[derive(Debug)]
 pub struct Score {
@@ -78,31 +96,39 @@ pub fn explain(case: &Case, chip: &Answer, other: &Answer) -> String {
     text
 }
 
-fn describe(text: &mut String, case: &Case, chip: &Answer, other: &Answer) -> std::fmt::Result {
+/// A case's words, and the registers they read.
+pub(crate) fn from(case: &Case) -> String {
+    let mut text = String::new();
+    // Writing to a string does not fail.
     let mut uses = a64::Mask::default();
     for &word in &case.words {
         let inst = decode(word);
         uses = uses | inst.uses();
-        writeln!(text, "{word:08x} {inst}")?;
+        let _ = writeln!(text, "{word:08x} {inst}");
     }
     let before = &case.state;
-    write!(text, "  from")?;
+    let _ = write!(text, "  from");
     for n in (0..31).filter(|n| uses.x >> n & 1 != 0) {
-        write!(text, " x{n}={:#x}", before.x[n])?;
+        let _ = write!(text, " x{n}={:#x}", before.x[n]);
     }
     if uses.x >> 31 != 0 {
-        write!(text, " sp={:#x}", before.sp)?;
+        let _ = write!(text, " sp={:#x}", before.sp);
     }
     for n in (0..32).filter(|n| uses.v >> n & 1 != 0) {
-        write!(text, " v{n}={:#034x}", before.v[n])?;
+        let _ = write!(text, " v{n}={:#034x}", before.v[n]);
     }
-    writeln!(
+    let _ = writeln!(
         text,
         " nzcv={:#x} fpcr={:#x} fpsr={:#x}",
         before.nzcv >> 28,
         before.fpcr,
         before.fpsr
-    )?;
+    );
+    text
+}
+
+fn describe(text: &mut String, case: &Case, chip: &Answer, other: &Answer) -> std::fmt::Result {
+    text.push_str(&from(case));
     if chip.outcome != other.outcome {
         writeln!(
             text,

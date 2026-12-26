@@ -13,6 +13,7 @@ pub mod case;
 #[allow(unsafe_code, reason = "it runs words as they are")]
 pub mod chip;
 pub mod compare;
+pub mod forms;
 pub mod random;
 pub mod table;
 pub mod values;

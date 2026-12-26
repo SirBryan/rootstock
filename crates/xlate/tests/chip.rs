@@ -5,30 +5,12 @@ use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use a64_tests::answers::{Group, recording};
-use a64_tests::compare::{Score, compare};
+use a64_tests::compare::{ACCEPTED, Score, compare};
 use a64_tests::table::Table;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::{Error, Tester, features};
 use state::{Features, Plan};
 use xlate::Translator;
-
-/// What is known to end otherwise than on the chip, and in how many cases.
-///
-/// An ordered access that is not aligned and crosses 16 bytes gets an alignment fault there. Here it is
-/// done, in order but not at once, as other ARM CPUs may do too: a test at each such access would cost
-/// every program something, and none counts on the fault.
-///
-/// The others are bits of FPSR that docs/plan.md names: a product rounded up to the least normal
-/// number, without its underflow; and a result flushed to zero, with an inexact result too many.
-const ACCEPTED: [(&str, usize); 7] = [
-    ("LDLAR_LR64_ldstord", 1),
-    ("LDAPURSW_64_ldapstl_unscaled", 1),
-    ("STLUR_64_ldapstl_unscaled", 1),
-    ("FMUL_D_floatdp2", 1),
-    ("FMUL_asimdelem_R_SD", 1),
-    ("FCVT_SD_floatdp1", 1),
-    ("FMULX_asisdsame_only", 1),
-];
 
 /// How many cases of a group are translated, at least. What is not is `Undefined`, and never a guess.
 fn translated(group: Group) -> usize {

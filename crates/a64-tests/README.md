@@ -12,11 +12,20 @@ let scores = compare(&mut machine, recording(Group::Integer), &Table::new(), |_n
 Each `Score` says how many cases of an encoding ended as on the chip, how many the machine calls undefined, and the
 first that differs, in words. [`xlate`'s test](../xlate/tests/chip.rs) does this with the translator.
 
+Two more kinds of recording have a hash of each answer, and no more:
+
+- **Forms** (`forms-*.bin`): every immediate and operation of each encoding that can be counted out, 1.42 million
+  instructions in all, with a byte for each. For what is wrong for one shift or one bit pattern alone.
+- **Blocks** (`blocks.bin`): 36,000 short random programs, for what goes wrong between instructions.
+
+`record show` tells what the chip did in one of them.
+
 ## Tools
 
 | Command | What it does |
 |---|---|
 | `cargo run --release -p a64-tests --bin record NUMBERS [GROUP...]` | Records the answers again. Needs an ARM Mac |
+| `cargo run --release -p a64-tests --bin record show NAME NUMBER` | Tells what the chip does with a form, such as `ADD_64_addsub_imm 7`, or in a block, such as `Memory 7` |
 | `cargo run --release -p a64-tests --bin against-llvm` | Compares the decoder with LLVM's on every word outside SVE and SME. Needs LLVM's headers and a C++ compiler |
 | `cargo run --release -p a64-tests --bin arm-table DIRECTORY` | Makes `spec/a64.tsv` and `a64`'s names from Arm's machine-readable architecture |
 | `cargo run --profile dist -p a64-tests --bin decode-speed [FILE]` | Measures the decoder |
@@ -29,4 +38,5 @@ A change to the cases makes the old recordings useless, and the reader refuses t
 
 - `src/case.rs`, `src/values.rs`, `src/random.rs`: the cases, made from a seed and never stored.
 - `src/answers.rs`: the recordings' form. `src/compare.rs`: the comparison.
+- `src/forms.rs`, `src/block.rs`: the forms and the blocks, with their recordings' forms.
 - `src/chip.rs`: running a case on the chip. `src/table.rs`: the encodings in `spec/a64.tsv`.

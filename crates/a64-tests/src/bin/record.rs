@@ -6,11 +6,12 @@
 //! ```
 //!
 //! NUMBERS is how many case numbers each encoding gets, and GROUP a file of
-//! `crates/a64-tests/answers/`, such as `integer` or `blocks`: all of them, if none is named. It is an
-//! ordinary process: no privileges, a minute of one core. It prints the encodings without a recording,
-//! and why.
+//! `crates/a64-tests/answers/`, such as `integer` or `blocks`, or `forms` for the four of those: all of
+//! them, if none is named. It is an ordinary process: no privileges, a few minutes of one core. It prints
+//! the encodings without a recording, and why.
 //!
-//! The second form records nothing. It prints what each instruction of a block does, such as `Memory 7`.
+//! The second form records nothing. It prints what each instruction of a block does, such as `Memory 7`,
+//! or what the chip makes of a form, such as `ADD_64_addsub_imm 7`.
 //!
 //! It holds the decoder to the chip as well, and writes nothing where one goes against the other.
 //! Every case runs three times. The second run must answer as the first. The third has other values
@@ -49,10 +50,10 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         .ok_or("record NUMBERS [GROUP...]")?
         .parse()?;
     let named: Vec<String> = arguments.collect();
-    if let Some(name) = named
-        .iter()
-        .find(|name| *name != "blocks" && Group::ALL.iter().all(|g| g.name() != **name))
-    {
+    if let Some(name) = named.iter().find(|name| {
+        !["blocks", "forms"].contains(&name.as_str())
+            && Group::ALL.iter().all(|g| g.name() != **name)
+    }) {
         return Err(format!("there is no group {name}").into());
     }
     let table = Table::new();
@@ -146,6 +147,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         wrong += 1;
         println!("WRONG {complaint}");
     }
+    if named.is_empty() || named.iter().any(|name| name == "forms") {
+        wrong += forms(&mut chip, &table)?;
+    }
     if let Some(complaint) = reserved(&mut chip, &table) {
         wrong += 1;
         println!("WRONG {complaint}");
@@ -163,15 +167,74 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
 /// What each instruction of a block does.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn show(kind: &str, number: u32) -> Result<String, Box<dyn Error>> {
+    use a64_tests::answers::run;
     use a64_tests::block::{Kind, Maker, trace};
     use a64_tests::chip::Chip;
+    use a64_tests::forms::{form, tell};
     use a64_tests::table::Table;
 
+    let table = Box::leak(Box::new(Table::new()));
+    if let Some(leaf) = table.leaves.iter().find(|leaf| leaf.name == kind) {
+        let case = form(leaf, number).ok_or("it is not compared")?;
+        return Ok(tell(&case, &run(&mut Chip::new()?, &case)));
+    }
     let kind = Kind::ALL.into_iter().find(|k| format!("{k:?}") == kind);
-    let kind = kind.ok_or("there is no such kind")?;
-    let block = Maker::new(Box::leak(Box::new(Table::new()))).block(kind, number);
+    let kind = kind.ok_or("there is no such kind or encoding")?;
+    let block = Maker::new(table).block(kind, number);
     let trace = trace(&mut Chip::new()?, &block, true);
     Ok(trace.map_or("it is not compared".into(), |trace| trace.tell()))
+}
+
+/// Records the forms, and tells how many encodings have one that goes against the decoder.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn forms(
+    chip: &mut dyn a64_tests::Machine,
+    table: &a64_tests::table::Table,
+) -> Result<u32, Box<dyn Error>> {
+    use std::fs;
+
+    use a64_tests::Outcome;
+    use a64_tests::answers::{Group, run};
+    use a64_tests::forms::{digest, encodings, file, form, forms, tell};
+
+    let mut wrong = 0;
+    for group in Group::ALL {
+        let mut all = Vec::new();
+        for leaf in encodings(table, group) {
+            let mut complaint = None;
+            let answers = (0..forms(leaf)).map(|number| {
+                let Some(case) = form(leaf, number) else {
+                    return 0;
+                };
+                let answer = run(chip, &case);
+                if complaint.is_none() {
+                    let undefined = answer.outcome == Outcome::Undefined;
+                    let what = undefined.then(|| "undefined on the chip".into());
+                    let what = what.or_else(|| against(chip, &case, &answer));
+                    complaint =
+                        what.map(|what| format!("{number}: {what}\n{}", tell(&case, &answer)));
+                }
+                digest(&answer)
+            });
+            let answers: Vec<u8> = answers.collect();
+            if let Some(complaint) = complaint {
+                wrong += 1;
+                println!("WRONG {} {complaint}", leaf.name);
+            }
+            all.push((leaf, answers));
+        }
+        let (name, bytes) = (group.name(), file(&all));
+        let count = all.iter().flat_map(|(_, answers)| answers);
+        let count = count.filter(|answer| **answer != 0).count();
+        println!(
+            "{name}: {} encodings, {count} forms, {} bytes",
+            all.len(),
+            bytes.len()
+        );
+        let path = format!("{}/answers/forms-{name}.bin", env!("CARGO_MANIFEST_DIR"));
+        fs::write(&path, bytes).map_err(|e| format!("writing {path}: {e}"))?;
+    }
+    Ok(wrong)
 }
 
 /// Records the blocks, or says what goes against what a block should be.

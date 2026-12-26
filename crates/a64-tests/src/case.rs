@@ -259,7 +259,12 @@ impl Case {
     pub fn new(leaf: &Leaf, number: u32) -> Option<Case> {
         let mut random = Random(u64::from(leaf.value) << 32 | u64::from(number));
         random.bits();
-        let mut word = random.word() & !(leaf.mask | leaf.loose) | leaf.value;
+        let word = random.word() & !(leaf.mask | leaf.loose) | leaf.value;
+        Case::of(leaf, word, random)
+    }
+
+    /// A case for one word of an encoding, or `None` as for [`Case::new`].
+    pub(crate) fn of(leaf: &Leaf, mut word: u32, mut random: Random) -> Option<Case> {
         // Of all the registers and operations these can name, a user process has few.
         match leaf.name {
             "MRS_RS_systemmove" | "MSR_SR_systemmove" => {
