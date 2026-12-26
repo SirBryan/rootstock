@@ -1,4 +1,10 @@
-//! Who may take how much of the heap. All shares and their reasons are here.
+//! Who may take how much of the memory. All shares and their reasons are here.
+//!
+//! [`divide`] gives five eighths of all to the heap and three to translated code. A desktop of macOS 26 with a few apps ran 613,000
+//! units with 990 bytes of code each, and 2,040 of what is kept about one, so the heap ran full while over
+//! half of the memory for code was empty. Of that for code the kernel's has a sixth, some three times what
+//! its code took, and in each part an eighth is for lookup tables, of which that desktop filled a third. A
+//! machine with little memory gives the kernel more, as each part needs so much for its tables ([`code`](crate::code)).
 //!
 //! The x86 page tables come first, once: half of the heap, or 32 MiB for each vCPU if that is less
 //! ([`tables::make`](crate::tables::make)). They reuse their own frames and ask for no more. [`Shares`] divides the rest:
@@ -30,6 +36,13 @@ pub(crate) struct Shares {
     pub(crate) notes: u64,
 }
 
+/// Where the memory for translated code is to begin, if the VMM gave the heap in `heap` and right behind it that for code up to `end`: where
+/// one ends and the other begins is for the monitor to say.
+pub(crate) fn divide(heap: u64, end: u64) -> u64 {
+    // It is mapped with large pages.
+    (end - (end - heap) / 8 * 3).next_multiple_of(2 * MIB)
+}
+
 const MIB: u64 = 1 << 20;
 /// `xlate::MOST_BYTES`, or more.
 const UNIT: u64 = 5 << 19;
@@ -51,6 +64,12 @@ impl Shares {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_eighths_of_heap_and_cache_are_for_code() {
+        assert_eq!(divide(7 * MIB, 4096 * MIB), 2564 * MIB);
+        assert_eq!(divide(8 * MIB, 136 * MIB), 88 * MIB);
+    }
 
     #[test]
     fn the_shares_are_less_than_there_is_by_what_the_allocator_may_lose() {

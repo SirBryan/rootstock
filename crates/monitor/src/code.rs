@@ -99,15 +99,17 @@ pub(crate) fn get() -> &'static Code {
 
 /// Maps the code cache under the table `root`, and writes the stubs. `memory` is the VMM's to give.
 pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error> {
-    // One kernel has less code than all programs.
-    let kernel = (memory.len / 4).min(RANGE_MAX) / LARGE * LARGE;
+    // One kernel has less code than all programs (`shares`). But little memory has to do for some code and for its tables.
+    let least = (8 * LARGE).min(memory.len / 3);
+    let kernel = (memory.len / 6).clamp(least, RANGE_MAX) / LARGE * LARGE;
     let user = (memory.len - kernel).min(RANGE_MAX) / LARGE * LARGE;
     if kernel < 2 * LARGE {
         return Err(Error::Memory);
     }
     let part = |el: El, at: u64, len: u64| {
-        // An entry of 16 bytes is worth a few instructions' code. Whole large pages for both.
-        let tables = (len / 4).next_multiple_of(LARGE);
+        // Whole large pages for both. One of EL1's tables has 1 MiB, and vCPUs in different contexts need two each.
+        let least = (2 * LARGE).min(len / 4);
+        let tables = (len / 8).max(least).next_multiple_of(LARGE);
         Part {
             run: l.code[el as usize],
             at,

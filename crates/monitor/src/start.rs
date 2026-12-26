@@ -10,7 +10,9 @@
 )]
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END, STORE_MAX};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
-use crate::{code, guest, heap, host, layout, log, patience, percpu, store, traps, vcpus, x86};
+use crate::{
+    code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus, x86,
+};
 use abi::Boot;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -167,6 +169,14 @@ unsafe extern "C" fn first(at: *const Boot) -> Crossing {
     // SAFETY: the VMM's tables map the page at its own address, until `set_shared` below.
     unsafe { log::set_shared(boot.shared.at as *mut u8) };
     check(boot);
+    let mut boot = *boot;
+    let (heap, cache) = (&mut boot.heap, &mut boot.cache);
+    let end = cache.at + cache.len;
+    if heap.at + heap.len == cache.at {
+        cache.at = shares::divide(heap.at, end);
+        (heap.len, cache.len) = (cache.at - heap.at, end - cache.at);
+    }
+    let boot = &boot;
     // SAFETY: the heap is ours by `abi`, below 4 GiB, and so reachable now.
     unsafe { heap::init(boot.heap) };
     let layout = Layout::choose();
