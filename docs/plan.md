@@ -1,15 +1,136 @@
 # Plan
 
-What is being worked on and what is next. Finished work leaves this file; git has its history.
+What is built, in which order, and when each step counts as done. [INTERFACES.md](interfaces.md) says how the parts meet. First version, 2026-12-26.
 
-## Now
+**The goal:** arm64 macOS 27, Apple's kernel and libraries as Apple ships them, on an ordinary x86-64 PC under Linux and Windows, fast enough to use: programs at 45 to 60 % of the speed they
+would have as x86-64 code, the desktop and compiles at 25 to 40 %. Today, under QEMU's own translator, a start costs 15 times the CPU time of an x86-64 macOS's, and common programs run 8 to 87
+times slower.
 
-- [ ] Get the project's goal. Then write it into README.md and AGENTS.md, and write
-      `docs/architecture.md`: the crates, the interfaces between them, the performance targets and
-      how each is measured.
-- [ ] Split the first working version into parts that can be built side by side.
+## 1. Settled
 
-## Open questions for the owner
+| Question | Answer | How we know |
+|---|---|---|
+| Where the translator runs | In a monitor on the bare CPU of a KVM VM, with the CPU's own page tables | Research; the prototype measures it |
+| Registers | 11 ARM registers fixed in x86 ones, the state behind `rbp`, the return stack in `rsp` | The prototype's design; its figures pick the 11 |
+| Pointer signatures | Signing gives the plain pointer | macOS 26 starts to its desktop so, under QEMU |
+| Tags on address spaces | Not needed; used where the CPU has them | Ryzen PCs have none; macOS marks its kernel and shared libraries global itself |
+| Address width | 47 bits for programs and 47 for the kernel, as x86-64 has | Read from XNU's virtual machine configuration |
+| SVE, SME, the performance monitor | Not offered to the guest | macOS runs without; it uses NEON then |
+| QEMU | Stays outside the VM, with the machine and all devices | Section 2.3 |
+| The guest's side | Unchanged: Ambrosia, macOS, our kexts and Metal bundle, all as ARM code | Section 2.4 |
 
-- **License.** None is chosen, and `publish = false` holds until one is.
-- **Platforms.** CI runs Linux and macOS until the goal says otherwise.
+Open, and measured first: code quality on real programs, and the price of page-table upkeep (section 5).
+
+## 2. The pieces
+
+### 2.1 Translator (`a64`, `state`, `xlate`, `cache`)
+
+Two compilers over one decoder, one side table and one file form:
+1. **Fast**: one pass over a page's reachable code, fixed registers, flags joined with their use, fused pairs (address pairs, compare and branch). It is the prototype's translator, cut into units with
+   side tables.
+2. **Careful** (M7): an intermediate form over a whole function, registers chosen per function and loop, calls to known functions joined, fed with counts from the first. On spare CPUs while the VM
+   runs, or ahead of time.
+
+The register plan is data. A second plan for CPUs with 32 general registers is a new table and a few new encodings, not a new translator.
+
+### 2.2 Monitor (`mmu`, `gic`, `monitor`)
+
+- **Start.** Not an operating system and no EFI: a flat file of some hundred KB that QEMU places in memory. Every vCPU begins in 64-bit mode at its first instruction. It builds its own page tables, then
+  runs Ambrosia at the address where the ARM machine has its firmware, translated, with the ARM page tables off.
+- **ARM page tables off** means addresses are physical: one flat table with 2 MiB pages, kept for that case.
+- **Vectors.** Page faults, invalid opcodes and general faults go through the side table to ARM exceptions. External interrupts and requests between vCPUs follow rules 2 and 5.
+- **System registers.** The ones that change translation or paging (SCTLR, TCR, TTBR, MAIR, CPACR, PSTATE.PAN) are written in one place. All others are stored and given back, each on a list.
+  Unlisted ones are an error with a name.
+- **Interrupt controller and timers.** GICv3 with its CPU interface, as macOS uses it, and GICv2m's message frame. ARM timers are x86 deadline timers.
+- **All vCPUs.** PSCI `CPU_ON` wakes a waiting vCPU. Requests between vCPUs are x86 interrupts, answered at the `dsb`.
+
+### 2.3 QEMU
+
+What of the `vmapple` machine is tied to QEMU's ARM target, read in its source:
+
+| Part | Tied? | In our accelerator |
+|---|---|---|
+| Boot disks, configuration, clock, AES, PCI host, USB, our GPU device, serial port | No | As they are |
+| ARM CPU object: identity registers, start address, PSCI through `hvc` | Yes | Kept as the vCPU's outside form. Its thread runs an x86 vCPU. The identity values go to the monitor at the start |
+| Interrupt controller `arm-gicv3`: its CPU interface is part of the ARM CPU model | Yes | A class of our own, as HVF has one: it takes the devices' lines and passes them to the monitor |
+| GICv2m | No | As it is |
+| Room for the GPU's shared memory past RAM: from the CPU's address width | Yes, by one value | We report 39 or 40 bits, whichever the host's virtual machines can map |
+
+So the machine stays in `qemu-system-aarch64`. QEMU chooses accelerators per host and target; ours is new for "ARM target, x86-64 host". `kvm_enabled()` stays false there, so ARM's KVM code is never
+entered. Size, by the nearest relatives: HVF's ARM part is 3,000 lines, its common part 700, its interrupt controller 900; ours needs no register-by-register exits, so about 2,000 in all.
+
+It gives: memory slots from QEMU's memory map (RAM, the GPU's shared memory, firmware), device exits, doorbells as `ioeventfd`s, message interrupts, stop, reset, and the guest's registers for QEMU's
+monitor and debugger.
+
+### 2.4 The guest and `reims-ctl`
+
+- **Ambrosia** runs translated and needs no change. It counts on: a start in EL1 with paging off, the machine's memory map, `hvc` for PSCI, the counter's frequency register, an answer for the clock
+  device's identity register, and nothing at the addresses it tests for devices. A QEMU without our accelerator gives it all that today.
+- **Our GPU device, kexts and Metal bundle** see the same registers and rings. The one thing to look at: memory the device shares with the guest must be mapped with the host's own cache type.
+- **`reims-ctl`** picks the accelerator by itself where KVM is there and the CPU suffices, and TCG otherwise. The monitor's file ships beside QEMU, as Ambrosia's does. No setting.
+
+## 3. How it is tested
+
+| Level | Test | Runs on |
+|---|---|---|
+| Instruction | Generated words with random states, recorded on a real ARM chip once, compared for ever. Again with each memory access made to fault | Any x86-64 host, seconds |
+| Block | Blocks with their state and memory, taken from a QEMU guest while it runs, replayed in a process, and compared with what QEMU's translator did. Thousands of blocks of real macOS code. The recordings hold Apple's code, so they stay in the lab | Any x86-64 host |
+| Several CPUs | Litmus tests of the ARM memory model, and code and page tables changed by one vCPU while others run | Intel and AMD |
+| Bare machine | Small ARM programs for page tables, exceptions, timers, interrupts and PSCI. The same ones under Apple's hypervisor say what is right | `run-vm`; a Mac |
+| Linux | An arm64 Linux with 16 KiB pages and 47-bit addresses to a shell, then its own tests | `run-vm`, then QEMU |
+| macOS | 26 to SSH, to the desktop, then 27 | QEMU |
+
+**When something goes wrong in a guest**: a build of the monitor keeps the last thousand units per vCPU. The same guest, same disk, runs under TCG with the same recording. The first difference of a
+block's outcome names the instruction. This tool is built in M3, before macOS needs it.
+
+## 4. Stages
+
+| | Done when | Needs |
+|---|---|---|
+| **M1 Speed proof** | On Intel and Zen 4: the prototype's programs at 40 % of native or more in the middle, none below 20 %. Page churn (map, touch, drop, on 1 and 4 vCPUs) at 25 % of an x86-64 guest's rate or more | Prototype |
+| **M2 Instructions right** | Every recorded case equal to the real chip's, faults included. Every word in macOS 27's kernel and shared libraries is translated or on a list of those that need not be | `a64`, `xlate`, `a64-tests` |
+| **M3 Linux to a shell** | One vCPU in `run-vm`, then in QEMU with a disk and network. 100 starts, no failure | `cache`, monitor, QEMU side |
+| **M4 macOS 26 to SSH** | One vCPU, then again with 2. No unknown register or word in the log | M3, Ambrosia |
+| **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | M4 |
+| **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | M5 |
+| **M7 Ahead of time** | Kernel and libraries translated on the user's computer. Programs at 45 % in the middle. First start of an app within a fifth of its second | M6, careful compiler |
+
+Then, in any order: native versions of known hot functions, x86-64 apps run directly, Windows on Hyper-V. **Windows starts beside M4**, as only QEMU's side differs: its first step is the monitor printing
+a line there.
+
+### Lanes that need not wait for each other
+
+| Lane | From today | Meets the others at |
+|---|---|---|
+| 1. Decoder and recorder | `a64`, `a64-tests` | M2 |
+| 2. Core | The prototype's figures, then `state` and `xlate` | M2 |
+| 3. Cache (this repository's own) | `cache` against made-up units; the file form | M3 |
+| 4. Monitor | `mmu` and `gic` as pure logic, `run-vm`, start, vectors, with a tiny stand-in for the translator (a dozen instructions) | M3 |
+| 5. QEMU (in QEMU's tree, not here) | The accelerator, with a stand-in monitor that prints, sleeps, touches a device and takes an interrupt | M3 |
+| 6. Block recordings (after lane 5's first step) | A recorder in QEMU's translator; the replay in `run-user` is this repository's own | M3 |
+
+**What a lane must not do**: wait for another's real part. Each has its stand-in from the interface file, and swaps it when the real one lands.
+
+### What it takes of the lab
+
+- Everything but M5 runs without a GPU. M1 to M3 are short jobs: 2 to 4 CPUs, 1 to 4 GiB of memory, minutes.
+- KVM on one Intel host and one Zen 4 host. macOS starts: 13 GiB and 5 CPUs each.
+- The Mac for the recorder (minutes, once per change of the generator) and the bare machine tests.
+- Timing runs hold a machine alone, one at each of M1, M3, M6 and M7.
+
+## 5. What could sink it, and the cheapest test of each
+
+| Risk | Why | Cheapest test | It would mean |
+|---|---|---|---|
+| **1. Page-table upkeep eats the gain** | macOS maps and drops pages all the time. Our x86 tables follow by faults | The prototype's page churn (M1), times counts of faults, drops and switches a second taken from a TCG start. No macOS needed | Below 25 %: fill ahead in batches, or patch macOS's table changes to tell us. Below TCG: stop |
+| **2. Generated code is too slow** | 31 registers in 11, calls and returns, flags | The prototype's 13 programs (M1), with the spill counts | Bring the careful compiler forward. Below 30 % in the middle after that: the target falls to about TCG's best cases and the plan is not worth its price |
+| **3. Rare wrong state** | A fault, interrupt or page drop at one unlucky byte breaks macOS hours later | Force it: every memory access faults once, an interrupt at every host byte of a unit, drops from another vCPU in a loop. All in a process, before the first Linux start | Not a stop, but the reason M2 and the block comparison come before macOS |
+| **4. The VM layer under us** | We use KVM in a way few do: own page tables churned, much time in ring 0, interrupts at high rates. Hyper-V may be slower still | The stand-in monitor of lane 5: time of a device exit, an interrupt, a sleep and wake, a CR3 load, on Intel, Zen 4 and the Windows PC | Move that piece into the monitor (most already are), or batch it |
+| **5. macOS asks for something undocumented** | A register, a timing, a check that TCG happens to answer | Read which registers and instructions macOS 27's kernel uses (being counted), and log each one a TCG start meets. macOS 26 and 27 start under TCG with standard ARM only, so a list exists | Each is small. A real unknown blocks one release, not the plan |
+
+**The order matters:** 1 and 2 decide whether we go on, and both are answered by the prototype within M1. 3 to 5 decide how long it takes.
+
+## 6. Beside the plan
+
+- **QEMU's translator gets its cheap repairs now** (16 KiB page entries, no SVE, a cheap signature). They help users before M6, and it is the referee for this one.
+- **The research report's options E, F and G** build on M6. F's first step, macOS 27's x86-64 kernel in one of our VMs, needs none of this and can be tried any time.

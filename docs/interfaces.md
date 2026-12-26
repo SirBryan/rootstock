@@ -1,0 +1,297 @@
+# Interfaces
+
+How the parts of the translator meet. A change here is a commit of its own, agreed by the lanes on both sides of the call. Everything else inside a crate is its
+owner's to change. First version, 2026-12-26; **bold** marks what is fixed from today, the rest may move until its two sides run together.
+
+## 1. The whole in ten lines
+
+QEMU starts a KVM virtual machine whose one program is the **monitor**. macOS's memory is the VM's memory. The monitor runs in ring 0, turns ARM code into x86-64
+code with the **translator**, and lets it run on the CPU: ARM programs (EL0) in ring 3, the ARM kernel (EL1) in ring 0. A guest address is used as it is, so an ARM
+load is one x86 load. The x86 page tables are filled by the monitor from the ARM ones, page by page, when first touched. Devices stay in QEMU.
+
+The same translator runs in an ordinary Linux process for tests, and later on macOS's x86-64 kernel.
+
+## 2. Crates
+
+| Crate | Owns | `no_std` | Lane |
+|---|---|---|---|
+| `a64` | ARM word to typed instruction; what it reads, writes, and whether it can fault | yes | decoder |
+| `state` | The guest CPU in memory, the register plan, flags forms, the ids of runtime entries. No logic | yes | translator |
+| `xlate` | Instructions in, a `Unit` out: x86 bytes, entries, side table, relocations | yes, `alloc` | translator |
+| `cache` | Units placed in memory: keys, lookup tables, links, dropping, reuse of space; the file form | yes, `alloc` | cache |
+| `mmu` | Reading ARM page tables; what to put in the x86 ones; TLBI and its generations. Pure logic over a memory trait | yes | monitor |
+| `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes | monitor |
+| `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator | monitor |
+| `abi` | What QEMU (or `run-vm`) and the monitor share; writes the C header | yes | QEMU |
+| `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs | no | tests |
+| `run-vm` | Test host: a small KVM machine for the monitor, with a UART and a timer, no QEMU | no | monitor |
+| `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no | decoder |
+
+`mmu`, `gic`, `cache` and `a64` have no unsafe entry to hardware, so their tests run in an ordinary process on any host.
+
+## 3. Register plan and state (`state`)
+
+**Host registers while ARM code runs:**
+
+| Host | Holds |
+|---|---|
+| `rsp` | The return stack: pairs of (ARM return address, host return address). Never an ARM value. All interrupt vectors switch stacks, so it needs no room below it |
+| `rbp` | `&Cpu + 128` |
+| `rax`, `rcx`, `rdx` | Scratch inside one ARM instruction |
+| the other 11 | ARM registers, as the `Plan` says |
+| `xmm0` to `xmm12` (or 0 to 28 with AVX-512VL) | ARM V registers, as the `Plan` says; the last three are scratch |
+| `gs` base | The monitor's per-vCPU data. Translated code does not use it |
+| `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 |
+| `MXCSR` | Follows FPCR; set by the FPCR write, all exceptions masked |
+
+```rust
+#[repr(C, align(64))]
+pub struct Cpu {
+    pub x: [u64; 31], pub sp: u64,        // sp: the current one
+    pub v: [[u64; 2]; 32],
+    pub flags: Flags,                     // in the saved form of section 3.1
+    pub pc: u64,                          // valid outside translated code only
+    pub lookup: *const Entry,             // the current table of the current half and level
+    pub lookup_mask: u64,
+    pub ctx: Ctx,
+    pub tpidr_el0: u64, pub tpidrro_el0: u64, pub tpidr_el1: u64,
+    pub fpcr: u32, pub fpsr: u32,
+    pub cntvct_offset: u64, pub cntvct_mul: u64,
+    pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read
+    pub pending: u32,                     // work for the next runtime entry
+    pub scratch: [u64; 8],
+    pub regs: [u64; SysReg::COUNT],       // all other system registers, by number; the host's to use
+}
+#[repr(C)] pub struct Entry { pub pc: u64, pub host: u64 }  // pc 1: empty
+
+/// Where each ARM register lives. Its number is part of every key and file.
+pub struct Plan { pub id: u32, pub x: [Home; 32], pub v: [Home; 32], pub features: Features }
+pub enum Home { Reg(u8), Slot }           // Slot: its place in Cpu
+```
+
+**One plan at a time per machine** in the first version. A unit may move registers about inside itself (loops, functions), but is entered and left in the plan, and its side
+table tells where each register is in between.
+
+### 3.1 Flags
+
+```rust
+/// Where NZCV is at some point of a unit.
+pub enum FlagsAt { Saved, Borrow, Carry, Logic, FpCompare { swapped: bool }, SavedAnd(HostFlags) }
+```
+`Borrow`: in EFLAGS as x86's `cmp` leaves them (CF is the inverse of C). `Carry`: as `add` leaves them. `Logic`: C and V are 0. `state` has
+`fn to_arm(at: FlagsAt, saved: u32, eflags: u64) -> u32` and `fn from_arm(nzcv: u32) -> u32`, and nobody else interprets the saved form.
+
+## 4. Decoder (`a64`) and instruction tests (`a64-tests`)
+
+```rust
+pub fn decode(word: u32) -> Inst;             // never fails: Inst::Undefined
+/// Copy, at most 16 bytes. Grouped by meaning, with an operation enum inside each group.
+pub enum Inst { /* ... */ Sve(u32), Sme(u32), Amx(u32), Undefined(u32) }
+pub struct Reg(pub u8);                       // 0-30; 31 is SP, 32 is ZR, so an operand says which it is
+pub struct V(pub u8);
+pub struct SysReg(pub u16);                   // op0:op1:CRn:CRm:op2 as in the encoding, bits 20..5; named constants
+impl Inst {
+    pub fn flow(&self) -> Flow;               // Next, Jump(i64), Cond(i64), Call(i64), JumpReg, CallReg, Ret, Exception
+    pub fn uses(&self) -> Mask; pub fn defs(&self) -> Mask;   // X0-X30, SP, V0-V31, and each of N Z C V
+    pub fn access(&self) -> Option<Access>;   // bytes, load or store, write-back, ordered, as-user; None: cannot fault on data
+    pub fn need(&self) -> Need;               // LSE, PAuth, FP16, ...: undefined where the guest's ID registers lack it
+}
+```
+Immediates and offsets are resolved, in bytes. **Displacements are relative; the decoder never needs an address.** Aliases are the base operation. SYS, TLBI, DC, IC and AT are one
+variant with a helper that names the operation.
+
+**The tests** hold any implementation to what a real ARM chip did, through one trait:
+
+```rust
+pub struct State { pub x: [u64; 31], pub sp: u64, pub pc: u64, pub nzcv: u32, pub v: [u128; 32], pub fpcr: u32, pub fpsr: u32 }
+pub struct Window<'a> { pub at: u64, pub bytes: &'a mut [u8; 16384] }          // at a fixed guest address
+pub enum Outcome { Done, Undefined, Fault { va: u64, write: bool }, Exception(u32) }
+pub trait Machine { fn run(&mut self, words: &[u32], st: &mut State, mem: &mut Window) -> Outcome; }   // a word, or a short sequence
+```
+
+## 5. Translator (`xlate`)
+
+```rust
+pub struct Request<'a> {
+    pub words: &'a [u32],     // the ARM page (or a function that spans pages, when translating ahead of time)
+    pub va: u64,              // address of words[0]
+    pub entry: u32,           // index to start from
+    pub ctx: Ctx,
+    pub plan: &'a Plan,
+    pub hints: &'a Hints,     // known targets, hot edges, function bounds
+    pub limit: u32,           // ARM instructions at most
+}
+pub fn translate(r: &Request, out: &mut Unit) -> Result<(), Error>;   // Error: only "no room"; an unknown word becomes Stub::Undefined
+
+/// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
+#[repr(transparent)] pub struct Ctx(pub u32);  // el1, pan, fp_trapped, tbi, single_step, page size, the guest's feature set number
+
+pub struct Unit {
+    pub code: Vec<u8>,
+    pub used: Vec<Range<u32>>,        // the words read: what must not change
+    pub entries: Vec<EntryPoint>,     // { word: u32, host: u32 }, each entered in the plan with flags Saved
+    pub side: Vec<Row>,               // sorted by host offset
+    pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, 5 bytes each, patchable
+    pub relocs: Vec<Reloc>,
+}
+pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 } }
+```
+
+- **A unit has no address in it but by a relocation.** The same bytes serve every slide, every process and the file.
+- **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
+- **Signing a pointer gives the pointer, and checking one gives it back**; PACGA alone computes a real value. macOS 26 starts to its desktop this way (tried under QEMU). It is a `Ctx` bit, so
+  that a build with real signatures stays possible.
+- **A unit changes no guest-visible state it did not get from the ARM code**, and calls nothing but stubs.
+
+```rust
+/// One ARM instruction's (or fused group's) host range. Rule 1 of section 9 is written in these.
+pub struct Row { pub host: u32, pub word: u32, pub len: u8, pub flags: FlagsAt, pub map: MapId, pub commit: u16 }
+pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
+```
+
+**Stubs**: where translated code asks the runtime. `call` with `rax`, `rcx`, `rdx` as arguments and results; every other register is kept unless the table says otherwise.
+
+| Stub | Meaning |
+|---|---|
+| `Lookup` | `rax` = ARM address: find or make code, jump there |
+| `Link(exit)` | A direct branch not yet linked |
+| `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state |
+| `SysRead`, `SysWrite` | A system register that is not a plain field of `Cpu` |
+| `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
+| `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
+| `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
+| `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access |
+| `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write` |
+
+## 6. What a host gives (`Host`)
+
+The monitor, `run-user` and `run-vm`'s test monitor each implement this, so the runtime around units is written once, in `cache`.
+
+```rust
+pub enum Next { Resume, Goto(u64), Leave }              // Resume: after the instruction; Goto: at this ARM address, in the new context
+pub trait Host {
+    fn code_page(&mut self, cpu: &Cpu, va: u64) -> Result<CodePage, Fault>;  // walks with execute permission for cpu.ctx
+    fn exception(&mut self, cpu: &mut Cpu, e: Exception) -> Next;            // svc, hvc, brk, undefined, eret
+    fn data_fault(&mut self, cpu: &mut Cpu, va: u64, a: FaultAccess) -> Next;
+    fn sys_read(&mut self, cpu: &mut Cpu, r: SysReg) -> Result<u64, Undefined>;
+    fn sys_write(&mut self, cpu: &mut Cpu, r: SysReg, v: u64) -> Result<Next, Undefined>;
+    fn maintain(&mut self, cpu: &mut Cpu, m: Maintain) -> Next;              // tlbi, ic, dc, at
+    fn synchronize(&mut self, cpu: &mut Cpu, s: Sync) -> Next;               // dsb, isb
+    fn wait(&mut self, cpu: &mut Cpu, w: Wait) -> Next;
+    fn read(&mut self, cpu: &Cpu, va: u64, to: &mut [u8]) -> Result<(), Fault>;
+    fn write(&mut self, cpu: &Cpu, va: u64, from: &[u8]) -> Result<(), Fault>;
+}
+pub struct CodePage { pub words: *const [u32; 4096], pub frame: u64, pub space: SpaceId, pub global: bool }
+```
+
+## 7. Code cache (`cache`)
+
+```rust
+pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: SpaceId }   // SpaceId::GLOBAL for the kernel and Apple's shared region
+impl Cache {
+    pub fn find(&self, k: &Key, word: u32) -> Option<HostPc>;
+    pub fn place(&mut self, k: Key, u: &Unit) -> HostPc;                     // relocates, writes, then publishes
+    pub fn link(&mut self, exit: ExitId, to: HostPc);
+    pub fn drop_frame(&mut self, frame: u64);                                // the bytes changed: IC, or a write found by a dirty bit
+    pub fn drop_mapping(&mut self, space: SpaceId, va: Range<u64>);          // the address means something else now: TLBI
+    pub fn quiet(&mut self, cpu: usize);                                     // this vCPU runs no translated code now
+    pub fn find_host(&self, host: u64) -> Option<(UnitId, &Row)>;            // for faults and interrupts
+}
+```
+
+Each address space has its own lookup table (`Entry`), the global one is shared, and `Cpu.lookup` points at the current one.
+
+**File form** (one file for each: translator version, plan id, host features, guest feature set):
+
+| Part | Contents |
+|---|---|
+| Header | Magic, version, the four numbers above, counts, a checksum of the rest |
+| Index | Sorted: SHA-256 of the 16 KiB ARM page, its context, offset and length of its unit |
+| Units | `Unit` flattened, little-endian, no pointers |
+
+A page is looked up by its hash when it is first run. **A file is made on the user's own computer, never shipped**, and its structure is checked before use; `Unit` and its
+flattened view have the same accessors, so `place` takes either.
+
+## 8. Monitor, VM and QEMU (`mmu`, `gic`, `abi`)
+
+**Rings and permissions.** EL0 is ring 3, EL1 is ring 0, in one set of x86 tables per address space, both halves in it. ARM's four access forms are x86's U and W bits exactly.
+PAN is SMAP. Execute permission is checked when code is looked up: guest pages are never executable in the x86 tables. `LDTR`/`STTR` check that the address is in the low half,
+then open AC for the one access.
+
+**Addresses.** Both halves are 47 bits. The monitor and all translated code live in one top-level slot (512 GiB) of the high half, chosen where the guest's kernel has none, and
+position-independent. A guest kernel with more than 47 bits is refused (build test Linux with 16 KiB pages and 47 bits, or 4 KiB and 39).
+
+**Pages.** Leaf sizes: 16 KiB as four 4 KiB entries written together, a 2 MiB contiguous run or a 32 MiB block as 2 MiB pages. Entries the guest marks global are global.
+A process switch loads CR3; with PCID it keeps entries. Ryzen PCs have no PCID, and the design needs none.
+
+```rust
+pub trait Ram { fn read(&self, pa: u64) -> Option<u64>; }                         // ARM page-table words
+pub fn walk<R: Ram>(r: &R, regs: &Translation, va: u64, a: AccessKind) -> Result<Leaf, WalkFault>;
+pub struct Leaf { pub pa: u64, pub size: Size, pub user: bool, pub write: bool, pub exec_user: bool, pub exec_kernel: bool, pub global: bool, pub device: bool }
+pub struct Generations { /* one per address space, one global */ }
+impl Generations { pub fn begin(&self, s: SpaceId) -> Gen; pub fn still(&self, g: Gen) -> bool; pub fn bump(&self, s: SpaceId); }
+pub enum Tlbi { All, Space(SpaceId), Page { space: Option<SpaceId>, va: Range<u64> } }
+```
+
+**`abi`.** `crates/abi/src/lib.rs` is the reference: the machine's memory layout, the state each vCPU starts in, `Boot`, `Shared`, and the calls. In short:
+- The monitor is a flat file. The VMM puts it, its heap, the code cache, `Boot` and `Shared` below 4 GiB, and starts all vCPUs at once in 64-bit mode, on page tables that map everything at its own address.
+- **ARM physical addresses below 4 GiB are placed elsewhere** (`Boot::guest_physical`), since the x86 APIC pages would fall into the ARM machine's PCI window.
+- **Device access: the monitor does one plain `mov` of 1 to 8 bytes at the device's guest-physical address**, which leaves the VM as an ordinary MMIO exit. Doorbells with an `ioeventfd` then work
+  as they do for x86-64 guests. What the guest maps as ARM device memory always goes this way; what it maps as normal memory is mapped, whatever is behind it.
+- The GIC, the timers and PSCI are in the monitor. The VMM only moves SPI lines: `level`, then `raised` for a rise, then an interrupt on one vCPU. So a pulse is not lost.
+- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready.
+- **The guest's identity registers are the monitor's own**, as only the translator knows what it can do. The VMM gives the address width.
+
+**QEMU side.** A new accelerator for `qemu-system-aarch64` on x86-64 hosts, as HVF is one on Macs: the `vmapple` machine, its devices and the ARM CPU object stay; the accelerator's
+CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the memory slots, a GIC class that writes `irq_lines`, and the copy of `Cpu` into QEMU's ARM state.
+
+## 9. Rules that keep it correct
+
+1. **Exact state.** At every host instruction that can fault, all ARM registers hold their values from before the ARM instruction, in the places the side table names. So inside one ARM
+   instruction: first all memory accesses, then destination, write-back and flags. A fault means "not executed"; of a faulting store pair, one half may have been written, as ARM allows.
+2. **Interrupts** may arrive at any host byte. `Row.commit` is the first host byte after which the instruction must not be started again: behind its first store, atomic or register
+   change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
+3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
+   walk of that space's tables, with execute permission, under rule 6.
+4. **Links** join two units only when both are in the same space, or the target is global. Dropping a mapping or a frame first cuts every link into it, then its table entries, then the unit.
+5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
+   the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
+6. **A page-table fill can lose a race.** Take the generation, walk, take the lock, check the generation, write the entry. A TLBI raises the generation before it clears entries.
+7. **TLBI and `ic` are queued and finished at the `dsb`.** The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
+   answers others meanwhile.
+8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
+   kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
+   differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
+9. **Order of memory.** Plain loads and stores are plain. LDAR and LDAPR are plain loads. STLR is `xchg`, or a store and a locked operation. DMB ISHLD and ISHST keep the compiler from
+   moving accesses and emit nothing. DMB ISH and DSB are a locked operation. **The translator never moves, joins or drops a guest memory access**, except that a pair may be one access when
+   aligned.
+   **16 bytes at once.** The guest is told LSE2 (ID_AA64MMFR2_EL1.AT = 1), as every Mac has it and Apple's Objective-C runtime counts on it for its method caches. An aligned 16-byte
+   `vmovdqa` (or `vmovdqu` to an aligned address) is atomic on every Intel and AMD CPU with AVX, by both makers' manuals. So LDP, STP and Q loads and stores use one 16-byte access, but for a base of SP or
+   X29, which use two 8-byte moves: no other CPU reads a stack slot pair it was not given by an ordered store. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
+   accesses inside 16 bytes atomic. Intel promises that within a cache line; AMD promises it within 8 bytes only, so a litmus test on each AMD generation says whether it holds.
+10. **An address space is its ASID, as in an ARM TLB.** Our x86 tables, lookup entries and private units are a cache keyed by it: any of them may be thrown away at any time, and all of an
+    ASID's go when the guest drops it. Nothing else says that a space has changed hands.
+11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu`, the return stack and the lookup tables among them. So those have two addresses, one for each ring, and `rbp`, `rsp` and
+    `Cpu.lookup` change with the level. Translated code does not notice.
+12. **The monitor's memory that ring 3 must reach** (the `Cpu`, the return stack, lookup tables, translated code) sits at an address chosen at random at each start, between unmapped pages.
+    An ARM program could still hit it with a wild high address, which real ARM would refuse. That is a known weakness inside the guest; the VM's border does not depend on it.
+    **A wild store of the ARM kernel (ring 0) can hit any of the monitor's memory.** What limits it: the monitor's text and tables of constants are read-only with CR0.WP set, its data and
+    stacks lie between unmapped pages in the random slot, and a fault with an address in the slot stops the VM with a message. Test builds also check a sum of the monitor's text and a mark
+    at both ends of each data block at every exit.
+13. **What we do not know is an error, loudly.** An unknown word, system register or context bit ends in `Undefined` with a log line. Never a guess.
+
+## 10. How a change is checked
+
+| Part | Check |
+|---|---|
+| `a64` | Every word of a published ARM table decodes to the named operation; no word is claimed twice |
+| `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault once, which must give the state from before the instruction |
+| `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped |
+| `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; the race of rule 6, driven step by step |
+| Monitor | Bare ARM test programs in `run-vm`; the same ones run on real ARM hardware |
+| All | Traces against QEMU's translator, block by block |
+
+## 11. Conventions
+
+Rust 2024, the toolchain in `rust-toolchain.toml`, `#![forbid(unsafe_op_in_unsafe_fn)]`. License: GPL-2.0-or-later OR LGPL-3.0-or-later. No code copied from GPL or unlicensed projects; from an MIT or
+0BSD one only with its notice, named in the commit. No Apple code in the repository, nor anything translated or recorded from it. No names of machines, people or paths in any text.

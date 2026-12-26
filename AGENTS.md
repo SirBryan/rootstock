@@ -2,8 +2,17 @@
 
 Rules for every agent in this repository. The owner's instructions override them.
 
-The project's goal is not written down yet: see [docs/plan.md](docs/plan.md). Don't guess at it in
-code or docs.
+Rootstock runs original, unmodified arm64 macOS (26, 27 and later), Apple's kernel and libraries
+included, on ordinary x86-64 PCs, through an arm64 to x86-64 translator of its own. A small program,
+the monitor, is the only program in a KVM virtual machine: it runs in ring 0, holds the translator,
+and fills the CPU's real page tables from macOS's own. QEMU stays outside, for the devices. The
+target is 45 to 60 % of native speed for programs, and 25 to 40 % for the desktop and compiles.
+
+Read these before you change code:
+
+- [docs/interfaces.md](docs/interfaces.md): the contract between the crates, and the rules that keep
+  the translation correct.
+- [docs/plan.md](docs/plan.md): the pieces, the stages with their pass marks, and the risks.
 
 ## Priorities
 
@@ -19,8 +28,9 @@ code or docs.
 cargo xtask check
 ```
 
-It runs rustfmt, clippy, the tests, the docs and the manifest checks side by side, each in a target
-directory of its own under `target/`. Every commit passes it. Never loosen a check to get past it:
+It runs, side by side and each in a target directory of its own under `target/`: rustfmt; clippy for
+the host, for Linux on x86-64, and, for every `#![no_std]` crate, for the bare CPU; the tests; the
+docs; and the manifest checks. Every commit passes it. Never loosen a check to get past it:
 fix the code, or change the rule in a commit that says why.
 
 While working, `cargo nextest run -p <crate>` is quicker.
@@ -29,23 +39,26 @@ While working, `cargo nextest run -p <crate>` is quicker.
 
 | what | where |
 |---|---|
-| product crates, one directory each | `crates/` (none yet) |
+| the crates, and which lane owns each | `crates/`, [docs/interfaces.md](docs/interfaces.md) section 2 |
 | `cargo xtask` | `xtask/`, which takes no dependencies |
 | lints, profiles and every external dependency's version | `Cargo.toml` |
 | compiler flags and the build cache | `.cargo/config.toml`, `scripts/rustc-wrapper` |
-| what is being worked on, what is next, open questions | `docs/plan.md` |
 
-To add a crate, make `crates/<name>`, list it in the root `Cargo.toml`, inherit the
-`[workspace.package]` fields, and add `[lints] workspace = true`.
+To add a crate, make `crates/<name>` with a package of the same name, inherit the
+`[workspace.package]` fields, and add `[lints] workspace = true`. The workspace takes every directory
+of `crates/`.
 
 ## Code
 
 - **Rust.** Another language needs a reason the platform forces, written beside the code.
 - **Errors are values.** Outside tests, code does not unwrap, expect or panic. An error says what
   was attempted and on what.
+- **`assert!` guards an invariant** whose failure means our own state is wrong. In the monitor it ends
+  in the one crash function: log, tell the VMM, halt. What the guest does is never an invariant.
 - **Unsafe code** is welcome where it buys measured speed or reaches the platform. Keep it in small
   modules behind a safe interface, one operation to a block, each with a `// SAFETY:` comment that
-  states why it holds.
+  states why it holds. A module whose every statement is unsafe for one and the same reason may
+  `#![expect(clippy::multiple_unsafe_ops_per_block, reason = "...")]`; the comments stay.
 - **Hot paths** don't allocate, lock, format or make system calls unless a comment says why they
   must. Name a hot path as one in its module's docs.
 - **Dependencies** are declared in the root `Cargo.toml` with a comment saying what each is for.
@@ -54,6 +67,13 @@ To add a crate, make `crates/<name>`, list it in the root `Cargo.toml`, inherit 
   test that would have caught it.
 - **Comments** say why, not what. No dead or commented-out code, and no TODOs: open work goes in
   `docs/plan.md`.
+
+## What stays out
+
+- No Apple code, dumps, or anything translated or recorded from it, in the repository or its tests.
+- No code copied from GPL or unlicensed projects. From a permissively licensed one only with its
+  notice, named in the commit.
+- No names of machines, people or paths in any text.
 
 ## Performance claims
 
@@ -64,7 +84,9 @@ To add a crate, make `crates/<name>`, list it in the root `Cargo.toml`, inherit 
 
 ## Working in parallel
 
-- Split work along crate and module boundaries, and settle the interface between the parts first.
+- Split work along crate and module boundaries, and settle the interface between the parts first. A
+  change to docs/interfaces.md is a commit of its own, agreed by the lanes on both sides of the call.
+- No lane waits for another's real part: build against a stand-in made from the interface.
 - Each agent works in its own git worktree, on its own branch, and changes only the files its part
   covers.
 - Run independent builds, tests and investigations at the same time.
