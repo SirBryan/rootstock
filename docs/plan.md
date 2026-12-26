@@ -211,8 +211,10 @@ upper bounds, as ways that meet have to agree on where the flags are.
 | and through returns | 2.8 | 2.2 | 4.2 | 7.1 | 6.0 | 5.5 |
 
 AND, OR and XOR have no form that leaves the flags alone, which is most of what the last line lacks. **Through a direct call** every function would need a second way in, with the flags in EFLAGS. **Through a
-return** the comparison behind the call would have to leave EFLAGS alone as well, for two instructions more at each call, which takes back most of the gain. Dropping flags at a return, as no compiler expects
-them there, is out of the question: what a return leads to is not known when it is translated, and code that does read them would read wrong ones, with nothing left to tell.
+return** the comparison behind the call would have to leave EFLAGS alone as well, for two instructions more at each call, which takes back most of the gain. Dropping flags at a return is out of the question: what a
+return leads to is not known when it is translated, and some code does read them there. LLVM moves instructions that a program repeats into functions of their own, and one of these may end in `tst x0, #1`,
+`ldr x30, [sp], #16` and `ret`, with `b.ne` behind the call. A trial that dropped them where no reader was in sight took 6 % of the instructions from `tcc` and `sqlite`, and `python` crashed (2026-12-26). Looking ahead
+in the page for code that writes the flags first saves nothing more, as units reach that far by themselves.
 
 ### What programs pay in the kernel, for M7
 
