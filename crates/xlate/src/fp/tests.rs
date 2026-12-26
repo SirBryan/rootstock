@@ -143,7 +143,7 @@ fn step(cpu: &mut Cpu, word: u32) -> u32 {
             let from = if holds(cond, nzcv) { vn } else { vm };
             cpu.v[usize::from(vd.0)] = [low(cpu, from, size), 0];
         }
-        _ => assert!(soft::operate(cpu, word), "{inst}"),
+        _ => assert!(soft::operate(cpu, 0, word), "{inst}"),
     }
     let flushed = if cpu.fpcr & FZ != 0 {
         INEXACT | INPUT_DENORMAL

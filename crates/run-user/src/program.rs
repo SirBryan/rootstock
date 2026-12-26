@@ -14,7 +14,7 @@ use runtime::{
     Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Vcpu};
-use unit::SpaceId;
+use unit::{Ctx, SpaceId};
 
 use crate::guest::{Guest, Translated};
 use crate::{Code, Error, Thread};
@@ -140,8 +140,9 @@ pub fn run(
         Process::load(&machine, program, &mut memory, os).map_err(RunError::Load)?;
     let mut vcpu = Box::new(Vcpu::RESET);
     (vcpu.cpu.pc, vcpu.cpu.sp) = (start.pc, start.sp);
-    // The virtual counter is the time stamp counter.
+    // As arm64 Linux has it: tags on, and a counter, which is the time stamp counter here.
     vcpu.shown.cntvct_mul = 1 << 32;
+    vcpu.private.ctx = Ctx::TBI;
     let mut running = Running {
         thread: Thread::new(code)?,
         memory,
@@ -189,7 +190,6 @@ impl<O> Running<'_, O> {
 /// The system registers a program may read that are no field of the vCPU.
 const CTR_EL0: SysReg = SysReg(0xd801);
 const CNTFRQ_EL0: SysReg = SysReg(0xdf00);
-const CNTVCT_EL0: SysReg = SysReg(0xdf02);
 
 /// Lines of 64 bytes. New code needs `ic` (DIC is 0), but no `dc` (IDC is 1).
 const CACHES: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4;
@@ -287,7 +287,6 @@ impl<O: Os> Host for Running<'_, O> {
         match register {
             CTR_EL0 => Some(CACHES),
             CNTFRQ_EL0 => Some(frequency()),
-            CNTVCT_EL0 => Some(counter()),
             _ => None,
         }
     }

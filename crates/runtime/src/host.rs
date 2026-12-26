@@ -218,7 +218,11 @@ pub trait Host {
     /// `None`: undefined here.
     fn sys_read(&mut self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64>;
 
-    /// `None`: undefined here.
+    /// `None`: undefined here. `MSR` of an immediate comes here too: `register` is then what its word has
+    /// in the same bits, with the immediate in CRm, and `value` means nothing.
+    ///
+    /// After [`Next::Resume`] the ARM registers are what `vcpu` holds, as SP may be another one, and the
+    /// vCPU leaves its unit if the context or the space is another.
     fn sys_write(&mut self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<Next>;
 
     /// `TLBI`, `IC`, `DC` or `AT`, by its word, with the value of its register.

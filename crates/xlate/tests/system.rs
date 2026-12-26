@@ -1,32 +1,40 @@
 //! What the recorded cases do not show of system instructions.
 #![cfg(target_arch = "x86_64")]
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
 use state::{Features, Plan};
 use xlate::Translator;
+
+/// A process has room for one tester.
+static ALONE: Mutex<()> = Mutex::new(());
+
+const START: State = State {
+    x: [0; 31],
+    sp: 0,
+    pc: CODE_AT,
+    nzcv: 0,
+    v: [1; 32],
+    fpcr: 0,
+    fpsr: 0,
+};
 
 /// `mrs x1, DCZID_EL0`
 const READ_BLOCK_SIZE: u32 = 0xd53b_00e1;
 /// `dc zva, x0`
 const CLEAR_BLOCK: u32 = 0xd50b_7420;
 
-/// One test, as a process has room for one tester.
 #[test]
 fn a_cleared_block_is_64_bytes_and_faults_at_the_address_it_was_named_by() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let plan = Plan::new(Features::default());
     let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
     let mut run = |word, x0| {
         let mut bytes = Box::new([7; WINDOW_BYTES]);
-        let mut state = State {
-            x: [0; 31],
-            sp: 0,
-            pc: CODE_AT,
-            nzcv: 0,
-            v: [1; 32],
-            fpcr: 0,
-            fpsr: 0,
-        };
+        let mut state = START;
         state.x[0] = x0;
         let before = state;
         let mut memory = Window {
@@ -49,5 +57,99 @@ fn a_cleared_block_is_64_bytes_and_faults_at_the_address_it_was_named_by() {
         // This is what an M3 says; ARM has the fault at the address in the register.
         let va = WINDOW_AT + WINDOW_BYTES as u64 + inside;
         assert_eq!(run(CLEAR_BLOCK, va).0, Outcome::Fault { va, write: true });
+    }
+}
+
+/// What sets, changes and reads NZCV. The recorded cases have each of them alone.
+const FLAGS: [u32; 18] = [
+    0x1e61_2000, // fcmp d0, d1
+    0xd500_401f, // cfinv
+    0xd53b_4203, // mrs x3, NZCV
+    0xab01_0002, // adds x2, x0, x1
+    0x9a9f_37e4, // cset x4, hs
+    0x9a01_0005, // adc x5, x0, x1
+    0xba01_0008, // adcs x8, x0, x1
+    0xda01_0009, // sbc x9, x0, x1
+    0xeb01_0002, // subs x2, x0, x1
+    0xea01_0002, // ands x2, x0, x1
+    0xd500_405f, // axflag
+    0xd500_403f, // xaflag
+    0xba01_840f, // rmif x0, #3, #15
+    0xba1e_8405, // rmif x0, #61, #5
+    0x3a00_080d, // setf8 w0
+    0x3a00_482d, // setf16 w1
+    0x9a81_8406, // csinc x6, x0, x1, hi
+    0xdac1_43e0, // xpaci x0
+];
+
+/// Three in one unit do what they do one by one, however each leaves the flags for the next.
+#[test]
+fn flags_pass_from_one_instruction_to_another() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let plan = Plan::new(Features::default());
+    let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+    let mut bytes = Box::new([0; WINDOW_BYTES]);
+    let mut run = |words: &[u32], state: &mut State| {
+        let mut memory = Window {
+            at: WINDOW_AT,
+            bytes: &mut bytes,
+        };
+        assert_eq!(tester.run(words, state, &mut memory), Outcome::Done);
+        state.pc = CODE_AT;
+    };
+    let nan = f64::NAN.to_bits().into();
+    let [one, two] = [1.0f64, 2.0].map(|number| number.to_bits().into());
+    for (x0, x1, d0, d1, nzcv) in [
+        (5, 9, one, two, 0b0010),
+        (9, 9, two, one, 0b0100),
+        (0x80, 0x8000, one, one, 0b1001),
+        (1 << 63, 1, one, nan, 0b0111),
+    ] {
+        let mut start = START;
+        (start.x[0], start.x[1]) = (x0, x1);
+        (start.v[0], start.v[1]) = (d0, d1);
+        start.nzcv = nzcv << 28;
+        for a in FLAGS {
+            let mut after_a = start;
+            run(&[a], &mut after_a);
+            for b in FLAGS {
+                let mut after_b = after_a;
+                run(&[b], &mut after_b);
+                for c in FLAGS {
+                    let (mut single, mut together) = (after_b, start);
+                    run(&[c], &mut single);
+                    run(&[a, b, c], &mut together);
+                    assert_eq!(together, single, "{:08x?} from {start:x?}", [a, b, c]);
+                }
+            }
+        }
+    }
+}
+
+/// `pacga x7, x0, x1`
+const MIX: u32 = 0x9ac1_3007;
+
+#[test]
+fn a_generic_signature_tells_its_operands_apart() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let plan = Plan::new(Features::default());
+    let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+    let mut bytes = Box::new([0; WINDOW_BYTES]);
+    let mut sign = |value, modifier| {
+        let mut state = START;
+        (state.x[0], state.x[1]) = (value, modifier);
+        let mut memory = Window {
+            at: WINDOW_AT,
+            bytes: &mut bytes,
+        };
+        assert_eq!(tester.run(&[MIX], &mut state, &mut memory), Outcome::Done);
+        assert_eq!(state.x[7] as u32, 0, "ARM leaves the low half clear");
+        state.x[7]
+    };
+    let mut seen = BTreeSet::from([sign(0, 0)]);
+    assert_eq!(sign(0, 0), sign(0, 0));
+    for bit in (0..64).map(|at| 1 << at) {
+        assert!(seen.insert(sign(bit, 0)));
+        assert!(seen.insert(sign(0, bit)));
     }
 }

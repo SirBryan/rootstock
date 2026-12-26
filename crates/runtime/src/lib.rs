@@ -508,16 +508,6 @@ impl<'a> Runtime<'a> {
                 vcpu.cpu.set_fpsr(value as u32);
                 return None;
             }
-            Stub::SysWrite if SysReg(immediate) == SysReg::FPCR => {
-                let before = ctx(vcpu);
-                vcpu.cpu.set_fpcr(value as u32);
-                if ctx(vcpu) != before {
-                    // The rest of the unit is for the FPCR from before.
-                    return Some(Way::To(origin.pc.wrapping_add(4), None));
-                }
-                self.load(vcpu, origin.map.as_ref());
-                return None;
-            }
             Stub::SysRead => {
                 return match host.sys_read(vcpu, SysReg(immediate)) {
                     Some(value) => {
@@ -528,10 +518,22 @@ impl<'a> Runtime<'a> {
                 };
             }
             Stub::SysWrite => {
-                return match host.sys_write(vcpu, SysReg(immediate), value) {
-                    Some(next) => onwards(next),
-                    None => raise(vcpu, host, Exception::Undefined(word)),
-                };
+                let before = (ctx(vcpu), host.space(vcpu));
+                if SysReg(immediate) == SysReg::FPCR {
+                    vcpu.cpu.set_fpcr(value as u32);
+                } else {
+                    match host.sys_write(vcpu, SysReg(immediate), value) {
+                        Some(Next::Resume) => {}
+                        Some(next) => return Some(after(next, 0)),
+                        None => return raise(vcpu, host, Exception::Undefined(word)),
+                    }
+                }
+                if (ctx(vcpu), host.space(vcpu)) != before {
+                    // The rest of the unit is for what was there before.
+                    return Some(Way::To(origin.pc.wrapping_add(4), None));
+                }
+                self.load(vcpu, origin.map.as_ref());
+                return None;
             }
             Stub::Op(number) => {
                 translator.operate(number, &mut vcpu.cpu, word);

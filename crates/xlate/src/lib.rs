@@ -18,7 +18,7 @@ extern crate alloc;
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "for the system instructions, which come next")
+    expect(dead_code, reason = "for the instructions that come next")
 )]
 mod asm;
 mod atomics;
@@ -101,6 +101,43 @@ mod tests {
     use unit::Reloc;
 
     use super::*;
+
+    #[test]
+    fn a_change_of_pan_opens_or_closes_the_pages_of_programs() {
+        const CLAC: [u8; 3] = [0x0f, 0x01, 0xca];
+        const STAC: [u8; 3] = [0x0f, 0x01, 0xcb];
+        let plan = Plan::new(Features::default());
+        // msr PAN, #1; msr PAN, #0
+        for (word, expected) in [(0xd500_419f, CLAC), (0xd500_409f, STAC)] {
+            let made = |ctx| {
+                let mut unit = Unit::default();
+                let request = Request {
+                    words: &[word],
+                    entry: 0,
+                    ctx,
+                    plan: &plan,
+                    limit: 1,
+                };
+                translate(&request, &mut unit);
+                let has = |bytes: [u8; 3]| unit.code.windows(3).any(|three| three == bytes);
+                (has(CLAC), has(STAC), unit)
+            };
+            let (clac, stac, _) = made(Ctx::EL1);
+            assert_eq!((clac, stac), (expected == CLAC, expected == STAC));
+            let (clac, stac, unit) = made(Ctx(0));
+            assert!(!clac && !stac, "EL0 has none, and the host says so");
+            let asks = |r: &Reloc| {
+                matches!(
+                    r,
+                    Reloc::Stub {
+                        id: Stub::SysWrite,
+                        ..
+                    }
+                )
+            };
+            assert!(unit.relocs.iter().any(asks));
+        }
+    }
 
     #[test]
     fn floating_point_leaves_before_it_does_anything_where_it_traps() {

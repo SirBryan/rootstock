@@ -1,11 +1,27 @@
-//! System registers and operations that a unit reads and does itself.
+//! System registers and operations, NZCV's own instructions, CRC32, and what is left of pointer signatures
+//! that nobody checks (docs/interfaces.md, section 5).
+//!
+//! What a unit can do itself it does here: read the virtual counter, clear a block, change PAN. All else
+//! is asked for, by its word, in `branch`.
 
-use a64::{Inst, SysOp, SysReg};
+use core::mem::offset_of;
 
-use crate::asm::{Alu, Mem, RAX, Width};
+use a64::{FlagOp, Inst, PstateField, Reg, Size, SysOp, SysReg};
+use state::{Private, Shown, Vcpu};
+use unit::{Ctx, Stub};
+
+use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, Shift, Wide, Width};
 use crate::emit::{Done, Emitter, Uncovered};
 use crate::memory::above;
-use crate::vop::VPXOR;
+use crate::vop::{VPCLMULQDQ, VPXOR};
+
+/// Fields only the monitor writes, and those that ring 3 has no address for.
+const fn shown(field: usize) -> Mem {
+    Mem::state(offset_of!(Vcpu, shown) + field)
+}
+const fn private(field: usize) -> Mem {
+    Mem::state(offset_of!(Vcpu, private) + field)
+}
 
 /// The operation that zeroes a block, of 64 bytes here.
 pub(crate) const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
@@ -13,15 +29,43 @@ pub(crate) const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
 impl Emitter<'_> {
     /// The instructions of this module.
     pub(crate) fn system(&mut self, inst: &Inst) -> Done {
+        let el1 = self.ctx.has(Ctx::EL1);
         match *inst {
-            // The block is 2^4 words, and EL0 may clear one.
-            Inst::Mrs {
-                rt,
-                reg: SysReg::DCZID_EL0,
-            } => {
-                self.asm.mov_imm(RAX, 4);
-                self.write(rt, RAX);
+            Inst::Mrs { rt, reg } => match reg {
+                SysReg::CNTVCT_EL0 => self.virtual_counter(rt),
+                // The block is 2^4 words, and EL0 may use DC ZVA.
+                SysReg::DCZID_EL0 => {
+                    self.asm.mov_imm(RAX, 4);
+                    self.write(rt, RAX);
+                }
+                SysReg::TPIDR_EL1 if el1 => {
+                    let to = self.dest(rt, RAX);
+                    let field = private(offset_of!(Private, tpidr_el1));
+                    self.asm.mov(Width::B64, to, field);
+                    self.write(rt, to);
+                }
+                _ => return Err(Uncovered),
+            },
+            Inst::Msr { reg, rt } if el1 => {
+                let field = match reg {
+                    SysReg::TPIDR_EL1 => private(offset_of!(Private, tpidr_el1)),
+                    SysReg::TPIDRRO_EL0 => shown(offset_of!(Shown, tpidrro_el0)),
+                    _ => return Err(Uncovered),
+                };
+                let from = self.read(rt, RAX);
+                self.asm.store(Width::B64, field, from);
             }
+            Inst::MsrImm {
+                field: PstateField::Pan,
+                imm,
+            } if el1 => {
+                // The field first: whoever comes in between sets AC from it.
+                let field = private(offset_of!(Private, pan));
+                self.asm.store_imm(Width::B64, field, (imm & 1).into());
+                self.asm.user_access(imm & 1 == 0);
+            }
+            // The host finds field and value in the word.
+            Inst::MsrImm { .. } => self.stub(Stub::SysWrite),
             Inst::Sys { op: DC_ZVA, rt } => {
                 let [zero, ..] = self.vector_scratch();
                 self.copy(Width::B64, RAX, rt);
@@ -32,8 +76,126 @@ impl Emitter<'_> {
                     self.asm.vector_store_all(at, zero);
                 }
             }
+            Inst::Flag { op: FlagOp::Cfinv } => self.invert_c(),
+            // `soft` has them.
+            Inst::Flag { .. } | Inst::Rmif { .. } | Inst::Setf { .. } => {
+                self.operate();
+                self.flags_are_saved();
+            }
+            Inst::Crc32 {
+                c: false,
+                size,
+                rd,
+                rn,
+                rm,
+            } => self.crc32(size, rd, rn, rm),
+            Inst::Xpac { rd, .. } if rd != Reg::ZR => self.strip(rd),
+            Inst::Xpac { .. } => {}
+            Inst::Pacga { rd, rn, rm } => {
+                // Any function will do that tells its operands apart. The low half is zero.
+                self.asm.mov_imm(RAX, u32::MAX.into());
+                for from in [rn, rm] {
+                    let from = self.operand(from, RCX);
+                    self.asm.crc32c(Width::B64, RAX, from);
+                }
+                self.asm.shift(Width::B64, Shift::Shl, RAX, 32);
+                self.write(rd, RAX);
+            }
             _ => return Err(Uncovered),
         }
         Ok(())
+    }
+
+    /// `(time stamp counter * cntvct_mul >> 32) + cntvct_offset`.
+    fn virtual_counter(&mut self, rt: Reg) {
+        self.asm.rdtsc();
+        self.asm.shift(Width::B64, Shift::Shl, RDX, 32);
+        self.asm.alu(Width::B64, Alu::Or, RAX, RDX);
+        let mul = shown(offset_of!(Shown, cntvct_mul));
+        self.asm.wide(Width::B64, Wide::Mul, mul);
+        self.asm.shift_pair(Width::B64, RAX, RDX, 32);
+        let offset = shown(offset_of!(Shown, cntvct_offset));
+        self.asm.alu(Width::B64, Alu::Add, RAX, offset);
+        self.write(rt, RAX);
+    }
+
+    /// XPACI and XPACD: bits 63 to 47 become bit 55, or some of them; the runtime does that. As no
+    /// pointer gets a signature, they are all the same already, and nothing is to be done.
+    fn strip(&mut self, rd: Reg) {
+        let from = self.operand(rd, RAX);
+        self.asm.mov(Width::B64, RAX, from);
+        if self.ctx.has(Ctx::EL1) {
+            // The kernel's own have them all set: from -1 and 0 to 0 and 1.
+            self.asm.shift(Width::B64, Shift::Sar, RAX, 47);
+            self.asm.alu_imm(Width::B32, Alu::Add, RAX, 1);
+            self.asm.alu_imm(Width::B32, Alu::Cmp, RAX, 1);
+            self.rare_if(Cc::A);
+        } else {
+            self.asm.shift(Width::B64, Shift::Shr, RAX, 47);
+            self.rare_if(Cc::Ne);
+        }
+    }
+
+    /// CRC32B to CRC32X. The data's bits, those of the old value added to the first 32, are a polynomial
+    /// with its highest power in bit 0. Times x^32 and modulo the CRC's, that is the new value.
+    fn crc32(&mut self, size: Size, rd: Reg, rn: Reg, rm: Reg) {
+        let [x, ..] = self.vector_scratch();
+        // Both as 32 bits or less: what is above must not reach the result.
+        self.copy(Width::B32, RAX, rn);
+        let data = if size == Size::D {
+            Width::B64
+        } else {
+            Width::B32
+        };
+        self.copy(data, RDX, rm);
+        self.asm.alu(Width::B64, Alu::Xor, RDX, RAX);
+        if size != Size::D {
+            // The data ends at bit 63, and what was above it goes.
+            let above = 64 - size.bits() as u8;
+            self.asm.shift(Width::B64, Shift::Shl, RDX, above);
+        }
+        self.asm.low_from(x, RDX);
+        let both = self.asm.constant(crc::CONSTANTS);
+        self.asm.vector_imm(VPCLMULQDQ, x, x, both, 0x00);
+        self.asm.vector_imm(VPCLMULQDQ, x, x, both, 0x10);
+        self.asm.high_half(RDX, x);
+        if matches!(size, Size::B | Size::H) {
+            // The bits of the old value that this data does not reach yet.
+            self.asm
+                .shift(Width::B32, Shift::Shr, RAX, size.bits() as u8);
+            self.asm.alu(Width::B32, Alu::Xor, RDX, RAX);
+        }
+        self.write(rd, RDX);
+    }
+}
+
+/// Division by the polynomial of CRC-32 as two multiplications without carries (Barrett's reduction),
+/// on numbers whose bits are in reverse.
+mod crc {
+    /// The polynomial without x^32, x^31 in bit 0.
+    const POLYNOMIAL: u32 = 0xedb8_8320;
+
+    /// For the first multiplication, whose low 64 bits are the quotient; and for the second, of whose
+    /// high 64 bits the low 32 are the rest.
+    pub(super) const CONSTANTS: u128 = quotient() as u128 | (divisor() as u128) << 64;
+
+    /// The whole polynomial, x^32 in bit 0.
+    const fn divisor() -> u64 {
+        (POLYNOMIAL as u64) << 1 | 1
+    }
+
+    /// The highest 64 bits of x^96 divided by the polynomial, x^64 in bit 0.
+    const fn quotient() -> u64 {
+        // The rest so far, x^31 in bit 0; the first step of the division leaves the polynomial's own.
+        let mut rest = POLYNOMIAL;
+        let mut quotient = 1;
+        let mut bit = 1;
+        while bit < 64 {
+            let one = rest & 1;
+            quotient |= (one as u64) << bit;
+            rest = rest >> 1 ^ if one == 1 { POLYNOMIAL } else { 0 };
+            bit += 1;
+        }
+        quotient
     }
 }

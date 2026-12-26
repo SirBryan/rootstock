@@ -33,7 +33,7 @@ const ACCEPTED: [(&str, usize); 5] = [
 /// How many cases of a group are translated, at least. What is not is `Undefined`, and never a guess.
 fn translated(group: Group) -> usize {
     match group {
-        Group::Integer => 4368,
+        Group::Integer => 4767,
         Group::Memory => 15785,
         Group::Float => 6697,
         Group::Vector => 7586,

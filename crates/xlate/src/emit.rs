@@ -18,6 +18,7 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, MapId, RegisterMap, Reloc, Row,
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RSP, Rm, Width, Xmm};
 use crate::region::{Step, after, find};
+use crate::soft;
 use crate::vector::Zeros;
 
 /// [`Row::commit`] of an instruction that may always be started again.
@@ -566,21 +567,42 @@ impl<'a> Emitter<'a> {
 
     /// CF = C, or its inverse. The same rules as for [`Emitter::test`].
     pub(crate) fn carry(&mut self, inverse: bool) {
-        let mut form = self.host_flags();
-        if matches!(form, Form::Compare { .. }) {
-            if !self.have_saved() {
-                return;
-            }
-            // EFLAGS still have the comparison's own form, in which CF is something else.
-            self.flags.host = None;
-            form = self.host_flags();
-        }
-        let has = form == Form::Borrow;
+        let has = match self.sum_flags() {
+            Some(Form::Borrow) => true,
+            Some(_) => false,
+            None => return,
+        };
         if has != inverse {
             let other = if inverse { Form::Borrow } else { Form::Carry };
             self.asm.invert_carry();
             self.set_flags_from(other);
         }
+    }
+
+    /// C becomes its inverse and the others stay, which is another name for what EFLAGS holds.
+    pub(crate) fn invert_c(&mut self) {
+        let Some(form) = self.sum_flags() else {
+            return;
+        };
+        // AND leaves CF and OF clear, as a subtraction does that sets C and not V.
+        self.set_flags(if form == Form::Borrow {
+            Form::Carry
+        } else {
+            Form::Borrow
+        });
+    }
+
+    /// NZCV in EFLAGS as an instruction of integers leaves them. `None`: the instruction is emitted
+    /// again, as with [`Emitter::have_saved`].
+    fn sum_flags(&mut self) -> Option<Form> {
+        if let Some(Form::Compare { .. }) = self.flags.host {
+            if !self.have_saved() {
+                return None;
+            }
+            // EFLAGS still have the comparison's own form, in which CF is something else.
+            self.flags.host = None;
+        }
+        Some(self.host_flags())
     }
 
     /// The flags this instruction has just set, in the form a subtraction leaves.
@@ -717,7 +739,8 @@ impl<'a> Emitter<'a> {
 
     /// Has the runtime do the instruction. The flags it sets, if it does, are then in `Cpu.flags`.
     pub(crate) fn operate(&mut self) {
-        self.stub(Stub::Op(0));
+        let tags = self.ctx.has(Ctx::TBI);
+        self.stub(Stub::Op(if tags { soft::TAGS } else { 0 }));
     }
 
     /// Goes to the code of the ARM address in `register`, or to the runtime for it.

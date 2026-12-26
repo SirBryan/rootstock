@@ -13,7 +13,7 @@ use runtime::{
     Stopped, SysReg, Translate, Undone,
 };
 use state::{Flags, Plan, Vcpu, to_arm};
-use unit::{FlagsAt, SpaceId, Stub};
+use unit::{Ctx, FlagsAt, SpaceId, Stub};
 
 use crate::guest::Guest;
 use crate::limit::Limit;
@@ -172,6 +172,8 @@ fn inside(va: u64, len: usize) -> Result<Range<usize>, u64> {
 
 fn load(vcpu: &mut Vcpu, state: &State) {
     *vcpu = Vcpu::RESET;
+    // As macOS has it for its programs.
+    vcpu.private.ctx = Ctx::TBI;
     let cpu = &mut vcpu.cpu;
     (cpu.x, cpu.sp, cpu.pc) = (state.x, state.sp, state.pc);
     cpu.v = state.v.map(|v| [v as u64, (v >> 64) as u64]);

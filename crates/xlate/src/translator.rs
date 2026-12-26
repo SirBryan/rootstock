@@ -37,7 +37,7 @@ impl Translate for Translator {
     }
 
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
-        let done = number == 0 && soft::operate(cpu, word);
+        let done = soft::operate(cpu, number, word);
         assert!(
             done,
             "a unit asks for Op({number}) of {word:#010x}, which is not there"

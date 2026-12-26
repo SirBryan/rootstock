@@ -122,6 +122,7 @@ fn expected() -> Vec<Seen> {
             }
             SVC if operand == 2 => return states,
             SVC | FLOAT_TRAPPED => x[5] += 1,
+            MSR if operand == 9 => x[0] += 1,
             B | BR => pc = operand as usize,
             _ => {}
         }
@@ -571,6 +572,8 @@ impl Host for Machine<'_> {
     fn sys_write(&mut self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<Next> {
         self.check(vcpu);
         assert_eq!((register, self.written.replace(value)), (SysReg(9), None));
+        // As a write that chooses another stack pointer changes SP.
+        vcpu.cpu.x[0] += 1;
         Some(Next::Resume)
     }
 
@@ -670,7 +673,7 @@ fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32) {
     start(setup, kept, |machine, vcpu, float_traps, made| {
         let expected = &machine.expected;
         assert_eq!(Some(&seen(&vcpu.cpu)), expected.last());
-        assert_eq!(machine.written, Some(vcpu.cpu.x[0]));
+        assert_eq!(machine.written, Some(vcpu.cpu.x[0] - 1));
         assert_eq!(machine.faults, 4, "each address once");
         assert_eq!(float_traps, 3);
         let loads = expected

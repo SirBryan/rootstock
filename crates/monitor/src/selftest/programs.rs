@@ -106,6 +106,7 @@ pub(super) fn run(number: u32) -> ! {
         b.el = el;
         all(&mut b);
     }
+    kernel_state(&mut b);
     meet();
     if number != 0 {
         x86::halt();
@@ -168,6 +169,44 @@ fn by_hand(b: &mut Bench) {
         for byte in b"by hand\n" {
             assert_eq!(host.write(b.vcpu, SERIAL, &[*byte]), Ok(()));
         }
+    }
+}
+
+/// What only EL1 may do, and a unit does itself.
+fn kernel_state(b: &mut Bench) {
+    const KERNEL: u64 = 0xffff_fe00_1234_5678;
+    const PROGRAM: u64 = 0x0000_7000_1234_5678;
+    const BIT_55: u64 = 1 << 55;
+    let at = own(b.number);
+    for (pan, now) in [(PAN_ON, 1), (PAN_OFF, 0)] {
+        load(
+            at,
+            &[
+                pan,
+                msr_tpidr_el1(0),
+                mrs_tpidr_el1(1),
+                xpaci(2),
+                xpaci(3),
+                xpaci(4),
+                xpaci(5),
+                svc(WELL),
+            ],
+        );
+        let signed = [KERNEL & !(0xff << 47) | BIT_55, PROGRAM | 0x7f << 47];
+        let [kernel, program] = signed;
+        b.run(
+            at,
+            &[
+                (0, at),
+                (2, KERNEL),
+                (3, PROGRAM),
+                (4, kernel),
+                (5, program),
+            ],
+        );
+        let x = &b.vcpu.cpu.x;
+        assert_eq!(x[1..6], [at, KERNEL, PROGRAM, KERNEL, PROGRAM]);
+        assert_eq!(b.vcpu.private.pan, now);
     }
 }
 
