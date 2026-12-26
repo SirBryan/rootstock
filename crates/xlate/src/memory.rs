@@ -261,11 +261,12 @@ impl Emitter<'_> {
     }
 }
 
-fn is_stack(base: Reg) -> bool {
+/// Whether pairs from this base are two accesses.
+pub(crate) fn is_stack(base: Reg) -> bool {
     matches!(base, Reg::SP | Reg(29))
 }
 
-fn above(at: Mem, by: i32) -> Mem {
+pub(crate) fn above(at: Mem, by: i32) -> Mem {
     Mem {
         disp: at.disp + by,
         ..at

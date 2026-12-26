@@ -1059,6 +1059,13 @@ impl Asm {
         self.vector(LOAD, to, Xmm(0), from);
     }
 
+    /// All 128 bits; to itself is nothing.
+    pub(crate) fn vector_copy(&mut self, to: Xmm, from: Xmm) {
+        if to != from {
+            self.vector(LOAD, to, Xmm(0), from);
+        }
+    }
+
     /// `to` = bits 0 to 63.
     pub(crate) fn low_half(&mut self, to: Gpr, from: Xmm) {
         self.general_from_reg(MOVE_GENERAL, Width::B64, to, from);

@@ -1,0 +1,590 @@
+//! Loads and stores of vector registers.
+//!
+//! A register is read or written in one access, and so is a pair of 64-bit ones, but for the stack
+//! (docs/interfaces.md, rule 9). Where an instruction has several accesses, the loaded values wait in
+//! scratch registers until the last one is done.
+
+use a64::{Addr, Inst, Post, Reg, Size, V, Wb};
+
+use crate::asm::{Mem, RAX, RCX, RDX, Vm, Width, Xmm};
+use crate::emit::{Done, Emitter, Uncovered};
+use crate::memory::{above, is_stack};
+use crate::vop::*;
+
+/// The registers of a structure, whose numbers wrap from 31 to 0.
+fn nth(first: V, n: u8) -> V {
+    V((first.0 + n) % 32)
+}
+
+/// A mask for `VPSHUFB`: the byte `from(i)` to each place `i`, and 0 where that is `None`.
+pub(super) fn shuffle(from: impl Fn(u8) -> Option<u8>) -> u128 {
+    u128::from_le_bytes(core::array::from_fn(|i| from(i as u8).unwrap_or(0x80)))
+}
+
+impl Emitter<'_> {
+    /// The instructions of this module.
+    pub(crate) fn vector_memory(&mut self, inst: &Inst) -> Done {
+        match *inst {
+            Inst::VLoad { size, vt, addr } => {
+                let place = self.place(addr);
+                self.load_whole(size, vt, place.at);
+                self.write_back(place);
+            }
+            Inst::VLoadLit { size, vt, off } => {
+                self.guest_address(RCX, i64::from(self.word()) * 4 + i64::from(off));
+                self.load_whole(size, vt, Mem::at(RCX, 0));
+            }
+            Inst::VStore { size, vt, addr } => {
+                let place = self.place(addr);
+                self.store_lane(size, 0, vt, place.at);
+                self.write_back(place);
+            }
+            Inst::VLoadPair {
+                size,
+                vt,
+                vt2,
+                rn,
+                wb,
+                off,
+                ..
+            } => {
+                let place = self.place(Addr::Imm { rn, wb, off });
+                self.load_vector_pair(size, is_stack(rn), vt, vt2, place.at)?;
+                self.write_back(place);
+            }
+            Inst::VStorePair {
+                size,
+                vt,
+                vt2,
+                rn,
+                wb,
+                off,
+                ..
+            } => {
+                let place = self.place(Addr::Imm { rn, wb, off });
+                self.store_vector_pair(size, is_stack(rn), vt, vt2, place.at)?;
+                self.write_back(place);
+            }
+            Inst::VMulti {
+                load,
+                esz,
+                q,
+                regs,
+                interleave,
+                vt,
+                rn,
+                post,
+            } => {
+                let at = self.structure(rn);
+                match (load, interleave) {
+                    (true, false) => self.load_registers(q, regs, vt, at),
+                    (false, false) => self.store_registers(q, regs, vt, at),
+                    (true, true) => self.load_structures(esz, q, regs, vt, at),
+                    (false, true) => self.store_structures(esz, q, regs, vt, at),
+                }
+                self.step(rn, at, post, i32::from(regs) * if q { 16 } else { 8 });
+            }
+            Inst::VLane {
+                load,
+                esz,
+                lane,
+                regs,
+                vt,
+                rn,
+                post,
+            } => {
+                let at = self.structure(rn);
+                if load {
+                    self.load_lanes(esz, lane, regs, vt, at);
+                } else {
+                    for n in 0..regs {
+                        let at = above(at, offset(esz, n));
+                        self.store_lane(esz, lane, nth(vt, n), at);
+                    }
+                }
+                self.step(rn, at, post, offset(esz, regs));
+            }
+            Inst::VLoadDup {
+                esz,
+                q,
+                regs,
+                vt,
+                rn,
+                post,
+            } => {
+                let at = self.structure(rn);
+                self.load_repeated(esz, q, regs, vt, at);
+                self.step(rn, at, post, offset(esz, regs));
+            }
+            _ => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ one register
+
+    /// `to` = `size` bytes and zeros above them. Uses `rax`.
+    fn fetch(&mut self, size: Size, to: Xmm, at: Mem) {
+        match size {
+            Size::Q => self.asm.vector_load_all(to, at),
+            Size::D => self.asm.vector(VMOVQ, to, Xmm(0), at),
+            Size::S => self.asm.vector(VMOVD, to, Xmm(0), at),
+            Size::B | Size::H => {
+                self.asm.zero_extend(general(size), RAX, at);
+                self.asm.vector_from(VMOVD, Width::B32, to, Xmm(0), RAX);
+            }
+        }
+    }
+
+    /// The register = `size` bytes and zeros above them.
+    fn load_whole(&mut self, size: Size, vt: V, at: Mem) {
+        let [t0, ..] = self.vector_scratch();
+        let to = self.vector_dest(vt, t0);
+        self.fetch(size, to, at);
+        self.vector_write_low(vt, size, to);
+    }
+
+    /// Stores one element. Uses `rax`.
+    fn store_lane(&mut self, size: Size, lane: u8, vt: V, at: Mem) {
+        let Some(home) = self.vector_home(vt) else {
+            let slot = above(Self::vector_slot(vt), offset(size, lane));
+            if size == Size::Q {
+                let [t0, ..] = self.vector_scratch();
+                self.asm.vector_load(t0, slot);
+                return self.asm.vector_store_all(at, t0);
+            }
+            self.asm.zero_extend(general(size), RAX, slot);
+            return self.asm.store(general(size), at, RAX);
+        };
+        match (size, lane) {
+            (Size::Q, _) => self.asm.vector_store_all(at, home),
+            (Size::D, 0) => self.asm.vector_store(VMOVQ_STORE, at, home),
+            (Size::D, _) => self.asm.vector_store(VMOVHPS_STORE, at, home),
+            (Size::S, 0) => self.asm.vector_store(VMOVD_STORE, at, home),
+            (Size::S, _) => self.asm.vector_store_imm(VPEXTRD, at, home, lane),
+            (Size::H, _) => self.asm.vector_store_imm(VPEXTRW, at, home, lane),
+            (Size::B, _) => self.asm.vector_store_imm(VPEXTRB, at, home, lane),
+        }
+    }
+
+    // ------------------------------------------------------------------ pairs
+
+    fn load_vector_pair(&mut self, size: Size, stack: bool, vt: V, vt2: V, at: Mem) -> Done {
+        let [t0, t1, _] = self.vector_scratch();
+        let first = self.vector_dest(vt, t0);
+        let second = self.vector_dest(vt2, t1);
+        match size {
+            Size::S => {
+                // The address is in `rcx` at most, as a pair has no index.
+                self.asm.mov(Width::B64, RAX, at);
+                self.asm.rorx(Width::B64, RDX, RAX, 32);
+                self.asm.vector_from(VMOVD, Width::B32, first, Xmm(0), RAX);
+                self.asm.vector_from(VMOVD, Width::B32, second, Xmm(0), RDX);
+            }
+            Size::D if !stack => {
+                self.asm.vector_load_all(t0, at);
+                self.asm.vector_shift(VPSRLDQ_3, 3, second, t0, 8);
+                self.vector_write_low(vt2, size, second);
+                self.vector_end(vt, size, t0);
+                return Ok(());
+            }
+            Size::D | Size::Q => {
+                self.fetch(size, t0, at);
+                self.fetch(size, second, above(at, size.bytes() as i32));
+                self.vector_write_low(vt2, size, second);
+                self.vector_write_low(vt, size, t0);
+                return Ok(());
+            }
+            _ => return Err(Uncovered),
+        }
+        self.vector_write_low(vt, size, first);
+        self.vector_write_low(vt2, size, second);
+        Ok(())
+    }
+
+    fn store_vector_pair(&mut self, size: Size, stack: bool, vt: V, vt2: V, at: Mem) -> Done {
+        let [t0, ..] = self.vector_scratch();
+        let (join, store) = match size {
+            Size::S => (VPUNPCKLDQ, VMOVQ_STORE),
+            Size::D if !stack => (VPUNPCKLQDQ, VMOVDQU_STORE),
+            Size::D | Size::Q => {
+                self.store_lane(size, 0, vt, at);
+                self.store_lane(size, 0, vt2, above(at, size.bytes() as i32));
+                return Ok(());
+            }
+            _ => return Err(Uncovered),
+        };
+        let first = self.vector_read(vt, t0);
+        let second = self.vector_operand(vt2);
+        self.asm.vector(join, t0, first, second);
+        self.asm.vector_store(store, at, t0);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ structures
+
+    /// The address of a structure: the base, in its home or `rcx`.
+    fn structure(&mut self, rn: Reg) -> Mem {
+        self.place(Addr::Imm {
+            rn,
+            wb: Wb::No,
+            off: 0,
+        })
+        .at
+    }
+
+    /// The write-back behind an access to a structure of `bytes`.
+    fn step(&mut self, rn: Reg, at: Mem, post: Post, bytes: i32) {
+        let to = match post {
+            Post::No => return,
+            Post::Bytes => Mem { disp: bytes, ..at },
+            Post::Reg(rm) => {
+                let by = self.read(rm, RDX);
+                Mem::indexed(at.base, by, 0, 0)
+            }
+        };
+        let base = self.dest(rn, RCX);
+        self.asm.lea(Width::B64, base, to);
+        self.write(rn, base);
+    }
+
+    /// A part of the vCPU's scratch words.
+    fn waiting(n: u8) -> Mem {
+        Mem::state(core::mem::offset_of!(state::Cpu, scratch) + 16 * usize::from(n))
+    }
+
+    /// Up to four registers one after the other, as they are in memory.
+    fn load_registers(&mut self, q: bool, regs: u8, vt: V, at: Mem) {
+        let size = if q { Size::Q } else { Size::D };
+        let at = |n: u8| above(at, offset(size, n));
+        let scratch = self.vector_scratch();
+        let last = nth(vt, 3);
+        // One more than there are scratch registers. The accesses keep their order, so that the lowest
+        // address is the one that faults; so it is the first that waits, in memory.
+        let waits = regs == 4 && self.vector_home(last).is_none();
+        let mut targets = scratch;
+        for (n, target) in (0..regs.min(3)).zip(&mut targets) {
+            if n + 1 == regs {
+                *target = self.vector_dest(nth(vt, n), *target);
+            }
+            self.fetch(size, *target, at(n));
+            if waits && n == 0 {
+                self.asm.vector_store_all(Self::waiting(0), scratch[0]);
+            }
+        }
+        if regs == 4 {
+            let target = self.vector_dest(last, scratch[0]);
+            self.fetch(size, target, at(3));
+            self.vector_write_low(last, size, target);
+        }
+        if waits {
+            self.asm.vector_load_all(scratch[0], Self::waiting(0));
+        }
+        for (n, target) in (0..regs.min(3)).zip(targets) {
+            self.vector_write_low(nth(vt, n), size, target);
+        }
+    }
+
+    fn store_registers(&mut self, q: bool, regs: u8, vt: V, at: Mem) {
+        let size = if q { Size::Q } else { Size::D };
+        for n in 0..regs {
+            self.store_lane(size, 0, nth(vt, n), above(at, offset(size, n)));
+        }
+    }
+
+    /// LD2, LD3 and LD4: every `regs`th element to the same register.
+    fn load_structures(&mut self, esz: Size, q: bool, regs: u8, vt: V, at: Mem) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let bytes = esz.bytes() as u8;
+        let size = if q { Size::Q } else { Size::D };
+        // The blocks of 16 bytes, and half a one at the end of three 64-bit registers.
+        let total = regs * size.bytes() as u8;
+        let blocks = total.div_ceil(16);
+        let part = |n: u8| {
+            if total - n * 16 < 16 {
+                Size::D
+            } else {
+                Size::Q
+            }
+        };
+        if regs == 3 {
+            for n in 0..blocks {
+                self.fetch(part(n), t0, above(at, i32::from(n) * 16));
+                self.asm.vector_store_all(Self::waiting(n), t0);
+            }
+            for r in 0..3 {
+                for n in 0..blocks {
+                    // Byte `i` of the register is this one of all.
+                    let mask = shuffle(|i| {
+                        let from = (i / bytes * 3 + r) * bytes + i % bytes;
+                        let here = i < size.bytes() as u8 && from / 16 == n;
+                        here.then_some(from % 16)
+                    });
+                    let to = if n == 0 { t0 } else { t1 };
+                    self.asm.vector_load_all(to, Self::waiting(n));
+                    let mask = self.asm.constant(mask);
+                    self.asm.vector(VPSHUFB, to, to, mask);
+                    if n != 0 {
+                        self.asm.vector(VPOR, t0, t0, t1);
+                    }
+                }
+                self.vector_write_low(nth(vt, r), size, t0);
+            }
+            return;
+        }
+        // Within each block, the elements of one register next to each other.
+        let group = 16 / regs;
+        let sorted = shuffle(|i| Some((i % group / bytes * regs + i / group) * bytes + i % bytes));
+        let sort = esz != Size::D && group != bytes;
+        for n in 0..blocks {
+            let to = [t0, t1, t0, t0][usize::from(n)];
+            self.asm.vector_load_all(to, above(at, i32::from(n) * 16));
+            if sort {
+                let mask = self.asm.constant(sorted);
+                self.asm.vector(VPSHUFB, to, to, mask);
+            }
+            if blocks == 4 {
+                self.asm.vector_store_all(Self::waiting(n), to);
+            }
+        }
+        if blocks == 1 {
+            // Two registers of 64 bits: the halves.
+            let second = nth(vt, 1);
+            let to = self.vector_dest(second, t1);
+            self.asm.vector_shift(VPSRLDQ_3, 3, to, t0, 8);
+            self.vector_write_low(second, Size::D, to);
+            return self.vector_end(vt, Size::D, t0);
+        }
+        if regs == 2 {
+            for (n, op) in [(0, VPUNPCKLQDQ), (1, VPUNPCKHQDQ)] {
+                let to = self.vector_dest(nth(vt, n), t2);
+                self.asm.vector(op, to, t0, t1);
+                self.vector_write(nth(vt, n), to);
+            }
+            return;
+        }
+        if blocks == 2 {
+            // Four registers of 64 bits, half of each in either block.
+            self.asm.vector(VPUNPCKHDQ, t2, t0, t1);
+            self.asm.vector(VPUNPCKLDQ, t0, t0, t1);
+            for (r, from) in [(0, t0), (2, t2)] {
+                let to = self.vector_dest(nth(vt, r + 1), t1);
+                self.asm.vector_shift(VPSRLDQ_3, 3, to, from, 8);
+                self.vector_write_low(nth(vt, r + 1), Size::D, to);
+                self.vector_end(nth(vt, r), Size::D, from);
+            }
+            return;
+        }
+        for r in [0, 2] {
+            let halves = if esz == Size::D {
+                // Blocks 0 and 2 have two of the registers, 1 and 3 the others.
+                self.asm.vector_load_all(t0, Self::waiting(r / 2));
+                self.asm.vector_load_all(t1, Self::waiting(r / 2 + 2));
+                [t0, t1]
+            } else {
+                let op = if r == 0 { VPUNPCKLDQ } else { VPUNPCKHDQ };
+                for (to, n) in [(t0, 0), (t1, 2)] {
+                    self.asm.vector_load_all(to, Self::waiting(n));
+                    self.asm.vector(op, to, to, Self::waiting(n + 1));
+                }
+                [t0, t1]
+            };
+            for (n, op) in [(0, VPUNPCKLQDQ), (1, VPUNPCKHQDQ)] {
+                let register = nth(vt, r + n);
+                let to = self.vector_dest(register, t2);
+                self.asm.vector(op, to, halves[0], halves[1]);
+                self.vector_write(register, to);
+            }
+        }
+    }
+
+    /// ST2, ST3 and ST4.
+    fn store_structures(&mut self, esz: Size, q: bool, regs: u8, vt: V, at: Mem) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let block = |n: u8| above(at, i32::from(n) * 16);
+        if regs == 3 {
+            let bytes = esz.bytes() as u8;
+            let blocks = if q { 3 } else { 2 };
+            for n in 0..blocks {
+                for r in 0..3 {
+                    // Byte `i` of the block is a byte of this register, or not.
+                    let mask = shuffle(|i| {
+                        let element = (n * 16 + i) / bytes;
+                        let here = element % 3 == r;
+                        // Of the last half block, whatever.
+                        here.then_some((element / 3 * bytes + i % bytes) % 16)
+                    });
+                    let to = if r == 0 { t0 } else { t1 };
+                    let from = self.vector_read(nth(vt, r), to);
+                    let mask = self.asm.constant(mask);
+                    self.asm.vector(VPSHUFB, to, from, mask);
+                    if r != 0 {
+                        self.asm.vector(VPOR, t0, t0, t1);
+                    }
+                }
+                let half = !q && n == 1;
+                let store = if half { VMOVQ_STORE } else { VMOVDQU_STORE };
+                self.asm.vector_store(store, block(n), t0);
+            }
+            return;
+        }
+        let low = [VPUNPCKLBW, VPUNPCKLWD, VPUNPCKLDQ, VPUNPCKLQDQ][esz as usize % 4];
+        let high = [VPUNPCKHBW, VPUNPCKHWD, VPUNPCKHDQ, VPUNPCKHQDQ][esz as usize % 4];
+        let halves: &[_] = if q { &[low, high] } else { &[low] };
+        for (n, &op) in (0..).zip(halves) {
+            if regs == 2 {
+                self.interleave(op, t0, vt, nth(vt, 1));
+                self.asm.vector_store_all(block(n), t0);
+                continue;
+            }
+            // The first with the third and the second with the fourth, then these.
+            self.interleave(op, t0, vt, nth(vt, 2));
+            self.interleave(op, t1, nth(vt, 1), nth(vt, 3));
+            self.asm.vector(low, t2, t0, t1);
+            self.asm.vector_store_all(block(2 * n), t2);
+            self.asm.vector(high, t2, t0, t1);
+            self.asm.vector_store_all(block(2 * n + 1), t2);
+        }
+    }
+
+    fn interleave(&mut self, op: crate::asm::Vop, to: Xmm, a: V, b: V) {
+        let a = self.vector_read(a, to);
+        let b = self.vector_operand(b);
+        self.asm.vector(op, to, a, b);
+    }
+
+    // ------------------------------------------------------------------ single elements
+
+    /// LD1 to LD4 of one lane: the others stay.
+    fn load_lanes(&mut self, esz: Size, lane: u8, regs: u8, vt: V, at: Mem) {
+        let scratch = self.vector_scratch();
+        for (n, wait) in (0..regs - 1).zip(scratch) {
+            self.fetch(esz, wait, above(at, offset(esz, n)));
+        }
+        // The last access writes its register at once.
+        let last = nth(vt, regs - 1);
+        let from = above(at, offset(esz, regs - 1));
+        match self.vector_home(last) {
+            Some(home) => {
+                self.insert_lane(esz, lane, home, Vm::Mem(from));
+                self.vector_write(last, home);
+            }
+            None => {
+                self.asm.zero_extend(general(esz), RAX, from);
+                let slot = above(Self::vector_slot(last), offset(esz, lane));
+                self.asm.store(general(esz), slot, RAX);
+            }
+        }
+        for (n, wait) in (0..regs - 1).zip(scratch) {
+            let register = nth(vt, n);
+            match self.vector_home(register) {
+                Some(home) => {
+                    self.insert_lane(esz, lane, home, Vm::Reg(wait));
+                    self.vector_write(register, home);
+                }
+                None => {
+                    let slot = above(Self::vector_slot(register), offset(esz, lane));
+                    self.store_lowest(esz, slot, wait);
+                }
+            }
+        }
+    }
+
+    fn store_lowest(&mut self, esz: Size, to: Mem, from: Xmm) {
+        match esz {
+            Size::B => self.asm.vector_store_imm(VPEXTRB, to, from, 0),
+            Size::H => self.asm.vector_store_imm(VPEXTRW, to, from, 0),
+            Size::S => self.asm.vector_store(VMOVD_STORE, to, from),
+            Size::D => self.asm.vector_store(VMOVQ_STORE, to, from),
+            Size::Q => self.asm.vector_store_all(to, from),
+        }
+    }
+
+    /// Lane `lane` of `to` = memory, or the lowest element of a register. Uses `rax`.
+    fn insert_lane(&mut self, esz: Size, lane: u8, to: Xmm, from: Vm) {
+        let (insert, width) = match esz {
+            Size::B => (VPINSRB, Width::B32),
+            Size::H => (VPINSRW, Width::B32),
+            Size::S => return self.asm.vector_imm(VINSERTPS, to, to, from, lane << 4),
+            _ => {
+                let op = match (lane, from) {
+                    (0, Vm::Reg(_)) => VMOVSD,
+                    (0, _) => VMOVLPS,
+                    (_, Vm::Reg(_)) => VPUNPCKLQDQ,
+                    _ => VMOVHPS,
+                };
+                return self.asm.vector(op, to, to, from);
+            }
+        };
+        let from = match from {
+            Vm::Reg(register) => {
+                self.asm.general_from_reg(VMOVD_STORE, width, RAX, register);
+                Vm::Reg(Xmm(RAX.0))
+            }
+            from => from,
+        };
+        self.asm.vector_imm(insert, to, to, from, lane);
+    }
+
+    /// LD1R to LD4R: each element to all lanes of its register.
+    fn load_repeated(&mut self, esz: Size, q: bool, regs: u8, vt: V, at: Mem) {
+        let (broadcast, whole) = match esz {
+            Size::B => (VPBROADCASTB, Size::Q),
+            Size::H => (VPBROADCASTW, Size::Q),
+            Size::S => (VPBROADCASTD, Size::Q),
+            // The lower half alone is a plain load.
+            _ if !q => (VMOVQ, Size::D),
+            _ => (VPBROADCASTQ, Size::Q),
+        };
+        let size = if q { Size::Q } else { Size::D };
+        let scratch = self.vector_scratch();
+        let last = nth(vt, regs - 1);
+        let from = |n: u8| above(at, offset(esz, n));
+        for (n, wait) in (0..regs - 1).zip(scratch) {
+            self.asm.vector(broadcast, wait, Xmm(0), from(n));
+        }
+        let home = self.vector_home(last);
+        match home {
+            Some(home) => self.asm.vector(broadcast, home, Xmm(0), from(regs - 1)),
+            None => self.asm.zero_extend(general(esz), RAX, from(regs - 1)),
+        }
+        let mut write = |n: u8, value: Xmm| {
+            if whole == size {
+                self.vector_write_low(nth(vt, n), size, value);
+            } else {
+                self.vector_end(nth(vt, n), size, value);
+            }
+        };
+        for (n, wait) in (0..regs - 1).zip(scratch) {
+            write(n, wait);
+        }
+        if let Some(home) = home {
+            return write(regs - 1, home);
+        }
+        let [t0, ..] = scratch;
+        self.asm.low_from(t0, RAX);
+        if whole == Size::Q {
+            self.asm.vector(broadcast, t0, Xmm(0), t0);
+        }
+        if whole == size {
+            self.vector_write_low(last, size, t0);
+        } else {
+            self.vector_end(last, size, t0);
+        }
+    }
+}
+
+/// `n` elements in bytes.
+fn offset(esz: Size, n: u8) -> i32 {
+    i32::from(n) * esz.bytes() as i32
+}
+
+/// A general register's width for an element, which has at most 64 bits.
+fn general(size: Size) -> Width {
+    match size {
+        Size::B => Width::B8,
+        Size::H => Width::B16,
+        Size::S => Width::B32,
+        Size::D | Size::Q => Width::B64,
+    }
+}

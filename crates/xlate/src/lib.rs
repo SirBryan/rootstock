@@ -3,6 +3,7 @@
 //! - `region`: which instructions a unit is made of, and which flags are still read.
 //! - `emit`: what every emitter works with: registers, flags, the side table, the ways out.
 //! - `integer`, `branch`, `memory`: one instruction each to host code.
+//! - `vector`: the same for vector instructions.
 //! - `asm`: the host code's bytes; `vop`: the vector instructions it is given.
 //! - `soft`: instructions done in Rust, where host code would be long or its answer another one.
 //! - `translator`: all of it as `runtime` asks for it.
@@ -29,6 +30,7 @@ mod memory;
 mod region;
 mod soft;
 mod translator;
+mod vector;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "for the vector instructions, which come next")
@@ -64,7 +66,12 @@ pub fn translate(request: &Request<'_>, out: &mut Unit) {
 }
 
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
-    let modules = [Emitter::integer, Emitter::memory, Emitter::branch];
+    let modules = [
+        Emitter::integer,
+        Emitter::memory,
+        Emitter::branch,
+        Emitter::vector_memory,
+    ];
     for module in modules {
         if module(emitter, inst).is_ok() {
             return Ok(());

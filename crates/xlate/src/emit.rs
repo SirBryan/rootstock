@@ -18,6 +18,7 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, MapId, Reloc, Row, Stub, Unit};
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RSP, Rm, Width, Xmm};
 use crate::region::{Step, after, find};
+use crate::vector::Zeros;
 
 /// [`Row::commit`] of an instruction that may always be started again.
 const NEVER: u16 = u16::MAX;
@@ -97,6 +98,7 @@ impl Flags {
 struct Before {
     asm: Mark,
     flags: Flags,
+    zeros: Zeros,
     relocs: usize,
     cold: usize,
     rows: usize,
@@ -133,6 +135,8 @@ pub(crate) struct Emitter<'a> {
     /// How many ARM instructions it has taken in.
     fused: u8,
     flags: Flags,
+    /// What is known of the vector registers.
+    pub(crate) zeros: Zeros,
     /// What the instruction overwrote of the flags before it set its own.
     lost: Option<u32>,
     /// It can't go on without the flags in memory.
@@ -159,6 +163,7 @@ impl<'a> Emitter<'a> {
             at: 0,
             fused: 1,
             flags: Flags::SAVED,
+            zeros: Zeros::default(),
             lost: None,
             wants_saved: false,
             row_flags: FlagsAt::Saved,
@@ -178,6 +183,7 @@ impl<'a> Emitter<'a> {
         while self.at < self.steps.len() {
             let step = self.steps[self.at];
             if step.leader {
+                self.zeros = Zeros::default();
                 self.flags = Flags::SAVED;
             }
             self.instruction(&step, &emit);
@@ -244,6 +250,7 @@ impl<'a> Emitter<'a> {
         Before {
             asm: self.asm.begin(),
             flags: self.flags,
+            zeros: self.zeros,
             relocs: self.relocs.len(),
             cold: self.cold.len(),
             rows: self.rows.len(),
@@ -254,6 +261,7 @@ impl<'a> Emitter<'a> {
     fn rewind(&mut self, before: Before) {
         self.asm.rewind(before.asm);
         self.flags = before.flags;
+        self.zeros = before.zeros;
         self.relocs.truncate(before.relocs);
         self.cold.truncate(before.cold);
         self.rows.truncate(before.rows);
@@ -651,6 +659,8 @@ impl<'a> Emitter<'a> {
 
     /// Calls the runtime.
     pub(crate) fn stub(&mut self, id: Stub) {
+        // It may change any register.
+        self.zeros = Zeros::default();
         let call = self.asm.call();
         self.relocs.push(Reloc::Stub {
             at: Asm::displacement(call),

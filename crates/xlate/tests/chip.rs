@@ -23,7 +23,7 @@ const ACCEPTED: [(&str, usize); 3] = [
 fn translated(group: Group) -> usize {
     match group {
         Group::Integer => 4303,
-        Group::Memory => 3594,
+        Group::Memory => 10403,
         Group::Float | Group::Vector => 0,
     }
 }
