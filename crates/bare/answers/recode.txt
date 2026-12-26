@@ -1,0 +1,5 @@
+another page in the high half, 600 times: 0 calls gave another number, 0 faulted
+other code in the high half, 600 times: 0 calls gave another number, 0 faulted
+another page in the low half, 600 times: 0 calls gave another number, 0 faulted
+other code in the low half, 600 times: 0 calls gave another number, 0 faulted
+other tables with the same ASID, 600 times: 0 calls gave another number, 0 faulted

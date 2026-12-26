@@ -1,0 +1,291 @@
+//! Code that three vCPUs run all the time while its page, or its bytes, become others.
+//!
+//! The code gives two numbers and jumps to a second page and back in between. That page never changes. Once
+//! a change is announced, both numbers are the new ones, until the next change begins.
+//!
+//! **Choices.** The first vCPU changes instructions that others may be running, which ARM only defines for a
+//! few. What they get meanwhile is not looked at.
+use core::arch::asm;
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+use crate::cpu::{Frame, hook, step_over};
+use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, Tables, climb, fresh, reach, use_low};
+use crate::psci::cpu_off;
+
+const CPUS: usize = 4;
+const ROUNDS: u64 = 600;
+const LOW: u64 = 0x10_0000_0000;
+/// Behind the memory, where the high half has nothing.
+const FREE: u64 = HIGH + 0x10_0000_0000;
+const PAGE: u64 = 1 << 14;
+/// How the two pages lie in memory: the code is not at its page's start, so that its lines are not either.
+const AT: u64 = 0x1040;
+
+const RET: u32 = 0xd65f_03c0;
+/// `mov w0, #n`.
+fn first(n: u64) -> u32 {
+    0x5280_0000 | (n as u32 & 0xffff) << 5
+}
+/// `mov w1, #n`.
+fn second(n: u64) -> u32 {
+    first(n) | 1
+}
+/// `b` by so many bytes.
+fn branch(bytes: i64) -> u32 {
+    0x1400_0000 | (bytes / 4) as u32 & 0x03ff_ffff
+}
+
+/// A number on cache lines of its own.
+#[repr(align(128))]
+struct Line(AtomicU64);
+impl Line {
+    const fn new() -> Line {
+        Line(AtomicU64::new(0))
+    }
+    fn get(&self) -> u64 {
+        self.0.load(SeqCst)
+    }
+    fn set(&self, value: u64) {
+        self.0.store(value, SeqCst);
+    }
+    fn add(&self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+/// What the others do now, in the last two bits, and which step this is, in the others.
+static STEP: Line = Line::new();
+const NOTHING: u64 = 0;
+const CALL: u64 = 1;
+const SWITCH: u64 = 2;
+const END: u64 = 3;
+/// The code, and the two sets of tables for the low half, which have other pages for it.
+static CODE: Line = Line::new();
+static ROOTS: [Line; 2] = [const { Line::new() }; 2];
+/// The last change that began, the last that was announced, and the number that it gives.
+static BEGUN: Line = Line::new();
+static ANNOUNCED: Line = Line::new();
+static NUMBER: Line = Line::new();
+/// Calls of each vCPU that count, how many gave something else, and how many faulted.
+static CALLS: [Line; CPUS] = [const { Line::new() }; CPUS];
+static OLD: Line = Line::new();
+static FAULTS: Line = Line::new();
+static LEFT: Line = Line::new();
+
+pub(crate) fn run() -> ! {
+    climb(Granule::K16, main)
+}
+
+/// Writes one word of a page and nothing else.
+fn put(frame: u64, at: u64, word: u32) {
+    // SAFETY: a page of ours.
+    unsafe { reach::<u32>(frame + at).write_volatile(word) };
+}
+
+/// The two numbers of the code in this frame.
+fn number(frame: u64, n: u64) {
+    put(frame, AT, first(n));
+    // On another line than the first.
+    put(frame, AT + 64, second(n));
+}
+
+/// Tells of code that changed in this frame, by the address that reaches all memory.
+fn announce(frame: u64) {
+    for line in [AT, AT + 64] {
+        maintain!("dc cvau", reach::<u8>(frame + line) as u64);
+        maintain!("ic ivau", reach::<u8>(frame + line) as u64);
+    }
+}
+
+extern "C" fn main() {
+    let lows = [Tables::new(Granule::K16), Tables::new(Granule::K16)];
+    let high = Tables {
+        granule: Granule::K16,
+        root: read!("ttbr1_el1") & 0xffff_ffff_f000,
+    };
+    use_low(lows[0].root);
+    hook(Some(faulted));
+    let frames = [fresh(1), fresh(1)];
+    let still = fresh(1);
+    let back = AT + 64;
+    for (n, frame) in (1..).zip(frames) {
+        number(frame, n);
+        put(frame, AT + 4, branch((PAGE + AT) as i64 - (AT + 4) as i64));
+        put(frame, back + 4, RET);
+        announce(frame);
+    }
+    put(still, AT, branch(back as i64 - (PAGE + AT) as i64));
+    announce(still);
+    for (low, (root, frame)) in lows.iter().zip(ROOTS.iter().zip(frames)) {
+        root.set(low.root);
+        low.map(LOW, 3, frame, MEMORY | NOT_GLOBAL);
+        low.map(LOW + PAGE, 3, still, MEMORY | NOT_GLOBAL);
+    }
+    high.map(FREE + PAGE, 3, still, MEMORY);
+    for cpu in 1..CPUS as u64 {
+        crate::psci::start(cpu);
+    }
+    for (name, tables, va, bits) in [
+        ("the high half", &high, FREE, MEMORY),
+        ("the low half", &lows[0], LOW, MEMORY | NOT_GLOBAL),
+    ] {
+        begin(CALL, va + AT);
+        for n in 1..=ROUNDS {
+            BEGUN.set(n);
+            let page = (va >> 12) & ((1 << 44) - 1);
+            tables.set(va, 3, 0);
+            match n % 4 {
+                0 => maintain!("tlbi vaae1is", page),
+                1 => maintain!("tlbi vae1is", page),
+                2 => maintain!("tlbi vaale1is", page),
+                _ => maintain!("tlbi vmalle1is"),
+            }
+            tables.map(va, 3, frames[n as usize % 2], bits);
+            tell(n, 1 + n % 2);
+        }
+        end(&format_args!("another page in {name}"));
+
+        let frame = frames[ROUNDS as usize % 2];
+        begin(CALL, va + AT);
+        for n in 1..=ROUNDS {
+            BEGUN.set(n);
+            // Every other time it stays as it was, and some times it only was something else meanwhile.
+            let value = 3 + n / 2;
+            if n % 8 == 3 {
+                number(frame, 0xfff);
+            }
+            number(frame, value);
+            announce(frame);
+            tell(n, value);
+        }
+        end(&format_args!("other code in {name}"));
+        for (n, frame) in (1..).zip(frames) {
+            number(frame, n);
+            announce(frame);
+        }
+    }
+    // Each vCPU goes from one set of tables to the other and back, both with the same ASID.
+    lows[0].map(LOW, 3, frames[0], MEMORY | NOT_GLOBAL);
+    maintain!("tlbi vmalle1is");
+    begin(SWITCH, LOW + AT);
+    switch(0);
+    end(&format_args!("other tables with the same ASID"));
+    next(END);
+}
+
+fn next(what: u64) {
+    STEP.set(((STEP.get() >> 2) + 1) << 2 | what);
+}
+
+/// Has the others call the code at this address.
+fn begin(step: u64, code: u64) {
+    for line in CALLS
+        .iter()
+        .chain([&BEGUN, &ANNOUNCED, &OLD, &FAULTS, &LEFT])
+    {
+        line.set(0);
+    }
+    CODE.set(code);
+    next(step);
+}
+
+/// Announces a change, and now and then waits until all have run what it made.
+fn tell(n: u64, number: u64) {
+    NUMBER.set(number);
+    ANNOUNCED.set(n);
+    if n % 4 == 0 {
+        let before = [1, 2, 3].map(|cpu| CALLS[cpu].get());
+        while (1..CPUS).any(|cpu| CALLS[cpu].get() < before[cpu - 1] + 2) {
+            spin_loop();
+        }
+    }
+}
+
+fn end(what: &core::fmt::Arguments<'_>) {
+    next(NOTHING);
+    while LEFT.get() != CPUS as u64 - 1 {
+        spin_loop();
+    }
+    say!(
+        "{what}, {ROUNDS} times: {} calls gave another number, {} faulted",
+        OLD.get(),
+        FAULTS.get()
+    );
+}
+
+/// Calls the code. Gives its two numbers, or nothing if it was not there.
+fn call(code: u64) -> Option<[u64; 2]> {
+    let (a, b, faulted): (u64, u64, u64);
+    // SAFETY: the code writes x0 and x1 alone. If the page is not there, the handler comes back from the
+    // call with x9 set.
+    unsafe {
+        asm!("isb", "mov x9, #0", "blr {code}", "dmb ish", code = in(reg) code, out("x0") a, out("x1") b,
+            out("x9") faulted, clobber_abi("C"))
+    };
+    (faulted == 0).then_some([a, b])
+}
+
+fn count(cpu: usize, got: Option<[u64; 2]>, number: u64) {
+    match got {
+        None => FAULTS.add(),
+        Some(got) if got != [number; 2] => OLD.add(),
+        Some(_) => {}
+    }
+    CALLS[cpu].add();
+}
+
+/// Goes from tables to tables, as at each switch between programs, and drops what the TLB has of the two
+/// pages, on this vCPU alone.
+fn switch(cpu: usize) {
+    // Two pages of 16 KiB from here on.
+    let range = LOW >> 14 | 2 << 46;
+    for n in 0..ROUNDS {
+        let tables = n as usize % 2;
+        set!("ttbr0_el1", ROOTS[tables].get());
+        match n % 3 {
+            0 => maintain!(".arch_extension tlb-rmi\ntlbi rvaae1", range),
+            1 => maintain!("tlbi aside1", 0),
+            _ => maintain!("tlbi vmalle1"),
+        }
+        count(cpu, call(CODE.get()), 1 + tables as u64);
+    }
+    set!("ttbr0_el1", ROOTS[0].get());
+    maintain!("tlbi vmalle1");
+}
+
+/// Notes the fault in `x9`, and comes back from the call.
+fn faulted(frame: &mut Frame) {
+    frame.x[9] = 1;
+    step_over(frame);
+}
+
+pub(crate) fn other(cpu: usize) -> ! {
+    use_low(ROOTS[0].get());
+    hook(Some(faulted));
+    // The first may have begun by now.
+    let mut done = 0;
+    loop {
+        let step = STEP.get();
+        if step == done {
+            spin_loop();
+            continue;
+        }
+        done = step;
+        match step & 3 {
+            CALL => {
+                while STEP.get() == step {
+                    let (announced, number) = (ANNOUNCED.get(), NUMBER.get());
+                    let got = call(CODE.get());
+                    if announced != 0 && BEGUN.get() == announced {
+                        count(cpu, got, number);
+                    }
+                }
+            }
+            SWITCH => switch(cpu),
+            END => cpu_off(),
+            _ => continue,
+        }
+        LEFT.add();
+    }
+}
