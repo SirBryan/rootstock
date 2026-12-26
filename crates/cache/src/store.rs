@@ -314,7 +314,7 @@ impl Store {
         file: &dyn File,
         page: &Digest,
         ctx: Ctx,
-    ) -> impl Iterator<Item = Vec<u8>> {
+    ) -> impl DoubleEndedIterator<Item = Vec<u8>> {
         let records = self.records.get(&(*page, ctx)).into_iter().flatten();
         records.filter_map(|record| {
             // Before there is room made for it: the end may be missing.

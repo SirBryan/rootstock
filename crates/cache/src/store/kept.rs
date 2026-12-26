@@ -1,7 +1,7 @@
 //! The translation file while a machine runs: what it had at the start, and what is translated now, on
 //! its way there.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -39,7 +39,7 @@ const FOR_A_WORD: usize = 4;
 /// The most bytes of memory for each thing that is kept, as blocks of the monitor's heap.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
-    /// Units at hand. The page that was asked for longest ago goes first.
+    /// Units at hand. The page that was asked for longest ago goes first. One page takes half of it at most.
     pub at_hand: usize,
     /// Units that wait for the batch before them to be written. What comes then is not kept. 0 if nothing is ever to go to
     /// the file.
@@ -70,6 +70,8 @@ pub struct Kept<'a> {
     file: &'a dyn Sink,
     identity: Identity,
     store: Store,
+    /// [`Room::at_hand`].
+    at_hand: usize,
     new: Lock<New>,
 }
 
@@ -83,7 +85,7 @@ pub struct Tally {
     /// Of the latter, those that this run had before: they had to go, or another vCPU made them just then.
     pub again: u64,
     /// Of `made`, those that did not go to the file: too many waited, there was no memory for them, or there
-    /// were enough for the word.
+    /// were enough for the word, or the file has more of the page than may be at hand.
     pub lost: u64,
     /// How often a page was read from the file.
     pub pages: u64,
@@ -104,6 +106,9 @@ struct New {
     leaving: bool,
     /// The units read from the file, and those made in this run.
     at_hand: Halves<Place>,
+    /// Pages of which the file has more than may be at hand. It gets nothing more for them: what is not at hand would be
+    /// added again at every start.
+    partly: BTreeSet<Page>,
     most_waiting: usize,
     tally: Tally,
 }
@@ -139,7 +144,8 @@ impl<T> Halves<T> {
     }
 
     /// The list of a page, which it now has been asked for lately. What had to go is put in `gone`, for the caller to drop
-    /// when it no longer has the lock. `size` tells the bytes of a list; if it can't, that goes.
+    /// when it no longer has the lock. `size` tells the bytes of a list; if it can't, that goes, and so does one that is
+    /// too large for a half by itself.
     fn get(
         &mut self,
         page: &Page,
@@ -147,7 +153,13 @@ impl<T> Halves<T> {
         gone: &mut Vec<Half<T>>,
     ) -> Option<&mut Vec<T>> {
         if let Some((page, list)) = self.of[1].remove_entry(page) {
-            self.grow(size(&list)?, gone);
+            let size = size(&list)?;
+            if size > self.most / 2 {
+                self.gone += 1;
+                gone.push(BTreeMap::from([(page, list)]));
+                return None;
+            }
+            self.grow(size, gone);
             self.of[0].insert(page, list);
         }
         self.of[0].get_mut(page)
@@ -235,11 +247,13 @@ impl<'a> Kept<'a> {
             file,
             store,
             identity,
+            at_hand: room.at_hand,
             new: Lock::new(New {
                 batch: Batch::default(),
                 added: Halves::new(room.added),
                 leaving: false,
                 at_hand: Halves::new(room.at_hand),
+                partly: BTreeSet::new(),
                 most_waiting,
                 tally: Tally::default(),
             }),
@@ -300,12 +314,16 @@ impl<'a> Kept<'a> {
         }
     }
 
-    /// Has the units of a page at hand that the file has: none, if there is no memory for them.
+    /// Has the units of a page at hand that the file has: none, if there is no memory for them, and the newest, if there
+    /// are too many.
     fn read(&self, key: (Digest, Ctx)) {
         let mut gone = Vec::new();
         let places = self.places(&key);
-        let counted = places.and_then(|places| Some((taken(&places)?, places)));
-        let (bytes, mut places) = counted.unwrap_or_default();
+        let counted = places.and_then(|(places, all)| Some((taken(&places)?, places, all)));
+        let (bytes, mut places, all) = match counted {
+            Some((bytes, ..)) if bytes > self.at_hand / 2 => (0, Vec::new(), false),
+            counted => counted.unwrap_or((0, Vec::new(), true)),
+        };
         let mut new = self.new.lock();
         // What this run has added although the file had it is there since `outdate`, and the file's is of no use.
         for added in new.added.of.iter().filter_map(|half| half.get(&key)) {
@@ -313,6 +331,9 @@ impl<'a> Kept<'a> {
         }
         // Another vCPU may have done the same, and added to it.
         if new.places(&key, &mut gone).is_none() {
+            if !all {
+                new.partly.insert(key);
+            }
             new.at_hand.grow(bytes, &mut gone);
             new.tally.pages += u64::from(!places.is_empty());
             new.at_hand.of[0].insert(key, places);
@@ -320,19 +341,26 @@ impl<'a> Kept<'a> {
         drop(new);
     }
 
-    /// Where the units of a page are that the file has. `None`: there is no memory for them. A page may have tens of
-    /// thousands of entries, so a list of them is no small one.
-    fn places(&self, key: &(Digest, Ctx)) -> Option<Vec<Place>> {
+    /// Where the units of a page are that the file has, and whether that is all of them. `None`: there is no memory for
+    /// them. A page may have tens of thousands of entries, so a list of them is no small one.
+    fn places(&self, key: &(Digest, Ctx)) -> Option<(Vec<Place>, bool)> {
         let (mut records, mut found) = (Vec::new(), Vec::new());
-        for record in self.store.records(self.file, &key.0, key.1) {
+        let (mut bytes, mut all) = (0, true);
+        // The last in the file is the newest.
+        for record in self.store.records(self.file, &key.0, key.1).rev() {
+            // Half of what a page may take, as there are lists too, and this run has units of its own.
+            bytes += block(record.as_slice());
+            if !records.is_empty() && bytes > self.at_hand / 4 {
+                all = false;
+                break;
+            }
             for unit in units(&record) {
                 found.try_reserve(unit.entries.len()).ok()?;
                 found.extend(made(&unit).map(|made| (made, records.len() as u32, unit.at as u32)));
             }
             records.push(Arc::new(record));
         }
-        // The last in the file is the newest.
-        found.sort_unstable_by_key(|&((word, _), record, at)| (word, Reverse((record, at))));
+        found.sort_unstable_by_key(|&((word, _), record, at)| (word, record, Reverse(at)));
         let mut kept = 0;
         for n in 0..found.len() {
             let (made, ..) = found[n];
@@ -350,7 +378,7 @@ impl<'a> Kept<'a> {
             at,
             record: records[record as usize].clone(),
         }));
-        Some(places)
+        Some((places, all))
     }
 
     /// Keeps a unit that was asked for at `word` of a page: at hand, and for the file if that has none
@@ -422,6 +450,7 @@ impl<'a> Kept<'a> {
                 return;
             }
             let kept = !enough
+                && !new.partly.contains(&key)
                 && new.batch.size() < new.most_waiting
                 && new.note(&key, &entries, &mut forgotten)
                 && new.batch.add_packed(page, ctx, &record);
@@ -755,6 +784,48 @@ mod tests {
             bounded(&kept);
         }
         assert!(kept.tally().pages >= 39 + 38);
+    }
+
+    /// However many units a page has, they stay within their room, and the file doesn't grow at each start.
+    #[test]
+    fn a_page_with_more_units_than_may_be_at_hand_has_the_newest_there() {
+        // Four units of 32 KiB in a half, as each takes a block of 64, and two of those that the file has.
+        let room = Room {
+            at_hand: 128 * ALIGN,
+            ..ROOM
+        };
+        let (mut disk, mut size) = (Disk::default(), None);
+        // Each in a record of its own, or all in one, which is too large then.
+        for (alone, start) in [true, false]
+            .into_iter()
+            .flat_map(|alone| (0..4).map(move |n| (alone, n)))
+        {
+            if start == 0 {
+                (disk, size) = (Disk::default(), None);
+            }
+            let kept = Kept::open(&disk, IDENTITY, room);
+            for word in 3..11 {
+                let mut unit = full(0);
+                unit.entries.truncate(1);
+                unit.entries[0].word = word;
+                unit.code.resize(8 * ALIGN, 0x90);
+                let had = kept.unit(PAGE, Ctx(0), word, &WORDS);
+                let has = alone && start > 0 && word >= 9;
+                assert_eq!(had.is_some(), has, "{alone}, {start}, {word}");
+                if had.is_none() {
+                    kept.add(PAGE, Ctx(0), word, &unit, &WORDS);
+                }
+                assert!(!alone || kept.save());
+                let new = kept.new.lock();
+                for half in &new.at_hand.of {
+                    let taken: usize = half.values().filter_map(|places| taken(places)).sum();
+                    assert!(taken <= room.at_hand / 2 + 17 * ALIGN, "{taken}");
+                }
+            }
+            assert!(kept.save());
+            disk = disk.restarted();
+            assert_eq!(*size.get_or_insert(disk.size()), disk.size());
+        }
     }
 
     #[test]

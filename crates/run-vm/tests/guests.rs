@@ -253,6 +253,79 @@ mod tests {
         assert_eq!(outcome.end, End::Off, "{}\n{}", outcome.log, outcome.cpus);
     }
 
+    /// Each vCPU enters a line of 16,384 instructions at every one of them. That is a unit for each, most with 512
+    /// instructions, and all together need more than the monitor has for them. The second start finds more of them in the
+    /// file than it may have at hand.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn code_that_does_not_fit_in_the_monitors_heap_runs_all_the_same() {
+        const LINE: usize = 16384;
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let words = |cpus: u32| {
+            let start = [
+                0xd280_0013_u32 | (cpus - 1) << 5, // mov x19, #(cpus - 1)
+                0xd2b8_8000,                       // 1: mov x0, #0xc4000000
+                0x9100_0c00,                       // add x0, x0, #3: CPU_ON
+                0xaa13_03e1,                       // mov x1, x19
+                0x1000_00a2,                       // adr x2, 2f
+                0xb400_0093,                       // cbz x19, 2f
+                0xd400_0002,                       // hvc #0
+                0xd100_0673,                       // sub x19, x19, #1
+                0x17ff_fff9,                       // b 1b
+                0xd503_201f,                       // 2: nop
+                0x1000_06d5,                       // adr x21, the line
+                0xd288_0016,                       // mov x22, #16384
+                0xd280_0000,                       // 3: mov x0, #0
+                0xd63f_02a0,                       // blr x21
+                0xeb16_001f,                       // cmp x0, x22
+                0x5400_01a1,                       // b.ne 5f
+                0x9100_12b5,                       // add x21, x21, #4
+                0xd100_06d6,                       // sub x22, x22, #1
+                0xb5ff_ff56,                       // cbnz x22, 3b
+                0xd503_201f,                       // nop
+                0xd503_201f,                       // nop
+                0xd538_00a1,                       // mrs x1, mpidr_el1
+                0xf240_1c3f,                       // tst x1, #0xff
+                0xd2b0_8000,                       // mov x0, #0x84000000
+                0x9100_2000,                       // add x0, x0, #8: SYSTEM_OFF
+                0x5400_0040,                       // b.eq 4f
+                0xd100_1800,                       // sub x0, x0, #6: CPU_OFF
+                0xd400_0002,                       // 4: hvc #0
+                0xd2b0_8000,                       // 5: mov x0, #0x84000000
+                0x9100_2400,                       // add x0, x0, #9: SYSTEM_RESET
+                0xd400_0002,                       // hvc #0
+            ];
+            let mut words = start.to_vec();
+            words.resize(64, 0);
+            words.resize(64 + LINE, 0x9100_0400); // add x0, x0, #1
+            words.push(0xd65f_03c0); // ret
+            words
+        };
+        let path = new_path("line");
+        for cpus in [1, 4] {
+            for start in [1, 2] {
+                let mut machine = Machine::new(monitor.clone());
+                assert_eq!(machine.heap, 64 << 20);
+                machine.limit = Duration::from_secs(100);
+                machine.cpus = cpus;
+                machine.store = Some(path.clone());
+                machine.arm_entry = machine.ram.at + 0x8000;
+                let bytes = words(cpus).into_iter().flat_map(u32::to_le_bytes);
+                machine.load.push((machine.arm_entry, bytes.collect()));
+                let outcome = machine.run().unwrap();
+                let kept = std::fs::metadata(&path).map_or(0, |file| file.len());
+                println!(
+                    "vCPUs: {cpus}, start {start}: {:?}, {kept} bytes kept",
+                    outcome.took
+                );
+                show_counts(&outcome.log);
+                let log = format!("{}\n{}", outcome.log, outcome.cpus);
+                assert_eq!(outcome.end, End::Off, "{log}");
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
     /// After a system call that the monitor did without leaving translated code, an exception whose handler
     /// returns straight into EL0 finds the CPU as it was: here the one of a full return stack.
     #[test]
@@ -492,6 +565,30 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The monitor has much less memory here than it is given elsewhere, and keeps translations too.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    fn linux_runs_with_little_memory_for_the_monitor() {
+        let Some((kernels, initramfs)) = linux() else {
+            return;
+        };
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let path = new_path("little");
+        for guest in each(&kernels, &cpus("1,4")) {
+            for start_number in [1, 2] {
+                let mut machine = start(&monitor, &guest, &initramfs, "");
+                machine.heap = 24 << 20;
+                machine.store = Some(path.clone());
+                let outcome = machine.run().unwrap();
+                println!("{guest:?}, start {start_number}: {:?}", outcome.took);
+                let well = outcome.console.contains("guest: all is well");
+                let log = format!("{}\n{}", outcome.log, outcome.cpus);
+                assert!(outcome.end == End::Off && well, "{guest:?}\n{log}");
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     /// How often Linux has taken the serial port's interrupt, from that line of `/proc/interrupts`: the interrupt's
