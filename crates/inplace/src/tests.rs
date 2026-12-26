@@ -208,6 +208,25 @@ fn a_stub_too_far_from_what_it_reaches_has_no_words() {
 }
 
 #[test]
+fn a_comparison_that_fails_stores_what_was_there() {
+    // casa w17, w13, [x12]. Without the second store it would not fault where memory can't be written.
+    assert_eq!(
+        text(&stub(0x88f1_7d8d))[3..12],
+        [
+            "ldaxr w15, [x12]",
+            "eor w16, w15, w17",
+            "cbnz w16, #16",
+            "stxr w16, w13, [x12]",
+            "cbnz w16, #-16",
+            "b #12",
+            "stxr w16, w15, [x12]",
+            "cbnz w16, #-28",
+            "orr w17, wzr, w15",
+        ]
+    );
+}
+
+#[test]
 fn a_loop_that_has_stored_is_finished_and_one_that_has_not_is_begun_again() {
     let stub = stub(0xf8e2_0023);
     let at = |index, status| stub.leave(index, |_| status).unwrap();

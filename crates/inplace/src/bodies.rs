@@ -124,7 +124,8 @@ pub(crate) fn compare_and_swap(inst: &Inst, c: &Swap) -> Stub {
         // `rs` counts in the access's width alone.
         b.push(At::Before, asm::extend(c.size, false, status, status));
     }
-    let differs = 3 + i32::from(c.acquire && c.release);
+    // To the store of what was read, past the other one.
+    let differs = 4 + i32::from(c.acquire && c.release);
     b.push(At::Before, asm::cbnz(wide(c.size), status, differs));
     b.push(
         At::Before,
@@ -135,8 +136,17 @@ pub(crate) fn compare_and_swap(inst: &Inst, c: &Swap) -> Stub {
         asm::cbnz(false, status, again - b.here()),
     );
     order(&mut b, c.acquire, c.release);
+    b.push(At::After, asm::b(3));
+    // A comparison that fails needs the right to write all the same.
+    b.push(
+        At::Before,
+        asm::store_exclusive(c.size, false, status, old, c.rn),
+    );
+    b.push(
+        At::Tried(status),
+        asm::cbnz(false, status, again - b.here()),
+    );
     if c.rs != Reg::ZR {
-        // Reached with memory as it was, too; then doing the rest is as good as starting again.
         b.push(At::After, asm::mov(wide(c.size), c.rs, old));
     }
     b.finish()
