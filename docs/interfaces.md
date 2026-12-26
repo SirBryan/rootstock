@@ -21,7 +21,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `xlate` | Instructions in, a `Unit` out: x86 bytes, entries, side table, relocations | yes, `alloc` |
 | `cache` | Units placed in memory: keys, lookup tables, links, dropping, reuse of space; the file form | yes, `alloc` |
 | `runtime` | The loop around units: finds, makes, links and enters them, does what stubs ask for, turns faults and interrupts into the exact ARM state. The `Host` and `Translate` traits | yes, `alloc` |
-| `mmu` | Reading ARM page tables; what to put in the x86 ones; TLBI and its generations. Pure logic over a memory trait | yes |
+| `mmu` | Reading ARM page tables; each vCPU's x86 tables that stand for them; what a TLBI drops, and the wait for it. Pure logic over a trait for the machine | yes |
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
 | `inplace` | For arm64 hosts ([how](arm64-host.md)): which instructions the host's CPU can't do, and what takes their place. Pure logic | yes |
 | `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator |
@@ -439,16 +439,31 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
 **Addresses.** Both halves are 47 bits. The ARM system may give its low half 48, as Linux does for its map of physical addresses while it starts: what is mapped from 2^47 up is done by hand. The monitor and all translated code live in one top-level slot (512 GiB) of the high half, chosen where the guest's kernel has none, and
 position-independent. A guest kernel with more than 47 bits is refused (build test Linux with 16 KiB pages and 47 bits, or 4 KiB and 39).
 
-**Pages.** Leaf sizes: 16 KiB as four 4 KiB entries written together, a 2 MiB contiguous run or a 32 MiB block as 2 MiB pages. Entries the guest marks global are global.
-A process switch loads CR3; with PCID it keeps entries. Ryzen PCs have no PCID, and the design needs none.
+**Pages.** Leaf sizes: 16 KiB as four 4 KiB entries written together, a 2 MiB contiguous run or a 32 MiB block as 2 MiB pages.
+Each vCPU has x86 tables of its own, a set for each address space (`Key`: the ASID and the low half's table) it ran lately, with one high half for all of its sets.
+- **All pages of the high half are global in x86.** Those that ARM calls private go before another ASID is entered. Pages of the low half that ARM calls global are not global in x86: another
+  set may hold them, and only the set in use is looked at when one goes.
+- A process switch loads CR3; where the CPU has PCID it keeps entries, and the design needs none.
+- What a set misses of the `TLBI`s while it is not in use it reads from their log when it is used again. If the log has moved on too far, it starts empty.
 
 ```rust
-pub trait Ram { fn read(&self, pa: u64) -> Option<u64>; }                         // ARM page-table words
-pub fn walk<R: Ram>(r: &R, regs: &Translation, va: u64, a: AccessKind) -> Result<Leaf, WalkFault>;
-pub struct Leaf { pub pa: u64, pub size: Size, pub user: bool, pub write: bool, pub exec_user: bool, pub exec_kernel: bool, pub global: bool, pub device: bool }
-pub struct Generations { /* one per address space, one global */ }
-impl Generations { pub fn begin(&self, s: SpaceId) -> Gen; pub fn still(&self, g: Gen) -> bool; pub fn bump(&self, s: SpaceId); }
-pub enum Tlbi { All, Space(SpaceId), Page { space: Option<SpaceId>, va: Range<u64> } }
+pub trait Tables { fn read(&self, pa: u64) -> Option<u64>; }                     // ARM page-table words
+pub fn walk<T: Tables>(t: &T, r: &Regime, va: u64, user: bool) -> Result<Leaf, Fault>;    // `Leaf::check` says whether an access is allowed
+pub trait Hardware: Tables { /* words that all vCPUs see, a full barrier, this vCPU's TLB and CR3, an interrupt for another vCPU */ }
+impl Shadow {                                                                    // one vCPU's tables, for that vCPU alone
+    pub fn enter(&mut self, h: &H, key: Key) -> Result<(), Failed>;              // use the tables of an address space
+    pub fn fill(&mut self, h: &H, r: &Regime, va: u64, a: Access, user: bool, pan: bool) -> Result<Filled, Failed>;    // after a fault: mapped, to be done by hand, or ARM's fault
+    pub fn by_hand<T>(&mut self, h: &H, access: impl FnOnce(&H) -> T) -> T;      // an access by a walk of its own, which a `dsb` waits for
+    pub fn low_end(&self) -> u64;                                                // for `Private.low_end`
+    pub fn close(&mut self, h: &H);                                              // units do `LDTR` and `STTR` here from now on
+    pub fn invalidate(&mut self, h: &H, op: Op);                                 // a TLBI for all vCPUs, finished by
+    pub fn finish(&mut self, h: &H);                                             // the `dsb`; `unfinished` says whether one has something to wait for
+    pub fn invalidate_here(&mut self, h: &H, op: Op);                            // a TLBI for this vCPU, done at once
+    pub fn drop_all(&mut self, h: &H);                                           // TCR, MAIR or SCTLR changed
+    pub fn answer(&mut self, h: &H);                                             // what another vCPU's request asks for; right at any other time too
+    pub fn sleep(&mut self, h: &H); pub fn wake(&mut self, h: &H);               // in between nobody waits for this vCPU
+}
+pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;   // what a TLBI drops, and whether on all vCPUs
 ```
 
 **`abi`.** `crates/abi/src/lib.rs` is the reference: the machine's memory layout, the state each vCPU starts in, `Boot`, `Shared`, and the calls. In short:
@@ -498,13 +513,17 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    Each has an unmapped page at both ends. A push that runs into one is no ARM fault: the monitor empties the stack and repeats the push. So BL and BLR push before they change any ARM
    register, or can be started again.
    **The cache's locks** are held with interrupts off and never while waiting for another vCPU, so whoever waits for one waits a bounded time.
-6. **A page-table fill can lose a race.** Take the generation, walk, take the lock, check the generation, write the entry. A TLBI raises the generation before it clears entries.
+6. **A page-table fill can lose a race.** Walk, write the x86 entries, full barrier, walk again, and take them back if the answer is another one. Whoever removes an ARM mapping writes, has a
+   full barrier, and then looks into the x86 tables of the others: so the fill sees the removal, or the look sees the entry. An answer that maps nothing, such as a fault, is walked for twice as
+   well: no `dsb` waits for a fill's walk, so a table may be given up and used for something else under it.
    **So can a translation**: the code changes after its page was copied, and the `ic` or TLBI finds no unit to drop yet. So `Cache::now` is taken before the walk and the copy, every drop is
    noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk.
 7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The host says which `dsb` that is: `Private.unfinished` is not 0 from a TLBI or an `ic` on, of either level and whatever it dropped, until a `dsb` has finished it. Any other `dsb` of EL1 is a locked operation in the unit; EL0 cannot read the field, so all of its leave. The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
    answers others meanwhile.
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
    since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
+   For page tables there is no such case: what a vCPU removes from its tables it removes from its TLB before it goes back to translated code.
+   **Two that wait for each other both get on**: whatever else the monitor waits for another vCPU for, it calls `Shadow::answer` on each turn.
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
    the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Memory::read` and `Memory::write` do
    that inside, so `Stub::Mem` goes through them alone.
@@ -540,7 +559,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 | `a64` | Every encoding of a published ARM table decodes, and nothing the table lacks; registers and extensions are the table's; `against-llvm`: outside SVE, SME and AMX, each word prints as LLVM prints it |
 | `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault and then done by hand, which takes the state from before the instruction. Blocks of many instructions too, also interrupted after every host instruction and with each access made to fault once, which must find the state between two instructions |
 | `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped, one that a drop overtook between copy and `place` among them |
-| `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; the race of rule 6, driven step by step |
+| `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; `Shadow` on a simulated machine with store buffers and a TLB that fills by itself, at random and interrupted at every step |
 | Monitor | Bare ARM test programs in `run-vm`; the same ones run on real ARM hardware |
 | All | Traces against QEMU's translator, block by block |
 
