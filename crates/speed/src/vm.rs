@@ -94,7 +94,9 @@ fn load() -> String {
 ///
 /// Those that need one CPU are timed by what runs on it, the others, which wait for each other, by the clock.
 pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), String> {
-    const PLACES: [&str; 3] = ["here", "KVM guest", "VM"];
+    const PLACES: [&str; 4] = ["here", "KVM guest", "VM", "before"];
+    /// So many turns, of which [`TURNS`] count.
+    const ALL_TURNS: usize = 20;
     let list = run_here(small, &["--list"])?;
     let programs: Vec<(&str, &str)> = list
         .lines()
@@ -109,6 +111,7 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
         cpus.unwrap_or(1)
     };
     let other = Ordinary::find(small, |_| Ok(()))?;
+    let before = env::var_os(BEFORE).is_some();
     let run = |name: &str, place: usize| {
         let cpus = cpus(name);
         let mut watch = Stopwatch::default();
@@ -116,6 +119,7 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
         let took = match (place, &other) {
             (0, _) => ended(&run_here(small, &[name])?)?,
             (1, None) => return Ok(None),
+            (3, _) if !before => return Ok(None),
             (1, Some(other)) => {
                 let hear = |line: &str, process| watch.hear(line, Some(process));
                 let console = other.run(&[name, name], cpus, hear)?;
@@ -123,7 +127,11 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
             }
             _ => {
                 let hear = |line: &str| watch.hear(line, None);
-                let outcome = Files::find(file, cpus)?.start(&[name, name], None, hear)?;
+                let mut machine = Files::find(file, cpus)?;
+                if place == 3 {
+                    machine.monitor = monitor(BEFORE)?;
+                }
+                let outcome = machine.start(&[name, name], None, hear)?;
                 watch.of(&outcome.console)?
             }
         };
@@ -139,30 +147,46 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
         }))
     };
     println!("load before: {}", load());
-    let rows = in_turns(&names, &PLACES, TURNS, |name| cpus(name) as usize, run)?;
+    let rows = in_turns(
+        &names,
+        &PLACES,
+        [TURNS, ALL_TURNS],
+        |name| cpus(name) as usize,
+        run,
+    )?;
     println!("load after:  {}", load());
     println!(
-        "ns each, the middle one of {TURNS} turns, and how many times as long, with the least and the most"
+        "ns each, the middle one of the {TURNS} of up to {ALL_TURNS} turns in which others did the least, and how many times as long, with the least and the most"
     );
-    println!(
-        "{:<10} {:>10} {:>10} {:>10} {:>17} {:>17}   here, spread",
-        "", PLACES[0], PLACES[1], PLACES[2], "VM/here", "VM/guest"
-    );
+    let shares = [
+        ([0, 2], "VM/here"),
+        ([1, 2], "VM/guest"),
+        ([2, 3], "before/VM"),
+    ];
+    let shown = if before { 3 } else { 2 };
+    print!("{:<10}", "");
+    for place in &PLACES[..=shown] {
+        print!(" {place:>10}");
+    }
+    for (_, what) in &shares[..shown] {
+        print!(" {what:>17}");
+    }
+    println!("   others, spread here");
     for (row, (_, what)) in rows.iter().zip(&programs) {
         print!("{:<10}", row.name);
-        for place in 0..PLACES.len() {
+        for place in 0..=shown {
             print!(
                 " {:>10}",
                 some(row.time(place).middle, |ns| format!("{ns:.0}"))
             );
         }
-        for places in [[0, 2], [1, 2]] {
+        for (places, _) in shares.into_iter().take(shown) {
             let times = row.times(places, |took| took.nanoseconds);
             print!(" {:>17}", between(times, 1));
         }
         let (cpus, what) = what.split_once(' ').unwrap_or(("1", what));
         let clock = if cpus == "1" { "" } else { ", by the clock" };
-        println!("   {:<15} {what}{clock}", row.doubt());
+        println!("   {:<20} {what}{clock}", row.doubt());
     }
     Ok(())
 }
@@ -202,31 +226,47 @@ fn with_whole(file: &str, lines: &str, data: &str) -> Result<Files, String> {
 
 /// Whole programs and what they are to do: `lines` is a file with a line for each, and `data` the directory
 /// that they run in, with those of this CPU in `x86_64` and those of the ARM system in `aarch64`.
-pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<(), String> {
-    const PLACES: [&str; 4] = ["here", "KVM guest", "VM", "VM, kept"];
+///
+/// `wanted` are the names of those that run, or none for all. A few have time for more turns, of which those count in
+/// which others did the least.
+pub(crate) fn whole(
+    file: &str,
+    small: &str,
+    [lines, data]: [&str; 2],
+    wanted: &[&str],
+) -> Result<(), String> {
+    const PLACES: [&str; 5] = ["here", "KVM guest", "VM", "VM, kept", "before"];
     /// Whose speed as a share of whose.
-    const SHARES: [([usize; 2], &str); 4] = [
+    const SHARES: [([usize; 2], &str); 5] = [
         ([2, 0], "VM of here"),
         ([2, 1], "VM of guest"),
         ([3, 0], "kept of here"),
         ([3, 1], "kept of guest"),
+        ([2, 4], "VM of before"),
     ];
     let ours = with_whole(file, lines, data)?;
+    let before = match env::var_os(BEFORE) {
+        Some(_) => Some(Files {
+            monitor: monitor(BEFORE)?,
+            ..ours.clone()
+        }),
+        None => None,
+    };
+    let shown = if before.is_some() { 5 } else { 4 };
     let mut other = Ordinary::find(small, |archive| add_whole(archive, lines, data, HERE))?;
     if let Some(other) = &mut other {
         other.mib = WHOLE_MEMORY;
     }
+    let all_turns = if wanted.is_empty() { TURNS } else { 3 * TURNS };
     let out = format!("{small}.out");
     // One for each, so that what a program finds doesn't hang on which others there are.
     let store = |name: &str| PathBuf::from(format!("{small}.{name}.store"));
     let names = names_in(lines)?;
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let names = names.iter().map(String::as_str);
+    let names: Vec<&str> = names
+        .filter(|name| wanted.is_empty() || wanted.contains(name))
+        .collect();
     let (lines, here) = (full(lines)?, format!("{HERE}/"));
-    let on_monitor = |name: &str, store: Option<&Path>| {
-        let mut watch = Stopwatch::default();
-        let outcome = ours.start(&["--whole", name], store, |line| watch.hear(line, None))?;
-        watch.of(&outcome.console)
-    };
     let run = |name: &str, place: usize| match (place, &other) {
         (0, _) => {
             let arguments = ["--whole", &lines, data, &here, &out, name];
@@ -239,33 +279,42 @@ pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<
             let console = other.run(&["--whole", name], 1, hear)?;
             watch.of(&console).map(Some)
         }
-        (2, _) => on_monitor(name, None).map(Some),
-        _ => on_monitor(name, Some(&store(name))).map(Some),
+        (2, _) => ours.whole(name, None).map(Some),
+        (3, _) => ours.whole(name, Some(&store(name))).map(Some),
+        _ => before
+            .as_ref()
+            .map(|files| files.whole(name, None))
+            .transpose(),
     };
     println!("load before: {}", load());
     for name in &names {
         // What another monitor left there is of no use.
         let _ = fs::remove_file(store(name));
-        on_monitor(name, Some(&store(name))).map_err(|why| format!("{name}, to keep it: {why}"))?;
+        ours.whole(name, Some(&store(name)))
+            .map_err(|why| format!("{name}, to keep it: {why}"))?;
     }
-    let rows = in_turns(&names, &PLACES, TURNS, |_| 1, run)?;
+    let rows = in_turns(&names, &PLACES, [TURNS, all_turns], |_| 1, run)?;
     println!("load after:  {}", load());
     println!(
-        "ms on a CPU, the middle one of {TURNS} turns, and per cent of the speed, with the least and the most"
+        "ms on a CPU, the middle one of the {TURNS} of up to {all_turns} turns in which others did the least, and per cent of the speed, with the least and the most"
     );
     print!("{:<12}", "");
-    PLACES.iter().for_each(|place| print!(" {place:>9}"));
-    SHARES.iter().for_each(|(_, what)| print!(" {what:>17}"));
-    println!("   here, spread");
+    PLACES[..shown]
+        .iter()
+        .for_each(|place| print!(" {place:>9}"));
+    SHARES[..shown]
+        .iter()
+        .for_each(|(_, what)| print!(" {what:>17}"));
+    println!("   others, spread here");
     let mut middles = [const { Vec::new() }; SHARES.len()];
     let mut by_clock = [const { Vec::new() }; SHARES.len()];
     for row in &rows {
         print!("{:<12}", row.name);
-        for place in 0..PLACES.len() {
+        for place in 0..shown {
             let time = row.time(place).middle;
             print!(" {:>9}", some(time, |ns| format!("{:.0}", ns / 1e6)));
         }
-        for (n, (places, _)) in SHARES.into_iter().enumerate() {
+        for (n, (places, _)) in SHARES.into_iter().enumerate().take(shown) {
             let share = row.times(places, |took| took.nanoseconds);
             print!(" {:>17}", between(share.per_cent(), 1));
             middles[n].push(share.middle);
@@ -277,14 +326,47 @@ pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<
         ("geometric mean", middles),
         ("the same by the clock", by_clock),
     ] {
-        print!("{what:<52}");
-        for shares in all {
+        print!("{what:<width$}", width = 12 + 10 * shown);
+        for shares in all.into_iter().take(shown) {
             let mean = some(mean(&shares), |share| format!("{share:.1}"));
             print!(" {mean:>17}");
         }
         println!();
     }
     println!("Every output was the same in all places, but for times.");
+    Ok(())
+}
+
+/// Runs whole programs with one translation file for all of them, twice, and holds what they write against what they
+/// write here. The second time the file has the others' translations too.
+pub(crate) fn one_file(file: &str, small: &str, lines: &str, data: &str) -> Result<(), String> {
+    let ours = with_whole(file, lines, data)?;
+    let store = PathBuf::from(format!("{small}.store"));
+    // What another monitor left there is of no use.
+    let _ = fs::remove_file(&store);
+    let out = format!("{small}.out");
+    let (names, lines, here) = (names_in(lines)?, full(lines)?, format!("{HERE}/"));
+    let mut right = Vec::new();
+    for name in &names {
+        let arguments = ["--whole", &lines, data, &here, &out, name];
+        right.push(ended(&run_here(small, &arguments)?)?.output);
+    }
+    for time in ["first", "second"] {
+        for (name, right) in names.iter().zip(&right) {
+            let took = ours.whole(name, Some(&store));
+            let took = took.map_err(|why| format!("{name}, the {time} time: {why}"))?;
+            if took.output != *right {
+                return Err(format!(
+                    "WRONG: {name} wrote something else, the {time} time"
+                ));
+            }
+            let kept = fs::metadata(&store).map_or(0, |file| file.len());
+            println!(
+                "{name}, the {time} time: right, {} KiB in the file",
+                kept >> 10
+            );
+        }
+    }
     Ok(())
 }
 
@@ -454,7 +536,19 @@ impl Ordinary {
     }
 }
 
+/// The monitor, which `cargo xtask speed` names.
+const MONITOR: &str = "ROOTSTOCK_MONITOR";
+/// An earlier one, to be compared with it in the same turns.
+const BEFORE: &str = "ROOTSTOCK_MONITOR_BEFORE";
+
+/// The monitor that a variable of the environment names, as it lies in memory.
+fn monitor(variable: &str) -> Result<Vec<u8>, String> {
+    let path = env::var_os(variable).ok_or_else(|| format!("{variable} is to name a monitor"))?;
+    flat(&read(path.as_ref())?).map_err(|error| error.to_string())
+}
+
 /// What a machine is made of.
+#[derive(Clone)]
 struct Files {
     monitor: Vec<u8>,
     kernel: Vec<u8>,
@@ -465,15 +559,20 @@ struct Files {
 
 impl Files {
     fn find(file: &str, cpus: u32) -> Result<Files, String> {
-        let monitor = env::var_os("ROOTSTOCK_MONITOR")
-            .ok_or("ROOTSTOCK_MONITOR is to name the monitor, as cargo xtask speed does")?;
         Ok(Files {
-            monitor: flat(&read(monitor.as_ref())?).map_err(|error| error.to_string())?,
+            monitor: monitor(MONITOR)?,
             kernel: read(&kernels_at()?.join("Image-16k"))?,
             archive: Archive::of(&read(file.as_ref())?).finish(),
             cpus,
             mib: MEMORY,
         })
+    }
+
+    /// Runs the whole program of this name.
+    fn whole(&self, name: &str, store: Option<&Path>) -> Result<Took, String> {
+        let mut watch = Stopwatch::default();
+        let outcome = self.start(&["--whole", name], store, |line| watch.hear(line, None))?;
+        watch.of(&outcome.console)
     }
 
     /// What the programs of these names say.

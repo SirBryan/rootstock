@@ -1,8 +1,10 @@
 //! One program in several places, by turns: directly after each other, on whichever cores have the least to do then.
 //! What compares two places is the share of two times of one turn, as what else the machine does changes more slowly
-//! than that, and of all turns the middle one.
+//! than that, and of all turns the middle one. Of short programs there are more turns, and those count in which others did
+//! the least on these cores.
 
-use std::time::Instant;
+use std::env;
+use std::time::{Duration, Instant};
 
 use crate::quiet::{Middle, go_to_quiet_cores, on_cpu};
 
@@ -70,42 +72,70 @@ pub(crate) fn ended(text: &str) -> Result<Took, String> {
 /// A program, and what it took in each place, turn by turn. The first place is this machine.
 pub(crate) struct Row<'a> {
     pub(crate) name: &'a str,
-    turns: Vec<Vec<Option<Took>>>,
+    turns: Vec<Turn>,
+}
+
+/// What a program took in each place.
+struct Turn {
+    took: Vec<Option<Took>>,
+    /// The part of its cores' time that other programs had meanwhile.
+    others: f64,
 }
 
 impl Row<'_> {
     /// Nanoseconds in a place, without a number if there is no such place here.
     pub(crate) fn time(&self, place: usize) -> Middle {
-        let times = self.turns.iter().filter_map(|turn| turn[place].as_ref());
+        let times = self
+            .turns
+            .iter()
+            .filter_map(|turn| turn.took[place].as_ref());
         Middle::of(times.map(|took| took.nanoseconds).collect())
     }
 
     /// How often `time` of the second place goes into that of the first.
     pub(crate) fn times(&self, [of, into]: [usize; 2], time: fn(&Took) -> f64) -> Middle {
         let shares = self.turns.iter().filter_map(|turn| {
-            let [of, into] = [turn[of].as_ref()?, turn[into].as_ref()?].map(time);
+            let [of, into] = [turn.took[of].as_ref()?, turn.took[into].as_ref()?].map(time);
             Some(into / of)
         });
         Middle::of(shares.collect())
     }
 
-    /// How far the native times are apart, and whether that is too much.
+    /// The most that others had of its cores in a turn, how far the native times are apart, and whether that is too much.
     pub(crate) fn doubt(&self) -> String {
         let spread = self.time(0).spread();
         let doubtful = if spread > DOUBTFUL { " doubtful" } else { "" };
-        format!("{:.0} %{doubtful}", spread * 100.0)
+        let others = self.turns.iter().map(|turn| turn.others * 100.0);
+        let most = others.fold(0.0, f64::max);
+        format!("{most:3.0} % {:4.0} %{doubtful}", spread * 100.0)
     }
 }
 
-/// Runs each program in each place, `turns` times. `run` gets its name and the number of the place, and `cores` says
+/// In the environment: per cent of a program's cores that others may have in a turn, for a machine that is kept free.
+const OTHERS_MOST: &str = "ROOTSTOCK_OTHERS_MOST";
+
+fn limit() -> Result<f64, String> {
+    let Some(limit) = env::var_os(OTHERS_MOST) else {
+        return Ok(f64::INFINITY);
+    };
+    let number = limit.to_str().and_then(|limit| limit.parse::<f64>().ok());
+    let number = number.ok_or_else(|| format!("{OTHERS_MOST} is {}", limit.display()))?;
+    Ok(number / 100.0)
+}
+
+/// No turn begins after this long, once there are enough.
+const LONGEST: Duration = Duration::from_secs(7 * 60);
+
+/// Runs each program in each place, at most `turns` times, of which `count` count. `run` gets its name and the number of the place, and `cores` says
 /// how many cores the program needs.
 pub(crate) fn in_turns<'a>(
     names: &[&'a str],
     places: &[&str],
-    turns: usize,
+    [count, turns]: [usize; 2],
     cores: impl Fn(&str) -> usize,
     run: impl Fn(&str, usize) -> Result<Option<Took>, String>,
 ) -> Result<Vec<Row<'a>>, String> {
+    let limit = limit()?;
     let mut rows: Vec<Row<'a>> = names
         .iter()
         .map(|name| Row {
@@ -113,24 +143,47 @@ pub(crate) fn in_turns<'a>(
             turns: Vec::new(),
         })
         .collect();
-    for _ in 0..turns {
+    let began = Instant::now();
+    for turn in 0..turns {
+        if turn >= count && began.elapsed() > LONGEST {
+            break;
+        }
         for row in &mut rows {
             let name = row.name;
-            go_to_quiet_cores(cores(name));
-            let mut turn: Vec<Option<Took>> = Vec::new();
+            let others = go_to_quiet_cores(cores(name));
+            let mut took_here: Vec<Option<Took>> = Vec::new();
             for (number, place) in places.iter().enumerate() {
                 let took = run(name, number).map_err(|why| format!("{name}, {place}: {why}"))?;
                 // The very first is from here.
-                let first = row.turns.first().unwrap_or(&turn).first();
+                let first = row
+                    .turns
+                    .first()
+                    .map_or(&took_here, |turn| &turn.took)
+                    .first();
                 if let (Some(took), Some(Some(first))) = (&took, first)
                     && took.output != first.output
                 {
                     return Err(format!("WRONG: {name} wrote something else, {place}"));
                 }
-                turn.push(took);
+                took_here.push(took);
             }
-            row.turns.push(turn);
+            let others = others.share();
+            if others > limit {
+                return Err(format!(
+                    "{name}: others had {:.1} % of its cores, and {OTHERS_MOST} allows {:.1} %",
+                    others * 100.0,
+                    limit * 100.0
+                ));
+            }
+            row.turns.push(Turn {
+                took: took_here,
+                others,
+            });
         }
+    }
+    for row in &mut rows {
+        row.turns.sort_by(|a, b| a.others.total_cmp(&b.others));
+        row.turns.truncate(count);
     }
     Ok(rows)
 }
@@ -178,7 +231,7 @@ mod tests {
             let time = [100.0, 0.0, 250.0][place] * slow;
             Ok((place != 1).then(|| took(time, "same")))
         };
-        let rows = in_turns(&["a"], &["here", "nowhere", "there"], 3, |_| 1, run);
+        let rows = in_turns(&["a"], &["here", "nowhere", "there"], [3, 3], |_| 1, run);
         let Ok([row]) = rows.as_deref() else {
             panic!("one row");
         };
@@ -186,13 +239,13 @@ mod tests {
         assert_eq!((share.least, share.middle, share.most), (2.5, 2.5, 2.5));
         assert_eq!(between(share, 1), "2.5 (2.5-2.5)");
         assert_eq!(between(row.times([1, 2], |took| took.nanoseconds), 1), "-");
-        assert_eq!(row.doubt(), "100 % doubtful");
+        assert!(row.doubt().ends_with(" 100 % doubtful"));
     }
 
     #[test]
     fn another_output_in_another_place_is_an_error() {
         let run = |_: &str, place: usize| Ok(Some(took(1.0, ["right", "wrong"][place])));
-        let rows = in_turns(&["a"], &["here", "there"], 1, |_| 1, run);
+        let rows = in_turns(&["a"], &["here", "there"], [1, 1], |_| 1, run);
         assert!(rows.is_err_and(|why| why.starts_with("WRONG: a") && why.ends_with("there")));
     }
 

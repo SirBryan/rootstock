@@ -4,15 +4,15 @@
 use std::fs;
 use std::mem;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Has this thread, and all threads and processes it starts from now on, run on the cores that did the least just now:
 /// on all their threads, so that what runs beside a program is its own machine and not somebody else.
 ///
 /// Without what it needs to know, everything stays as it is.
-pub(crate) fn go_to_quiet_cores(count: usize) {
+pub(crate) fn go_to_quiet_cores(count: usize) -> Others {
     const LOOK: Duration = Duration::from_millis(200);
-    let Some(allowed) = allowed() else { return };
+    let allowed = allowed().unwrap_or_default();
     let before = busy();
     thread::sleep(LOOK);
     let after = busy();
@@ -35,15 +35,59 @@ pub(crate) fn go_to_quiet_cores(count: usize) {
         .map(|(_, threads)| threads)
         .collect();
     quiet.sort_by_key(|threads| threads.iter().map(|&cpu| spent(cpu)).sum::<u64>());
-    if quiet.len() >= count {
+    let cpus = quiet.into_iter().take(count).flatten();
+    let cpus: Vec<usize> = cpus.collect();
+    if !cpus.is_empty() {
         // SAFETY: a set of numbers, all zero.
         let mut set: libc::cpu_set_t = unsafe { mem::zeroed() };
-        for &cpu in quiet[..count].iter().flatten() {
+        for &cpu in &cpus {
             // SAFETY: it was in such a set before.
             unsafe { libc::CPU_SET(cpu, &mut set) };
         }
         // SAFETY: it reads the set. If it fails, everything stays as it is.
         unsafe { libc::sched_setaffinity(0, size_of_val(&set), &raw const set) };
+    }
+    Others::on(cpus)
+}
+
+/// What other programs do on some CPUs from the moment this is made.
+pub(crate) struct Others {
+    cpus: Vec<usize>,
+    since: Instant,
+    /// Nanoseconds that anybody has run there, and that this process and its children have run, until then.
+    before: [u64; 2],
+}
+
+impl Others {
+    fn on(cpus: Vec<usize>) -> Others {
+        Others {
+            before: Others::ran(&cpus),
+            since: Instant::now(),
+            cpus,
+        }
+    }
+
+    fn ran(cpus: &[usize]) -> [u64; 2] {
+        let all = busy();
+        let ticks = cpus.iter().filter_map(|&cpu| all.get(cpu)).sum::<u64>();
+        // SAFETY: a number.
+        let of_a_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        // SAFETY: numbers, all zero.
+        let mut children: libc::rusage = unsafe { mem::zeroed() };
+        // SAFETY: it writes the usage.
+        unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &raw mut children) };
+        let nanoseconds =
+            |time: libc::timeval| time.tv_sec as u64 * 1_000_000_000 + time.tv_usec as u64 * 1000;
+        let own = on_cpu(None) + nanoseconds(children.ru_utime) + nanoseconds(children.ru_stime);
+        [ticks * (1_000_000_000 / of_a_second), own]
+    }
+
+    /// The part of these CPUs' time that others have had.
+    pub(crate) fn share(&self) -> f64 {
+        let [anybody, own] = Others::ran(&self.cpus);
+        let anybody = anybody.saturating_sub(self.before[0]);
+        let others = anybody.saturating_sub(own - self.before[1]);
+        others as f64 / (self.since.elapsed().as_nanos() as f64 * self.cpus.len().max(1) as f64)
     }
 }
 

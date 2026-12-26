@@ -14,7 +14,7 @@ ARM, run both ways, and in Linux on the monitor too.
 | `cargo xtask speed --vm [NAME...]` | The least time of each by this CPU, translated in a process, and in a virtual machine: Linux on the monitor, with the ARM file as its only program. It needs `/dev/kvm`, and `ROOTSTOCK_LINUX` naming a directory with an arm64 kernel, `Image-16k` (what one needs: [run-vm](../run-vm)) |
 | `cargo xtask speed --kernel [NAME...]` | Nanoseconds of what a kernel does for programs, from the second list below: in this machine, in an ordinary virtual machine of it, and in Linux on the monitor. The ordinary one needs `qemu-system-x86_64`, and a kernel like the ARM one beside it, `bzImage-x86`; without that its column is empty |
 | `cargo xtask speed --where NAME...` | Where the time of one of these programs goes in Linux on the monitor: everything that translated code is left for while it runs, how often, and for how long. `--where --whole LINES DIRECTORY` says it of each of the programs below |
-| `cargo xtask speed --whole LINES DIRECTORY` | The speed of whole programs, made elsewhere, in the same three places, and on the monitor again with the translations of an earlier run, in a file for each program. `LINES` has a line `NAME PROGRAM ARGUMENT...` for each. They run in `DIRECTORY`, which has their data in `src`, `cc`, `python` and `text`, and the programs themselves in `x86_64` and `aarch64` |
+| `cargo xtask speed --whole LINES DIRECTORY [NAME...]` | The speed of whole programs, made elsewhere, in the same three places, and on the monitor again with the translations of an earlier run, in a file for each program. `LINES` has a line `NAME PROGRAM ARGUMENT...` for each. They run in `DIRECTORY`, which has their data in `src`, `cc`, `python` and `text`, and the programs themselves in `x86_64` and `aarch64` |
 
 In the machine each run is a process of its own, and its time has that kernel's page faults in it, as the native one has
 this kernel's.
@@ -24,7 +24,19 @@ directly after each other and on whichever cores have the least to do then, with
 time that the process, or the machine's process, ran on a CPU: while the kernel runs somebody else there, it stands still.
 Only programs of `--kernel` that need several CPUs, and wait for each other, are timed by the clock. Each share is of two
 times of one turn, and the table has the middle one of all turns, with the least and the most. A row whose native time
-differs by more than a tenth between the turns is marked as doubtful.
+differs by more than a tenth between the turns is marked as doubtful. Beside that is the most that other programs had of
+these cores' time in a turn. The programs of `--kernel` are short: they have 20 turns, and the 5 count in which others
+had the least. Whole programs asked for by name have 15. After 7
+minutes no further turn begins, if there are 5.
+
+On a machine that is kept free for it, `ROOTSTOCK_OTHERS_MOST=5` ends the whole with an error as soon as others have more
+than 5 % of a program's cores in a turn.
+
+To compare two monitors, have `ROOTSTOCK_MONITOR_BEFORE` name the earlier one: it takes part in the same turns, in a
+column of its own. Both must speak to the same `run-vm`.
+
+`--whole --one-file LINES DIRECTORY` is a test and measures nothing: the programs run twice with one translation file for
+all of them, and must write what they write in this machine.
 
 Each program has a start of the machine of its own. One of `--kernel` runs twice there, and the second time counts: its
 kernel's code for it isn't new to the translator then. Before a whole program one that does nothing has run.
