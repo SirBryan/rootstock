@@ -102,7 +102,7 @@ mod bench {
         let plan = Plan::new(Features::default());
         let mut translator = Translator::new(plan.clone());
         let (code, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
-        let cache = Cache::new(user, kernel, 1, 4096);
+        let cache = Cache::new(user, kernel, 1, [4096; 2]);
         let place = |page: usize, unit: &Unit| {
             let at = page as u64 * cache::PAGE;
             let (ctx, space) = (Ctx(0), SpaceId(0));

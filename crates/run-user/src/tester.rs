@@ -119,7 +119,7 @@ impl<T: Translate> Tester<T> {
             translator,
             plan,
             code,
-            cache: Cache::new(user, kernel, 1, TABLE_ENTRIES),
+            cache: Cache::new(user, kernel, 1, [TABLE_ENTRIES; 2]),
             limit: Limit::new(limit, thread.interrupter())?,
             thread,
             vcpu: Box::new(Vcpu::RESET),
@@ -897,7 +897,7 @@ mod tests {
     /// Room for few units, for two vCPUs.
     fn small_cache() -> (Code, Cache) {
         let (code, [user, kernel]) = Code::new(4096, 4096).unwrap();
-        (code, Cache::new(user, kernel, 2, 16))
+        (code, Cache::new(user, kernel, 2, [16; 2]))
     }
 
     /// Runs `words`, with this in X1, as one of the vCPUs of `cache`. Each has its words at an address of

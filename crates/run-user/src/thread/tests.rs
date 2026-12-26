@@ -89,7 +89,7 @@ impl Bench {
         Bench {
             thread: Thread::new(code, &plan()).unwrap(),
             code,
-            cache: Cache::new(user, kernel, 1, 16),
+            cache: Cache::new(user, kernel, 1, [16; 2]),
             vcpu: Box::new(Vcpu::RESET),
             next: 0,
         }

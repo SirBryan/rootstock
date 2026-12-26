@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use cache::store::{File, Identity, Room, Sink};
-use cache::{Area, Level};
-use state::{Cpu, Features};
+use cache::{Area, Gates, Level};
+use state::{Cpu, Features, Parts};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
 
 use super::*;
@@ -136,8 +136,9 @@ fn expected() -> Vec<Seen> {
 /// Every stub has an address behind the code.
 struct Stubs(u64);
 
-const STUBS: [Stub; 10] = [
+const STUBS: [Stub; 11] = [
     Stub::Lookup,
+    Stub::Walk,
     Stub::Link,
     Stub::Svc,
     Stub::SysRead,
@@ -155,6 +156,13 @@ impl Addresses for Stubs {
             .iter()
             .position(|&other| other == stub)
             .map(|at| self.0 + at as u64)
+    }
+    fn gates(&self) -> Option<Gates> {
+        Some(Gates {
+            flags: 0,
+            walk: self.stub(Stub::Walk, Ctx(0))?,
+            lookup: self.0,
+        })
     }
     fn known(&self, _: u32, _: Ctx) -> Option<u64> {
         None
@@ -443,7 +451,7 @@ impl Machine<'_> {
     }
 
     /// Runs host code until it leaves.
-    fn execute(&mut self, frame: &mut Frame) -> Left {
+    fn execute(&mut self, frame: &mut Frame, parts: &Parts) -> Left {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
         if core::mem::take(&mut self.dropped) {
             assert_eq!(*returns, SENTINEL, "a return address into a dropped unit");
@@ -518,11 +526,27 @@ impl Machine<'_> {
                     gpr[0] = u64::from_le_bytes(bytes(frame.rip + 2));
                     frame.rip += 10;
                 }
+                // A gate's `cmp` of a flag with 0, and `jne`.
+                0x80 => {
+                    let flag = u32::from_le_bytes(bytes(frame.rip + 2));
+                    let shut = parts.0[flag as usize].load(SeqCst) == 0;
+                    frame.eflags = frame.eflags & !ZF | if shut { ZF } else { 0 };
+                    frame.rip += 7;
+                }
+                0x0f => {
+                    let distance = i32::from_le_bytes(bytes(frame.rip + 2));
+                    let taken = frame.eflags & ZF == 0;
+                    let by = if taken { distance.into() } else { 0 };
+                    frame.rip = (frame.rip + 6).wrapping_add_signed(by);
+                }
                 CALL | JMP => {
                     let distance = i32::from_le_bytes(bytes(frame.rip + 1));
                     frame.rip += 5;
                     let to = frame.rip.wrapping_add_signed(distance.into());
-                    if let Some(stub) = to.checked_sub(self.stubs.0).filter(|&at| at < 10) {
+                    if let Some(stub) = to
+                        .checked_sub(self.stubs.0)
+                        .filter(|&at| at < STUBS.len() as u64)
+                    {
                         return Left::Stub(STUBS[stub as usize]);
                     }
                     assert_eq!(op, JMP);
@@ -585,7 +609,7 @@ impl Host for Machine<'_> {
         self.both_ready |= other.returns != 0;
         // As if this stay had been at the other level as well.
         *other = Ready { ctx, returns: 8 };
-        let left = self.execute(frame);
+        let left = self.execute(frame, &vcpu.shown.parts);
         frame.eflags &= !Frame::TRAP;
         left
     }
@@ -604,7 +628,7 @@ impl Host for Machine<'_> {
             return Err(Fault(4));
         }
         self.walks += 1;
-        if self.page_space != SpaceId::GLOBAL {
+        if self.page_space != SpaceId::GLOBAL && self.page_space.as_region().is_none() {
             self.space = self.page_space;
         }
         Ok(CodePage {
@@ -853,7 +877,7 @@ fn ready<T>(
     let at = user.code.start() - 64;
     let (addresses, stubs) = (Stubs(at), Stubs(at));
     // The second one is ours, to see which tables there are.
-    let cache = Cache::new(user, kernel, 2, 16);
+    let cache = Cache::new(user, kernel, 2, [16; 2]);
     if crowded {
         let mut others = (2..).map(|space| cache.table(1, SpaceId(space), Ctx(0)));
         while let Some(Some(_)) = others.next() {}
@@ -929,8 +953,11 @@ fn no_table_is_walked_where_translated_code_would_not_ask_either() {
             // The first time it enters here, and links what is left.
             run(machine, &last);
             assert_eq!(run(machine, &last), 0, "{limit} in a unit");
-            // Units are there that no table leads to: that takes a walk, but none of the words.
-            machine.cache.drop_tables();
+            // Units are there that no table leads to: that takes a walk, but none of the words. Each drop takes
+            // a few, and each context and level has two.
+            for _ in 0..16 {
+                machine.cache.drop_tables();
+            }
             machine.copies = 0;
             assert!(run(machine, &last) > 0, "{limit} in a unit, no table");
             assert_eq!(machine.copies, 0, "{limit} in a unit, no table");
@@ -1027,6 +1054,46 @@ fn what_one_space_found_of_the_kernel_every_other_has() {
 }
 
 #[test]
+fn a_program_finds_its_regions_code_without_a_walk_where_the_part_is_the_regions() {
+    // The last part of the program, which drops nothing.
+    let from = PAGE + 9 * 4;
+    for (limit, has) in (1..=PROGRAM.len()).flat_map(|limit| [(limit, true), (limit, false)]) {
+        let setup = Setup {
+            limit,
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            let start = *machine
+                .expected
+                .iter()
+                .find(|&&(pc, _)| pc == from)
+                .unwrap();
+            machine.page_space = SpaceId::region(3);
+            let mut run = |asid, has| {
+                *vcpu = Vcpu::RESET;
+                let part = usize::from(SpaceId::part(from));
+                vcpu.shown.parts.0[part].store(u8::from(has), SeqCst);
+                vcpu.cpu.pc = start.0;
+                vcpu.cpu.x[..20].copy_from_slice(&start.1);
+                machine.space = SpaceId::own(asid, 0).within(3);
+                (machine.written, machine.walks) = (None, 0);
+                let stopped = runtime.run(vcpu, machine, translator);
+                assert_eq!(stopped, Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                machine.walks
+            };
+            assert!(run(1, has) > 0);
+            run(1, has);
+            // Another program has it as well.
+            assert_eq!(run(2, has) > 0, !has, "{has}, {limit} in a unit");
+            // The code that its own table has by now is behind a gate.
+            assert!(run(2, false) > 0, "{has}, {limit} in a unit");
+        });
+    }
+}
+
+#[test]
 fn a_walk_finds_the_table_of_kernel_code_that_one_space_has() {
     let from = PAGE + 9 * 4;
     // Whether the host says only then which space EL1 is in.
@@ -1076,17 +1143,19 @@ fn kernel_code_dropped_before_its_table_has_it_leaves_the_kernel_that_table() {
         ready(setup, None, |machine, vcpu, runtime, translator| {
             machine.page_space = page_space;
             vcpu.private.ctx = Ctx::EL1;
-            let table = runtime.table(machine.space, Ctx::EL1).unwrap();
+            let tables = runtime.tables(machine.space, Ctx::EL1).unwrap();
             let (found, of) = runtime
                 .code(vcpu, machine, translator, &mut None)
                 .unwrap()
                 .unwrap();
             // As another vCPU may, between the two.
             machine.cache.drop_frame(FRAME);
-            let table = runtime.reach(table, None, found, of);
-            assert_eq!(table.unwrap().space(), page_space);
-            let next = runtime.table(machine.space, Ctx::EL1);
-            assert_eq!(next.unwrap().space(), page_space);
+            let tables = runtime.reach((tables, Asks::Code), None, found, of);
+            let next = runtime.tables(machine.space, Ctx::EL1);
+            for tables in [tables, next] {
+                let spaces = tables.unwrap().map(|table| table.space());
+                assert_eq!(spaces, [SpaceId::GLOBAL, page_space]);
+            }
         });
     }
 }
@@ -1113,7 +1182,7 @@ fn a_level_whose_vcpu_has_asked_for_another_table_is_entered_only_by_the_runtime
                 returns: 8,
             };
             if asks {
-                runtime.table(machine.space, Ctx::TBI).unwrap();
+                runtime.tables(machine.space, Ctx::TBI).unwrap();
             }
             // Has the machine see to it that EL0 is not ready.
             machine.let_go = asks;

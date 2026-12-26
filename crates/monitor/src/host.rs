@@ -51,8 +51,9 @@ pub(crate) fn cache_tally() -> cache::Tally {
     cache().tally()
 }
 
-/// Entries of a lookup table: 64 KiB for each address space, and for EL1.
-const LOOKUP_ENTRIES: u32 = 4096;
+/// Entries of a lookup table for a program's own code, 64 KiB, and for the kernel's or that of the libraries, 1 MiB: a
+/// program jumps to some hundred places of its own, and all of them together to tens of thousands in these.
+const LOOKUP_ENTRIES: [u32; 2] = [1 << 12, 1 << 16];
 
 /// The walk led to where there is no memory: ARM's code for an external abort.
 const NO_MEMORY: Fault = Fault(0b01_0000);
@@ -214,7 +215,7 @@ impl Monitor {
             },
             shadow: tables::shadow(number as usize),
             regime,
-            codes: Codes::new(number as usize),
+            codes: Codes::new(number as usize, vcpus::parts(number)),
             aborted: None,
             system: System::new(number as usize),
             events: EVENTS.load(Relaxed),

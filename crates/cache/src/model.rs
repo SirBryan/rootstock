@@ -14,7 +14,7 @@ use super::*;
 use crate::area::load_16;
 use crate::chunks::CHUNK;
 use crate::queue::BLOCK;
-use crate::tests::{At, area};
+use crate::tests::{At, FLAGS, area};
 
 const VCPUS: usize = 4;
 /// More than there are tables for, so that these go from one space to another.
@@ -23,16 +23,33 @@ const REGIONS: u32 = 2;
 /// Who has mappings of their own: the spaces, then the regions.
 const OWNERS: usize = (SPACES + REGIONS) as usize;
 const TABLES: usize = 3;
-const ENTRIES: u32 = 16;
+/// Of a table for a space's own code, and of a region's.
+const ENTRIES: [u32; 2] = [16, 32];
 const PAGES: u64 = 8;
-/// From this one on they are a region's.
+/// From this one on they may be a region's, in two parts.
 const SHARED: u64 = 4;
+const PARTS: u64 = 3;
 const FRAMES: u64 = 12;
 const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
-const CODE: usize = 64 * 40;
+const CODE: usize = 64 * 60;
 /// Now this runs out first, now the code area. An eighth is left free, and the chunks take most of it.
 const NOTES: usize = (4 * CHUNK + BLOCK + 20 * 700) * 8 / 7;
+
+/// The address of a page.
+fn va(page: u64) -> u64 {
+    let part = if page < SHARED {
+        0
+    } else {
+        1 + (page - SHARED) / 2
+    };
+    (part << SpaceId::PART_BITS) + page * PAGE
+}
+
+/// The page with this address.
+fn page_of(pc: u64) -> u64 {
+    pc % (1 << SpaceId::PART_BITS) / PAGE
+}
 
 /// Where a vCPU is.
 #[derive(Clone, Copy)]
@@ -40,6 +57,20 @@ struct Space {
     /// Two of them have one ASID, with other tables.
     own: u32,
     region: u32,
+}
+
+/// Whether a vCPU's part is the region's: how often that was so, and in the lowest bit whether it is now.
+#[derive(Default)]
+struct Flag {
+    now: AtomicU64,
+    /// What is over for certain.
+    settled: AtomicU64,
+}
+
+impl Flag {
+    fn is_set(&self) -> bool {
+        self.now.load(Ordering::SeqCst) & 1 != 0
+    }
 }
 
 impl Space {
@@ -58,9 +89,9 @@ impl Space {
         SpaceId::own(self.asid(), (self.own % 2) as u8).within(self.region as u8 + 1)
     }
 
-    /// Whose mapping a page has, and the space of its code.
-    fn of(self, page: u64) -> (usize, SpaceId) {
-        if page < SHARED {
+    /// Whose mapping the pages of a part have, and the space of their code, if it is the region's or not.
+    fn of(self, is_shared: bool) -> (usize, SpaceId) {
+        if !is_shared {
             (self.own as usize, self.id())
         } else {
             let region = SpaceId::region(self.region as u8 + 1);
@@ -82,6 +113,8 @@ struct Guest {
     maps_settled: [[AtomicU64; PAGES as usize]; OWNERS],
     /// The frame of each generation of a mapping.
     frames: [[Mutex<Vec<u64>>; PAGES as usize]; OWNERS],
+    /// Of each vCPU and part.
+    flags: [[Flag; PARTS as usize]; VCPUS],
     stop: AtomicBool,
     /// vCPUs that have run enough, or failed.
     enough: AtomicUsize,
@@ -141,18 +174,26 @@ impl Vcpu<'_> {
         self.cache.quiet(self.number);
     }
 
+    fn flag(&self, pc: u64) -> &Flag {
+        &self.guest.flags[self.number][(pc >> SpaceId::PART_BITS) as usize]
+    }
+
+    fn random_pc(&mut self) -> u64 {
+        va(self.random.below(PAGES)) + self.random.below(WORDS.into()) * 4
+    }
+
     /// Finds or makes the code of `pc`. It is quiet when it has to wait for room.
     fn get(&mut self, pc: u64) -> Found {
-        let (page, word) = (pc / PAGE, (pc % PAGE / 4) as u32);
+        let (page, word) = (page_of(pc), (pc % PAGE / 4) as u32);
         loop {
             let since = self.cache.now();
-            let (owner, space) = self.space.of(page);
+            let (owner, space) = self.space.of(self.flag(pc).is_set());
             let map = self.guest.maps[owner][page as usize].load(Ordering::SeqCst);
             let frame = map & 0xff;
             let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
             let key = Key {
                 frame,
-                va_page: page * PAGE,
+                va_page: va(page),
                 ctx: Ctx(0),
                 space,
             };
@@ -168,7 +209,7 @@ impl Vcpu<'_> {
             if self.random.below(4) == 0 {
                 std::thread::yield_now();
             }
-            let next = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
+            let next = self.random_pc();
             let target = next.wrapping_sub(key.va_page).cast_signed();
             let from = (owner as u64) << 8 | frame;
             let unit = translate(word, target, from, version);
@@ -200,9 +241,14 @@ impl Vcpu<'_> {
                 std::thread::yield_now();
             }
         }
-        let page = (pc / PAGE) as usize;
-        let (owner, _) = self.space.of(page as u64);
-        let map_floor = self.guest.maps_settled[owner][page].load(Ordering::SeqCst);
+        let page = page_of(pc) as usize;
+        let owners = [false, true].map(|is_shared| self.space.of(is_shared).0);
+        let floors = owners.map(|owner| {
+            let settled = &self.guest.maps_settled[owner][page];
+            settled.load(Ordering::SeqCst)
+        });
+        let flag = self.flag(pc);
+        let was_shared = flag.settled.load(Ordering::SeqCst);
         let versions = self
             .guest
             .bytes_settled
@@ -212,15 +258,35 @@ impl Vcpu<'_> {
         let (at, from, version) = unsafe { (host as *const (u64, u64, u32)).read_volatile() };
         assert_eq!(at, pc, "another unit's code");
         let frame = from & 0xff;
-        assert_eq!(from >> 8, owner as u64, "another space's code");
+        let owner = (from >> 8) as usize;
+        let is_shared = owner == owners[1];
+        assert!(is_shared || owner == owners[0], "another space's code");
+        if is_shared {
+            let now = flag.now.load(Ordering::SeqCst);
+            assert!(was_shared < now | 1, "the part is no more the region's");
+        }
         let frames = self.guest.frames[owner][page].lock().unwrap();
-        let now = &frames[map_floor as usize..];
+        let now = &frames[floors[usize::from(is_shared)] as usize..];
         assert!(now.contains(&frame), "an old mapping's code");
         assert!(version >= versions[frame as usize], "old bytes' code");
         // SAFETY: the jump's displacement, which the cache writes with atomic stores.
         let distance = unsafe { &*((host + u64::from(STAMP) + 1) as *const AtomicU32) };
         let distance = distance.load(Ordering::Acquire).cast_signed();
         (host + u64::from(STAMP) + 5).wrapping_add_signed(distance.into())
+    }
+
+    /// The unit behind what is at `at`, if that is a gate. `None` if it is shut.
+    fn pass(&self, at: u64) -> Option<u64> {
+        // SAFETY: a gate's bytes, or a unit's, all written before anything led here.
+        let bytes = unsafe { (at as *const [u8; 13]).read_volatile() };
+        let [0x80, 0xbd, f0, f1, f2, f3, 0, 0x0f, 0x85, to @ ..] = bytes else {
+            return Some(at);
+        };
+        let part = u32::from_le_bytes([f0, f1, f2, f3]) - FLAGS;
+        let flag = &self.guest.flags[self.number][part as usize];
+        let distance = u32::from_le_bytes(to).cast_signed();
+        flag.is_set()
+            .then(|| (at + 13).wrapping_add_signed(distance.into()))
     }
 
     fn go(&mut self) {
@@ -235,7 +301,17 @@ impl Vcpu<'_> {
             }
             self.space = Space::random(&mut self.random);
             self.quiet();
-            let Some(table) = self.cache.table(self.number, self.space.id(), Ctx(0)) else {
+            // Another program: its tables may lead to other parts of the region's.
+            for part in 1..PARTS {
+                let to = self.random.below(4) != 0;
+                let flag = &self.guest.flags[self.number][part as usize];
+                let next = (flag.now.load(Ordering::SeqCst) | 1) + 1;
+                flag.now.store(next + u64::from(to), Ordering::SeqCst);
+                if !to {
+                    flag.settled.fetch_max(next + 1, Ordering::SeqCst);
+                }
+            }
+            let Some(tables) = self.cache.tables(self.number, self.space.id(), Ctx(0)) else {
                 self.cache.drop_tables();
                 self.quiet();
                 std::thread::yield_now();
@@ -247,24 +323,34 @@ impl Vcpu<'_> {
                     std::thread::yield_now();
                 }
             }
-            let mut pc = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
-            let entry = (table.at + (pc << 2 & table.mask)) as *mut Entry;
-            // SAFETY: inside the table by its mask.
-            let entry = unsafe { load_16(NonNull::new(entry).unwrap()) };
+            let mut pc = self.random_pc();
             // As translated code does, or as the runtime does for it.
-            let known = if self.random.below(2) == 0 {
+            let by_itself = self.random.below(2) == 0;
+            let known = tables.iter().find_map(|&table| {
+                if !by_itself {
+                    // Another of the program's units may ask for the same.
+                    if self.random.below(2) == 0 {
+                        self.cache.enter_shared(tables, pc);
+                    }
+                    return self.cache.look_up(table, pc);
+                }
+                let entry = (table.at + (pc << 2 & table.mask)) as *mut Entry;
+                // SAFETY: inside the table by its mask.
+                let entry = unsafe { load_16(NonNull::new(entry).unwrap()) };
                 (entry.pc == pc).then_some(entry.host)
-            } else {
-                self.cache.look_up(table, pc)
-            };
-            let mut host = match known {
+            });
+            let mut host = match known.and_then(|at| self.pass(at)) {
                 Some(host) => {
                     self.looked_up += 1;
                     host
                 }
                 None => {
                     let found = self.get(pc);
-                    self.cache.enter(table, found);
+                    let [own, shared] = tables;
+                    let entered = self.cache.enter(shared, found);
+                    if !entered || self.random.below(2) == 0 {
+                        self.cache.enter(own, found);
+                    }
                     found.host
                 }
             };
@@ -272,15 +358,15 @@ impl Vcpu<'_> {
                 let next = self.run(host, pc);
                 // SAFETY: a stub's bytes, written before the unit could be found, or a unit's.
                 let stub = unsafe { (next as *const [u8; 5]).read_volatile() };
-                let is_stub = next == host + u64::from(STAMP) + 5;
-                if is_stub {
-                    assert_eq!(stub[0], 0xb8);
+                // No unit begins with such an address.
+                if stub[0] == 0xb8 {
+                    assert!(next - host < 64, "another unit's stub");
                     let exit = ExitId(u32::from_le_bytes(stub[1..].try_into().unwrap()));
                     pc = self.cache.target(exit).unwrap();
                     let since = self.cache.now();
                     let page = pc & !(PAGE - 1);
-                    let (owner, space) = self.space.of(page / PAGE);
-                    let map = &self.guest.maps[owner][(page / PAGE) as usize];
+                    let (owner, space) = self.space.of(self.flag(pc).is_set());
+                    let map = &self.guest.maps[owner][page_of(pc) as usize];
                     let frame = map.load(Ordering::SeqCst) & 0xff;
                     let key = Key {
                         frame,
@@ -297,11 +383,14 @@ impl Vcpu<'_> {
                         None => host = self.get(pc).host,
                     }
                 } else {
-                    // The jump goes to a unit: take its word for the address, and hold it to that.
+                    // The jump goes to a unit, or a gate: take its word for the address, and hold it to that.
+                    let Some(next) = self.pass(next) else {
+                        break;
+                    };
                     // SAFETY: a unit's stamp, as in `run`.
                     pc = unsafe { (next as *const u64).read_volatile() };
                     assert!(
-                        pc / PAGE < PAGES && pc % PAGE < u64::from(WORDS) * 4,
+                        page_of(pc) < PAGES && pc % PAGE < u64::from(WORDS) * 4,
                         "no unit"
                     );
                     host = next;
@@ -325,7 +414,21 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
         if done >= changes && guest.enough.load(Ordering::Relaxed) >= VCPUS {
             return;
         }
-        if random.below(2) == 0 {
+        if random.below(4) == 0 {
+            let vcpu = &guest.flags[random.below(VCPUS as u64) as usize];
+            let flag = &vcpu[1 + random.below(PARTS - 1) as usize];
+            let now = flag.now.load(Ordering::SeqCst);
+            // Unless the vCPU itself is about to change it.
+            let taken = now & 1 != 0
+                && flag
+                    .now
+                    .compare_exchange(now, now & !1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok();
+            if taken {
+                finish(cache.moment());
+                flag.settled.fetch_max(now, Ordering::SeqCst);
+            }
+        } else if random.below(2) == 0 {
             let frame = random.below(FRAMES) as usize;
             // Every other time the same bytes are written again.
             let new = random.below(2) as u32;
@@ -341,18 +444,19 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             guest.bytes_settled[frame].store(version, Ordering::SeqCst);
         } else {
             let (space, page) = (Space::random(&mut random), random.below(PAGES));
-            let (owner, code) = space.of(page);
+            let is_shared = page >= SHARED && random.below(2) == 0;
+            let (owner, code) = space.of(is_shared);
             let map = &guest.maps[owner][page as usize];
             let generation = (map.load(Ordering::SeqCst) >> 8) + 1;
             let frame = random.below(FRAMES);
             let frames = &guest.frames[owner][page as usize];
             frames.lock().unwrap().push(frame);
             map.store(mapping(generation, frame), Ordering::SeqCst);
-            let at = page * PAGE..=page * PAGE + 3;
+            let at = va(page)..=va(page) + 3;
             let asid = SpaceId::all_of(space.asid());
             finish(match random.below(8) {
                 // What is a region's goes by its name alone.
-                _ if page >= SHARED => cache.drop_mapping(Some(code..=code), at),
+                _ if is_shared => cache.drop_mapping(Some(code..=code), at),
                 1 => cache.drop_mapping(None, at),
                 // Page by page, with the vCPUs going on between two of them.
                 2 => cache.drop_mapping(None, 0..=u64::MAX),
@@ -372,7 +476,10 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
 fn no_vcpu_runs_what_was_dropped() {
     let level = || Level {
         code: area(CODE),
-        tables: area(TABLES * ENTRIES as usize * size_of::<Entry>()),
+        tables: area(
+            (TABLES * ENTRIES[0] as usize + REGIONS as usize * ENTRIES[1] as usize)
+                * size_of::<Entry>(),
+        ),
     };
     let (user, kernel) = (level(), level());
     let link = user.code.run(0);
@@ -386,6 +493,7 @@ fn no_vcpu_runs_what_was_dropped() {
         frames: core::array::from_fn(|_| {
             core::array::from_fn(|page| Mutex::new(vec![page as u64]))
         }),
+        flags: Default::default(),
         stop: AtomicBool::new(false),
         enough: AtomicUsize::new(0),
     };

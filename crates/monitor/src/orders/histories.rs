@@ -348,10 +348,104 @@ fn two_drops_of_one_asid_give_no_table_away_that_is_in_use() {
                 [&runs[..], &[Tell, Await(3)], &runs, &runs, &runs].concat(),
             ),
         ],
-        room: (32, 2),
+        // One is for what all programs share.
+        room: (32, 3),
     };
     hold(&history);
     hold_stops(&history, &[(0, 1, 40), (2, 3, 60), (1, 3, 40)], &[0, 2, 1]);
+}
+
+/// The jump reads the flag, then the table's entry, and then it is there: whoever takes the flag back between any two of
+/// these waits for it.
+#[test]
+fn a_jump_past_the_flag_of_a_part_that_goes_is_waited_for() {
+    for drop in [Drop::Asid(1), Drop::All] {
+        let history = History {
+            words: tables(&[&[Some(0), Some(1)], &[Some(0), Some(1)]], GLOBAL)
+                .into_iter()
+                .chain([(last(2), page(frame(8), GLOBAL))])
+                .collect(),
+            cpus: vec![
+                (
+                    A,
+                    vec![
+                        Run(0),
+                        Run(PART),
+                        Tell,
+                        Await(2),
+                        Start,
+                        Run(0),
+                        Run(PART),
+                        Run(0),
+                    ],
+                ),
+                (
+                    B,
+                    vec![
+                        Await(1),
+                        Tell,
+                        Await(3),
+                        Write(root(0) + 8, to(Some(2))),
+                        Dsb,
+                        Tlbi(drop, EVERYWHERE),
+                        Dsb,
+                        Write(last(1), page(frame(9), GLOBAL)),
+                        Dsb,
+                        all_at(PART, EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+            ],
+            room: (32, 4),
+        };
+        hold(&history);
+        hold_stops(&history, &[(0, 1, 120)], &[1, 0]);
+    }
+}
+
+/// The program's own code jumps to the region's by a register, so the program's table has that as well. It goes from
+/// there with the unit, though the part stays the region's and its gate would let everybody in.
+#[test]
+fn a_regions_unit_that_goes_leaves_the_tables_of_the_programs() {
+    const OWN: u64 = 3 * PAGE;
+    let back_and_forth = [Run(OWN), Run(PART), Run(OWN), Run(PART)];
+    let history = History {
+        words: tables(&[&[Some(0), Some(1)], &[Some(2), Some(1)]], GLOBAL)
+            .into_iter()
+            .chain([0, 2].map(|part| (last(part) + 3 * 8, page(frame(16 + part), !GLOBAL))))
+            .collect(),
+        cpus: vec![
+            (
+                A,
+                [
+                    &back_and_forth[..],
+                    &[Tell, Await(2), Start],
+                    &back_and_forth,
+                    &back_and_forth,
+                ]
+                .concat(),
+            ),
+            (
+                B,
+                [
+                    &back_and_forth[..],
+                    &[
+                        Tell,
+                        Await(3),
+                        Write(last(1), page(frame(9), GLOBAL)),
+                        Dsb,
+                        all_at(PART, EVERYWHERE),
+                        Dsb,
+                    ],
+                    &back_and_forth,
+                ]
+                .concat(),
+            ),
+        ],
+        room: (32, 4),
+    };
+    hold(&history);
+    hold_stops(&history, &[(0, 1, 120)], &[1, 0]);
 }
 
 #[test]

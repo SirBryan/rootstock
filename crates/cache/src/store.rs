@@ -43,7 +43,7 @@ pub use sums::PageDigest;
 use sums::sum;
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x06";
+pub const MAGIC: [u8; 8] = *b"rootstk\x07";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -606,6 +606,7 @@ fn reloc_code(reloc: Reloc) -> (u8, u32, i64) {
         Reloc::GuestPc { at, add } => (0, at, add),
         Reloc::Known { at, id } => (1, at, id.into()),
         Reloc::Stub { at, id } => (2, at, stub_code(id).into()),
+        Reloc::Region { at, add } => (3, at, add.into()),
     }
 }
 
@@ -620,12 +621,16 @@ fn reloc_of(tag: u8, at: u32, value: i64) -> Option<Reloc> {
             at,
             id: stub_of(value.try_into().ok()?)?,
         },
+        3 => Reloc::Region {
+            at,
+            add: value.try_into().ok()?,
+        },
         _ => return None,
     })
 }
 
 /// The stubs without a number, by their code. A new one goes to the end.
-const STUBS: [Stub; 19] = [
+const STUBS: [Stub; 20] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -645,6 +650,7 @@ const STUBS: [Stub; 19] = [
     Stub::Sev,
     Stub::Yield,
     Stub::FloatTrapped,
+    Stub::Walk,
 ];
 const OP: u32 = 1 << 16;
 const MEM: u32 = 2 << 16;
@@ -670,6 +676,7 @@ fn stub_code(stub: Stub) -> u32 {
         Stub::Sev => 16,
         Stub::Yield => 17,
         Stub::FloatTrapped => 18,
+        Stub::Walk => 19,
         Stub::Op(number) => OP | u32::from(number),
         Stub::Mem(number) => MEM | u32::from(number),
     }

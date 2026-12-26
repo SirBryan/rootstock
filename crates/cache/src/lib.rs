@@ -65,7 +65,7 @@ use queue::Queue;
 use side::{Side, block};
 use source::Source;
 use store::PageDigest;
-use x86::{EXIT_STUB_LEN, displacement, relocate, write_exit};
+use x86::{EXIT_STUB_LEN, GATE_LEN, behind_gate, displacement, gate_to, relocate, write_exit};
 
 /// The largest ARM page.
 pub const PAGE: u64 = 16384;
@@ -83,6 +83,12 @@ pub struct Key {
 }
 
 impl Key {
+    /// Whether its units are a region's, whose code a vCPU of another program may not run: from elsewhere they are entered
+    /// by a gate, which asks.
+    const fn is_gated(&self) -> bool {
+        self.space.as_region().is_some() && !self.ctx.has(Ctx::EL1)
+    }
+
     /// The ARM address of a word of the page.
     fn pc(&self, word: u32) -> u64 {
         self.va_page.wrapping_add(u64::from(word) * 4)
@@ -102,7 +108,8 @@ pub struct Found {
     pub unit: UnitId,
     /// The ARM address.
     pub pc: u64,
-    /// Its code.
+    /// Its code, for a vCPU whose way there has just been looked at. [`Cache::enter`] and [`Cache::link`] send others by a
+    /// gate if it is a region's.
     pub host: u64,
 }
 
@@ -169,6 +176,22 @@ pub enum PlaceError {
 pub trait Addresses {
     fn stub(&self, stub: Stub, ctx: Ctx) -> Option<u64>;
     fn known(&self, id: u32, ctx: Ctx) -> Option<u64>;
+    /// For the units of regions. None: there are no regions.
+    fn gates(&self) -> Option<Gates> {
+        None
+    }
+}
+
+/// What the units of regions need.
+#[derive(Clone, Copy, Debug)]
+pub struct Gates {
+    /// How far from the state register the bytes are that say whether a vCPU may enter the region's code in a
+    /// [part](SpaceId::part): the first of them.
+    pub flags: u32,
+    /// [`Stub::Walk`].
+    pub walk: u64,
+    /// [`Stub::Lookup`] for them, which looks into the tables of others than theirs.
+    pub lookup: u64,
 }
 
 /// The memory for one exception level.
@@ -211,11 +234,13 @@ struct Inner {
     /// EL0's, EL1's.
     code: [Pool; 2],
     tables: [Pool; 2],
-    /// Bytes of each lookup table: a power of two.
-    table_len: u32,
+    /// Bytes of a lookup table, a power of two: of a space's own, and of one that many spaces share.
+    table_len: [u32; 2],
     /// The units, and what changes about them, at the same places.
     placed: Units,
     slots: Chunks<Slot>,
+    /// Known once a region has had a unit.
+    gates: Option<Gates>,
     /// The first of the slots that are free, or [`NONE`].
     free_slots: u32,
     exits: Chunks<ExitRecord>,
@@ -415,9 +440,19 @@ struct Page {
 #[derive(Clone, Copy)]
 struct Start {
     word: u32,
-    /// Offset of its code in the area.
+    /// Offset of its code in the area, or with [`Start::GATE`] that of the gate in front of it.
     host: u32,
     slot: u32,
+}
+
+impl Start {
+    /// No area is so long.
+    const GATE: u32 = 1 << 31;
+
+    /// Where the gate is, if anybody has come from elsewhere yet.
+    fn gate(&self) -> Option<u32> {
+        (self.host & Start::GATE != 0).then_some(self.host & !Start::GATE)
+    }
 }
 
 /// What changes about a unit, and what is asked for when it does. Without a unit only `next` counts.
@@ -434,7 +469,36 @@ struct Slot {
     next: u32,
     /// The bytes of its own allocations.
     notes: u32,
+    /// Its last block of gates, or [`NONE`].
+    gates: u32,
 }
+
+/// A place for two gates of a unit. In front of them is how many it has, and the unit's block before it.
+struct Block;
+
+impl Block {
+    const LEN: u32 = GRAIN;
+    const GATES: u32 = 2;
+
+    /// Offsets are multiples of the length, and so is what stands for [`NONE`].
+    const fn head(before: u32, gates: u32) -> u32 {
+        before & !(Block::LEN - 1) | gates
+    }
+
+    /// The block before this one, and how many gates it has.
+    fn read(area: &Area, block: u32) -> (u32, u32) {
+        let head = area.load(block);
+        let before = head & !(Block::LEN - 1);
+        let none = before == Block::head(NONE, 0);
+        (if none { NONE } else { before }, head & (Block::LEN - 1))
+    }
+
+    const fn gate(block: u32, n: u32) -> u32 {
+        block + 4 + n * GATE_LEN
+    }
+}
+
+const _: () = assert!(Block::gate(0, Block::GATES) <= Block::LEN);
 
 /// Dropped, with memory that a vCPU may still be using.
 enum Retired {
@@ -443,6 +507,7 @@ enum Retired {
     Table {
         level: usize,
         at: u32,
+        len: u32,
     },
 }
 
@@ -493,12 +558,19 @@ fn level(ctx: Ctx) -> usize {
     usize::from(ctx.has(Ctx::EL1))
 }
 
+/// Whether many programs share the units of a space, or many parts of one kernel.
+fn is_of_many(space: SpaceId) -> bool {
+    space == SpaceId::GLOBAL || space.as_region().is_some()
+}
+
 impl Cache {
     /// A cache for vCPUs 0 to `cpus` less one, each of them away, with lookup tables of
-    /// `table_entries`, rounded up to a power of two.
+    /// `entries`, rounded up to a power of two: so many for a space's own units, and for those that many spaces share.
     #[must_use]
-    pub fn new(user: Level, kernel: Level, cpus: usize, table_entries: u32) -> Cache {
-        let entries = table_entries.clamp(4, 1 << 24).next_power_of_two();
+    pub fn new(user: Level, kernel: Level, cpus: usize, entries: [u32; 2]) -> Cache {
+        let table_len = |entries: u32| {
+            entries.clamp(4, 1 << 24).next_power_of_two() * size_of::<Entry>() as u32
+        };
         let placed = Units::new([&user.code, &kernel.code]);
         Cache {
             moments: Moments::new(cpus),
@@ -508,9 +580,10 @@ impl Cache {
             inner: Lock::new(Inner {
                 code: [Pool::new(user.code), Pool::new(kernel.code)],
                 tables: [Pool::new(user.tables), Pool::new(kernel.tables)],
-                table_len: entries * size_of::<Entry>() as u32,
+                table_len: entries.map(table_len),
                 placed,
                 slots: Chunks::new(),
+                gates: None,
                 free_slots: NONE,
                 exits: Chunks::new(),
                 free_exits: NONE,
@@ -749,7 +822,8 @@ impl Cache {
     /// [`SpaceId::GLOBAL`] is good in every space, as only units of GLOBAL are in it. `None` if there is
     /// no room: [`Cache::drop_tables`] makes some.
     ///
-    /// From then on vCPU `cpu` uses no other table of this exception level: drops leave in it what they drop.
+    /// From then on vCPU `cpu` uses no other table of this exception level, but for those that many spaces share: drops leave
+    /// in it what they drop.
     #[must_use]
     pub fn table(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<Table> {
         let mut inner = self.inner.lock();
@@ -769,6 +843,31 @@ impl Cache {
     #[must_use]
     pub fn tables_dropped(&self) -> u64 {
         self.tables_dropped.0.load(Ordering::SeqCst)
+    }
+
+    /// The tables for units of a space's own and for those it [shares](SpaceId::shared). The first may have the shared ones
+    /// as well. `None` as for [`Cache::table`], and the vCPU uses these two from then on.
+    #[must_use]
+    pub fn tables(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<[Table; 2]> {
+        let mut inner = self.inner.lock();
+        loop {
+            let own = inner.table(space, ctx, &self.moments);
+            let shared = inner.table(space.shared(), ctx, &self.moments);
+            if let (Some(own), Some(shared)) = (own, shared) {
+                inner.go_to(cpu, &own);
+                return Some([own, shared]);
+            }
+            if !self.reclaim(&mut inner) {
+                return None;
+            }
+        }
+    }
+
+    /// A moment behind all that was written before. A vCPU that has been quiet since then has seen it.
+    #[must_use]
+    pub fn moment(&self) -> Moment {
+        let _inner = self.inner.lock();
+        self.moments.next()
     }
 
     /// The host address that translated code would find for `pc` in a lookup table, if there is one. It is
@@ -791,6 +890,12 @@ impl Cache {
     /// or the unit is of another space or context.
     pub fn enter(&self, table: Table, to: Found) -> bool {
         self.inner.lock().enter(table, to)
+    }
+
+    /// Writes what the second of a space's [`Cache::tables`] has for an address into the first as well. False, and nothing
+    /// changes, if it has nothing, or a table is gone.
+    pub fn enter_shared(&self, [own, shared]: [Table; 2], pc: u64) -> bool {
+        self.inner.lock().enter_shared(own, shared, pc)
     }
 
     /// The bytes of a frame may have changed (`ic ivau`): what was made from it is not found any more
@@ -1210,13 +1315,17 @@ impl Inner {
     fn start(&self, key: &Key, word: u32) -> Option<Found> {
         let starts = &self.pages.get(key)?.starts;
         let start = starts.get(starts.partition_point(|start| start.word < word))?;
+        let area = &self.code[level(key.ctx)].area;
         (start.word == word).then(|| Found {
             unit: UnitId {
                 slot: start.slot,
                 generation: self.placed.generation(start.slot),
             },
             pc: key.pc(word),
-            host: self.code[level(key.ctx)].area.run(start.host),
+            host: area.run(match start.gate() {
+                Some(gate) => behind_gate(area, gate),
+                None => start.host,
+            }),
         })
     }
 
@@ -1241,7 +1350,15 @@ impl Inner {
         let code_len = code.len() as u32;
         let level = level(key.ctx);
         let base = self.code[level].area.run(at);
-        relocate(&mut code, &unit.relocs, &key, base, addresses)?;
+        let gates = if key.is_gated() {
+            let gates = addresses.gates()?;
+            displacement(base, gates.walk)?;
+            self.gates = Some(gates);
+            self.gates
+        } else {
+            None
+        };
+        relocate(&mut code, &unit.relocs, &key, base, addresses, gates)?;
         let link = addresses.stub(Stub::Link, key.ctx)?;
         // Every displacement in the unit lies between these two.
         displacement(base, link)?;
@@ -1285,6 +1402,7 @@ impl Inner {
             linked_here: NONE,
             next: NONE,
             notes: notes as u32,
+            gates: NONE,
         };
         if slot as usize == self.slots.len() {
             self.slots.push(state);
@@ -1355,19 +1473,28 @@ impl Inner {
             return false;
         };
         let reachable = from.key.space.leads_to(target.key.space);
+        // Whoever is in a unit of a region may enter its others in that part, and nobody else may.
+        let part = |key: &Key| (key.space, key.va_page >> SpaceId::PART_BITS);
+        let straight = part(&from.key) == part(&target.key);
+        let (from, target) = (from.key, target.key);
         // One context is one level, so both are in one area.
         if !self.slots[record.slot].live
             || self.target(exit.0) != Some(to.pc)
-            || from.key.ctx != target.key.ctx
+            || from.ctx != target.ctx
             || !reachable
         {
             return false;
         }
-        let area = &self.code[level(from.key.ctx)].area;
-        let Some(distance) = displacement(area.run(record.displacement), to.host) else {
+        let (level, at) = (level(from.ctx), record.displacement);
+        let to_host = if straight {
+            Some(to.host)
+        } else {
+            self.way_to(&target, to)
+        };
+        let run = self.code[level].area.run(at);
+        let Some(distance) = to_host.and_then(|to| displacement(run, to)) else {
             return false;
         };
-        let (level, at) = (level(from.key.ctx), record.displacement);
         self.unlink(exit.0);
         let after = core::mem::replace(&mut self.slots[to.unit.slot].linked_here, exit.0);
         if after != NONE {
@@ -1398,13 +1525,15 @@ impl Inner {
     }
 
     fn table(&mut self, space: SpaceId, ctx: Ctx, moments: &Moments) -> Option<Table> {
-        let len = self.table_len;
+        let len = self.len_of(space);
         self.asked += 1;
         let number = if let Some(number) = self.lookup.number((space, ctx)) {
             number
         } else {
             let level = level(ctx);
-            let (at, empty) = match self.take_idle(level, moments) {
+            // Those are spaces' own.
+            let idle = (!is_of_many(space)).then(|| self.take_idle(level, moments));
+            let (at, empty) = match idle.flatten() {
                 Some(Lookup { at, shared, .. }) => (at, !shared),
                 None => (self.tables[level].extents.take(len)?, false),
             };
@@ -1435,8 +1564,12 @@ impl Inner {
         })
     }
 
-    /// A vCPU begins to use a table: clears it of the units that went while none did.
+    /// A vCPU begins to use a table: clears it of the units that went while none did. In one of many spaces are only units
+    /// of its own, which every drop clears it of.
     fn go_to(&mut self, cpu: usize, table: &Table) {
+        if is_of_many(table.space) {
+            return;
+        }
         let level = level(table.ctx);
         let Some(from) = self.lookup.go(cpu, level, table.number) else {
             return;
@@ -1446,7 +1579,7 @@ impl Inner {
         };
         let (code, area) = (&self.code[level].area, &mut self.tables[level].area);
         let Some(gone) = self.lookup.gone[level].since(from) else {
-            return area.empty_entries(at, self.table_len);
+            return area.empty_entries(at, self.table_len[0]);
         };
         for (offset, host) in gone {
             let offset = offset & table.mask as u32;
@@ -1460,12 +1593,19 @@ impl Inner {
     fn rest_tables(&mut self, spaces: &RangeInclusive<SpaceId>, since: Moment) {
         let idle = &mut self.idle;
         self.lookup.for_each_of(spaces, |lookup| {
-            if lookup.unused_since == Some(since) && lookup.idle.is_none() {
+            let (space, ctx) = lookup.whose;
+            // The others have another size, and are needed again.
+            let own = !is_of_many(space);
+            if own && lookup.unused_since == Some(since) && lookup.idle.is_none() {
                 lookup.idle = Some(since);
-                let (space, ctx) = lookup.whose;
                 idle[level(ctx)].insert((since, space, ctx));
             }
         });
+    }
+
+    /// The bytes of a space's table.
+    fn len_of(&self, space: SpaceId) -> u32 {
+        self.table_len[usize::from(is_of_many(space))]
     }
 
     /// Someone uses a table, if there is one.
@@ -1506,7 +1646,8 @@ impl Inner {
                     if let Some(since) = idle {
                         self.idle[level].remove(&(since, space, ctx));
                     }
-                    taken.push(Retired::Table { level, at });
+                    let len = self.len_of(space);
+                    taken.push(Retired::Table { level, at, len });
                 }
             }
         }
@@ -1588,13 +1729,67 @@ impl Inner {
         }
     }
 
+    /// Where the code is for who comes from elsewhere: that itself, or the gate in front of a region's, which the first to
+    /// come has made. `None`: there is no room.
+    fn way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
+        if !key.is_gated() {
+            return Some(to.host);
+        }
+        let word = (to.pc.wrapping_sub(key.va_page) / 4) as u32;
+        let starts = &mut self.pages.get_mut(key)?.starts;
+        let first = starts.partition_point(|start| start.word < word);
+        let start = starts[first..]
+            .iter_mut()
+            .find(|start| start.slot == to.unit.slot)
+            .filter(|start| start.word == word)?;
+        let level = level(key.ctx);
+        let Pool { area, extents } = &mut self.code[level];
+        if let Some(gate) = start.gate() {
+            return Some(area.run(gate));
+        }
+        let gates = self.gates?;
+        let last = &mut self.slots[start.slot].gates;
+        let (before, n) = match *last {
+            NONE => (NONE, Block::GATES),
+            block => Block::read(area, block),
+        };
+        let (block, before, n) = if n == Block::GATES {
+            let block = extents.take(Block::LEN)?;
+            self.placed.lend(level, block, start.slot);
+            (block, *last, 0)
+        } else {
+            (*last, before, n)
+        };
+        let at = Block::gate(block, n);
+        let flag = gates.flags + u32::from(SpaceId::part(key.va_page));
+        let code = gate_to(area.run(at), to.host, flag, to.pc, gates.walk);
+        // Nothing leads there yet.
+        area.copy(at, &code);
+        area.store(block, Block::head(before, n + 1));
+        *last = block;
+        start.host = at | Start::GATE;
+        Some(area.run(at))
+    }
+
+    /// The blocks of a unit's gates.
+    fn blocks(&self, level: usize, slot: u32) -> impl Iterator<Item = u32> {
+        let area = &self.code[level].area;
+        let some = |block: u32| (block != NONE).then_some(block);
+        let last = some(self.slots[slot].gates);
+        core::iter::successors(last, move |&block| some(Block::read(area, block).0))
+    }
+
     fn enter(&mut self, table: Table, to: Found) -> bool {
         let Some(key) = self.live(to.unit).map(|unit| unit.key) else {
             return false;
         };
         let whose = (table.space, table.ctx);
         let level = level(table.ctx);
-        if key.ctx != table.ctx || !table.space.leads_to(key.space) {
+        let is_own = key.space == table.space;
+        if key.ctx != table.ctx
+            || !table.space.leads_to(key.space)
+            || is_of_many(table.space) && !is_own
+        {
             return false;
         }
         // One that went is another's by now, or its space has got another.
@@ -1605,13 +1800,42 @@ impl Inner {
         if area.run(at) != table.at {
             return false;
         }
-        lookup.shared |= key.space != table.space;
-        let entry = Entry {
-            pc: to.pc,
-            host: to.host,
+        lookup.shared |= !is_own;
+        let Some(host) = self.way_to(&key, to) else {
+            return false;
         };
+        let area = &mut self.tables[level].area;
+        let entry = Entry { pc: to.pc, host };
         area.store_entry(at + entry_offset(to.pc, table.mask), entry);
         self.use_table(table.number, whose);
+        true
+    }
+
+    fn enter_shared(&mut self, own: Table, shared: Table, pc: u64) -> bool {
+        let level = level(own.ctx);
+        let tables = [own, shared].map(|table| {
+            let lookup = self.lookup.get(table.number, (table.space, table.ctx))?;
+            let is_there = self.tables[level].area.run(lookup.at) == table.at;
+            is_there.then_some(lookup.at + entry_offset(pc, table.mask))
+        });
+        let ([Some(to), Some(from)], true) = (
+            tables,
+            own.ctx == shared.ctx && own.space.leads_to(shared.space),
+        ) else {
+            return false;
+        };
+        let area = &mut self.tables[level].area;
+        // What is dropped is taken out of the first after this as well, under the same lock.
+        let entry = area.entry(from);
+        if entry.pc != pc {
+            return false;
+        }
+        area.store_entry(to, entry);
+        let whose = (own.space, own.ctx);
+        if let Some(lookup) = self.lookup.get(own.number, whose) {
+            lookup.shared = true;
+        }
+        self.use_table(own.number, whose);
         true
     }
 
@@ -1656,7 +1880,8 @@ impl Inner {
             unit.live = false;
             unit.next = core::mem::replace(&mut first, slot);
             let (len, notes, mut own) = (unit.len, unit.notes, unit.exits);
-            self.unfreed[level] += len.next_multiple_of(GRAIN);
+            let gates = self.blocks(level, slot).count() as u32 * Block::LEN;
+            self.unfreed[level] += len.next_multiple_of(GRAIN) + gates;
             self.unfreed_notes += notes as usize;
             while own != NONE {
                 self.unlink(own);
@@ -1723,29 +1948,30 @@ impl Inner {
     /// vCPUs use. The rest are cleared when a vCPU comes to them.
     fn clear_entries(&mut self, key: &Key, starts: &[Start]) {
         let level = level(key.ctx);
-        let mask = u64::from(self.table_len - size_of::<Entry>() as u32);
-        let is_shared = key.space == SpaceId::GLOBAL || key.space.as_region().is_some();
+        let is_shared = is_of_many(key.space);
+        // No table has a region's unit but by its gate.
+        let ways = starts
+            .iter()
+            .filter(|start| !key.is_gated() || start.gate().is_some());
+        let host = |start: &Start| start.host & !Start::GATE;
         let others = self.lookup.used(level).filter(|lookup| {
             let (space, ctx) = lookup.whose;
             is_shared && ctx == key.ctx && space != key.space && space.leads_to(key.space)
         });
-        let area = &mut self.tables[level].area;
-        for lookup in self
-            .lookup
-            .of((key.space, key.ctx))
-            .into_iter()
-            .chain(others)
-        {
-            for start in starts {
+        let own = self.lookup.of((key.space, key.ctx));
+        for lookup in own.into_iter().chain(others) {
+            let mask = u64::from(self.len_of(lookup.whose.0) - size_of::<Entry>() as u32);
+            let area = &mut self.tables[level].area;
+            for start in ways.clone() {
                 let offset = entry_offset(key.pc(start.word), mask);
-                let host = self.code[level].area.run(start.host);
+                let host = self.code[level].area.run(host(start));
                 area.clear_entry(lookup.at + offset, host, Entry::empty(offset));
             }
         }
         if is_shared {
-            for start in starts {
+            for start in ways {
                 let offset = entry_offset(key.pc(start.word), u64::MAX);
-                self.lookup.gone[level].note((offset, start.host));
+                self.lookup.gone[level].note((offset, host(start)));
             }
         }
     }
@@ -1765,8 +1991,8 @@ impl Inner {
     fn reclaim_first(&mut self) {
         let mut dropped = match self.retired.pop_front() {
             None => return,
-            Some((_, Retired::Table { level, at })) => {
-                return self.tables[level].extents.give(at, self.table_len);
+            Some((_, Retired::Table { level, at, len })) => {
+                return self.tables[level].extents.give(at, len);
             }
             Some((_, Retired::Units(_, first))) => first,
         };
@@ -1784,6 +2010,11 @@ impl Inner {
                 continue;
             };
             let level = level(unit.key.ctx);
+            let gates: Vec<u32> = self.blocks(level, slot).collect();
+            for block in gates {
+                self.code[level].extents.give(block, Block::LEN);
+                self.unfreed[level] -= Block::LEN;
+            }
             self.code[level].extents.give(unit.at, len);
             self.unfreed[level] -= len.next_multiple_of(GRAIN);
             self.units -= 1;
@@ -1820,8 +2051,7 @@ impl Ready {
     /// `None` if it is too long.
     fn new(unit: &Unit, words: &[u32]) -> Option<Ready> {
         let stubs = u32::try_from(unit.exits.len()).ok()?;
-        let stubs = stubs.checked_mul(EXIT_STUB_LEN)?;
-        let len = (unit.code.len() as u32).checked_add(stubs)?;
+        let len = (unit.code.len() as u32).checked_add(stubs.checked_mul(EXIT_STUB_LEN)?)?;
         let mut code = Vec::with_capacity(len as usize);
         code.extend(&unit.code);
         let side = Side::new(&unit.side);

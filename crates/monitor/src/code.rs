@@ -7,7 +7,7 @@
 use core::ops::Range;
 use core::ptr::NonNull;
 
-use cache::{Addresses, Area, Level};
+use cache::{Addresses, Area, Gates, Level};
 use unit::{Ctx, Stub};
 
 use crate::heap::reach;
@@ -18,7 +18,7 @@ use crate::vcpus::El;
 use crate::way;
 
 /// The stubs with a name, by their number.
-const NAMED: [Stub; 19] = [
+const NAMED: [Stub; 20] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -38,6 +38,7 @@ const NAMED: [Stub; 19] = [
     Stub::Sev,
     Stub::Yield,
     Stub::FloatTrapped,
+    Stub::Walk,
 ];
 /// How many `Op`s and how many `Mem`s there can be. The translator has a few hundred at most.
 const RARE: u32 = 1024;
@@ -46,7 +47,9 @@ const OP: u32 = 32;
 const MEM: u32 = OP + RARE;
 /// In EL0's range, what [`way::land`] says has the place of this stub, which nothing else has.
 const LAND: u32 = OP - 1;
-const _: () = assert!(NAMED.len() <= LAND as usize);
+/// In both ranges, [`way::second`] has the place of these.
+const SECOND: u32 = LAND - (way::SECOND_LEN / STUB) as u32;
+const _: () = assert!(NAMED.len() <= SECOND as usize);
 
 /// Bytes of one stub, and of all.
 const STUB: usize = 32;
@@ -124,7 +127,11 @@ pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error
         // SAFETY: as above.
         unsafe { map(root, va, pa, part.tables, constants)? };
     }
-    for (part, bytes) in code.0.iter().zip([way::stub_el0, way::stub_el1]) {
+    let levels = [
+        (El::El0, way::stub_el0 as fn(u32, bool) -> [u8; STUB]),
+        (El::El1, way::stub_el1),
+    ];
+    for (part, (el, bytes)) in code.0.iter().zip(levels) {
         // `int3` between the stubs.
         // SAFETY: the memory is ours, and nobody runs it yet.
         unsafe { reach(part.at).write_bytes(0xcc, STUBS as usize) };
@@ -134,6 +141,13 @@ pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error
             // SAFETY: as above, and inside the stubs' part.
             unsafe { to.cast::<[u8; STUB]>().write(bytes(number, called(stub))) };
         }
+        let to = reach(part.at + u64::from(SECOND) * STUB as u64);
+        let first = -((SECOND as usize * STUB) as i32);
+        // SAFETY: as above.
+        unsafe {
+            to.cast::<[u8; way::SECOND_LEN]>()
+                .write(way::second(el, first))
+        };
     }
     let land = reach(code.0[El::El0 as usize].at + u64::from(LAND) * STUB as u64);
     // SAFETY: as above.
@@ -147,9 +161,14 @@ pub(crate) fn land() -> u64 {
     range(El::El0).start + u64::from(LAND) * STUB as u64
 }
 
+/// A stub that looks into the lookup tables for the ARM address in `rax` before it asks.
+pub(crate) fn second(el: El) -> u64 {
+    range(el).start + u64::from(SECOND) * STUB as u64
+}
+
 /// Whether the stub is called, and not jumped to.
 fn called(stub: Stub) -> bool {
-    !matches!(stub, Stub::Lookup | Stub::Link)
+    !matches!(stub, Stub::Lookup | Stub::Walk | Stub::Link)
 }
 
 /// Where code of `el` runs, its stubs included.
@@ -188,7 +207,19 @@ pub(crate) unsafe fn levels() -> Option<[Level; 2]> {
 impl Addresses for Code {
     fn stub(&self, stub: Stub, ctx: Ctx) -> Option<u64> {
         let part = self.0[El::of(ctx) as usize];
+        if stub == Stub::Lookup && ctx.has(Ctx::EL1) {
+            return Some(second(El::El1));
+        }
+        // A program's own unit has looked into the table that it fills by asking.
         Some(part.run + u64::from(number(stub)?) * STUB as u64)
+    }
+
+    fn gates(&self) -> Option<Gates> {
+        Some(Gates {
+            flags: (way::parts() - state::BIAS) as u32,
+            walk: self.stub(Stub::Walk, Ctx(0))?,
+            lookup: second(El::El0),
+        })
     }
 
     fn known(&self, _: u32, _: Ctx) -> Option<u64> {

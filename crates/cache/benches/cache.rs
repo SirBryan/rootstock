@@ -366,7 +366,7 @@ fn main() {
     COUNT.store(true, Ordering::Relaxed);
     let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
     let b = Bench {
-        cache: Cache::new(user, kernel, VCPUS, TABLE_ENTRIES),
+        cache: Cache::new(user, kernel, VCPUS, [TABLE_ENTRIES; 2]),
         at: At(link),
     };
     b.quiet();
@@ -712,7 +712,7 @@ fn flush_and_return(spaces: usize) {
     let level = |code, tables| Level { code, tables };
     let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
     let b = Bench {
-        cache: Cache::new(user, kernel, 1, TABLE_ENTRIES),
+        cache: Cache::new(user, kernel, 1, [TABLE_ENTRIES; 2]),
         at: At(at),
     };
     let first = KERNEL_PAGES * UNITS_IN_PAGE;

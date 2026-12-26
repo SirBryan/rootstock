@@ -113,7 +113,7 @@ mod tests {
             code: memory.area(first),
             tables: memory.area(first + 1),
         };
-        let cache = Cache::new(level(0), level(2), 1, 16);
+        let cache = Cache::new(level(0), level(2), 1, [16; 2]);
         let identity = Identity {
             translator: 0,
             plan: 0,

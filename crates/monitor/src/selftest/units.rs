@@ -55,32 +55,35 @@ pub(super) fn make_cache() {
         log::crash(format_args!("no memory for the cache"))
     };
     let cpus = start::boot().cpus as usize;
-    CACHE.set(Cache::new(user, kernel, cpus, 4096));
+    CACHE.set(Cache::new(user, kernel, cpus, [4096; 2]));
 }
 
 pub(super) fn cache() -> &'static Cache {
     CACHE.get()
 }
 
-/// Places `bytes` as the unit of the first word of `frame`, mapped at its own address.
-pub(super) fn place(el: El, frame: u64, bytes: Bytes) -> Found {
+/// Places `bytes` as the unit of the first word of `frame`, mapped at its own address in a space.
+pub(super) fn place(space: SpaceId, el: El, frame: u64, bytes: Bytes) -> Found {
     let mut unit = Box::new(bytes.0);
-    unit.entries.push(EntryPoint { word: 0, host: 0 });
-    unit.used.push(0..1);
-    unit.side.push(Row {
-        host: 0,
-        word: 0,
-        len: 1,
-        flags: FlagsAt::Saved,
-        map: MapId::PLAN,
-        commit: 0,
-    });
+    // The translator says it itself.
+    if unit.entries.is_empty() {
+        unit.entries.push(EntryPoint { word: 0, host: 0 });
+        unit.used.push(0..1);
+        unit.side.push(Row {
+            host: 0,
+            word: 0,
+            len: 1,
+            flags: FlagsAt::Saved,
+            map: MapId::PLAN,
+            commit: 0,
+        });
+    }
     let ctx = if el == El::El1 { Ctx::EL1 } else { Ctx(0) };
     let key = Key {
         frame,
         va_page: frame,
         ctx,
-        space: SpaceId(0),
+        space,
     };
     let since = cache().now();
     let placed = cache().place(key, since, &[0], None, &unit, code::get());

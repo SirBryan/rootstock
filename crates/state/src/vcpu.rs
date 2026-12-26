@@ -1,6 +1,9 @@
 //! One virtual CPU in memory.
 
-use unit::Ctx;
+use core::array::from_fn;
+use core::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+use unit::{Ctx, SpaceId};
 
 use crate::Flags;
 
@@ -54,13 +57,51 @@ pub struct Cpu {
 #[derive(Clone, Debug, Default)]
 #[repr(C, align(4096))]
 pub struct Shown {
-    /// The address of ring 3's current lookup table; ring 0's is in [`Private`].
+    /// The address of the program's own lookup table, for ring 3; those for ring 0 are in [`Private`].
     pub lookup: u64,
     pub lookup_mask: u64,
+    /// That of its region, which the region's units look into.
+    pub second: u64,
+    pub second_mask: u64,
+    pub parts: Parts,
     pub tpidrro_el0: u64,
     /// The virtual counter is the time stamp counter times `cntvct_mul`, shifted down by 32, plus this.
     pub cntvct_offset: u64,
     pub cntvct_mul: u64,
+}
+
+/// For each [part](unit::SpaceId::part) of the low half, whether the tables of the program that the vCPU runs lead to
+/// that of its region there. Only then may code of the region there be entered, and each way to it from elsewhere looks
+/// here first. Another vCPU may take one back.
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct Parts(pub [AtomicU8; Parts::COUNT]);
+
+impl Parts {
+    pub const COUNT: usize = 1 << u8::BITS;
+    #[must_use]
+    pub const fn none() -> Parts {
+        Parts([const { AtomicU8::new(0) }; Parts::COUNT])
+    }
+
+    /// Whether this vCPU may enter the region's code at an address now, once it has asked its host for the space. Whoever
+    /// looks for such code without a walk of the ARM tables asks here (docs/interfaces.md, section 9, rule 10).
+    #[must_use]
+    pub fn has(&self, va: u64) -> bool {
+        self.0[usize::from(SpaceId::part(va))].load(SeqCst) != 0
+    }
+}
+
+impl Default for Parts {
+    fn default() -> Parts {
+        Parts::none()
+    }
+}
+
+impl Clone for Parts {
+    fn clone(&self) -> Parts {
+        Parts(from_fn(|n| AtomicU8::new(self.0[n].load(SeqCst))))
+    }
 }
 
 /// Ring 3 has no address for it.
@@ -72,9 +113,11 @@ pub struct Private {
     pub pending: u32,
     /// PSTATE.PAN, 0 or 1. EFLAGS.AC follows it.
     pub pan: u64,
-    /// The address of ring 0's current lookup table.
+    /// The address of ring 0's current lookup table, and the second.
     pub lookup: u64,
     pub lookup_mask: u64,
+    pub second: u64,
+    pub second_mask: u64,
     pub tpidr_el1: u64,
     /// Units do LDTR and STTR of addresses below it: 0, or the end of the low half. The others go by hand.
     pub low_end: u64,
@@ -123,11 +166,18 @@ impl Ready {
 
 impl Vcpu {
     /// All registers zero, no lookup table, and nothing reserved for an exclusive store.
+    #[expect(
+        clippy::declare_interior_mutable_const,
+        reason = "each use is a vCPU of its own"
+    )]
     pub const RESET: Vcpu = Vcpu {
         cpu: Cpu::RESET,
         shown: Shown {
             lookup: 0,
             lookup_mask: 0,
+            second: 0,
+            second_mask: 0,
+            parts: Parts::none(),
             tpidrro_el0: 0,
             cntvct_offset: 0,
             cntvct_mul: 0,
@@ -138,6 +188,8 @@ impl Vcpu {
             pan: 0,
             lookup: 0,
             lookup_mask: 0,
+            second: 0,
+            second_mask: 0,
             tpidr_el1: 0,
             low_end: 0,
             unfinished: 0,

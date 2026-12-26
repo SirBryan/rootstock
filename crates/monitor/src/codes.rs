@@ -8,12 +8,12 @@ use core::ops::RangeInclusive;
 use cache::{Cache, Moment};
 use mmu::{Fault, LastTable, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
-use state::Ready;
+use state::{Parts, Ready};
 use unit::SpaceId;
 
 use crate::blocks::Blocks;
 use crate::lock::Lock;
-use crate::regions::{Member, Regions};
+use crate::regions::{Code, Member, REGIONS, Regions};
 use crate::spaces::{Program, Spaces};
 
 /// What all vCPUs share.
@@ -69,25 +69,29 @@ impl Shared {
             cache,
             blocks: Blocks::new(),
             spaces: Lock::new(Spaces::new()),
-            regions: Regions::new(),
-        }
-    }
-
-    /// Drops the code of a region at some addresses.
-    fn drop_shared(&self) -> impl Fn(u8, RangeInclusive<u64>) -> Moment {
-        |region, va| {
-            let region = SpaceId::region(region);
-            self.cache.drop_mapping(Some(region..=region), va)
+            regions: Regions::new(REGIONS),
         }
     }
 }
 
+impl Code for Cache {
+    fn drop(&self, region: u8, va: RangeInclusive<u64>) -> Moment {
+        let region = SpaceId::region(region);
+        self.drop_mapping(Some(region..=region), va)
+    }
+
+    fn moment(&self) -> Moment {
+        Cache::moment(self)
+    }
+}
+
 impl Codes {
-    pub(crate) fn new(number: usize) -> Codes {
+    /// `parts` is what the vCPU's translated code asks.
+    pub(crate) fn new(number: usize, parts: &'static Parts) -> Codes {
         Codes {
             number,
             own: None,
-            member: Member::new(number),
+            member: Member::new(number, parts),
             queued: None,
         }
     }
@@ -116,8 +120,8 @@ impl Codes {
         let own = self.enter_own(shared, regime);
         let member = &mut self.member;
         around.by_hand(|tables| {
-            let drop = &shared.drop_shared();
-            shared.regions.enter(member, own, regime, tables, drop);
+            let code = &shared.cache;
+            shared.regions.enter(member, own, regime, tables, code);
         });
     }
 
@@ -145,8 +149,8 @@ impl Codes {
                 }
             };
             let (leaf, is_shared) = if el0 && regime.on && is_low(at) {
-                let drop = &shared.drop_shared();
-                shared.regions.find(member, at, tables, walk, drop)?
+                let code = &shared.cache;
+                shared.regions.find(member, at, tables, walk, code)?
             } else {
                 (walk()?.0, false)
             };
@@ -199,7 +203,6 @@ impl Codes {
             };
             // No vCPU is in it, so nobody is to let go of anything before the number is given again.
             let _: Moment = shared.cache.drop_spaces(space.in_any());
-            shared.regions.renewed(None);
             spaces.lock().left(None, ticket);
         };
         self.own = Some((to, own));
@@ -227,28 +230,30 @@ impl Codes {
     }
 
     /// Sees to the code that programs share, when mappings of these addresses are dropped, `all` vCPUs' or this
-    /// one's.
+    /// one's: those of an ASID, which has none of a global page, or of every one.
     fn unshare(
         &mut self,
         shared: &Shared,
         around: &mut impl Around,
-        (va, all): (&RangeInclusive<u64>, bool),
+        (va, asid, all): (&RangeInclusive<u64>, Option<u16>, bool),
         ready: &mut Ready,
     ) {
+        let (regions, member) = (&shared.regions, &mut self.member);
         if !all {
-            self.member.dropped(va);
+            if asid.is_some() {
+                member.look_again();
+            } else {
+                regions.dropped(member, va);
+            }
             *ready = Ready::NOT;
             return;
         }
-        let member = &mut self.member;
-        let dropped = around.by_hand(|tables| {
-            let drop = &shared.drop_shared();
-            shared.regions.look(member, va, tables, drop)
-        });
-        if !self.member.is_in() {
+        let (last, own) =
+            around.by_hand(|tables| regions.look(member, va, asid, tables, &shared.cache));
+        if own {
             *ready = Ready::NOT;
         }
-        if let Some(moment) = dropped {
+        if let Some(moment) = last {
             self.queue(moment);
         }
     }
@@ -265,8 +270,6 @@ impl Codes {
         // Of `asid`, or of all.
         let leave = |asid, drop: &dyn Fn() -> Moment| {
             let ticket = shared.spaces.lock().leave(asid);
-            // Before the numbers are given to other tables.
-            shared.regions.renewed(asid);
             let moment = drop();
             shared.spaces.lock().left(asid, ticket);
             moment
@@ -275,15 +278,19 @@ impl Codes {
         // says nothing of tables.
         let dropped = match op {
             Op::All => {
-                self.unshare(shared, around, (&(0..=u64::MAX), all), ready);
+                self.unshare(shared, around, (&(0..=u64::MAX), None, all), ready);
                 leave(None, &|| cache.drop_mapping(None, 0..=u64::MAX))
             }
-            Op::Space(asid) => leave(Some(asid), &|| cache.drop_spaces(SpaceId::all_of(asid))),
+            Op::Space(asid) => {
+                let whose = (&(0..=u64::MAX), Some(asid), all);
+                self.unshare(shared, around, whose, ready);
+                leave(Some(asid), &|| cache.drop_spaces(SpaceId::all_of(asid)))
+            }
             Op::Range { asid, va, len } => {
                 let last = va.saturating_add(len - 1);
                 let (first, last) = shared.blocks.around(va, last);
                 if is_low(first) {
-                    self.unshare(shared, around, (&(first..=last), all), ready);
+                    self.unshare(shared, around, (&(first..=last), None, all), ready);
                 }
                 cache.drop_mapping(asid.map(SpaceId::all_of), first..=last)
             }

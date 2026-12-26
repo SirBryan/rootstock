@@ -120,7 +120,7 @@ pub fn run_then<T>(
     then: impl FnOnce(&Cache) -> T,
 ) -> Result<(End, T), RunError> {
     let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
-    let cache = Cache::new(user, kernel, 1, TABLE_ENTRIES);
+    let cache = Cache::new(user, kernel, 1, [TABLE_ENTRIES; 2]);
     let mut memory = Translated {
         guest: Guest::new(ARENA)?,
         cache: &cache,

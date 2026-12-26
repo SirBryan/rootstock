@@ -25,7 +25,17 @@ pub(crate) fn area(len: usize) -> Area {
 /// Every stub and function at one address in reach of the areas.
 pub(crate) struct At(pub(crate) u64);
 
+/// The flag of part 0.
+pub(crate) const FLAGS: u32 = 0x1000;
+
 impl Addresses for At {
+    fn gates(&self) -> Option<Gates> {
+        Some(Gates {
+            flags: FLAGS,
+            walk: self.0,
+            lookup: self.0 + 0x100,
+        })
+    }
     fn stub(&self, _: Stub, _: Ctx) -> Option<u64> {
         Some(self.0)
     }
@@ -94,7 +104,7 @@ fn bench_of(code: usize) -> Bench {
     let at = At(user.code.run(0));
     Bench {
         // One that runs, and two whose tables stay in use while it does.
-        cache: Cache::new(user, kernel, 3, 16),
+        cache: Cache::new(user, kernel, 3, [16; 2]),
         at,
     }
 }
@@ -429,22 +439,29 @@ fn links_stay_in_a_space_a_context_or_go_to_what_it_shares() {
 
 #[test]
 fn a_table_that_no_vcpu_used_is_cleared_of_what_went_when_one_comes_to_it() {
+    let programs = [5, 6].map(|asid| SpaceId::own(asid, 0));
+    let in_region = programs.map(|space| space.within(1));
+    let whose = [(SpaceId::GLOBAL, programs), (SpaceId::region(1), in_region)];
     // How many others go as well: some, as many as are kept, and more.
-    for (others, forgets) in [(0, false), (4095, false), (4096, true)] {
+    let others = [(0, false), (4095, false), (4096, true)];
+    for ((shared, spaces), (others, forgets)) in whose
+        .into_iter()
+        .flat_map(|whose| others.map(|n| (whose, n)))
+    {
         let b = bench();
-        let [gone, stays] = [1, 2].map(|n| b.place(key(n, A * n, SpaceId::GLOBAL.0), &piece(3, 0)));
+        let [gone, stays] = [1, 2].map(|n| b.place(key(n, A * n, shared.0), &piece(3, 0)));
         let units = [gone.unwrap(), stays.unwrap()];
         let there = |table| units.map(|unit| hits(table, unit.pc));
-        let table = |space| b.cache.table(0, SpaceId(space), EL0).unwrap();
-        let first = table(5);
+        let table = |n: usize| b.cache.tables(0, spaces[n], EL0).unwrap()[0];
+        let first = table(0);
         assert!(units.iter().all(|&unit| b.cache.enter(first, unit)));
-        table(6);
+        table(1);
         b.cache.drop_frame(1);
         for _ in 0..others {
             b.cache.inner.lock().lookup.gone[0].note((0, u32::MAX));
         }
-        assert_eq!(table(5), first);
-        assert_eq!(there(first), [false, !forgets], "{others}");
+        assert_eq!(table(0), first);
+        assert_eq!(there(first), [false, !forgets], "{shared:?} {others}");
         // Now it is in use, so nothing is to be made good.
         assert!(b.cache.enter(first, units[1]));
         b.cache.drop_frame(2);
@@ -519,7 +536,7 @@ fn each_region_has_its_own_code_at_an_address_for_the_programs_in_it() {
             let (b, own, its, others) = region(n);
             act(&b.cache, n);
             let has = |(table, own): (Table, Found), shared: Found| {
-                let has = [own, shared].map(|found| lookup(table, found.pc).host == found.host);
+                let has = [own, shared].map(|found| hits(table, found.pc));
                 // What has gone is not entered again without a walk.
                 assert_eq!([own, shared].map(|found| b.cache.enter(table, found)), has);
                 has
@@ -531,6 +548,129 @@ fn each_region_has_its_own_code_at_an_address_for_the_programs_in_it() {
                 "{name}, beside region {n}"
             );
         }
+    }
+}
+
+/// The unit behind the gate at `gate`, its part, and the address it is for.
+fn behind(b: &Bench, gate: u64) -> (u64, u32, u64) {
+    let bytes = read::<28>(gate);
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let to = |at: usize| {
+        let distance = word(at).cast_signed();
+        (gate + at as u64 + 4).wrapping_add_signed(distance.into())
+    };
+    assert_eq!(bytes[..2], [0x80, 0xbd]);
+    assert_eq!(bytes[6..9], [0, 0x0f, 0x85]);
+    assert_eq!(bytes[13..15], [0x48, 0xb8]);
+    assert_eq!((bytes[23], to(24)), (JMP, b.at.0));
+    let pc = u64::from_le_bytes(bytes[15..23].try_into().unwrap());
+    (to(9), word(2) - FLAGS, pc)
+}
+
+#[test]
+fn a_regions_unit_is_entered_by_its_gate_but_from_its_own_part() {
+    const PART: u64 = 1 << SpaceId::PART_BITS;
+    let own = SpaceId::own(5, 1).within(1);
+    let region = SpaceId::region(1);
+    let b = bench();
+    let whose = key(1, 3 * PART + B, region.0);
+    let to = b.place(whose, &piece(4, 0)).unwrap();
+    let ways = [
+        (own, A, false),
+        (own, 3 * PART + A, false),
+        (region, A, false),
+        (region, 3 * PART + A, true),
+    ];
+    let ways = ways.map(|(space, page, straight)| {
+        let target = to.pc.wrapping_sub(page).cast_signed();
+        let from = b.place(key(2, page, space.0), &piece(0, target)).unwrap();
+        assert!(b.cache.link(b.asked(from), to));
+        let way = jump(from.host + 3);
+        assert_eq!(way == to.host, straight, "{space:?} {page:#x}");
+        way
+    });
+    let gate = ways[0];
+    assert_eq!(ways, [gate, gate, gate, to.host], "one is enough");
+    assert_eq!(behind(&b, gate), (to.host, 3, to.pc));
+    assert_eq!(b.find(&whose, 4), Some(to));
+
+    let [first, shared] = b.cache.tables(0, own, EL0).unwrap();
+    assert!(!b.cache.enter_shared([first, shared], to.pc));
+    assert!(b.cache.enter(shared, to));
+    assert!(!hits(first, to.pc));
+    assert!(b.cache.enter_shared([first, shared], to.pc));
+    let entries = [first, shared].map(|table| lookup(table, to.pc).host);
+    assert_eq!(entries, [gate; 2]);
+    b.cache.drop_frame(1);
+    assert!(![first, shared].iter().any(|&table| hits(table, to.pc)));
+    assert!(!b.cache.enter_shared([first, shared], to.pc));
+}
+
+#[test]
+fn a_unit_has_gates_for_the_entries_that_somebody_came_to_and_they_go_with_it() {
+    let b = bench();
+    let whose = key(1, B, SpaceId::region(1).0);
+    let words = 0..5;
+    let mut unit = piece(0, 0);
+    let row = unit.side[0];
+    unit.code = vec![0x90; 15];
+    unit.used = core::iter::once(words.clone()).collect();
+    unit.exits.clear();
+    let at = |word| (word, word * 3);
+    let entry = |(word, host)| EntryPoint { word, host };
+    unit.entries = words.clone().map(at).map(entry).collect();
+    let side = |(word, host)| Row { word, host, ..row };
+    unit.side = words.clone().map(at).map(side).collect();
+    b.cache.quiet(0);
+    b.place(whose, &unit).unwrap();
+    let without = b.cache.tally().code[0];
+    let [first, _] = b
+        .cache
+        .tables(0, SpaceId::own(5, 1).within(1), EL0)
+        .unwrap();
+    // Two units with the same entries: each is entered by its own gates.
+    let other = b.place(key(2, B, SpaceId::region(2).0), &unit).unwrap();
+    let mut gates = BTreeSet::new();
+    for _ in 0..2 {
+        for word in words.clone().rev() {
+            let found = b.find(&whose, word).unwrap();
+            assert!(b.cache.enter(first, found));
+            let gate = lookup(first, found.pc).host;
+            assert_eq!(behind(&b, gate), (found.host, 0, found.pc));
+            assert_eq!(b.origin(gate), None);
+            gates.insert(gate);
+        }
+    }
+    assert_eq!(gates.len(), 5);
+    // Two to a line, beside the units' own.
+    assert_eq!(b.cache.tally().code[0], 2 * without + 3 * 64);
+    b.change(1);
+    b.cache.quiet(0);
+    b.change(3);
+    assert_eq!(b.cache.tally().code[0], without, "the other's");
+    assert_eq!(other.pc, B);
+}
+
+#[test]
+fn a_regions_unit_looks_into_another_table_and_asks_another_stub() {
+    let b = bench();
+    let mut unit = piece(0, 0);
+    unit.code.extend([1, 1, 0, 0, 0, 0, 0, 0]);
+    unit.relocs = vec![
+        Reloc::Region { at: 8, add: 16 },
+        Reloc::Stub {
+            at: 12,
+            id: Stub::Lookup,
+        },
+    ];
+    for (space, field, stub) in [(5, 0x101, 0), (SpaceId::region(1).0, 0x111, 0x100)] {
+        let host = b.place(key(1, A, space), &unit).unwrap().host;
+        assert_eq!(u32::from_le_bytes(read(host + 8)), field);
+        let distance = i32::from_le_bytes(read(host + 12));
+        assert_eq!(
+            (host + 16).wrapping_add_signed(distance.into()),
+            b.at.0 + stub
+        );
     }
 }
 

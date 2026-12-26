@@ -31,6 +31,15 @@ use crate::vector::Zeros;
 /// [`Row::commit`] of an instruction that may always be started again.
 const NEVER: u16 = u16::MAX;
 
+/// How far the table of a program's region is behind its own in the state.
+const SECOND: u32 = {
+    use state::Shown;
+    let own = [offset_of!(Shown, lookup), offset_of!(Shown, lookup_mask)];
+    let second = [offset_of!(Shown, second), offset_of!(Shown, second_mask)];
+    assert!(second[0] - own[0] == second[1] - own[1]);
+    (second[0] - own[0]) as u32
+};
+
 /// What EFLAGS says about NZCV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
@@ -1413,7 +1422,8 @@ impl<'a> Emitter<'a> {
         self.stub(Stub::Op(0));
     }
 
-    /// Goes to the code of the ARM address in `register`, or to the runtime for it.
+    /// Goes to the code of the ARM address in `register`, or to the runtime for it. In EL0 it looks into the program's own
+    /// lookup table, or where the unit is a region's into that one's.
     pub(crate) fn look_up(&mut self, register: Gpr) {
         let (table, mask) = if self.ctx.has(Ctx::EL1) {
             (
@@ -1429,8 +1439,14 @@ impl<'a> Emitter<'a> {
         let [entry, ..] = self.plan.vector_scratch().map(Xmm);
         self.asm.mov(Width::B64, RAX, register);
         self.asm.lea_scaled(Width::B64, RCX, RAX, 2);
-        self.asm.alu(Width::B64, Alu::And, RCX, Mem::state(mask));
-        self.asm.alu(Width::B64, Alu::Add, RCX, Mem::state(table));
+        for (op, field) in [(Alu::And, mask), (Alu::Add, table)] {
+            self.asm.alu(Width::B64, op, RCX, Mem::state(field));
+            if !self.ctx.has(Ctx::EL1) {
+                // The displacement is what the instruction ends in.
+                let at = self.asm.position() - 4;
+                self.out.relocs.push(Reloc::Region { at, add: SECOND });
+            }
+        }
         // Both halves in one access: another vCPU may be writing the entry.
         self.asm.vector_load(entry, Mem::at(RCX, 0));
         self.asm.low_half(RCX, entry);

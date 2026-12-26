@@ -98,6 +98,13 @@ impl Area {
         unsafe { to.as_ref() }.store(value, Ordering::Release);
     }
 
+    /// Reads 4 bytes that nobody writes any more.
+    pub(crate) fn load(&self, at: u32) -> u32 {
+        let from = self.at(at, 4).cast::<u32>();
+        // SAFETY: `at` checked the range, and no other CPU writes there.
+        unsafe { from.read_unaligned() }
+    }
+
     /// Writes an entry in one 16-byte store, while other CPUs may be reading it.
     pub(crate) fn store_entry(&mut self, at: u32, entry: Entry) {
         assert!(at.is_multiple_of(16), "an entry is not aligned");
@@ -120,13 +127,18 @@ impl Area {
         }
     }
 
-    /// Writes `empty` to `at` if what is there leads to `host`.
-    pub(crate) fn clear_entry(&mut self, at: u32, host: u64, empty: Entry) {
+    /// What is at `at`.
+    pub(crate) fn entry(&self, at: u32) -> Entry {
         assert!(at.is_multiple_of(16), "an entry is not aligned");
         let from = self.at(at, 16).cast::<Entry>();
         // SAFETY: `at` checked the range and it is aligned. Only this area's holder writes it, so the
         // read races with no write.
-        if unsafe { from.read() }.host == host {
+        unsafe { from.read() }
+    }
+
+    /// Writes `empty` to `at` if what is there leads to `host`.
+    pub(crate) fn clear_entry(&mut self, at: u32, host: u64, empty: Entry) {
+        if self.entry(at).host == host {
             self.store_entry(at, empty);
         }
     }

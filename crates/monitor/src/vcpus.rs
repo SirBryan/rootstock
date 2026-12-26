@@ -15,16 +15,15 @@ use core::ops::Range;
 use core::sync::atomic::Ordering::{Relaxed, Release};
 
 use abi::Registers;
-use cache::Addresses;
 use el1::Place;
-use state::{Cpu, Private, Shown, Vcpu};
-use unit::{Ctx, Stub};
+use state::{Cpu, Parts, Private, Shown, Vcpu};
+use unit::Ctx;
 
 use crate::heap::{reach, zeroed};
 use crate::layout::{self, Layout, PAGE};
 use crate::lock::Once;
 use crate::paging::{DATA, Error, USER_CONSTANTS, USER_DATA, map};
-use crate::{code, log};
+use crate::{code, log, way};
 
 /// Between one vCPU's place and the next.
 const STRIDE: u64 = 0x40000;
@@ -98,6 +97,14 @@ pub(crate) fn vcpu(number: u32, el: El) -> *mut Vcpu {
     (place(number, el) + VCPU) as *mut Vcpu
 }
 
+/// Which parts of its region's code it may enter.
+pub(crate) fn parts(number: u32) -> &'static Parts {
+    let parts = vcpu(number, El::El1) as usize + way::parts();
+    // SAFETY: the memory is mapped for good, and all of it are atomics, which any vCPU may write. Whoever has the rest
+    // of the `Vcpu` to itself uses them in no other way.
+    unsafe { &*(parts as *const Parts) }
+}
+
 /// Its return stack for `el`, where that level's code has it.
 pub(crate) fn returns(number: u32, el: El) -> Range<u64> {
     let start = place(number, el) + RETURNS;
@@ -111,13 +118,9 @@ pub(crate) fn last_pair(number: u32, el: El) -> *mut [u64; 2] {
 }
 
 /// `rsp` for an empty return stack: it points at a pair that no ARM address matches and whose code is
-/// `Lookup`. The pair is written here each time, as a program may have written over its own.
+/// [`code::second`]. The pair is written here each time, as a program may have written over its own.
 pub(crate) fn empty(number: u32, el: El) -> u64 {
-    let ctx = match el {
-        El::El0 => Ctx(0),
-        El::El1 => Ctx::EL1,
-    };
-    let lookup = code::get().stub(Stub::Lookup, ctx).unwrap_or_default();
+    let lookup = code::second(el);
     // SAFETY: the vCPU's own return stack, and it is in the monitor now.
     unsafe { last_pair(number, el).write([1, lookup]) };
     returns(number, el).end - 16

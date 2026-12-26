@@ -115,7 +115,7 @@ mod tests {
             let at = At(at);
             let words = vec![7; 4096];
             let before = BYTES.load(Relaxed);
-            let cache = Cache::new(user, kernel, 1, 1024).taking(most);
+            let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(most);
             for n in 0..UNITS {
                 let page = n / u64::from(units_in_page);
                 let word = (n % u64::from(units_in_page)) as u32 * WORDS;
@@ -160,7 +160,7 @@ mod tests {
             let ((user, at), (kernel, _)) = (level(), level());
             let at = At(at);
             let words = vec![7; 4096];
-            let cache = Cache::new(user, kernel, 1, 1024).taking(64 * MIB);
+            let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(64 * MIB);
             LARGEST.store(0, Relaxed);
             for _ in 0..2 {
                 for n in 0..UNITS {

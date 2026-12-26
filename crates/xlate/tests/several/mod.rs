@@ -48,7 +48,7 @@ impl Machine {
         Machine {
             words: words.into(),
             code,
-            cache: Cache::new(user, kernel, VCPUS, 1 << 10),
+            cache: Cache::new(user, kernel, VCPUS, [1 << 10; 2]),
             plan: Plan::new(Features::default()),
         }
     }

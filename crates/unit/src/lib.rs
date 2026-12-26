@@ -55,7 +55,7 @@ impl Ctx {
 ///
 /// The low half, too, has pages that are the same for many ASIDs, such as the libraries that macOS gives all
 /// programs. But not every program has them, and some have others there. So each vCPU is in one region or in
-/// none, and its own code may lead into the region's.
+/// none, and its own code may lead into the region's, where its tables do (`state::Parts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct SpaceId(pub u32);
@@ -69,6 +69,8 @@ impl SpaceId {
     const ASID: u32 = 14;
     const NUMBER: u32 = 6;
     const FIRST_SHARED: u32 = 1 << 31;
+    /// The bits of an address inside of a [part](SpaceId::part).
+    pub const PART_BITS: u32 = 25;
     const LAST_REGION: u32 = (1 << SpaceId::NUMBER) - 1;
 
     /// That of an ASID with one of the tables it is used for, which has this number among them, on a vCPU in no
@@ -99,6 +101,13 @@ impl SpaceId {
         SpaceId(SpaceId::FIRST_SHARED | number as u32)
     }
 
+    /// The number of the piece of the low half with this address, whose tables of the last level are one or another in a
+    /// region: of 32 MiB, as one table has with pages of 16 KiB. Pieces 8 GiB apart have the same number.
+    #[must_use]
+    pub const fn part(va: u64) -> u8 {
+        (va >> SpaceId::PART_BITS) as u8
+    }
+
     /// The ASID of one that is a program's.
     #[must_use]
     pub const fn asid(self) -> u16 {
@@ -116,8 +125,21 @@ impl SpaceId {
         }
     }
 
-    /// Whether code of this space may go straight to code of `to`: wherever a vCPU runs the first, the other is
-    /// its as well.
+    /// What others share with this one: its region's code, or the kernel's if it is in none.
+    #[must_use]
+    pub const fn shared(self) -> SpaceId {
+        let region = self.0 & SpaceId::LAST_REGION;
+        if self.0 == SpaceId::FLAT.0 {
+            self
+        } else if self.0 == SpaceId::GLOBAL.0 || region == 0 {
+            SpaceId::GLOBAL
+        } else {
+            SpaceId::region(region as u8)
+        }
+    }
+
+    /// Whether code of this space may go on to code of `to`: where a vCPU runs the first, the other is its as well, but
+    /// for a region's, which only is where the vCPU's [part](SpaceId::part) of it is the region's: a gate asks.
     #[must_use]
     pub const fn leads_to(self, to: SpaceId) -> bool {
         self.0 == to.0
@@ -251,6 +273,9 @@ pub struct Exit {
 pub enum Stub {
     /// `rax` is an ARM address: find or make its code, and go there.
     Lookup,
+    /// The same where a gate was shut: the vCPU may not run the code that the lookup tables have for the address, which
+    /// is its region's.
+    Walk,
     /// `rax` is the number of an exit that is not linked yet.
     Link,
     Svc,
@@ -288,6 +313,8 @@ pub enum Reloc {
     Stub { at: u32, id: Stub },
     /// The same, to a known function of the runtime.
     Known { at: u32, id: u32 },
+    /// 4 bytes at `at` that are `add` more in a unit of a region: it looks into another lookup table.
+    Region { at: u32, add: u32 },
 }
 
 /// A piece of translated code.
@@ -371,7 +398,9 @@ impl Unit {
 
         let good = |reloc: &Reloc| match *reloc {
             Reloc::GuestPc { at, .. } => inside(at, 8),
-            Reloc::Stub { at, .. } | Reloc::Known { at, .. } => inside(at, 4),
+            Reloc::Stub { at, .. } | Reloc::Known { at, .. } | Reloc::Region { at, .. } => {
+                inside(at, 4)
+            }
         };
         require(self.relocs.iter().all(good), Malformed::Relocs)
     }
@@ -428,6 +457,8 @@ mod tests {
         let none = [own, there, global, SpaceId::FLAT];
         assert_eq!(none.map(SpaceId::as_region), [None; 4]);
         assert_eq!((there.within(0), there.asid()), (own, 5));
+        let shared = [own, there, region, global, SpaceId::FLAT].map(SpaceId::shared);
+        assert_eq!(shared, [global, region, region, global, SpaceId::FLAT]);
     }
 
     fn row(host: u32, word: u32) -> Row {

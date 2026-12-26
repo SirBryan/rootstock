@@ -43,10 +43,11 @@ impl Slots {
         (left.v, left.flags) = (cpu.v, cpu.flags);
     }
 
-    /// The vCPU goes on with `frame`, in `origin`.
-    pub(crate) fn spoil(&self, cpu: &mut Cpu, frame: &Frame, plan: &Plan, origin: &Origin) {
-        let starts = frame.rip == origin.start;
-        let at = origin.row.flags;
+    /// The vCPU goes on with `frame`, in `origin`. `None`: between two units, in a gate or in the stub of an exit.
+    pub(crate) fn spoil(&self, cpu: &mut Cpu, frame: &Frame, plan: &Plan, origin: Option<&Origin>) {
+        let starts = origin.is_none_or(|origin| frame.rip == origin.start);
+        let at = origin.map_or(FlagsAt::Saved, |origin| origin.row.flags);
+        let map = origin.and_then(|origin| origin.map.as_ref());
         if !matches!(at, FlagsAt::Saved | FlagsAt::SavedAnd(_)) {
             if starts {
                 cpu.flags = Flags::from_arm(!to_arm(at, cpu.flags, frame.eflags));
@@ -56,11 +57,11 @@ impl Slots {
         }
         // Every unit starts in the plan, and other units come there with old values in all these places.
         let old = match &self.0 {
-            _ if origin.map.is_none() && starts => None,
+            _ if map.is_none() && starts => None,
             Some(left) => Some(left),
             None => return,
         };
-        let map = origin.map.as_ref().unwrap_or(&plan.map);
+        let map = map.unwrap_or(&plan.map);
         for (at, home) in map.x.iter().enumerate() {
             if *home != Home::Slot {
                 let slot = cpu.x.get_mut(at).unwrap_or(&mut cpu.sp);

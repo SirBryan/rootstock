@@ -31,7 +31,7 @@ unsafe impl Send for Code {}
 unsafe impl Sync for Code {}
 
 /// The stubs with a name, by their number.
-const NAMED: [Stub; 19] = [
+const NAMED: [Stub; 20] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -51,6 +51,7 @@ const NAMED: [Stub; 19] = [
     Stub::Sev,
     Stub::Yield,
     Stub::FloatTrapped,
+    Stub::Walk,
 ];
 /// The numbers of `Op(0)` and `Mem(0)`.
 const OP: u32 = 1 << 16;

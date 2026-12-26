@@ -238,6 +238,16 @@ impl Units {
         }
     }
 
+    /// Notes that a grain outside of a slot's unit goes with it: whoever asks for an address there finds no other's unit,
+    /// which might be written meanwhile.
+    pub(crate) fn lend(&mut self, level: usize, at: u32, slot: u32) {
+        let area = &self.shared.areas[level];
+        self.bytes += area.slots.make(at / GRAIN);
+        if let Some(its) = area.slots.get(at / GRAIN) {
+            its.store(slot, Ordering::Release);
+        }
+    }
+
     /// Takes a unit out, that no vCPU is in any more.
     pub(crate) fn take(&mut self, slot: u32) -> Option<Placed> {
         let unit = self.shared.slot(slot)?.unit.get();
