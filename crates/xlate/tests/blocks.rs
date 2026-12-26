@@ -32,6 +32,12 @@ enum By {
     Hand,
 }
 
+/// Blocks that were wrong once when they were interrupted: they always run.
+const ONCE_WRONG: [(Kind, u32); 1] = [
+    // A CCMP and the branch behind it, which goes to other registers.
+    (Kind::Integer, 3489),
+];
+
 /// Compares one block in `every`, or in as many as the environment's `BLOCKS_EVERY` says. At least one
 /// in `known` must be known; one with an instruction that is not translated is not.
 fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Error>> {
@@ -52,6 +58,8 @@ fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Erro
             Err(_) => (turn * every, turns * every),
         };
         let numbers = (first..kind.blocks()).step_by(step as usize);
+        let known_ones = ONCE_WRONG.iter().filter(|(of, _)| *of == kind);
+        let numbers = numbers.chain(known_ones.map(|(_, number)| *number));
         let score = match by {
             By::Themselves | By::Hand => compare_blocks(&mut tester, &maker, kind, numbers),
             _ => compare_disturbed(&mut tester, &maker, kind, numbers, by == By::Faults),

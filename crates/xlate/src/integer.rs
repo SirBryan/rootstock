@@ -1274,6 +1274,8 @@ impl Emitter<'_> {
         // Jumps to the comparison with this number, or past all of it. The first condition may take two.
         let mut jumps = [const { None::<(usize, Short)> }; 4];
         for (number, step) in chain.iter().enumerate() {
+            // The way here is through all those before it.
+            self.done(number as u8);
             let test = self.test(step.cond);
             // Where the constant leads that it gives if its condition doesn't hold.
             let mut nzcv = step.nzcv;
@@ -1302,6 +1304,7 @@ impl Emitter<'_> {
             self.land_at(number, &mut jumps);
             self.compare_as(*step);
         }
+        self.done(length as u8);
         let test = self.test(cond);
         self.go_if(test, to);
         self.land_at(length, &mut jumps);

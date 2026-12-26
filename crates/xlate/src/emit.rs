@@ -138,7 +138,7 @@ struct Cold {
     /// The jump or call that goes there.
     from: Near,
     to: Away,
-    /// The instruction it belongs to.
+    /// The instruction it belongs to, or of several done together the one that is not done yet.
     word: u32,
     /// Whether that instruction has changed something by then.
     changed: bool,
@@ -174,6 +174,8 @@ pub(crate) struct Emitter<'a> {
     entry: usize,
     /// How many ARM instructions it has taken in.
     fused: u8,
+    /// How many of them are done where the code is now, with the registers and flags they leave.
+    done: u8,
     maps: Maps,
     /// The number of the map that says where the registers are.
     now: u16,
@@ -221,6 +223,7 @@ impl<'a> Emitter<'a> {
             entry,
             at: 0,
             fused: 1,
+            done: 0,
             maps,
             now: PLAN,
             flags: Flags::SAVED,
@@ -463,7 +466,7 @@ impl<'a> Emitter<'a> {
 
     /// Starts the row of an instruction.
     fn begin(&mut self) -> Before {
-        self.fused = 1;
+        (self.fused, self.done) = (1, 0);
         self.lost = None;
         self.wants_saved = false;
         self.row_flags = self.flags.at();
@@ -645,6 +648,12 @@ impl<'a> Emitter<'a> {
     /// Makes [`Emitter::next`] a part of this instruction.
     pub(crate) fn fuse(&mut self) {
         self.fused += 1;
+    }
+
+    /// So many of the instructions taken in are done, and the registers and flags are as they leave them.
+    /// A branch from here on belongs to the next one: an interrupt on its way starts that one again.
+    pub(crate) fn done(&mut self, instructions: u8) {
+        self.done = instructions;
     }
 
     /// This instruction's word.
@@ -990,7 +999,7 @@ impl<'a> Emitter<'a> {
         self.cold.push(Cold {
             from,
             to,
-            word: self.word(),
+            word: self.steps[self.at + usize::from(self.done)].word,
             changed,
             map: self.now,
             flags: self.flags,
