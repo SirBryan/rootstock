@@ -29,6 +29,7 @@ mod lock;
 mod model;
 mod moments;
 mod placed;
+mod queue;
 pub mod sha256;
 mod side;
 mod source;
@@ -38,7 +39,7 @@ mod tests;
 mod x86;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
@@ -53,6 +54,7 @@ use lock::Lock;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
+use queue::Queue;
 use side::{Side, block};
 use source::Source;
 use store::Digest;
@@ -234,13 +236,13 @@ struct Inner {
     /// For EL0 and EL1, the tables that are idle, those first that were first.
     idle: [BTreeSet<(Moment, SpaceId, Ctx)>; 2],
     /// In the order of their moments.
-    retired: VecDeque<(Moment, Retired)>,
+    retired: Queue<(Moment, Retired)>,
     /// The bytes its units take in the code areas of EL0 and EL1.
     unfreed: [u32; 2],
     /// Units that have a slot.
     units: usize,
-    /// The bytes of what is kept about pages and units, but for the [`Chunks`], and how many of these are of
-    /// units in `retired`.
+    /// The bytes of what is kept about pages and units, but for the [`Chunks`] and `retired`, and how many of
+    /// these are of units in `retired`.
     notes: usize,
     unfreed_notes: usize,
     /// What [`Inner::noted`] is to stay below.
@@ -510,7 +512,7 @@ impl Cache {
                 lookup: BTreeMap::new(),
                 asked: 0,
                 idle: [BTreeSet::new(), BTreeSet::new()],
-                retired: VecDeque::new(),
+                retired: Queue::new(),
                 unfreed: [0; 2],
                 units: 0,
                 notes: 0,
@@ -843,14 +845,14 @@ impl Cache {
         let enough = (inner.code[level].area.len() / ROOM).max(1);
         let enough_notes = (inner.most_notes / ROOM as usize).max(1);
         // Which of the two ran out. Notes are those of both levels.
-        let notes = inner.noted() - inner.unfreed_notes > inner.most_notes - enough_notes;
+        let notes = inner.noted() - inner.waiting() > inner.most_notes - enough_notes;
         let (levels, why) = if notes {
             (0..2, Why::Notes)
         } else {
             (level..level + 1, Why::Code)
         };
         while if notes {
-            inner.unfreed_notes < enough_notes
+            inner.waiting() < enough_notes
         } else {
             inner.unfreed[level] < enough
         } && let Some(key) = inner.oldest(levels.clone())
@@ -878,9 +880,9 @@ impl Cache {
         let mut inner = self.inner.lock();
         let tables = inner.take_oldest_tables();
         let moment = self.moments.next();
-        inner
-            .retired
-            .extend(tables.into_iter().map(|table| (moment, table)));
+        for table in tables {
+            inner.retired.push_back((moment, table));
+        }
         moment
     }
 
@@ -1393,7 +1395,13 @@ impl Inner {
 
     /// The bytes that everything kept about units takes from the allocator.
     fn noted(&self) -> usize {
-        self.notes + self.slots.bytes() + self.exits.bytes() + self.placed.bytes()
+        let records = self.slots.bytes() + self.exits.bytes() + self.placed.bytes();
+        self.notes + self.retired.bytes() + records
+    }
+
+    /// Those of them that come free once every vCPU has been quiet.
+    fn waiting(&self) -> usize {
+        self.unfreed_notes + self.retired.bytes()
     }
 
     fn most_remembered(&self) -> usize {

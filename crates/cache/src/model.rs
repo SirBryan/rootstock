@@ -13,6 +13,7 @@ use unit::{EntryPoint, Exit, JMP, Reloc};
 use super::*;
 use crate::area::load_16;
 use crate::chunks::CHUNK;
+use crate::queue::BLOCK;
 use crate::tests::{At, area};
 
 const VCPUS: usize = 4;
@@ -31,7 +32,7 @@ const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
 const CODE: usize = 64 * 40;
 /// Now this runs out first, now the code area.
-const NOTES: usize = 4 * CHUNK + 20 * 700;
+const NOTES: usize = 4 * CHUNK + BLOCK + 20 * 700;
 
 /// Where a vCPU is.
 #[derive(Clone, Copy)]
