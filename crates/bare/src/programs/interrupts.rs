@@ -189,10 +189,12 @@ fn preemption() {
         }
         let gets_through = waiting();
         say!(
-            "binary point {}: 40 before 60 {gets_through:?}, rpr {:x}",
-            read!("s3_0_c12_c12_3"),
-            running()
+            "binary point {}: 40 before 60 {gets_through:?}",
+            read!("s3_0_c12_c12_3")
         );
+        // The architecture gives the group priority, without the bits that the binary point takes away.
+        // Apple's GIC, which is software, gives all of it.
+        say!("#   rpr {:x}", running());
         end(first);
         let second = acknowledge();
         end(second);
