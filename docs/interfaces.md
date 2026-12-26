@@ -266,7 +266,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **`code_page` is asked only for code that translated code would not find either.** After a stub, a fault or an interrupt the runtime calls `quiet` if anything was dropped, then looks in the vCPU's
   current lookup table, and enters what is there. So a host that changes what an address means, or may be run, drops it (`Cache::drop_mapping`) or gives another `space`; the walk of the next
   `code_page` alone does not make it so.
-- **Nobody waits for a vCPU that was not asked.** A full cache is emptied by dropping every unit, and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
+- **Nobody waits for a vCPU that was not asked.** When the cache is full, the pages that came first are dropped (`Cache::make_room`), and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
   one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits, in the runtime or in a host's `dsb`, calls its own `quiet` again and again
   meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
@@ -335,6 +335,9 @@ impl Cache {
     pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
     pub fn drop_space(&self, space: SpaceId) -> Moment;                      // an ASID's end: its units and tables
     pub fn drop_tables(&self) -> Moment;                                     // every lookup table, when there is no room for one more
+    /// No room: drops the pages that have been there longest, an eighth of the level's code area with what still waits to be freed. Nothing they
+    /// were made from has changed, so it overtakes no translation.
+    pub fn make_room(&self, ctx: Ctx) -> Moment;
     pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
                                                                              // from here on it uses no address, Found, ExitId or Table from before
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
@@ -358,15 +361,16 @@ multiple of 4096:
 | Index | For each record: SHA-256 of the 16 KiB ARM page, its context, its length, its own SHA-256 |
 | Records | One after the other: the units made from a page in a context, each behind the words it was made from, unpatched, little-endian, no pointers |
 
-- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then are its records read and checked, and all of their units placed. The host brings the SHA-256.
+- **A start reads the indexes alone.** A page is looked up by its hash when it is first run, and only then are its records read and checked, and their units placed, as many as there is room for. The host brings the SHA-256.
+  A page that comes back after it had to make room is not read again: what is wanted of it is translated, as reading all of its units for each would cost far more.
 - **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So a hash taken a little too early costs time and no more.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
 - **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
 - **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, an empty file is a good one, and neither a
   macOS update nor another CPU needs the file cleared. Whoever appends goes to the next multiple of 4096 first, so that what follows a torn batch is found.
 - **Code runs from the cache's memory, never from the file.**
-- `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it before it translates and hand it each new unit, once for each word of a page that
-  a unit was asked for at. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
+- `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it before it translates and hand it each new unit, unless the file has one that can be entered
+  at the word it was asked for at. A host gives it two small traits: `File` (`size`, `read` into a copy, `digest`) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
   with `Kept::save` when the machine ends. While the host is not ready, up to 16 MiB wait, and what comes then is not kept.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
