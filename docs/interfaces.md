@@ -251,7 +251,7 @@ pub trait Memory {
 pub trait Host: Memory {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;             // loads the frame, runs, saves it again
     fn empty_returns(&self, el1: bool) -> u64;                                          // rsp at the sentinel pair of that level's stack
-    fn space(&self, vcpu: &Vcpu) -> SpaceId;
+    fn space(&self, vcpu: &Vcpu) -> SpaceId;                                            // `SpaceId::FLAT` while the MMU is off
     /// Walks with execute permission for the current context.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;
     /// Copies the words of the page that `code_page` has just found with volatile reads, by its frame: other vCPUs may be writing it, and all that is
@@ -342,7 +342,7 @@ impl Cache {
     pub fn find(&self, k: &Key, word: u32) -> Option<Found>;                 // the unit and the host address
     pub fn place(&self, k: Key, since: Moment, words: &[u32], u: &Unit, at: &dyn Addresses) -> Result<UnitId, PlaceError>;
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
-    pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for
+    pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for; GLOBAL's takes only units of GLOBAL
     pub fn origin(&self, host: u64) -> Option<Origin>;                       // the row at a host address, and all of the ARM state's places there
     pub fn behind(&self, o: &Origin) -> Option<Origin>;                      // the next row, where an instruction's code ends
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
@@ -352,7 +352,7 @@ impl Cache {
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment;
     pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
-    pub fn drop_space(&self, space: SpaceId) -> Moment;                      // an ASID's end: its units and tables
+    pub fn drop_space(&self, space: SpaceId) -> Moment;                      // the space's addresses mean something else now: its own units
     pub fn drop_tables(&self) -> Moment;                                     // every lookup table, when there is no room for one more
     /// No room: drops the pages that have been there longest, an eighth of the level's code area with what still waits to be freed. Nothing they
     /// were made from has changed, so it overtakes no translation.
@@ -365,7 +365,10 @@ impl Cache {
 }
 ```
 
-Each address space and context has its own lookup table (`Entry`), and `lookup` points at the current one.
+Each address space and context has its own lookup table (`Entry`), and `lookup` points at the current one. For EL1 all spaces share the one of `GLOBAL`, so a new ASID starts with every address of the
+kernel that is known. It takes no other units: where EL1 runs one that is its space's own, the vCPU goes on with the table of that space, until it next lets go. With the MMU off, `space` is `FLAT`, and
+the shared table is not for it: an address means itself there.
+Dropping a space takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
