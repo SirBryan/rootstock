@@ -24,5 +24,5 @@ mod tests;
 
 pub use asm::branch;
 pub use done::operate;
-pub use fate::{Fate, Guest, Tags, Thread, silent, vet};
+pub use fate::{Fate, Guest, Tags, Thread, is_check, silent, vet};
 pub use stub::{Place, Restore, Stub, Way, save};

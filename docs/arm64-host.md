@@ -88,6 +88,10 @@ of a stub is ever seen by the guest: `ELR`, `X30` and `ADR` hold guest addresses
 **Where stubs live.** Within 128 MiB of their page, at addresses the guest has mapped nothing at. If the guest maps something there later, the stubs move. Where no room is found the word is Trap: slower,
 and as right.
 
+**The check behind an authentication.** Without FEAT_FPAC a failed `AUT` gives a wrong pointer, and compilers find out by `MOV b, a`, `XPAC b`, `CMP a, b`. No `AUT` fails here, so in just this sequence, on
+these registers and with no branch of its page into the middle, `XPAC` is a `NOP`. So a pointer whose upper bits are junk passes the compiler's check, and faults only where it is used: that is the protection that was
+given up. Any other `XPAC` is done exactly, tags included.
+
 ## 3. Pages
 
 **Two views.** The guest's addresses have 47 bits in each half and the CPU's 48, so everything the guest has mapped can be reached a second time, with bit 47 inverted.

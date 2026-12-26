@@ -7,8 +7,11 @@ use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
+use a64::{Inst, decode};
 use a64_tests::State;
-use inplace::{Fate, Guest as Kind, Place, Restore, Stub, Tags, Thread, Way, save, silent, vet};
+use inplace::{
+    Fate, Guest as Kind, Place, Restore, Stub, Tags, Thread, Way, is_check, save, silent, vet,
+};
 
 use super::by_other_means::clears;
 use super::cpu::{Guest, Run, Stop};
@@ -17,6 +20,7 @@ use crate::memory::{Mapping, PAGE};
 
 /// Undefined on every CPU, for ever.
 const UDF: u32 = 0;
+const NOP: u32 = 0xd503_201f;
 /// `BRK #0`.
 const BRK: u32 = 0xd420_0000;
 
@@ -204,7 +208,12 @@ impl<C: Code> Patches<C> {
             return Ok(Met::Trap(patch.word));
         }
         let word = self.code.word(pc);
-        let (new, stub) = match vet(word, &KIND) {
+        let fate = if self.checks(pc) {
+            Fate::Word(NOP)
+        } else {
+            vet(word, &KIND)
+        };
+        let (new, stub) = match fate {
             Fate::Same | Fate::Trap if !self.is_silent(word) => return Ok(Met::Trap(word)),
             Fate::Same | Fate::Trap => (UDF, None),
             Fate::Word(new) => (new, None),
@@ -220,6 +229,19 @@ impl<C: Code> Patches<C> {
         }
         self.by_address.insert(pc, Patch { word, new, stub });
         Ok(Met::Replaced)
+    }
+
+    /// Whether the word at `pc` only checks an authentication, by the others on its page.
+    fn checks(&self, pc: u64) -> bool {
+        if !matches!(decode(self.word(pc)), Inst::Xpac { .. }) {
+            return false;
+        }
+        let page = pc & !(PAGE as u64 - 1);
+        let words: Vec<u32> = (page..page + PAGE as u64)
+            .step_by(4)
+            .map(|at| self.word(at))
+            .collect();
+        is_check(&words, (pc - page) as usize / 4)
     }
 
     /// Writes a stub for the word at `pc`: its address, and the branch to it. `None`: there is no room.

@@ -55,6 +55,54 @@ pub enum Thread {
     ReadOnly,
 }
 
+/// Whether the word number `at` of these, an XPAC, only serves to find out if an AUT has failed: `AUT a`, `MOV b, a`,
+/// `XPAC b`, `CMP a, b`, as compilers write it for CPUs whose AUT gives a wrong pointer instead of an exception. No AUT
+/// fails here, so a `NOP` in its place lets the comparison find what it should.
+///
+/// `words` are those of a page. It is not taken for such a check if a branch among them goes into the middle of it, or if
+/// it is not on the page as a whole.
+#[must_use]
+pub fn is_check(words: &[u32], at: usize) -> bool {
+    let Some(&[check, copy, strip, compare]) = at
+        .checked_sub(2)
+        .and_then(|first| words.get(first..)?.first_chunk())
+    else {
+        return false;
+    };
+    let (
+        Inst::Pac {
+            auth: true, rd: a, ..
+        },
+        Inst::Xpac { rd: b, .. },
+    ) = (decode(check), decode(strip))
+    else {
+        return false;
+    };
+    let is_check = a != b
+        && a.0 < 31
+        && b.0 < 31
+        && copy == asm::mov(true, b, a)
+        && compare == asm::cmp(Size::D, false, a, b);
+    let middle = at - 1..=at + 1;
+    let into_it = |(n, &word): (usize, &u32)| {
+        goes(word)
+            .and_then(|by| n.checked_add_signed(by / 4))
+            .is_some_and(|to| middle.contains(&to))
+    };
+    is_check && !words.iter().enumerate().any(into_it)
+}
+
+/// How far a branch goes whose word says that, in bytes.
+fn goes(word: u32) -> Option<isize> {
+    match decode(word) {
+        Inst::B { off } | Inst::Bl { off } => Some(off as isize),
+        Inst::BCond { off, .. } | Inst::Cbz { off, .. } | Inst::Tbz { off, .. } => {
+            Some(off as isize)
+        }
+        _ => None,
+    }
+}
+
 /// The fate of `word` in code that runs at the guest's EL0.
 #[must_use]
 pub fn vet(word: u32, guest: &Guest) -> Fate {

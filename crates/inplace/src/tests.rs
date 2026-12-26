@@ -280,6 +280,44 @@ fn a_pointer_keeps_its_tag_in_the_half_that_has_tags() {
     assert_eq!(text(&stub(0xdac1_43e0))[1], "and x0, x0, #0x7fffffffffff");
 }
 
+#[test]
+fn a_pointer_is_stripped_for_nothing_only_behind_its_check() {
+    let autda = 0xdac1_1928; // autda x8, x9
+    let [mov, xpacd, cmp] = [0xaa08_03e9, 0xdac1_47e9, 0xeb09_011f];
+    assert!(is_check(&[autda, mov, xpacd, cmp], 2));
+    // autibsp, for x30
+    let of_the_link = [0xd503_23ff, 0xaa1e_03f0, 0xdac1_43f0, 0xeb10_03df];
+    assert!(is_check(&of_the_link, 2));
+    // Signed, not checked; another pointer copied; another one stripped; another one compared.
+    for other in [
+        [0xdac1_0928, mov, xpacd, cmp],
+        [autda, 0xaa07_03e9, xpacd, cmp],
+        [autda, mov, 0xdac1_47ea, cmp],
+        [autda, mov, xpacd, 0xeb0a_011f],
+    ] {
+        assert!(!is_check(&other, 2));
+    }
+    // Not all of it is there.
+    assert!(!is_check(&[mov, xpacd, cmp], 1));
+    assert!(!is_check(&[autda, mov, xpacd], 2));
+}
+
+#[test]
+fn a_check_that_a_branch_goes_into_is_none() {
+    let check = [0xdac1_1928, 0xaa08_03e9, 0xdac1_47e9, 0xeb09_011f];
+    // b.eq to the word this many words on
+    let to = |words: u32| 0x5400_0000 | words << 5;
+    let after = |branch: u32| {
+        let [a, b, c, d] = check;
+        is_check(&[branch, a, b, c, d], 3)
+    };
+    assert!(after(to(1)), "it does all of it");
+    for into in 2..=4 {
+        assert!(!after(to(into)), "{into}");
+    }
+    assert!(after(to(5)), "past it");
+}
+
 /// A machine that has [`operate`] and no CPU.
 struct Rust;
 
