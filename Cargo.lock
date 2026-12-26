@@ -102,6 +102,9 @@ version = "0.1.0"
 dependencies = [
  "a64",
  "a64-tests",
+ "state",
+ "unit",
+ "xlate",
 ]
 
 [[package]]
@@ -146,8 +149,10 @@ dependencies = [
 name = "run-user"
 version = "0.1.0"
 dependencies = [
+ "a64",
  "a64-tests",
  "cache",
+ "inplace",
  "libc",
  "linux-user",
  "runtime",

@@ -26,10 +26,13 @@ to the state before the instruction or behind it, so the guest never sees one in
 
 The host's CPU has ARMv8.0 with CRC32, and nothing more is asked of it. Signing and checking a pointer leave it as it is.
 
+`operate` does the instructions on registers that trap, in Rust; most of them are `xlate`'s.
+
 The crate is pure logic without memory or unsafe code, so it is tested on any host.
 
 ## Where things are
 
 - `src/fate.rs`: what becomes of each word. `src/bodies.rs`: the stubs, one kind of instruction each.
 - `src/stub.rs`: borrowed registers, and the way out of a stub. `src/asm.rs`: the encodings that stubs use.
+- `src/done.rs`: what traps and is done in Rust.
 - `src/tests.rs`: among others, that nothing newer than the CPU is left as it is, over Arm's table of encodings.

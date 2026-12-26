@@ -6,19 +6,23 @@
 //! the instruction's place. When the CPU stops inside a stub, [`Stub::leave`] says how to come to
 //! the state before the instruction, or the one behind it: the guest never sees one in between.
 //!
+//! What is too long or too rare for a stub traps, and [`operate`] does it in Rust.
+//!
 //! Pointer authentication never refuses: signing and checking leave the pointer as it is.
 //!
-//! No memory is touched here and nothing is allocated. The crate runs on any host.
+//! No guest memory is touched here and nothing is allocated. The crate runs on any host.
 #![no_std]
 #![forbid(unsafe_code)]
 
 mod asm;
 mod bodies;
+mod done;
 mod fate;
 mod stub;
 #[cfg(test)]
 mod tests;
 
 pub use asm::branch;
+pub use done::operate;
 pub use fate::{Fate, Guest, Tags, Thread, silent, vet};
 pub use stub::{Place, Restore, Stub, Way, save};

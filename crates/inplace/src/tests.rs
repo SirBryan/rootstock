@@ -5,7 +5,12 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use a64::{Inst, Need, Reg, decode};
+use a64_tests::answers::{Group, recording};
+use a64_tests::compare::compare;
 use a64_tests::table::{Leaf, Table};
+use a64_tests::{Machine, Outcome, State, Window};
+use state::{Flags, Vcpu, to_arm};
+use unit::FlagsAt;
 
 use crate::*;
 
@@ -254,4 +259,59 @@ fn a_pointer_keeps_its_tag_in_the_half_that_has_tags() {
         ]
     );
     assert_eq!(text(&stub(0xdac1_43e0))[1], "and x0, x0, #0x7fffffffffff");
+}
+
+/// A machine that has [`operate`] and no CPU.
+struct Rust;
+
+impl Machine for Rust {
+    fn run(&mut self, words: &[u32], state: &mut State, _: &mut Window<'_>) -> Outcome {
+        let &[word] = words else {
+            return Outcome::Undefined;
+        };
+        if !matches!(vet(word, &PROGRAM), Fate::Trap) {
+            return Outcome::Undefined;
+        }
+        let mut cpu = Vcpu::RESET.cpu;
+        (cpu.x, cpu.sp, cpu.pc) = (state.x, state.sp, state.pc);
+        cpu.v = state.v.map(|v| [v as u64, (v >> 64) as u64]);
+        cpu.flags = Flags::from_arm(state.nzcv);
+        cpu.fpcr = state.fpcr;
+        cpu.set_fpsr(state.fpsr);
+        if !operate(&mut cpu, true, word) {
+            return Outcome::Undefined;
+        }
+        (state.x, state.sp, state.pc) = (cpu.x, cpu.sp, cpu.pc + 4);
+        state.v = cpu
+            .v
+            .map(|[low, high]| u128::from(high) << 64 | u128::from(low));
+        state.nzcv = to_arm(FlagsAt::Saved, cpu.flags, 0);
+        (state.fpcr, state.fpsr) = (cpu.fpcr, cpu.fpsr());
+        Outcome::Done
+    }
+}
+
+/// Of all but loads, stores and system instructions: those need a machine.
+#[test]
+fn what_traps_is_done_in_rust_as_the_chip_does_it() {
+    let table = Table::new();
+    let mut traps = 0;
+    for group in [Group::Integer, Group::Float, Group::Vector] {
+        let scores = compare(&mut Rust, recording(group), &table, |name| {
+            let leaf = table.leaves.iter().find(|leaf| leaf.name == name).unwrap();
+            let system = leaf.group.starts_with("control/");
+            !system && words(leaf, 100).all(|word| matches!(vet(word, &PROGRAM), Fate::Trap))
+        });
+        for score in scores.unwrap() {
+            traps += 1;
+            let example = score.example.unwrap_or_default();
+            assert_eq!(
+                (score.wrong, score.unknown),
+                (0, 0),
+                "{}: {example}",
+                score.name
+            );
+        }
+    }
+    assert!(traps > 100, "only {traps} encodings trap");
 }
