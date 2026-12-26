@@ -29,7 +29,10 @@ cargo xtask vm code_of_both     # those with this in their names
 `ROOTSTOCK_LINUX` naming a directory with `Image-*` kernels and an `initramfs.cpio`, it starts these too, on
 `ROOTSTOCK_LINUX_CPUS` vCPUs. No kernel is part of this repository. What a kernel needs built in: PL011, GICv3, the
 architected timer, PSCI, an initramfs, and 47 bits of address with 16 KiB pages or 39 with 4 KiB. The archive's last
-line on the console is to be `guest: all is well`, and then the machine is switched off.
+line on the console is to be `guest: all is well`, and then the machine is switched off. With `guest.shell` on the
+kernel's command line it is to say `guest: shell`, give the console to a shell, and switch off when that ends.
+`ROOTSTOCK_LINUX_STARTS=100 cargo xtask vm to_a_shell --no-capture` starts each kernel so often, types a command every
+time, and tells how long the answer took and what a start that failed had said. nextest ends a test after 2 minutes.
 
 `cargo run -p run-vm --example device-tree 1 256 "console=ttyAMA0" > tree.dtb` writes the device tree, with which the
 same kernel starts in QEMU's `virt` machine.

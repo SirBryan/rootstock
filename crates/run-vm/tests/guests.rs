@@ -6,8 +6,8 @@ mod tests {
     use bare::{LOAD, PROGRAMS, Program, RAM, RAM_LEN, differences};
     use run_vm::{End, Linux, Machine, flat};
     use std::fmt::Write;
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     /// Programs of which the monitor cannot do everything yet. Where each stops is told, and is no failure.
     const NOT_YET: &[&str] = &["paging-16k", "paging-4k", "timers"];
@@ -89,15 +89,13 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    /// Starts each kernel of the directory `ROOTSTOCK_LINUX` (`Image-*`, and `initramfs.cpio`), which
-    /// is not part of the repository, and waits for the line its first programs end with.
-    #[test]
-    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
-    fn linux_starts_runs_its_tests_and_switches_itself_off() {
+    /// The kernels (`Image-*`) of the directory `ROOTSTOCK_LINUX`, which is not part of the repository, and
+    /// its `initramfs.cpio`. `None` if the variable names none.
+    fn linux() -> Option<(Vec<PathBuf>, Vec<u8>)> {
         let Some(directory) = std::env::var_os("ROOTSTOCK_LINUX") else {
-            return println!("ROOTSTOCK_LINUX names no directory: nothing was tested");
+            println!("ROOTSTOCK_LINUX names no directory: nothing was tested");
+            return None;
         };
-        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let directory = PathBuf::from(directory);
         let initramfs = std::fs::read(directory.join("initramfs.cpio")).unwrap();
         let files = std::fs::read_dir(&directory)
@@ -112,30 +110,105 @@ mod tests {
         let mut kernels: Vec<_> = files.filter(is_kernel).collect();
         kernels.sort();
         assert!(!kernels.is_empty(), "no kernel in {}", directory.display());
-        let cpus = std::env::var("ROOTSTOCK_LINUX_CPUS").map_or(1, |n| n.parse().unwrap());
+        Some((kernels, initramfs))
+    }
+
+    fn number(variable: &str, otherwise: u32) -> u32 {
+        std::env::var(variable).map_or(otherwise, |n| n.parse().unwrap())
+    }
+
+    /// A machine with `ROOTSTOCK_LINUX_CPUS` vCPUs, or 1, that starts `kernel`.
+    fn start(monitor: &[u8], kernel: &Path, initramfs: &[u8], more: &str) -> Machine<'static> {
+        let mut machine = Machine::new(monitor.to_vec());
+        machine.cpus = number("ROOTSTOCK_LINUX_CPUS", 1);
+        machine.limit = Duration::from_secs(100);
+        let linux = Linux {
+            kernel: std::fs::read(kernel).unwrap(),
+            initramfs: initramfs.to_vec(),
+            command_line: format!("console=ttyAMA0 earlycon panic=-1{more}"),
+        };
+        machine.boot(linux).unwrap();
+        machine
+    }
+
+    /// Waits for the line that the first programs of the initramfs end with.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    fn linux_runs_its_tests_and_switches_itself_off() {
+        let Some((kernels, initramfs)) = linux() else {
+            return;
+        };
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let mut failed = Vec::new();
         for kernel in kernels {
-            let mut machine = Machine::new(monitor.clone()).listen(|line, _| println!("{line}"));
-            machine.cpus = cpus;
-            machine.limit = Duration::from_secs(100);
-            let linux = Linux {
-                kernel: std::fs::read(&kernel).unwrap(),
-                initramfs: initramfs.clone(),
-                command_line: "console=ttyAMA0 earlycon panic=-1".to_owned(),
-            };
-            machine.boot(linux).unwrap();
-            let outcome = machine.run().unwrap();
+            let machine = start(&monitor, &kernel, &initramfs, "");
+            let outcome = machine.listen(|line, _| println!("{line}")).run().unwrap();
             println!(
                 "{}: {:?} after {:?}",
                 kernel.display(),
                 outcome.end,
                 outcome.took
             );
-            assert_eq!(outcome.end, End::Off, "{}\n{}", outcome.log, outcome.cpus);
-            assert!(
-                outcome.console.contains("guest: all is well"),
-                "{}",
-                outcome.log
-            );
+            if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
+                println!("{}\n{}", outcome.log, outcome.cpus);
+                failed.push(kernel);
+            }
         }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// Types a command to the shell of the initramfs, and reads the answer. `ROOTSTOCK_LINUX_STARTS` says how
+    /// often each kernel starts; what one that fails has said is shown.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    fn linux_starts_to_a_shell_that_answers() {
+        let Some((kernels, initramfs)) = linux() else {
+            return;
+        };
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let starts = number("ROOTSTOCK_LINUX_STARTS", 1);
+        let mut failed = 0;
+        for kernel in kernels {
+            let name = kernel.display();
+            let mut times = Vec::new();
+            for n in 1..=starts {
+                let machine = start(&monitor, &kernel, &initramfs, " guest.shell");
+                let began = Instant::now();
+                let (mut asked, mut answered) = (None, None);
+                let listening = machine.listen(|line, control| match line {
+                    "guest: shell" => {
+                        asked = Some(began.elapsed());
+                        control.send(b"echo $((6 * 7))\rexit\r").unwrap();
+                    }
+                    "42" => answered = Some(began.elapsed()),
+                    _ => (),
+                });
+                let outcome = listening.run().unwrap();
+                match answered {
+                    Some(time) if outcome.end == End::Off => {
+                        println!(
+                            "{name}, start {n}: a shell after {asked:.2?}, its answer after {time:.2?}"
+                        );
+                        times.push(time);
+                    }
+                    _ => {
+                        failed += 1;
+                        println!(
+                            "{name}, start {n} FAILED: {:?} after {:?}\n{}\n{}\n{}",
+                            outcome.end, outcome.took, outcome.console, outcome.log, outcome.cpus
+                        );
+                    }
+                }
+            }
+            times.sort();
+            if let (Some(first), Some(last)) = (times.first(), times.last()) {
+                let middle = times[times.len() / 2];
+                println!(
+                    "{name}: {} of {starts} starts, {first:?} to {last:?}, middle {middle:?}",
+                    times.len()
+                );
+            }
+        }
+        assert_eq!(failed, 0, "starts failed");
     }
 }
