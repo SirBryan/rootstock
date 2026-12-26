@@ -8,7 +8,7 @@ use a64::{Inst, Lanes, Round, Size, V, V2Op, V3Op, VAcrossOp, VNarrowOp, VPairOp
 use unit::Ctx;
 
 use super::{AS_MXCSR, DOWN, QUIET, TO_EVEN, TO_ZERO, UP, power, width};
-use crate::asm::{Alu, Cc, Mem, RAX, RCX, Rm, Vm, Vop, Width, Xmm};
+use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, Rm, Vm, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
 use crate::vector::{SRLD, SRLDQ, SRLQ, sign, splat};
 use crate::vop::*;
@@ -906,10 +906,20 @@ impl Emitter<'_> {
                 self.write_lanes(vd, shape, to, true);
             }
             V2Op::Fcvtzu if shape.esz == Size::S => self.lanes_to_unsigned(shape, vd, vn),
-            V2Op::Fcvtzu if shape.lanes == Lanes::One => {
-                let (_, n) = self.convertible(shape.esz, vn);
-                self.unsigned_to_general(true, Round::Z, Size::D, Size::D, n, RAX);
-                self.write_general_lanes(vd, None);
+            V2Op::Fcvtzu if shape.esz == Size::D => {
+                self.doubles_to_unsigned(Round::Z, shape, vd, vn)
+            }
+            V2Op::Fcvtnu if shape.esz == Size::D => {
+                self.doubles_to_unsigned(Round::N, shape, vd, vn)
+            }
+            V2Op::Fcvtmu if shape.esz == Size::D => {
+                self.doubles_to_unsigned(Round::M, shape, vd, vn)
+            }
+            V2Op::Fcvtpu if shape.esz == Size::D => {
+                self.doubles_to_unsigned(Round::P, shape, vd, vn)
+            }
+            V2Op::Fcvtau if shape.esz == Size::D => {
+                self.doubles_to_unsigned(Round::A, shape, vd, vn)
             }
             V2Op::Scvtf => self.lanes_from_integers(true, shape, 0, vd, vn),
             V2Op::Ucvtf => self.lanes_from_integers(false, shape, 0, vd, vn),
@@ -1037,6 +1047,23 @@ impl Emitter<'_> {
         self.asm.test(Width::B32, RAX, RAX);
         self.asm.set(Cc::Ne, RAX);
         self.asm.alu_to(Width::B32, Alu::Or, fpsr, RAX);
+    }
+
+    /// To 64 bits, one after the other.
+    fn doubles_to_unsigned(&mut self, round: Round, shape: Shape, vd: V, vn: V) {
+        let [t, _, w] = self.vector_scratch();
+        let n = self.source(vn, shape, w);
+        self.look_at_lanes(shape, n);
+        if shape.lanes == Lanes::One {
+            self.unsigned_to_general(true, round, Size::D, Size::D, n, RAX);
+            return self.write_general_lanes(vd, None);
+        }
+        self.unsigned_to_general(true, round, Size::D, Size::D, n, RDX);
+        self.asm.vector(VUNPCKHPD, w, n, n);
+        self.unsigned_to_general(true, round, Size::D, Size::D, w, RAX);
+        self.asm.low_from(t, RDX);
+        self.asm.insert_high(t, RAX);
+        self.vector_write(vd, t);
     }
 
     fn lanes_from_integers(&mut self, signed: bool, shape: Shape, fbits: u8, vd: V, vn: V) {
