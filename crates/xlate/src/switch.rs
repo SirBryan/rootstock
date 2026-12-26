@@ -127,7 +127,8 @@ impl Code<'_> {
 
     /// The last instruction before `at` that writes a register, by address, and what it computes.
     fn last(&self, register: Reg, at: usize, far: usize) -> Option<(usize, Value)> {
-        let own = 1 << register.0;
+        // Nothing writes ZR.
+        let own = 1u32.checked_shl(register.0.into())?;
         let from = at.saturating_sub(far);
         let found = (from..at).rev().find_map(|at| {
             let inst = decode(self.words[at]);
