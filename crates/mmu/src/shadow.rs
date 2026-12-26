@@ -97,6 +97,13 @@ pub struct Shape {
 
 /// Address spaces a vCPU can keep tables for.
 pub const SETS: usize = 64;
+/// Sets are looked up by the lowest bits of their ASID.
+const GROUPS: usize = 64;
+/// A set that missed more `TLBI`s that may concern any set starts empty.
+const RECENT: usize = 64;
+/// The low half is told apart by pieces of 32 MiB, and those 128 GiB from each other count as one.
+const PIECES: usize = 4096;
+const PIECE_BITS: u32 = 25;
 
 const LOG_WORDS: usize = 4;
 /// The number the next entry of the log gets.
@@ -294,13 +301,19 @@ fn within_half(va: u64, len: u64) -> Option<(u64, u64)> {
     (first <= last).then_some((first, last))
 }
 
+/// The pieces that a part of the low half touches.
+fn pieces((first, last): (u64, u64)) -> impl Iterator<Item = usize> {
+    let all = first >> PIECE_BITS..=last >> PIECE_BITS;
+    all.take(PIECES).map(|piece| piece as usize % PIECES)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Set {
     key: Option<Key>,
     root: usize,
     /// The set's frames but the root, linked.
     frames: u64,
-    /// Up to where the set follows the log, while it is not in use.
+    /// How many of [`Shadow::for_all`] the set has followed, while it is not in use.
     followed: u64,
     /// When it was last put to use.
     used: u64,
@@ -336,7 +349,17 @@ pub struct Shadow {
     /// The high half's entry that is not the ARM system's: its index and value.
     reserved: Option<(usize, u64)>,
     clock: u64,
+    /// Up to where this vCPU follows the log.
     followed: u64,
+    /// The last `TLBI`s that may concern the low half of any set, and how many there were. A set that is not in
+    /// use follows these as it is put to use, and those for its ASID alone at once.
+    for_all: [Op; RECENT],
+    for_all_count: u64,
+    /// Where the low half has had pages that ARM calls global since [`Shadow::drop_all`]: a bit for each of its
+    /// [`pieces`]. A `TLBI` for any ASID drops them, and macOS has them in a few parts of every program.
+    globals: [u64; PIECES / 64],
+    /// The sets of each group of ASIDs, one bit each.
+    holders: [u64; GROUPS],
     /// The `TLBI`s of this vCPU that no `dsb` has finished: the first few, and the log's number
     /// after the last.
     waiting: [Op; 8],
@@ -391,6 +414,10 @@ impl Shadow {
             reserved,
             clock: 0,
             followed: h.load(HEAD),
+            for_all: [Op::All; RECENT],
+            for_all_count: 0,
+            globals: [0; PIECES / 64],
+            holders: [0; GROUPS],
             waiting: [Op::All; 8],
             waiting_count: 0,
             waiting_for: 0,
@@ -514,6 +541,7 @@ impl Shadow {
         if self.sets[self.now].key.is_some() {
             self.drop_low(h);
         }
+        self.globals = [0; PIECES / 64];
         self.drop_high(h);
     }
 
@@ -521,7 +549,9 @@ impl Shadow {
     fn discard<H: Hardware>(&mut self, h: &H, set: usize) {
         self.empty(h, set);
         self.release(h, self.sets[set].root);
-        self.sets[set].key = None;
+        if let Some(key) = self.sets[set].key.take() {
+            self.holders[usize::from(key.asid) % GROUPS] &= !(1 << set);
+        }
         self.sets[set].stale = true;
     }
 
@@ -563,10 +593,10 @@ impl Shadow {
         if self.high_private.is_some_and(|asid| asid != key.asid) {
             self.drop_high(h);
         }
-        self.sets[old].followed = self.followed;
+        self.sets[old].followed = self.for_all_count;
         self.clock += 1;
         let sets = 0..self.shape.sets;
-        let found = sets.clone().find(|&n| self.sets[n].key == Some(key));
+        let found = self.held(key.asid).find(|&n| self.sets[n].key == Some(key));
         let set = if let Some(set) = found {
             set
         } else {
@@ -593,25 +623,22 @@ impl Shadow {
             let new = &mut self.sets[place];
             (new.key, new.root, new.frames, new.high) = (Some(key), root, NONE, 0);
             (new.closed, new.kernels) = (false, false);
-            // It is empty, so it needs nothing of the log's past.
-            new.followed = h.load(HEAD);
+            new.followed = self.for_all_count;
+            self.holders[usize::from(key.asid) % GROUPS] |= 1 << place;
             place
         };
         self.now = set;
         self.sets[set].used = self.clock;
         h.store(self.shape.cpu(self.cpu, IN_USE), self.packed(set));
-        let from = self.sets[set].followed;
-        let head = h.load(HEAD);
         let mut keep = !self.sets[set].stale;
-        for number in from..head {
-            // The high half is up to date to `self.followed`; `answer` below sees to the rest.
-            match self.read_op(h, number, head) {
-                Some(op) => keep &= !self.apply_low(h, &op, false),
-                None => {
-                    self.empty(h, set);
-                    keep = false;
-                    break;
-                }
+        let followed = self.sets[set].followed;
+        if self.for_all_count - followed > RECENT as u64 {
+            self.empty(h, set);
+            keep = false;
+        } else {
+            for number in followed..self.for_all_count {
+                let op = self.for_all[number as usize % RECENT];
+                keep &= !self.apply_low(h, set, &op, false);
             }
         }
         if let Some((va, last)) = self.sets[set].doubtful.take() {
@@ -621,8 +648,8 @@ impl Shadow {
             self.renew_high(h, set);
         }
         self.sets[set].stale = false;
-        // A full barrier too: whoever still finds the old tables in use has its `TLBI` in the log by the
-        // time that is looked into below.
+        // A full barrier too: whoever still finds the old tables in use, and so doesn't ask, has its `TLBI` in
+        // the log by the time that is looked into below. No ARM code runs before that.
         h.use_tables(self.physical(h, self.sets[set].root), set as u16 + 1, keep);
         self.answer(h);
         Ok(())
@@ -658,12 +685,31 @@ impl Shadow {
             let Some(op) = self.read_op(h, number, head) else {
                 self.drop_low(h);
                 self.drop_high(h);
+                // The other sets have missed too much too.
+                self.for_all_count += RECENT as u64 + 1;
                 break;
             };
             self.apply(h, &op);
         }
         self.followed = head;
         h.store(self.shape.cpu(self.cpu, FOLLOWED), head);
+    }
+
+    /// The sets whose ASID may be this.
+    fn held(&self, asid: u16) -> impl Iterator<Item = usize> + use<> {
+        let mut left = self.holders[usize::from(asid) % GROUPS];
+        core::iter::from_fn(move || {
+            let set = left.trailing_zeros() as usize;
+            left &= left.checked_sub(1)?;
+            Some(set)
+        })
+    }
+
+    /// Whether a page of the low half that ARM calls global may touch a range of it.
+    fn has_globals(&self, va: u64, len: u64) -> bool {
+        within_half(va, len).is_some_and(|part| {
+            pieces(part).any(|piece| self.globals[piece / 64] >> (piece % 64) & 1 != 0)
+        })
     }
 
     /// This vCPU runs no ARM code until [`Shadow::wake`], and need not be asked meanwhile.
@@ -897,9 +943,35 @@ impl Shadow {
         }
     }
 
-    /// Drops what `op` names from the tables in use and from the TLB.
+    /// Drops what `op` names from the tables and from the TLB.
     fn apply<H: Hardware>(&mut self, h: &H, op: &Op) {
-        self.apply_low(h, op, true);
+        self.apply_low(h, self.now, op, true);
+        // In the other sets too, but for what the TLB may still have of them.
+        let only = match *op {
+            Op::Range { va, .. } if is_high(va) => {
+                self.apply_high(h, op);
+                return;
+            }
+            Op::Range { va, len, .. } if self.has_globals(va, len) => None,
+            Op::All => None,
+            Op::Space(asid) => Some(asid),
+            Op::Range { asid, .. } => asid,
+        };
+        if let Some(asid) = only {
+            let now = self.now;
+            for set in self.held(asid).filter(|&set| set != now) {
+                let gone = self.apply_low(h, set, op, false);
+                self.sets[set].stale |= gone;
+            }
+        } else {
+            self.for_all[self.for_all_count as usize % RECENT] = *op;
+            self.for_all_count += 1;
+        }
+        self.apply_high(h, op);
+    }
+
+    /// The same for the high half, which all sets share.
+    fn apply_high<H: Hardware>(&mut self, h: &H, op: &Op) {
         match *op {
             Op::All => self.drop_high(h),
             Op::Space(asid) => {
@@ -915,15 +987,14 @@ impl Shadow {
         }
     }
 
-    /// The same for the low half of the set `self.now`, which with `loaded` the CPU is using.
-    /// Whether anything went.
-    fn apply_low<H: Hardware>(&mut self, h: &H, op: &Op, loaded: bool) -> bool {
+    /// The same for the low half of a set, which with `loaded` the CPU is using. Whether anything went.
+    fn apply_low<H: Hardware>(&mut self, h: &H, set: usize, op: &Op, loaded: bool) -> bool {
         let Set {
             key: Some(key),
             root,
             frames,
             ..
-        } = self.sets[self.now]
+        } = self.sets[set]
         else {
             return false;
         };
@@ -933,7 +1004,7 @@ impl Shadow {
                 if frames == NONE {
                     return false;
                 }
-                self.empty(h, self.now);
+                self.empty(h, set);
                 if loaded {
                     h.forget_space();
                 }
@@ -941,7 +1012,8 @@ impl Shadow {
             }
             Op::Range { asid, va, len } if !is_high(va) => {
                 let here = asid.is_none_or(|asid| asid == key.asid);
-                self.drop_range(h, root, va, len, here, loaded)
+                (here || self.has_globals(va, len))
+                    && self.drop_range(h, root, va, len, here, loaded)
             }
             Op::Range { .. } => false,
         }
@@ -1126,6 +1198,11 @@ impl Shadow {
             self.high_private = Some(asid);
         }
         self.sets[self.now].kernels |= !high && !leaf.allows.user;
+        if !high && leaf.allows.global {
+            for piece in pieces((leaf.va, leaf.va + ((1 << leaf.bits) - 1))) {
+                self.globals[piece / 64] |= 1 << (piece % 64);
+            }
+        }
         let first = (leaf.va >> own & 511) as usize;
         // A part of a larger mapping, which the ARM system has replaced and not told yet. Its `TLBI`
         // may name any address of the larger one, so what is left must not lose touch with this.

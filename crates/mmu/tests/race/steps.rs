@@ -614,3 +614,99 @@ fn nothing_of_the_high_half_comes_back_while_the_space_changes() {
         assert_eq!(one.reach(PRIVATE + 3 * PAGE), None);
     }
 }
+
+#[test]
+fn a_set_catches_up_on_the_tlbis_that_concern_it() {
+    let range = |asid, va| Op::Range {
+        asid,
+        va,
+        len: 2 * PAGE,
+    };
+    let [own, others] = [Some(1), Some(3)];
+    let tail_of_the_second = Op::Range {
+        asid: others,
+        va: NEAR + 2 * PAGE - 0x1000,
+        len: 0x1000,
+    };
+    let from_far_below = Op::Range {
+        asid: others,
+        va: 0,
+        len: NEAR + 2 * PAGE,
+    };
+    // What is left of a page of the space, and of one that ARM calls global.
+    for (op, left) in [
+        (Op::All, [false; 2]),
+        (Op::Space(1), [false; 2]),
+        (Op::Space(3), [true; 2]),
+        (range(None, NEAR), [false; 2]),
+        (range(own, NEAR), [false; 2]),
+        (range(others, NEAR), [true, false]),
+        (tail_of_the_second, [true, false]),
+        (from_far_below, [true, false]),
+        (range(None, KERNEL), [true; 2]),
+    ] {
+        // With both, and each alone, as a set without global pages passes more by.
+        for has in [[true, true], [true, false], [false, true]] {
+            // Others may come after it, and more than the log holds.
+            for others_after in [0, 1, 2, 70] {
+                let (machine, shape) = machine(true, 40);
+                let mut one = One::new(&machine, shape);
+                let entries = [MEMORY | OPEN | NOT_GLOBAL, (MEMORY + PAGE) | OPEN];
+                let pages = [NEAR, NEAR + PAGE];
+                for n in 0..2 {
+                    if has[n] {
+                        one.set(pages[n], entries[n]);
+                        one.touch(pages[n]);
+                    }
+                }
+                one.enter(1);
+                one.shadow.invalidate(&one.on, op);
+                one.shadow.finish(&one.on);
+                for _ in 0..others_after {
+                    one.invalidate(others, FAR, PAGE);
+                }
+                // There and back twice: the second time nothing is new.
+                for _ in 0..2 {
+                    one.enter(0);
+                    let is = pages.map(|va| one.reach(va).is_some());
+                    let expected = [0, 1].map(|n| has[n] && left[n]);
+                    assert_eq!(is, expected, "{op:?}, {has:?}, {others_after} after it");
+                    one.enter(1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_set_that_missed_many_tlbis_for_all_spaces_starts_empty() {
+    let (machine, shape) = machine(true, 40);
+    for missed in 60..70 {
+        let mut one = One::new(&machine, shape);
+        one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
+        one.touch(NEAR);
+        one.enter(1);
+        one.space = 0;
+        one.set(NEAR, 0);
+        one.invalidate(None, NEAR, PAGE);
+        for _ in 0..missed {
+            one.invalidate(None, FAR, PAGE);
+        }
+        one.enter(0);
+        assert_eq!(one.reach(NEAR), None, "after {missed}");
+        one.shadow.drop_all(&one.on);
+    }
+}
+
+#[test]
+fn a_space_keeps_its_tables_while_another_of_its_asid_is_used() {
+    // The first and the third space have the same number.
+    let (machine, shape) = machine(true, 40);
+    let mut one = One::new(&machine, shape);
+    one.set(NEAR, MEMORY | OPEN | NOT_GLOBAL);
+    one.touch(NEAR);
+    one.enter(2);
+    assert_eq!(one.reach(NEAR), None);
+    one.enter(0);
+    assert_eq!(one.reach(NEAR), Some(MEMORY));
+}
