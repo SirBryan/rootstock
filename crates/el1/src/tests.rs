@@ -525,28 +525,31 @@ fn a_plain_register_is_where_it_is_said_to_be() {
     let mut fixture = Fixture::new();
     let mut plains = 0;
     for register in all_numbers() {
-        let Some(Plain { offset, writable }) = plain(register) else {
+        let Some(plain) = plain(register) else {
             continue;
         };
-        if writable == 0 {
+        if plain.asks == u64::MAX {
             continue;
         }
         plains += 1;
-        let value = 0x1234_5678_9abc_def0 + offset as u64;
-        fixture.set(register, value);
-        let kept = word_at(&fixture.vcpu, offset);
-        assert_eq!(kept, value & writable, "{register}");
+        let before = word_at(&fixture.vcpu, plain.offset);
+        let value = 0x1234_5678_9abc_def0 + plain.offset as u64;
+        let value = value & !plain.asks | before & plain.asks;
+        let context = fixture.vcpu.private.ctx;
+        let effect = fixture.write(register, value);
+        assert_eq!(effect, Ok(Effect::Nothing), "{register}");
+        assert_eq!(fixture.vcpu.private.ctx, context, "{register}");
+        let kept = word_at(&fixture.vcpu, plain.offset);
+        assert_eq!(kept, value & plain.writable | plain.ones, "{register}");
     }
     assert!(plains >= 15, "{plains}");
-    let writable = |register| plain(register).map(|plain| plain.writable);
-    assert_eq!(writable(SysReg::SPSR_EL1), Some(0xffff_ffff));
-    for register in [
-        SysReg::TTBR0_EL1,
-        SysReg::CNTV_CVAL_EL0,
-        SysReg::SCTLR_EL1,
-        SysReg::CPACR_EL1,
-    ] {
-        assert_eq!(writable(register), Some(0), "{register} can be read alone");
+    let asks = |register| plain(register).map(|plain| plain.asks);
+    assert_eq!(asks(SysReg::SPSR_EL1), Some(0));
+    // The MMU, no write and execute, and alignment, which nobody checks.
+    assert_eq!(asks(SysReg::SCTLR_EL1), Some(1 << 0 | 1 << 19 | 1 << 1));
+    for register in [SysReg::TTBR0_EL1, SysReg::CNTV_CVAL_EL0, SysReg::CPACR_EL1] {
+        let all = Some(u64::MAX);
+        assert_eq!(asks(register), all, "{register} can be read alone");
     }
     for register in [SysReg::MIDR_EL1, SysReg::SP_EL0, SysReg::ICC_IAR1_EL1] {
         assert_eq!(plain(register), None, "{register}");

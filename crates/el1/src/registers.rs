@@ -544,9 +544,12 @@ pub fn unmet(register: SysReg, value: u64) -> u64 {
 pub struct Plain {
     /// Where in [`Vcpu`] its word is, in bytes from the start.
     pub offset: usize,
-    /// The bits that keep what is written, the others being 0. 0: only [`write()`] knows what else a
-    /// write does.
+    /// The bits that keep what is written.
     pub writable: u64,
+    /// Those of the others that are always 1. The rest is 0.
+    pub ones: u64,
+    /// Only [`write()`] knows what else a write does that changes one of these bits.
+    pub asks: u64,
 }
 
 /// `None`: only [`read`] and [`write()`] know. It is for EL1's code alone, as programs may not use most of
@@ -562,10 +565,17 @@ pub fn plain(register: SysReg) -> Option<Plain> {
         Kept::Field(Field::TpidrEl1) => private + offset_of!(Private, tpidr_el1),
         _ => return None,
     };
-    let alone = row.write && row.after == After::Nothing && row.ones == 0 && row.idle == 0;
+    let asks = match row.after {
+        _ if !row.write => u64::MAX,
+        After::Nothing => row.idle,
+        After::Paging(bits) => bits | row.idle,
+        After::Context | After::Timers => u64::MAX,
+    };
     Some(Plain {
         offset,
-        writable: if alone { row.writable } else { 0 },
+        writable: row.writable,
+        ones: row.ones,
+        asks,
     })
 }
 

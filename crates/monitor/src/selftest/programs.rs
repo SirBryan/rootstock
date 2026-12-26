@@ -121,6 +121,7 @@ pub(super) fn run(number: u32) -> ! {
     kernel_state(&mut b);
     kernel_registers(&mut b);
     let_in(&mut b);
+    control(&mut b);
     barriers(&mut b);
     stripped(&mut b);
     noted(&mut b);
@@ -352,6 +353,31 @@ fn let_in(b: &mut Bench) {
     }
     b.vcpu.private.regs[pstate] = before;
     b.vcpu.private.pending = 0;
+}
+
+/// SCTLR_EL1 for a task that has other keys for its pointers is the unit's; what turns the MMU on is not.
+fn control(b: &mut Bench) {
+    const KEYS: u64 = 1 << 31 | 1 << 30 | 1 << 27 | 1 << 13;
+    const NEVER: u64 = 1 << 10 | 1 << 60;
+    let at = own(b.number);
+    let program = [
+        mrs(1, SysReg::SCTLR_EL1),
+        msr(SysReg::SCTLR_EL1, 2),
+        mrs(3, SysReg::SCTLR_EL1),
+        msr(SysReg::SCTLR_EL1, 1),
+        mrs(4, SysReg::SCTLR_EL1),
+        svc(WELL),
+    ];
+    let sctlr = el1::Place::Sctlr as usize;
+    let before = b.vcpu.private.regs[sctlr];
+    load(at, &program);
+    b.run(at, &[(2, before | KEYS | NEVER)]);
+    let x = &b.vcpu.cpu.x;
+    // What a CPU without some features has there reads as 1 once it has been written.
+    let ones = x[4] & !before;
+    assert_eq!([x[1], x[3]], [before, x[4] | KEYS]);
+    assert_eq!(ones & (KEYS | NEVER | 1), 0);
+    b.vcpu.private.regs[sctlr] = before;
 }
 
 /// XPACI and XPACD of anything, signed or not.

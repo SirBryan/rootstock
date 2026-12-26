@@ -11,7 +11,7 @@ use el1::{Absent, Place};
 use state::{Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
-use crate::asm::{Alu, Cc, Mem, Near, RAX, RCX, RDX, Shift, Wide, Width};
+use crate::asm::{Alu, Cc, Gpr, Mem, Near, RAX, RCX, RDX, Shift, Wide, Width};
 use crate::emit::{Away, Done, Emitter, Uncovered};
 use crate::memory::above;
 use crate::vop::{VMOVUPS_STORE, VPCLMULQDQ, VPXOR};
@@ -42,9 +42,6 @@ const DIT: i32 = 1 << 24;
 const PAN: u8 = 22;
 /// What CurrentEL says at EL1.
 const AT_EL1: u64 = 1 << 2;
-
-/// What a register of 32 bits keeps.
-const LOW: u64 = 0xffff_ffff;
 
 /// Whether it is a DC of the line at an address that writes it back, drops it, or both. All of this machine
 /// sees one memory, so nothing is done about the line; but the address is translated, and may fault.
@@ -277,18 +274,43 @@ impl Emitter<'_> {
             }
             _ => {
                 let plain = el1::plain(register).ok_or(Uncovered)?;
-                let from = match plain.writable {
-                    u64::MAX => self.read(rt, RAX),
-                    LOW => {
-                        self.copy(Width::B32, RAX, rt);
-                        RAX
-                    }
-                    _ => return Err(Uncovered),
-                };
-                self.asm.store(Width::B64, Mem::state(plain.offset), from);
+                let to = Mem::state(plain.offset);
+                if plain.asks == u64::MAX {
+                    return Err(Uncovered);
+                }
+                if plain.writable == u64::MAX && plain.asks == 0 {
+                    let from = self.read(rt, RAX);
+                    self.asm.store(Width::B64, to, from);
+                    return Ok(());
+                }
+                self.copy(Width::B64, RAX, rt);
+                if plain.asks != 0 {
+                    self.asm.mov(Width::B64, RCX, RAX);
+                    self.asm.alu(Width::B64, Alu::Xor, RCX, to);
+                    self.masked(RCX, plain.asks);
+                    let asks = self.asm.jump_if(Cc::Ne);
+                    self.leave(asks, Away::Through(Stub::SysWrite, 0), false);
+                }
+                self.masked(RAX, plain.writable);
+                if plain.ones != 0 {
+                    self.asm.mov_imm(RDX, plain.ones);
+                    self.asm.alu(Width::B64, Alu::Or, RAX, RDX);
+                }
+                self.asm.store(Width::B64, to, RAX);
             }
         }
         Ok(())
+    }
+
+    /// `register &= bits`, with the flags of the result. Uses `rdx`.
+    fn masked(&mut self, register: Gpr, bits: u64) {
+        if let Ok(bits) = u32::try_from(bits) {
+            self.asm
+                .alu_imm(Width::B32, Alu::And, register, bits as i32);
+        } else {
+            self.asm.mov_imm(RDX, bits);
+            self.asm.alu(Width::B64, Alu::And, register, RDX);
+        }
     }
 
     /// Before a change of PSTATE.DAIF, behind a test of what it lets in and [`PENDING`]: the host makes it if
