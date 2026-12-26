@@ -1055,6 +1055,32 @@ fn a_walk_finds_the_table_of_kernel_code_that_one_space_has() {
 }
 
 #[test]
+fn kernel_code_dropped_before_its_table_has_it_leaves_the_kernel_that_table() {
+    let setup = Setup {
+        limit: 1,
+        device: false,
+        ..DEVICE
+    };
+    for page_space in [SpaceId::GLOBAL, SpaceId(1)] {
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            machine.page_space = page_space;
+            vcpu.private.ctx = Ctx::EL1;
+            let table = runtime.table(machine.space, Ctx::EL1).unwrap();
+            let (found, of) = runtime
+                .code(vcpu, machine, translator, &mut None)
+                .unwrap()
+                .unwrap();
+            // As another vCPU may, between the two.
+            machine.cache.drop_frame(FRAME);
+            let table = runtime.reach(vcpu, machine, table, None, found, of);
+            assert_eq!(table.unwrap().space(), page_space);
+            let next = runtime.table(machine.space, Ctx::EL1);
+            assert_eq!(next.unwrap().space(), page_space);
+        });
+    }
+}
+
+#[test]
 fn a_program_runs_as_its_instructions_say_however_it_is_cut() {
     for limit in 1..=PROGRAM.len() {
         run(limit, 1 << 16, u64::MAX);

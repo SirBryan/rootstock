@@ -176,7 +176,7 @@ impl<'a> Runtime<'a> {
             {
                 break (start, table);
             }
-            let found = match self.code(vcpu, host, translator, &mut exit) {
+            let (found, of) = match self.code(vcpu, host, translator, &mut exit) {
                 Ok(Ok(found)) => found,
                 Ok(Err(fault)) => {
                     return after(host.exception(vcpu, Exception::Fetch(fault)), pc);
@@ -185,7 +185,7 @@ impl<'a> Runtime<'a> {
             };
             // Asked for again, as making room for the code lets go of it.
             if let Some(table) = self.table(space, ctx)
-                && let Some(table) = self.reach(vcpu, host, table, exit, found)
+                && let Some(table) = self.reach(vcpu, host, table, exit, found, of)
             {
                 break (found.host, table);
             }
@@ -231,8 +231,9 @@ impl<'a> Runtime<'a> {
         true
     }
 
-    /// Has translated code get to `found` by itself next time. Returns the table it goes on with, which
-    /// is another one if the kernel's is not for this unit; `None`: there is no room for that.
+    /// Has translated code get to `found`, which is of the space `of`, by itself next time. Returns the
+    /// table it goes on with, which is another one if the kernel's is not for this unit; `None`: there is
+    /// no room for that.
     fn reach(
         &mut self,
         vcpu: &Vcpu,
@@ -240,10 +241,17 @@ impl<'a> Runtime<'a> {
         table: Table,
         exit: Option<ExitId>,
         found: Found,
+        of: SpaceId,
     ) -> Option<Table> {
         if let Some(exit) = exit {
             self.cache.link(exit, found);
-        } else if !self.cache.enter(table, found) && table.space() == SpaceId::GLOBAL {
+        } else if !self.cache.enter(table, found)
+            && table.space() == SpaceId::GLOBAL
+            // A table also refuses what another vCPU has just dropped. With the table of one space, EL1 would
+            // go on with that one's code after a switch, as the host counts on it that a kernel which has
+            // met no code but everybody's needs none.
+            && of != SpaceId::GLOBAL
+        {
             // Asked for again: only now it has to be the one that EL1 is in.
             let own = self.cache.table(host.space(vcpu), table.ctx())?;
             self.cache.enter(own, found);
@@ -269,14 +277,14 @@ impl<'a> Runtime<'a> {
         Some(table)
     }
 
-    /// Finds the code of `vcpu.cpu.pc`, or has it made. `exit` is forgotten if that took a `quiet`.
+    /// Finds the code of `vcpu.cpu.pc` and the space it is of, or has it made. `exit` is forgotten if that took a `quiet`.
     fn code(
         &mut self,
         vcpu: &Vcpu,
         host: &mut impl Host,
         translator: &mut impl Translate,
         exit: &mut Option<ExitId>,
-    ) -> Result<Result<Found, Fault>, Stopped> {
+    ) -> Result<Result<(Found, SpaceId), Fault>, Stopped> {
         let mut tries = 0;
         loop {
             let since = self.cache.now();
@@ -294,7 +302,7 @@ impl<'a> Runtime<'a> {
                 space,
             };
             if let Some(found) = self.cache.find(&key, word, since) {
-                return Ok(Ok(found));
+                return Ok(Ok((found, space)));
             }
             // A change after the walk is one after `since` as well, so `place` refuses what is made of
             // the wrong words.
@@ -304,7 +312,7 @@ impl<'a> Runtime<'a> {
             let words = &self.words[..page.words];
             self.cache.compare(frame, since, words);
             if let Some(found) = self.cache.find(&key, word, since) {
-                return Ok(Ok(found));
+                return Ok(Ok((found, space)));
             }
             let place = |unit: &Unit| {
                 let (cache, addresses) = (self.cache, self.addresses);
@@ -349,7 +357,7 @@ impl<'a> Runtime<'a> {
                         self.cache.set_digest(&key, digest);
                     }
                     if let Some(found) = self.cache.find(&key, word, since) {
-                        return Ok(Ok(found));
+                        return Ok(Ok((found, space)));
                     }
                     // Another vCPU has dropped it already.
                 }
