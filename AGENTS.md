@@ -15,6 +15,7 @@ Read these before you change code:
 
 - [docs/interfaces.md](docs/interfaces.md): the contract between the crates, and the rules that keep
   the translation correct.
+- [docs/arm64-host.md](docs/arm64-host.md): how the same code runs on an arm64 host, if you work on that.
 - [docs/plan.md](docs/plan.md): the pieces, the stages with their pass marks, and the risks.
 
 ## Priorities

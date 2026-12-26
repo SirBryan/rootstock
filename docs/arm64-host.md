@@ -1,0 +1,157 @@
+# On an arm64 host
+
+How arm64e code, and an ARM system made for Apple's CPUs, runs on an arm64 CPU that lacks what it uses: pointer authentication, LSE atomics, RCpc loads, half precision, AES and SHA, PAN, pages of
+16 KiB. The least CPU we serve is ARMv8.0 with CRC32, such as a Cortex-A72. [interfaces.md](interfaces.md) is about x86-64 hosts; its sections 8 and 9 hold here too where this page says nothing else.
+
+## 1. The decision: in place
+
+**Guest code runs on the CPU as it is**, with every register, the PC and SP where the guest has them. Only the words this CPU cannot do, or would do otherwise, are replaced, in a copy of the page that
+is mapped at the guest's own address. The guest never sees the copy. The other way, units with links and lookups as on x86, would need the same replacements and pay for branches, calls, returns and
+two or three registers besides. It stays in reserve for what this way can't do; so far that is nothing.
+
+A replaced word has one of four fates (crate `inplace`):
+
+| Fate | For | Price on a Cortex-A72 |
+|---|---|---|
+| **Same** | All that the CPU does as the guest's CPU would. A list says which words these are; a word on no list is Trap | 0 |
+| **Word**: one other word | `RETAA` is `RET`, `BLRAAZ` is `BLR`, `LDRAA` is `LDR`, `LDAPR` is `LDAR`; `PACIA`, `AUTDA` and their like are `NOP` | 0; `LDAR` 5 |
+| **Stub**: a branch to some words nearby, which end in a branch back | LSE atomics, `LDAPUR`, `XPACD`, DotProd, AES, the guest kernel's system registers | 4 for the two branches, 6 to 11 more where registers must be freed |
+| **Trap**: an undefined word, done by the monitor | What is rare, long or not known here, and any stub that finds no room within 128 MiB | 137 at the least, 220 with all general registers saved |
+
+Signing gives the plain pointer and checking never fails, as on x86. `PACGA` gives a cheap mix of its operands.
+
+### Why the guest's kernel runs at EL0 too
+
+- **Only EL0 can have pages that run and can't be read.** ARMv8.0 lets EL1 read whatever it runs. So a kernel at EL1 would read replaced words where it keeps constants and jump tables between its
+  functions, and no scan can tell those from instructions. At EL0 each read of a copy faults, and is given the true bytes (section 3). Tried on the CPU: such a page runs, and a load from it faults.
+- **It is not slower.** Masking and unmasking interrupts at EL1 takes 78 cycles on this CPU. A stub that reads its
+  value from memory takes 4; one that sets the mask in memory and looks for waiting interrupts is not written yet, and its parts add up to about 10.
+- The monitor's own memory is EL1's alone, so neither a program nor the guest's kernel can reach it. On x86 the kernel can.
+
+### What was measured
+
+Cycles on a Cortex-A72 at 1.8 GHz, the loop taken off, 2026-12-26. The first table in a process, the second in a KVM virtual machine. Independent iterations overlap, so small figures are lower bounds.
+
+| In a process | |
+|---|---|
+| Branch to a stub and back | 4 |
+| Call and `RET`; the same with `BR X30` | 4; 4 |
+| Atomic add as LL/SC with acquire and release, registers free | 30 |
+| The same in a stub, registers free | 30 |
+| The same in a stub, one register put into TPIDR_EL0 and one into memory | 36 |
+| The same, and TPIDR_EL0 restored for the guest | 41 |
+| `LDAR`; `LDR` and `DMB ISHLD` | 5; 3 |
+| A register to TPIDR_EL0 and back | 12 |
+| Load through the other view, in a stub (section 3) | 12 |
+| Read or write of FPSR | 30 for both |
+| SIGILL and return | 6460 |
+
+| In a virtual machine | |
+|---|---|
+| EL0 to EL1 and back, by `SVC`; by an undefined word | 142; 137 |
+| The same with all general registers saved and loaded | 221 |
+| Both TTBRs written on the way | 54 more |
+| A load that faults, and return | 472 |
+| `MSR DAIFSet` and `DAIFClr`; `SPSel` there and back | 78; 78 |
+| `TLBI` of one page with its `DSB` and `ISB` | 577 |
+| Call to KVM; device read in QEMU | 3390; 13630 |
+
+## 2. Stubs
+
+A stub needs registers, and all 31 are the guest's. So it begins by putting one into TPIDR_EL0, which costs no register to reach, and two more into the vCPU's save area, which `ADRP` finds: each vCPU
+has page tables of its own, with its own save area at the same address. The guest's TPIDR_EL0 is therefore kept elsewhere: in TPIDRRO_EL0 while a program runs, so that `MRS Xn, TPIDR_EL0` becomes one
+other `MRS`.
+
+```text
+        msr   tpidr_el0, x16          save
+        adrp  x16, save
+        stp   x17, x15, [x16]
+    1:  ldaxr x15, [x1]               body: LDADDAL x2, x3, [x1]
+        add   x17, x15, x2
+        stlxr w16, x17, [x1]
+        cbnz  w16, 1b                 commit: the store has been done
+        dmb   ish                     acquire and release in one instruction order everything around it; LL/SC alone does not
+        mov   x3, x15
+        adrp  x16, save               restore
+        ldp   x17, x15, [x16]
+        mrs   x16, tpidr_el0
+        b     back
+```
+
+**Exact state.** `inplace::recover` takes a PC inside a stub and says how to get out of it:
+- Before `commit`: nothing of the guest's has changed but the borrowed registers. They are restored, and the PC is the replaced instruction's. A fault can only be here.
+- From `commit` on: the rest of the stub must be done. The monitor lets it run to its end from a copy of its own, whose last word is a trap, with interrupts masked. The rest is straight code.
+
+So a stub has all its memory accesses that can fault before `commit`, and changes no guest register, flag or FPSR before it. An interrupt is taken with the PC in a stub only through `recover`. No address
+of a stub is ever seen by the guest: `ELR`, `X30` and `ADR` hold guest addresses, as the calls and branches themselves are never moved into a stub.
+
+**Where stubs live.** Within 128 MiB of their page, at addresses the guest has mapped nothing at. If the guest maps something there later, the stubs move. Where no room is found the word is Trap: slower,
+and as right.
+
+## 3. Pages
+
+**Two views.** The guest's addresses have 47 bits in each half and the CPU's 48, so everything the guest has mapped can be reached a second time, with bit 47 inverted.
+
+| View | A page that the guest runs | Any other page |
+|---|---|---|
+| The guest's address | The copy: EL0 may run it, nothing else | The page itself, with the guest's rights, not executable |
+| Bit 47 inverted, only once a stub asks for it | The page itself, with the guest's rights, not executable | The same, as an instruction that once read a copy reads other pages too |
+
+- **A page is copied when it is first run**, 4 KiB at a time, after a walk that finds execute permission. Every word of the copy is vetted then, so nothing runs that was not looked at.
+- **A load or store that hits a copy faults.** The monitor does it by hand once, and makes that instruction a stub that uses the other view: 12 cycles instead of about 500. Jump tables and constants
+  between functions are reached this way. What it reads is always the guest's own bytes.
+- **This is the price of being exact**: nothing for code that reads no code pages; 12 cycles for each load by an instruction that has done so. The cheaper way, copies that can be read, would save those 12
+  and give wrong bytes wherever a constant looks like an instruction that is replaced.
+- **Changed code is seen by `ic`**, as in rule 8: `IC IVAU` traps, and the copies of that frame go, once every vCPU has let go of them.
+- **A known difference from an ARM CPU.** A guest that uses an address with bit 47 inverted should get a translation fault. Where the other view of a page is mapped it reaches that page, with the rights it
+  has there anyway. The other view of a page is made only when a stub asks for it, and only instructions that have hit a copy get such a stub, so nearly all such addresses fault as they should.
+- A copy belongs to a frame, an address and a level, as its branches to stubs are relative.
+
+**Levels.** The guest's EL0 and EL1 have a set of tables each per address space, since the CPU sees both as EL0: a program's has only what programs may touch. A switch writes TTBR0 and TTBR1. `LDTR` and
+`STTR` of the guest's kernel check the half of the address in a stub.
+
+**16 KiB pages** are four entries of 4 KiB, as on x86, by the same `mmu`. It needs the entries' form as a parameter.
+
+## 4. What the guest sees
+
+`el1`'s identity, without what this host can't keep:
+
+| Not offered | Why |
+|---|---|
+| PAN, UAO | Each switch would be a change of tables, about 200 cycles, twice for each copy between kernel and program |
+| LSE2 | ARMv8.0 does not promise that `LDP` or a `Q` load is done at once. macOS counts on it, so macOS on such a host needs an answer first |
+
+Everything else that Apple's CPUs have and `el1` offers is there, by one of the four fates.
+
+**What the CPU does without a trap, and otherwise than the guest's**, is what a list of undefined words would miss, so it is named here and in `inplace`: `XPACLRI` (a `NOP` here), all of TPIDR_EL0 and
+TPIDRRO_EL0, FPCR's bits for half precision, the identity, cache and counter registers EL0 can read, `IC IVAU` and `DC CVAU` where the host lets EL0 use them, and `LDTR` and `STTR` at the guest's EL1.
+
+## 5. In a process
+
+The same crate serves a Linux process, which is where instructions and programs are tested first (crate `run-arm64`). Three things differ:
+- **A word is replaced when it first raises SIGILL**, not when its page is first run, since a process can't have pages that run and can't be read. So constants stay whole, but a program that reads
+  its own replaced instructions sees the replacement. The few words that would not raise it (section 4) are looked for in the program's executable segments before it starts.
+- The save area is one, as the program has one thread.
+- The guest's TPIDR_EL0 is in the save area, as a process can't set TPIDRRO_EL0.
+
+## 6. In a virtual machine
+
+The monitor (crate `monitor-arm64`) is a flat file that QEMU starts with KVM on its plain `virt` machine, in place of a kernel. It runs at EL1 with 4 KiB pages. The guest's machine is in it: `el1` for registers,
+exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk and the shadow tables. The serial port is QEMU's. The host's own interrupt controller only has to deliver the monitor's interrupts.
+
+## 7. How it is checked
+
+| What | How |
+|---|---|
+| The list of what stays the same | Every encoding of Arm's table is Same, Word, Stub or Trap by name; what `a64::need` says is beyond ARMv8.0 is never Same |
+| Instructions | `a64-tests`: the recorded answers of an Apple chip, on the ARMv8.0 CPU itself |
+| Stubs | Stopped at each of their words, before and after `commit`: the state must be the one before or the one after the instruction |
+| Programs | Built for `apple-m1` with signed returns and pointers; without us they end with SIGILL |
+| The guest | Bare programs, then a Linux of 16 KiB pages that needs LSE and pointer authentication |
+| Speed | The same program built for ARMv8.0 natively, against the arm64e build through us |
+
+## 8. Open
+
+- The time to copy and vet a page, and the memory the copies take.
+- Whether `LDP` and `Q` loads are ever torn on the CPUs we meet. A litmus test tells, but no manual promises it.
+- macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.
