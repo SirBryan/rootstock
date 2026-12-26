@@ -73,12 +73,12 @@ fn mxcsr(fpcr: u32) -> u64 {
 }
 
 /// FPSR's cumulative bits for the exceptions in MXCSR.
+///
+/// "Denormal operand" has none: ARM's Input Denormal says that such an operand was taken for zero,
+/// which is when x86 does not report it.
 fn fpsr(mxcsr: u64) -> u32 {
-    // Invalid, denormal operand, division by zero, overflow, underflow, inexact.
-    const BITS: [u32; 6] = [0, 7, 1, 2, 3, 4];
-    (0..)
-        .zip(BITS)
-        .fold(0, |all, (at, bit)| all | ((mxcsr >> at & 1) as u32) << bit)
+    // Invalid is bit 0 in both. Division by zero, overflow, underflow and inexact are one bit lower.
+    (mxcsr & 1 | mxcsr >> 1 & 0x1e) as u32
 }
 
 #[cfg(test)]
@@ -129,10 +129,19 @@ mod tests {
         cpu.fpsr = 1 << 3;
         let plan = Plan::new(Features::default());
         let mut frame = Frame::RESET;
-        frame.mxcsr |= 1 << 1 | 1 << 5;
+        frame.mxcsr |= 1 << 2 | 1 << 5;
         store(&mut cpu, &mut frame, &plan.map, FlagsAt::Saved);
-        assert_eq!(cpu.fpsr, 1 << 7 | 1 << 4 | 1 << 3);
+        assert_eq!(cpu.fpsr, 1 << 3 | 1 << 1 | 1 << 4);
         assert_eq!(frame.mxcsr, Frame::RESET.mxcsr);
+    }
+
+    #[test]
+    fn each_exception_has_its_bit_but_a_denormal_operand_has_none() {
+        // Invalid, denormal operand, division by zero, overflow, underflow, inexact.
+        let bits = [1, 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4];
+        for (at, bit) in (0..).zip(bits) {
+            assert_eq!(fpsr(0x1f80 | 1 << at), bit, "MXCSR's bit {at}");
+        }
     }
 
     #[test]
