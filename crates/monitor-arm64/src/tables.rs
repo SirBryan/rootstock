@@ -65,6 +65,8 @@ const DEVICE: u64 = 1 << 2 | MEMORY;
 const NEVER_RUNS: u64 = 1 << 54;
 /// A bit that the CPU leaves to us: the system's own page, which can be run.
 const ITSELF: u64 = 1 << 55;
+/// Another: the system says that the mapping is global. For the CPU none is, as each program's tables are apart.
+const GLOBAL: u64 = 1 << 56;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 const BLOCK_BITS: u32 = 21;
@@ -126,6 +128,10 @@ impl Frame {
 
 fn shift(level: u32) -> u32 {
     12 + 9 * (level - 1)
+}
+
+const fn global(leaf: &Leaf) -> u64 {
+    if leaf.allows.global { GLOBAL } else { 0 }
 }
 
 fn is_high(va: u64) -> bool {
@@ -197,6 +203,8 @@ pub(crate) struct Tables {
     kernel: Frame,
     /// The space that `kernel` is of, if it has mappings that are not global.
     private: Option<u16>,
+    /// Some low half has had a mapping that is global for the guest.
+    low_global: bool,
     large: Vec<(u64, u32)>,
     number: usize,
 }
@@ -228,6 +236,7 @@ impl Tables {
             clock: 0,
             kernel: high_half(),
             private: None,
+            low_global: false,
             large: Vec::new(),
             number,
         }
@@ -314,11 +323,11 @@ impl Tables {
 
     /// Every mapping goes. The tables stay. Whether there was code among them.
     pub(crate) fn clear(&mut self) -> bool {
-        let mut code = clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
+        let mut code = clear(self.kernel, 4, 0, u64::MAX, 0, &mut |_| {});
         for set in self.sets.iter().flatten() {
-            code |= clear(set.low, 4, 0, u64::MAX, &mut |_| {});
+            code |= clear(set.low, 4, 0, u64::MAX, 0, &mut |_| {});
             if set.key.el0 {
-                code |= clear(set.high, 4, 0, u64::MAX, &mut |_| {});
+                code |= clear(set.high, 4, 0, u64::MAX, 0, &mut |_| {});
             }
         }
         self.large.clear();
@@ -397,6 +406,7 @@ impl Tables {
 
     /// Notes a mapping of the guest's that is about to have a part here.
     fn note(&mut self, leaf: &Leaf) {
+        self.low_global |= leaf.allows.global && !is_high(leaf.va);
         if is_high(leaf.va)
             && !leaf.allows.global
             && let Some(set) = &self.sets[self.now]
@@ -425,6 +435,7 @@ impl Tables {
         if !leaf.allows.write || user && !leaf.allows.user {
             flags |= READ_ONLY;
         }
+        flags |= global(leaf);
         let writes = flags & READ_ONLY == 0;
         let block = va & !((1 << BLOCK_BITS) - 1);
         if leaf.bits >= BLOCK_BITS
@@ -472,7 +483,8 @@ impl Tables {
         if place.swap(0, Relaxed) & VALID != 0 {
             way::forget(va);
         }
-        place.store(page | VALID | TABLE | DEVICE | NEVER_RUNS | rights, Relaxed);
+        let flags = VALID | TABLE | DEVICE | NEVER_RUNS | global(leaf);
+        place.store(page | flags | rights, Relaxed);
         way::store_is_seen();
     }
 
@@ -487,7 +499,8 @@ impl Tables {
         if place.swap(0, Relaxed) & VALID != 0 {
             way::forget(va);
         }
-        place.store(page | VALID | TABLE | MEMORY | ITSELF | rights, Relaxed);
+        let flags = VALID | TABLE | MEMORY | ITSELF | global(leaf);
+        place.store(page | flags | rights, Relaxed);
         way::store_is_seen();
     }
 
@@ -499,7 +512,8 @@ impl Tables {
             way::forget(va);
         }
         // Without `USER`, EL0 may not load, and yet run it.
-        place.store(copy | VALID | TABLE | MEMORY | READ_ONLY, Relaxed);
+        let flags = VALID | TABLE | MEMORY | READ_ONLY | global(leaf);
+        place.store(copy | flags, Relaxed);
         way::store_is_seen();
     }
 
@@ -527,14 +541,14 @@ impl Tables {
             Op::Space(asid) => {
                 let mut code = false;
                 if self.private == Some(asid) {
-                    code |= clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
+                    code |= clear(self.kernel, 4, 0, u64::MAX, 0, &mut |_| {});
                     way::forget_everywhere();
                 }
                 for place in 0..SETS {
                     if let Some(set) = &self.sets[place]
                         && set.key.asid == asid
                     {
-                        code |= clear(set.low, 4, 0, u64::MAX, &mut |_| {});
+                        code |= clear(set.low, 4, 0, u64::MAX, 0, &mut |_| {});
                         way::forget_space(self.asid(place));
                     }
                 }
@@ -564,15 +578,18 @@ impl Tables {
             }
         };
         if is_high(first) {
-            code |= clear(self.kernel, 4, first, last, &mut forget);
+            code |= clear(self.kernel, 4, first, last, 0, &mut forget);
         }
         for set in self.sets.iter().flatten() {
             if is_high(first) {
                 if set.key.el0 {
-                    code |= clear(set.high, 4, first, last, &mut forget);
+                    code |= clear(set.high, 4, first, last, 0, &mut forget);
                 }
             } else if asid.is_none_or(|asid| asid == set.key.asid) {
-                code |= clear(set.low, 4, first, last, &mut forget);
+                code |= clear(set.low, 4, first, last, 0, &mut forget);
+            } else if self.low_global {
+                // A `TLBI` for an address is also for what is global there, whatever ASID it names.
+                code |= clear(set.low, 4, first, last, GLOBAL, &mut forget);
             }
         }
         if count > 64 {
@@ -587,9 +604,16 @@ impl Tables {
     }
 }
 
-/// Takes out the mappings of `first..=last`, and tells the address of each. The tables stay. Whether one of them could
-/// be run.
-fn clear(table: Frame, level: u32, first: u64, last: u64, gone: &mut impl FnMut(u64)) -> bool {
+/// Takes out the mappings of `first..=last` that have the bits `only`, and tells the address of each. The tables stay.
+/// Whether one of them could be run.
+fn clear(
+    table: Frame,
+    level: u32,
+    first: u64,
+    last: u64,
+    only: u64,
+    gone: &mut impl FnMut(u64),
+) -> bool {
     let mut code = false;
     let size = 1 << shift(level);
     let mut at = first & !(size - 1);
@@ -606,10 +630,11 @@ fn clear(table: Frame, level: u32, first: u64, last: u64, gone: &mut impl FnMut(
                         level - 1,
                         at.max(first),
                         end.min(last),
+                        only,
                         gone,
                     );
                 }
-            } else {
+            } else if value & only == only {
                 entry.store(0, Relaxed);
                 code |= value & NEVER_RUNS == 0;
                 gone(at);
