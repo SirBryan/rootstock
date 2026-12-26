@@ -99,6 +99,34 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 | **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | M5 |
 | **M7 Ahead of time** | Kernel and libraries translated on the user's computer. Programs at 45 % in the middle. First start of an app within a fifth of its second | M6, careful compiler |
 
+### What macOS's kernel asks of the CPU, for M4
+
+From Apple's published kernel source and a count of the registers in macOS 27's kernel for virtual machines (`kernel.release.vmapple`), beside what Linux already uses. **Not in that kernel at all**, though
+kernels for Apple's chips have them: guarded levels (GXF), SPRR and APRR, the KTRR and CTRR locks, the memory controller's (AMCC), Apple's interrupt controller with its IPI registers, and the performance
+monitor. In M4 the log has a line for each register, word and call that nothing answers.
+
+| Register or call | What it must do | State |
+|---|---|---|
+| `hvc` 0xC1000000 to 0xC1000006 and 0xC10000F0: the keys of signatures | Answer 0 and keep X1 to X3, or the kernel stops for good. About 30 000 calls in a billion instructions | Done. Number 1, which asks for keys, is refused: that kernel doesn't call it |
+| `hvc` 0x84000002 (CPU_OFF), 0xC4000003 (CPU_ON) | Switch vCPUs. At sleep each vCPU but the first goes off | Done |
+| `hvc` 0xC400000E (SYSTEM_SUSPEND) | Sleep, then start at the address given. The kernel stops for good if refused | Done. QEMU is not told, so to it the machine is idle |
+| `hvc` 0x8300FF01, 0x8300FF03, 0x8300FEFF | Name the hypervisor and what it offers: the time since the host's start, its session, and a lock's waiter that sleeps until it is woken | Refused, and the kernel does without. The last one is worth measuring at M6 |
+| ICC_IAR0, EOIR0, BPR0, IGRPEN0 (_EL1); GICR_IGROUPR0, GICD_CTLR | The virtual timer, PPI 27, is in group 0 and comes as an FIQ. The kernel looks at CNTV_CTL first and at IAR0 after it, and may have stopped the timer when it writes EOIR0 | Done, in `gic` |
+| ICC registers of group 1, SGIs | Devices' interrupts and those between vCPUs, by a driver that is not in the kernel's own file and so not in the count | Done as Arm's manual has them |
+| CNTV_TVAL, CNTV_CTL | The only timer | Done |
+| CNTP_CTL | Written, to keep the physical timer quiet | Done |
+| CNTKCTL_EL1 | The clock for programs; an event for `wfe` every microsecond or so | Kept. `wfe` is a short pause that always ends, so no event is needed |
+| ISR_EL1, `wfi` | Idle with interrupts masked, woken by one that waits | Done |
+| SPSel, SP_EL0, SP_EL1 | The kernel runs on SP_EL0; SP_EL1 is for exceptions, whose vectors are then the first four | Done |
+| ACTLR_EL1 | Read, changed and written back for each thread: x86's memory order, Apple's floating point | Reads 0, writes are dropped. AIDR_EL1 is 0, which says that there is none of it |
+| S3_3_C15_\*, S3_4_C15_\*, S3_5_C15_\*, S3_6_C15_\* | Apple's own, 13 of them, each for a feature that an identification register would tell of | Undefined. macOS 26 to its desktop, under a CPU without them, touched none |
+| S3_6_C15_C1_5, S3_4_C15_C2_7, TINDEX_EL0, TPIDR2_EL0, CNTVCTSS_EL0 | The same in the system's libraries, among them the way to write JIT code and a clock read that needs no barrier. They ask the kernel's page of features first | Undefined, as above |
+| SVCR, SMCR_EL1, SMPRI_EL1, SVE and AMX instructions | Only if offered | Undefined. ID_AA64PFR0_EL1, PFR1 and SMFR0 say so |
+| SCTLR_EL1, TCR_EL1 | All of its bits at once, among them some of extensions that this CPU lacks. The kernel doesn't check what stayed | Done: bits without a meaning stay as they are, and the log names them |
+| APIAKey to APGAKey | Not touched: the calls above do it | Kept. No signature depends on them |
+| TLBI by range, by address and by ASID, IS, OS and of one vCPU; AT S1E0 and S1E1; DC CISW, CIVAC and ZVA; IC IALLUIS and IVAU | As Arm's manual says | Done |
+| DBGBVR, DBGBCR, DBGWVR, DBGWCR | As many as ID_AA64DFR0_EL1 says, for each thread that a debugger has set one in | Kept, without effect: section 6 |
+
 **Beside them, on an arm64 host** (its own lane, which holds up nothing above):
 
 | | Done when | Needs |
