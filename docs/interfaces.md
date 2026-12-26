@@ -434,6 +434,19 @@ and out of those that vCPUs use, and a program that comes back later has its tab
 **A TLBI or an `ic` drops no unit, it puts its page to sleep**: the links from other pages, the table entries and every `Found` of it are cut, and the vCPUs let go of it, as if it were dropped. After a TLBI
 a walk that finds the same frame at the same address finds the units again. After an `ic` the first to come there compares the words that each was made from with a new copy of the page, for all
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `drop_mapping` alone is for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.
+**A space takes over what sleeps in another.** A program that ends leaves its code asleep, and the next process with the same program would make all of it anew. So `find` gives a space that has nothing of a frame a page of it
+that is asleep elsewhere, in the same context, once every vCPU has been quiet since it fell asleep. The page gets the new key, for its new address too: then each `Reloc::GuestPc` in the code goes up by the difference. Links inside
+the page stay, and those that lead out of it go back to their stubs, unless the page is at the same address and they lead to what the new space has as well (GLOBAL's, or its region's). The page is still asleep then, and `find` asks of it what it asks of each: a walk
+begun after every drop of the new key, and bytes that nobody has said to have changed. Units of a region, of GLOBAL and of `FLAT` are neither given nor taken. Nothing leads to the page by its old key any more:
+
+| What knew it | Why nobody follows it |
+|---|---|
+| Lookup tables, links from other pages, a `Found` or an `ExitId` somebody holds, return stacks | Gone since it fell asleep, or not used after a `quiet` |
+| Lists of pages to drop for an address or a space | A page that is asleep is in none; it comes in by its new key as it wakes |
+| The drop that waits for it to be left, by the old key | It has passed, so whoever finds it waits for nothing |
+| The space it was of, which comes back to the page | It finds nothing, as after making room, or something else that is asleep. It has the page whole or not at all, as a page changes hands under the lock |
+| Marks of a frame: changed bytes, digests, words that met tags; `Kept`'s | They go by frame and digest, and are the same for all |
+
 **Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: loads, stores, system and
 floating-point instructions, and any with a `Reloc::Stub` in its row; `None` for other arithmetic and branches. A host that shows code reads the memory for those.
 Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
@@ -452,7 +465,7 @@ multiple of 4096:
 | Records | One after the other: the units made from a page in a context, each behind its length and the words it was made from, unpatched, little-endian, no pointers |
 
 - **A start reads the indexes alone.** A page is looked up by its hash (`PageDigest`) when it is first run, and only then are its records read and their sums checked, once in a run. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
-- **A unit is unpacked and placed when code goes there**, in each address space by itself. A new process wants a few of a page's units: to place all cost as much time as to translate those few.
+- **A unit is unpacked and placed when code goes there**, in each address space by itself, unless one is asleep that can be taken over. A new process wants a few of a page's units: to place all cost as much time as to translate those few.
 - **What was read, and what is translated in this run, stays at hand**, what was asked for longest ago going first, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
 - **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So two pages with the same hash, and a hash taken a little too early, cost time and no more.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
@@ -584,7 +597,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
-   **What the cache knows of a unit stays as long as its memory**, does not change, and is freed in the same step. So a vCPU that left a unit may read it without the lock until its own next
+   **What the cache knows of a unit stays as long as its memory**, and is freed in the same step. It changes only as another space takes the unit over, once every vCPU has been quiet since nothing leads there any more. So a vCPU that left a unit may read it without the lock until its own next
    `quiet` (`Cache::origin`, `Cache::behind`): before that the unit's place cannot be another's, whoever dropped it.
    **The return stack holds host addresses**, so a vCPU empties both of its own before each `quiet`: it points them at a sentinel pair that matches no
    ARM address, and a return there goes to `Lookup`. When the space changes, it empties EL0's, and of EL1's the entries for the low half.
