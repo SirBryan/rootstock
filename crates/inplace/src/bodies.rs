@@ -3,16 +3,14 @@
 //! Each keeps to one rule: what can fault, and nothing that the guest can see, comes before the first
 //! [`At::After`]. LL/SC loops change memory at the store that succeeds, so the word behind it is
 //! [`At::Tried`].
+//!
+//! `taken` names the registers that a stub must not borrow: the instruction's own, and those of the loop around it.
 
-use a64::{AtomicOp, Cond, Inst, Mask, Reg, Size, SysReg, V};
+use a64::{AtomicOp, Cond, Mask, Reg, Size, SysReg, V};
 
 use crate::asm;
 use crate::fate::Tags;
 use crate::stub::{At, Builder, Stub, save};
-
-fn taken(inst: &Inst) -> Mask {
-    inst.uses() | inst.defs()
-}
 
 const fn wide(size: Size) -> bool {
     matches!(size, Size::D)
@@ -36,7 +34,7 @@ pub(crate) struct Atomic {
     pub(crate) rn: Reg,
 }
 
-pub(crate) fn atomic(inst: &Inst, a: &Atomic) -> Stub {
+pub(crate) fn atomic(taken: Mask, a: &Atomic) -> Stub {
     let (size, is_wide) = (a.size, wide(a.size));
     // The least and the greatest take a comparison, and the flags are the guest's.
     let choice = match a.op {
@@ -50,7 +48,7 @@ pub(crate) fn atomic(inst: &Inst, a: &Atomic) -> Stub {
         AtomicOp::Swp => 2,
         _ => 3 + usize::from(choice.is_some()),
     };
-    let mut b = Builder::new(taken(inst), borrowed, 0);
+    let mut b = Builder::new(taken, borrowed, 0);
     let (status, old) = (b.x(0), b.x(1));
     if choice.is_some() {
         let flags = b.x(3);
@@ -111,8 +109,8 @@ const fn next(reg: Reg) -> Reg {
     if reg.0 >= 30 { Reg::ZR } else { Reg(reg.0 + 1) }
 }
 
-pub(crate) fn compare_and_swap(inst: &Inst, c: &Swap) -> Stub {
-    let mut b = Builder::new(taken(inst), 2, 0);
+pub(crate) fn compare_and_swap(taken: Mask, c: &Swap) -> Stub {
+    let mut b = Builder::new(taken, 2, 0);
     let (status, old) = (b.x(0), b.x(1));
     let again = b.here();
     b.push(
@@ -152,9 +150,9 @@ pub(crate) fn compare_and_swap(inst: &Inst, c: &Swap) -> Stub {
     b.finish()
 }
 
-pub(crate) fn compare_and_swap_pair(inst: &Inst, c: &Swap) -> Stub {
+pub(crate) fn compare_and_swap_pair(taken: Mask, c: &Swap) -> Stub {
     let is_wide = wide(c.size);
-    let mut b = Builder::new(taken(inst), 3, 0);
+    let mut b = Builder::new(taken, 3, 0);
     let (status, low, high) = (b.x(0), b.x(1), b.x(2));
     let ordered = i32::from(c.acquire && c.release);
     let again = b.here();
@@ -205,8 +203,8 @@ pub(crate) fn between(first: Option<u32>, access: u32, second: u32) -> Stub {
 }
 
 /// LDRAA and LDRAB where no single load has the offset.
-pub(crate) fn far_load(inst: &Inst, rt: Reg, rn: Reg, off: i32, back: bool) -> Stub {
-    let mut b = Builder::new(taken(inst), 1, 0);
+pub(crate) fn far_load(taken: Mask, rt: Reg, rn: Reg, off: i32, back: bool) -> Stub {
+    let mut b = Builder::new(taken, 1, 0);
     let address = b.x(0);
     b.push(At::Before, asm::add_imm(address, rn, off));
     b.push(At::Before, asm::x_at(true, rt, address, 0));
@@ -238,8 +236,8 @@ pub(crate) fn strip(rd: Reg, tags: Tags) -> Stub {
 }
 
 /// PACGA: a checksum of both operands in the upper half, where the signature would be.
-pub(crate) fn mix(inst: &Inst, rd: Reg, rn: Reg, rm: Reg) -> Stub {
-    let mut b = Builder::new(taken(inst), 1, 0);
+pub(crate) fn mix(taken: Mask, rd: Reg, rn: Reg, rm: Reg) -> Stub {
+    let mut b = Builder::new(taken, 1, 0);
     let sum = b.x(0);
     b.push(At::Before, asm::crc32cx(sum, Reg::ZR, rn));
     b.push(At::Before, asm::crc32cx(sum, sum, rm));
@@ -258,7 +256,7 @@ pub(crate) fn invert_carry() -> Stub {
 
 /// SDOT and UDOT. `lane`: with one group of `vm` for all.
 pub(crate) fn dot(
-    inst: &Inst,
+    taken: Mask,
     signed: bool,
     full: bool,
     vd: V,
@@ -266,7 +264,7 @@ pub(crate) fn dot(
     vm: V,
     lane: Option<u8>,
 ) -> Stub {
-    let mut b = Builder::new(taken(inst), 1, 2);
+    let mut b = Builder::new(taken, 1, 2);
     let (low, high) = (b.v(0), b.v(1));
     let with = match lane {
         Some(lane) => {
@@ -296,8 +294,8 @@ pub(crate) fn thread_read(rt: Reg) -> Stub {
 }
 
 /// `MSR TPIDR_EL0, rt` there.
-pub(crate) fn thread_write(inst: &Inst, rt: Reg) -> Stub {
-    let mut b = Builder::new(taken(inst), 1, 0);
+pub(crate) fn thread_write(taken: Mask, rt: Reg) -> Stub {
+    let mut b = Builder::new(taken, 1, 0);
     let area = b.x(0);
     b.save_area(At::Before, area);
     // Not the guest's memory, and it can be written again.

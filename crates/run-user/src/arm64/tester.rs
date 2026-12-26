@@ -111,8 +111,9 @@ impl Tester {
         })
     }
 
-    /// Stops every run before word `index` of the first stub it comes to, and has it leave the stub from
-    /// there and go on: what an interruption at that word does. `None` stops nowhere.
+    /// Stops every run before word `index` of the first stub it comes to, or of that for the loop around the
+    /// word, and has it leave the stub from there and go on: what an interruption at that word does. `None` stops
+    /// nowhere.
     pub fn stop_in_stubs(&mut self, index: Option<usize>) {
         self.stop_at = index;
         self.stopped = false;
@@ -160,7 +161,7 @@ impl Tester {
                 Stop::Interrupted | Stop::Lost => {}
                 Stop::Undefined => match self.patches.meet(state.pc)? {
                     Met::Replaced => {
-                        let stub = self.patches.stub_of(state.pc);
+                        let stub = self.patches.newest();
                         if let (Some(index), Some((at, len))) = (stop_at, stub)
                             && index < len
                         {

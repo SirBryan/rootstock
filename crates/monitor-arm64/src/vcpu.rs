@@ -197,7 +197,8 @@ impl Runner {
         };
         let lacks_page =
             matches!(stop, Stop::Exception { esr, far } if lacks(esr, far, inside.region));
-        if lacks_page && inside.open && self.map_stubs(owner, pc) {
+        // Whoever takes all mappings away counts on it that a loop is left then: its code may be gone.
+        if lacks_page && inside.open && self.map_stubs(owner, pc) && !inside.stub.is_loop() {
             return Left::Inside;
         }
         let left = if lacks_page {
@@ -205,23 +206,28 @@ impl Runner {
         } else {
             Left::Stopped
         };
-        let register = |register: Reg| {
-            let x = self.vcpu.cpu.x.get(usize::from(register.0));
-            x.copied().unwrap_or(0)
-        };
-        match inside.stub.leave(inside.index, register) {
-            Some(Way::Back(restore)) => {
+        let mut index = inside.index;
+        if let Some(Way::Finish) = self.way(&inside, index) {
+            index = self.finish_stub(owner, &inside);
+        }
+        match self.way(&inside, index) {
+            Some(Way::Back(restore, words)) => {
                 self.restore(&restore, el0);
-                self.vcpu.cpu.pc = inside.of;
+                self.vcpu.cpu.pc = inside.of.wrapping_add_signed(4 * words);
             }
-            Some(Way::Finish) => self.finish_stub(owner, &inside),
             Some(Way::Asks) => {
                 self.vcpu.cpu.pc = inside.of + 4;
                 return Left::Ready;
             }
-            None => {}
+            // What was to be done is done, or it is no word of the stub.
+            Some(Way::Finish) | None => {}
         }
         left
+    }
+
+    /// The way out of a stub for this vCPU, before its word `index`.
+    fn way(&self, inside: &Inside, index: usize) -> Option<Way> {
+        inside.stub.leave(index, |register| self.value(register))
     }
 
     /// Maps the vCPU's own data in the region at `region`, for its stubs.
@@ -275,19 +281,20 @@ impl Runner {
         }
     }
 
-    /// Runs the rest of a stub, whose instruction has had its effect, apart from the others and up to its end.
-    fn finish_stub(&mut self, owner: Owner, inside: &Inside) {
+    /// Runs the rest of an instruction in a stub, which has had its effect, apart from the others. Gives the number of the
+    /// word behind it.
+    fn finish_stub(&mut self, owner: Owner, inside: &Inside) -> usize {
         let page = self.finish.physical();
         let at = inside.region + regions::FINISH;
         let place = Place {
             at,
-            back: inside.of + 4,
+            of: inside.of,
             save: inside.region,
         };
         let words = self.finish.0.iter_mut().take(inside.stub.len());
         for (index, to) in words.enumerate() {
-            let back = inside.stub.goes_back(index);
-            let word = inside.stub.word(index, &place).filter(|_| !back);
+            let ends = inside.stub.ends(inside.index, index);
+            let word = inside.stub.word(index, &place).filter(|_| !ends);
             *to = word.unwrap_or(TRAP);
         }
         // SAFETY: the monitor's own memory.
@@ -305,7 +312,7 @@ impl Runner {
                 break;
             }
         }
-        self.vcpu.cpu.pc = inside.of + 4;
+        let index = (self.vcpu.cpu.pc - at) as usize / 4;
         // The place may be the system's soon.
         tables::of(self.system.number, |tables| {
             tables.drop_page(at);
@@ -314,6 +321,7 @@ impl Runner {
                 tables.drop_page(inside.region + regions::REGISTERS);
             }
         });
+        index
     }
 
     /// Those of the vCPU's level.
@@ -700,10 +708,15 @@ impl Runner {
                 let Some(pa) = self.maintained(value) else {
                     return;
                 };
-                copies::forget(pa & !(PAGE - 1));
+                if copies::forget(pa & !(PAGE - 1)) {
+                    all_have_left();
+                }
             }
             // IC IALLUIS, IC IALLU
-            (0, CACHES, 1 | 5, 0) => copies::forget_all(),
+            (0, CACHES, 1 | 5, 0) => {
+                copies::forget_all();
+                all_have_left();
+            }
             // DC ZVA, which goes through where it is allowed and the memory is there.
             (3, CACHES, 4, 1) if self.regime.on => return self.access(word),
             (3, CACHES, 4, 1) => {
@@ -724,9 +737,16 @@ impl Runner {
                     return self.unknown(word);
                 };
                 if all {
-                    tables::all(|tables| tables.invalidate(op));
+                    let mut code = false;
+                    tables::all(|tables| code |= tables.invalidate(op));
+                    // Another vCPU may be in a stub with a loop of that code, and stay there for long.
+                    if code && copies::has_loops() {
+                        all_have_left();
+                    }
                 } else {
-                    tables::of(self.system.number, |tables| tables.invalidate(op));
+                    tables::of(self.system.number, |tables| {
+                        tables.invalidate(op);
+                    });
                 }
             }
             _ => return self.unknown(word),

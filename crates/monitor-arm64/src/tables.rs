@@ -163,7 +163,7 @@ pub(crate) fn is_kernel_kept_out() -> bool {
 /// some there while it starts, before its first LDTR.
 pub(crate) fn keep_kernel_out() {
     PROGRAMS_ALONE.store(true, Release);
-    all(Tables::clear);
+    clear_all();
 }
 
 /// Works on the tables of every vCPU, one after the other.
@@ -173,6 +173,13 @@ pub(crate) fn all(mut work: impl FnMut(&mut Tables)) {
             work(tables);
         }
     }
+}
+
+/// Takes every mapping out of every vCPU's tables.
+pub(crate) fn clear_all() {
+    all(|tables| {
+        tables.clear();
+    });
 }
 
 pub(crate) struct Tables {
@@ -299,17 +306,18 @@ impl Tables {
         }
     }
 
-    /// Every mapping goes. The tables stay.
-    pub(crate) fn clear(&mut self) {
-        clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
+    /// Every mapping goes. The tables stay. Whether there was code among them.
+    pub(crate) fn clear(&mut self) -> bool {
+        let mut code = clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
         for set in self.sets.iter().flatten() {
-            clear(set.low, 4, 0, u64::MAX, &mut |_| {});
+            code |= clear(set.low, 4, 0, u64::MAX, &mut |_| {});
             if set.key.el0 {
-                clear(set.high, 4, 0, u64::MAX, &mut |_| {});
+                code |= clear(set.high, 4, 0, u64::MAX, &mut |_| {});
             }
         }
         self.large.clear();
         way::forget_everywhere();
+        code
     }
 
     /// Everything goes, tables and all. [`Tables::enter`] has to follow. Only for the vCPU whose they are.
@@ -474,23 +482,25 @@ impl Tables {
         way::store_is_seen();
     }
 
-    /// Drops what a `TLBI` names, before the next guest instruction.
-    pub(crate) fn invalidate(&mut self, op: Op) {
+    /// Drops what a `TLBI` names, before the next guest instruction. Whether there was code among it.
+    pub(crate) fn invalidate(&mut self, op: Op) -> bool {
         match op {
             Op::All => self.clear(),
             Op::Space(asid) => {
+                let mut code = false;
                 if self.private == Some(asid) {
-                    clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
+                    code |= clear(self.kernel, 4, 0, u64::MAX, &mut |_| {});
                     way::forget_everywhere();
                 }
                 for place in 0..SETS {
                     if let Some(set) = &self.sets[place]
                         && set.key.asid == asid
                     {
-                        clear(set.low, 4, 0, u64::MAX, &mut |_| {});
+                        code |= clear(set.low, 4, 0, u64::MAX, &mut |_| {});
                         way::forget_space(self.asid(place));
                     }
                 }
+                code
             }
             Op::Range { asid, va, len } => {
                 let mut range = (va & !(LEAST - 1), va.saturating_add(len - 1) | (LEAST - 1));
@@ -502,13 +512,13 @@ impl Tables {
                     }
                     !inside
                 });
-                self.drop_range(asid, range.0, range.1);
+                self.drop_range(asid, range.0, range.1)
             }
         }
     }
 
-    fn drop_range(&mut self, asid: Option<u16>, first: u64, last: u64) {
-        let mut count = 0;
+    fn drop_range(&mut self, asid: Option<u16>, first: u64, last: u64) -> bool {
+        let (mut count, mut code) = (0, false);
         let mut forget = |va| {
             count += 1;
             if count <= 64 {
@@ -516,20 +526,21 @@ impl Tables {
             }
         };
         if is_high(first) {
-            clear(self.kernel, 4, first, last, &mut forget);
+            code |= clear(self.kernel, 4, first, last, &mut forget);
         }
         for set in self.sets.iter().flatten() {
             if is_high(first) {
                 if set.key.el0 {
-                    clear(set.high, 4, first, last, &mut forget);
+                    code |= clear(set.high, 4, first, last, &mut forget);
                 }
             } else if asid.is_none_or(|asid| asid == set.key.asid) {
-                clear(set.low, 4, first, last, &mut forget);
+                code |= clear(set.low, 4, first, last, &mut forget);
             }
         }
         if count > 64 {
             way::forget_everywhere();
         }
+        code
     }
 
     /// Drops the page at `va` wherever it is mapped: its copy is gone.
@@ -538,8 +549,10 @@ impl Tables {
     }
 }
 
-/// Takes out the mappings of `first..=last`, and tells the address of each. The tables stay.
-fn clear(table: Frame, level: u32, first: u64, last: u64, gone: &mut impl FnMut(u64)) {
+/// Takes out the mappings of `first..=last`, and tells the address of each. The tables stay. Whether one of them could
+/// be run.
+fn clear(table: Frame, level: u32, first: u64, last: u64, gone: &mut impl FnMut(u64)) -> bool {
+    let mut code = false;
     let size = 1 << shift(level);
     let mut at = first & !(size - 1);
     // Beyond the table's own part of the addresses is another table's.
@@ -550,7 +563,7 @@ fn clear(table: Frame, level: u32, first: u64, last: u64, gone: &mut impl FnMut(
             if level > 1 && value & TABLE != 0 {
                 if !(level == 4 && value == start::slot()) {
                     let end = at + (size - 1);
-                    clear(
+                    code |= clear(
                         Frame::under(value),
                         level - 1,
                         at.max(first),
@@ -560,12 +573,14 @@ fn clear(table: Frame, level: u32, first: u64, last: u64, gone: &mut impl FnMut(
                 }
             } else {
                 entry.store(0, Relaxed);
+                code |= value & NEVER_RUNS == 0;
                 gone(at);
             }
         }
         match at.checked_add(size) {
             Some(next) if next <= last => at = next,
-            _ => return,
+            _ => break,
         }
     }
+    code
 }

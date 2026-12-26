@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
-use inplace::{Fate, Guest, Place, Stub, vet};
+use inplace::{Fate, Guest, LOOP_WORDS, Place, Stub, vet};
 use mmu::{Reason, Regime};
 
 use crate::copies::{TRAP, Words};
@@ -56,14 +56,18 @@ impl Owner {
     }
 }
 
-/// A stub, by the word it is for and that word's address.
-#[derive(Clone, Copy)]
+/// A stub, and the address of the word that branches to it.
 struct Entry {
     /// The place of its first word in the region, in words.
     at: u32,
-    word: u32,
-    guest: Guest,
+    made: Made,
     pc: u64,
+}
+
+/// What a stub was made of, to make it again when a vCPU has stopped in it.
+pub(crate) enum Made {
+    One(u32, Guest),
+    Loop(Box<Stub<LOOP_WORDS>>),
 }
 
 struct Region {
@@ -273,7 +277,7 @@ fn claim(regime: &Regime, owner: Owner, at: u64) -> bool {
         });
     }
     // Who writes there asks from now on, and who was about to has done it.
-    tables::all(tables::Tables::clear);
+    tables::clear_all();
     let still = free(regime, at).as_ref() == Some(&watched);
     let mut regions = REGIONS.lock();
     let asked = |one: &Use| one.owner == owner && one.at == at && one.state == State::Asked;
@@ -348,7 +352,7 @@ impl Regions {
 
 /// Waits until no vCPU is in the regions that were closed, and forgets that they were used. This vCPU has no lock.
 fn left(closed: &[(Owner, u64)]) {
-    tables::all(tables::Tables::clear);
+    tables::clear_all();
     vcpu::all_have_left();
     let mut regions = REGIONS.lock();
     regions
@@ -388,11 +392,11 @@ fn forget_all() {
     regions.pages = regions.all.iter().map(|region| region.pages.len()).sum();
 }
 
-/// Writes `stub`, the one for `word`, which is at `pc`, into the region at `at`, and gives the branch to it. `None`: it has no room,
+/// Writes `stub`, which `made` is, for the word at `pc` into the region at `at`, and gives the branch to it. `None`: it has no room,
 /// or is too far away. No CPU may run it before [`written`].
-pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest, stub: &Stub) -> Option<u32> {
+pub(crate) fn add<const N: usize>(at: u64, pc: u64, stub: &Stub<N>, made: Made) -> Option<u32> {
     let mut regions = REGIONS.lock();
-    let mut made = 0;
+    let mut pages = 0;
     let region = regions.all.iter_mut().find(|region| region.at == at)?;
     let words_a_page = PAGE as usize / 4;
     // A stub is on one page, so that one fault maps it.
@@ -408,11 +412,11 @@ pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest, stub: &Stub) -> Op
         region
             .pages
             .push(Box::new(Words([TRAP; PAGE as usize / 4])));
-        made += 1;
+        pages += 1;
     }
     let place = Place {
         at: at + first as u64 * 4,
-        back: pc + 4,
+        of: pc,
         save: at,
     };
     let branch = inplace::branch(place.at.wrapping_sub(pc) as i64)?;
@@ -423,12 +427,11 @@ pub(crate) fn add(at: u64, pc: u64, word: u32, guest: &Guest, stub: &Stub) -> Op
     }
     region.entries.push(Entry {
         at: first as u32,
-        word,
-        guest: *guest,
+        made,
         pc,
     });
     region.next = (first + stub.len()) as u32;
-    regions.pages += made;
+    regions.pages += pages;
     Some(branch)
 }
 
@@ -454,10 +457,10 @@ pub(crate) fn written(at: u64) {
 
 /// Where a vCPU is in a stub.
 pub(crate) struct Inside {
-    pub(crate) stub: Stub,
+    pub(crate) stub: Box<Stub<LOOP_WORDS>>,
     /// The number of the word it is at.
     pub(crate) index: usize,
-    /// The address of the word that the stub is for.
+    /// The address of the word that the stub is for, or of the loop.
     pub(crate) of: u64,
     /// The region's.
     pub(crate) region: u64,
@@ -479,8 +482,12 @@ pub(crate) fn stub_at(owner: Owner, pc: u64) -> Option<Inside> {
     let offset = ((pc - region.at) / 4) as u32;
     let after = region.entries.partition_point(|entry| entry.at <= offset);
     let entry = region.entries[..after].last()?;
-    let Fate::Stub(stub) = vet(entry.word, &entry.guest) else {
-        return None;
+    let stub = match &entry.made {
+        Made::Loop(stub) => stub.clone(),
+        Made::One(word, guest) => match vet(*word, guest) {
+            Fate::Stub(stub) => Box::new(stub.widened()?),
+            _ => return None,
+        },
     };
     let index = (offset - entry.at) as usize;
     (index < stub.len()).then_some(Inside {

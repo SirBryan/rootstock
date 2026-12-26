@@ -4,8 +4,8 @@
 //! [`Fate::Trap`]: a word that nobody thought of never runs by accident.
 
 use a64::{
-    Addr, Auth, BarrierOp, BranchOp, ExcOp, Fill, FlagOp, Inst, Lanes, Need, Order, Reg, Size,
-    SysOp, SysReg, V3Op, Wb, decode,
+    Addr, Auth, BarrierOp, BranchOp, ExcOp, Fill, FlagOp, Inst, Lanes, Mask, Need, Order, Reg,
+    Size, SysOp, SysReg, V3Op, Wb, decode,
 };
 
 use crate::asm;
@@ -231,6 +231,11 @@ const fn stays_by_its_top(top: u32) -> bool {
 /// The fate of `word`, in a program or in a kernel.
 #[must_use]
 pub fn vet(word: u32, guest: &Guest) -> Fate {
+    vet_among(word, guest, Mask::default())
+}
+
+/// The same for a stub that borrows none of these registers either.
+pub(crate) fn vet_among(word: u32, guest: &Guest, others: Mask) -> Fate {
     let inst = decode(word);
     if let Some(kernel) = &guest.kernel
         && let Some(fate) = kernel::vet(word, &inst, kernel)
@@ -240,6 +245,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
     if stays(&inst, word) {
         return Fate::Same;
     }
+    let taken = inst.uses() | inst.defs() | others;
     match inst {
         Inst::Pac { hint: false, .. } => Fate::Word(asm::NOP),
         Inst::Xpac { data, rd, .. } => {
@@ -260,7 +266,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
             if rm == Reg::SP {
                 Fate::Trap
             } else {
-                Fate::Stub(bodies::mix(&inst, rd, rn, rm))
+                Fate::Stub(bodies::mix(taken, rd, rn, rm))
             }
         }
         Inst::BranchReg {
@@ -270,7 +276,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
         } => Fate::Word(asm::branch_register(op, rn)),
         Inst::LoadAuth {
             rt, rn, wb, off, ..
-        } => load_auth(&inst, rt, rn, wb, off),
+        } => load_auth(taken, rt, rn, wb, off),
         Inst::Load {
             size,
             fill,
@@ -317,7 +323,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
             rt,
             rn,
         } => Fate::Stub(bodies::atomic(
-            &inst,
+            taken,
             &Atomic {
                 op,
                 size,
@@ -336,7 +342,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
             rt,
             rn,
         } => Fate::Stub(bodies::compare_and_swap(
-            &inst,
+            taken,
             &Swap {
                 size,
                 acquire,
@@ -354,7 +360,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
             rt,
             rn,
         } => Fate::Stub(bodies::compare_and_swap_pair(
-            &inst,
+            taken,
             &Swap {
                 size,
                 acquire,
@@ -376,7 +382,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
             vm,
             ..
         } => Fate::Stub(bodies::dot(
-            &inst,
+            taken,
             op == V3Op::Sdot,
             lanes == Lanes::Full,
             vd,
@@ -393,7 +399,7 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
             idx,
             ..
         } => Fate::Stub(bodies::dot(
-            &inst,
+            taken,
             op == V3Op::Sdot,
             lanes == Lanes::Full,
             vd,
@@ -412,13 +418,13 @@ pub fn vet(word: u32, guest: &Guest) -> Fate {
         Inst::Msr {
             rt,
             reg: SysReg::TPIDR_EL0,
-        } if guest.thread == Thread::Memory => Fate::Stub(bodies::thread_write(&inst, rt)),
+        } if guest.thread == Thread::Memory => Fate::Stub(bodies::thread_write(taken, rt)),
         _ => Fate::Trap,
     }
 }
 
 /// LDRAA and LDRAB: a load of 8 bytes, whose offset goes further down than that of any other.
-fn load_auth(inst: &Inst, rt: Reg, rn: Reg, wb: Wb, off: i32) -> Fate {
+fn load_auth(taken: Mask, rt: Reg, rn: Reg, wb: Wb, off: i32) -> Fate {
     let near = (-256..256).contains(&off);
     match wb {
         // The architecture lets this one do anything.
@@ -428,7 +434,7 @@ fn load_auth(inst: &Inst, rt: Reg, rn: Reg, wb: Wb, off: i32) -> Fate {
         Wb::No if near => Fate::Word(asm::unscaled(Size::D, 1, 0, rt, rn, off)),
         // One word can't have it, and 4096 is one more than one addition has.
         _ if off == -4096 => Fate::Trap,
-        _ => Fate::Stub(bodies::far_load(inst, rt, rn, off, wb == Wb::Pre)),
+        _ => Fate::Stub(bodies::far_load(taken, rt, rn, off, wb == Wb::Pre)),
     }
 }
 

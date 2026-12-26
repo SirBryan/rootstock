@@ -5,6 +5,8 @@
 use a64_tests::answers::{Group, recording};
 use a64_tests::compare::{Score, compare};
 use a64_tests::table::Table;
+use a64_tests::{CODE_AT, Machine as _, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use inplace::LOOP_WORDS;
 use run_user::Tester;
 
 /// What is known to end otherwise than on the chip, and in how many cases: an ordered access that is not
@@ -48,6 +50,133 @@ fn a_stub_can_be_left_at_every_word() {
         }
     }
     assert_eq!(wrong, 0, "see above");
+}
+
+const NOP: u32 = 0xd503_201f;
+/// `ADR XZR, #0`, which has nothing to do either, but keeps the loop around it where it is.
+const BOUND: u32 = 0x1000_001f;
+
+/// Loops that are done whole in one stub, each with a `NOP` in it.
+const LOOPS: [&[u32]; 4] = [
+    // A dot product.
+    &[
+        0xacc1_0801, // 0: ldp q1, q2, [x0], #32
+        0x4e82_9420, // sdot v0.4s, v1.16b, v2.16b
+        NOP,
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ff81, // b.ne 0b
+    ],
+    // Atomics, and a lock taken by a loop of its own.
+    &[
+        0x9240_0d30, // 0: and x16, x9, #0xf
+        0x8b10_0c10, // add x16, x0, x16, lsl #3
+        0xf8e9_0210, // ldaddal x9, x16, [x16]
+        0x5280_0011, // 1: mov w17, #0
+        0x88f1_7d8d, // casa w17, w13, [x12]
+        NOP,
+        0x35ff_ffb1, // cbnz w17, 1b
+        0x8b0a_020a, // add x10, x16, x10
+        0xf8e9_21d0, // ldeoral x9, x16, [x14]
+        0x889f_fd9f, // stlr wzr, [x12]
+        0xf8ea_8010, // swpal x10, x16, [x0]
+        0xca0a_020a, // eor x10, x16, x10
+        0x9100_0529, // add x9, x9, #1
+        0xeb01_013f, // cmp x9, x1
+        0x54ff_fe41, // b.ne 0b
+    ],
+    // Left by branches in its middle, with flags that live over an atomic that compares.
+    &[
+        0xeb02_003f, // 0: cmp x1, x2
+        0x78e1_5003, // ldsminalh w1, w3, [x0]
+        0x9a83_b484, // csinc x4, x4, x3, lt
+        0x5400_00a0, // b.eq 2f
+        0x3730_00a1, // tbnz w1, #6, 3f
+        0x9100_0c21, // add x1, x1, #3
+        NOP,
+        0x17ff_fff9, // b 0b
+        0x9100_04a5, // 2: add x5, x5, #1
+        0x9100_08c6, // 3: add x6, x6, #2
+    ],
+    // Until there is no more memory.
+    &[
+        0xf861_6003, // 0: ldumaxl x1, x3, [x0]
+        0xca03_0084, // eor x4, x4, x3
+        NOP,
+        0x9100_2000, // add x0, x0, #8
+        0x9100_2421, // add x1, x1, #9
+        0xb5ff_ff60, // cbnz x0, 0b
+    ],
+];
+
+/// A loop done whole ends as the same one whose words have a stub each, wherever it is interrupted.
+#[test]
+#[ignore = "it needs /dev/kvm"]
+fn a_loop_can_be_left_at_every_word() {
+    let mut tester = Tester::new().unwrap();
+    let mut before = State {
+        x: std::array::from_fn(|n| 0x1111 * (n as u64 + 1)),
+        sp: WINDOW_AT + 0x800,
+        pc: CODE_AT,
+        nzcv: 0x6000_0000,
+        v: std::array::from_fn(|n| 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978 * (n as u128 + 1)),
+        fpcr: 0,
+        fpsr: 0,
+    };
+    let memory: Vec<u8> = (0..WINDOW_BYTES)
+        .map(|n| (n * 37 + n / 256) as u8)
+        .collect();
+    let mut run = |words: &[u32], state: &State, stop: Option<usize>| {
+        let mut bytes: Box<[u8; WINDOW_BYTES]> = memory.clone().try_into().unwrap();
+        // The lock is free.
+        bytes[0x100..0x104].fill(0);
+        let mut state = *state;
+        let at = WINDOW_AT;
+        let mut window = Window {
+            at,
+            bytes: &mut bytes,
+        };
+        tester.stop_in_stubs(stop);
+        let outcome = tester.run(words, &mut state, &mut window);
+        (outcome, state, bytes, tester.has_stopped())
+    };
+    for (number, words) in LOOPS.into_iter().enumerate() {
+        before.x[0] = WINDOW_AT
+            + if number == 3 {
+                WINDOW_BYTES as u64 - 72
+            } else {
+                0
+            };
+        before.x[1] = 20;
+        before.x[2] = if number == 2 { 41 } else { 77 };
+        before.x[9] = 0;
+        before.x[12] = WINDOW_AT + 0x100;
+        before.x[14] = WINDOW_AT + 0x200;
+        let bound: Vec<u32> = words
+            .iter()
+            .map(|&word| if word == NOP { BOUND } else { word })
+            .collect();
+        let (outcome, state, bytes, _) = run(&bound, &before, None);
+        assert!(
+            matches!(outcome, Outcome::Done | Outcome::Fault { .. }),
+            "{outcome:?}"
+        );
+        let mut stops = 0;
+        for stop in std::iter::once(None).chain((0..LOOP_WORDS).map(Some)) {
+            let whole = run(words, &before, stop);
+            assert_eq!(
+                (outcome, state),
+                (whole.0, whole.1),
+                "loop {number}, {stop:?}"
+            );
+            assert!(bytes == whole.2, "loop {number}, {stop:?}: other memory");
+            stops += usize::from(whole.3);
+        }
+        // Nearly every word of the stub is on the way.
+        assert!(
+            stops > 2 * words.len(),
+            "loop {number} was left at {stops} words"
+        );
+    }
 }
 
 #[test]

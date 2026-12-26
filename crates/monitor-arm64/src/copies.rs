@@ -8,12 +8,14 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering::*};
 
 use a64::decode;
-use inplace::{Fate, Guest, vet_page};
+use inplace::{Fate, Guest, loop_around, vet_page};
 
 use crate::lock::Lock;
 use crate::memory::{self, PAGE};
+use crate::regions::Made;
 use crate::start::HERE;
 use crate::{regions, tables, way};
 
@@ -36,7 +38,16 @@ impl Words {
 /// does without.
 type Key = (u64, u64, u8, u64);
 
-static ALL: Lock<BTreeMap<Key, Box<Words>>> = Lock::new(BTreeMap::new());
+struct Copy {
+    words: Box<Words>,
+    /// One of its words leads to a loop that is done whole in its stub.
+    has_loop: bool,
+}
+
+static ALL: Lock<BTreeMap<Key, Copy>> = Lock::new(BTreeMap::new());
+
+/// Whether any copy has ever had one.
+static HAS_LOOPS: AtomicBool = AtomicBool::new(false);
 
 /// What the words depend on besides the page.
 fn whose(guest: &Guest) -> u8 {
@@ -91,13 +102,14 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
     let mut all = ALL.lock();
     for at in places {
         if let Some(copy) = all.get(&(frame, va, whose, at)) {
-            return Ok(copy.physical());
+            return Ok(copy.words.physical());
         }
     }
     let page = memory::page(frame).unwrap_or_else(|| Box::new(Words([TRAP; PAGE as usize / 4])));
     let mut words = Box::new(Words(page.0));
     let mut has_stubs = false;
     let mut needed = None;
+    let mut borrow = Vec::new();
     vet_page(&page.0, guest, |n, fate| {
         words.0[n] = match fate {
             Fate::Same => return true,
@@ -117,8 +129,11 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
                     }
                     Stubs::Nowhere => TRAP,
                     Stubs::At(at) => {
-                        let pc = va + 4 * n as u64;
-                        regions::add(at, pc, word, guest, &stub).unwrap_or(TRAP)
+                        if stub.borrows() {
+                            borrow.push(n);
+                        }
+                        let made = Made::One(word, *guest);
+                        regions::add(at, va + 4 * n as u64, &stub, made).unwrap_or(TRAP)
                     }
                 }
             }
@@ -128,18 +143,57 @@ pub(crate) fn get(frame: u64, va: u64, guest: &Guest, stubs: Stubs) -> Result<u6
     if let Some(needed) = needed {
         return Err(needed);
     }
+    let mut has_loop = false;
     if let (Stubs::At(at), true) = (stubs, has_stubs) {
+        has_loop = add_loops(&page, &borrow, at, va, guest, &mut words);
         regions::written(at);
+    }
+    if has_loop {
+        HAS_LOOPS.store(true, Release);
     }
     // SAFETY: the copy's own memory.
     unsafe { way::fetch_again(words.0.as_ptr().cast(), PAGE as usize) };
     let at = words.physical();
-    all.insert((frame, va, whose, places[usize::from(has_stubs)]), words);
+    let key = (frame, va, whose, places[usize::from(has_stubs)]);
+    all.insert(key, Copy { words, has_loop });
     Ok(at)
 }
 
-/// Forgets the copies of the page at `frame`.
-pub(crate) fn forget(frame: u64) {
+/// Has the first word of each loop around one of the words `borrow` lead to a stub of the whole loop, in the region at
+/// `at`. False: there is none.
+fn add_loops(
+    page: &Words,
+    borrow: &[usize],
+    at: u64,
+    va: u64,
+    guest: &Guest,
+    to: &mut Words,
+) -> bool {
+    let mut done = 0;
+    for &n in borrow {
+        if n < done {
+            continue;
+        }
+        let Some(found) = loop_around(&page.0, n, guest) else {
+            continue;
+        };
+        let first = found.words.start;
+        let made = Made::Loop(Box::new(found.stub.clone()));
+        if let Some(branch) = regions::add(at, va + 4 * first as u64, &found.stub, made) {
+            to.0[first] = branch;
+            done = found.words.end;
+        }
+    }
+    done != 0
+}
+
+/// Whether any code has a loop that is done whole. A vCPU can go on in one when no table has its code any more.
+pub(crate) fn has_loops() -> bool {
+    HAS_LOOPS.load(Acquire)
+}
+
+/// Forgets the copies of the page at `frame`. True: a vCPU may still be in a loop of its code.
+pub(crate) fn forget(frame: u64) -> bool {
     let mut all = ALL.lock();
     let of_it = (frame, 0, 0, 0)..=(frame, u64::MAX, u8::MAX, u64::MAX);
     let gone: Vec<_> = all.extract_if(of_it, |_, _| true).collect();
@@ -150,11 +204,12 @@ pub(crate) fn forget(frame: u64) {
                 .for_each(|((_, va, _, _), _)| tables.drop_page(*va))
         });
     }
+    gone.iter().any(|(_, copy)| copy.has_loop)
 }
 
-/// Forgets all copies.
+/// Forgets all copies. A vCPU may still be in a loop of one.
 pub(crate) fn forget_all() {
     let gone = core::mem::take(&mut *ALL.lock());
-    tables::all(tables::Tables::clear);
+    tables::clear_all();
     drop(gone);
 }

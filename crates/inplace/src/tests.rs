@@ -52,7 +52,7 @@ const KERNEL: Guest = Guest {
 };
 const PLACE: Place = Place {
     at: 0x40_0000,
-    back: 0x50_0004,
+    of: 0x50_0000,
     save: 0x60_0000,
 };
 
@@ -275,7 +275,7 @@ fn a_stub_too_far_from_what_it_reaches_has_no_words() {
     let stub = stub(0xf8e2_0023);
     let last = stub.len() - 1;
     let far = Place {
-        back: PLACE.at + (1 << 28),
+        of: PLACE.at + (1 << 28),
         ..PLACE
     };
     assert_eq!(stub.word(last, &far), None);
@@ -311,17 +311,24 @@ fn a_loop_that_has_stored_is_finished_and_one_that_has_not_is_begun_again() {
     let stub = stub(0xf8e2_0023);
     let at = |index, status| stub.leave(index, |_| status).unwrap();
     let restored = |way: Way| match way {
-        Way::Back(restore) => Some((restore.first(), restore.others().to_vec())),
+        Way::Back(restore, of) => Some((restore.first(), restore.others().to_vec(), of)),
         Way::Finish | Way::Asks => None,
     };
-    assert_eq!(restored(at(0, 0)), Some((None, Vec::new())));
-    assert_eq!(restored(at(2, 0)), Some((Some(Reg(16)), Vec::new())));
-    let all = Some((Some(Reg(16)), Vec::from([Reg(17), Reg(15)])));
+    assert_eq!(restored(at(0, 0)), Some((None, Vec::new(), 0)));
+    assert_eq!(restored(at(2, 0)), Some((Some(Reg(16)), Vec::new(), 0)));
+    let lent = |of| Some((Some(Reg(16)), Vec::from([Reg(17), Reg(15)]), of));
+    let all = lent(0);
     assert_eq!(restored(at(3, 0)), all);
     // At the branch behind the store: STXR says 1 where it has not stored.
     assert_eq!(restored(at(6, 1)), all);
     assert_eq!(at(6, 0), Way::Finish);
     assert_eq!(at(7, 1), Way::Finish);
+    // From the first word that gives registers back the instruction is done, up to the branch back.
+    assert_eq!((9..12).find(|&index| stub.ends(6, index)), Some(9));
+    for index in 9..12 {
+        assert_eq!(restored(at(index, 0)), lent(1));
+    }
+    assert_eq!(restored(at(12, 0)), Some((None, Vec::new(), 1)));
     assert_eq!(stub.leave(stub.len(), |_| 0), None);
 }
 
@@ -432,7 +439,7 @@ fn a_kernels_register_is_a_word_in_memory() {
             "b #1048552",
         ]
     );
-    let Some(Way::Back(restore)) = other_stack.leave(4, |_| 0) else {
+    let Some(Way::Back(restore, 0)) = other_stack.leave(4, |_| 0) else {
         panic!("it does not go back");
     };
     assert_eq!(restore.first(), Some(Reg(3)));
@@ -467,8 +474,8 @@ fn who_lets_interrupts_in_asks_for_one_that_waits() {
             "undefined 0x00000000",
         ]
     );
-    assert!(matches!(clear.leave(5, |_| 0), Some(Way::Back(_))));
-    assert_eq!(clear.leave(6, |_| 0), Some(Way::Finish));
+    assert!(matches!(clear.leave(5, |_| 0), Some(Way::Back(_, 0))));
+    assert!(matches!(clear.leave(6, |_| 0), Some(Way::Back(_, 1))));
     assert_eq!(clear.leave(13, |_| 0), Some(Way::Asks));
     // msr daif, x3
     assert_eq!(
@@ -508,6 +515,156 @@ fn an_access_as_a_program_is_a_plain_one_in_the_low_half() {
     }
     // A program's own is a plain one anyway.
     assert!(matches!(vet(0xf840_8823, &PROGRAM), Fate::Same));
+}
+
+/// `ldp q1, q2, [x0], #32`; `sdot v0.4s, v1.16b, v2.16b`; `subs x1, x1, #1`; `b.ne` to the first.
+const DOTS: [u32; 4] = [0xacc1_0801, 0x4e82_9420, 0xf100_0421, 0x54ff_ffa1];
+
+#[test]
+fn a_loop_borrows_its_registers_once() {
+    let stub = loop_around(&DOTS, 1, &PROGRAM).unwrap().stub;
+    let text: Vec<String> = (0..stub.len())
+        .map(|i| decode(stub.word(i, &PLACE).unwrap()).to_string())
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "msr TPIDR_EL0, x16",
+            "adrp x16, #2097152",
+            "stp q31, q30, [x16, #64]",
+            "ldp q1, q2, [x0], #32",
+            "smull v31.8h, v1.8b, v2.8b",
+            "smull2 v30.8h, v1.16b, v2.16b",
+            "saddlp v30.4s, v30.8h",
+            "saddlp v31.4s, v31.8h",
+            "addp v31.4s, v31.4s, v30.4s",
+            "add v0.4s, v0.4s, v31.4s",
+            "subs x1, x1, #1",
+            "b.ne #-32",
+            "adrp x16, #2097152",
+            "ldp q31, q30, [x16, #64]",
+            "mrs x16, TPIDR_EL0",
+            "b #1048532",
+        ]
+    );
+    let left = |index| match stub.leave(index, |_| 0) {
+        Some(Way::Back(restore, of)) => Some((restore.vectors().len(), of)),
+        _ => None,
+    };
+    // Each word is a part of its instruction. Behind the loop the registers come back.
+    let expected = [
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (2, 0),
+        (2, 1),
+        (2, 1),
+        (2, 1),
+        (2, 1),
+        (2, 1),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+        (2, 4),
+        (2, 4),
+        (0, 4),
+    ];
+    for (index, expected) in expected.into_iter().enumerate() {
+        assert_eq!(left(index), Some(expected), "{index}");
+    }
+}
+
+#[test]
+fn a_loop_is_left_where_it_branches_out() {
+    // 0: cbz x5, 6; 1: casa w17, w13, [x12]; 2: cbnz w17, 1; 3: ldaddal x2, x3, [x1]; 4: tbz x3, #0, -2; 5: b 0
+    let page = [
+        0xb400_00c5,
+        0x88f1_7d8d,
+        0x35ff_fff1,
+        0xf8e2_0023,
+        0x3607_ff43,
+        0x17ff_fffb,
+    ];
+    let found = loop_around(&page, 1, &PROGRAM).unwrap();
+    assert_eq!(found.words, 0..6);
+    // The same one from any of its words that borrow, and none from a word that no branch goes back over.
+    assert_eq!(loop_around(&page, 3, &PROGRAM).unwrap().words, 0..6);
+    assert!(loop_around(&page[..2], 1, &PROGRAM).is_none());
+    // Where each branch goes by the guest's words.
+    let stub = found.stub;
+    let mut goes = Vec::new();
+    for index in 0..stub.len() {
+        let Some(Way::Back(_, of)) = stub.leave(index, |_| 1) else {
+            continue;
+        };
+        let by = match decode(stub.word(index, &PLACE).unwrap()) {
+            Inst::Cbz { off, .. } | Inst::Tbz { off, .. } => off,
+            Inst::B { off } if off < 0 => off,
+            _ => continue,
+        };
+        let to = index.checked_add_signed(by as isize / 4).unwrap();
+        let Some(Way::Back(restore, to)) = stub.leave(to, |_| 1) else {
+            panic!("{index} goes into the middle of an instruction");
+        };
+        assert!(restore.first().is_some());
+        goes.push((of, to));
+    }
+    // Those of the two atomics stay in them.
+    assert_eq!(
+        goes,
+        [
+            (0, 6),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (2, 1),
+            (3, 3),
+            (4, -2),
+            (5, 0)
+        ]
+    );
+}
+
+#[test]
+fn a_loop_that_depends_on_its_place_stays_where_it_is() {
+    let [load, dot, count, back] = DOTS;
+    let around = |page: &[u32], at| loop_around(page, at, &PROGRAM).is_some();
+    // One round more to the front.
+    let back = back - (1 << 5);
+    assert!(around(&[0xd503_201f, load, dot, count, back], 2));
+    for bound in [
+        0x9000_0003, // adrp x3, #0
+        0x9400_0010, // bl
+        0xd63f_0060, // blr x3
+        0x5800_0043, // ldr x3, #8
+        0xd400_0001, // svc #0
+        0xdac1_0c20, // pacdb x0, x1: it becomes another word, and that can stand anywhere
+        0x0000_0000, // undefined
+    ] {
+        let moves = decode(bound).to_string().starts_with("pacdb");
+        assert_eq!(
+            around(&[bound, load, dot, count, back], 2),
+            moves,
+            "{}",
+            decode(bound)
+        );
+    }
+    // No words that need registers, and no registers left.
+    assert!(!around(&[load, count, 0x54ff_ffc1], 0));
+    let all = [
+        0xa900_0400u32,
+        0xa900_0c02,
+        0xa900_1404,
+        0xa900_1c06,
+        0xa900_2408,
+        0xa900_2c0a,
+        0xa900_340c,
+        0xa900_3c0e,
+        0xa900_4410,
+    ];
+    let page: Vec<u32> = all.into_iter().chain([dot, 0x54ff_fec1]).collect();
+    assert!(!around(&page, 9));
 }
 
 /// A machine that has [`operate`] and no CPU.

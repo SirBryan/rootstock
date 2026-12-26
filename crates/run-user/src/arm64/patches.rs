@@ -10,7 +10,8 @@ use std::os::unix::fs::FileExt;
 use a64::{Inst, decode};
 use a64_tests::State;
 use inplace::{
-    Fate, Guest as Kind, Place, Restore, Stub, Tags, Thread, Way, is_check, save, silent, vet,
+    Fate, Guest as Kind, LOOP_WORDS, Place, Restore, Stub, Tags, Thread, Way, is_check,
+    loop_around, save, silent, vet,
 };
 
 use super::by_other_means::clears;
@@ -147,8 +148,8 @@ struct Patch {
     word: u32,
     /// What is there instead.
     new: u32,
-    /// The stub that a branch leads to, and its address.
-    stub: Option<(Stub, u64)>,
+    /// The stub that a branch leads to, and its address: that of the word, or of the loop that begins here.
+    stub: Option<(Box<Stub<LOOP_WORDS>>, u64)>,
 }
 
 /// What a word that the CPU could not do has become.
@@ -218,18 +219,70 @@ impl<C: Code> Patches<C> {
             Fate::Same | Fate::Trap if !self.is_silent(word) => return Ok(Met::Trap(word)),
             Fate::Same | Fate::Trap => (UDF, None),
             Fate::Word(new) => (new, None),
-            Fate::Stub(stub) => match self.place(pc, &stub)? {
-                Some((at, new)) => (new, Some((stub, at))),
-                // It would be right all the same to do it by other means, if there were any.
-                None => return Ok(Met::Trap(word)),
-            },
+            Fate::Stub(stub) => {
+                let borrows = stub.borrows();
+                let widened = stub.widened().map(Box::new);
+                let placed = match widened {
+                    Some(stub) => self.place(pc, &stub)?.map(|(at, new)| (new, stub, at)),
+                    None => None,
+                };
+                let Some((new, stub, at)) = placed else {
+                    // It would be right all the same to do it by other means, if there were any.
+                    return Ok(Met::Trap(word));
+                };
+                if borrows {
+                    self.take_loop(pc)?;
+                }
+                (new, Some((stub, at)))
+            }
         };
-        self.code.write(pc, &[new])?;
-        if let Some((_, at)) = &stub {
+        // The loop may begin with this word.
+        if !self.by_address.contains_key(&pc) {
+            self.replace(pc, Patch { word, new, stub })?;
+        }
+        Ok(Met::Replaced)
+    }
+
+    fn replace(&mut self, pc: u64, patch: Patch) -> Result<(), Error> {
+        self.code.write(pc, &[patch.new])?;
+        if let Some((_, at)) = &patch.stub {
             self.by_stub.insert(*at, pc);
         }
-        self.by_address.insert(pc, Patch { word, new, stub });
-        Ok(Met::Replaced)
+        self.by_address.insert(pc, patch);
+        Ok(())
+    }
+
+    /// Puts the loop around the word at `pc` into a stub, if it can be done whole and is not in one yet. What its first
+    /// word had before is not used any more.
+    fn take_loop(&mut self, pc: u64) -> Result<(), Error> {
+        let page = pc & !(PAGE as u64 - 1);
+        let Some(found) = loop_around(&self.page(page), (pc - page) as usize / 4, &KIND) else {
+            return Ok(());
+        };
+        let first = page + 4 * found.words.start as u64;
+        if self.is_taken(first) {
+            return Ok(());
+        }
+        let word = self.word(first);
+        if let Some((at, new)) = self.place(first, &found.stub)? {
+            let stub = Some((Box::new(found.stub), at));
+            self.replace(first, Patch { word, new, stub })?;
+        }
+        Ok(())
+    }
+
+    /// Whether a loop begins at `pc` that has a stub.
+    fn is_taken(&self, pc: u64) -> bool {
+        let patch = self.by_address.get(&pc);
+        patch.is_some_and(|patch| patch.stub.as_ref().is_some_and(|(stub, _)| stub.is_loop()))
+    }
+
+    /// The guest's words of the page at `page`.
+    fn page(&self, page: u64) -> Vec<u32> {
+        (page..page + PAGE as u64)
+            .step_by(4)
+            .map(|at| self.word(at))
+            .collect()
     }
 
     /// Whether the word at `pc` only checks an authentication, by the others on its page.
@@ -238,18 +291,14 @@ impl<C: Code> Patches<C> {
             return false;
         }
         let page = pc & !(PAGE as u64 - 1);
-        let words: Vec<u32> = (page..page + PAGE as u64)
-            .step_by(4)
-            .map(|at| self.word(at))
-            .collect();
-        is_check(&words, (pc - page) as usize / 4)
+        is_check(&self.page(page), (pc - page) as usize / 4)
     }
 
     /// Writes a stub for the word at `pc`: its address, and the branch to it. `None`: there is no room.
-    fn place(&mut self, pc: u64, stub: &Stub) -> Result<Option<(u64, u32)>, Error> {
+    fn place(&mut self, pc: u64, stub: &Stub<LOOP_WORDS>) -> Result<Option<(u64, u32)>, Error> {
         let place = Place {
             at: self.next,
-            back: pc + 4,
+            of: pc,
             save: self.area.start,
         };
         let end = self.next + 4 * stub.len() as u64;
@@ -342,14 +391,15 @@ impl<C: Code> Patches<C> {
         patch.map_or_else(|| self.code.word(pc), |patch| patch.word)
     }
 
-    /// The address and the number of words of the stub for the word at `pc`, if it has one.
-    pub(crate) fn stub_of(&self, pc: u64) -> Option<(u64, usize)> {
-        let (stub, at) = self.by_address.get(&pc)?.stub.as_ref()?;
-        Some((*at, stub.len()))
+    /// The address and the number of words of the last stub that was made, a loop's or a word's.
+    pub(crate) fn newest(&self) -> Option<(u64, usize)> {
+        let (&at, of) = self.by_stub.last_key_value()?;
+        let (stub, _) = self.by_address.get(of)?.stub.as_ref()?;
+        Some((at, stub.len()))
     }
 
     /// The stub that an address is in, its number in it, and the address of the word it is for.
-    fn stub_at(&self, pc: u64) -> Option<(Stub, usize, u64)> {
+    fn stub_at(&self, pc: u64) -> Option<(Box<Stub<LOOP_WORDS>>, usize, u64)> {
         let (&at, &of) = self.by_stub.range(..=pc).next_back()?;
         let (stub, _) = self.by_address.get(&of)?.stub.as_ref()?;
         let index = (pc - at) as usize / 4;
@@ -366,45 +416,35 @@ impl<C: Code> Patches<C> {
     /// That of [`Run::run`].
     pub(crate) unsafe fn leave(&mut self, cpu: &mut impl Run) -> Result<(), Error> {
         let guest = cpu.guest();
-        let Some((stub, index, of)) = self.stub_at(guest.state.pc) else {
+        let Some((stub, mut index, of)) = self.stub_at(guest.state.pc) else {
             return Ok(());
         };
-        let way = stub.leave(index, |register| {
-            guest
-                .state
-                .x
-                .get(usize::from(register.0))
-                .copied()
-                .unwrap_or(0)
-        });
-        match way {
-            Some(Way::Back(restore)) => {
-                self.restore(guest, &restore);
-                guest.state.pc = of;
-                return Ok(());
-            }
-            // A program lets no interrupt in.
-            Some(Way::Finish | Way::Asks) => {}
-            None => return Ok(()),
+        if let Some(Way::Finish) = way(&stub, index, guest) {
+            let place = Place {
+                at: self.area.start + PAGE as u64,
+                of,
+                save: self.area.start,
+            };
+            // The instruction ends in a stop here.
+            let words: Vec<u32> = (0..stub.len())
+                .map(|i| {
+                    let word = stub.word(i, &place).filter(|_| !stub.ends(index, i));
+                    word.unwrap_or(BRK)
+                })
+                .collect();
+            self.code.write(place.at, &words)?;
+            cpu.guest().state.pc = place.at + 4 * index as u64;
+            // An interruption can come again on the way.
+            // SAFETY: the caller's word; the words are the stub's own.
+            while matches!(unsafe { cpu.run()? }, Stop::Interrupted | Stop::Lost) {}
+            index = (cpu.guest().state.pc - place.at) as usize / 4;
         }
-        let place = Place {
-            at: self.area.start + PAGE as u64,
-            back: of + 4,
-            save: self.area.start,
-        };
-        // Each way back is a stop here.
-        let words: Vec<u32> = (0..stub.len())
-            .map(|i| match stub.word(i, &place) {
-                Some(word) if !stub.goes_back(i) => word,
-                _ => BRK,
-            })
-            .collect();
-        self.code.write(place.at, &words)?;
-        cpu.guest().state.pc = place.at + 4 * index as u64;
-        // An interruption can come again on the way.
-        // SAFETY: the caller's word; the words are the stub's own.
-        while matches!(unsafe { cpu.run()? }, Stop::Interrupted | Stop::Lost) {}
-        cpu.guest().state.pc = of + 4;
+        let guest = cpu.guest();
+        // A program lets no interrupt in, and no second instruction is begun.
+        if let Some(Way::Back(restore, words)) = way(&stub, index, guest) {
+            self.restore(guest, &restore);
+            guest.state.pc = of.wrapping_add_signed(4 * words);
+        }
         Ok(())
     }
 
@@ -427,4 +467,12 @@ impl<C: Code> Patches<C> {
             v[usize::from(register.0)] = high << 64 | low;
         }
     }
+}
+
+/// The way out of `stub` for a guest that is before its word `index`.
+fn way(stub: &Stub<LOOP_WORDS>, index: usize, guest: &Guest) -> Option<Way> {
+    stub.leave(index, |register| {
+        let x = guest.state.x.get(usize::from(register.0));
+        x.copied().unwrap_or(0)
+    })
 }

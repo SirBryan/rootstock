@@ -85,6 +85,13 @@ other `MRS`.
 So a stub has all its memory accesses that can fault before `commit`, and changes no guest register, flag or FPSR before it. An interrupt is taken with the PC in a stub only through `leave`. No address
 of a stub is ever seen by the guest: `ELR`, `X30` and `ADR` hold guest addresses, as the calls and branches themselves are never moved into a stub.
 
+**Loops.** Where a loop of at most 32 words has a word whose stub borrows registers, its first word leads to a stub that is the whole loop, which borrows them once. The loop's own branches stay inside it, and
+those out of it restore first. Each word of such a stub knows the instruction it is for, so an interrupt ends at that instruction's address with its exact registers, and an instruction that has had its effect is
+finished alone, not the loop. A dot product runs at the pace of the CPU's own code this way, instead of 57 % of it.
+
+A vCPU may stay in such a stub for as long as the guest's loop runs, without another look at the page it came from. So whoever drops code by `IC`, or by a `TLBI` for all, waits until each vCPU has left guest
+code once, if any code has had such a loop.
+
 **Where stubs live.** Within 128 MiB of their page, in regions of 2 MiB at which the guest has mapped nothing. The first pages of a region are each vCPU's own: its save area, one for each level; behind it,
 for EL1 alone, the registers of EL1; and room to finish a stub in. Address spaces that have the same place free share a region, and with it the copies that branch there. Where no room is found the word is Trap: slower, and as right.
 
@@ -188,7 +195,7 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 |---|---|
 | The list of what stays the same | Every encoding of Arm's table is Same, Word, Stub or Trap by name; what `a64::need` says is beyond ARMv8.0 is never Same |
 | Instructions | `a64-tests`: the recorded answers of an Apple chip, on the ARMv8.0 CPU itself |
-| Stubs | The same recorded instructions, interrupted at each word of their stubs: each must still end as the chip did |
+| Stubs | The same recorded instructions, interrupted at each word of their stubs: each must still end as the chip did. Loops in a stub likewise, against the same loop with a stub for each such word |
 | Programs | Built for `apple-m1` with signed returns and pointers; without us they end with SIGILL |
 | The guest | Bare programs against what an Apple chip answered, on one vCPU and four, then Linux with pages of 16 KiB and of 4, which finds LSE and pointer authentication and uses them, with its own tests |
 | Speed | The same program built for ARMv8.0 natively, against the arm64e build through us |
@@ -197,5 +204,4 @@ exceptions, timers and PSCI, `gic` for a GICv3, `mmu` for the walk. The serial p
 
 - The memory that copies take. To make the copy of a page of 4 KiB takes 45 µs, a third of it for the words and the rest for memory that is touched first.
 - Whether `LDP` and `Q` loads are ever torn on the CPUs we meet. A litmus test tells, but no manual promises it.
-- Loops that are a few words long around one replaced word pay for its registers each time. With the whole loop in the stub they would be borrowed once.
 - macOS's shared library cache is more than 128 MiB of code without a gap: its stubs would need room inside.

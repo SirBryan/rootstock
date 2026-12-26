@@ -47,6 +47,19 @@ pub(crate) const fn tbnz_low(rt: Reg, bit: u32, words: i32) -> u32 {
     0x3700_0000 | (bit & 31) << 19 | (words as u32 & 0x3fff) << 5 | r(rt)
 }
 
+/// The branch `word`, conditional or not, by another number of words.
+pub(crate) const fn branch_to(word: u32, words: i32) -> u32 {
+    let (from, bits) = if word & 0x7c00_0000 == 0x1400_0000 {
+        (0, 26)
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        (5, 14)
+    } else {
+        (5, 19)
+    };
+    let field = (1 << bits) - 1;
+    word & !(field << from) | (words as u32 & field) << from
+}
+
 /// `ADRP` from the page of `at` to that of `to`.
 pub(crate) const fn adrp(rd: Reg, at: u64, to: u64) -> Option<u32> {
     let pages = (to >> 12).wrapping_sub(at >> 12) as i64;

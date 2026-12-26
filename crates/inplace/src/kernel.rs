@@ -234,13 +234,14 @@ fn mask(kernel: &Kernel, inst: &Inst, change: &Change) -> Stub {
         }
     }
     b.push(At::Before, asm::w_at(false, pstate, area, kernel.pstate));
+    b.begin(1);
     let waits = pstate;
-    b.push(At::After, asm::w_at(true, waits, area, kernel.pending));
+    b.push(At::Before, asm::w_at(true, waits, area, kernel.pending));
     // Past the three words back.
-    b.push(At::After, asm::cbnz(false, waits, 4));
-    b.restore(At::After);
+    b.push(At::Before, asm::cbnz(false, waits, 4));
+    b.restore();
     b.back();
-    b.restore(At::After);
+    b.restore();
     b.push(At::Asks, asm::UDF);
     b.done()
 }

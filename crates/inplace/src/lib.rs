@@ -5,6 +5,7 @@
 //! owns memory near the guest's page places it there ([`Stub::word`]) and puts a [`branch`] to it in
 //! the instruction's place. When the CPU stops inside a stub, [`Stub::leave`] says how to come to
 //! the state before the instruction, or the one behind it: the guest never sees one in between.
+//! [`loop_around`] puts a whole small loop into one stub.
 //!
 //! What is too long or too rare for a stub traps, and [`operate`] does it in Rust.
 //!
@@ -19,6 +20,7 @@ mod bodies;
 mod done;
 mod fate;
 mod kernel;
+mod loops;
 mod stub;
 #[cfg(test)]
 mod tests;
@@ -27,4 +29,5 @@ pub use asm::branch;
 pub use done::operate;
 pub use fate::{Fate, Guest, PAGE_WORDS, Tags, Thread, is_check, silent, vet, vet_page};
 pub use kernel::{Kernel, Register};
+pub use loops::{LOOP_WORDS, Loop, loop_around};
 pub use stub::{Place, Restore, Stub, Way, save};

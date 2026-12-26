@@ -1,11 +1,12 @@
-//! A few words that do one instruction in another place, and the way out of the middle of them.
+//! A few words that do one instruction in another place, or a loop of them, and the way out of the middle.
 
 use a64::{Mask, Reg, SysReg, V};
 
 use crate::asm;
 
-/// As many words as a stub may have. Few stubs are made twice, so what counts is how long it takes to make one.
-const WORDS: usize = 24;
+/// As many words as the stub of one instruction may have. Few stubs are made twice, so what counts is how long it takes
+/// to make one.
+pub(crate) const WORDS: usize = 24;
 
 /// The save area, one for each vCPU, at an address `ADRP` reaches from its stubs: offsets into it.
 pub mod save {
@@ -22,16 +23,16 @@ pub mod save {
 /// Where the state is while the CPU is before a word of a stub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum At {
-    /// Nothing of the guest's has changed but what the stub has borrowed.
+    /// The word's instruction has changed nothing of the guest's but what the stub has borrowed.
     Before,
     /// The same, and this register holds the guest's NZCV.
     BeforeFlags(Reg),
     /// A store-exclusive has written this register: 0 where it has stored, which is all that counts;
     /// otherwise as `Before`.
     Tried(Reg),
-    /// Something has changed: the rest has to be done. It can't fault.
+    /// Something has changed: the rest of the instruction has to be done. It can't fault.
     After,
-    /// All is done, and this word asks the host whether an interrupt goes in.
+    /// As `Before`, and this word asks the host whether an interrupt goes in.
     Asks,
 }
 
@@ -47,52 +48,93 @@ pub(crate) enum Fixup {
 #[derive(Clone, Copy, Debug)]
 struct Word {
     word: u32,
-    at: At,
-    fixup: Fixup,
-    away: Away,
+    at: PackedAt,
+    more: More,
+    /// The guest's instruction that it is a part of, in words from the one that the stub is for: 0 up to the end of
+    /// a stub's only one, and 1 behind that.
+    of: i16,
 }
-
-/// How many of the borrowed registers are away from their places: general ones in the lower half, vectors above.
-#[derive(Clone, Copy, Debug)]
-struct Away(u8);
-
-impl Away {
-    fn new(general: u8, vector: u8) -> Away {
-        Away(general | vector << 4)
-    }
-
-    fn general(self) -> usize {
-        usize::from(self.0 & 15)
-    }
-
-    fn vector(self) -> usize {
-        usize::from(self.0 >> 4)
-    }
-}
-
-const _: () = assert!(size_of::<Word>() == 8);
 
 const EMPTY: Word = Word {
     word: asm::NOP,
-    at: At::Before,
-    fixup: Fixup::None,
-    away: Away(0),
+    at: PackedAt(0),
+    more: More(0),
+    of: 0,
 };
+
+const _: () = assert!(size_of::<Word>() == 8);
+
+/// [`At`]: which one in the upper bits, and its register.
+#[derive(Clone, Copy, Debug)]
+struct PackedAt(u8);
+
+impl PackedAt {
+    fn new(at: At) -> PackedAt {
+        PackedAt(match at {
+            At::Before => 0,
+            At::BeforeFlags(register) => 1 << 5 | register.0,
+            At::Tried(register) => 2 << 5 | register.0,
+            At::After => 3 << 5,
+            At::Asks => 4 << 5,
+        })
+    }
+
+    fn at(self) -> At {
+        let register = Reg(self.0 & 31);
+        match self.0 >> 5 {
+            0 => At::Before,
+            1 => At::BeforeFlags(register),
+            2 => At::Tried(register),
+            3 => At::After,
+            _ => At::Asks,
+        }
+    }
+}
+
+/// How many of the borrowed registers are away from their places, general ones in bits 0 to 2 and vectors in 3 to 5, and
+/// the word's [`Fixup`].
+#[derive(Clone, Copy, Debug)]
+struct More(u8);
+
+impl More {
+    fn new(general: u8, vector: u8, fixup: Fixup) -> More {
+        More(general | vector << 3 | (fixup as u8) << 6)
+    }
+
+    fn general(self) -> usize {
+        usize::from(self.0 & 7)
+    }
+
+    fn vector(self) -> usize {
+        usize::from(self.0 >> 3 & 7)
+    }
+
+    fn fixup(self) -> Fixup {
+        match self.0 >> 6 {
+            0 => Fixup::None,
+            1 => Fixup::Save,
+            _ => Fixup::Back,
+        }
+    }
+}
 
 /// Most general registers that a stub borrows. With an even number `STP` and `LDP` do.
 const GENERAL: usize = 4;
 /// Most vector registers.
 const VECTOR: usize = 4;
 
-/// Words that do one instruction, without an address in them but by [`Stub::word`].
+/// Words that do one instruction, or a loop, without an address in them but by [`Stub::word`].
 #[derive(Clone, Debug)]
-pub struct Stub {
-    words: [Word; WORDS],
+pub struct Stub<const N: usize = WORDS> {
+    words: [Word; N],
     len: usize,
     general: [Reg; GENERAL],
     generals: usize,
     vector: [V; VECTOR],
     vectors: usize,
+    /// The words between the saving of what is borrowed and its restoring. None: they can't stand in another stub.
+    body: Option<(u8, u8)>,
+    is_loop: bool,
 }
 
 /// Where a stub and what it reaches are.
@@ -100,8 +142,8 @@ pub struct Stub {
 pub struct Place {
     /// The address of its first word.
     pub at: u64,
-    /// Where it goes at its end: behind the instruction.
-    pub back: u64,
+    /// That of the instruction that it is for, or of the first one of the loop.
+    pub of: u64,
     /// The address of the save area, a multiple of [`save::BYTES`].
     pub save: u64,
 }
@@ -109,13 +151,14 @@ pub struct Place {
 /// The way from the middle of a stub to a state the guest may see.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Way {
-    /// To the state before the instruction, once the borrowed registers are back. The PC is the
-    /// instruction's.
-    Back(Restore),
-    /// To the state behind it: the words from here to one that [`Stub::goes_back`] must be done, with
-    /// nothing in between. They can't fault, and end soon.
+    /// To the state before an instruction, once the borrowed registers are back. It is so many words from the
+    /// one that the stub is for: 0 is that one itself, not begun, and 1 the next one.
+    Back(Restore, i64),
+    /// The words from here to one that is an [end](Stub::ends) must be done, with nothing in between. They can't
+    /// fault, and end soon. Before that word [`Stub::leave`] knows the way.
     Finish,
-    /// The instruction is done, and has let interrupts in while one waits. The PC is the next instruction's.
+    /// The instruction is done, and has let interrupts in while one waits. The PC is the next instruction's, and all
+    /// registers are there.
     Asks,
 }
 
@@ -159,7 +202,11 @@ impl Restore {
     }
 }
 
-impl Stub {
+impl<const N: usize> Stub<N> {
+    fn words(&self) -> &[Word] {
+        self.words.get(..self.len).unwrap_or_default()
+    }
+
     /// How many words it has.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -172,27 +219,44 @@ impl Stub {
         self.len == 0
     }
 
+    /// Whether it borrows registers, which takes longer than most instructions.
+    #[must_use]
+    pub fn borrows(&self) -> bool {
+        self.generals != 0
+    }
+
+    /// Whether it is for more than one instruction.
+    #[must_use]
+    pub fn is_loop(&self) -> bool {
+        self.is_loop
+    }
+
+    pub(crate) fn borrowed(&self) -> (usize, usize) {
+        (self.generals, self.vectors)
+    }
+
     /// Its word number `index` for this place. `None`: the place is too far from what it reaches, or
     /// there is no such word.
     #[must_use]
     pub fn word(&self, index: usize, place: &Place) -> Option<u32> {
-        let word = self.words.get(..self.len)?.get(index)?;
+        let word = self.words().get(index)?;
         let at = place.at.wrapping_add(4 * index as u64);
-        match word.fixup {
+        match word.more.fixup() {
             Fixup::None => Some(word.word),
             Fixup::Save => asm::adrp(Reg(word.word as u8), at, place.save),
-            Fixup::Back => asm::branch(place.back.wrapping_sub(at) as i64),
+            Fixup::Back => {
+                let to = place.of.wrapping_add_signed(4 * i64::from(word.of));
+                asm::branch(to.wrapping_sub(at) as i64)
+            }
         }
     }
 
-    /// Whether the word `index` is a branch back to the guest's code. Whoever finishes a stub apart from
-    /// it ([`Way::Finish`]) puts a trap there.
+    /// Whether the word `index` is behind the instruction that the word `from` belongs to. Whoever finishes that
+    /// instruction apart from the stub ([`Way::Finish`]) puts a trap there.
     #[must_use]
-    pub fn goes_back(&self, index: usize) -> bool {
-        let words = self.words.get(..self.len).unwrap_or_default();
-        words
-            .get(index)
-            .is_some_and(|word| word.fixup == Fixup::Back)
+    pub fn ends(&self, from: usize, index: usize) -> bool {
+        let of = |index: usize| self.words().get(index).map(|word| word.of);
+        of(from) != of(index)
     }
 
     /// How to leave it when the CPU has stopped before the word `index`. `register` gives a general
@@ -201,45 +265,75 @@ impl Stub {
     /// `None`: there is no such word.
     #[must_use]
     pub fn leave(&self, index: usize, register: impl FnOnce(Reg) -> u64) -> Option<Way> {
-        let word = self.words.get(..self.len)?.get(index)?;
-        let flags = match word.at {
+        let word = self.words().get(index)?;
+        let flags = match word.at.at() {
             At::After => return Some(Way::Finish),
             At::Asks => return Some(Way::Asks),
             At::Tried(status) if register(status) as u32 == 0 => return Some(Way::Finish),
             At::Before | At::Tried(_) => None,
             At::BeforeFlags(at) => Some(at),
         };
-        Some(Way::Back(Restore {
+        let restore = Restore {
             general: self.general,
-            generals: word.away.general(),
+            generals: word.more.general(),
             vector: self.vector,
-            vectors: word.away.vector(),
+            vectors: word.more.vector(),
             flags,
-        }))
+        };
+        Some(Way::Back(restore, word.of.into()))
+    }
+
+    /// The same one with room for more words, or `None` if they don't fit.
+    #[must_use]
+    pub fn widened<const M: usize>(&self) -> Option<Stub<M>> {
+        let mut words = [EMPTY; M];
+        words.get_mut(..self.len)?.copy_from_slice(self.words());
+        Some(Stub {
+            words,
+            len: self.len,
+            general: self.general,
+            generals: self.generals,
+            vector: self.vector,
+            vectors: self.vectors,
+            body: self.body,
+            is_loop: self.is_loop,
+        })
     }
 
     /// Whether nothing of the guest's has changed before the word `index`, whatever is in the
     /// registers. For the tests: only such a word may touch the guest's memory.
     #[cfg(test)]
     pub(crate) fn untouched(&self, index: usize) -> bool {
-        matches!(self.words[index].at, At::Before | At::BeforeFlags(_))
+        let word = self.words[index];
+        word.of == 0 && matches!(word.at.at(), At::Before | At::BeforeFlags(_))
     }
 }
 
 /// Puts a stub together.
-pub(crate) struct Builder {
-    stub: Stub,
+pub(crate) struct Builder<const N: usize = WORDS> {
+    stub: Stub<N>,
     /// How many borrowed registers are away now.
     general: u8,
     vector: u8,
+    /// The instruction that the next word is a part of.
+    of: i16,
+    /// It has too many words.
+    is_full: bool,
 }
 
 /// Registers in the order they are borrowed.
 const LENT: [u8; 18] = [16, 17, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 
-impl Builder {
+/// Whether so many registers can be borrowed from code that uses `taken`.
+pub(crate) fn has_free(taken: Mask, generals: usize, vectors: usize) -> bool {
+    let general = LENT.iter().filter(|&&n| taken.x >> n & 1 == 0).count();
+    // Those are borrowed in pairs.
+    general >= generals && taken.v.count_zeros() as usize >= vectors.next_multiple_of(2)
+}
+
+impl<const N: usize> Builder<N> {
     /// Begins a stub that borrows registers which `taken` does not name, and saves them.
-    pub(crate) fn new(taken: Mask, generals: usize, vectors: usize) -> Builder {
+    pub(crate) fn new(taken: Mask, generals: usize, vectors: usize) -> Builder<N> {
         assert!(
             generals <= GENERAL && vectors <= VECTOR && (vectors == 0 || generals > 0),
             "a stub borrows more than there is room for"
@@ -256,23 +350,28 @@ impl Builder {
         }
         let mut builder = Builder {
             stub: Stub {
-                words: [EMPTY; WORDS],
+                words: [EMPTY; N],
                 len: 0,
                 general,
                 generals,
                 vector,
                 vectors,
+                body: None,
+                is_loop: false,
             },
             general: 0,
             vector: 0,
+            of: 0,
+            is_full: false,
         };
         builder.save();
+        builder.stub.body = Some((builder.stub.len as u8, 0));
         builder
     }
 
     /// Begins a stub that keeps the value of `register`, which it is to change, only for as long as it may
     /// have to go back: until [`Builder::keep`].
-    pub(crate) fn holding(register: Reg) -> Builder {
+    pub(crate) fn holding(register: Reg) -> Builder<N> {
         let mut builder = Builder::new(Mask::default(), 0, 0);
         builder.stub.general[0] = register;
         builder.stub.generals = 1;
@@ -318,13 +417,29 @@ impl Builder {
     }
 
     fn put(&mut self, at: At, word: u32, fixup: Fixup) {
-        self.stub.words[self.stub.len] = Word {
+        let Some(to) = self.stub.words.get_mut(self.stub.len) else {
+            self.is_full = true;
+            return;
+        };
+        *to = Word {
             word,
-            at,
-            fixup,
-            away: Away::new(self.general, self.vector),
+            at: PackedAt::new(at),
+            more: More::new(self.general, self.vector, fixup),
+            of: self.of,
         };
         self.stub.len += 1;
+    }
+
+    /// The next words are a part of this instruction, or behind the one before it.
+    pub(crate) fn begin(&mut self, of: i16) {
+        self.of = of;
+    }
+
+    /// Puts another word at `index`.
+    pub(crate) fn replace(&mut self, index: usize, word: u32) {
+        if let Some(to) = self.stub.words.get_mut(index) {
+            to.word = word;
+        }
     }
 
     fn save(&mut self) {
@@ -337,11 +452,11 @@ impl Builder {
         if self.in_memory() {
             self.save_area(At::Before, first);
         }
-        self.each(false, At::Before);
+        self.each(false);
     }
 
     /// Stores the borrowed registers but the first to the save area, or loads them.
-    fn each(&mut self, load: bool, at: At) {
+    fn each(&mut self, load: bool) {
         let first = self.stub.general[0];
         let mut n = 1;
         while n < self.stub.generals {
@@ -352,46 +467,101 @@ impl Builder {
             } else {
                 asm::x_at(load, self.x(n), first, offset)
             };
-            self.push(at, word);
+            self.push(At::Before, word);
             n += 1 + usize::from(pair);
-            self.general = n as u8;
+            if !load {
+                self.general = n as u8;
+            }
         }
         for n in (0..self.stub.vectors).step_by(2) {
             // In pairs always: a register too many is stored and loaded, and stays what it was.
             let offset = (save::VECTOR + 16 * n) as u32;
             let (one, two) = (self.stub.vector[n], self.stub.vector[n + 1]);
-            self.push(at, asm::q_pair_at(load, one, two, first, offset));
-            self.vector = (n + 2).min(self.stub.vectors) as u8;
+            self.push(At::Before, asm::q_pair_at(load, one, two, first, offset));
+            if !load {
+                self.vector = (n + 2).min(self.stub.vectors) as u8;
+            }
         }
     }
 
-    /// Goes back, with no borrowed register away.
+    /// Goes back behind the instruction, with no borrowed register away.
     pub(crate) fn back(&mut self) {
         assert!(self.general == 0 && self.vector == 0, "registers are away");
-        self.put(At::After, 0, Fixup::Back);
+        let of = self.of;
+        self.of = of.max(1);
+        self.put(At::Before, 0, Fixup::Back);
+        self.of = of;
     }
 
-    /// Restores what was borrowed, with the address of the save area still in the first register.
-    pub(crate) fn restore(&mut self, at: At) {
-        self.each(true, at);
-        self.push(at, asm::mrs(self.x(0), SysReg::TPIDR_EL0));
+    /// Restores what was borrowed, with the address of the save area still in the first register. The instruction must
+    /// be done: until the last of these words the state is the one behind it, with the registers away.
+    pub(crate) fn restore(&mut self) {
+        (self.general, self.vector) = (self.stub.generals as u8, self.stub.vectors as u8);
+        self.each(true);
+        self.push(At::Before, asm::mrs(self.x(0), SysReg::TPIDR_EL0));
         self.keep();
     }
 
-    /// Restores what was borrowed and goes back. From here on the instruction is done.
-    pub(crate) fn finish(mut self) -> Stub {
+    /// Restores what was borrowed and goes on in the guest's code at the instruction `of`.
+    pub(crate) fn go(&mut self, of: i16) {
+        self.of = of;
         if self.stub.generals > 0 {
+            self.general = self.stub.generals as u8;
+            self.vector = self.stub.vectors as u8;
             if self.in_memory() {
-                self.save_area(At::After, self.x(0));
+                self.save_area(At::Before, self.x(0));
             }
-            self.restore(At::After);
+            self.restore();
         }
-        self.back();
+        self.put(At::Before, 0, Fixup::Back);
+    }
+
+    /// Restores what was borrowed and goes back. From here on the instruction is done.
+    pub(crate) fn finish(mut self) -> Stub<N> {
+        if let Some((_, to)) = &mut self.stub.body {
+            *to = self.stub.len as u8;
+        }
+        self.go(1);
+        assert!(!self.is_full, "a stub is too long");
         self.stub
     }
 
     /// The stub, whose ways back are all there.
-    pub(crate) fn done(self) -> Stub {
-        self.stub
+    pub(crate) fn done(self) -> Stub<N> {
+        assert!(!self.is_full, "a stub is too long");
+        Stub {
+            body: None,
+            ..self.stub
+        }
+    }
+
+    /// The stub of a loop, or `None` if it has too many words.
+    pub(crate) fn into_loop(mut self) -> Option<Stub<N>> {
+        self.stub.is_loop = true;
+        (!self.is_full).then_some(self.stub)
+    }
+
+    /// Takes in the body of a stub for one instruction, which borrows a part of the same registers.
+    /// False: it has none that can stand here.
+    pub(crate) fn take_in(&mut self, one: &Stub, of: i16) -> bool {
+        let Some((from, to)) = one.body else {
+            return false;
+        };
+        let (from, to) = (usize::from(from), usize::from(to));
+        debug_assert!(
+            one.general[..one.generals] == self.stub.general[..one.generals]
+                && one.vector[..one.vectors] == self.stub.vector[..one.vectors],
+            "a stub has other registers than the loop it is in"
+        );
+        for (index, word) in one.words.iter().enumerate().take(to).skip(from) {
+            if word.more.fixup() == Fixup::Back {
+                self.of = of + 1;
+                self.push(At::Before, asm::b((to - index) as i32));
+            } else {
+                self.of = of;
+                self.put(word.at.at(), word.word, word.more.fixup());
+            }
+        }
+        true
     }
 }
