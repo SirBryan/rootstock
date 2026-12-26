@@ -1,0 +1,674 @@
+//! What saturates: a result out of an element's range becomes the limit on its side, and sets FPSR.QC.
+//!
+//! Every emitter here makes a mask of what saturated, or anything that is zero where nothing did, and
+//! [`Emitter::saturated`] adds it to [`Cpu::qc`]: no branch, and no flag of x86 lost.
+
+use core::mem::offset_of;
+
+use a64::{Inst, Lanes, Size, V, V2Op, V3LongOp, V3Op, VNarrowOp, VShiftNarrowOp, VShiftOp};
+use state::Cpu;
+
+use crate::asm::{Mem, Vop, Xmm};
+use crate::emit::{Done, Emitter, Uncovered};
+use crate::vop::*;
+
+use super::multiply::By;
+use super::shift::{PMOVSX, PMOVZX, Right};
+use super::{
+    PABS, PADD, PCMPEQ, PCMPGT, PMAXS, PMAXU, PMINU, PSLL, PSRA, PSUB, SLLQ, SLLW, SRAD, SRAW,
+    SRLD, SRLQ, SRLW, covered, of, ones, sign, splat, wider,
+};
+
+const PADDS: [Vop; 2] = [VPADDSB, VPADDSW];
+const PADDUS: [Vop; 2] = [VPADDUSB, VPADDUSW];
+const PSUBS: [Vop; 2] = [VPSUBSB, VPSUBSW];
+const PSUBUS: [Vop; 2] = [VPSUBUSB, VPSUBUSW];
+
+/// Each pair's upper word at the lower's place too, for `VPSHUFD`.
+const UPPER_WORDS: u8 = 0b11_11_01_01;
+
+/// The lanes of the wide side where the narrow side has `lanes`.
+fn wide_lanes(lanes: Lanes) -> Lanes {
+    match lanes {
+        Lanes::One => Lanes::One,
+        Lanes::Low | Lanes::Full => Lanes::Full,
+    }
+}
+
+impl Emitter<'_> {
+    /// The instructions of this module.
+    pub(crate) fn vector_saturating(&mut self, inst: &Inst) -> Done {
+        use V3LongOp::{Sqdmlal, Sqdmlsl, Sqdmull};
+        use V3Op::*;
+        let [t0, _, t2] = self.vector_scratch();
+        match *inst {
+            Inst::V3 {
+                op,
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+            } => match op {
+                Sqadd | Uqadd | Sqsub | Uqsub => self.add_saturating(op, esz, lanes, [vd, vn, vm]),
+                Sqdmulh | Sqrdmulh | Sqrdmlah | Sqrdmlsh => {
+                    self.multiply_high(op, esz, lanes, [vd, vn], By::Register(vm));
+                }
+                Sqshl | Uqshl | Sqrshl | Uqrshl => self.operate(),
+                _ => return Err(Uncovered),
+            },
+            Inst::VElem {
+                op: op @ (Sqdmulh | Sqrdmulh | Sqrdmlah | Sqrdmlsh),
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+                idx,
+            } => {
+                if esz == Size::H || matches!(op, Sqdmulh | Sqrdmulh) {
+                    self.spread_lane(esz, t2, vm, idx);
+                }
+                self.multiply_high(op, esz, lanes, [vd, vn], By::Lane);
+            }
+            Inst::V3Long {
+                op: op @ (Sqdmull | Sqdmlal | Sqdmlsl),
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+            } => self.multiply_twice(op, esz, lanes, [vd, vn], By::Register(vm)),
+            Inst::VElemLong {
+                op: op @ (Sqdmull | Sqdmlal | Sqdmlsl),
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+                idx,
+            } => {
+                self.spread_lane(esz, t2, vm, idx);
+                self.multiply_twice(op, esz, lanes, [vd, vn], By::Lane);
+            }
+            Inst::V2 {
+                op,
+                esz,
+                lanes,
+                vd,
+                vn,
+            } => match op {
+                V2Op::Sqabs | V2Op::Sqneg => self.negate_saturating(op, esz, lanes, vd, vn),
+                V2Op::Suqadd | V2Op::Usqadd => self.add_other_sign(op, esz, lanes, vd, vn),
+                _ => return Err(Uncovered),
+            },
+            Inst::VNarrow {
+                op: op @ (VNarrowOp::Sqxtn | VNarrowOp::Uqxtn | VNarrowOp::Sqxtun),
+                esz,
+                lanes,
+                vd,
+                vn,
+            } => {
+                let from = self.vector_read(vn, t0);
+                self.asm.vector_copy(t0, from);
+                self.narrow_saturating(op, esz, lanes, vd);
+            }
+            Inst::VShiftNarrow {
+                op,
+                esz,
+                lanes,
+                vd,
+                vn,
+                amount,
+            } => {
+                use VShiftNarrowOp::*;
+                let (signed, round, narrow) = match op {
+                    Sqshrn => (true, false, VNarrowOp::Sqxtn),
+                    Uqshrn => (false, false, VNarrowOp::Uqxtn),
+                    Sqrshrn => (true, true, VNarrowOp::Sqxtn),
+                    Uqrshrn => (false, true, VNarrowOp::Uqxtn),
+                    Sqshrun => (true, false, VNarrowOp::Sqxtun),
+                    Sqrshrun => (true, true, VNarrowOp::Sqxtun),
+                    Shrn | Rshrn => return Err(Uncovered),
+                };
+                let from = self.vector_read(vn, t0);
+                self.shift_right(Right { signed, round }, wider(esz), t0, from, amount);
+                self.narrow_saturating(narrow, esz, lanes, vd);
+            }
+            Inst::VShift {
+                op: op @ (VShiftOp::Sqshl | VShiftOp::Uqshl | VShiftOp::Sqshlu),
+                esz,
+                lanes,
+                vd,
+                vn,
+                amount,
+            } => {
+                if op == VShiftOp::Sqshl {
+                    self.shift_left_signed(esz, lanes, [vd, vn], amount);
+                } else {
+                    let signed = op == VShiftOp::Sqshlu;
+                    self.shift_left_unsigned(signed, esz, lanes, [vd, vn], amount);
+                }
+            }
+            _ => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    /// Sets QC if any bit of `by` is set in the lanes. Changes `by`.
+    fn saturated(&mut self, by: Xmm, lanes: Lanes, esz: Size) {
+        if lanes != Lanes::Full {
+            self.vector_keep(by, by.into(), covered(lanes, esz));
+        }
+        let qc = Mem::state(offset_of!(Cpu, qc));
+        self.asm.vector(VPOR, by, by, qc);
+        self.asm.vector_store_all(qc, by);
+    }
+
+    // ------------------------------------------------------------------ sums
+
+    fn add_saturating(&mut self, op: V3Op, esz: Size, lanes: Lanes, [d, n, m]: [V; 3]) {
+        use V3Op::*;
+        let [t0, t1, t2] = self.vector_scratch();
+        let subtract = matches!(op, Sqsub | Uqsub);
+        let plain = of(if subtract { PSUB } else { PADD }, esz);
+        let half = splat(esz, sign(esz));
+        if esz <= Size::H {
+            // x86 has it, and it saturated where the plain one differs.
+            let table = match op {
+                Sqadd => PADDS,
+                Uqadd => PADDUS,
+                Sqsub => PSUBS,
+                _ => PSUBUS,
+            };
+            let (a, b) = (self.vector_read(n, t2), self.vector_operand(m));
+            self.asm.vector(of(table, esz), t0, a, b);
+            self.asm.vector(plain, t1, a, b);
+            self.asm.vector(VPXOR, t1, t1, t0);
+            self.saturated(t1, lanes, esz);
+        } else if matches!(op, Sqadd | Sqsub) {
+            let b = self.vector_read(m, t0);
+            self.asm.vector_copy(t0, b);
+            self.add_signed(subtract, esz, lanes, n);
+        } else if esz == Size::S || self.avx512() {
+            let to = self.vector_target(d, lanes, t0);
+            if op == Uqadd {
+                // n + min(m, max - n)
+                let (a, b) = (self.vector_operand(n), self.vector_operand(m));
+                self.vector_flip(t0, a, !0);
+                self.asm.vector(of(PMINU, esz), t0, t0, b);
+                self.asm.vector(VPXOR, t1, t0, b);
+                self.saturated(t1, lanes, esz);
+                self.asm.vector(plain, to, t0, a);
+            } else {
+                // max(n, m) - m
+                let (a, b) = self.vector_either(n, m, t0);
+                self.asm.vector(of(PMAXU, esz), t0, a, b);
+                let a = self.vector_operand(n);
+                self.asm.vector(VPXOR, t1, t0, a);
+                self.saturated(t1, lanes, esz);
+                let b = self.vector_operand(m);
+                self.asm.vector(plain, to, t0, b);
+            }
+            return self.vector_finish(d, lanes, esz, to);
+        } else {
+            // A carry shows as a sum below n, and a borrow as n below m.
+            let (a, b) = (self.vector_read(n, t0), self.vector_operand(m));
+            self.asm.vector(plain, t0, a, b);
+            let a = self.vector_operand(n);
+            self.vector_flip(t1, a, half);
+            self.vector_flip(t2, if op == Uqadd { t0.into() } else { b }, half);
+            if op == Uqadd {
+                self.asm.vector(VPCMPGTQ, t1, t1, t2);
+                self.asm.vector(VPOR, t0, t0, t1);
+            } else {
+                self.asm.vector(VPCMPGTQ, t1, t2, t1);
+                self.asm.vector(VPANDN, t0, t1, t0);
+            }
+            self.saturated(t1, lanes, esz);
+        }
+        self.vector_finish(d, lanes, esz, t0);
+    }
+
+    /// For S and D: `t0 = n + t0`, or `n - t0`, signed.
+    fn add_signed(&mut self, subtract: bool, esz: Size, lanes: Lanes, n: V) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let a = self.vector_operand(n);
+        // Out of range is what has another sign than n, where the operands' signs were alike for a sum,
+        // or not for a difference.
+        self.asm.vector(VPXOR, t1, t0, a);
+        if subtract {
+            let a = self.vector_read(n, t2);
+            self.asm.vector(of(PSUB, esz), t0, a, t0);
+            self.asm.vector(VPXOR, t2, a, t0);
+            self.asm.vector(VPAND, t1, t1, t2);
+        } else {
+            self.asm.vector(of(PADD, esz), t0, t0, a);
+            self.asm.vector(VPXOR, t2, t0, a);
+            self.asm.vector(VPANDN, t1, t1, t2);
+        }
+        // The limit is on the side that the wrong sign is not.
+        if esz == Size::S || self.avx512() {
+            self.vector_shift(of(PSRA, esz), t2, t0, esz.bits() as u8 - 1);
+        } else {
+            self.vector1_imm(VPSHUFD, t2, t0, UPPER_WORDS);
+            self.vector_shift(SRAD, t2, t2, 31);
+        }
+        let half = splat(esz, sign(esz));
+        self.vector_flip(t2, t2.into(), half);
+        self.vector_blend(esz, t0, t0, t2, t1);
+        self.vector_keep(t1, t1.into(), half & covered(lanes, esz));
+        self.saturated(t1, Lanes::Full, esz);
+    }
+
+    /// SUQADD and USQADD: `d`, of one kind, plus `n`, of the other.
+    fn add_other_sign(&mut self, op: V2Op, esz: Size, lanes: Lanes, d: V, n: V) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let signed = op == V2Op::Suqadd;
+        let half = splat(esz, sign(esz));
+        let (old, a) = (self.vector_operand(d), self.vector_operand(n));
+        if esz <= Size::H {
+            // With the range of `d` moved by half, one of x86's saturating sums does it.
+            self.vector_flip(t0, old, half);
+            let table = if signed { PADDUS } else { PADDS };
+            self.asm.vector(of(table, esz), t0, t0, a);
+            self.vector_flip(t0, t0.into(), half);
+            let a = self.vector_read(n, t1);
+            self.asm.vector(of(PADD, esz), t1, a, old);
+            self.asm.vector(VPXOR, t1, t1, t0);
+            self.saturated(t1, lanes, esz);
+        } else if signed {
+            // Too large is a sum below `d`.
+            let a = self.vector_read(n, t0);
+            self.asm.vector(of(PADD, esz), t0, a, old);
+            let old = self.vector_read(d, t1);
+            self.vector_compare(PCMPGT, esz, t1, old, t0);
+            let most = self.asm.constant(!half);
+            self.vector_blend(esz, t0, t0, most, t1);
+            self.saturated(t1, lanes, esz);
+        } else {
+            let a = self.vector_read(n, t0);
+            self.asm.vector(of(PADD, esz), t0, a, old);
+            // t1: whether the sum is below `d` as unsigned numbers, which is the carry.
+            self.vector_flip(t1, old, half);
+            self.vector_flip(t2, t0.into(), half);
+            self.asm.vector(of(PCMPGT, esz), t1, t1, t2);
+            // With a negative `n` there should be one, and else none. Where that is wrong the result is
+            // ones for a carry, and else zero.
+            self.vector_set(t2, 0);
+            let a = self.vector_operand(n);
+            self.vector_compare(PCMPGT, esz, t2, t2, a);
+            self.asm.vector(VPXOR, t2, t2, t1);
+            self.vector_blend(esz, t0, t0, t1, t2);
+            self.saturated(t2, lanes, esz);
+        }
+        self.vector_finish(d, lanes, esz, t0);
+    }
+
+    /// SQABS and SQNEG. The smallest number has no negative: its bits flipped are the largest one.
+    fn negate_saturating(&mut self, op: V2Op, esz: Size, lanes: Lanes, d: V, n: V) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let smallest = self.asm.constant(splat(esz, sign(esz)));
+        let from = self.vector_read(n, t2);
+        self.vector_compare(PCMPEQ, esz, t1, from, smallest);
+        if op == V2Op::Sqneg {
+            self.vector_set(t0, 0);
+            self.asm.vector(of(PSUB, esz), t0, t0, from);
+        } else if esz == Size::D && !self.avx512() {
+            self.vector_set(t0, 0);
+            self.asm.vector(VPCMPGTQ, t0, t0, from);
+            self.asm.vector(VPXOR, t2, t0, from);
+            self.asm.vector(VPSUBQ, t0, t2, t0);
+        } else {
+            self.vector1(of(PABS, esz), t0, from);
+        }
+        self.asm.vector(VPXOR, t0, t0, t1);
+        self.saturated(t1, lanes, esz);
+        self.vector_finish(d, lanes, esz, t0);
+    }
+
+    // ------------------------------------------------------------------ products
+
+    /// The upper halves of twice the products, alone or with a sum.
+    fn multiply_high(&mut self, op: V3Op, esz: Size, lanes: Lanes, [d, n]: [V; 2], by: By) {
+        use V3Op::*;
+        let [t0, t1, t2] = self.vector_scratch();
+        if matches!(op, Sqrdmlah | Sqrdmlsh) {
+            return if esz == Size::H {
+                self.add_products_high(op == Sqrdmlah, lanes, [d, n], by);
+            } else {
+                self.operate();
+            };
+        }
+        let round = op == Sqrdmulh;
+        let (a, b) = self.factors(n, by, t0);
+        if esz == Size::H {
+            if round {
+                self.asm.vector(VPMULHRSW, t0, a, b);
+            } else {
+                self.asm.vector(VPMULHW, t1, a, b);
+                self.asm.vector(VPMULLW, t0, a, b);
+                self.asm.vector(VPADDW, t1, t1, t1);
+                self.vector_shift(SRLW, t0, t0, 15);
+                self.asm.vector(VPOR, t0, t0, t1);
+            }
+        } else {
+            // The even words, and then the odd ones.
+            self.asm.vector(VPMULDQ, t0, a, b);
+            let both = lanes != Lanes::One;
+            let half = splat(Size::D, 1 << 31);
+            if both {
+                let a = self.vector_operand(n);
+                self.vector1_imm(VPSHUFD, t1, a, UPPER_WORDS);
+                if by != By::Lane {
+                    let b = self.factor(by);
+                    self.vector1_imm(VPSHUFD, t2, b, UPPER_WORDS);
+                }
+                self.asm.vector(VPMULDQ, t1, t1, t2);
+                self.asm.vector(VPADDQ, t1, t1, t1);
+            }
+            self.asm.vector(VPADDQ, t0, t0, t0);
+            if round {
+                let half = self.asm.constant(half);
+                self.asm.vector(VPADDQ, t0, t0, half);
+                if both {
+                    self.asm.vector(VPADDQ, t1, t1, half);
+                }
+            }
+            self.vector1_imm(VPSHUFD, t0, t0, UPPER_WORDS);
+            if both {
+                self.asm.vector_imm(VPBLENDD, t0, t0, t1, 0b1010);
+            }
+        }
+        self.square_of_smallest(esz, lanes);
+        self.vector_finish(d, lanes, esz, t0);
+    }
+
+    /// Of all products taken twice only the square of the smallest number is out of range, and only it
+    /// gives the smallest number in `t0`: the largest one instead, and QC.
+    fn square_of_smallest(&mut self, esz: Size, lanes: Lanes) {
+        let [t0, t1, _] = self.vector_scratch();
+        let smallest = self.asm.constant(splat(esz, sign(esz)));
+        self.asm.vector(of(PCMPEQ, esz), t1, t0, smallest);
+        self.asm.vector(VPXOR, t0, t0, t1);
+        self.saturated(t1, lanes, esz);
+    }
+
+    /// SQRDMLAH and SQRDMLSH for H: 2nm + d * 2^16, or less 2nm, rounded, in halves of these numbers.
+    fn add_products_high(&mut self, add: bool, lanes: Lanes, [d, n]: [V; 2], by: By) {
+        let [t0, t1, t2] = self.vector_scratch();
+        // One VPMADDWD has nm - d * 2^15. For the sum, !d instead of d gives nm + (d + 1) * 2^15, and
+        // for the difference the result is taken from the rounding.
+        let factor = self.asm.constant(splat(Size::H, 0x8000));
+        let round = if add {
+            0x4000_u64.wrapping_sub(0x8000)
+        } else {
+            0x4000
+        };
+        let halves: &[(Xmm, Vop)] = if lanes == Lanes::Full {
+            &[(t0, VPUNPCKLWD), (t1, VPUNPCKHWD)]
+        } else {
+            &[(t0, VPUNPCKLWD)]
+        };
+        if by == By::Lane {
+            self.asm.vector(VPUNPCKLWD, t2, t2, factor);
+        }
+        for &(to, interleave) in halves {
+            let (a, old) = (self.vector_read(n, to), self.vector_operand(d));
+            self.asm.vector(interleave, to, a, old);
+            if add {
+                self.vector_flip(to, to.into(), splat(Size::S, 0xffff_0000));
+            }
+            if let By::Register(m) = by {
+                let b = self.vector_read(m, t2);
+                self.asm.vector(interleave, t2, b, factor);
+            }
+            self.asm.vector(VPMADDWD, to, to, t2);
+            if add {
+                let round = self.asm.constant(splat(Size::S, round));
+                self.asm.vector(VPADDD, to, to, round);
+            }
+        }
+        for &(to, _) in halves {
+            if !add {
+                self.vector_set(t2, splat(Size::S, round));
+                self.asm.vector(VPSUBD, to, t2, to);
+            }
+            self.vector_shift(SRAD, to, to, 15);
+            // It fits if it is from 0 to 0xffff once half the range is added.
+            let half = self.asm.constant(splat(Size::S, 0x8000));
+            self.asm.vector(VPADDD, t2, to, half);
+            self.vector_shift(SRLD, t2, t2, 16);
+            self.saturated(t2, wide_lanes(lanes), Size::S);
+        }
+        let upper = if lanes == Lanes::Full {
+            t1.into()
+        } else {
+            self.asm.constant(0)
+        };
+        self.asm.vector(VPACKSSDW, t0, t0, upper);
+        if lanes == Lanes::Low {
+            self.vector_write_low(d, Size::D, t0);
+        } else {
+            self.vector_finish(d, lanes, Size::H, t0);
+        }
+    }
+
+    /// SQDMULL, SQDMLAL and SQDMLSL.
+    fn multiply_twice(&mut self, op: V3LongOp, esz: Size, lanes: Lanes, [d, n]: [V; 2], by: By) {
+        let [t0, ..] = self.vector_scratch();
+        let (wide, result) = (wider(esz), wide_lanes(lanes));
+        self.products(true, esz, t0, n, by, lanes == Lanes::Full);
+        self.asm.vector(of(PADD, wide), t0, t0, t0);
+        self.square_of_smallest(wide, result);
+        if op != V3LongOp::Sqdmull {
+            self.add_signed(op == V3LongOp::Sqdmlsl, wide, result, d);
+        }
+        self.vector_finish(d, result, wide, t0);
+    }
+
+    // ------------------------------------------------------------------ half as wide
+
+    /// `d` = the elements of `t0`, which are twice `esz` wide, each as near as `esz` gets.
+    fn narrow_saturating(&mut self, op: VNarrowOp, esz: Size, lanes: Lanes, d: V) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let (wide, from) = (wider(esz), wide_lanes(lanes));
+        if esz == Size::S && !self.avx512() {
+            self.narrow_quads(op, lanes);
+            return self.narrowed(false, esz, lanes, d);
+        }
+        let zero = self.asm.constant(0);
+        let signed = op == VNarrowOp::Sqxtn;
+        if esz == Size::S {
+            let mut wide = t0;
+            if op == VNarrowOp::Sqxtun {
+                self.asm.vector(VPMAXSQ, t2, t0, zero);
+                wide = t2;
+            }
+            let narrow = if signed { VPMOVSQD } else { VPMOVUSQD };
+            self.asm.vector_into(narrow, t1, wide, None);
+        } else if op == VNarrowOp::Uqxtn {
+            // x86 packs only signed numbers.
+            let most = self.asm.constant(splat(wide, ones(esz)));
+            self.asm.vector(of(PMINU, wide), t1, t0, most);
+            self.asm.vector(VPXOR, t2, t1, t0);
+            self.saturated(t2, from, wide);
+            // A single one is in its place already.
+            if lanes != Lanes::One {
+                self.asm
+                    .vector(of([VPACKUSWB, VPACKUSDW], esz), t1, t1, zero);
+            }
+            return self.narrowed(true, esz, lanes, d);
+        } else {
+            let table = if signed {
+                [VPACKSSWB, VPACKSSDW]
+            } else {
+                [VPACKUSWB, VPACKUSDW]
+            };
+            self.asm.vector(of(table, esz), t1, t0, zero);
+        }
+        // It saturated where the way back gives another number.
+        let back = if signed { PMOVSX } else { PMOVZX };
+        self.vector1(of(back, esz), t2, t1);
+        self.asm.vector(VPXOR, t2, t2, t0);
+        self.saturated(t2, from, wide);
+        self.narrowed(true, esz, lanes, d);
+    }
+
+    /// From D to S, in `t1`, without AVX-512. An element fits by what its upper word is.
+    fn narrow_quads(&mut self, op: VNarrowOp, lanes: Lanes) {
+        let [t0, t1, t2] = self.vector_scratch();
+        if lanes == Lanes::One {
+            self.asm.vector_copy(t1, t0);
+        } else {
+            self.vector1_imm(VPSHUFD, t1, t0, 0b10_00_10_00);
+        }
+        self.vector1_imm(VPSHUFD, t0, t0, 0b11_01_11_01);
+        // What is above the result is a copy of it, or not looked at.
+        let counts = if lanes == Lanes::One {
+            Lanes::One
+        } else {
+            Lanes::Low
+        };
+        if op == VNarrowOp::Sqxtn {
+            // The upper word is copies of the lower's sign.
+            self.vector_shift(SRAD, t2, t1, 31);
+            self.asm.vector(VPCMPEQD, t2, t2, t0);
+            self.vector_shift(SRAD, t0, t0, 31);
+            self.vector_flip(t0, t0.into(), splat(Size::S, !sign(Size::S)));
+            self.vector_blend(Size::S, t1, t0, t1, t2);
+            self.vector_flip(t2, t2.into(), !0);
+            return self.saturated(t2, counts, Size::S);
+        }
+        if op == VNarrowOp::Sqxtun {
+            self.vector_shift(SRAD, t2, t0, 31);
+        }
+        // The upper word is zero, or else all bits are set, and none if the number was negative.
+        let zero = self.asm.constant(0);
+        self.asm.vector(VPCMPEQD, t0, t0, zero);
+        self.vector_flip(t0, t0.into(), !0);
+        self.asm.vector(VPOR, t1, t1, t0);
+        if op == VNarrowOp::Sqxtun {
+            self.asm.vector(VPANDN, t1, t2, t1);
+        }
+        self.saturated(t0, counts, Size::S);
+    }
+
+    /// `d` = the narrow elements in the lower half of `t1`; `clean`: the upper half is zero.
+    fn narrowed(&mut self, clean: bool, esz: Size, lanes: Lanes, d: V) {
+        let [_, t1, _] = self.vector_scratch();
+        match lanes {
+            Lanes::Full => self.vector_upper(d, t1),
+            Lanes::Low if clean => self.vector_write_low(d, Size::D, t1),
+            Lanes::Low | Lanes::One => self.vector_finish(d, lanes, esz, t1),
+        }
+    }
+
+    // ------------------------------------------------------------------ to the left by a constant
+
+    /// SQSHL.
+    fn shift_left_signed(&mut self, esz: Size, lanes: Lanes, [d, n]: [V; 2], by: u8) {
+        let [t0, t1, t2] = self.vector_scratch();
+        if by == 0 {
+            let from = self.vector_read(n, t0);
+            self.asm.vector_copy(t0, from);
+            return self.vector_finish(d, lanes, esz, t0);
+        }
+        let from = self.vector_read(n, t2);
+        // t0: the shifted number; t1: ones where it fits.
+        match esz {
+            Size::B => {
+                let most = self.asm.constant(splat(esz, 0x7f >> by));
+                self.asm.vector(VPMINSB, t1, from, most);
+                let least = self.asm.constant(splat(esz, !(0x7f >> by)));
+                self.asm.vector(VPMAXSB, t1, t1, least);
+                self.vector_compare(PCMPEQ, esz, t1, t1, from);
+                self.vector_shift(SLLW, t0, from, by);
+                self.vector_keep(t0, t0.into(), splat(esz, 0xff << by));
+            }
+            Size::D => {
+                // The top bits are all alike if this sum has none of them.
+                let add = self.asm.constant(splat(esz, 1 << (63 - by)));
+                self.asm.vector(VPADDQ, t1, from, add);
+                self.vector_shift(SRLQ, t1, t1, 64 - by);
+                let zero = self.asm.constant(0);
+                self.asm.vector(VPCMPEQQ, t1, t1, zero);
+                self.vector_shift(SLLQ, t0, from, by);
+            }
+            _ => {
+                self.vector_shift(of(PSLL, esz), t0, from, by);
+                self.vector_shift(of(PSRA, esz), t1, t0, by);
+                self.vector_compare(PCMPEQ, esz, t1, t1, from);
+            }
+        }
+        // t2: the limit on the number's side.
+        let most = splat(esz, !sign(esz));
+        match esz {
+            Size::H => {
+                self.vector_shift(SRAW, t2, from, 15);
+                self.vector_flip(t2, t2.into(), most);
+            }
+            Size::S => {
+                self.vector_shift(SRAD, t2, from, 31);
+                self.vector_flip(t2, t2.into(), most);
+            }
+            _ => {
+                // Ones where it is not negative.
+                let minus_one = self.asm.constant(!0);
+                self.vector_compare(PCMPGT, esz, t2, from, minus_one);
+                self.vector_flip(t2, t2.into(), !most);
+            }
+        }
+        self.vector_blend(Size::B, t0, t2, t0, t1);
+        self.vector_flip(t1, t1.into(), !0);
+        self.saturated(t1, lanes, esz);
+        self.vector_finish(d, lanes, esz, t0);
+    }
+
+    /// UQSHL and, for signed numbers, SQSHLU.
+    fn shift_left_unsigned(
+        &mut self,
+        signed: bool,
+        esz: Size,
+        lanes: Lanes,
+        [d, n]: [V; 2],
+        by: u8,
+    ) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let mut from = self.vector_read(n, t2);
+        let zero = self.asm.constant(0);
+        if signed {
+            // What is negative becomes zero.
+            if esz == Size::D {
+                self.vector_compare(PCMPGT, esz, t0, from, zero);
+                self.asm.vector(VPAND, t0, t0, from);
+            } else {
+                self.asm.vector(of(PMAXS, esz), t0, from, zero);
+            }
+            self.asm.vector(VPXOR, t1, t0, from);
+            self.saturated(t1, lanes, esz);
+            from = t0;
+        }
+        if by == 0 {
+            self.asm.vector_copy(t0, from);
+            return self.vector_finish(d, lanes, esz, t0);
+        }
+        // t1: ones where it fits.
+        if esz == Size::D {
+            self.vector_shift(SRLQ, t1, from, 64 - by);
+            self.asm.vector(VPCMPEQQ, t1, t1, zero);
+        } else {
+            let most = self.asm.constant(splat(esz, ones(esz) >> by));
+            self.asm.vector(of(PMINU, esz), t1, from, most);
+            self.vector_compare(PCMPEQ, esz, t1, t1, from);
+        }
+        self.vector_shift(of(PSLL, esz), t0, from, by);
+        if esz == Size::B {
+            self.vector_keep(t0, t0.into(), splat(esz, 0xff << by));
+        }
+        self.vector_flip(t1, t1.into(), !0);
+        self.asm.vector(VPOR, t0, t0, t1);
+        self.saturated(t1, lanes, esz);
+        self.vector_finish(d, lanes, esz, t0);
+    }
+}

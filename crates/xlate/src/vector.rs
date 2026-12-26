@@ -9,6 +9,7 @@ mod hash;
 mod lanes;
 mod memory;
 mod multiply;
+mod saturate;
 mod shift;
 
 use a64::{Lanes, Size, V};

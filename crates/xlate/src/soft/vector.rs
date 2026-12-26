@@ -35,6 +35,36 @@ pub(crate) fn operate(cpu: &mut Cpu, inst: &Inst) -> bool {
             let value = products.fold(0, |all, (n, m)| all << 16 | u128::from(product(n, m)));
             (vd, value)
         }
+        Inst::V3 {
+            op,
+            esz,
+            lanes,
+            vd,
+            vn,
+            vm,
+        } => {
+            let m = read(cpu, vm);
+            let m = |i| element(m, esz, i);
+            let Some(value) = saturating(cpu, op, esz, lanes, [vd, vn], m) else {
+                return false;
+            };
+            (vd, value)
+        }
+        Inst::VElem {
+            op,
+            esz,
+            lanes,
+            vd,
+            vn,
+            vm,
+            idx,
+        } => {
+            let m = element(read(cpu, vm), esz, idx.into());
+            let Some(value) = saturating(cpu, op, esz, lanes, [vd, vn], |_| m) else {
+                return false;
+            };
+            (vd, value)
+        }
         Inst::Crypto3 { op, vd, vn, vm } => {
             let Some(value) = hash(op, read(cpu, vd), read(cpu, vn), read(cpu, vm)) else {
                 return false;
@@ -50,6 +80,83 @@ pub(crate) fn operate(cpu: &mut Cpu, inst: &Inst) -> bool {
 fn read(cpu: &Cpu, register: V) -> u128 {
     let [low, high] = cpu.v[usize::from(register.0)];
     u128::from(high) << 64 | u128::from(low)
+}
+
+/// The element, with its sign.
+fn element(value: u128, esz: Size, index: u32) -> i64 {
+    let above = 64 - esz.bits();
+    let value = (value >> (index * esz.bits())) as i64;
+    value << above >> above
+}
+
+/// The operations that saturate, on each element, with FPSR.QC. None if this is not one of them.
+fn saturating(
+    cpu: &mut Cpu,
+    op: V3Op,
+    esz: Size,
+    lanes: Lanes,
+    [d, n]: [V; 2],
+    m: impl Fn(u32) -> i64,
+) -> Option<u128> {
+    use V3Op::*;
+    if !matches!(op, Sqshl | Uqshl | Sqrshl | Uqrshl | Sqrdmlah | Sqrdmlsh) {
+        return None;
+    }
+    let bits = esz.bits();
+    let mask = u128::from(!0_u64 >> (64 - bits));
+    let (least, most) = if matches!(op, Uqshl | Uqrshl) {
+        (0, mask as i128)
+    } else {
+        (-1 << (bits - 1), (1 << (bits - 1)) - 1)
+    };
+    let (d, n) = (read(cpu, d), read(cpu, n));
+    let count = match lanes {
+        Lanes::One => 1,
+        Lanes::Low => 64 / bits,
+        Lanes::Full => 128 / bits,
+    };
+    let mut result = 0;
+    for i in 0..count {
+        let (n, m) = (element(n, esz, i), m(i));
+        let exact = match op {
+            Sqrdmlah | Sqrdmlsh => {
+                let product = 2 * i128::from(n) * i128::from(m);
+                let sum = i128::from(element(d, esz, i)) << bits;
+                let sum = if op == Sqrdmlah {
+                    sum + product
+                } else {
+                    sum - product
+                };
+                (sum + (1 << (bits - 1))) >> bits
+            }
+            _ => {
+                let n = if least == 0 {
+                    (n as u128 & mask) as i128
+                } else {
+                    n.into()
+                };
+                let by = i32::from(m as i8);
+                if by >= 0 {
+                    // Further than any element is wide there is nothing new.
+                    n.saturating_mul(1 << by.min(64))
+                } else {
+                    let by = by.unsigned_abs().min(100);
+                    let half = 1 << (by - 1);
+                    (n + if matches!(op, Sqrshl | Uqrshl) {
+                        half
+                    } else {
+                        0
+                    }) >> by
+                }
+            }
+        };
+        let near = exact.clamp(least, most);
+        if near != exact {
+            cpu.qc[0] |= 1;
+        }
+        result |= (near as u128 & mask) << (i * bits);
+    }
+    Some(result)
 }
 
 /// Of polynomials over the field of two elements.

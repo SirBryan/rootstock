@@ -85,6 +85,7 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::atomics,
         Emitter::system,
         Emitter::branch,
+        Emitter::vector_saturating,
     ];
     for module in modules {
         if module(emitter, inst).is_ok() {
