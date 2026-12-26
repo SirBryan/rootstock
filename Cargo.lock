@@ -11,6 +11,7 @@ name = "a64-tests"
 version = "0.1.0"
 dependencies = [
  "a64",
+ "libc",
 ]
 
 [[package]]

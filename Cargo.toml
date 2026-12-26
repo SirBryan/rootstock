@@ -22,7 +22,7 @@ run-user = { path = "crates/run-user" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
 unit = { path = "crates/unit" }
-# KVM's calls, mappings and signals, for run-vm and run-user.
+# KVM's calls, mappings and signals, for run-vm, run-user and the recorder of a64-tests.
 libc = { version = "0.2", default-features = false }
 
 # Every crate takes these with `[lints] workspace = true`; `cargo xtask check` fails one that

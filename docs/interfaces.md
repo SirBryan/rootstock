@@ -140,6 +140,10 @@ pub enum Outcome { Done, Undefined, Fault { va: u64, write: bool }, Exception(u3
 pub trait Machine { fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome; }   // a word, or a short sequence
 ```
 
+`answers::recording(group)` is what an M3 answered to some 30 cases of each encoding, in the groups integer, memory, float and vector. `compare::compare(&mut machine, recording, &table, wanted)`
+runs them on a `Machine` and says for each encoding how many came out otherwise, with the first as text, and how many the machine calls undefined. The cases are made from the encoding's name and
+a number, so the file holds answers alone: a change to how they are made needs a new recording (`record`, on an ARM Mac), and a test says so. Recording holds `uses`, `defs` and `access` to the chip too.
+
 ## 5. Translator (`xlate`)
 
 ```rust

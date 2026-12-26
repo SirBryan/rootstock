@@ -4,10 +4,17 @@
 //! This is the interface an implementation takes part through: it runs a few words on a [`State`]
 //! and a [`Window`] of memory, as a [`Machine`]. The cases and the comparer build on it.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+pub mod answers;
+pub mod case;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(unsafe_code, reason = "it runs words as they are")]
+pub mod chip;
+pub mod compare;
 pub mod random;
 pub mod table;
+pub mod values;
 
 /// The guest address of every case's window. No system a case runs on has anything of its own there.
 pub const WINDOW_AT: u64 = 0x100_0000_0000;
