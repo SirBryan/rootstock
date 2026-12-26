@@ -1,0 +1,87 @@
+# Working on Rootstock
+
+Rules for every agent in this repository. The owner's instructions override them.
+
+The project's goal is not written down yet: see [docs/plan.md](docs/plan.md). Don't guess at it in
+code or docs.
+
+## Priorities
+
+1. **Correct.** A wrong answer is never traded for a fast one.
+2. **Working end to end.** Get the thinnest complete path running first, then widen it.
+3. **Fast.** The target is native speed. Design the data layout and the hot path for it from the
+   start; tune by measurement.
+4. **Simple.** No option, abstraction or dependency without a use today.
+
+## Checking a change
+
+```sh
+cargo xtask check
+```
+
+It runs rustfmt, clippy, the tests, the docs and the manifest checks side by side, each in a target
+directory of its own under `target/`. Every commit passes it. Never loosen a check to get past it:
+fix the code, or change the rule in a commit that says why.
+
+While working, `cargo nextest run -p <crate>` is quicker.
+
+## Where things are
+
+| what | where |
+|---|---|
+| product crates, one directory each | `crates/` (none yet) |
+| `cargo xtask` | `xtask/`, which takes no dependencies |
+| lints, profiles and every external dependency's version | `Cargo.toml` |
+| compiler flags and the build cache | `.cargo/config.toml`, `scripts/rustc-wrapper` |
+| what is being worked on, what is next, open questions | `docs/plan.md` |
+
+To add a crate, make `crates/<name>`, list it in the root `Cargo.toml`, inherit the
+`[workspace.package]` fields, and add `[lints] workspace = true`.
+
+## Code
+
+- **Rust.** Another language needs a reason the platform forces, written beside the code.
+- **Errors are values.** Outside tests, code does not unwrap, expect or panic. An error says what
+  was attempted and on what.
+- **Unsafe code** is welcome where it buys measured speed or reaches the platform. Keep it in small
+  modules behind a safe interface, one operation to a block, each with a `// SAFETY:` comment that
+  states why it holds.
+- **Hot paths** don't allocate, lock, format or make system calls unless a comment says why they
+  must. Name a hot path as one in its module's docs.
+- **Dependencies** are declared in the root `Cargo.toml` with a comment saying what each is for.
+  Turn off default features that aren't used.
+- **Tests** sit beside the code and are named for the behaviour they hold. A bug fix comes with the
+  test that would have caught it.
+- **Comments** say why, not what. No dead or commented-out code, and no TODOs: open work goes in
+  `docs/plan.md`.
+
+## Performance claims
+
+- Measure the `dist` profile (`cargo build --profile dist`), which is what users get. `release` is
+  for quick rebuilds and profiling.
+- Record the command, the machine, the date, and the numbers before and after, in the commit.
+- An optimization that shows no gain is not merged.
+
+## Working in parallel
+
+- Split work along crate and module boundaries, and settle the interface between the parts first.
+- Each agent works in its own git worktree, on its own branch, and changes only the files its part
+  covers.
+- Run independent builds, tests and investigations at the same time.
+
+## Git
+
+- Branch off `development`. Never commit to, merge into or push `master` unless the owner asks.
+- Land by rebasing onto `development` and fast-forwarding it: no merge commits.
+- Stage explicit paths. Don't push unless the owner asks.
+- A subject is an emoji code and an imperative line of at most 72 characters (`:new:` a feature,
+  `:bug:` a fix, `:racehorse:` speed, `:memo:` docs, `:white_check_mark:` tests, `:art:` structure,
+  `:arrow_up:` a dependency). The body says why.
+- In each clone, run `git config filter.lockfile.clean scripts/clean-lockfile` once. A Cargo config
+  above the checkout may add `[[patch.unused]]` entries to `Cargo.lock`, and the filter keeps them
+  out of commits.
+
+## Docs
+
+Change the docs in the same commit as the code they describe. They state what is true now; history
+belongs in git.

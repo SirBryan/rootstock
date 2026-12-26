@@ -1,0 +1,12 @@
+# The repository's own tooling, run as `cargo xtask`. It takes no dependencies, so it builds at once.
+[package]
+name = "xtask"
+description = "Repository tooling: cargo xtask check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

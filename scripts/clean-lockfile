@@ -1,0 +1,11 @@
+#!/bin/sh
+# Git's clean filter for Cargo.lock (.gitattributes): drops the `[[patch.unused]]` entries Cargo
+# writes for a [patch] in a config file above the checkout. They always end the file. Enable it
+# once in a clone:
+#
+#   git config filter.lockfile.clean scripts/clean-lockfile
+exec awk '
+  /^\[\[patch\.unused\]\]$/ { exit }
+  /^$/ { blank = blank "\n"; next }
+  { printf "%s%s\n", blank, $0; blank = "" }
+'

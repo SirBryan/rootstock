@@ -1,0 +1,22 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[build]
+# kache, a local compiler cache, where it is installed; plain rustc elsewhere and on CI.
+rustc-wrapper = "scripts/rustc-wrapper"
+
+[unstable]
+profile-rustflags = true
+feature-unification = true
+
+# `-p one-crate` reuses the dependencies a `--workspace` build made.
+[resolver]
+feature-unification = "workspace"
+
+# rustc's parallel front end, with as many threads as the host has cores. Profile rustflags add to
+# RUSTFLAGS instead of giving way to it. `test` inherits from `dev`, and `dist` from `release`.
+[profile.dev]
+rustflags = ["-Zthreads=0"]
+
+[profile.release]
+rustflags = ["-Zthreads=0"]

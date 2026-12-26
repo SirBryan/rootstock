@@ -1,0 +1,4 @@
+# In a test, a failed unwrap is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

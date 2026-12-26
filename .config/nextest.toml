@@ -1,0 +1,4 @@
+# A test still running after two minutes is a hang: nextest kills it and fails the run.
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false

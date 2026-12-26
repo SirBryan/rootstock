@@ -1,0 +1,11 @@
+#!/bin/bash
+# Cargo's rustc wrapper (.cargo/config.toml), run as `rustc-wrapper RUSTC ARGS...`. It hands the
+# compile to kache where kache is on PATH and this is not CI, and runs the compiler itself
+# elsewhere.
+#
+# bash, not sh: dash drops environment variables with a hyphen in their name, and Cargo sets some
+# (`CARGO_BIN_EXE_some-name`).
+if [ -z "${CI:-}" ] && command -v kache >/dev/null 2>&1; then
+  exec kache "$@"
+fi
+exec "$@"

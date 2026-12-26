@@ -1,0 +1,7 @@
+# A dated nightly, for rustc's parallel front end (`-Zthreads`, set in .cargo/config.toml). The
+# date is fixed so every machine runs one rustc, clippy and rustfmt; moving it is a commit of its
+# own. `rust-version` in Cargo.toml is the stable release the code itself must build on.
+[toolchain]
+channel = "nightly-2026-11-03"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

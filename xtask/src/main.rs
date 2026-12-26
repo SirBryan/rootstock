@@ -1,0 +1,34 @@
+//! The repository's tooling, run as `cargo xtask <command>`.
+
+mod check;
+mod manifests;
+
+use std::path::Path;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+usage: cargo xtask <command>
+
+commands:
+  check    format, lints, docs and every test, side by side: what a commit must pass
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else {
+        eprintln!("xtask: its package has no parent directory");
+        return ExitCode::FAILURE;
+    };
+    match args.as_slice() {
+        ["check"] => check::run(root),
+        ["help" | "-h" | "--help"] => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
