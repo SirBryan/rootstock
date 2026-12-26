@@ -80,11 +80,11 @@ pub fn translate(request: &Request<'_>, peek: &mut Peek<'_>, out: &mut Unit) {
     if request.ctx.has(Ctx::EL1) {
         region.open_for_users();
     }
-    let mut emitter = Emitter::new(request.plan, request.ctx, &region, request.entry);
+    let mut emitter = Emitter::new(request.plan, request.ctx, &region, request.entry, out);
     if request.ctx.has(Ctx::TBI) {
         emitter.take_tags_out(request.tagged);
     }
-    emitter.run(emit, out);
+    emitter.run(emit);
 }
 
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
@@ -92,22 +92,23 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         emitter.stub(Stub::FloatTrapped);
         return Ok(());
     }
+    // The most frequent first. Where two have forms of one instruction, the order matters.
     let modules = [
         Emitter::integer,
         Emitter::memory,
+        Emitter::system,
+        Emitter::branch,
+        Emitter::vector_memory,
         Emitter::scalar_float,
+        Emitter::atomics,
         Emitter::half_float,
         Emitter::vector_float,
-        Emitter::vector_memory,
         Emitter::vector_pairs,
         Emitter::vector_arithmetic,
         Emitter::vector_lanes,
         Emitter::vector_shifts,
         Emitter::vector_products,
         Emitter::vector_hashes,
-        Emitter::atomics,
-        Emitter::system,
-        Emitter::branch,
         Emitter::vector_saturating,
     ];
     for module in modules {

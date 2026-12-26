@@ -378,9 +378,10 @@ struct Form {
 }
 
 impl Asm {
-    pub(crate) fn new(vector_scratch: [u8; 3]) -> Asm {
+    /// `code` is empty, and where the code goes.
+    pub(crate) fn new(vector_scratch: [u8; 3], code: Vec<u8>) -> Asm {
         Asm {
-            code: Vec::with_capacity(1024),
+            code,
             constants: Vec::new(),
             pairs: Vec::new(),
             tables: Vec::new(),

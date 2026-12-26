@@ -16,7 +16,7 @@ pub(crate) const MOST_WORDS: usize = 4096;
 pub(crate) const MOST_PLACES: u32 = 1024;
 
 /// A set of words.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Words([u64; MOST_WORDS / 64]);
 
 impl Words {
@@ -26,6 +26,34 @@ impl Words {
 
     fn add(&mut self, word: u32) {
         self.0[word as usize / 64] |= 1 << (word % 64);
+    }
+}
+
+/// The places of a region's words among its steps, by the count of those before each: no search.
+#[derive(Clone, Debug)]
+struct Places {
+    words: Words,
+    /// How many of them are before each 64.
+    before: [u16; MOST_WORDS / 64],
+}
+
+impl Places {
+    fn new(words: Words) -> Places {
+        let mut sum = 0;
+        let before = words.0.map(|of| {
+            let before = sum;
+            sum += of.count_ones() as u16;
+            before
+        });
+        Places { words, before }
+    }
+
+    fn of(&self, word: i64) -> Option<usize> {
+        let word = usize::try_from(word).ok()?;
+        let all = self.words.0.get(word / 64)?;
+        let own = 1 << (word % 64);
+        let below = (all & (own - 1)).count_ones() as usize;
+        (all & own != 0).then(|| usize::from(self.before[word / 64]) + below)
     }
 }
 
@@ -55,16 +83,22 @@ pub(crate) struct Step {
 }
 
 /// Everything reached from an entry.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Region {
     /// In the order of their addresses.
     pub(crate) steps: Vec<Step>,
     /// The places of the steps that a branch through a register may go to, sorted. No step has the
     /// number of an empty one.
     pub(crate) switches: Vec<Vec<u32>>,
+    places: Places,
 }
 
 impl Region {
+    /// The place of `word` among the steps.
+    pub(crate) fn find(&self, word: i64) -> Option<usize> {
+        self.places.of(word)
+    }
+
     /// For EL1: decides where the pages of programs stay open from one LDTR or STTR to the next, as opening
     /// and closing them takes longer than several accesses. They do as long as nothing comes in between that
     /// can't have them open. In a loop that copies, that is from before its first round to after its last.
@@ -74,7 +108,7 @@ impl Region {
             return;
         }
         let next = |steps: &[Step], at: usize| {
-            let step = steps[at];
+            let step = &steps[at];
             let follows = |next: &&Step| step.after.next && next.word == step.word + 1;
             steps.get(at + 1).filter(follows).map(|_| at + 1)
         };
@@ -251,8 +285,11 @@ pub(crate) fn region(
     let mut steps = Vec::new();
     let mut switches = Vec::new();
     let mut open = Vec::from([entry]);
+    // Where each stretch of words begins among the steps.
+    let mut stretches = Vec::new();
     while let Some(start) = open.pop() {
         let mut word = start;
+        stretches.push(steps.len());
         while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
             seen.add(word);
             let inst = decode(words[word as usize]);
@@ -297,16 +334,17 @@ pub(crate) fn region(
             }
         }
     }
-    steps.sort_unstable_by_key(|step| step.word);
-    for at in 0..steps.len() {
-        let to = steps[at].after.jump.and_then(|word| find(&steps, word));
-        steps[at].to = to.map(|to| to as u32);
-        steps[at].leader = leaders.has(steps[at].word);
+    let mut steps = in_order(steps, &stretches);
+    let places = Places::new(seen);
+    for step in &mut steps {
+        let to = step.after.jump.and_then(|word| places.of(word));
+        step.to = to.map(|to| to as u32);
+        step.leader = leaders.has(step.word);
     }
     for targets in &mut switches {
         // Some may have been too many for the limit.
-        let places = targets.iter().filter_map(|&to| find(&steps, to.into()));
-        *targets = places.map(|place| place as u32).collect();
+        let found = targets.iter().filter_map(|&to| places.of(to.into()));
+        *targets = found.map(|place| place as u32).collect();
         // They are sorted. A branch over more than that goes by a lookup, and so is no switch to anyone: what
         // comes before it has to leave the registers where a lookup's target has them.
         let word = |at: Option<&u32>| at.map_or(0, |&at| steps[at as usize].word);
@@ -321,22 +359,36 @@ pub(crate) fn region(
         }
     }
     flags(&mut steps);
-    Region { steps, switches }
+    Region {
+        steps,
+        switches,
+        places,
+    }
 }
 
-/// The place of `word` in the region.
-pub(crate) fn find(steps: &[Step], word: i64) -> Option<usize> {
-    let word = u32::try_from(word).ok()?;
-    steps.binary_search_by_key(&word, |step| step.word).ok()
+/// The steps by their words. Each stretch, of which `stretches` has the first places, is so already.
+fn in_order(steps: Vec<Step>, stretches: &[usize]) -> Vec<Step> {
+    if steps.is_sorted_by_key(|step| step.word) {
+        return steps;
+    }
+    let ends = stretches[1..].iter().copied().chain([steps.len()]);
+    let all = stretches
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| &steps[start..end]);
+    let mut all: Vec<&[Step]> = all.filter(|stretch| !stretch.is_empty()).collect();
+    all.sort_unstable_by_key(|stretch| stretch[0].word);
+    all.concat()
 }
 
 /// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read every flag.
 fn flags(steps: &mut [Step]) {
     // A loop's end is met before its start, so what it needs shows in the round after.
+    let mut loops = false;
     loop {
-        let mut changed = false;
+        let mut again = false;
         for at in (0..steps.len()).rev() {
-            let step = steps[at];
+            let step = &steps[at];
             let next = match step.inst.flow() {
                 // What a called function does with them is not known.
                 Flow::Call(_) | Flow::CallReg => ALL,
@@ -354,11 +406,13 @@ fn flags(steps: &mut [Step]) {
             };
             let live = next | jump;
             let needs = step.uses.nzcv | live & !step.defs.nzcv;
-            changed |= needs != step.needs;
+            // Only where a branch goes backwards can have been looked at before its own turn.
+            loops |= step.to.is_some_and(|to| to as usize <= at);
+            again |= loops && step.leader && needs != step.needs;
             steps[at].needs = needs;
             steps[at].live = live;
         }
-        if !changed {
+        if !again {
             return;
         }
     }

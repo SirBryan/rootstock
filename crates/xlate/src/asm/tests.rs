@@ -528,7 +528,7 @@ fn a_disassembler_gives_every_opcode_its_name() {
     if !OBJDUMP {
         return;
     }
-    let mut asm = Asm::new(SCRATCH);
+    let mut asm = Asm::new(SCRATCH, Vec::new());
     let mut expected = Vec::new();
     for &(name, op) in [MAP_0F, MAP_0F38, MAP_0F3A, WIDE, EVEX]
         .into_iter()
@@ -616,7 +616,7 @@ fn a_disassembler_reads_the_rarer_forms() {
     if !OBJDUMP {
         return;
     }
-    let mut asm = Asm::new(SCRATCH);
+    let mut asm = Asm::new(SCRATCH, Vec::new());
     let mut expected = Vec::new();
     let mut add = |asm: &mut Asm, emit: &dyn Fn(&mut Asm), text: String| {
         expected.push((asm.position(), text));
@@ -682,7 +682,7 @@ fn a_disassembler_reads_what_was_meant() {
         ("vectors", vectors),
     ] {
         let mut listing = Listing {
-            asm: Asm::new(SCRATCH),
+            asm: Asm::new(SCRATCH, Vec::new()),
             expected: Vec::new(),
         };
         emit(&mut listing);
@@ -697,7 +697,7 @@ fn a_disassembler_reads_what_was_meant() {
 
 /// What begins one ARM instruction, and says where it changed the ARM state.
 fn commit(emit: impl FnOnce(&mut Asm)) -> Option<u32> {
-    let mut asm = Asm::new(SCRATCH);
+    let mut asm = Asm::new(SCRATCH, Vec::new());
     asm.pad(5);
     asm.begin();
     emit(&mut asm);
@@ -754,7 +754,7 @@ fn the_first_change_counts_and_is_behind_its_instruction() {
 #[test]
 fn what_overwrites_the_flags_is_known() {
     let lost = |emit: fn(&mut Asm)| {
-        let mut asm = Asm::new(SCRATCH);
+        let mut asm = Asm::new(SCRATCH, Vec::new());
         asm.begin();
         emit(&mut asm);
         asm.flags_lost().is_some()
@@ -774,7 +774,7 @@ fn what_overwrites_the_flags_is_known() {
 
 #[test]
 fn flags_from_ax_are_lost_at_the_addition_before_sahf() {
-    let mut asm = Asm::new(SCRATCH);
+    let mut asm = Asm::new(SCRATCH, Vec::new());
     asm.begin();
     asm.ax_to_flags();
     // `add al, 0x7f` has two bytes.
@@ -784,7 +784,7 @@ fn flags_from_ax_are_lost_at_the_addition_before_sahf() {
 #[test]
 fn an_exits_displacement_is_aligned_wherever_it_starts() {
     for before in 0..8 {
-        let mut asm = Asm::new(SCRATCH);
+        let mut asm = Asm::new(SCRATCH, Vec::new());
         asm.pad(before);
         let at = asm.exit();
         assert_eq!((at + 1) % 4, 0);
@@ -795,7 +795,7 @@ fn an_exits_displacement_is_aligned_wherever_it_starts() {
 
 #[test]
 fn a_rewind_forgets_all_since_the_mark() {
-    let mut asm = Asm::new(SCRATCH);
+    let mut asm = Asm::new(SCRATCH, Vec::new());
     asm.mov_imm(RSI, 1);
     let mark = asm.begin();
     asm.alu(Width::B64, Alu::Add, RSI, RAX);
@@ -807,7 +807,7 @@ fn a_rewind_forgets_all_since_the_mark() {
 #[test]
 fn a_constant_is_read_from_behind_the_code() {
     const PALIGNR: Vop = Vop::new(1, 3, 0x0f, false, Some(false));
-    let mut asm = Asm::new(SCRATCH);
+    let mut asm = Asm::new(SCRATCH, Vec::new());
     let first = asm.constant(1);
     let second = asm.constant(2);
     assert_eq!(asm.constant(1), first);

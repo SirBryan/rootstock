@@ -86,9 +86,9 @@ impl Maps {
     }
 
     /// All but the plan's, as a unit has them.
-    pub(crate) fn finish(self) -> Vec<RegisterMap> {
+    pub(crate) fn finish(self, out: &mut Vec<RegisterMap>) {
         let own = self.kept.into_iter().skip(1);
-        own.map(|kept| kept.map).collect()
+        out.extend(own.map(|kept| kept.map));
     }
 }
 

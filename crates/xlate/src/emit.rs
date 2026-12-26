@@ -21,7 +21,7 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::maps::{Maps, PLAN, Set, choose, members};
 use crate::memory::Tested;
-use crate::region::{Region, Step, find, is_users};
+use crate::region::{Region, Step, is_users};
 use crate::translator;
 use crate::vector::Zeros;
 
@@ -175,6 +175,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) asm: Asm,
     pub(crate) plan: &'a Plan,
     pub(crate) ctx: Ctx,
+    region: &'a Region,
+    /// The region's.
     steps: &'a [Step],
     /// The step that is being emitted.
     at: usize,
@@ -223,20 +225,27 @@ pub(crate) struct Emitter<'a> {
     targets: &'a [Vec<u32>],
     switches: Vec<Switch>,
     cold: Vec<Cold>,
-    rows: Vec<Row>,
-    relocs: Vec<Reloc>,
-    exits: Vec<Exit>,
+    /// What becomes of all this. The code comes last.
+    out: &'a mut Unit,
 }
 
 impl<'a> Emitter<'a> {
-    pub(crate) fn new(plan: &'a Plan, ctx: Ctx, region: &'a Region, entry: u32) -> Emitter<'a> {
+    /// `out` is empty, and has the vectors to use.
+    pub(crate) fn new(
+        plan: &'a Plan,
+        ctx: Ctx,
+        region: &'a Region,
+        entry: u32,
+        out: &'a mut Unit,
+    ) -> Emitter<'a> {
         let steps = &region.steps[..];
-        let entry = find(steps, entry.into()).unwrap_or_default();
+        let entry = region.find(entry.into()).unwrap_or_default();
         let maps = choose(region, entry, &plan.map);
         Emitter {
-            asm: Asm::new(plan.vector_scratch()),
+            asm: Asm::new(plan.vector_scratch(), core::mem::take(&mut out.code)),
             plan,
             ctx,
+            region,
             steps,
             entry,
             at: 0,
@@ -264,9 +273,7 @@ impl<'a> Emitter<'a> {
             targets: &region.switches,
             switches: Vec::new(),
             cold: Vec::new(),
-            rows: Vec::new(),
-            relocs: Vec::new(),
-            exits: Vec::new(),
+            out,
         }
     }
 
@@ -297,11 +304,10 @@ impl<'a> Emitter<'a> {
     // ------------------------------------------------------------------ the unit
 
     /// Emits all of the region, and what is off its main way.
-    pub(crate) fn run(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done, out: &mut Unit) {
-        let entry = self.entry;
+    pub(crate) fn run(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
+        let (entry, steps) = (self.entry, self.steps);
         let mut comes = false;
-        while self.at < self.steps.len() {
-            let step = self.steps[self.at];
+        while let Some(step) = steps.get(self.at) {
             if step.leader {
                 self.zeros = Zeros::default();
                 self.tested = Tested::default();
@@ -322,12 +328,12 @@ impl<'a> Emitter<'a> {
                 // Whatever ended the stretch may have been another address space.
                 self.tested = Tested::default();
             }
-            self.instruction(&step, &emit);
-            let done = &self.steps[self.at..][..usize::from(self.fused)];
+            self.instruction(step, &emit);
+            let done = &steps[self.at..][..usize::from(self.fused)];
             done.iter().for_each(|step| self.tested.pass(&step.inst));
-            let last = self.steps[self.at + usize::from(self.fused) - 1];
+            let last = &steps[self.at + usize::from(self.fused) - 1];
             self.at += usize::from(self.fused);
-            comes = last.after.next && self.fall_through(&last);
+            comes = last.after.next && self.fall_through(last);
         }
         let is_door = self.is_door(entry);
         if !is_door && self.doors.iter().all(|&(step, _)| step != entry) {
@@ -338,14 +344,14 @@ impl<'a> Emitter<'a> {
             self.count(self.steps[entry].word, [RDX, RCX]);
             self.go_on_in(entry, self.steps[entry].word);
         }
-        self.finish(&emit, out);
+        self.finish(&emit);
     }
 
     /// From the end of `last` to the next word, wherever its code is. False if that is not what comes now.
     fn fall_through(&mut self, last: &Step) -> bool {
         let next = last.word + 1;
         let follows = self.steps.get(self.at).filter(|step| step.word == next);
-        let Some(&follows) = follows else {
+        let Some(follows) = follows else {
             // `last` is done, so these rows start nothing again.
             self.save(last.word, 0);
             self.rearrange(PLAN, last.word, 0);
@@ -509,8 +515,8 @@ impl<'a> Emitter<'a> {
         if to == self.now {
             return;
         }
-        let from = self.maps.kept[usize::from(self.now)].clone();
-        let there = self.maps.kept[usize::from(to)].clone();
+        let from = &self.maps.kept[usize::from(self.now)];
+        let there = &self.maps.kept[usize::from(to)];
         let start = self.asm.position();
         let mut between = from.map.clone();
         let mut loads = Set::default();
@@ -548,6 +554,7 @@ impl<'a> Emitter<'a> {
             self.push_row(start, word, flags, commit);
         }
         let start = self.asm.position();
+        let there = &self.maps.kept[usize::from(to)];
         for at in members(loads.x) {
             if let Home::Reg(home) = there.map.x[at] {
                 self.asm
@@ -582,9 +589,9 @@ impl<'a> Emitter<'a> {
             zeros: self.zeros,
             tested: self.tested,
             now: self.now,
-            relocs: self.relocs.len(),
+            relocs: self.out.relocs.len(),
             cold: self.cold.len(),
-            rows: self.rows.len(),
+            rows: self.out.side.len(),
         }
     }
 
@@ -596,9 +603,9 @@ impl<'a> Emitter<'a> {
         self.tested = before.tested;
         self.now = before.now;
         self.displaced = None;
-        self.relocs.truncate(before.relocs);
+        self.out.relocs.truncate(before.relocs);
         self.cold.truncate(before.cold);
-        self.rows.truncate(before.rows);
+        self.out.side.truncate(before.rows);
         let end = self.asm.position();
         self.jumps.retain(|(jump, _)| jump.end() <= end);
     }
@@ -643,7 +650,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn push_mapped(&mut self, host: u32, word: u32, flags: FlagsAt, map: u16, commit: u16) {
-        self.rows.push(Row {
+        self.out.side.push(Row {
             host,
             word,
             len: self.fused,
@@ -655,13 +662,13 @@ impl<'a> Emitter<'a> {
 
     fn exit(&mut self, word: i64) {
         let host = self.asm.exit();
-        self.exits.push(Exit {
+        self.out.exits.push(Exit {
             host,
             target: word * 4,
         });
     }
 
-    fn finish(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done, out: &mut Unit) {
+    fn finish(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
         self.fused = 1;
         self.again = true;
         for cold in core::mem::take(&mut self.cold) {
@@ -737,21 +744,18 @@ impl<'a> Emitter<'a> {
             let door = doors.next_if(|&&(to, _)| to == at).map(|&(_, host)| host);
             let place = self.places[at].filter(|_| step.leader && self.is_door(at));
             if let Some(host) = door.or(place) {
-                out.entries.push(EntryPoint {
+                self.out.entries.push(EntryPoint {
                     word: step.word,
                     host,
                 });
             }
-            match out.used.last_mut() {
+            match self.out.used.last_mut() {
                 Some(range) if range.end == step.word => range.end += 1,
-                _ => out.used.push(step.word..step.word + 1),
+                _ => self.out.used.push(step.word..step.word + 1),
             }
         }
-        out.code = self.asm.finish();
-        out.side = self.rows;
-        out.maps = self.maps.finish();
-        out.relocs = self.relocs;
-        out.exits = self.exits;
+        self.out.code = self.asm.finish();
+        self.maps.finish(&mut self.out.maps);
     }
 
     // ------------------------------------------------------------------ fusing
@@ -1091,7 +1095,10 @@ impl<'a> Emitter<'a> {
         match test {
             Test::Never => {}
             Test::Always => {
-                let inside = find(self.steps, word).is_some_and(|step| self.steps[step].leader);
+                let inside = self
+                    .region
+                    .find(word)
+                    .is_some_and(|step| self.steps[step].leader);
                 if !inside && self.now == PLAN && self.flags.are_saved() && !self.open {
                     return self.exit(word);
                 }
@@ -1120,7 +1127,11 @@ impl<'a> Emitter<'a> {
     /// Lets a jump lead to an ARM word, in this unit or not.
     fn go(&mut self, jump: Near, word: i64) {
         // A step that is a part of a fused one has no code of its own, but then it is no leader.
-        match find(self.steps, word).filter(|&step| self.steps[step].leader) {
+        match self
+            .region
+            .find(word)
+            .filter(|&step| self.steps[step].leader)
+        {
             Some(step)
                 if self.maps.of[step] == self.now
                     && self.steps[step].open == self.open
@@ -1221,7 +1232,7 @@ impl<'a> Emitter<'a> {
         self.asm.jump_to(RCX);
         self.asm.land(other);
         let miss = self.asm.jump();
-        self.relocs.push(Reloc::Stub {
+        self.out.relocs.push(Reloc::Stub {
             at: Asm::displacement(miss),
             id: Stub::Lookup,
         });
@@ -1364,7 +1375,7 @@ impl<'a> Emitter<'a> {
             // It goes on behind the call, and what it did is not to be done twice.
             self.asm.changed_elsewhere();
         }
-        self.relocs.push(Reloc::Stub {
+        self.out.relocs.push(Reloc::Stub {
             at: Asm::displacement(call),
             id,
         });
@@ -1373,7 +1384,7 @@ impl<'a> Emitter<'a> {
     /// `to` = the address of the request's first word, plus `add` bytes.
     pub(crate) fn guest_address(&mut self, to: Gpr, add: i64) {
         let at = self.asm.mov_imm64(to, 0);
-        self.relocs.push(Reloc::GuestPc { at, add });
+        self.out.relocs.push(Reloc::GuestPc { at, add });
     }
 
     /// Behind a call, where the function comes back to: takes the ARM address off the return stack. What
