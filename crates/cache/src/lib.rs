@@ -19,12 +19,12 @@ extern crate alloc;
 
 mod area;
 mod extents;
-pub mod file;
 mod lock;
 #[cfg(test)]
 mod model;
 mod moments;
 mod side;
+pub mod store;
 #[cfg(test)]
 mod tests;
 mod x86;

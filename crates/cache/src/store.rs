@@ -1,30 +1,39 @@
-//! Units in a file, so that the next start need not translate them again (docs/interfaces.md,
-//! section 7). A file is made on the user's own computer, and whatever is in it, reading it ends in
-//! a unit that passes [`Unit::check`] or in an error.
+//! Units kept across starts (docs/interfaces.md, section 7), in a file beside the virtual machine's
+//! disk that only the monitor reads and only ever grows.
 //!
-//! Everything is little-endian, without padding or pointers:
+//! It is a row of batches, each written whole, at a multiple of [`ALIGN`]:
 //!
 //! | Part | Contents |
 //! |---|---|
-//! | Header | [`MAGIC`], the [`Identity`], the digest of all that follows |
-//! | Index | The number of units, and for each, sorted: the digest of its ARM page, its context, its offset and length |
-//! | Units | One after the other |
+//! | Header | [`MAGIC`], the [`Identity`], the batch's length and number of records, the digest of these and the index |
+//! | Index | For each record: the digest of its ARM page, its context, its length, its own digest |
+//! | Records | One after the other: the units made from a page in a context |
+//!
+//! So a start reads the indexes alone, and a record is read and checked when its page first runs.
+//! A batch of another identity, one that is torn or damaged, and a damaged record are passed over:
+//! their pages are translated again. An empty file is a store with nothing in it.
+//!
+//! Numbers are little-endian, and nothing is padded but a batch's end.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use unit::{
-    Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, Malformed, MapId, RegisterMap, Reloc, Row,
-    Stub, Unit,
+    Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit,
 };
 
-/// Its last byte is the version of the form.
+/// A batch starts with this. Its last byte is the version of the form.
 pub const MAGIC: [u8; 8] = *b"rootstk\x01";
+
+/// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
+/// may leave it, goes to the next multiple first.
+pub const ALIGN: usize = 4096;
 
 /// A SHA-256. The caller brings the function: the monitor has the CPU's instructions for it.
 pub type Digest = [u8; 32];
 
-/// What a file's units were made by and for. A file with another identity is of no use.
+/// What units were made by and for. Units of another identity are of no use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     /// The translator's version.
@@ -37,123 +46,177 @@ pub struct Identity {
     pub guest_features: u64,
 }
 
-/// Why a file cannot be used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileError {
-    /// It is no such file, or of another version of the form.
-    Magic,
-    Identity,
-    /// It is cut short, or was changed.
-    Damaged,
+/// Magic, identity, length, count.
+const FIXED: usize = 8 + 24 + 8 + 4;
+const HEADER: usize = FIXED + 32;
+const INDEX_ROW: usize = 32 + 4 + 4 + 32;
+
+/// Units on their way to the store.
+#[derive(Default)]
+pub struct Batch {
+    records: BTreeMap<(Digest, Ctx), Vec<u8>>,
+    len: usize,
 }
 
-const INDEX_ROW: usize = 32 + 4 + 8 + 4;
-
-/// The file that holds `units`, each with the digest of the ARM page it was made from. `None` if
-/// there are more than it can count.
-#[must_use]
-pub fn write(
-    identity: &Identity,
-    units: &[(Digest, Ctx, &Unit)],
-    digest: impl Fn(&[u8]) -> Digest,
-) -> Option<Vec<u8>> {
-    let mut sorted: Vec<&(Digest, Ctx, &Unit)> = units.iter().collect();
-    sorted.sort_by_key(|(page, ctx, _)| (*page, *ctx));
-    let mut index = Vec::with_capacity(4 + units.len() * INDEX_ROW);
-    index.extend(u32::try_from(units.len()).ok()?.to_le_bytes());
-    let mut bodies = Vec::new();
-    for (page, ctx, unit) in sorted {
-        let start = bodies.len();
-        put_unit(&mut bodies, unit)?;
-        index.extend(page);
-        index.extend(ctx.0.to_le_bytes());
-        index.extend((start as u64).to_le_bytes());
-        index.extend(u32::try_from(bodies.len() - start).ok()?.to_le_bytes());
+impl Batch {
+    /// Adds a unit made from the page with this digest. False, and nothing changes, if it is larger
+    /// than the form allows.
+    pub fn add(&mut self, page: Digest, ctx: Ctx, unit: &Unit) -> bool {
+        let mut bytes = Vec::new();
+        let record = self.records.get(&(page, ctx)).map_or(0, Vec::len);
+        if put_unit(&mut bytes, unit).is_none() || u32::try_from(record + bytes.len()).is_err() {
+            return false;
+        }
+        self.len += bytes.len();
+        self.records
+            .entry((page, ctx))
+            .or_default()
+            .append(&mut bytes);
+        true
     }
-    index.append(&mut bodies);
-    let mut file = MAGIC.to_vec();
-    put_identity(&mut file, identity);
-    file.extend(digest(&index));
-    file.append(&mut index);
-    Some(file)
+
+    /// The bytes it takes in the file.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        (HEADER + self.records.len() * INDEX_ROW + self.len).next_multiple_of(ALIGN)
+    }
+
+    /// The bytes to append, and an empty batch in this one's place.
+    pub fn take(&mut self, identity: &Identity, digest: impl Fn(&[u8]) -> Digest) -> Vec<u8> {
+        let size = self.size();
+        let mut head = Vec::with_capacity(FIXED + self.records.len() * INDEX_ROW);
+        head.extend(MAGIC);
+        put_identity(&mut head, identity);
+        head.extend((size as u64).to_le_bytes());
+        head.extend((self.records.len() as u32).to_le_bytes());
+        for ((page, ctx), record) in &self.records {
+            head.extend(page);
+            head.extend(ctx.0.to_le_bytes());
+            head.extend((record.len() as u32).to_le_bytes());
+            head.extend(digest(record));
+        }
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend(&head[..FIXED]);
+        bytes.extend(digest(&head));
+        bytes.extend(&head[FIXED..]);
+        self.records
+            .values()
+            .for_each(|record| bytes.extend(record));
+        bytes.resize(size, 0);
+        *self = Batch::default();
+        bytes
+    }
 }
 
-/// An open file.
-pub struct File<'a> {
-    index: &'a [[u8; INDEX_ROW]],
-    units: &'a [u8],
+/// The store as it was at the start.
+pub struct Store<'a> {
+    bytes: &'a [u8],
+    records: BTreeMap<(Digest, Ctx), Vec<Record>>,
 }
 
-impl<'a> File<'a> {
-    /// Checks the header and the digest of the rest.
+struct Record {
+    range: Range<usize>,
+    digest: Digest,
+}
+
+impl<'a> Store<'a> {
+    /// Reads the indexes of the batches with this identity.
+    #[must_use]
     pub fn open(
         bytes: &'a [u8],
         identity: &Identity,
         digest: impl Fn(&[u8]) -> Digest,
-    ) -> Result<File<'a>, FileError> {
-        let mut read = Reader(bytes);
-        if read.array().ok() != Some(MAGIC) {
-            return Err(FileError::Magic);
-        }
+    ) -> Store<'a> {
+        let mut store = Store {
+            bytes,
+            records: BTreeMap::new(),
+        };
         let mut wanted = Vec::new();
         put_identity(&mut wanted, identity);
-        let found = read
-            .bytes(wanted.len())
-            .map_err(|Short| FileError::Damaged)?;
-        if found != wanted {
-            return Err(FileError::Identity);
+        let mut at = 0;
+        while let Some(batch) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+            at += match read_index(batch, &digest) {
+                Ok(index) => {
+                    if index.identity == wanted {
+                        store.add(at, &index);
+                    }
+                    index.len
+                }
+                Err(Short) => ALIGN,
+            };
         }
-        let sum: Digest = read.array().map_err(|Short| FileError::Damaged)?;
-        if digest(read.0) != sum {
-            return Err(FileError::Damaged);
-        }
-        let count = read.u32().map_err(|Short| FileError::Damaged)?;
-        let len = (count as usize)
-            .checked_mul(INDEX_ROW)
-            .ok_or(FileError::Damaged)?;
-        let (index, _) = read
-            .bytes(len)
-            .map_err(|Short| FileError::Damaged)?
-            .as_chunks();
-        Ok(File {
-            index,
-            units: read.0,
-        })
+        store
     }
 
-    /// The units made from the page with this digest, in this context.
-    pub fn units(&self, page: &Digest, ctx: Ctx) -> impl Iterator<Item = Result<Unit, Malformed>> {
-        let wanted = (*page, ctx);
-        let first = self.index.partition_point(|row| index_row(row).0 < wanted);
-        let rows = self.index[first..].iter().map(index_row);
-        rows.take_while(move |(key, _)| *key == wanted)
-            .map(|(_, range)| {
-                let bytes = range
-                    .and_then(|range| self.units.get(range))
-                    .ok_or(Malformed::Code)?;
-                let mut read = Reader(bytes);
-                let unit = get_unit(&mut read).map_err(|Short| Malformed::Code)?;
-                if !read.0.is_empty() {
-                    return Err(Malformed::Code);
-                }
-                unit.check().map(|()| unit)
+    fn add(&mut self, batch: usize, index: &Index<'_>) {
+        let mut start = batch + HEADER + size_of_val(index.rows);
+        for row in index.rows {
+            let mut read = Reader(row);
+            let fields = (read.array(), read.u32(), read.u32(), read.array());
+            let (Ok(page), Ok(ctx), Ok(len), Ok(digest)) = fields else {
+                return;
+            };
+            let range = start..start + len as usize;
+            start = range.end;
+            self.records
+                .entry((page, Ctx(ctx)))
+                .or_default()
+                .push(Record { range, digest });
+        }
+    }
+
+    /// The units made from the page with this digest, in this context. What is damaged is left out.
+    pub fn units(
+        &self,
+        page: &Digest,
+        ctx: Ctx,
+        digest: impl Fn(&[u8]) -> Digest,
+    ) -> impl Iterator<Item = Unit> {
+        let records = self.records.get(&(*page, ctx)).into_iter().flatten();
+        let whole = records.filter_map(move |record| {
+            let bytes = self.bytes.get(record.range.clone())?;
+            (digest(bytes) == record.digest).then_some(Reader(bytes))
+        });
+        whole.flat_map(|mut read| {
+            core::iter::from_fn(move || {
+                (!read.0.is_empty())
+                    .then(|| get_unit(&mut read).ok())
+                    .flatten()
             })
+            .filter(|unit| unit.check().is_ok())
+        })
     }
 }
 
-/// A row's page and context, and where its unit is: `None` if that is no range.
-fn index_row(row: &[u8; INDEX_ROW]) -> ((Digest, Ctx), Option<Range<usize>>) {
-    let number = |range: Range<usize>| {
-        row[range]
-            .iter()
-            .rev()
-            .fold(0u64, |value, &byte| value << 8 | u64::from(byte))
-    };
-    let mut page = [0; 32];
-    page.copy_from_slice(&row[..32]);
-    let start = usize::try_from(number(36..44)).ok();
-    let range = start.and_then(|start| Some(start..start.checked_add(number(44..48) as usize)?));
-    ((page, Ctx(number(32..36) as u32)), range)
+struct Index<'a> {
+    identity: &'a [u8],
+    /// The whole batch's.
+    len: usize,
+    rows: &'a [[u8; INDEX_ROW]],
+}
+
+/// The index of the batch that `bytes` start with, if it is whole.
+fn read_index<'a>(bytes: &'a [u8], digest: &impl Fn(&[u8]) -> Digest) -> Result<Index<'a>, Short> {
+    let mut read = Reader(bytes);
+    if read.array()? != MAGIC {
+        return Err(Short);
+    }
+    let identity = read.bytes(24)?;
+    let len = usize::try_from(u64::from_le_bytes(read.array()?)).map_err(|_| Short)?;
+    let count = read.u32()? as usize;
+    let sum: Digest = read.array()?;
+    let rows = read.bytes(count.checked_mul(INDEX_ROW).ok_or(Short)?)?;
+    let mut head = bytes[..FIXED].to_vec();
+    head.extend(rows);
+    let sound = len >= HEADER + rows.len() && len.is_multiple_of(ALIGN);
+    if !sound || digest(&head) != sum {
+        return Err(Short);
+    }
+    Ok(Index {
+        identity,
+        len,
+        rows: rows.as_chunks().0,
+    })
 }
 
 fn put_identity(out: &mut Vec<u8>, identity: &Identity) {
@@ -485,63 +548,133 @@ mod tests {
         }
     }
 
-    #[test]
-    fn units_come_back_as_they_were_by_page_and_context() {
-        let (a, b, c) = (full(-16), full(i64::MAX), full(4));
-        let (one, two) = ([1; 32], [2; 32]);
-        let units = [
-            (two, Ctx(1), &a),
-            (one, Ctx(0), &b),
-            (two, Ctx(0), &c),
-            (one, Ctx(0), &a),
-        ];
-        let bytes = write(&IDENTITY, &units, digest).unwrap();
-        let file = File::open(&bytes, &IDENTITY, digest).unwrap();
-        let get = |page, ctx| {
-            file.units(&page, ctx)
-                .map(Result::unwrap)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(get(one, Ctx(0)), [b, a.clone()]);
-        assert_eq!(get(two, Ctx(0)), [c]);
-        assert_eq!(get(two, Ctx(1)), [a]);
-        assert_eq!(get(one, Ctx(1)), []);
-        assert_eq!(get([3; 32], Ctx(0)), []);
+    const ONE: Digest = [1; 32];
+    const TWO: Digest = [2; 32];
+
+    fn batch(units: &[(Digest, Ctx, &Unit)]) -> Vec<u8> {
+        let mut batch = Batch::default();
+        assert!(
+            units
+                .iter()
+                .all(|&(page, ctx, unit)| batch.add(page, ctx, unit))
+        );
+        let size = batch.size();
+        let bytes = batch.take(&IDENTITY, digest);
+        assert_eq!(
+            (bytes.len(), bytes.len() % ALIGN, batch.records.len()),
+            (size, 0, 0)
+        );
+        bytes
+    }
+
+    fn get(bytes: &[u8], page: Digest, ctx: Ctx) -> Vec<Unit> {
+        Store::open(bytes, &IDENTITY, digest)
+            .units(&page, ctx, digest)
+            .collect()
     }
 
     #[test]
-    fn a_file_of_another_kind_or_with_a_changed_byte_is_refused() {
-        let unit = full(0);
-        let bytes = write(&IDENTITY, &[([1; 32], Ctx(0), &unit)], digest).unwrap();
-        let open = |bytes: &[u8]| File::open(bytes, &IDENTITY, digest).err();
-        assert_eq!(open(&bytes), None);
+    fn units_come_back_as_they_were_by_page_and_context() {
+        let (a, b, c) = (full(-16), full(i64::MAX), full(4));
+        let mut bytes = batch(&[(TWO, Ctx(1), &a), (ONE, Ctx(0), &b), (ONE, Ctx(0), &a)]);
+        bytes.extend(batch(&[(TWO, Ctx(0), &c), (ONE, Ctx(0), &c)]));
+        assert_eq!(get(&bytes, ONE, Ctx(0)), [b, a.clone(), c.clone()]);
+        assert_eq!(get(&bytes, TWO, Ctx(0)), [c]);
+        assert_eq!(get(&bytes, TWO, Ctx(1)), [a]);
+        assert_eq!(get(&bytes, ONE, Ctx(1)), []);
+        assert_eq!(get(&[], ONE, Ctx(0)), []);
+    }
+
+    #[test]
+    fn units_of_another_identity_are_passed_over() {
+        let (a, b) = (full(0), full(4));
+        let mut bytes = batch(&[(ONE, Ctx(0), &a)]);
+        bytes.extend(batch(&[(ONE, Ctx(0), &b)]));
+        let others = [
+            Identity {
+                translator: 9,
+                ..IDENTITY
+            },
+            Identity {
+                plan: 9,
+                ..IDENTITY
+            },
+            Identity {
+                host_features: 9,
+                ..IDENTITY
+            },
+            Identity {
+                guest_features: 9,
+                ..IDENTITY
+            },
+        ];
+        for other in others {
+            let mut batch = Batch::default();
+            batch.add(ONE, Ctx(0), &full(8));
+            let mut mixed = batch.take(&other, digest);
+            mixed.extend(&bytes);
+            assert_eq!(get(&mixed, ONE, Ctx(0)), [a.clone(), b.clone()]);
+            assert_eq!(Store::open(&mixed, &other, digest).records.len(), 1);
+        }
+    }
+
+    /// As a host that crashed while it appended leaves it, and went on at the next multiple.
+    #[test]
+    fn a_torn_batch_costs_its_own_units_alone() {
+        let (a, b, c) = (full(0), full(4), full(8));
+        let torn = batch(&[(ONE, Ctx(0), &b)]);
+        for kept in 0..torn.len() {
+            if kept % 7 != 0 && kept > 1200 {
+                continue;
+            }
+            let mut bytes = batch(&[(ONE, Ctx(0), &a)]);
+            bytes.extend(&torn[..kept]);
+            assert!(
+                get(&bytes, ONE, Ctx(0)).starts_with(core::slice::from_ref(&a)),
+                "{kept}"
+            );
+            bytes.resize(bytes.len().next_multiple_of(ALIGN), 0);
+            bytes.extend(batch(&[(ONE, Ctx(0), &c)]));
+            let found = get(&bytes, ONE, Ctx(0));
+            let whole = [a.clone(), b.clone(), c.clone()];
+            assert!(
+                found == whole || found == [a.clone(), c.clone()],
+                "{kept} bytes kept"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_byte_never_gives_another_unit() {
+        let (a, b) = (full(0), full(4));
+        let bytes = batch(&[(ONE, Ctx(0), &a), (TWO, Ctx(0), &b)]);
         for at in 0..bytes.len() {
             let mut changed = bytes.clone();
             changed[at] ^= 0x10;
-            let error = match at {
-                0..8 => FileError::Magic,
-                8..32 => FileError::Identity,
-                _ => FileError::Damaged,
-            };
-            assert_eq!(open(&changed), Some(error), "byte {at}");
-            assert!(open(&bytes[..at]).is_some(), "{at} bytes");
+            for (page, unit) in [(ONE, &a), (TWO, &b)] {
+                let found = get(&changed, page, Ctx(0));
+                assert!(
+                    found.is_empty() || found == core::slice::from_ref(unit),
+                    "byte {at}"
+                );
+            }
         }
     }
 
     /// With a digest that passes everything, as if the file had been made so.
     #[test]
-    fn no_contents_make_the_reader_fail_otherwise_than_with_an_error() {
+    fn no_contents_make_the_reader_fail_otherwise_than_by_finding_nothing() {
         let blind = |_: &[u8]| [0; 32];
-        let (unit, page) = (full(0), [1; 32]);
-        let bytes = write(&IDENTITY, &[(page, Ctx(0), &unit)], blind).unwrap();
-        for at in 8 + 24 + 32..bytes.len() {
+        let mut batch = Batch::default();
+        batch.add(ONE, Ctx(0), &full(0));
+        let used = HEADER + INDEX_ROW + batch.len;
+        let bytes = batch.take(&IDENTITY, blind);
+        for at in 0..used {
             for value in [0, 1, 0x7f, 0x80, 0xff] {
                 let mut changed = bytes.clone();
                 changed[at] = value;
-                let Ok(file) = File::open(&changed, &IDENTITY, blind) else {
-                    continue;
-                };
-                for unit in file.units(&page, Ctx(0)).flatten() {
+                let store = Store::open(&changed, &IDENTITY, blind);
+                for unit in store.units(&ONE, Ctx(0), blind) {
                     assert_eq!(unit.check(), Ok(()));
                 }
             }
