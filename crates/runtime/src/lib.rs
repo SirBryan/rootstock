@@ -12,6 +12,7 @@ mod tests;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::Kept;
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
@@ -586,7 +587,12 @@ impl<'a> Runtime<'a> {
                 return way;
             }
             Stub::Tlbi | Stub::Ic | Stub::Dc | Stub::At => host.maintain(vcpu, word, value),
-            Stub::DsbIsh => host.synchronize(vcpu, word),
+            Stub::DsbIsh => {
+                // No access before it may still be on its way. A host may come here by `syscall` and go back
+                // by `sysret`, and neither waits for one.
+                fence(SeqCst);
+                host.synchronize(vcpu, word)
+            }
             Stub::Wfi | Stub::Wfe | Stub::Sev | Stub::Yield => host.wait(vcpu, word),
             Stub::Lookup | Stub::Link => return Some(Way::Stop(Stopped::Lost(self.frame.rip))),
         };

@@ -3,12 +3,18 @@
 //! (docs/interfaces.md, section 6).
 //!
 //! A device sees every one of these calls, so each is one element of the instruction, in the
-//! architecture's order, but for 16 aligned bytes, which are one call, as ARM has them in memory. All accesses come first, then the registers: one that fails changes none.
+//! architecture's order, but for 16 aligned bytes, which are one call, as ARM has them in memory. All
+//! accesses come first, then the registers: one that fails changes none.
+//!
+//! The order that LDAR, STLR and exclusives keep holds here as well, against accesses of units too.
 //!
 //! What is here is what `memory`, `vector::memory`, `atomics` and DC ZVA of `system` translate, with the
 //! forms that have EL0's rights. Anything else is [`Undone::Unknown`].
 
 mod atomics;
+
+use core::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+use core::sync::atomic::fence;
 
 use a64::{Addr, Fill, Inst, Order, Post, Reg, Size, V, Wb, ZVA_BYTES, decode};
 use runtime::{Access, Memory, Undone};
@@ -47,6 +53,7 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
         } => {
             ordered(order, size, va, false)?;
             let value = hand.read(va, size)?;
+            acquired(order != Order::No);
             let back = hand.back(addr);
             hand.set(rt, filled(value, size, fill));
             hand.write_back(back);
@@ -71,7 +78,15 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
             ..
         } => {
             ordered(order, size, va, true)?;
-            hand.write(va, size, register(&hand.vcpu.cpu, rt))?;
+            let value = register(&hand.vcpu.cpu, rt);
+            if order == Order::No {
+                hand.write(va, size, value)?;
+            } else {
+                // Behind all before it, and before any LDAR that follows, as an `xchg` in a unit is.
+                fence(Release);
+                hand.write(va, size, value)?;
+                fence(SeqCst);
+            }
             let back = hand.back(addr);
             hand.write_back(back);
         }
@@ -244,6 +259,14 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
         _ => atomics::access(&mut hand, &inst, va)?,
     }
     Ok(())
+}
+
+/// Behind a load that acquires: no later access comes before it. The CPU of an x86-64 host keeps that order
+/// by itself, an arm64 one does not.
+fn acquired(acquires: bool) {
+    if acquires {
+        fence(Acquire);
+    }
 }
 
 /// The address of element `n` from `va` on.

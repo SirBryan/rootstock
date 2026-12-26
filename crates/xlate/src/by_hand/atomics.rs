@@ -1,22 +1,31 @@
 //! Exclusives and atomics by hand. What stores is `Memory::exchange` alone, one step against other
-//! vCPUs. The exclusive monitor is the one that units use (`crate::atomics`).
+//! vCPUs, which no access before or after it passes. The exclusive monitor is the one that units use (`crate::atomics`).
 
 use a64::{AtomicOp, Fill, Inst, Reg, Size};
 use runtime::Undone;
 
-use super::{Done, Hand, aligned, filled};
+use super::{Done, Hand, acquired, aligned, filled};
 use crate::translator::register;
 
 /// Does one of these instructions, whose first address is `va`.
 pub(super) fn access(hand: &mut Hand<'_>, inst: &Inst, va: u64) -> Done {
     match *inst {
-        Inst::LoadEx { size, rt, .. } => {
+        Inst::LoadEx {
+            size, acquire, rt, ..
+        } => {
             aligned(size.bytes(), va, false)?;
             let value = hand.read(va, size)?;
+            acquired(acquire);
             hand.note(va, [value, 0]);
             hand.set(rt, value);
         }
-        Inst::LoadExPair { size, rt, rt2, .. } => {
+        Inst::LoadExPair {
+            size,
+            acquire,
+            rt,
+            rt2,
+            ..
+        } => {
             aligned(2 * size.bytes(), va, false)?;
             // Both at once, whether or not a store follows that would tell.
             let (both, [first, second]) = if size == Size::D {
@@ -26,6 +35,7 @@ pub(super) fn access(hand: &mut Hand<'_>, inst: &Inst, va: u64) -> Done {
                 let both = hand.read(va, Size::D)?;
                 ([both, 0], [both & u64::from(u32::MAX), both >> 32])
             };
+            acquired(acquire);
             hand.note(va, both);
             hand.set(rt, first);
             hand.set(rt2, second);
