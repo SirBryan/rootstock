@@ -358,7 +358,7 @@ impl Cache {
     /// this has to be copied again.
     pub fn drop_changed(&self, mut same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment {
         // First, so that a unit placed from here on is made of a copy taken from here on.
-        let mut last = self.drop_units(&mut self.inner.lock(), Vec::new(), Dropped::Everything);
+        self.drop_units(&mut self.inner.lock(), Vec::new(), Dropped::Everything);
         let mut from = 0;
         loop {
             let mut inner = self.inner.lock();
@@ -371,10 +371,11 @@ impl Cache {
                 .map(|slot| slot as u32)
                 .collect();
             if !changed.is_empty() {
-                last = self.drop_units(&mut inner, changed, Dropped::Nothing);
+                self.drop_units(&mut inner, changed, Dropped::Nothing);
             }
             if to == inner.slots.len() {
-                return last;
+                // Which of the units that others dropped meanwhile had changed, nobody knows.
+                return inner.last_retired(&Dropped::Everything);
             }
             from = to;
         }

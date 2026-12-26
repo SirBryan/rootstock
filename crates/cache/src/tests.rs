@@ -1,7 +1,9 @@
 //! One vCPU's view: what each call does, in the order a runtime makes them.
+extern crate std;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use unit::{EntryPoint, Exit, FlagsAt, Home, JMP, MapId, RegisterMap, Reloc};
 
@@ -59,8 +61,13 @@ struct Bench {
 }
 
 fn bench() -> Bench {
+    bench_of(CODE)
+}
+
+/// With `code` bytes for EL0's units.
+fn bench_of(code: usize) -> Bench {
     let user = Level {
-        code: area(CODE),
+        code: area(code),
         tables: area(4096),
     };
     let kernel = Level {
@@ -436,6 +443,39 @@ fn a_drop_waits_for_a_unit_that_was_dropped_for_another_reason() {
     );
     b.cache.quiet(0);
     assert!(b.cache.passed(b.cache.drop_frame(1)));
+}
+
+#[test]
+fn a_search_for_changed_units_waits_for_what_others_dropped_meanwhile() {
+    const UNITS: u64 = 4096;
+    let b = bench_of(UNITS as usize * 64);
+    b.cache.quiet(0);
+    for frame in 0..UNITS {
+        b.place(key(frame, A, 5), &piece(0, 0)).unwrap();
+    }
+    // The last unit's words have changed. Either call may be the one that drops it.
+    let last = UNITS - 1;
+    let [ready, searching] = [false; 2].map(AtomicBool::new);
+    let moment = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.store(true, Ordering::Relaxed);
+            while !searching.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+            b.cache.drop_frame(last);
+        });
+        while !ready.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+        b.cache.drop_changed(|key, _, _| {
+            searching.store(true, Ordering::Relaxed);
+            key.frame != last
+        })
+    });
+    assert!(b.cache.find(&key(last, A, 5), 0).is_none());
+    assert!(!b.cache.passed(moment), "vCPU 0 may still be in it");
+    b.cache.quiet(0);
+    assert!(b.cache.passed(moment));
 }
 
 #[test]
