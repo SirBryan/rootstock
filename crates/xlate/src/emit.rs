@@ -124,9 +124,8 @@ pub(crate) enum Away {
     Word(i64),
     /// To the ARM address in this register.
     Address(Gpr),
-    /// Through the runtime, which does the instruction, back to what follows it in the unit. That is
-    /// here.
-    Operate(u32),
+    /// To a stub that does the instruction, then back to what follows it in the unit. That is here.
+    Through(Stub, u32),
 }
 
 pub(crate) struct Emitter<'a> {
@@ -302,7 +301,7 @@ impl<'a> Emitter<'a> {
         }
         let end = self.asm.position();
         for cold in &mut self.cold[self.row_cold..] {
-            if let Away::Operate(back) = &mut cold.to {
+            if let Away::Through(_, back) = &mut cold.to {
                 debug_assert!(self.fused == 1, "the runtime does one instruction");
                 *back = end;
             }
@@ -346,8 +345,8 @@ impl<'a> Emitter<'a> {
             match cold.to {
                 Away::Word(word) => self.exit(word),
                 Away::Address(register) => self.look_up(register),
-                Away::Operate(back) => {
-                    self.operate();
+                Away::Through(stub, back) => {
+                    self.stub(stub);
                     self.push_row(self.asm.position(), cold.word, FlagsAt::Saved, 0);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
@@ -734,13 +733,23 @@ impl<'a> Emitter<'a> {
     /// destination gets the same zeros from it as from the code here.
     pub(crate) fn rare_if(&mut self, cc: Cc) {
         let jump = self.asm.jump_if(cc);
-        self.leave(jump, Away::Operate(0), false);
+        self.leave(jump, Away::Through(self.operation(), 0), false);
+    }
+
+    /// The same for an instruction that accesses memory: all of it is done by hand.
+    pub(crate) fn by_hand_if(&mut self, cc: Cc) {
+        let jump = self.asm.jump_if(cc);
+        self.leave(jump, Away::Through(Stub::Mem(0), 0), false);
     }
 
     /// Has the runtime do the instruction. The flags it sets, if it does, are then in `Cpu.flags`.
     pub(crate) fn operate(&mut self) {
+        self.stub(self.operation());
+    }
+
+    fn operation(&self) -> Stub {
         let tags = self.ctx.has(Ctx::TBI);
-        self.stub(Stub::Op(if tags { soft::TAGS } else { 0 }));
+        Stub::Op(if tags { soft::TAGS } else { 0 })
     }
 
     /// Goes to the code of the ARM address in `register`, or to the runtime for it.

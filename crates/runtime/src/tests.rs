@@ -28,7 +28,7 @@ const ADD: u32 = 1;
 /// To a word of the page.
 const B: u32 = 2;
 const SVC: u32 = 3;
-/// From where X0 points.
+/// From where X0 points. With an operand it is allowed for this one access alone, as LDTR is at EL1.
 const LOAD: u32 = 4;
 /// `Stub::Op`: X3 += X0.
 const OP: u32 = 5;
@@ -55,7 +55,7 @@ const FPSR: u32 = SysReg::FPSR.0 as u32;
 /// X8 at the start. FPCR keeps the default NaN and the rounding, and FPSR keeps QC.
 const X8: u64 = 1 << 27 | 1 << 25 | 1 << 22;
 
-const PROGRAM: [u32; 27] = [
+const PROGRAM: [u32; 28] = [
     word(ADD, 8, 0),
     word(ADD, 3, 1),
     word(LOAD, 0, 2),
@@ -82,6 +82,7 @@ const PROGRAM: [u32; 27] = [
     word(MRS, FPSR, 2),
     word(SVC, 1, 0),
     word(FLOAT_TRAPPED, 0, 0),
+    word(LOAD, 1, 2),
     word(SVC, 2, 0),
 ];
 
@@ -173,6 +174,9 @@ const MOV_EAX: u8 = 0xb8;
 const MOV_RAX: [u8; 2] = [0x48, 0xb8];
 /// What raises a floating-point exception.
 const RAISE: u8 = 6;
+/// What allows the next load, until the CPU is entered again; and a load that asks for it.
+const OPEN: u8 = 7;
+const LOAD_OPENED: u8 = 8;
 const ZF: u64 = 1 << 6;
 
 /// Makes units of at most this many instructions.
@@ -242,6 +246,11 @@ impl Translate for Translator {
                 ADD => {
                     out.code.extend([ADDI, self.home(register), operand as u8]);
                     commit = 3;
+                }
+                LOAD if operand == 1 => {
+                    out.code.extend([OPEN, LOAD_OPENED, 0, self.home(0)]);
+                    commit = out.code.len() as u16 - host as u16;
+                    out.code.extend([MOVE, self.home(register), 0]);
                 }
                 LOAD => {
                     // As if its first byte were a store, so that an interrupt waits while it loads.
@@ -411,6 +420,7 @@ impl Machine<'_> {
         }
         // As if this stay had called something.
         *returns -= 16;
+        let mut open = false;
         loop {
             if self.steps == self.interrupt_at {
                 self.interrupt_at = u64::MAX;
@@ -423,17 +433,27 @@ impl Machine<'_> {
             match op {
                 NOP => frame.rip += 1,
                 RAISE => return Left::Float,
-                ADDI => {
-                    gpr[a] += b as u64;
-                    frame.rip += 3;
+                OPEN => {
+                    open = true;
+                    frame.rip += 1;
                 }
-                LOADR if self.device => {
+                LOAD_OPENED if !open => {
                     return Left::Fault(Some(Access {
                         va: gpr[b],
                         write: false,
                     }));
                 }
-                LOADR if !self.mapped.contains(&gpr[b]) => {
+                ADDI => {
+                    gpr[a] += b as u64;
+                    frame.rip += 3;
+                }
+                LOADR | LOAD_OPENED if self.device => {
+                    return Left::Fault(Some(Access {
+                        va: gpr[b],
+                        write: false,
+                    }));
+                }
+                LOADR | LOAD_OPENED if !self.mapped.contains(&gpr[b]) => {
                     let access = Access {
                         va: gpr[b],
                         write: false,
@@ -441,7 +461,7 @@ impl Machine<'_> {
                     // Every other time as x86 does for an address that is not aligned.
                     return Left::Fault((self.faults % 2 == 0).then_some(access));
                 }
-                LOADR => {
+                LOADR | LOAD_OPENED => {
                     gpr[a] = memory(gpr[b]);
                     frame.rip += 3;
                 }
@@ -678,7 +698,7 @@ fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32) {
         let expected = &machine.expected;
         assert_eq!(Some(&seen(&vcpu.cpu)), expected.last());
         assert_eq!(machine.written, Some(vcpu.cpu.x[0] - 1));
-        assert_eq!(machine.faults, 4, "each address once");
+        assert_eq!(machine.faults, 5, "each address once");
         assert_eq!(float_traps, 3);
         let loads = expected
             .iter()

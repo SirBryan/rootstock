@@ -193,6 +193,8 @@ fn kernel_state(b: &mut Bench) {
                 xpaci(3),
                 xpaci(4),
                 xpaci(5),
+                sttr(3, 6, 8),
+                ldtr(7, 6, 8),
                 svc(WELL),
             ],
         );
@@ -206,11 +208,12 @@ fn kernel_state(b: &mut Bench) {
                 (3, PROGRAM),
                 (4, kernel),
                 (5, program),
+                (6, at + ARM_PAGE),
             ],
         );
         let x = &b.vcpu.cpu.x;
         assert_eq!(x[1..6], [at, KERNEL, PROGRAM, KERNEL, PROGRAM]);
-        assert_eq!(b.vcpu.private.pan, now);
+        assert_eq!((x[7], b.vcpu.private.pan), (PROGRAM, now));
     }
 }
 

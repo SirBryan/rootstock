@@ -432,6 +432,14 @@ impl<'a> Runtime<'a> {
                         without_address(vcpu, host, reach)
                     };
                     match answer {
+                        AfterFault::Next(Next::Resume) => {
+                            // From its start, as LDTR first opens the pages of programs, which no entry
+                            // does. Behind a store there is nothing that needs it.
+                            if rip - origin.start < origin.row.commit.into() {
+                                self.frame.rip = origin.start;
+                            }
+                            None
+                        }
                         AfterFault::Next(next) => onwards(next),
                         AfterFault::ByHand => {
                             by_hand(vcpu, host, translator, 0, origin.instruction)

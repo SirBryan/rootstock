@@ -4,10 +4,13 @@
 //! no store before an earlier load, so an acquiring load is a plain one. A releasing store is an exchange,
 //! which later acquiring loads don't pass.
 
-use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
-use unit::{Ctx, Stub};
+use core::mem::offset_of;
 
-use crate::asm::{Mem, RAX, RCX, RDX, Width, Xmm};
+use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
+use state::{Private, Vcpu};
+use unit::Ctx;
+
+use crate::asm::{Cc, Gpr, Mem, RAX, RCX, RDX, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
 
 pub(crate) fn width(size: Size) -> Result<Width, Uncovered> {
@@ -31,11 +34,31 @@ impl Emitter<'_> {
     /// The instructions of this module.
     pub(crate) fn memory(&mut self, inst: &Inst) -> Done {
         match *inst {
-            // These have EL0's rights, which the CPU does not know of in ring 0.
-            Inst::Load { user: true, .. } | Inst::Store { user: true, .. }
-                if self.ctx.has(Ctx::EL1) =>
-            {
-                self.stub(Stub::Mem(0));
+            Inst::Load {
+                size,
+                fill,
+                user: true,
+                rt,
+                addr,
+                ..
+            } if self.ctx.has(Ctx::EL1) => {
+                let w = width(size)?;
+                let at = self.open(addr);
+                self.filled(w, fill, RAX, at);
+                self.close();
+                self.write(rt, RAX);
+            }
+            Inst::Store {
+                size,
+                user: true,
+                rt,
+                addr,
+                ..
+            } if self.ctx.has(Ctx::EL1) => {
+                let w = width(size)?;
+                let at = self.open(addr);
+                self.store(w, at, rt);
+                self.close();
             }
             Inst::Load {
                 size,
@@ -183,15 +206,44 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------------ accesses
 
+    /// LDTR and STTR at EL1 have EL0's rights. A page of the low half that is in the CPU's tables is one
+    /// that programs may reach, by docs/interfaces.md, section 8, and a write is allowed to both or none.
+    /// So the CPU checks all, once PAN does not stand in the way; and what is in the high half is done
+    /// by hand. [`Emitter::close`] ends it.
+    fn open(&mut self, addr: Addr) -> Mem {
+        let place = self.place(addr);
+        self.asm.lea(Width::B64, RDX, place.at);
+        // Every entry closes the pages again, so after a fault the runtime starts from here. Nothing may
+        // be lost until then, not even flags that nobody reads.
+        self.have_saved();
+        self.asm.test(Width::B64, RDX, RDX);
+        self.by_hand_if(Cc::S);
+        self.asm.user_access(true);
+        Mem::at(RDX, 0)
+    }
+
+    /// Puts EFLAGS.AC back as PAN has it.
+    fn close(&mut self) {
+        let pan = offset_of!(Vcpu, private) + offset_of!(Private, pan);
+        self.asm.mov(Width::B64, RCX, Mem::state(pan));
+        let may = self.asm.skip_if_rcx_zero();
+        self.asm.user_access(false);
+        self.asm.land(may);
+    }
+
     fn load(&mut self, w: Width, fill: Fill, rt: Reg, at: Mem) {
         // Into ZR it is still an access.
         let to = self.dest(rt, RAX);
+        self.filled(w, fill, to, at);
+        self.write(rt, to);
+    }
+
+    fn filled(&mut self, w: Width, fill: Fill, to: Gpr, at: Mem) {
         match fill {
             Fill::Zero => self.asm.zero_extend(w, to, at),
             Fill::Sign32 => self.asm.sign_extend(Width::B32, w, to, at),
             Fill::Sign64 => self.asm.sign_extend(Width::B64, w, to, at),
         }
-        self.write(rt, to);
     }
 
     fn store(&mut self, w: Width, at: Mem, rt: Reg) {
