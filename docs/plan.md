@@ -177,9 +177,12 @@ Behind them are single instructions: shifted operands and bit fields in `gzip` a
 Nothing is to be had there: each two of the 64 rounds wait 4 cycles for the two before, as in a native build. A block takes 24.7 ns on a Core Ultra 9, which is little more than that, and without the shuffle that brings half
 of the state into ARM's order it takes 23.8.
 
-**Where the code lies is worth little.** On a CPU whose cores have one thread each (Core Ultra 9), moving all units by up to 240 bytes, placing them at random, or moving the program's stack changes the user
-cycles of `interp` by at most 1 %, and those of `deep` by 0.3 %, but by up to 4 % in 3 of 14 random placements (2026-12-26, 24 to 119 runs of each). Differences of 10 to 30 % between equal code on the
-other machines came from the core's second thread, so a comparison of cycles leaves out runs in which that one took part, or runs where there is none.
+**Where the code lies is worth little.** Counting only runs with nobody on the core's other thread (2026-12-26): over 6 to 8 random placements of all units, the user cycles of `python` change by 1 %
+on a 13th-generation Core and by 1.6 % on Zen 4, and those of `lua` by 0.6 % on Zen 4. Of the small loops, `interp` changes by 1 % on the Core CPUs and by 13 % on Zen 4 (more of its indirect jumps are
+guessed wrong), and `deep` by up to 4 % on a Core Ultra 9 and 25 % on the 13th-generation Core. Differences of 10 to 30 % between equal code came from the core's second thread, so a comparison of
+cycles leaves out runs in which that one took part.
+
+What counts is how much of it there is: 10 % more cache lines of hot code cost `python` and `tcc` about 1 % of their cycles on a Core Ultra 9.
 
 No single kind of waiting stands out beside them. Of the places for operations that a 13th-generation Core has in each cycle, by its own count in three of these programs (`cargo xtask speed --whole --slots`,
 2026-12-26, the program's own code on the monitor against the native build, middle of two runs):
