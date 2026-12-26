@@ -76,8 +76,10 @@ pub struct Cpu {
 /// Ring 3 can only read it.
 #[repr(C, align(4096))]
 pub struct Shown {
-    pub lookup: u64,                      // the address of ring 3's current table; ring 0's is in `Private`
+    pub lookup: u64,                      // the address of the program's own table, for ring 3; ring 0's are in `Private`
     pub lookup_mask: u64,
+    pub second: u64, pub second_mask: u64,   // the table of its region, for the region's units
+    pub parts: Parts,                     // a byte for each 32 MiB of the low half, not 0 where the region's code may be entered (section 9, rule 10)
     pub tpidrro_el0: u64,
     pub cntvct_offset: u64, pub cntvct_mul: u64,
 }
@@ -87,7 +89,7 @@ pub struct Private {
     pub ctx: Ctx,
     pub pan: u64,                         // PSTATE.PAN, 0 or 1: the truth, which AC follows
     pub pending: u32,                     // work for the next runtime entry
-    pub lookup: u64, pub lookup_mask: u64,
+    pub lookup: u64, pub lookup_mask: u64, pub second: u64, pub second_mask: u64,
     pub tpidr_el1: u64,
     pub low_end: u64,                     // units do LDTR and STTR below it: 0 or 2^47 (section 8)
     pub unfinished: u64,                  // not 0: the next `dsb` has maintenance to finish (section 9, rule 7)
@@ -214,7 +216,8 @@ pub struct Unit {
     pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
     pub relocs: Vec<Reloc>,
 }
-pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 } }
+pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 },
+                 Region { at: u32, add: u32 } }          // 4 bytes that are `add` more in a unit of a region, which looks into `second` and not into `lookup`
 ```
 
 - **A unit has no address in it but by a relocation.** The same bytes serve every slide, every process and the file.
@@ -244,7 +247,8 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 
 | Stub | Meaning |
 |---|---|
-| `Lookup` | `rax` = ARM address: find or make code, jump there |
+| `Lookup` | `rax` = ARM address: find or make code, jump there. The host may look into tables first, which may change `rcx`, `xmm0` and the flags |
+| `Walk` | The same behind a gate that was shut (section 7): the tables are not asked, as what they have is not for this vCPU. No unit names it |
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
@@ -376,8 +380,9 @@ impl Cache {
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
     pub fn place(&self, k: Key, since: Moment, words: &[u32], digest: Option<PageDigest>, u: &Unit, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
-    /// From then on vCPU `cpu` uses no other table of this level: a drop clears the tables in use, and the others when a vCPU asks for them again.
-    pub fn table(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<Table>;   // address and mask for `lookup`; made when first asked for; GLOBAL's takes only units of GLOBAL
+    /// From then on vCPU `cpu` uses no other table of this level, but for those of regions and of the kernel: a drop clears these and the tables in use, and the others when a vCPU asks for them again.
+    pub fn table(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<Table>;   // address and mask for `lookup`; made when first asked for; GLOBAL's and a region's take only units of their own
+    pub fn tables(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<[Table; 2]>;   // for the space's own units, and for those it shares: `space.shared()`, its region or GLOBAL
     /// The row at a host address, and all of the ARM state's places there; the next row, where an instruction's code ends. They take no lock: a vCPU asks
     /// at every stub and fault, about the unit it left, whose memory rule 5 keeps until it is quiet. Whoever asks for another address must know as much.
     pub unsafe fn origin(&self, host: u64) -> Option<Origin>;
@@ -386,6 +391,7 @@ impl Cache {
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
     pub fn enter(&self, t: Table, pc: u64, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
+    pub fn enter_shared(&self, t: [Table; 2], pc: u64) -> bool;              // writes what the second of `tables` has for the address into the first too
     pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes may have changed: IC
     pub fn drop_frames(&self, frames: RangeInclusive<u64>) -> Moment;        // the same for all that begin in a range
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
@@ -404,6 +410,7 @@ impl Cache {
                                                                              // from here on it uses no address, Found or ExitId from before
     pub fn tables_dropped(&self) -> u64;                                     // after a `quiet`: a Table asked for since this was the same number is still good
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
+    pub fn moment(&self) -> Moment;                                          // now, for whoever has taken back a flag of another vCPU: once this has passed, nobody goes on by it
     pub fn passed(&self, m: Moment) -> bool;                                 // every vCPU has been quiet since: the `dsb` may return
     pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one has not
     pub fn waiting_by(self, pause: fn()) -> Cache;                           // `pause` is called at every turn of a wait for the lock
@@ -412,15 +419,24 @@ impl Cache {
 }
 ```
 
-Each address space and context has its own lookup table (`Entry`), and `lookup` points at the current one. For EL1 all spaces share the one of `GLOBAL`, so a new ASID starts with every address of the
-kernel that is known. It takes no other units: where EL1 runs one that is its space's own, the vCPU goes on with the table of that space, until it next lets go. With the MMU off, `space` is `FLAT`, and
-the shared table is not for it: an address means itself there.
+**A region's unit is entered from elsewhere by a gate** for the entry: `cmp byte [rbp + the flag of its part], 0; jne entry; mov rax, pc; jmp Walk`. `enter` and `link` make it when the first comes to that entry, in lines of the code area apart from units, two to a line, and it goes
+with the unit. Lookup tables and links hold the gate, all but the links from one unit of a region to another of the same part: whoever is in the one may be in the other. `Found.host` is the entry itself, for a vCPU whose way there has just been looked at.
+So a program's own code, and every jump in it, is as if there were no regions, and only who comes from elsewhere pays for the test. A gate changes `rax` and the flags, which mean nothing where a unit is entered.
+
+Each address space and context has a lookup table (`Entry`), and each region, like the kernel, one for its units. In EL0 `lookup` is the program's own and `second` that of the vCPU's region (rule 10), so a new program starts with every address of the
+libraries that is known, and both change where the space does. A program's own unit looks into `lookup`. If it finds nothing it asks, and what `second` has is written into `lookup` as well, its gate as always: so the program's table has those of the
+region's units that its own code comes to. A unit of the region looks into `second` (`Reloc::Region`), and the host then into `lookup`.
+The tables of regions and of the kernel have 65,536 entries, as all programs' libraries are in one, and those of programs 4,096.
+In EL1 translated code looks into `lookup`, and the stub then into `second`. The first is the kernel's, with `GLOBAL` as its space. So is the second until EL1 runs a unit that is its space's own: then the vCPU goes on with the table of that space there,
+until it next lets go. With the MMU off, `space` is `FLAT`, and nothing is shared: an address means itself there.
+**No vCPU finds a dropped unit in a table, a region's in a program's neither**, whatever the flags say, as a gate only knows whether the part is the region's, not whether its own unit is still there. So a drop takes the unit out of the table of its own space
+and out of those that vCPUs use, and a program that comes back later has its table cleared of the rest first (`Cache::table`).
 **A TLBI or an `ic` drops no unit, it puts its page to sleep**: the links from other pages, the table entries and every `Found` of it are cut, and the vCPUs let go of it, as if it were dropped. After a TLBI
 a walk that finds the same frame at the same address finds the units again. After an `ic` the first to come there compares the words that each was made from with a new copy of the page, for all
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `drop_mapping` alone is for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.
 **Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: loads, stores, system and
 floating-point instructions, and any with a `Reloc::Stub` in its row; `None` for other arithmetic and branches. A host that shows code reads the memory for those.
-Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units or a region's, which a TLBI of an ASID leaves alone on ARM too.
+Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
@@ -564,6 +580,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
    walk of that space's tables, with execute permission, under rule 6. The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
 4. **Links** join two units only when both are in the same space, or the target is global, or of the region that the space is in. A drop first cuts every link into a unit, then its entries in the tables that vCPUs use; the other tables are cleared of it before a vCPU uses them again. Only links inside a page that goes to sleep stay, as its units come back together.
+   **A link into a region from elsewhere, or from another part of it, goes to the unit's gate** (rule 10), which tests the part's flag at each pass. Inside one part of the region a link is straight.
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
@@ -616,29 +633,33 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     tables that kernels load in the middle of a switch are no space. EL0's `Ready` is `NOT` from the write that led elsewhere on, so that an ERET which stays in translated code does not go on with the last program's return stack.
     **Global pages of the low half belong to a region.** macOS maps the libraries of its programs for all ASIDs at once, but some programs have others there, or none. On a switch between two that differ
     it drops these mappings with a TLBI for that vCPU alone, over a hundred times a second, while other vCPUs go on with either. So a region (`SpaceId::region`) is the set of last-level tables that its code
-    was found through, which programs with the same libraries have in common. A vCPU is in one region or in none, which the last bits of its space say (`SpaceId::within`), as the code of the space leads
-    into the region's. **It is in a region only while its own tables lead to every one of the region's.** The monitor (`regions`) sees to that:
-    - Before a vCPU runs a program with other tables than before, it looks at each table of the region, and at each entry for a page with code if the program is new there.
-    - A table, or a page of one, is added, under the region's lock, only if the tables of every vCPU in it lead there. Otherwise the page is the program's own, as one is that is mapped by a block.
-    - After a TLBI for itself alone, a vCPU does so again before it runs a program, for the entries of those addresses. The code of those that are others is dropped, and the rest stays, with links and table
-      entries. This costs a read for each page with code there, however many units it has.
-    - Whoever does a TLBI for all vCPUs looks at once, with the tables of each vCPU in the region. macOS does one over the libraries whenever a program ends, as it takes that program's tables apart, and hardly ever
-      has a page of theirs changed. So if the tables of the vCPU that does the TLBI no longer lead to one of the region's, it leaves the region first. It cannot run the region's code from then on, and says nothing for it or against it.
-      It then waits until no vCPU runs what the region has dropped, not only what this TLBI had dropped: who drops code after a TLBI for itself alone does not wait for the others.
+    was found through, one or none for each **part** of 32 MiB, which programs with the same libraries have in common. A vCPU is in one region or in none, which the last bits of its space say (`SpaceId::within`).
+    macOS starts each program without any of these tables and enters one after the other, as the program comes to them, and gives many a program a table of its own for one part.
+    So the space says only which region's code the vCPU may see. **It may enter a unit of a part only while the part's flag in its `Shown.parts` is set, and that is so only while its own tables lead to the region's there.**
+    The flags are each vCPU's own. Every way to a unit of a part from outside it tests the flag: the unit's gate, to which links (rule 4) and all lookup tables lead, and `Parts::has(va)` for whoever would go to its code without the gate and without a walk.
+    That is the whole question: a flag is set only when nothing is left to compare for the vCPU. It counts from `Host::space` on, which sets the flags anew where they may be old, until the vCPU next leaves EL0. The monitor (`regions`) sees to them:
+    - **Only the vCPU itself sets one**, under the region's lock. Before it runs a program with other tables than before, it does so for all parts at once, one walk for each.
+      Later it does it for a part where a walk has found a page of the region's table.
+    - A table, or a page of one, is added to the region if it has none for that part. Otherwise the page is the program's own, as one is that is mapped by a block.
+    - After a TLBI for itself alone, a vCPU looks at its tables again before it runs a program. The addresses are noted with the part, and whoever sets its flag next, that vCPU at the latest, looks at the entries there. The code of
+      those that are others is dropped, and the rest stays, with links and table entries. This costs a read for each page with code there, however many units it has.
+    - An entry that was changed, with no TLBI for it since, may still be used by any vCPU that comes, as if its TLB had it from before.
+    - **Whoever does a TLBI for all vCPUs, by address, by ASID or of everything, takes back at once the flags of each vCPU** whose tables no longer lead to the region's, in the parts that the TLBI is for. Such a vCPU may be on its way
+      through a gate, or in a loop of that part. So the `dsb` waits until each has let go of all code since then, with its return stacks (rule 5), as it does for code that was dropped.
+      The code stays, for the others: macOS takes a program's tables apart whenever one ends, and hardly ever has a page of the libraries changed.
+    - It also waits until no vCPU runs what the region has dropped, not only what this TLBI had dropped: who drops code after a TLBI for itself alone does not wait for the others.
 
     **What is kept over a TLBI needs somebody to vouch for it.** ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So an entry that still says the same at the
     TLBI proves nothing, unless a vCPU's own tables lead to it at that moment: then the memory is not free yet, and before it is there comes another TLBI.
 
     | What | Who vouches, and when |
     |---|---|
-    | A region with vCPUs in it, at a TLBI for all | The tables of each of them, all of which must lead there, looked at by whoever does the TLBI |
-    | A region that a vCPU has left, by a switch or at its own TLBI, though others are in it | Those others, as above: their tables lead to all of the region's, so none of these is free yet |
-    | A region with none in it, at such a TLBI, whether the last has just left or long before | Nobody. The addresses are noted with the region, and the first vCPU to come in compares the entries there, which its own tables lead to. Both under the lock of the region, so a later TLBI finds that vCPU in it |
-    | Any region, at a TLBI for one vCPU | That vCPU, before it next runs a program |
-    | Any region, at a TLBI by ASID | It is not for global pages. Every program of the ASID is as good as new to its region from then on, and compares all entries |
+    | A part whose flag some vCPUs have, at a TLBI for all | The tables of each of them, looked at by whoever does the TLBI. A vCPU whose tables lead elsewhere loses its flag. If one keeps it, the table is still in use, and its entries are compared |
+    | A part whose flag nobody has, or has kept, at such a TLBI | Nobody. The addresses are noted with the part, and the first vCPU to set its flag compares the entries there, which its own tables lead to. Both under the lock of the region, so a later TLBI finds that flag |
+    | Any part, at a TLBI for one vCPU | Nobody. The addresses are noted in the same way, and that vCPU sets its flags again before it next runs a program. Another that comes earlier compares the entries for it |
+    | Any part, at a TLBI by ASID | It is not for global pages, but for what the ASID's tables lead to: the flags are looked at as above, and no entry is compared |
     | A space with no vCPU in it, at a TLBI for all, by address or by ASID | Nobody, and none is needed: its units go to sleep whether anything has changed or not, and only a new walk wakes them |
     | A region that is emptied, to be used for other tables | It has no vCPU in it, and all its code is dropped under its lock. Who comes back is let in by the tables that it has then |
-    | A program that a vCPU remembers to be of a region | Only that it has looked at the entries once. Its tables are looked at each time it comes. It is forgotten at each TLBI of its ASID, before the number of its space can be another's |
     | The x86 tables of a program that the vCPU does not run, at a TLBI for that vCPU | Nobody. They are compared before they are used again (`mmu`) |
 
     **A drop may be overtaken by another.** The cache gives its lock up between two pages, so a second drop of the same may begin, or somebody come back, before the first is done. What the first wrote down at its
@@ -652,7 +673,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | When the last unit that a drop is for was cut or put to sleep, which its `dsb` waits for | Nobody's. It is looked up at the end, over all that has not been freed, whoever dropped it |
     | How much still waits to be freed, when units make room | Nobody's. It is counted for all, so two that make room at once make it once |
     | A space is to be left, and its number free again | A ticket. The last drop that was announced has it, and a vCPU that comes to the space takes it away |
-    | A region's members, tables, and addresses to look at; its number when it is emptied | None is needed: the region's lock is held from the look to the last drop |
+    | A region's members with their flags, its tables, and addresses to look at; its number when it is emptied | None is needed: the region's lock is held from the look to the last drop |
 
 11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
     `lookup` change with the level. Translated code does not notice.
