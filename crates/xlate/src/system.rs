@@ -7,11 +7,12 @@
 use core::mem::offset_of;
 
 use a64::{FlagOp, Inst, PstateField, Reg, Size, SysOp, SysReg};
+use el1::Place;
 use state::{Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
 use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, Shift, Wide, Width};
-use crate::emit::{Done, Emitter, Uncovered};
+use crate::emit::{Away, Done, Emitter, Uncovered};
 use crate::memory::above;
 use crate::vop::{VPCLMULQDQ, VPXOR};
 
@@ -22,6 +23,20 @@ const fn shown(field: usize) -> Mem {
 const fn private(field: usize) -> Mem {
     Mem::state(offset_of!(Vcpu, private) + field)
 }
+
+/// What `el1` keeps in a word of its own.
+const fn place(place: Place) -> Mem {
+    private(offset_of!(Private, regs) + 8 * place as usize)
+}
+
+const PSTATE: Mem = place(Place::Pstate);
+/// Its bits, where SPSR_EL1 has them: SPSel, DAIF and DIT.
+const OWN_STACK: i32 = 1;
+const DAIF: i32 = 0xf << 6;
+const DIT: i32 = 1 << 24;
+
+/// What a register of 32 bits keeps.
+const LOW: u64 = 0xffff_ffff;
 
 /// The operation that zeroes a block, of 64 bytes here.
 pub(crate) const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
@@ -38,23 +53,40 @@ impl Emitter<'_> {
                     self.asm.mov_imm(RAX, 4);
                     self.write(rt, RAX);
                 }
-                SysReg::TPIDR_EL1 if el1 => {
-                    let to = self.dest(rt, RAX);
-                    let field = private(offset_of!(Private, tpidr_el1));
-                    self.asm.mov(Width::B64, to, field);
-                    self.write(rt, to);
-                }
+                _ if el1 => self.read_register(rt, reg)?,
                 _ => return Err(Uncovered),
             },
-            Inst::Msr { reg, rt } if el1 => {
-                let field = match reg {
-                    SysReg::TPIDR_EL1 => private(offset_of!(Private, tpidr_el1)),
-                    SysReg::TPIDRRO_EL0 => shown(offset_of!(Shown, tpidrro_el0)),
-                    _ => return Err(Uncovered),
-                };
-                let from = self.read(rt, RAX);
-                self.asm.store(Width::B64, field, from);
+            Inst::Msr { reg, rt } if el1 => self.write_register(reg, rt)?,
+            Inst::MsrImm {
+                field: PstateField::DaifSet,
+                imm,
+            } if el1 => {
+                let bits = i32::from(imm) << DAIF.trailing_zeros();
+                self.asm.alu_imm(Width::B32, Alu::Or, PSTATE, bits);
             }
+            Inst::MsrImm {
+                field: PstateField::DaifClr,
+                imm,
+            } if el1 => {
+                self.unless_pending();
+                let bits = i32::from(imm) << DAIF.trailing_zeros();
+                self.asm.alu_imm(Width::B32, Alu::And, PSTATE, !bits);
+            }
+            Inst::MsrImm {
+                field: PstateField::Dit,
+                imm,
+            } if el1 => {
+                let (op, bits) = if imm & 1 != 0 {
+                    (Alu::Or, DIT)
+                } else {
+                    (Alu::And, !DIT)
+                };
+                self.asm.alu_imm(Width::B32, op, PSTATE, bits);
+            }
+            Inst::MsrImm {
+                field: PstateField::SpSel,
+                imm,
+            } if el1 => self.select_stack(imm & 1 != 0),
             Inst::MsrImm {
                 field: PstateField::Pan,
                 imm,
@@ -104,6 +136,101 @@ impl Emitter<'_> {
             _ => return Err(Uncovered),
         }
         Ok(())
+    }
+
+    /// MRS at EL1 of what is a word of the vCPU.
+    fn read_register(&mut self, rt: Reg, register: SysReg) -> Done {
+        let field = match register {
+            // It has this name for the other stack alone.
+            SysReg::SP_EL0 => {
+                self.asm.test_imm(Width::B32, PSTATE, OWN_STACK);
+                let used = self.asm.jump_if(Cc::E);
+                self.asm.mov(Width::B64, RAX, place(Place::SpEl0));
+                let back = self.asm.position();
+                self.leave(used, Away::Through(Stub::SysRead, back), false);
+                self.write(rt, RAX);
+                return Ok(());
+            }
+            SysReg::DAIF | SysReg::DIT => {
+                let bits = if register == SysReg::DIT { DIT } else { DAIF };
+                self.asm.mov(Width::B32, RAX, PSTATE);
+                self.asm.alu_imm(Width::B32, Alu::And, RAX, bits);
+                self.write(rt, RAX);
+                return Ok(());
+            }
+            _ => el1::plain(register).ok_or(Uncovered)?.offset,
+        };
+        let to = self.dest(rt, RAX);
+        self.asm.mov(Width::B64, to, Mem::state(field));
+        self.write(rt, to);
+        Ok(())
+    }
+
+    /// MSR, the same.
+    fn write_register(&mut self, register: SysReg, rt: Reg) -> Done {
+        match register {
+            SysReg::SP_EL0 => {
+                self.copy(Width::B64, RAX, rt);
+                self.asm.test_imm(Width::B32, PSTATE, OWN_STACK);
+                let used = self.asm.jump_if(Cc::E);
+                self.leave(used, Away::Through(Stub::SysWrite, 0), false);
+                self.asm.store(Width::B64, place(Place::SpEl0), RAX);
+            }
+            SysReg::DAIF | SysReg::DIT => {
+                self.copy(Width::B64, RAX, rt);
+                let bits = if register == SysReg::DIT {
+                    DIT
+                } else {
+                    self.unless_pending();
+                    DAIF
+                };
+                self.asm.mov(Width::B32, RCX, PSTATE);
+                // The bits of the one, but for those of the other that differ and count.
+                self.asm.alu(Width::B32, Alu::Xor, RAX, RCX);
+                self.asm.alu_imm(Width::B32, Alu::And, RAX, bits);
+                self.asm.alu(Width::B32, Alu::Xor, RAX, RCX);
+                self.asm.store(Width::B32, PSTATE, RAX);
+            }
+            _ => {
+                let plain = el1::plain(register).ok_or(Uncovered)?;
+                let from = match plain.writable {
+                    u64::MAX => self.read(rt, RAX),
+                    LOW => {
+                        self.copy(Width::B32, RAX, rt);
+                        RAX
+                    }
+                    _ => return Err(Uncovered),
+                };
+                self.asm.store(Width::B64, Mem::state(plain.offset), from);
+            }
+        }
+        Ok(())
+    }
+
+    /// Before a change of PSTATE.DAIF that may let an interrupt in: the host makes it if one may be
+    /// waiting. Only an interrupt of the host's makes one wait, and that leaves the unit.
+    fn unless_pending(&mut self) {
+        let pending = private(offset_of!(Private, pending));
+        self.asm.test_imm(Width::B32, pending, el1::LOOK as i32);
+        let waits = self.asm.jump_if(Cc::Ne);
+        self.leave(waits, Away::Through(Stub::SysWrite, 0), false);
+    }
+
+    /// `MSR SPSel`: SP is another register from here on.
+    fn select_stack(&mut self, own: bool) {
+        let [to, from] = if own {
+            [Place::SpEl1, Place::SpEl0]
+        } else {
+            [Place::SpEl0, Place::SpEl1]
+        };
+        self.asm.test_imm(Width::B32, PSTATE, OWN_STACK);
+        let same = self.asm.skip_if(if own { Cc::Ne } else { Cc::E });
+        self.asm.mov(Width::B64, RAX, place(to));
+        let before = self.read(Reg::SP, RCX);
+        self.asm.store(Width::B64, place(from), before);
+        self.write(Reg::SP, RAX);
+        self.asm.alu_imm(Width::B32, Alu::Xor, PSTATE, OWN_STACK);
+        self.asm.land(same);
     }
 
     /// `(time stamp counter * cntvct_mul >> 32) + cntvct_offset`.

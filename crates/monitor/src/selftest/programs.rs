@@ -3,6 +3,7 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use a64::SysReg;
 use cache::PAGE as ARM_PAGE;
 use runtime::{Memory, Stopped};
 use state::Vcpu;
@@ -111,6 +112,7 @@ pub(super) fn run(number: u32) -> ! {
         all(&mut b);
     }
     kernel_state(&mut b);
+    kernel_registers(&mut b);
     meet();
     if number != 0 {
         x86::halt();
@@ -190,8 +192,8 @@ fn kernel_state(b: &mut Bench) {
             at,
             &[
                 pan,
-                msr_tpidr_el1(0),
-                mrs_tpidr_el1(1),
+                msr(SysReg::TPIDR_EL1, 0),
+                mrs(1, SysReg::TPIDR_EL1),
                 xpaci(2),
                 xpaci(3),
                 xpaci(4),
@@ -218,6 +220,54 @@ fn kernel_state(b: &mut Bench) {
         assert_eq!(x[1..6], [at, KERNEL, PROGRAM, KERNEL, PROGRAM]);
         assert_eq!((x[7], b.vcpu.private.pan), (PROGRAM, now));
     }
+}
+
+/// The registers of an exception, the other stack pointer and the masks of interrupts.
+fn kernel_registers(b: &mut Bench) {
+    const SP: u32 = 31;
+    const NUMBER: u64 = 0xffff_fe00_1234_5670;
+    let at = own(b.number);
+    let program = [
+        msr_spsel(1),
+        msr(SysReg::SP_EL0, 10),
+        mrs(11, SysReg::SP_EL0),
+        add(12, SP, 0),
+        msr_spsel(0),
+        add(13, SP, 0),
+        add(SP, SP, 16),
+        msr_spsel(0),
+        msr_spsel(1),
+        mrs(14, SysReg::SP_EL0),
+        add(15, SP, 0),
+        msr(SysReg::ELR_EL1, 10),
+        mrs(16, SysReg::ELR_EL1),
+        msr(SysReg::SPSR_EL1, 10),
+        mrs(17, SysReg::SPSR_EL1),
+        msr_daifset(15),
+        mrs(18, SysReg::DAIF),
+        msr_daifclr(2),
+        mrs(19, SysReg::DAIF),
+        msr(SysReg::DAIF, 10),
+        mrs(20, SysReg::DAIF),
+        msr(SysReg::DAIF, SP),
+        mrs(21, SysReg::DAIF),
+        msr(SysReg::FAR_EL1, 10),
+        mrs(22, SysReg::FAR_EL1),
+        MSR_DIT_1,
+        mrs(23, SysReg::DIT),
+        msr(SysReg::DIT, SP),
+        mrs(24, SysReg::DIT),
+        svc(WELL),
+    ];
+    load(at, &program);
+    b.run(at, &[(10, NUMBER)]);
+    let x = &b.vcpu.cpu.x;
+    assert_eq!([x[11], x[13], x[14]], [NUMBER, NUMBER, NUMBER + 16]);
+    assert_eq!((x[12], b.vcpu.cpu.sp), (x[15], x[15]));
+    assert_eq!([x[16], x[17]], [NUMBER, NUMBER & 0xffff_ffff]);
+    assert_eq!([x[18], x[19]], [0x3c0, 0x340]);
+    assert_eq!([x[20], x[21], x[22]], [NUMBER & 0x3c0, 0, NUMBER]);
+    assert_eq!([x[23], x[24]], [1 << 24, 0]);
 }
 
 /// A loop over a call and a return, in one unit or several.

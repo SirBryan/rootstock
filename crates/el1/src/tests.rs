@@ -525,27 +525,32 @@ fn a_plain_register_is_where_it_is_said_to_be() {
     let mut fixture = Fixture::new();
     let mut plains = 0;
     for register in all_numbers() {
-        let Some(at) = plain(register, true) else {
+        let Some(Plain { offset, writable }) = plain(register) else {
             continue;
         };
+        if writable == 0 {
+            continue;
+        }
         plains += 1;
-        assert_eq!(plain(register, false), Some(at));
-        fixture.set(register, 0x1234_5678_9abc_def0 + at as u64);
-        let value = word_at(&fixture.vcpu, at);
-        assert_eq!(value, 0x1234_5678_9abc_def0 + at as u64, "{register}");
+        let value = 0x1234_5678_9abc_def0 + offset as u64;
+        fixture.set(register, value);
+        let kept = word_at(&fixture.vcpu, offset);
+        assert_eq!(kept, value & writable, "{register}");
     }
     assert!(plains >= 15, "{plains}");
+    let writable = |register| plain(register).map(|plain| plain.writable);
+    assert_eq!(writable(SysReg::SPSR_EL1), Some(0xffff_ffff));
     for register in [
-        SysReg::ESR_EL1,
-        SysReg::VBAR_EL1,
         SysReg::TTBR0_EL1,
         SysReg::CNTV_CVAL_EL0,
-        SysReg::MIDR_EL1,
-        SysReg::SP_EL0,
+        SysReg::SCTLR_EL1,
+        SysReg::CPACR_EL1,
     ] {
-        assert_eq!(plain(register, true), None, "{register}");
+        assert_eq!(writable(register), Some(0), "{register} can be read alone");
     }
-    assert!(plain(SysReg::ESR_EL1, false).is_some());
+    for register in [SysReg::MIDR_EL1, SysReg::SP_EL0, SysReg::ICC_IAR1_EL1] {
+        assert_eq!(plain(register), None, "{register}");
+    }
 }
 
 /// The word `at` bytes into the vCPU.

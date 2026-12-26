@@ -136,7 +136,8 @@ pub(crate) enum Away {
     Step(usize),
     /// To the ARM address in this register.
     Address(Gpr),
-    /// To a stub that does the instruction, then back to what follows it in the unit. That is here.
+    /// To a stub that does the instruction, then back into the unit at this position. 0 is for what
+    /// follows the instruction.
     Through(Stub, u32),
 }
 
@@ -449,7 +450,7 @@ impl<'a> Emitter<'a> {
         }
         let end = self.asm.position();
         for cold in &mut self.cold[self.row_cold..] {
-            if let Away::Through(_, back) = &mut cold.to {
+            if let Away::Through(_, back @ 0) = &mut cold.to {
                 debug_assert!(self.fused == 1, "the runtime does one instruction");
                 *back = end;
             }

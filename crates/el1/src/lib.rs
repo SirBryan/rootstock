@@ -79,7 +79,7 @@ pub use exception::{Trap, allows, at, eret, pstate, raise, reset, set_par};
 pub use identity::Identity;
 pub use interrupt::{LOOK, due, interrupt, wakes};
 pub use place::{Place, stack_pointers};
-pub use registers::{Effect, Refused, Why, paging, plain, read, unmet, write};
+pub use registers::{Effect, Plain, Refused, Why, paging, plain, read, unmet, write};
 
 use gic::Gic;
 

@@ -226,6 +226,7 @@ dependencies = [
  "a64",
  "a64-tests",
  "cache",
+ "el1",
  "run-user",
  "runtime",
  "state",

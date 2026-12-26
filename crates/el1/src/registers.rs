@@ -539,28 +539,34 @@ pub fn unmet(register: SysReg, value: u64) -> u64 {
     }
 }
 
-/// Where in [`Vcpu`] a register is that translated code may read, or with `write` also write, by
-/// itself: in bytes from the start. `None`: only [`read`] and [`write()`] know. It is for EL1's code
-/// alone, as programs may not use most of these, and have no address for them.
+/// A register that translated code may use by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plain {
+    /// Where in [`Vcpu`] its word is, in bytes from the start.
+    pub offset: usize,
+    /// The bits that keep what is written, the others being 0. 0: only [`write()`] knows what else a
+    /// write does.
+    pub writable: u64,
+}
+
+/// `None`: only [`read`] and [`write()`] know. It is for EL1's code alone, as programs may not use most of
+/// these, and have no address for them.
 #[must_use]
-pub fn plain(register: SysReg, write: bool) -> Option<usize> {
-    let row = find(register)?;
-    if !row.read || write && (!row.write || row.writable != u64::MAX || row.after != After::Nothing)
-    {
-        return None;
-    }
+pub fn plain(register: SysReg) -> Option<Plain> {
+    let row = find(register).filter(|row| row.read)?;
     let private = offset_of!(Vcpu, private);
-    match row.kept {
-        Kept::Word(place) => Some(private + offset_of!(Private, regs) + place as usize * 8),
-        Kept::Field(Field::TpidrEl0) => {
-            Some(offset_of!(Vcpu, cpu) + offset_of!(state::Cpu, tpidr_el0))
-        }
-        Kept::Field(Field::TpidrroEl0) => {
-            Some(offset_of!(Vcpu, shown) + offset_of!(Shown, tpidrro_el0))
-        }
-        Kept::Field(Field::TpidrEl1) => Some(private + offset_of!(Private, tpidr_el1)),
-        _ => None,
-    }
+    let offset = match row.kept {
+        Kept::Word(place) => private + offset_of!(Private, regs) + place as usize * 8,
+        Kept::Field(Field::TpidrEl0) => offset_of!(Vcpu, cpu) + offset_of!(state::Cpu, tpidr_el0),
+        Kept::Field(Field::TpidrroEl0) => offset_of!(Vcpu, shown) + offset_of!(Shown, tpidrro_el0),
+        Kept::Field(Field::TpidrEl1) => private + offset_of!(Private, tpidr_el1),
+        _ => return None,
+    };
+    let alone = row.write && row.after == After::Nothing && row.ones == 0 && row.idle == 0;
+    Some(Plain {
+        offset,
+        writable: if alone { row.writable } else { 0 },
+    })
 }
 
 /// The registers that say how addresses are translated.

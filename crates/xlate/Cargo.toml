@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 a64 = { workspace = true }
+el1 = { workspace = true }
 runtime = { workspace = true }
 state = { workspace = true }
 unit = { workspace = true }

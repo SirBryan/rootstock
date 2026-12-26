@@ -1,5 +1,7 @@
 //! ARM words by hand, for the tests' programs.
 
+use a64::SysReg;
+
 pub(super) const RET: u32 = 0xd65f_03c0;
 pub(super) const DSB_ISH: u32 = 0xd503_3b9f;
 pub(super) const ISB: u32 = 0xd503_3fdf;
@@ -9,6 +11,8 @@ pub(super) const HVC: u32 = 0xd400_0002;
 /// `msr PAN, #1` and `msr PAN, #0`
 pub(super) const PAN_ON: u32 = 0xd500_419f;
 pub(super) const PAN_OFF: u32 = 0xd500_409f;
+/// `msr DIT, #1`
+pub(super) const MSR_DIT_1: u32 = 0xd503_415f;
 
 // Each takes its register from the low bits.
 pub(super) const TLBI_VMALLE1IS: u32 = 0xd508_8300;
@@ -86,11 +90,20 @@ pub(super) const fn svc(imm: u32) -> u32 {
 pub(super) const fn blr(n: u32) -> u32 {
     0xd63f_0000 | n << 5
 }
-pub(super) const fn msr_tpidr_el1(t: u32) -> u32 {
-    0xd518_d080 | t
+pub(super) const fn msr(register: SysReg, t: u32) -> u32 {
+    0xd500_0000 | (register.0 as u32) << 5 | t
 }
-pub(super) const fn mrs_tpidr_el1(t: u32) -> u32 {
-    0xd538_d080 | t
+pub(super) const fn mrs(t: u32, register: SysReg) -> u32 {
+    1 << 21 | msr(register, t)
+}
+pub(super) const fn msr_spsel(imm: u32) -> u32 {
+    0xd500_40bf | imm << 8
+}
+pub(super) const fn msr_daifset(imm: u32) -> u32 {
+    0xd503_40df | imm << 8
+}
+pub(super) const fn msr_daifclr(imm: u32) -> u32 {
+    0xd503_40ff | imm << 8
 }
 pub(super) const fn xpaci(d: u32) -> u32 {
     0xdac1_43e0 | d
