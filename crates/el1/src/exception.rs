@@ -8,7 +8,7 @@ use unit::{Ctx, FlagsAt};
 
 use crate::identity::Absent;
 use crate::interrupt::{LOOK, kicked};
-use crate::place::{Place, at_el1, go, psr, sctlr, tcr};
+use crate::place::{self, Place, at_el1, go, psr, sctlr, set_pstate, tcr};
 use crate::registers::{self, Why, check, check_field};
 use crate::{Machine, timer};
 
@@ -162,7 +162,7 @@ pub fn pstate(vcpu: &Vcpu) -> u64 {
     let level = if at_el1(vcpu) { psr::EL1 } else { 0 };
     let nzcv = u64::from(to_arm(FlagsAt::Saved, vcpu.cpu.flags, 0));
     let pan = vcpu.private.pan * psr::PAN;
-    Place::Pstate.get(vcpu) | level | nzcv | pan
+    place::pstate(vcpu) | level | nzcv | pan
 }
 
 /// Whether an `ERET` here goes to a state that this CPU has, so that [`eret`] doesn't ask for the fetch.
@@ -204,7 +204,7 @@ pub fn eret(vcpu: &mut Vcpu, fetch: impl FnOnce(&Vcpu, u64) -> Result<(), u8>) -
     if illegal {
         pstate |= psr::IL;
     }
-    Place::Pstate.set(vcpu, pstate);
+    set_pstate(vcpu, pstate);
     vcpu.private.pan = u64::from(spsr & psr::PAN != 0 && !absent.pan);
     vcpu.cpu.flags = Flags::from_arm((spsr & psr::NZCV) as u32);
     vcpu.cpu.excl_addr = Cpu::RESET.excl_addr;

@@ -742,6 +742,26 @@ fn each_immediate_form_changes_its_own_field() {
 }
 
 #[test]
+fn what_a_program_does_to_dit_by_itself_is_saved_and_comes_back() {
+    let mut fixture = Fixture::new();
+    for (before, after) in [(0, psr::DIT), (psr::DIT, 0)] {
+        fixture.drop_to_el0(0x1000, before);
+        assert_eq!(fixture.vcpu.cpu.dit, before);
+        // As its units do it.
+        fixture.vcpu.cpu.dit = after;
+        assert_eq!(fixture.get(SysReg::DIT), after);
+        fixture.raise(Trap::Brk(0));
+        assert_eq!(fixture.get(SysReg::SPSR_EL1) & psr::DIT, after);
+        assert_eq!(fixture.get(SysReg::DIT), after, "DIT stays");
+        // The kernel's own is another one from here on.
+        fixture.set(SysReg::DIT, before);
+        eret(&mut fixture.vcpu, |_, _| Ok(()));
+        assert_eq!(fixture.vcpu.cpu.dit, after);
+        fixture.raise(Trap::Brk(0));
+    }
+}
+
+#[test]
 fn the_stack_pointer_in_use_changes_with_spsel() {
     let mut fixture = Fixture::new();
     fixture.vcpu.cpu.sp = 0x1000;

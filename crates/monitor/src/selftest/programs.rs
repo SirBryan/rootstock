@@ -121,6 +121,7 @@ pub(super) fn run(number: u32) -> ! {
     kernel_state(&mut b);
     kernel_registers(&mut b);
     let_in(&mut b);
+    timer_control(&mut b);
     control(&mut b);
     barriers(&mut b);
     stripped(&mut b);
@@ -323,6 +324,45 @@ fn kernel_registers(b: &mut Bench) {
         }
     }
     b.vcpu.private.regs[el1::Place::Absent as usize] = 0;
+}
+
+/// The control register of the virtual timer is read without the host where the answer is known, and by the host where
+/// it depends on the time. A timer's interrupt may come at any point here, so the line is only high where it may be.
+fn timer_control(b: &mut Bench) {
+    const ON: u64 = 1;
+    const MASKED: u64 = 2;
+    const MET: u64 = 4;
+    const LATER: u64 = u64::MAX;
+    let at = own(b.number);
+    let places = [
+        el1::Place::CntvCtl,
+        el1::Place::TimerLines,
+        el1::Place::CntvCval,
+    ]
+    .map(|place| place as usize);
+    let before = places.map(|place| b.vcpu.private.regs[place]);
+    load(at, &[mrs(1, SysReg::CNTV_CTL_EL0), svc(WELL)]);
+    for (control, line, deadline, value) in [
+        (0, 0, 0, 0),
+        (MASKED, 0, 0, MASKED),
+        (ON, 1, 0, ON | MET),
+        (ON, 0, 0, ON | MET),
+        (ON, 0, LATER, ON),
+        (ON | MASKED, 0, 0, ON | MASKED | MET),
+        (ON | MASKED, 0, LATER, ON | MASKED),
+    ] {
+        for (place, value) in places.into_iter().zip([control, line, deadline]) {
+            b.vcpu.private.regs[place] = value;
+        }
+        b.run(at, &[(1, !0)]);
+        assert_eq!(
+            b.vcpu.cpu.x[1], value,
+            "{control}, line {line}, {deadline:#x}"
+        );
+    }
+    for (place, before) in places.into_iter().zip(before) {
+        b.vcpu.private.regs[place] = before;
+    }
 }
 
 /// A write of DAIF has the host look for an interrupt if one may wait, but only if it lets one in.

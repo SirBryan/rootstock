@@ -61,6 +61,33 @@ fn a_write_of_fpsr_replaces_what_instructions_before_it_have_noted() {
 }
 
 #[test]
+fn a_program_sets_and_reads_dit() {
+    const WRITE_AND_READ: [u32; 6] = [
+        0xd51b_42a0, // msr DIT, x0
+        0xd53b_42a1, // mrs x1, DIT
+        0xd503_415f, // msr DIT, #1
+        0xd53b_42a2, // mrs x2, DIT
+        0xd503_405f, // msr DIT, #0
+        0xd53b_42a3, // mrs x3, DIT
+    ];
+    const DIT: u64 = 1 << 24;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let plan = Plan::new(Features::default());
+    let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+    for from in [0, DIT, !DIT, !0] {
+        let mut state = START;
+        state.x[0] = from;
+        let mut memory = Window {
+            at: WINDOW_AT,
+            bytes: &mut Box::new([0; WINDOW_BYTES]),
+        };
+        let outcome = tester.run(&WRITE_AND_READ, &mut state, &mut memory);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(state.x[1..4], [from & DIT, DIT, 0]);
+    }
+}
+
+#[test]
 fn a_cleared_block_is_64_bytes_and_faults_at_the_address_it_was_named_by() {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let plan = Plan::new(Features::default());

@@ -7,7 +7,8 @@ use unit::Ctx;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Place {
-    /// SPSel, DAIF, SSBS, IL, UAO and DIT, where SPSR_EL1 has them, and zeros.
+    /// SPSel, DAIF, SSBS, IL, UAO and DIT, where SPSR_EL1 has them, and zeros. At EL0 DIT is in [`state::Cpu`],
+    /// where units of that level reach it, and nothing here.
     Pstate,
     /// SP_EL0 while another stack pointer is in use; else it means nothing. The same for the next.
     SpEl0,
@@ -154,6 +155,21 @@ pub(crate) fn set_context(vcpu: &mut Vcpu, el1: bool) {
     }
 }
 
+/// PSTATE as [`Place::Pstate`] has it, wherever its bits are.
+pub(crate) fn pstate(vcpu: &Vcpu) -> u64 {
+    let here = Place::Pstate.get(vcpu);
+    if at_el1(vcpu) {
+        here
+    } else {
+        here & !psr::DIT | vcpu.cpu.dit & psr::DIT
+    }
+}
+
+pub(crate) fn set_pstate(vcpu: &mut Vcpu, value: u64) {
+    Place::Pstate.set(vcpu, value);
+    vcpu.cpu.dit = value & psr::DIT;
+}
+
 /// The place of the stack pointer in use while it is not.
 fn bank(el1: bool, own: bool) -> Place {
     if el1 && own {
@@ -178,11 +194,11 @@ pub fn stack_pointers(vcpu: &Vcpu) -> [u64; 2] {
 
 /// Goes to a level and one of its stack pointers, and to the context that belongs to it.
 pub(crate) fn go(vcpu: &mut Vcpu, el1: bool, own: bool) {
-    let pstate = Place::Pstate.get(vcpu);
+    let pstate = pstate(vcpu);
     let from = bank(at_el1(vcpu), pstate & psr::SP != 0);
     from.set(vcpu, vcpu.cpu.sp);
     vcpu.cpu.sp = bank(el1, own).get(vcpu);
     let own = if el1 && own { psr::SP } else { 0 };
-    Place::Pstate.set(vcpu, pstate & !psr::SP | own);
+    set_pstate(vcpu, pstate & !psr::SP | own);
     set_context(vcpu, el1);
 }

@@ -12,7 +12,7 @@ use unit::{Ctx, FlagsAt};
 use crate::identity::Absent;
 use crate::identity::{self, Identity};
 use crate::interrupt::{LOOK, kicked};
-use crate::place::{Place, at_el1, go, psr, sctlr, set_context};
+use crate::place::{Place, at_el1, go, psr, pstate, sctlr, set_context, set_pstate};
 use crate::{Machine, timer};
 
 /// What a write leaves for the caller to do. Each vCPU does its own.
@@ -613,7 +613,7 @@ fn place(vcpu: &mut Vcpu, field: Field) -> &mut u64 {
 
 /// A register that is part of another place, or computed.
 fn made_value(vcpu: &mut Vcpu, machine: &Machine<'_>, register: SysReg) -> Option<u64> {
-    let pstate = Place::Pstate.get(vcpu);
+    let pstate = pstate(vcpu);
     Some(match register {
         SysReg::NZCV => to_arm(FlagsAt::Saved, vcpu.cpu.flags, 0).into(),
         SysReg::DAIF => pstate & psr::DAIF,
@@ -652,19 +652,19 @@ fn made_value(vcpu: &mut Vcpu, machine: &Machine<'_>, register: SysReg) -> Optio
 }
 
 fn change(vcpu: &mut Vcpu, machine: &Machine<'_>, register: SysReg, value: u64) -> Option<Effect> {
-    let set_pstate = |vcpu: &mut Vcpu, bits: u64| {
-        let pstate = Place::Pstate.get(vcpu);
-        Place::Pstate.set(vcpu, pstate & !bits | value & bits);
+    let set_bits = |vcpu: &mut Vcpu, bits: u64| {
+        let pstate = pstate(vcpu);
+        set_pstate(vcpu, pstate & !bits | value & bits);
     };
     match register {
         SysReg::NZCV => {
             vcpu.cpu.flags = Flags::from_arm((value & psr::NZCV) as u32);
             return Some(Effect::Reenter);
         }
-        SysReg::DAIF => set_pstate(vcpu, psr::DAIF),
-        SysReg::DIT => set_pstate(vcpu, psr::DIT),
-        SysReg::SSBS => set_pstate(vcpu, psr::SSBS),
-        SysReg::UAO => set_pstate(vcpu, psr::UAO),
+        SysReg::DAIF => set_bits(vcpu, psr::DAIF),
+        SysReg::DIT => set_bits(vcpu, psr::DIT),
+        SysReg::SSBS => set_bits(vcpu, psr::SSBS),
+        SysReg::UAO => set_bits(vcpu, psr::UAO),
         SysReg::PAN => vcpu.private.pan = u64::from(value & psr::PAN != 0),
         SysReg::SPSEL => return Some(select_stack(vcpu, value & psr::SP != 0)),
         SysReg::SP_EL0 => Place::SpEl0.set(vcpu, value),
@@ -724,7 +724,7 @@ pub(crate) fn check_field(vcpu: &Vcpu, field: PstateField) -> Result<(), Why> {
 
 fn change_field(vcpu: &mut Vcpu, field: PstateField, imm: u8) -> Result<Effect, Why> {
     check_field(vcpu, field)?;
-    let pstate = Place::Pstate.get(vcpu);
+    let pstate = pstate(vcpu);
     let imm = u64::from(imm);
     let bit = |bit| {
         if imm & 1 != 0 {
@@ -746,6 +746,6 @@ fn change_field(vcpu: &mut Vcpu, field: PstateField, imm: u8) -> Result<Effect, 
         PstateField::SpSel => return Ok(select_stack(vcpu, imm & 1 != 0)),
         PstateField::Tco | PstateField::AllInt => return Err(Why::Missing),
     };
-    Place::Pstate.set(vcpu, new);
+    set_pstate(vcpu, new);
     Ok(Effect::Nothing)
 }

@@ -15,9 +15,13 @@ pub const VIRTUAL: u32 = 27;
 /// The physical timer's.
 pub const PHYSICAL: u32 = 30;
 
-const ENABLE: u64 = 1 << 0;
+/// Of a timer's CTL: it is on; its line stays low; and its deadline has come.
+pub const ENABLE: u64 = 1 << 0;
 const MASKED: u64 = 1 << 1;
-const MET: u64 = 1 << 2;
+pub const MET: u64 = 1 << 2;
+/// The virtual timer's bit in [`Place::TimerLines`]. With it there, the timer is on and not masked, and its
+/// deadline has come. Without it that may have come since.
+pub const VIRTUAL_LINE: u64 = 1 << 0;
 
 struct Timer {
     interrupt: u32,

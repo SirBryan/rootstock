@@ -7,8 +7,8 @@
 use core::mem::offset_of;
 
 use a64::{BarrierOp, FlagOp, Inst, PstateField, Reg, Size, SysOp, SysReg};
-use el1::{Absent, Place};
-use state::{Private, Shown, Vcpu};
+use el1::{Absent, Place, timer};
+use state::{Cpu, Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
 use crate::asm::{Alu, Cc, Gpr, Mem, Near, RAX, RCX, RDX, Shift, Wide, Width};
@@ -38,6 +38,8 @@ const DAIF: i32 = 0xf << 6;
 const SSBS: i32 = 1 << 12;
 const UAO: i32 = 1 << 23;
 const DIT: i32 = 1 << 24;
+/// The same bit at EL0, which reaches no other of them.
+const PROGRAMS_DIT: Mem = Mem::state(offset_of!(Cpu, dit));
 /// PAN's, which has a field of its own.
 const PAN: u8 = 22;
 /// What CurrentEL says at EL1.
@@ -78,10 +80,30 @@ impl Emitter<'_> {
                     self.asm.mov_imm(RAX, 4);
                     self.write(rt, RAX);
                 }
+                SysReg::DIT if !el1 => {
+                    let to = self.dest(rt, RAX);
+                    self.asm.mov(Width::B64, to, PROGRAMS_DIT);
+                    self.write(rt, to);
+                }
                 _ if el1 => self.read_register(rt, reg)?,
                 _ => return Err(Uncovered),
             },
             Inst::Msr { reg, rt } if el1 => self.write_register(reg, rt)?,
+            Inst::Msr {
+                reg: SysReg::DIT,
+                rt,
+            } => {
+                self.copy(Width::B64, RAX, rt);
+                self.asm.alu_imm(Width::B32, Alu::And, RAX, DIT);
+                self.asm.store(Width::B64, PROGRAMS_DIT, RAX);
+            }
+            Inst::MsrImm {
+                field: PstateField::Dit,
+                imm,
+            } if !el1 => {
+                let value = if imm & 1 != 0 { DIT } else { 0 };
+                self.asm.store_imm(Width::B64, PROGRAMS_DIT, value);
+            }
             Inst::MsrImm {
                 field: PstateField::DaifSet,
                 imm,
@@ -226,6 +248,23 @@ impl Emitter<'_> {
                 self.asm.alu_imm(Width::B32, Alu::And, RAX, UAO);
                 let back = self.asm.position();
                 self.leave(absent, Away::Through(Stub::SysRead, back), false);
+                self.write(rt, RAX);
+                return Ok(());
+            }
+            // The handler of its interrupt reads it, and that finds the line high.
+            SysReg::CNTV_CTL_EL0 => {
+                self.asm.mov(Width::B64, RAX, place(Place::CntvCtl));
+                self.asm.test_imm(Width::B32, RAX, timer::ENABLE as i32);
+                let off = self.asm.skip_if(Cc::E);
+                let lines = place(Place::TimerLines);
+                self.asm
+                    .test_imm(Width::B32, lines, timer::VIRTUAL_LINE as i32);
+                let unknown = self.asm.jump_if(Cc::E);
+                self.asm
+                    .alu_imm(Width::B32, Alu::Or, RAX, timer::MET as i32);
+                self.asm.land(off);
+                let back = self.asm.position();
+                self.leave(unknown, Away::Through(Stub::SysRead, back), false);
                 self.write(rt, RAX);
                 return Ok(());
             }

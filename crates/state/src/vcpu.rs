@@ -46,6 +46,8 @@ pub struct Cpu {
     /// `u64::MAX` is a monitor that is open.
     pub excl_addr: u64,
     pub excl_val: [u64; 2],
+    /// PSTATE.DIT at EL0, as `MRS` has it: units write it, and at EL1 another place has it.
+    pub dit: u64,
 }
 
 /// Ring 3 can only read it.
@@ -152,6 +154,7 @@ impl Cpu {
         fpsr: 0,
         excl_addr: u64::MAX,
         excl_val: [0; 2],
+        dit: 0,
     };
 
     /// FPSR.QC: something saturated.
