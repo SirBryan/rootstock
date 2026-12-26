@@ -13,8 +13,9 @@ pub mod table;
 pub const WINDOW_AT: u64 = 0x100_0000_0000;
 
 /// The guest address of a case's first word: what [`State::pc`] is before it runs. The words are
-/// not in the window, and a case does not read them as data.
-pub const CODE_AT: u64 = 0x100_1000_0000;
+/// not in the window, but near enough for a literal load to reach it. A case does not read them as
+/// data.
+pub const CODE_AT: u64 = 0x100_0000_8000;
 
 /// The bytes of a window: one page of the guest.
 pub const WINDOW_BYTES: usize = 16384;
@@ -62,8 +63,9 @@ pub enum Outcome {
         /// Whether it was a store. An atomic counts as one.
         write: bool,
     },
-    /// The instruction at [`State::pc`] is one that asks the level above, such as SVC or BRK: the
-    /// syndrome ARM would give in ESR.
+    /// The instruction at [`State::pc`] is one that asks the level above, such as SVC or BRK, or
+    /// an access that ARM wants aligned: the syndrome ARM would give in ESR. Of an access that is
+    /// the class, IL, WnR and DFSC; its other bits are 0.
     Exception(u32),
 }
 

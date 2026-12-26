@@ -133,7 +133,7 @@ variant with a helper that names the operation.
 
 ```rust
 pub const WINDOW_AT: u64 = 0x100_0000_0000;                                     // the window's guest address
-pub const CODE_AT: u64 = 0x100_1000_0000;                                       // the words', outside the window
+pub const CODE_AT: u64 = 0x100_0000_8000;                                       // the words', outside the window, where a literal load reaches it
 pub struct State { pub x: [u64; 31], pub sp: u64, pub pc: u64, pub nzcv: u32, pub v: [u128; 32], pub fpcr: u32, pub fpsr: u32 }
 pub struct Window<'a> { pub at: u64, pub bytes: &'a mut [u8; 16384] }            // an access outside it faults
 pub enum Outcome { Done, Undefined, Fault { va: u64, write: bool }, Exception(u32) }   // the last with ESR's syndrome
