@@ -28,6 +28,8 @@ extern crate alloc;
 
 #[cfg(any(target_os = "none", test))]
 mod blocks;
+#[cfg(any(target_os = "none", test))]
+mod codes;
 #[cfg(any(target_os = "none", all(test, target_arch = "x86_64")))]
 mod copies;
 #[cfg(any(target_os = "none", test))]
@@ -51,8 +53,6 @@ mod apic;
 #[cfg(target_os = "none")]
 mod code;
 #[cfg(target_os = "none")]
-mod codes;
-#[cfg(target_os = "none")]
 mod counts;
 #[cfg(target_os = "none")]
 mod guest;
@@ -64,18 +64,21 @@ mod host;
 mod layout;
 #[cfg(target_os = "none")]
 mod log;
+#[cfg(test)]
+#[cfg(not(target_os = "none"))]
+mod orders;
 #[cfg(target_os = "none")]
 mod paging;
 #[cfg(target_os = "none")]
 mod patience;
-/// For the locks of what is tested anywhere, which one thread takes there.
+/// For the locks of what is tested anywhere: there a test says who goes on.
 #[cfg(all(test, not(target_os = "none")))]
 mod patience {
     pub(crate) fn name() -> u32 {
         1
     }
     pub(crate) fn pause_for_holder(_: u32) {
-        core::hint::spin_loop();
+        crate::orders::wait();
     }
 }
 #[cfg(target_os = "none")]

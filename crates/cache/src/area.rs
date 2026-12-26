@@ -4,6 +4,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::extents::Extents;
+use crate::orders::step;
 
 /// A range of memory for code or for tables, at most 2 GiB less one grain.
 pub struct Area {
@@ -92,6 +93,7 @@ impl Area {
     pub(crate) fn store(&mut self, at: u32, value: u32) {
         assert!(at.is_multiple_of(4), "a displacement is not aligned");
         let to = self.at(at, 4).cast::<AtomicU32>();
+        step();
         // SAFETY: `at` checked the range, it is aligned, and an atomic may be shared.
         unsafe { to.as_ref() }.store(value, Ordering::Release);
     }
@@ -100,6 +102,7 @@ impl Area {
     pub(crate) fn store_entry(&mut self, at: u32, entry: Entry) {
         assert!(at.is_multiple_of(16), "an entry is not aligned");
         let to = self.at(at, 16).cast::<Entry>();
+        step();
         // SAFETY: `at` checked the range and it is aligned; only this area's holder writes it.
         unsafe { store_16(to, entry) };
     }
@@ -158,6 +161,7 @@ impl Entries {
     ///
     /// The area lives.
     pub(crate) unsafe fn load(&self, run: u64) -> Option<Entry> {
+        step();
         let at = u32::try_from(run.checked_sub(self.run)?).ok()?;
         if !at.is_multiple_of(16) || self.len.checked_sub(16)? < at {
             return None;

@@ -21,6 +21,11 @@ The self-tests are in the monitor itself, behind the feature `selftest`: [`run-v
 start it with a test's number and read its log. Built for any other target the crate is an empty program, so that the
 checks of the workspace run on every host.
 
+Whether a vCPU can ever run code that an ARM CPU could not run there any more is asked by [`orders`](src/orders.rs): the
+real runtime, code cache, regions and spaces, with a small guest, one step at a time in an order that the test decides.
+It is part of the crate's tests and runs on any host; its documentation says how long to run it for which change, and what
+it can't show.
+
 To see where the time goes, `cargo xtask vm --counts --no-capture linux_runs` starts Linux on a monitor with the
 feature `counts`. It names everything that translated code is left for, how often that was and how long it took. A program
 can ask for the same between two of its own instructions: see [`counts.rs`](src/counts.rs).

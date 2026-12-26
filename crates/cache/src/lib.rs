@@ -29,6 +29,10 @@ mod lookups;
 #[cfg(test)]
 mod model;
 mod moments;
+#[cfg(feature = "orders")]
+pub mod orders;
+#[cfg(not(feature = "orders"))]
+mod orders;
 mod placed;
 mod queue;
 pub mod sha256;

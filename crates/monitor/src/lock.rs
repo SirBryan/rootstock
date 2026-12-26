@@ -6,6 +6,13 @@ use core::sync::atomic::{AtomicU32, Ordering::*};
 
 use crate::patience;
 
+/// Before what other vCPUs may see: a test says who goes on.
+#[inline(always)]
+pub(crate) fn step() {
+    #[cfg(all(test, not(target_os = "none")))]
+    crate::orders::step();
+}
+
 /// Whoever runs may take it, whatever the order they came in: were it kept for the next in a row, all would wait
 /// whenever the host does not run that one.
 pub(crate) struct Lock<T> {
@@ -29,6 +36,7 @@ impl<T> Lock<T> {
 
     pub(crate) fn lock(&self) -> Held<'_, T> {
         let me = patience::name();
+        step();
         if !self.take(me) {
             self.wait(me);
         }
@@ -81,6 +89,7 @@ impl<T> DerefMut for Held<'_, T> {
 impl<T> Drop for Held<'_, T> {
     fn drop(&mut self) {
         self.0.holder.store(0, Release);
+        step();
     }
 }
 

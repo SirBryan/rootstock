@@ -1,0 +1,33 @@
+//! For tests that decide in which order the vCPUs take their steps: each is a thread, and one runs at a time. Whoever
+//! is about to do what others may see, or to see what they did, asks first. Without the feature `orders`, nobody is
+//! asked.
+
+#[cfg(feature = "orders")]
+mod asked {
+    use core::sync::atomic::{AtomicPtr, Ordering};
+
+    static ASKED: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// Has every step ask `whom`, in all threads, for good.
+    pub fn ask(whom: fn()) {
+        ASKED.store(whom as *mut (), Ordering::Relaxed);
+    }
+
+    pub(crate) fn step() {
+        let whom = ASKED.load(Ordering::Relaxed);
+        if !whom.is_null() {
+            // SAFETY: `ask` stored a function of this type, and nothing else is ever stored.
+            let whom: fn() = unsafe { core::mem::transmute(whom) };
+            whom();
+        }
+    }
+}
+
+#[cfg(feature = "orders")]
+pub use asked::ask;
+#[cfg(feature = "orders")]
+pub(crate) use asked::step;
+
+#[cfg(not(feature = "orders"))]
+#[inline(always)]
+pub(crate) const fn step() {}

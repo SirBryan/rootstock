@@ -112,6 +112,7 @@ impl Codes {
     }
 
     /// Whether EL1 runs nothing but what all spaces share, whichever tables there are.
+    #[cfg(target_os = "none")]
     pub(crate) const fn serve_every_space(&self) -> bool {
         !self.own_kernel
     }

@@ -5,6 +5,8 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::orders::step;
+
 pub(crate) struct Lock<T> {
     held: Line<AtomicBool>,
     pause: fn(),
@@ -41,6 +43,7 @@ impl<T> Lock<T> {
     }
 
     pub(crate) fn lock(&self) -> Guard<'_, T> {
+        step();
         while self.held.0.swap(true, Ordering::Acquire) {
             while self.held.0.load(Ordering::Relaxed) {
                 self.pause();
@@ -91,5 +94,6 @@ impl<T> DerefMut for Guard<'_, T> {
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         self.0.held.0.store(false, Ordering::Release);
+        step();
     }
 }

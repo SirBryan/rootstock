@@ -1,0 +1,32 @@
+//! Whether a vCPU ever runs code that an ARM CPU could not run there any more, in every order of the vCPUs' steps, or
+//! in as many as there is time for.
+//!
+//! The runtime, the code cache, [`codes`](crate::codes), `regions` and `spaces` are the real ones. Around them are a
+//! guest with a few pages and programs, where a unit does nothing but say what comes next in its vCPU's list
+//! ([`guest`]); the order, by [`turns`]; and what each CPU's TLB may hold, by [`tlb`], which knows nothing of all the
+//! rest. What the vCPUs do is in [`histories`]: each that once was wrong, and random ones. One that goes wrong is made
+//! smaller and printed.
+//!
+//! After a change to spaces, regions, drops, moments or the runtime's way to a unit, give each history a minute and the
+//! random ones ten:
+//!
+//! ```sh
+//! ORDERS_SECONDS=60 cargo test --release -p monitor orders::histories
+//! ORDERS_SECONDS=600 ORDERS_FIRST=1 cargo test --release -p monitor random_histories -- --nocapture
+//! ```
+//!
+//! `ORDERS_FIRST` is another number each time. Whoever adds a step that others may see, a load or a store of what vCPUs
+//! share, puts a `step()` before it, and has a history for it that goes wrong without it.
+//!
+//! What it can't show:
+//! - Stores that others see late or in another order: here each step is seen by all at once. The barriers are up to
+//!   `cache`'s race model, `mmu`'s, and the race programs of `bare`, on real CPUs.
+//! - The machine code of `way`, of stubs and of real units: [`guest`] does their steps in Rust.
+//! - The shadow tables, which only `mmu`'s race model has, pages of 4 KiB, and blocks.
+//! - What takes more than three vCPUs, or more than two stops at just the right steps that no history sets by hand.
+mod guest;
+mod histories;
+mod tlb;
+mod turns;
+
+pub(crate) use turns::{step, wait};

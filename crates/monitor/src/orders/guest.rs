@@ -1,0 +1,655 @@
+//! A guest whose vCPUs do what is on their lists, and the machine that runs it.
+//!
+//! EL1 has one page of code, which all programs have in common; each of its instructions does what is next on the
+//! vCPU's list. A unit of EL0 holds one instruction, which goes on to the same place in the next page or in that of the
+//! next table, by a jump that is linked, or wherever the list says, as a branch to a register does. So a program's code
+//! does nothing, and is wrong only where it is another page's than the vCPU may run.
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::boxed::Box;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::vec::Vec;
+
+use cache::{Addresses, Area, Cache, Entry, Level};
+use mmu::{Access, Op, Regime, Registers, Tables};
+use runtime::{
+    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Peek,
+    Reach, Runtime, Stopped, SysReg, Translate, Undone,
+};
+use state::host::RETURNS;
+use state::{Cpu, Features, Plan, Vcpu};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Row, SpaceId, Stub, Unit};
+
+use super::tlb::{self, Cpus, Drop, PAGE, PART, Program};
+use super::turns::{self, Choice, Ran, step, wait};
+use crate::codes::{Around, Codes, Shared};
+
+/// What a vCPU is to do next.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Do {
+    /// EL0 runs an instruction there.
+    Run(u64),
+    /// The same again and again, until all others are done, or do the same.
+    Loop(u64),
+    /// EL1 does, for once.
+    Call(u64),
+    /// Goes to another program.
+    Program(Program),
+    /// Writes an entry of a table: where, and what.
+    Write(u64, u64),
+    /// Writes other code to a frame.
+    Code(u64),
+    /// For all vCPUs, or this one.
+    Tlbi(Drop, All),
+    Dsb,
+    /// Goes on once this has been said so often.
+    Await(usize),
+    Tell,
+    /// Tells, and the plan of [`Choice::Plan`] begins.
+    Start,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum All {
+    Cpus,
+    Here,
+}
+
+/// What a history starts with.
+#[derive(Clone, Debug)]
+pub(crate) struct History {
+    /// The entries of all tables.
+    pub(crate) words: BTreeMap<u64, u64>,
+    /// For each vCPU, its program and what it does.
+    pub(crate) cpus: Vec<(Program, Vec<Do>)>,
+    /// How many units there is room for, and lookup tables.
+    pub(crate) room: (usize, usize),
+}
+
+/// EL1's page, its table, and that one's.
+const KERNEL: u64 = 0xffff_fff0_0000_0000;
+pub(crate) const KERNEL_FRAME: u64 = 0x7000_0000;
+const KERNEL_TABLE: u64 = 0x7100_0000;
+const KERNEL_ROOT: u64 = 0x7200_0000;
+
+const SVC: u32 = 0xd400_0001;
+/// `dsb ish`: any word that the runtime asks the host about.
+const DSB: u32 = 0xd503_3b9f;
+
+/// The bytes that a unit takes with the stub of its exit, and the entries of a lookup table.
+const UNIT: usize = 64;
+const ENTRIES: u32 = 4;
+/// The unit's jumps: where they are, each with its displacement at a multiple of 4, and how far they go.
+const JUMPS: [(u32, u64); 2] = [(11, PAGE), (19, PART)];
+const JUMP_LEN: u32 = 5;
+/// A jump that is not linked goes to its stub, which is so near to the unit's start. No other unit is.
+const STUBS: u64 = 44;
+
+struct Guest {
+    cpus: Mutex<Cpus>,
+    each: Vec<Each>,
+    told: AtomicUsize,
+}
+
+/// What the others see of a vCPU.
+#[derive(Default)]
+struct Each {
+    /// Odd while it reads tables by hand.
+    by_hand: AtomicU64,
+    /// It is to leave translated code.
+    asked: AtomicBool,
+    /// It is through with its list, or does nothing but wait for the others to be.
+    idle: AtomicBool,
+}
+
+impl Guest {
+    fn cpus(&self) -> MutexGuard<'_, Cpus> {
+        self.cpus.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Tables for Guest {
+    fn read(&self, at: u64) -> Option<u64> {
+        step();
+        Some(self.cpus().read(at))
+    }
+}
+
+fn regime((asid, root): Program) -> Regime {
+    let registers = Registers {
+        sctlr: 1,
+        // 36 bits of address in both halves, pages of 16 KiB, and 16 bits of ASID.
+        tcr: 28 | 2 << 14 | 28 << 16 | 1 << 30 | 5 << 32 | 1 << 36,
+        ttbr0: root | u64::from(asid) << 48,
+        ttbr1: KERNEL_ROOT,
+        mair: 0xff,
+        pa_bits: 48,
+    };
+    Regime::new(&registers).unwrap()
+}
+
+/// A vCPU, and the machine around it.
+struct Own<'a> {
+    number: usize,
+    guest: &'a Guest,
+    shared: &'a Shared,
+    regime: Regime,
+    codes: Codes,
+    list: VecDeque<Do>,
+    /// Where an ERET goes.
+    to: u64,
+}
+
+struct Waits<'a> {
+    number: usize,
+    guest: &'a Guest,
+}
+
+impl Around for Waits<'_> {
+    type Tables = Guest;
+
+    fn by_hand<T>(&mut self, read: impl FnOnce(&Guest) -> T) -> T {
+        let turn = &self.guest.each[self.number].by_hand;
+        step();
+        turn.fetch_add(1, SeqCst);
+        let read = read(self.guest);
+        step();
+        turn.fetch_add(1, SeqCst);
+        read
+    }
+
+    fn call_others(&mut self) {
+        for (cpu, other) in self.guest.each.iter().enumerate() {
+            if cpu != self.number {
+                step();
+                other.asked.store(true, SeqCst);
+            }
+        }
+    }
+
+    fn pause_for(&mut self, _: impl Fn(usize) -> bool) {
+        wait();
+    }
+}
+
+impl<'a> Own<'a> {
+    fn around(&self) -> Waits<'a> {
+        Waits {
+            number: self.number,
+            guest: self.guest,
+        }
+    }
+
+    /// The unit at the host address `at` is what the vCPU runs now: it must be one that an ARM CPU could run.
+    fn check(&self, at: u64) -> u64 {
+        // SAFETY: only read. If the cache is wrong, and gave the unit's memory away, this finds another one, or none.
+        let origin = unsafe { self.shared.cache.origin(at) };
+        let Some(origin) = origin else {
+            panic!("vCPU {} runs what is no unit any more", self.number);
+        };
+        if origin.pc >= KERNEL {
+            assert_eq!(origin.key.frame, KERNEL_FRAME, "of the kernel");
+            return origin.pc;
+        }
+        let page = origin.pc & !(PAGE - 1);
+        let code = origin.instruction.unwrap_or_default() >> 5;
+        let has = (origin.key.frame, code as u16);
+        let cpus = self.guest.cpus();
+        assert!(
+            cpus.may_run(self.number, page, has),
+            "vCPU {} runs {has:x?} at {:#x} of {:?}, where it may only find frames {:x?}, and code {}",
+            self.number,
+            origin.pc,
+            origin.key.space,
+            cpus.frames(self.number, page),
+            cpus.code(origin.key.frame),
+        );
+        origin.pc
+    }
+
+    /// Where the jump at `at` leads.
+    fn jump(at: u64) -> u64 {
+        let from = (at + 1) as *const AtomicU32;
+        // SAFETY: the jump's displacement, which the cache writes with atomic stores.
+        let distance = unsafe { &*from }.load(SeqCst).cast_signed();
+        (at + u64::from(JUMP_LEN)).wrapping_add_signed(distance.into())
+    }
+
+    /// The other vCPUs have nothing more to do.
+    fn is_last(&self) -> bool {
+        let others = self.guest.each.iter().enumerate();
+        others
+            .filter(|&(cpu, _)| cpu != self.number)
+            .all(|(_, other)| other.idle.load(SeqCst))
+    }
+
+    /// Goes to the other level by itself, as `way` does, if its lookup table is current.
+    fn goes_by_itself(&self, vcpu: &mut Vcpu, frame: &mut Frame, to: Ctx) -> bool {
+        let to = to.with(vcpu.cpu.float_ctx());
+        let ready = vcpu.private.ready[usize::from(to.has(Ctx::EL1))];
+        if ready.returns == 0 || ready.ctx != to {
+            return false;
+        }
+        vcpu.private.ctx = to;
+        frame.gpr[usize::from(RETURNS)] = ready.returns;
+        true
+    }
+
+    /// The code that a branch to a register finds.
+    fn look_up(&self, vcpu: &Vcpu, pc: u64) -> Option<u64> {
+        let ctx = vcpu.private.ctx;
+        let (at, mask) = if ctx.has(Ctx::EL1) {
+            (vcpu.private.lookup, vcpu.private.lookup_mask)
+        } else {
+            (vcpu.shown.lookup, vcpu.shown.lookup_mask)
+        };
+        self.shared.cache.look_up_at(ctx, at, mask, pc)
+    }
+
+    /// Runs units from the one at `frame.rip` on, until one asks for something.
+    fn execute(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        let asks = |frame: &mut Frame, stub| {
+            frame.rip += 1;
+            Left::Stub(stub)
+        };
+        let idle = &self.guest.each[self.number].idle;
+        loop {
+            step();
+            if self.guest.each[self.number].asked.swap(false, SeqCst) {
+                return Left::Interrupted;
+            }
+            let pc = self.check(frame.rip);
+            let el1 = vcpu.private.ctx.has(Ctx::EL1);
+            let next = self.list.front().copied();
+            let to = match next {
+                Some(Do::Run(to)) => to,
+                Some(Do::Loop(to)) if !el1 && pc == to => {
+                    idle.store(true, SeqCst);
+                    if self.is_last() {
+                        self.list.pop_front();
+                        idle.store(false, SeqCst);
+                    } else {
+                        wait();
+                    }
+                    continue;
+                }
+                Some(Do::Loop(to)) => to,
+                _ if !el1 => {
+                    if self.goes_by_itself(vcpu, frame, Ctx::EL1)
+                        && let Some(to) = self.look_up(vcpu, KERNEL)
+                    {
+                        frame.rip = to;
+                        continue;
+                    }
+                    if vcpu.private.ctx.has(Ctx::EL1) {
+                        frame.gpr[0] = KERNEL;
+                        return Left::Stub(Stub::Lookup);
+                    }
+                    return asks(frame, Stub::Svc);
+                }
+                None => return asks(frame, Stub::Hvc),
+                Some(Do::Write(at, entry)) => {
+                    self.list.pop_front();
+                    self.guest.cpus().write(self.number, at, entry);
+                    continue;
+                }
+                Some(Do::Code(frame)) => {
+                    self.list.pop_front();
+                    self.guest.cpus().write_code(self.number, frame);
+                    continue;
+                }
+                Some(Do::Await(times)) => {
+                    if self.guest.told.load(SeqCst) < times {
+                        wait();
+                    } else {
+                        self.list.pop_front();
+                    }
+                    continue;
+                }
+                Some(tells @ (Do::Tell | Do::Start)) => {
+                    self.list.pop_front();
+                    if matches!(tells, Do::Start) {
+                        turns::start();
+                    }
+                    self.guest.told.fetch_add(1, SeqCst);
+                    continue;
+                }
+                Some(Do::Call(to)) => to,
+                Some(Do::Program(_)) => return asks(frame, Stub::SysWrite),
+                Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
+                Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
+            };
+            if !matches!(next, Some(Do::Loop(_))) {
+                self.list.pop_front();
+            }
+            let calls = matches!(next, Some(Do::Call(_)));
+            if el1 && !calls && !self.goes_by_itself(vcpu, frame, Ctx(0)) {
+                self.to = to;
+                frame.gpr[0] = to;
+                return asks(frame, Stub::Eret);
+            }
+            if !el1 && let Some(jump) = JUMPS.iter().find(|jump| to == pc + jump.1) {
+                let start = frame.rip;
+                // The next one's code or, if the jump is not linked, a stub that has the exit's number.
+                let next = Own::jump(start + u64::from(jump.0));
+                if !(start..start + STUBS).contains(&next) {
+                    frame.rip = next;
+                    continue;
+                }
+                // SAFETY: a stub's bytes, which were there before the unit.
+                let stub = unsafe { (next as *const [u8; 5]).read_volatile() };
+                assert_eq!(stub[0], 0xb8, "a stub: mov eax");
+                let exit = [stub[1], stub[2], stub[3], stub[4]];
+                frame.gpr[0] = u32::from_le_bytes(exit).into();
+                return Left::Stub(Stub::Link);
+            }
+            if let Some(found) = self.look_up(vcpu, to) {
+                frame.rip = found;
+                continue;
+            }
+            frame.gpr[0] = to;
+            return Left::Stub(Stub::Lookup);
+        }
+    }
+
+    /// The monitor asks at each `TLBI` whether the `dsb` would have nobody to wait for. Here every other one does.
+    fn finish_early(&mut self) {
+        if self.list.len() % 2 == 0 && self.codes.finish_alone(self.shared) {
+            assert!(!self.codes.unfinished(), "something is left for the `dsb`");
+        }
+    }
+
+    fn el1(vcpu: &mut Vcpu) -> Next {
+        vcpu.private.ctx = Ctx::EL1;
+        Next::Goto(KERNEL)
+    }
+}
+
+impl Host for Own<'_> {
+    unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
+        self.execute(vcpu, frame)
+    }
+
+    fn empty_returns(&self, _: bool) -> u64 {
+        16
+    }
+
+    fn space(&mut self, vcpu: &Vcpu) -> SpaceId {
+        let el1 = vcpu.private.ctx.has(Ctx::EL1);
+        if !el1 {
+            let mut around = self.around();
+            self.codes.share(self.shared, &self.regime, &mut around);
+        }
+        self.codes.space(self.shared, &self.regime, el1)
+    }
+
+    fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
+        let el0 = !vcpu.private.ctx.has(Ctx::EL1);
+        let mut around = self.around();
+        let may_run = |leaf: &mmu::Leaf| leaf.check(Access::Fetch, el0, false);
+        let page = self
+            .codes
+            .page(self.shared, &self.regime, &mut around, (va, el0), may_run);
+        page.map_err(|fault| Fault(fault.status().into()))
+    }
+
+    fn copy_code(
+        &mut self,
+        _: &Vcpu,
+        page: &CodePage,
+        to: &mut [u32; PAGE_WORDS],
+    ) -> Result<(), Fault> {
+        step();
+        let code = u32::from(self.guest.cpus().code(page.frame)) << 5;
+        to.fill(if page.frame == KERNEL_FRAME {
+            DSB
+        } else {
+            SVC | code
+        });
+        Ok(())
+    }
+
+    fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
+        match exception {
+            Exception::Svc(_) => Own::el1(vcpu),
+            Exception::Eret => {
+                vcpu.private.ctx = Ctx(0);
+                Next::Goto(self.to)
+            }
+            Exception::Fetch(_) => {
+                assert!(vcpu.cpu.pc < KERNEL, "the kernel's page is gone");
+                if let Some(Do::Loop(_)) = self.list.front() {
+                    self.list.pop_front();
+                }
+                Own::el1(vcpu)
+            }
+            Exception::Hvc(_) => {
+                assert!(self.list.is_empty(), "{:?} is left", self.list);
+                Next::Leave
+            }
+            _ => unreachable!("{exception:?}"),
+        }
+    }
+
+    fn data_fault(&mut self, _: &mut Vcpu, _: u64, _: bool) -> AfterFault {
+        unreachable!("no unit has an access")
+    }
+
+    fn sys_read(&mut self, _: &mut Vcpu, _: SysReg) -> Option<u64> {
+        None
+    }
+
+    fn sys_write(&mut self, vcpu: &mut Vcpu, _: SysReg, _: u64) -> Option<Next> {
+        let Some(Do::Program(to)) = self.list.pop_front() else {
+            return None;
+        };
+        step();
+        self.guest.cpus().program(self.number, to);
+        let before = core::mem::replace(&mut self.regime, regime(to));
+        let ready = &mut vcpu.private.ready[0];
+        self.codes
+            .follow(self.shared, (&before, &self.regime), ready);
+        Some(Next::Resume)
+    }
+
+    fn maintain(&mut self, vcpu: &mut Vcpu, _: u32, _: u64) -> Next {
+        let Some(Do::Tlbi(drop, all)) = self.list.pop_front() else {
+            unreachable!("another list");
+        };
+        let all = all == All::Cpus;
+        step();
+        self.guest.cpus().tlbi(self.number, drop, all);
+        let op = match drop {
+            Drop::Code(frame) => {
+                self.codes.queue(self.shared.cache.drop_frame(frame));
+                self.finish_early();
+                return Next::Resume;
+            }
+            Drop::All => Op::All,
+            Drop::Asid(asid) => Op::Space(asid),
+            Drop::Page { va, asid, .. } => Op::Range {
+                asid,
+                va,
+                len: PAGE,
+            },
+        };
+        let mut around = self.around();
+        let ready = &mut vcpu.private.ready[0];
+        self.codes.unmap(self.shared, &mut around, (op, all), ready);
+        self.finish_early();
+        Next::Resume
+    }
+
+    fn synchronize(&mut self, _: &mut Vcpu, _: u32) -> Next {
+        self.list.pop_front();
+        // As the shadow tables do it: whoever is reading ARM's tables may be at an old entry.
+        for (cpu, other) in self.guest.each.iter().enumerate() {
+            step();
+            let turn = other.by_hand.load(SeqCst);
+            while cpu != self.number && turn % 2 == 1 && other.by_hand.load(SeqCst) == turn {
+                self.shared.cache.quiet(self.number);
+                wait();
+            }
+        }
+        let mut around = self.around();
+        self.codes.finish(self.shared, &mut around);
+        self.guest.cpus().done(self.number);
+        Next::Resume
+    }
+
+    fn wait(&mut self, _: &mut Vcpu, _: u32) -> Next {
+        Next::Resume
+    }
+
+    fn interrupted(&mut self, _: &mut Vcpu) -> Next {
+        Next::Resume
+    }
+
+    fn call_others(&mut self) {
+        self.around().call_others();
+    }
+}
+
+impl Memory for Own<'_> {
+    fn read(&mut self, _: &Vcpu, va: u64, _: &mut [u8]) -> Result<(), u64> {
+        Err(va)
+    }
+
+    fn write(&mut self, _: &Vcpu, va: u64, _: &[u8]) -> Result<(), u64> {
+        Err(va)
+    }
+
+    fn exchange(&mut self, _: &Vcpu, _: u64, _: usize, _: u128, _: u128) -> Result<u128, Undone> {
+        Err(Undone::Unknown)
+    }
+}
+
+/// Makes a unit of one instruction.
+struct One;
+
+impl Translate for One {
+    fn translate(
+        &mut self,
+        _: &[u32],
+        entry: u32,
+        _: Ctx,
+        _: &[u16],
+        _: &mut Peek<'_>,
+        out: &mut Unit,
+    ) -> bool {
+        const NOP: u8 = 0x90;
+        out.used.push(entry..entry + 1);
+        out.entries.push(EntryPoint {
+            word: entry,
+            host: 0,
+        });
+        out.side.push(Row {
+            host: 0,
+            word: entry,
+            len: 1,
+            flags: FlagsAt::Saved,
+            map: MapId::PLAN,
+            commit: u16::MAX,
+        });
+        for (host, by) in JUMPS {
+            out.code.resize(host as usize, NOP);
+            out.exits.push(Exit {
+                host,
+                target: i64::from(entry) * 4 + by.cast_signed(),
+            });
+            out.code.extend([JMP, 0, 0, 0, 0]);
+        }
+        true
+    }
+
+    fn operate(&mut self, _: u16, _: &mut Cpu, _: u32) {}
+
+    fn access(&mut self, _: u16, _: &mut Vcpu, _: u32, _: &mut dyn Host) -> Result<(), Undone> {
+        Err(Undone::Unknown)
+    }
+
+    fn reach(&mut self, _: &Vcpu, _: u32) -> Option<Reach> {
+        None
+    }
+}
+
+/// Every stub at one address, which nobody goes to.
+struct At(u64);
+
+impl Addresses for At {
+    fn stub(&self, _: Stub, _: Ctx) -> Option<u64> {
+        Some(self.0)
+    }
+    fn known(&self, _: u32, _: Ctx) -> Option<u64> {
+        None
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone)]
+struct Line([u8; 64]);
+
+/// Memory for an area, which ends with `lines`.
+fn area(lines: &mut Vec<Line>, bytes: usize) -> Area {
+    *lines = vec![Line([0; 64]); bytes.div_ceil(64)];
+    let write = NonNull::from(lines.as_mut_slice()).cast::<u8>();
+    // SAFETY: the caller has the area dropped before `lines`, which nobody else uses.
+    unsafe { Area::new(write, write.as_ptr() as u64, lines.len() * 64) }.unwrap()
+}
+
+/// Runs a history in one order. It panics where a vCPU runs what it may not.
+pub(crate) fn run(history: &History, choice: Choice) -> Ran {
+    cache::orders::ask(step);
+    let mut words = history.words.clone();
+    words.insert(KERNEL_ROOT, tlb::table(KERNEL_TABLE));
+    // Global, and EL1's alone to run.
+    words.insert(KERNEL_TABLE, KERNEL_FRAME | 1 << 54 | 1 << 10 | 3);
+    let count = history.cpus.len();
+    let programs: Vec<Program> = history.cpus.iter().map(|cpu| cpu.0).collect();
+    let guest = Guest {
+        cpus: Mutex::new(Cpus::new(words, &programs)),
+        each: (0..count).map(|_| Each::default()).collect(),
+        told: AtomicUsize::new(0),
+    };
+    let (units, tables) = history.room;
+    let table = ENTRIES as usize * size_of::<Entry>();
+    let mut memory = [const { Vec::new() }; 4];
+    let [code, lookup, kernel, kernel_lookup] = &mut memory;
+    let user = Level {
+        code: area(code, units * UNIT),
+        tables: area(lookup, tables * table),
+    };
+    let link = user.code.start();
+    let kernel = Level {
+        code: area(kernel, 64 * UNIT),
+        tables: area(kernel_lookup, (1 + count) * table),
+    };
+    let cache = Cache::new(user, kernel, count, ENTRIES).waiting_by(wait);
+    let shared = Shared::new(cache);
+    let plan = Plan::new(Features::default());
+    let threads = history.cpus.iter().enumerate().map(|(number, cpu)| {
+        let (guest, shared, plan) = (&guest, &shared, &plan);
+        let thread = move || {
+            let mut own = Own {
+                number,
+                guest,
+                shared,
+                regime: regime(cpu.0),
+                codes: Codes::new(number),
+                list: cpu.1.iter().copied().collect(),
+                to: 0,
+            };
+            let mut vcpu = Box::new(Vcpu::RESET);
+            vcpu.private.ctx = Ctx::EL1;
+            vcpu.cpu.pc = KERNEL;
+            let at = At(link);
+            let mut runtime = Runtime::new(&shared.cache, &at, plan, number);
+            let stopped = runtime.run(&mut vcpu, &mut own, &mut One);
+            assert_eq!(stopped, Stopped::Left);
+            guest.each[number].idle.store(true, SeqCst);
+        };
+        Box::new(thread) as Box<dyn FnOnce() + Send + '_>
+    });
+    turns::run(choice, threads.collect())
+}

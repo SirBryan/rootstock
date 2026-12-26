@@ -35,7 +35,7 @@ use cache::Moment;
 use mmu::{LastTable, Leaf, Regime, Tables, Walker};
 use unit::SpaceId;
 
-use crate::lock::{Held, Lock};
+use crate::lock::{Held, Lock, step};
 
 /// macOS 26 has the libraries' region and that of its drivers' programs. The others are for programs that
 /// have no region yet, or have replaced a part.
@@ -236,6 +236,7 @@ impl Regions {
             member.unchecked[0] = None;
             return;
         };
+        step();
         let renewed = self.renewed[usize::from(space.asid()) % ASIDS].load(Acquire);
         let is_known =
             known.is_some_and(|known| (known.region, known.renewed) == (region, renewed));
@@ -379,6 +380,7 @@ impl Regions {
             None => &self.renewed,
         };
         for renewed in these {
+            step();
             renewed.fetch_add(1, Release);
         }
     }

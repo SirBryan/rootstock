@@ -8,6 +8,7 @@ use unit::SpaceId;
 
 use crate::Key;
 use crate::lock::Line;
+use crate::orders::step;
 
 /// A point in the order of drops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,24 +39,28 @@ impl Moments {
     }
 
     pub(crate) fn now(&self) -> Moment {
+        step();
         Moment(self.now.0.load(Ordering::SeqCst))
     }
 
     /// The moment of a drop, whose cuts are all written. The caller holds the cache's lock.
     pub(crate) fn next(&self) -> Moment {
+        step();
         fence(Ordering::SeqCst);
         Moment(self.now.0.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     pub(crate) fn quiet(&self, cpu: usize) {
-        self.seen[cpu]
-            .0
-            .store(self.now.0.load(Ordering::SeqCst), Ordering::SeqCst);
+        step();
+        let now = self.now.0.load(Ordering::SeqCst);
+        step();
+        self.seen[cpu].0.store(now, Ordering::SeqCst);
         // Coming from away: either a drop sees this vCPU here, or this vCPU sees its cuts.
         fence(Ordering::SeqCst);
     }
 
     pub(crate) fn away(&self, cpu: usize) {
+        step();
         self.seen[cpu].0.store(AWAY, Ordering::SeqCst);
     }
 
@@ -71,6 +76,7 @@ impl Moments {
 
     /// The latest moment that every vCPU has seen.
     pub(crate) fn oldest(&self) -> Moment {
+        step();
         fence(Ordering::SeqCst);
         let seen = self
             .seen
