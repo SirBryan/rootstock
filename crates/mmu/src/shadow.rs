@@ -593,9 +593,11 @@ impl Shadow {
 
     /// A `TLBI` for this vCPU alone, done at once.
     pub fn invalidate_here<H: Hardware>(&mut self, h: &H, op: Op) {
+        // The high half is one for all sets.
+        let high = matches!(op, Op::Range { va, .. } if is_high(va));
         for set in 0..self.shape.sets {
             // The other sets hold no more than the TLB might have: they go where they may match.
-            let Some(key) = self.sets[set].key else {
+            let Some(key) = self.sets[set].key.filter(|_| !high) else {
                 continue;
             };
             if set != self.now && !matches!(op, Op::Space(asid) if asid != key.asid) {
