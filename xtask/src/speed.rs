@@ -16,8 +16,18 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let mut programs = Command::new(this);
-    programs.arg(arm).args(arguments);
-    if arguments.contains(&"--vm") {
+    programs.arg(arm);
+    if let ["--kernel", names @ ..] = arguments {
+        // No floating point: this target has it done by calls of a library.
+        let flags = "-Ctarget-cpu=x86-64-v3 -Crelocation-model=static";
+        let Some(small) = build(root, "x86_64-unknown-none", flags) else {
+            return ExitCode::FAILURE;
+        };
+        programs.arg("--kernel").arg(small).args(names);
+    } else {
+        programs.args(arguments);
+    }
+    if let ["--vm" | "--kernel", ..] = arguments {
         let Some(monitor) = build_package(root, "monitor", "x86_64-unknown-none", None) else {
             return ExitCode::FAILURE;
         };

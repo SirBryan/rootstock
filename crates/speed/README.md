@@ -11,6 +11,7 @@ ARM, run both ways, and in Linux on the monitor too.
 | `cargo xtask speed NAME...` | The same for these programs |
 | `cargo xtask speed --hot NAME` | Where the time of the translated program goes: ARM beside x86-64, with the share of the cycles at each ARM instruction. It needs `objdump` |
 | `cargo xtask speed --vm [NAME...]` | The least time of each by this CPU, translated in a process, and in a virtual machine: Linux on the monitor, with the ARM file as its only program. It needs `/dev/kvm`, and `ROOTSTOCK_LINUX` naming a directory with an arm64 kernel, `Image-16k` (what one needs: [run-vm](../run-vm)) |
+| `cargo xtask speed --kernel [NAME...]` | Nanoseconds of what a kernel does for programs, from the second list below: in this machine, in an ordinary virtual machine of it, and in Linux on the monitor. The ordinary one needs `qemu-system-x86_64`, and a kernel like the ARM one beside it, `bzImage-x86`; without that its column is empty |
 
 In the machine each run is a process of its own, and its time has that kernel's page faults in it, as the native one has
 this kernel's.
@@ -39,9 +40,14 @@ for one CPU helps it.
 | `strmem` | Loops over text, byte by byte |
 | `tree` | Recursion, over numbers and over a tree |
 
+Those of `--kernel` do one thing many times. `cargo xtask speed --kernel` says what beside each: a system call, a
+signal, fork and exec, a byte or a wake there and back, memory mapped and touched, and a file in memory. They are one
+small static program for either CPU, without a C library.
+
 ## Where things are
 
 - `src/programs/`: a file for each; `src/room.rs`: what they have in place of a C library.
 - `src/host.rs`: runs and compares; `src/count.rs`: the CPU's counters; `src/hot.rs`: where time goes.
-- `src/vm.rs`: the third place, a virtual machine.
-- `src/arm.rs`: the ARM side's start and end, as a process and as the first one of a machine.
+- `src/vm.rs`: the virtual machines, and the tables with them.
+- `src/kernel.rs` and `src/kernel/`: the programs of `--kernel`; `src/sys.rs`: Linux's calls.
+- `src/small.rs`: the start and end of the small static program, as a process and as the first one of a machine.

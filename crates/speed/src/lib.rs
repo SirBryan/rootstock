@@ -5,8 +5,12 @@
 //! ARM CPU the one ARM program with all of them in it.
 #![no_std]
 
+#[cfg(target_os = "none")]
+pub mod kernel;
 mod programs;
 mod room;
+#[cfg(target_os = "none")]
+pub mod sys;
 
 pub use room::{ROOM, Room};
 

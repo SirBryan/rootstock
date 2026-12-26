@@ -18,7 +18,8 @@ commands:
   programs run real programs through run-user: `make DIR` on an ARM host, `run DIR` anywhere
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
   speed    how fast translated programs are beside this CPU's own, on x86-64 Linux: [NAME...] for some
-           alone, --hot NAME for where one's time goes, --vm [NAME...] for Linux on the monitor as well
+           alone, --hot NAME for where one's time goes, --vm [NAME...] for Linux on the monitor as well,
+           --kernel [NAME...] for what its kernel does beside that of an ordinary machine
   vm       build the monitor and run its tests on KVM, on a Linux host with /dev/kvm
 ";
 

@@ -8,14 +8,14 @@
 //! For ARM it is `ARM_FILE`, a static Linux program that needs nothing but a few system calls.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-mod arm;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod count;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod host;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod hot;
+#[cfg(target_os = "none")]
+mod small;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod vm;
 
@@ -33,10 +33,5 @@ fn main() {
 #[cfg(target_os = "none")]
 #[panic_handler]
 fn panicked(_: &core::panic::PanicInfo<'_>) -> ! {
-    #[cfg(target_arch = "aarch64")]
-    arm::exit(1);
-    #[cfg(not(target_arch = "aarch64"))]
-    loop {
-        core::hint::spin_loop();
-    }
+    speed::sys::exit(1)
 }
