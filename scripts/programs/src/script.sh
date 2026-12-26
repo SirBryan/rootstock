@@ -17,5 +17,5 @@ echo ${x%% *} ${x#* } ${#x}
 for w in c a b; do printf '%s-%03d\n' $w ${#w}; done
 while read -r first rest; do echo "$rest $first"; done < src/words
 trap 'echo bye' EXIT
-[ -r src/words ] && [ ! -w src/words ] && echo readable
+[ -r src/words ] && [ ! -d src/words ] && echo readable
 exit 3

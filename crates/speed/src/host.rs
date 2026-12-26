@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use cache::Cache;
 use linux_user::{Program, StdOs};
-use run_user::{End, features, run_then};
+use run_user::{End, HWCAP, features, run_then};
 use runtime::{Host, Peek, Reach, Translate, Undone};
 use speed::{PROGRAMS, ROOM, Room};
 use state::{Cpu, Plan, Vcpu};
@@ -18,20 +18,24 @@ use unit::{Ctx, Unit};
 use xlate::Translator;
 
 use crate::count::{CYCLES, Counter, INSTRUCTIONS};
-use crate::{hot, vm};
+use crate::{hot, loads, vm};
 
 /// Runs of each side.
 const TURNS: u32 = 7;
-/// FP and ASIMD, which every arm64 Linux has.
-const HWCAP: [u64; 2] = [0b11, 0];
 
 pub(crate) fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let done = match arguments.as_slice() {
         ["--native", name] => native(name),
-        ["--translated", file, name] => translated(file, name, |_| ()).map(|(run, _)| run.print()),
-        [file, "--hot", name] => hot::show(file, name),
+        ["--translated", file, name] => {
+            translated(file, &[file, name], &[], |_| ()).map(|(run, _)| run.print())
+        }
+        ["--loads", directory, list, "--hot", name] => loads::hot(directory, list, name),
+        ["--loads", directory, list, run_user, names @ ..] => {
+            loads::compare(directory, list, run_user, names)
+        }
+        [file, "--hot", name] => hot::show(file, &[file, name], &[], 200_003),
         [file, "--vm", names @ ..] => vm::compare(file, names),
         [file, "--where", small, names @ ..] => names
             .iter()
@@ -132,18 +136,22 @@ fn native(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs a program of `file`, which prints its result, and looks at the cache after.
+/// Runs the program `file`, and looks at the cache after.
 pub(crate) fn translated<T>(
     file: &str,
-    name: &str,
+    arguments: &[&str],
+    environment: &[&str],
     then: impl FnOnce(&Cache) -> T,
 ) -> Result<(Run, T), String> {
     let bytes = fs::read(file).map_err(|error| format!("{file}: {error}"))?;
+    fn all<'a>(texts: &[&'a str]) -> Vec<&'a [u8]> {
+        texts.iter().map(|text| text.as_bytes()).collect()
+    }
     let program = Program {
         file: &bytes,
         path: file.as_bytes(),
-        arguments: &[file.as_bytes(), name.as_bytes()],
-        environment: &[],
+        arguments: &all(arguments),
+        environment: &all(environment),
     };
     let mut os = StdOs::new().map_err(|error| format!("the standard streams: {error}"))?;
     let plan = Plan::new(features());
@@ -155,7 +163,7 @@ pub(crate) fn translated<T>(
     };
     let (mut run, ended) =
         measured(|| run_then(&program, HWCAP, &mut os, &mut translator, &plan, None, then));
-    let (end, seen) = ended.map_err(|error| format!("{name}: {error}"))?;
+    let (end, seen) = ended.map_err(|error| format!("{file}: {error}"))?;
     if end != End::Status(0) {
         return Err(end.to_string());
     }

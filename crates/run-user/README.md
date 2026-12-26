@@ -30,6 +30,9 @@ cargo xtask programs make DIR
 cargo xtask programs run DIR [NAME...]
 ```
 
+`cargo xtask programs speed DIR` compares the time of nine loads with that of the same programs made for x86-64, and
+with `--hot NAME` it says where the time of one goes.
+
 What a unit costs from the file, and what to translate it:
 
 ```sh

@@ -1,8 +1,9 @@
 //! `cargo xtask programs`: real programs through run-user, against what a real ARM CPU makes of them.
 //!
 //! `make DIR` builds them in a container and notes what each does there: it needs Docker on an ARM
-//! host. `run DIR` then compares, on any host that run-user runs on. DIR moves between the two as it
-//! is; it stays out of the repository, as it holds other people's programs.
+//! host. `run DIR` then compares, on any host that run-user runs on, and `speed DIR` compares the
+//! loads of `scripts/programs/loads` with the same programs made for this CPU. DIR moves between hosts
+//! as it is; it stays out of the repository, as it holds other people's programs.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write as _};
@@ -26,7 +27,7 @@ const ENVIRONMENT: [(&str, &str); 6] = [
     ("TZ", "UTC0"),
 ];
 
-/// A name, and the arguments after it, of which the first is a program in `bin`. They run in DIR.
+/// A name, and the arguments after it, of which the first is a program. They run in DIR.
 const PROGRAMS: &[(&str, &[&str])] = &[
     ("hello", &["hello", "x"]),
     ("libc", &["libc"]),
@@ -35,11 +36,14 @@ const PROGRAMS: &[(&str, &[&str])] = &[
     ("sh", &["busybox", "sh", "src/script.sh"]),
     ("awk", &["busybox", "awk", AWK]),
     ("awk-file", &["busybox", "awk", AWK_FILE, "src/sqlite3.h"]),
-    ("sha256", &["busybox", "sha256sum", "bin/python"]),
-    ("sha512", &["busybox", "sha512sum", "bin/python"]),
-    ("sha3", &["busybox", "sha3sum", "bin/python"]),
-    ("md5", &["busybox", "md5sum", "bin/python"]),
-    ("cksum", &["busybox", "cksum", "bin/python"]),
+    ("sha256", &["busybox", "sha256sum", "aarch64/python"]),
+    ("digest-sha256", &["digest", "sha256", "aarch64/python"]),
+    ("digest-sha512", &["digest", "sha512", "aarch64/python"]),
+    ("digest-sha3", &["digest", "sha3-256", "aarch64/python"]),
+    ("sha512", &["busybox", "sha512sum", "aarch64/python"]),
+    ("sha3", &["busybox", "sha3sum", "aarch64/python"]),
+    ("md5", &["busybox", "md5sum", "aarch64/python"]),
+    ("cksum", &["busybox", "cksum", "aarch64/python"]),
     ("sort", &["busybox", "sort", "src/sqlite3.h"]),
     (
         "grep",
@@ -63,13 +67,13 @@ const PROGRAMS: &[(&str, &[&str])] = &[
     ),
     ("gzip", &["busybox", "gzip", "-c", "src/sqlite3.c"]),
     ("bc", &["busybox", "bc", "src/numbers.bc"]),
-    ("od", &["busybox", "od", "-c", "bin/hello"]),
-    ("base64", &["busybox", "base64", "bin/hello"]),
+    ("od", &["busybox", "od", "-c", "aarch64/hello"]),
+    ("base64", &["busybox", "base64", "aarch64/hello"]),
     (
         "diff",
         &["busybox", "diff", "src/script.lua", "src/script.sh"],
     ),
-    ("ls", &["busybox", "ls", "-R1", "src", "tcc"]),
+    ("ls", &["busybox", "ls", "-R1", "tcc"]),
     ("date", &["busybox", "date", "-u", "-d", "@1000000000"]),
     ("factor", &["busybox", "factor", "1234567890123456789"]),
     ("lua", &["lua", "src/script.lua"]),
@@ -137,6 +141,11 @@ const AWK: &str = r#"BEGIN {
 const AWK_FILE: &str = "{ for (i = 1; i <= NF; i++) seen[$i]++ }
     END { for (word in seen) n += seen[word] * length(word); print NR, n }";
 
+const USAGE: &str = "\
+usage: cargo xtask programs make DIR
+       cargo xtask programs run DIR [NAME...]
+       cargo xtask programs speed DIR [NAME... | --hot NAME]";
+
 pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
     let result = match args {
         ["make", directory] => fs::create_dir_all(directory)
@@ -145,8 +154,11 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
         ["run", directory, wanted @ ..] => {
             fs::canonicalize(directory).and_then(|directory| compare(root, &directory, wanted))
         }
+        ["speed", directory, arguments @ ..] => {
+            fs::canonicalize(directory).and_then(|directory| speed(root, &directory, arguments))
+        }
         _ => {
-            eprintln!("usage: cargo xtask programs make DIR | run DIR [NAME...]");
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -163,15 +175,22 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
 /// Builds the programs, and keeps what each does on this host's CPU in DIR/expected.
 fn make(root: &Path, directory: &Path) -> io::Result<bool> {
     let mount = |path: &Path, to: &str| format!("{}:{to}", path.display());
-    let status = Command::new("docker")
-        .args(["run", "--rm", "--platform=linux/arm64", "--volume"])
-        .arg(mount(&root.join("scripts/programs"), "/source:ro"))
-        .arg("--volume")
-        .arg(mount(directory, "/made"))
-        .args([IMAGE, "sh", "/source/build.sh"])
-        .status();
-    if !succeeded("building the programs", status) {
-        return Ok(false);
+    for cpu in ["arm64", "amd64"] {
+        let status = Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                &format!("--platform=linux/{cpu}"),
+                "--volume",
+            ])
+            .arg(mount(&root.join("scripts/programs"), "/source:ro"))
+            .arg("--volume")
+            .arg(mount(directory, "/made"))
+            .args([IMAGE, "sh", "/source/build.sh"])
+            .status();
+        if !succeeded(&format!("building the programs for {cpu}"), status) {
+            return Ok(false);
+        }
     }
     let expected = directory.join("expected");
     fs::create_dir_all(&expected)?;
@@ -184,7 +203,7 @@ fn make(root: &Path, directory: &Path) -> io::Result<bool> {
         for (key, value) in ENVIRONMENT {
             command.arg(format!("--env={key}={value}"));
         }
-        command.args([IMAGE, &format!("bin/{}", arguments[0])]);
+        command.args([IMAGE, &format!("aarch64/{}", arguments[0])]);
         command.args(&arguments[1..]);
         let ran = output(command, &expected.join(name))?;
         // Docker's own failures.
@@ -232,7 +251,7 @@ fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
             if let Some(store) = store {
                 command.arg("--store").arg(store);
             }
-            command.arg(Path::new("bin").join(arguments[0]));
+            command.arg(Path::new("aarch64").join(arguments[0]));
             command.args(&arguments[1..]);
             let to = made.join(format!("{name}{how}"));
             let ran = output(command, &to)?;
@@ -276,6 +295,27 @@ fn first_difference(expects: &[u8], made: &[u8]) -> String {
         }
         number += 1;
     }
+}
+
+/// Compares the loads' times, or shows where one's time goes.
+fn speed(root: &Path, directory: &Path, arguments: &[&str]) -> io::Result<bool> {
+    let target = root.join("target");
+    let build = Command::new("cargo")
+        .args(["build", "--quiet", "--profile=dist", "--locked"])
+        .args(["--package=run-user", "--package=speed"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(root)
+        .status();
+    if !succeeded("building run-user and speed", build) {
+        return Ok(false);
+    }
+    let mut command = Command::new(target.join("dist/speed"));
+    command.arg("--loads").arg(directory);
+    command.arg(root.join("scripts/programs/loads"));
+    if arguments.first() != Some(&"--hot") {
+        command.arg(target.join("dist/run-user"));
+    }
+    Ok(succeeded("the loads", command.args(arguments).status()))
 }
 
 struct Ran {

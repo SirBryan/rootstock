@@ -15,7 +15,7 @@ usage: cargo xtask <command>
 
 commands:
   check    format, lints, docs and every test, side by side: what a commit must pass
-  programs run real programs through run-user: `make DIR` on an ARM host, `run DIR` anywhere
+  programs real programs through run-user: `make DIR` on an ARM host, then `run DIR` or `speed DIR`
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
   speed    how fast translated programs are beside this CPU's own, on x86-64 Linux: [NAME...] for some
            alone, --hot NAME for where one's time goes, --vm [NAME...] for Linux on the monitor as well,

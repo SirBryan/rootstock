@@ -3,7 +3,8 @@
 //! For x86-64 Linux it is the yardstick, `speed ARM_FILE [NAME...]`: it runs each program as this CPU's own
 //! code and translated from `ARM_FILE`, and says how the two compare. `speed ARM_FILE --hot NAME` says
 //! where the time of the translated one goes. `speed ARM_FILE --vm [NAME...]` runs them in Linux on the
-//! monitor as well.
+//! monitor as well. `speed --loads DIR LIST RUN_USER [NAME...]` and `speed --loads DIR LIST --hot NAME`
+//! do the first two with real programs.
 //!
 //! For ARM it is `ARM_FILE`, a static Linux program that needs nothing but a few system calls.
 #![cfg_attr(target_os = "none", no_std, no_main)]
@@ -14,6 +15,10 @@ mod count;
 mod host;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod hot;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod loads;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod names;
 #[cfg(target_os = "none")]
 mod small;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -27,16 +27,18 @@ struct Attributes {
 }
 /// Not the kernel's part, nor a hypervisor's.
 const EXCLUDE_KERNEL: u64 = 1 << 5 | 1 << 6;
+/// The children that this process starts from then on, too.
+const INHERIT: u64 = 1 << 1;
 /// `PERF_SAMPLE_IP`.
 const SAMPLE_ADDRESS: u64 = 1;
 
-fn open(config: u64, period: u64) -> io::Result<File> {
+fn open(config: u64, period: u64, flags: u64) -> io::Result<File> {
     let attributes = Attributes {
         size: size_of::<Attributes>() as u32,
         config,
         period,
         sample: if period == 0 { 0 } else { SAMPLE_ADDRESS },
-        flags: EXCLUDE_KERNEL,
+        flags: EXCLUDE_KERNEL | flags,
         ..Attributes::default()
     };
     // This thread, on any CPU, in no group, without flags.
@@ -63,7 +65,12 @@ pub(crate) struct Counter(Option<File>);
 
 impl Counter {
     pub(crate) fn new(what: u64) -> Counter {
-        Counter(open(what, 0).ok())
+        Counter(open(what, 0, 0).ok())
+    }
+
+    /// Of this process, which does little meanwhile, and of the children it starts and waits for.
+    pub(crate) fn of_children(what: u64) -> Counter {
+        Counter(open(what, 0, INHERIT).ok())
     }
 
     pub(crate) fn read(&mut self) -> Option<u64> {
@@ -87,7 +94,7 @@ pub(crate) struct Sampler {
 
 impl Sampler {
     pub(crate) fn new(period: u64) -> io::Result<Sampler> {
-        let file = open(CYCLES, period)?;
+        let file = open(CYCLES, period, 0)?;
         let rights = libc::PROT_READ | libc::PROT_WRITE;
         let fd = file.as_raw_fd();
         // SAFETY: at an address of the system's choice, so nothing else is there.

@@ -49,6 +49,8 @@ small static program for either CPU, without a C library.
 
 - `src/programs/`: a file for each; `src/room.rs`: what they have in place of a C library.
 - `src/host.rs`: runs and compares; `src/count.rs`: the CPU's counters; `src/hot.rs`: where time goes.
+- `src/loads.rs`: the same for real programs, which `cargo xtask programs` makes and starts it with;
+  `src/names.rs`: the names of their functions.
 - `src/vm.rs`: the virtual machines, and the tables with them.
 - `src/kernel.rs` and `src/kernel/`: the programs of `--kernel`; `src/sys.rs`: Linux's calls.
 - `src/small.rs`: the start and end of the small static program, as a process and as the first one of a machine.
