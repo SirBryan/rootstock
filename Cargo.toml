@@ -28,6 +28,8 @@ unit = { path = "crates/unit" }
 xlate = { path = "crates/xlate" }
 # KVM's calls, mappings and signals, for run-vm, run-user and the recorder of a64-tests.
 libc = { version = "0.2", default-features = false }
+# SHA-256 for run-user's translation file, with the CPU's instructions where it has them.
+sha2 = { version = "0.11", default-features = false }
 
 # Every crate takes these with `[lints] workspace = true`; `cargo xtask check` fails one that
 # doesn't, and turns every warning into an error.
@@ -62,6 +64,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# run-user takes the digest of its own file, some MB, at each start.
+[profile.dev.package.sha2]
+opt-level = 3
 
 # Its tests go through millions of instruction words.
 [profile.dev.package.a64]

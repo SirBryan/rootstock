@@ -93,7 +93,7 @@ impl Small {
 }
 
 impl Translate for Small {
-    fn translate(&mut self, words: &[u32], _: u64, entry: u32, _: Ctx, out: &mut Unit) -> bool {
+    fn translate(&mut self, words: &[u32], entry: u32, _: Ctx, out: &mut Unit) -> bool {
         out.entries.push(EntryPoint {
             word: entry,
             host: 0,

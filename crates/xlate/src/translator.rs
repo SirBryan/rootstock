@@ -24,7 +24,7 @@ impl Translator {
 }
 
 impl Translate for Translator {
-    fn translate(&mut self, words: &[u32], _: u64, entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
         let request = Request {
             words,
             entry,

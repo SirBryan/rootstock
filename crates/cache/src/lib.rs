@@ -45,6 +45,7 @@ use lock::Lock;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use side::Side;
+use store::Digest;
 use x86::{EXIT_STUB_LEN, displacement, relocate, write_exit};
 
 /// The largest ARM page.
@@ -172,8 +173,8 @@ struct Inner {
     exits: Chunks<ExitRecord>,
     /// The first of the exits that are free, or [`NONE`].
     free_exits: u32,
-    /// Every entry of the live units of a page, sorted by word. No page is without one.
-    pages: BTreeMap<Key, Vec<Start>>,
+    /// The pages with live units.
+    pages: BTreeMap<Key, Page>,
     /// The keys of `pages`: (address, space, frame, context), and with the space first.
     by_va: BTreeSet<(u64, SpaceId, u64, Ctx)>,
     by_space: BTreeSet<(SpaceId, u64, u64, Ctx)>,
@@ -187,6 +188,13 @@ struct Inner {
 
 /// No exit, or no slot.
 const NONE: u32 = u32::MAX;
+
+#[derive(Default)]
+struct Page {
+    /// Every entry of its live units, sorted by word. There is at least one.
+    starts: Vec<Start>,
+    digest: Option<Digest>,
+}
 
 /// Where a live unit can be entered.
 #[derive(Clone, Copy)]
@@ -364,6 +372,20 @@ impl Cache {
             inner.code[level].extents.give(at, len);
         }
         placed.ok_or(PlaceError::OutOfReach)
+    }
+
+    /// What [`Cache::set_digest`] was given for a page, as long as the page has units.
+    #[must_use]
+    pub fn digest(&self, key: &Key) -> Option<Digest> {
+        self.inner.lock().pages.get(key)?.digest
+    }
+
+    /// Notes the digest of a page's words, if the page has units. Someone may have changed the words
+    /// since, so it says where to look for units, and not whether they are the right ones.
+    pub fn set_digest(&self, key: &Key, digest: Digest) {
+        if let Some(page) = self.inner.lock().pages.get_mut(key) {
+            page.digest = Some(digest);
+        }
     }
 
     /// Where an exit goes. It answers for a dropped unit too, until the vCPU's next `quiet`.
@@ -633,7 +655,7 @@ impl Inner {
     }
 
     fn find(&self, key: &Key, word: u32) -> Option<Found> {
-        let starts = self.pages.get(key)?;
+        let starts = &self.pages.get(key)?.starts;
         let start = starts.get(starts.partition_point(|start| start.word < word))?;
         (start.word == word).then(|| Found {
             unit: start.unit,
@@ -707,7 +729,7 @@ impl Inner {
             maps,
             source,
         });
-        let starts = self.pages.entry(key).or_default();
+        let starts = &mut self.pages.entry(key).or_default().starts;
         if starts.is_empty() {
             self.by_va.insert(by_va(&key));
             self.by_space.insert(by_space(&key));
@@ -854,7 +876,7 @@ impl Inner {
     /// Makes the units of a key, or one of them, impossible to reach: the links to them, then their
     /// table entries, then themselves. Their memory stays as it is. Returns their slots.
     fn cut(&mut self, key: &Key, only: Option<u32>) -> Vec<u32> {
-        let Some(starts) = self.pages.get_mut(key) else {
+        let Some(Page { starts, .. }) = self.pages.get_mut(key) else {
             return Vec::new();
         };
         let cut: Vec<Start> = match only {

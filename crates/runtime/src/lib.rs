@@ -9,7 +9,9 @@ mod registers;
 mod tests;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
+use cache::store::{Digest, Kept};
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
 use state::{Plan, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
@@ -37,6 +39,7 @@ pub struct Runtime<'a> {
     cache: &'a Cache,
     addresses: &'a dyn Addresses,
     plan: &'a Plan,
+    kept: Option<&'a Kept<'a>>,
     /// The vCPU's number.
     number: usize,
     frame: Box<Frame>,
@@ -57,6 +60,14 @@ pub struct Runtime<'a> {
 /// Once would do for a single vCPU; others may fill it again first.
 const EMPTIED: u32 = 16;
 
+/// What the translation file has for a page.
+struct Recalled {
+    /// The page's.
+    digest: Digest,
+    /// Every unit of it is placed.
+    whole: bool,
+}
+
 /// Where translated code left for.
 enum Way {
     /// An ARM address, through this exit if it is one that can be linked.
@@ -76,6 +87,7 @@ impl<'a> Runtime<'a> {
             cache,
             addresses,
             plan,
+            kept: None,
             number,
             frame: Box::new(Frame::RESET),
             words: Box::new([0; PAGE_WORDS]),
@@ -86,6 +98,13 @@ impl<'a> Runtime<'a> {
             interrupted: false,
             float_traps: 0,
         }
+    }
+
+    /// Takes units from the translation file, and gives it the new ones.
+    #[must_use]
+    pub fn keeping(mut self, kept: &'a Kept<'a>) -> Runtime<'a> {
+        self.kept = Some(kept);
+        self
     }
 
     /// How often the CPU left a floating-point instruction to [`Translate::operate`]. Each time costs
@@ -225,17 +244,38 @@ impl<'a> Runtime<'a> {
             if let Some(found) = self.cache.find(&key, word) {
                 return Ok(Ok(found));
             }
-            clear(&mut self.unit);
-            if !translator.translate(words, va_page, word, key.ctx, &mut self.unit) {
-                return Err(Stopped::NoRoom);
-            }
-            if !self.unit.entries.iter().any(|entry| entry.word == word) {
-                return Err(Stopped::Unit(None));
-            }
-            match self
-                .cache
-                .place(key, since, words, &self.unit, self.addresses)
-            {
+            let recalled = match self.kept {
+                Some(kept) => self.recall(kept, &key, word, since, words).map(Some),
+                None => Ok(None),
+            };
+            let placed = match recalled {
+                Ok(recalled) => {
+                    if recalled.is_some()
+                        && let Some(found) = self.cache.find(&key, word)
+                    {
+                        return Ok(Ok(found));
+                    }
+                    clear(&mut self.unit);
+                    if !translator.translate(words, word, key.ctx, &mut self.unit) {
+                        return Err(Stopped::NoRoom);
+                    }
+                    if !self.unit.entries.iter().any(|entry| entry.word == word) {
+                        return Err(Stopped::Unit(None));
+                    }
+                    let placed = self
+                        .cache
+                        .place(key, since, words, &self.unit, self.addresses);
+                    if let (Ok(_), Some(kept), Some(recalled)) = (placed, self.kept, recalled) {
+                        if recalled.whole {
+                            self.cache.set_digest(&key, recalled.digest);
+                        }
+                        kept.add(recalled.digest, key.ctx, word, &self.unit, words);
+                    }
+                    placed
+                }
+                Err(error) => Err(error),
+            };
+            match placed {
                 Ok(_) => {
                     if let Some(found) = self.cache.find(&key, word) {
                         return Ok(Ok(found));
@@ -252,6 +292,51 @@ impl<'a> Runtime<'a> {
                 Err(error) => return Err(Stopped::Unit(Some(error))),
             }
         }
+    }
+
+    /// Places the units the file has for a page, when the page is first met: the one for `word` first,
+    /// then as many as there is room for. A page with a digest has all of them.
+    fn recall(
+        &self,
+        kept: &Kept<'_>,
+        key: &Key,
+        word: u32,
+        since: Moment,
+        words: &[u32],
+    ) -> Result<Recalled, PlaceError> {
+        if let Some(digest) = self.cache.digest(key) {
+            return Ok(Recalled {
+                digest,
+                whole: true,
+            });
+        }
+        let digest = kept.digest(words);
+        let is_for_word = |unit: &Unit| unit.entries.iter().any(|entry| entry.word == word);
+        let mut units: Vec<Unit> = kept.units(&digest, key.ctx, words).collect();
+        units.sort_by_key(|unit| !is_for_word(unit));
+        for unit in &units {
+            // Units overlap, and another vCPU may be placing the same ones.
+            let mut entries = unit.entries.iter();
+            if entries.all(|entry| self.cache.find(key, entry.word).is_some()) {
+                continue;
+            }
+            match self.cache.place(*key, since, words, unit, self.addresses) {
+                // What the file has wrong is translated again.
+                Ok(_) | Err(PlaceError::Malformed(_) | PlaceError::OutOfReach) => {}
+                Err(PlaceError::Full) if !is_for_word(unit) => {
+                    return Ok(Recalled {
+                        digest,
+                        whole: false,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.cache.set_digest(key, digest);
+        Ok(Recalled {
+            digest,
+            whole: true,
+        })
     }
 
     /// Drops every unit, and waits until their memory can be used again.

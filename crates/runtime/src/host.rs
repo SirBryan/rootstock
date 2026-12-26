@@ -250,9 +250,11 @@ pub trait Host {
 
 /// The translator, or a stand-in for it.
 pub trait Translate {
-    /// Makes the unit entered at `words[entry]`; `va` is the address of `words[0]`. `out` is empty.
-    /// False: there is no room.
-    fn translate(&mut self, words: &[u32], va: u64, entry: u32, ctx: Ctx, out: &mut Unit) -> bool;
+    /// Makes the unit entered at `words[entry]`. `out` is empty. False: there is no room.
+    ///
+    /// The address of the words is not told: a unit is kept across runs, and is good wherever the same
+    /// words are. What needs it has a [`unit::Reloc::GuestPc`].
+    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool;
 
     /// [`Stub::Op`]: does the instruction `word` on the registers, or the part of it that `number`
     /// stands for. 0 is all of it, and what the runtime asks for after [`Left::Float`] too.

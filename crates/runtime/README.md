@@ -11,6 +11,9 @@ Two traits are what it needs from others:
 | `Host` | [`monitor`](../monitor), [`run-user`](../run-user) | Entering code, reading code pages, and everything an ARM machine does: exceptions, faults, registers, waiting |
 | `Translate` | [`xlate`](../xlate) | Making units, and doing rare instructions in Rust |
 
+Where a host keeps a translation file (`cache::store::Kept`), the loop places a page's units from it when the page is
+first met, and hands over what it has translated.
+
 So the monitor and the test hosts run the same loop. Section 6 of [docs/interfaces.md](../../docs/interfaces.md) says
 what each call may do and what holds while it is made.
 

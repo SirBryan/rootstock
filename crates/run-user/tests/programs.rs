@@ -295,6 +295,58 @@ fn code_that_changed_runs_as_it_is_now() {
     ended(&changed("protected", READ | EXECUTE, &protected), 42, "");
 }
 
+/// The file grows by what is translated, so where it does not grow, nothing was.
+#[test]
+fn a_second_run_takes_its_code_from_the_translation_file() {
+    let code = |status| {
+        // From one unit to the next, through a page of its own.
+        let mut code = vec![movz(1, 5, 0), jump(CODE + 4, PAGE + CODE)];
+        code.resize(8, 0);
+        code.extend([movz(0, status, 0)]);
+        code.extend(call(EXIT));
+        code
+    };
+    let program = |status| {
+        let segment = |code| Segment {
+            rights: READ | EXECUTE,
+            code,
+            data: Vec::new(),
+        };
+        let back = vec![movz(2, 6, 0), jump(PAGE + CODE + 4, CODE + 32)];
+        elf(3, 0, &[segment(code(status)), segment(back)])
+    };
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let store = directory.join("kept.store");
+    let _ = std::fs::remove_file(&store);
+    let run = |status: u32| {
+        let path = directory.join(format!("kept-{status}"));
+        std::fs::write(&path, program(status)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_run-user"))
+            .arg("--store")
+            .args([&store, &path])
+            .output()
+            .unwrap();
+        ended(&output, status as i32, "");
+        std::fs::read(&store).unwrap()
+    };
+    let first = run(7);
+    assert!(!first.is_empty());
+    assert_eq!(run(7).len(), first.len(), "translated again");
+    // Another program with the same second page.
+    let both = run(8);
+    assert!(both.len() > first.len());
+    assert_eq!(run(7).len(), both.len());
+
+    for at in (0..first.len()).step_by(97) {
+        std::fs::write(&store, &first[..at]).unwrap();
+        run(7);
+        let mut changed = first.clone();
+        changed[at] ^= 0x10;
+        std::fs::write(&store, &changed).unwrap();
+        run(7);
+    }
+}
+
 #[test]
 fn a_program_may_not_use_dc_zva() {
     // mrs x0, dczid_el0

@@ -485,6 +485,22 @@ fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
 }
 
 #[test]
+fn a_page_has_a_digest_as_long_as_it_has_units() {
+    let b = bench();
+    let key = key(1, A, 5);
+    b.cache.set_digest(&key, [1; 32]);
+    assert_eq!(b.cache.digest(&key), None);
+    b.place(key, &piece(0, 0)).unwrap();
+    assert_eq!(b.cache.digest(&key), None);
+    b.cache.set_digest(&key, [1; 32]);
+    b.place(key, &piece(4, 0)).unwrap();
+    assert_eq!(b.cache.digest(&key), Some([1; 32]));
+    b.cache.drop_frame(1);
+    b.place(key, &piece(0, 0)).unwrap();
+    assert_eq!(b.cache.digest(&key), None);
+}
+
+#[test]
 fn slots_and_exits_are_used_again() {
     let b = bench();
     let mut unit = piece(0, 0);

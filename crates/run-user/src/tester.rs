@@ -475,7 +475,7 @@ mod tests {
     struct Stuck(&'static [u8]);
 
     impl Translate for Stuck {
-        fn translate(&mut self, _: &[u32], _: u64, entry: u32, _: Ctx, out: &mut Unit) -> bool {
+        fn translate(&mut self, _: &[u32], entry: u32, _: Ctx, out: &mut Unit) -> bool {
             out.code.extend(self.0);
             out.used.push(entry..entry + 1);
             out.entries.push(EntryPoint {

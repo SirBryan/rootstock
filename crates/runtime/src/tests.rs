@@ -4,10 +4,11 @@
 extern crate std;
 
 use alloc::vec;
-use alloc::vec::Vec;
 use core::ptr::NonNull;
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
+use cache::store::{File, Identity, Sink};
 use cache::{Area, Level};
 use state::{Cpu, Features};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
@@ -152,7 +153,7 @@ impl Addresses for Stubs {
 }
 
 /// Host code: `ADDI r, n`; `LOAD r, [s]`; `MOVE r, s`; `DEC r`, which sets ZF; `JNZ` over some bytes;
-/// and x86's own `call`, `jmp`, `nop` and `mov eax`.
+/// and x86's own `call`, `jmp`, `nop` and `mov` of a constant.
 const ADDI: u8 = 1;
 const LOADR: u8 = 2;
 const MOVE: u8 = 3;
@@ -162,6 +163,8 @@ const CALL: u8 = 0xe8;
 const JMP: u8 = unit::JMP;
 const NOP: u8 = 0x90;
 const MOV_EAX: u8 = 0xb8;
+/// `mov rax`, with 8 bytes behind it.
+const MOV_RAX: [u8; 2] = [0x48, 0xb8];
 /// What raises a floating-point exception.
 const RAISE: u8 = 6;
 const ZF: u64 = 1 << 6;
@@ -172,6 +175,7 @@ struct Translator {
     /// Can do a [`LOAD`] by hand.
     hands: bool,
     plan: Plan,
+    made: u32,
 }
 
 impl Translator {
@@ -204,7 +208,8 @@ fn exit(out: &mut Unit, to: u32) {
 }
 
 impl Translate for Translator {
-    fn translate(&mut self, words: &[u32], va: u64, entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+        self.made += 1;
         assert_eq!(ctx.has(Ctx::FP_ONE_NAN), entry > FPCR_AT, "at {entry}");
         out.entries.push(EntryPoint {
             word: entry,
@@ -264,16 +269,19 @@ impl Translate for Translator {
                     open = false;
                 }
                 BR => {
-                    let to = va as u32 + operand * 4;
-                    out.code.push(MOV_EAX);
-                    out.code.extend(to.to_le_bytes());
+                    out.code.extend(MOV_RAX);
+                    out.relocs.push(Reloc::GuestPc {
+                        at: out.code.len() as u32,
+                        add: i64::from(operand) * 4,
+                    });
+                    out.code.extend([0; 8]);
+                    commit = out.code.len() as u16 - host as u16;
                     out.code.push(JMP);
                     out.relocs.push(Reloc::Stub {
                         at: out.code.len() as u32,
                         id: Stub::Lookup,
                     });
                     out.code.extend([0; 4]);
-                    commit = 5;
                     open = false;
                 }
                 _ => {
@@ -441,6 +449,10 @@ impl Machine<'_> {
                 MOV_EAX => {
                     gpr[0] = u32::from_le_bytes(bytes(frame.rip + 1)).into();
                     frame.rip += 5;
+                }
+                0x48 => {
+                    gpr[0] = u64::from_le_bytes(bytes(frame.rip + 2));
+                    frame.rip += 10;
                 }
                 CALL | JMP => {
                     let distance = i32::from_le_bytes(bytes(frame.rip + 1));
@@ -637,7 +649,13 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
 /// Runs the program to its end, and returns how many host instructions that took, and how many
 /// lookups of code.
 fn run_all(setup: Setup) -> (u64, u32) {
-    start(setup, |machine, vcpu, float_traps| {
+    let (steps, lookups, _) = run_keeping(setup, None);
+    (steps, lookups)
+}
+
+/// The same with a translation file, and with how many units were made.
+fn run_keeping(setup: Setup, kept: Option<&Kept<'_>>) -> (u64, u32, u32) {
+    start(setup, kept, |machine, vcpu, float_traps, made| {
         let expected = &machine.expected;
         assert_eq!(Some(&seen(&vcpu.cpu)), expected.last());
         assert_eq!(machine.written, Some(vcpu.cpu.x[0]));
@@ -655,12 +673,16 @@ fn run_all(setup: Setup) -> (u64, u32) {
                 setup.interrupt_at
             );
         }
-        (machine.steps, machine.lookups)
+        (machine.steps, machine.lookups, made)
     })
 }
 
 /// Runs the program until the host says it is enough, and has `then` look at what came of it.
-fn start<T>(setup: Setup, then: impl FnOnce(&Machine<'_>, &Vcpu, u64) -> T) -> T {
+fn start<T>(
+    setup: Setup,
+    kept: Option<&Kept<'_>>,
+    then: impl FnOnce(&Machine<'_>, &Vcpu, u64, u32) -> T,
+) -> T {
     let Setup {
         limit,
         code,
@@ -702,11 +724,15 @@ fn start<T>(setup: Setup, then: impl FnOnce(&Machine<'_>, &Vcpu, u64) -> T) -> T
         limit,
         hands,
         plan: plan.clone(),
+        made: 0,
     };
     let mut runtime = Runtime::new(&cache, &addresses, &plan, 0);
+    if let Some(kept) = kept {
+        runtime = runtime.keeping(kept);
+    }
     let stopped = runtime.run(&mut vcpu, &mut machine, &mut translator);
     assert_eq!(stopped, Stopped::Left);
-    then(&machine, &vcpu, runtime.float_traps())
+    then(&machine, &vcpu, runtime.float_traps(), translator.made)
 }
 
 #[test]
@@ -765,10 +791,82 @@ fn an_interrupt_beside_a_load_by_hand_finds_an_exact_state() {
 #[test]
 fn a_load_that_nobody_can_do_by_hand_is_undefined() {
     let hands = false;
-    start(Setup { hands, ..DEVICE }, |machine, vcpu, _| {
+    start(Setup { hands, ..DEVICE }, None, |machine, vcpu, _, _| {
         assert_eq!((vcpu.cpu.pc, machine.by_hand), (PAGE + 8, 1));
         assert!(machine.mapped.is_empty(), "nothing was read");
     });
+}
+
+/// A translation file in memory. What is appended shows at the next start.
+struct Disk {
+    start: Vec<u8>,
+    added: Mutex<Vec<u8>>,
+}
+
+impl File for Disk {
+    fn size(&self) -> usize {
+        self.start.len()
+    }
+    fn read(&self, at: usize, to: &mut [u8]) -> bool {
+        to.copy_from_slice(&self.start[at..][..to.len()]);
+        true
+    }
+    fn digest(&self, bytes: &[u8]) -> Digest {
+        let mut digest = [0; 32];
+        for (at, &byte) in bytes.iter().enumerate() {
+            let place = &mut digest[at % 32];
+            *place = u8::wrapping_mul(*place, 31).wrapping_add(byte);
+        }
+        digest
+    }
+}
+
+impl Sink for Disk {
+    fn ready(&self) -> bool {
+        true
+    }
+    fn append(&self, batch: Vec<u8>) {
+        self.added.lock().unwrap().extend(batch);
+    }
+}
+
+#[test]
+fn a_second_run_translates_nothing_again() {
+    let identity = Identity {
+        translator: 0,
+        plan: 0,
+        host_features: 0,
+        guest_features: 0,
+    };
+    // With room for all, and with so little that everything is dropped now and then.
+    for (limit, code) in [(1, 1 << 16), (3, 1 << 16), (15, 1 << 16), (1, 64 * 4)] {
+        let mut disk = Disk {
+            start: Vec::new(),
+            added: Mutex::default(),
+        };
+        let mut made = Vec::new();
+        for _ in 0..3 {
+            let kept = Kept::open(&disk, identity);
+            let (_, _, units) = run_keeping(
+                Setup {
+                    limit,
+                    code,
+                    device: false,
+                    ..DEVICE
+                },
+                Some(&kept),
+            );
+            assert!(kept.save());
+            made.push(units);
+            disk.start.append(disk.added.get_mut().unwrap());
+        }
+        assert!(made[0] > 0);
+        assert_eq!(
+            made[1..],
+            [0, 0],
+            "{limit} instructions in a unit, {code} bytes"
+        );
+    }
 }
 
 #[test]

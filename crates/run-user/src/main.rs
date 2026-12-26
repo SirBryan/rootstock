@@ -1,5 +1,6 @@
-//! `run-user FILE [ARGS...]`: runs a static arm64 Linux program on an x86-64 host, with the environment
-//! this one has.
+//! `run-user [--store FILE] PROGRAM [ARGS...]`: runs a static arm64 Linux program on an x86-64 host,
+//! with the environment this one has. With a store, what is translated is kept in that file, and the
+//! next run takes it from there.
 //!
 //! It ends as the program did: with its status, or with 128 and the number of the signal that ended
 //! it. 125 says that it was not the program's doing.
@@ -25,17 +26,28 @@ fn start() -> Result<u8, String> {
 fn start() -> Result<u8, String> {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
+    use cache::store::Kept;
     use linux_user::{Program, StdOs};
-    use run_user::{End, run};
+    use run_user::{End, StoreFile, identity, run};
     use state::{Features, Plan};
     use xlate::Translator;
 
     /// FP and ASIMD, which every arm64 Linux has.
     const HWCAP: [u64; 2] = [0b11, 0];
 
-    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let name = arguments.first().ok_or("usage: run-user FILE [ARGS...]")?;
+    const USAGE: &str = "usage: run-user [--store FILE] PROGRAM [ARGS...]";
+
+    let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut store = None;
+    if arguments.first().is_some_and(|first| first == "--store") {
+        if arguments.len() < 2 {
+            return Err(USAGE.to_owned());
+        }
+        store = arguments.drain(..2).next_back();
+    }
+    let name = arguments.first().ok_or(USAGE)?;
     let named = |error| format!("{}: {error}", name.display());
     let path = std::fs::canonicalize(name).map_err(named)?;
     let file = std::fs::read(&path).map_err(named)?;
@@ -58,12 +70,18 @@ fn start() -> Result<u8, String> {
 
     let mut os = StdOs::new().map_err(|error| format!("the standard streams: {error}"))?;
     let plan = Plan::new(Features::default());
+    let store = store
+        .map(|path| Ok((StoreFile::open(Path::new(&path))?, identity(&plan, HWCAP)?)))
+        .transpose()
+        .map_err(|error: std::io::Error| format!("the translation file: {error}"))?;
+    let kept = store.as_ref().map(|(file, by)| Kept::open(file, *by));
     let end = run(
         &program,
         HWCAP,
         &mut os,
         &mut Translator::new(plan.clone()),
         &plan,
+        kept.as_ref(),
     )
     .map_err(|error| format!("{}: {error}", name.display()))?;
     match end {

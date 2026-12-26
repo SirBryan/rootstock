@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cache::Cache;
+use cache::store::Kept;
 use linux_user::{Ending, LoadError, Machine, Os, Outcome, PageSize, Process, Program};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
@@ -109,7 +110,8 @@ impl From<Error> for RunError {
 /// Runs a program to its end.
 ///
 /// `plan` is the one `translator` keeps to, with 16 vector registers. `hwcap` is AT_HWCAP and
-/// AT_HWCAP2: what it can translate. A process runs one program at a time, as the addresses are fixed.
+/// AT_HWCAP2: what it can translate. `kept` is where units of earlier runs are, if any are kept. A
+/// process runs one program at a time, as the addresses are fixed.
 ///
 /// # Errors
 /// The program does not start, or its translation does not run.
@@ -119,6 +121,7 @@ pub fn run(
     os: &mut impl Os,
     translator: &mut impl Translate,
     plan: &Plan,
+    kept: Option<&Kept<'_>>,
 ) -> Result<End, RunError> {
     Thread::fits(plan);
     let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
@@ -146,7 +149,15 @@ pub fn run(
         os,
         end: None,
     };
-    let stopped = Runtime::new(&cache, &code, plan, 0).run(&mut vcpu, &mut running, translator);
+    let mut runtime = Runtime::new(&cache, &code, plan, 0);
+    if let Some(kept) = kept {
+        runtime = runtime.keeping(kept);
+    }
+    let stopped = runtime.run(&mut vcpu, &mut running, translator);
+    if let Some(kept) = kept {
+        // A batch that is not taken costs the next run time, and no more.
+        kept.save();
+    }
     match (stopped, running.end) {
         (Stopped::Left, Some(end)) => Ok(end),
         (stopped, _) => Err(RunError::Stopped(stopped)),

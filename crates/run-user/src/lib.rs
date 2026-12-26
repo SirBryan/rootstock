@@ -3,7 +3,7 @@
 //!
 //! `Code` is the memory units are placed in, with the stubs they call. A `Thread` enters them and
 //! says why they left. `Tester` puts them together for the instruction tests, and `run` for a whole
-//! program, which `run-user FILE [ARGS...]` starts.
+//! program, which `run-user PROGRAM [ARGS...]` starts.
 //!
 //! On any other host the crate is empty: there is nothing in it that such a CPU could run.
 
@@ -20,6 +20,8 @@ mod program;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod small;
 #[cfg(target_arch = "x86_64")]
+mod store;
+#[cfg(target_arch = "x86_64")]
 mod tester;
 #[cfg(target_arch = "x86_64")]
 mod thread;
@@ -32,6 +34,8 @@ pub use code::Code;
 pub use memory::Error;
 #[cfg(target_arch = "x86_64")]
 pub use program::{End, RunError, run};
+#[cfg(target_arch = "x86_64")]
+pub use store::{StoreFile, identity};
 #[cfg(target_arch = "x86_64")]
 pub use tester::Tester;
 #[cfg(target_arch = "x86_64")]
