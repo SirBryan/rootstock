@@ -24,11 +24,15 @@ impl Features {
     pub const AVX512: Features = Features(1 << 0);
     pub const SHA: Features = Features(1 << 1);
     pub const GFNI: Features = Features(1 << 2);
+    /// AVX-VNNI-INT8: sums of products of bytes, signed or not, each side as it likes.
+    pub const DOT: Features = Features(1 << 3);
+    /// SHA-512's instructions, on 256 bits.
+    pub const SHA512: Features = Features(1 << 4);
 
-    /// From EBX and ECX of CPUID's leaf 7, and the parts of the registers that can be used, as XCR0 has
-    /// them.
+    /// From EBX and ECX of CPUID's leaf 7, EAX and EDX of its subleaf 1, and the parts of the registers
+    /// that can be used, as XCR0 has them.
     #[must_use]
-    pub const fn of(ebx: u32, ecx: u32, registers: u32) -> Features {
+    pub const fn of([ebx, ecx]: [u32; 2], [eax, edx]: [u32; 2], registers: u32) -> Features {
         const SHA: u32 = 1 << 29;
         const GFNI: u32 = 1 << 8;
         // F, DQ, IFMA, CD, BW, VL.
@@ -43,6 +47,12 @@ impl Features {
         }
         if ecx & GFNI != 0 {
             all = all.with(Features::GFNI);
+        }
+        if edx & 1 << 4 != 0 {
+            all = all.with(Features::DOT);
+        }
+        if eax & 1 != 0 {
+            all = all.with(Features::SHA512);
         }
         if ebx & EBX == EBX && ecx & ECX == ECX && registers & REGISTERS == REGISTERS {
             all = all.with(Features::AVX512);
@@ -161,13 +171,18 @@ mod tests {
 
     #[test]
     fn avx512_takes_the_whole_set_and_the_registers() {
-        let all = Features::of(u32::MAX, u32::MAX, 0xe7);
-        assert!(all.has(Features::AVX512.with(Features::SHA).with(Features::GFNI)));
+        let all = Features::of([u32::MAX; 2], [0; 2], 0xe7);
+        assert_eq!(
+            all,
+            Features::AVX512.with(Features::SHA).with(Features::GFNI)
+        );
         let few = Features::SHA.with(Features::GFNI);
         // The system keeps the registers to itself; and a CPU before Ice Lake.
-        assert_eq!(Features::of(u32::MAX, u32::MAX, 0x7), few);
-        assert_eq!(Features::of(u32::MAX, 1 << 8, 0xe7), few);
-        assert_eq!(Features::of(0, 0, 0xe7), Features::default());
+        assert_eq!(Features::of([u32::MAX; 2], [0; 2], 0x7), few);
+        assert_eq!(Features::of([u32::MAX, 1 << 8], [0; 2], 0xe7), few);
+        assert_eq!(Features::of([0; 2], [0; 2], 0xe7), Features::default());
+        assert_eq!(Features::of([0; 2], [1, 0], 7), Features::SHA512);
+        assert_eq!(Features::of([0; 2], [0, 1 << 4], 7), Features::DOT);
     }
 
     #[test]

@@ -247,9 +247,14 @@ fn control() {
 
 /// What the CPU has beyond the least that the start checked, for the register plan.
 pub(crate) fn features() -> Features {
-    let more = cpuid(7, 0);
+    // A subleaf that the CPU doesn't know is all zeros.
+    let [first, second] = [0, 1].map(|subleaf| cpuid(7, subleaf));
     // What the VMM lets be turned on of the registers.
-    Features::of(more.ebx, more.ecx, cpuid(0xd, 0).eax)
+    Features::of(
+        [first.ebx, first.ecx],
+        [second.eax, second.edx],
+        cpuid(0xd, 0).eax,
+    )
 }
 
 /// How often this vCPU has taken `vector`.
