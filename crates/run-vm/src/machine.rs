@@ -401,6 +401,7 @@ impl<'a> Machine<'a> {
             spis: 512,
             gicd: GICD,
             gicr: GICR,
+            store: Span::default(),
         };
         let low = Memory::new(end)?;
         // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.
@@ -628,6 +629,10 @@ fn call(common: &Common, value: u32) {
                 std::thread::sleep(Duration::from_millis(1));
             }
             common.parked.fetch_sub(1, SeqCst);
+        }
+        // There is no translation file, and a batch that was not written counts too.
+        v if v == Call::Save as u32 => {
+            common.low.shared().saved.fetch_add(1, SeqCst);
         }
         v if v == Call::Off as u32 => common.end(End::Off),
         v if v == Call::Reset as u32 => common.end(End::Reset),

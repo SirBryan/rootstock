@@ -9,6 +9,7 @@
 //! | 0xfec00000 | 4 GiB | Nothing: the x86 interrupt controllers' addresses |
 //! | 4 GiB | `Boot::low_base` | ARM physical addresses 4 GiB and up, at the same numbers |
 //! | `Boot::low_base` | + 4 GiB | ARM physical addresses 0 to 4 GiB: firmware and devices |
+//! | behind that | | `Boot::store`: the translation file, read-only |
 //!
 //! [`Boot::guest_physical`] is that rule. It never changes while the machine runs, and holds for addresses with nothing behind them. What is
 //! behind an address (memory, a device, nothing) is the VMM's to change, and the monitor does not ask: an access to a device leaves the virtual
@@ -19,7 +20,7 @@
 //! executable. CR4 has PAE, OSFXSR and OSXMMEXCPT, EFER has LME, LMA and NXE; all else is the monitor's to turn on. The local
 //! APIC has the vCPU's number as its id, in xAPIC mode, as after an x86 reset; the monitor turns x2APIC on itself. There is no other x86
 //! interrupt controller. After a machine reset the image, `Boot` and `Shared` are as at the first
-//! start, and the heap and the cache hold whatever they held.
+//! start, but for `Boot::store`, and the heap and the cache hold whatever they held. A batch being saved is written before the reset.
 #![no_std]
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, AtomicU64};
@@ -27,7 +28,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 /// "monitor\0"
 pub const MAGIC: u64 = u64::from_le_bytes(*b"monitor\0");
 /// Counted up by any change of this file that the other side can notice.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
@@ -88,6 +89,11 @@ pub struct Boot {
     /// The GIC's distributor, its redistributors (0x20000 for each vCPU) in ARM physical addresses. The monitor answers there itself.
     pub gicd: u64,
     pub gicr: u64,
+    /// The translation file as it was at this start or reset, read-only. Its length is 0 for a new file.
+    /// `at` is 0 where the VMM keeps none: then [`Call::Save`] writes nothing.
+    ///
+    /// All of it turns to zeros, at any moment, if the disk fails to give a page. So what is checked and what is then used must be one copy.
+    pub store: Span,
 }
 
 impl Boot {
@@ -116,12 +122,20 @@ pub struct Shared {
     /// The monitor's `Cpu` structures, one after the other, and the size of each. Written by the monitor before its first `Ready`.
     pub state_at: AtomicU64,
     pub state_size: AtomicU64,
+    /// Where the batch to append to the translation file is, inside `Boot::heap` or `Boot::cache`. Written by the monitor before
+    /// [`Call::Save`], as is `save_len`. Neither they nor the batch change until `saved` has gone up.
+    pub save_at: AtomicU64,
+    /// Its length in bytes.
+    pub save_len: AtomicU64,
+    /// How many batches the VMM is done with since this start or reset. It counts one also where the file took none of it, for want of
+    /// room or a file: the next start then simply does not find it.
+    pub saved: AtomicU64,
     /// Bytes ever written to the log; the next goes to this modulo its length. The VMM prints what is new at [`Call::Log`].
     pub log_end: AtomicU64,
     pub log: Log,
 }
 
-pub const LOG_LEN: usize = 16384 - 288;
+pub const LOG_LEN: usize = 16384 - 312;
 #[repr(transparent)]
 pub struct Log(pub [core::cell::UnsafeCell<u8>; LOG_LEN]);
 /// SAFETY: one writer at a time, under the monitor's own lock; the VMM is outside of Rust's view.
@@ -145,9 +159,9 @@ pub const PORT: u16 = 0x5e00;
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
-    /// The guest has switched itself off.
+    /// The guest has switched itself off. The machine stops a moment later, so the vCPU may come back from the call: it then waits.
     Off = 1,
-    /// The guest asks for a reset.
+    /// The guest asks for a reset. The vCPU may come back from this call too.
     Reset = 2,
     /// The monitor has given up. The log says why. It does not return.
     Crash = 3,
@@ -157,11 +171,13 @@ pub enum Call {
     Parked = 5,
     /// The monitor has set itself up, from the first vCPU, before the first ARM instruction.
     Ready = 6,
+    /// The batch at `Shared::save_at` is to be appended to the translation file. Returns at once; one batch at a time.
+    Save = 7,
 }
 
 const _: () = {
     assert!(
-        size_of::<Boot>() == 160 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
+        size_of::<Boot>() == 176 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
     );
     assert!(
         offset_of!(Boot, image) == 16
@@ -184,6 +200,7 @@ const _: () = {
             && offset_of!(Boot, spis) == 140
     );
     assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
+    assert!(offset_of!(Boot, store) == 160);
     assert!(
         offset_of!(Shared, raised) == 128
             && offset_of!(Shared, irq_cpu) == 256
@@ -192,7 +209,12 @@ const _: () = {
     assert!(
         offset_of!(Shared, state_at) == 264
             && offset_of!(Shared, state_size) == 272
-            && offset_of!(Shared, log_end) == 280
+            && offset_of!(Shared, save_at) == 280
     );
-    assert!(offset_of!(Shared, log) == 288);
+    assert!(
+        offset_of!(Shared, save_len) == 288
+            && offset_of!(Shared, saved) == 296
+            && offset_of!(Shared, log_end) == 304
+    );
+    assert!(offset_of!(Shared, log) == 312);
 };
