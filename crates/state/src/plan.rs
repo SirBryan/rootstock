@@ -18,7 +18,9 @@ pub mod host {
 pub struct Features(pub u64);
 
 impl Features {
-    /// AVX-512 F, BW, DQ and VL: 32 vector registers.
+    /// 32 vector registers, and the instructions that every CPU with them has had since Ice Lake and
+    /// Zen 4: AVX-512 F, CD, BW, DQ, VL, IFMA, VBMI, VBMI2, VNNI, BITALG and VPOPCNTDQ, with VAES,
+    /// VPCLMULQDQ, GFNI and SHA. An older CPU goes without all of it.
     pub const AVX512: Features = Features(1 << 0);
     pub const SHA: Features = Features(1 << 1);
     pub const GFNI: Features = Features(1 << 2);
@@ -56,8 +58,9 @@ const V: [u8; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9,
     10, 11, 12, 13, 14, 15,
 ];
-/// Vector registers translated code has for itself inside one ARM instruction: the last ones.
-const V_SCRATCH: usize = 3;
+/// The vector registers that translated code has for itself inside one ARM instruction. An instruction
+/// for SHA-256 reads `xmm0`, and many know the first 16 only.
+const V_SCRATCH: [u8; 3] = [0, 14, 15];
 
 impl Plan {
     /// The plan for a host with these features.
@@ -75,7 +78,8 @@ impl Plan {
         for (arm, host) in X.into_iter().zip(HOST) {
             map.x[arm] = Home::Reg(host);
         }
-        for (arm, host) in V.into_iter().zip(0..).take(vectors - V_SCRATCH) {
+        let hosts = (0..vectors).filter(|host| !V_SCRATCH.contains(host));
+        for (arm, host) in V.into_iter().zip(hosts) {
             map.v[usize::from(arm)] = Home::Reg(host);
         }
         Plan { id, map, features }
@@ -83,12 +87,8 @@ impl Plan {
 
     /// The vector registers this plan leaves to the inside of one ARM instruction.
     #[must_use]
-    pub const fn vector_scratch(&self) -> [u8; V_SCRATCH] {
-        if self.features.has(Features::AVX512) {
-            [29, 30, 31]
-        } else {
-            [13, 14, 15]
-        }
+    pub const fn vector_scratch(&self) -> [u8; 3] {
+        V_SCRATCH
     }
 }
 

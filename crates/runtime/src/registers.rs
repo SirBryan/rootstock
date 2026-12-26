@@ -126,12 +126,12 @@ mod tests {
     #[test]
     fn exceptions_gather_in_fpsr_and_are_counted_once() {
         let mut cpu = Cpu::RESET;
-        cpu.fpsr = 1 << 27;
+        cpu.fpsr = 1 << 3;
         let plan = Plan::new(Features::default());
         let mut frame = Frame::RESET;
         frame.mxcsr |= 1 << 1 | 1 << 5;
         store(&mut cpu, &mut frame, &plan.map, FlagsAt::Saved);
-        assert_eq!(cpu.fpsr, 1 << 27 | 1 << 7 | 1 << 4);
+        assert_eq!(cpu.fpsr, 1 << 7 | 1 << 4 | 1 << 3);
         assert_eq!(frame.mxcsr, Frame::RESET.mxcsr);
     }
 

@@ -42,7 +42,8 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `rbp` | `&Cpu + 128` |
 | `rax`, `rcx`, `rdx` | Scratch inside one ARM instruction |
 | the other 11 | ARM registers, as the `Plan` says |
-| `xmm0` to `xmm12` (or 0 to 28 with AVX-512VL) | ARM V registers, as the `Plan` says; the last three are scratch |
+| `xmm0`, `xmm14`, `xmm15`, and `k1` with AVX-512 | Scratch inside one ARM instruction. Upper halves of `ymm` too |
+| the other 13 `xmm` (29 with AVX-512) | ARM V registers, as the `Plan` says |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
 | `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 (section 8) |
 | `MXCSR` | Follows FPCR; set by the FPCR write, all exceptions masked |
@@ -56,12 +57,13 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 pub struct Cpu {
     pub x: [u64; 31], pub sp: u64,        // sp: the current one
     pub v: [[u64; 2]; 32],
+    pub qc: [u64; 2],                     // FPSR.QC is set if any bit is; `Cpu::fpsr()` puts the two together
+    pub scratch: [u64; 8],
     pub flags: Flags,                     // in the saved form of section 3.1
     pub pc: u64,                          // valid outside translated code only
     pub tpidr_el0: u64,
     pub fpcr: u32, pub fpsr: u32,
     pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read; u64::MAX: the monitor is open
-    pub scratch: [u64; 8],
 }
 /// Ring 3 can only read it.
 #[repr(C, align(4096))]
@@ -190,8 +192,8 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
-| `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access |
-| `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write` |
+| `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024 |
+| `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write`. `n` is below 1024 |
 
 ## 6. What a host gives (`Host`)
 
@@ -340,6 +342,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    instruction: first all memory accesses, then destination, write-back and flags. A fault means "not executed"; of a faulting store pair, one half may have been written, as ARM allows.
 2. **Interrupts** may arrive at any host byte. `Row.commit` is the first host byte after which the instruction must not be started again: behind its first store, atomic or register
    change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
+   A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
    walk of that space's tables, with execute permission, under rule 6. The return stack is the third way in: rule 5 says when it is emptied.
 4. **Links** join two units only when both are in the same space, or the target is global. Dropping a mapping or a frame first cuts every link into it, then its table entries, then the unit.

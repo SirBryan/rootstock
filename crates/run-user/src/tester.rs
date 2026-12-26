@@ -100,7 +100,8 @@ fn load(vcpu: &mut Vcpu, state: &State) {
     (cpu.x, cpu.sp, cpu.pc) = (state.x, state.sp, state.pc);
     cpu.v = state.v.map(|v| [v as u64, (v >> 64) as u64]);
     cpu.flags = Flags::from_arm(state.nzcv);
-    (cpu.fpcr, cpu.fpsr) = (state.fpcr, state.fpsr);
+    cpu.fpcr = state.fpcr;
+    cpu.set_fpsr(state.fpsr);
 }
 
 fn store(vcpu: &Vcpu, state: &mut State) {
@@ -114,7 +115,7 @@ fn store(vcpu: &Vcpu, state: &mut State) {
             .v
             .map(|[low, high]| u128::from(high) << 64 | u128::from(low)),
         fpcr: cpu.fpcr,
-        fpsr: cpu.fpsr,
+        fpsr: cpu.fpsr(),
     };
 }
 

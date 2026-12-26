@@ -30,18 +30,22 @@ pub struct Cpu {
     pub sp: u64,
     /// Each register's low half first.
     pub v: [[u64; 2]; 32],
+    /// FPSR.QC is set if any bit here is: a saturating instruction adds what differs from the exact
+    /// result, with neither a branch nor a flag.
+    pub qc: [u64; 2],
+    /// Room for the inside of one ARM instruction.
+    pub scratch: [u64; 8],
     pub flags: Flags,
     /// Valid outside translated code only.
     pub pc: u64,
     pub tpidr_el0: u64,
     pub fpcr: u32,
+    /// But for QC, which is in `qc`: [`Cpu::fpsr`] and [`Cpu::set_fpsr`] know both.
     pub fpsr: u32,
     /// The address of the last load-exclusive, and what it read. No instruction is that far up, so
     /// `u64::MAX` is a monitor that is open.
     pub excl_addr: u64,
     pub excl_val: [u64; 2],
-    /// Room for the inside of one ARM instruction.
-    pub scratch: [u64; 8],
 }
 
 /// Ring 3 can only read it.
@@ -103,6 +107,8 @@ impl Cpu {
         x: [0; 31],
         sp: 0,
         v: [[0; 2]; 32],
+        qc: [0; 2],
+        scratch: [0; 8],
         flags: Flags::CLEAR,
         pc: 0,
         tpidr_el0: 0,
@@ -110,8 +116,23 @@ impl Cpu {
         fpsr: 0,
         excl_addr: u64::MAX,
         excl_val: [0; 2],
-        scratch: [0; 8],
     };
+
+    const QC: u32 = 1 << 27;
+
+    /// FPSR, as an ARM program reads it.
+    #[must_use]
+    pub const fn fpsr(&self) -> u32 {
+        let [low, high] = self.qc;
+        let qc = if low | high != 0 { Cpu::QC } else { 0 };
+        self.fpsr & !Cpu::QC | qc
+    }
+
+    /// Writes all of FPSR.
+    pub const fn set_fpsr(&mut self, value: u32) {
+        self.fpsr = value & !Cpu::QC;
+        self.qc = [(value & Cpu::QC) as u64, 0];
+    }
 }
 
 #[cfg(test)]
@@ -129,8 +150,25 @@ mod tests {
     }
 
     #[test]
-    fn a_vector_register_can_be_loaded_aligned() {
-        assert_eq!(offset_of!(Cpu, v) % 16, 0);
+    fn vectors_can_be_loaded_aligned() {
+        for at in [
+            offset_of!(Cpu, v),
+            offset_of!(Cpu, qc),
+            offset_of!(Cpu, scratch),
+        ] {
+            assert_eq!(at % 16, 0);
+        }
+    }
+
+    #[test]
+    fn any_bit_of_qc_is_the_one_in_fpsr() {
+        let mut cpu = Cpu::RESET;
+        cpu.set_fpsr(1 << 27 | 1 << 4);
+        assert_eq!(cpu.fpsr(), 1 << 27 | 1 << 4);
+        cpu.set_fpsr(1 << 7);
+        assert_eq!(cpu.fpsr(), 1 << 7);
+        cpu.qc[1] = 1 << 63;
+        assert_eq!(cpu.fpsr(), 1 << 27 | 1 << 7);
     }
 
     /// Each part is mapped with rights of its own.
