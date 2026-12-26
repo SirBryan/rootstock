@@ -769,6 +769,15 @@ fn what_overwrites_the_flags_is_known() {
 }
 
 #[test]
+fn flags_from_ax_are_lost_at_the_addition_before_sahf() {
+    let mut asm = Asm::new(SCRATCH);
+    asm.begin();
+    asm.ax_to_flags();
+    // `add al, 0x7f` has two bytes.
+    assert_eq!((asm.flags_lost(), asm.position()), (Some(2), 3));
+}
+
+#[test]
 fn an_exits_displacement_is_aligned_wherever_it_starts() {
     for before in 0..8 {
         let mut asm = Asm::new(SCRATCH);

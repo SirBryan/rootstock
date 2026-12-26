@@ -893,8 +893,10 @@ impl Asm {
 
     /// The other way.
     pub(crate) fn ax_to_flags(&mut self) {
-        self.bytes(&[0x04, 0x7f, 0x9e]);
+        // An addition, which already overwrites EFLAGS, and `sahf`.
+        self.bytes(&[0x04, 0x7f]);
         self.lose_flags();
+        self.byte(0x9e);
     }
 
     /// Inverts CF: between the forms after an addition and after a subtraction.
