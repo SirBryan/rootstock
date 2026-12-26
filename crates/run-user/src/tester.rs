@@ -1,7 +1,6 @@
 //! A translator in the instruction tests: it runs their words on this host's CPU.
 
 use std::arch::asm;
-use std::arch::x86_64::_mm256_zeroupper;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -12,8 +11,8 @@ use runtime::{
     Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
     Runtime, Stopped, SysReg, Translate, Undone,
 };
-use state::{Flags, Plan, Vcpu, to_arm};
-use unit::{Ctx, FlagsAt, SpaceId, Stub};
+use state::{Cpu, Flags, Plan, Vcpu, to_arm};
+use unit::{Ctx, FlagsAt, Home, RegisterMap, SpaceId, Stub};
 
 use crate::guest::Guest;
 use crate::limit::Limit;
@@ -32,6 +31,10 @@ const TABLES: usize = 8 * 16 * TABLE_ENTRIES as usize;
 const SPACE: SpaceId = SpaceId(0);
 const PAGE: u64 = PAGE_WORDS as u64 * 4;
 const WINDOW: Range<u64> = WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64;
+/// A page of the host.
+const HOST_PAGE: u64 = 4096;
+const PAGES: u32 = (WINDOW_BYTES as u64 / HOST_PAGE) as u32;
+const ALL_PAGES: u32 = (1 << PAGES) - 1;
 
 /// Runs instruction cases through a translator. A process has room for one at a time, as the window
 /// has a fixed address.
@@ -55,6 +58,8 @@ struct Case<'a, 'd> {
     thread: &'a mut Thread,
     window: &'a mut Guest,
     cache: &'a Cache,
+    plan: &'a Plan,
+    old: Old,
     /// The window's memory, if the CPU does not have it.
     by_hand: Option<&'a mut [u8; WINDOW_BYTES]>,
     limit: &'a Limit,
@@ -72,14 +77,13 @@ struct Case<'a, 'd> {
 /// What a run is disturbed with, and who is told.
 struct Disturbing<'a> {
     seen: &'a mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
+    by: Disturbance,
     /// The host instructions until the interrupt.
     steps: Option<u32>,
     /// It came, and the runtime has not said yet where it took it.
     pending: bool,
-    /// Whether the window faults, when no instruction is tried again.
-    faults: bool,
-    /// Whether it is open now.
-    open: bool,
+    /// The pages of the window that fault now, a bit for each.
+    closed: u32,
     /// Where the frame was when it last came out.
     left_at: u64,
     /// If an access faulted and is to be tried again: the end of the ARM instruction it belongs to, or of
@@ -156,15 +160,15 @@ impl<T: Translate> Disturbed for Tester<T> {
         seen: &mut dyn FnMut(&State, &[u8; WINDOW_BYTES]),
     ) -> Outcome {
         let steps = match disturbance {
-            Disturbance::Interrupt(after) => Some(after),
-            Disturbance::Faults => None,
+            Disturbance::Interrupt(after) | Disturbance::Interrupts(after) => Some(after),
+            Disturbance::Faults | Disturbance::Pages => None,
         };
         let disturbing = Disturbing {
             seen,
+            by: disturbance,
             steps,
             pending: false,
-            faults: disturbance == Disturbance::Faults,
-            open: true,
+            closed: 0,
             left_at: 0,
             again: None,
         };
@@ -196,6 +200,8 @@ impl<T: Translate> Tester<T> {
             thread: &mut self.thread,
             window: &mut self.window,
             cache: &self.cache,
+            plan: &self.plan,
+            old: Old::default(),
             by_hand: self.by_hand.then_some(&mut *memory.bytes),
             limit: &self.limit,
             others: &[],
@@ -212,7 +218,7 @@ impl<T: Translate> Tester<T> {
         self.limit.turn();
         assert_eq!(stopped, Stopped::Left, "the translator's units don't run");
         let outcome = case.outcome;
-        case.open(true);
+        case.close(0);
         self.interrupted = case.interrupted;
         *state = arm(&self.vcpu);
         if !self.by_hand {
@@ -281,18 +287,130 @@ const fn unaligned(access: Access) -> u32 {
 const SVC: u32 = 0x15;
 const BRK: u32 = 0x3c;
 
-/// Clears what a unit may have had in registers and [`Frame`] has no room for. Another host's way out
-/// may lose it, though this one's does not.
+/// Overwrites what a unit may have had in registers and [`Frame`] has no room for, as another host's way out
+/// may lose it. This one's leaves it alone.
 fn forget() {
-    // SAFETY: every host has AVX, as units use it, and Rust keeps nothing in these halves across a call.
-    unsafe { _mm256_zeroupper() };
+    // SAFETY: every host has AVX2, as units use it, and all that changes is named.
+    unsafe {
+        asm!(
+            ".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
+            "vpcmpeqb ymm\\n, ymm\\n, ymm\\n",
+            ".endr",
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+            out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+            out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
+            out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
     if is_x86_feature_detected!("avx512f") {
-        // SAFETY: it has the register, which is named as changed.
-        unsafe { asm!("kxorw k1, k1, k1", out("k1") _, options(nomem, nostack, preserves_flags)) };
+        // SAFETY: it has the registers, which are named as changed.
+        unsafe {
+            asm!(
+                ".irp n, 0, 1, 2, 3, 4, 5, 6, 7",
+                "kxnorw k\\n, k\\n, k\\n",
+                ".endr",
+                out("k0") _, out("k1") _, out("k2") _, out("k3") _,
+                out("k4") _, out("k5") _, out("k6") _, out("k7") _,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+/// The registers whose places in the vCPU were not up to date when it last left a unit, as their values were in
+/// host registers, and what the places had: X0 to X30 and SP, and V0 to V31.
+///
+/// To tell the state the runtime puts all values in their places, and a unit that counts on a place without a
+/// right to would find them there, by luck. So they get back what they had.
+#[derive(Default)]
+struct Old {
+    x: [Option<u64>; 32],
+    v: [Option<[u64; 2]>; 32],
+}
+
+/// What is in a place from which nobody should read.
+const RUBBISH: u64 = 0xbad0_bad1_bad2_bad3;
+
+fn general(cpu: &mut Cpu, at: usize) -> &mut u64 {
+    cpu.x.get_mut(at).unwrap_or(&mut cpu.sp)
+}
+
+impl Old {
+    /// Those of a vCPU that left with this frame, where its registers were as `map` says.
+    fn new(cpu: &mut Cpu, frame: &Frame, map: &RegisterMap) -> Old {
+        let mut old = Old::default();
+        for (at, home) in map.x.iter().enumerate() {
+            let place = *general(cpu, at);
+            if let Home::Reg(home) = *home
+                && frame.gpr[usize::from(home)] != place
+            {
+                old.x[at] = Some(place);
+            }
+        }
+        for (at, home) in map.v.iter().enumerate() {
+            if let Home::Reg(home) = *home
+                && frame.v[usize::from(home)] != cpu.v[at]
+            {
+                old.v[at] = Some(cpu.v[at]);
+            }
+        }
+        old
+    }
+
+    /// Puts them back for a unit that goes on where its registers are as `map` says.
+    fn put_back(&self, cpu: &mut Cpu, map: &RegisterMap) {
+        for at in 0..32 {
+            if let (Home::Reg(_), Some(old)) = (map.x[at], self.x[at]) {
+                *general(cpu, at) = old;
+            }
+            if let (Home::Reg(_), Some(old)) = (map.v[at], self.v[at]) {
+                cpu.v[at] = old;
+            }
+        }
+    }
+
+    /// Those of a unit that is entered: whatever the plan has in host registers.
+    fn all() -> Old {
+        Old {
+            x: [Some(RUBBISH); 32],
+            v: [Some([RUBBISH; 2]); 32],
+        }
     }
 }
 
 impl Case<'_, '_> {
+    /// Overwrites what a unit that goes on with this frame must not count on.
+    fn spoil(&self, vcpu: &mut Vcpu, frame: &Frame) {
+        forget();
+        // SAFETY: the unit is the one that the vCPU is about to go on in.
+        let Some(origin) = (unsafe { self.cache.origin(frame.rip) }) else {
+            return;
+        };
+        let cpu = &mut vcpu.cpu;
+        match &origin.map {
+            Some(map) => self.old.put_back(cpu, map),
+            None if frame.rip == origin.start => Old::all().put_back(cpu, &self.plan.map),
+            // The row may have stored some of them, to free their host registers.
+            None => self.old.put_back(cpu, &self.plan.map),
+        }
+        if !matches!(origin.row.flags, FlagsAt::Saved | FlagsAt::SavedAnd(_)) {
+            cpu.flags = Flags::from_arm(!to_arm(origin.row.flags, cpu.flags, frame.eflags));
+        }
+    }
+
+    /// Notes which places in the vCPU were old when it left a unit.
+    fn note_old(&mut self, left: Left, vcpu: &mut Vcpu, frame: &Frame) {
+        // The runtime looks for the call of a stub, and not behind it.
+        let at = frame.rip - u64::from(matches!(left, Left::Stub(_)));
+        // SAFETY: the vCPU just left the unit there, and is quiet later.
+        let origin = unsafe { self.cache.origin(at) };
+        self.old = origin.map_or_else(Old::default, |origin| {
+            let map = origin.map.as_ref().unwrap_or(&self.plan.map);
+            Old::new(&mut vcpu.cpu, frame, map)
+        });
+    }
+
     /// Whether the instruction at `pc` is one of the words.
     fn has(&self, pc: u64) -> bool {
         let offset = pc.wrapping_sub(self.at);
@@ -304,33 +422,50 @@ impl Case<'_, '_> {
         Next::Leave
     }
 
-    /// Lets accesses to the window work, or fault, in a run that is disturbed by that.
-    fn open(&mut self, open: bool) {
+    /// Lets accesses to these pages of the window fault, and to the others work, in a run that is disturbed by
+    /// that.
+    fn close(&mut self, closed: u32) {
         const CLOSED: Rights = Rights {
             read: false,
             write: false,
             execute: false,
         };
-        if let Some(disturbing) = &mut self.disturbed
-            && disturbing.faults
-            && disturbing.open != open
-        {
-            disturbing.open = open;
-            let rights = if open { Rights::READ_WRITE } else { CLOSED };
-            let done = self.window.protect(WINDOW, rights);
+        let Some(disturbing) = &mut self.disturbed else {
+            return;
+        };
+        let faults = matches!(disturbing.by, Disturbance::Faults | Disturbance::Pages);
+        if !faults || self.by_hand.is_some() {
+            return;
+        }
+        let changed = disturbing.closed ^ closed;
+        disturbing.closed = closed;
+        let mut protect = |range, closed| {
+            let rights = if closed { CLOSED } else { Rights::READ_WRITE };
+            let done = self.window.protect(range, rights);
             assert!(done.is_ok(), "the window's rights: {done:?}");
+        };
+        if changed == ALL_PAGES && matches!(closed, 0 | ALL_PAGES) {
+            return protect(WINDOW, closed != 0);
+        }
+        for page in (0..PAGES).filter(|page| changed >> page & 1 != 0) {
+            let start = WINDOW.start + u64::from(page) * HOST_PAGE;
+            protect(start..start + HOST_PAGE, closed >> page & 1 != 0);
         }
     }
 
     /// Tells what a disturbance found.
     fn show(&mut self, vcpu: &Vcpu) {
-        self.open(true);
+        self.close(0);
         let Some(disturbing) = &mut self.disturbed else {
             return;
         };
         let mut memory = [0; WINDOW_BYTES];
-        let copied = self.window.read(WINDOW_AT, &mut memory);
-        assert_eq!(copied, Ok(()), "the window went away");
+        if let Some(bytes) = &self.by_hand {
+            memory = **bytes;
+        } else {
+            let copied = self.window.read(WINDOW_AT, &mut memory);
+            assert_eq!(copied, Ok(()), "the window went away");
+        }
         (disturbing.seen)(&arm(vcpu), &memory);
     }
 
@@ -356,11 +491,12 @@ impl Case<'_, '_> {
                 }
             }
             if again.is_none() {
-                self.open(false);
+                self.close(ALL_PAGES);
             }
+            self.spoil(vcpu, frame);
             // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
             let left = unsafe { self.thread.enter(vcpu, frame) };
-            forget();
+            self.note_old(left, vcpu, frame);
             let mut counted = false;
             if let Some(disturbing) = &mut self.disturbed {
                 disturbing.left_at = frame.rip;
@@ -443,7 +579,7 @@ impl Host for Case<'_, '_> {
                 let open = self
                     .disturbed
                     .as_ref()
-                    .is_none_or(|disturbing| disturbing.open);
+                    .is_none_or(|disturbing| disturbing.closed == 0);
                 open && self.window.read(va, to).is_ok()
             }
         }
@@ -471,8 +607,10 @@ impl Host for Case<'_, '_> {
         if self.by_hand.is_some() && WINDOW.contains(&va) {
             return AfterFault::ByHand;
         }
-        let closed = |disturbing: &Disturbing| disturbing.faults && !disturbing.open;
-        if self.disturbed.as_ref().is_some_and(closed) && WINDOW.contains(&va) {
+        let page = 1 << (va.wrapping_sub(WINDOW_AT) / HOST_PAGE).min(31);
+        let closed = self.disturbed.as_ref();
+        let closed = closed.map_or(0, |disturbing| disturbing.closed);
+        if closed & page != 0 {
             self.show(vcpu);
             if let Some(disturbing) = &mut self.disturbed {
                 // SAFETY: the vCPU just left the unit there, and is quiet later.
@@ -481,6 +619,9 @@ impl Host for Case<'_, '_> {
                 let next = instruction.and_then(|last| unsafe { self.cache.behind(&last) });
                 // Without a next one it leaves the unit.
                 disturbing.again = Some(next.map_or(u64::MAX, |next| next.start));
+                if disturbing.by == Disturbance::Pages {
+                    self.close(closed & !page);
+                }
             }
             return Next::Resume.into();
         }
@@ -522,6 +663,10 @@ impl Host for Case<'_, '_> {
         if let Some(disturbing) = &mut self.disturbed
             && std::mem::take(&mut disturbing.pending)
         {
+            if let Disturbance::Interrupts(after) = &mut disturbing.by {
+                *after += 1;
+                disturbing.steps = Some(*after);
+            }
             self.show(vcpu);
         }
         Next::Resume
@@ -865,10 +1010,13 @@ mod tests {
         let at = CODE_AT + number as u64 * PAGE;
         (vcpu.cpu.pc, vcpu.cpu.x[1]) = (at, x1);
         let limit = Limit::new(LIMIT, thread.interrupter()).unwrap();
+        let plan = Plan::new(Features::default());
         let mut case = Case {
             thread,
             window: &mut data(nowhere(), 4096),
             cache,
+            plan: &plan,
+            old: Old::default(),
             by_hand: None,
             limit: &limit,
             others,
@@ -879,7 +1027,6 @@ mod tests {
             outcome: Outcome::Done,
             disturbed: None,
         };
-        let plan = Plan::new(Features::default());
         let mut runtime = Runtime::new(cache, code, &plan, number);
         let stopped = runtime.run(&mut vcpu, &mut case, translator);
         assert_eq!(stopped, Stopped::Left);

@@ -103,8 +103,14 @@ pub trait Machine {
 pub enum Disturbance {
     /// An interrupt after this many host instructions.
     Interrupt(u32),
+    /// The same, and then again and again, each time after one more. The run goes on where it was interrupted as
+    /// if it had just come there.
+    Interrupts(u32),
     /// Every access to the window faults once, and works when it is tried again.
     Faults,
+    /// The same for each page of 4 KiB that an access touches: one over the end of a page faults twice, the
+    /// second time with a half of it done.
+    Pages,
 }
 
 /// A [`Machine`] that can be disturbed while it runs, as by an interrupt of a real one or by a page that
@@ -113,7 +119,8 @@ pub trait Disturbed: Machine {
     /// Runs `words` as [`Machine::run`] does, with a disturbance. Each time it takes effect, `seen` gets
     /// the registers and the window as the system that handles it would find them.
     ///
-    /// A run that ends before the interrupt never calls `seen`.
+    /// A run that ends before the interrupt never calls `seen`. What a system may lose on the way there and back,
+    /// by docs/interfaces.md, the machine overwrites.
     fn run_disturbed(
         &mut self,
         words: &[u32],

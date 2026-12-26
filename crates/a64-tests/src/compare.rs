@@ -197,8 +197,8 @@ pub fn compare_blocks(
     })
 }
 
-/// The same with every block disturbed: with an interrupt at each of its host instructions in turn, or
-/// with every access faulting once. What the disturbance finds must be the state between two
+/// The same with every block disturbed: with an interrupt at each of its host instructions in turn, and with
+/// many in one run, or with every access faulting once, and once for each page. What the disturbance finds must be the state between two
 /// instructions, and the end must be the same.
 ///
 /// # Errors
@@ -213,18 +213,47 @@ pub fn compare_disturbed(
     each_block(machine, maker, kind, numbers, |machine, block| {
         let trace = block::trace(machine, block, true)?;
         if faults {
-            return disturbed(machine, block, &trace, Disturbance::Faults).1;
+            that_faults(machine, block, &trace)
+        } else {
+            interrupted(machine, block, &trace)
         }
-        // Long runs repeat themselves: of those not every place is tried.
-        let places = (0..300).chain((300..).step_by(7));
-        for after in places {
-            match disturbed(machine, block, &trace, Disturbance::Interrupt(after)) {
-                (true, None) => {}
-                (_, wrong) => return wrong,
-            }
-        }
-        None
     })
+}
+
+/// What a program that is no recorded block does otherwise than its instructions one at a time: by itself, with
+/// all kinds of disturbances. `None` as well where [`block::trace`] has none, or an instruction is undefined.
+pub fn compare_program(machine: &mut impl Disturbed, program: &Case) -> Option<String> {
+    let what = in_all_ways(machine, program)?;
+    Some(tell(machine, program.clone(), what, in_all_ways))
+}
+
+fn in_all_ways(machine: &mut impl Disturbed, program: &Case) -> Option<String> {
+    let trace = block::trace(machine, program, true)?;
+    if trace.outcome == Outcome::Undefined {
+        return None;
+    }
+    whole(machine, program)
+        .or_else(|| that_faults(machine, program, &trace))
+        .or_else(|| interrupted(machine, program, &trace))
+}
+
+fn that_faults(machine: &mut impl Disturbed, block: &Case, trace: &Trace) -> Option<String> {
+    let ways = [Disturbance::Faults, Disturbance::Pages];
+    ways.into_iter()
+        .find_map(|by| disturbed(machine, block, trace, by).1)
+}
+
+fn interrupted(machine: &mut impl Disturbed, block: &Case, trace: &Trace) -> Option<String> {
+    // Long runs repeat themselves: of those not every place is tried.
+    let places = (0..300).chain((300..).step_by(7));
+    for after in places {
+        match disturbed(machine, block, trace, Disturbance::Interrupt(after)) {
+            (true, None) => {}
+            (_, wrong @ Some(_)) => return wrong,
+            (false, None) => break,
+        }
+    }
+    (1..8).find_map(|after| disturbed(machine, block, trace, Disturbance::Interrupts(after)).1)
 }
 
 /// Calls `wrong` for each block whose instructions do alone what the chip did, and again for smaller
@@ -243,7 +272,7 @@ fn each_block<M: Machine>(
         if chip == Some(0) {
             continue;
         }
-        let mut block = maker.block(kind, number);
+        let block = maker.block(kind, number);
         let trace = block::trace(machine, &block, false);
         if chip.is_none() && trace.is_none() {
             continue;
@@ -269,29 +298,47 @@ fn each_block<M: Machine>(
             }
             continue;
         }
-        let Some(mut what) = wrong(machine, &block) else {
+        let Some(what) = wrong(machine, &block) else {
             continue;
         };
         score.wrong += 1;
         if score.examples.len() == EXAMPLES {
             continue;
         }
-        while let Some((smaller, still)) = smaller(&block, |block| wrong(machine, block)) {
-            (block, what) = (smaller, still);
-        }
-        let mut text = format!("{kind:?} {number}: {what}\n  from {:x?}\n", block.state);
-        for (at, &word) in (0..).step_by(4).zip(&block.words) {
-            // Writing to a string does not fail.
-            let _ = writeln!(text, "{at:4x}: {word:08x} {}", decode(word));
-        }
-        score.examples.push(text);
+        let text = tell(machine, block, what, &mut wrong);
+        score.examples.push(format!("{kind:?} {number}: {text}"));
     }
     Ok(score)
 }
 
+/// What is wrong with a block, and the block without what that does not need.
+fn tell<M>(
+    machine: &mut M,
+    mut block: Case,
+    mut what: String,
+    mut wrong: impl FnMut(&mut M, &Case) -> Option<String>,
+) -> String {
+    while let Some((smaller, still)) = smaller(&block, |block| wrong(machine, block)) {
+        (block, what) = (smaller, still);
+    }
+    let mut text = format!("{what}\n  from {:x?}\n", block.state);
+    let words = (0..).step_by(4).zip(&block.words);
+    for (at, &word) in words.filter(|&(_, &word)| word != NOP) {
+        // Writing to a string does not fail.
+        let _ = writeln!(text, "{at:4x}: {word:08x} {}", decode(word));
+    }
+    let _ = writeln!(
+        text,
+        "{:4x}: the end. What is left out is NOP",
+        4 * block.words.len()
+    );
+    text
+}
+
+const NOP: u32 = 0xd503_201f;
+
 /// The block without its last word, or with a NOP for one of the others, if it is wrong still.
 fn smaller(block: &Case, mut wrong: impl FnMut(&Case) -> Option<String>) -> Option<(Case, String)> {
-    const NOP: u32 = 0xd503_201f;
     let mut shorter = block.clone();
     shorter.words.pop();
     if let Some(what) = wrong(&shorter) {
@@ -482,7 +529,7 @@ fn between(
         // A store that faults may have done a part of what it does.
         let after = ends
             .get(at + 1)
-            .filter(|_| disturbance == Disturbance::Faults);
+            .filter(|_| matches!(disturbance, Disturbance::Faults | Disturbance::Pages));
         let after = after.map_or(before, |(_, after)| after);
         let mut bytes = memory.iter().zip(before.iter().zip(after.iter()));
         let at = bytes.position(|(now, (a, b))| now != a && now != b)?;

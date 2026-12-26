@@ -18,8 +18,9 @@ use std::env;
 use std::error::Error;
 use std::sync::LazyLock;
 
-use a64_tests::block::{Kind, LARGE, Maker};
-use a64_tests::compare::{compare_blocks, compare_disturbed};
+use a64_tests::block::{EDGES, Kind, LARGE, Maker};
+use a64_tests::case::Case;
+use a64_tests::compare::{compare_blocks, compare_disturbed, compare_program};
 use a64_tests::table::Table;
 use run_user::{Tester, features};
 use state::{Features, Plan};
@@ -30,9 +31,9 @@ use xlate::Translator;
 enum By {
     /// As they are.
     Themselves,
-    /// With an interrupt after each of their host instructions in turn.
+    /// With an interrupt after each of their host instructions in turn, and with many in one run.
     Interrupts,
-    /// With each access to memory faulting once.
+    /// With each access to memory faulting once, and once for each page it touches.
     Faults,
     /// With each access to memory done by the runtime.
     Hand,
@@ -66,10 +67,10 @@ fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Erro
     })
 }
 
-/// Compares so many large blocks, or as many as the environment's `BLOCKS_LARGE` says.
-fn hold_large(kind: Kind, by: By, count: u32) -> Result<(), Box<dyn Error>> {
+/// Compares so many blocks from [`LARGE`] or [`EDGES`] on, or as many as the environment's `BLOCKS_LARGE` says.
+fn hold_large(kind: Kind, by: By, count: u32, first: u32) -> Result<(), Box<dyn Error>> {
     let count = number("BLOCKS_LARGE")?.unwrap_or(count);
-    let first = LARGE + number("BLOCKS_FIRST")?.unwrap_or(0) * count;
+    let first = first + number("BLOCKS_FIRST")?.unwrap_or(0) * count;
     compare(kind, by, 1000, |maker, _, _| {
         // Each place in a long one takes as long as all that comes before it.
         let short = |number: &u32| maker.block(kind, *number).words.len() < 64;
@@ -156,25 +157,66 @@ hold! {
 }
 
 macro_rules! hold_large {
-    ($($name:ident: $kind:ident $by:ident $count:literal;)*) => {
+    ($($name:ident: $first:ident $kind:ident $by:ident $count:literal;)*) => {
         $(#[test]
         fn $name() -> Result<(), Box<dyn Error>> {
-            hold_large(Kind::$kind, By::$by, $count)
+            hold_large(Kind::$kind, By::$by, $count, $first)
         }
         )*
     };
 }
 
 hold_large! {
-    large_integer_blocks: Integer Themselves 100;
-    large_memory_blocks: Memory Themselves 100;
-    large_vector_memory_blocks: VectorMemory Themselves 100;
-    large_atomic_blocks: Atomic Themselves 100;
-    large_float_blocks: Float Themselves 100;
-    large_vector_blocks: Vector Themselves 100;
-    large_memory_blocks_that_fault: Memory Faults 30;
-    large_vector_blocks_that_fault: Vector Faults 30;
-    large_integer_blocks_interrupted: Integer Interrupts 40;
-    large_memory_blocks_interrupted: Memory Interrupts 40;
-    large_vector_blocks_interrupted: Vector Interrupts 40;
+    large_integer_blocks: LARGE Integer Themselves 100;
+    large_memory_blocks: LARGE Memory Themselves 100;
+    large_vector_memory_blocks: LARGE VectorMemory Themselves 100;
+    large_atomic_blocks: LARGE Atomic Themselves 100;
+    large_float_blocks: LARGE Float Themselves 100;
+    large_vector_blocks: LARGE Vector Themselves 100;
+    large_memory_blocks_that_fault: LARGE Memory Faults 30;
+    large_vector_blocks_that_fault: LARGE Vector Faults 30;
+    large_integer_blocks_interrupted: LARGE Integer Interrupts 40;
+    large_memory_blocks_interrupted: LARGE Memory Interrupts 40;
+    large_vector_blocks_interrupted: LARGE Vector Interrupts 40;
+    memory_blocks_at_edges_that_fault: EDGES Memory Faults 500;
+    vector_memory_blocks_at_edges_that_fault: EDGES VectorMemory Faults 500;
+    atomic_blocks_at_edges_that_fault: EDGES Atomic Faults 500;
+    float_blocks_at_edges_that_fault: EDGES Float Faults 500;
+    vector_blocks_at_edges_that_fault: EDGES Vector Faults 500;
+    memory_blocks_at_edges_interrupted: EDGES Memory Interrupts 40;
+    vector_memory_blocks_at_edges_interrupted: EDGES VectorMemory Interrupts 40;
+    vector_blocks_at_edges_interrupted: EDGES Vector Interrupts 20;
+    memory_blocks_at_edges_by_hand: EDGES Memory Hand 100;
+    vector_memory_blocks_at_edges_by_hand: EDGES VectorMemory Hand 100;
+}
+
+/// How often each encoding is tried.
+const TRIES: u32 = 12;
+
+#[test]
+fn an_access_alone_can_fault_and_be_interrupted_anywhere() -> Result<(), Box<dyn Error>> {
+    let tries = number("BLOCKS_LARGE")?.unwrap_or(TRIES);
+    let first = number("BLOCKS_FIRST")?.unwrap_or(0) * tries;
+    let table = Table::new();
+    let mut wrong = 0;
+    for features in [Features::default(), features()] {
+        let plan = Plan::new(features);
+        let mut tester = Tester::new(Translator::new(plan.clone()), plan)?;
+        let mut cases = 0;
+        for leaf in table.leaves.iter().filter(|leaf| leaf.decoded()) {
+            let numbers = first..first + tries;
+            for case in numbers.filter_map(|number| Case::over_an_edge(leaf, number)) {
+                cases += 1;
+                if let Some(what) = compare_program(&mut tester, &case) {
+                    println!("{}, {features:?}: {what}", leaf.name);
+                    wrong += 1;
+                    break;
+                }
+            }
+        }
+        println!("{features:?}: {cases} cases");
+        assert!(cases > 300 * tries as usize, "too few accesses");
+    }
+    assert_eq!(wrong, 0, "see above");
+    Ok(())
 }

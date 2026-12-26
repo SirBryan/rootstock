@@ -66,6 +66,9 @@ impl Kind {
 
 /// The first number of a large block.
 pub const LARGE: u32 = 1 << 24;
+/// The first number of one that is made as those are, but is short, and mostly works across the ends of pages of
+/// 4 KiB, with copies from one place to another that may overlap. X29 and X30 are registers as any other.
+pub const EDGES: u32 = 1 << 25;
 
 /// Encodings of one group, and how often they come beside the others.
 struct Group {
@@ -261,7 +264,8 @@ impl Maker {
         for at in (1..all.len()).rev() {
             all.swap(at, random.below(at as u64 + 1) as usize);
         }
-        let calls = random.below(3) == 0;
+        let edges = number >= EDGES;
+        let calls = random.below(3) == 0 && !edges;
         let taken = |n: &u8| !(calls && *n == 30);
         let mut free = all.into_iter().filter(taken);
         let mut next = || free.next().unwrap_or_default();
@@ -271,7 +275,14 @@ impl Maker {
             0 => 8 + random.below(12),
             _ => 3 + random.below(4),
         } as usize;
-        let pool: Vec<u8> = free.take(shared).collect();
+        let mut pool: Vec<u8> = free.take(shared).collect();
+        if edges {
+            let [a, b] = bases;
+            let [c, d] = counters;
+            let used = |n: &u8| [a, b, c, d].contains(n);
+            pool.extend([29, 30].into_iter().filter(|n| !used(n)));
+            // One that is there twice is taken twice as often, which does no harm.
+        }
         let mut block = Block {
             plain: &self.plain[kind as usize],
             memory: &self.memory[kind as usize],
@@ -285,6 +296,7 @@ impl Maker {
             calls,
             kind,
             large: number >= LARGE,
+            edges,
             far: false,
             tables: Vec::new(),
         };
@@ -318,8 +330,9 @@ struct Block<'a> {
     untouched: [bool; 2],
     calls: bool,
     kind: Kind,
-    /// See [`LARGE`].
+    /// See [`LARGE`] and [`EDGES`].
     large: bool,
+    edges: bool,
     /// Words are far apart, for a long one.
     far: bool,
     tables: Vec<Targets>,
@@ -887,9 +900,54 @@ impl Block<'_> {
         }
     }
 
+    /// Some loads from one base and the stores of what they load to another, which may be the same.
+    fn copy(&mut self) {
+        // LDRB, LDR W, LDR X, LDP W, LDPSW, LDP X, LDR Q, LDP Q; the stores have bit 22 clear.
+        const FORMS: [(u32, bool); 8] = [
+            (0x3940_0000, false),
+            (0xb940_0000, false),
+            (0xf940_0000, false),
+            (0x2940_0000, true),
+            (0x6940_0000, true),
+            (0xa940_0000, true),
+            (0x3dc0_0000, false),
+            (0xad40_0000, true),
+        ];
+        let forms = if self.kind == Kind::Memory { 6 } else { 8 };
+        let (form, pair) = FORMS[self.random.below(forms) as usize];
+        // What LDPSW loads is stored as words.
+        let store = if form == 0x6940_0000 {
+            0x2900_0000
+        } else {
+            form & !(1 << 22)
+        };
+        let [from, to] = [(); 2].map(|()| u32::from(self.base()) << 5);
+        let first = self.random.below(6) as u32;
+        let mut stores = Vec::new();
+        for at in first..first + 1 + self.random.below(4) as u32 {
+            let [a, b] = [(); 2].map(|()| self.shared());
+            let which = if !pair {
+                at << 10 | a
+            } else if a != b {
+                (2 * at) << 15 | b << 10 | a
+            } else {
+                continue;
+            };
+            self.words.push(form | from | which);
+            stores.push(store | to | which);
+            if self.one_in(3) {
+                self.words.append(&mut stores);
+            }
+        }
+        self.words.append(&mut stores);
+    }
+
     /// Some instructions that belong together, with `depth` loops around them.
     fn piece(&mut self, depth: usize) {
         let accesses = if self.kind == Kind::Integer { 0 } else { 38 };
+        if self.edges && self.kind != Kind::Integer && self.one_in(8) {
+            return self.copy();
+        }
         if self.large && self.one_in(12) {
             return match self.random.below(3) {
                 0 if self.kind != Kind::Integer => self.switch(),
@@ -937,7 +995,9 @@ impl Block<'_> {
         const RET: u32 = 0xd65f_03c0;
         const PUSH: u32 = 0xa9bf_7bfd;
         const POP: u32 = 0xa8c1_7bfd;
-        let length = if self.large {
+        let length = if self.edges {
+            3 + self.random.below(38) as usize
+        } else if self.large {
             let most = [40, 40, 40, 550, 550, 550, 550, 6000][self.random.below(8) as usize];
             self.far = most == 6000;
             10 + self.random.below(most) as usize
@@ -1054,8 +1114,11 @@ impl Block<'_> {
         for n in self.counters {
             x[usize::from(n)] = 1 + random.below(3);
         }
+        let edges = self.edges;
         let mut place = |unit| {
-            let at = if random.below(24) == 0 {
+            let at = if edges && random.below(8) != 0 {
+                4096 * (1 + random.below(3)) - random.below(96)
+            } else if random.below(24) == 0 {
                 WINDOW_BYTES as u64 - 1 - random.below(512)
             } else {
                 4096 + random.below(8192)

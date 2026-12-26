@@ -9,6 +9,7 @@ use a64::{
     V3Op, Wb, decode,
 };
 
+use crate::block::reach;
 use crate::random::Random;
 use crate::table::Leaf;
 use crate::values::{self, Class, Pair};
@@ -261,6 +262,37 @@ impl Case {
         random.bits();
         let word = random.word() & !(leaf.mask | leaf.loose) | leaf.value;
         Case::of(leaf, word, random)
+    }
+
+    /// The same, but for an access that goes to the window through a register: it is over the end of a page of
+    /// 4 KiB, or if that can't be, just before it.
+    #[must_use]
+    pub fn over_an_edge(leaf: &Leaf, number: u32) -> Option<Case> {
+        let mut case = Case::new(leaf, number)?;
+        let insts = case.words.iter().map(|&word| decode(word));
+        let inst = insts.max_by_key(|inst| inst.access().map(|access| access.bytes))?;
+        let access = inst.access()?;
+        let bytes = u64::from(access.bytes.max(1));
+        let at = reach(&inst, &case.state)?;
+        let mut random = Random(u64::from(number));
+        random.bits();
+        let before = if access.ordered {
+            bytes.next_power_of_two()
+        } else {
+            1 + random.below(bytes)
+        };
+        let by = (WINDOW_AT + 4096 * (1 + random.below(3)) - before).wrapping_sub(at);
+        for base in 0..32 {
+            let mut moved = case.state;
+            let by = if base == 31 { by & !15 } else { by };
+            let register = moved.x.get_mut(base).unwrap_or(&mut moved.sp);
+            *register = register.wrapping_add(by);
+            if by != 0 && reach(&inst, &moved) == Some(at.wrapping_add(by)) {
+                case.state = moved;
+                break;
+            }
+        }
+        Some(case)
     }
 
     /// A case for one word of an encoding, or `None` as for [`Case::new`].
