@@ -1712,22 +1712,26 @@ fn psci_refuses_what_does_not_exist() {
             "{x:x?}"
         );
     }
-    // The first two have no 64-bit form. What macOS asks for and does without: a hypervisor's name and its
-    // list of functions, and the wait for another vCPU.
-    for function in [
-        0xc400_0000,
-        0xc400_0008,
-        0x8400_000c,
-        0x8300_ff01,
-        0x8300_feff,
-        0xc300_0005,
-    ] {
+    // The first two have no 64-bit form. The last one waits for another vCPU, which a kernel calls only where
+    // the service is offered.
+    for function in [0xc400_0000, 0xc400_0008, 0x8400_000c, 0xc300_0005] {
         assert_eq!(
             call(&mut fixture, &power, [function, 0, 0, 0]),
             (Call::Unknown(function as u32), NOT_SUPPORTED)
         );
     }
     assert_eq!(power[1].orders(), None);
+}
+
+#[test]
+fn a_kernel_that_asks_for_a_hypervisors_service_hears_that_there_is_none() {
+    let mut fixture = Fixture::new();
+    for function in [0x8300_ff01, 0x8300_ff03, 0x8300_feff] {
+        assert_eq!(
+            call(&mut fixture, &[], [function, 0, 0, 0]),
+            (Call::NotOffered(function as u32), NOT_SUPPORTED)
+        );
+    }
 }
 
 /// A macOS kernel stops for good if one of these fails, and uses X1 to X3 behind them ([`call`] sees to

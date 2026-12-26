@@ -618,6 +618,10 @@ impl Monitor {
                 self.sleep_until_interrupted(vcpu);
                 return self.start(vcpu, entry, context);
             }
+            Call::NotOffered(function) => system::once(
+                Said::Call(function),
+                format_args!("hvc {function:#x} asks for a hypervisor's own service: none offered"),
+            ),
             Call::Unknown(function) => system::once(
                 Said::Call(function),
                 format_args!("hvc with function {function:#x}, which there is none of"),

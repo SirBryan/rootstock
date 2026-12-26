@@ -805,6 +805,10 @@ impl Runner {
                 self.sleep(|system, vcpu| system.wakes(vcpu).then_some(()));
                 return self.start(entry, context);
             }
+            Call::NotOffered(function) => system::once(
+                Said::Call(function),
+                format_args!("hvc {function:#x} asks for a hypervisor's own service: none offered"),
+            ),
             Call::Unknown(function) => system::once(
                 Said::Call(function),
                 format_args!("hvc with function {function:#x}, which there is none of"),

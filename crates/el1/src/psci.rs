@@ -3,8 +3,8 @@
 //!
 //! macOS calls two more services the same way. One sets the keys of pointer signatures, as a virtual
 //! machine of Apple's gives a kernel none of its own: signatures are not checked here, so there is nothing
-//! to do, but the kernel stops for good if it is refused. The other one is a convenience that it asks for
-//! and does without ([`Call::Unknown`]).
+//! to do, but the kernel stops for good if it is refused. The other is what Apple's hypervisor offers beside
+//! that. The kernel asks whether it is there and does without ([`Call::NotOffered`]).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
@@ -37,6 +37,9 @@ pub enum Call {
         entry: u64,
         context: u64,
     },
+    /// It asks for a hypervisor's own service, and X0 says that there is none, as is meant: on after the
+    /// instruction. For the log.
+    NotOffered(u32),
     /// There is no such function, and X0 says so: on after the instruction. For the log.
     Unknown(u32),
 }
@@ -80,6 +83,10 @@ const KEYS: [u32; 7] = [
 /// Asks which keys there are at the start: in X1 to X3 that of the A pair, of the B pair, and of EL0. The
 /// kernel gives them to its own first task and to programs that have no keys of their own.
 const DEFAULT_KEYS: u32 = 0xc100_0001;
+
+/// The questions about a hypervisor's own service: whose it is, its revision, and which functions it has.
+/// A kernel that gets no name calls none of its functions.
+const SERVICE: [u32; 3] = [0x8300_ff01, 0x8300_ff03, 0x8300_feff];
 
 /// Whether a vCPU runs, for all of them to see, and where it is to start.
 #[derive(Debug)]
@@ -234,6 +241,10 @@ pub fn hvc(vcpu: &mut Vcpu, immediate: u16, power: &[Power]) -> Call {
             // Any will do.
             vcpu.cpu.x[1..=3].fill(0);
             SUCCESS
+        }
+        _ if SERVICE.contains(&function) => {
+            call = Call::NotOffered(function);
+            NOT_SUPPORTED
         }
         _ => {
             call = Call::Unknown(function);
