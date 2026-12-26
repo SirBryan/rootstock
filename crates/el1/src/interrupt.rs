@@ -12,8 +12,9 @@ use crate::place::{Place, psr};
 use crate::{Machine, timer};
 
 /// In `private.pending`: the interrupt controller may have something for this vCPU. Whoever is kicked
-/// sets it.
-pub const LOOK: u32 = 1 << 0;
+/// sets it. They are the bits of PSTATE that can keep both kinds out, so that whoever writes those sees at
+/// once whether one is let in.
+pub const LOOK: u32 = (psr::I | psr::F) as u32;
 
 /// The offset of each kind of interrupt among four vectors.
 const IRQ: u64 = 0x80;
@@ -31,8 +32,7 @@ pub(crate) fn kicked(vcpu: &mut Vcpu, number: usize, kicks: Kicks) -> Kicks {
 /// may let interrupts in, so after all of this crate's.
 #[must_use]
 pub fn due(vcpu: &Vcpu) -> bool {
-    let masked = Place::Pstate.get(vcpu) & (psr::I | psr::F);
-    vcpu.private.pending & LOOK != 0 && masked != psr::I | psr::F
+    vcpu.private.pending & LOOK & !(Place::Pstate.get(vcpu) as u32) != 0
 }
 
 /// Takes the interrupt that waits, if there is one and it is let in. Then the vCPU goes on at the

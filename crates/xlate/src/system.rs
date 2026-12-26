@@ -29,6 +29,8 @@ const fn place(place: Place) -> Mem {
     private(offset_of!(Private, regs) + 8 * place as usize)
 }
 
+/// [`el1::LOOK`]: PSTATE's I and F, if an interrupt may be waiting.
+const PENDING: Mem = private(offset_of!(Private, pending));
 const PSTATE: Mem = place(Place::Pstate);
 /// Its bits, where SPSR_EL1 has them: SPSel, DAIF, SSBS, UAO and DIT.
 const OWN_STACK: i32 = 1;
@@ -91,8 +93,11 @@ impl Emitter<'_> {
                 field: PstateField::DaifClr,
                 imm,
             } if el1 => {
-                self.unless_pending();
                 let bits = i32::from(imm) << DAIF.trailing_zeros();
+                if bits & el1::LOOK as i32 != 0 {
+                    self.asm.test_imm(Width::B32, PENDING, bits);
+                    self.unless_let_in();
+                }
                 self.asm.alu_imm(Width::B32, Alu::And, PSTATE, !bits);
             }
             Inst::MsrImm {
@@ -255,7 +260,11 @@ impl Emitter<'_> {
                     SysReg::DIT => DIT,
                     SysReg::SSBS => SSBS,
                     _ => {
-                        self.unless_pending();
+                        // A kernel mostly puts back what kept them out already.
+                        self.asm.mov(Width::B32, RCX, RAX);
+                        self.asm.not(Width::B32, RCX);
+                        self.asm.test(Width::B32, PENDING, RCX);
+                        self.unless_let_in();
                         DAIF
                     }
                 };
@@ -282,11 +291,10 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// Before a change of PSTATE.DAIF that may let an interrupt in: the host makes it if one may be
-    /// waiting. Only an interrupt of the host's makes one wait, and that leaves the unit.
-    fn unless_pending(&mut self) {
-        let pending = private(offset_of!(Private, pending));
-        self.asm.test_imm(Width::B32, pending, el1::LOOK as i32);
+    /// Before a change of PSTATE.DAIF, behind a test of what it lets in and [`PENDING`]: the host makes it if
+    /// one may be waiting that is let in. Only an interrupt of the host's makes one wait, and that leaves the
+    /// unit.
+    fn unless_let_in(&mut self) {
         let waits = self.asm.jump_if(Cc::Ne);
         self.leave(waits, Away::Through(Stub::SysWrite, 0), false);
     }

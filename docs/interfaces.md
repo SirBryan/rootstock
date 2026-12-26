@@ -312,8 +312,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **`sys_write` may change what the unit was made for.** If the vCPU's `Ctx` or space is another one after `Resume`, it goes on at the next instruction through a lookup. If not, it stays in the unit, with
   the ARM registers that `Vcpu` then has, as SP may be another one. `MSR` of an immediate comes with a `SysReg` of the word's bits 20 to 5, so with the immediate in CRm, and no value.
 - **What EL1's units do themselves**: the registers that are a word (`el1::plain`), CurrentEL, SP_EL0, SPSel, DAIF, DIT, PAN, SSBS, and UAO but to set it. A DC by address,
-  other than ZVA, reads a byte there: nothing is to be done about the line, but the address may fault, for which the host finds the DC at `pc`. A unit unmasks interrupts only if `Private.pending` has no `el1::LOOK`, and asks the
-  host otherwise. So a host sets that bit before the vCPU goes on in translated code, whenever an interrupt may be waiting, masked or not.
+  other than ZVA, reads a byte there: nothing is to be done about the line, but the address may fault, for which the host finds the DC at `pc`. A write of DAIF that leaves I or F clear asks the
+  host if `Private.pending` has `el1::LOOK`, and is the unit's own otherwise. So a host sets that bit before the vCPU goes on in translated code, whenever an interrupt may be waiting, masked or not.
 - **The runtime needs no operands of stubs.** It takes the ARM word from the unit: those of `Svc` are for a host that does it by itself, and `SysRead` and `SysWrite` have only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.

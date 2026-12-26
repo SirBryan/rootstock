@@ -120,6 +120,7 @@ pub(super) fn run(number: u32) -> ! {
     }
     kernel_state(&mut b);
     kernel_registers(&mut b);
+    let_in(&mut b);
     barriers(&mut b);
     stripped(&mut b);
     noted(&mut b);
@@ -321,6 +322,36 @@ fn kernel_registers(b: &mut Bench) {
         }
     }
     b.vcpu.private.regs[el1::Place::Absent as usize] = 0;
+}
+
+/// A write of DAIF has the host look for an interrupt if one may wait, but only if it lets one in.
+fn let_in(b: &mut Bench) {
+    const MASKED: u64 = 0xf << 6;
+    let (at, pstate) = (own(b.number), el1::Place::Pstate as usize);
+    let before = b.vcpu.private.regs[pstate];
+    for (word, value, looks) in [
+        (msr_daifset(3), 0, false),
+        // SError and the debugger's.
+        (msr_daifclr(12), 0, false),
+        (msr_daifclr(2), 0, true),
+        (msr_daifclr(1), 0, true),
+        (msr_daifclr(15), 0, true),
+        (msr(SysReg::DAIF, 1), 3 << 6, false),
+        (msr(SysReg::DAIF, 1), !0, false),
+        (msr(SysReg::DAIF, 1), !(1 << 6), true),
+        (msr(SysReg::DAIF, 1), !(1 << 7), true),
+        (msr(SysReg::DAIF, 1), 0, true),
+    ] {
+        load(at, &[word, svc(WELL)]);
+        b.vcpu.private.regs[pstate] = before | MASKED;
+        b.vcpu.private.pending = el1::LOOK;
+        b.run(at, &[(1, value)]);
+        // Nothing waits, and whoever has looked knows it.
+        let looked = b.vcpu.private.pending == 0;
+        assert_eq!(looked, looks, "{word:#x} of {value:#x}");
+    }
+    b.vcpu.private.regs[pstate] = before;
+    b.vcpu.private.pending = 0;
 }
 
 /// XPACI and XPACD of anything, signed or not.
