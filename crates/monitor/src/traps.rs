@@ -45,6 +45,8 @@ pub(crate) struct Frame {
 global_asm!(
     ".text",
     ".balign 16",
+    // Rust may refer to it from another object file.
+    ".globl vectors",
     "vectors:",
     ".set n, 0",
     ".rept 256",

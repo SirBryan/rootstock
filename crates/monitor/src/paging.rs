@@ -16,6 +16,10 @@ pub(crate) const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 pub(crate) const DATA: u64 = PRESENT | WRITE | GLOBAL | NO_EXECUTE;
 pub(crate) const CONSTANTS: u64 = PRESENT | GLOBAL | NO_EXECUTE;
 pub(crate) const TEXT: u64 = PRESENT | GLOBAL;
+/// What ring 3 may write, and what it may only read. PAN keeps ring 0 from both, so the monitor has
+/// another address for each.
+pub(crate) const USER_DATA: u64 = DATA | USER;
+pub(crate) const USER_CONSTANTS: u64 = CONSTANTS | USER;
 
 /// The entry for `va` in the table at `table`, which is of `level`: 4 at the top, 1 for pages.
 pub(crate) fn entry(table: u64, va: u64, level: u32) -> *mut u64 {
@@ -54,6 +58,12 @@ pub(crate) unsafe fn map(root: u64, va: u64, pa: u64, len: u64, flags: u64) -> R
                 unsafe { e.write(value) };
             } else if value & LEAF != 0 {
                 return Err(Error::Taken(va));
+            } else if flags & USER & !value != 0 {
+                // Ring 3 reaches a page only if every level lets it; the other pages' own bits still
+                // keep it out of them.
+                value |= USER;
+                // SAFETY: as above.
+                unsafe { e.write(value) };
             }
             table = value & ADDRESS;
         }

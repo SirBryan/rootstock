@@ -4,9 +4,12 @@ use crate::layout::PAGE;
 use crate::paging::{self, DATA, map};
 use crate::percpu::{me, taken};
 use crate::traps::Frame;
+use crate::vcpus::{self, El};
 use crate::{apic, heap, log, start, x86};
 use core::arch::asm;
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, Ordering::*};
+use state::Vcpu;
 
 /// No ARM system starts here: it is not even a multiple of 4.
 pub(crate) const ENTRY: u64 = u64::MAX;
@@ -18,6 +21,7 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
         3 => nested(number),
         4 => x86::halt(),
         5 => together(),
+        6 => windows(number),
         _ => log::crash(format_args!("no self-test {test}")),
     }
 }
@@ -213,4 +217,118 @@ fn together() -> ! {
     }
     meet();
     log::crash(format_args!("{Slow}"))
+}
+
+/// How the monitor itself touches a byte in [`refused`].
+#[derive(Clone, Copy)]
+enum Touch {
+    Read,
+    Write,
+}
+
+/// Reads or writes the byte at `at`, with EFLAGS.AC set if `user`, which lets ring 0 at ring 3's
+/// pages. `None`: it went well; or the page fault's error code. A byte that can be written ends up
+/// as it was.
+fn refused(at: u64, touch: Touch, user: bool) -> Option<u64> {
+    const NONE: u64 = u64::MAX;
+    me().hook.set(Some(|f: &mut Frame| {
+        if f.vector != 14 || f.rcx != x86::read_cr2() {
+            return false;
+        }
+        (f.rax, f.rip) = (f.error, f.rdx);
+        true
+    }));
+    let mut error = NONE;
+    let write = u64::from(matches!(touch, Touch::Write));
+    // SAFETY: if the access faults, the handler goes on behind it with its error code in `rax`. AC is
+    // clear again at the end.
+    unsafe {
+        asm!(
+            "test {user}, {user}",
+            "jz 3f",
+            "stac",
+            "3:",
+            "lea rdx, [rip + 2f]",
+            "test {write}, {write}",
+            "jnz 4f",
+            "mov {byte}, [rcx]",
+            "jmp 2f",
+            "4:",
+            "lock or byte ptr [rcx], 0",
+            "2:",
+            "clac",
+            user = in(reg) u64::from(user),
+            write = in(reg) write,
+            byte = out(reg_byte) _,
+            in("rcx") at,
+            out("rdx") _,
+            inout("rax") error,
+        );
+    }
+    me().hook.set(None);
+    (error != NONE).then_some(error)
+}
+
+/// Each part of a vCPU's memory can be reached as rules 5 and 11 say, by either ring's address, and
+/// both addresses are of one memory.
+fn windows(number: u32) -> ! {
+    use Touch::{Read, Write};
+    const FINE: Option<u64> = None;
+    // Page faults say: 1, the page is there; 2, a write.
+    const ABSENT: Option<u64> = Some(0);
+    const FORBIDDEN: Option<u64> = Some(1);
+    const READ_ONLY: Option<u64> = Some(3);
+    let [user, kernel] = [El::El0, El::El1].map(|el| vcpus::vcpu(number, el) as u64);
+    let (cpu, shown, private) = (0, offset_of!(Vcpu, shown), offset_of!(Vcpu, private));
+    for part in [cpu, shown] {
+        let at = user + part as u64;
+        assert_eq!(refused(at, Read, false), FORBIDDEN);
+        assert_eq!(refused(at, Read, true), FINE);
+    }
+    assert_eq!(refused(user, Write, true), FINE);
+    assert_eq!(refused(user + shown as u64, Write, true), READ_ONLY);
+    assert_eq!(refused(user + private as u64, Read, true), ABSENT);
+    for part in [cpu, shown, private] {
+        assert_eq!(refused(kernel + part as u64, Write, false), FINE);
+    }
+    for (el, user) in [(El::El0, true), (El::El1, false)] {
+        let stack = vcpus::returns(number, el);
+        for at in [stack.start, stack.end - 1] {
+            assert_eq!(refused(at, Write, true), FINE);
+            assert_eq!(refused(at, Write, false) == FINE, !user);
+        }
+        for at in [stack.start - 1, stack.end] {
+            assert_eq!(refused(at, Read, true), ABSENT);
+        }
+        let mark = 0x1000 + u64::from(number) * 2 + u64::from(user);
+        // SAFETY: the last pair of a stack that nobody uses.
+        unsafe { vcpus::last_pair(number, el).write([0, mark]) };
+        meet();
+        same!(peek(stack.end - 8), mark);
+    }
+    // SAFETY: this vCPU's own registers, which nobody else uses.
+    unsafe { (*vcpus::vcpu(number, El::El1)).cpu.x[3] = u64::from(number) + 7 };
+    meet();
+    same!(
+        peek(user + offset_of!(Vcpu, cpu.x) as u64 + 24),
+        u64::from(number) + 7
+    );
+    let told = log::shared().state_at.load(Acquire)
+        + log::shared().state_size.load(Acquire) * u64::from(number);
+    // SAFETY: the VMM is told where the registers are, in the monitor's own memory.
+    let vcpu = unsafe { &*heap::reach(told).cast::<Vcpu>() };
+    same!(vcpu.cpu.x[3], u64::from(number) + 7);
+    meet();
+    if number == 0 {
+        x86::call_vmm(abi::Call::Off);
+    }
+    x86::halt()
+}
+
+/// The 8 bytes at one of ring 3's addresses.
+fn peek(at: u64) -> u64 {
+    let value;
+    // SAFETY: the caller has an address that ring 3 can read, and AC is clear again behind it.
+    unsafe { asm!("stac", "mov {}, [{}]", "clac", out(reg) value, in(reg) at) };
+    value
 }

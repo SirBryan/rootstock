@@ -10,7 +10,7 @@
 )]
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
-use crate::{heap, log, percpu, traps, x86};
+use crate::{heap, layout, log, percpu, traps, vcpus, x86};
 use abi::Boot;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -165,6 +165,7 @@ unsafe extern "C" fn first(at: *const Boot) -> Crossing {
     };
     BOOT.store(layout.own + at as u64, Relaxed);
     AREAS.store(layout.percpu, Relaxed);
+    layout::set(layout);
     ENTRY.store(main as *const () as u64 - image() + layout.image, Relaxed);
     // SAFETY: `log` and `heap` are next used on our own tables.
     unsafe { log::set_shared((layout.own + boot.shared.at) as *mut u8) };
@@ -267,6 +268,7 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
     for cpu in 0..b.cpus {
         percpu::make(bare, l.percpu + u64::from(cpu) * percpu::STRIDE, cpu)?;
     }
+    vcpus::make(bare, l, b.cpus)?;
     BARE.store(bare, Relaxed);
     let slot = l.slot as u64 * 8;
     // SAFETY: both tables are ours, and the VMM's own is where CR3 says.
@@ -295,11 +297,14 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     unsafe { x86::write_cr3(BARE.load(Relaxed)) };
     // SAFETY: the area is this vCPU's by its number.
     unsafe { percpu::load(area) };
+    // SAFETY: nobody uses any before `ONLINE` lets all on.
+    unsafe { vcpus::reset(number as u32) };
     ONLINE.fetch_add(1, AcqRel);
     while ONLINE.load(Acquire) != boot().cpus + 1 {
         core::hint::spin_loop();
     }
     if number == 0 {
+        vcpus::tell();
         let b = boot();
         log::log!(
             "monitor: {} vCPUs, {} MiB of heap left",

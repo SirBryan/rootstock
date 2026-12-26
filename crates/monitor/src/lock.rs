@@ -1,5 +1,6 @@
-//! A spin lock. Interrupts are off wherever the monitor holds one, so its holder is never the vCPU that waits.
+//! A spin lock, and a value that is set once. Interrupts are off wherever the monitor holds one, so its holder is never the vCPU that waits.
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering::*};
 
@@ -56,5 +57,47 @@ impl<T> DerefMut for Held<'_, T> {
 impl<T> Drop for Held<'_, T> {
     fn drop(&mut self) {
         self.0.now.fetch_add(1, Release);
+    }
+}
+
+/// A value the start leaves for everyone.
+pub(crate) struct Once<T> {
+    state: AtomicU32,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+const SETTING: u32 = 1;
+const SET: u32 = 2;
+
+// SAFETY: written by one vCPU before `SET`, and only read after it.
+unsafe impl<T: Send + Sync> Sync for Once<T> {}
+
+impl<T> Once<T> {
+    pub(crate) const fn new() -> Self {
+        Once {
+            state: AtomicU32::new(0),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    pub(crate) fn set(&self, value: T) {
+        assert!(
+            self.state.swap(SETTING, AcqRel) == 0,
+            "a value of the start is set twice"
+        );
+        // SAFETY: nobody else gets here, and nobody reads it before `SET`.
+        unsafe { self.value.get().write(MaybeUninit::new(value)) };
+        self.state.store(SET, Release);
+    }
+
+    pub(crate) fn get(&self) -> &T {
+        assert!(
+            self.state.load(Acquire) == SET,
+            "a value of the start is asked for too early"
+        );
+        // SAFETY: nobody writes it again.
+        let value = unsafe { &*self.value.get() };
+        // SAFETY: it is written.
+        unsafe { value.assume_init_ref() }
     }
 }

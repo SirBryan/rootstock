@@ -6,11 +6,14 @@
 //! | 0 | The monitor's own memory: guest-physical address `p`, below 4 GiB, at `own + p` |
 //! | 32 GiB | The ARM system's memory: ARM-physical address `a` at `ram + a` |
 //! | 256 GiB | The image: text, constants, data, each with its own permission |
-//! | 288 GiB | One [`Area`](crate::percpu) for each vCPU |
+//! | 288 GiB | Each vCPU's own data and stacks ([`percpu`](crate::percpu)) |
+//! | 320 GiB | Ring 3's window: each vCPU's ARM registers and return stack ([`vcpus`](crate::vcpus)) |
+//! | 352 GiB | Ring 0's window: the same |
 //!
 //! Each begins at a random distance from its place, and so does the slot, among those that Linux
 //! and macOS leave empty: Linux uses the high half's first slots for a map of memory and those from
 //! 384 on for its own mappings, macOS the last four.
+use crate::lock::Once;
 use crate::x86;
 
 pub(crate) const PAGE: u64 = 4096;
@@ -32,20 +35,35 @@ pub(crate) struct Layout {
     pub(crate) ram: u64,
     pub(crate) image: u64,
     pub(crate) percpu: u64,
+    /// Ring 3's and ring 0's.
+    pub(crate) windows: [u64; 2],
 }
 
 impl Layout {
     pub(crate) fn choose() -> Layout {
         let slot = FIRST + random() % SLOTS;
         let start = 0xffff << 48 | slot << SLOT_BITS;
+        let page = || random() % (16 * GIB / PAGE) * PAGE;
         Layout {
             slot: slot as usize,
             own: start + random() % 28 * GIB,
             ram: start + (32 + random() % 32) * GIB,
             image: start + 256 * GIB + random() % (16 * GIB / LARGE) * LARGE,
-            percpu: start + 288 * GIB + random() % (16 * GIB / PAGE) * PAGE,
+            percpu: start + 288 * GIB + page(),
+            windows: [320, 352].map(|at| start + at * GIB + page()),
         }
     }
+}
+
+/// Set by the first vCPU before anyone crosses over.
+static LAYOUT: Once<Layout> = Once::new();
+
+pub(crate) fn set(layout: Layout) {
+    LAYOUT.set(layout);
+}
+
+pub(crate) fn get() -> &'static Layout {
+    LAYOUT.get()
 }
 
 /// From the CPU's generator, and from the clock where it has none or it does not answer.

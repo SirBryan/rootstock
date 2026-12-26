@@ -4,6 +4,7 @@
 //! - `start`: from the VMM's first instruction to every vCPU on the monitor's own page tables.
 //! - `layout`: where things are in the one top-level slot of addresses the monitor keeps to itself.
 //! - `frames`, `heap`: the monitor's memory. `paging`: its own x86 page tables.
+//! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own.
@@ -42,6 +43,8 @@ mod selftest;
 mod start;
 #[cfg(target_os = "none")]
 mod traps;
+#[cfg(target_os = "none")]
+mod vcpus;
 #[cfg(target_os = "none")]
 mod x86;
 

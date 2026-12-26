@@ -90,6 +90,14 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn each_ring_reaches_its_own_part_of_a_vcpu_and_no_more() {
+        for cpus in [1, 2, 4, 16] {
+            ends(&selftest(6, cpus).run().unwrap(), &End::Off);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn a_machine_that_never_ends_is_stopped() {
         let mut machine = selftest(4, 2);
         machine.limit = Duration::from_millis(300);
