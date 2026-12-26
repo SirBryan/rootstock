@@ -60,6 +60,8 @@ pub const PROGRAMS: &[Program] = programs! {
     "interrupts-smp" 4
     "exclusives" 4
     "code" 4
+    "order" 4
+    "remap" 4
 };
 
 /// The first line in which two answers differ.

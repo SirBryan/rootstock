@@ -8,6 +8,9 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+litmus.workspace = true
+
 [lints]
 workspace = true
 

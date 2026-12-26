@@ -1,0 +1,8 @@
+a kernel's page, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
+a kernel's page, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old
+a program's page, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
+a program's page, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old
+a program's page by ldtr and sttr, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
+a program's page by ldtr and sttr, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old
+a kernel's page in the low half, taken away 600 times: 0 stores late, 0 accesses got through, 0 old
+a kernel's page in the low half, closed to stores 600 times: 0 stores late, 0 accesses got through, 0 old

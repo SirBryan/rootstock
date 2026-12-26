@@ -4,9 +4,11 @@ mod exceptions;
 mod exclusives;
 mod floating;
 mod interrupts;
+mod order;
 mod paging;
 mod psci;
 mod registers;
+mod remap;
 mod timers;
 
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -28,6 +30,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "psci" => psci::run(),
         "exclusives" => exclusives::run(),
         "code" => code::run(),
+        "order" => order::run(),
+        "remap" => remap::run(),
         "timers" => timers::run(),
         "interrupts" => interrupts::one(),
         "interrupts-smp" => interrupts::several(),
@@ -44,6 +48,8 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "psci" => psci::other(number, started),
         "exclusives" => exclusives::other(number),
         "code" => code::other(number),
+        "order" => order::other(number),
+        "remap" => remap::other(number),
         "interrupts-smp" => interrupts::other(number),
         name => {
             say!("{name} has nothing to do for vCPU {number}");

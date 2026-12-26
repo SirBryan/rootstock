@@ -14,6 +14,8 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `interrupts`, `interrupts-smp` | The GICv3: priorities, preemption, both ways to end an interrupt, groups, SGIs between vCPUs |
 | `exclusives` | Exclusive and atomic instructions, locks, `wfe` and the order of memory, on 4 vCPUs |
 | `code` | Code that changes, at both levels, under another address and by another vCPU |
+| `order` | The [litmus tests](../litmus) of the order of memory, on up to 4 vCPUs, by two mappings |
+| `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it
 there with a program's number in `x0`. The program writes lines to the serial port and switches the machine off. The

@@ -1,0 +1,278 @@
+//! The order of memory between vCPUs: the litmus tests of [`litmus`], in several ways each.
+//!
+//! **Choices.** What ARM allows is only remarked. Each test runs at both levels, and there with some or all
+//! vCPUs at other addresses of the same memory. To the architecture they are all alike, but a machine may
+//! do accesses to a page of the low half that EL0 may not touch, or by an address with a tag, in another way.
+use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+
+use litmus::{Reach, Registers, Round, SHAPES, Shape, Shared, VCPUS, WORDS};
+
+use crate::cpu::{enter, user};
+use crate::mmu::{Granule, MEMORY, READ_ONLY, Tables, USER, climb, fresh, reach, use_low};
+use crate::psci::cpu_off;
+
+const VARIANTS: usize = 12;
+const ROUNDS: usize = 1500;
+
+/// The memory for EL1 alone, and for EL0; the code and the answers for EL0.
+const LOW: u64 = 0x10_0000_0000;
+const USERS: u64 = 0x10_1000_0000;
+const USERS_CODE: u64 = 0x10_2000_0000;
+const USERS_ROUNDS: u64 = 0x10_3000_0000;
+/// Of an address, which is as good without it.
+const TAG: u64 = 0x5a << 56;
+
+struct Mode {
+    name: &'static str,
+    /// At EL0.
+    user: bool,
+    /// Which of the vCPUs use the other addresses, as bits.
+    elsewhere: u64,
+    rounds: usize,
+}
+
+const fn mode(name: &'static str, user: bool, elsewhere: u64) -> Mode {
+    let rounds = if elsewhere == 0 { ROUNDS } else { ROUNDS / 5 };
+    Mode {
+        name,
+        user,
+        elsewhere,
+        rounds,
+    }
+}
+
+const MODES: [Mode; 8] = [
+    mode("", false, 0),
+    mode(", the first elsewhere", false, 0b0001),
+    mode(", the last elsewhere", false, 0b1110),
+    mode(", all elsewhere", false, 0b1111),
+    mode(" at el0", true, 0),
+    mode(" at el0, the first tagged", true, 0b0001),
+    mode(" at el0, the last tagged", true, 0b1110),
+    mode(" at el0, all tagged", true, 0b1111),
+];
+
+/// How each vCPU starts. Written by the first, while the others wait for `STEP`.
+struct Starts(UnsafeCell<[Registers; VCPUS]>);
+// SAFETY: `STEP` and `DONE` say whose turn it is.
+unsafe impl Sync for Starts {}
+static STARTS: Starts = Starts(UnsafeCell::new([[0; 28]; VCPUS]));
+
+/// How many runs have begun, how many vCPUs take part in this one, at which level, and how many are done
+/// with it.
+static STEP: AtomicUsize = AtomicUsize::new(0);
+static PART: AtomicUsize = AtomicUsize::new(0);
+static AT_EL0: AtomicBool = AtomicBool::new(false);
+static DONE: AtomicUsize = AtomicUsize::new(0);
+static CODE: AtomicU64 = AtomicU64::new(0);
+static ROOT: AtomicU64 = AtomicU64::new(0);
+const END: usize = usize::MAX;
+/// `svc #0`.
+const SVC: u32 = 0xd400_0001;
+
+global_asm!(
+    // x0: the registers; x1: the code, which may change any but the stack pointer.
+    ".global run_litmus",
+    "run_litmus:",
+    "stp x19, x20, [sp, #-96]!",
+    "stp x21, x22, [sp, #16]",
+    "stp x23, x24, [sp, #32]",
+    "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]",
+    "stp x29, x30, [sp, #80]",
+    "mov x28, x1",
+    "ldp x2, x3, [x0, #16]",
+    "ldp x4, x5, [x0, #32]",
+    "ldp x6, x7, [x0, #48]",
+    "ldp x19, x20, [x0, #152]",
+    "ldp x21, x22, [x0, #168]",
+    "ldp x23, x24, [x0, #184]",
+    "ldp x25, x26, [x0, #200]",
+    "ldr x27, [x0, #216]",
+    "ldp x0, x1, [x0]",
+    "blr x28",
+    "ldp x21, x22, [sp, #16]",
+    "ldp x23, x24, [sp, #32]",
+    "ldp x25, x26, [sp, #48]",
+    "ldp x27, x28, [sp, #64]",
+    "ldp x29, x30, [sp, #80]",
+    "ldp x19, x20, [sp], #96",
+    "ret",
+);
+unsafe extern "C" {
+    fn run_litmus(registers: *const Registers, code: u64);
+}
+
+pub(crate) fn run() -> ! {
+    climb(Granule::K16, main)
+}
+
+extern "C" fn main() {
+    let low = Tables::new(Granule::K16);
+    let shared = fresh(1);
+    let pages = (ROUNDS * size_of::<Round>()).div_ceil(1 << 14) as u64;
+    let rounds = fresh(pages);
+    let code = fresh(1);
+    low.map(LOW, 3, shared, MEMORY);
+    low.map(USERS, 3, shared, MEMORY | USER);
+    low.map(USERS_CODE, 3, code, MEMORY | USER | READ_ONLY);
+    for page in (0..pages).map(|n| n << 14) {
+        low.map(USERS_ROUNDS + page, 3, rounds + page, MEMORY | USER);
+    }
+    ROOT.store(low.root, SeqCst);
+    CODE.store(reach::<u8>(code) as u64, SeqCst);
+    set_up();
+    for cpu in 1..VCPUS as u64 {
+        crate::psci::start(cpu);
+    }
+    let memory = Memory {
+        shared: reach(shared),
+        rounds: reach(rounds),
+    };
+    for (n, mode) in MODES.iter().enumerate() {
+        for shape in SHAPES {
+            let (mut ways, mut wrong, mut seen) = (0, 0, 0);
+            for choice in shape.some(VARIANTS, n) {
+                let found = memory.run(shape, choice, mode);
+                ways += 1;
+                seen += found;
+                if found != 0 && !shape.allowed {
+                    wrong += 1;
+                    let (names, offset) = shape.describe(choice);
+                    say!("# {names:?} at {offset}: {found} of {}", mode.rounds);
+                }
+            }
+            say!("{}{}: {ways} ways, {wrong} wrong", shape.name, mode.name);
+            if shape.allowed {
+                say!("# {seen} times");
+            }
+        }
+    }
+    STEP.store(END, SeqCst);
+}
+
+struct Memory {
+    shared: *mut Shared,
+    rounds: *mut Round,
+}
+
+impl Memory {
+    /// How often a variant's outcome came.
+    fn run(&self, shape: &Shape, choice: usize, mode: &Mode) -> usize {
+        let code = CODE.load(SeqCst);
+        for vcpu in 0..shape.vcpus() {
+            let mut words = [0; WORDS];
+            shape.code(choice, vcpu, &mut words);
+            let at = (code as *mut [u32; WORDS]).wrapping_add(vcpu);
+            // SAFETY: the page for it, which nobody runs now.
+            unsafe { at.write_volatile(words) };
+            let elsewhere = mode.elsewhere >> vcpu & 1 != 0;
+            let (shared, rounds) = match mode.user {
+                true => (USERS, USERS_ROUNDS),
+                false => (self.shared as u64, self.rounds as u64),
+            };
+            let tested = match (elsewhere, mode.user) {
+                (false, _) => shared,
+                (true, false) => LOW,
+                (true, true) => USERS | TAG,
+            };
+            let reach = Reach {
+                shared,
+                tested,
+                rounds,
+            };
+            let start = shape.registers(choice, vcpu, mode.rounds as u64, reach);
+            let to = STARTS.0.get().cast::<Registers>().wrapping_add(vcpu);
+            // SAFETY: the others wait.
+            unsafe { to.write(start) };
+        }
+        // SAFETY: as above. `svc` behind the code, where it goes at the end at EL0.
+        unsafe {
+            (code as *mut u32)
+                .wrapping_add(WORDS * VCPUS)
+                .write_volatile(SVC)
+        };
+        for line in (0..=size_of::<[u32; WORDS]>() * VCPUS).step_by(64) {
+            // SAFETY: cleans and drops cache lines, which changes no contents.
+            unsafe {
+                asm!("dc cvau, {a}", "dsb ish", "ic ivau, {a}", a = in(reg) code + line as u64)
+            };
+        }
+        // SAFETY: waits for these.
+        unsafe { asm!("dsb ish", "isb") };
+        // SAFETY: zeros are a `Shared`, and the others wait.
+        unsafe { self.shared.write(Shared::ZERO) };
+        DONE.store(0, SeqCst);
+        PART.store(shape.vcpus(), SeqCst);
+        AT_EL0.store(mode.user, SeqCst);
+        STEP.fetch_add(1, SeqCst);
+        part(0);
+        while DONE.load(SeqCst) != VCPUS {
+            spin_loop();
+        }
+        (0..mode.rounds)
+            .filter(|&n| {
+                // SAFETY: a round that all have written.
+                let round = unsafe { self.rounds.wrapping_add(n).read_volatile() };
+                (shape.is_it)(&round)
+            })
+            .count()
+    }
+}
+
+/// What each vCPU needs before the first run.
+fn set_up() {
+    // FPEN: vector registers for all.
+    set!("cpacr_el1", 3 << 20);
+    // EL0 may use DC ZVA, and the low half's addresses may have tags.
+    set!("sctlr_el1", read!("sctlr_el1") | 1 << 14);
+    set!("tcr_el1", read!("tcr_el1") | 1 << 37);
+    use_low(ROOT.load(SeqCst));
+    // From here on a machine may tell EL0's pages of the low half from the others.
+    // SAFETY: a load of the runs' memory.
+    unsafe { asm!("ldtr {}, [{}]", out(reg) _, in(reg) USERS) };
+}
+
+fn part(cpu: usize) {
+    if cpu < PART.load(SeqCst) {
+        let start = STARTS.0.get().cast::<Registers>().wrapping_add(cpu);
+        let code = (cpu * size_of::<[u32; WORDS]>()) as u64;
+        if AT_EL0.load(SeqCst) {
+            let mut frame = user(USERS_CODE + code, 0, 0);
+            // SAFETY: written before this run began.
+            let start = unsafe { start.read() };
+            frame.x[..start.len()].copy_from_slice(&start);
+            frame.x[30] = USERS_CODE + size_of::<[[u32; WORDS]; VCPUS]>() as u64;
+            enter(&mut frame);
+            if frame.class() != crate::cpu::SVC {
+                say!("vCPU {cpu} has esr {:08x} at {:x}", frame.esr, frame.elr);
+            }
+        } else {
+            // SAFETY: the code reaches the memory of the run alone, and comes back.
+            unsafe { run_litmus(start, CODE.load(SeqCst) + code) };
+        }
+    }
+    DONE.fetch_add(1, SeqCst);
+}
+
+pub(crate) fn other(cpu: usize) -> ! {
+    set_up();
+    let mut done = 0;
+    loop {
+        let step = STEP.load(SeqCst);
+        if step == END {
+            cpu_off();
+        }
+        if step == done {
+            spin_loop();
+            continue;
+        }
+        done = step;
+        // SAFETY: only waits, for the new code to count here.
+        unsafe { asm!("isb") };
+        part(cpu);
+    }
+}
