@@ -85,7 +85,7 @@ impl Moments {
 #[derive(Clone, Debug)]
 pub(crate) enum Dropped {
     Frames(RangeInclusive<u64>),
-    /// In some spaces and the global one, or in all of them.
+    /// In some spaces and the global one, in one region, or in all but the regions.
     Mapping(Option<RangeInclusive<SpaceId>>, RangeInclusive<u64>),
     Spaces(RangeInclusive<SpaceId>),
     Everything,
@@ -97,12 +97,16 @@ impl Dropped {
         match self {
             Dropped::Frames(frames) => frames.contains(&key.frame),
             Dropped::Mapping(spaces, va) => {
-                (key.space == SpaceId::GLOBAL
-                    || spaces
-                        .as_ref()
-                        .is_none_or(|spaces| spaces.contains(&key.space)))
-                    && key.va_page <= *va.end()
+                let of = |space: SpaceId| match spaces {
+                    None => space.as_region().is_none(),
+                    Some(spaces) => {
+                        let region = spaces.start().as_region().is_some();
+                        spaces.contains(&space) || space == SpaceId::GLOBAL && !region
+                    }
+                };
+                key.va_page <= *va.end()
                     && key.va_page | (crate::PAGE - 1) >= *va.start()
+                    && of(key.space)
             }
             Dropped::Spaces(spaces) => spaces.contains(&key.space),
             Dropped::Everything => true,

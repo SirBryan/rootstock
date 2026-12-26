@@ -1,4 +1,6 @@
 //! From an ARM virtual address to the page behind it, or to the fault an ARM CPU raises.
+use core::ops::RangeInclusive;
+
 use crate::regime::{Half, Regime};
 
 /// Memory that holds page tables.
@@ -182,6 +184,19 @@ impl<'a, T: Tables> Walker<'a, T> {
     /// # Errors
     /// The fault that any access to `va` raises.
     pub fn walk(&mut self, va: u64, user: bool) -> Result<Leaf, Fault> {
+        self.walk_in_last(va, user).map(|(leaf, _)| leaf)
+    }
+
+    /// As [`Self::walk`]. If the mapping is one of a table of the last level, it is said where it is there: that
+    /// table, and its [entry](LastTable::entry).
+    ///
+    /// # Errors
+    /// The fault that any access to `va` raises.
+    pub fn walk_in_last(
+        &mut self,
+        va: u64,
+        user: bool,
+    ) -> Result<(Leaf, Option<(LastTable, u64)>), Fault> {
         let r = self.regime;
         if !r.on {
             if va >> r.pa_bits != 0 {
@@ -199,62 +214,167 @@ impl<'a, T: Tables> Walker<'a, T> {
                 memory: 0,
                 shareability: 2,
             };
-            return Ok(Leaf {
+            let leaf = Leaf {
                 va: page,
                 pa: page,
                 bits: 12,
                 level: 0,
                 allows,
-            });
+            };
+            return Ok((leaf, None));
         }
-        let mut table = match self.last {
+        let mut table = self.first(va, user)?;
+        loop {
+            let (entry, to, shift) = match self.step(&table, va)? {
+                Step::Table(next) => {
+                    table = next;
+                    continue;
+                }
+                Step::Leaf { entry, to, shift } => (entry, to, shift),
+            };
+            let leaf = leaf(r, &table, va, entry, to, shift)?;
+            let place = (table.level == 3).then(|| (table.last(r, va), entry & LastTable::SAYS));
+            return Ok((leaf, place));
+        }
+    }
+
+    /// The table of the last level that says where `va` is, if the walk gets to one.
+    pub fn last_table(&mut self, va: u64, user: bool) -> Option<LastTable> {
+        if !self.regime.on {
+            return None;
+        }
+        let mut table = self.first(va, user).ok()?;
+        while table.level < 3 {
+            table = match self.step(&table, va).ok()? {
+                Step::Table(next) => next,
+                Step::Leaf { .. } => return None,
+            };
+        }
+        Some(table.last(self.regime, va))
+    }
+
+    /// The table to begin with.
+    fn first(&self, va: u64, user: bool) -> Result<Table, Fault> {
+        let table = match self.last {
             Some((part, table)) if va >> table.width == part => table,
-            _ => first_table(r, va)?,
+            _ => first_table(self.regime, va)?,
         };
         if user && table.half.el1_only {
             return fault(Reason::Translation, 0);
         }
-        let physical = ones(0, r.pa_bits);
-        loop {
-            let (half, level) = (table.half, table.level);
-            let (grain, stride) = (half.granule.bits(), half.granule.stride());
-            let shift = grain + (3 - level) * stride;
-            let index = va >> shift & ones(0, table.width - shift);
-            let Some(entry) = self.tables.read(table.at + index * 8) else {
-                return fault(Reason::External, level);
-            };
-            let is_table = entry & 3 == 3 && level < 3;
-            let is_leaf = if level == 3 {
-                entry & 3 == 3
-            } else {
-                entry & 3 == 1 && blocks(&half, level)
-            };
-            if !is_table && !is_leaf {
-                return fault(Reason::Translation, level);
-            }
-            let to = entry & ones(if is_table { grain } else { shift }, 48);
-            if to & !physical != 0 {
-                return fault(Reason::AddressSize, level);
-            }
-            if is_table {
-                let takes = |bit: u32| !half.flat_permissions && entry >> bit & 1 != 0;
-                table = Table {
-                    half,
-                    at: to,
-                    level: level + 1,
-                    width: shift,
-                    no_user: table.no_user || takes(61),
-                    read_only: table.read_only || takes(62),
-                    no_run_user: table.no_run_user || takes(60),
-                    no_run_kernel: table.no_run_kernel || takes(59),
-                };
-                if table.level == 3 {
-                    self.last = Some((va >> table.width, table));
-                }
-                continue;
-            }
-            return leaf(r, &table, va, entry, to, shift);
+        Ok(table)
+    }
+
+    /// What `table` says of `va`.
+    fn step(&mut self, table: &Table, va: u64) -> Result<Step, Fault> {
+        let physical = ones(0, self.regime.pa_bits);
+        let (half, level) = (table.half, table.level);
+        let (grain, stride) = (half.granule.bits(), half.granule.stride());
+        let shift = grain + (3 - level) * stride;
+        let index = va >> shift & ones(0, table.width - shift);
+        let Some(entry) = self.tables.read(table.at + index * 8) else {
+            return fault(Reason::External, level);
+        };
+        let is_table = entry & 3 == 3 && level < 3;
+        let is_leaf = if level == 3 {
+            entry & 3 == 3
+        } else {
+            entry & 3 == 1 && blocks(&half, level)
+        };
+        if !is_table && !is_leaf {
+            return fault(Reason::Translation, level);
         }
+        let to = entry & ones(if is_table { grain } else { shift }, 48);
+        if to & !physical != 0 {
+            return fault(Reason::AddressSize, level);
+        }
+        if !is_table {
+            return Ok(Step::Leaf { entry, to, shift });
+        }
+        let takes = |bit: u32| !half.flat_permissions && entry >> bit & 1 != 0;
+        let next = Table {
+            half,
+            at: to,
+            level: level + 1,
+            width: shift,
+            no_user: table.no_user || takes(61),
+            read_only: table.read_only || takes(62),
+            no_run_user: table.no_run_user || takes(60),
+            no_run_kernel: table.no_run_kernel || takes(59),
+        };
+        if next.level == 3 {
+            self.last = Some((va >> next.width, next));
+        }
+        Ok(Step::Table(next))
+    }
+}
+
+enum Step {
+    Table(Table),
+    /// A mapping of `1 << shift` bytes at `to`.
+    Leaf {
+        entry: u64,
+        to: u64,
+        shift: u32,
+    },
+}
+
+impl Table {
+    fn last(&self, r: &Regime, va: u64) -> LastTable {
+        LastTable {
+            va: va & !ones(0, self.width),
+            at: self.at,
+            width: self.width,
+            page: self.half.granule.bits(),
+            no_user: self.no_user,
+            read_only: self.read_only,
+            no_run_user: self.no_run_user,
+            no_run_kernel: self.no_run_kernel,
+            writable_never_runs: r.writable_never_runs,
+        }
+    }
+}
+
+/// A table of the last level, and what else says what its entries mean. Where two address spaces have an equal
+/// one, they have the same mappings of all its addresses, now and whatever is written to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastTable {
+    /// The first address that it is for.
+    pub va: u64,
+    at: u64,
+    width: u32,
+    page: u32,
+    no_user: bool,
+    read_only: bool,
+    no_run_user: bool,
+    no_run_kernel: bool,
+    writable_never_runs: bool,
+}
+
+impl LastTable {
+    /// The bits of an entry that a CPU looks at. The others are the kernel's own.
+    const SAYS: u64 = ones(0, 55);
+
+    /// The last address that it is for.
+    pub const fn end(&self) -> u64 {
+        self.va | ones(0, self.width)
+    }
+
+    /// The number of the entry for `va`, one of its addresses.
+    pub const fn index(&self, va: u64) -> u16 {
+        ((va - self.va) >> self.page) as u16
+    }
+
+    /// The addresses of an entry.
+    pub const fn page(&self, index: u16) -> RangeInclusive<u64> {
+        let va = self.va + ((index as u64) << self.page);
+        va..=va | ones(0, self.page)
+    }
+
+    /// What that entry says now.
+    pub fn entry(&self, tables: &impl Tables, index: u16) -> Option<u64> {
+        let entry = tables.read(self.at + u64::from(index) * 8)?;
+        Some(entry & LastTable::SAYS)
     }
 }
 

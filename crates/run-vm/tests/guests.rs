@@ -15,7 +15,7 @@ mod tests {
     ///
     /// `regions`: programs whose tables differ in pages that are global share units and lookup entries for them,
     /// and so run each other's code.
-    const NOT_YET: &[&str] = &["regions"];
+    const NOT_YET: &[&str] = &[];
 
     /// What is in the lines in which the monitor differs on purpose (docs/plan.md, section 6): the stack
     /// pointer's alignment is not checked, nor an address's while the MMU is off, and programs may always
@@ -27,10 +27,6 @@ mod tests {
         "el0 dc zva",
         "el0 cntvct_el0",
     ];
-
-    /// What is in the lines that are wrong still. Pages of the low half that are the same for every ASID may be
-    /// others on another vCPU, as those of programs that have other libraries. Their units are every vCPU's.
-    const WRONG: &[&str] = &["other tables, global pages"];
 
     /// What is in the lines that may say "ok" where the chip has an alignment fault: in a device's memory,
     /// under SCTLR_EL1.A, and for an ordered access over the edge of 16 bytes.
@@ -69,8 +65,7 @@ mod tests {
     fn compared(text: &str) -> String {
         text.split_inclusive('\n')
             .filter(|line| {
-                let mut left_out = KNOWN.iter().chain(WRONG);
-                !line.starts_with('#') && !left_out.any(|known| line.contains(known))
+                !line.starts_with('#') && !KNOWN.iter().any(|known| line.contains(known))
             })
             .collect()
     }

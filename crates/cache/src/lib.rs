@@ -199,9 +199,10 @@ struct Inner {
     free_exits: u32,
     /// The pages with live units.
     pages: BTreeMap<Key, Page>,
-    /// The keys of `pages`: (address, space, frame, context), and with the space first.
-    by_va: BTreeSet<(u64, SpaceId, u64, Ctx)>,
-    by_space: BTreeSet<(SpaceId, u64, u64, Ctx)>,
+    places: Places,
+    /// Units that have gone, by [`Why`].
+    gone: [u64; 5],
+    slept: u64,
     /// The keys of `pages`, for those awake and those asleep, of EL0 and EL1, in the order they came, woke or
     /// fell asleep.
     by_age: [[BTreeMap<u64, Key>; 2]; 2],
@@ -245,10 +246,117 @@ struct Changed {
     all_asleep: bool,
 }
 
+/// Why units go.
+#[derive(Clone, Copy)]
+enum Why {
+    Notes,
+    Code,
+    Changed,
+    Tagged,
+    Dropped,
+}
+
+/// What [`Cache::tally`] says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub units: u64,
+    pub pages: u64,
+    /// Of these, those that no address leads to at the moment.
+    pub asleep: u64,
+    /// Bytes that what is kept about units takes, and how many it may.
+    pub notes: u64,
+    pub most_notes: u64,
+    /// How often a page was put to sleep.
+    pub slept: u64,
+    /// Units that went to make room for what is kept about others, or for the code of others.
+    pub gone_for_notes: u64,
+    pub gone_for_code: u64,
+    /// Those made from words that are others now, and those made again as an address turned out to have a tag.
+    pub changed: u64,
+    pub tagged: u64,
+    /// Those of a frame that was dropped.
+    pub dropped: u64,
+}
+
+/// The keys of the pages that a drop of their addresses is for.
+#[derive(Default)]
+struct Places {
+    /// (address, space, frame, context) of all but the regions'.
+    by_va: BTreeSet<(u64, SpaceId, u64, Ctx)>,
+    /// The same of all, with the space first.
+    by_space: BTreeSet<(SpaceId, u64, u64, Ctx)>,
+}
+
+impl Places {
+    /// Has the drops of addresses find a page.
+    fn list(&mut self, key: &Key) {
+        if key.space.as_region().is_none() {
+            self.by_va.insert(by_va(key));
+        }
+        self.by_space.insert(by_space(key));
+    }
+
+    fn unlist(&mut self, key: &Key) {
+        self.by_va.remove(&by_va(key));
+        self.by_space.remove(&by_space(key));
+    }
+
+    /// The page after `after` with one of these addresses, of what belongs to no region.
+    fn next_own(&self, (first, last): (u64, u64), after: Option<Key>) -> Option<Key> {
+        let start = (first, SpaceId(0), 0, Ctx(0));
+        let from = after.map_or(Bound::Included(start), |key| Bound::Excluded(by_va(&key)));
+        if first > last {
+            return None;
+        }
+        let last = (last, SpaceId::GLOBAL, u64::MAX, Ctx(u32::MAX));
+        let mut keys = self.by_va.range((from, Bound::Included(last)));
+        keys.next().map(|&(va_page, space, frame, ctx)| Key {
+            frame,
+            va_page,
+            ctx,
+            space,
+        })
+    }
+
+    /// The same in some spaces. It passes no page of another: programs have the same libraries at the same
+    /// addresses, so there may be very many.
+    fn next_in(
+        &self,
+        spaces: &RangeInclusive<SpaceId>,
+        (first, last): (u64, u64),
+        after: Option<Key>,
+    ) -> Option<Key> {
+        if first > last {
+            return None;
+        }
+        let mut from = after.filter(|key| spaces.contains(&key.space)).map_or(
+            Bound::Included((*spaces.start(), first, 0, Ctx(0))),
+            |key| Bound::Excluded(by_space(&key)),
+        );
+        let end = Bound::Included((*spaces.end(), u64::MAX, u64::MAX, Ctx(u32::MAX)));
+        loop {
+            let &(space, va_page, frame, ctx) = self.by_space.range((from, end)).next()?;
+            from = if va_page < first {
+                Bound::Included((space, first, 0, Ctx(0)))
+            } else if va_page > last {
+                // On to the next space.
+                Bound::Excluded((space, u64::MAX, u64::MAX, Ctx(u32::MAX)))
+            } else {
+                return Some(Key {
+                    frame,
+                    va_page,
+                    ctx,
+                    space,
+                });
+            };
+        }
+    }
+}
+
 struct Lookup {
     /// Offset in the area.
     at: u32,
-    /// Global units have been written to it, so it may hold something when its space has no units.
+    /// Units that are not its own have been written to it, so it may hold something when its space has no units.
     shared: bool,
     /// Someone has asked for it, or written to it, since the last drop of its space began.
     used: bool,
@@ -271,7 +379,7 @@ struct Page {
     age: u64,
     /// Its address, or its space, was dropped, and nothing leads to its units. They are right for whoever
     /// finds the same frame there again, in a walk begun after every drop of it. Until then a TLBI
-    /// passes it by, as it is in neither `by_va` nor `by_space`.
+    /// passes it by, as it is not in `places`.
     asleep: bool,
 }
 
@@ -381,8 +489,9 @@ impl Cache {
                 exits: Chunks::new(),
                 free_exits: NONE,
                 pages: BTreeMap::new(),
-                by_va: BTreeSet::new(),
-                by_space: BTreeSet::new(),
+                places: Places::default(),
+                gone: [0; 5],
+                slept: 0,
                 by_age: Default::default(),
                 ages: 0,
                 made_room: BTreeMap::new(),
@@ -463,7 +572,7 @@ impl Cache {
                     continue;
                 }
                 inner.tagged.remove(&frame);
-                self.cut(&mut inner, key, Some(slot));
+                self.cut(&mut inner, key, Some(slot), Why::Changed);
             }
         }
     }
@@ -576,7 +685,7 @@ impl Cache {
         if inner.live(origin.unit).is_some() {
             // The page may go with it, and the file that has such a unit is told of it by the digest.
             inner.remember(&origin.key);
-            self.cut(&mut inner, origin.key, Some(origin.unit.slot));
+            self.cut(&mut inner, origin.key, Some(origin.unit.slot), Why::Tagged);
         }
         true
     }
@@ -680,7 +789,7 @@ impl Cache {
                     (!read || !unit.source.is_of(&page)).then_some(unit.key)
                 });
                 if let Some(key) = changed {
-                    self.cut(&mut inner, key, Some(slot));
+                    self.cut(&mut inner, key, Some(slot), Why::Changed);
                 }
             }
             if to == inner.slots.len() {
@@ -692,67 +801,28 @@ impl Cache {
         }
     }
 
-    /// Addresses mean something else now (`tlbi`): drops what was reached by them, in `spaces` and
-    /// the global one, or in every space if `None`.
+    /// Addresses mean something else now (`tlbi`): drops what was reached by them, in `spaces` and the global one,
+    /// or in every space if `None`. But what is a region's stays, unless `spaces` is that: the caller sees for
+    /// itself which of the mappings there are others now, as few ever are.
     pub fn drop_mapping(
         &self,
         spaces: Option<RangeInclusive<SpaceId>>,
         va: RangeInclusive<u64>,
     ) -> Moment {
-        if let Some(spaces) = spaces {
-            return self.drop_in_spaces(spaces, va);
-        }
-        let first = (va.start() & !(PAGE - 1), SpaceId(0), 0, Ctx(0));
-        let last = (*va.end(), SpaceId::GLOBAL, u64::MAX, Ctx(u32::MAX));
-        self.drop_pages(&Dropped::Mapping(None, va), |inner, after| {
-            let from = after.map_or(Bound::Included(first), |key| Bound::Excluded(by_va(&key)));
-            if first > last {
-                return None;
+        const GLOBAL: RangeInclusive<SpaceId> = SpaceId::GLOBAL..=SpaceId::GLOBAL;
+        let at = (va.start() & !(PAGE - 1), *va.end());
+        let dropped = Dropped::Mapping(spaces.clone(), va);
+        let Some(spaces) = spaces else {
+            return self.drop_pages(&dropped, |inner, after| inner.places.next_own(at, after));
+        };
+        self.drop_pages(&dropped, |inner, after| {
+            if spaces.start().as_region().is_some() {
+                return inner.places.next_in(&spaces, at, after);
             }
-            let mut keys = inner.by_va.range((from, Bound::Included(last)));
-            keys.next().map(|&(va_page, space, frame, ctx)| Key {
-                frame,
-                va_page,
-                ctx,
-                space,
-            })
-        })
-    }
-
-    /// The same for some spaces and the global one. It passes no page of another: programs have the same
-    /// libraries at the same addresses, so there may be very many.
-    fn drop_in_spaces(&self, spaces: RangeInclusive<SpaceId>, va: RangeInclusive<u64>) -> Moment {
-        let (first, last) = (va.start() & !(PAGE - 1), *va.end());
-        let all = [spaces.clone(), SpaceId::GLOBAL..=SpaceId::GLOBAL];
-        self.drop_pages(&Dropped::Mapping(Some(spaces), va), |inner, after| {
-            if first > last {
-                return None;
-            }
-            let past =
-                |its: &&RangeInclusive<SpaceId>| after.is_some_and(|key| !its.contains(&key.space));
-            all.iter().skip_while(past).find_map(|spaces| {
-                let mut from = after.filter(|key| spaces.contains(&key.space)).map_or(
-                    Bound::Included((*spaces.start(), first, 0, Ctx(0))),
-                    |key| Bound::Excluded(by_space(&key)),
-                );
-                let end = Bound::Included((*spaces.end(), u64::MAX, u64::MAX, Ctx(u32::MAX)));
-                loop {
-                    let &(space, va_page, frame, ctx) = inner.by_space.range((from, end)).next()?;
-                    from = if va_page < first {
-                        Bound::Included((space, first, 0, Ctx(0)))
-                    } else if va_page > last {
-                        // On to the next space.
-                        Bound::Excluded((space, u64::MAX, u64::MAX, Ctx(u32::MAX)))
-                    } else {
-                        return Some(Key {
-                            frame,
-                            va_page,
-                            ctx,
-                            space,
-                        });
-                    };
-                }
-            })
+            let past = after.is_some_and(|key| key.space == SpaceId::GLOBAL);
+            let own = (!past).then(|| inner.places.next_in(&spaces, at, after));
+            own.flatten()
+                .or_else(|| inner.places.next_in(&GLOBAL, at, after))
         })
     }
 
@@ -765,7 +835,11 @@ impl Cache {
         let enough_notes = (inner.most_notes / ROOM as usize).max(1);
         // Which of the two ran out. Notes are those of both levels.
         let notes = inner.noted() - inner.unfreed_notes > inner.most_notes - enough_notes;
-        let levels = if notes { 0..2 } else { level..level + 1 };
+        let (levels, why) = if notes {
+            (0..2, Why::Notes)
+        } else {
+            (level..level + 1, Why::Code)
+        };
         while if notes {
             inner.unfreed_notes < enough_notes
         } else {
@@ -773,7 +847,7 @@ impl Cache {
         } && let Some(key) = inner.oldest(levels.clone())
         {
             inner.remember(&key);
-            self.cut(&mut inner, key, None);
+            self.cut(&mut inner, key, None, why);
             inner = inner.give_way();
         }
         let last = inner.retired.back();
@@ -781,21 +855,10 @@ impl Cache {
     }
 
     /// The addresses of these spaces mean something else now: drops their own units. Their lookup tables
-    /// stay, as what is left in them leads to global units.
+    /// stay, as what is left in them leads to units they share.
     pub fn drop_spaces(&self, spaces: RangeInclusive<SpaceId>) -> Moment {
-        let first = (*spaces.start(), 0, 0, Ctx(0));
-        let last = (*spaces.end(), u64::MAX, u64::MAX, Ctx(u32::MAX));
-        self.drop_pages(&Dropped::Spaces(spaces), |inner, after| {
-            let from = after.map_or(Bound::Included(first), |key| {
-                Bound::Excluded(by_space(&key))
-            });
-            let mut keys = inner.by_space.range((from, Bound::Included(last)));
-            keys.next().map(|&(space, va_page, frame, ctx)| Key {
-                frame,
-                va_page,
-                ctx,
-                space,
-            })
+        self.drop_pages(&Dropped::Spaces(spaces.clone()), |inner, after| {
+            inner.places.next_in(&spaces, (0, u64::MAX), after)
         })
     }
 
@@ -879,18 +942,20 @@ impl Cache {
             } else if inner.sleep(&key) {
                 // When all is written, as for a cut. There is nothing to free then.
                 let moment = self.moments.next();
+                inner.slept += 1;
                 let slept = Retired::Units(key, Vec::new());
                 inner.retired.push_back((moment, slept));
             } else {
-                self.cut(&mut inner, key, None);
+                self.cut(&mut inner, key, None, Why::Dropped);
             }
             inner = inner.give_way();
         }
     }
 
     /// Cuts off the units of a key, or one of them.
-    fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>) {
+    fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>, why: Why) {
         let slots = inner.cut(&key, only);
+        inner.gone[why as usize] += slots.len() as u64;
         // When every cut is written.
         let moment = self.moments.next();
         inner
@@ -911,6 +976,25 @@ impl Cache {
             }
         }
         false
+    }
+
+    /// How full it is, and why units have gone since the start.
+    pub fn tally(&self) -> Tally {
+        let inner = self.inner.lock();
+        let gone = |why: Why| inner.gone[why as usize];
+        Tally {
+            units: inner.units as u64,
+            pages: inner.pages.len() as u64,
+            asleep: inner.by_age[1].iter().map(|pages| pages.len() as u64).sum(),
+            notes: inner.noted() as u64,
+            most_notes: inner.most_notes as u64,
+            slept: inner.slept,
+            gone_for_notes: gone(Why::Notes),
+            gone_for_code: gone(Why::Code),
+            changed: gone(Why::Changed),
+            tagged: gone(Why::Tagged),
+            dropped: gone(Why::Dropped),
+        }
     }
 
     /// This vCPU is in no translated code, and its return stacks are empty.
@@ -1016,8 +1100,7 @@ impl Inner {
             asleep[level(key.ctx)].remove(&from);
             awake[level(key.ctx)].insert(self.ages, *key);
             self.ages += 1;
-            self.by_va.insert(by_va(key));
-            self.by_space.insert(by_space(key));
+            self.places.list(key);
         }
         let starts = &page.starts;
         let start = starts.get(starts.partition_point(|start| start.word < word))?;
@@ -1108,8 +1191,7 @@ impl Inner {
             self.ages += 1;
             self.by_age[0][level].insert(page.age, key);
             self.notes += PAGE_NOTES;
-            self.by_va.insert(by_va(&key));
-            self.by_space.insert(by_space(&key));
+            self.places.list(&key);
         }
         if starts.capacity() - starts.len() < unit.entries.len() {
             // In small steps: a page has some hundred in the end, and is kept for long.
@@ -1161,7 +1243,7 @@ impl Inner {
         let Some(target) = self.live(to.unit) else {
             return false;
         };
-        let reachable = target.key.space == from.key.space || target.key.space == SpaceId::GLOBAL;
+        let reachable = from.key.space.leads_to(target.key.space);
         // One context is one level, so both are in one area.
         if !from.live
             || self.target(exit.0) != Some(to.pc)
@@ -1371,7 +1453,7 @@ impl Inner {
         let Some(key) = self.live(to.unit).map(|unit| unit.key) else {
             return false;
         };
-        let reachable = key.space == table.space || key.space == SpaceId::GLOBAL;
+        let reachable = table.space.leads_to(key.space);
         let Some(lookup) = self.lookup.get_mut(&(table.space, table.ctx)) else {
             return false;
         };
@@ -1379,7 +1461,7 @@ impl Inner {
         if key.ctx != table.ctx || !reachable || area.run(lookup.at) != table.at {
             return false;
         }
-        lookup.shared |= key.space == SpaceId::GLOBAL;
+        lookup.shared |= key.space != table.space;
         area.store_entry(
             lookup.at + entry_offset(to.pc, table.mask),
             Entry {
@@ -1409,8 +1491,7 @@ impl Inner {
             self.by_age[usize::from(page.asleep)][level].remove(&page.age);
             self.notes -= PAGE_NOTES;
             self.pages.remove(key);
-            self.by_va.remove(&by_va(key));
-            self.by_space.remove(&by_space(key));
+            self.places.unlist(key);
             if self.changed.contains_key(&key.frame) && !self.has_page(key.frame) {
                 self.changed.remove(&key.frame);
             }
@@ -1462,8 +1543,7 @@ impl Inner {
             awake[level(key.ctx)].remove(&from);
             asleep[level(key.ctx)].insert(self.ages, *key);
             self.ages += 1;
-            self.by_va.remove(&by_va(key));
-            self.by_space.remove(&by_space(key));
+            self.places.unlist(key);
         }
         can
     }
@@ -1491,16 +1571,16 @@ impl Inner {
         let level = level(key.ctx);
         let mask = u64::from(self.table_len - size_of::<Entry>() as u32);
         // Those of all spaces, or its own alone.
-        let first = if key.space == SpaceId::GLOBAL {
+        let first = if key.space == SpaceId::GLOBAL || key.space.as_region().is_some() {
             SpaceId(0)
         } else {
             key.space
         };
-        for (&(_, ctx), lookup) in self
+        for (&(space, ctx), lookup) in self
             .lookup
             .range((first, Ctx(0))..=(key.space, Ctx(u32::MAX)))
         {
-            if ctx != key.ctx {
+            if ctx != key.ctx || !space.leads_to(key.space) {
                 continue;
             }
             for start in starts {

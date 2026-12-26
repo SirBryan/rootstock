@@ -29,6 +29,7 @@ state.workspace = true
 unit.workspace = true
 xlate.workspace = true
 
-# For `spaces`, whose tests run anywhere.
+# For `regions` and `spaces`, whose tests run anywhere.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
+mmu.workspace = true
 unit.workspace = true

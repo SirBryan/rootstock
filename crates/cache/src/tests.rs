@@ -254,7 +254,14 @@ fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
         let between = b.cache.now();
         let same = act(&b.cache) == moment;
         assert!(same, "case {case}: nothing new to wait for");
-        let of_it = |inner: &Inner| inner.by_space.iter().filter(|page| page.2 == 2).count();
+        let of_it = |inner: &Inner| {
+            inner
+                .places
+                .by_space
+                .iter()
+                .filter(|page| page.2 == 2)
+                .count()
+        };
         assert_eq!(
             of_it(&b.cache.inner.lock()),
             0,
@@ -353,13 +360,21 @@ fn a_unit_goes_from_all_of_its_entries() {
 }
 
 #[test]
-fn links_stay_in_a_space_a_context_or_go_to_the_global_one() {
+fn links_stay_in_a_space_a_context_or_go_to_what_it_shares() {
     let global = SpaceId::GLOBAL.0;
+    let (one, in_one) = (SpaceId::region(1).0, SpaceId(5 << 14 | 1).0);
     let cases = [
         (5, EL0, 5, EL0, true),
         (5, EL0, global, EL0, true),
         (5, EL0, 6, EL0, false),
         (global, EL0, 5, EL0, false),
+        (in_one, EL0, one, EL0, true),
+        (one, EL0, one, EL0, true),
+        (one, EL0, global, EL0, true),
+        (5 << 14, EL0, one, EL0, false),
+        (in_one, EL0, 5 << 14, EL0, false),
+        (one, EL0, in_one, EL0, false),
+        (global, EL0, one, EL0, false),
         (global, EL1, global, EL1, true),
         (global, EL0, global, EL1, false),
         (5, EL0, 5, Ctx::FP_TRAPPED, false),
@@ -394,6 +409,88 @@ fn links_stay_in_a_space_a_context_or_go_to_the_global_one() {
     let from = b.place(key(1, A, 5), &piece(0, 4)).unwrap();
     let to = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
     assert!(!b.cache.link(b.asked(from), to), "the exit goes elsewhere");
+}
+
+#[test]
+fn each_region_has_its_own_code_at_an_address_for_the_programs_in_it() {
+    const OWN: SpaceId = SpaceId::own(5, 1);
+    let region = |region: u8| {
+        let b = bench();
+        let (own, other) = (OWN.within(region), OWN.within(3 - region));
+        let shared = [1, 2].map(|n| {
+            let key = key(n.into(), A, SpaceId::region(n).0);
+            b.place(key, &piece(0, 0)).unwrap()
+        });
+        let own = [own, other].map(|space| {
+            let table = b.cache.table(space, EL0).unwrap();
+            let found = b.place(key(3, B, space.0), &piece(4, 0)).unwrap();
+            assert!(b.cache.enter(table, found));
+            (table, found)
+        });
+        let (table, _) = own[0];
+        let [its, others] = [region, 3 - region].map(|n| shared[usize::from(n) - 1]);
+        assert!(!b.cache.enter(table, others));
+        assert!(b.cache.enter(table, its) && b.cache.enter(own[1].0, others));
+        (b, own, its, others)
+    };
+    // What each drop leaves in the program's table: of its own code, and of its region's.
+    type Act = fn(&Cache, u8) -> Moment;
+    let cases: &[(&str, Act, [bool; 2], [bool; 2])] = &[
+        (
+            "the addresses of all",
+            |c, _| c.drop_mapping(None, A..=B),
+            [false, true],
+            [false, true],
+        ),
+        (
+            "an address of the ASID",
+            |c, _| c.drop_mapping(Some(SpaceId::all_of(5)), A..=B),
+            [false, true],
+            [false, true],
+        ),
+        (
+            "an address of another ASID",
+            |c, _| c.drop_mapping(Some(SpaceId::all_of(6)), A..=B),
+            [true, true],
+            [true, true],
+        ),
+        (
+            "an address of the region",
+            |c, n| c.drop_mapping(Some(SpaceId::region(n)..=SpaceId::region(n)), A..=B),
+            [true, false],
+            [true, true],
+        ),
+        (
+            "the ASID",
+            |c, _| c.drop_spaces(SpaceId::all_of(5)),
+            [false, true],
+            [false, true],
+        ),
+        (
+            "another table of the ASID",
+            |c, _| c.drop_spaces(SpaceId::own(5, 0).in_any()),
+            [true, true],
+            [true, true],
+        ),
+    ];
+    for (name, act, left, left_in_other) in cases {
+        for n in [1, 2] {
+            let (b, own, its, others) = region(n);
+            act(&b.cache, n);
+            let has = |(table, own): (Table, Found), shared: Found| {
+                let has = [own, shared].map(|found| lookup(table, found.pc).host == found.host);
+                // What has gone is not entered again without a walk.
+                assert_eq!([own, shared].map(|found| b.cache.enter(table, found)), has);
+                has
+            };
+            assert_eq!(has(own[0], its), *left, "{name}, in region {n}");
+            assert_eq!(
+                has(own[1], others),
+                *left_in_other,
+                "{name}, beside region {n}"
+            );
+        }
+    }
 }
 
 #[test]

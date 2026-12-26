@@ -48,6 +48,7 @@ pub(crate) enum What {
     Asleep,
     CodePage,
     CopyCode,
+    Compare,
     Translate,
     Digest,
     Stored,
@@ -178,6 +179,7 @@ mod on {
             What::Asleep => (21, 0),
             What::CodePage => (22, 0),
             What::CopyCode => (23, 0),
+            What::Compare => (29, 0),
             What::Translate => (24, 0),
             What::Digest => (25, 0),
             What::Stored => (26, 0),
@@ -248,7 +250,8 @@ mod on {
             25 => "- digests for the translation file".into(),
             26 => "- reading the translation file".into(),
             27 => "- a TLBI's work on the mappings".into(),
-            _ => "- a TLBI's work on the units".into(),
+            28 => "- a TLBI's work on the units".into(),
+            _ => "- comparing the code programs share".into(),
         }
     }
 
@@ -386,6 +389,7 @@ mod on {
             );
         }
         log::log!("counts: units {:?}", host::kept().tally());
+        log::log!("counts: cache {:?}", host::cache_tally());
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.
         let words = summed(TABLES.iter().flat_map(|table| &table.words));
         for (word, (times, cycles)) in words.into_iter().take(TOLD) {

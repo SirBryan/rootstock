@@ -174,10 +174,6 @@ Accepted for now. None is a wrong number.
 | DC ZVA and reads of CNTVCT_EL0 work in every program | A kernel keeps them from programs, by SCTLR_EL1.DZE or CNTKCTL_EL1. Linux and macOS don't | Nothing in units, but a set of its own for programs under such a kernel |
 | Breakpoints, watchpoints and single steps do nothing; the log says so | A kernel turns them on | Units of one instruction while they are on: to be done, for debuggers in the guest |
 
-**One is wrong and open, and must go before a guest runs on several vCPUs.** Two vCPUs whose tables for the low half differ and whose ASID is the same run each other's code: units and lookup entries are
-kept by the ASID alone, though ARM without TTBR0_EL1.CnP gives an ASID a meaning on one CPU only. The bare program `recode` shows it ("other tables with the same ASID"), and `run-vm`'s test leaves that
-line out until it is right. To be done: a space is the ASID and the low half's root together, and a TLBI of an ASID drops all spaces that have it.
-
 FPCR's bits that trap exceptions read as zero, as the architecture allows, though Apple's CPUs have them. FEAT_AFP is not offered.
 
 ## 7. Beside the plan

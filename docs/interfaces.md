@@ -351,7 +351,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 ## 7. Code cache (`cache`)
 
 ```rust
-pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: SpaceId }   // SpaceId::GLOBAL for the kernel and Apple's shared region
+pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: SpaceId }   // SpaceId::GLOBAL for the kernel, SpaceId::region(n) for what programs share
 impl Cache {
     pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
     pub fn find(&self, k: &Key, word: u32, since: Moment) -> Option<Found>;  // the unit and the host address; `None` if the page was put to sleep after `since`, or waits for `compare`
@@ -370,9 +370,10 @@ impl Cache {
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
     /// memory, a few at each taking of the lock.
     pub fn drop_changed(&self, read: impl FnMut(&Key, u32, &mut [u32]) -> bool) -> Moment;
-    pub fn drop_mapping(&self, spaces: Option<RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
+    pub fn drop_mapping(&self, spaces: Option<RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now, in every space or these and the global one, but in a region only if `spaces` is that: TLBI
     pub fn drop_spaces(&self, spaces: RangeInclusive<SpaceId>) -> Moment;    // the spaces' addresses mean something else now: their own units
     pub fn drop_tables(&self) -> Moment;                                     // an eighth of the lookup tables, those asked for longest ago, when there is no room for one more
+    pub fn tally(&self) -> Tally;                                            // how full it is, and why units have gone
     /// No room, in the code area or in the bytes that the cache may take from the allocator for what it keeps about units (`Cache::taking`): drops an
     /// eighth of it, with what still waits to be freed. The pages that have been asleep for longest go first, then those awake for longest.
     /// Nothing they were made from has changed, so it overtakes no translation.
@@ -396,7 +397,7 @@ a walk that finds the same frame at the same address finds the units again. Afte
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `drop_mapping` alone is for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.
 **Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: loads, stores, system and
 floating-point instructions, and any with a `Reloc::Stub` in its row; `None` for other arithmetic and branches. A host that shows code reads the memory for those.
-Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
+Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units or a region's, which a TLBI of an ASID leaves alone on ARM too.
 
 **Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
@@ -528,7 +529,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    After a fault that the host has mended, the row starts again from its first byte unless `commit` is past, for the same reason.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
    walk of that space's tables, with execute permission, under rule 6. The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
-4. **Links** join two units only when both are in the same space, or the target is global. A drop first cuts every link into a unit, then its table entries. Only links inside a page that goes to sleep stay, as its units come back together.
+4. **Links** join two units only when both are in the same space, or the target is global, or of the region that the space is in. A drop first cuts every link into a unit, then its table entries. Only links inside a page that goes to sleep stay, as its units come back together.
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
@@ -577,6 +578,15 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     `SpaceId::own` names a space by the ASID and a number that the monitor gives each of its low tables. A number is given again only after the cache has dropped all of the space, with no vCPU in it: for a TLBI of
     all that the ASID has, or to make room, for the space that was used longest ago. **In EL1 the vCPU stays in the last space of EL0** until EL0 runs again or EL1 comes to code that is not global, so the empty
     tables that kernels load in the middle of a switch are no space. EL0's `Ready` is `NOT` from the write that led elsewhere on, so that an ERET which stays in translated code does not go on with the last program's return stack.
+    **Global pages of the low half belong to a region.** macOS maps the libraries of its programs for all ASIDs at once, but some programs have others there, or none. On a switch between two that differ
+    it drops these mappings with a TLBI for that vCPU alone, over a hundred times a second, while other vCPUs go on with either. So a region (`SpaceId::region`) is the set of last-level tables that its code
+    was found through, which programs with the same libraries have in common. A vCPU is in one region or in none, which the last bits of its space say (`SpaceId::within`), as the code of the space leads
+    into the region's. **It is in a region only while its own tables lead to every one of the region's.** The monitor (`regions`) sees to that:
+    - Before a vCPU runs a program with other tables than before, it looks at each table of the region, and at each entry for a page with code if the program is new there.
+    - A table, or a page of one, is added, under the region's lock, only if the tables of every vCPU in it lead there. Otherwise the page is the program's own, as one is that is mapped by a block.
+    - After a TLBI for itself alone, a vCPU does so again before it runs a program, for the entries of those addresses. The code of those that are others is dropped, and the rest stays, with links and table
+      entries. This costs a read for each page with code there, however many units it has.
+    - Whoever does a TLBI for all vCPUs looks at once, with the tables of each vCPU in the region. macOS does one over the libraries whenever a program ends, and hardly ever has a page of theirs changed.
 11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
     `lookup` change with the level. Translated code does not notice.
     **Coming from ring 3, the monitor takes from `Cpu` only what an ARM program could set itself** (X, V, SP, PC, flags, FPCR, FPSR, TPIDR_EL0, the exclusive monitor), and never a pointer.

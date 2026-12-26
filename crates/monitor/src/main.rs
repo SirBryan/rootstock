@@ -9,7 +9,8 @@
 //! - `host`: what the runtime asks of the machine around translated code. `system`: the part of it that an ARM kernel
 //!   sees of its CPU, by the crate `el1`: system registers, interrupts, timers.
 //! - `guest`: the ARM system's memory, as the monitor reaches it. `tables`: each vCPU's shadow page tables, by which
-//!   ARM code does. `blocks`: how large the mappings were that code came from.
+//!   ARM code does. `blocks`: how large the mappings were that code came from. `regions`: which pages of code programs
+//!   share.
 //! - `store`: the translation file, as the VMM shows and keeps it.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `patience`: how a vCPU waits for another, which the host may not be running.
@@ -17,7 +18,7 @@
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames`, `blocks`, `copies` and `spaces` are tested there.
+//! `frames`, `blocks`, `copies`, `spaces` and `regions` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(any(target_os = "none", test))]
@@ -29,6 +30,11 @@ mod blocks;
 mod copies;
 #[cfg(any(target_os = "none", test))]
 mod frames;
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, expect(dead_code, reason = "its users are not in the tests"))]
+mod lock;
+#[cfg(any(target_os = "none", test))]
+mod regions;
 #[cfg(any(target_os = "none", test))]
 mod spaces;
 
@@ -47,13 +53,21 @@ mod host;
 #[cfg(target_os = "none")]
 mod layout;
 #[cfg(target_os = "none")]
-mod lock;
-#[cfg(target_os = "none")]
 mod log;
 #[cfg(target_os = "none")]
 mod paging;
 #[cfg(target_os = "none")]
 mod patience;
+/// For the locks of what is tested anywhere, which one thread takes there.
+#[cfg(all(test, not(target_os = "none")))]
+mod patience {
+    pub(crate) fn name() -> u32 {
+        1
+    }
+    pub(crate) fn pause_for_holder(_: u32) {
+        core::hint::spin_loop();
+    }
+}
 #[cfg(target_os = "none")]
 mod percpu;
 #[cfg(all(target_os = "none", feature = "selftest"))]

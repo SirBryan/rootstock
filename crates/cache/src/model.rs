@@ -18,9 +18,14 @@ use crate::tests::{At, area};
 const VCPUS: usize = 4;
 /// More than there are tables for, so that these go from one space to another.
 const SPACES: u32 = 4;
+const REGIONS: u32 = 2;
+/// Who has mappings of their own: the spaces, then the regions.
+const OWNERS: usize = (SPACES + REGIONS) as usize;
 const TABLES: usize = 3;
 const ENTRIES: u32 = 16;
 const PAGES: u64 = 8;
+/// From this one on they are a region's.
+const SHARED: u64 = 4;
 const FRAMES: u64 = 12;
 const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
@@ -28,13 +33,39 @@ const CODE: usize = 64 * 40;
 /// Now this runs out first, now the code area.
 const NOTES: usize = 3 * CHUNK + 20 * 700;
 
-/// Two spaces have one ASID, with other tables.
-fn space_id(space: u32) -> SpaceId {
-    SpaceId::own(asid(space), (space % 2) as u8)
+/// Where a vCPU is.
+#[derive(Clone, Copy)]
+struct Space {
+    /// Two of them have one ASID, with other tables.
+    own: u32,
+    region: u32,
 }
 
-fn asid(space: u32) -> u16 {
-    (space / 2) as u16
+impl Space {
+    fn random(random: &mut Random) -> Space {
+        Space {
+            own: random.below(SPACES.into()) as u32,
+            region: random.below(REGIONS.into()) as u32,
+        }
+    }
+
+    fn asid(self) -> u16 {
+        (self.own / 2) as u16
+    }
+
+    fn id(self) -> SpaceId {
+        SpaceId::own(self.asid(), (self.own % 2) as u8).within(self.region as u8 + 1)
+    }
+
+    /// Whose mapping a page has, and the space of its code.
+    fn of(self, page: u64) -> (usize, SpaceId) {
+        if page < SHARED {
+            (self.own as usize, self.id())
+        } else {
+            let region = SpaceId::region(self.region as u8 + 1);
+            ((SPACES + self.region) as usize, region)
+        }
+    }
 }
 
 /// A page's mapping: how often it changed, and the frame.
@@ -46,10 +77,10 @@ fn mapping(generation: u64, frame: u64) -> u64 {
 struct Guest {
     bytes: [AtomicU32; FRAMES as usize],
     bytes_settled: [AtomicU32; FRAMES as usize],
-    maps: [[AtomicU64; PAGES as usize]; SPACES as usize],
-    maps_settled: [[AtomicU64; PAGES as usize]; SPACES as usize],
+    maps: [[AtomicU64; PAGES as usize]; OWNERS],
+    maps_settled: [[AtomicU64; PAGES as usize]; OWNERS],
     /// The frame of each generation of a mapping.
-    frames: [[Mutex<Vec<u64>>; PAGES as usize]; SPACES as usize],
+    frames: [[Mutex<Vec<u64>>; PAGES as usize]; OWNERS],
     stop: AtomicBool,
     /// vCPUs that have run enough, or failed.
     enough: AtomicUsize,
@@ -67,7 +98,7 @@ impl Random {
     }
 }
 
-/// 8 bytes ARM address, 8 bytes frame and space, 4 bytes of the frame's version, `nop`s, `jmp`.
+/// 8 bytes ARM address, 8 bytes frame and owner, 4 bytes of the frame's version, `nop`s, `jmp`.
 const STAMP: u32 = 27;
 
 fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
@@ -97,7 +128,7 @@ struct Vcpu<'a> {
     guest: &'a Guest,
     at: At,
     number: usize,
-    space: u32,
+    space: Space,
     random: Random,
     linked: u64,
     looked_up: u64,
@@ -114,14 +145,15 @@ impl Vcpu<'_> {
         let (page, word) = (pc / PAGE, (pc % PAGE / 4) as u32);
         loop {
             let since = self.cache.now();
-            let map = self.guest.maps[self.space as usize][page as usize].load(Ordering::SeqCst);
+            let (owner, space) = self.space.of(page);
+            let map = self.guest.maps[owner][page as usize].load(Ordering::SeqCst);
             let frame = map & 0xff;
             let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
             let key = Key {
                 frame,
                 va_page: page * PAGE,
                 ctx: Ctx(0),
-                space: space_id(self.space),
+                space,
             };
             if let Some(found) = self.cache.find(&key, word, since) {
                 return found;
@@ -137,7 +169,7 @@ impl Vcpu<'_> {
             }
             let next = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
             let target = next.wrapping_sub(key.va_page).cast_signed();
-            let from = u64::from(self.space) << 8 | frame;
+            let from = (owner as u64) << 8 | frame;
             let unit = translate(word, target, from, version);
             match self
                 .cache
@@ -164,7 +196,8 @@ impl Vcpu<'_> {
             }
         }
         let page = (pc / PAGE) as usize;
-        let map_floor = self.guest.maps_settled[self.space as usize][page].load(Ordering::SeqCst);
+        let (owner, _) = self.space.of(page as u64);
+        let map_floor = self.guest.maps_settled[owner][page].load(Ordering::SeqCst);
         let versions = self
             .guest
             .bytes_settled
@@ -174,8 +207,8 @@ impl Vcpu<'_> {
         let (at, from, version) = unsafe { (host as *const (u64, u64, u32)).read_volatile() };
         assert_eq!(at, pc, "another unit's code");
         let frame = from & 0xff;
-        assert_eq!(from >> 8, self.space.into(), "another space's code");
-        let frames = self.guest.frames[self.space as usize][page].lock().unwrap();
+        assert_eq!(from >> 8, owner as u64, "another space's code");
+        let frames = self.guest.frames[owner][page].lock().unwrap();
         let now = &frames[map_floor as usize..];
         assert!(now.contains(&frame), "an old mapping's code");
         assert!(version >= versions[frame as usize], "old bytes' code");
@@ -195,9 +228,9 @@ impl Vcpu<'_> {
             if turn % 64 == 0 && self.guest.stop.load(Ordering::Relaxed) {
                 break;
             }
-            self.space = self.random.below(SPACES.into()) as u32;
+            self.space = Space::random(&mut self.random);
             self.quiet();
-            let Some(table) = self.cache.table(space_id(self.space), Ctx(0)) else {
+            let Some(table) = self.cache.table(self.space.id(), Ctx(0)) else {
                 self.cache.drop_tables();
                 self.quiet();
                 std::thread::yield_now();
@@ -235,9 +268,9 @@ impl Vcpu<'_> {
                     pc = self.cache.target(exit).unwrap();
                     let since = self.cache.now();
                     let page = pc & !(PAGE - 1);
-                    let map = &self.guest.maps[self.space as usize][(page / PAGE) as usize];
+                    let (owner, space) = self.space.of(page / PAGE);
+                    let map = &self.guest.maps[owner][(page / PAGE) as usize];
                     let frame = map.load(Ordering::SeqCst) & 0xff;
-                    let space = space_id(self.space);
                     let key = Key {
                         frame,
                         va_page: page,
@@ -296,25 +329,29 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             }
             guest.bytes_settled[frame].store(version, Ordering::SeqCst);
         } else {
-            let (space, page) = (random.below(SPACES.into()) as u32, random.below(PAGES));
-            let map = &guest.maps[space as usize][page as usize];
+            let (space, page) = (Space::random(&mut random), random.below(PAGES));
+            let (owner, code) = space.of(page);
+            let map = &guest.maps[owner][page as usize];
             let generation = (map.load(Ordering::SeqCst) >> 8) + 1;
             let frame = random.below(FRAMES);
-            let frames = &guest.frames[space as usize][page as usize];
+            let frames = &guest.frames[owner][page as usize];
             frames.lock().unwrap().push(frame);
             map.store(mapping(generation, frame), Ordering::SeqCst);
             let at = page * PAGE..=page * PAGE + 3;
+            let asid = SpaceId::all_of(space.asid());
             finish(match random.below(8) {
-                // As a kernel does it, which knows the ASID only.
-                0 => cache.drop_spaces(SpaceId::all_of(asid(space))),
-                3 => cache.drop_mapping(Some(SpaceId::all_of(asid(space))), at),
-                4 => cache.drop_spaces(space_id(space)..=space_id(space)),
+                // What is a region's goes by its name alone.
+                _ if page >= SHARED => cache.drop_mapping(Some(code..=code), at),
                 1 => cache.drop_mapping(None, at),
                 // Page by page, with the vCPUs going on between two of them.
                 2 => cache.drop_mapping(None, 0..=u64::MAX),
-                _ => cache.drop_mapping(Some(space_id(space)..=space_id(space)), at),
+                // As a kernel does it, which knows the ASID only.
+                3 => cache.drop_mapping(Some(asid), at),
+                0 => cache.drop_spaces(asid),
+                4 => cache.drop_spaces(space.id().in_any()),
+                _ => cache.drop_mapping(Some(space.id().in_any()), at),
             });
-            let settled = &guest.maps_settled[space as usize][page as usize];
+            let settled = &guest.maps_settled[owner][page as usize];
             settled.store(generation, Ordering::SeqCst);
         }
     }
@@ -346,7 +383,8 @@ fn no_vcpu_runs_what_was_dropped() {
             let (cache, guest) = (&cache, &guest);
             scope.spawn(move || {
                 let random = Random(number as u64 + 1);
-                let (space, linked, looked_up) = (0, 0, 0);
+                let (linked, looked_up) = (0, 0);
+                let space = Space { own: 0, region: 0 };
                 let at = At(link);
                 let mut vcpu = Vcpu {
                     cache,

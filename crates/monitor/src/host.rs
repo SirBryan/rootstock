@@ -2,6 +2,8 @@
 //!
 //! Memory, through the ARM page tables, is here. What a kernel sees of its CPU is
 //! [`system`](crate::system)'s.
+use core::cell::Cell;
+use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use a64::{Inst, SysOp};
@@ -9,7 +11,10 @@ use cache::store::Kept;
 use cache::{Cache, Moment};
 use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
-use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
+use mmu::{
+    Access, Failed, Filled, Half, Key, LastTable, Leaf, Op, Refused, Regime, Registers, Shadow,
+    Walker,
+};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
     Stopped, SysReg, Translate, Undone,
@@ -22,6 +27,7 @@ use crate::blocks::Blocks;
 use crate::counts::{Target, What};
 use crate::guest::Piece;
 use crate::lock::{Lock, Once};
+use crate::regions::{Member, Regions};
 use crate::spaces::{Program, Spaces};
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
@@ -34,6 +40,7 @@ struct Machine {
     plan: Plan,
     blocks: Blocks,
     spaces: Lock<Spaces>,
+    regions: Regions,
     /// The translation file, where the VMM keeps one.
     kept: Kept<'static>,
 }
@@ -44,6 +51,11 @@ static MACHINE: Once<Machine> = Once::new();
 #[cfg(feature = "counts")]
 pub(crate) fn kept() -> &'static Kept<'static> {
     &MACHINE.get().kept
+}
+
+#[cfg(feature = "counts")]
+pub(crate) fn cache_tally() -> cache::Tally {
+    cache().tally()
 }
 
 /// Entries of a lookup table: 64 KiB for each address space, and for EL1.
@@ -78,6 +90,7 @@ pub(crate) fn make() {
         plan,
         blocks: Blocks::new(),
         spaces: Lock::new(Spaces::new()),
+        regions: Regions::new(),
     });
 }
 
@@ -149,6 +162,8 @@ pub(crate) struct Monitor {
     own: Option<(Program, SpaceId)>,
     /// EL1 has met code that belongs to `own`.
     own_kernel: bool,
+    /// Which code of other programs its programs run.
+    member: Member,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
     /// The last access that the ARM system was told it may not do, until that comes again.
@@ -217,6 +232,7 @@ impl Monitor {
             regime,
             own: None,
             own_kernel: false,
+            member: Member::new(number as usize),
             queued: None,
             aborted: None,
             system: System::new(number as usize),
@@ -416,8 +432,26 @@ impl Monitor {
         }
     }
 
+    /// Sees to the code that programs share, when mappings of these addresses are dropped, `all` vCPUs' or this
+    /// one's.
+    fn unshare(&mut self, vcpu: &mut Vcpu, va: &RangeInclusive<u64>, all: bool) {
+        if !all {
+            self.member.dropped(va);
+            vcpu.private.ready[0] = Ready::NOT;
+            return;
+        }
+        let dropped = Cell::new(None);
+        self.shadow.by_hand(&self.here, |here| {
+            let drop = |region, va| dropped.set(Some(drop_shared(region, va)));
+            MACHINE.get().regions.look(va, here, &drop);
+        });
+        if let Some(moment) = dropped.get() {
+            self.queue(moment);
+        }
+    }
+
     /// Drops mappings, `all` vCPUs' or this one's, and the code that was reached by them.
-    fn unmap(&mut self, op: Op, all: bool) {
+    fn unmap(&mut self, vcpu: &mut Vcpu, op: Op, all: bool) {
         counts::part(What::Unmap, || {
             if all {
                 self.shadow.invalidate(&self.here, op);
@@ -429,6 +463,8 @@ impl Monitor {
         // Of `asid`, or of all.
         let leave = |asid, drop: &dyn Fn() -> Moment| {
             let ticket = machine.spaces.lock().leave(asid);
+            // Before the numbers are given to other tables.
+            machine.regions.renewed();
             let moment = drop();
             machine.spaces.lock().left(asid, ticket);
             moment
@@ -436,11 +472,17 @@ impl Monitor {
         // Translated code is every vCPU's, so it goes for all. An ASID's goes in all of its spaces: the kernel
         // says nothing of tables.
         let dropped = counts::part(What::Uncache, || match op {
-            Op::All => leave(None, &|| cache.drop_mapping(None, 0..=u64::MAX)),
+            Op::All => {
+                self.unshare(vcpu, &(0..=u64::MAX), all);
+                leave(None, &|| cache.drop_mapping(None, 0..=u64::MAX))
+            }
             Op::Space(asid) => leave(Some(asid), &|| cache.drop_spaces(SpaceId::all_of(asid))),
             Op::Range { asid, va, len } => {
                 let last = va.saturating_add(len - 1);
                 let (first, last) = machine.blocks.around(va, last);
+                if is_low(first) {
+                    self.unshare(vcpu, &(first..=last), all);
+                }
                 cache.drop_mapping(asid.map(SpaceId::all_of), first..=last)
             }
         });
@@ -449,9 +491,16 @@ impl Monitor {
 
     /// The vCPU's registers that say how addresses are translated have changed.
     fn follow(&mut self, vcpu: &mut Vcpu) {
+        let before = self.regime;
         self.translate(&system::paging(vcpu));
         vcpu.private.recalled = Private::NO_PAGE;
-        if self.own.map(|(program, _)| program) != Some(self.program()) {
+        // Whatever says where EL0's code is.
+        let low = |regime: &Regime| Regime {
+            high: None,
+            ..*regime
+        };
+        if low(&before) != low(&self.regime) {
+            MACHINE.get().regions.leave(&mut self.member);
             // EL0's return stack and lookup table are another program's now, and an ERET may go on with them
             // without asking for the space. This has it ask.
             vcpu.private.ready[El::El0 as usize] = Ready::NOT;
@@ -485,7 +534,8 @@ impl Monitor {
                 log::crash(format_args!("a vCPU is in every address space"));
             };
             // No vCPU is in it, so nobody is to let go of anything before the number is given again.
-            let _: Moment = cache().drop_spaces(space..=space);
+            let _: Moment = cache().drop_spaces(space.in_any());
+            MACHINE.get().regions.renewed();
             spaces.lock().left(None, ticket);
         };
         (self.own, self.own_kernel) = (Some((to, own)), false);
@@ -652,7 +702,7 @@ impl Monitor {
                 let Some((op, all)) = mmu::tlbi(crm, op2, value, &self.regime) else {
                     return self.unknown(vcpu, word);
                 };
-                self.unmap(op, all);
+                self.unmap(vcpu, op, all);
             }
             _ => return self.unknown(vcpu, word),
         }
@@ -718,6 +768,17 @@ impl Monitor {
     }
 }
 
+/// Drops the code of a region at some addresses.
+fn drop_shared(region: u8, va: RangeInclusive<u64>) -> Moment {
+    let region = SpaceId::region(region);
+    cache().drop_mapping(Some(region..=region), va)
+}
+
+/// The same, where only this vCPU is not to use it any more. It lets go before it goes on.
+fn drop_here(region: u8, va: RangeInclusive<u64>) {
+    let _: Moment = drop_shared(region, va);
+}
+
 impl Host for Monitor {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         patience::done();
@@ -741,10 +802,21 @@ impl Host for Monitor {
         if !self.regime.on {
             return SpaceId::FLAT;
         }
-        match self.own {
-            Some((_, own)) if El::of(vcpu.private.ctx) == El::El1 && !self.own_kernel => own,
+        let el1 = El::of(vcpu.private.ctx) == El::El1;
+        let own = match self.own {
+            Some((_, own)) if el1 && !self.own_kernel => own,
             _ => self.enter_own(),
+        };
+        if !el1 {
+            let (regime, member) = (&self.regime, &mut self.member);
+            self.shadow.by_hand(&self.here, |here| {
+                let regions = &MACHINE.get().regions;
+                counts::part(What::Compare, || {
+                    regions.enter(member, own, regime, here, &drop_here);
+                });
+            });
         }
+        own.within(self.member.region())
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
@@ -755,14 +827,25 @@ impl Host for Monitor {
         let el0 = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let at = regime.untag(va, true);
-        let (shadow, here) = (&mut self.shadow, &self.here);
+        let (shadow, here, member) = (&mut self.shadow, &self.here, &self.member);
+        let low = el0 && regime.on && is_low(at);
+        let machine = MACHINE.get();
         let find = |here: &Here| {
-            let leaf = loop {
-                let leaf = walk(here, regime, vcpu, at, Access::Fetch, el0)
+            let walk = || loop {
+                let (leaf, place) = Walker::new(here, regime)
+                    .walk_in_last(at, el0)
+                    .and_then(|found| {
+                        check(&found.0, regime, vcpu, Access::Fetch, el0).map(|()| found)
+                    })
                     .map_err(|fault| Fault(fault.status().into()))?;
-                if leaf.bits <= KNOWN || MACHINE.get().blocks.note(at, leaf.bits) {
-                    break leaf;
+                if leaf.bits <= KNOWN || machine.blocks.note(at, leaf.bits) {
+                    return Ok::<(Leaf, Option<(LastTable, u64)>), Fault>((leaf, place));
                 }
+            };
+            let (leaf, shared) = if low {
+                machine.regions.find(member, at, here, walk, &drop_here)?
+            } else {
+                (walk()?.0, false)
             };
             // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
             let words = if leaf.bits < KNOWN && regime.on {
@@ -774,16 +857,20 @@ impl Host for Monitor {
             Ok(CodePage {
                 words,
                 frame,
-                space: match (regime.on, leaf.allows.global) {
-                    (false, _) => SpaceId::FLAT,
-                    (true, true) => SpaceId::GLOBAL,
-                    (true, false) => OWN,
+                space: if !regime.on {
+                    SpaceId::FLAT
+                } else if shared {
+                    SpaceId::region(member.region())
+                } else if leaf.allows.global && !is_low(at) {
+                    SpaceId::GLOBAL
+                } else {
+                    OWN
                 },
             })
         };
         let mut page = counts::part(What::CodePage, || shadow.by_hand(here, find))?;
         if page.space == OWN {
-            page.space = self.enter_own();
+            page.space = self.enter_own().within(self.member.region());
             self.own_kernel |= !el0;
         }
         Ok(page)
@@ -1053,8 +1140,24 @@ fn walk(
     user: bool,
 ) -> Result<Leaf, mmu::Fault> {
     let leaf = mmu::walk(here, regime, va, user)?;
-    leaf.check(access, user, pan(regime, vcpu))?;
+    check(&leaf, regime, vcpu, access, user)?;
     Ok(leaf)
+}
+
+/// Whether a mapping allows an access with the rights of EL0 (`user`) or EL1.
+fn check(
+    leaf: &Leaf,
+    regime: &Regime,
+    vcpu: &Vcpu,
+    access: Access,
+    user: bool,
+) -> Result<(), mmu::Fault> {
+    leaf.check(access, user, pan(regime, vcpu))
+}
+
+/// Whether an address is in the half that programs have.
+const fn is_low(va: u64) -> bool {
+    va >> 55 & 1 == 0
 }
 
 /// Whether PAN keeps EL1 from what EL0 may touch. Without the MMU nothing is EL0's.
