@@ -113,9 +113,10 @@ pub(crate) fn of(file: &str, arguments: &[&str], environment: &[&str]) -> Result
             };
             let from = start + first.host as usize;
             let to = unit.rows.get(end).map(|row| start + row.host as usize);
-            // The last one, as flags may be saved before the instruction, in a row of their own.
-            let length: usize = rows.last().map_or(1, |row| row.len.into());
-            let words = counter.word as usize..counter.word as usize + length;
+            // Up to the end of the last one, as flags may be saved before the instruction, in a row of their own.
+            let end = rows.last().map_or(1, |row| row.word + u32::from(row.len));
+            let words = counter.word as usize..end as usize;
+            let length = words.len();
             let done = ran as f64 * instructions(&listing, from, to) as f64;
             let cost = kinds.entry(kind(unit.words.get(words))).or_default();
             cost.done += done;

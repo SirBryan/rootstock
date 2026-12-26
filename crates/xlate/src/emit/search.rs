@@ -185,7 +185,8 @@ impl Emitter<'_> {
             let apart = rd == rn && rd != search.general;
             (apart.then_some((at, cond)), to)
         };
-        if !search.nz && count.is_none() {
+        // Its second copy isn't counted.
+        if !search.nz && count.is_none() || cfg!(feature = "count") {
             return None;
         }
         let start = self.region.find(to)?;

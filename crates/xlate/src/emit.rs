@@ -756,7 +756,7 @@ impl<'a> Emitter<'a> {
                     self.stub(stub);
                 }
                 Away::ByHand => {
-                    self.push_row(start, word, FlagsAt::Saved, commit);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(Stub::Mem(0));
                     self.flags = Flags::SAVED;
                     self.rearrange(self.maps.plan(), word, 0);
@@ -765,6 +765,8 @@ impl<'a> Emitter<'a> {
                     self.exit(i64::from(word) + 1);
                 }
                 Away::Flags(nzcv, back) => {
+                    // With the feature `count` there is a row before this one.
+                    let start = self.asm.position();
                     // This leaves the flags alone, and the addition does not.
                     self.asm.mov_imm(RAX, saved(nzcv).into());
                     let lost = (self.asm.position() - start) as u16;

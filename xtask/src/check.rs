@@ -183,6 +183,22 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-tests",
         env: &[],
     },
+    // Counting is a feature, so the tests of all don't have it.
+    Step {
+        name: "count tests",
+        args: &[
+            "nextest",
+            "run",
+            "--locked",
+            "--package=xlate",
+            "--test=count",
+            "--features=xlate/count",
+        ],
+        packages: Packages::Named,
+        rest: &[],
+        target_dir: "target/check-tests",
+        env: &[],
+    },
     // Cargo fails a doctest run that finds no library.
     Step {
         name: "doctests",
