@@ -20,7 +20,7 @@ impl Ctx {
     pub const EL1: Ctx = Ctx(1 << 0);
     /// Floating point and NEON trap.
     pub const FP_TRAPPED: Ctx = Ctx(1 << 1);
-    /// Data addresses carry a tag in their top byte.
+    /// Data addresses of the low half carry a tag in their top byte.
     pub const TBI: Ctx = Ctx(1 << 2);
     /// One ARM instruction, then an exception.
     pub const SINGLE_STEP: Ctx = Ctx(1 << 3);

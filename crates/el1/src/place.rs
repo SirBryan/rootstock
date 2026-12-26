@@ -139,8 +139,9 @@ pub(crate) fn set_context(vcpu: &mut Vcpu, el1: bool) {
         _ => true,
     };
     let tcr = Place::Tcr.get(vcpu);
-    // A program has nothing in the high half.
-    let tagged = tcr & tcr::TBI[0] != 0 || el1 && tcr & tcr::TBI[1] != 0;
+    // Of the low half. Where TBI1 has the high half's top byte ignored too, each access to a tagged address
+    // is done by hand.
+    let tagged = tcr & tcr::TBI[0] != 0;
     let ctx = &mut vcpu.private.ctx;
     for (bit, on) in [
         (Ctx::EL1, el1),

@@ -682,18 +682,14 @@ fn floating_point_traps_as_the_kernel_says_for_each_level() {
 }
 
 #[test]
-fn the_context_has_tags_where_the_level_can_meet_one() {
+fn the_context_has_tags_where_the_low_half_has() {
     let tagged = |fixture: &Fixture| fixture.vcpu.private.ctx.has(Ctx::TBI);
-    for (tcr, el1, el0) in [
-        (0, false, false),
-        (1 << 37, true, true),
-        (1 << 38, true, false),
-    ] {
+    for (tcr, tags) in [(0, false), (1 << 37, true), (1 << 38, false)] {
         let mut fixture = Fixture::new();
         fixture.set(SysReg::TCR_EL1, tcr);
-        assert_eq!(tagged(&fixture), el1);
+        assert_eq!(tagged(&fixture), tags);
         fixture.drop_to_el0(0x1000, 0);
-        assert_eq!(tagged(&fixture), el0);
+        assert_eq!(tagged(&fixture), tags);
     }
 }
 
