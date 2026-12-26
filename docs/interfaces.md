@@ -611,6 +611,19 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | A program that a vCPU remembers to be of a region | Only that it has looked at the entries once. Its tables are looked at each time it comes. It is forgotten at each TLBI of its ASID, before the number of its space can be another's |
     | The x86 tables of a program that the vCPU does not run, at a TLBI for that vCPU | Nobody. They are compared before they are used again (`mmu`) |
 
+    **A drop may be overtaken by another.** The cache gives its lock up between two pages, so a second drop of the same may begin, or somebody come back, before the first is done. What the first wrote down at its
+    start is then not its own any more. So each mark that is read after the lock was given up says whose it is:
+
+    | Mark | Whose it is, and what if another began meanwhile |
+    |---|---|
+    | Nobody has used a space's lookup table since a drop of the space, so it may serve another space | The moment of the last drop that began. Only that one gives the table away: an earlier one may be done before the table is empty |
+    | A frame's bytes may be others, since some moment | Of every drop of the frame: the moment only goes up |
+    | All pages of that frame are asleep, so the next drop need not look | Of the note itself, by its number. A drop says so at its end only if the note is the one it met first. A comparison takes the note away, and pages wake after it |
+    | When the last unit that a drop is for was cut or put to sleep, which its `dsb` waits for | Nobody's. It is looked up at the end, over all that has not been freed, whoever dropped it |
+    | How much still waits to be freed, when units make room | Nobody's. It is counted for all, so two that make room at once make it once |
+    | A space is to be left, and its number free again | A ticket. The last drop that was announced has it, and a vCPU that comes to the space takes it away |
+    | A region's members, tables, and addresses to look at; its number when it is emptied | None is needed: the region's lock is held from the look to the last drop |
+
 11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
     `lookup` change with the level. Translated code does not notice.
     **Coming from ring 3, the monitor takes from `Cpu` only what an ARM program could set itself** (X, V, SP, PC, flags, FPCR, FPSR, TPIDR_EL0, the exclusive monitor), and never a pointer.

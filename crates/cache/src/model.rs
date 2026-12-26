@@ -407,6 +407,20 @@ fn no_vcpu_runs_what_was_dropped() {
                 went
             })
         });
+        // Others drop the same at once, for no reason.
+        for seed in 1..=2 {
+            let (cache, guest) = (&cache, &guest);
+            scope.spawn(move || {
+                let mut random = Random(seed << 32);
+                while !guest.stop.load(Ordering::Relaxed) {
+                    let _: Moment = match random.below(4) {
+                        0 => cache.drop_frame(random.below(FRAMES)),
+                        n => cache.drop_spaces(SpaceId::all_of((n % 2) as u16)),
+                    };
+                    std::thread::yield_now();
+                }
+            });
+        }
         change(&cache, &guest, 3_000);
         guest.stop.store(true, Ordering::Relaxed);
         for vcpu in vcpus {

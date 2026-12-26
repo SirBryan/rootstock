@@ -251,6 +251,8 @@ struct Inner {
 }
 
 struct Changed {
+    /// Which of all such notes it is: someone may compare the frame, and the next drop make another.
+    number: u64,
     /// The last time that was said.
     since: Moment,
     /// The drop has been through all of its pages, so the next one need not.
@@ -375,8 +377,8 @@ struct Lookup {
     at: u32,
     /// Units that are not its own have been written to it, so it may hold something when its space has no units.
     shared: bool,
-    /// Someone has asked for it, or written to it, since the last drop of its space began.
-    used: bool,
+    /// The last drop of its space that began, if nobody has asked for it or written to it since.
+    unused_since: Option<Moment>,
     /// Which of all the times that a table was asked for was the last one for it.
     asked: u64,
     /// Its space was dropped then, and it has not been used since. So no vCPU that has been quiet after
@@ -895,14 +897,14 @@ impl Cache {
         next: impl Fn(&Inner, Option<Key>) -> Option<Key>,
     ) -> Moment {
         let mut inner = self.inner.lock();
+        let moment = self.moments.next();
         match dropped {
             Dropped::Frames(frames) => inner.forget(frames),
             Dropped::Spaces(spaces) => inner
                 .tables_of(spaces)
-                .for_each(|(_, table)| table.used = false),
+                .for_each(|(_, table)| table.unused_since = Some(moment)),
             _ => {}
         }
-        let moment = self.moments.next();
         // First: a unit placed from here on was translated after the change this drop is for.
         inner.recent.note(moment, dropped.clone());
         // A kernel says it of each line of a page.
@@ -915,8 +917,9 @@ impl Cache {
             return inner.last_retired(dropped);
         }
         let (mut last, mut passed_by) = (None, 0);
-        // Whether nobody has compared the last page's frame since the drop came to it.
-        let mut unseen = false;
+        // The note about the last page's frame that has been there since the drop came to it. Without one somebody
+        // has compared it meanwhile, and pages of it may be awake again.
+        let mut noted = None;
         loop {
             self.reclaim(&mut inner);
             let to = next(&inner, last);
@@ -924,7 +927,7 @@ impl Cache {
                 && to.is_none_or(|key| key.frame != frame)
                 && let Some(changed) = inner.changed.get_mut(&frame)
             {
-                changed.all_asleep = unseen;
+                changed.all_asleep |= noted == Some(changed.number);
             }
             let Some(key) = to else {
                 if let Dropped::Spaces(spaces) = dropped {
@@ -936,14 +939,22 @@ impl Cache {
             };
             let first = last.is_none_or(|last| last.frame != key.frame);
             last = Some(key);
-            if let (Dropped::Frames(_), Some(page)) = (dropped, inner.pages.get_mut(&key)) {
-                page.digest = None;
-                let changed = Changed {
-                    since: moment,
-                    all_asleep: false,
-                };
-                let there = inner.changed.insert(key.frame, changed).is_some();
-                unseen = first || unseen && there;
+            if let Dropped::Frames(_) = dropped {
+                let inner = &mut *inner;
+                if let Some(page) = inner.pages.get_mut(&key) {
+                    page.digest = None;
+                }
+                let changed = inner.changed.entry(key.frame).or_insert_with(|| {
+                    inner.ages += 1;
+                    Changed {
+                        number: inner.ages,
+                        since: moment,
+                        all_asleep: false,
+                    }
+                });
+                // Another drop of it may have begun since this one.
+                changed.since = changed.since.max(moment);
+                noted = (first || noted == Some(changed.number)).then_some(changed.number);
             }
             if inner.pages.get(&key).is_some_and(|page| page.asleep) {
                 passed_by += 1;
@@ -1307,7 +1318,7 @@ impl Inner {
             let lookup = Lookup {
                 at,
                 shared: false,
-                used: true,
+                unused_since: None,
                 asked,
                 idle: None,
             };
@@ -1332,11 +1343,12 @@ impl Inner {
     }
 
     /// The end of a drop of spaces, whose tables may not be needed again: an ASID is given to one program
-    /// after the other, and nothing says which drop is a program's end.
+    /// after the other, and nothing says which drop is a program's end. If another drop of a space has begun
+    /// meanwhile, there may still be something in its table, and that one sees to it.
     fn rest_tables(&mut self, spaces: &RangeInclusive<SpaceId>, since: Moment) {
         let mut idle = Vec::new();
         for (of, lookup) in self.tables_of(spaces) {
-            if !lookup.used && lookup.idle.is_none() {
+            if lookup.unused_since == Some(since) && lookup.idle.is_none() {
                 lookup.idle = Some(since);
                 idle.push(of);
             }
@@ -1351,7 +1363,7 @@ impl Inner {
         let Some(lookup) = self.lookup.get_mut(&(space, ctx)) else {
             return;
         };
-        lookup.used = true;
+        lookup.unused_since = None;
         if let Some(since) = lookup.idle.take() {
             self.idle[level(ctx)].remove(&(since, space, ctx));
         }
