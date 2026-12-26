@@ -1,0 +1,12 @@
+programs of several regions: 0 wrong numbers, 0 wrongly there or not, 0 without an end
+# 4428 parts compared, 0 changes, 2895 ns for a visit
+tables of a region come and go: 0 wrong numbers, 0 wrongly there or not, 0 without an end
+# 4068 parts compared, 175 changes, 3919 ns for a visit
+a page is one table and then another: 0 wrong numbers, 0 wrongly there or not, 0 without an end
+# 4207 parts compared, 187 changes, 3402 ns for a visit
+a program has a table of its own in place of its region's: 0 wrong numbers, 0 wrongly there or not, 0 without an end
+# 4680 parts compared, 191 changes, 3602 ns for a visit
+a program goes to another region while it is on no vCPU: 0 wrong numbers, 0 wrongly there or not, 0 without an end
+# 4276 parts compared, 211 changes, 2148 ns for a visit
+all of these: 0 wrong numbers, 0 wrongly there or not, 0 without an end
+# 4132 parts compared, 193 changes, 2207 ns for a visit

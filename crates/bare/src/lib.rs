@@ -64,6 +64,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "order" 4
     "remap" 4
     "recode" 4
+    "regions" 4
 };
 
 /// The first line in which two answers differ.

@@ -8,6 +8,7 @@ mod order;
 mod paging;
 mod psci;
 mod recode;
+mod regions;
 mod registers;
 mod remap;
 mod timers;
@@ -46,6 +47,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "order" => order::run(),
         "remap" => remap::run(),
         "recode" => recode::run(),
+        "regions" => regions::run(),
         "timers" => timers::run(),
         "interrupts" => interrupts::one(),
         "interrupts-smp" => interrupts::several(),
@@ -65,6 +67,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "order" => order::other(number),
         "remap" => remap::other(number),
         "recode" => recode::other(number),
+        "regions" => regions::other(number),
         "interrupts-smp" => interrupts::other(number),
         name => {
             say!("{name} has nothing to do for vCPU {number}");
