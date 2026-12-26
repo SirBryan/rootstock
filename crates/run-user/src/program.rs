@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use cache::Cache;
 use linux_user::{Ending, LoadError, Machine, Os, Outcome, PageSize, Process, Program};
 use runtime::{
-    CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped, SysReg,
-    Translate,
+    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
+    SysReg, Translate,
 };
 use state::{Plan, Vcpu};
 use unit::SpaceId;
@@ -271,8 +271,8 @@ impl<O: Os> Host for Running<'_, O> {
     }
 
     /// The pages have the guest's own rights, so what the CPU refuses, arm64 Linux refuses too.
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, _: bool) -> Next {
-        self.signal(vcpu, SIGSEGV, Some(va))
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, _: bool) -> AfterFault {
+        self.signal(vcpu, SIGSEGV, Some(va)).into()
     }
 
     fn sys_read(&mut self, _: &mut Vcpu, register: SysReg) -> Option<u64> {

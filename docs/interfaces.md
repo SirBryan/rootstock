@@ -206,6 +206,7 @@ something, with `pc` at the instruction in question.
 
 ```rust
 pub enum Next { Resume, Goto(u64), Leave }   // Resume: after the instruction, or for a fault the same again; Goto: at this ARM address, in the new context
+pub enum AfterFault { Next(Next), ByHand }   // ByHand: the runtime has the instruction done through `read` and `write`, and goes on behind it
 /// The CPU's registers, raw, as a host's assembly saves and loads them. What they mean is the runtime's to say.
 #[repr(C, align(64))] pub struct Frame { pub v: [[u64; 2]; 32], pub gpr: [u64; 16], pub rip: u64, pub eflags: u64, pub mxcsr: u64 }
 pub enum Left { Stub(Stub), Fault(Option<Access>), Float, Interrupted }                // why translated code stopped; None: the CPU told no address
@@ -218,7 +219,7 @@ pub trait Host {
     /// and all that is made of it, or compared with it, comes from the one copy.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u32; 4096]) -> Result<CodePage, Fault>;
     fn exception(&mut self, vcpu: &mut Vcpu, e: Exception) -> Next;                     // svc, hvc, brk, undefined, eret, no code at pc, unaligned access
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Next;
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault;
     fn sys_read(&mut self, vcpu: &mut Vcpu, r: SysReg) -> Option<u64>;                  // None: undefined
     fn sys_write(&mut self, vcpu: &mut Vcpu, r: SysReg, v: u64) -> Option<Next>;
     fn maintain(&mut self, vcpu: &mut Vcpu, word: u32, v: u64) -> Next;                 // tlbi, ic, dc, at
@@ -226,14 +227,14 @@ pub trait Host {
     fn wait(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                             // wfi, wfe, sev, yield
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next;
     fn call_others(&mut self);                                                          // every other vCPU leaves translated code; does not wait for it
-    fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;         // the error: the first address that failed
+    fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;         // the error: the first address that failed; then nothing was read
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
 }
 pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words copied: 4096, or 1024 for a 4 KiB page
 ```
 
 - **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read` and `write`, which
-  can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume`. So a `dsb` may call
+  can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume` or `ByHand`. So a `dsb` may call
   `Cache::quiet` for its own vCPU, then wait for the others.
 - **Nobody waits for a vCPU that was not asked.** A full cache is emptied by dropping every unit, and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
@@ -241,6 +242,14 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
 - **FPCR and FPSR are the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
+- **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 (section 8). Neither is ever in the CPU's tables, so both
+  arrive as `data_fault`, and the host answers `ByHand`. The runtime then has `Translate::access(0, ...)` do the whole ARM instruction of that row, and goes on at the next row, with the flags
+  where that one expects them. **Each element is one call of `read` or `write`**, of 1, 2, 4 or 8 bytes, in the architecture's order: a 4-byte LDR is one read of 4 bytes, an LDP two calls, a Q
+  register two of 8 bytes. A prefetch is none.
+  If a call fails, no register has changed, and `data_fault` is asked again, with the first address that failed and `pc` still at the instruction. `Resume` and `ByHand` then mean the same:
+  all of it once more, by hand. What it had accessed until then stays accessed, as ARM allows: an access that lies half on a device's page and fails on the other half may reach the device twice.
+  An instruction that nobody can do by hand is `Exception::Undefined`, and one that ARM wants aligned is `Exception::Unaligned`; both before any access.
+  **What this asks of a unit**: an instruction that accesses guest memory is not in code that lies apart from its row, and is the first of its row, if that is a group.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call; `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.

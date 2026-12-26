@@ -6,8 +6,8 @@ use a64_tests::{Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use cache::Cache;
 use linux_user::Rights;
 use runtime::{
-    Access, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
-    SysReg, Translate,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime,
+    Stopped, SysReg, Translate,
 };
 use state::{Flags, Plan, Vcpu, to_arm};
 use unit::{FlagsAt, SpaceId, Stub};
@@ -235,8 +235,8 @@ impl Host for Case<'_> {
         self.end(outcome)
     }
 
-    fn data_fault(&mut self, _: &mut Vcpu, va: u64, write: bool) -> Next {
-        self.end(Outcome::Fault { va, write })
+    fn data_fault(&mut self, _: &mut Vcpu, va: u64, write: bool) -> AfterFault {
+        self.end(Outcome::Fault { va, write }).into()
     }
 
     fn sys_read(&mut self, _: &mut Vcpu, _: SysReg) -> Option<u64> {
@@ -291,7 +291,7 @@ mod tests {
     use std::thread;
 
     use a64_tests::CODE_AT;
-    use runtime::Reach;
+    use runtime::{Reach, Undone};
     use state::{Cpu, Features};
     use unit::{Ctx, EntryPoint, MapId, Row, Unit};
 
@@ -495,13 +495,7 @@ mod tests {
 
         fn operate(&mut self, _: u16, _: &mut Cpu, _: u32) {}
 
-        fn access(
-            &mut self,
-            _: u16,
-            _: &mut Vcpu,
-            _: u32,
-            _: &mut dyn Host,
-        ) -> Result<(), (u64, bool)> {
+        fn access(&mut self, _: u16, _: &mut Vcpu, _: u32, _: &mut dyn Host) -> Result<(), Undone> {
             Ok(())
         }
 

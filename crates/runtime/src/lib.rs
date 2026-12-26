@@ -15,8 +15,8 @@ use state::{Plan, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
 
 pub use host::{
-    Access, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Reach, SysReg,
-    Translate,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Reach,
+    SysReg, Translate, Undone,
 };
 
 /// Why a vCPU does not go on.
@@ -308,13 +308,20 @@ impl<'a> Runtime<'a> {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &origin);
-                    if let Some(Access { va, write }) = access {
-                        onwards(host.data_fault(vcpu, va, write))
+                    let answer = if let Some(Access { va, write }) = access {
+                        host.data_fault(vcpu, va, write)
                     } else {
                         let Some(reach) = translator.reach(vcpu, origin.instruction) else {
                             return Way::Stop(Stopped::Lost(rip));
                         };
                         without_address(vcpu, host, reach)
+                    };
+                    match answer {
+                        AfterFault::Next(next) => onwards(next),
+                        AfterFault::ByHand => {
+                            by_hand(vcpu, host, translator, 0, origin.instruction)
+                                .or_else(|| self.past(vcpu, &origin))
+                        }
                     }
                 }
                 Left::Float => {
@@ -430,19 +437,11 @@ impl<'a> Runtime<'a> {
                 return None;
             }
             Stub::Mem(number) => {
-                return loop {
-                    match translator.access(number, vcpu, word, host) {
-                        Ok(()) => {
-                            self.load(vcpu, origin.map.as_ref());
-                            break None;
-                        }
-                        Err((va, write)) => {
-                            if let Some(way) = onwards(host.data_fault(vcpu, va, write)) {
-                                break Some(way);
-                            }
-                        }
-                    }
-                };
+                let way = by_hand(vcpu, host, translator, number, word);
+                if way.is_none() {
+                    self.load(vcpu, origin.map.as_ref());
+                }
+                return way;
             }
             Stub::Tlbi | Stub::Ic | Stub::Dc | Stub::At => host.maintain(vcpu, word, value),
             Stub::DsbIsh | Stub::Isb => host.synchronize(vcpu, word),
@@ -492,16 +491,49 @@ fn onwards(next: Next) -> Option<Way> {
     (next != Next::Resume).then(|| after(next, 0))
 }
 
-/// What a fault was for that the CPU told no address of. `None`: try the instruction again.
-fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, reach: Reach) -> Option<Way> {
+/// Has the translator do the instruction `word` at `pc`, or a part of it, again and again as long as
+/// the host sees to it that a failing access would work. `None`: it is done.
+fn by_hand(
+    vcpu: &mut Vcpu,
+    host: &mut impl Host,
+    translator: &mut impl Translate,
+    number: u16,
+    word: u32,
+) -> Option<Way> {
+    loop {
+        let answer = match translator.access(number, vcpu, word, host) {
+            Ok(()) => return None,
+            Err(Undone::Fault(Access { va, write })) => host.data_fault(vcpu, va, write),
+            Err(Undone::Unaligned(access)) => {
+                host.exception(vcpu, Exception::Unaligned(access)).into()
+            }
+            Err(Undone::Unknown) => {
+                let resume = vcpu.cpu.pc.wrapping_add(4);
+                return Some(after(
+                    host.exception(vcpu, Exception::Undefined(word)),
+                    resume,
+                ));
+            }
+        };
+        if let AfterFault::Next(next) = answer
+            && let Some(way) = onwards(next)
+        {
+            return Some(way);
+        }
+    }
+}
+
+/// What a fault was for that the CPU told no address of.
+fn without_address(vcpu: &mut Vcpu, host: &mut impl Host, reach: Reach) -> AfterFault {
     let Reach { va, write, .. } = reach;
     if let Some(end) = not_canonical(reach) {
         // x86 looks at all addresses of an access before the tables. ARM goes by the first that fails,
         // and that may be one before the end of the low half.
         let before = end != va && host.read(vcpu, va, &mut [0]).is_err();
-        onwards(host.data_fault(vcpu, if before { va } else { end }, write))
+        host.data_fault(vcpu, if before { va } else { end }, write)
     } else {
-        onwards(host.exception(vcpu, Exception::Unaligned(Access { va, write })))
+        host.exception(vcpu, Exception::Unaligned(Access { va, write }))
+            .into()
     }
 }
 

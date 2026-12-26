@@ -1,7 +1,7 @@
 //! The translator as the runtime asks for it.
 
 use a64::{Addr, Extend, Inst, Reg, Wb, decode};
-use runtime::{Host, Reach, Translate};
+use runtime::{Host, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
 
@@ -44,14 +44,8 @@ impl Translate for Translator {
         );
     }
 
-    fn access(
-        &mut self,
-        number: u16,
-        _: &mut Vcpu,
-        word: u32,
-        _: &mut dyn Host,
-    ) -> Result<(), (u64, bool)> {
-        unreachable!("no unit asks for Mem({number}), yet {word:#010x} did");
+    fn access(&mut self, _: u16, _: &mut Vcpu, _: u32, _: &mut dyn Host) -> Result<(), Undone> {
+        Err(Undone::Unknown)
     }
 
     fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {

@@ -169,6 +169,8 @@ const ZF: u64 = 1 << 6;
 /// Makes units of at most this many instructions.
 struct Translator {
     limit: usize,
+    /// Can do a [`LOAD`] by hand.
+    hands: bool,
     plan: Plan,
 }
 
@@ -231,9 +233,10 @@ impl Translate for Translator {
                     commit = 3;
                 }
                 LOAD => {
+                    // As if its first byte were a store, so that an interrupt waits while it loads.
                     out.code
-                        .extend([LOADR, 0, self.home(0), MOVE, self.home(register), 0]);
-                    commit = 6;
+                        .extend([NOP, LOADR, 0, self.home(0), MOVE, self.home(register), 0]);
+                    commit = 1;
                 }
                 OP => call(out, Stub::Op(7)),
                 MEM => call(out, Stub::Mem(8)),
@@ -323,11 +326,17 @@ impl Translate for Translator {
         vcpu: &mut Vcpu,
         word: u32,
         host: &mut dyn Host,
-    ) -> Result<(), (u64, bool)> {
-        assert_eq!(number, 8);
+    ) -> Result<(), Undone> {
+        assert_eq!(
+            (number, word >> 24),
+            if number == 0 { (0, LOAD) } else { (8, MEM) }
+        );
+        if number == 0 && !self.hands {
+            return Err(Undone::Unknown);
+        }
         let mut value = [0; 8];
         host.read(vcpu, vcpu.cpu.x[0], &mut value)
-            .map_err(|va| (va, false))?;
+            .map_err(|va| Undone::Fault(Access { va, write: false }))?;
         vcpu.cpu.x[(word & 31) as usize] = u64::from_le_bytes(value);
         Ok(())
     }
@@ -348,6 +357,14 @@ struct Machine<'a> {
     /// Addresses that can be read. Others fault once.
     mapped: BTreeSet<u64>,
     faults: u32,
+    /// The memory is a device's: the CPU never reads it, but [`Host::read`] does.
+    device: bool,
+    /// How often the CPU was refused it.
+    by_hand: usize,
+    /// [`Host::read`] has just failed.
+    failed: bool,
+    /// How often code was looked up.
+    lookups: u32,
     /// Host instructions run, and at how many the interrupt comes.
     steps: u64,
     interrupt_at: u64,
@@ -392,6 +409,12 @@ impl Machine<'_> {
                 ADDI => {
                     gpr[a] += b as u64;
                     frame.rip += 3;
+                }
+                LOADR if self.device => {
+                    return Left::Fault(Some(Access {
+                        va: gpr[b],
+                        write: false,
+                    }));
                 }
                 LOADR if !self.mapped.contains(&gpr[b]) => {
                     let access = Access {
@@ -474,6 +497,7 @@ impl Host for Machine<'_> {
         if va & !0x3fff != PAGE {
             return Err(Fault(4));
         }
+        self.lookups += 1;
         to[..PROGRAM.len()].copy_from_slice(&PROGRAM);
         Ok(CodePage {
             words: PAGE_WORDS,
@@ -492,18 +516,34 @@ impl Host for Machine<'_> {
             Exception::Svc(2) => Next::Leave,
             Exception::Unaligned(Access { va, write }) => {
                 assert_eq!(self.faults % 2, 1, "the CPU told the address");
-                self.data_fault(vcpu, va, write)
+                match self.data_fault(vcpu, va, write) {
+                    AfterFault::Next(next) => next,
+                    AfterFault::ByHand => panic!("no device has asked for alignment"),
+                }
+            }
+            Exception::Undefined(word) => {
+                assert_eq!(word, PROGRAM[(vcpu.cpu.pc - PAGE) as usize / 4]);
+                assert_eq!(word >> 24, LOAD);
+                Next::Leave
             }
             other => panic!("{other:?}"),
         }
     }
 
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Next {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
         self.check(vcpu);
         assert_eq!((va, write), (vcpu.cpu.x[0], false));
+        if self.device && !core::mem::take(&mut self.failed) {
+            self.by_hand += 1;
+            return AfterFault::ByHand;
+        }
         self.faults += 1;
-        self.mapped.insert(va);
-        Next::Resume
+        assert!(self.mapped.insert(va));
+        if self.device && self.faults % 2 == 0 {
+            AfterFault::ByHand
+        } else {
+            Next::Resume.into()
+        }
     }
 
     fn sys_read(&mut self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64> {
@@ -543,7 +583,8 @@ impl Host for Machine<'_> {
     }
 
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
-        if !self.mapped.contains(&va) {
+        self.failed = !self.mapped.contains(&va);
+        if self.failed {
             return Err(va);
         }
         to.copy_from_slice(&memory(va).to_le_bytes());
@@ -568,8 +609,65 @@ fn area(len: usize) -> Area {
     unsafe { Area::new(write, write.as_ptr() as u64, len) }.unwrap()
 }
 
-/// Runs the program, and returns how many host instructions that took.
+/// How the program is run.
+#[derive(Clone, Copy)]
+struct Setup {
+    /// Instructions in a unit at most.
+    limit: usize,
+    /// Bytes for code.
+    code: usize,
+    interrupt_at: u64,
+    device: bool,
+    /// The translator can do a load by hand.
+    hands: bool,
+}
+
+/// Runs the program to its end, and returns how many host instructions that took.
 fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
+    run_all(Setup {
+        limit,
+        code,
+        interrupt_at,
+        device: false,
+        hands: false,
+    })
+    .0
+}
+
+/// Runs the program to its end, and returns how many host instructions that took, and how many
+/// lookups of code.
+fn run_all(setup: Setup) -> (u64, u32) {
+    start(setup, |machine, vcpu, float_traps| {
+        let expected = &machine.expected;
+        assert_eq!(Some(&seen(&vcpu.cpu)), expected.last());
+        assert_eq!(machine.written, Some(vcpu.cpu.x[0]));
+        assert_eq!(machine.faults, 4, "each address once");
+        assert_eq!(float_traps, 3);
+        let loads = expected
+            .iter()
+            .filter(|(pc, _)| PROGRAM[(pc - PAGE) as usize / 4] >> 24 == LOAD);
+        let by_hand = if setup.device { loads.count() } else { 0 };
+        assert_eq!(machine.by_hand, by_hand, "each load once");
+        if setup.interrupt_at < machine.steps {
+            assert_eq!(
+                machine.interrupts, 1,
+                "interrupted at {}",
+                setup.interrupt_at
+            );
+        }
+        (machine.steps, machine.lookups)
+    })
+}
+
+/// Runs the program until the host says it is enough, and has `then` look at what came of it.
+fn start<T>(setup: Setup, then: impl FnOnce(&Machine<'_>, &Vcpu, u64) -> T) -> T {
+    let Setup {
+        limit,
+        code,
+        interrupt_at,
+        device,
+        hands,
+    } = setup;
     let level = || Level {
         code: area(code),
         tables: area(4096),
@@ -586,6 +684,10 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
         expected: expected(),
         mapped: BTreeSet::new(),
         faults: 0,
+        device,
+        by_hand: 0,
+        failed: false,
+        lookups: 0,
         steps: 0,
         interrupt_at,
         interrupts: 0,
@@ -598,19 +700,13 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
     vcpu.cpu.pc = PAGE;
     let mut translator = Translator {
         limit,
+        hands,
         plan: plan.clone(),
     };
     let mut runtime = Runtime::new(&cache, &addresses, &plan, 0);
     let stopped = runtime.run(&mut vcpu, &mut machine, &mut translator);
     assert_eq!(stopped, Stopped::Left);
-    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-    assert_eq!(machine.written, Some(vcpu.cpu.x[0]));
-    assert_eq!(machine.faults, 4, "each address once");
-    assert_eq!(runtime.float_traps(), 3);
-    if interrupt_at < machine.steps {
-        assert_eq!(machine.interrupts, 1, "interrupted at {interrupt_at}");
-    }
-    machine.steps
+    then(&machine, &vcpu, runtime.float_traps())
 }
 
 #[test]
@@ -627,6 +723,52 @@ fn an_interrupt_at_any_host_instruction_finds_an_exact_state() {
             run(limit, 1 << 16, at);
         }
     }
+}
+
+/// With loads that only the host can do.
+const DEVICE: Setup = Setup {
+    limit: PROGRAM.len(),
+    code: 1 << 16,
+    interrupt_at: u64::MAX,
+    device: true,
+    hands: true,
+};
+
+#[test]
+fn a_load_done_by_hand_is_like_any_other_wherever_its_unit_ends() {
+    for limit in 1..=PROGRAM.len() {
+        let (_, by_hand) = run_all(Setup { limit, ..DEVICE });
+        let device = false;
+        let (_, by_cpu) = run_all(Setup {
+            limit,
+            device,
+            ..DEVICE
+        });
+        // In a unit that ends with the load, the way on is its exit, which gets linked as always.
+        assert_eq!(by_hand, by_cpu, "the vCPU stays in its unit");
+    }
+}
+
+#[test]
+fn an_interrupt_beside_a_load_by_hand_finds_an_exact_state() {
+    for limit in [1, 3, 15] {
+        let setup = Setup { limit, ..DEVICE };
+        for interrupt_at in 0..run_all(setup).0 {
+            run_all(Setup {
+                interrupt_at,
+                ..setup
+            });
+        }
+    }
+}
+
+#[test]
+fn a_load_that_nobody_can_do_by_hand_is_undefined() {
+    let hands = false;
+    start(Setup { hands, ..DEVICE }, |machine, vcpu, _| {
+        assert_eq!((vcpu.cpu.pc, machine.by_hand), (PAGE + 8, 1));
+        assert!(machine.mapped.is_empty(), "nothing was read");
+    });
 }
 
 #[test]

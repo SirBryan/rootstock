@@ -84,6 +84,35 @@ pub enum Next {
     Leave,
 }
 
+/// How a vCPU goes on after a load or store that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterFault {
+    /// [`Next::Resume`] once the access would work.
+    Next(Next),
+    /// The access is not for translated code: a device's memory, or a page that is not in the CPU's
+    /// tables on purpose. The runtime has [`Translate::access`] do the instruction, through
+    /// [`Host::read`] and [`Host::write`], and goes on behind it.
+    ByHand,
+}
+
+impl From<Next> for AfterFault {
+    fn from(next: Next) -> AfterFault {
+        AfterFault::Next(next)
+    }
+}
+
+/// Why [`Translate::access`] did not do an instruction. No register has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undone {
+    /// [`Host::read`] or [`Host::write`] failed. What the instruction accessed before that is done: a
+    /// store may have been written in part, as ARM allows.
+    Fault(Access),
+    /// The access is not aligned, and the instruction needs it to be. It accessed nothing.
+    Unaligned(Access),
+    /// There is no code here that does this instruction. It accessed nothing.
+    Unknown,
+}
+
 /// Why an ARM instruction does not end like others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exception {
@@ -172,10 +201,13 @@ pub trait Host {
     /// [`Exception::Unaligned`] it tries again.
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next;
 
-    /// A load or store that the CPU refused; `va` is the first address that failed, and may be one that
-    /// is not canonical. [`Next::Resume`] once it would work. The vCPU then goes on in its unit, so not
-    /// after a [`cache::Cache::quiet`].
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Next;
+    /// A load or store that the CPU, [`Host::read`] or [`Host::write`] refused; `va` is the first address
+    /// that failed, and may be one that is not canonical. After [`Next::Resume`] and
+    /// [`AfterFault::ByHand`] the vCPU goes on in its unit, so neither is an answer after a
+    /// [`cache::Cache::quiet`].
+    ///
+    /// Of an instruction that is done by hand already, both mean the same: again by hand.
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault;
 
     /// `None`: undefined here.
     fn sys_read(&mut self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64>;
@@ -207,10 +239,12 @@ pub trait Host {
     /// `quiet` when it wakes up.
     fn call_others(&mut self);
 
-    /// Reads guest memory as the vCPU would.
+    /// Reads guest memory as the vCPU would. The error is the first address that failed; then nothing
+    /// was read. Every call that [`Translate::access`] makes is one access of the ARM instruction, of 1,
+    /// 2, 4 or 8 bytes, which a device sees as such.
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;
 
-    /// Writes it. The error is the first address that failed.
+    /// Writes it, likewise.
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
 }
 
@@ -224,16 +258,17 @@ pub trait Translate {
     /// stands for. 0 is all of it, and what the runtime asks for after [`Left::Float`] too.
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32);
 
-    /// [`Stub::Mem`]: does the instruction `word`, with its accesses through [`Host::read`] and
-    /// [`Host::write`]. An error changes no register, and names the address and whether it was a
-    /// write.
+    /// [`Stub::Mem`]: does the instruction `word` at [`Cpu::pc`], or the part of it that `number` stands
+    /// for, with its accesses through [`Host::read`] and [`Host::write`]: each element is one call, in
+    /// the architecture's order. 0 is all of it, and what the runtime asks for after
+    /// [`AfterFault::ByHand`] too. The PC stays.
     fn access(
         &mut self,
         number: u16,
         vcpu: &mut Vcpu,
         word: u32,
         host: &mut dyn Host,
-    ) -> Result<(), (u64, bool)>;
+    ) -> Result<(), Undone>;
 
     /// What the instruction `word` accesses with the registers in `vcpu`, for a fault whose address the
     /// CPU did not tell ([`Left::Fault`]). A tag is part of the address only where the context has tags

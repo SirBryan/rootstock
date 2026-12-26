@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Re
 use a64::SysOp;
 use cache::{Cache, Moment};
 use runtime::{
-    CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped, SysReg,
-    Translate,
+    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
+    SysReg, Translate,
 };
 use state::{Plan, Vcpu};
 use unit::{Ctx, SpaceId};
@@ -193,10 +193,11 @@ impl Host for Monitor {
         }
     }
 
-    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Next {
+    fn data_fault(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> AfterFault {
         // With the MMU off, all of the RAM is mapped.
         let what = if write { "store to" } else { "load from" };
         self.stop(vcpu, format_args!("a {what} {va:#x}, where no RAM is,"))
+            .into()
     }
 
     fn sys_read(&mut self, _: &mut Vcpu, _: SysReg) -> Option<u64> {
