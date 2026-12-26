@@ -42,7 +42,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | the other 11 | ARM registers, as the `Plan` says |
 | `xmm0` to `xmm12` (or 0 to 28 with AVX-512VL) | ARM V registers, as the `Plan` says; the last three are scratch |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
-| `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 |
+| `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 (section 8) |
 | `MXCSR` | Follows FPCR; set by the FPCR write, all exceptions masked |
 
 ```rust
@@ -73,6 +73,7 @@ pub struct Shown {
 #[repr(C, align(4096))]
 pub struct Private {
     pub ctx: Ctx,
+    pub pan: u64,                         // PSTATE.PAN, 0 or 1: the truth, which AC follows
     pub pending: u32,                     // work for the next runtime entry
     pub lookup: *const Entry, pub lookup_mask: u64,
     pub tpidr_el1: u64,
@@ -142,7 +143,7 @@ pub struct Request<'a> {
 pub fn translate(r: &Request, out: &mut Unit) -> Result<(), Error>;   // Error: only "no room"; an unknown word becomes Stub::Undefined
 
 /// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
-#[repr(transparent)] pub struct Ctx(pub u32);  // el1, pan, fp_trapped, tbi, single_step, page size, the guest's feature set number
+#[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi, single_step, page size, the guest's feature set number
 
 pub struct Unit {
     pub code: Vec<u8>,
@@ -248,8 +249,19 @@ flattened view have the same accessors, so `place` takes either.
 ## 8. Monitor, VM and QEMU (`mmu`, `gic`, `abi`)
 
 **Rings and permissions.** EL0 is ring 3, EL1 is ring 0, in one set of x86 tables per address space, both halves in it. ARM's four access forms are x86's U and W bits exactly.
-PAN is SMAP. Execute permission is checked when code is looked up: guest pages are never executable in the x86 tables. `LDTR`/`STTR` check that the address is in the low half,
+Execute permission is checked when code is looked up: guest pages are never executable in the x86 tables. `LDTR`/`STTR` check that the address is in the low half,
 then open AC for the one access.
+
+With the ARM MMU on, **a page of the low half with AP[1] = 0** (the kernel's own, or execute-only for programs) **is never put into the x86 tables**: ring 0 with AC set would
+reach it, and so a kernel copy from user memory could read what the program itself may not. An EL1 access to one faults, and the monitor does it through its own walk and counts it in the log.
+
+**PAN is SMAP**, and no part of `Ctx`: plain loads and stores are the same code either way.
+- `Private.pan` is the truth and AC follows it. Every entry into EL1 code (from a stub, after a fault, after an interrupt) sets AC from that field, never from a saved EFLAGS.
+- An exception to EL1 saves the field into SPSR, then sets it and clears AC when SCTLR_EL1.SPAN is 0. ERET sets both from SPSR.
+- `MSR PAN` is an inline `stac` or `clac` and one store to the field.
+- `LDTR`/`STTR` put AC back as the field says. The test keeps the ARM flags that may be in EFLAGS: load the field into `rcx`, then `jrcxz`.
+- Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
+- CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.
 
 **Addresses.** Both halves are 47 bits. The monitor and all translated code live in one top-level slot (512 GiB) of the high half, chosen where the guest's kernel has none, and
 position-independent. A guest kernel with more than 47 bits is refused (build test Linux with 16 KiB pages and 47 bits, or 4 KiB and 39).
@@ -293,6 +305,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **The return stack holds host addresses**, so a vCPU empties both of its own before each `quiet`: it points them at a sentinel pair that matches no
    ARM address, and a return there goes to `Lookup`. When the space changes, it empties EL0's, and of EL1's the entries for the low half.
    EL0 and EL1 have a stack each, not two addresses of one: ring 0 never returns through an address that ring 3 could write.
+   Each has an unmapped page at both ends. A push that runs into one is no ARM fault: the monitor empties the stack and repeats the push. So BL and BLR push before they change any ARM
+   register, or can be started again.
    **The cache's locks** are held with interrupts off and never while waiting for another vCPU, so whoever waits for one waits a bounded time.
 6. **A page-table fill can lose a race.** Take the generation, walk, take the lock, check the generation, write the entry. A TLBI raises the generation before it clears entries.
    **So can a translation**: the code changes after its page was copied, and the `ic` or TLBI finds no unit to drop yet. So `Cache::now` is taken before the walk and the copy, every drop is
