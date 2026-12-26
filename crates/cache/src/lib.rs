@@ -842,6 +842,7 @@ impl Cache {
     /// same number was read is still good.
     #[must_use]
     pub fn tables_dropped(&self) -> u64 {
+        orders::step();
         self.tables_dropped.0.load(Ordering::SeqCst)
     }
 
@@ -1066,6 +1067,7 @@ impl Cache {
     pub fn drop_tables(&self) -> Moment {
         let mut inner = self.inner.lock();
         let tables = inner.take_oldest_tables();
+        orders::step();
         self.tables_dropped.0.fetch_add(1, Ordering::SeqCst);
         let moment = self.moments.next();
         for table in tables {
@@ -1085,6 +1087,7 @@ impl Cache {
         let mut inner = self.inner.lock();
         // Before `moment`, so that whoever has been quiet since then has seen it.
         if let Dropped::Spaces(_) = dropped {
+            orders::step();
             self.tables_dropped.0.fetch_add(1, Ordering::SeqCst);
         }
         let moment = self.moments.next();

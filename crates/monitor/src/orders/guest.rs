@@ -445,7 +445,8 @@ impl Host for Own<'_> {
             let mut around = self.around();
             self.codes.share(self.shared, &self.regime, &mut around);
         }
-        self.codes.space(self.shared, &self.regime, el1)
+        let exact = !el1 || vcpu.private.own_code;
+        self.codes.space(self.shared, &self.regime, exact)
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
