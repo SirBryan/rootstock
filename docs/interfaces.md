@@ -293,7 +293,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   other level may be entered if `Private::ready` has its `Ctx` as it is now, with the fields for floating point, and `returns` is not 0: then the level's lookup table is current and nothing in it or on that return
   stack was dropped before the vCPU was last let go. The host keeps the `rsp` of the level it leaves in that one's `returns`. Where there is no code yet, `enter` ends at the new level with
   `Left::Stub(Lookup)`, the ARM address in `rax`, and that level's `rsp`, or 0 if it is not ready. An interrupt that comes meanwhile must still end `enter` before a unit runs on.
-- **FPCR and FPSR are the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
+- **FPCR and FPSR are the units' and the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. xlate's units read both and write FPSR; a write that changes FPCR is the runtime's. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
 - **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 once units do `LDTR` there (section 8). Neither is in the CPU's tables then, so both
   arrive as `data_fault`, and the host answers `ByHand`. The runtime then has `Translate::access(0, ...)` do the whole ARM instruction of that row, and goes on at the next row, with the flags
