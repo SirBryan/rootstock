@@ -90,6 +90,7 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 | **M1 Speed proof** | On Intel and Zen 4: the prototype's programs at 40 % of native or more in the middle, none below 20 %. Page churn (map, touch, drop, on 1 and 4 vCPUs) at 25 % of an x86-64 guest's rate or more | Prototype |
 | **M2 Instructions right** | Every recorded case equal to the real chip's, faults included. Every word in macOS 27's kernel and shared libraries is translated or on a list of those that need not be | `a64`, `xlate`, `a64-tests` |
 | **M3 Linux to a shell** | One vCPU in `run-vm`, then in QEMU with a disk and network. 100 starts, no failure | `cache`, monitor, QEMU side |
+| **M3b Translations kept** | A second start of the same guest takes its code from the translation file: less than a tenth of the first start's translations are made again. A start with the file cut short anywhere works | `cache::store`, monitor, QEMU side |
 | **M4 macOS 26 to SSH** | One vCPU, then again with 2. No unknown register or word in the log | M3, Ambrosia |
 | **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | M4 |
 | **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | M5 |

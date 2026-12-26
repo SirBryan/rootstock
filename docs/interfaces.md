@@ -293,7 +293,10 @@ pub enum Tlbi { All, Space(SpaceId), Page { space: Option<SpaceId>, va: Range<u6
 - **Device access: the monitor does one plain `mov` of 1 to 8 bytes at the device's guest-physical address**, which leaves the VM as an ordinary MMIO exit. Doorbells with an `ioeventfd` then work
   as they do for x86-64 guests. What the guest maps as ARM device memory always goes this way; what it maps as normal memory is mapped, whatever is behind it.
 - The GIC, the timers and PSCI are in the monitor. The VMM only moves SPI lines: `level`, then `raised` for a rise, then an interrupt on one vCPU. So a pulse is not lost.
-- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready.
+- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, and from version 2 on, save.
+- **The translation file** (section 7), version 2: the VMM maps it read-only as a memory slot of its own, `Boot.store`, of length 0 where there is none. To save, the monitor fills a
+  buffer of its own and calls `Save(at, len)`. The VMM appends it on a thread of its own and raises a counter in `Shared` once it is on disk, so no vCPU waits. A full disk is logged once
+  and ends the saving, and the VM runs on. A clean exit finishes the queue and flushes the file. At its size limit nothing more is appended.
 - **The guest's identity registers are the monitor's own**, as only the translator knows what it can do. The VMM gives the address width.
 
 **QEMU side.** A new accelerator for `qemu-system-aarch64` on x86-64 hosts, as HVF is one on Macs: the `vmapple` machine, its devices and the ARM CPU object stay; the accelerator's
@@ -323,7 +326,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 7. **TLBI and `ic` are queued and finished at the `dsb`.** The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
    answers others meanwhile.
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
-   since may still be using it. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
+   since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
 8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
    kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
