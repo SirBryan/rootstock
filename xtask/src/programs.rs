@@ -144,7 +144,7 @@ const AWK_FILE: &str = "{ for (i = 1; i <= NF; i++) seen[$i]++ }
 const USAGE: &str = "\
 usage: cargo xtask programs make DIR
        cargo xtask programs run DIR [NAME...]
-       cargo xtask programs speed DIR [NAME... | --hot NAME]";
+       cargo xtask programs speed DIR [NAME... | --hot NAME [UNITS] | --cost [NAME...]]";
 
 pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
     let result = match args {
@@ -300,9 +300,16 @@ fn first_difference(expects: &[u8], made: &[u8]) -> String {
 /// Compares the loads' times, or shows where one's time goes.
 fn speed(root: &Path, directory: &Path, arguments: &[&str]) -> io::Result<bool> {
     let target = root.join("target");
+    let how = arguments.first().copied();
+    // With the counts it is another program, and stays beside this one.
+    let (target, features): (_, &[&str]) = match how {
+        Some("--cost") => (target.join("count"), &["--features=speed/count"]),
+        _ => (target, &[]),
+    };
     let build = Command::new("cargo")
         .args(["build", "--quiet", "--profile=dist", "--locked"])
         .args(["--package=run-user", "--package=speed"])
+        .args(features)
         .env("CARGO_TARGET_DIR", &target)
         .current_dir(root)
         .status();
@@ -312,7 +319,7 @@ fn speed(root: &Path, directory: &Path, arguments: &[&str]) -> io::Result<bool> 
     let mut command = Command::new(target.join("dist/speed"));
     command.arg("--loads").arg(directory);
     command.arg(root.join("scripts/programs/loads"));
-    if arguments.first() != Some(&"--hot") {
+    if !matches!(how, Some("--hot" | "--cost")) {
         command.arg(target.join("dist/run-user"));
     }
     Ok(succeeded("the loads", command.args(arguments).status()))

@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) const CYCLES: u64 = 0;
 pub(crate) const INSTRUCTIONS: u64 = 1;
 
+/// The thread that asks, where the number of a process is wanted.
+pub(crate) const THIS: u32 = 0;
+
 /// `struct perf_event_attr`, as far as its version 5 goes.
 #[derive(Default)]
 #[repr(C)]
@@ -32,7 +35,7 @@ const INHERIT: u64 = 1 << 1;
 /// `PERF_SAMPLE_IP`.
 const SAMPLE_ADDRESS: u64 = 1;
 
-fn open(config: u64, period: u64, flags: u64) -> io::Result<File> {
+fn open(process: u32, config: u64, period: u64, flags: u64) -> io::Result<File> {
     let attributes = Attributes {
         size: size_of::<Attributes>() as u32,
         config,
@@ -41,13 +44,13 @@ fn open(config: u64, period: u64, flags: u64) -> io::Result<File> {
         flags: EXCLUDE_KERNEL | flags,
         ..Attributes::default()
     };
-    // This thread, on any CPU, in no group, without flags.
+    // One thread, on any CPU, in no group, without flags.
     // SAFETY: the structure says its own size, and is only read.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_perf_event_open,
             &raw const attributes,
-            0,
+            process,
             -1,
             -1,
             0,
@@ -65,12 +68,12 @@ pub(crate) struct Counter(Option<File>);
 
 impl Counter {
     pub(crate) fn new(what: u64) -> Counter {
-        Counter(open(what, 0, 0).ok())
+        Counter(open(THIS, what, 0, 0).ok())
     }
 
     /// Of this process, which does little meanwhile, and of the children it starts and waits for.
     pub(crate) fn of_children(what: u64) -> Counter {
-        Counter(open(what, 0, INHERIT).ok())
+        Counter(open(THIS, what, 0, INHERIT).ok())
     }
 
     pub(crate) fn read(&mut self) -> Option<u64> {
@@ -86,15 +89,16 @@ const PAGE: usize = 4096;
 /// Where the first page says how many bytes of records were written.
 const HEAD: usize = 1024;
 
-/// Notes where this thread is every `period` cycles, until it has noted [`RECORDS`] / 16 places.
+/// Notes where a thread is every `period` cycles, until it has noted [`RECORDS`] / 16 places.
 pub(crate) struct Sampler {
     _file: File,
     page: *mut u8,
 }
 
 impl Sampler {
-    pub(crate) fn new(period: u64) -> io::Result<Sampler> {
-        let file = open(CYCLES, period, 0)?;
+    /// Of the first thread of a process.
+    pub(crate) fn new(process: u32, period: u64) -> io::Result<Sampler> {
+        let file = open(process, CYCLES, period, 0)?;
         let rights = libc::PROT_READ | libc::PROT_WRITE;
         let fd = file.as_raw_fd();
         // SAFETY: at an address of the system's choice, so nothing else is there.

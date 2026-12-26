@@ -1,10 +1,12 @@
 //! The yardstick. Each run is a process of its own, and the two sides take turns, so that both meet the
 //! same noise; of each side the best of its runs counts.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::ops::Range;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -32,13 +34,33 @@ pub(crate) fn main() -> ExitCode {
         ["--translated", file, name] => {
             translated(file, &[file, name], &[], |_| ()).map(|(run, ..)| run.print())
         }
-        ["--loads", directory, list, "--hot", name] => loads::hot(directory, list, name),
+        ["--loads", directory, list, "--hot", name] => {
+            loads::hot(directory, list, name, hot::UNITS)
+        }
+        ["--loads", directory, list, "--hot", name, units] => units
+            .parse()
+            .map_err(|_| format!("{units} is no number of units"))
+            .and_then(|units| loads::hot(directory, list, name, units)),
+        ["--loads", directory, list, "--cost", names @ ..] => loads::cost(directory, list, names),
+        ["--loads", directory, list, "--cost-of", name] => loads::cost_of(directory, list, name),
         ["--loads", directory, list, run_user, names @ ..] => {
             loads::compare(directory, list, run_user, names)
         }
-        [file, "--cost", names @ ..] => cost::compare(file, names),
-        ["--cost-of", file, name] => cost::of(file, name),
-        [file, "--hot", name] => hot::show(file, &[file, name], &[], 200_003),
+        [file, "--cost", names @ ..] => {
+            let wanted = |name: &&str| names.is_empty() || names.contains(name);
+            let programs = PROGRAMS.iter().map(|program| program.name);
+            cost::compare(&["--cost-of", file], programs.filter(wanted))
+        }
+        ["--cost-of", file, name] => cost::of(file, &[file, name], &[]),
+        [file, "--hot", name] => hot::show(
+            file,
+            &[file, name],
+            &[],
+            200_003,
+            hot::UNITS,
+            &BTreeMap::new(),
+            Path::new("/dev/null"),
+        ),
         [file, "--vm", names @ ..] => vm::compare(file, names),
         [file, "--where", small, names @ ..] => names
             .iter()

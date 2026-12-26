@@ -6,12 +6,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
-use std::{env, mem, process};
+use std::{env, iter, mem, process};
 
 use crate::count::{CYCLES, Counter, INSTRUCTIONS};
+use crate::hot;
 
 /// Runs of each side.
 const TURNS: u32 = 5;
+/// Cycles from one look at where a load is to the next.
+const PERIOD: u64 = 700_001;
 /// All that a load finds in its environment.
 const ENVIRONMENT: [&str; 6] = [
     "HOME=/",
@@ -122,6 +125,19 @@ fn without_times(output: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
+/// Whether a program wrote the same here as natively, but for the times.
+fn same(ours: &Path, native: &Path) -> Result<(), String> {
+    let read = |path: &Path| fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
+    let (ours, native) = (read(ours)?, read(native)?);
+    if without_times(&ours) == without_times(&native) {
+        return Ok(());
+    }
+    let (ours, native) = (ours.len(), native.len());
+    Err(format!(
+        "another output than natively: {ours} bytes, not {native}"
+    ))
+}
+
 /// The best runs: natively, with nothing translated yet, and with everything.
 fn turns(directory: &str, run_user: &str, load: &Load, room: &Path) -> Result<[Took; 3], String> {
     let [expected, output, store] = ["expected", "output", "store"].map(|name| room.join(name));
@@ -137,22 +153,21 @@ fn turns(directory: &str, run_user: &str, load: &Load, room: &Path) -> Result<[T
     let native = || {
         let mut command = Command::new(program("x86_64", load));
         command.args(&load.arguments[1..]);
-        timed(command, directory, &expected)
+        timed(command, directory, &expected).map_err(|error| format!("natively: {error}"))
     };
     let _ = fs::remove_file(&store);
+    let as_natively = |stored: bool| {
+        let took = translated(stored).map_err(|error| format!("translated: {error}"))?;
+        same(&output, &expected).map(|()| took)
+    };
     native()?;
-    translated(true)?;
-    let read = |path| fs::read(path).map_err(|error: io::Error| error.to_string());
+    as_natively(true)?;
     let mut best: Option<[Took; 3]> = None;
     for _ in 0..TURNS {
         let native = native()?;
-        let expected = read(&expected)?;
         let mut ours = [native; 2];
         for (took, stored) in ours.iter_mut().zip([false, true]) {
-            *took = translated(stored)?;
-            if without_times(&read(&output)?) != without_times(&expected) {
-                return Err("WRONG: another output than natively".to_owned());
-            }
+            *took = as_natively(stored)?;
         }
         let now = [native, ours[0], ours[1]];
         best = Some(best.map_or(now, |mut best| {
@@ -187,11 +202,13 @@ pub(crate) fn compare(
         "                                                         cold   warm     warm         warm     load"
     );
     let mut shares = [Vec::new(), Vec::new(), Vec::new()];
+    let mut failed = Vec::new();
     for load in listed(list, names)? {
         let [native, cold, warm] = match turns(directory, run_user, &load, &room) {
             Ok(best) => best,
             Err(error) => {
-                println!("{:<8} {error}", load.name);
+                println!("{:<8} WRONG: {error}", load.name);
+                failed.push(load.name);
                 continue;
             }
         };
@@ -218,6 +235,10 @@ pub(crate) fn compare(
             load_now(),
         );
     }
+    let _ = fs::remove_dir_all(&room);
+    if !failed.is_empty() {
+        return Err(format!("wrong, and no mean: {}", failed.join(", ")));
+    }
     let [cold, warm, cycles] = shares.map(|shares| {
         let sum: f64 = shares.iter().map(|share: &f64| share.ln()).sum();
         100.0 * (sum / shares.len() as f64).exp()
@@ -226,18 +247,56 @@ pub(crate) fn compare(
         "geometric mean {:42} {cold:6.1} {warm:6.1}   {cycles:6.1}",
         ""
     );
-    let _ = fs::remove_dir_all(&room);
     Ok(())
 }
 
-/// Shows where the time of one goes that is translated here.
-pub(crate) fn hot(directory: &str, list: &str, name: &str) -> Result<(), String> {
+/// Which kinds of ARM instructions cost most over these loads, or all of them.
+pub(crate) fn cost(directory: &str, list: &str, names: &[&str]) -> Result<(), String> {
+    let loads = listed(list, names)?;
+    let names = loads.iter().map(|load| load.name.as_str());
+    crate::cost::compare(&["--loads", directory, list, "--cost-of"], names)
+}
+
+/// One load's lines for [`cost`].
+pub(crate) fn cost_of(directory: &str, list: &str, name: &str) -> Result<(), String> {
+    let (file, load) = here(directory, list, name)?;
+    crate::cost::of(&file, &arguments(&file, &load), &ENVIRONMENT)
+}
+
+/// Goes to the directory, and gives the ARM program of a load, and the load.
+fn here(directory: &str, list: &str, name: &str) -> Result<(String, Load), String> {
     let load = listed(list, &[name])?.pop();
     let load = load.ok_or_else(|| format!("no load {name}"))?;
     env::set_current_dir(directory).map_err(|error| format!("{directory}: {error}"))?;
-    let file = program("aarch64", &load);
-    let file = file.to_str().ok_or("a name that is not text")?;
-    let mut arguments = vec![file];
-    arguments.extend(load.arguments[1..].iter().map(String::as_str));
-    crate::hot::show(file, &arguments, &ENVIRONMENT, 700_001)
+    let file = program("aarch64", &load).into_os_string().into_string();
+    Ok((file.map_err(|_| "a name that is not text")?, load))
+}
+
+fn arguments<'a>(file: &'a str, load: &'a Load) -> Vec<&'a str> {
+    let rest = load.arguments.iter().skip(1).map(String::as_str);
+    iter::once(file).chain(rest).collect()
+}
+
+/// Shows where the time of one goes that is translated here, and that many units of it.
+pub(crate) fn hot(directory: &str, list: &str, name: &str, units: usize) -> Result<(), String> {
+    let (file, load) = here(directory, list, name)?;
+    let mut native = Command::new(program("x86_64", &load));
+    native.args(&load.arguments[1..]).env_clear();
+    native.envs(ENVIRONMENT.iter().filter_map(|entry| entry.split_once('=')));
+    let written = |by| env::temp_dir().join(format!("speed-{by}-{}", process::id()));
+    let (expected, output) = (written("natively"), written("translated"));
+    let samples = hot::natively(native, PERIOD, &expected)?;
+    let shown = hot::show(
+        &file,
+        &arguments(&file, &load),
+        &ENVIRONMENT,
+        PERIOD,
+        units,
+        &samples,
+        &output,
+    );
+    let right = shown.and_then(|()| same(&output, &expected));
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&expected);
+    right
 }

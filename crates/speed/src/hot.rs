@@ -9,17 +9,18 @@ use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::{env, process};
 
 use cache::{Cache, Origin};
 
-use crate::count::Sampler;
+use crate::count::{Sampler, THIS};
 use crate::host::translated;
 use crate::names::Names;
 
-/// Units listed at most.
-const UNITS: usize = 12;
+/// Units listed, if nobody says how many.
+pub(crate) const UNITS: usize = 12;
 
 /// The rows of a unit, from its first on, and the samples in it.
 struct Listed {
@@ -30,17 +31,21 @@ struct Listed {
 /// Functions listed at most.
 const FUNCTIONS: usize = 40;
 
-/// Runs the program `file`, whose own output goes nowhere, and shows where its time went. Every
+/// Runs the program `file`, whose own output goes to the file `to`, and shows where its time went. Every
 /// `period` cycles it looks where that is: better no multiple of what a loop is likely to take. There is
-/// room for some 25 000 looks.
+/// room for some 25 000 looks. The `most` units with most of it are listed.
 pub(crate) fn show(
     file: &str,
     arguments: &[&str],
     environment: &[&str],
     period: u64,
+    most: usize,
+    native: &BTreeMap<String, usize>,
+    to: &Path,
 ) -> Result<(), String> {
-    let stream = Silent::new().map_err(|error| format!("standard output: {error}"))?;
-    let sampler = Sampler::new(period).map_err(|error| format!("counting cycles: {error}"))?;
+    let stream = Elsewhere::new(to).map_err(|error| format!("standard output: {error}"))?;
+    let sampler =
+        Sampler::new(THIS, period).map_err(|error| format!("counting cycles: {error}"))?;
     let names = Names::of(file);
     let (_, (places, functions, units), _) = translated(file, arguments, environment, |cache| {
         let places = sampler.places();
@@ -54,14 +59,26 @@ pub(crate) fn show(
         "{} samples, one every {period} cycles; the kernel's time is not in them",
         places.len()
     );
+    if !native.is_empty() {
+        println!(
+            "natively {}; of each function, in the same measure: here, natively, and the difference",
+            native.values().sum::<usize>()
+        );
+    }
     for (name, samples) in functions.iter().take(FUNCTIONS) {
-        println!("{:5.1} % {name}", share(*samples));
+        let native = native.get(name).copied().unwrap_or(0);
+        let more = share(*samples) - share(native);
+        println!(
+            "{:5.1} % {:5.1} {more:5.1}  {name}",
+            share(*samples),
+            share(native)
+        );
     }
     let mut at: BTreeMap<u64, usize> = BTreeMap::new();
     for place in places.iter().copied() {
         *at.entry(place).or_default() += 1;
     }
-    for unit in units.iter().take(UNITS) {
+    for unit in units.iter().take(most) {
         let first = unit.rows.first().map_or(0, |row| row.pc);
         println!(
             "\n{:.1} % in a unit of {} rows, in {}",
@@ -112,6 +129,30 @@ fn units(cache: &Cache, places: &[u64]) -> Vec<Listed> {
     units
 }
 
+/// The samples of each function of a program that this CPU runs as it is, with its output in the file `to`.
+pub(crate) fn natively(
+    mut command: Command,
+    period: u64,
+    to: &Path,
+) -> Result<BTreeMap<String, usize>, String> {
+    let names = Names::of(&command.get_program().to_string_lossy());
+    let output = File::create(to).map_err(|error| format!("{}: {error}", to.display()))?;
+    let started = command.stdin(Stdio::null()).stdout(output).spawn();
+    let mut child = started.map_err(|error| error.to_string())?;
+    let sampler = Sampler::new(child.id(), period);
+    let status = child.wait().map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("natively: {status}"));
+    }
+    let sampler = sampler.map_err(|error| format!("counting cycles: {error}"))?;
+    let mut functions = BTreeMap::new();
+    for place in sampler.places() {
+        let name = names.at(place).unwrap_or("?").to_owned();
+        *functions.entry(name).or_default() += 1;
+    }
+    Ok(functions)
+}
+
 /// The samples of each function of the program, and of what else runs: the one with most first.
 fn functions(cache: &Cache, places: &[u64], names: &Names) -> Vec<(String, usize)> {
     let own = Names::of("/proc/self/exe");
@@ -152,18 +193,17 @@ fn range(line: &str) -> Option<Range<u64>> {
 }
 
 /// Sends standard output nowhere for as long as it lives.
-struct Silent(OwnedFd);
+pub(crate) struct Elsewhere(OwnedFd);
 
-impl Silent {
-    fn new() -> io::Result<Silent> {
+impl Elsewhere {
+    pub(crate) fn new(to: &Path) -> io::Result<Elsewhere> {
         let kept = io::stdout().as_fd().try_clone_to_owned()?;
-        let nowhere = File::options().write(true).open("/dev/null")?;
-        replace(nowhere.as_fd());
-        Ok(Silent(kept))
+        replace(File::create(to)?.as_fd());
+        Ok(Elsewhere(kept))
     }
 }
 
-impl Drop for Silent {
+impl Drop for Elsewhere {
     fn drop(&mut self) {
         replace(self.0.as_fd());
     }

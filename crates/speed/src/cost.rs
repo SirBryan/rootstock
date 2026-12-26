@@ -5,15 +5,16 @@
 //! main way. So all that lies between two of them has run as often as the first one says.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process, ptr};
 
 use a64::decode;
-use speed::PROGRAMS;
 use unit::Row;
 
 use crate::host::{Made, translated};
+use crate::hot::Elsewhere;
 
 /// Kinds that are shown.
 const SHOWN: usize = 60;
@@ -30,16 +31,20 @@ struct Cost {
     done: f64,
 }
 
-/// The table over these programs, or all of them, each with the same weight.
-pub(crate) fn compare(file: &str, names: &[&str]) -> Result<(), String> {
+/// The table over these programs, each with the same weight. `arguments` and a name have this program say
+/// what [`of`] prints.
+pub(crate) fn compare<'a>(
+    arguments: &[&str],
+    names: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
     let this = env::current_exe().map_err(|error| error.to_string())?;
     let mut all: BTreeMap<String, Cost> = BTreeMap::new();
-    let wanted = |name: &&str| names.is_empty() || names.contains(name);
     println!("program    x86 for one ARM");
-    for name in PROGRAMS.iter().map(|program| program.name).filter(wanted) {
+    for name in names {
         // A process of its own, as each run is.
         let output = Command::new(&this)
-            .args(["--cost-of", file, name])
+            .args(arguments)
+            .arg(name)
             .output()
             .map_err(|error| error.to_string())?;
         if !output.status.success() {
@@ -77,9 +82,12 @@ pub(crate) fn compare(file: &str, names: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Prints one program's lines for [`compare`].
-pub(crate) fn of(file: &str, name: &str) -> Result<(), String> {
-    let (_, (), units) = translated(file, &[file, name], &[], |_| ())?;
+/// Prints one program's lines for [`compare`], without what the program writes.
+pub(crate) fn of(file: &str, arguments: &[&str], environment: &[&str]) -> Result<(), String> {
+    let elsewhere = Elsewhere::new(Path::new("/dev/null"));
+    let elsewhere = elsewhere.map_err(|error| format!("standard output: {error}"))?;
+    let (_, (), units) = translated(file, arguments, environment, |_| ())?;
+    drop(elsewhere);
     if units.is_empty() {
         return Err("this was built without the feature `count`".to_owned());
     }
