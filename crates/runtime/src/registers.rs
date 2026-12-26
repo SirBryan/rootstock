@@ -41,9 +41,14 @@ pub(crate) fn load(frame: &mut Frame, cpu: &mut Cpu, map: &RegisterMap) {
 }
 
 /// EFLAGS from the ARM CPU's flags, as a row with `flags` expects them. False: that can't be told.
+///
+/// Where the row has them in memory, EFLAGS stay: the code may have loaded the same flags there and go
+/// on with them.
 pub(crate) fn load_flags(frame: &mut Frame, cpu: &Cpu, flags: FlagsAt) -> bool {
-    if matches!(flags, FlagsAt::SavedAnd(_)) {
-        return false;
+    match flags {
+        FlagsAt::Saved => return true,
+        FlagsAt::SavedAnd(_) => return false,
+        _ => {}
     }
     let nzcv = to_arm(FlagsAt::Saved, cpu.flags, 0);
     frame.eflags = frame.eflags & !ARITHMETIC | to_eflags(flags, nzcv);
@@ -186,7 +191,11 @@ mod tests {
         let mut cpu = Cpu::RESET;
         cpu.flags = Flags::from_arm(0b0110 << 28);
         assert!(load_flags(&mut frame, &cpu, FlagsAt::Borrow));
-        assert_eq!(frame.eflags, Frame::RESET.eflags | 1 << 6);
+        let borrow = Frame::RESET.eflags | 1 << 6;
+        assert_eq!(frame.eflags, borrow);
+        cpu.flags = Flags::CLEAR;
+        assert!(load_flags(&mut frame, &cpu, FlagsAt::Saved));
+        assert_eq!(frame.eflags, borrow, "a unit may still read them");
         assert!(!load_flags(
             &mut frame,
             &cpu,
