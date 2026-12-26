@@ -195,6 +195,12 @@ const STEPS: &[Step] = &[
             "--package=xlate",
             "--test=count",
             "--features=xlate/count",
+            // They run translated code, so on an ARM Mac there are none, which nextest takes for a mistake.
+            if cfg!(target_arch = "x86_64") {
+                "--no-tests=fail"
+            } else {
+                "--no-tests=pass"
+            },
         ],
         packages: Packages::Named,
         rest: &[],
