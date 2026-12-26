@@ -11,10 +11,11 @@ use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use unit::{RegisterMap, Row};
+use unit::Row;
 
 use crate::chunks::CHUNK;
 use crate::extents::GRAIN;
+use crate::maps::Maps;
 use crate::side::Side;
 use crate::source::Source;
 use crate::{Area, Key, NONE, Origin, UnitId, level};
@@ -26,7 +27,7 @@ pub(crate) struct Placed {
     /// The bytes of the unit's own code.
     pub(crate) code_len: u32,
     pub(crate) side: Side,
-    pub(crate) maps: Box<[RegisterMap]>,
+    pub(crate) maps: Maps,
     pub(crate) source: Source,
     /// Where its code has an ARM address, in 8 bytes that go with its page's. `None`: it can't be told.
     pub(crate) pcs: Option<Box<[u16]>>,
@@ -162,7 +163,7 @@ impl Shared {
             key: unit.key,
             row,
             start: self.areas[level(unit.key.ctx)].run + u64::from(unit.at + row.host),
-            map: map.cloned(),
+            map,
             pc: unit.key.pc(row.word),
             instruction: unit.source.word(row.word),
         })

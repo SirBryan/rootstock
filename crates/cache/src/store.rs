@@ -34,9 +34,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use unit::{
-    Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit,
-};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit};
+
+use crate::maps::{code_of, home_of};
 
 pub use kept::{Kept, Room, Sink, Tally};
 pub use sums::PageDigest;
@@ -432,7 +432,7 @@ fn put_unit(out: &mut Vec<u8>, unit: &Unit) -> Option<()> {
     })?;
     put_rows(out, unit)?;
     put_list(out, &unit.maps, |out, map| {
-        out.extend(map.x.iter().chain(&map.v).map(|&home| home_code(home)));
+        out.extend(map.x.iter().chain(&map.v).map(|&home| code_of(home)));
     })?;
     put_list(out, &unit.exits, |out, exit| {
         out.extend(exit.host.to_le_bytes());
@@ -578,27 +578,6 @@ fn flags_of(tag: u8, value: u8) -> Option<FlagsAt> {
         (5, flags) => FlagsAt::SavedAnd(HostFlags(flags)),
         _ => return None,
     })
-}
-
-/// No host has a register 255.
-const SLOT: u8 = u8::MAX;
-/// And none has one from here on: with the number of a vector register.
-const SMALLEST: u8 = 0x80;
-
-fn home_code(home: Home) -> u8 {
-    match home {
-        Home::Reg(number) => number,
-        Home::Slot => SLOT,
-        Home::Smallest(register) => SMALLEST | register,
-    }
-}
-
-fn home_of(code: u8) -> Home {
-    match code {
-        SLOT => Home::Slot,
-        SMALLEST.. => Home::Smallest(code & 31),
-        _ => Home::Reg(code),
-    }
 }
 
 fn reloc_code(reloc: Reloc) -> (u8, u32, i64) {
@@ -748,6 +727,8 @@ pub(crate) struct Bytes<'a>(pub(crate) &'a [u8]);
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use unit::Home;
 
     use super::*;
 

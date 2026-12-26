@@ -26,6 +26,7 @@ mod chunks;
 mod extents;
 mod lock;
 mod lookups;
+mod maps;
 #[cfg(test)]
 mod model;
 mod moments;
@@ -58,6 +59,7 @@ use chunks::Chunks;
 use extents::{Extents, GRAIN};
 use lock::{Guard, Line, Lock};
 use lookups::{Lookup, Lookups, Whose};
+use maps::Maps;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
@@ -2120,7 +2122,7 @@ struct Ready {
     /// The bytes of the allocations that stay.
     notes: usize,
     side: Side,
-    maps: Box<[RegisterMap]>,
+    maps: Maps,
     source: Source,
     pcs: Option<Box<[u16]>>,
 }
@@ -2133,7 +2135,7 @@ impl Ready {
         let mut code = Vec::with_capacity(len as usize);
         code.extend(&unit.code);
         let side = Side::new(&unit.side);
-        let maps: Box<[RegisterMap]> = unit.maps.as_slice().into();
+        let maps = Maps::new(&unit.maps);
         let source = Source::new(unit, words);
         let pcs = unit.relocs.iter().filter_map(|reloc| match reloc {
             Reloc::GuestPc { at, .. } => Some(u16::try_from(*at)),
@@ -2141,7 +2143,7 @@ impl Ready {
         });
         let pcs: Option<Box<[u16]>> = pcs.collect::<Result<_, _>>().ok();
         debug_assert!(
-            is_exact(unit, words, &side, &source),
+            is_exact(unit, words, (&side, &maps, &source)),
             "a unit's rows are others than it came with"
         );
         // The block that a page's vector is in may be twice as large as what it needs.
@@ -2151,7 +2153,7 @@ impl Ready {
             len,
             notes: UNIT_NOTES
                 + side.bytes()
-                + block(&*maps)
+                + block(maps.data())
                 + block(source.data())
                 + pcs.as_deref().map_or(0, block)
                 + starts,
@@ -2165,7 +2167,7 @@ impl Ready {
 
 /// Whether what is kept about a unit's rows says what the translator did: a wrong answer would only show as
 /// wrong registers after a rare fault.
-fn is_exact(unit: &Unit, words: &[u32], side: &Side, source: &Source) -> bool {
+fn is_exact(unit: &Unit, words: &[u32], (side, maps, source): (&Side, &Maps, &Source)) -> bool {
     let rows = &unit.side;
     let word = |row: &Row| {
         let kept = source.word(row.word);
@@ -2180,6 +2182,7 @@ fn is_exact(unit: &Unit, words: &[u32], side: &Side, source: &Source) -> bool {
             .zip(rows)
             .all(|(end, row)| side.locate(end) == Some(*row))
         && rows.iter().all(word)
+        && (0..=unit.maps.len()).all(|n| maps.get(n).as_ref() == unit.maps.get(n))
 }
 
 /// The slots of the units that are entered there.
