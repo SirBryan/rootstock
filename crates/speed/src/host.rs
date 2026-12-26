@@ -33,6 +33,9 @@ pub(crate) fn main() -> ExitCode {
         ["--translated", file, name] => translated(file, name, |_| ()).map(|(run, _)| run.print()),
         [file, "--hot", name] => hot::show(file, name),
         [file, "--vm", names @ ..] => vm::compare(file, names),
+        [file, "--where", small, names @ ..] => names
+            .iter()
+            .try_for_each(|name| vm::account(file, small, name)),
         [file, "--kernel", small, names @ ..] => vm::kernels(file, small, names),
         [file, names @ ..] => compare(file, names),
         [] => Err("usage: speed ARM_FILE [--hot | --vm] [NAME...]".to_owned()),

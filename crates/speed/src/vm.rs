@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use run_vm::{End, Linux, Machine, flat};
+use run_vm::{End, Linux, Machine, Outcome, flat};
 use speed::PROGRAMS;
 
 use crate::host::{child, mean};
@@ -148,6 +148,25 @@ fn shown(n: u64, how: impl FnOnce(u64) -> String) -> String {
     }
 }
 
+/// Where the time of one of those programs goes, as a monitor with its feature `counts` tells.
+pub(crate) fn account(file: &str, small: &str, name: &str) -> Result<(), String> {
+    let list = run_here(small, &["--list"])?;
+    let found = |line: &&str| line.split(' ').next() == Some(name);
+    let line = list.lines().find(found);
+    let line = line.ok_or_else(|| format!("no program {name}; there are\n{list}"))?;
+    let cpus = line.split(' ').nth(1).and_then(|cpus| cpus.parse().ok());
+    let machine = Files::find(file, cpus.ok_or("how many CPUs?")?)?;
+    let outcome = machine.start(&[&format!("+{name}")])?;
+    let said = said(&outcome.console);
+    let (times, nanoseconds) = said
+        .get(name)
+        .ok_or_else(|| format!("{name} said nothing\n{}\n{}", outcome.console, outcome.log))?;
+    println!("{name}, {times} times in {nanoseconds} ns, load {}", load());
+    let counts = outcome.log.lines().filter(|line| line.contains("counts: "));
+    counts.for_each(|line| println!("{line}"));
+    Ok(())
+}
+
 /// What a program says in this machine.
 fn run_here(small: &str, arguments: &[&str]) -> Result<String, String> {
     let output = Command::new(small)
@@ -250,6 +269,10 @@ impl Files {
 
     /// What the programs of these names say.
     fn run(&self, names: &[&str]) -> Result<String, String> {
+        Ok(self.start(names)?.console)
+    }
+
+    fn start(&self, names: &[&str]) -> Result<Outcome, String> {
         let mut machine = Machine::new(self.monitor.clone());
         machine.cpus = self.cpus;
         machine.limit = Duration::from_secs(300);
@@ -266,7 +289,7 @@ impl Files {
                 outcome.end, outcome.console, outcome.log, outcome.cpus
             ));
         }
-        Ok(outcome.console)
+        Ok(outcome)
     }
 }
 

@@ -96,20 +96,40 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
     exit(0)
 }
 
-/// Runs one of [`KERNEL`], if it has this name.
+/// Runs one of [`KERNEL`], if it has this name. A `+` before it has the monitor count from its start to its end.
 fn kernel(path: &CStr, name: &CStr) -> bool {
-    let found = |k: &&Kernel| k.name.as_bytes() == name.to_bytes();
+    let (counted, name) = match name.to_bytes() {
+        [b'+', name @ ..] => (true, name),
+        name => (false, name),
+    };
+    let found = |k: &&Kernel| k.name.as_bytes() == name;
     let Some(Kernel {
         name, times, run, ..
     }) = KERNEL.iter().find(found)
     else {
         return false;
     };
+    if counted {
+        mark::<0x7a11>();
+    }
     let start = sys::now();
     run(*times, path.as_ptr().cast());
     let nanoseconds = sys::now() - start;
+    if counted {
+        mark::<0x7a12>();
+    }
     print(format_args!("{name} {times} {nanoseconds}\n"));
     true
+}
+
+/// Tells a monitor with its feature `counts` to begin again, or to write what it has to its log. Anywhere else
+/// it is an undefined instruction.
+fn mark<const NUMBER: u16>() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the monitor goes on behind it, with all as it was.
+    unsafe {
+        asm!("hlt #{}", const NUMBER, options(nostack));
+    }
 }
 
 fn first_process(path: &CStr, names: impl Iterator<Item = &'static CStr>) -> ! {

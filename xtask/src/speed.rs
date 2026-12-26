@@ -17,18 +17,21 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     };
     let mut programs = Command::new(this);
     programs.arg(arm);
-    if let ["--kernel", names @ ..] = arguments {
+    if let [how @ ("--kernel" | "--where"), names @ ..] = arguments {
         // No floating point: this target has it done by calls of a library.
         let flags = "-Ctarget-cpu=x86-64-v3 -Crelocation-model=static";
         let Some(small) = build(root, "x86_64-unknown-none", flags) else {
             return ExitCode::FAILURE;
         };
-        programs.arg("--kernel").arg(small).args(names);
+        programs.arg(how).arg(small).args(names);
     } else {
         programs.args(arguments);
     }
-    if let ["--vm" | "--kernel", ..] = arguments {
-        let Some(monitor) = build_package(root, "monitor", "x86_64-unknown-none", None) else {
+    if let ["--vm" | "--kernel" | "--where", ..] = arguments {
+        let counts = arguments.first() == Some(&"--where");
+        let features: &[&str] = if counts { &["--features=counts"] } else { &[] };
+        let target = "x86_64-unknown-none";
+        let Some(monitor) = build_package(root, "monitor", target, None, features) else {
             return ExitCode::FAILURE;
         };
         programs.env("ROOTSTOCK_MONITOR", monitor);
@@ -45,16 +48,23 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
 
 /// The binary, if it was built.
 fn build(root: &Path, target: &str, flags: &str) -> Option<PathBuf> {
-    build_package(root, "speed", target, Some(flags))
+    build_package(root, "speed", target, Some(flags), &[])
 }
 
 /// `flags` in place of those the target has in `.cargo/config.toml`.
-fn build_package(root: &Path, package: &str, target: &str, flags: Option<&str>) -> Option<PathBuf> {
+fn build_package(
+    root: &Path,
+    package: &str,
+    target: &str,
+    flags: Option<&str>,
+    more: &[&str],
+) -> Option<PathBuf> {
     let directory = root.join("target/speed");
     let status = Command::new("cargo")
         .args(["build", "--quiet", "--locked", "--profile=dist"])
         .arg(format!("--package={package}"))
         .arg(format!("--target={target}"))
+        .args(more)
         .env("CARGO_TARGET_DIR", &directory)
         .envs(flags.map(|flags| ("RUSTFLAGS", flags)))
         .current_dir(root)
