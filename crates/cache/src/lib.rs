@@ -203,7 +203,8 @@ struct Inner {
     /// The units, and what changes about them, at the same places.
     placed: Units,
     slots: Chunks<Slot>,
-    free_slots: Vec<u32>,
+    /// The first of the slots that are free, or [`NONE`].
+    free_slots: u32,
     exits: Chunks<ExitRecord>,
     /// The first of the exits that are free, or [`NONE`].
     free_exits: u32,
@@ -406,7 +407,7 @@ struct Start {
     slot: u32,
 }
 
-/// What changes about a unit, and what is asked for when it does. Without a unit nothing counts.
+/// What changes about a unit, and what is asked for when it does. Without a unit only `next` counts.
 struct Slot {
     /// It can still be found. A dropped unit stays until no vCPU can be in it.
     live: bool,
@@ -416,14 +417,16 @@ struct Slot {
     exits: u32,
     /// The first of the exits linked to it, or [`NONE`].
     linked_here: u32,
+    /// Of a dropped unit the next one that was dropped with it, of a free slot the next free one, or [`NONE`].
+    next: u32,
     /// The bytes of its own allocations.
     notes: u32,
 }
 
 /// Dropped, with memory that a vCPU may still be using.
 enum Retired {
-    /// Of one key. None, if its page only fell asleep.
-    Units(Key, Vec<u32>),
+    /// Of one key, and the slot of the first. [`NONE`], if its page only fell asleep.
+    Units(Key, u32),
     Table {
         level: usize,
         at: u32,
@@ -448,7 +451,7 @@ struct ExitRecord {
     after: u32,
 }
 
-/// The bytes that a unit takes besides its own allocations: in the trees of free ranges, and as it is dropped.
+/// The bytes that a unit takes besides its own allocations: in the trees of free ranges.
 const UNIT_NOTES: usize = 64;
 
 /// The bytes that a page takes besides its units': in five trees, whose nodes may be half empty, and the
@@ -491,7 +494,7 @@ impl Cache {
                 table_len: entries * size_of::<Entry>() as u32,
                 placed,
                 slots: Chunks::new(),
-                free_slots: Vec::new(),
+                free_slots: NONE,
                 exits: Chunks::new(),
                 free_exits: NONE,
                 pages: BTreeMap::new(),
@@ -949,7 +952,7 @@ impl Cache {
                 // When all is written, as for a cut. There is nothing to free then.
                 let moment = self.moments.next();
                 inner.slept += 1;
-                let slept = Retired::Units(key, Vec::new());
+                let slept = Retired::Units(key, NONE);
                 inner.retired.push_back((moment, slept));
             } else {
                 self.cut(&mut inner, key, None, Why::Dropped);
@@ -960,13 +963,13 @@ impl Cache {
 
     /// Cuts off the units of a key, or one of them.
     fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>, why: Why) {
-        let slots = inner.cut(&key, only);
-        inner.gone[why as usize] += slots.len() as u64;
+        let (first, units) = inner.cut(&key, only);
+        inner.gone[why as usize] += units as u64;
         // When every cut is written.
         let moment = self.moments.next();
         inner
             .retired
-            .push_back((moment, Retired::Units(key, slots)));
+            .push_back((moment, Retired::Units(key, first)));
     }
 
     /// Frees the memory of the units dropped first, one page's, if every vCPU has been quiet since.
@@ -975,7 +978,7 @@ impl Cache {
         while let Some((moment, first)) = inner.retired.front()
             && self.moments.passed(*moment)
         {
-            let frees = !matches!(first, Retired::Units(_, slots) if slots.is_empty());
+            let frees = !matches!(first, Retired::Units(_, NONE));
             inner.reclaim_first();
             if frees {
                 return true;
@@ -1132,8 +1135,10 @@ impl Inner {
         displacement(base, link)?;
         displacement(base + u64::from(len) - 4, link)?;
 
-        let slot = self.free_slots.pop();
-        let slot = slot.unwrap_or(self.slots.len() as u32);
+        let slot = match self.free_slots {
+            NONE => self.slots.len() as u32,
+            free => free,
+        };
         if !self.placed.make(slot) {
             return None;
         }
@@ -1166,12 +1171,13 @@ impl Inner {
             len,
             exits,
             linked_here: NONE,
+            next: NONE,
             notes: notes as u32,
         };
         if slot as usize == self.slots.len() {
             self.slots.push(state);
         } else {
-            self.slots[slot] = state;
+            self.free_slots = core::mem::replace(&mut self.slots[slot], state).next;
         }
         let placed = Placed {
             key,
@@ -1466,11 +1472,12 @@ impl Inner {
     }
 
     /// Makes the units of a key, or one of them, impossible to reach: the links to them, then their
-    /// table entries, then themselves. Their memory stays as it is. Returns their slots.
-    fn cut(&mut self, key: &Key, only: Option<u32>) -> Vec<u32> {
+    /// table entries, then themselves. Their memory stays as it is. Returns the slot of the first, or
+    /// [`NONE`], and how many there are.
+    fn cut(&mut self, key: &Key, only: Option<u32>) -> (u32, usize) {
         let level = level(key.ctx);
         let Some(page) = self.pages.get_mut(key) else {
-            return Vec::new();
+            return (NONE, 0);
         };
         let cut: Vec<Start> = match only {
             None => core::mem::take(&mut page.starts),
@@ -1489,11 +1496,13 @@ impl Inner {
             }
         }
         let slots = slots_of(&cut);
-        for &slot in &slots {
+        let mut first = NONE;
+        for &slot in slots.iter().rev() {
             self.cut_links(slot, None);
             let unit = &mut self.slots[slot];
             assert!(unit.live, "a unit was dropped twice");
             unit.live = false;
+            unit.next = core::mem::replace(&mut first, slot);
             let (len, notes, mut own) = (unit.len, unit.notes, unit.exits);
             self.unfreed[level] += len.next_multiple_of(GRAIN);
             self.unfreed_notes += notes as usize;
@@ -1503,7 +1512,7 @@ impl Inner {
             }
         }
         self.clear_entries(key, &cut);
-        slots
+        (first, slots.len())
     }
 
     /// Makes the units of a page impossible to reach, but for whoever finds them again by a walk. False,
@@ -1600,20 +1609,26 @@ impl Inner {
 
     /// Frees what was dropped first. No vCPU can be in it.
     fn reclaim_first(&mut self) {
-        let slots = match self.retired.pop_front() {
+        let mut dropped = match self.retired.pop_front() {
             None => return,
             Some((_, Retired::Table { level, at })) => {
                 return self.tables[level].extents.give(at, self.table_len);
             }
-            Some((_, Retired::Units(_, slots))) => slots,
+            Some((_, Retired::Units(_, first))) => first,
         };
-        for slot in slots {
+        while dropped != NONE {
+            let slot = dropped;
+            let Slot {
+                len,
+                exits,
+                notes,
+                next,
+                ..
+            } = self.slots[slot];
+            dropped = next;
             let Some(unit) = self.placed.take(slot) else {
                 continue;
             };
-            let Slot {
-                len, exits, notes, ..
-            } = self.slots[slot];
             let level = level(unit.key.ctx);
             self.code[level].extents.give(unit.at, len);
             self.unfreed[level] -= len.next_multiple_of(GRAIN);
@@ -1628,7 +1643,7 @@ impl Inner {
             }
             // A generation that has gone round could name an old unit: leave the slot out.
             if self.placed.renew(slot) {
-                self.free_slots.push(slot);
+                self.slots[slot].next = core::mem::replace(&mut self.free_slots, slot);
             }
         }
     }
