@@ -87,7 +87,7 @@ pub struct Private {
 }
 /// Read by one aligned 16-byte `vmovdqa` into a scratch register, and written by `lock cmpxchg16b`: two loads could pair one entry's
 /// address with the next one's code.
-#[repr(C, align(16))] pub struct Entry { pub pc: u64, pub host: u64 }  // pc 1: empty
+#[repr(C, align(16))] pub struct Entry { pub pc: u64, pub host: u64 }  // an empty one holds an address of another entry: a branch may go to any address, odd ones too
 
 /// Where each ARM register lives. Its number is part of every key and file.
 pub struct Plan { pub id: u32, pub map: RegisterMap, pub features: Features }
@@ -245,6 +245,9 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 - **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read`, `write` and
   `exchange`, which can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume` or `ByHand`. So a `dsb` may call
   `Cache::quiet` for its own vCPU, then wait for the others.
+- **`code_page` is asked only for code that translated code would not find either.** After a stub, a fault or an interrupt the runtime calls `quiet` if anything was dropped, then looks in the vCPU's
+  current lookup table, and enters what is there. So a host that changes what an address means, or may be run, drops it (`Cache::drop_mapping`) or gives another `space`; the walk of the next
+  `code_page` alone does not make it so.
 - **Nobody waits for a vCPU that was not asked.** A full cache is emptied by dropping every unit, and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
   one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits, in the runtime or in a host's `dsb`, calls its own `quiet` again and again
@@ -305,6 +308,7 @@ impl Cache {
     pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for
     pub fn origin(&self, host: u64) -> Option<Origin>;                       // the row at a host address, and all of the ARM state's places there
     pub fn behind(&self, o: &Origin) -> Option<Origin>;                      // the next row, where an instruction's code ends
+    pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
     pub fn enter(&self, t: Table, pc: u64, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
     pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes changed: IC
     /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
@@ -408,7 +412,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    A row whose `commit` is 0 has no such byte at all: its first one is already past the start, so an interrupt is never taken there, and the steps go on to the next row.
    A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
-   walk of that space's tables, with execute permission, under rule 6. The return stack is the third way in: rule 5 says when it is emptied.
+   walk of that space's tables, with execute permission, under rule 6. The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
 4. **Links** join two units only when both are in the same space, or the target is global. Dropping a mapping or a frame first cuts every link into it, then its table entries, then the unit.
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
