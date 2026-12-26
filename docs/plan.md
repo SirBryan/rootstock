@@ -125,6 +125,10 @@ The floor is native speed: ARM code has about as many instructions as x86-64 cod
 instructions. An ARM instruction's own work takes 1.0 to 1.1 of x86. What is above that is ours: registers that have no place in the CPU, 19 to 27 % of all in ordinary programs, then flags, and calls and returns.
 Behind them are single instructions: shifted operands and bit fields in `gzip` and `sha256`, and SHA256H, which makes 26 % of what the program with the CPU's own SHA-256 executes.
 
+**Where the code lies is worth little.** On a CPU whose cores have one thread each (Core Ultra 9), moving all units by up to 240 bytes, placing them at random, or moving the program's stack changes the user
+cycles of `interp` by at most 1 %, and those of `deep` by 0.3 %, but by up to 4 % in 3 of 14 random placements (2026-12-26, 24 to 119 runs of each). Differences of 10 to 30 % between equal code on the
+other machines came from the core's second thread, so a comparison of cycles leaves out runs in which that one took part, or runs where there is none.
+
 No single kind of waiting stands out beside them. Of the places for operations that a 13th-generation Core has in each cycle, by its own count in three of these programs (`cargo xtask speed --whole --slots`,
 2026-12-26, the program's own code on the monitor against the native build, middle of two runs):
 
