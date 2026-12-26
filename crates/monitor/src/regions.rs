@@ -19,7 +19,9 @@
 //!   is so for all members. Each may go on with the old one until it does a `TLBI`. Then, before it next runs a
 //!   program, it looks at the tables, and at all entries that this was for, and the code of those that are others
 //!   is dropped. A vCPU that is there with a program for the first time looks at all entries.
-//! - Whoever does a `TLBI` for all vCPUs looks at once, for each member. macOS does one whenever a program ends,
+//! - Whoever does a `TLBI` for all vCPUs looks at once, for each member. If there is none, nobody says that the
+//!   tables are still in use, and another entry may be there any time from then on. So whoever comes first looks
+//!   at all entries that the `TLBI` was for. macOS does one whenever a program ends,
 //!   for the libraries too, though no page of theirs has changed.
 use alloc::vec::Vec;
 use core::ops::{Range, RangeInclusive};
@@ -54,6 +56,8 @@ struct Inner {
     /// Sorted by their addresses.
     parts: Vec<Part>,
     members: Vec<Inside>,
+    /// The addresses that a `TLBI` for all vCPUs was for while there was no member.
+    unchecked: Option<RangeInclusive<u64>>,
 }
 
 struct Part {
@@ -106,12 +110,17 @@ impl Member {
     /// This vCPU, and maybe no other, has dropped its mappings of these addresses, for all ASIDs.
     pub(crate) fn dropped(&mut self, va: &RangeInclusive<u64>) {
         for range in &mut self.unchecked {
-            *range = Some(range.take().map_or_else(
-                || va.clone(),
-                |old| *old.start().min(va.start())..=*old.end().max(va.end()),
-            ));
+            widen(range, va);
         }
     }
+}
+
+/// Has the range take in these addresses, too.
+fn widen(range: &mut Option<RangeInclusive<u64>>, va: &RangeInclusive<u64>) {
+    *range = Some(range.take().map_or_else(
+        || va.clone(),
+        |old| *old.start().min(va.start())..=*old.end().max(va.end()),
+    ));
 }
 
 /// Drops a region's code at some addresses. The region has its [`SpaceId`]'s number.
@@ -134,6 +143,7 @@ impl Regions {
                     inner: Lock::new(Inner {
                         parts: Vec::new(),
                         members: Vec::new(),
+                        unchecked: None,
                     }),
                 }
             }; REGIONS],
@@ -197,7 +207,10 @@ impl Regions {
         let renewed = self.renewed.load(Acquire);
         let is_known =
             known.is_some_and(|known| (known.region, known.renewed) == (region, renewed));
-        let unchecked = member.unchecked[region].take();
+        let mut unchecked = member.unchecked[region].take();
+        if let Some(va) = inner.unchecked.take() {
+            widen(&mut unchecked, &va);
+        }
         if let Some(va) = if is_known { unchecked } else { Some(ALL) } {
             let within = within(&inner.parts, &va);
             for part in &mut inner.parts[within] {
@@ -234,6 +247,7 @@ impl Regions {
         let (_, region, mut inner) = free?;
         drop(number(region), ALL);
         inner.parts.clear();
+        inner.unchecked = None;
         Some((region, inner))
     }
 
@@ -267,8 +281,20 @@ impl Regions {
         for (n, region) in self.regions.iter().enumerate() {
             let mut inner = region.inner.lock();
             let drop = |va| drop(number(n), va);
-            let Inner { parts, members } = &mut *inner;
+            let Inner {
+                parts,
+                members,
+                unchecked,
+            } = &mut *inner;
             let within = within(parts, va);
+            if members.is_empty() {
+                // Only where it has any: most are for addresses that are a program's own.
+                if let ([first, ..], [.., last]) = (&parts[within.clone()], &parts[within]) {
+                    let start = first.table.va.max(*va.start());
+                    widen(unchecked, &(start..=last.table.end().min(*va.end())));
+                }
+                continue;
+            }
             for part in &mut parts[within.clone()] {
                 let mut all = members.iter();
                 if all.all(|inside| {
@@ -701,6 +727,37 @@ mod tests {
         let at = |n: u64| machine.run(1, &memory, &programs[1], n * PAGE);
         assert_eq!(at(5), Some((5 << 30, true)));
         assert_eq!(at(3), Some(((1 << 30) + 3 * PAGE, true)));
+    }
+
+    #[test]
+    fn a_table_that_was_another_one_while_nobody_was_there_is_looked_at_again() {
+        let memory = Memory::default();
+        let table = memory.part(10, 1 << 30, GLOBAL);
+        let programs = [1, 2].map(|asid| Program::new(&memory, asid, &[table]));
+        let mut machine = Machine::new(2);
+        for vcpu in [0, 1] {
+            machine.enter(vcpu, &memory, &programs[vcpu]);
+            machine.run(vcpu, &memory, &programs[vcpu], 0);
+        }
+        // Nobody uses the table any more, and all are told. Its entries are the old ones up to then, and only
+        // now the memory is used for others.
+        for vcpu in [0, 1] {
+            machine.regions.leave(&mut machine.members[vcpu]);
+            programs[vcpu].set(&memory, 0, 0);
+        }
+        machine
+            .regions
+            .look(&(0..=PART - 1), &memory, &machine.drops());
+        memory.map(table, 0, 2 << 30, GLOBAL);
+        for vcpu in [0, 1] {
+            programs[vcpu].set(&memory, 0, table);
+            machine.enter(vcpu, &memory, &programs[vcpu]);
+            assert_eq!(
+                machine.run(vcpu, &memory, &programs[vcpu], 0),
+                Some((2 << 30, true))
+            );
+        }
+        assert_eq!((machine.dropped.get(), machine.made.get()), (1, 2));
     }
 
     #[test]
