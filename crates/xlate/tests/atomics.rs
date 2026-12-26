@@ -93,6 +93,39 @@ const STACK: &[u32] = &[
     0xaa1f_03e1, // mov x1, xzr
 ];
 
+/// Stores a pair of equal numbers, X9 and up, and loads it: its halves may never differ, as long as it is
+/// at a multiple of 16.
+const PAIR_AT_16: &[u32] = &[
+    0xa941_0c02, // ldp x2, x3, [x0, #16]
+    0xeb03_005f, // cmp x2, x3
+    0x5400_0141, // b.ne +10
+    0x6d41_0400, // ldp d0, d1, [x0, #16]
+    0x9e66_0004, // fmov x4, d0
+    0x9e66_0025, // fmov x5, d1
+    0xeb05_009f, // cmp x4, x5
+    0x5400_00a1, // b.ne +5
+    0x8b09_0028, // add x8, x1, x9
+    0xa901_2008, // stp x8, x8, [x0, #16]
+    0xf100_0421, // subs x1, x1, #1
+    0x54ff_fea1, // b.ne -11
+];
+
+/// The same at another offset.
+const PAIR_AT_8: &[u32] = &[
+    0xa940_8c02, // ldp x2, x3, [x0, #8]
+    0xeb03_005f, // cmp x2, x3
+    0x5400_0141, // b.ne +10
+    0x6d40_8400, // ldp d0, d1, [x0, #8]
+    0x9e66_0004, // fmov x4, d0
+    0x9e66_0025, // fmov x5, d1
+    0xeb05_009f, // cmp x4, x5
+    0x5400_00a1, // b.ne +5
+    0x8b09_0028, // add x8, x1, x9
+    0xa900_a008, // stp x8, x8, [x0, #8]
+    0xf100_0421, // subs x1, x1, #1
+    0x54ff_fea1, // b.ne -11
+];
+
 /// Sets and clears the bit in X2, which no other vCPU touches, and flips it twice. The greatest and the
 /// least X1 go to X0 + 8 and X0 + 16.
 const BITS: &[u32] = &[
@@ -451,6 +484,21 @@ fn a_lock_keeps_the_others_out() {
         let memory = Shared::new();
         together(words, VCPUS, |_| [memory.at(0), ROUNDS]);
         assert_eq!((memory.get(0), memory.get(8)), (0, TOTAL));
+    }
+}
+
+/// The offset or the base, or both, make the address a multiple of 16.
+#[test]
+fn nobody_sees_half_of_an_aligned_pair() {
+    for (words, base) in [(PAIR_AT_16, 0), (PAIR_AT_8, 1)] {
+        let memory = Shared::new();
+        together(words, VCPUS, |number| {
+            let mut registers = [0; 10];
+            (registers[0], registers[1]) = (memory.at(base), 100 * ROUNDS);
+            registers[9] = number << 32;
+            registers
+        });
+        assert_eq!(memory.get(2), memory.get(3));
     }
 }
 

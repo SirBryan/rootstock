@@ -119,7 +119,10 @@ impl Emitter<'_> {
                 let place = self.place(Addr::Imm { rn, wb, off });
                 match size {
                     Size::S => self.load_words(fill, rt, rt2, place.at),
-                    Size::D => self.load_pair(is_stack(rn), rt, rt2, place.at),
+                    Size::D => {
+                        let whole = self.loads_whole(rn, place.at);
+                        self.load_pair(whole, rt, rt2, place.at);
+                    }
                     _ => return Err(Uncovered),
                 }
                 self.write_back(place);
@@ -254,12 +257,31 @@ impl Emitter<'_> {
         self.asm.store(w, at, from);
     }
 
-    /// Two registers of 64 bits: one access of 16 bytes, which nobody sees half of where it is aligned
-    /// (docs/interfaces.md, rule 9). On the stack it is two, as the stores it reads were.
-    fn load_pair(&mut self, stack: bool, rt: Reg, rt2: Reg, at: Mem) {
+    /// Whether to load the 16 bytes of a pair in one access. At a multiple of 16 it has to be one, as
+    /// nobody may see half of a store (docs/interfaces.md, rule 9). But such a load waits for the caches
+    /// if a half of it was just stored, some 20 cycles, where two accesses get it from the store at once.
+    /// So it is two at the other addresses, and on the stack, as the stores it reads were.
+    ///
+    /// Bases are mostly multiples of 16: then the offset says which it is, and the other way is a jump
+    /// away. Overwrites EFLAGS.
+    pub(crate) fn loads_whole(&mut self, base: Reg, at: Mem) -> bool {
+        if is_stack(base) {
+            return false;
+        }
+        let whole = at.disp & 8 == 0;
+        if self.is_again() {
+            return !whole;
+        }
+        self.asm.test_imm(Width::B32, at.base, 8);
+        self.again_if(Cc::Ne);
+        whole
+    }
+
+    /// Two registers of 64 bits.
+    fn load_pair(&mut self, whole: bool, rt: Reg, rt2: Reg, at: Mem) {
         // Nothing is written before both halves are there, as the second access may fault.
         let second = self.dest(rt2, RDX);
-        if stack {
+        if !whole {
             self.asm.mov(Width::B64, RAX, at);
             self.asm.mov(Width::B64, second, above(at, 8));
             self.write(rt2, second);

@@ -141,6 +141,8 @@ pub(crate) enum Away {
     /// To a stub that does the instruction, then back into the unit at this position. 0 is for what
     /// follows the instruction.
     Through(Stub, u32),
+    /// To other code for the instruction, the step with this number, and back to what follows it.
+    Again(usize, u32),
 }
 
 pub(crate) struct Emitter<'a> {
@@ -162,6 +164,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) zeros: Zeros,
     /// What the instruction overwrote of the flags before it set its own.
     lost: Option<u32>,
+    /// The code being written is an [`Away::Again`].
+    again: bool,
     /// It can't go on without the flags in memory.
     wants_saved: bool,
     /// Where the flags were as the row that is being written began, and how much of `cold` was there.
@@ -201,6 +205,7 @@ impl<'a> Emitter<'a> {
             zeros: Zeros::default(),
             lost: None,
             wants_saved: false,
+            again: false,
             row_flags: FlagsAt::Saved,
             row_cold: 0,
             row_map: PLAN,
@@ -246,7 +251,7 @@ impl<'a> Emitter<'a> {
             self.count(self.steps[entry].word, [RDX, RCX]);
             self.go_on_in(entry, self.steps[entry].word);
         }
-        self.finish(out);
+        self.finish(&emit, out);
     }
 
     /// From the end of `last` to the next word, wherever its code is. False if that is not what comes now.
@@ -475,7 +480,7 @@ impl<'a> Emitter<'a> {
         }
         let end = self.asm.position();
         for cold in &mut self.cold[self.row_cold..] {
-            if let Away::Through(_, back @ 0) = &mut cold.to {
+            if let Away::Through(_, back @ 0) | Away::Again(_, back) = &mut cold.to {
                 debug_assert!(self.fused == 1, "the runtime does one instruction");
                 *back = end;
             }
@@ -510,8 +515,9 @@ impl<'a> Emitter<'a> {
         });
     }
 
-    fn finish(mut self, out: &mut Unit) {
+    fn finish(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done, out: &mut Unit) {
         self.fused = 1;
+        self.again = true;
         for cold in core::mem::take(&mut self.cold) {
             let start = self.asm.position();
             let (word, commit) = (cold.word, if cold.changed { 0 } else { NEVER });
@@ -538,6 +544,17 @@ impl<'a> Emitter<'a> {
                 Away::Through(stub, back) => {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(stub);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
+                    let jump = self.asm.jump();
+                    self.asm.aim(jump, back);
+                }
+                Away::Again(step, back) => {
+                    (self.at, self.flags, self.zeros) = (step, Flags::SAVED, Zeros::default());
+                    self.begin();
+                    let inst = self.steps[step].inst;
+                    let done = emit(&mut self, &inst);
+                    debug_assert!(done.is_ok(), "it had code before");
+                    self.end(word);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
@@ -958,6 +975,18 @@ impl<'a> Emitter<'a> {
     pub(crate) fn by_hand_if(&mut self, cc: Cc) {
         let jump = self.asm.jump_if(cc);
         self.leave(jump, Away::Through(Stub::Mem(0), 0), false);
+    }
+
+    /// Has code for the other way of doing the instruction, off the main way, do it if `cc` holds. Nothing
+    /// may have changed yet. That code comes from the same emitter, which gets true from
+    /// [`Emitter::is_again`] then.
+    pub(crate) fn again_if(&mut self, cc: Cc) {
+        let jump = self.asm.jump_if(cc);
+        self.leave(jump, Away::Again(self.at, 0), false);
+    }
+
+    pub(crate) fn is_again(&self) -> bool {
+        self.again
     }
 
     /// Has the runtime do the instruction. The flags it sets, if it does, are then in `Cpu.flags`.

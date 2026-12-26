@@ -46,7 +46,8 @@ impl Emitter<'_> {
                 ..
             } => {
                 let place = self.place(Addr::Imm { rn, wb, off });
-                self.load_vector_pair(size, is_stack(rn), vt, vt2, place.at)?;
+                let whole = size == Size::D && self.loads_whole(rn, place.at);
+                self.load_vector_pair(size, whole, vt, vt2, place.at)?;
                 self.write_back(place);
             }
             Inst::VStorePair {
@@ -166,7 +167,7 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------------ pairs
 
-    fn load_vector_pair(&mut self, size: Size, stack: bool, vt: V, vt2: V, at: Mem) -> Done {
+    fn load_vector_pair(&mut self, size: Size, whole: bool, vt: V, vt2: V, at: Mem) -> Done {
         let [t0, t1, _] = self.vector_scratch();
         let first = self.vector_dest(vt, t0);
         let second = self.vector_dest(vt2, t1);
@@ -178,7 +179,7 @@ impl Emitter<'_> {
                 self.asm.vector_from(VMOVD, Width::B32, first, Xmm(0), RAX);
                 self.asm.vector_from(VMOVD, Width::B32, second, Xmm(0), RDX);
             }
-            Size::D if !stack => {
+            Size::D if whole => {
                 self.asm.vector_load_all(t0, at);
                 self.asm.vector_shift(VPSRLDQ_3, 3, second, t0, 8);
                 self.vector_write_low(vt2, size, second);
