@@ -445,6 +445,21 @@ impl Cache {
         self
     }
 
+    /// The same cache, for vCPUs that the host may put off their CPUs: one that waits for others calls `pause` at each
+    /// turn, which may leave its CPU to them.
+    #[must_use]
+    pub fn waiting_by(self, pause: fn()) -> Cache {
+        Cache {
+            inner: self.inner.waiting_by(pause),
+            ..self
+        }
+    }
+
+    /// One turn of a loop that waits for other vCPUs, for [`Cache::passed`] say.
+    pub fn pause(&self) {
+        self.inner.pause();
+    }
+
     /// The moment to give [`Cache::place`]. Take it before the walk and the copy of the page.
     #[must_use]
     pub fn now(&self) -> Moment {
@@ -942,6 +957,12 @@ impl Cache {
     #[must_use]
     pub fn passed(&self, moment: Moment) -> bool {
         self.moments.passed(moment)
+    }
+
+    /// Whether vCPU `cpu` is one that [`Cache::passed`] still says no for.
+    #[must_use]
+    pub fn is_behind(&self, cpu: usize, moment: Moment) -> bool {
+        self.moments.is_behind(cpu, moment)
     }
 
     /// The unit and the row that the host address `host` is in, if a unit's code is there. A dropped

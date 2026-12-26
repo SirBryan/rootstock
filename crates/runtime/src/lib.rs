@@ -374,7 +374,7 @@ impl<'a> Runtime<'a> {
             // Another vCPU may be waiting for this one, for what it dropped a little later. It need not
             // wait until this one is done waiting.
             self.cache.quiet(self.number);
-            core::hint::spin_loop();
+            self.cache.pause();
         }
     }
 

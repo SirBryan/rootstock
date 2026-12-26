@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) struct Lock<T> {
     held: Line<AtomicBool>,
+    pause: fn(),
     value: UnsafeCell<T>,
 }
 
@@ -24,14 +25,25 @@ impl<T> Lock<T> {
     pub(crate) const fn new(value: T) -> Lock<T> {
         Lock {
             held: Line(AtomicBool::new(false)),
+            pause: core::hint::spin_loop,
             value: UnsafeCell::new(value),
         }
+    }
+
+    /// The same lock, whose waiters call `pause` at each turn.
+    pub(crate) fn waiting_by(self, pause: fn()) -> Lock<T> {
+        Lock { pause, ..self }
+    }
+
+    /// One turn of waiting.
+    pub(crate) fn pause(&self) {
+        (self.pause)();
     }
 
     pub(crate) fn lock(&self) -> Guard<'_, T> {
         while self.held.0.swap(true, Ordering::Acquire) {
             while self.held.0.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
+                self.pause();
             }
         }
         Guard(self)

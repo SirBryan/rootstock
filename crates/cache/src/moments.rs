@@ -64,6 +64,11 @@ impl Moments {
         moment == Moment::PAST || self.oldest() >= moment
     }
 
+    pub(crate) fn is_behind(&self, cpu: usize, moment: Moment) -> bool {
+        let seen = self.seen.get(cpu);
+        seen.is_some_and(|seen| seen.0.load(Ordering::SeqCst) < moment.0)
+    }
+
     /// The latest moment that every vCPU has seen.
     pub(crate) fn oldest(&self) -> Moment {
         fence(Ordering::SeqCst);

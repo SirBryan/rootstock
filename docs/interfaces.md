@@ -380,6 +380,9 @@ impl Cache {
                                                                              // from here on it uses no address, Found, ExitId or Table from before
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
     pub fn passed(&self, m: Moment) -> bool;                                 // every vCPU has been quiet since: the `dsb` may return
+    pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one has not
+    pub fn waiting_by(self, pause: fn()) -> Cache;                           // `pause` is called at every turn of a wait for the lock
+    pub fn pause(&self);                                                     // and here, by whoever waits for others in a loop of its own
     pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for faults and interrupts; also in a dropped unit, while a vCPU may be in it
 }
 ```
@@ -528,6 +531,9 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    EL0 and EL1 have a stack each, not two addresses of one: ring 0 never returns through an address that ring 3 could write.
    Each has an unmapped page at both ends. A push that runs into one is no ARM fault: the monitor empties the stack and repeats the push. So BL and BLR push before they change any ARM
    register, or can be started again.
+   **A vCPU that waits for another must not keep a CPU from it.** The host may have put that one off its CPU, as it does whenever it has less CPUs than threads to run, and then a
+   waiter that spins does so for milliseconds. KVM tells the monitor who does not run (steal time). The waiter then sleeps for some microseconds at a time, and so does a vCPU that
+   has just answered one that does not run. While all run, a waiter spins.
    **The cache's locks** are held with interrupts off and never while waiting for another vCPU, so whoever waits for one waits a bounded time.
 6. **A page-table fill can lose a race.** Walk, write the x86 entries, full barrier, walk again, and take them back if the answer is another one. Whoever removes an ARM mapping writes, has a
    full barrier, and then looks into the x86 tables of the others: so the fill sees the removal, or the look sees the entry. An answer that maps nothing, such as a fault, is walked for twice as
