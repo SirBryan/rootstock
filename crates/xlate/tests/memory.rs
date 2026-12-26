@@ -38,7 +38,7 @@ mod tests {
     use a64::{Inst, decode};
     use a64_tests::random::Random;
     use a64_tests::table::Table;
-    use cache::store::{Digest, File, Identity, Kept, Room, Sink};
+    use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
     use cache::{Addresses, Area, Cache, Key, Level};
     use runtime::Translate;
     use state::{Features, Plan};
@@ -70,9 +70,6 @@ mod tests {
         }
         fn read(&self, _: usize, _: &mut [u8]) -> bool {
             false
-        }
-        fn digest(&self, _: &[u8]) -> Digest {
-            [0; 32]
         }
     }
 
@@ -144,7 +141,7 @@ mod tests {
         cache
             .place(key, cache.now(), words, &unit, &At(memory.at()))
             .unwrap();
-        kept.add([0; 32], ctx, 0, &unit, words);
+        kept.add(PageDigest(0), ctx, 0, &unit, words);
         MOST.load(Relaxed) - before
     }
 

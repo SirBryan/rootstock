@@ -63,7 +63,7 @@ use placed::{Left, Placed, Units};
 use queue::Queue;
 use side::{Side, block};
 use source::Source;
-use store::Digest;
+use store::PageDigest;
 use x86::{EXIT_STUB_LEN, displacement, relocate, write_exit};
 
 /// The largest ARM page.
@@ -230,7 +230,7 @@ struct Inner {
     /// How often a page has.
     ages: u64,
     /// The digests of pages that `make_room` or `met_tag` dropped, until their frames change.
-    made_room: BTreeMap<Key, Digest>,
+    made_room: BTreeMap<Key, PageDigest>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: BTreeMap<u64, Vec<u16>>,
     /// The frames with units whose bytes may be others since then. The units are right only for whoever finds
@@ -387,7 +387,7 @@ const NONE: u32 = u32::MAX;
 struct Page {
     /// Every entry of its live units, sorted by word. There is at least one.
     starts: Vec<Start>,
-    digest: Option<Digest>,
+    digest: Option<PageDigest>,
     /// Its place in `by_age`.
     age: u64,
     /// Its address, or its space, was dropped, and nothing leads to its units. They are right for whoever
@@ -460,7 +460,7 @@ const PAGE_NOTES: usize = 512;
 /// is not to be often.
 const ROOM: u32 = 8;
 
-/// How many digests of dropped pages are kept at most, in some 5 MiB, and how many frames' words that met tags.
+/// How many digests of dropped pages are kept at most, in some 3 MiB, and how many frames' words that met tags.
 /// Past that all are forgotten. Neither takes more than a 16th of the bytes for notes.
 const REMEMBERED: usize = 1 << 16;
 
@@ -639,7 +639,7 @@ impl Cache {
     /// What [`Cache::set_digest`] was given for a page, here or in another space, as long as the page has
     /// units, and mostly also once they had to make room: until its frame changes.
     #[must_use]
-    pub fn digest(&self, key: &Key) -> Option<Digest> {
+    pub fn digest(&self, key: &Key) -> Option<PageDigest> {
         let inner = self.inner.lock();
         let first = first_of(key.frame);
         let same = |its_key: &Key| its_key.frame == key.frame;
@@ -653,7 +653,7 @@ impl Cache {
 
     /// Notes the digest of a page's words, if the page has units. Someone may have changed the words
     /// since, so it says where to look for units, and not whether they are the right ones.
-    pub fn set_digest(&self, key: &Key, digest: Digest) {
+    pub fn set_digest(&self, key: &Key, digest: PageDigest) {
         if let Some(page) = self.inner.lock().pages.get_mut(key) {
             page.digest = Some(digest);
         }

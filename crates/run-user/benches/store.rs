@@ -21,7 +21,7 @@ mod bench {
     use std::error::Error;
     use std::time::Instant;
 
-    use cache::store::{Kept, Room, Store};
+    use cache::store::{Kept, PageDigest, Room, Store};
     use cache::{Cache, Key};
     use run_user::{Code, StoreFile, identity};
     use runtime::Translate;
@@ -142,7 +142,7 @@ mod bench {
                     .try_for_each(|unit| place(number, unit).map(drop))
             })
             .map_err(|error| format!("{error:?}"))?;
-            let digest = kept.digest(words);
+            let digest = PageDigest::of(words);
             timed(&mut adding, || {
                 for (at, unit) in units.iter().enumerate() {
                     kept.add(digest, Ctx(0), (at * APART) as u32, unit, words);
@@ -163,7 +163,7 @@ mod bench {
         let [mut digests, mut reading] = [(); 2].map(|()| Vec::new());
         let mut found = 0;
         for words in &pages {
-            let digest = timed(&mut digests, || kept.digest(words));
+            let digest = timed(&mut digests, || PageDigest::of(words));
             found += timed(&mut reading, || {
                 let word = |at: usize| (at * APART) as u32;
                 let units = (0..UNITS).map(|at| kept.unit(digest, Ctx(0), word(at), words));

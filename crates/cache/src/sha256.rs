@@ -1,6 +1,6 @@
-//! SHA-256, by which the cache knows the words of a unit, and the translation file pages and what it holds.
+//! SHA-256, by which the cache knows the words of a unit.
 //!
-//! The CPU's own instructions for it do 16 KiB in some microseconds, and most CPUs that run the monitor have
+//! The CPU's own instructions for it do 2 KiB in a microsecond, and most CPUs that run the monitor have
 //! them. They need vector registers. In the monitor those hold nothing of its own, and an ARM system's are in its
 //! vCPU's memory whenever the runtime works on units.
 #[cfg(target_arch = "x86_64")]

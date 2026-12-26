@@ -30,7 +30,7 @@ unsafe impl GlobalAlloc for Bounded {
 mod tests {
     use std::sync::Mutex;
 
-    use cache::store::{Digest, File, Identity, Kept, Room, Sink};
+    use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
     use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
     use super::*;
@@ -49,12 +49,6 @@ mod tests {
             let from = self.start.get(at..at + to.len());
             from.map(|from| to.copy_from_slice(from)).is_some()
         }
-        fn digest(&self, bytes: &[u8]) -> Digest {
-            let sum = bytes.iter().fold(7_u64, |sum, byte| {
-                (sum ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-            });
-            std::array::from_fn(|n| sum.rotate_left(n as u32 * 8) as u8)
-        }
     }
 
     impl Sink for Disk {
@@ -72,7 +66,7 @@ mod tests {
         host_features: 3,
         guest_features: 4,
     };
-    const PAGE: Digest = [1; 32];
+    const PAGE: PageDigest = PageDigest(1);
     const MIB: usize = 1 << 20;
     /// Of a page, each a place to enter.
     const WORDS: u32 = 4096;

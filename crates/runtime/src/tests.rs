@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use cache::store::{Digest, File, Identity, Room, Sink};
+use cache::store::{File, Identity, Room, Sink};
 use cache::{Area, Level};
 use state::{Cpu, Features};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
@@ -1172,14 +1172,6 @@ impl File for Disk {
         self.reads.fetch_add(1, Ordering::Relaxed);
         to.copy_from_slice(&self.start[at..][..to.len()]);
         true
-    }
-    fn digest(&self, bytes: &[u8]) -> Digest {
-        let mut digest = [0; 32];
-        for (at, &byte) in bytes.iter().enumerate() {
-            let place = &mut digest[at % 32];
-            *place = u8::wrapping_mul(*place, 31).wrapping_add(byte);
-        }
-        digest
     }
 }
 

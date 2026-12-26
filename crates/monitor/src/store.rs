@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use cache::sha256;
-use cache::store::{Digest, File, Identity, Kept, Room, Sink};
+use cache::store::{File, Identity, Kept, Room, Sink};
 use state::Plan;
 
 use crate::counts::{self, What};
@@ -91,10 +91,6 @@ impl File for Disk {
         let copy = || unsafe { x86::copy(from, to.as_mut_ptr(), to.len()) };
         counts::part(What::Stored, copy);
         true
-    }
-
-    fn digest(&self, bytes: &[u8]) -> Digest {
-        counts::part(What::Digest, || sha256::digest(bytes))
     }
 }
 

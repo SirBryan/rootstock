@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering::SeqCst, fence};
 
-use cache::store::Kept;
+use cache::store::{Kept, PageDigest};
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table};
 use state::{Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
@@ -334,7 +334,7 @@ impl<'a> Runtime<'a> {
             };
             let kept = self.kept.map(|kept| {
                 let known = self.cache.digest(&key);
-                (kept, known.unwrap_or_else(|| kept.digest(words)))
+                (kept, known.unwrap_or_else(|| PageDigest::of(words)))
             });
             let unit = kept.and_then(|(kept, digest)| kept.unit(digest, key.ctx, word, words));
             let placed = match unit.as_ref().map(place) {

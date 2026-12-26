@@ -754,7 +754,7 @@ fn the_pages_that_came_first_make_room() {
     let page = |frame| key(frame, A, frame as u32 % 2);
     for frame in 0..units - 1 {
         b.place(page(frame), &piece(0, 0)).unwrap();
-        b.cache.set_digest(&page(frame), [frame as u8; 32]);
+        b.cache.set_digest(&page(frame), PageDigest(frame));
     }
     b.place(page(0), &piece(2, 0)).unwrap();
     assert_eq!(
@@ -788,10 +788,10 @@ fn the_pages_that_came_first_make_room() {
     assert!(!gone(share), "EL0's stay when EL1 needs room");
 
     let digest = |frame: u64| b.cache.digest(&page(frame));
-    assert!((0..units - 1).all(|frame| digest(frame) == Some([frame as u8; 32])));
+    assert!((0..units - 1).all(|frame| digest(frame) == Some(PageDigest(frame))));
     b.change(1);
-    assert_eq!((digest(0), digest(1)), (Some([0; 32]), None));
-    assert_eq!(digest(2), Some([2; 32]));
+    assert_eq!((digest(0), digest(1)), (Some(PageDigest(0)), None));
+    assert_eq!(digest(2), Some(PageDigest(2)));
     b.cache.drop_changed(same);
     assert_eq!((digest(0), digest(2)), (None, None));
 }
@@ -853,18 +853,22 @@ fn making_room_again_and_again_drops_everything() {
 fn a_page_has_a_digest_as_long_as_it_has_units() {
     let b = bench();
     let key = key(1, A, 5);
-    b.cache.set_digest(&key, [1; 32]);
+    b.cache.set_digest(&key, PageDigest(1));
     assert_eq!(b.cache.digest(&key), None);
     b.place(key, &piece(0, 0)).unwrap();
     assert_eq!(b.cache.digest(&key), None);
-    b.cache.set_digest(&key, [1; 32]);
+    b.cache.set_digest(&key, PageDigest(1));
     b.place(key, &piece(4, 0)).unwrap();
-    assert_eq!(b.cache.digest(&key), Some([1; 32]));
+    assert_eq!(b.cache.digest(&key), Some(PageDigest(1)));
     let elsewhere = Key {
         space: SpaceId(77),
         ..key
     };
-    assert_eq!(b.cache.digest(&elsewhere), Some([1; 32]), "the same frame");
+    assert_eq!(
+        b.cache.digest(&elsewhere),
+        Some(PageDigest(1)),
+        "the same frame"
+    );
     let other = Key { frame: 2, ..key };
     assert_eq!(b.cache.digest(&other), None);
     b.cache.drop_frame(1);
@@ -985,7 +989,7 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
     };
     let origin = |found: Found| b.origin(found.host + 3).unwrap();
     let here = key(0x4000, 0x8000, 1);
-    let digest = [1; 32];
+    let digest = PageDigest(1);
     let [first, other] = [4, 8].map(|word| b.place(here, &piece(word, 0)).unwrap());
     b.cache.set_digest(&here, digest);
 

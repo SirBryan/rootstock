@@ -6,8 +6,8 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cache::store::{ALIGN, Digest, Identity, Sink};
-use sha2::{Digest as _, Sha256};
+use cache::store::{ALIGN, Identity, Sink};
+use sha2::{Digest, Sha256};
 use state::Plan;
 
 /// A translation file, as it was when it was opened, and batches behind that.
@@ -56,10 +56,6 @@ impl cache::store::File for StoreFile {
 
     fn read(&self, at: usize, to: &mut [u8]) -> bool {
         self.file.read_exact_at(to, at as u64).is_ok()
-    }
-
-    fn digest(&self, bytes: &[u8]) -> Digest {
-        Sha256::digest(bytes).into()
     }
 }
 
@@ -147,15 +143,5 @@ mod tests {
         let file = StoreFile::open(&path).unwrap();
         assert_eq!((file.size(), file.ready()), (0, true));
         std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn the_digest_is_sha_256() {
-        let path = std::env::temp_dir().join(format!("rootstock-digest-{}", std::process::id()));
-        let file = StoreFile::open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let digest = file.digest(b"abc");
-        assert_eq!(digest[..4], [0xba, 0x78, 0x16, 0xbf]);
-        assert_eq!(digest[28..], [0xf2, 0x00, 0x15, 0xad]);
     }
 }

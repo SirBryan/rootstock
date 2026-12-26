@@ -44,7 +44,7 @@ pub(crate) enum What {
     FloatFault,
     Interrupted,
     /// Parts of any of the above: asleep; finding a page of ARM code; copying it; translating; the
-    /// translation file, digests and reads; what a `TLBI` does to the mappings, and to the units.
+    /// reads of the translation file; what a `TLBI` does to the mappings, and to the units.
     Asleep,
     /// Other page tables that a unit went on with.
     Switch,
@@ -52,7 +52,6 @@ pub(crate) enum What {
     CopyCode,
     Compare,
     Translate,
-    Digest,
     Stored,
     Unmap,
     Uncache,
@@ -183,7 +182,6 @@ mod on {
             What::CopyCode => (23, 0),
             What::Compare => (29, 0),
             What::Translate => (24, 0),
-            What::Digest => (25, 0),
             What::Stored => (26, 0),
             What::Unmap => (27, 0),
             What::Uncache => (28, 0),
@@ -250,7 +248,6 @@ mod on {
             22 => "- finding a page of code".into(),
             23 => "- copying a page of code".into(),
             24 => "- translating".into(),
-            25 => "- digests for the translation file".into(),
             26 => "- reading the translation file".into(),
             27 => "- a TLBI's work on the mappings".into(),
             28 => "- a TLBI's work on the units".into(),
