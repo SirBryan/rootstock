@@ -656,7 +656,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     - A table, or a page of one, is added to the region if it has none for that part. Otherwise the page is the program's own, as one is that is mapped by a block.
     - After a TLBI for itself alone, a vCPU looks at its tables again before it runs a program. The addresses are noted with the part, and whoever sets its flag next, that vCPU at the latest, looks at the entries there. The code of
       those that are others is dropped, and the rest stays, with links and table entries. This costs a read for each page with code there, however many units it has.
-    - An entry that was changed, with no TLBI for it since, may still be used by any vCPU that comes, as if its TLB had it from before.
+    - An entry that was changed, with no TLBI for its page since by any vCPU, may still be used by one that comes, even if that one never had the table. ARM allows that only among CPUs that share their TLB (TTBR.CnP).
+      It is so for a program's own pages and the kernel's too, as all vCPUs use the same translated code: [plan.md](plan.md), section 6.
     - **Whoever does a TLBI for all vCPUs, by address, by ASID or of everything, takes back at once the flags of each vCPU** whose tables no longer lead to the region's, in the parts that the TLBI is for. Such a vCPU may be on its way
       through a gate, or in a loop of that part. So the `dsb` waits until each has let go of all code since then, with its return stacks (rule 5), as it does for code that was dropped.
       The code stays, for the others: macOS takes a program's tables apart whenever one ends, and hardly ever has a page of the libraries changed.
