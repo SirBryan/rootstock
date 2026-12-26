@@ -21,8 +21,8 @@ fpsr of 800009f: 0 800009f 800008f 10
 daifset #15: 3c0
 currentel: 4
 spsel: 1
-ttbr0_el1 of fffffffffffffff0: 0 fffffffffffff0 23456789abcde0 dcba9876543210
-ttbr1_el1 of fffffffffffffff0: 0 fffffffffffff0 23456789abcde0 dcba9876543210
+ttbr0_el1 of fffffffffffff0: 0 fffffffffffff0 23456789abcde0 dcba9876543210
+ttbr1_el1 of fffffffffffff0: 0 fffffffffffff0 23456789abcde0 dcba9876543210
 tcr_el1 of 67ffffffbf: 0 67ffffffbf 6789abcdaf 76543210
 cntv_cval_el0 of ffffffffffffffff: 0 ffffffffffffffff 123456789abcdef fedcba9876543210
 cntv_ctl_el0 of 3: 0 3 3 0

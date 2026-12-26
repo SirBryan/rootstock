@@ -82,9 +82,9 @@ fn pstate() {
 }
 
 fn translation() {
-    // The table's address in 48 bits, a multiple of 16 here, and the ASID in 16.
-    keeps!("ttbr0_el1", 0xffff_ffff_ffff_fff0);
-    keeps!("ttbr1_el1", 0xffff_ffff_ffff_fff0);
+    // The table's address in 48 bits, a multiple of 16 here, and the ASID, of which every machine has 8.
+    keeps!("ttbr0_el1", 0x00ff_ffff_ffff_fff0);
+    keeps!("ttbr1_el1", 0x00ff_ffff_ffff_fff0);
     // Sizes, walk attributes, granules, ASID size, physical size, top byte ignored.
     keeps!("tcr_el1", 0x67_ffff_ffbf);
 }
