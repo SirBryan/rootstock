@@ -123,10 +123,13 @@ pub(crate) fn make() {
             pa_bits: PA_BITS,
             counter_hz: if same { machine_hz } else { hz },
             midr: identity::MIDR,
+            // A page of a copy goes as a whole.
+            code_line: 2048,
             absent: identity::Absent {
                 pan: start::boot().pan == 0,
                 uao: start::boot().pan == 0,
                 lse2: true,
+                cryptography: true,
             },
         },
     });

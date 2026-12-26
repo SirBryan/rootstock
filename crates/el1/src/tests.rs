@@ -21,10 +21,12 @@ const IDENTITY: Identity = Identity {
     pa_bits: 40,
     counter_hz: 24_000_000,
     midr: identity::MIDR,
+    code_line: 64,
     absent: Absent {
         pan: false,
         uao: false,
         lse2: false,
+        cryptography: false,
     },
 };
 const VECTORS: u64 = 0xffff_8000_0010_0000;
@@ -1835,6 +1837,7 @@ fn a_feature_that_the_host_cannot_give_is_nowhere() {
         pan: true,
         uao: true,
         lse2: true,
+        cryptography: false,
     };
     let (vcpu, machine) = fixture.parts();
     let machine = Machine {

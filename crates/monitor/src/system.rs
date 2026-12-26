@@ -58,6 +58,7 @@ pub(crate) fn make() {
             pa_bits: boot.pa_bits,
             counter_hz: boot.counter_hz,
             midr: identity::MIDR,
+            code_line: 64,
             absent: identity::Absent::default(),
         },
         counter: (rate, timer::count(&shown, x86::rdtsc()).wrapping_neg()),

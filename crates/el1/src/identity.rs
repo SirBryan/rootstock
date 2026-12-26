@@ -72,6 +72,9 @@ pub struct Identity {
     pub counter_hz: u64,
     /// MIDR_EL1: who made the CPU, and which it is.
     pub midr: u64,
+    /// The bytes that one `IC IVAU` is for, as CTR_EL0.IminLine says: 64 to 2048, a power of two. Where each is a
+    /// trap that drops a whole page, one with few of them is quicker, and whoever goes by 64 is right too.
+    pub code_line: u32,
     pub absent: Absent,
 }
 
@@ -85,6 +88,9 @@ pub struct Absent {
     pub uao: bool,
     /// FEAT_LSE2.
     pub lse2: bool,
+    /// AES, PMULL and the SHA instructions. Where each would take a trap, the code that programs have for CPUs
+    /// without them is far faster. Some look for them by trying one, so they are undefined as well.
+    pub cryptography: bool,
 }
 
 impl Absent {
@@ -105,7 +111,7 @@ impl Absent {
         Absent {
             pan,
             uao,
-            lse2: false,
+            ..Absent::default()
         }
     }
 
@@ -114,6 +120,7 @@ impl Absent {
             (MMFR1, 20) => self.pan,
             (MMFR2, 4) => self.uao,
             (MMFR2, 32) => self.lse2,
+            (ISAR0, 4 | 8 | 12 | 32) => self.cryptography,
             _ => false,
         }
     }
@@ -203,8 +210,8 @@ const CLAIMS: &[Claim] = &[
     claim("FEAT_E0PD", MMFR2, 60, 1, &[]),
 ];
 
-/// CTR_EL0: `ic` is needed for code to be seen, `dc` is not; lines of 64 bytes in everything.
-const CTR: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14 | 4;
+/// CTR_EL0 but for IminLine: `ic` is needed for code to be seen, `dc` is not; lines of 64 bytes in all data.
+const CTR: u64 = 1 << 31 | 1 << 28 | 4 << 24 | 4 << 20 | 4 << 16 | 3 << 14;
 /// CLIDR_EL1: level 1 has caches for instructions and for data, level 2 has one for both, and nothing
 /// need be cleaned to be seen by others.
 const CLIDR: u64 = 2 << 24 | 0b100 << 3 | 0b011;
@@ -241,7 +248,7 @@ impl Identity {
             // Affinity 3 is not in the low half, but no vCPU has one.
             SysReg::MPIDR_EL1 => 1 << 31 | u64::from(gic::affinity(number)),
             SysReg::REVIDR_EL1 | SysReg::AIDR_EL1 => 0,
-            SysReg::CTR_EL0 => CTR,
+            SysReg::CTR_EL0 => CTR | u64::from(self.code_line.ilog2() - 2),
             SysReg::CLIDR_EL1 => CLIDR,
             SysReg::CNTFRQ_EL0 => self.counter_hz,
             _ => return None,
@@ -295,10 +302,12 @@ mod tests {
         pa_bits: 40,
         counter_hz: 24_000_000,
         midr: MIDR,
+        code_line: 64,
         absent: Absent {
             pan: false,
             uao: false,
             lse2: false,
+            cryptography: false,
         },
     };
 
@@ -338,8 +347,28 @@ mod tests {
         assert_eq!(read(MMFR2), 0x1000_0011_0000_0010);
         assert_eq!(read(DFR0), 0xf0_0010_1006);
         assert_eq!(read(SysReg::CTR_EL0), 0x9444_c004);
+        let long = Identity {
+            code_line: 2048,
+            ..IDENTITY
+        };
+        assert_eq!(long.read(SysReg::CTR_EL0, 0), Some(0x9444_c009));
         assert_eq!(read(SysReg::CLIDR_EL1), 0x0200_0023);
         assert_eq!(read(SysReg::MIDR_EL1), 0x000f_0000);
+    }
+
+    #[test]
+    fn a_machine_can_leave_out_all_of_cryptography_and_nothing_else() {
+        let absent = Absent {
+            cryptography: true,
+            ..Absent::default()
+        };
+        let slow = Identity { absent, ..IDENTITY };
+        assert_eq!(slow.read(ISAR0, 0), Some(0x0221_1000_1021_0000));
+        assert_eq!(slow.read(ISAR1, 0), IDENTITY.read(ISAR1, 0));
+        assert!(slow.offers(Need::Crc32) && slow.offers(Need::Lse));
+        for need in [Need::Aes, Need::Pmull, Need::Sha1, Need::Sha256, Need::Sha3] {
+            assert!(!slow.offers(need), "{need:?}");
+        }
     }
 
     /// Field by field, against the recording.
@@ -400,7 +429,12 @@ mod tests {
     #[test]
     fn what_the_host_cannot_give_is_missing_from_the_registers_and_nothing_else_is() {
         let of = |pan, uao, lse2| Identity {
-            absent: Absent { pan, uao, lse2 },
+            absent: Absent {
+                pan,
+                uao,
+                lse2,
+                cryptography: false,
+            },
             ..IDENTITY
         };
         for (identity, mmfr1, mmfr2, pan, uao) in [
