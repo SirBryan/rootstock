@@ -1,0 +1,348 @@
+//! Products, alone, with a sum, and of small elements to larger sums; and sums and differences that are
+//! twice or half as wide as their sources. Those that saturate are not here.
+
+use a64::{Inst, Lanes, Size, V, V3LongOp, V3Op};
+
+use crate::asm::{Vm, Vop, Xmm};
+use crate::emit::{Done, Emitter, Uncovered};
+use crate::vop::*;
+
+use super::shift::{PMOVSX, PMOVZX};
+use super::{
+    PADD, PMAXS, PMAXU, PMINS, PMINU, PSUB, PUNPCKH, SRLW, ZERO, of, shuffle, sign, splat, wider,
+};
+
+/// The second operand of a product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum By {
+    Register(V),
+    /// One lane of a register, which the third scratch register has in all of its lanes.
+    Lane,
+}
+
+impl Emitter<'_> {
+    /// The instructions of this module.
+    pub(crate) fn vector_products(&mut self, inst: &Inst) -> Done {
+        use V3LongOp::*;
+        use V3Op::{Mla, Mls, Mul, Sdot, Smmla, Sudot, Udot, Ummla, Usdot, Usmmla};
+        let [_, _, t2] = self.vector_scratch();
+        match *inst {
+            Inst::V3 {
+                op,
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+            } => match op {
+                Mul | Mla | Mls => self.multiply_low(op, esz, lanes, [vd, vn], By::Register(vm)),
+                Sdot | Udot | Usdot | Sudot => self.dot(op, lanes, [vd, vn], By::Register(vm)),
+                Smmla | Ummla | Usmmla => self.multiply_matrices(op, vd, vn, vm),
+                _ => return Err(Uncovered),
+            },
+            Inst::VElem {
+                op,
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+                idx,
+            } if matches!(op, Mul | Mla | Mls | Sdot | Udot | Usdot | Sudot) => {
+                self.spread_lane(esz, t2, vm, idx);
+                if matches!(op, Mul | Mla | Mls) {
+                    self.multiply_low(op, esz, lanes, [vd, vn], By::Lane);
+                } else {
+                    self.dot(op, lanes, [vd, vn], By::Lane);
+                }
+            }
+            Inst::V3Long {
+                op,
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+            } => match op {
+                Smull | Umull | Smlal | Umlal | Smlsl | Umlsl => {
+                    self.multiply_long(op, esz, lanes, [vd, vn], By::Register(vm));
+                }
+                Saddl | Uaddl | Ssubl | Usubl | Saddw | Uaddw | Ssubw | Usubw => {
+                    self.add_long(op, esz, lanes, [vd, vn, vm]);
+                }
+                Addhn | Raddhn | Subhn | Rsubhn => {
+                    self.add_upper_half(op, esz, lanes, [vd, vn, vm]);
+                }
+                Sabdl | Uabdl | Sabal | Uabal => self.differ_long(op, esz, lanes, [vd, vn, vm]),
+                Pmull | Sqdmull | Sqdmlal | Sqdmlsl => return Err(Uncovered),
+            },
+            Inst::VElemLong {
+                op: op @ (Smull | Umull | Smlal | Umlal | Smlsl | Umlsl),
+                esz,
+                lanes,
+                vd,
+                vn,
+                vm,
+                idx,
+            } => {
+                self.spread_lane(esz, t2, vm, idx);
+                self.multiply_long(op, esz, lanes, [vd, vn], By::Lane);
+            }
+            _ => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    /// The factors, with the one in the vCPU, if any, second.
+    pub(super) fn factors(&mut self, n: V, by: By, scratch: Xmm) -> (Xmm, Vm) {
+        let [_, _, t2] = self.vector_scratch();
+        match by {
+            By::Register(m) => self.vector_either(n, m, scratch),
+            By::Lane => (t2, self.vector_operand(n)),
+        }
+    }
+
+    pub(super) fn factor(&self, by: By) -> Vm {
+        let [_, _, t2] = self.vector_scratch();
+        match by {
+            By::Register(m) => self.vector_operand(m),
+            By::Lane => t2.into(),
+        }
+    }
+
+    // ------------------------------------------------------------------ as wide as the factors
+
+    fn multiply_low(&mut self, op: V3Op, esz: Size, lanes: Lanes, [d, n]: [V; 2], by: By) {
+        let [t0, t1, _] = self.vector_scratch();
+        let to = self.vector_target(d, lanes, t0);
+        let product = if op == V3Op::Mul { to } else { t0 };
+        match (esz, by) {
+            (Size::B, By::Register(m)) => self.multiply_bytes(product, lanes, n, m),
+            _ => {
+                let (a, b) = self.factors(n, by, t0);
+                let multiply = if esz == Size::H { VPMULLW } else { VPMULLD };
+                self.asm.vector(multiply, product, a, b);
+            }
+        }
+        if op == V3Op::Mla {
+            let sum = self.vector_operand(d);
+            self.asm.vector(of(PADD, esz), to, t0, sum);
+        } else if op == V3Op::Mls {
+            let sum = self.vector_read(d, t1);
+            self.asm.vector(of(PSUB, esz), to, sum, t0);
+        }
+        self.vector_finish(d, lanes, esz, to);
+    }
+
+    /// x86 multiplies no bytes: those at even places and at odd ones as 16 bits.
+    fn multiply_bytes(&mut self, to: Xmm, lanes: Lanes, n: V, m: V) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let (a, b) = (self.vector_operand(n), self.vector_operand(m));
+        if lanes == Lanes::Low {
+            self.vector1(VPMOVZXBW, t0, a);
+            self.vector1(VPMOVZXBW, t1, b);
+            self.asm.vector(VPMULLW, t0, t0, t1);
+            let low = self
+                .asm
+                .constant(shuffle(|i| if i < 8 { i * 2 } else { ZERO }));
+            return self.asm.vector(VPSHUFB, to, t0, low);
+        }
+        let a = self.vector_read(n, t0);
+        self.vector_shift(SRLW, t1, a, 8);
+        self.vector_keep(t2, b, splat(Size::H, 0xff00));
+        self.asm.vector(VPMULLW, t1, t1, t2);
+        self.asm.vector(VPMULLW, t0, a, b);
+        self.vector_keep(t0, t0.into(), splat(Size::H, 0xff));
+        self.asm.vector(VPOR, to, t0, t1);
+    }
+
+    // ------------------------------------------------------------------ twice as wide
+
+    fn multiply_long(&mut self, op: V3LongOp, esz: Size, lanes: Lanes, [d, n]: [V; 2], by: By) {
+        use V3LongOp::*;
+        let [t0, t1, _] = self.vector_scratch();
+        let (upper, wide) = (lanes == Lanes::Full, wider(esz));
+        let to = self.vector_dest(d, t0);
+        let signed = matches!(op, Smull | Smlal | Smlsl);
+        match op {
+            Smull | Umull => self.products(signed, esz, to, n, by, upper),
+            Smlal | Umlal => {
+                self.products(signed, esz, t0, n, by, upper);
+                let sum = self.vector_operand(d);
+                self.asm.vector(of(PADD, wide), to, t0, sum);
+            }
+            _ => {
+                self.products(signed, esz, t0, n, by, upper);
+                let sum = self.vector_read(d, t1);
+                self.asm.vector(of(PSUB, wide), to, sum, t0);
+            }
+        }
+        self.vector_write(d, to);
+    }
+
+    /// `to` = the full products of the elements of one half. Changes the first two scratch registers.
+    pub(super) fn products(&mut self, signed: bool, esz: Size, to: Xmm, n: V, by: By, upper: bool) {
+        let [t0, t1, t2] = self.vector_scratch();
+        match (esz, by) {
+            (Size::B, By::Register(m)) => {
+                self.lengthen(signed, esz, t0, n, upper);
+                self.lengthen(signed, esz, t1, m, upper);
+                self.asm.vector(VPMULLW, to, t0, t1);
+            }
+            (Size::B | Size::H, _) => {
+                let (a, b) = self.factors(n, by, t0);
+                let high = if signed { VPMULHW } else { VPMULHUW };
+                self.asm.vector(high, t1, a, b);
+                self.asm.vector(VPMULLW, t0, a, b);
+                let interleave = if upper { VPUNPCKHWD } else { VPUNPCKLWD };
+                self.asm.vector(interleave, to, t0, t1);
+            }
+            _ => {
+                // Each factor in the lower half of 64 bits.
+                let pick = if upper { 0b11_11_10_10 } else { 0b01_01_00_00 };
+                let a = self.vector_operand(n);
+                self.vector1_imm(VPSHUFD, t0, a, pick);
+                let mut b = t2;
+                if let By::Register(m) = by {
+                    let m = self.vector_operand(m);
+                    self.vector1_imm(VPSHUFD, t1, m, pick);
+                    b = t1;
+                }
+                let multiply = if signed { VPMULDQ } else { VPMULUDQ };
+                self.asm.vector(multiply, to, t0, b);
+            }
+        }
+    }
+
+    /// A sum or difference of longer elements, of which `n` may have them already.
+    fn add_long(&mut self, op: V3LongOp, esz: Size, lanes: Lanes, [d, n, m]: [V; 3]) {
+        use V3LongOp::*;
+        let [t0, t1, _] = self.vector_scratch();
+        let (upper, wide) = (lanes == Lanes::Full, wider(esz));
+        let to = self.vector_dest(d, t0);
+        let signed = matches!(op, Saddl | Ssubl | Saddw | Ssubw);
+        self.lengthen(signed, esz, t1, m, upper);
+        let a = if matches!(op, Saddl | Uaddl | Ssubl | Usubl) {
+            self.lengthen(signed, esz, t0, n, upper);
+            t0
+        } else {
+            self.vector_read(n, t0)
+        };
+        let table = match op {
+            Saddl | Uaddl | Saddw | Uaddw => PADD,
+            _ => PSUB,
+        };
+        self.asm.vector(of(table, wide), to, a, t1);
+        self.vector_write(d, to);
+    }
+
+    /// The distances of the elements of one half, alone or added.
+    fn differ_long(&mut self, op: V3LongOp, esz: Size, lanes: Lanes, [d, n, m]: [V; 3]) {
+        use V3LongOp::*;
+        let [t0, t1, _] = self.vector_scratch();
+        let to = self.vector_dest(d, t0);
+        let (min, max) = if matches!(op, Sabdl | Sabal) {
+            (of(PMINS, esz), of(PMAXS, esz))
+        } else {
+            (of(PMINU, esz), of(PMAXU, esz))
+        };
+        let (a, b) = self.vector_either(n, m, t0);
+        self.asm.vector(min, t1, a, b);
+        self.asm.vector(max, t0, a, b);
+        self.asm.vector(of(PSUB, esz), t0, t0, t1);
+        let alone = matches!(op, Sabdl | Uabdl);
+        let distance = if alone { to } else { t0 };
+        if lanes == Lanes::Full {
+            let zero = self.asm.constant(0);
+            self.asm.vector(of(PUNPCKH, esz), distance, t0, zero);
+        } else {
+            self.vector1(of(PMOVZX, esz), distance, t0);
+        }
+        if !alone {
+            let sum = self.vector_operand(d);
+            self.asm.vector(of(PADD, wider(esz)), to, t0, sum);
+        }
+        self.vector_write(d, to);
+    }
+
+    /// The upper halves of sums or differences.
+    fn add_upper_half(&mut self, op: V3LongOp, esz: Size, lanes: Lanes, [d, n, m]: [V; 3]) {
+        use V3LongOp::*;
+        let [t0, ..] = self.vector_scratch();
+        let wide = wider(esz);
+        let (a, b) = (self.vector_read(n, t0), self.vector_operand(m));
+        let table = if matches!(op, Addhn | Raddhn) {
+            PADD
+        } else {
+            PSUB
+        };
+        self.asm.vector(of(table, wide), t0, a, b);
+        if matches!(op, Raddhn | Rsubhn) {
+            let half = self.asm.constant(splat(wide, sign(esz)));
+            self.asm.vector(of(PADD, wide), t0, t0, half);
+        }
+        self.shorten(esz, esz.bytes() as u8, lanes, d, t0);
+    }
+
+    // ------------------------------------------------------------------ four times as wide
+
+    /// Sums of four products of bytes, added.
+    fn dot(&mut self, op: V3Op, lanes: Lanes, [d, n]: [V; 2], by: By) {
+        let [t0, t1, _] = self.vector_scratch();
+        let to = self.vector_target(d, lanes, t0);
+        let q = lanes == Lanes::Full;
+        let (a, b) = (self.vector_operand(n), self.factor(by));
+        if self.avx512() && matches!(op, V3Op::Usdot | V3Op::Sudot) {
+            // Its first factor is unsigned, its second signed.
+            let (unsigned, signed) = if op == V3Op::Usdot { (a, b) } else { (b, a) };
+            let unsigned = match unsigned {
+                Vm::Reg(unsigned) => unsigned,
+                unsigned => {
+                    self.vector1(VMOVDQA, t1, unsigned);
+                    t1
+                }
+            };
+            let sum = self.vector_read(d, t0);
+            // The sum is a source too, and `to` may be another one.
+            self.asm.vector_copy(t0, sum);
+            self.asm.vector(VPDPBUSD, t0, unsigned, signed);
+            return self.vector_finish(d, lanes, Size::S, t0);
+        }
+        let extend = |signed: bool| -> Vop {
+            let table = if signed { PMOVSX } else { PMOVZX };
+            of(table, Size::B).wide_if(q)
+        };
+        self.vector1(extend(matches!(op, V3Op::Sdot | V3Op::Sudot)), t0, a);
+        self.vector1(extend(matches!(op, V3Op::Sdot | V3Op::Usdot)), t1, b);
+        self.asm.vector(VPMADDWD.wide_if(q), t0, t0, t1);
+        if q {
+            self.asm.vector_into(VEXTRACTI128, t1, t0, Some(1));
+        }
+        self.asm.vector(VPHADDD, t0, t0, t1);
+        let sum = self.vector_operand(d);
+        self.asm.vector(VPADDD, to, t0, sum);
+        self.vector_finish(d, lanes, Size::S, to);
+    }
+
+    /// Two rows of eight bytes times two columns.
+    fn multiply_matrices(&mut self, op: V3Op, d: V, n: V, m: V) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let to = self.vector_dest(d, t0);
+        let extend = |signed| of(if signed { PMOVSX } else { PMOVZX }, Size::B).wide();
+        let rows = self.vector_operand(n);
+        self.vector1(extend(op == V3Op::Smmla), t0, rows);
+        let columns = self.vector_operand(m);
+        self.vector1(extend(op != V3Op::Ummla), t1, columns);
+        self.vector1_imm(VPERMQ, t2, t1, 0b01_00_11_10);
+        self.asm.vector(VPMADDWD.wide(), t1, t1, t0);
+        self.asm.vector(VPMADDWD.wide(), t2, t2, t0);
+        self.asm.vector(VPHADDD.wide(), t0, t1, t2);
+        self.asm.vector_into(VEXTRACTI128, t1, t0, Some(1));
+        self.asm.vector(VPHADDD, t0, t0, t1);
+        // Row 0 times column 0 and row 1 times column 1 came first.
+        self.vector1_imm(VPSHUFD, t0, t0, 0b10_11_01_00);
+        let sum = self.vector_operand(d);
+        self.asm.vector(VPADDD, to, t0, sum);
+        self.vector_write(d, to);
+    }
+}

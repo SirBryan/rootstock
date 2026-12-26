@@ -7,6 +7,7 @@
 mod arithmetic;
 mod lanes;
 mod memory;
+mod multiply;
 mod shift;
 
 use a64::{Lanes, Size, V};

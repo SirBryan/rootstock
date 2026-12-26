@@ -13,8 +13,8 @@ use super::{
 };
 
 /// Sign and zero extension to elements twice as wide.
-const PMOVSX: [Vop; 3] = [VPMOVSXBW, VPMOVSXWD, VPMOVSXDQ];
-const PMOVZX: [Vop; 3] = [VPMOVZXBW, VPMOVZXWD, VPMOVZXDQ];
+pub(super) const PMOVSX: [Vop; 3] = [VPMOVSXBW, VPMOVSXWD, VPMOVSXDQ];
+pub(super) const PMOVZX: [Vop; 3] = [VPMOVZXBW, VPMOVZXWD, VPMOVZXDQ];
 
 /// How to shift right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
