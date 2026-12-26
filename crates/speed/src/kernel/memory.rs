@@ -1,5 +1,10 @@
 //! Pages, and files that are in memory.
 
+use core::sync::atomic::{
+    AtomicBool,
+    Ordering::{Relaxed, SeqCst},
+};
+
 use crate::sys::{self, Thread, done};
 
 const MIB: usize = 1 << 20;
@@ -29,6 +34,36 @@ pub(super) fn map(times: u64, _: *const u8) {
         // SAFETY: as above, and nobody has it.
         unsafe { sys::unmap(memory, LARGE_PAGE) };
     }
+}
+
+/// The other CPU has the same address space, so it is to forget each page too.
+pub(super) fn map_beside(times: u64, path: *const u8) {
+    beside(|| map(times, path));
+}
+
+/// Runs `work` on one CPU while a thread of this process runs on another, and makes no call.
+pub(super) fn beside(work: impl FnOnce()) {
+    static OVER: AtomicBool = AtomicBool::new(false);
+    static THERE: AtomicBool = AtomicBool::new(false);
+    extern "C" fn run(_: u64) {
+        sys::stay_on(1);
+        THERE.store(true, SeqCst);
+        #[expect(
+            clippy::missing_spin_loop,
+            reason = "many hints in a row leave a virtual machine"
+        )]
+        while !OVER.load(Relaxed) {}
+    }
+    OVER.store(false, SeqCst);
+    THERE.store(false, SeqCst);
+    let other = Thread::new(run, 0);
+    sys::stay_on(0);
+    while !THERE.load(Relaxed) {
+        core::hint::spin_loop();
+    }
+    work();
+    OVER.store(true, SeqCst);
+    other.join();
 }
 
 pub(super) fn churn(times: u64, _: *const u8) {

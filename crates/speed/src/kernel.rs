@@ -4,6 +4,7 @@
 mod calls;
 mod memory;
 mod talk;
+mod time;
 
 /// A program that does one thing many times.
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +74,21 @@ pub const KERNEL: &[Kernel] = &[
         talk::futex,
     ),
     program(
+        "barrier-2",
+        "an interrupt sent to another CPU, and answered",
+        2,
+        20_000,
+        talk::barrier,
+    ),
+    program(
+        "timer",
+        "a timer set and taken back",
+        1,
+        50_000,
+        time::timer,
+    ),
+    program("sleep-2", "a sleep of 50 us", 2, 2_000, time::sleep),
+    program(
         "fault",
         "a page of zeros that is read for the first time",
         1,
@@ -85,6 +101,13 @@ pub const KERNEL: &[Kernel] = &[
         1,
         20_000,
         memory::map,
+    ),
+    program(
+        "map-2",
+        "the same while a thread runs on another CPU",
+        2,
+        20_000,
+        memory::map_beside,
     ),
     program(
         "churn",

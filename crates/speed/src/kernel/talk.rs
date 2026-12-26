@@ -2,6 +2,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
+use super::memory::beside;
 use crate::sys::{self, Thread, done};
 
 /// The two ends of a pipe: to read, and to write.
@@ -88,6 +89,18 @@ pub(super) fn pipe_threads(times: u64, _: *const u8) {
     sys::stay_on(0);
     ask(times, pipes.there, pipes.back);
     other.join();
+}
+
+/// The kernel sends an interrupt to each CPU that runs a thread of this process, and waits until it was there.
+pub(super) fn barrier(times: u64, _: *const u8) {
+    const PRIVATE_EXPEDITED: u64 = 1 << 3;
+    const REGISTER: u64 = 1 << 4;
+    let ask = |command| {
+        // SAFETY: it touches no memory.
+        unsafe { done(sys::MEMBARRIER, [command, 0, 0, 0, 0, 0]) };
+    };
+    ask(REGISTER);
+    beside(|| (0..times).for_each(|_| ask(PRIVATE_EXPEDITED)));
 }
 
 /// Whose turn it is: even for the one that asks.
