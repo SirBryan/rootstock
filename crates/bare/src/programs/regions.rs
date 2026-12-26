@@ -23,13 +23,15 @@ use crate::psci::cpu_off;
 const CPUS: usize = 4;
 /// How often each vCPU goes to a program in each part.
 const VISITS: u64 = 200;
-const PROGRAMS: usize = 6;
-const REGIONS: usize = 3;
-/// The tables of a region; the last region has only the first.
+/// How many programs and regions there are, in most parts and in the one with many.
+const FEW: (usize, usize) = (6, 3);
+const MANY: (usize, usize) = (12, 10);
+/// The tables of a region; this region has only the first.
 const PARTS: usize = 3;
+const SMALL: usize = 2;
 /// The numbers that a table's pages can give.
 const NUMBERS: usize = 8;
-const POOL: usize = 64;
+const POOL: usize = 96;
 
 const PAGE: u64 = 1 << 14;
 /// What a table of the last level is for.
@@ -77,7 +79,8 @@ impl<T> Lock<T> {
 struct Part {
     /// 0: there is none.
     table: u64,
-    number: usize,
+    /// Of the page with code, and of the one with data.
+    numbers: [usize; 2],
     /// Goes up with every change of the two.
     changes: u64,
     /// The pages in it are not global, as a program has a table of its own in place of this one.
@@ -85,7 +88,7 @@ struct Part {
 }
 const NO_PART: Part = Part {
     table: 0,
-    number: 0,
+    numbers: [0; 2],
     changes: 0,
     apart: false,
 };
@@ -103,8 +106,10 @@ struct Program {
 }
 
 struct System {
-    regions: [[Part; PARTS]; REGIONS],
-    programs: [Program; PROGRAMS],
+    regions: [[Part; PARTS]; MANY.1],
+    programs: [Program; MANY.0],
+    /// How many of them there are now.
+    count: (usize, usize),
     /// The pages with code and data, by the part and the number.
     pages: [[u64; NUMBERS]; PARTS],
     /// Free pages for tables, and how many.
@@ -117,14 +122,15 @@ struct System {
 static SYSTEM: Lock<System> = Lock(
     AtomicBool::new(false),
     UnsafeCell::new(System {
-        regions: [[NO_PART; PARTS]; REGIONS],
+        regions: [[NO_PART; PARTS]; MANY.1],
         programs: [Program {
             root: 0,
             entries: [0; PARTS],
             region: 0,
             own: [NO_PART; PARTS],
             users: 0,
-        }; PROGRAMS],
+        }; MANY.0],
+        count: FEW,
         pages: [[0; NUMBERS]; PARTS],
         pool: [0; POOL],
         free: 0,
@@ -144,13 +150,15 @@ static STUCK: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
-const WHAT: [&str; 6] = [
+const WHAT: [&str; 8] = [
     "programs of several regions",
     "tables of a region come and go",
     "a page is one table and then another",
     "a program has a table of its own in place of its region's",
     "a program goes to another region while it is on no vCPU",
+    "a page of a region is another",
     "all of these",
+    "all of these, with many regions",
 ];
 
 struct Random(u64);
@@ -182,6 +190,11 @@ fn forget_part(part: usize, asid: Option<u64>) {
     }
 }
 
+/// A number, but not this one.
+fn another(old: usize, random: &mut Random) -> usize {
+    (old + 1 + random.below(NUMBERS - 1)) % NUMBERS
+}
+
 fn asid(program: usize) -> u64 {
     1 + program as u64
 }
@@ -210,10 +223,10 @@ impl System {
         }
     }
 
-    /// Writes the two pages of a table: the same memory, to run and to read.
-    fn fill(&self, table: u64, part: usize, number: usize, own: bool) {
+    /// Writes the two pages of a table, to run and to read. Each of the memory's pages has both.
+    fn fill(&self, table: u64, part: usize, numbers: [usize; 2], own: bool) {
         let bits = MEMORY | USER | READ_ONLY | TABLE | if own { NOT_GLOBAL } else { 0 };
-        for n in 0..2 {
+        for (n, number) in (0..).zip(numbers) {
             write(
                 reach::<u64>(table + n * 8) as u64,
                 self.pages[part][number] | bits,
@@ -229,13 +242,13 @@ impl System {
 
     /// A new table for a part, with another number than the last.
     fn made(&mut self, part: usize, old: Part, own: bool, random: &mut Random) -> Part {
-        let number = (old.number + 1 + random.below(NUMBERS - 1)) % NUMBERS;
+        let numbers = old.numbers.map(|old| another(old, random));
         let table = self.take_page();
-        self.fill(table, part, number, own);
+        self.fill(table, part, numbers, own);
         maintain!("nop");
         Part {
             table,
-            number,
+            numbers,
             changes: old.changes + 1,
             apart: own,
         }
@@ -255,7 +268,7 @@ impl System {
     }
 
     fn members(&self, region: usize) -> impl Iterator<Item = usize> + '_ {
-        (0..PROGRAMS).filter(move |&program| self.programs[program].region == region)
+        (0..self.count.0).filter(move |&program| self.programs[program].region == region)
     }
 
     /// Whether a program of the region has a table of its own there.
@@ -269,7 +282,7 @@ impl System {
         let own = self.replaced(region, part);
         let old = self.regions[region][part];
         self.regions[region][part] = self.made(part, old, own, random);
-        for program in 0..PROGRAMS {
+        for program in 0..self.count.0 {
             if self.programs[program].region == region && random.below(2) == 0 {
                 self.complete(program, part);
             }
@@ -300,12 +313,12 @@ impl System {
 
     /// A place in a region that has a table, or none.
     fn place(&self, full: bool, random: &mut Random) -> Option<(usize, usize)> {
-        let all = REGIONS * PARTS;
+        let all = self.count.1 * PARTS;
         let first = random.below(all);
         (0..all)
             .map(|n| ((n + first) % all / PARTS, (n + first) % all % PARTS))
-            // What the last region has none of stays so.
-            .filter(|&(region, part)| region + 1 < REGIONS || part == 0)
+            // What the small region has none of stays so.
+            .filter(|&(region, part)| region != SMALL || part == 0)
             .find(|&(region, part)| (self.regions[region][part].table != 0) == full)
     }
 
@@ -335,14 +348,14 @@ impl System {
         }
         Self::clear(its.table);
         forget_part(part, None);
-        self.fill(its.table, part, its.number, apart);
+        self.fill(its.table, part, its.numbers, apart);
         maintain!("nop");
         self.regions[region][part].apart = apart;
     }
 
     /// Takes a program's own table away, or gives it one.
     fn replace(&mut self, random: &mut Random) {
-        let (program, part) = (random.below(PROGRAMS), random.below(PARTS));
+        let (program, part) = (random.below(self.count.0), random.below(PARTS));
         let region = self.programs[program].region;
         let old = self.programs[program].own[part];
         if old.table == 0 {
@@ -352,8 +365,8 @@ impl System {
         forget_part(part, Some(asid(program)));
         if old.table == 0 {
             let shown = self.shown(program, part);
-            let number = shown.number;
-            let new = self.made(part, Part { number, ..old }, true, random);
+            let numbers = shown.numbers;
+            let new = self.made(part, Part { numbers, ..old }, true, random);
             self.programs[program].own[part] = new;
             if random.below(2) == 0 {
                 self.complete(program, part);
@@ -379,8 +392,9 @@ impl System {
 
     /// Another region for a program that no vCPU is in.
     fn move_one(&mut self, random: &mut Random) {
-        let first = random.below(PROGRAMS);
-        let mut all = (0..PROGRAMS).map(|n| (n + first) % PROGRAMS);
+        let count = self.count.0;
+        let first = random.below(count);
+        let mut all = (0..count).map(|n| (n + first) % count);
         let Some(program) = all.find(|&program| self.programs[program].users == 0) else {
             return;
         };
@@ -396,7 +410,7 @@ impl System {
                 self.set_apart(old, part, false);
             }
         }
-        self.programs[program].region = (old + 1 + random.below(REGIONS - 1)) % REGIONS;
+        self.programs[program].region = (old + 1 + random.below(self.count.1 - 1)) % self.count.1;
         for part in 0..PARTS {
             if random.below(2) == 0 {
                 self.complete(program, part);
@@ -404,13 +418,47 @@ impl System {
         }
     }
 
+    /// Has one page of a region's table be other memory.
+    fn turn(&mut self, random: &mut Random) {
+        let Some((region, part)) = self.place(true, random) else {
+            return;
+        };
+        let n = random.below(2);
+        let its = &mut self.regions[region][part];
+        its.changes += 1;
+        its.numbers[n] = another(its.numbers[n], random);
+        let its = *its;
+        write(reach::<u64>(its.table + n as u64 * 8) as u64, 0);
+        let page = (part_at(part) + PAGE * n as u64) >> 12;
+        if random.below(2) == 0 {
+            maintain!("tlbi vaale1is", page);
+        } else {
+            maintain!("tlbi vaae1is", page);
+        }
+        self.fill(its.table, part, its.numbers, its.apart);
+        maintain!("nop");
+    }
+
+    /// Has there be more programs and regions than before.
+    fn grow(&mut self, count: (usize, usize), random: &mut Random) {
+        let old = core::mem::replace(&mut self.count, count);
+        let new = &mut self.programs[old.0..count.0];
+        for (program, region) in new.iter_mut().zip((old.1..count.1).cycle()) {
+            program.region = region;
+        }
+        while let Some((region, part)) = self.place(false, random) {
+            self.add(region, part, random);
+        }
+    }
+
     fn change(&mut self, kind: usize, random: &mut Random) {
-        let kind = if kind == 5 { 2 + random.below(3) } else { kind };
+        let kind = if kind > 5 { 2 + random.below(4) } else { kind };
         self.last = kind != 1;
         match kind {
             1 | 2 => self.come_and_go(random),
             3 => self.replace(random),
             4 => self.move_one(random),
+            5 => self.turn(random),
             _ => return,
         }
         CHANGES.fetch_add(1, SeqCst);
@@ -461,15 +509,13 @@ extern "C" fn main() {
             tables.map(LOW, 3, page, MEMORY | USER | READ_ONLY | NOT_GLOBAL);
             program.root = tables.root;
             program.entries = core::array::from_fn(|part| tables.place(part_at(part), 2) as u64);
-            program.region = number % REGIONS;
+            program.region = number % FEW.1;
         }
         maintain!("ic ialluis");
         for _ in 0..POOL {
             system.give_page(fresh(1));
         }
-        while let Some((region, part)) = system.place(false, &mut random) {
-            system.add(region, part, &mut random);
-        }
+        system.grow(FEW, &mut random);
     });
     for cpu in 1..CPUS as u64 {
         crate::psci::start(cpu);
@@ -477,6 +523,9 @@ extern "C" fn main() {
     for (kind, what) in WHAT.iter().enumerate() {
         for count in [&LEFT, &WRONG, &ABSENT, &STUCK, &SEEN, &CHANGES] {
             count.store(0, SeqCst);
+        }
+        if kind + 1 == WHAT.len() {
+            SYSTEM.with(|system| system.grow(MANY, &mut random));
         }
         let since = now();
         STEP.fetch_add(1, SeqCst);
@@ -508,25 +557,23 @@ pub(crate) fn other(cpu: usize) -> ! {
     cpu_off()
 }
 
-/// Goes from program to program, and changes something now and then.
-fn visit_all(cpu: usize, kind: usize) {
-    let mut random = Random((1 + cpu as u64 + 4 * kind as u64) * 0x2545_f491_4f6c_dd1d);
-    let empty = EMPTY.load(SeqCst);
-    use_low(empty);
-    let (mut last, mut at) = (None, usize::MAX);
-    for _ in 0..visits() {
-        if kind != 0 && random.below(4) == 0 {
-            SYSTEM.with(|system| system.change(kind, &mut random));
-        }
-        let program = random.below(PROGRAMS);
-        let (root, region, before) = SYSTEM.with(|system| {
+/// Where a vCPU is.
+struct Place {
+    program: Option<usize>,
+    region: usize,
+}
+
+impl Place {
+    /// Goes to a program, and gives what its tables say.
+    fn go(&mut self, program: usize, random: &mut Random) -> [Part; PARTS] {
+        let (root, region, shown) = SYSTEM.with(|system| {
             system.programs[program].users += 1;
             let its = &system.programs[program];
-            let before = [0, 1, 2].map(|part| system.shown(program, part));
-            (its.root, its.region, before)
+            let shown = [0, 1, 2].map(|part| system.shown(program, part));
+            (its.root, its.region, shown)
         });
-        if at != region {
-            set!("ttbr0_el1", empty);
+        if self.region != region {
+            set!("ttbr0_el1", EMPTY.load(SeqCst));
             if random.below(3) == 0 {
                 maintain!("tlbi vmalle1");
             } else {
@@ -534,16 +581,45 @@ fn visit_all(cpu: usize, kind: usize) {
                 let range = 2 << 46 | 2 << 44 | 2 << 39 | part_at(0) >> 14;
                 maintain!(".arch_extension tlb-rmi\ntlbi rvaae1", range);
             }
-            at = region;
+            self.region = region;
         }
         set!("ttbr0_el1", root | asid(program) << 48);
-        leave(last.replace(program));
+        leave(self.program.replace(program));
+        shown
+    }
+}
+
+/// Goes from program to program, and changes something now and then.
+fn visit_all(cpu: usize, kind: usize) {
+    let mut random = Random((1 + cpu as u64 + 4 * kind as u64) * 0x2545_f491_4f6c_dd1d);
+    let empty = EMPTY.load(SeqCst);
+    use_low(empty);
+    let mut place = Place {
+        program: None,
+        region: usize::MAX,
+    };
+    let programs = if kind + 1 == WHAT.len() {
+        MANY.0
+    } else {
+        FEW.0
+    };
+    for _ in 0..visits() {
+        if kind != 0 && random.below(4) == 0 {
+            SYSTEM.with(|system| system.change(kind, &mut random));
+        }
+        let program = random.below(programs);
+        let mut before = place.go(program, &mut random);
         for _ in 0..1 + random.below(3) {
+            if random.below(4) == 0 {
+                // Through another one, of which nothing runs.
+                place.go(random.below(programs), &mut random);
+                before = place.go(program, &mut random);
+            }
             visit(program, &before);
         }
     }
     use_low(empty);
-    leave(last);
+    leave(place.program);
     LEFT.fetch_add(1, SeqCst);
 }
 
@@ -589,8 +665,8 @@ fn visit(program: usize, before: &[Part; PARTS]) {
         if there != (part != end) {
             absent = true;
         } else if there {
-            let number = 1 + before[part].number as u64;
-            wrong |= [1 + part, 1 + PARTS + part].map(|x| frame.x[x]) != [number; 2];
+            let numbers = before[part].numbers.map(|number| 1 + number as u64);
+            wrong |= [1 + part, 1 + PARTS + part].map(|x| frame.x[x]) != numbers;
         }
     }
     if wrong {
