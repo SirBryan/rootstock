@@ -298,29 +298,31 @@ fn an_entry_with_other_rights_replaces_the_old_one_in_the_tlb_too() {
             n << 25 | 0x40_0000_0000 >> 3 | 1 | 1 << 52,
         )
     });
-    for (va, entries) in [(FAR, page), (1 << 30, run.collect())] {
+    let all = [(FAR, PAGE, page), (1 << 30, 1 << 30, run.collect())];
+    for (va, len, entries) in all {
         let write = |rights: u64| {
             let mut w = machine.world();
             for (at, value) in &entries {
                 w.tables.insert(*at, value | 0x440 | rights);
             }
         };
+        // At both ends, as the last of many entries is forgotten in another way than the first.
         let store = || {
-            machine
-                .world()
-                .translate(0, va, true, true, false)
-                .is_some()
+            [va, va + len - 8].map(|va| {
+                let mut w = machine.world();
+                w.translate(0, va, true, true, false).is_some()
+            })
         };
         write(0x80);
         one.touch(va);
-        assert!(!store());
+        assert_eq!(store(), [false; 2]);
         write(0);
         let regime = machine.world().guest.spaces[0].regime;
         let filled = one
             .shadow
             .fill(&one.on, &regime, va, Access::Write, true, false);
         assert_eq!(filled, Ok(Filled::Mapped));
-        assert!(store());
+        assert_eq!(store(), [true; 2]);
     }
 }
 
