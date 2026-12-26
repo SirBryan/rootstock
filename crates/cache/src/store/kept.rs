@@ -10,7 +10,7 @@ use core::mem::take;
 
 use unit::{Ctx, Unit};
 
-use super::{Batch, Digest, File, Identity, Packed, Store, pack, units, unpack};
+use super::{Batch, Digest, File, Identity, Packed, Store, pack, units, unpack, uses};
 use crate::lock::Lock;
 
 /// Where batches go.
@@ -59,7 +59,8 @@ type AtHand = BTreeMap<(Digest, Ctx), Vec<Place>>;
 /// A word of an entry, and the number for the words a unit was made from.
 type Made = (u16, u32);
 
-/// Where a unit is. A page's are sorted, with a place for each entry.
+/// Where a unit is. A page's are sorted by the word, with a place for each entry, and those for one word have
+/// the newest first: it was made because the others did not do.
 #[derive(Clone)]
 struct Place {
     made: Made,
@@ -145,18 +146,27 @@ impl<'a> Kept<'a> {
                 }));
             }
         }
-        found.sort_by_key(|place| place.made);
-        found.dedup_by_key(|place| place.made);
+        // The last in the file is the newest.
+        found.reverse();
+        found.sort_by_key(|place| place.made.0);
+        let mut places: Vec<Place> = Vec::with_capacity(found.len());
+        for place in found {
+            let word = |other: &&Place| other.made.0 == place.made.0;
+            let mut newer = places.iter().rev().take_while(word);
+            if newer.clone().count() < FOR_A_WORD && newer.all(|newer| newer.made != place.made) {
+                places.push(place);
+            }
+        }
         let mut new = self.new.lock();
         let old = new.grow(bytes);
-        if !found.is_empty() {
+        if !places.is_empty() {
             let had = new.had.entry(key).or_default();
-            had.extend(found.iter().map(|place| place.made));
+            had.extend(places.iter().map(|place| place.made));
             had.sort_unstable();
             had.dedup();
         }
         // Another vCPU may have done the same, and added to it.
-        new.at_hand.entry(key).or_insert(found);
+        new.at_hand.entry(key).or_insert(places);
         drop(new);
         drop(old);
     }
@@ -183,22 +193,44 @@ impl<'a> Kept<'a> {
             // If all had to go, the file comes first again.
             if let Some(places) = new.at_hand.get_mut(&(page, ctx)) {
                 for made in made(&packed) {
-                    insert(places, place(made), |place| place.made);
+                    put_first(places, place(made));
                 }
             }
             if new.batch.size() >= MOST {
                 return;
             }
             let had = new.had.entry((page, ctx)).or_default();
-            if !insert(had, (word, packed.made_from), |&made| made) {
+            if !insert(had, (word, packed.made_from)) {
                 return;
             }
             for made in made(&packed) {
-                insert(had, made, |&made| made);
+                insert(had, made);
             }
             new.batch.add_packed(page, ctx, &bytes);
         }
         self.hand_over(BATCH);
+    }
+
+    /// Forgets the units made from this word of a page, among others: others are to be made, which the file
+    /// gets too. The next start then takes these.
+    pub fn outdate(&self, page: Digest, ctx: Ctx, word: u32) {
+        let key = (page, ctx);
+        let read = self.new.lock().at_hand.contains_key(&key);
+        if !read {
+            self.read(key);
+        }
+        let mut new = self.new.lock();
+        let New { at_hand, had, .. } = &mut *new;
+        let Some(places) = at_hand.get_mut(&key) else {
+            return;
+        };
+        let old = |place: &mut Place| uses(&place.record, place.at as usize, word);
+        let old: Vec<Place> = places.extract_if(.., old).collect();
+        if let Some(had) = had.get_mut(&key) {
+            had.retain(|made| old.iter().all(|place| place.made != *made));
+        }
+        drop(new);
+        drop(old);
     }
 
     /// Hands over what is there, as a machine that ends does. False: the batch before is not written
@@ -233,19 +265,29 @@ fn made(unit: &Packed) -> impl Iterator<Item = Made> {
     words.map(|word| (word, unit.made_from))
 }
 
-/// Puts an item at its place. False: it is there, or there are enough for its word.
-fn insert<T>(items: &mut Vec<T>, item: T, made: impl Fn(&T) -> Made) -> bool {
-    let (word, _) = made(&item);
-    let Err(at) = items.binary_search_by_key(&made(&item), &made) else {
+/// Puts one at its place. False: it is there, or there are enough for its word.
+fn insert(had: &mut Vec<Made>, made: Made) -> bool {
+    let Err(at) = had.binary_search(&made) else {
         return false;
     };
-    let first = items.partition_point(|item| made(item).0 < word);
-    let last = items.partition_point(|item| made(item).0 <= word);
+    let first = had.partition_point(|had| had.0 < made.0);
+    let last = had.partition_point(|had| had.0 <= made.0);
     let room = last - first < FOR_A_WORD;
     if room {
-        items.insert(at, item);
+        had.insert(at, made);
     }
     room
+}
+
+/// Puts a place before the others for its word, unless there are enough or it is there.
+fn put_first(places: &mut Vec<Place>, place: Place) {
+    let word = place.made.0;
+    let first = places.partition_point(|place| place.made.0 < word);
+    let last = places.partition_point(|place| place.made.0 <= word);
+    let others = &places[first..last];
+    if others.len() < FOR_A_WORD && others.iter().all(|other| other.made != place.made) {
+        places.insert(first, place);
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +416,44 @@ mod tests {
             assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 0));
             disk = disk.restarted();
         }
+    }
+
+    /// As where an access of theirs turned out to be done by hand each time.
+    #[test]
+    fn units_that_are_outdated_give_way_to_newer_ones_also_at_the_next_start() {
+        let mut disk = Disk::default();
+        // They use words 3 to 10, and are entered at 3 and 9. One has used another word too.
+        let (first, mut last) = (full(0), full(4 * 9));
+        last.used.push(12..13);
+        for run in 0..3 {
+            let kept = Kept::open(&disk, IDENTITY);
+            let find = |word| kept.unit(PAGE, Ctx(0), word, &WORDS);
+            if run == 0 {
+                assert_eq!(find(3), None);
+                kept.add(PAGE, Ctx(0), 3, &first, &WORDS);
+                for word in [2, 11, 12] {
+                    kept.outdate(PAGE, Ctx(0), word);
+                    assert_eq!(find(3), Some(first.clone()), "not made from {word}");
+                }
+                for n in 1..9 {
+                    kept.outdate(PAGE, Ctx(0), 4);
+                    assert_eq!((find(3), find(9)), (None, None));
+                    let next = if n == 8 { last.clone() } else { full(n * 4) };
+                    kept.add(PAGE, Ctx(0), 3, &next, &WORDS);
+                    assert_eq!(find(9), Some(next));
+                }
+            }
+            assert_eq!(find(3), Some(last.clone()), "in run {run}");
+            kept.add(PAGE, Ctx(0), 3, &last, &WORDS);
+            assert!(kept.save());
+            drop(kept);
+            assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 0));
+            disk = disk.restarted();
+        }
+        // What an earlier start has made is outdated as well.
+        let kept = Kept::open(&disk, IDENTITY);
+        kept.outdate(PAGE, Ctx(0), 4);
+        assert_eq!(kept.unit(PAGE, Ctx(0), 3, &WORDS), None);
     }
 
     #[test]

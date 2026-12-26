@@ -201,8 +201,12 @@ struct Inner {
     by_age: [BTreeMap<u64, Key>; 2],
     /// How many pages there have been.
     pages_met: u64,
-    /// The digests of pages that `make_room` dropped, until their frames change.
+    /// The digests of pages that `make_room` or `met_tag` dropped, until their frames change.
     made_room: BTreeMap<Key, Digest>,
+    /// For each frame, the words that met an address with a tag and are to take tags out, in order.
+    tagged: BTreeMap<u64, Vec<u16>>,
+    /// Where the last access by hand for a tag was, at a place by its ARM physical address.
+    met: Box<[u64]>,
     /// The slot of the unit that last had each [`GRAIN`] of the code areas. It may be gone.
     by_host: [Chunks<u32>; 2],
     lookup: BTreeMap<(SpaceId, Ctx), Lookup>,
@@ -337,6 +341,10 @@ const ROOM: u32 = 8;
 /// How many digests of dropped pages are kept, in some 5 MiB. Past that all are forgotten.
 const REMEMBERED: usize = 1 << 16;
 
+/// The places in [`Inner::met`]. Two words at one place that take turns are met for ever, so there are more
+/// than a program has at work at once.
+const MET: usize = 1 << 10;
+
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
 
@@ -367,6 +375,8 @@ impl Cache {
                 by_age: [BTreeMap::new(), BTreeMap::new()],
                 pages_met: 0,
                 made_room: BTreeMap::new(),
+                tagged: BTreeMap::new(),
+                met: alloc::vec![0; MET].into(),
                 by_host: [Chunks::new(), Chunks::new()],
                 lookup: BTreeMap::new(),
                 idle: [BTreeSet::new(), BTreeSet::new()],
@@ -452,6 +462,52 @@ impl Cache {
         }
     }
 
+    /// An access of the instruction `origin` was done by hand for nothing but a tag in its address. True:
+    /// its unit is dropped, as one made from now on is to take the tag out, and [`Cache::tagged`] says so.
+    ///
+    /// The first time it is only noted, as making a unit costs as much as some three accesses by hand. A unit
+    /// from before the word was in [`Cache::tagged`] is dropped at once.
+    pub fn met_tag(&self, origin: &Origin) -> bool {
+        let frame = origin.key.frame;
+        let Ok(word) = u16::try_from(origin.row.word) else {
+            return false;
+        };
+        let mut inner = self.inner.lock();
+        let words = inner.tagged.get(&frame);
+        if words.is_none_or(|words| words.binary_search(&word).is_err()) {
+            let at = frame + u64::from(word) * 4;
+            // No address of an instruction is odd, and a place that was never used is 0.
+            // Spread, as copies of a program have their words at the same offsets.
+            let place = at.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - MET.ilog2());
+            let last = core::mem::replace(&mut inner.met[place as usize], at | 1);
+            if last != at | 1 {
+                return false;
+            }
+            if inner.tagged.len() >= REMEMBERED {
+                inner.tagged.clear();
+            }
+            let words = inner.tagged.entry(frame).or_default();
+            if let Err(at) = words.binary_search(&word) {
+                words.insert(at, word);
+            }
+        }
+        if inner.live(origin.unit).is_some() {
+            // The page may go with it, and the file that has such a unit is told of it by the digest.
+            inner.remember(&origin.key);
+            self.cut(&mut inner, origin.key, Some(origin.unit.slot));
+        }
+        true
+    }
+
+    /// Writes to `to` the words of a frame whose accesses are to take tags out, in order. A unit is right
+    /// without them.
+    pub fn tagged(&self, frame: u64, to: &mut Vec<u16>) {
+        to.clear();
+        if let Some(words) = self.inner.lock().tagged.get(&frame) {
+            to.extend(words);
+        }
+    }
+
     /// Where an exit goes. It answers for a dropped unit too, until the vCPU's next `quiet`.
     #[must_use]
     pub fn target(&self, exit: ExitId) -> Option<u64> {
@@ -524,6 +580,7 @@ impl Cache {
         // First, so that a unit placed from here on is made of a copy taken from here on.
         inner.recent.note(self.moments.next(), Dropped::Everything);
         inner.made_room.clear();
+        inner.tagged.clear();
         let mut from = 0;
         loop {
             self.reclaim(&mut inner);
@@ -608,12 +665,7 @@ impl Cache {
         while inner.unfreed[level] < enough.max(1)
             && let Some((_, &key)) = inner.by_age[level].first_key_value()
         {
-            if let Some(digest) = inner.pages.get(&key).and_then(|page| page.digest) {
-                if inner.made_room.len() >= REMEMBERED {
-                    inner.made_room.clear();
-                }
-                inner.made_room.insert(key, digest);
-            }
+            inner.remember(&key);
             self.cut(&mut inner, key, None);
             inner = inner.give_way();
         }
@@ -1049,8 +1101,20 @@ impl Inner {
             .collect()
     }
 
-    /// Forgets the digests that a frame's pages left behind: a few, one for each place it is mapped at.
+    /// Keeps the digest of a page whose units are about to go, though its words stay.
+    fn remember(&mut self, key: &Key) {
+        if let Some(digest) = self.pages.get(key).and_then(|page| page.digest) {
+            if self.made_room.len() >= REMEMBERED {
+                self.made_room.clear();
+            }
+            self.made_room.insert(*key, digest);
+        }
+    }
+
+    /// Forgets the digests that a frame's pages left behind: a few, one for each place it is mapped at. And
+    /// which of its words met tags.
     fn forget(&mut self, frame: u64) {
+        self.tagged.remove(&frame);
         while let Some((&key, _)) = self.made_room.range(first_of(frame)..).next()
             && key.frame == frame
         {

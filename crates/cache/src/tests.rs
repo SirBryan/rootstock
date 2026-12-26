@@ -648,6 +648,54 @@ fn a_page_has_a_digest_as_long_as_it_has_units() {
 }
 
 #[test]
+fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
+    let b = bench();
+    let tagged = |frame| {
+        let mut words = vec![9];
+        b.cache.tagged(frame, &mut words);
+        words
+    };
+    let origin = |found: Found| b.cache.origin(found.host + 3).unwrap();
+    let here = key(0x4000, 0x8000, 1);
+    let digest = [1; 32];
+    let [first, other] = [4, 8].map(|word| b.place(here, &piece(word, 0)).unwrap());
+    b.cache.set_digest(&here, digest);
+
+    // Its second word: the first time may be the last.
+    let met = origin(first);
+    assert!(!b.cache.met_tag(&met));
+    assert_eq!(
+        (b.cache.find(&here, 4), tagged(0x4000)),
+        (Some(first), vec![])
+    );
+    assert!(b.cache.met_tag(&met));
+    assert_eq!((b.cache.find(&here, 4), tagged(0x4000)), (None, vec![5]));
+    assert_eq!(b.cache.find(&here, 8), Some(other), "met none");
+    // Another vCPU may still be in the unit, whose slot may be another's by then.
+    let again = b.place(here, &piece(4, 0)).unwrap();
+    assert!(b.cache.met_tag(&met));
+    assert_eq!(b.cache.find(&here, 4), Some(again));
+
+    // One of a translation from before drops at once, and takes the page along.
+    let there = key(0x4000, 0xc000, 2);
+    let late = b.place(there, &piece(4, 0)).unwrap();
+    b.cache.set_digest(&there, digest);
+    assert!(b.cache.met_tag(&origin(late)));
+    assert_eq!(b.cache.find(&there, 4), None);
+    assert_eq!(b.cache.digest(&there), Some(digest), "for the file");
+
+    for _ in 0..2 {
+        b.cache.met_tag(&origin(other));
+    }
+    assert_eq!(tagged(0x4000), [5, 9]);
+    assert_eq!(tagged(0x8000), []);
+    let _ = b.cache.drop_frame(0x8000);
+    assert_eq!(tagged(0x4000), [5, 9]);
+    let _ = b.cache.drop_frame(0x4000);
+    assert_eq!(tagged(0x4000), [], "they are other words now");
+}
+
+#[test]
 fn slots_and_exits_are_used_again() {
     let b = bench();
     let mut unit = piece(0, 0);

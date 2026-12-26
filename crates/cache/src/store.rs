@@ -193,6 +193,19 @@ pub(crate) fn units(record: &[u8]) -> impl Iterator<Item = Packed> {
     })
 }
 
+/// Whether the unit at `at` of a record was made from this word of its page, among others.
+pub(crate) fn uses(record: &[u8], at: usize, word: u32) -> bool {
+    let ranges = || {
+        let mut read = Reader(Reader(record.get(at..)?).unit().ok()?);
+        let (_words, _code) = (read.items(4).ok()?, read.items(1).ok()?);
+        read.items(8).ok()
+    };
+    let ranges = ranges().unwrap_or_default().as_chunks::<4>().0;
+    let ends = |pair: &[[u8; 4]; 2]| pair.map(u32::from_le_bytes);
+    let mut ranges = ranges.as_chunks::<2>().0.iter().map(ends);
+    ranges.any(|[start, end]| (start..end).contains(&word))
+}
+
 /// The unit at `at` of a record, if it is sound and made from these words.
 pub(crate) fn unpack(record: &[u8], at: usize, words: &[u32]) -> Option<Unit> {
     let mut read = Reader(Reader(record.get(at..)?).unit().ok()?);
