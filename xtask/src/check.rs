@@ -76,6 +76,21 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-mac",
         env: &[],
     },
+    // Clippy stops before the assembler, and a Mac's differs from others. Libraries need no linker, so any host can
+    // build them for it.
+    Step {
+        name: "mac code",
+        args: &[
+            "build",
+            "--lib",
+            "--locked",
+            "--target=aarch64-apple-darwin",
+        ],
+        packages: Packages::Libraries,
+        rest: &[],
+        target_dir: "target/check-mac-code",
+        env: &[],
+    },
     // Code for an arm64 host, checked from any other.
     Step {
         name: "arm64",
