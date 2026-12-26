@@ -2,8 +2,8 @@
 
 What is built, in which order, and when each step counts as done. [INTERFACES.md](interfaces.md) says how the parts meet. First version, 2026-12-26.
 
-**The goal:** arm64 macOS 27, Apple's kernel and libraries as Apple ships them, on an ordinary x86-64 PC under Linux and Windows, fast enough to use: programs at 45 to 60 % of the speed they
-would have as x86-64 code, the desktop and compiles at 25 to 40 %. Today, under QEMU's own translator, a start costs 15 times the CPU time of an x86-64 macOS's, and common programs run 8 to 87
+**The goal:** arm64 macOS 27, Apple's kernel and libraries as Apple ships them, on an ordinary x86-64 PC under Linux and Windows, at native speed or
+better: as fast as the same program compiled for x86-64 and run on the host itself. It is measured so, program by program, by `cargo xtask speed`. The stages below ask for less on the way. Today, under QEMU's own translator, a start costs 15 times the CPU time of an x86-64 macOS's, and common programs run 8 to 87
 times slower.
 
 **The second goal**, since 2026-12-26: the same arm64e code on plain arm64 hosts, whose CPUs lack what Apple's have (pointer authentication, LSE atomics, 16 KiB pages and more), as close to those hosts'
