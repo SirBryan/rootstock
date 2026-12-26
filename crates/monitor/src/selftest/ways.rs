@@ -1,5 +1,6 @@
 //! Into translated code and out of it: hand-written x86 code of both rings, on every vCPU at once.
 use alloc::boxed::Box;
+use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use cache::PAGE as ARM_PAGE;
@@ -145,6 +146,7 @@ pub(super) fn run(number: u32) -> ! {
             ("faults", faults),
             ("floating point", float),
             ("steps", steps),
+            ("scratch registers", scratch),
             ("return stack", return_stack),
             ("interruptions", interruptions),
             ("interruptions everywhere", interruptions_everywhere),
@@ -304,6 +306,41 @@ fn float(b: &mut Bench) {
     frame.mxcsr = Frame::RESET.mxcsr;
     assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Op(0)));
     assert_eq!(frame.v[0], [0xfff8 << 48, 5], "x86's own answer");
+}
+
+/// Code may leave something in a scratch register for an instruction further on, so a stop between the two
+/// has to give it back, whatever runs meanwhile.
+fn scratch(b: &mut Bench) {
+    let spoil = || {
+        // SAFETY: the monitor's own code uses no vector registers, and says here that it loses the others.
+        unsafe {
+            asm!("pcmpeqd xmm0, xmm0", "pcmpeqd xmm14, xmm14", "pcmpeqd xmm15, xmm15",
+                out("rax") _, out("rcx") _, out("rdx") _, options(nomem, nostack));
+        }
+    };
+    // mov rax, [rdi]; movaps xmm1, xmm14; movaps xmm2, xmm15; movaps xmm3, xmm0; call
+    let mut frame = b.frame(
+        Bytes::of(&LOAD)
+            .then(&[0x41, 0x0f, 0x28, 0xce])
+            .then(&[0x41, 0x0f, 0x28, 0xd7])
+            .then(&[0x0f, 0x28, 0xd8])
+            .call(Stub::Isb),
+    );
+    frame.gpr[7] = NOWHERE;
+    let mut expected = frame.v;
+    for (to, from) in [(1, 14), (2, 15), (3, 0)] {
+        expected[to] = frame.v[from];
+    }
+    assert_eq!(b.enter(&mut frame), fault(NOWHERE, false));
+    spoil();
+    frame.gpr[7] = b.ram();
+    for _ in 0..4 {
+        frame.eflags |= Frame::TRAP;
+        assert_eq!(b.enter(&mut frame), Left::Interrupted);
+        spoil();
+    }
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(frame.v, expected);
 }
 
 /// The trap flag lets one instruction run, in a unit and in a stub.

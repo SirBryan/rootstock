@@ -438,6 +438,48 @@ fn the_trap_flag_lets_one_instruction_run() {
     assert_eq!(step(&mut frame), (Left::Stub(Stub::Op(3)), 18));
 }
 
+/// Overwrites the registers that translated code has for itself, as anything that runs while it is stopped
+/// may.
+fn spoil_scratch() {
+    // SAFETY: it writes the registers it names.
+    unsafe {
+        asm!("pcmpeqd xmm0, xmm0", "pcmpeqd xmm14, xmm14", "pcmpeqd xmm15, xmm15",
+            out("rax") _, out("rcx") _, out("rdx") _, out("xmm0") _, out("xmm14") _, out("xmm15") _,
+            options(nomem, nostack));
+    }
+}
+
+/// Code may leave something in a scratch register for an instruction further on, so a stop between the two
+/// has to give it back.
+#[test]
+fn a_stop_keeps_the_scratch_registers_whatever_runs_meanwhile() {
+    let data = nowhere();
+    let mut b = Bench::new();
+    // mov rax, [rdi]; movaps xmm1, xmm14; movaps xmm2, xmm15; movaps xmm3, xmm0; call
+    let mut frame = b.frame(
+        Bytes::of(&LOAD)
+            .then(&[0x41, 0x0f, 0x28, 0xce])
+            .then(&[0x41, 0x0f, 0x28, 0xd7])
+            .then(&[0x0f, 0x28, 0xd8])
+            .call(Stub::Isb),
+    );
+    frame.gpr[7] = data;
+    let mut expected = frame.v;
+    for (to, from) in [(1, 14), (2, 15), (3, 0)] {
+        expected[to] = frame.v[from];
+    }
+    assert!(matches!(b.enter(&mut frame), Left::Fault(_)));
+    spoil_scratch();
+    let _region = mapped(data, 4096);
+    for _ in 0..4 {
+        frame.eflags |= Frame::TRAP;
+        assert_eq!(b.enter(&mut frame), Left::Interrupted);
+        spoil_scratch();
+    }
+    assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Isb));
+    assert_eq!(frame.v, expected);
+}
+
 /// Two counters, one after the other, for ever.
 fn endless() -> Bytes {
     // inc r8; inc r9; jmp back
