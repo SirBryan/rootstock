@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -18,9 +19,10 @@ use run_vm::{End, Linux, Machine, Outcome, flat};
 use speed::PROGRAMS;
 
 use crate::host::{child, mean};
+use crate::turns::{Stopwatch, Took, between, ended, in_turns, some};
 
-/// Turns of all three.
-const TURNS: u32 = 5;
+/// Turns of all places.
+const TURNS: usize = 5;
 
 /// MiB of a machine's memory.
 const MEMORY: u64 = 256;
@@ -89,9 +91,10 @@ fn load() -> String {
 }
 
 /// The nanoseconds of one time of each program whose time is the kernel's. `small` has them for this CPU.
+///
+/// Those that need one CPU are timed by what runs on it, the others, which wait for each other, by the clock.
 pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), String> {
-    /// The machines' vCPUs: what the largest program needs.
-    const CPUS: u32 = 4;
+    const PLACES: [&str; 3] = ["here", "KVM guest", "VM"];
     let list = run_here(small, &["--list"])?;
     let programs: Vec<(&str, &str)> = list
         .lines()
@@ -99,45 +102,67 @@ pub(crate) fn kernels(file: &str, small: &str, names: &[&str]) -> Result<(), Str
         .filter(|(name, _)| names.is_empty() || names.contains(name))
         .collect();
     let names: Vec<&str> = programs.iter().map(|(name, _)| *name).collect();
-    let ours = Files::find(file, CPUS)?;
+    let cpus = |name: &str| {
+        let mut all = programs.iter();
+        let of = all.find(|(other, _)| *other == name);
+        let cpus = of.and_then(|(_, rest)| rest.split(' ').next()?.parse().ok());
+        cpus.unwrap_or(1)
+    };
     let other = Ordinary::find(small, |_| Ok(()))?;
-    let mut best: BTreeMap<String, Best> = BTreeMap::new();
-    println!("load before: {}", load());
-    for _ in 0..TURNS {
-        let mut here = Said::new();
-        for name in &names {
-            here.extend(said(&run_here(small, &[name])?));
-        }
-        let ordinary = match &other {
-            Some(other) => said(&other.run(&names, CPUS)?),
-            None => Said::new(),
-        };
-        let places = [here, ordinary, said(&ours.run(&names)?)];
-        for (place, said) in places.iter().enumerate() {
-            for (name, (times, nanoseconds)) in said {
-                let times: u64 = times.parse().map_err(|_| format!("{name}: {times}"))?;
-                let least = best.entry(name.clone()).or_insert([u64::MAX; 3]);
-                least[place] = least[place].min(nanoseconds / times.max(1));
+    let run = |name: &str, place: usize| {
+        let cpus = cpus(name);
+        let mut watch = Stopwatch::default();
+        // In a machine twice: its kernel's code for it is not new to a translator the second time.
+        let took = match (place, &other) {
+            (0, _) => ended(&run_here(small, &[name])?)?,
+            (1, None) => return Ok(None),
+            (1, Some(other)) => {
+                let hear = |line: &str, process| watch.hear(line, Some(process));
+                let console = other.run(&[name, name], cpus, hear)?;
+                watch.of(&console)?
             }
-        }
-    }
-    println!("load after:  {}", load());
-    println!("least of {TURNS}, ns each:  here    KVM guest         VM   VM/here  VM/guest");
-    for (name, each) in programs {
-        let Some([here, guest, vm]) = best.get(name) else {
-            continue;
+            _ => {
+                let hear = |line: &str| watch.hear(line, None);
+                let outcome = Files::find(file, cpus)?.start(&[name, name], None, hear)?;
+                watch.of(&outcome.console)?
+            }
         };
-        let number = |n: &u64| shown(*n, |n| n.to_string());
-        let times = |n: &u64| shown(*n, |n| format!("{:.1}", *vm as f64 / n.max(1) as f64));
-        let what = each.split_once(' ').map_or("", |(_, what)| what);
-        println!(
-            "{name:<10} {:>16} {:>12} {:>10} {:>9} {:>9}   {what}",
-            number(here),
-            number(guest),
-            number(vm),
-            times(here),
-            times(guest)
-        );
+        let times: f64 = took.output.parse().map_err(|_| took.output.clone())?;
+        let nanoseconds = if cpus == 1 {
+            took.nanoseconds
+        } else {
+            took.passed
+        };
+        Ok(Some(Took {
+            nanoseconds: nanoseconds / times,
+            ..took
+        }))
+    };
+    println!("load before: {}", load());
+    let rows = in_turns(&names, &PLACES, TURNS, |name| cpus(name) as usize, run)?;
+    println!("load after:  {}", load());
+    println!(
+        "ns each, the middle one of {TURNS} turns, and how many times as long, with the least and the most"
+    );
+    println!(
+        "{:<10} {:>10} {:>10} {:>10} {:>17} {:>17}   here, spread",
+        "", PLACES[0], PLACES[1], PLACES[2], "VM/here", "VM/guest"
+    );
+    for (row, (_, what)) in rows.iter().zip(&programs) {
+        print!("{:<10}", row.name);
+        for place in 0..PLACES.len() {
+            print!(
+                " {:>10}",
+                some(row.time(place).middle, |ns| format!("{ns:.0}"))
+            );
+        }
+        for places in [[0, 2], [1, 2]] {
+            let times = row.times(places, |took| took.nanoseconds);
+            print!(" {:>17}", between(times, 1));
+        }
+        let (cpus, what) = what.split_once(' ').unwrap_or(("1", what));
+        let clock = if cpus == "1" { "" } else { ", by the clock" };
+        println!("   {:<15} {what}{clock}", row.doubt());
     }
     Ok(())
 }
@@ -147,9 +172,6 @@ const HERE: &str = "x86_64";
 const THERE: &str = "aarch64";
 /// Memory of the machines for them: the archive is in it twice while they start.
 const WHOLE_MEMORY: u64 = 1024;
-/// Turns of the four places with them: a minute each.
-const WHOLE_TURNS: u32 = 3;
-
 /// Puts whole programs, for the CPU `programs`, and what they need into the archive.
 fn add_whole(archive: &mut Archive, lines: &str, data: &str, programs: &str) -> Result<(), String> {
     archive.file("loads", &read(lines.as_ref())?);
@@ -181,139 +203,121 @@ fn with_whole(file: &str, lines: &str, data: &str) -> Result<Files, String> {
 /// Whole programs and what they are to do: `lines` is a file with a line for each, and `data` the directory
 /// that they run in, with those of this CPU in `x86_64` and those of the ARM system in `aarch64`.
 pub(crate) fn whole(file: &str, small: &str, lines: &str, data: &str) -> Result<(), String> {
-    const PLACES: [&str; 4] = [
-        "here",
-        "in the ordinary machine",
-        "on the monitor",
-        "on the monitor with kept translations",
+    const PLACES: [&str; 4] = ["here", "KVM guest", "VM", "VM, kept"];
+    /// Whose speed as a share of whose.
+    const SHARES: [([usize; 2], &str); 4] = [
+        ([2, 0], "VM of here"),
+        ([2, 1], "VM of guest"),
+        ([3, 0], "kept of here"),
+        ([3, 1], "kept of guest"),
     ];
     let ours = with_whole(file, lines, data)?;
     let mut other = Ordinary::find(small, |archive| add_whole(archive, lines, data, HERE))?;
     if let Some(other) = &mut other {
         other.mib = WHOLE_MEMORY;
     }
-    let (out, store) = (
-        format!("{small}.out"),
-        PathBuf::from(format!("{small}.store")),
-    );
-    // What another monitor left there is of no use.
-    let _ = fs::remove_file(&store);
-    ours.start(&["--whole"], Some(&store))?;
+    let out = format!("{small}.out");
+    // One for each, so that what a program finds doesn't hang on which others there are.
+    let store = |name: &str| PathBuf::from(format!("{small}.{name}.store"));
+    let names = names_in(lines)?;
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let (lines, here) = (full(lines)?, format!("{HERE}/"));
-    let mut best: BTreeMap<String, [u64; 4]> = BTreeMap::new();
-    let mut outputs = BTreeMap::new();
-    println!("load before: {}", load());
-    for _ in 0..WHOLE_TURNS {
-        let here = run_here(small, &["--whole", &lines, data, &here, &out])?;
-        let ordinary = match &other {
-            Some(other) => other.run(&["--whole"], 1)?,
-            None => String::new(),
-        };
-        let [first, again] = [None, Some(store.as_path())];
-        let first = ours.start(&["--whole"], first)?.console;
-        let again = ours.start(&["--whole"], again)?.console;
-        for (place, text) in [here, ordinary, first, again].iter().enumerate() {
-            let place_of = PLACES[place];
-            for (name, nanoseconds, output) in
-                times(text).map_err(|why| format!("{why}, {place_of}"))?
-            {
-                // The first is from here.
-                let right = outputs
-                    .entry(name.clone())
-                    .or_insert_with(|| output.clone());
-                if *right != output {
-                    return Err(format!("WRONG: {name} wrote something else {place_of}"));
-                }
-                let least = best.entry(name).or_insert([u64::MAX; 4]);
-                least[place] = least[place].min(nanoseconds);
-            }
+    let on_monitor = |name: &str, store: Option<&Path>| {
+        let mut watch = Stopwatch::default();
+        let outcome = ours.start(&["--whole", name], store, |line| watch.hear(line, None))?;
+        watch.of(&outcome.console)
+    };
+    let run = |name: &str, place: usize| match (place, &other) {
+        (0, _) => {
+            let arguments = ["--whole", &lines, data, &here, &out, name];
+            ended(&run_here(small, &arguments)?).map(Some)
         }
+        (1, None) => Ok(None),
+        (1, Some(other)) => {
+            let mut watch = Stopwatch::default();
+            let hear = |line: &str, process| watch.hear(line, Some(process));
+            let console = other.run(&["--whole", name], 1, hear)?;
+            watch.of(&console).map(Some)
+        }
+        (2, _) => on_monitor(name, None).map(Some),
+        _ => on_monitor(name, Some(&store(name))).map(Some),
+    };
+    println!("load before: {}", load());
+    for name in &names {
+        // What another monitor left there is of no use.
+        let _ = fs::remove_file(store(name));
+        on_monitor(name, Some(&store(name))).map_err(|why| format!("{name}, to keep it: {why}"))?;
     }
+    let rows = in_turns(&names, &PLACES, TURNS, |_| 1, run)?;
     println!("load after:  {}", load());
     println!(
-        "least of {WHOLE_TURNS}, ms:   here  KVM guest        VM   of here  of guest   VM, kept   of here  of guest"
+        "ms on a CPU, the middle one of {TURNS} turns, and per cent of the speed, with the least and the most"
     );
-    let mut shares = [const { Vec::new() }; 4];
-    for (name, [here, guest, first, again]) in best {
-        let of = [(here, first), (guest, first), (here, again), (guest, again)];
-        for (all, (n, vm)) in shares.iter_mut().zip(of) {
-            all.push(n as f64 / vm as f64);
+    print!("{:<12}", "");
+    PLACES.iter().for_each(|place| print!(" {place:>9}"));
+    SHARES.iter().for_each(|(_, what)| print!(" {what:>17}"));
+    println!("   here, spread");
+    let mut middles = [const { Vec::new() }; SHARES.len()];
+    let mut by_clock = [const { Vec::new() }; SHARES.len()];
+    for row in &rows {
+        print!("{:<12}", row.name);
+        for place in 0..PLACES.len() {
+            let time = row.time(place).middle;
+            print!(" {:>9}", some(time, |ns| format!("{:.0}", ns / 1e6)));
         }
-        let number = |n: u64| shown(n, |n| format!("{:.0}", n as f64 / 1e6));
-        let share =
-            |(n, vm): (u64, u64)| shown(n, |n| format!("{:.1} %", n as f64 / vm as f64 * 100.0));
-        println!(
-            "{name:<10} {:>13} {:>10} {:>9} {:>9} {:>9} {:>10} {:>9} {:>9}",
-            number(here),
-            number(guest),
-            number(first),
-            share(of[0]),
-            share(of[1]),
-            number(again),
-            share(of[2]),
-            share(of[3])
-        );
+        for (n, (places, _)) in SHARES.into_iter().enumerate() {
+            let share = row.times(places, |took| took.nanoseconds);
+            print!(" {:>17}", between(share.per_cent(), 1));
+            middles[n].push(share.middle);
+            by_clock[n].push(row.times(places, |took| took.passed).middle);
+        }
+        println!("   {}", row.doubt());
     }
-    let means = shares.each_ref().map(|shares| mean(shares));
-    let of_guest = |mean: f64| {
-        other
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), |_| format!("{mean:.1} %"))
-    };
-    println!(
-        "geometric mean {:29} {:7.1} % {:>9} {:18.1} % {:>9}",
-        "",
-        means[0],
-        of_guest(means[1]),
-        means[2],
-        of_guest(means[3])
-    );
+    for (what, all) in [
+        ("geometric mean", middles),
+        ("the same by the clock", by_clock),
+    ] {
+        print!("{what:<52}");
+        for shares in all {
+            let mean = some(mean(&shares), |share| format!("{share:.1}"));
+            print!(" {mean:>17}");
+        }
+        println!();
+    }
     println!("Every output was the same in all places, but for times.");
     Ok(())
+}
+
+/// The names of the programs of a file as [`speed::whole`] reads it.
+fn names_in(lines: &str) -> Result<Vec<String>, String> {
+    let text = String::from_utf8_lossy(&read(lines.as_ref())?).into_owned();
+    let names = text.lines().filter_map(|line| line.split(' ').next());
+    Ok(names
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Says where the time of whole programs goes, from the start of each to its end.
 pub(crate) fn account_whole(file: &str, lines: &str, data: &str) -> Result<(), String> {
     /// Of a program's lines, those with the most time.
     const MOST: usize = 24;
-    let outcome = with_whole(file, lines, data)?.start(&["+--whole"], None)?;
-    // The log has a sum for each.
-    let mut sums = outcome.log.split("ms on all vCPUs together").skip(1);
-    for (name, nanoseconds, _) in times(&outcome.console)? {
-        println!("{name}: {} ms, load {}", nanoseconds / 1_000_000, load());
-        let sum = sums.next().unwrap_or_default().lines();
+    let machine = with_whole(file, lines, data)?;
+    for name in names_in(lines)? {
+        let outcome = machine.start(&["+--whole", &name], None, |_| ())?;
+        let took = ended(&outcome.console)?;
+        println!(
+            "{name}: {} ms, load {}",
+            (took.passed / 1e6).round(),
+            load()
+        );
+        // Before the last sum are those of every ten seconds.
+        let sum = outcome.log.rsplit("ms on all vCPUs together").next();
+        let sum = sum.unwrap_or_default().lines();
         let counts = sum.filter(|line| line.contains("counts: ") && line.contains("times"));
         counts.take(MOST).for_each(|line| println!("{line}"));
     }
     Ok(())
-}
-
-/// The lines `time NAME NANOSECONDS STATUS CHECKSUM`, but for the status, which is to be 0.
-fn times(text: &str) -> Result<Vec<(String, u64, String)>, String> {
-    let mut times = Vec::new();
-    for line in text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("time "))
-    {
-        let words: Vec<&str> = line.split(' ').collect();
-        match words[..] {
-            [name, nanoseconds, "0", output] => {
-                let nanoseconds = nanoseconds.parse().map_err(|_| line.to_owned())?;
-                times.push((name.to_owned(), nanoseconds, output.to_owned()));
-            }
-            _ => return Err(format!("a load failed: {line}\n{text}")),
-        }
-    }
-    Ok(times)
-}
-
-/// A number that is [`u64::MAX`] is none.
-fn shown(n: u64, how: impl FnOnce(u64) -> String) -> String {
-    if n == u64::MAX {
-        "-".to_owned()
-    } else {
-        how(n)
-    }
 }
 
 /// Where the time of one of those programs goes, as a monitor with its feature `counts` tells.
@@ -324,12 +328,15 @@ pub(crate) fn account(file: &str, small: &str, name: &str) -> Result<(), String>
     let line = line.ok_or_else(|| format!("no program {name}; there are\n{list}"))?;
     let cpus = line.split(' ').nth(1).and_then(|cpus| cpus.parse().ok());
     let machine = Files::find(file, cpus.ok_or("how many CPUs?")?)?;
-    let outcome = machine.start(&[&format!("+{name}")], None)?;
-    let said = said(&outcome.console);
-    let (times, nanoseconds) = said
-        .get(name)
-        .ok_or_else(|| format!("{name} said nothing\n{}\n{}", outcome.console, outcome.log))?;
-    println!("{name}, {times} times in {nanoseconds} ns, load {}", load());
+    // First without counting, as its kernel's code for it is new then.
+    let outcome = machine.start(&[name, &format!("+{name}")], None, |_| ())?;
+    let took = ended(&outcome.console)?;
+    println!(
+        "{name}, {} times in {} ns, load {}",
+        took.output,
+        took.passed,
+        load()
+    );
     let counts = outcome.log.lines().filter(|line| line.contains("counts: "));
     counts.for_each(|line| println!("{line}"));
     Ok(())
@@ -387,9 +394,15 @@ impl Ordinary {
         }))
     }
 
-    /// What the programs of these names say.
-    fn run(&self, names: &[&str], cpus: u32) -> Result<String, String> {
-        let output = Command::new("qemu-system-x86_64")
+    /// What the programs of these names say. `hear` gets each line as it comes, and the number of the machine's process.
+    fn run(
+        &self,
+        names: &[&str],
+        cpus: u32,
+        mut hear: impl FnMut(&str, u32),
+    ) -> Result<String, String> {
+        let failed = |error| format!("qemu-system-x86_64: {error}");
+        let mut qemu = Command::new("qemu-system-x86_64")
             .args([
                 "-accel",
                 "kvm",
@@ -418,14 +431,26 @@ impl Ordinary {
                 &format!("console=ttyS0 quiet panic=-1 -- {}", names.join(" ")),
             ])
             .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("qemu-system-x86_64: {error}"))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() || text.lines().count() < names.len() {
-            let errors = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("the ordinary machine said\n{text}\n{errors}"));
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        let mut text = String::new();
+        for line in qemu
+            .stdout
+            .take()
+            .into_iter()
+            .flat_map(|out| BufReader::new(out).split(b'\n'))
+        {
+            let line = line.map_err(failed)?;
+            let line = String::from_utf8_lossy(&line);
+            hear(line.trim_end(), qemu.id());
+            text.push_str(line.trim_end());
+            text.push('\n');
         }
-        Ok(text.into_owned())
+        if !qemu.wait().map_err(failed)?.success() || text.lines().count() < names.len() {
+            return Err(format!("the ordinary machine said\n{text}"));
+        }
+        Ok(text)
     }
 }
 
@@ -453,11 +478,17 @@ impl Files {
 
     /// What the programs of these names say.
     fn run(&self, names: &[&str]) -> Result<String, String> {
-        Ok(self.start(names, None)?.console)
+        Ok(self.start(names, None, |_| ())?.console)
     }
 
     /// The same, with all else about it, and with the translations that `store` has from earlier runs.
-    fn start(&self, names: &[&str], store: Option<&Path>) -> Result<Outcome, String> {
+    /// `hear` gets each line as it comes, on the vCPU that wrote it.
+    fn start(
+        &self,
+        names: &[&str],
+        store: Option<&Path>,
+        mut hear: impl FnMut(&str) + Send,
+    ) -> Result<Outcome, String> {
         let mut machine = Machine::new(self.monitor.clone());
         machine.cpus = self.cpus;
         machine.ram.len = self.mib << 20;
@@ -468,7 +499,7 @@ impl Files {
             initramfs: self.archive.clone(),
             command_line: format!("console=ttyAMA0 quiet panic=-1 -- {}", names.join(" ")),
         };
-        let outcome = machine.boot(linux).run();
+        let outcome = machine.boot(linux).listen(|line, _| hear(line)).run();
         let outcome = outcome.map_err(|error| error.to_string())?;
         if outcome.end != End::Off {
             return Err(format!(

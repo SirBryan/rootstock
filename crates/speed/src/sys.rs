@@ -118,10 +118,19 @@ pub fn fork() -> u64 {
 
 /// Waits for the end of a process: 0 if it was a good one, or its status as `wait4` has it.
 pub fn wait(process: u64) -> u32 {
+    wait_and_time(process).0
+}
+
+/// The same, with the nanoseconds that it ran on a CPU.
+pub fn wait_and_time(process: u64) -> (u32, u64) {
     let mut status = 0_u32;
-    // SAFETY: it writes the status.
-    unsafe { done(WAIT4, [process, (&raw mut status) as u64, 0, 0, 0, 0]) };
-    status
+    // `struct rusage` begins with the seconds and microseconds of a program, and those of the kernel for it.
+    let mut usage = [0_u64; 18];
+    let to = [(&raw mut status) as u64, (&raw mut usage) as u64];
+    // SAFETY: it writes the status and the usage, which has 144 bytes.
+    unsafe { done(WAIT4, [process, to[0], 0, to[1], 0, 0]) };
+    let nanoseconds = (usage[0] + usage[2]) * 1_000_000_000 + (usage[1] + usage[3]) * 1000;
+    (status, nanoseconds)
 }
 
 /// Opens a file by its path, relative to where this process is.

@@ -1,15 +1,18 @@
 //! All programs as one small static Linux program, `FILE NAME`.
 //!
 //! For ARM it has the programs of [`PROGRAMS`], and prints the result of one. It has those of [`KERNEL`] for
-//! both CPUs: `NAME TIMES NANOSECONDS` is what it prints of them. `FILE --list` prints a line for each:
+//! both CPUs. `FILE --list` prints a line for each:
 //! `NAME CPUS WHAT IT DOES`.
 //!
-//! `FILE --whole LINES DATA PROGRAMS OUT` runs whole programs as [`whole`] says, and prints a line
-//! `time NAME NANOSECONDS STATUS CHECKSUM` for each, the last of its output.
+//! `FILE --whole LINES DATA PROGRAMS OUT NAME` runs a whole program as [`whole`] says.
+//!
+//! Of those two kinds it prints a line `begin NAME` before the program and `end NAME` behind it, for whoever has a
+//! better clock, and then `time NAME NANOSECONDS OF_THEM_ON_A_CPU STATUS OUTPUT`. The last is how often it did what
+//! it does, or the checksum of what it wrote.
 //!
 //! As the first process of a machine it runs each program it is given the name of in a process of its own,
-//! prints `NAME RESULT NANOSECONDS` for the first kind too, and switches the machine off. `--whole` alone is
-//! for those in the machine's own files.
+//! prints `NAME RESULT NANOSECONDS` for the first kind too, and switches the machine off. `--whole NAME`
+//! is for those in the machine's own files.
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::asm;
@@ -19,7 +22,7 @@ use core::fmt::{self, Write};
 
 use speed::kernel::{KERNEL, Kernel};
 use speed::sys::{self, exit};
-use speed::whole::{self, Places};
+use speed::whole::{self, Places, Went};
 #[cfg(target_arch = "aarch64")]
 use speed::{PROGRAMS, ROOM, Room};
 
@@ -95,15 +98,13 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
             .for_each(|k| print(format_args!("{} {} {}\n", k.name, k.cpus, k.each))),
         b"--whole" => {
             let mut next = || names.next().unwrap_or_else(|| exit(2));
-            all_whole(
-                false,
-                Places {
-                    lines: next(),
-                    data: next(),
-                    programs: next(),
-                    out: next(),
-                },
-            );
+            let places = Places {
+                lines: next(),
+                data: next(),
+                programs: next(),
+                out: next(),
+            };
+            one_whole(false, places, next());
         }
         // What `exec` starts.
         b"nothing" => {}
@@ -113,19 +114,39 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
     exit(0)
 }
 
-/// `counted`: a monitor counts what each of them does, from its start to its end.
-fn all_whole(counted: bool, places: Places<'_>) {
-    let around = |begins| match (counted, begins) {
+/// Before a program begins, and when it has ended. `counted`: a monitor counts what it does between the two.
+fn around(counted: bool, name: &str, begins: bool) {
+    if begins {
+        print(format_args!("begin {name}\n"));
+    }
+    match (counted, begins) {
         (true, true) => mark::<0x7a11>(),
         (true, false) => mark::<0x7a12>(),
         (false, _) => {}
-    };
-    whole::run(places, around, |name, nanoseconds, status, sum| {
-        print(format_args!("time {name} {nanoseconds} {status} {sum:x}\n"));
+    }
+    if !begins {
+        print(format_args!("end {name}\n"));
+    }
+}
+
+fn one_whole(counted: bool, places: Places<'_>, name: &CStr) {
+    let around = |name: &str, begins| around(counted, name, begins);
+    whole::run(places, name, around, |went| {
+        let Went {
+            name,
+            nanoseconds,
+            on_cpu,
+            status,
+            checksum,
+        } = went;
+        print(format_args!(
+            "time {name} {nanoseconds} {on_cpu} {status} {checksum:x}\n"
+        ));
     });
 }
 
-/// Runs one of [`KERNEL`], if it has this name. A `+` before it has the monitor count from its start to its end.
+/// Runs one of [`KERNEL`] in a process of its own, if it has this name. A `+` before it has the monitor count from
+/// its start to its end.
 fn kernel(path: &CStr, name: &CStr) -> bool {
     let (counted, name) = match name.to_bytes() {
         [b'+', name @ ..] => (true, name),
@@ -138,16 +159,19 @@ fn kernel(path: &CStr, name: &CStr) -> bool {
     else {
         return false;
     };
-    if counted {
-        mark::<0x7a11>();
-    }
+    around(counted, name, true);
     let start = sys::now();
-    run(*times, path.as_ptr().cast());
-    let nanoseconds = sys::now() - start;
-    if counted {
-        mark::<0x7a12>();
+    let child = sys::fork();
+    if child == 0 {
+        run(*times, path.as_ptr().cast());
+        exit(0);
     }
-    print(format_args!("{name} {times} {nanoseconds}\n"));
+    let (status, on_cpu) = sys::wait_and_time(child);
+    let nanoseconds = sys::now() - start;
+    around(counted, name, false);
+    print(format_args!(
+        "time {name} {nanoseconds} {on_cpu} {status} {times}\n"
+    ));
     true
 }
 
@@ -161,7 +185,7 @@ fn mark<const NUMBER: u16>() {
     }
 }
 
-fn first_process(path: &CStr, names: impl Iterator<Item = &'static CStr>) -> ! {
+fn first_process(path: &CStr, mut names: impl Iterator<Item = &'static CStr>) -> ! {
     /// `LINUX_REBOOT_MAGIC1`, `LINUX_REBOOT_MAGIC2`; to switch off, or to start again, at which QEMU ends
     /// where it is told to: there switching off takes ACPI.
     const OFF: [u64; 6] = [
@@ -176,25 +200,29 @@ fn first_process(path: &CStr, names: impl Iterator<Item = &'static CStr>) -> ! {
         0,
         0,
     ];
-    for name in names {
+    while let Some(name) = names.next() {
+        let counted = name == c"+--whole";
+        let whole = if counted || name == c"--whole" {
+            names.next()
+        } else {
+            None
+        };
         let child = sys::fork();
         if child == 0 {
-            let counted = name == c"+--whole";
-            if counted || name == c"--whole" {
+            if let Some(name) = whole {
+                whole::warm_up(path);
                 // One of them opens its standard output by name, through this.
                 const PROC: &CStr = c"proc";
                 let what = PROC.as_ptr() as u64;
                 // SAFETY: it reads the names.
                 unsafe { sys::done(sys::MOUNT, [what, c"/proc".as_ptr() as u64, what, 0, 0, 0]) };
-                all_whole(
-                    counted,
-                    Places {
-                        lines: c"/loads",
-                        data: c"/data",
-                        programs: c"programs/",
-                        out: c"/out",
-                    },
-                );
+                let places = Places {
+                    lines: c"/loads",
+                    data: c"/data",
+                    programs: c"programs/",
+                    out: c"/out",
+                };
+                one_whole(counted, places, name);
             } else if !kernel(path, name) {
                 timed(name);
             }

@@ -22,8 +22,12 @@ mod hot;
 mod loads;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod names;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod quiet;
 #[cfg(target_os = "none")]
 mod small;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod turns;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod vm;
 

@@ -33,10 +33,27 @@ pub struct Places<'a> {
     pub out: &'a CStr,
 }
 
-/// Runs each load, and calls `each` with its name, the nanoseconds from just before the fork to the end of
-/// the wait, its status, and the checksum of its output.
-/// `around` is called with true before that time begins, and with false when it is over.
-pub fn run(places: Places<'_>, around: impl Fn(bool), mut each: impl FnMut(&str, u64, u32, u64)) {
+/// How one went.
+#[derive(Clone, Copy, Debug)]
+pub struct Went<'a> {
+    pub name: &'a str,
+    /// From just before the fork to the end of the wait.
+    pub nanoseconds: u64,
+    /// Of them, those on a CPU, as the kernel here has it.
+    pub on_cpu: u64,
+    pub status: u32,
+    /// Of its output.
+    pub checksum: u64,
+}
+
+/// Runs the load of this name, and calls `each` with how it went. `around` is called with its name and true before its
+/// time begins, and with false when it is over.
+pub fn run(
+    places: Places<'_>,
+    wanted: &CStr,
+    around: impl Fn(&str, bool),
+    mut each: impl FnMut(Went<'_>),
+) {
     static mut TEXT: [u8; FILE] = [0; FILE];
     let text = &raw mut TEXT;
     // SAFETY: the only use, as this runs once.
@@ -75,18 +92,40 @@ pub fn run(places: Places<'_>, around: impl Fn(bool), mut each: impl FnMut(&str,
         let Some((name, command)) = words[..count].split_first() else {
             continue;
         };
-        around(true);
+        if *name != wanted {
+            continue;
+        }
+        let name = name.to_str().unwrap_or("?");
+        around(name, true);
         let start = sys::now();
         let child = sys::fork();
         if child == 0 {
             become_program(places, command);
         }
-        let status = sys::wait(child);
+        let (status, on_cpu) = sys::wait_and_time(child);
         let nanoseconds = sys::now() - start;
-        around(false);
-        let sum = checksum(places.out);
-        each(name.to_str().unwrap_or("?"), nanoseconds, status, sum);
+        around(name, false);
+        each(Went {
+            name,
+            nanoseconds,
+            on_cpu,
+            status,
+            checksum: checksum(places.out),
+        });
     }
+}
+
+/// Runs the program at `path` with the argument `nothing`, so that how a kernel starts one is not new to what
+/// translates it.
+pub fn warm_up(path: &CStr) {
+    let child = sys::fork();
+    if child == 0 {
+        let arguments = [path.as_ptr(), c"nothing".as_ptr(), core::ptr::null()];
+        let [path, arguments] = [path.as_ptr() as u64, (&raw const arguments) as u64];
+        // SAFETY: it reads both, and comes back only if it fails.
+        unsafe { done(sys::EXECVE, [path, arguments, 0, 0, 0, 0]) };
+    }
+    sys::wait(child);
 }
 
 fn checksum(path: &CStr) -> u64 {
