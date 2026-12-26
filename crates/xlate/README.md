@@ -2,8 +2,9 @@
 
 The translator: ARM instructions go in, a [`Unit`](../unit) of x86-64 code comes out.
 
-It takes the instructions that the entry reaches inside one page, in one pass, and gives each its x86 code. Registers
-have fixed places (the `Plan` of [`state`](../state)). ARM's flags stay in x86's from the instruction that sets them to
+It takes the instructions that the entry reaches inside one page, in one pass, and gives each its x86 code. A unit is entered
+and left with the registers in fixed places (the `Plan` of [`state`](../state)); inside, a loop or the whole unit may keep
+others in the host's registers. ARM's flags stay in x86's from the instruction that sets them to
 the one that reads them, and are saved only where something in between would overwrite them.
 
 Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/interfaces.md) has the rest:
@@ -15,6 +16,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 ## Where things are
 
 - `src/region.rs`: which instructions become one unit, and which flags are still read.
+- `src/maps.rs`: which ARM registers each loop has in host registers.
 - `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
   kind of instruction each.
@@ -30,6 +32,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
   with every access done by hand. It names the few accepted differences, and holds how many cases are translated.
 - `tests/by_hand.rs` says what a device sees of an access done by hand, and what one that fails leaves behind.
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
+- `tests/maps.rs` runs random programs of loops and calls against the same ones translated one instruction at a time,
+  and interrupts them at every host instruction.
 - `src/fp/tests.rs` runs short random programs of floating point, scalar and on vectors, in every mode of FPCR, and
   compares them with `src/soft/`, which `src/soft/lanes/tests.rs` compares with an ARM chip.
 - `tests/atomics.rs` runs several vCPUs on the same memory, and interrupts one at every host instruction.

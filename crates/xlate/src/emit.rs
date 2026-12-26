@@ -14,10 +14,11 @@ use core::mem::offset_of;
 
 use a64::{Cond, Flow, Inst, Reg, V};
 use state::{Cpu, Plan, Vcpu};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, MapId, RegisterMap, Reloc, Row, Stub, Unit};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, Unit};
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RSP, Rm, Width, Xmm};
-use crate::region::{Step, after, find};
+use crate::maps::{Maps, PLAN, Set, choose, members};
+use crate::region::{Step, find};
 use crate::soft;
 use crate::vector::Zeros;
 
@@ -81,6 +82,11 @@ impl Flags {
         saved: true,
     };
 
+    /// Whether whoever expects them in memory finds them there, or nobody does.
+    fn are_saved(self) -> bool {
+        self.saved || self.host.is_none()
+    }
+
     fn at(self) -> FlagsAt {
         match self.host {
             Some(form) if !self.saved => match form {
@@ -100,6 +106,7 @@ struct Before {
     asm: Mark,
     flags: Flags,
     zeros: Zeros,
+    now: u16,
     relocs: usize,
     cold: usize,
     rows: usize,
@@ -115,13 +122,18 @@ struct Cold {
     word: u32,
     /// Whether that instruction has changed something by then.
     changed: bool,
+    /// Where the registers and the flags are by then.
+    map: u16,
+    flags: Flags,
 }
 
 /// A way out of the unit.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Away {
-    /// To an ARM word, counted from the request's first.
+    /// To an ARM word, counted from the request's first, that is not in the unit.
     Word(i64),
+    /// To the step with this number, which wants registers or flags elsewhere.
+    Step(usize),
     /// To the ARM address in this register.
     Address(Gpr),
     /// To a stub that does the instruction, then back to what follows it in the unit. That is here.
@@ -135,8 +147,13 @@ pub(crate) struct Emitter<'a> {
     steps: &'a [Step],
     /// The step that is being emitted.
     at: usize,
+    /// The step the region is entered at.
+    entry: usize,
     /// How many ARM instructions it has taken in.
     fused: u8,
+    maps: Maps,
+    /// The number of the map that says where the registers are.
+    now: u16,
     flags: Flags,
     /// What is known of the vector registers.
     pub(crate) zeros: Zeros,
@@ -147,13 +164,14 @@ pub(crate) struct Emitter<'a> {
     /// Where the flags were as the row that is being written began, and how much of `cold` was there.
     row_flags: FlagsAt,
     row_cold: usize,
-    /// Where the registers were then, and where they are now.
-    row_map: MapId,
-    map: MapId,
-    /// The maps beside the plan's.
-    maps: Vec<RegisterMap>,
+    /// The number of the map then.
+    row_map: u16,
+    /// The map that [`Emitter::put_back`] goes back to.
+    displaced: Option<u16>,
     /// Where each step's code is, once it is there.
     places: Vec<Option<u32>>,
+    /// Steps that are entered in the plan, and where.
+    doors: Vec<(usize, u32)>,
     /// Jumps to steps.
     jumps: Vec<(Near, usize)>,
     cold: Vec<Cold>,
@@ -163,24 +181,29 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    pub(crate) fn new(plan: &'a Plan, ctx: Ctx, steps: &'a [Step]) -> Emitter<'a> {
+    pub(crate) fn new(plan: &'a Plan, ctx: Ctx, steps: &'a [Step], entry: u32) -> Emitter<'a> {
+        let entry = find(steps, entry.into()).unwrap_or_default();
+        let maps = choose(steps, entry, &plan.map);
         Emitter {
             asm: Asm::new(plan.vector_scratch()),
             plan,
             ctx,
             steps,
+            entry,
             at: 0,
             fused: 1,
+            maps,
+            now: PLAN,
             flags: Flags::SAVED,
             zeros: Zeros::default(),
             lost: None,
             wants_saved: false,
             row_flags: FlagsAt::Saved,
             row_cold: 0,
-            row_map: MapId::PLAN,
-            map: MapId::PLAN,
-            maps: Vec::new(),
+            row_map: PLAN,
+            displaced: None,
             places: alloc::vec![None; steps.len()],
+            doors: Vec::new(),
             jumps: Vec::new(),
             cold: Vec::new(),
             rows: Vec::new(),
@@ -193,46 +216,85 @@ impl<'a> Emitter<'a> {
 
     /// Emits all of the region, and what is off its main way.
     pub(crate) fn run(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done, out: &mut Unit) {
+        let entry = self.entry;
+        let mut comes = false;
         while self.at < self.steps.len() {
             let step = self.steps[self.at];
             if step.leader {
                 self.zeros = Zeros::default();
                 self.flags = Flags::SAVED;
+                if self.at == entry && !comes {
+                    self.now = PLAN;
+                    self.doors.push((entry, self.asm.position()));
+                    self.rearrange(self.maps.of[entry], step.word, NEVER);
+                }
+                self.now = self.maps.of[self.at];
             }
             self.instruction(&step, &emit);
             let last = self.steps[self.at + usize::from(self.fused) - 1];
             self.at += usize::from(self.fused);
-            if after(last.word, &last.inst).next {
-                self.fall_through(last);
-            }
+            comes = last.after.next && self.fall_through(&last);
+        }
+        if self.maps.of[entry] != PLAN && self.doors.iter().all(|&(step, _)| step != entry) {
+            self.now = PLAN;
+            self.flags = Flags::SAVED;
+            self.doors.push((entry, self.asm.position()));
+            self.go_on_in(entry, self.steps[entry].word);
         }
         self.finish(out);
     }
 
-    /// From the end of `last` to the next word, wherever its code is.
-    fn fall_through(&mut self, last: Step) {
+    /// From the end of `last` to the next word, wherever its code is. False if that is not what comes now.
+    fn fall_through(&mut self, last: &Step) -> bool {
         let next = last.word + 1;
         let follows = self.steps.get(self.at).filter(|step| step.word == next);
-        if follows.is_some_and(|step| !step.leader) {
-            return;
-        }
-        if last.live != 0 {
+        let Some(&follows) = follows else {
             // `last` is done, so these rows start nothing again.
             self.save(last.word, 0);
-        }
-        if follows.is_none() {
+            self.rearrange(PLAN, last.word, 0);
             self.push_row(self.asm.position(), last.word, FlagsAt::Saved, 0);
             self.exit(next.into());
+            return false;
+        };
+        if follows.leader && last.live != 0 {
+            self.save(last.word, 0);
         }
+        if calls(&last.inst) {
+            // Here the function comes back to, in the plan.
+            self.doors.push((self.at, self.asm.position()));
+        }
+        self.rearrange(self.maps.of[self.at], next, NEVER);
+        true
     }
 
     fn instruction(&mut self, step: &Step, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
         self.places[self.at] = Some(self.asm.position());
-        let kept = step.live & !step.inst.defs().nzcv;
-        let leaves = after(step.word, &step.inst);
-        if kept != 0 && (!leaves.next || leaves.jump.is_some() || calls(&step.inst)) {
-            // Whoever comes next expects them there. A branch can still read them from EFLAGS.
-            self.save(step.word, 1);
+        let kept = step.live & !step.defs.nzcv;
+        // Whoever comes next expects the flags to be saved, and the registers where it has them.
+        match step.inst.flow() {
+            // Where one way of a branch needs that, it is done on that way. Where both do, it is not worth
+            // a jump more on one.
+            Flow::Cond(_) => {
+                let next = self.steps.get(self.at + 1);
+                let next = next.is_none_or(|next| next.word != step.word + 1 || next.needs != 0);
+                let to = step.to.is_none_or(|to| self.steps[to as usize].needs != 0);
+                if kept != 0 && next && to {
+                    self.save(step.word, 1);
+                }
+            }
+            Flow::Next if step.after.next => {}
+            Flow::Jump(_) => self.prepare(step),
+            _ => {
+                if kept != 0 {
+                    self.save(step.word, 1);
+                }
+                if matches!(
+                    step.inst.flow(),
+                    Flow::Call(_) | Flow::CallReg | Flow::JumpReg | Flow::Ret
+                ) {
+                    self.rearrange(PLAN, step.word, NEVER);
+                }
+            }
         }
         let before = self.begin();
         let mut result = emit(self, &step.inst);
@@ -254,6 +316,90 @@ impl<'a> Emitter<'a> {
         self.end(step.word);
     }
 
+    /// Before a branch: the flags and the registers go where its target expects them.
+    fn prepare(&mut self, branch: &Step) {
+        let to = branch.to.map(|to| to as usize);
+        if to.is_none_or(|to| self.steps[to].needs != 0) {
+            self.save(branch.word, 1);
+        }
+        self.rearrange(to.map_or(PLAN, |to| self.maps.of[to]), branch.word, NEVER);
+    }
+
+    /// Goes to the code of a step, from another map.
+    fn go_on_in(&mut self, step: usize, word: u32) {
+        self.rearrange(self.maps.of[step], word, NEVER);
+        self.push_row(self.asm.position(), word, self.flags.at(), NEVER);
+        let jump = self.asm.jump();
+        self.jumps.push((jump, step));
+    }
+
+    /// Moves the registers to where the map `to` has them, in rows of their own. `word` and `commit` are
+    /// as for [`Emitter::save`].
+    ///
+    /// First all stores, which change nothing that the map before them speaks of; then all loads, while a
+    /// third map says that none of these registers holds anything.
+    fn rearrange(&mut self, to: u16, word: u32, commit: u16) {
+        if to == self.now {
+            return;
+        }
+        let from = self.maps.kept[usize::from(self.now)].clone();
+        let there = self.maps.kept[usize::from(to)].clone();
+        let start = self.asm.position();
+        let mut between = from.map.clone();
+        let mut loads = Set::default();
+        let stored = |old: u32, wanted: u32, same: bool, at: usize| {
+            old >> at & 1 != 0 && !(same && wanted >> at & 1 != 0)
+        };
+        for at in members(from.moved.x | there.moved.x) {
+            let same = from.map.x[at] == there.map.x[at];
+            if let Home::Reg(home) = from.map.x[at]
+                && stored(from.stale.x, there.stale.x, same, at)
+            {
+                let slot = Self::slot(Reg(at as u8));
+                self.asm.store(Width::B64, slot, Gpr(home));
+            }
+            if !same {
+                between.x[at] = Home::Slot;
+                loads.x |= 1 << at;
+            }
+        }
+        for at in members(from.moved.v | there.moved.v) {
+            let same = from.map.v[at] == there.map.v[at];
+            if let Home::Reg(home) = from.map.v[at]
+                && stored(from.stale.v, there.stale.v, same, at)
+            {
+                let slot = Self::vector_slot(V(at as u8));
+                self.asm.vector_store_all(slot, Xmm(home));
+            }
+            if !same {
+                between.v[at] = Home::Slot;
+                loads.v |= 1 << at;
+            }
+        }
+        let flags = self.flags.at();
+        if self.asm.position() != start {
+            self.push_row(start, word, flags, commit);
+        }
+        let start = self.asm.position();
+        for at in members(loads.x) {
+            if let Home::Reg(home) = there.map.x[at] {
+                self.asm
+                    .mov(Width::B64, Gpr(home), Self::slot(Reg(at as u8)));
+            }
+        }
+        for at in members(loads.v) {
+            if let Home::Reg(home) = there.map.v[at] {
+                self.asm
+                    .vector_load(Xmm(home), Self::vector_slot(V(at as u8)));
+            }
+        }
+        if self.asm.position() != start {
+            self.now = self.maps.between(between);
+            self.push_row(start, word, flags, commit);
+        }
+        self.now = to;
+    }
+
     /// Starts the row of an instruction.
     fn begin(&mut self) -> Before {
         self.fused = 1;
@@ -261,11 +407,12 @@ impl<'a> Emitter<'a> {
         self.wants_saved = false;
         self.row_flags = self.flags.at();
         self.row_cold = self.cold.len();
-        self.row_map = self.map;
+        self.row_map = self.now;
         Before {
             asm: self.asm.begin(),
             flags: self.flags,
             zeros: self.zeros,
+            now: self.now,
             relocs: self.relocs.len(),
             cold: self.cold.len(),
             rows: self.rows.len(),
@@ -277,7 +424,8 @@ impl<'a> Emitter<'a> {
         self.asm.rewind(before.asm);
         self.flags = before.flags;
         self.zeros = before.zeros;
-        self.map = MapId::PLAN;
+        self.now = before.now;
+        self.displaced = None;
         self.relocs.truncate(before.relocs);
         self.cold.truncate(before.cold);
         self.rows.truncate(before.rows);
@@ -312,18 +460,18 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// A row with every register where the plan has it.
+    /// A row with every register where it is now.
     fn push_row(&mut self, host: u32, word: u32, flags: FlagsAt, commit: u16) {
-        self.push_mapped(host, word, flags, MapId::PLAN, commit);
+        self.push_mapped(host, word, flags, self.now, commit);
     }
 
-    fn push_mapped(&mut self, host: u32, word: u32, flags: FlagsAt, map: MapId, commit: u16) {
+    fn push_mapped(&mut self, host: u32, word: u32, flags: FlagsAt, map: u16, commit: u16) {
         self.rows.push(Row {
             host,
             word,
             len: self.fused,
             flags,
-            map,
+            map: self.maps.kept[usize::from(map)].id,
             commit,
         });
     }
@@ -340,14 +488,29 @@ impl<'a> Emitter<'a> {
         self.fused = 1;
         for cold in core::mem::take(&mut self.cold) {
             let start = self.asm.position();
-            let commit = if cold.changed { 0 } else { NEVER };
-            self.push_row(start, cold.word, FlagsAt::Saved, commit);
+            let (word, commit) = (cold.word, if cold.changed { 0 } else { NEVER });
+            (self.now, self.flags) = (cold.map, cold.flags);
             match cold.to {
-                Away::Word(word) => self.exit(word),
-                Away::Address(register) => self.look_up(register),
+                Away::Word(to) => {
+                    self.save(word, 1);
+                    self.rearrange(PLAN, word, commit);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
+                    self.exit(to);
+                }
+                Away::Step(step) => {
+                    if self.steps[step].needs != 0 {
+                        self.save(word, 1);
+                    }
+                    self.go_on_in(step, word);
+                }
+                Away::Address(register) => {
+                    self.push_row(start, word, FlagsAt::Saved, commit);
+                    self.look_up(register);
+                }
                 Away::Through(stub, back) => {
+                    self.push_row(start, word, FlagsAt::Saved, commit);
                     self.stub(stub);
-                    self.push_row(self.asm.position(), cold.word, FlagsAt::Saved, 0);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
                     let jump = self.asm.jump();
                     self.asm.aim(jump, back);
                 }
@@ -359,8 +522,12 @@ impl<'a> Emitter<'a> {
             debug_assert!(place.is_some(), "a jump into a fused group");
             self.asm.aim(jump, place.unwrap_or_default());
         }
-        for (step, place) in self.steps.iter().zip(&self.places) {
-            if let (true, Some(host)) = (step.leader, *place) {
+        self.doors.sort_unstable();
+        let mut doors = self.doors.iter().peekable();
+        for (at, step) in self.steps.iter().enumerate() {
+            let door = doors.next_if(|&&(to, _)| to == at).map(|&(_, host)| host);
+            let place = self.places[at].filter(|_| step.leader && self.maps.of[at] == PLAN);
+            if let Some(host) = door.or(place) {
                 out.entries.push(EntryPoint {
                     word: step.word,
                     host,
@@ -373,7 +540,7 @@ impl<'a> Emitter<'a> {
         }
         out.code = self.asm.finish();
         out.side = self.rows;
-        out.maps = self.maps;
+        out.maps = self.maps.finish();
         out.relocs = self.relocs;
         out.exits = self.exits;
     }
@@ -384,7 +551,9 @@ impl<'a> Emitter<'a> {
     pub(crate) fn next(&self) -> Option<Inst> {
         let at = self.at + usize::from(self.fused);
         let step = self.steps.get(at)?;
-        let follows = step.word == self.word() + u32::from(self.fused) && !step.leader;
+        let follows = step.word == self.word() + u32::from(self.fused)
+            && !step.leader
+            && self.maps.of[at] == self.now;
         follows.then_some(step.inst)
     }
 
@@ -411,25 +580,24 @@ impl<'a> Emitter<'a> {
         Mem::state(offset_of!(Cpu, x) + 8 * usize::from(register.0))
     }
 
+    /// Where the registers are.
+    fn map(&self) -> &RegisterMap {
+        &self.maps.kept[usize::from(self.now)].map
+    }
+
     /// The host register that holds an ARM one, if one does.
     pub(crate) fn home(&self, register: Reg) -> Option<Gpr> {
-        match self.registers().x.get(usize::from(register.0)) {
+        match self.map().x.get(usize::from(register.0)) {
             Some(Home::Reg(home)) => Some(Gpr(*home)),
             Some(Home::Slot) | None => None,
         }
-    }
-
-    fn registers(&self) -> &RegisterMap {
-        self.map
-            .index()
-            .map_or(&self.plan.map, |index| &self.maps[index])
     }
 
     /// Frees host registers that hold ARM ones until [`Emitter::put_back`], for instructions that need
     /// more than the scratch ones. What is in them goes to its place in the vCPU, and a row of its own,
     /// which begins here, says so. Comes before anything else that an emitter does.
     pub(crate) fn displace(&mut self, registers: &[Gpr]) {
-        let mut map = self.plan.map.clone();
+        let mut map = self.map().clone();
         for (register, home) in (0..).map(Reg).zip(&mut map.x) {
             if let Home::Reg(host) = *home
                 && registers.contains(&Gpr(host))
@@ -440,25 +608,21 @@ impl<'a> Emitter<'a> {
         }
         let word = self.word();
         self.end(word);
-        let known = self.maps.iter().position(|known| *known == map);
-        let index = known.unwrap_or_else(|| {
-            self.maps.push(map);
-            self.maps.len() - 1
-        });
-        self.map = MapId(index as u16 + 1);
+        let displaced = self.maps.between(map);
+        self.displaced = Some(core::mem::replace(&mut self.now, displaced));
         self.begin();
         self.asm.free(registers);
     }
 
-    /// The registers go back to where the plan has them. All that is left of the instruction is to
-    /// leave them alone.
+    /// The registers go back to where they were. All that is left of the instruction is to leave them
+    /// alone.
     pub(crate) fn put_back(&mut self) {
-        let displaced = core::mem::replace(&mut self.map, MapId::PLAN);
-        let Some(index) = displaced.index() else {
+        let Some(before) = self.displaced.take() else {
             return;
         };
+        let displaced = core::mem::replace(&mut self.now, before);
         for at in (0..32).map(Reg) {
-            if self.maps[index].x[usize::from(at.0)] == Home::Slot
+            if self.maps.kept[usize::from(displaced)].map.x[usize::from(at.0)] == Home::Slot
                 && let Some(home) = self.home(at)
             {
                 self.asm.mov(Width::B64, home, Self::slot(at));
@@ -518,7 +682,7 @@ impl<'a> Emitter<'a> {
 
     /// The host register that holds a vector register, if one does.
     pub(crate) fn vector_home(&self, register: V) -> Option<Xmm> {
-        match self.plan.map.v[usize::from(register.0)] {
+        match self.map().v[usize::from(register.0)] {
             Home::Reg(home) => Some(Xmm(home)),
             Home::Slot => None,
         }
@@ -687,6 +851,10 @@ impl<'a> Emitter<'a> {
         match test {
             Test::Never => {}
             Test::Always => {
+                let inside = find(self.steps, word).is_some_and(|step| self.steps[step].leader);
+                if !inside && self.now == PLAN && self.flags.are_saved() {
+                    return self.exit(word);
+                }
                 let jump = self.asm.jump();
                 self.go(jump, word);
             }
@@ -711,10 +879,16 @@ impl<'a> Emitter<'a> {
 
     /// Lets a jump lead to an ARM word, in this unit or not.
     fn go(&mut self, jump: Near, word: i64) {
-        match find(self.steps, word) {
-            // A step that is a part of a fused one has no code of its own, but then it is no leader.
-            Some(step) if self.steps[step].leader => self.jumps.push((jump, step)),
-            _ => self.leave(jump, Away::Word(word), false),
+        // A step that is a part of a fused one has no code of its own, but then it is no leader.
+        match find(self.steps, word).filter(|&step| self.steps[step].leader) {
+            Some(step)
+                if self.maps.of[step] == self.now
+                    && (self.steps[step].needs == 0 || self.flags.are_saved()) =>
+            {
+                self.jumps.push((jump, step));
+            }
+            Some(step) => self.leave(jump, Away::Step(step), false),
+            None => self.leave(jump, Away::Word(word), false),
         }
     }
 
@@ -726,6 +900,8 @@ impl<'a> Emitter<'a> {
             to,
             word: self.word(),
             changed,
+            map: self.now,
+            flags: self.flags,
         });
     }
 

@@ -1,6 +1,8 @@
 //! The translator: ARM instructions in, a unit of x86-64 code out (docs/interfaces.md, section 5).
 //!
 //! - `region`: which instructions a unit is made of, and which flags are still read.
+//! - `maps`: which host registers hold which ARM registers, in each part of it.
+//! - `maps`: which registers each part of a unit has in the host's.
 //! - `emit`: what every emitter works with: registers, flags, the side table, the ways out.
 //! - `integer`, `branch`, `memory`, `atomics`, `system`: one instruction each to host code.
 //! - `fp`: the same for scalar floating point.
@@ -27,6 +29,7 @@ mod by_hand;
 mod emit;
 mod fp;
 mod integer;
+mod maps;
 mod memory;
 mod region;
 mod soft;
@@ -64,7 +67,7 @@ pub struct Request<'a> {
 /// The words' address is not asked for, as no unit has an address in it but by a relocation.
 pub fn translate(request: &Request<'_>, out: &mut Unit) {
     let steps = region::region(request.words, request.entry, request.limit.max(1));
-    Emitter::new(request.plan, request.ctx, &steps).run(emit, out);
+    Emitter::new(request.plan, request.ctx, &steps, request.entry).run(emit, out);
 }
 
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {

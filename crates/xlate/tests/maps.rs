@@ -1,0 +1,300 @@
+//! Loops and calls that keep registers elsewhere than the plan does, against the same code translated one
+//! instruction at a time, which never does. Each is also interrupted after every host instruction.
+#![cfg(target_arch = "x86_64")]
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use run_user::Tester;
+use runtime::{Host, Reach, Translate, Undone};
+use state::{Cpu, Features, Plan, Vcpu};
+use unit::{Ctx, Unit};
+use xlate::{Request, Translator, translate};
+
+/// Translates as [`Translator`], or one instruction at a time where the last word is [`MARK`], which no
+/// program reaches.
+struct Either {
+    translator: Translator,
+    plan: Plan,
+}
+
+const MARK: u32 = 0xdead;
+
+/// How many units had maps of their own, and not only one to free registers for an instruction.
+static MAPPED: AtomicU32 = AtomicU32::new(0);
+
+impl Translate for Either {
+    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+        if words.contains(&MARK) {
+            let request = Request {
+                words,
+                entry,
+                ctx,
+                plan: &self.plan,
+                limit: 1,
+            };
+            translate(&request, out);
+        } else {
+            self.translator.translate(words, entry, ctx, out);
+            MAPPED.fetch_add(u32::from(out.maps.len() > 1), Ordering::Relaxed);
+        }
+        assert_eq!(out.check(), Ok(()));
+        true
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.translator.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.translator.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.translator.reach(vcpu, word)
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 32) % u64::from(end)) as u32
+    }
+}
+
+/// X20 and X21 count loops, and X22 holds the window's address. The others change at random.
+const COUNTERS: [u32; 2] = [20, 21];
+const BASE: u32 = 22;
+
+/// The first of a pair that has neither the counters nor the base in it.
+fn even(register: u32) -> u32 {
+    if register == BASE + 1 {
+        BASE + 2
+    } else {
+        register & !1
+    }
+}
+
+struct Program {
+    words: Vec<u32>,
+    /// Calls, whose target comes last.
+    calls: Vec<usize>,
+    random: Random,
+}
+
+impl Program {
+    fn register(&mut self) -> u32 {
+        let any = self.random.below(27);
+        if any >= COUNTERS[0] { any + 3 } else { any }
+    }
+
+    /// One or two instructions of a kind that goes on behind them.
+    fn plain(&mut self) {
+        let [d, n, m, a] = [0; 4].map(|_| self.register());
+        let small = self.random.below(64);
+        let word = match self.random.below(21) {
+            0 => 0x8b00_0000 | m << 16 | n << 5 | d, // add x
+            1 => 0x4b00_0000 | m << 16 | n << 5 | d, // sub w
+            2 => 0xca00_0000 | m << 16 | small << 10 | n << 5 | d, // eor x, lsl
+            3 => 0x9b00_0000 | m << 16 | a << 10 | n << 5 | d, // madd
+            4 => 0xab00_0000 | m << 16 | n << 5 | d, // adds x
+            5 => 0xeb00_0000 | m << 16 | n << 5 | d, // subs x
+            6 => 0x9a00_0000 | m << 16 | n << 5 | d, // adc
+            7 => 0x9a80_0000 | m << 16 | self.random.below(14) << 12 | n << 5 | d, // csel
+            8 => 0xf940_0000 | small << 10 | BASE << 5 | d, // ldr x
+            9 => 0xf900_0000 | small << 10 | BASE << 5 | d, // str x
+            10 => {
+                0xa940_0000 | (small % 32) << 15 | m << 10 | BASE << 5 | if d == m { 23 } else { d }
+            } // ldp
+            11 => 0xa900_0000 | (small % 32) << 15 | m << 10 | BASE << 5 | d, // stp
+            12 => 0x4ee0_8400 | m << 16 | n << 5 | d, // add v.2d
+            13 => 0x4e08_1c00 | n << 5 | d,          // ins v.d[0], x
+            14 => 0x3dc0_0000 | small << 10 | BASE << 5 | d, // ldr q
+            15 => 0x3d80_0000 | small << 10 | BASE << 5 | d, // str q
+            16 => 0x4820_7c00 | even(m) << 16 | BASE << 5 | even(d), // casp x
+            17 => 0xf820_0000 | m << 16 | BASE << 5 | d, // ldadd x
+            18 => 0x3a00_080d | n << 5,              // setf8, which is done by a call
+            19 => 0x2e20_9c00 | m << 16 | n << 5 | d, // pmul v.8b, by a call too
+            // A loop of these leaves the window in the end, and faults.
+            _ => 0xf840_0400 | ((small & !1) * 8) << 12 | BASE << 5 | d, // ldr x, [x22], #n
+        };
+        self.words.push(word);
+    }
+
+    fn block(&mut self, depth: usize) {
+        for _ in 0..1 + self.random.below(3) {
+            for _ in 0..self.random.below(8) {
+                self.plain();
+            }
+            match self.random.below(6) {
+                0 | 1 if depth < COUNTERS.len() => self.repeat(depth),
+                2 => self.skip(depth),
+                3 => {
+                    self.calls.push(self.words.len());
+                    self.words.push(0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A loop: its counter goes down to 0.
+    fn repeat(&mut self, depth: usize) {
+        let counter = COUNTERS[depth];
+        let turns = 1 + self.random.below(3);
+        self.words.push(0xd280_0000 | turns << 5 | counter);
+        let start = self.words.len();
+        self.block(depth + 1);
+        let back = |from: usize| (start as i32 - from as i32) as u32 & 0x7_ffff;
+        if self.random.below(2) == 0 {
+            self.words.push(0xf100_0400 | counter << 5 | counter); // subs
+            self.words.push(0x5400_0001 | back(self.words.len()) << 5); // b.ne
+        } else {
+            self.words.push(0xd100_0400 | counter << 5 | counter); // sub
+            self.words
+                .push(0xb500_0000 | back(self.words.len()) << 5 | counter); // cbnz
+        }
+    }
+
+    /// A branch over a block, on a condition or a register.
+    fn skip(&mut self, depth: usize) {
+        let at = self.words.len();
+        let (condition, register) = (self.random.below(14), self.register());
+        let on_flags = self.random.below(2) == 0;
+        self.words.push(0);
+        self.block(depth);
+        let over = (self.words.len() - at) as u32;
+        self.words[at] = if on_flags {
+            0x5400_0000 | over << 5 | condition
+        } else {
+            0x3600_0000 | over << 5 | register // tbz #0
+        };
+    }
+
+    fn code(seed: u64) -> Vec<u32> {
+        let mut this = Program {
+            words: Vec::new(),
+            calls: Vec::new(),
+            random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+        };
+        this.block(0);
+        let end = this.words.len();
+        this.words.push(0);
+        let function = this.words.len();
+        for _ in 0..3 {
+            this.plain();
+        }
+        this.words.push(0xd65f_03c0); // ret
+        this.words[end] = 0x1400_0000 | (this.words.len() - end) as u32; // b to the end
+        for call in this.calls {
+            this.words[call] = 0x9400_0000 | (function - call) as u32;
+        }
+        this.words
+    }
+}
+
+fn start(seed: u64) -> (State, Box<[u8; WINDOW_BYTES]>) {
+    let mut random = Random(seed + 77);
+    let mut number = || u64::from(random.below(!0)) << 32 | u64::from(random.below(!0));
+    let mut x = std::array::from_fn(|_| number());
+    x[BASE as usize] = WINDOW_AT + WINDOW_BYTES as u64 - 1040;
+    let state = State {
+        x,
+        sp: WINDOW_AT + 4096,
+        pc: CODE_AT,
+        nzcv: 0b0110 << 28,
+        v: std::array::from_fn(|_| u128::from(number()) << 64 | u128::from(number())),
+        fpcr: 0,
+        fpsr: 0,
+    };
+    (state, Box::new(std::array::from_fn(|at| (at * 7) as u8)))
+}
+
+type Ended = (Outcome, State, Box<[u8; WINDOW_BYTES]>);
+
+fn run(tester: &mut Tester<Either>, words: &[u32], seed: u64) -> Ended {
+    let (mut state, mut bytes) = start(seed);
+    let mut window = Window {
+        at: WINDOW_AT,
+        bytes: &mut bytes,
+    };
+    let outcome = tester.run(words, &mut state, &mut window);
+    if !matches!(outcome, Outcome::Done | Outcome::Undefined) {
+        // A fault may find old flags, if they are overwritten before anything reads them.
+        state.nzcv = 0;
+    }
+    (outcome, state, bytes)
+}
+
+#[test]
+fn registers_kept_elsewhere_are_the_same_registers() {
+    let plan = Plan::new(Features::default());
+    let either = Either {
+        translator: Translator::new(plan.clone()),
+        plan: plan.clone(),
+    };
+    let mut tester = Tester::new(either, plan).unwrap();
+    let (mut faults, mut done, mut interruptions) = (0, 0, 0);
+    for seed in 1..400 {
+        let mut words = Program::code(seed);
+        words.push(0xd503_201f); // nop
+        let mut marked = words.clone();
+        marked.extend([0, MARK]);
+        let expected = run(&mut tester, &marked, seed);
+        // Where the marked words end, there is one more that is undefined.
+        let expected = (
+            match expected.0 {
+                Outcome::Undefined => Outcome::Done,
+                other => other,
+            },
+            expected.1,
+            expected.2,
+        );
+        faults += u32::from(expected.0 != Outcome::Done);
+        done += u32::from(expected.0 == Outcome::Done);
+        let result = run(&mut tester, &words, seed);
+        assert!(
+            result == expected,
+            "seed {seed}: {:?}\n{:#x?}\nand not {:?}\n{:#x?}\n{words:#010x?}",
+            result.0,
+            result.1,
+            expected.0,
+            expected.1
+        );
+        if seed % 8 != 0 {
+            continue;
+        }
+        // Every host instruction of the first turns, and then some.
+        for after in (1..).map(|n: u32| if n < 600 { n } else { 600 + (n - 600) * 37 }) {
+            tester.interrupt_after(after);
+            let result = run(&mut tester, &words, seed);
+            if !tester.was_interrupted() || after > 5000 {
+                break;
+            }
+            interruptions += 1;
+            assert!(
+                result == expected,
+                "seed {seed} interrupted after {after}: {:?}\n{:#x?}\nand not {:?}\n{:#x?}\n{words:#010x?}",
+                result.0,
+                result.1,
+                expected.0,
+                expected.1
+            );
+        }
+    }
+    let mapped = MAPPED.load(Ordering::Relaxed);
+    println!(
+        "{faults} faults, {done} done, {interruptions} interruptions, {mapped} units with maps"
+    );
+    assert!(faults > 20 && done > 200 && mapped > 200 && interruptions > 2000);
+}

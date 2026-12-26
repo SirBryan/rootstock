@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use a64::{Flow, HintOp, Inst, decode};
+use a64::{Flow, HintOp, Inst, Mask, Reg, Wb, decode};
 
 use crate::system::DC_ZVA;
 
@@ -35,6 +35,13 @@ pub(crate) struct Step {
     /// The flags that are read before they are written, once this instruction is done. One bit each, as
     /// in [`a64::Mask::nzcv`].
     pub(crate) live: u8,
+    /// Those that are read before they are written from here on, this instruction included.
+    pub(crate) needs: u8,
+    pub(crate) uses: Mask,
+    pub(crate) defs: Mask,
+    pub(crate) after: After,
+    /// The place in the region of the word it jumps to, if that is one of the region's.
+    pub(crate) to: Option<u32>,
 }
 
 /// Where control goes after an instruction, as far as the region is concerned.
@@ -84,6 +91,30 @@ pub(crate) fn waits(op: HintOp) -> bool {
     )
 }
 
+/// Whether functions begin like this. Behind a call, it means that the call does not come back, and what
+/// follows it is another function. Where it does come back, the unit is left there.
+fn begins_function(inst: &Inst) -> bool {
+    matches!(
+        *inst,
+        Inst::Pac {
+            auth: false,
+            rd: Reg(30),
+            ..
+        } | Inst::AddSubImm {
+            sf: true,
+            sub: true,
+            s: false,
+            rd: Reg::SP,
+            rn: Reg::SP,
+            ..
+        } | Inst::StorePair {
+            rn: Reg::SP,
+            wb: Wb::Pre,
+            ..
+        }
+    )
+}
+
 /// Everything reached from `entry` without leaving `words`, up to `limit` instructions, in the order of
 /// their addresses.
 pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
@@ -102,13 +133,18 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
         while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
             seen.add(word);
             let inst = decode(words[word as usize]);
+            let after = after(word, &inst);
             steps.push(Step {
                 word,
                 inst,
                 leader: false,
                 live: ALL,
+                needs: 0,
+                uses: inst.uses(),
+                defs: inst.defs(),
+                after,
+                to: None,
             });
-            let after = after(word, &inst);
             if let Some(target) = after.jump.and_then(inside) {
                 leaders.add(target);
                 open.push(target);
@@ -118,14 +154,19 @@ pub(crate) fn region(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
             }
             word += 1;
             let called = matches!(inst.flow(), Flow::Call(_) | Flow::CallReg);
-            if called && (word as usize) < words.len() {
+            if called && let Some(&next) = words.get(word as usize) {
+                if begins_function(&decode(next)) {
+                    break;
+                }
                 leaders.add(word);
             }
         }
     }
     steps.sort_unstable_by_key(|step| step.word);
-    for step in &mut steps {
-        step.leader = leaders.has(step.word);
+    for at in 0..steps.len() {
+        let to = steps[at].after.jump.and_then(|word| find(&steps, word));
+        steps[at].to = to.map(|to| to as u32);
+        steps[at].leader = leaders.has(steps[at].word);
     }
     flags(&mut steps);
     steps
@@ -137,30 +178,32 @@ pub(crate) fn find(steps: &[Step], word: i64) -> Option<usize> {
     steps.binary_search_by_key(&word, |step| step.word).ok()
 }
 
-/// Fills in [`Step::live`]. Whoever comes after the region may read every flag.
+/// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read every flag.
 fn flags(steps: &mut [Step]) {
     // A loop's end is met before its start, so what it needs shows in the round after.
-    let mut before = alloc::vec![0; steps.len()];
     loop {
         let mut changed = false;
         for at in (0..steps.len()).rev() {
-            let Step { word, inst, .. } = steps[at];
-            let after = after(word, &inst);
-            let at_word = |word: i64| find(steps, word).map_or(ALL, |to| before[to]);
-            let next = match inst.flow() {
+            let step = steps[at];
+            let next = match step.inst.flow() {
                 // What a called function does with them is not known.
                 Flow::Call(_) | Flow::CallReg => ALL,
-                _ if after.next => match steps.get(at + 1) {
-                    Some(step) if step.word == word + 1 => before[at + 1],
+                _ if step.after.next => match steps.get(at + 1) {
+                    Some(next) if next.word == step.word + 1 => next.needs,
                     _ => ALL,
                 },
-                _ if after.jump.is_none() => ALL,
+                _ if step.after.jump.is_none() => ALL,
                 _ => 0,
             };
-            let live = next | after.jump.map_or(0, at_word);
-            let needed = inst.uses().nzcv | live & !inst.defs().nzcv;
-            changed |= needed != before[at];
-            before[at] = needed;
+            let jump = match step.to {
+                Some(to) => steps[to as usize].needs,
+                None if step.after.jump.is_some() => ALL,
+                None => 0,
+            };
+            let live = next | jump;
+            let needs = step.uses.nzcv | live & !step.defs.nzcv;
+            changed |= needs != step.needs;
+            steps[at].needs = needs;
             steps[at].live = live;
         }
         if !changed {
@@ -208,6 +251,15 @@ mod tests {
     }
 
     #[test]
+    fn a_function_behind_a_call_is_not_part_of_the_region() {
+        // PACIBSP; SUB SP, SP, #64; STP X29, X30, [SP, #-16]!
+        for begins in [0xd503_237f, 0xd101_03ff, 0xa9bf_7bfd] {
+            assert_eq!(words(&region(&[NOP, bl(9), begins, RET], 0, 100)), [0, 1]);
+            assert_eq!(words(&region(&[NOP, begins, RET], 0, 100)), [0, 1, 2]);
+        }
+    }
+
+    #[test]
     fn a_branch_out_of_the_words_ends_the_region() {
         let steps = region(&[NOP, b_eq(100), b(-5)], 0, 100);
         assert_eq!(words(&steps), [0, 1, 2]);
@@ -226,7 +278,7 @@ mod tests {
             let steps = region(code, 0, 100);
             steps.iter().map(|step| step.live).collect()
         };
-        const Z: u8 = a64::Mask::Z;
+        const Z: u8 = Mask::Z;
         // Both ways lead to another CMP.
         assert_eq!(live(&[CMP, NOP, b_eq(1), CMP, RET])[..4], [Z, Z, 0, ALL]);
         // One of them leaves.
