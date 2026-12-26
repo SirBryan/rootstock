@@ -42,7 +42,6 @@ impl Emitter<'_> {
 
     /// The same for a source of which the lowest `size` count. What is above them is zero if they come
     /// from the vCPU, and else whatever it is.
-    #[expect(dead_code, reason = "for the scalar instructions")]
     pub(crate) fn vector_read_low(&mut self, register: V, size: Size, scratch: Xmm) -> Xmm {
         let load = match size {
             Size::S => VMOVD,
@@ -57,7 +56,6 @@ impl Emitter<'_> {
     }
 
     /// Whether all bits from `size` on, S or D, are known to be zero.
-    #[expect(dead_code, reason = "for the operations on 64 bits and scalars")]
     pub(crate) fn vector_is_low(&self, register: V, size: Size) -> bool {
         let known = match size {
             Size::S => self.zeros.from_32,

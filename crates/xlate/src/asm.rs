@@ -1054,6 +1054,13 @@ impl Asm {
         self.wrote_memory(to);
     }
 
+    /// The same between registers, for an instruction whose destination is where others have a source.
+    pub(crate) fn vector_into(&mut self, op: Vop, to: Xmm, from: Xmm, value: u8) {
+        self.vex(op, from.0, 0, to.into(), 1);
+        self.byte(value);
+        self.wrote_vector(to);
+    }
+
     /// All 16 bytes at an aligned address, in one access.
     pub(crate) fn vector_load(&mut self, to: Xmm, from: Mem) {
         self.vector(LOAD, to, Xmm(0), from);

@@ -16,7 +16,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 
 - `src/region.rs`: which instructions become one unit, and which flags are still read.
 - `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
-- `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/vector.rs`: one kind of instruction each.
+- `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/fp.rs`, `src/vector.rs`: one kind of instruction each.
 - `src/asm.rs`, `src/vop.rs`: x86's encodings.
 - `src/soft.rs` and `src/soft/`: instructions done in Rust, where x86 code would be long or give another answer.
 - `src/translator.rs`: `Translator`, which is what [`runtime`](../runtime) uses.
@@ -26,6 +26,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `tests/chip.rs` runs every recorded instruction case and compares it with what a real ARM chip did. It names the few
   accepted differences, and holds how many cases are translated.
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
+- `src/fp/tests.rs` runs short random programs of scalar floating point, in every mode of FPCR, and compares them with
+  `src/soft/`.
 - `src/asm/tests.rs` has a disassembler read back what the assembler wrote. It needs GNU binutils, on Linux.
 
 The first two run translated code, so they need an x86-64 host.

@@ -1,0 +1,1011 @@
+//! Scalar floating point.
+//!
+//! x86 rounds as ARM does, so the ordinary case is x86's instruction for it. Where the answer is another
+//! one, the CPU traps and the runtime does the instruction (docs/interfaces.md, section 6): for a
+//! signaling NaN, an invalid operation, and, with FPCR.FZ set, for denormal numbers. This asks two
+//! things of the code here. What may trap comes before the destination is written, which may be a source
+//! too. And where ARM looks at an operand that x86 passes over, an instruction is added that looks.
+//!
+//! What x86 says nothing about is tested for: `Emitter::rare_if` leaves it to the runtime. In FPCR's
+//! default state that is only numbers too large for a rounding or a conversion.
+//!
+//! The rest of the destination register becomes zero. x86 takes those bits from the first source, so an
+//! instruction whose first source is known to be zero there needs nothing more.
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests;
+
+use a64::{Cond, Fp1Op, Fp2Op, Fp3Op, Inst, Reg, Round, Size, V};
+use state::Flags;
+use unit::Ctx;
+
+use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Vop, Width, Xmm};
+use crate::emit::{Done, Emitter, Form, Test, Uncovered};
+use crate::vop::*;
+
+/// The immediates of `VROUNDSD`: the first three tell of an inexact result.
+const TO_EVEN: u8 = 0;
+const DOWN: u8 = 1;
+const UP: u8 = 2;
+const AS_MXCSR: u8 = 4;
+/// Added: it doesn't tell.
+const QUIET: u8 = 8;
+const TO_ZERO: u8 = 3 | QUIET;
+
+/// The instruction for S or for D.
+fn by(size: Size, single: Vop, double: Vop) -> Vop {
+    if size == Size::D { double } else { single }
+}
+
+/// The bits of 2 to the power of `exponent`, S or D.
+const fn power(size: Size, exponent: i32) -> u64 {
+    match size {
+        Size::D => ((1023 + exponent) as u64) << 52,
+        _ => ((127 + exponent) as u64) << 23,
+    }
+}
+
+/// The upper 32 bits of that, or all.
+const fn power_top(size: Size, exponent: i32) -> u32 {
+    match size {
+        Size::D => (power(size, exponent) >> 32) as u32,
+        _ => power(size, exponent) as u32,
+    }
+}
+
+const fn sign(size: Size) -> u128 {
+    1 << (size.bits() - 1)
+}
+
+const fn width(sf: bool) -> Width {
+    if sf { Width::B64 } else { Width::B32 }
+}
+
+impl Emitter<'_> {
+    /// The instructions of this module.
+    pub(crate) fn scalar_float(&mut self, inst: &Inst) -> Done {
+        // Halves of another format, or of which the denormal ones are zero.
+        let halves = !self.ctx.has(Ctx::FP_HALF);
+        match *inst {
+            Inst::Fp1 { op, size, vd, vn }
+                if matches!(op, Fp1Op::Mov | Fp1Op::Abs | Fp1Op::Neg) =>
+            {
+                self.move_float(op, size, vd, vn);
+            }
+            Inst::FmovToGp {
+                size, top, rd, vn, ..
+            } => self.float_to_general(size, top, rd, vn),
+            Inst::FmovFromGp {
+                size, top, vd, rn, ..
+            } => self.general_to_float(size, top, vd, rn),
+            Inst::FmovImm { size, vd, bits } => {
+                let to = self.vector_dest(vd, self.vector_scratch()[0]);
+                let bits = self.asm.constant(bits.into());
+                self.asm.vector(VMOVAPS, to, Xmm(0), bits);
+                self.vector_write_low(vd, size, to);
+            }
+            Inst::Fcsel {
+                size,
+                vd,
+                vn,
+                vm,
+                cond,
+            } => self.select_float(size, vd, vn, vm, cond),
+
+            Inst::Fp1 { size: Size::H, .. }
+            | Inst::Fp2 { size: Size::H, .. }
+            | Inst::Fp3 { size: Size::H, .. }
+            | Inst::Fcvt { from: Size::H, .. }
+            | Inst::Fcvt { to: Size::H, .. }
+            | Inst::FpToInt { size: Size::H, .. }
+            | Inst::IntToFp { size: Size::H, .. }
+                if !halves =>
+            {
+                self.operate();
+            }
+            Inst::Fcmp { size: Size::H, .. }
+            | Inst::FcmpZero { size: Size::H, .. }
+            | Inst::Fccmp { size: Size::H, .. }
+                if !halves =>
+            {
+                self.operate();
+                self.flags_are_saved();
+            }
+
+            Inst::Fp1 { op, size, vd, vn } => match op {
+                Fp1Op::Sqrt => self.root(size, vd, vn),
+                Fp1Op::RintA => self.round_away(size, vd, vn),
+                Fp1Op::Rint32Z => self.round_within(VCVTTSS2SI, VCVTTSD2SI, false, size, vd, vn),
+                Fp1Op::Rint32X => self.round_within(VCVTSS2SI, VCVTSD2SI, false, size, vd, vn),
+                Fp1Op::Rint64Z => self.round_within(VCVTTSS2SI, VCVTTSD2SI, true, size, vd, vn),
+                Fp1Op::Rint64X => self.round_within(VCVTSS2SI, VCVTSD2SI, true, size, vd, vn),
+                Fp1Op::RintN => self.round(TO_EVEN | QUIET, size, vd, vn),
+                Fp1Op::RintM => self.round(DOWN | QUIET, size, vd, vn),
+                Fp1Op::RintP => self.round(UP | QUIET, size, vd, vn),
+                Fp1Op::RintZ => self.round(TO_ZERO, size, vd, vn),
+                Fp1Op::RintX => self.round(AS_MXCSR, size, vd, vn),
+                Fp1Op::RintI => self.round(AS_MXCSR | QUIET, size, vd, vn),
+                Fp1Op::Mov | Fp1Op::Abs | Fp1Op::Neg => return Err(Uncovered),
+            },
+            Inst::Fp2 {
+                op,
+                size,
+                vd,
+                vn,
+                vm,
+            } => match op {
+                Fp2Op::Add => self.arithmetic(VADDSS, VADDSD, size, vd, vn, vm),
+                Fp2Op::Sub => self.arithmetic(VSUBSS, VSUBSD, size, vd, vn, vm),
+                Fp2Op::Div => self.arithmetic(VDIVSS, VDIVSD, size, vd, vn, vm),
+                Fp2Op::Mul => self.multiply(false, size, vd, vn, vm),
+                Fp2Op::Nmul => self.multiply(true, size, vd, vn, vm),
+                // A quiet NaN is an invalid operand for x86 here, so the two kinds are one.
+                Fp2Op::Max | Fp2Op::MaxNm => self.extreme(true, size, vd, vn, vm),
+                Fp2Op::Min | Fp2Op::MinNm => self.extreme(false, size, vd, vn, vm),
+            },
+            Inst::Fp3 {
+                op,
+                size,
+                vd,
+                vn,
+                vm,
+                va,
+            } => self.fused_multiply(op, size, vd, [vn, vm, va]),
+            Inst::Fcvt { from, to, vd, vn } => self.convert_float(from, to, vd, vn)?,
+            // Rare, and long where the CPU has nothing for it.
+            Inst::Bfcvt { .. } => self.operate(),
+            Inst::Fcmp {
+                signal,
+                size,
+                vn,
+                vm,
+            } => self.compare_float(signal, size, vn, Some(vm)),
+            Inst::FcmpZero { signal, size, vn } => self.compare_float(signal, size, vn, None),
+            Inst::Fccmp {
+                signal,
+                size,
+                vn,
+                vm,
+                nzcv,
+                cond,
+            } => self.compare_float_if(cond, nzcv, signal, size, vn, vm),
+            Inst::FpToInt {
+                sf,
+                signed,
+                round,
+                size,
+                fbits,
+                rd,
+                vn,
+            } => {
+                if fbits != 0 {
+                    self.convert_to_fixed(sf, signed, size, fbits, rd, vn);
+                } else if signed {
+                    self.convert_to_signed(sf, round, size, rd, vn);
+                } else {
+                    self.convert_to_unsigned(sf, round, size, rd, vn);
+                }
+            }
+            Inst::IntToFp {
+                size: Size::H,
+                fbits: 1..,
+                ..
+            } => self.operate(),
+            Inst::IntToFp {
+                sf,
+                signed,
+                size,
+                fbits,
+                vd,
+                rn,
+            } => self.convert_integer(sf, signed, size, fbits, vd, rn),
+            Inst::Fjcvtzs { rd, vn } => self.convert_to_low_integer(rd, vn),
+            _ => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ operands and results
+
+    fn flushes(&self) -> bool {
+        self.ctx.has(Ctx::FP_FLUSH)
+    }
+
+    fn one_nan(&self) -> bool {
+        self.ctx.has(Ctx::FP_ONE_NAN)
+    }
+
+    /// Whether what [`Emitter::vector_read_low`] gives has nothing but the number.
+    fn is_clean(&self, register: V, size: Size) -> bool {
+        self.vector_home(register).is_none() || self.vector_is_low(register, size)
+    }
+
+    fn zero(&mut self, register: Xmm) {
+        self.asm.vector(VXORPS, register, register, register);
+    }
+
+    /// `to` = a half as a single, and nothing else that could trap.
+    fn widen_half(&mut self, to: Xmm, from: V) {
+        let from = self.vector_read(from, to);
+        let mask = self.asm.constant(0xffff);
+        self.asm.vector(VPAND, to, from, mask);
+        self.asm.vector(VCVTPH2PS, to, Xmm(0), to);
+    }
+
+    /// The register = a single, with nothing beside it, rounded to a half.
+    fn write_half(&mut self, vd: V, from: Xmm) {
+        let to = self.vector_dest(vd, from);
+        self.asm.vector_into(VCVTPS2PH, to, from, AS_MXCSR);
+        self.vector_write_low(vd, Size::H, to);
+    }
+
+    /// The register = `value`, which is in a scratch register or already there.
+    fn write_float(&mut self, vd: V, size: Size, value: Xmm, clean: bool) {
+        if clean {
+            self.vector_write_low(vd, size, value);
+        } else {
+            self.vector_end(vd, size, value);
+        }
+    }
+
+    /// Leaves a NaN to the runtime if there is only one that may come out.
+    fn check_nan(&mut self, size: Size, value: Xmm) {
+        if self.one_nan() {
+            self.asm
+                .vector_flags(by(size, VUCOMISS, VUCOMISD), value, value);
+            self.rare_if(Cc::P);
+        }
+    }
+
+    /// The same for a result that may be the smallest normal number: x86 has then rounded up to it, and
+    /// ARM flushed it before that.
+    fn check_result(&mut self, size: Size, value: Xmm) {
+        if !self.flushes() {
+            return self.check_nan(size, value);
+        }
+        let [_, u, _] = self.vector_scratch();
+        let digits = self.asm.constant(sign(size) - 1);
+        let smallest = power(size, if size == Size::D { -1022 } else { -126 });
+        let smallest = self.asm.constant(smallest.into());
+        self.asm.vector(VANDPS, u, value, digits);
+        self.asm
+            .vector_flags(by(size, VUCOMISS, VUCOMISD), u, smallest);
+        // Or a NaN.
+        self.rare_if(Cc::E);
+    }
+
+    /// Traps for a denormal operand where the instructions for the operation don't.
+    fn look_at(&mut self, size: Size, value: Xmm) {
+        if self.flushes() {
+            self.asm
+                .vector_flags(by(size, VUCOMISS, VUCOMISD), value, value);
+        }
+    }
+
+    // ------------------------------------------------------------------ moves
+
+    fn move_float(&mut self, op: Fp1Op, size: Size, vd: V, vn: V) {
+        let [t, ..] = self.vector_scratch();
+        let to = self.vector_dest(vd, t);
+        let clean = size != Size::H && self.is_clean(vn, size);
+        let n = self.vector_read_low(vn, size, to);
+        let (mut value, mut clean) = (n, clean);
+        if op == Fp1Op::Abs {
+            let digits = self.asm.constant(sign(size) - 1);
+            self.asm.vector(VANDPS, to, n, digits);
+            (value, clean) = (to, true);
+        } else if op == Fp1Op::Neg {
+            let sign = self.asm.constant(sign(size));
+            self.asm.vector(VXORPS, to, n, sign);
+            value = to;
+        }
+        if clean {
+            return self.vector_write_low(vd, size, value);
+        }
+        match size {
+            Size::S => self.asm.vector_imm(VINSERTPS, to, value, value, 0b1110),
+            Size::D => self.asm.vector(VMOVQ, to, Xmm(0), value),
+            _ => {
+                let mask = self.asm.constant(0xffff);
+                self.asm.vector(VPAND, to, value, mask);
+            }
+        }
+        self.vector_write_low(vd, size, to);
+    }
+
+    fn float_to_general(&mut self, size: Size, top: bool, rd: Reg, vn: V) {
+        let to = self.dest(rd, RAX);
+        match (self.vector_home(vn), size) {
+            (Some(home), _) if top => self.asm.high_half(to, home),
+            (Some(home), Size::D) => self.asm.low_half(to, home),
+            (Some(home), _) => {
+                self.asm.general_from_reg(VMOVD_STORE, Width::B32, to, home);
+                if size == Size::H {
+                    self.asm.zero_extend(Width::B16, to, to);
+                }
+            }
+            (None, _) => {
+                let slot = Self::vector_slot(vn);
+                let slot = Mem {
+                    disp: slot.disp + if top { 8 } else { 0 },
+                    ..slot
+                };
+                match size {
+                    Size::H => self.asm.zero_extend(Width::B16, to, slot),
+                    _ => self.asm.mov(width(size == Size::D), to, slot),
+                }
+            }
+        }
+        self.write(rd, to);
+    }
+
+    fn general_to_float(&mut self, size: Size, top: bool, vd: V, rn: Reg) {
+        let [t, ..] = self.vector_scratch();
+        let to = self.vector_dest(vd, t);
+        if top {
+            let from = self.operand(rn, RAX);
+            let old = self.vector_read(vd, to);
+            self.asm.insert_high(old, from);
+            return self.vector_write(vd, old);
+        }
+        if rn == Reg::ZR {
+            self.zero(to);
+        } else {
+            let from = self.operand(rn, RAX);
+            match size {
+                Size::D => self.asm.low_from(to, from),
+                Size::H => {
+                    self.asm.zero_extend(Width::B16, RAX, from);
+                    self.asm.vector_from(VMOVD, Width::B32, to, Xmm(0), RAX);
+                }
+                _ => self.asm.vector_from(VMOVD, Width::B32, to, Xmm(0), from),
+            }
+        }
+        self.vector_write_low(vd, size, to);
+    }
+
+    fn select_float(&mut self, size: Size, vd: V, vn: V, vm: V, cond: Cond) {
+        let [t, ..] = self.vector_scratch();
+        let test = self.test(cond);
+        let w = width(size == Size::D);
+        let mut read = |register, scratch| match self.vector_home(register) {
+            Some(home) if size == Size::D => {
+                self.asm.low_half(scratch, home);
+                Rm::Reg(scratch)
+            }
+            Some(home) => {
+                self.asm.general_from_reg(VMOVD_STORE, w, scratch, home);
+                Rm::Reg(scratch)
+            }
+            None => Rm::Mem(Self::vector_slot(register)),
+        };
+        let (n, m) = (read(vn, RAX), read(vm, RCX));
+        if n != Rm::Reg(RAX) {
+            self.asm.mov(w, RAX, n);
+        }
+        self.move_if(w, test.not(), RAX, m);
+        let to = self.vector_dest(vd, t);
+        match size {
+            Size::D => self.asm.low_from(to, RAX),
+            _ => {
+                if size == Size::H {
+                    self.asm.zero_extend(Width::B16, RAX, RAX);
+                }
+                self.asm.vector_from(VMOVD, w, to, Xmm(0), RAX);
+            }
+        }
+        self.vector_write_low(vd, size, to);
+    }
+
+    // ------------------------------------------------------------------ arithmetic
+
+    /// Where a result can go that needs no check: to its register, if nothing comes with it.
+    fn result(&self, vd: V, direct: bool) -> Xmm {
+        let [t, ..] = self.vector_scratch();
+        if direct { self.vector_dest(vd, t) } else { t }
+    }
+
+    fn arithmetic(&mut self, single: Vop, double: Vop, size: Size, vd: V, vn: V, vm: V) {
+        let [t, u, _] = self.vector_scratch();
+        if size == Size::H {
+            self.widen_half(t, vn);
+            self.widen_half(u, vm);
+            self.asm.vector(single, t, t, u);
+            self.check_nan(Size::S, t);
+            return self.write_half(vd, t);
+        }
+        let clean = self.is_clean(vn, size);
+        let n = self.vector_read_low(vn, size, t);
+        let m = self.vector_operand(vm);
+        let to = self.result(vd, clean && !self.one_nan());
+        self.asm.vector(by(size, single, double), to, n, m);
+        self.check_nan(size, to);
+        self.write_float(vd, size, to, clean);
+    }
+
+    fn multiply(&mut self, negate: bool, size: Size, vd: V, vn: V, vm: V) {
+        let [t, u, _] = self.vector_scratch();
+        if size == Size::H {
+            self.widen_half(t, vn);
+            self.widen_half(u, vm);
+            self.asm.vector(VMULSS, t, t, u);
+            self.check_nan(Size::S, t);
+            if negate {
+                // After it is rounded, and that depends on the sign.
+                self.asm.vector_into(VCVTPS2PH, t, t, AS_MXCSR);
+                let sign = self.asm.constant(sign(size));
+                let to = self.vector_dest(vd, t);
+                self.asm.vector(VPXOR, to, t, sign);
+                return self.vector_write_low(vd, size, to);
+            }
+            return self.write_half(vd, t);
+        }
+        let clean = self.is_clean(vn, size);
+        let n = self.vector_read_low(vn, size, t);
+        let m = self.vector_operand(vm);
+        let direct = clean && !negate && !self.one_nan() && !self.flushes();
+        let to = self.result(vd, direct);
+        self.asm.vector(by(size, VMULSS, VMULSD), to, n, m);
+        self.check_result(size, to);
+        if negate {
+            let sign = self.asm.constant(sign(size));
+            self.asm.vector(VXORPS, to, to, sign);
+        }
+        self.write_float(vd, size, to, clean);
+    }
+
+    /// x86 gives its second operand for two zeros, so it is asked both ways round.
+    fn extreme(&mut self, largest: bool, size: Size, vd: V, vn: V, vm: V) {
+        let [t, u, w] = self.vector_scratch();
+        let (op, join) = if largest {
+            (by(size, VMAXSS, VMAXSD), VANDPS)
+        } else {
+            (by(size, VMINSS, VMINSD), VORPS)
+        };
+        if size == Size::H {
+            self.widen_half(t, vn);
+            self.widen_half(u, vm);
+            self.asm.vector(op, w, t, u);
+            self.asm.vector(op, u, u, t);
+            self.asm.vector(join, t, w, u);
+            return self.write_half(vd, t);
+        }
+        let (a, b) = (self.is_clean(vn, size), self.is_clean(vm, size));
+        let clean = if largest { a || b } else { a && b };
+        let n = self.vector_read_low(vn, size, t);
+        let m = self.vector_read_low(vm, size, u);
+        self.asm.vector(op, w, n, m);
+        self.asm.vector(op, u, m, n);
+        let to = self.result(vd, clean);
+        self.asm.vector(join, to, w, u);
+        self.write_float(vd, size, to, clean);
+    }
+
+    /// Rounded once. The addend is negated for x86's `sub` forms, the product for its `n` forms, and a
+    /// NaN is not, on either side.
+    fn fused_multiply(&mut self, op: Fp3Op, size: Size, vd: V, [vn, vm, va]: [V; 3]) {
+        let [t, u, w] = self.vector_scratch();
+        let (single, double) = match op {
+            Fp3Op::Madd => (VFMADD231SS, VFMADD231SD),
+            Fp3Op::Msub => (VFNMADD231SS, VFNMADD231SD),
+            Fp3Op::Nmadd => (VFNMSUB231SS, VFNMSUB231SD),
+            Fp3Op::Nmsub => (VFMSUB231SS, VFMSUB231SD),
+        };
+        if size == Size::H {
+            for (to, from) in [(t, va), (u, vn), (w, vm)] {
+                self.widen_half(to, from);
+                self.asm.vector(VCVTSS2SD, to, to, to);
+            }
+            self.asm.vector(double, t, u, w);
+            self.asm.vector_flags(VUCOMISD, t, t);
+            self.rare_if(Cc::P);
+            self.narrow_to_odd(t);
+            return self.write_half(vd, t);
+        }
+        let clean = self.is_clean(va, size);
+        let a = self.vector_read_low(va, size, t);
+        let n = self.vector_read_low(vn, size, u);
+        let m = self.vector_operand(vm);
+        // Of two quiet NaNs, ARM takes the addend first and x86 last. A comparison traps for any NaN; if
+        // only the last factor is one, both take that.
+        if self.one_nan() || self.flushes() {
+            // The check covers it.
+        } else if a.0 < 16 && n.0 < 16 {
+            const LESS: u8 = 1;
+            self.asm.vector_imm(by(size, VCMPSS, VCMPSD), w, a, n, LESS);
+        } else {
+            self.asm.vector_flags(by(size, VCOMISS, VCOMISD), a, n);
+        }
+        self.asm.vector_copy(t, a);
+        self.asm.vector(by(size, single, double), t, n, m);
+        self.check_result(size, t);
+        self.write_float(vd, size, t, clean);
+    }
+
+    /// `t` = the double there as a single, with a last bit that is set if anything was lost: so rounding
+    /// that once more is as rounding once.
+    fn narrow_to_odd(&mut self, t: Xmm) {
+        const LOST: u128 = (1 << 30) - 1;
+        let [_, u, _] = self.vector_scratch();
+        let lost = self.asm.constant(LOST);
+        let kept = self.asm.constant(u64::MAX as u128 & !LOST);
+        self.asm.vector(VPAND, u, t, lost);
+        self.asm.vector(VPADDQ, u, u, lost);
+        self.asm.vector(VPOR, u, u, t);
+        self.asm.vector(VPAND, u, u, kept);
+        self.asm.vector(VCVTPD2PS, t, Xmm(0), u);
+    }
+
+    /// `op`, from `vn` alone, with an immediate or without. Nothing comes with the result.
+    fn alone(&mut self, op: Vop, rounding: Option<u8>, size: Size, to: Xmm, vn: V) {
+        let [_, _, w] = self.vector_scratch();
+        self.zero(w);
+        let n = self.vector_operand(vn);
+        match rounding {
+            Some(rounding) => self.asm.vector_imm(op, to, w, n, rounding),
+            None => self.asm.vector(op, to, w, n),
+        }
+        self.check_nan(size, to);
+    }
+
+    fn root(&mut self, size: Size, vd: V, vn: V) {
+        let [t, ..] = self.vector_scratch();
+        if size == Size::H {
+            self.widen_half(t, vn);
+            self.asm.vector(VSQRTSS, t, t, t);
+            self.check_nan(Size::S, t);
+            return self.write_half(vd, t);
+        }
+        let to = self.result(vd, !self.one_nan());
+        self.alone(by(size, VSQRTSS, VSQRTSD), None, size, to, vn);
+        self.vector_write_low(vd, size, to);
+    }
+
+    // ------------------------------------------------------------------ comparisons
+
+    /// EFLAGS = `vn` compared with `vm`, or with 0; `swapped`: the other way round.
+    fn float_flags(&mut self, signal: bool, swapped: bool, size: Size, vn: V, vm: Option<V>) {
+        let [t, u, w] = self.vector_scratch();
+        let op = match (signal, size) {
+            (false, Size::D) => VUCOMISD,
+            (true, Size::D) => VCOMISD,
+            (false, _) => VUCOMISS,
+            (true, _) => VCOMISS,
+        };
+        let (first, second) = if size == Size::H {
+            self.widen_half(t, vn);
+            match vm {
+                Some(vm) => self.widen_half(u, vm),
+                None => self.zero(u),
+            }
+            if swapped {
+                (u, Vm::Reg(t))
+            } else {
+                (t, Vm::Reg(u))
+            }
+        } else {
+            match (vm, swapped) {
+                (Some(vm), false) => (self.vector_read_low(vn, size, t), self.vector_operand(vm)),
+                (Some(vm), true) => (self.vector_read_low(vm, size, t), self.vector_operand(vn)),
+                (None, false) => {
+                    self.zero(w);
+                    (self.vector_read_low(vn, size, t), Vm::Reg(w))
+                }
+                (None, true) => {
+                    self.zero(w);
+                    (w, self.vector_operand(vn))
+                }
+            }
+        };
+        self.asm.vector_flags(op, first, second);
+    }
+
+    fn compare_float(&mut self, signal: bool, size: Size, vn: V, vm: Option<V>) {
+        /// For these one test does with the operands exchanged, and two without. For GE and GT, and
+        /// their inverses, it is the other way round.
+        const SWAPPED: u16 = 1 << Cond::Cs as u16
+            | 1 << Cond::Cc as u16
+            | 1 << Cond::Mi as u16
+            | 1 << Cond::Pl as u16
+            | 1 << Cond::Hi as u16
+            | 1 << Cond::Ls as u16;
+        let read = self.next().map_or(0, |next| next.conditions());
+        let swapped = read & SWAPPED != 0;
+        self.float_flags(signal, swapped, size, vn, vm);
+        self.set_flags(Form::Compare { swapped });
+    }
+
+    fn compare_float_if(&mut self, cond: Cond, nzcv: u8, signal: bool, size: Size, vn: V, vm: V) {
+        let test = self.test(cond);
+        let otherwise = Flags::from_arm(u32::from(nzcv) << 28).0;
+        self.asm.mov_imm(RAX, otherwise.into());
+        let (first, second) = match test {
+            Test::Always => (None, None),
+            Test::Never => (Some(self.asm.skip()), None),
+            Test::One(a) => (Some(self.asm.skip_if(a.not())), None),
+            Test::Both(a, b) => {
+                let first = self.asm.skip_if(a.not());
+                (Some(first), Some(self.asm.skip_if(b.not())))
+            }
+            Test::Either(a, b) => {
+                let holds = self.asm.skip_if(a);
+                let not = self.asm.skip_if(b.not());
+                self.asm.land(holds);
+                (Some(not), None)
+            }
+        };
+        self.float_flags(signal, false, size, vn, Some(vm));
+        self.compared_to_ax(false);
+        for not in [first, second].into_iter().flatten() {
+            self.asm.land(not);
+        }
+        self.asm.ax_to_flags();
+        self.set_flags(Form::Borrow);
+    }
+
+    // ------------------------------------------------------------------ rounding and conversion
+
+    fn convert_float(&mut self, from: Size, to: Size, vd: V, vn: V) -> Done {
+        let [t, _, w] = self.vector_scratch();
+        let direct = self.result(vd, !self.one_nan());
+        match (from, to) {
+            (Size::S, Size::D) => {
+                self.alone(VCVTSS2SD, None, to, direct, vn);
+                self.vector_write_low(vd, to, direct);
+            }
+            (Size::D, Size::S) => {
+                self.zero(w);
+                let n = self.vector_operand(vn);
+                let value = if self.flushes() { t } else { direct };
+                self.asm.vector(VCVTSD2SS, value, w, n);
+                self.check_result(to, value);
+                self.vector_write_low(vd, to, value);
+            }
+            (Size::H, Size::S) => {
+                let n = self.vector_read(vn, t);
+                let mask = self.asm.constant(0xffff);
+                self.asm.vector(VPAND, t, n, mask);
+                self.asm.vector(VCVTPH2PS, direct, Xmm(0), t);
+                self.check_nan(to, direct);
+                self.vector_write_low(vd, to, direct);
+            }
+            (Size::H, Size::D) => {
+                self.widen_half(t, vn);
+                self.asm.vector(VCVTSS2SD, direct, t, t);
+                self.check_nan(to, direct);
+                self.vector_write_low(vd, to, direct);
+            }
+            (Size::S, Size::H) => {
+                let mut n = self.vector_read_low(vn, from, t);
+                if !self.is_clean(vn, from) {
+                    self.asm.vector_imm(VINSERTPS, t, n, n, 0b1110);
+                    n = t;
+                }
+                self.check_nan(from, n);
+                let to = self.vector_dest(vd, t);
+                self.asm.vector_into(VCVTPS2PH, to, n, AS_MXCSR);
+                self.vector_write_low(vd, Size::H, to);
+            }
+            (Size::D, Size::H) => {
+                let n = self.vector_read_low(vn, from, t);
+                self.look_at(from, n);
+                self.asm.vector(VMOVQ, t, Xmm(0), n);
+                self.check_nan(from, t);
+                self.narrow_to_odd(t);
+                self.write_half(vd, t);
+            }
+            _ => return Err(Uncovered),
+        }
+        Ok(())
+    }
+
+    fn round(&mut self, rounding: u8, size: Size, vd: V, vn: V) {
+        let [t, ..] = self.vector_scratch();
+        if size == Size::H {
+            self.widen_half(t, vn);
+            self.asm.vector_imm(VROUNDSS, t, t, t, rounding);
+            self.check_nan(Size::S, t);
+            return self.write_half(vd, t);
+        }
+        if self.flushes() {
+            let n = self.vector_read_low(vn, size, t);
+            self.look_at(size, n);
+        }
+        let to = self.result(vd, !self.one_nan());
+        self.alone(by(size, VROUNDSS, VROUNDSD), Some(rounding), size, to, vn);
+        self.vector_write_low(vd, size, to);
+    }
+
+    /// `to` = `from` made a little longer, so that halfway between two integers is more than that:
+    /// rounding it to the nearest is rounding ties away from 0. For less than 2 to the power of 51, or
+    /// 22 for S, where the last bit is less than a half.
+    fn break_ties(&mut self, to: Xmm, from: Xmm) {
+        let last = self.asm.constant(1);
+        self.asm.vector(VORPS, to, from, last);
+    }
+
+    fn round_away(&mut self, size: Size, vd: V, vn: V) {
+        let [t, u, w] = self.vector_scratch();
+        let (n, inner) = if size == Size::H {
+            self.widen_half(t, vn);
+            (t, Size::S)
+        } else {
+            let n = self.vector_read_low(vn, size, t);
+            self.look_at(size, n);
+            (n, size)
+        };
+        // What is larger is an integer already, or a NaN.
+        let digits = self.asm.constant(sign(inner) - 1);
+        let limit = power(inner, if inner == Size::D { 51 } else { 22 });
+        let limit = self.asm.constant(limit.into());
+        self.asm.vector(VANDPS, u, n, digits);
+        self.asm.vector(VMOVAPS, w, Xmm(0), limit);
+        self.asm.vector_flags(by(inner, VUCOMISS, VUCOMISD), w, u);
+        self.rare_if(Cc::Be);
+        self.break_ties(t, n);
+        self.zero(w);
+        let round = by(inner, VROUNDSS, VROUNDSD);
+        if size == Size::H {
+            self.asm.vector_imm(round, t, w, t, TO_EVEN | QUIET);
+            return self.write_half(vd, t);
+        }
+        let to = self.vector_dest(vd, t);
+        self.asm.vector_imm(round, to, w, t, TO_EVEN | QUIET);
+        self.vector_write_low(vd, size, to);
+    }
+
+    /// To an integer of 32 or 64 bits, still as a floating-point number. What is not in reach is an
+    /// invalid operation.
+    fn round_within(&mut self, single: Vop, double: Vop, wide: bool, size: Size, vd: V, vn: V) {
+        let [t, u, w] = self.vector_scratch();
+        let n = self.vector_read_low(vn, size, t);
+        self.look_at(size, n);
+        self.asm
+            .general_from(by(size, single, double), width(wide), RAX, n);
+        let sign = self.asm.constant(sign(size));
+        self.asm.vector(VANDPS, u, n, sign);
+        self.zero(w);
+        self.asm
+            .vector_from(by(size, VCVTSI2SS, VCVTSI2SD), width(wide), t, w, RAX);
+        // An integer has no negative zero.
+        let to = self.vector_dest(vd, t);
+        self.asm.vector(VORPS, to, t, u);
+        self.vector_write_low(vd, size, to);
+    }
+
+    /// The number to convert to an integer, in a register, and its size: a half is made a single.
+    fn convertible(&mut self, size: Size, vn: V) -> (Size, Xmm) {
+        let [_, u, _] = self.vector_scratch();
+        if size == Size::H {
+            self.widen_half(u, vn);
+            return (Size::S, u);
+        }
+        let n = self.vector_read_low(vn, size, u);
+        self.look_at(size, n);
+        (size, n)
+    }
+
+    fn cut(&mut self, size: Size, w: Width, to: Gpr, from: Xmm) {
+        self.asm
+            .general_from(by(size, VCVTTSS2SI, VCVTTSD2SI), w, to, from);
+    }
+
+    /// `to` = `from` as a double.
+    fn widen_single(&mut self, to: Xmm, from: Xmm) {
+        let [_, _, w] = self.vector_scratch();
+        self.zero(w);
+        self.asm.vector(VCVTSS2SD, to, w, from);
+    }
+
+    fn convert_to_signed(&mut self, sf: bool, round: Round, size: Size, rd: Reg, vn: V) {
+        let [t, u, w] = self.vector_scratch();
+        let (mut inner, mut n) = self.convertible(size, vn);
+        let to = self.dest(rd, RAX);
+        let bits = width(sf);
+        let nearest = by(inner, VROUNDSS, VROUNDSD);
+        let rounding = match round {
+            Round::Z => {
+                self.cut(inner, bits, to, n);
+                return self.write(rd, to);
+            }
+            Round::N => TO_EVEN,
+            Round::P => UP,
+            Round::M => DOWN,
+            Round::A => {
+                if size == Size::S {
+                    self.widen_single(u, n);
+                    (inner, n) = (Size::D, u);
+                }
+                if sf && size != Size::H {
+                    // The integer part, and then twice what is left of it.
+                    self.cut(inner, bits, RAX, n);
+                    self.zero(w);
+                    self.asm.vector_from(VCVTSI2SD, bits, t, w, RAX);
+                    self.asm.vector(VSUBSD, t, n, t);
+                    self.asm.vector(VADDSD, t, t, t);
+                    self.cut(inner, bits, RCX, t);
+                    let sum = Mem {
+                        index: Some((RCX, 0)),
+                        ..Mem::at(RAX, 0)
+                    };
+                    self.asm.lea(bits, to, sum);
+                    return self.write(rd, to);
+                }
+                self.break_ties(t, n);
+                let nearest = by(inner, VROUNDSS, VROUNDSD);
+                self.asm.vector_imm(nearest, t, t, t, TO_EVEN | QUIET);
+                self.cut(inner, bits, to, t);
+                self.tell_inexact(inner, n);
+                return self.write(rd, to);
+            }
+        };
+        if inner == Size::D && !sf {
+            // What is out of reach is invalid and nothing more, so the rounding must not tell.
+            self.asm.vector_imm(nearest, t, n, n, rounding | QUIET);
+            self.cut(inner, bits, to, t);
+            self.tell_inexact(inner, n);
+        } else {
+            self.asm.vector_imm(nearest, t, n, n, rounding);
+            self.cut(inner, bits, to, t);
+        }
+        self.write(rd, to);
+    }
+
+    /// Notes in MXCSR if this number, which is in reach, is no integer.
+    fn tell_inexact(&mut self, size: Size, from: Xmm) {
+        self.cut(size, Width::B64, RCX, from);
+    }
+
+    /// `eax` = the upper 32 bits of a double, or a single.
+    fn top_bits(&mut self, size: Size, from: Xmm) {
+        if size == Size::D {
+            self.asm.low_half(RAX, from);
+            self.asm.shift(Width::B64, Shift::Shr, RAX, 32);
+        } else {
+            self.asm
+                .general_from_reg(VMOVD_STORE, Width::B32, RAX, from);
+        }
+    }
+
+    /// x86 has only the conversion to a signed one. What is negative, a NaN or too large for that has
+    /// larger upper bits than the limit.
+    fn convert_to_unsigned(&mut self, sf: bool, round: Round, size: Size, rd: Reg, vn: V) {
+        let [t, u, _] = self.vector_scratch();
+        let (mut inner, mut n) = self.convertible(size, vn);
+        if round == Round::A && size == Size::S {
+            self.widen_single(u, n);
+            (inner, n) = (Size::D, u);
+        }
+        let nearest = by(inner, VROUNDSS, VROUNDSD);
+        let mut rounded = t;
+        match round {
+            Round::Z => rounded = n,
+            Round::N => self.asm.vector_imm(nearest, t, n, n, TO_EVEN | QUIET),
+            Round::P => self.asm.vector_imm(nearest, t, n, n, UP | QUIET),
+            Round::M => self.asm.vector_imm(nearest, t, n, n, DOWN | QUIET),
+            Round::A => {
+                self.break_ties(t, n);
+                self.asm.vector_imm(nearest, t, t, t, TO_EVEN | QUIET);
+            }
+        }
+        let limit = match round {
+            _ if !sf => 32,
+            Round::A if inner == Size::D => 51,
+            _ => 63,
+        };
+        self.top_bits(inner, rounded);
+        let limit = power_top(inner, limit).cast_signed();
+        self.asm.alu_imm(Width::B32, Alu::Cmp, RAX, limit);
+        self.rare_if(Cc::Ae);
+        let to = self.dest(rd, RAX);
+        self.cut(inner, Width::B64, to, rounded);
+        if round != Round::Z {
+            self.tell_inexact(inner, n);
+        }
+        self.write(rd, to);
+    }
+
+    /// Times 2 to the power of `fbits`, towards 0. The product is exact, if it is in reach.
+    fn convert_to_fixed(&mut self, sf: bool, signed: bool, size: Size, fbits: u8, rd: Reg, vn: V) {
+        let [t, ..] = self.vector_scratch();
+        let (inner, n) = self.convertible(size, vn);
+        let bits = if sf { 64 } else { 32 };
+        let whole = bits - i32::from(signed || sf) - i32::from(fbits);
+        let mut limit = power_top(inner, whole);
+        self.top_bits(inner, n);
+        if signed {
+            // Without the sign.
+            self.asm.alu(Width::B32, Alu::Add, RAX, RAX);
+            limit <<= 1;
+        }
+        self.asm
+            .alu_imm(Width::B32, Alu::Cmp, RAX, limit.cast_signed());
+        self.rare_if(Cc::Ae);
+        let factor = self.asm.constant(power(inner, fbits.into()).into());
+        self.asm.vector(by(inner, VMULSS, VMULSD), t, n, factor);
+        let to = self.dest(rd, RAX);
+        self.cut(inner, width(sf || !signed), to, t);
+        self.write(rd, to);
+    }
+
+    fn convert_integer(&mut self, sf: bool, signed: bool, size: Size, fbits: u8, vd: V, rn: Reg) {
+        let [t, _, w] = self.vector_scratch();
+        let inner = if size == Size::H { Size::S } else { size };
+        let op = by(inner, VCVTSI2SS, VCVTSI2SD);
+        let to = self.result(vd, fbits == 0 && size != Size::H);
+        self.zero(w);
+        if signed {
+            let from = self.operand(rn, RAX);
+            self.asm.vector_from(op, width(sf), to, w, from);
+        } else if !sf {
+            // A copy of 32 bits clears the others.
+            self.copy(Width::B32, RAX, rn);
+            self.asm.vector_from(op, Width::B64, to, w, RAX);
+        } else {
+            let from = self.read(rn, RAX);
+            self.asm.test(Width::B64, from, from);
+            let large = self.asm.skip_if(Cc::S);
+            self.asm.vector_from(op, Width::B64, to, w, from);
+            let done = self.asm.skip();
+            self.asm.land(large);
+            // Half of it, with a last bit that says if anything was lost, and that twice.
+            self.asm.mov(Width::B32, RCX, from);
+            self.asm.mov(Width::B64, RAX, from);
+            self.asm.alu_imm(Width::B32, Alu::And, RCX, 1);
+            self.asm.shift(Width::B64, Shift::Shr, RAX, 1);
+            self.asm.alu(Width::B64, Alu::Or, RAX, RCX);
+            self.asm.vector_from(op, Width::B64, to, w, RAX);
+            self.asm.vector(by(inner, VADDSS, VADDSD), to, to, to);
+            self.asm.land(done);
+        }
+        if size == Size::H {
+            return self.write_half(vd, to);
+        }
+        if fbits == 0 {
+            return self.vector_write_low(vd, size, to);
+        }
+        let factor = self.asm.constant(power(inner, -i32::from(fbits)).into());
+        let last = self.vector_dest(vd, t);
+        self.asm.vector(by(inner, VMULSS, VMULSD), last, to, factor);
+        self.vector_write_low(vd, size, last);
+    }
+
+    /// FJCVTZS: the lowest 32 bits of the integer part. More than 64 bits of it are an invalid operation
+    /// for x86, which leaves it to the runtime.
+    fn convert_to_low_integer(&mut self, rd: Reg, vn: V) {
+        let [t, u, w] = self.vector_scratch();
+        let live = self.live_flags() != 0;
+        let n = self.vector_read_low(vn, Size::D, u);
+        self.look_at(Size::D, n);
+        self.zero(w);
+        self.asm.vector_imm(VROUNDSD, t, w, n, TO_ZERO);
+        self.cut(Size::D, Width::B64, RAX, t);
+        self.asm.sign_extend(Width::B64, Width::B32, RCX, RAX);
+        self.asm.alu(Width::B64, Alu::Cmp, RCX, RAX);
+        let low = self.asm.skip_if(Cc::Ne);
+        self.tell_inexact(Size::D, n);
+        if live {
+            // Exact, and not a negative zero.
+            self.asm.vector_from(VCVTSI2SD, Width::B32, t, w, RAX);
+            self.asm.low_half(RCX, t);
+            self.asm.low_half(RDX, n);
+            self.asm.alu(Width::B64, Alu::Cmp, RCX, RDX);
+            self.asm.set(Cc::Ne, RCX);
+        }
+        let done = self.asm.skip();
+        self.asm.land(low);
+        let fpsr = Mem::state(core::mem::offset_of!(state::Cpu, fpsr));
+        self.asm.alu_imm(Width::B32, Alu::Or, fpsr, 1);
+        if live {
+            self.asm.mov_imm(RCX, 1);
+        }
+        self.asm.land(done);
+        let to = self.dest(rd, RAX);
+        self.asm.mov(Width::B32, to, RAX);
+        self.write(rd, to);
+        if live {
+            self.asm.test(Width::B8, RCX, RCX);
+            self.set_flags(Form::Logic);
+        }
+    }
+}

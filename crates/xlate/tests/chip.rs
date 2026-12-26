@@ -13,10 +13,15 @@ use xlate::Translator;
 /// An ordered access that is not aligned and crosses 16 bytes gets an alignment fault there. Here it is
 /// done, in order but not at once, as other ARM CPUs may do too: a test at each such access would cost
 /// every program something, and none counts on the fault.
-const ACCEPTED: [(&str, usize); 3] = [
+///
+/// The other two are bits of FPSR that docs/plan.md names: a product rounded up to the least normal
+/// number, without its underflow; and a result flushed to zero, with an inexact result too many.
+const ACCEPTED: [(&str, usize); 5] = [
     ("LDLAR_LR64_ldstord", 1),
     ("LDAPURSW_64_ldapstl_unscaled", 1),
     ("STLUR_64_ldapstl_unscaled", 1),
+    ("FMUL_D_floatdp2", 1),
+    ("FCVT_SD_floatdp1", 1),
 ];
 
 /// How many cases of a group are translated, at least. What is not is `Undefined`, and never a guess.
@@ -24,7 +29,8 @@ fn translated(group: Group) -> usize {
     match group {
         Group::Integer => 4303,
         Group::Memory => 10403,
-        Group::Float | Group::Vector => 0,
+        Group::Float => 6697,
+        Group::Vector => 0,
     }
 }
 

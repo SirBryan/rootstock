@@ -123,6 +123,9 @@ pub(crate) enum Away {
     Word(i64),
     /// To the ARM address in this register.
     Address(Gpr),
+    /// Through the runtime, which does the instruction, back to what follows it in the unit. That is
+    /// here.
+    Operate(u32),
 }
 
 pub(crate) struct Emitter<'a> {
@@ -141,8 +144,9 @@ pub(crate) struct Emitter<'a> {
     lost: Option<u32>,
     /// It can't go on without the flags in memory.
     wants_saved: bool,
-    /// Where the flags were as the row that is being written began.
+    /// Where the flags were as the row that is being written began, and how much of `cold` was there.
     row_flags: FlagsAt,
+    row_cold: usize,
     /// Where each step's code is, once it is there.
     places: Vec<Option<u32>>,
     /// Jumps to steps.
@@ -167,6 +171,7 @@ impl<'a> Emitter<'a> {
             lost: None,
             wants_saved: false,
             row_flags: FlagsAt::Saved,
+            row_cold: 0,
             places: alloc::vec![None; steps.len()],
             jumps: Vec::new(),
             cold: Vec::new(),
@@ -247,6 +252,7 @@ impl<'a> Emitter<'a> {
         self.lost = None;
         self.wants_saved = false;
         self.row_flags = self.flags.at();
+        self.row_cold = self.cold.len();
         Before {
             asm: self.asm.begin(),
             flags: self.flags,
@@ -283,6 +289,13 @@ impl<'a> Emitter<'a> {
         if self.asm.position() != start {
             self.push_row(start, word, self.row_flags, commit);
         }
+        let end = self.asm.position();
+        for cold in &mut self.cold[self.row_cold..] {
+            if let Away::Operate(back) = &mut cold.to {
+                debug_assert!(self.fused == 1, "the runtime does one instruction");
+                *back = end;
+            }
+        }
         if self.asm.flags_lost().is_some() {
             // Nobody reads them any more, or they are in memory too.
             self.flags.host = None;
@@ -317,6 +330,12 @@ impl<'a> Emitter<'a> {
             match cold.to {
                 Away::Word(word) => self.exit(word),
                 Away::Address(register) => self.look_up(register),
+                Away::Operate(back) => {
+                    self.operate();
+                    self.push_row(self.asm.position(), cold.word, FlagsAt::Saved, 0);
+                    let jump = self.asm.jump();
+                    self.asm.aim(jump, back);
+                }
             }
             self.asm.aim(cold.from, start);
         }
@@ -560,7 +579,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `ax` = the saved form of a comparison of floating-point numbers.
-    fn compared_to_ax(&mut self, swapped: bool) {
+    pub(crate) fn compared_to_ax(&mut self, swapped: bool) {
         const N: u32 = 1 << 31;
         const Z: u32 = 1 << 30;
         const C: u32 = 1 << 29;
@@ -622,6 +641,18 @@ impl<'a> Emitter<'a> {
             word: self.word(),
             changed,
         });
+    }
+
+    /// Has the runtime do the instruction if `cc` holds, which must not have changed anything yet. A
+    /// destination gets the same zeros from it as from the code here.
+    pub(crate) fn rare_if(&mut self, cc: Cc) {
+        let jump = self.asm.jump_if(cc);
+        self.leave(jump, Away::Operate(0), false);
+    }
+
+    /// Has the runtime do the instruction. The flags it sets, if it does, are then in `Cpu.flags`.
+    pub(crate) fn operate(&mut self) {
+        self.stub(Stub::Op(0));
     }
 
     /// Goes to the code of the ARM address in `register`, or to the runtime for it.

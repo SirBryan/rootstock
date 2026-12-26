@@ -3,6 +3,7 @@
 //! - `region`: which instructions a unit is made of, and which flags are still read.
 //! - `emit`: what every emitter works with: registers, flags, the side table, the ways out.
 //! - `integer`, `branch`, `memory`: one instruction each to host code.
+//! - `fp`: the same for scalar floating point.
 //! - `vector`: the same for vector instructions.
 //! - `asm`: the host code's bytes; `vop`: the vector instructions it is given.
 //! - `soft`: instructions done in Rust, where host code would be long or its answer another one.
@@ -14,17 +15,14 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 
-#[expect(
-    dead_code,
-    reason = "for the vector and atomic instructions, which come next"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "for the atomic instructions, which come next")
 )]
 mod asm;
 mod branch;
-#[expect(
-    dead_code,
-    reason = "for the vector and atomic instructions, which come next"
-)]
 mod emit;
+mod fp;
 mod integer;
 mod memory;
 mod region;
@@ -70,6 +68,7 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         Emitter::integer,
         Emitter::memory,
         Emitter::branch,
+        Emitter::scalar_float,
         Emitter::vector_memory,
     ];
     for module in modules {
