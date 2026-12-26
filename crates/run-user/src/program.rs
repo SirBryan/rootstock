@@ -240,19 +240,24 @@ impl<O: Os> Host for Running<'_, O> {
         SPACE
     }
 
-    fn code_page(
-        &mut self,
-        _: &Vcpu,
-        va: u64,
-        to: &mut [u32; PAGE_WORDS],
-    ) -> Result<CodePage, Fault> {
+    fn code_page(&mut self, _: &Vcpu, va: u64) -> Result<CodePage, Fault> {
         let page = va & !(PAGE - 1);
-        self.memory.guest.code(page, to).map_err(|_| Fault(0))?;
+        self.memory.guest.may_run(page).map_err(|_| Fault(0))?;
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: page,
             space: SPACE,
         })
+    }
+
+    fn copy_code(
+        &mut self,
+        _: &Vcpu,
+        page: &CodePage,
+        to: &mut [u32; PAGE_WORDS],
+    ) -> Result<(), Fault> {
+        let copied = self.memory.guest.code(page.frame, to);
+        copied.map_err(|_| Fault(0))
     }
 
     fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {

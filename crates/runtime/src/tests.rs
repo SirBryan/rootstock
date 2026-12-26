@@ -402,7 +402,8 @@ struct Machine<'a> {
     failed: bool,
     /// How often the runtime was asked for the code of an address.
     lookups: Cell<u32>,
-    /// How often it had the page copied for that.
+    /// How often it had the ARM tables walked for that, and how often the page copied.
+    walks: u32,
     copies: u32,
     /// Host instructions run, and at how many the interrupt comes.
     steps: u64,
@@ -543,22 +544,28 @@ impl Host for Machine<'_> {
         SpaceId(1)
     }
 
-    fn code_page(
-        &mut self,
-        _: &Vcpu,
-        va: u64,
-        to: &mut [u32; PAGE_WORDS],
-    ) -> Result<CodePage, Fault> {
+    fn code_page(&mut self, _: &Vcpu, va: u64) -> Result<CodePage, Fault> {
         if va & !0x3fff != PAGE {
             return Err(Fault(4));
         }
-        self.copies += 1;
-        to[..PROGRAM.len()].copy_from_slice(&PROGRAM);
+        self.walks += 1;
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: FRAME,
             space: SpaceId(1),
         })
+    }
+
+    fn copy_code(
+        &mut self,
+        _: &Vcpu,
+        page: &CodePage,
+        to: &mut [u32; PAGE_WORDS],
+    ) -> Result<(), Fault> {
+        assert_eq!(page.frame, FRAME);
+        self.copies += 1;
+        to[..PROGRAM.len()].copy_from_slice(&PROGRAM);
+        Ok(())
     }
 
     fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
@@ -747,6 +754,20 @@ fn start<T>(
     })
 }
 
+#[test]
+fn a_page_is_copied_only_to_make_a_unit_of_it() {
+    for limit in 1..=PROGRAM.len() {
+        let setup = Setup {
+            limit,
+            device: false,
+            ..DEVICE
+        };
+        start(setup, None, |machine, _, _, made| {
+            assert_eq!(machine.copies, made, "{limit} in a unit");
+        });
+    }
+}
+
 /// Has `run` do something with all that it takes to run the program.
 fn ready<T>(
     setup: Setup,
@@ -785,6 +806,7 @@ fn ready<T>(
         by_hand: 0,
         failed: false,
         lookups: Cell::new(0),
+        walks: 0,
         copies: 0,
         steps: 0,
         interrupt_at,
@@ -810,7 +832,7 @@ fn ready<T>(
 }
 
 #[test]
-fn code_is_copied_only_where_translated_code_would_not_find_it_either() {
+fn no_table_is_walked_where_translated_code_would_not_ask_either() {
     // The last part of the program: system calls, system registers and other contexts, and no TLBI.
     let part = PAGE + 9 * 4;
     for limit in 1..=PROGRAM.len() {
@@ -824,11 +846,11 @@ fn code_is_copied_only_where_translated_code_would_not_find_it_either() {
                 *vcpu = Vcpu::RESET;
                 vcpu.cpu.pc = from.0;
                 vcpu.cpu.x[..9].copy_from_slice(&from.1);
-                (machine.written, machine.copies) = (None, 0);
+                (machine.written, machine.walks) = (None, 0);
                 let stopped = runtime.run(vcpu, machine, translator);
                 assert_eq!(stopped, Stopped::Left);
                 assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-                machine.copies
+                machine.walks
             };
             let whole = machine.expected[0];
             let last = *machine
@@ -840,6 +862,11 @@ fn code_is_copied_only_where_translated_code_would_not_find_it_either() {
             // The first time it enters here, and links what is left.
             run(machine, &last);
             assert_eq!(run(machine, &last), 0, "{limit} in a unit");
+            // Units are there that no table leads to: that takes a walk, but none of the words.
+            machine.cache.drop_tables();
+            machine.copies = 0;
+            assert!(run(machine, &last) > 0, "{limit} in a unit, no table");
+            assert_eq!(machine.copies, 0, "{limit} in a unit, no table");
             machine.cache.drop_frame(FRAME);
             assert!(run(machine, &last) > 0, "{limit} in a unit, dropped");
         });

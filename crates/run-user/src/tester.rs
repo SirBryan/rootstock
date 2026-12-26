@@ -394,18 +394,25 @@ impl Host for Case<'_, '_> {
         SPACE
     }
 
-    /// What is on the page beside the words is 0, which is undefined.
-    fn code_page(
-        &mut self,
-        _: &Vcpu,
-        va: u64,
-        to: &mut [u32; PAGE_WORDS],
-    ) -> Result<CodePage, Fault> {
+    fn code_page(&mut self, _: &Vcpu, va: u64) -> Result<CodePage, Fault> {
         if !self.has(va) {
             return Err(Fault(0));
         }
-        let page = va & !(PAGE - 1);
-        for (word, pc) in to.iter_mut().zip((page..).step_by(4)) {
+        Ok(CodePage {
+            words: PAGE_WORDS,
+            frame: va & !(PAGE - 1),
+            space: SPACE,
+        })
+    }
+
+    /// What is on the page beside the words is 0, which is undefined.
+    fn copy_code(
+        &mut self,
+        _: &Vcpu,
+        page: &CodePage,
+        to: &mut [u32; PAGE_WORDS],
+    ) -> Result<(), Fault> {
+        for (word, pc) in to.iter_mut().zip((page.frame..).step_by(4)) {
             let index = pc.wrapping_sub(self.at) / 4;
             *word = if self.has(pc) {
                 self.words[index as usize]
@@ -413,11 +420,7 @@ impl Host for Case<'_, '_> {
                 0
             };
         }
-        Ok(CodePage {
-            words: PAGE_WORDS,
-            frame: page,
-            space: SPACE,
-        })
+        Ok(())
     }
 
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {

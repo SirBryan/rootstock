@@ -333,22 +333,26 @@ impl Host for Vm<'_> {
         SPACE
     }
 
-    fn code_page(
-        &mut self,
-        _: &Vcpu,
-        va: u64,
-        to: &mut [u32; PAGE_WORDS],
-    ) -> Result<CodePage, Fault> {
+    fn code_page(&mut self, _: &Vcpu, va: u64) -> Result<CodePage, Fault> {
         if va == self.machine.end() {
             return Err(Fault(0));
         }
-        to.fill(0);
-        to[..self.machine.words.len()].copy_from_slice(self.machine.words);
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: 0,
             space: SPACE,
         })
+    }
+
+    fn copy_code(
+        &mut self,
+        _: &Vcpu,
+        _: &CodePage,
+        to: &mut [u32; PAGE_WORDS],
+    ) -> Result<(), Fault> {
+        to.fill(0);
+        to[..self.machine.words.len()].copy_from_slice(self.machine.words);
+        Ok(())
     }
 
     fn exception(&mut self, _: &mut Vcpu, _: Exception) -> Next {

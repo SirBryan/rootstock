@@ -72,12 +72,15 @@ impl Host for Device {
     fn space(&self, _: &Vcpu) -> SpaceId {
         unreachable!()
     }
-    fn code_page(
+    fn code_page(&mut self, _: &Vcpu, _: u64) -> Result<CodePage, Fault> {
+        unreachable!()
+    }
+    fn copy_code(
         &mut self,
         _: &Vcpu,
-        _: u64,
+        _: &CodePage,
         _: &mut [u32; PAGE_WORDS],
-    ) -> Result<CodePage, Fault> {
+    ) -> Result<(), Fault> {
         unreachable!()
     }
     fn exception(&mut self, _: &mut Vcpu, _: Exception) -> Next {

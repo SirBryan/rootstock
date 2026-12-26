@@ -124,12 +124,20 @@ impl Guest {
         Ok(unsafe { runtime::exchange(va as *mut u8, bytes, old, new) })
     }
 
+    /// Whether the guest may run the whole page at `page`.
+    ///
+    /// # Errors
+    /// The first address it may not.
+    pub(crate) fn may_run(&self, page: u64) -> Result<(), u64> {
+        self.check(page, PAGE_WORDS * size_of::<u32>(), |rights| rights.execute)
+    }
+
     /// Copies the words of the page at `page`, if the guest may run them.
     ///
     /// # Errors
     /// The first address it may not. Then nothing is copied.
     pub(crate) fn code(&self, page: u64, to: &mut [u32; PAGE_WORDS]) -> Result<(), u64> {
-        self.check(page, size_of_val(to), |rights| rights.execute)?;
+        self.may_run(page)?;
         // SAFETY: as in `read`; who may run it may read it. Every whole page is aligned.
         unsafe { (page as *const [u32; PAGE_WORDS]).copy_to_nonoverlapping(to, 1) };
         Ok(())

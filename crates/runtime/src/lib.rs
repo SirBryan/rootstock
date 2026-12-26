@@ -247,11 +247,10 @@ impl<'a> Runtime<'a> {
         let mut tries = 0;
         loop {
             let since = self.cache.now();
-            let page = match host.code_page(vcpu, vcpu.cpu.pc, &mut self.words) {
+            let page = match host.code_page(vcpu, vcpu.cpu.pc) {
                 Ok(page) => page,
                 Err(fault) => return Ok(Err(fault)),
             };
-            let words = &self.words[..page.words];
             let offset = vcpu.cpu.pc % (page.words as u64 * 4);
             let (va_page, word) = (vcpu.cpu.pc - offset, (offset / 4) as u32);
             let (frame, space) = (page.frame, page.space);
@@ -264,6 +263,12 @@ impl<'a> Runtime<'a> {
             if let Some(found) = self.cache.find(&key, word) {
                 return Ok(Ok(found));
             }
+            // A change after the walk is one after `since` as well, so `place` refuses what is made of
+            // the wrong words.
+            if let Err(fault) = host.copy_code(vcpu, &page, &mut self.words) {
+                return Ok(Err(fault));
+            }
+            let words = &self.words[..page.words];
             let digest = match self.kept {
                 Some(kept) => self.recall(kept, &key, word, since, words).map(Some),
                 None => Ok(None),

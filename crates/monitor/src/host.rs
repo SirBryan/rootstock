@@ -430,12 +430,7 @@ impl Host for Monitor {
         }
     }
 
-    fn code_page(
-        &mut self,
-        vcpu: &Vcpu,
-        va: u64,
-        to: &mut [u32; PAGE_WORDS],
-    ) -> Result<CodePage, Fault> {
+    fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
         /// What the code cache itself sees as one page.
         const KNOWN: u32 = cache::PAGE.ilog2();
         let space = self.space(vcpu);
@@ -457,9 +452,6 @@ impl Host for Monitor {
                 PAGE_WORDS
             };
             let frame = leaf.at(at) & !(words as u64 * 4 - 1);
-            for (at, to) in (frame..).step_by(4).zip(&mut to[..words]) {
-                *to = word(at).ok_or(NO_MEMORY)?;
-            }
             let global = leaf.allows.global && regime.on;
             Ok(CodePage {
                 words,
@@ -467,6 +459,18 @@ impl Host for Monitor {
                 space: if global { SpaceId::GLOBAL } else { space },
             })
         })
+    }
+
+    fn copy_code(
+        &mut self,
+        _: &Vcpu,
+        page: &CodePage,
+        to: &mut [u32; PAGE_WORDS],
+    ) -> Result<(), Fault> {
+        for (at, to) in (page.frame..).step_by(4).zip(&mut to[..page.words]) {
+            *to = word(at).ok_or(NO_MEMORY)?;
+        }
+        Ok(())
     }
 
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool {

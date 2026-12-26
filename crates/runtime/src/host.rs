@@ -152,7 +152,7 @@ impl SysReg {
     pub const FPSR: SysReg = SysReg(0xda21);
 }
 
-/// A page of ARM code, copied.
+/// A page of ARM code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodePage {
     /// How many words it has: 4096, or 1024 for a page of 4 KiB.
@@ -194,14 +194,17 @@ pub trait Host {
     /// The address space the vCPU is in.
     fn space(&self, vcpu: &Vcpu) -> SpaceId;
 
-    /// Walks to the page `va` is on, with execute permission for the current context, then copies its
-    /// words with volatile reads.
-    fn code_page(
+    /// Walks to the page `va` is on, with execute permission for the current context.
+    fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;
+
+    /// Copies the words of the page that [`Host::code_page`] has just found, with volatile reads. It is
+    /// asked only when there is no code for them yet.
+    fn copy_code(
         &mut self,
         vcpu: &Vcpu,
-        va: u64,
+        page: &CodePage,
         to: &mut [u32; PAGE_WORDS],
-    ) -> Result<CodePage, Fault>;
+    ) -> Result<(), Fault>;
 
     /// Reads memory for [`Peek`], with the rights of the current context for data. False if any of it
     /// can't be read without a fault or a side effect, as a device can't; `to` is then of no use.
