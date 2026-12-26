@@ -74,6 +74,9 @@ pub enum Outcome {
     /// an access that ARM wants aligned: the syndrome ARM would give in ESR. Of an access that is
     /// the class, IL, WnR and DFSC; its other bits are 0.
     Exception(u32),
+    /// The run took too long and was ended. The state and the memory mean nothing. No case is recorded
+    /// with it, so an implementation that hangs fails the case.
+    Endless,
 }
 
 /// An implementation of A64 that takes part in the tests.

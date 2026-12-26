@@ -136,7 +136,7 @@ pub const WINDOW_AT: u64 = 0x100_0000_0000;                                     
 pub const CODE_AT: u64 = 0x100_0000_8000;                                       // the words', outside the window, where a literal load reaches it
 pub struct State { pub x: [u64; 31], pub sp: u64, pub pc: u64, pub nzcv: u32, pub v: [u128; 32], pub fpcr: u32, pub fpsr: u32 }
 pub struct Window<'a> { pub at: u64, pub bytes: &'a mut [u8; 16384] }            // an access outside it faults
-pub enum Outcome { Done, Undefined, Fault { va: u64, write: bool }, Exception(u32) }   // the last with ESR's syndrome
+pub enum Outcome { Done, Undefined, Fault { va: u64, write: bool }, Exception(u32), Endless }   // Exception with ESR's syndrome; Endless: took too long, so it is wrong
 pub trait Machine { fn run(&mut self, words: &[u32], state: &mut State, memory: &mut Window<'_>) -> Outcome; }   // a word, or a short sequence
 ```
 

@@ -1,5 +1,7 @@
 //! A translator in the instruction tests: it runs their words on this host's CPU.
 
+use std::time::Duration;
+
 use a64_tests::{Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use cache::Cache;
 use linux_user::Rights;
@@ -8,15 +10,20 @@ use runtime::{
     SysReg, Translate,
 };
 use state::{Flags, Plan, Vcpu, to_arm};
-use unit::{FlagsAt, SpaceId};
+use unit::{FlagsAt, SpaceId, Stub};
 
 use crate::guest::Guest;
+use crate::limit::Limit;
 use crate::{Code, Error, Thread};
 
 /// Bytes for the units of one run, which need far less.
 const CODE: usize = 1 << 20;
 const TABLES: usize = 1 << 16;
 const TABLE_ENTRIES: u32 = 1 << 10;
+/// How long one run may take. Every real one is far quicker, even where other work holds it up.
+const LIMIT: Duration = Duration::from_secs(5);
+/// Far more host instructions than one ARM instruction takes.
+const STEPS: u32 = 100_000;
 /// There is one address space, and no address in it that the case does not name.
 const SPACE: SpaceId = SpaceId(0);
 const PAGE: u64 = PAGE_WORDS as u64 * 4;
@@ -31,6 +38,7 @@ pub struct Tester<T> {
     thread: Thread,
     vcpu: Box<Vcpu>,
     window: Guest,
+    limit: Limit,
     /// What the units in the cache were made from: the address, and the words.
     made_from: (u64, Vec<u32>),
 }
@@ -39,6 +47,9 @@ pub struct Tester<T> {
 struct Case<'a> {
     thread: &'a mut Thread,
     window: &'a mut Guest,
+    limit: &'a Limit,
+    /// How often it was interrupted for having taken too long.
+    interruptions: u32,
     at: u64,
     words: &'a [u32],
     outcome: Outcome,
@@ -50,17 +61,23 @@ impl<T: Translate> Tester<T> {
     /// # Errors
     /// [`Error::Taken`] if there is another one in this process, or what the system says.
     pub fn new(translator: T, plan: Plan) -> Result<Tester<T>, Error> {
+        Tester::with_limit(translator, plan, LIMIT)
+    }
+
+    fn with_limit(translator: T, plan: Plan, limit: Duration) -> Result<Tester<T>, Error> {
         Thread::fits(&plan);
         let range = WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64;
         let mut window = Guest::new(range.clone())?;
         window.map(range, Rights::READ_WRITE)?;
         let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
+        let thread = Thread::new(code)?;
         Ok(Tester {
             translator,
             plan,
             code,
             cache: Cache::new(user, kernel, 1, TABLE_ENTRIES),
-            thread: Thread::new(code)?,
+            limit: Limit::new(limit, thread.interrupter())?,
+            thread,
             vcpu: Box::new(Vcpu::RESET),
             window,
             made_from: (0, Vec::new()),
@@ -80,12 +97,16 @@ impl<T: Translate> Machine for Tester<T> {
         let mut case = Case {
             thread: &mut self.thread,
             window: &mut self.window,
+            limit: &self.limit,
+            interruptions: 0,
             at: state.pc,
             words,
             outcome: Outcome::Done,
         };
         let mut runtime = Runtime::new(&self.cache, &self.code, &self.plan, 0);
+        self.limit.turn();
         let stopped = runtime.run(&mut self.vcpu, &mut case, &mut self.translator);
+        self.limit.turn();
         assert_eq!(stopped, Stopped::Left, "the translator's units don't run");
         let outcome = case.outcome;
         store(&self.vcpu, state);
@@ -148,7 +169,16 @@ impl Case<'_> {
 impl Host for Case<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         // SAFETY: the caller's word. That a unit reaches nothing but the window is the translator's.
-        unsafe { self.thread.enter(vcpu, frame) }
+        let left = unsafe { self.thread.enter(vcpu, frame) };
+        if left == Left::Interrupted && self.limit.is_over() {
+            self.interruptions += 1;
+            // The runtime steps to the next instruction before it takes an interruption. Where there is
+            // none, this gets it out: it takes this for a jump and asks what to do.
+            if self.interruptions > STEPS {
+                return Left::Stub(Stub::Lookup);
+            }
+        }
+        left
     }
 
     fn empty_returns(&self, _: bool) -> u64 {
@@ -231,7 +261,11 @@ impl Host for Case<'_> {
     }
 
     fn interrupted(&mut self, _: &mut Vcpu) -> Next {
-        Next::Resume
+        if self.limit.is_over() {
+            self.end(Outcome::Endless)
+        } else {
+            Next::Resume
+        }
     }
 
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
@@ -248,7 +282,9 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use a64_tests::CODE_AT;
-    use state::Features;
+    use runtime::Reach;
+    use state::{Cpu, Features};
+    use unit::{Ctx, EntryPoint, MapId, Row, Unit};
 
     use super::*;
     use crate::Small;
@@ -422,5 +458,82 @@ mod tests {
         let second = Tester::new(Small(plan.clone()), plan);
         assert!(matches!(second, Err(Error::Taken(_))));
         drop(bench);
+    }
+
+    /// One unit for whatever there is: this code, whose instruction must not be started again after its
+    /// first byte.
+    struct Stuck(&'static [u8]);
+
+    impl Translate for Stuck {
+        fn translate(&mut self, _: &[u32], _: u64, entry: u32, _: Ctx, out: &mut Unit) -> bool {
+            out.code.extend(self.0);
+            out.used.push(entry..entry + 1);
+            out.entries.push(EntryPoint {
+                word: entry,
+                host: 0,
+            });
+            out.side.push(Row {
+                host: 0,
+                word: entry,
+                len: 1,
+                flags: FlagsAt::Saved,
+                map: MapId::PLAN,
+                commit: 1,
+            });
+            true
+        }
+
+        fn operate(&mut self, _: u16, _: &mut Cpu, _: u32) {}
+
+        fn access(
+            &mut self,
+            _: u16,
+            _: &mut Vcpu,
+            _: u32,
+            _: &mut dyn Host,
+        ) -> Result<(), (u64, bool)> {
+            Ok(())
+        }
+
+        fn reach(&mut self, _: &Vcpu, _: u32) -> Option<Reach> {
+            None
+        }
+    }
+
+    const SHORT: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn a_case_without_an_end_is_ended_and_the_next_one_runs() {
+        let mut bench = Bench::new();
+        bench.tester.limit = Limit::new(SHORT, bench.tester.thread.interrupter()).unwrap();
+        for _ in 0..3 {
+            bench.state.pc = CODE_AT;
+            assert_eq!(bench.run(&[add(0, 0, 1), b(-1)]), Outcome::Endless);
+            (bench.state.x[0], bench.state.pc) = (0, CODE_AT);
+            assert_eq!(bench.run(&[add(0, 0, 1)]), Outcome::Done);
+            assert_eq!((bench.state.x[0], bench.state.pc), (1, CODE_AT + 4));
+        }
+    }
+
+    #[test]
+    fn a_unit_that_never_ends_its_instruction_is_ended_too() {
+        let bench = Bench::new();
+        let Bench {
+            tester,
+            mut state,
+            mut window,
+            _alone,
+        } = bench;
+        drop(tester);
+        // nop; jmp to itself
+        let stuck = Stuck(&[0x90, 0xeb, 0xfe]);
+        let plan = Plan::new(Features::default());
+        let mut tester = Tester::with_limit(stuck, plan, SHORT).unwrap();
+        let mut memory = Window {
+            at: WINDOW_AT,
+            bytes: &mut window,
+        };
+        let outcome = tester.run(&[add(0, 0, 1)], &mut state, &mut memory);
+        assert_eq!(outcome, Outcome::Endless);
     }
 }

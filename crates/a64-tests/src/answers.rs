@@ -185,6 +185,7 @@ fn write_answer(out: &mut Vec<u8>, answer: &Answer, case: &Case) {
         Outcome::Fault { va, write: false } => (2, va),
         Outcome::Fault { va, write: true } => (3, va),
         Outcome::Exception(syndrome) => (4, syndrome.into()),
+        Outcome::Endless => (5, 0),
     };
     let usual = if kind == 0 { past(case) } else { before.pc };
     out.extend([kind
@@ -330,6 +331,7 @@ fn read_answer(from: &mut impl Read, case: &Case) -> io::Result<Answer> {
             write: kind == 3,
         },
         4 => Outcome::Exception(detail as u32),
+        5 => Outcome::Endless,
         _ => return Err(bad()),
     };
     let mut state = case.state;
@@ -441,11 +443,12 @@ mod tests {
                         write: false,
                     },
                     Outcome::Exception(0xf200_0001),
+                    Outcome::Endless,
                 ];
                 let stored = vec![(0, vec![1, 2]), (16383, vec![3])];
                 let stored = if n % 2 == 0 { stored } else { Vec::new() };
                 Answer {
-                    outcome: outcomes[n % 5],
+                    outcome: outcomes[n % outcomes.len()],
                     state,
                     stored,
                 }
