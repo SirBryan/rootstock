@@ -381,6 +381,12 @@ fn return_stack(b: &mut Bench) {
     }
 }
 
+/// This vCPU's of some rounds that all share: each waits for an interrupt, which takes long where the host
+/// has more vCPUs than CPUs.
+fn mine(b: &Bench, rounds: u64) -> impl Iterator<Item = u64> + use<> {
+    (b.number().into()..rounds).step_by(start::boot().cpus as usize)
+}
+
 /// An interrupt finds an exact state wherever it comes.
 fn interruptions(b: &mut Bench) {
     // inc r8; inc r9; jmp back
@@ -390,9 +396,10 @@ fn interruptions(b: &mut Bench) {
     let mut frame = b.frame(endless);
     (frame.gpr[8], frame.gpr[9]) = (0, 0);
     let start = frame.rip;
-    for time in 0..2000 {
+    for time in mine(b, 2000) {
         let before = frame.clone();
-        apic::deadline(x86::rdtsc() + time % 40 * 200);
+        // Setting the timer takes some microseconds, and so does the way in.
+        apic::deadline(x86::rdtsc() + time % 40 * 2000);
         assert_eq!(b.enter(&mut frame), Left::Interrupted);
         let steps = frame.gpr[8] - u64::from(frame.rip == start + 3);
         assert_eq!(frame.gpr[9], steps, "at {}", frame.rip - start);
@@ -401,7 +408,11 @@ fn interruptions(b: &mut Bench) {
         assert_eq!(frame.gpr[..8], before.gpr[..8]);
         assert_eq!((frame.v, frame.mxcsr), (before.v, before.mxcsr));
     }
-    assert!(frame.gpr[8] > 0);
+    // At least one came to the code itself.
+    while frame.gpr[8] == 0 {
+        apic::deadline(x86::rdtsc() + 100_000);
+        assert_eq!(b.enter(&mut frame), Left::Interrupted);
+    }
 }
 
 /// An interrupt that comes on the way in or out, in a stub or in the monitor is told of once, and
@@ -412,9 +423,9 @@ fn interruptions_everywhere(b: &mut Bench) {
     frame.gpr[8] = 0;
     let start = frame.rip;
     let (mut passes, mut in_stub, mut noted) = (0, 0, 0);
-    for time in 0..3000 {
+    for time in mine(b, 3000) {
         let before = taken(apic::TIMER);
-        apic::deadline(x86::rdtsc() + 500 + time % 97 * 60);
+        apic::deadline(x86::rdtsc() + 500 + time % 97 * 600);
         let mut told = 0;
         while told == 0 {
             let at = frame.rip;

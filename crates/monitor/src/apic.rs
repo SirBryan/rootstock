@@ -15,6 +15,8 @@ const SPURIOUS_VECTOR: u32 = 0x80f;
 const COMMAND: u32 = 0x830;
 const TIMER_ENTRY: u32 = 0x832;
 const DEADLINE_MODE: u64 = 2 << 17;
+#[cfg(feature = "selftest")]
+const PERIODIC: u64 = 1 << 17;
 
 /// Turns the controller on. Its number stays the vCPU's own, which the VMM gave it.
 pub(crate) fn init() {
@@ -57,6 +59,30 @@ pub(crate) fn send_others(vector: u8) {
 fn order() {
     // SAFETY: every x86-64 CPU has both, and they only order memory accesses.
     unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+}
+
+/// Has [`TIMER`] come again and again, some milliseconds apart, or no more. A single one may come before the
+/// vCPU sleeps that it is to wake.
+#[cfg(feature = "selftest")]
+pub(crate) fn ticks(on: bool) {
+    const COUNT: u32 = 0x838;
+    const DIVIDE: u32 = 0x83e;
+    const BY_ONE: u64 = 0b1011;
+    let (mode, count) = if on {
+        (PERIODIC, 5_000_000)
+    } else {
+        (DEADLINE_MODE, 0)
+    };
+    for (register, value) in [
+        (COUNT, 0),
+        (TIMER_ENTRY, mode | u64::from(TIMER)),
+        (DIVIDE, BY_ONE),
+        (COUNT, count),
+    ] {
+        // SAFETY: the registers of the timer, whose vector is ours and set up.
+        unsafe { wrmsr(register, value) };
+    }
+    order();
 }
 
 /// Asks for [`TIMER`] when the time-stamp counter reaches `at`; 0 takes the wish back.

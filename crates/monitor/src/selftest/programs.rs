@@ -10,7 +10,7 @@ use unit::Ctx;
 use xlate::Translator;
 
 use super::arm::*;
-use super::meet;
+use super::{meet, rounds};
 use crate::vcpus::{self, El};
 use crate::{apic, guest, host, log, start, x86};
 
@@ -222,7 +222,7 @@ fn function(n: u32) -> [u32; 2] {
 /// Each vCPU changes a function of its own again and again, and runs what it has written. All wait
 /// for one another, all the time.
 fn own_code(b: &mut Bench) {
-    const TIMES: u64 = 100;
+    let times = rounds(100);
     let at = own(b.number);
     let function_at = at + ARM_PAGE;
     let to_function = (ARM_PAGE / 4) as i32;
@@ -246,9 +246,9 @@ fn own_code(b: &mut Bench) {
     let word = u64::from(function(0)[0]);
     b.run(
         b.base + at,
-        &[(0, TIMES), (2, word), (3, b.base + function_at), (4, 0)],
+        &[(0, times), (2, word), (3, b.base + function_at), (4, 0)],
     );
-    assert_eq!(b.vcpu.cpu.x[1], TIMES);
+    assert_eq!(b.vcpu.cpu.x[1], times);
 }
 
 /// One vCPU changes a function that all others run, and tells which one it is once the `dsb` is done.
@@ -323,7 +323,8 @@ fn sleepers(b: &mut Bench) {
     }
     let at = own(b.number);
     load(at, &[WFI, add(1, 1, 1), svc(WELL)]);
-    apic::deadline(x86::rdtsc() + start::boot().tsc_hz / 200);
+    apic::ticks(true);
     b.run(b.base + at, &[(1, 5)]);
+    apic::ticks(false);
     assert_eq!(b.vcpu.cpu.x[1], 6);
 }

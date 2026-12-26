@@ -7,9 +7,9 @@ use runtime::{Access, Host, Stopped, Undone};
 
 use super::arm::*;
 use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};
-use super::{end, meet};
+use super::{end, meet, rounds};
 use crate::vcpus::El;
-use crate::{apic, guest, host, log, start, x86};
+use crate::{apic, guest, host, log, start};
 
 const MIB: u64 = 1 << 20;
 
@@ -453,7 +453,7 @@ fn own_mappings(t: &Test, b: &mut Bench) {
         (TLBI_RVAE1, by_range(form, asid, LOW)),
         (TLBI_RVAE1, by_range(form, asid, LOW - form.size())),
     ] {
-        for _ in 0..20 {
+        for _ in 0..rounds(20) {
             page += 1;
             let value = form.value(form.page(page), form.page, USER | READ_ONLY | NOT_GLOBAL);
             t.kernel(
@@ -541,8 +541,7 @@ fn many_tables(t: &Test, b: &mut Bench) {
 /// translated code only when asked. Some sleep first.
 fn shared_mappings(t: &Test, b: &mut Bench) {
     const ASID: u64 = 0xfff0;
-    /// Each round takes a turn of every vCPU, which may be many more than there are CPUs for them.
-    const LAST: u64 = 40;
+    let last = rounds(60);
     let form = t.form;
     let told = shared();
     let high_va = form.all(48 << 30);
@@ -614,7 +613,7 @@ fn shared_mappings(t: &Test, b: &mut Bench) {
                 b,
                 &writer,
                 &[
-                    (0, LAST),
+                    (0, last),
                     (1, 0),
                     (2, value),
                     (3, form.size()),
@@ -643,9 +642,12 @@ fn shared_mappings(t: &Test, b: &mut Bench) {
             ];
             let pc = t.program(b, 0, &reader);
             if sleeps {
-                apic::deadline(x86::rdtsc() + start::boot().tsc_hz / 50);
+                apic::ticks(true);
             }
-            b.run(pc, &[(6, form.code(told)), (9, LAST), (10, va)]);
+            b.run(pc, &[(6, form.code(told)), (9, last), (10, va)]);
+            if sleeps {
+                apic::ticks(false);
+            }
         }
     }
 }

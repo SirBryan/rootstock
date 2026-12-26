@@ -46,6 +46,12 @@ fn meet() {
     }
 }
 
+/// `n` rounds of something that each vCPU does and all wait for, or fewer where there are many: the host may
+/// have fewer CPUs than that, and gives each its turn in every round.
+fn rounds(n: u64) -> u64 {
+    n * 4 / u64::from(start::boot().cpus).max(4)
+}
+
 /// The test went well, once all are here.
 fn end(number: u32) -> ! {
     meet();
