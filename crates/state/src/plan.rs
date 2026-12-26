@@ -73,9 +73,9 @@ pub struct Plan {
     pub features: Features,
 }
 
-/// The ARM registers that get a host register, dearest first: arguments, the first temporaries, two
-/// that calls keep, the stack pointer, and the return address. 31 is SP.
-const X: [usize; 11] = [0, 8, 1, 9, 2, 19, 31, 3, 20, 10, 30];
+/// The ARM registers that get a host register: those that the code of macOS 27 names most, but for X17,
+/// which mostly passes a signature. 31 is SP. Loops with others in them have maps of their own.
+const X: [usize; 11] = [0, 8, 1, 9, 2, 19, 31, 16, 20, 29, 30];
 /// The host registers for them: the ones with shorter encodings first.
 const HOST: [u8; 11] = [7, 6, 3, 8, 9, 10, 11, 12, 13, 14, 15];
 /// The vector registers in the order they get a host register: those that calls don't keep first.
@@ -92,9 +92,9 @@ impl Plan {
     #[must_use]
     pub fn new(features: Features) -> Plan {
         let (id, vectors) = if features.has(Features::AVX512) {
-            (2, 32)
+            (4, 32)
         } else {
-            (1, 16)
+            (3, 16)
         };
         let mut map = RegisterMap {
             x: [Home::Slot; 32],
