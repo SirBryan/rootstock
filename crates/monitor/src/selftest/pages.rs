@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use mmu::Registers;
-use runtime::{Access, Host, Stopped, Undone};
+use runtime::{Access, Host, Memory, Stopped, Undone};
 
 use super::arm::*;
 use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};

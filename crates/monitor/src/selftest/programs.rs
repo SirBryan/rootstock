@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use cache::PAGE as ARM_PAGE;
-use runtime::{Host, Stopped};
+use runtime::{Memory, Stopped};
 use state::Vcpu;
 use unit::Ctx;
 use xlate::Translator;

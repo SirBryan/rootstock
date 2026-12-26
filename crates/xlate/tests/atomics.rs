@@ -10,8 +10,8 @@ use std::thread;
 use cache::Cache;
 use run_user::{Code, Thread};
 use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
-    SysReg, Undone,
+    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
+    Stopped, SysReg, Undone,
 };
 use state::{Cpu, Features, Plan, Vcpu, to_arm};
 use unit::{FlagsAt, SpaceId};
@@ -222,11 +222,11 @@ const SPACE: SpaceId = SpaceId(0);
 
 /// Memory of the vCPUs, on cache lines of its own. Its address here is the one there.
 #[repr(align(128))]
-struct Memory([AtomicU64; 64]);
+struct Shared([AtomicU64; 64]);
 
-impl Memory {
-    fn new() -> Memory {
-        Memory(std::array::from_fn(|_| AtomicU64::new(0)))
+impl Shared {
+    fn new() -> Shared {
+        Shared(std::array::from_fn(|_| AtomicU64::new(0)))
     }
 
     fn at(&self, index: usize) -> u64 {
@@ -307,7 +307,7 @@ impl Machine {
 
 impl Host for Vm<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
-        // SAFETY: the caller's word, here and below. The programs reach nothing but a `Memory`.
+        // SAFETY: the caller's word, here and below. The programs reach nothing but a `Shared`.
         let mut enter = |frame: &mut Frame| unsafe { self.thread.enter(vcpu, frame) };
         let asked = frame.eflags & Frame::TRAP != 0;
         while let Some(left) = self.interrupt_in {
@@ -390,7 +390,9 @@ impl Host for Vm<'_> {
         (self.check)(&vcpu.cpu);
         Next::Resume
     }
+}
 
+impl Memory for Vm<'_> {
     fn read(&mut self, _: &Vcpu, va: u64, _: &mut [u8]) -> Result<(), u64> {
         Err(va)
     }
@@ -431,14 +433,14 @@ const TOTAL: u64 = ROUNDS * VCPUS as u64;
 
 #[test]
 fn no_addition_is_lost() {
-    let memory = Memory::new();
+    let memory = Shared::new();
     together(ADD, VCPUS, |_| [memory.at(0), ROUNDS]);
     assert_eq!(memory.all()[..4], [2 * TOTAL, 0, TOTAL % (1 << 16), TOTAL]);
 }
 
 #[test]
 fn no_addition_with_exclusives_is_lost() {
-    let memory = Memory::new();
+    let memory = Shared::new();
     together(EXCLUSIVE_COUNTERS, VCPUS, |_| [memory.at(0), ROUNDS]);
     assert_eq!(memory.all()[..6], [TOTAL, 0, TOTAL % 256, 0, TOTAL, TOTAL]);
 }
@@ -446,7 +448,7 @@ fn no_addition_with_exclusives_is_lost() {
 #[test]
 fn a_lock_keeps_the_others_out() {
     for words in [LOCK, LOCK_CAS] {
-        let memory = Memory::new();
+        let memory = Shared::new();
         together(words, VCPUS, |_| [memory.at(0), ROUNDS]);
         assert_eq!((memory.get(0), memory.get(8)), (0, TOTAL));
     }
@@ -455,7 +457,7 @@ fn a_lock_keeps_the_others_out() {
 #[test]
 fn a_node_is_taken_by_one_vcpu_alone() {
     const NODES: usize = 6;
-    let memory = Memory::new();
+    let memory = Shared::new();
     let node = |index: usize| memory.at(8 * (index + 1));
     for index in 0..NODES {
         let next = if index + 1 < NODES {
@@ -481,7 +483,7 @@ fn a_node_is_taken_by_one_vcpu_alone() {
 
 #[test]
 fn bits_and_bounds_of_several_vcpus_dont_disturb_each_other() {
-    let memory = Memory::new();
+    let memory = Shared::new();
     memory.0[2].store(u64::MAX, SeqCst);
     together(BITS, VCPUS, |number| [memory.at(0), ROUNDS, 1 << number]);
     assert_eq!(memory.all()[..3], [0, ROUNDS, 1]);
@@ -492,7 +494,7 @@ fn bits_and_bounds_of_several_vcpus_dont_disturb_each_other() {
 #[test]
 fn a_store_is_seen_before_a_later_load() {
     for words in [STORE_THEN_LOAD, RELEASE_THEN_ACQUIRE] {
-        let memory = Memory::new();
+        let memory = Shared::new();
         let found: [Vec<AtomicU64>; 2] =
             [(); 2].map(|()| (0..ROUNDS).map(|_| AtomicU64::new(0)).collect());
         let machine = Machine::new(words);
@@ -529,7 +531,7 @@ struct After {
 }
 
 impl After {
-    fn new(cpu: &Cpu, memory: &Memory) -> After {
+    fn new(cpu: &Cpu, memory: &Shared) -> After {
         After {
             x: cpu.x,
             sp: cpu.sp,
@@ -542,7 +544,7 @@ impl After {
 /// Runs a program without a branch, and again for each of its host instructions, with an interrupt
 /// before that one. Wherever it is taken, the state is the one between two of the program's words.
 fn interrupt_everywhere(words: &'static [u32]) {
-    let memory = Memory::new();
+    let memory = Shared::new();
     let start = || {
         for (index, cell) in (0..).zip(&memory.0) {
             cell.store(0x8182_8384_8586_8788 + index * 0x0101_0101, SeqCst);

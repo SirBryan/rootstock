@@ -10,8 +10,8 @@ use el1::psci::{self, Call};
 use el1::{Effect, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime, Stopped,
-    SysReg, Translate, Undone,
+    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
+    Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Vcpu};
 use unit::SpaceId;
@@ -733,7 +733,9 @@ impl Host for Monitor {
     fn call_others(&mut self) {
         apic::send_others(apic::REQUEST);
     }
+}
 
+impl Memory for Monitor {
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
         self.pieces(vcpu, va, to.len(), Access::Read, |piece, at, len| {
             to[at..][..len].copy_from_slice(&piece.load(len).to_le_bytes()[..len]);

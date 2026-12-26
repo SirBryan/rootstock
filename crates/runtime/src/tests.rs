@@ -394,11 +394,11 @@ struct Machine<'a> {
     /// Addresses that can be read. Others fault once.
     mapped: BTreeSet<u64>,
     faults: u32,
-    /// The memory is a device's: the CPU never reads it, but [`Host::read`] does.
+    /// The memory is a device's: the CPU never reads it, but [`Memory::read`] does.
     device: bool,
     /// How often the CPU was refused it.
     by_hand: usize,
-    /// [`Host::read`] has just failed.
+    /// [`Memory::read`] has just failed.
     failed: bool,
     /// How often the runtime was asked for the code of an address.
     lookups: Cell<u32>,
@@ -651,6 +651,11 @@ impl Host for Machine<'_> {
         Next::Resume
     }
 
+    /// There is none.
+    fn call_others(&mut self) {}
+}
+
+impl Memory for Machine<'_> {
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
         self.failed = !self.mapped.contains(&va);
         if self.failed {
@@ -659,9 +664,6 @@ impl Host for Machine<'_> {
         to.copy_from_slice(&memory(va).to_le_bytes());
         Ok(())
     }
-
-    /// There is none.
-    fn call_others(&mut self) {}
 
     fn write(&mut self, _: &Vcpu, va: u64, _: &[u8]) -> Result<(), u64> {
         Err(va)

@@ -20,8 +20,8 @@ use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
 #[cfg(target_arch = "x86_64")]
 pub use exchange::exchange;
 pub use host::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Peek,
-    Reach, SysReg, Translate, Undone,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
+    Peek, Reach, SysReg, Translate, Undone,
 };
 
 /// Why a vCPU does not go on.

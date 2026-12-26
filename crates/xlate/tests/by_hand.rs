@@ -1,12 +1,7 @@
 //! Loads and stores done by hand: what a device sees of them, and what one that fails leaves behind.
 
-use runtime::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, SysReg,
-    Translate, Undone,
-};
-use state::{Features, Plan, Vcpu};
-use unit::SpaceId;
-use xlate::Translator;
+use runtime::{Access, Memory, Undone};
+use state::Vcpu;
 
 const DEVICE: u64 = 0x1000;
 
@@ -29,7 +24,7 @@ fn inside(va: u64, len: usize) -> Result<(), u64> {
         .map_or(Ok(()), Err)
 }
 
-impl Host for Device {
+impl Memory for Device {
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
         inside(va, to.len())?;
         self.seen.push((va, to.len(), None));
@@ -62,54 +57,6 @@ impl Host for Device {
         self.seen.push((va, bytes, Some(new as u64)));
         Ok(self.found.remove(0))
     }
-
-    unsafe fn enter(&mut self, _: &mut Vcpu, _: &mut Frame) -> Left {
-        unreachable!()
-    }
-    fn empty_returns(&self, _: bool) -> u64 {
-        unreachable!()
-    }
-    fn space(&self, _: &Vcpu) -> SpaceId {
-        unreachable!()
-    }
-    fn code_page(&mut self, _: &Vcpu, _: u64) -> Result<CodePage, Fault> {
-        unreachable!()
-    }
-    fn copy_code(
-        &mut self,
-        _: &Vcpu,
-        _: &CodePage,
-        _: &mut [u32; PAGE_WORDS],
-    ) -> Result<(), Fault> {
-        unreachable!()
-    }
-    fn exception(&mut self, _: &mut Vcpu, _: Exception) -> Next {
-        unreachable!()
-    }
-    fn data_fault(&mut self, _: &mut Vcpu, _: u64, _: bool) -> AfterFault {
-        unreachable!()
-    }
-    fn sys_read(&mut self, _: &mut Vcpu, _: SysReg) -> Option<u64> {
-        unreachable!()
-    }
-    fn sys_write(&mut self, _: &mut Vcpu, _: SysReg, _: u64) -> Option<Next> {
-        unreachable!()
-    }
-    fn maintain(&mut self, _: &mut Vcpu, _: u32, _: u64) -> Next {
-        unreachable!()
-    }
-    fn synchronize(&mut self, _: &mut Vcpu, _: u32) -> Next {
-        unreachable!()
-    }
-    fn wait(&mut self, _: &mut Vcpu, _: u32) -> Next {
-        unreachable!()
-    }
-    fn interrupted(&mut self, _: &mut Vcpu) -> Next {
-        unreachable!()
-    }
-    fn call_others(&mut self) {
-        unreachable!()
-    }
 }
 
 /// Does `word` with X2 and SP at `at` and X`n` = 0x101 * `n` otherwise. Returns what the device saw.
@@ -129,10 +76,9 @@ fn all_done(words: &[u32], at: u64, found: &[u128]) -> (Vcpu, Vec<Seen>, Result<
     }
     (vcpu.cpu.x[2], vcpu.cpu.sp) = (at, at);
     vcpu.cpu.pc = DEVICE;
-    let mut translator = Translator::new(Plan::new(Features::default()));
     let done = words
         .iter()
-        .try_for_each(|&word| translator.access(0, &mut vcpu, word, &mut device));
+        .try_for_each(|&word| xlate::access(&mut vcpu, word, &mut device));
     (vcpu, device.seen, done)
 }
 

@@ -1,4 +1,4 @@
-//! [`crate::Host::exchange`] on memory that this CPU can reach.
+//! [`crate::Memory::exchange`] on memory that this CPU can reach.
 
 use core::arch::asm;
 

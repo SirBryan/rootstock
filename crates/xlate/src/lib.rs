@@ -46,6 +46,7 @@ use a64::Inst;
 use state::Plan;
 use unit::{Ctx, Stub, Unit};
 
+pub use by_hand::access;
 use emit::{Done, Emitter, Uncovered};
 pub use translator::Translator;
 

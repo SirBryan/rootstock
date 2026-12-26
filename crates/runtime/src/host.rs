@@ -94,7 +94,7 @@ pub enum AfterFault {
     Next(Next),
     /// The access is not for translated code: a device's memory, or a page that is not in the CPU's
     /// tables on purpose. The runtime has [`Translate::access`] do the instruction, through
-    /// [`Host::read`] and [`Host::write`], and goes on behind it.
+    /// [`Memory::read`] and [`Memory::write`], and goes on behind it.
     ByHand,
 }
 
@@ -107,7 +107,7 @@ impl From<Next> for AfterFault {
 /// Why [`Translate::access`] did not do an instruction. No register has changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Undone {
-    /// [`Host::read`] or [`Host::write`] failed. What the instruction accessed before that is done: a
+    /// [`Memory::read`] or [`Memory::write`] failed. What the instruction accessed before that is done: a
     /// store may have been written in part, as ARM allows.
     Fault(Access),
     /// The access is not aligned, and the instruction needs it to be. It accessed nothing.
@@ -166,9 +166,40 @@ pub struct CodePage {
 /// The most words a page has.
 pub const PAGE_WORDS: usize = 4096;
 
+/// Guest memory, for whoever does an ARM instruction by hand. All that needs of a host, so one without
+/// translated code has it too.
+pub trait Memory {
+    /// Reads guest memory as the vCPU would, with the rights of the instruction at [`Cpu::pc`]: of LDTR
+    /// and STTR these are EL0's. The error is the first address that failed; then nothing
+    /// was read. Every call that [`Translate::access`] makes is one access of the ARM instruction, of 1,
+    /// 2, 4 or 8 bytes, which a device sees as such.
+    fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;
+
+    /// Writes it, likewise.
+    fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
+
+    /// In one step against other vCPUs: stores the lowest `bytes` of `new` if memory holds those of
+    /// `old`. Returns what memory held. Bytes above the lowest `bytes` are 0 in all three.
+    ///
+    /// `bytes` is 1, 2, 4, 8 or 16. For 16, `va` is a multiple of 16; for fewer, all of them lie inside
+    /// 16 aligned ones. For any other address the caller has said [`Undone::Unaligned`] before.
+    ///
+    /// It needs the right to write even where memory holds something else than `old`:
+    /// [`Undone::Fault`]. [`Undone::Unknown`] if there is no such step, as on a device; then nothing was
+    /// accessed.
+    fn exchange(
+        &mut self,
+        vcpu: &Vcpu,
+        va: u64,
+        bytes: usize,
+        old: u128,
+        new: u128,
+    ) -> Result<u128, Undone>;
+}
+
 /// The machine around translated code. Where `vcpu` is passed, all ARM registers are in it, and `pc`
 /// is the address of the instruction in question.
-pub trait Host {
+pub trait Host: Memory {
     /// Loads the CPU from `frame` and goes to `frame.rip`. Returns once translated code has left, with
     /// the CPU's registers in `frame`.
     ///
@@ -223,7 +254,7 @@ pub trait Host {
     /// [`Exception::Unaligned`] it tries again.
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next;
 
-    /// A load or store that the CPU, [`Host::read`] or [`Host::write`] refused; `va` is the first address
+    /// A load or store that the CPU, [`Memory::read`] or [`Memory::write`] refused; `va` is the first address
     /// that failed, and may be one that is not canonical. After [`Next::Resume`] and
     /// [`AfterFault::ByHand`] the vCPU goes on in its unit, so neither is an answer after a
     /// [`cache::Cache::quiet`].
@@ -264,33 +295,6 @@ pub trait Host {
     /// don't add up, or go in a circle. A vCPU that is to sleep in the host calls [`cache::Cache::away`] first, and
     /// `quiet` when it wakes up.
     fn call_others(&mut self);
-
-    /// Reads guest memory as the vCPU would, with the rights of the instruction at [`Cpu::pc`]: of LDTR
-    /// and STTR these are EL0's. The error is the first address that failed; then nothing
-    /// was read. Every call that [`Translate::access`] makes is one access of the ARM instruction, of 1,
-    /// 2, 4 or 8 bytes, which a device sees as such.
-    fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;
-
-    /// Writes it, likewise.
-    fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
-
-    /// In one step against other vCPUs: stores the lowest `bytes` of `new` if memory holds those of
-    /// `old`. Returns what memory held. Bytes above the lowest `bytes` are 0 in all three.
-    ///
-    /// `bytes` is 1, 2, 4, 8 or 16. For 16, `va` is a multiple of 16; for fewer, all of them lie inside
-    /// 16 aligned ones. For any other address the caller has said [`Undone::Unaligned`] before.
-    ///
-    /// It needs the right to write even where memory holds something else than `old`:
-    /// [`Undone::Fault`]. [`Undone::Unknown`] if there is no such step, as on a device; then nothing was
-    /// accessed.
-    fn exchange(
-        &mut self,
-        vcpu: &Vcpu,
-        va: u64,
-        bytes: usize,
-        old: u128,
-        new: u128,
-    ) -> Result<u128, Undone>;
 }
 
 /// Reads guest memory at so many bytes from the first of the words that are translated. False: it can't
@@ -317,7 +321,7 @@ pub trait Translate {
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32);
 
     /// [`Stub::Mem`]: does the instruction `word` at [`Cpu::pc`], or the part of it that `number` stands
-    /// for, with its accesses through [`Host::read`] and [`Host::write`]: each element is one call, in
+    /// for, with its accesses through [`Memory::read`] and [`Memory::write`]: each element is one call, in
     /// the architecture's order. 0 is all of it, and what the runtime asks for after
     /// [`AfterFault::ByHand`] too. The PC stays.
     fn access(

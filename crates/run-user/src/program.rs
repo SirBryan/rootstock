@@ -10,8 +10,8 @@ use cache::Cache;
 use cache::store::Kept;
 use linux_user::{Ending, LoadError, Machine, Os, Outcome, PageSize, Process, Program};
 use runtime::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime,
-    Stopped, SysReg, Translate, Undone,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
+    Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Vcpu};
 use unit::{Ctx, SpaceId};
@@ -344,7 +344,9 @@ impl<O: Os> Host for Running<'_, O> {
 
     /// A program has one thread.
     fn call_others(&mut self) {}
+}
 
+impl<O: Os> Memory for Running<'_, O> {
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
         self.memory.guest.read(va, to)
     }

@@ -9,8 +9,8 @@ use a64_tests::{Disturbance, Disturbed, Machine, Outcome, State, WINDOW_AT, WIND
 use cache::Cache;
 use linux_user::Rights;
 use runtime::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Next, PAGE_WORDS, Runtime,
-    Stopped, SysReg, Translate, Undone,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
+    Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::{Flags, Plan, Vcpu, to_arm};
 use unit::{Ctx, FlagsAt, SpaceId, Stub};
@@ -495,7 +495,9 @@ impl Host for Case<'_, '_> {
     fn call_others(&mut self) {
         self.others.iter().for_each(Interrupter::interrupt);
     }
+}
 
+impl Memory for Case<'_, '_> {
     fn read(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64> {
         match &self.by_hand {
             Some(bytes) => to.copy_from_slice(&bytes[inside(va, to.len())?]),

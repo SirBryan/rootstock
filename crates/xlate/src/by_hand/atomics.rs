@@ -1,4 +1,4 @@
-//! Exclusives and atomics by hand. What stores is `Host::exchange` alone, one step against other
+//! Exclusives and atomics by hand. What stores is `Memory::exchange` alone, one step against other
 //! vCPUs. The exclusive monitor is the one that units use (`crate::atomics`).
 
 use a64::{AtomicOp, Fill, Inst, Reg, Size};
@@ -118,7 +118,7 @@ fn after(first: Reg) -> Reg {
 impl Hand<'_> {
     fn exchange(&mut self, va: u64, bytes: u32, old: u128, new: u128) -> Done<u128> {
         let low = low(bytes);
-        self.host
+        self.memory
             .exchange(self.vcpu, va, bytes as usize, old & low, new & low)
     }
 

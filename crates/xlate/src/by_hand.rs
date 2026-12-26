@@ -1,4 +1,4 @@
-//! Loads and stores done in Rust, through [`Host::read`] and [`Host::write`]: what `Stub::Mem(0)` asks
+//! Loads and stores done in Rust, through [`Memory::read`] and [`Memory::write`]: what `Stub::Mem(0)` asks
 //! for, and what the runtime does where the host says [`runtime::AfterFault::ByHand`]
 //! (docs/interfaces.md, section 6).
 //!
@@ -11,7 +11,7 @@
 mod atomics;
 
 use a64::{Addr, Fill, Inst, Order, Post, Reg, Size, V, Wb, ZVA_BYTES, decode};
-use runtime::{Access, Host, Undone};
+use runtime::{Access, Memory, Undone};
 use state::Vcpu;
 
 use crate::system::DC_ZVA;
@@ -20,9 +20,12 @@ use crate::translator::{address, register};
 type Done<T = ()> = Result<T, Undone>;
 
 /// Does the instruction `word`, which is at `vcpu.cpu.pc`, but for the PC.
-pub(crate) fn access(vcpu: &mut Vcpu, word: u32, host: &mut dyn Host) -> Done {
+///
+/// # Errors
+/// Why it was not done. Then no register has changed.
+pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(), Undone> {
     let inst = decode(word);
-    let mut hand = Hand { vcpu, host };
+    let mut hand = Hand { vcpu, memory };
     // The literals' are the only ones not from a register.
     let va = match inst {
         Inst::LoadLit { off, .. } | Inst::VLoadLit { off, .. } => {
@@ -269,7 +272,7 @@ fn filled(value: u64, size: Size, fill: Fill) -> u64 {
 /// A vCPU, and the way to its memory.
 struct Hand<'a> {
     vcpu: &'a mut Vcpu,
-    host: &'a mut dyn Host,
+    memory: &'a mut dyn Memory,
 }
 
 impl Hand<'_> {
@@ -281,7 +284,7 @@ impl Hand<'_> {
         let to = bytes
             .get_mut(..size.bytes() as usize)
             .ok_or(Undone::Unknown)?;
-        self.host
+        self.memory
             .read(self.vcpu, va, to)
             .map_err(|va| Undone::Fault(Access { va, write: false }))?;
         Ok(u64::from_le_bytes(bytes))
@@ -291,7 +294,7 @@ impl Hand<'_> {
     fn write(&mut self, va: u64, size: Size, value: u64) -> Done {
         let bytes = value.to_le_bytes();
         let from = bytes.get(..size.bytes() as usize).ok_or(Undone::Unknown)?;
-        self.host
+        self.memory
             .write(self.vcpu, va, from)
             .map_err(|va| Undone::Fault(Access { va, write: true }))
     }
