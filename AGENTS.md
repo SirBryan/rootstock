@@ -95,7 +95,7 @@ of `crates/`.
 
 - Branch off `development`. Never commit to, merge into or push `master` unless the owner asks.
 - Land by rebasing onto `development` and fast-forwarding it: no merge commits.
-- Stage explicit paths. Don't push unless the owner asks.
+- Stage explicit paths. Whoever lands a branch on `development` pushes it; the repository is private.
 - A subject is an emoji code and an imperative line of at most 72 characters (`:new:` a feature,
   `:bug:` a fix, `:racehorse:` speed, `:memo:` docs, `:white_check_mark:` tests, `:art:` structure,
   `:arrow_up:` a dependency). The body says why.
