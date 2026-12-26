@@ -56,7 +56,7 @@ pub struct Runtime<'a> {
     float_traps: u64,
 }
 
-/// How often a unit finds the cache full, though it was just emptied, before there is no room for it.
+/// How often a unit or a table finds the cache full, though it was just emptied, before there is no room.
 /// Once would do for a single vCPU; others may fill it again first.
 const EMPTIED: u32 = 16;
 
@@ -160,16 +160,26 @@ impl<'a> Runtime<'a> {
         if self.settle(host.space(vcpu)) {
             exit = None;
         }
-        let found = match self.code(vcpu, host, translator, &mut exit) {
-            Ok(Ok(found)) => found,
-            Ok(Err(fault)) => {
-                return after(host.exception(vcpu, Exception::Fetch(fault)), pc);
-            }
-            Err(stopped) => return Way::Stop(stopped),
-        };
         let ctx = ctx(vcpu);
-        let Some(table) = self.table(host.space(vcpu), ctx) else {
-            return Way::Stop(Stopped::NoRoom);
+        let mut emptied = 0;
+        let (found, table) = loop {
+            let found = match self.code(vcpu, host, translator, &mut exit) {
+                Ok(Ok(found)) => found,
+                Ok(Err(fault)) => {
+                    return after(host.exception(vcpu, Exception::Fetch(fault)), pc);
+                }
+                Err(stopped) => return Way::Stop(stopped),
+            };
+            if let Some(table) = self.table(host.space(vcpu), ctx) {
+                break (found, table);
+            }
+            if emptied == EMPTIED {
+                return Way::Stop(Stopped::NoRoom);
+            }
+            emptied += 1;
+            exit = None;
+            let moment = self.cache.drop_tables();
+            self.wait_for(moment, vcpu, host);
         };
         match exit {
             Some(exit) => drop(self.cache.link(exit, found)),
@@ -286,7 +296,8 @@ impl<'a> Runtime<'a> {
                 Err(PlaceError::Full) if emptied < EMPTIED => {
                     emptied += 1;
                     *exit = None;
-                    self.empty(vcpu, host);
+                    let moment = self.cache.drop_mapping(None, 0..=u64::MAX);
+                    self.wait_for(moment, vcpu, host);
                 }
                 Err(PlaceError::Full) => return Err(Stopped::NoRoom),
                 Err(error) => return Err(Stopped::Unit(Some(error))),
@@ -339,9 +350,8 @@ impl<'a> Runtime<'a> {
         })
     }
 
-    /// Drops every unit, and waits until their memory can be used again.
-    fn empty(&mut self, vcpu: &Vcpu, host: &mut impl Host) {
-        let moment = self.cache.drop_mapping(None, 0..=u64::MAX);
+    /// Waits until the memory of what was dropped at `moment` can be used again.
+    fn wait_for(&mut self, moment: Moment, vcpu: &Vcpu, host: &mut impl Host) {
         self.settle(host.space(vcpu));
         host.call_others();
         while !self.cache.passed(moment) {

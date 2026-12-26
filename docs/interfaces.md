@@ -303,6 +303,7 @@ impl Cache {
     pub fn drop_changed(&self, same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment;
     pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
     pub fn drop_space(&self, space: SpaceId) -> Moment;                      // an ASID's end: its units and tables
+    pub fn drop_tables(&self) -> Moment;                                     // every lookup table, when there is no room for one more
     pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
                                                                              // from here on it uses no address, Found, ExitId or Table from before
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`

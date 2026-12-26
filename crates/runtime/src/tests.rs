@@ -637,6 +637,8 @@ struct Setup {
     device: bool,
     /// The translator can do a load by hand.
     hands: bool,
+    /// Other address spaces have taken all the room for lookup tables.
+    crowded: bool,
 }
 
 /// Runs the program to its end, and returns how many host instructions that took.
@@ -647,6 +649,7 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
         interrupt_at,
         device: false,
         hands: false,
+        crowded: false,
     })
     .0
 }
@@ -694,6 +697,7 @@ fn start<T>(
         interrupt_at,
         device,
         hands,
+        crowded,
     } = setup;
     let level = || Level {
         code: area(code),
@@ -704,6 +708,10 @@ fn start<T>(
     let at = user.code.start() - 64;
     let (addresses, stubs) = (Stubs(at), Stubs(at));
     let cache = Cache::new(user, kernel, 1, 16);
+    if crowded {
+        let mut others = (2..).map(|space| cache.table(SpaceId(space), Ctx(0)));
+        while let Some(Some(_)) = others.next() {}
+    }
     let plan = Plan::new(Features::default());
     let mut machine = Machine {
         cache: &cache,
@@ -763,6 +771,7 @@ const DEVICE: Setup = Setup {
     interrupt_at: u64::MAX,
     device: true,
     hands: true,
+    crowded: false,
 };
 
 #[test]
@@ -923,4 +932,10 @@ fn a_program_larger_than_its_room_still_runs() {
     for lines in 2..26 {
         run(1, 64 * lines, u64::MAX);
     }
+}
+
+#[test]
+fn a_space_that_finds_no_room_for_its_table_makes_some() {
+    let crowded = true;
+    run_all(Setup { crowded, ..DEVICE });
 }

@@ -673,6 +673,28 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
 }
 
 #[test]
+fn tables_are_dropped_all_at_once_and_wait_for_the_vcpus_in_them() {
+    let b = bench();
+    b.cache.quiet(0);
+    // Room for 16 tables of 256 bytes.
+    for space in 0..16 {
+        b.cache.table(SpaceId(space), EL0).unwrap();
+    }
+    assert!(b.cache.table(SpaceId(16), EL0).is_none());
+    let moment = b.cache.drop_tables();
+    assert!(!b.cache.passed(moment));
+    assert!(b.cache.table(SpaceId(0), EL0).is_none(), "a vCPU is in it");
+    b.cache.quiet(0);
+    assert!(b.cache.passed(moment));
+    for space in 16..32 {
+        assert!(
+            b.cache.table(SpaceId(space), EL0).is_some(),
+            "space {space}"
+        );
+    }
+}
+
+#[test]
 fn a_space_that_ends_gives_its_tables_back() {
     let b = bench();
     // Room for 16 tables of 256 bytes.

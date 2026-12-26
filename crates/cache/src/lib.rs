@@ -401,7 +401,7 @@ impl Cache {
     }
 
     /// The lookup table for a space and a context, made when first asked for. `None` if there is no
-    /// room: drop a space that is not in use.
+    /// room: [`Cache::drop_tables`] makes some.
     #[must_use]
     pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table> {
         let mut inner = self.inner.lock();
@@ -512,6 +512,19 @@ impl Cache {
         })
     }
 
+    /// Takes every lookup table out of use, so that there is room for others once every vCPU has been
+    /// quiet after the moment returned. Each vCPU asks for its own again after a `quiet`, and it fills
+    /// by itself.
+    pub fn drop_tables(&self) -> Moment {
+        let mut inner = self.inner.lock();
+        let tables = inner.take_tables((SpaceId(0), Ctx(0))..=(SpaceId::GLOBAL, Ctx(u32::MAX)));
+        let moment = self.moments.next();
+        inner
+            .retired
+            .extend(tables.into_iter().map(|table| (moment, table)));
+        moment
+    }
+
     /// Drops the pages that `next` names, each the first after the one it is given. Returns the
     /// moment every vCPU must be quiet after: that of the last unit cut that `dropped` is for. It may
     /// have been cut earlier, to make room, with a vCPU still in it.
@@ -522,7 +535,7 @@ impl Cache {
     ) -> Moment {
         let mut inner = self.inner.lock();
         let tables = match *dropped {
-            Dropped::Space(space) => inner.take_tables(space),
+            Dropped::Space(space) => inner.take_tables((space, Ctx(0))..=(space, Ctx(u32::MAX))),
             _ => Vec::new(),
         };
         let moment = self.moments.next();
@@ -836,14 +849,11 @@ impl Inner {
         })
     }
 
-    /// Takes a space's lookup tables out of use.
-    fn take_tables(&mut self, space: SpaceId) -> Vec<Retired> {
-        let tables: Vec<(Ctx, u32)> = self
-            .lookup
-            .range((space, Ctx(0))..=(space, Ctx(u32::MAX)))
-            .map(|(&(_, ctx), &at)| (ctx, at))
-            .collect();
-        let take = |(ctx, at)| {
+    /// Takes lookup tables out of use.
+    fn take_tables(&mut self, of: RangeInclusive<(SpaceId, Ctx)>) -> Vec<Retired> {
+        let tables: Vec<((SpaceId, Ctx), u32)> =
+            self.lookup.range(of).map(|(&key, &at)| (key, at)).collect();
+        let take = |((space, ctx), at)| {
             self.lookup.remove(&(space, ctx));
             let level = level(ctx);
             Retired::Table { space, level, at }
