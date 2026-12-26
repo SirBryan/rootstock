@@ -174,6 +174,42 @@ AND, OR and XOR have no form that leaves the flags alone, which is most of what 
 return** the comparison behind the call would have to leave EFLAGS alone as well, for two instructions more at each call, which takes back most of the gain. Dropping flags at a return, as no compiler expects
 them there, is out of the question: what a return leads to is not known when it is translated, and code that does read them would read wrong ones, with nothing left to tell.
 
+### What programs pay in the kernel, for M7
+
+Compiles live on fork, exec, page faults, pipes and small calls about files. One thing done many times, in nanoseconds each: the program for this machine's CPU on this machine, the same in an ordinary virtual machine
+of it, and the ARM one in Linux with pages of 16 KiB on the monitor, all on one CPU. By `cargo xtask speed --kernel` at e8e89038, on a 13th-generation Core that did other work too, 2026-12-26: the least time of the
+turns that count in two runs, as the middle ones are up to twice as long. The instructions are those that QEMU's translator counts for one each, in either machine, with `-icount shift=0`. The two kernels are
+the same version, or near it, but not the same code, and this machine's own has more built in than either: so the ordinary machine is the quickest.
+
+| | Here | Ordinary VM | On the monitor | Times as long as here | ARM instructions | x86-64 instructions | ns for each ARM one |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| A system call | 78 | 63 | 158 | 2.0 | 287 | 219 | 0.55 |
+| A wake of nobody (futex) | 100 | 83 | 201 | 2.0 | 486 | 436 | 0.41 |
+| `stat` | 275 | 209 | 453 | 1.6 | 1 616 | 1 809 | 0.28 |
+| `open`, `close` | 515 | 304 | 808 | 1.6 | 2 716 | 2 360 | 0.30 |
+| A signal to itself | 1 039 | 669 | 1 385 | 1.3 | 4 041 | 2 880 | 0.34 |
+| `fork`, exit, wait | 21 400 | 14 100 | 46 900 | 2.2 | 53 000 | 105 000 * | 0.88 |
+| `fork`, `exec`, wait | 46 700 | 24 100 | 130 000 | 2.8 | 121 000 | 226 000 * | 1.07 |
+| A byte through a pipe and back, two processes | 2 042 | 1 178 | 5 548 | 2.7 | 6 890 | 6 465 | 0.81 |
+| **A page of zeros read for the first time** | 537 | 401 | 2 835 | **5.3** | 1 102 | 1 199 | 2.57 |
+| 16 KiB mapped, written, unmapped | 2 084 | 1 548 | 6 405 | 3.1 | 10 216 | 14 640 * | 0.63 |
+| 1 MiB mapped, touched every 4 KiB, unmapped | 220 000 | 146 000 | 236 000 | 1.1 | 163 000 | 1 645 000 * | 1.4 |
+| A byte written to a file in memory | 186 | 141 | 385 | 2.1 | 1 286 | 1 155 | 0.30 |
+| A byte read from it | 174 | 116 | 316 | 1.8 | 933 | 904 | 0.34 |
+| 4 KiB written | 288 | 182 | 608 | 2.1 | 1 301 | 5 348 * | 0.47 |
+| 4 KiB read | 273 | 186 | 565 | 2.1 | 952 | 5 108 * | 0.59 |
+
+\* With copies or zeros by `rep`, of which each byte counts as an instruction.
+
+The kernel's own work is the same: about as many instructions of ARM as of x86-64, and what runs without leaving translated code (`stat`, `open`, a byte of a file) takes 1.6 to 2.1 times as long, as other programs do.
+What takes longer leaves it: by `cargo xtask speed --where`, a first look at a page is three quarters the monitor's (the fault, the return to the program, and one TLBI for each page when it is unmapped).
+
+**A build is another matter: 6 % of native speed.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at all of them again, and links them:
+195 ms on this machine, 145 ms in the ordinary VM, and 3 921 ms on the monitor, 2 968 ms with a translation file (`cargo xtask speed --whole`, same machine and day, middle of 5 turns). Of its time on the monitor
+(`--where --whole`, on a Zen 4), 61 % is 171 000 direct branches that had to be linked, at 5.5 us each, and 16 % are 22 000 other ways to code that was not there yet, at 11 us. Translated code itself, the kernel's and the
+programs', has 13 %, translating 2.4 %. Each compiler is a process, an address space gets every unit of its program anew, out of memory, and for the few milliseconds that it lives that is nearly all it does. So units that
+processes with the same program share are worth more to compiles than everything in the table above.
+
 ### What macOS's kernel asks of the CPU, for M4
 
 From Apple's published kernel source and a count of the registers in macOS 27's kernel for virtual machines (`kernel.release.vmapple`), beside what Linux already uses. **Not in that kernel at all**, though
