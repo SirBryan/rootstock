@@ -54,7 +54,9 @@ pub struct Runtime<'a> {
     returns: [Option<(Ctx, u64)>; 2],
     /// The moment of the last `quiet`, and what was current then.
     seen: Option<(Moment, SpaceId)>,
-    table: Option<(Ctx, Table)>,
+    /// The lookup tables of the current space last used in EL0 and EL1: nearly every system call goes
+    /// from one to the other and back.
+    tables: [Option<(Ctx, Table)>; 2],
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
     float_traps: u64,
@@ -98,7 +100,7 @@ impl<'a> Runtime<'a> {
             unit: Unit::default(),
             returns: [None; 2],
             seen: None,
-            table: None,
+            tables: [None; 2],
             interrupted: false,
             float_traps: 0,
         }
@@ -144,7 +146,7 @@ impl<'a> Runtime<'a> {
         };
         self.returns = [None; 2];
         self.seen = None;
-        self.table = None;
+        self.tables = [None; 2];
         self.cache.away(self.number);
         stopped
     }
@@ -223,7 +225,7 @@ impl<'a> Runtime<'a> {
             return false;
         }
         self.returns = [None; 2];
-        self.table = None;
+        self.tables = [None; 2];
         self.cache.quiet(self.number);
         self.seen = Some(now);
         true
@@ -231,13 +233,14 @@ impl<'a> Runtime<'a> {
 
     /// The current lookup table.
     fn table(&mut self, space: SpaceId, ctx: Ctx) -> Option<Table> {
-        if let Some((its_ctx, table)) = self.table
+        let last = &mut self.tables[usize::from(ctx.has(Ctx::EL1))];
+        if let Some((its_ctx, table)) = *last
             && its_ctx == ctx
         {
             return Some(table);
         }
         let table = self.cache.table(space, ctx)?;
-        self.table = Some((ctx, table));
+        *last = Some((ctx, table));
         Some(table)
     }
 
