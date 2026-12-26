@@ -820,8 +820,8 @@ impl Inner {
             Some(&at) => at,
             None => {
                 let at = pool.extents.take(len)?;
-                for entry in (at..at + len).step_by(size_of::<Entry>()) {
-                    pool.area.store_entry(entry, Entry::EMPTY);
+                for offset in (0..len).step_by(size_of::<Entry>()) {
+                    pool.area.store_entry(at + offset, Entry::empty(offset));
                 }
                 self.lookup.insert((space, ctx), at);
                 at
@@ -925,8 +925,9 @@ impl Inner {
                     pc: key.pc(start.word),
                     host: self.code[level].area.run(start.host),
                 };
-                let at = table + entry_offset(entry.pc, mask);
-                self.tables[level].area.clear_entry(at, entry);
+                let offset = entry_offset(entry.pc, mask);
+                let area = &mut self.tables[level].area;
+                area.clear_entry(table + offset, entry, Entry::empty(offset));
             }
         }
         slots

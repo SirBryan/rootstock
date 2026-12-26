@@ -25,8 +25,14 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Holds no code: no ARM instruction is at an odd address.
-    pub const EMPTY: Entry = Entry { pc: 1, host: 0 };
+    /// What the entry `offset` bytes into its table is while it holds no code: that of an address which
+    /// belongs to another entry, so nobody finds it here. An address that no instruction can have would
+    /// not do, as a branch may go to any.
+    #[must_use]
+    pub const fn empty(offset: u32) -> Entry {
+        let pc = if offset == 0 { 4 } else { 0 };
+        Entry { pc, host: 0 }
+    }
 }
 
 impl Area {
@@ -91,14 +97,14 @@ impl Area {
         unsafe { store_16(to, entry) };
     }
 
-    /// Empties the entry at `at` if it is `entry`.
-    pub(crate) fn clear_entry(&mut self, at: u32, entry: Entry) {
+    /// Writes `empty` to `at` if `entry` is there.
+    pub(crate) fn clear_entry(&mut self, at: u32, entry: Entry, empty: Entry) {
         assert!(at.is_multiple_of(16), "an entry is not aligned");
         let from = self.at(at, 16).cast::<Entry>();
         // SAFETY: `at` checked the range and it is aligned. Only this area's holder writes it, so the
         // read races with no write.
         if unsafe { from.read() } == entry {
-            self.store_entry(at, Entry::EMPTY);
+            self.store_entry(at, empty);
         }
     }
 
@@ -163,7 +169,7 @@ unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
 /// `from` is aligned and good for reads.
 #[cfg(test)]
 pub(crate) unsafe fn load_16(from: *const Entry) -> Entry {
-    let mut entry = Entry::EMPTY;
+    let mut entry = Entry::empty(0);
     // SAFETY: the caller's word, and `entry` is aligned.
     #[cfg(target_arch = "x86_64")]
     unsafe {

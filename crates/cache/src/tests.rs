@@ -50,6 +50,11 @@ fn lookup(table: Table, pc: u64) -> Entry {
     unsafe { load_16((table.at + (pc << 2 & table.mask)) as *const Entry) }
 }
 
+/// Whether translated code that looks for `pc` goes on by itself.
+fn hits(table: Table, pc: u64) -> bool {
+    lookup(table, pc).pc == pc
+}
+
 const CODE: usize = 4096;
 const EL1: Ctx = Ctx::EL1;
 const EL0: Ctx = Ctx(0);
@@ -255,7 +260,7 @@ fn a_unit_goes_from_all_of_its_entries() {
         assert!(b.cache.enter(table, first) && b.cache.enter(table, second));
         b.cache.drop_frame(1);
         for found in [first, second] {
-            assert_eq!(lookup(table, found.pc), Entry::EMPTY);
+            assert!(!hits(table, found.pc));
             let word = (found.pc % PAGE / 4) as u32;
             assert_eq!(b.cache.find(&key(1, A, 5), word), None);
         }
@@ -320,7 +325,7 @@ fn a_dropped_unit_leaves_every_table_it_was_in() {
         host: shared.host,
     };
     for table in tables {
-        assert_eq!(lookup(table, shared.pc), Entry::EMPTY);
+        assert!(!hits(table, shared.pc));
         assert!(b.cache.enter(table, shared));
         assert_eq!(lookup(table, shared.pc), entry);
     }
@@ -331,12 +336,25 @@ fn a_dropped_unit_leaves_every_table_it_was_in() {
         "another context's"
     );
     b.cache.drop_frame(1);
-    assert_eq!(
-        tables.map(|table| lookup(table, shared.pc)),
-        [Entry::EMPTY; 2]
-    );
+    assert!(!tables.iter().any(|&table| hits(table, shared.pc)));
     assert_eq!(lookup(tables[0], own.pc).host, own.host);
     assert!(!b.cache.enter(tables[0], shared));
+}
+
+#[test]
+fn an_empty_entry_is_found_by_no_address() {
+    let b = bench();
+    let table = b.cache.table(SpaceId(5), EL0).unwrap();
+    // Every entry, by aligned and other addresses, below and above the hole, inside it, and tagged.
+    let bases = [0, A, 1 << 47, 1 << 63, 0xa5 << 56, 0xa5 << 56 | A, !255];
+    let any = || bases.into_iter().flat_map(|base| base..=base + 255);
+    assert!(!any().any(|pc| hits(table, pc)));
+    for word in 0..16 {
+        let found = b.place(key(1, A, 5), &piece(word, 0)).unwrap();
+        assert!(b.cache.enter(table, found) && hits(table, found.pc));
+    }
+    b.cache.drop_frame(1);
+    assert!(!any().any(|pc| hits(table, pc)));
 }
 
 #[test]
