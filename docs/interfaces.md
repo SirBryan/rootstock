@@ -234,12 +234,15 @@ pub trait Host {
     fn call_others(&mut self);                                                          // every other vCPU leaves translated code; does not wait for it
     fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;         // the error: the first address that failed; then nothing was read
     fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
+    /// One step against other vCPUs: stores the lowest `bytes` of `new` if memory holds those of `old`; what memory held.
+    fn exchange(&mut self, vcpu: &Vcpu, va: u64, bytes: usize, old: u128, new: u128) -> Result<u128, Undone>;
 }
+pub enum Undone { Fault(Access), Unaligned(Access), Unknown }                           // why an instruction was not done by hand
 pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words copied: 4096, or 1024 for a 4 KiB page
 ```
 
-- **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read` and `write`, which
-  can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume` or `ByHand`. So a `dsb` may call
+- **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read`, `write` and
+  `exchange`, which can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume` or `ByHand`. So a `dsb` may call
   `Cache::quiet` for its own vCPU, then wait for the others.
 - **Nobody waits for a vCPU that was not asked.** A full cache is emptied by dropping every unit, and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
@@ -254,9 +257,12 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   If a call fails, no register has changed, and `data_fault` is asked again, with the first address that failed and `pc` still at the instruction. `Resume` and `ByHand` then mean the same:
   all of it once more, by hand. What it had accessed until then stays accessed, as ARM allows: an access that lies half on a device's page and fails on the other half may reach the device twice.
   An instruction that nobody can do by hand is `Exception::Undefined`, and one that ARM wants aligned is `Exception::Unaligned`; both before any access.
-  Every load and store that has code in units can be done by hand. Exclusives and atomics can't, as `read` and `write` are no single step against other vCPUs; nor can LDTR and STTR, as nothing
-  tells `read` and `write` that these have EL0's rights.
+  Every load and store that has code in units can be done by hand, and so can LDTR and STTR at EL1, for which a unit calls `Mem(0)`. So **`read`, `write` and `exchange` have the rights of the
+  instruction at `pc`**, as `data_fault` has: LDTR and STTR go as EL0.
   **What this asks of a unit**: an instruction that accesses guest memory is not in code that lies apart from its row, and is the first of its row, if that is a group.
+- **Atomics by hand** are `exchange` alone: CAS and STXR one call, the others one after the other until the value they were computed from is there. `bytes` is 1, 2, 4, 8 or 16. For 16, `va` is a
+  multiple of 16; for fewer, all of them lie inside 16 aligned ones: for any other address the caller has said `Unaligned` before. It needs the right to write, also where memory holds
+  something else than `old`, so that a compare that fails faults like a store. Where there is no such step, as on a device, it is `Unknown`, which nothing was done for.
 - **Stubs carry no operands.** The runtime takes the ARM word from the unit, so `Svc` and the like need no arguments, and `SysRead` and `SysWrite` only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
