@@ -184,6 +184,14 @@ fn make_high(form: Form) -> u64 {
     ] {
         high.map(va, first, 72 * MIB, form.page, rights);
     }
+    // The last page there is, for `copies`.
+    high.map(
+        form.size().wrapping_neg(),
+        first,
+        form.size(),
+        form.page,
+        NO_RUN,
+    );
     assert!(high.next <= ram(74 * MIB), "the tables run into others");
     let number = |page: u64, n: u64| {
         load(page, &[movz(1, n as u32, 0), RET]);
@@ -521,6 +529,7 @@ fn copies(t: &Test, b: &mut Bench) {
         let pa = programs + n * size;
         low.map(LOW + n * size, pa, size, form.page, rights | NOT_GLOBAL);
     }
+    low.map(0, programs, size, form.page, USER | NOT_GLOBAL);
     let fill = |pa: u64, seed: u64| {
         for n in 0..2 * size / 8 {
             at(pa + n * 8).store(seed + n, SeqCst);
@@ -628,6 +637,26 @@ fn copies(t: &Test, b: &mut Bench) {
             LOW + 4 * size,
             1,
             1,
+        ),
+        // The base of an access that was in order becomes another one, with EL0's rights and without.
+        (
+            [ldtr(2, 0, 0), add(0, 1, 0), ldtr(4, 0, 0), NOP],
+            form.all(kernels),
+            2,
+            2,
+        ),
+        (
+            [ldtr(2, 0, 0), ldr(3, 1, 0), add(1, 0, 0), ldr(5, 1, 0)],
+            form.all(kernels),
+            4,
+            3,
+        ),
+        // From the high half round to the low one.
+        (
+            [ldtr(2, 0, 0), ldr(3, 1, 0), ldr(5, 1, 8), NOP],
+            8u64.wrapping_neg(),
+            4,
+            2,
         ),
         // A stretch that MSR ends.
         (

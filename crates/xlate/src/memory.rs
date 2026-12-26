@@ -32,6 +32,92 @@ pub(crate) struct Place {
     back: Option<(Reg, i32)>,
 }
 
+/// Which addresses are known to be in the right half, by the base that they are counted from: for accesses
+/// with EL0's rights, and for all others. Where [`Tested::REACH`] is added to an address of the low half, no
+/// page is there or it is still in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tested([Option<(Reg, i64)>; 2]);
+
+impl Tested {
+    /// From the address that was tested to the end of an access that needs no test.
+    const REACH: i32 = 4096;
+
+    /// The base, and what is added to it for the access.
+    fn split(addr: Addr) -> Option<(Reg, i64)> {
+        match addr {
+            Addr::Imm { rn, wb, off } => Some((rn, if wb == Wb::Post { 0 } else { off.into() })),
+            Addr::Reg { .. } => None,
+        }
+    }
+
+    fn has(self, user: bool, addr: Addr) -> bool {
+        let (Some((base, from)), Some((rn, at))) = (self.0[usize::from(user)], Self::split(addr))
+        else {
+            return false;
+        };
+        // An access has 16 bytes at most.
+        base == rn && (from..=from + i64::from(Self::REACH) - 16).contains(&at)
+    }
+
+    fn add(&mut self, user: bool, addr: Addr) {
+        if let Some(tested) = Self::split(addr) {
+            self.0[usize::from(user)] = Some(tested);
+        }
+    }
+
+    /// Behind this instruction the base is another one, or holds something else.
+    pub(crate) fn pass(&mut self, inst: &Inst) {
+        let writes = inst.defs().x;
+        for tested in &mut self.0 {
+            *tested = tested.and_then(|(base, from)| {
+                if writes >> base.0 & 1 == 0 {
+                    return Some((base, from));
+                }
+                Some((base, from - moves(inst, base)?))
+            });
+        }
+    }
+}
+
+/// What the instruction adds to the register, if that is all it does to it.
+fn moves(inst: &Inst, register: Reg) -> Option<i64> {
+    let written = |rn: Reg, wb: Wb, off: i32, loaded: &[Reg]| {
+        (rn == register && wb != Wb::No && !loaded.contains(&register)).then_some(off.into())
+    };
+    match *inst {
+        Inst::AddSubImm {
+            sf: true,
+            sub,
+            rd,
+            rn,
+            imm,
+            ..
+        } if rd == register && rn == register => {
+            let imm = i64::from(imm);
+            Some(if sub { -imm } else { imm })
+        }
+        Inst::Load {
+            rt,
+            addr: Addr::Imm { rn, wb, off },
+            ..
+        } => written(rn, wb, off, &[rt]),
+        Inst::Store {
+            addr: Addr::Imm { rn, wb, off },
+            ..
+        }
+        | Inst::StorePair { rn, wb, off, .. } => written(rn, wb, off, &[]),
+        Inst::LoadPair {
+            rt,
+            rt2,
+            rn,
+            wb,
+            off,
+            ..
+        } => written(rn, wb, off, &[rt, rt2]),
+        _ => None,
+    }
+}
+
 impl Emitter<'_> {
     /// The instructions of this module.
     pub(crate) fn memory(&mut self, inst: &Inst) -> Done {
@@ -236,10 +322,13 @@ impl Emitter<'_> {
     ///   way, and only what lies from `low_end` on is not for it.
     /// - Any other access of EL1 while the pages of programs are open for one of those: PAN does stand in its
     ///   way, unless it goes to the high half.
+    ///
+    /// One test does for all accesses that follow in the same page or so, up from there, and from the same
+    /// base: [`Tested`].
     fn allowed(&mut self, user: bool, addr: Addr) -> Place {
         let place = self.place(addr);
         // The code for the other way of an instruction is reached behind the test.
-        if !self.is_open() || self.is_again() {
+        if !self.is_open() || self.is_again() || self.tested.has(user, addr) {
             return place;
         }
         self.have_saved();
@@ -249,9 +338,11 @@ impl Emitter<'_> {
             self.asm.alu(Width::B64, Alu::Cmp, RAX, Mem::state(end));
             self.by_hand_if(Cc::Ae);
         } else {
-            self.asm.test(Width::B64, RAX, RAX);
-            self.by_hand_if(Cc::Ns);
+            // As signed numbers the high half is below 0. From its last page on they may go round to 0.
+            self.asm.alu_imm(Width::B64, Alu::Cmp, RAX, -Tested::REACH);
+            self.by_hand_if(Cc::Ge);
         }
+        self.tested.add(user, addr);
         place
     }
 
@@ -376,5 +467,66 @@ pub(crate) fn above(at: Mem, by: i32) -> Mem {
     Mem {
         disp: at.disp + by,
         ..at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use a64::decode;
+
+    use super::*;
+
+    /// Which of the accesses of a straight run need no test.
+    fn known(words: &[u32]) -> Vec<bool> {
+        let mut tested = Tested::default();
+        let mut known = Vec::new();
+        for inst in words.iter().map(|&word| decode(word)) {
+            let access = match inst {
+                Inst::Load { user, addr, .. } | Inst::Store { user, addr, .. } => {
+                    Some((user, addr))
+                }
+                Inst::LoadPair { rn, wb, off, .. } | Inst::StorePair { rn, wb, off, .. } => {
+                    Some((false, Addr::Imm { rn, wb, off }))
+                }
+                _ => None,
+            };
+            if let Some((user, addr)) = access {
+                known.push(tested.has(user, addr));
+                if !tested.has(user, addr) {
+                    tested.add(user, addr);
+                }
+            }
+            tested.pass(&inst);
+        }
+        known
+    }
+
+    #[test]
+    fn one_test_of_an_address_does_for_those_that_follow_it() {
+        const LDP_POST: u32 = 0xa8c1_1023; // ldp x3, x4, [x1], #16
+        const STTR: u32 = 0xf800_0803; // sttr x3, [x0]
+        const STTR_8: u32 = 0xf800_8804; // sttr x4, [x0, #8]
+        const ADD_16: u32 = 0x9100_4000; // add x0, x0, #16
+        const SUB_16: u32 = 0xd100_4000; // sub x0, x0, #16
+        const ADD_4080: u32 = 0x913f_c000; // add x0, x0, #4080
+        const LDR: u32 = 0xf940_0003; // ldr x3, [x0]
+        const LDR_X0: u32 = 0xf840_8400; // ldr x0, [x0], #8, whichever is written
+        const LDR_INDEX: u32 = 0xf862_6803; // ldr x3, [x0, x2]
+        // As Linux copies.
+        let round = [LDP_POST, STTR, STTR_8, ADD_16];
+        let rounds = known(&round.repeat(4));
+        assert_eq!(rounds[..3], [false, false, true]);
+        assert!(rounds[3..].iter().all(|&known| known));
+        // Not before the address, as that may be in the other half, nor far behind it.
+        assert_eq!(known(&[STTR_8, STTR]), [false, false]);
+        assert_eq!(known(&[STTR, SUB_16, STTR]), [false, false]);
+        assert_eq!(known(&[STTR, ADD_4080, STTR, STTR_8]), [false, true, false]);
+        assert_eq!(known(&[STTR, ADD_4080, ADD_16, STTR]), [false, false]);
+        // Each kind has tests of its own, and a base that is loaded is another one.
+        assert_eq!(known(&[STTR, LDR, STTR, LDR]), [false, false, true, true]);
+        assert_eq!(known(&[STTR, LDR_X0, STTR]), [false, false, false]);
+        assert_eq!(known(&[LDR_INDEX, LDR_INDEX]), [false, false]);
     }
 }

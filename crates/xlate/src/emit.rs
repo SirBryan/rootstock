@@ -20,6 +20,7 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, RegisterMap, Reloc, Row, Stub, 
 
 use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::maps::{Maps, PLAN, Set, choose, members};
+use crate::memory::Tested;
 use crate::region::{Region, Step, find, is_users};
 use crate::translator;
 use crate::vector::Zeros;
@@ -108,6 +109,7 @@ struct Before {
     asm: Mark,
     flags: Flags,
     zeros: Zeros,
+    tested: Tested,
     now: u16,
     relocs: usize,
     cold: usize,
@@ -163,6 +165,8 @@ pub(crate) enum Away {
     Through(Stub, u32),
     /// To a stub that does the instruction, after which the vCPU goes on through a lookup.
     For(Stub),
+    /// To the runtime, which does the access by hand, and then to the next instruction by a way out.
+    ByHand,
     /// To other code for the instruction, the step with this number, and back to what follows it.
     Again(usize, u32),
 }
@@ -192,6 +196,8 @@ pub(crate) struct Emitter<'a> {
     /// made with.
     tagged: &'a [u16],
     tagged_bases: u32,
+    /// What is known of addresses in this stretch, while the pages of programs are open.
+    pub(crate) tested: Tested,
     /// What the instruction overwrote of the flags before it set its own.
     lost: Option<u32>,
     /// The code being written is an [`Away::Again`].
@@ -243,6 +249,7 @@ impl<'a> Emitter<'a> {
             zeros: Zeros::default(),
             tagged: &[],
             tagged_bases: 0,
+            tested: Tested::default(),
             lost: None,
             made_flags: false,
             wants_saved: false,
@@ -297,6 +304,7 @@ impl<'a> Emitter<'a> {
             let step = self.steps[self.at];
             if step.leader {
                 self.zeros = Zeros::default();
+                self.tested = Tested::default();
                 self.flags = Flags::SAVED;
                 if self.at == entry && !comes {
                     self.now = PLAN;
@@ -310,7 +318,13 @@ impl<'a> Emitter<'a> {
             }
             // Where nothing falls through to it, only jumps lead here.
             self.open = step.open;
+            if !self.open {
+                // Whatever ended the stretch may have been another address space.
+                self.tested = Tested::default();
+            }
             self.instruction(&step, &emit);
+            let done = &self.steps[self.at..][..usize::from(self.fused)];
+            done.iter().for_each(|step| self.tested.pass(&step.inst));
             let last = self.steps[self.at + usize::from(self.fused) - 1];
             self.at += usize::from(self.fused);
             comes = last.after.next && self.fall_through(&last);
@@ -566,6 +580,7 @@ impl<'a> Emitter<'a> {
             asm: self.asm.begin(),
             flags: self.flags,
             zeros: self.zeros,
+            tested: self.tested,
             now: self.now,
             relocs: self.relocs.len(),
             cold: self.cold.len(),
@@ -578,6 +593,7 @@ impl<'a> Emitter<'a> {
         self.asm.rewind(before.asm);
         self.flags = before.flags;
         self.zeros = before.zeros;
+        self.tested = before.tested;
         self.now = before.now;
         self.displaced = None;
         self.relocs.truncate(before.relocs);
@@ -683,6 +699,15 @@ impl<'a> Emitter<'a> {
                     self.save(word, 1);
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(stub);
+                }
+                Away::ByHand => {
+                    self.push_row(start, word, FlagsAt::Saved, commit);
+                    self.stub(Stub::Mem(0));
+                    self.flags = Flags::SAVED;
+                    self.rearrange(PLAN, word, 0);
+                    self.open_users(false, word, 0);
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, 0);
+                    self.exit(i64::from(word) + 1);
                 }
                 Away::Again(step, back) => {
                     (self.at, self.flags, self.zeros) = (step, Flags::SAVED, Zeros::default());
@@ -1144,10 +1169,11 @@ impl<'a> Emitter<'a> {
         self.lead_out(jump, Away::Through(Stub::Op(0), 0), false);
     }
 
-    /// The same for an instruction that accesses memory: all of it is done by hand.
+    /// The same for an instruction that accesses memory: all of it is done by hand. The vCPU goes on with the
+    /// next one through a lookup, as this unit may count on what `cc` says from here on.
     pub(crate) fn by_hand_if(&mut self, cc: Cc) {
         let jump = self.asm.jump_if(cc);
-        self.leave(jump, Away::Through(Stub::Mem(0), 0), false);
+        self.leave(jump, Away::ByHand, false);
     }
 
     /// Has code for the other way of doing the instruction, off the main way, do it if `cc` holds. Nothing
