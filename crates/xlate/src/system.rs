@@ -31,6 +31,8 @@ const fn place(place: Place) -> Mem {
 
 /// [`el1::LOOK`]: PSTATE's I and F, if an interrupt may be waiting.
 const PENDING: Mem = private(offset_of!(Private, pending));
+/// The page tables in use are those from before a write of a TTBR.
+const SWITCHED: Mem = private(offset_of!(Private, switched));
 const PSTATE: Mem = place(Place::Pstate);
 /// Its bits, where SPSR_EL1 has them: SPSel, DAIF, SSBS, UAO and DIT.
 const OWN_STACK: i32 = 1;
@@ -142,6 +144,12 @@ impl Emitter<'_> {
                 field: PstateField::Pan,
                 imm,
             } if el1 => {
+                if imm & 1 == 0 {
+                    // PAN is all that keeps EL1 from the tables of before.
+                    self.asm.test_imm(Width::B32, SWITCHED, 1);
+                    let first = self.asm.jump_if(Cc::Ne);
+                    self.leave(first, Away::Through(Stub::SysWrite, 0), false);
+                }
                 // The field first: whoever comes in between sets AC from it.
                 let field = private(offset_of!(Private, pan));
                 self.asm.store_imm(Width::B64, field, (imm & 1).into());
@@ -329,6 +337,7 @@ impl Emitter<'_> {
                 self.asm.alu(Width::B32, Alu::Xor, RAX, RCX);
                 self.asm.store(Width::B32, PSTATE, RAX);
             }
+            SysReg::TTBR0_EL1 | SysReg::TTBR1_EL1 => self.switch_tables(register, rt)?,
             _ => {
                 let plain = el1::plain(register).ok_or(Uncovered)?;
                 let to = Mem::state(plain.offset);
@@ -356,6 +365,34 @@ impl Emitter<'_> {
                 self.asm.store(Width::B64, to, RAX);
             }
         }
+        Ok(())
+    }
+
+    /// `MSR` of a TTBR, which is only noted, if nothing of the low half can be reached before the host sees to it:
+    /// at the next `MSR PAN, #0`, LDTR or STTR, fault, `ERET` or whatever else leaves translated code. A kernel
+    /// writes three in a row for one switch, with an empty table in the middle.
+    fn switch_tables(&mut self, register: SysReg, rt: Reg) -> Done {
+        let plain = el1::plain(register).ok_or(Uncovered)?;
+        let to = Mem::state(plain.offset);
+        self.copy(Width::B64, RAX, rt);
+        let may = private(offset_of!(Private, may_switch));
+        self.asm.mov(Width::B64, RCX, may);
+        let pan = private(offset_of!(Private, pan));
+        self.asm.alu(Width::B64, Alu::And, RCX, pan);
+        let hosts = self.asm.jump_if(Cc::E);
+        self.leave(hosts, Away::Through(Stub::SysWrite, 0), false);
+        self.asm
+            .alu_imm(Width::B64, Alu::And, RAX, plain.writable as i32);
+        self.asm.store(Width::B64, to, RAX);
+        // An interrupt may come between any two of these, and the host writes the others as it lets this go on.
+        // Up to here nothing has happened for it, and from here on it sees to the tables.
+        self.asm.store_imm(Width::B64, SWITCHED, 1);
+        // Now all LDTR and STTR are by hand, and an IC of the same address is another page's.
+        let low_end = private(offset_of!(Private, low_end));
+        self.asm.store_imm(Width::B64, low_end, 0);
+        let recalled = private(offset_of!(Private, recalled));
+        self.asm
+            .store_imm(Width::B64, recalled, Private::NO_PAGE as i32);
         Ok(())
     }
 
@@ -568,26 +605,46 @@ mod tests {
     const LFENCE: &[u8] = &[0x0f, 0xae, 0xe8];
     const RDTSC: &[u8] = &[0x0f, 0x31];
 
-    /// The two instructions in the order in which a unit of these words has them: `F` and `R`.
-    fn fences_and_readings(words: &[u32]) -> String {
+    /// The order in which a unit of these words has pieces of code that stand for these letters.
+    fn order(ctx: Ctx, words: &[u32], pieces: &[(&[u8], char)]) -> String {
         let mut unit = Unit::default();
         let request = Request {
             words,
             entry: 0,
-            ctx: Ctx(0),
+            ctx,
             tagged: &[],
             plan: &Plan::new(Features::default()),
             limit: 100,
         };
         translate(&request, &mut |_, _| false, &mut unit);
-        let from = |at: usize| &unit.code[at..];
         let places = 0..unit.code.len();
-        let seen = places.filter_map(|at| match from(at) {
-            code if code.starts_with(LFENCE) => Some('F'),
-            code if code.starts_with(RDTSC) => Some('R'),
-            _ => None,
+        let seen = places.filter_map(|at| {
+            let mut all = pieces.iter();
+            all.find(|(piece, _)| unit.code[at..].starts_with(piece))
         });
-        seen.collect()
+        seen.map(|(_, letter)| letter).collect()
+    }
+
+    fn fences_and_readings(words: &[u32]) -> String {
+        order(Ctx(0), words, &[(LFENCE, 'F'), (RDTSC, 'R')])
+    }
+
+    /// An interrupt between the two is too seldom for a test that waits for it: the host would see to the
+    /// tables of before, and never to the new ones.
+    #[test]
+    fn a_write_of_a_ttbr_is_done_first_and_noted_behind_that() {
+        const TTBR0: u32 = 0xd518_2000; // msr TTBR0_EL1, x0
+        const TTBR1: u32 = 0xd518_2020;
+        const RET: u32 = 0xd65f_03c0;
+        let word = |offset: usize| (offset as i32 - state::BIAS as i32).to_le_bytes();
+        let of = |register| word(el1::plain(register).unwrap().offset);
+        let private = |field: usize| word(offset_of!(Vcpu, private) + field);
+        let noted = private(offset_of!(Private, switched));
+        let closed = private(offset_of!(Private, low_end));
+        for (write, register) in [(TTBR0, SysReg::TTBR0_EL1), (TTBR1, SysReg::TTBR1_EL1)] {
+            let pieces = [(&of(register)[..], 'W'), (&noted, 'N'), (&closed, 'C')];
+            assert_eq!(order(Ctx::EL1, &[write, RET], &pieces), "WNC");
+        }
     }
 
     /// No timing shows it: what would go wrong is some ten cycles long.

@@ -483,6 +483,10 @@ fn noted(b: &mut Bench) {
     way.note();
     assert!(way::eret_leaves(&mut vcpu));
     assert!(way.take_noted(), "nobody has been told");
+    // Nor does one run before the host has changed the page tables that a unit wrote of.
+    vcpu.private.switched = 1;
+    assert!(way::eret_leaves(&mut vcpu));
+    vcpu.private.switched = 0;
     assert_eq!(El::of(vcpu.private.ctx), El::El1);
     assert!(!way::eret_leaves(&mut vcpu));
     assert_eq!(El::of(vcpu.private.ctx), El::El0);

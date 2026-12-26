@@ -83,6 +83,11 @@ pub struct Private {
     /// The page of 4 KiB that EL1's last `IC IVAU` was for, by its address, or [`Private::NO_PAGE`] once a DSB
     /// has finished it or the page tables are others. Units pass by the next ones for that page.
     pub recalled: u64,
+    /// 1 while units of EL1 may write TTBR0_EL1 and TTBR1_EL1 without telling the host, if PAN is
+    /// set as well: then nothing they do reaches the low half before the host is asked. Else 0.
+    pub may_switch: u64,
+    /// 1 from such a write on, until the host has seen to it: the CPU's tables are those of before.
+    pub switched: u64,
     /// For EL0 and EL1: whether code of that level can be entered without the runtime.
     pub ready: [Ready; 2],
     /// The host's own, numbered as it likes.
@@ -133,6 +138,8 @@ impl Vcpu {
             low_end: 0,
             unfinished: 0,
             recalled: Private::NO_PAGE,
+            may_switch: 0,
+            switched: 0,
             ready: [Ready::NOT; 2],
             regs: [0; HOST_REGS],
         },

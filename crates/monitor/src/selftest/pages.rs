@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
+use a64::SysReg;
 use mmu::Registers;
 use runtime::{Access, Host, Memory, Stopped, Undone};
 
@@ -10,7 +11,7 @@ use super::arm::*;
 use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};
 use super::{end, meet, rounds, sharing};
 use crate::vcpus::El;
-use crate::{apic, guest, host, log, start};
+use crate::{apic, guest, host, log, start, x86};
 
 pub(super) const MIB: u64 = 1 << 20;
 
@@ -242,6 +243,7 @@ pub(super) fn run(number: u32) -> ! {
                 ("refusals", refusals as fn(&Test, &mut Bench)),
                 ("a kernel's copies", copies),
                 ("cleaning", cleaning),
+                ("switches", switches),
                 ("tags", tags),
                 ("spaces", spaces),
                 ("two spaces", two_spaces),
@@ -512,6 +514,197 @@ fn cleaning(t: &Test, b: &mut Bench) {
             }
         }
     }
+    b.vcpu.private.pan = 0;
+}
+
+/// EL1 goes from tables to tables by TTBR0_EL1 or by the ASID in TTBR1_EL1 as well, through empty ones. Units
+/// only note that, and whatever reaches the low half next finds the last ones there.
+fn switches(t: &Test, b: &mut Bench) {
+    const ASID_IN_TTBR1: u64 = 1 << 22;
+    if b.el == El::El0 {
+        return;
+    }
+    let (form, size) = (t.form, t.form.size());
+    let mut lows = Tables::new(form, own_tables(b.number));
+    let mut roots = [0; 3];
+    let data = own(b.number) + MIB / 2;
+    for (n, root) in (0..).zip(&mut roots) {
+        lows.root = lows.table();
+        *root = lows.root;
+        if n < 2 {
+            lows.map(LOW, data + n * size, size, form.page, USER | NOT_GLOBAL);
+            // One that is the kernel's own: PAN is not about that.
+            lows.map(LOW + size, data + n * size, size, form.page, NOT_GLOBAL);
+        }
+    }
+    // The high half as it is for all, and a page there that is for one ASID alone.
+    let high_root = lows.table();
+    for word in (0..size).step_by(8) {
+        at(high_root + word).store(at(t.high + word).load(SeqCst), SeqCst);
+    }
+    lows.root = high_root;
+    let private = form.all(200 << 30);
+    let entry = lows.entry(private, form.page);
+    let regs = |b: &mut Bench, r: &Registers| {
+        for (place, value) in [
+            (el1::Place::Sctlr, r.sctlr),
+            (el1::Place::Tcr, r.tcr),
+            (el1::Place::Ttbr0, r.ttbr0),
+            (el1::Place::Ttbr1, r.ttbr1),
+            (el1::Place::Mair, r.mair),
+        ] {
+            b.vcpu.private.regs[place as usize] = value;
+        }
+    };
+    let before = b.vcpu.private.regs;
+    for in_ttbr1 in [false, true] {
+        let [first, second] = [241, 242].map(|n| t.asid(b, n) << 48);
+        let [low, high] = if in_ttbr1 {
+            [[0, 0], [first, second]]
+        } else {
+            [[first, second], [0, 0]]
+        };
+        // X10 and X11 are the first's two registers, X12 and X13 the second's, X14 the empty tables.
+        let registers_of = [
+            (0, LOW),
+            (10, low[0] | roots[0]),
+            (11, high[0] | high_root),
+            (12, low[1] | roots[1]),
+            (13, high[1] | high_root),
+            (14, roots[2]),
+        ];
+        let to = |n: u32| {
+            [
+                msr(SysReg::TTBR0_EL1, 14),
+                msr(SysReg::TTBR1_EL1, 11 + 2 * n),
+                ISB,
+                msr(SysReg::TTBR0_EL1, 10 + 2 * n),
+                ISB,
+            ]
+        };
+        let mut used = registers(form, 0, low[0] | roots[0], high[0] | high_root);
+        used.ttbr0 = low[0] | roots[0];
+        used.tcr |= if in_ttbr1 { ASID_IN_TTBR1 } else { 0 };
+        let program = [
+            &to(1)[..],
+            &[ldtr(1, 0, 0)],
+            &to(0),
+            &[sttr(1, 0, 8), ldtr(2, 0, 0)],
+            &to(1),
+            &[PAN_OFF, ldr(3, 0, 0)],
+            // With PAN off this one is the host's.
+            &to(0),
+            &[ldr(4, 0, 0), PAN_ON],
+            &to(1),
+            // PAN forbids it, whichever tables there are.
+            &[ldr(5, 0, 0), svc(WRONG)],
+        ]
+        .concat();
+        // Before any LDTR the kernel's page is mapped, so the switch can't wait.
+        let kernels = [
+            &[ldr(1, 0, 0)][..],
+            &to(1),
+            &[ldr(2, 0, 0)],
+            &to(0),
+            &[ldr(3, 0, 0), svc(WELL)],
+        ]
+        .concat();
+        b.host.translate_at_rest(&host::reset());
+        load(data, &[1; 2]);
+        load(data + size, &[2; 2]);
+        let mut at_the_kernels = registers_of;
+        at_the_kernels[0].1 = LOW + size;
+        for _ in 0..4 {
+            b.host.translate_at_rest(&used);
+            regs(b, &used);
+            b.vcpu.private.pan = 1;
+            let pc = t.program(b, 0, &kernels);
+            assert_eq!(b.start(pc, &at_the_kernels), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + 4 * (kernels.len() as u64 - 1));
+            assert_eq!(b.vcpu.cpu.x[1..4], [1, 2, 1].map(|n| n << 32 | n));
+        }
+        // Neither can it with a page of the high half that is for this ASID alone, and another one for the next.
+        let privates = [
+            &[TLBI_VMALLE1 | 31, DSB_ISH, ISB, ldr(1, 0, 0)][..],
+            &[str(6, 5, 0), DSB_ISH, TLBI_ASIDE1 | 7, DSB_ISH],
+            &to(1),
+            &[ldr(2, 0, 0), svc(WELL)],
+        ]
+        .concat();
+        let value = |n| form.value(data + n * size, form.page, NOT_GLOBAL);
+        let mut at_the_private = registers_of.to_vec();
+        at_the_private[0].1 = private;
+        at_the_private.extend([(5, form.all(entry)), (6, value(1)), (7, second)]);
+        for _ in 0..4 {
+            at(entry).store(value(0), SeqCst);
+            b.host.translate_at_rest(&used);
+            regs(b, &used);
+            b.vcpu.private.pan = 1;
+            let pc = t.program(b, 0, &privates);
+            assert_eq!(b.start(pc, &at_the_private), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + 4 * (privates.len() as u64 - 1));
+            assert_eq!(b.vcpu.cpu.x[1..3], [1, 2].map(|n| n << 32 | n));
+        }
+        at(entry).store(0, SeqCst);
+        b.host.translate_at_rest(&host::reset());
+        // An IC of an address that means another page after the switch than before it.
+        let recall = [&[ic_ivau(0)][..], &to(1), &[ic_ivau(0), svc(WELL)]].concat();
+        // Code of EL1 that is for one ASID alone.
+        let codes = [
+            &[TLBI_VMALLE1 | 31, DSB_ISH, ISB],
+            // Often enough for the vCPU to have it at hand.
+            &[blr(0); 4][..],
+            // The next ASID has not seen the old entry, so there is nothing to tell it.
+            &[add(3, 1, 0), str(6, 5, 0), DSB_ISH],
+            &to(1),
+            &[blr(0), svc(WELL)],
+        ]
+        .concat();
+        load(data, &[movz(1, 1, 0), RET]);
+        load(data + size, &[movz(1, 2, 0), RET]);
+        for _ in 0..4 {
+            at(entry).store(value(0), SeqCst);
+            b.host.translate_at_rest(&used);
+            regs(b, &used);
+            b.vcpu.private.pan = 1;
+            let pc = t.program(b, 0, &codes);
+            assert_eq!(b.start(pc, &at_the_private), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + 4 * (codes.len() as u64 - 1));
+            assert_eq!([3, 1].map(|n| b.vcpu.cpu.x[n]), [1, 2]);
+        }
+        at(entry).store(0, SeqCst);
+        b.host.translate_at_rest(&host::reset());
+        for round in 0..rounds(200) {
+            load(data, &[0; 4]);
+            load(data + size, &[0; 4]);
+            at(data).store(round, SeqCst);
+            at(data + size).store(!round, SeqCst);
+            b.host.translate_at_rest(&used);
+            regs(b, &used);
+            b.vcpu.private.pan = 1;
+            let pc = t.program(b, 0, &program);
+            // Between any two of a unit's instructions.
+            apic::deadline(x86::rdtsc() + round * 100);
+            assert_eq!(b.start(pc, &registers_of), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + 4 * (program.len() as u64 - 2));
+            assert_eq!(b.vcpu.cpu.x[1..5], [!round, round, !round, round]);
+            let stored = [data, data + size].map(|page| at(page + 8).load(SeqCst));
+            assert_eq!(stored, [!round, 0], "stored in the first's page alone");
+            // Both have been read by LDTR, so the units may note it by now.
+            let noted = b.vcpu.private.may_switch;
+            assert!(round < 2 || noted == 1, "{round}");
+
+            b.host.translate_at_rest(&used);
+            regs(b, &used);
+            let pc = t.program(b, 1, &recall);
+            assert_eq!(b.start(pc, &registers_of), Stopped::Left);
+            assert_eq!(b.vcpu.cpu.pc, pc + 4 * (recall.len() as u64 - 1));
+            // The second one is new to the host.
+            assert_eq!(b.vcpu.private.recalled, LOW);
+        }
+    }
+    b.host.translate_at_rest(&host::reset());
+    b.vcpu.private.regs = before;
     b.vcpu.private.pan = 0;
 }
 

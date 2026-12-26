@@ -46,6 +46,8 @@ pub(crate) enum What {
     /// Parts of any of the above: asleep; finding a page of ARM code; copying it; translating; the
     /// translation file, digests and reads; what a `TLBI` does to the mappings, and to the units.
     Asleep,
+    /// Other page tables that a unit went on with.
+    Switch,
     CodePage,
     CopyCode,
     Compare,
@@ -185,6 +187,7 @@ mod on {
             What::Stored => (26, 0),
             What::Unmap => (27, 0),
             What::Uncache => (28, 0),
+            What::Switch => (30, 0),
         };
         kind << 16 | u64::from(detail)
     }
@@ -251,7 +254,8 @@ mod on {
             26 => "- reading the translation file".into(),
             27 => "- a TLBI's work on the mappings".into(),
             28 => "- a TLBI's work on the units".into(),
-            _ => "- comparing the code programs share".into(),
+            29 => "- comparing the code programs share".into(),
+            _ => "- changing the page tables behind a unit".into(),
         }
     }
 

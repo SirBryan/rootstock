@@ -666,6 +666,12 @@ impl Shadow {
         }
     }
 
+    /// Whether EL1, with PAN set, finds nothing in the tables in use that another space may have otherwise: no
+    /// page of the high half is for one ASID alone, and none of the low half is the kernel's.
+    pub fn keeps_from_el1(&self) -> bool {
+        self.high_private.is_none() && !self.sets[self.now].kernels
+    }
+
     /// An `LDTR` or `STTR` of the low half is about to be done by hand. From now on units do them here.
     pub fn close<H: Hardware>(&mut self, h: &H) {
         self.sets[self.now].closed = true;

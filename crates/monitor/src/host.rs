@@ -688,10 +688,19 @@ impl Host for Monitor {
         patience::done();
         let open = !pan(&self.regime, vcpu);
         vcpu.private.low_end = self.shadow.low_end();
+        // EL1 with PAN set reaches nothing that is for this space alone, neither data nor code.
+        let may_switch =
+            self.regime.on && self.shadow.keeps_from_el1() && self.codes.serve_every_space();
+        vcpu.private.may_switch = may_switch.into();
         counts::enter();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
         let left = unsafe { way::enter(vcpu, frame, open) };
         counts::left(El::of(vcpu.private.ctx) == El::El1, &left);
+        if vcpu.private.switched != 0 {
+            // Before anybody asks for anything: all that follows is for the tables that the registers name.
+            vcpu.private.switched = 0;
+            counts::part(What::Switch, || self.follow(vcpu));
+        }
         left
     }
 

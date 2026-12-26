@@ -111,6 +111,11 @@ impl Codes {
         own.within(self.member.region())
     }
 
+    /// Whether EL1 runs nothing but what all spaces share, whichever tables there are.
+    pub(crate) const fn serve_every_space(&self) -> bool {
+        !self.own_kernel
+    }
+
     /// Before EL0 runs: goes to the region of the code that its tables have.
     pub(crate) fn share(&mut self, shared: &Shared, regime: &Regime, around: &mut impl Around) {
         if !regime.on {

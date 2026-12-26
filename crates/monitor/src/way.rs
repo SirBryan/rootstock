@@ -520,7 +520,8 @@ unsafe extern "sysv64" fn eret(pushed: &mut Pushed) -> Short {
     let noted = way.noted.get();
     // An ARM interrupt that waits may be let in now, and only the long way can try a fetch.
     let long = way.long.get() == vcpu.private.regs[Place::Elr as usize];
-    if noted || way.trap.get() || vcpu.private.pending != 0 || long || !el1::returns(vcpu) {
+    let waits = vcpu.private.pending != 0 || vcpu.private.switched != 0;
+    if noted || way.trap.get() || waits || long || !el1::returns(vcpu) {
         return Short::Leave;
     }
     go_on(way, vcpu, pushed, What::Eret, |vcpu| {
