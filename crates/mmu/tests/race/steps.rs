@@ -3,24 +3,24 @@ use crate::arm::{Guest, MEMORY_ENDS, MEMORY_MOVED};
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
 use mmu::{Access, Failed, Filled, Key, Op, Regime, Registers, Shadow, Shape};
 
-const PAGE: u64 = 0x4000;
-const NEAR: u64 = 1 << 25;
-const FAR: u64 = 1000 << 36 | 5 << 25;
-const KERNEL: u64 = !0 << 47 | 10 << 36 | 1 << 25;
-const PRIVATE: u64 = !0 << 47 | 1500 << 36 | 2 << 25;
-const MEMORY: u64 = 0x1_0000_0000;
+pub(crate) const PAGE: u64 = 0x4000;
+pub(crate) const NEAR: u64 = 1 << 25;
+pub(crate) const FAR: u64 = 1000 << 36 | 5 << 25;
+pub(crate) const KERNEL: u64 = !0 << 47 | 10 << 36 | 1 << 25;
+pub(crate) const PRIVATE: u64 = !0 << 47 | 1500 << 36 | 2 << 25;
+pub(crate) const MEMORY: u64 = 0x1_0000_0000;
 /// A page, or with its last digit 1 a block, that everyone may read and write; in one address space.
-const OPEN: u64 = 0x443;
-const NOT_GLOBAL: u64 = 1 << 11;
+pub(crate) const OPEN: u64 = 0x443;
+pub(crate) const NOT_GLOBAL: u64 = 1 << 11;
 
 /// Nothing happens by itself, and the TLB forgets nothing that it isn't told to.
 fn machine(tags: bool, frames: usize) -> (Machine, Shape) {
-    machine_of(1, tags, frames)
+    machine_of(1, tags, frames, 1)
 }
 
-fn machine_of(seed: u64, tags: bool, frames: usize) -> (Machine, Shape) {
+pub(crate) fn machine_of(seed: u64, tags: bool, frames: usize, cpus: usize) -> (Machine, Shape) {
     let shape = Shape {
-        cpus: 1,
+        cpus,
         frames,
         sets: 3,
         log: 8,
@@ -35,7 +35,7 @@ fn machine_of(seed: u64, tags: bool, frames: usize) -> (Machine, Shape) {
         interrupt: 1,
     };
     let mut random = Random(seed);
-    let guest = Guest::new(&mut random, 4, 1);
+    let guest = Guest::new(&mut random, 4, cpus);
     let tables = guest.first_tables();
     let machine = Machine::new(random, rates, Broken::Nothing, tags, shape, guest);
     machine.world().tables = tables;
@@ -396,7 +396,7 @@ fn a_page_that_went_to_make_room_is_gone_from_the_tlb() {
 #[test]
 fn nothing_of_the_high_half_comes_back_while_the_space_changes() {
     for seed in 0..200 {
-        let (machine, shape) = machine_of(seed, true, 40);
+        let (machine, shape) = machine_of(seed, true, 40, 1);
         let mut one = One::new(&machine, shape);
         one.set(PRIVATE + 3 * PAGE, MEMORY | OPEN | NOT_GLOBAL);
         one.touch(PRIVATE + 3 * PAGE);

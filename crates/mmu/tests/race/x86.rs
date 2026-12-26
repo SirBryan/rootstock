@@ -139,7 +139,7 @@ pub(crate) struct World {
     pub(crate) broken: Broken,
     tags: bool,
     /// The CPU's own walks see its waiting stores.
-    forwards: bool,
+    pub(crate) forwards: bool,
     shape: Shape,
     words: Vec<u64>,
     /// ARM's page tables; a word that was never written is 0.
@@ -396,7 +396,7 @@ impl World {
     }
 
     /// The CPU walks its tables for `va` by itself. Whether there is a translation, which the TLB has then.
-    fn load_translation(&mut self, cpu: usize, va: u64) -> bool {
+    pub(crate) fn load_translation(&mut self, cpu: usize, va: u64) -> bool {
         let Some(root) = self.cpus[cpu].root else {
             return false;
         };

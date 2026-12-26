@@ -9,6 +9,8 @@
 #[cfg(test)]
 mod arm;
 #[cfg(test)]
+mod points;
+#[cfg(test)]
 mod steps;
 #[cfg(test)]
 mod x86;
