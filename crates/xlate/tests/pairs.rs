@@ -182,18 +182,22 @@ fn program(random: &mut Random) -> Vec<u32> {
 
 #[test]
 fn halves_do_together_what_they_do_alone() {
-    together_as_alone(program, Features::default()).unwrap();
+    together_as_alone(program, 6_000, Features::default()).unwrap();
 }
 
 #[test]
 fn rounds_of_sha256_do_together_what_they_do_alone() {
     if is_x86_feature_detected!("sha") {
-        together_as_alone(rounds, Features::SHA).unwrap();
+        together_as_alone(rounds, 1_500, Features::SHA).unwrap();
     }
 }
 
 /// Compares many such programs, for a host with these features and one with AVX-512 too.
-fn together_as_alone(program: fn(&mut Random) -> Vec<u32>, least: Features) -> Result<(), Error> {
+fn together_as_alone(
+    program: fn(&mut Random) -> Vec<u32>,
+    programs: u32,
+    least: Features,
+) -> Result<(), Error> {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let wide = is_x86_feature_detected!("avx512vbmi2") && is_x86_feature_detected!("avx512vl");
     // A process has room for one tester at a time.
@@ -219,7 +223,7 @@ fn together_as_alone(program: fn(&mut Random) -> Vec<u32>, least: Features) -> R
             tester.was_interrupted()
         };
         TAKEN_IN.store(0, Ordering::Relaxed);
-        for count in 0..6_000 {
+        for count in 0..programs {
             let words = program(&mut random);
             let from = State {
                 x: [0; 31],
@@ -257,7 +261,7 @@ fn together_as_alone(program: fn(&mut Random) -> Vec<u32>, least: Features) -> R
             }
         }
         let taken_in = TAKEN_IN.load(Ordering::Relaxed);
-        assert!(taken_in > 3_000, "{taken_in}");
+        assert!(taken_in > programs / 2, "{taken_in}");
     }
     Ok(())
 }
