@@ -435,12 +435,13 @@ pub(crate) fn account_whole(
         let _ = fs::remove_file(&store);
         for start in ["first", "second"] {
             let (mut before, mut exits) = (BTreeMap::new(), BTreeMap::new());
+            let (mut at_begin, mut ran) = (Ran::default(), Ran::default());
             let outcome =
                 machine.start_and(&["+--whole", &name], Some(&store), |line, control| {
                     if line.starts_with("begin ") {
-                        before = control.exits();
+                        (before, at_begin) = (control.exits(), Ran::now());
                     } else if line.starts_with("end ") {
-                        exits = control.exits();
+                        (exits, ran) = (control.exits(), Ran::now());
                     }
                 })?;
             let took = ended(&outcome.console)?;
@@ -457,10 +458,54 @@ pub(crate) fn account_whole(
                 *count != 0
             });
             println!("{}", exits_of(&exits, took.passed / 1e9));
+            println!("{}", ran.since(&at_begin));
         }
     }
     let _ = fs::remove_file(&store);
     Ok(())
+}
+
+/// How long this process ran on a CPU, with its virtual machine's threads: hundredths of a second, by what the host's
+/// timer interrupted. So it is a sample, and one of a run of a second or two is only good to a per cent or so.
+#[derive(Default)]
+struct Ran {
+    guest: f64,
+    process: f64,
+    kernel: f64,
+}
+
+impl Ran {
+    fn now() -> Ran {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        // The process's name is before the last bracket, and the third field behind it.
+        let behind = stat.rsplit_once(')').map_or("", |(_, behind)| behind);
+        let fields: Vec<f64> = behind
+            .split_whitespace()
+            .map(|field| field.parse().unwrap_or_default())
+            .collect();
+        let field = |number: usize| fields.get(number - 3).copied().unwrap_or_default();
+        let (user, kernel, guest) = (field(14), field(15), field(43));
+        Ran {
+            guest,
+            process: user - guest,
+            kernel,
+        }
+    }
+
+    /// What share of the time the host itself had, which the counts have in the lines where it happened.
+    fn since(&self, before: &Ran) -> String {
+        let [guest, process, kernel] = [
+            self.guest - before.guest,
+            self.process - before.process,
+            self.kernel - before.kernel,
+        ];
+        let share = |part: f64| part * 100.0 / (guest + process + kernel).max(1.0);
+        format!(
+            "KVM: of the time on a CPU {:.1} % in the host's kernel and {:.1} % in the process that has the machine",
+            share(kernel),
+            share(process)
+        )
+    }
 }
 
 /// What KVM counted during a program of so many seconds.
