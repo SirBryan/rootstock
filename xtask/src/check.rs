@@ -62,6 +62,20 @@ const STEPS: &[Step] = &[
         target_dir: "target/check-linux",
         env: &[],
     },
+    // Code for a Mac, where the ARM chip's answers are recorded, checked from any host.
+    Step {
+        name: "mac",
+        args: &[
+            "clippy",
+            "--all-targets",
+            "--locked",
+            "--target=aarch64-apple-darwin",
+        ],
+        packages: Packages::Workspace,
+        rest: DENY_WARNINGS,
+        target_dir: "target/check-mac",
+        env: &[],
+    },
     // The crates that go into the monitor, for the bare CPU it runs on.
     Step {
         name: "bare",

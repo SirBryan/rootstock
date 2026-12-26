@@ -539,8 +539,9 @@ fn vectors(l: &mut Listing) {
     }
 }
 
-/// `objdump` reads back what was meant, for every register and every shape of an address.
-#[cfg(target_os = "linux")]
+/// Whether there is GNU's `objdump` to ask.
+const OBJDUMP: bool = cfg!(target_os = "linux");
+
 /// What a disassembler makes of code: where each instruction starts, and its text.
 fn disassembled(name: &str, code: Vec<u8>) -> Vec<(u32, String)> {
     extern crate std;
@@ -571,6 +572,9 @@ fn disassembled(name: &str, code: Vec<u8>) -> Vec<(u32, String)> {
 /// Each of [`crate::vop`]'s opcodes, with memory for its last operand, is the instruction of its name.
 #[test]
 fn a_disassembler_gives_every_opcode_its_name() {
+    if !OBJDUMP {
+        return;
+    }
     let mut asm = Asm::new(SCRATCH);
     let mut expected = Vec::new();
     for &(name, op) in [MAP_0F, MAP_0F38, MAP_0F3A].into_iter().flatten() {
@@ -632,8 +636,12 @@ fn a_disassembler_gives_every_opcode_its_name() {
     }
 }
 
+/// For every register and every shape of an address.
 #[test]
 fn a_disassembler_reads_what_was_meant() {
+    if !OBJDUMP {
+        return;
+    }
     for (part, emit) in [
         ("moves", moves as fn(&mut Listing)),
         ("arithmetic", arithmetic),

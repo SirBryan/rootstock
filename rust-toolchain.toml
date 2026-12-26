@@ -1,9 +1,9 @@
 # A dated nightly, for rustc's parallel front end (`-Zthreads`, set in .cargo/config.toml). The
 # date is fixed so every machine runs one rustc, clippy and rustfmt; moving it is a commit of its
 # own. x86_64-unknown-none is the monitor's target. The check also type-checks for Linux, where the
-# monitor's test host runs. `rust-version` in Cargo.toml is the stable release the code itself must build on.
+# monitor's test host runs, and for a Mac, where instructions are recorded. `rust-version` in Cargo.toml is the stable release the code itself must build on.
 [toolchain]
 channel = "nightly-2026-11-03"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
-targets = ["x86_64-unknown-none", "x86_64-unknown-linux-gnu"]
+targets = ["x86_64-unknown-none", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
