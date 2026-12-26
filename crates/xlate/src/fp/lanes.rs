@@ -913,6 +913,9 @@ impl Emitter<'_> {
             }
             V2Op::Scvtf => self.lanes_from_integers(true, shape, 0, vd, vn),
             V2Op::Ucvtf => self.lanes_from_integers(false, shape, 0, vd, vn),
+            V2Op::Frecpe | V2Op::Frsqrte if shape.esz == Size::S => {
+                self.estimate(op == V2Op::Frsqrte, shape.lanes, vd, vn);
+            }
             _ if is_float(op) => self.operate(),
             _ => return Err(Uncovered),
         }

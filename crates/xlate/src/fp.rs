@@ -15,6 +15,7 @@
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 
+mod estimates;
 mod halves;
 mod lanes;
 mod products;

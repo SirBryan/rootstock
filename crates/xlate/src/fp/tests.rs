@@ -505,6 +505,43 @@ fn programs_on_vectors_with_this_cpus_features_give_the_same() {
     run(&mut tester(features).unwrap(), &all, 30_000);
 }
 
+/// x86's estimates, which this starts from, differ between CPUs. ARM's depend on the sign, the exponent and
+/// the first 8 digits: these are all of them, with anything behind.
+#[test]
+fn estimates_are_those_of_arm_for_all_digits() {
+    let mut tester = tester(Features::default()).unwrap();
+    let mut random = Random(5);
+    let mut window = Box::new([0; WINDOW_BYTES]);
+    // FRECPE V0.4S, V1.4S; FRSQRTE V2.4S, V1.4S; FRECPE S3, S1; FRSQRTE V4.2S, V1.2S
+    let words = [0x4ea1_d820, 0x6ea1_d822, 0x5ea1_d823, 0x2ea1_d824];
+    let program = Program {
+        words: words.to_vec(),
+        vectors: [1; 4],
+        generals: [31; 3],
+        size: Size::S,
+        packed: true,
+        integers: false,
+        brain: false,
+    };
+    for first in (0..1u32 << 17).step_by(4) {
+        let mut before = start(&mut random, &program);
+        before.fpcr = 0;
+        // Few are special in one vector, and most are in none.
+        before.v[1] = (0..4).fold(0, |all, n| {
+            let number = u64::from(first + n) << 15 | random.below(1 << 15);
+            all << 32 | u128::from(number)
+        });
+        let (after, _) = expected(&before, &words);
+        let mut now = before;
+        let mut memory = Window {
+            at: WINDOW_AT,
+            bytes: &mut window,
+        };
+        assert_eq!(tester.run(&words, &mut now, &mut memory), Outcome::Done);
+        assert_eq!(now, after, "{:x}", before.v[1]);
+    }
+}
+
 /// For a host with these features: with AVX-512, 32 vector registers instead of 16.
 fn tester(features: Features) -> Result<Tester<Translator>, Error> {
     let plan = Plan::new(features);

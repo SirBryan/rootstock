@@ -65,6 +65,8 @@ table! { MAP_0F, 1:
     VSQRTPD       P66 0x51 W0 E1,
     VSQRTSS       PF3 0x51 W0 E0,
     VSQRTSD       PF2 0x51 W0 E1,
+    VRSQRTPS      NP  0x52 W0 NO,
+    VRCPPS        NP  0x53 W0 NO,
     VANDPS        NP  0x54 W0 E0,
     VANDPD        P66 0x54 W0 E1,
     VANDNPS       NP  0x55 W0 E0,
