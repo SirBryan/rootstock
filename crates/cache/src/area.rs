@@ -107,26 +107,29 @@ impl Area {
 }
 
 /// `lock cmpxchg16b`, as the monitor is built without SSE: the guest's V registers are live in xmm.
+/// It is written out because `core::arch`'s function calls a library in builds without optimization.
 ///
 /// # Safety
 ///
-/// `to` is aligned and good for reads and writes, nobody else writes it, and the CPU has
-/// `cmpxchg16b`, as every one with AVX does.
+/// `to` is aligned and good for reads and writes, and the CPU has `cmpxchg16b`, as every one with AVX
+/// does.
 #[cfg(target_arch = "x86_64")]
 unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
-    let to = to.cast::<u128>().as_ptr();
-    let new = u128::from(entry.pc) | u128::from(entry.host) << 64;
-    // SAFETY: the caller's word. Nobody else writes it, so this plain read races with no write.
-    let mut old = unsafe { to.read() };
-    loop {
-        // SAFETY: the caller's word.
-        let found = unsafe {
-            core::arch::x86_64::cmpxchg16b(to, old, new, Ordering::SeqCst, Ordering::SeqCst)
-        };
-        if found == old {
-            return;
-        }
-        old = found;
+    // SAFETY: the caller's word. `rbx`, which the compiler keeps for itself, gets its value back.
+    unsafe {
+        core::arch::asm!(
+            "xchg rsi, rbx",
+            // One that finds other bytes than rdx:rax loads them there, so the next one fits.
+            "2: lock cmpxchg16b [rdi]",
+            "jne 2b",
+            "mov rbx, rsi",
+            in("rdi") to.as_ptr(),
+            inout("rsi") entry.pc => _,
+            in("rcx") entry.host,
+            inout("rax") 0u64 => _,
+            inout("rdx") 0u64 => _,
+            options(nostack),
+        );
     }
 }
 
