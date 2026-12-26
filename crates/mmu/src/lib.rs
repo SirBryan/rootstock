@@ -1,7 +1,9 @@
-//! Reads ARM page tables.
+//! Reads ARM page tables and says what the x86 ones should hold.
 //!
 //! - `regime`: the registers that say how addresses are translated.
 //! - `walk`: from an ARM virtual address to the page behind it, or to the fault an ARM CPU raises.
+//! - `shadow`: one vCPU's x86 page tables, filled from ARM's page by page, and how the vCPUs learn
+//!   that an ARM mapping is gone.
 //!
 //! No entry to the hardware and no unsafe code: page tables are read through a trait, so the tests
 //! run in an ordinary process.
@@ -9,7 +11,9 @@
 #![forbid(unsafe_code)]
 
 mod regime;
+mod shadow;
 mod walk;
 
 pub use regime::{Granule, Half, Refused, Regime, Registers};
+pub use shadow::{Failed, Filled, Hardware, Key, Op, SETS, Shadow, Shape};
 pub use walk::{Access, Attributes, Fault, Leaf, Level, Reason, Tables, walk};

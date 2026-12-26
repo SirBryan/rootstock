@@ -1,0 +1,1080 @@
+//! One vCPU's x86 page tables, and how all vCPUs learn that an ARM mapping is gone.
+//!
+//! Each vCPU has tables of its own, a set for each ARM address space it has run lately, with the
+//! high half shared by its sets. They are filled when a page is touched and hold nothing that a walk
+//! of ARM's tables would not give again, so any part may be thrown away at any time.
+//!
+//! What keeps a stale mapping from being used:
+//!
+//! 1. **Only the vCPU itself writes its tables**, inside the monitor with interrupts off. Whatever
+//!    it removes from the tables in use, it removes from its TLB before it returns to ARM code. So a
+//!    mapping that another vCPU doesn't find in them is not in use either: the owner is in the
+//!    monitor, its ARM loads and stores are done, and its stores became visible before the removal
+//!    did, as x86 keeps the order of stores.
+//! 2. **A fill walks again after it has written**, with a full barrier between, and takes the entry
+//!    back if the answer changed. A vCPU that removes an ARM mapping writes, then has a full barrier,
+//!    then looks into the others' tables. So either the fill sees the removal, or the look sees the
+//!    entry.
+//! 3. **A `TLBI` for all vCPUs goes into a log** that each works through by itself: at a request,
+//!    and before it uses a set of tables again. The `dsb` that follows interrupts only the vCPUs
+//!    whose tables in use hold the mapping, and waits until they have worked through the log up to
+//!    it. While it waits it works through the log itself, so two that wait for each other both go on.
+//! 4. **A vCPU says which tables it uses** before it looks at the log for them, with a full barrier
+//!    between, so a `dsb` that finds others in use knows that the log will be read.
+//! 5. **An access that the monitor does by hand** walks ARM's tables and then uses the physical
+//!    address, with nothing in the x86 tables to show for it. So it is announced, with a full barrier
+//!    before the walk, and a `dsb` waits for those that had begun.
+//! 6. **No `dsb` waits for a walk that `fill` makes**, so the tables under it may be given up and used
+//!    for something else. What it says of an access, a fault above all, counts when a second walk says
+//!    the same.
+//!
+//! `tests/race` runs all of this on a simulated machine.
+use crate::regime::Regime;
+use crate::walk::{Access, Fault, Leaf, Tables, walk};
+
+/// The machine around the tables: words of memory that all vCPUs see, and this vCPU's TLB. The
+/// words are read and written at once, and in the order x86 gives ordinary moves.
+pub trait Hardware: Tables {
+    fn load(&self, word: usize) -> u64;
+    fn store(&self, word: usize, value: u64);
+    /// Stores 0 to `words` words from `word` on.
+    fn clear(&self, word: usize, words: usize);
+    /// Loads `words` words from `from` on and stores them from `to` on.
+    fn copy(&self, from: usize, to: usize, words: usize);
+    /// Adds to a word and gives what it held. A full barrier.
+    fn add(&self, word: usize, value: u64) -> u64;
+    /// A full barrier: later loads happen after earlier stores are seen by all.
+    fn fence(&self);
+    /// The physical address of the frame at `word`, a multiple of 512 words.
+    fn frame(&self, word: usize) -> u64;
+
+    // Each of the four below is a full barrier, as INVLPG and a write of CR3 or CR4 are.
+
+    /// Forgets the TLB's entry for `va` in the tables in use, whatever its size, and a global one under
+    /// every tag; and what the CPU remembers of the tables above it.
+    fn forget(&self, va: u64);
+    /// Forgets all but global entries of the tables in use, and what the CPU remembers of the tables.
+    fn forget_space(&self);
+    /// Forgets everything, under every tag.
+    fn forget_all(&self);
+    /// Uses the tables whose top frame is at physical `root`, with `tag` for their entries in the
+    /// TLB. `keep`: what the TLB has under that tag may stay.
+    fn use_tables(&self, root: u64, tag: u16, keep: bool);
+
+    /// Asks vCPU `cpu` to call [`Shadow::answer`].
+    fn request(&self, cpu: usize);
+    /// One turn of waiting for another vCPU.
+    fn pause(&self);
+
+    /// Where the machine has an ARM physical address.
+    fn guest_physical(&self, pa: u64) -> u64;
+    /// Whether ARM physical `pa` is ordinary memory.
+    fn is_memory(&self, pa: u64) -> bool;
+}
+
+/// How much room there is, the same for every vCPU of a machine.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub cpus: usize,
+    /// Frames for each vCPU's tables, 4 KiB each. At least 16.
+    pub frames: usize,
+    /// Address spaces a vCPU keeps tables for, 2 to [`SETS`].
+    pub sets: usize,
+    /// Entries of the log of `TLBI`s. A vCPU that falls further behind throws its tables away.
+    pub log: usize,
+}
+
+/// Address spaces a vCPU can keep tables for.
+pub const SETS: usize = 64;
+
+const LOG_WORDS: usize = 4;
+/// The number the next entry of the log gets.
+const HEAD: usize = 0;
+const ENTRIES: usize = 8;
+const CPU_WORDS: usize = 8;
+/// In a vCPU's words: up to where its tables in use follow the log.
+const FOLLOWED: usize = 0;
+/// Which tables it uses: `Shadow::packed`, or 0 while it uses none.
+const IN_USE: usize = 1;
+/// Odd while the vCPU does an ARM access by hand.
+const BY_HAND: usize = 2;
+const WORDS: usize = 512;
+
+impl Shape {
+    /// Words before the first vCPU's frames: whole frames, zero at the start.
+    pub const fn shared_words(&self) -> usize {
+        (self.cpu(self.cpus, 0)).next_multiple_of(WORDS)
+    }
+
+    /// Words of a vCPU: links between its frames, then the frames. Physically contiguous.
+    pub const fn cpu_words(&self) -> usize {
+        (self.frames.div_ceil(WORDS) + self.frames) * WORDS
+    }
+
+    /// All words.
+    pub const fn words(&self) -> usize {
+        self.shared_words() + self.cpus * self.cpu_words()
+    }
+
+    const fn cpu(&self, cpu: usize, word: usize) -> usize {
+        ENTRIES + self.log * LOG_WORDS + cpu * CPU_WORDS + word
+    }
+
+    fn links(&self, cpu: usize) -> usize {
+        self.shared_words() + cpu * self.cpu_words()
+    }
+
+    fn pool(&self, cpu: usize) -> usize {
+        self.links(cpu) + self.frames.div_ceil(WORDS) * WORDS
+    }
+}
+
+/// An address space as the ARM registers name it: its number, and its tables, so that a number used
+/// for other tables before anyone was told is still another space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub asid: u16,
+    /// The first table's address; `u64::MAX` with translation off.
+    pub table: u64,
+}
+
+/// What a `TLBI` drops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    All,
+    /// All that belongs to one address space alone.
+    Space(u16),
+    /// `len` bytes at `va`, sign-extended; in one address space and what is global there, or in all.
+    Range {
+        asid: Option<u16>,
+        va: u64,
+        len: u64,
+    },
+}
+
+/// What came of a fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filled {
+    /// The access can be tried again.
+    Mapped,
+    /// The access is allowed, but no x86 mapping may stand for this one: a device, or a page of the
+    /// low half that EL0 has no access to, which `LDTR` in ring 0 could reach. The monitor does it
+    /// with [`Shadow::by_hand`], which walks again: this answer may be out of date by then.
+    ByHand(Leaf),
+}
+
+/// Something is wrong in the monitor itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failed {
+    /// The access raises this at the ARM system.
+    Arm(Fault),
+    /// The ARM system maps an address where the monitor lives.
+    Reserved,
+    /// There are too few frames for a single mapping.
+    Frames,
+}
+
+impl From<Fault> for Failed {
+    fn from(fault: Fault) -> Failed {
+        Failed::Arm(fault)
+    }
+}
+
+// The x86 entry.
+const PRESENT: u64 = 1;
+const WRITE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
+/// Accessed and dirty, set from the start: nobody reads them, and the CPU need not write them.
+const USED: u64 = 1 << 5 | 1 << 6;
+const LARGE: u64 = 1 << 7;
+const GLOBAL: u64 = 1 << 8;
+/// Ours: ARM calls the mapping global.
+const ARM_GLOBAL: u64 = 1 << 9;
+/// Ours: the size of the ARM mapping that this entry is a part of, in address bits.
+const PART_OF: u32 = 52;
+const NO_EXECUTE: u64 = 1 << 63;
+const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+const PAGE_BITS: u32 = 12;
+const LARGE_BITS: u32 = 21;
+const TOP: u32 = 4;
+/// The width of the addresses of one half.
+const HALF_BITS: u32 = 47;
+/// More pages than this are not forgotten one by one.
+const MANY: usize = 32;
+const NONE: u64 = u64::MAX;
+
+fn shift(level: u32) -> u32 {
+    PAGE_BITS + 9 * (level - 1)
+}
+
+/// The address bits of the ARM mapping that an entry is a part of.
+fn part_of(entry: u64) -> u32 {
+    (entry >> PART_OF & 63) as u32
+}
+
+fn is_high(va: u64) -> bool {
+    va >> 63 != 0
+}
+
+/// The first and last address of a range within the half it begins in. Beyond the half's end there is
+/// nothing, and the same bits of an address name an entry of the tables again.
+fn within_half(va: u64, len: u64) -> Option<(u64, u64)> {
+    let last = va.saturating_add(len.checked_sub(1)?);
+    let (first, last) = if is_high(va) {
+        (va.max(!0 << HALF_BITS), last)
+    } else {
+        (va, last.min((1 << HALF_BITS) - 1))
+    };
+    (first <= last).then_some((first, last))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Set {
+    key: Option<Key>,
+    root: usize,
+    /// The set's frames but the root, linked.
+    frames: u64,
+    /// Up to where the set follows the log, while it is not in use.
+    followed: u64,
+    /// When it was last put to use.
+    used: u64,
+    /// The TLB may hold what the tables don't.
+    stale: bool,
+    /// The high half's entries in the root are those of this time.
+    high: u64,
+}
+
+/// One vCPU's tables, for that vCPU alone.
+#[derive(Debug)]
+pub struct Shadow {
+    shape: Shape,
+    cpu: usize,
+    sets: [Set; SETS],
+    /// The set in use.
+    now: usize,
+    /// Free frames, linked.
+    free: u64,
+    /// A frame whose upper half is what every root's should be, and the frames below it.
+    high_root: usize,
+    high_frames: u64,
+    high_time: u64,
+    /// The high half holds mappings that are not global: those of this address space, the one in use.
+    high_private: Option<u16>,
+    /// The high half's entry that is not the ARM system's: its index and value.
+    reserved: Option<(usize, u64)>,
+    clock: u64,
+    followed: u64,
+    /// The `TLBI`s of this vCPU that no `dsb` has finished: the first few, and the log's number
+    /// after the last.
+    waiting: [Op; 8],
+    waiting_count: usize,
+    waiting_for: u64,
+}
+
+struct NoFrame;
+
+/// What a walk leads to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// A page that the x86 tables may have.
+    Page(Leaf),
+    ByHand(Leaf),
+}
+
+impl Shadow {
+    /// Makes the tables of vCPU `cpu`, empty, on zeroed words. `reserved`: an entry of the top level
+    /// that every set has, by its index.
+    pub fn new<H: Hardware>(
+        h: &H,
+        shape: Shape,
+        cpu: usize,
+        reserved: Option<(usize, u64)>,
+    ) -> Shadow {
+        assert!(shape.frames >= 16 && (2..=SETS).contains(&shape.sets) && shape.log > 0);
+        assert!(shape.cpus <= u64::BITS as usize && cpu < shape.cpus);
+        assert!(reserved.is_none_or(|(index, _)| (WORDS / 2..WORDS).contains(&index)));
+        let empty = Set {
+            key: None,
+            root: 0,
+            frames: NONE,
+            followed: 0,
+            used: 0,
+            stale: false,
+            high: 0,
+        };
+        let mut s = Shadow {
+            shape,
+            cpu,
+            sets: [empty; SETS],
+            now: 0,
+            free: NONE,
+            high_root: 0,
+            high_frames: NONE,
+            high_time: 1,
+            high_private: None,
+            reserved,
+            clock: 0,
+            followed: h.load(HEAD),
+            waiting: [Op::All; 8],
+            waiting_count: 0,
+            waiting_for: 0,
+        };
+        for frame in (1..shape.frames).rev() {
+            s.release(h, frame);
+        }
+        if let Some((index, value)) = reserved {
+            h.store(s.word(0, index), value);
+        }
+        h.store(shape.cpu(cpu, FOLLOWED), s.followed);
+        s
+    }
+
+    fn word(&self, frame: usize, index: usize) -> usize {
+        self.shape.pool(self.cpu) + frame * WORDS + index
+    }
+
+    fn physical<H: Hardware>(&self, h: &H, frame: usize) -> u64 {
+        h.frame(self.shape.pool(self.cpu)) + ((frame as u64) << PAGE_BITS)
+    }
+
+    fn release<H: Hardware>(&mut self, h: &H, frame: usize) {
+        h.store(self.shape.links(self.cpu) + frame, self.free);
+        self.free = frame as u64;
+    }
+
+    /// A zeroed frame.
+    fn take<H: Hardware>(&mut self, h: &H) -> Result<usize, NoFrame> {
+        if self.free == NONE {
+            return Err(NoFrame);
+        }
+        let frame = self.free as usize;
+        self.free = h.load(self.shape.links(self.cpu) + frame);
+        h.clear(self.word(frame, 0), WORDS);
+        Ok(frame)
+    }
+
+    /// Gives back a list of frames.
+    fn release_all<H: Hardware>(&mut self, h: &H, mut list: u64) {
+        while list != NONE {
+            let frame = list as usize;
+            list = h.load(self.shape.links(self.cpu) + frame);
+            self.release(h, frame);
+        }
+    }
+
+    /// Empties the set in use, but for the high half.
+    fn drop_low<H: Hardware>(&mut self, h: &H) {
+        let set = self.now;
+        self.empty(h, set);
+        h.forget_space();
+    }
+
+    /// Takes everything out of a set's low half. The TLB is the caller's to see to.
+    fn empty<H: Hardware>(&mut self, h: &H, set: usize) {
+        let root = self.sets[set].root;
+        h.clear(self.word(root, 0), WORDS / 2);
+        let list = core::mem::replace(&mut self.sets[set].frames, NONE);
+        self.release_all(h, list);
+    }
+
+    /// Empties the high half of all sets.
+    fn drop_high<H: Hardware>(&mut self, h: &H) {
+        // The reserved entry stays all the while: the monitor itself runs through it.
+        let reserved = self.reserved.map_or(WORDS, |(index, _)| index);
+        h.clear(self.word(self.high_root, WORDS / 2), reserved - WORDS / 2);
+        let after = (reserved + 1).min(WORDS);
+        h.clear(self.word(self.high_root, after), WORDS - after);
+        self.high_time += 1;
+        self.high_private = None;
+        if self.sets[self.now].key.is_some() {
+            self.renew_high(h, self.now);
+        }
+        let list = core::mem::replace(&mut self.high_frames, NONE);
+        self.release_all(h, list);
+        h.forget_all();
+    }
+
+    /// Gives a root the high half's present entries.
+    fn renew_high<H: Hardware>(&mut self, h: &H, set: usize) {
+        let root = self.sets[set].root;
+        h.copy(
+            self.word(self.high_root, WORDS / 2),
+            self.word(root, WORDS / 2),
+            WORDS / 2,
+        );
+        self.sets[set].high = self.high_time;
+    }
+
+    /// Everything goes: the registers that say how to read ARM's tables have changed.
+    pub fn drop_all<H: Hardware>(&mut self, h: &H) {
+        for set in 0..self.shape.sets {
+            if self.sets[set].key.is_some() && set != self.now {
+                self.discard(h, set);
+            }
+        }
+        if self.sets[self.now].key.is_some() {
+            self.drop_low(h);
+        }
+        self.drop_high(h);
+    }
+
+    /// Gives up a set that is not in use.
+    fn discard<H: Hardware>(&mut self, h: &H, set: usize) {
+        self.empty(h, set);
+        self.release(h, self.sets[set].root);
+        self.sets[set].key = None;
+        self.sets[set].stale = true;
+    }
+
+    /// Frees frames, the dearest last: another set, the set in use, the high half.
+    fn make_room<H: Hardware>(&mut self, h: &H) -> Result<(), Failed> {
+        let oldest = (0..self.shape.sets)
+            .filter(|&n| n != self.now && self.sets[n].key.is_some())
+            .min_by_key(|&n| self.sets[n].used);
+        if let Some(set) = oldest {
+            self.discard(h, set);
+        } else if self.sets[self.now].frames != NONE {
+            self.drop_low(h);
+        } else if self.high_frames != NONE {
+            self.drop_high(h);
+        } else {
+            return Err(Failed::Frames);
+        }
+        Ok(())
+    }
+
+    fn packed(&self, set: usize) -> u64 {
+        1 << 63
+            | (self.sets[set].root as u64) << 16
+            | self.sets[set].key.map_or(0, |k| u64::from(k.asid))
+    }
+
+    /// Uses the tables of the address space `key`, those from the last time if they are still there.
+    ///
+    /// # Errors
+    /// There are too few frames.
+    pub fn enter<H: Hardware>(&mut self, h: &H, key: Key) -> Result<(), Failed> {
+        let old = self.now;
+        if self.sets[old].key == Some(key) {
+            return Ok(());
+        }
+        // While the old tables are still in use: once they have no high half either, the CPU cannot
+        // load from it again what is forgotten here.
+        if self.high_private.is_some_and(|asid| asid != key.asid) {
+            self.drop_high(h);
+        }
+        self.sets[old].followed = self.followed;
+        self.clock += 1;
+        let sets = 0..self.shape.sets;
+        let found = sets.clone().find(|&n| self.sets[n].key == Some(key));
+        let set = if let Some(set) = found {
+            set
+        } else {
+            let place = match sets
+                .clone()
+                .find(|&n| n != old && self.sets[n].key.is_none())
+            {
+                Some(place) => place,
+                None => {
+                    let others = sets.filter(|&n| n != old);
+                    let place = others
+                        .min_by_key(|&n| self.sets[n].used)
+                        .ok_or(Failed::Frames)?;
+                    self.discard(h, place);
+                    place
+                }
+            };
+            let root = loop {
+                match self.take(h) {
+                    Ok(root) => break root,
+                    Err(NoFrame) => self.make_room(h)?,
+                }
+            };
+            let new = &mut self.sets[place];
+            (new.key, new.root, new.frames, new.high) = (Some(key), root, NONE, 0);
+            // It is empty, so it needs nothing of the log's past.
+            new.followed = h.load(HEAD);
+            place
+        };
+        self.now = set;
+        self.sets[set].used = self.clock;
+        h.store(self.shape.cpu(self.cpu, IN_USE), self.packed(set));
+        let from = self.sets[set].followed;
+        let head = h.load(HEAD);
+        let mut keep = !self.sets[set].stale;
+        for number in from..head {
+            // The high half is up to date to `self.followed`; `answer` below sees to the rest.
+            match self.read_op(h, number, head) {
+                Some(op) => keep &= !self.apply_low(h, &op, false),
+                None => {
+                    self.empty(h, set);
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if self.sets[set].high != self.high_time {
+            self.renew_high(h, set);
+        }
+        self.sets[set].stale = false;
+        // A full barrier too: whoever still finds the old tables in use has its `TLBI` in the log by the
+        // time that is looked into below.
+        h.use_tables(self.physical(h, self.sets[set].root), set as u16 + 1, keep);
+        self.answer(h);
+        Ok(())
+    }
+
+    /// Works through the log, for the tables in use. What a request asks for; also right at any
+    /// other time.
+    pub fn answer<H: Hardware>(&mut self, h: &H) {
+        let head = h.load(HEAD);
+        if head == self.followed {
+            return;
+        }
+        for number in self.followed..head {
+            let Some(op) = self.read_op(h, number, head) else {
+                self.drop_low(h);
+                self.drop_high(h);
+                break;
+            };
+            self.apply(h, &op);
+        }
+        self.followed = head;
+        h.store(self.shape.cpu(self.cpu, FOLLOWED), head);
+    }
+
+    /// This vCPU runs no ARM code until [`Shadow::wake`], and need not be asked meanwhile.
+    pub fn sleep<H: Hardware>(&mut self, h: &H) {
+        h.store(self.shape.cpu(self.cpu, IN_USE), 0);
+    }
+
+    /// The end of [`Shadow::sleep`].
+    pub fn wake<H: Hardware>(&mut self, h: &H) {
+        h.store(self.shape.cpu(self.cpu, IN_USE), self.packed(self.now));
+        h.fence();
+        self.answer(h);
+    }
+
+    /// A `TLBI` for this vCPU alone, done at once.
+    pub fn invalidate_here<H: Hardware>(&mut self, h: &H, op: Op) {
+        for set in 0..self.shape.sets {
+            // The other sets hold no more than the TLB might have: they go where they may match.
+            let Some(key) = self.sets[set].key else {
+                continue;
+            };
+            if set != self.now && !matches!(op, Op::Space(asid) if asid != key.asid) {
+                self.discard(h, set);
+            }
+        }
+        self.apply(h, &op);
+    }
+
+    /// A `TLBI` for all vCPUs. Done when [`Shadow::finish`] returns.
+    pub fn invalidate<H: Hardware>(&mut self, h: &H, op: Op) {
+        let number = h.add(HEAD, 1);
+        let at = ENTRIES + number as usize % self.shape.log * LOG_WORDS;
+        let (kind, asid, va, len) = match op {
+            Op::All => (0, 0, 0, 0),
+            Op::Space(asid) => (1, asid, 0, 0),
+            Op::Range {
+                asid: Some(asid),
+                va,
+                len,
+            } => (2, asid, va, len),
+            Op::Range {
+                asid: None,
+                va,
+                len,
+            } => (3, 0, va, len),
+        };
+        // Whoever had this place a round ago may have been stopped before it wrote. Two writers at
+        // once would leave a mixture of both, and readers waiting for ever.
+        let before = number.checked_sub(self.shape.log as u64);
+        while h.load(at) != before.map_or(0, |n| n + 1) {
+            h.pause();
+        }
+        h.store(at, 0);
+        h.store(at + 1, kind | u64::from(asid) << 16);
+        h.store(at + 2, va);
+        h.store(at + 3, len);
+        h.store(at, number + 1);
+        if let Some(place) = self.waiting.get_mut(self.waiting_count) {
+            *place = op;
+        }
+        self.waiting_count += 1;
+        self.waiting_for = number + 1;
+    }
+
+    /// Whether a `dsb` has something to wait for.
+    pub fn unfinished(&self) -> bool {
+        self.waiting_count != 0
+    }
+
+    /// The `dsb` after [`Shadow::invalidate`]: when it returns, no vCPU uses what was dropped, and
+    /// all that they did with it is done.
+    pub fn finish<H: Hardware>(&mut self, h: &H) {
+        if self.waiting_count == 0 {
+            return;
+        }
+        h.fence();
+        let mut asked = 0u64;
+        for cpu in (0..self.shape.cpus).filter(|&cpu| cpu != self.cpu) {
+            if h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for && self.may_use(h, cpu) {
+                asked |= 1 << cpu;
+                h.request(cpu);
+            }
+        }
+        self.answer(h);
+        let own = self.cpu;
+        for cpu in (0..self.shape.cpus).filter(|&cpu| cpu != own) {
+            let by_hand = h.load(self.shape.cpu(cpu, BY_HAND));
+            while by_hand & 1 != 0 && h.load(self.shape.cpu(cpu, BY_HAND)) == by_hand {
+                h.pause();
+                self.answer(h);
+            }
+            while asked >> cpu & 1 != 0
+                && h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for
+                && h.load(self.shape.cpu(cpu, IN_USE)) != 0
+            {
+                h.pause();
+                self.answer(h);
+            }
+        }
+        self.waiting_count = 0;
+    }
+
+    /// Whether vCPU `cpu` may be using a mapping that this vCPU's unfinished `TLBI`s drop.
+    fn may_use<H: Hardware>(&self, h: &H, cpu: usize) -> bool {
+        let in_use = h.load(self.shape.cpu(cpu, IN_USE));
+        if in_use == 0 {
+            return false;
+        }
+        let Some(ops) = self.waiting.get(..self.waiting_count) else {
+            return true;
+        };
+        let (root, asid) = ((in_use >> 16 & 0xffff_ffff) as usize, in_use as u16);
+        let pool = self.shape.pool(cpu);
+        ops.iter().any(|op| match *op {
+            Op::All => true,
+            Op::Space(of) => of == asid,
+            Op::Range { asid: of, va, len } => {
+                let Some((va, last)) = within_half(va, len) else {
+                    return false;
+                };
+                let mut held = false;
+                let here = of.is_none_or(|of| of == asid);
+                let first = h.frame(pool);
+                let view = View {
+                    pool,
+                    first,
+                    frames: self.shape.frames,
+                };
+                view.visit(h, root, TOP, va, last, &mut |_, entry, _| {
+                    held |= here || entry & ARM_GLOBAL != 0;
+                });
+                held
+            }
+        })
+    }
+
+    /// Entry `number` of the log; `None` if it has been written over since.
+    fn read_op<H: Hardware>(&self, h: &H, number: u64, head: u64) -> Option<Op> {
+        if head - number > self.shape.log as u64 {
+            return None;
+        }
+        let at = ENTRIES + number as usize % self.shape.log * LOG_WORDS;
+        loop {
+            let stamp = h.load(at);
+            if stamp > number + 1 {
+                return None;
+            }
+            if stamp == number + 1 {
+                break;
+            }
+            // Its writer has taken the number and is about to write.
+            h.pause();
+        }
+        let (kind, va, len) = (h.load(at + 1), h.load(at + 2), h.load(at + 3));
+        if h.load(at) != number + 1 {
+            return None;
+        }
+        let asid = (kind >> 16) as u16;
+        Some(match kind & 3 {
+            0 => Op::All,
+            1 => Op::Space(asid),
+            2 => Op::Range {
+                asid: Some(asid),
+                va,
+                len,
+            },
+            _ => Op::Range {
+                asid: None,
+                va,
+                len,
+            },
+        })
+    }
+
+    fn view<H: Hardware>(&self, h: &H) -> View {
+        let pool = self.shape.pool(self.cpu);
+        View {
+            pool,
+            first: h.frame(pool),
+            frames: self.shape.frames,
+        }
+    }
+
+    /// Drops what `op` names from the tables in use and from the TLB.
+    fn apply<H: Hardware>(&mut self, h: &H, op: &Op) {
+        self.apply_low(h, op, true);
+        match *op {
+            Op::All => self.drop_high(h),
+            Op::Space(asid) => {
+                if self.high_private == Some(asid) {
+                    self.drop_high(h);
+                }
+            }
+            Op::Range { asid, va, len } if is_high(va) => {
+                let here = asid.is_none_or(|asid| self.high_private == Some(asid));
+                self.drop_range(h, self.high_root, va, len, here, true);
+            }
+            Op::Range { .. } => (),
+        }
+    }
+
+    /// The same for the low half of the set `self.now`, which with `loaded` the CPU is using.
+    /// Whether anything went.
+    fn apply_low<H: Hardware>(&mut self, h: &H, op: &Op, loaded: bool) -> bool {
+        let Set {
+            key: Some(key),
+            root,
+            frames,
+            ..
+        } = self.sets[self.now]
+        else {
+            return false;
+        };
+        match *op {
+            Op::Space(asid) if asid != key.asid => false,
+            Op::All | Op::Space(_) => {
+                if frames == NONE {
+                    return false;
+                }
+                self.empty(h, self.now);
+                if loaded {
+                    h.forget_space();
+                }
+                true
+            }
+            Op::Range { asid, va, len } if !is_high(va) => {
+                let here = asid.is_none_or(|asid| asid == key.asid);
+                self.drop_range(h, root, va, len, here, loaded)
+            }
+            Op::Range { .. } => false,
+        }
+    }
+
+    /// Drops the mappings that touch a range: all, or with `here` false those ARM calls global.
+    fn drop_range<H: Hardware>(
+        &mut self,
+        h: &H,
+        root: usize,
+        va: u64,
+        len: u64,
+        here: bool,
+        loaded: bool,
+    ) -> bool {
+        let Some((va, last)) = within_half(va, len) else {
+            return false;
+        };
+        let mut count = 0;
+        let view = self.view(h);
+        let mut drop = |h: &H, word: usize, at: u64| {
+            h.store(word, 0);
+            count += 1;
+            if loaded && count <= MANY {
+                h.forget(at);
+            }
+        };
+        view.visit(h, root, TOP, va, last, &mut |word, entry, at| {
+            if !here && entry & ARM_GLOBAL == 0 {
+                return;
+            }
+            let own = if entry & LARGE != 0 {
+                LARGE_BITS
+            } else {
+                PAGE_BITS
+            };
+            // An ARM mapping larger than the entry goes as a whole: its entries lie side by side,
+            // as a fill makes them all, within one table.
+            let index = at >> own & 511;
+            let run = 1u64 << (part_of(entry).max(own) - own);
+            let start = index & !(run - 1);
+            for other in start..start + run {
+                let word = word - index as usize + other as usize;
+                if h.load(word) & PRESENT != 0 {
+                    drop(
+                        h,
+                        word,
+                        at.wrapping_sub(index << own).wrapping_add(other << own),
+                    );
+                }
+            }
+        });
+        if loaded && count > MANY {
+            if is_high(va) {
+                h.forget_all()
+            } else {
+                h.forget_space()
+            }
+        }
+        count > 0
+    }
+
+    /// Maps what ARM's tables have at `va`, an address without a tag, for an access that faulted;
+    /// or says what an ARM CPU does instead. `user`: the access is EL0's or like it. `pan`: EL1 may
+    /// not touch what EL0 may.
+    ///
+    /// # Errors
+    /// The fault that the access raises, or that the machine cannot go on.
+    pub fn fill<H: Hardware>(
+        &mut self,
+        h: &H,
+        regime: &Regime,
+        va: u64,
+        access: Access,
+        user: bool,
+        pan: bool,
+    ) -> Result<Filled, Failed> {
+        assert!(
+            self.sets[self.now].key.is_some(),
+            "no address space entered"
+        );
+        loop {
+            let found = self.look(h, regime, va, access, user, pan);
+            if let Ok(Found::Page(leaf)) = found {
+                // One table of 2 MiB pages holds 1 GiB; of a longer run, the part around `va`.
+                let bits = leaf.bits.min(30);
+                let within = !((1u64 << bits) - 1);
+                let part = Leaf {
+                    va: va & within,
+                    pa: leaf.at(va) & within,
+                    bits,
+                    ..leaf
+                };
+                self.map(h, &part)?;
+                h.fence();
+                if self.look(h, regime, va, access, user, pan) == found {
+                    return Ok(Filled::Mapped);
+                }
+                self.drop_range(h, self.root_of(va), part.va, 1 << part.bits, true, true);
+                continue;
+            }
+            // Nobody waits for a walk, so a table may have been given up and used for something else
+            // under it. Whoever has read what is new in it also finds that nothing leads to it now.
+            if self.look(h, regime, va, access, user, pan) == found {
+                return match found? {
+                    Found::ByHand(leaf) => Ok(Filled::ByHand(leaf)),
+                    Found::Page(_) => continue,
+                };
+            }
+        }
+    }
+
+    /// What ARM's tables say of an access in this moment.
+    fn look<H: Hardware>(
+        &self,
+        h: &H,
+        regime: &Regime,
+        va: u64,
+        access: Access,
+        user: bool,
+        pan: bool,
+    ) -> Result<Found, Failed> {
+        let leaf = walk(h, regime, va, user)?;
+        leaf.check(access, user, pan)?;
+        let kernel_only = regime.on && !is_high(va) && !leaf.allows.user;
+        let nothing_there = !regime.on && !h.is_memory(leaf.pa);
+        if leaf.allows.device || kernel_only || nothing_there {
+            return Ok(Found::ByHand(leaf));
+        }
+        let top = (va >> shift(TOP) & 511) as usize;
+        if self.reserved.is_some_and(|(index, _)| index == top) {
+            return Err(Failed::Reserved);
+        }
+        Ok(Found::Page(leaf))
+    }
+
+    /// Runs `access`, which walks ARM's tables with [`walk`] and then reads or writes ARM's memory at
+    /// the physical address it found. No `dsb` for a mapping that it uses returns before it is done.
+    /// It must not wait for another vCPU.
+    pub fn by_hand<H: Hardware, T>(&mut self, h: &H, access: impl FnOnce(&H) -> T) -> T {
+        let word = self.shape.cpu(self.cpu, BY_HAND);
+        let turn = h.load(word);
+        h.store(word, turn + 1);
+        h.fence();
+        let result = access(h);
+        h.store(word, turn + 2);
+        result
+    }
+
+    fn root_of(&self, va: u64) -> usize {
+        if is_high(va) {
+            self.high_root
+        } else {
+            self.sets[self.now].root
+        }
+    }
+
+    /// Writes the entries of one ARM mapping, or of the part of it that one x86 page covers where
+    /// it is a run of entries.
+    fn map<H: Hardware>(&mut self, h: &H, leaf: &Leaf) -> Result<(), Failed> {
+        let high = is_high(leaf.va);
+        let own = if leaf.bits >= LARGE_BITS {
+            LARGE_BITS
+        } else {
+            PAGE_BITS
+        };
+        let mut flags = PRESENT | USED | NO_EXECUTE | u64::from(leaf.bits) << PART_OF;
+        flags |= if leaf.allows.write { WRITE } else { 0 };
+        flags |= if leaf.allows.user { USER } else { 0 };
+        flags |= if own == LARGE_BITS { LARGE } else { 0 };
+        flags |= if leaf.allows.global { ARM_GLOBAL } else { 0 };
+        // The high half is the same for all sets, so what is forgotten of it must be forgotten under
+        // the tag of each: x86 does that for global entries. The pages that ARM calls private there
+        // go before another address space is entered. A mapping of the low half is never global, even
+        // where ARM's is: another set may hold it, and only the tables in use are looked at when it
+        // goes.
+        flags |= if high { GLOBAL } else { 0 };
+        let level = if own == LARGE_BITS { 2 } else { 1 };
+        let table = loop {
+            match self.table(h, leaf.va, level) {
+                Ok(table) => break table,
+                Err(NoFrame) => self.make_room(h)?,
+            }
+        };
+        // Only now: making room may have emptied the high half, and with it this.
+        if high && !leaf.allows.global {
+            let asid = self.sets[self.now].key.map_or(0, |k| k.asid);
+            self.high_private = Some(asid);
+        }
+        let first = (leaf.va >> own & 511) as usize;
+        // A part of a larger mapping, which the ARM system has replaced and not told yet. Its `TLBI`
+        // may name any address of the larger one, so what is left must not lose touch with this.
+        let old = h.load(self.word(table, first));
+        if old & PRESENT != 0 && part_of(old) > leaf.bits {
+            self.drop_range(h, self.root_of(leaf.va), leaf.va, 1, true, true);
+        }
+        let (mut replaced, mut table_replaced) = (0, false);
+        for n in 0..1usize << (leaf.bits - own) {
+            let word = self.word(table, first + n);
+            let pa = h.guest_physical(leaf.pa + ((n as u64) << own));
+            let old = h.load(word);
+            h.store(word, pa | flags);
+            // An entry with other rights, or a table of smaller pages, may be in the TLB.
+            if old & PRESENT != 0 {
+                table_replaced |= own == LARGE_BITS && old & LARGE == 0;
+                replaced += 1;
+                if replaced <= MANY {
+                    h.forget(leaf.va + ((n as u64) << own));
+                }
+            }
+        }
+        if replaced > MANY || table_replaced {
+            if high {
+                h.forget_all()
+            } else {
+                h.forget_space()
+            }
+        }
+        Ok(())
+    }
+
+    /// The table of `level` that covers `va` in the tables in use, made with those above it.
+    fn table<H: Hardware>(&mut self, h: &H, va: u64, level: u32) -> Result<usize, NoFrame> {
+        let high = is_high(va);
+        let mut table = self.root_of(va);
+        for at in (level + 1..=TOP).rev() {
+            let index = (va >> shift(at) & 511) as usize;
+            let word = self.word(table, index);
+            let entry = h.load(word);
+            if entry & PRESENT != 0 && entry & LARGE == 0 {
+                table = (((entry & ADDRESS) - self.physical(h, 0)) >> PAGE_BITS) as usize;
+                continue;
+            }
+            if entry & PRESENT != 0 {
+                // Smaller pages where a large one was: the ARM system has changed its tables and
+                // not told yet. The large one goes, with all it was a part of.
+                let page = va & !((1 << LARGE_BITS) - 1);
+                let root = self.root_of(va);
+                self.drop_range(h, root, page, 1 << LARGE_BITS, true, true);
+            }
+            let new = self.take(h)?;
+            let list = if high {
+                &mut self.high_frames
+            } else {
+                &mut self.sets[self.now].frames
+            };
+            let next = core::mem::replace(list, new as u64);
+            h.store(self.shape.links(self.cpu) + new, next);
+            let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
+            h.store(word, value);
+            if high && at == TOP {
+                // The root in use has the high half's entries copied.
+                h.store(self.word(self.sets[self.now].root, index), value);
+                self.high_time += 1;
+                self.sets[self.now].high = self.high_time;
+            }
+            table = new;
+        }
+        Ok(table)
+    }
+}
+
+/// A vCPU's frames, for reading its tables, by itself or by another. Another may read a frame that
+/// is given back and taken again meanwhile, and sees some entry of now or then: both say no more
+/// than that the vCPU may use a mapping, or that it was in the monitor and did not.
+struct View {
+    pool: usize,
+    first: u64,
+    frames: usize,
+}
+
+impl View {
+    /// Calls `with` for each mapping's entry that touches `va..=last`: its word, its value and its
+    /// address. `with` may clear entries.
+    fn visit<H: Hardware>(
+        &self,
+        h: &H,
+        table: usize,
+        level: u32,
+        va: u64,
+        last: u64,
+        with: &mut impl FnMut(usize, u64, u64),
+    ) {
+        if table >= self.frames {
+            return;
+        }
+        let shift = shift(level);
+        let size = 1u64 << shift;
+        let mut at = va & !(size - 1);
+        loop {
+            let word = self.pool + table * WORDS + (at >> shift & 511) as usize;
+            let entry = h.load(word);
+            if entry & PRESENT != 0 {
+                if level == 1 || entry & LARGE != 0 {
+                    with(word, entry, at);
+                } else {
+                    let next = (entry & ADDRESS).wrapping_sub(self.first) >> PAGE_BITS;
+                    let (from, to) = (at.max(va), (at + (size - 1)).min(last));
+                    self.visit(h, next as usize, level - 1, from, to, with);
+                }
+            }
+            if at + (size - 1) >= last {
+                return;
+            }
+            at += size;
+        }
+    }
+}

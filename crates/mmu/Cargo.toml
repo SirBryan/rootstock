@@ -1,6 +1,6 @@
 [package]
 name = "mmu"
-description = "Reads ARM page tables"
+description = "Reads ARM page tables and keeps the x86 ones that stand for them"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
