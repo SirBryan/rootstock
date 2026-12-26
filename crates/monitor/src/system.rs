@@ -7,7 +7,10 @@
 //! loop: that is before it runs ARM code again, and before it sleeps.
 use alloc::vec::Vec;
 use core::fmt::Arguments;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed},
+};
 
 use a64::SysReg;
 use el1::psci::Power;
@@ -69,6 +72,12 @@ pub(crate) fn paging(vcpu: &Vcpu) -> mmu::Registers {
 /// Each vCPU's switch.
 pub(crate) fn power() -> &'static [Power] {
     &POWER[..start::boot().cpus as usize]
+}
+
+/// Whether the VMM wants all vCPUs to stop. It sends each an interrupt after it has said so, and that ends
+/// ARM code and sleep.
+pub(crate) fn parks() -> bool {
+    log::shared().park.load(Acquire) != 0
 }
 
 /// Has vCPU `cpu` look at what waits for it: at its orders, or at the interrupt controller.

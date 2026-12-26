@@ -3,11 +3,13 @@ use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
 use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
 use crate::{Error, Linux, qemu};
-use abi::{Boot, Call, Shared, Span};
+use abi::{Boot, Call, Registers, Shared, Span};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::c_ulong;
 use std::fmt::Write;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -24,6 +26,9 @@ const IMAGE: u64 = 2 * MIB;
 const LOW_BASE: u64 = 1 << 38;
 
 pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
+type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
+/// All vCPUs have stopped for a look by then, or never will.
+const PARKING: Duration = Duration::from_secs(2);
 
 /// What to run. [`Machine::new`] has a default for all but the monitor.
 pub struct Machine<'a> {
@@ -43,6 +48,7 @@ pub struct Machine<'a> {
     pub(crate) monitor: Vec<u8>,
     pub(crate) watcher: Watcher<'a>,
     pub(crate) listener: Watcher<'a>,
+    pub(crate) look: Option<(Duration, Look<'a>)>,
 }
 
 /// How a run ended.
@@ -193,6 +199,18 @@ impl Memory {
         unsafe { at.cast::<Shared>().as_ref() }
     }
 
+    /// What the monitor says of a vCPU at `at`, if that is inside.
+    fn registers(&self, at: u64) -> Option<Registers> {
+        let end = at.checked_add(size_of::<Registers>() as u64)?;
+        if at == 0 || !at.is_multiple_of(8) || end > self.len as u64 {
+            return None;
+        }
+        // SAFETY: inside the mapping, as checked above.
+        let from = unsafe { self.host.add(at as usize) };
+        // SAFETY: aligned and inside; any bytes are numbers, and the vCPU whose they are has stopped.
+        Some(unsafe { from.cast().read() })
+    }
+
     fn region(&self, slot: u32, at: u64, offset: u64, size: u64) -> MemoryRegion {
         let host = self.host.as_ptr() as u64 + offset;
         MemoryRegion {
@@ -245,6 +263,67 @@ pub(crate) fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Common<'_> {
+    /// Waits for the machine's end, or until something else is so.
+    fn wait(&self, limit: Duration, enough: impl Fn() -> bool) -> Option<End> {
+        let end = lock(&self.end);
+        let waited = self
+            .ended
+            .wait_timeout_while(end, limit, |end| end.is_none() && !enough());
+        waited.unwrap_or_else(PoisonError::into_inner).0.clone()
+    }
+
+    /// Has all vCPUs stop, and shows their registers. Gives the panic of `look`, if there was one.
+    fn look(&self, cpus: u32, look: &mut Look) -> Option<Box<dyn Any + Send>> {
+        let shared = self.low.shared();
+        if shared.registers_at.load(SeqCst) == 0 {
+            // The monitor is not that far yet.
+            return None;
+        }
+        shared.park.store(1, SeqCst);
+        for cpu in 0..cpus {
+            if let Err(e) = self.vm.interrupt(cpu, abi::VECTOR) {
+                self.end(End::Broken(e.to_string()));
+                return None;
+            }
+        }
+        let parked = |all: u32| move || self.parked.load(SeqCst) == all;
+        if self.wait(PARKING, parked(cpus)).is_some() {
+            return None;
+        }
+        let (at, size) = (
+            shared.registers_at.load(SeqCst),
+            shared.registers_size.load(SeqCst),
+        );
+        let all: Option<Vec<_>> = (0..u64::from(cpus))
+            .map(|cpu| self.low.registers(at + cpu * size))
+            .collect();
+        match all {
+            Some(all) if parked(cpus)() => {
+                let looked = catch_unwind(AssertUnwindSafe(|| look(&all)));
+                if let Err(panic) = looked {
+                    // The other threads end first, or nobody ever hears of it.
+                    self.end(End::Broken("a look at the registers panicked".to_owned()));
+                    return Some(panic);
+                }
+            }
+            _ => {
+                let parked = self.parked.load(SeqCst);
+                self.end(End::Broken(format!(
+                    "{parked} of {cpus} vCPUs stopped for a look at registers at {at:#x}"
+                )));
+            }
+        }
+        shared.park.store(0, SeqCst);
+        self.wait(PARKING, parked(0));
+        None
+    }
+
+    /// Something that [`Common::wait`] may wait for.
+    fn changed(&self) {
+        drop(lock(&self.end));
+        self.ended.notify_all();
+    }
+
     fn end(&self, how: End) {
         lock(&self.end).get_or_insert(how);
         self.ended.notify_all();
@@ -312,6 +391,7 @@ impl<'a> Machine<'a> {
             monitor,
             watcher: Box::new(|_, _| ()),
             listener: Box::new(|_, _| ()),
+            look: None,
         }
     }
 
@@ -335,6 +415,13 @@ impl<'a> Machine<'a> {
     #[must_use]
     pub fn listen(mut self, listener: impl FnMut(&str, &Control) + Send + 'a) -> Machine<'a> {
         self.listener = Box::new(listener);
+        self
+    }
+
+    /// Stops all vCPUs again and again, with so much time between, and shows `look` their registers.
+    #[must_use]
+    pub fn look(mut self, every: Duration, look: impl FnMut(&[Registers]) + 'a) -> Machine<'a> {
+        self.look = Some((every, Box::new(look)));
         self
     }
 
@@ -424,7 +511,7 @@ impl<'a> Machine<'a> {
             parked: AtomicU32::new(0),
         };
         let started = Instant::now();
-        let how = run_all(&common, &vcpus, self.limit);
+        let how = run_all(&common, &vcpus, self.limit, self.look);
         let took = started.elapsed();
         common.take_log();
         drop(ram);
@@ -583,7 +670,12 @@ fn start_state(vcpu: &Fd, number: u32) -> Result<(), Error> {
 }
 
 /// Runs every vCPU on a thread of its own until something ends the machine or the limit passes.
-fn run_all(common: &Common, vcpus: &[Fd], limit: Duration) -> End {
+fn run_all(
+    common: &Common,
+    vcpus: &[Fd],
+    limit: Duration,
+    mut look: Option<(Duration, Look)>,
+) -> End {
     extern "C" fn nothing(_: libc::c_int) {}
     let signal = libc::SIGRTMIN();
     // SAFETY: all zero is a valid value of this structure: no flags, so that a signal ends a call.
@@ -607,15 +699,21 @@ fn run_all(common: &Common, vcpus: &[Fd], limit: Duration) -> End {
             });
             threads.push((id, thread));
         }
-        let end = lock(&common.end);
-        let waited = common
-            .ended
-            .wait_timeout_while(end, limit, |end| end.is_none());
-        let end = waited
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .clone()
-            .unwrap_or(End::Late);
+        let started = Instant::now();
+        let mut panicked = None;
+        let end = loop {
+            let left = limit.saturating_sub(started.elapsed());
+            let wait = look.as_ref().map_or(left, |(every, _)| left.min(*every));
+            if let Some(end) = common.wait(wait, || false) {
+                break end;
+            }
+            match &mut look {
+                Some((_, look)) if wait < left => {
+                    panicked = common.look(vcpus.len() as u32, look);
+                }
+                _ => break End::Late,
+            }
+        };
         common.stop.store(true, SeqCst);
         // A signal that arrives between a thread's look at `stop` and its next KVM_RUN is lost, so
         // it is sent until the thread has gone.
@@ -628,6 +726,9 @@ fn run_all(common: &Common, vcpus: &[Fd], limit: Duration) -> End {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+        if let Some(panic) = panicked {
+            resume_unwind(panic);
         }
         end
     })
@@ -714,10 +815,12 @@ fn call(common: &Common, value: u32) {
         v if v == Call::Ready as u32 => (),
         v if v == Call::Parked as u32 => {
             common.parked.fetch_add(1, SeqCst);
+            common.changed();
             while common.low.shared().park.load(SeqCst) != 0 && !common.stop.load(SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
             common.parked.fetch_sub(1, SeqCst);
+            common.changed();
         }
         // There is no translation file, and a batch that was not written counts too.
         v if v == Call::Save as u32 => {

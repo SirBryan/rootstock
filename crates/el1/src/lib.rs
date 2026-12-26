@@ -32,6 +32,7 @@
 //! - **Maintenance, `wfi` and `wfe`**: [`allows`] first. If not, [`Trap::Undefined`] with the word.
 //! - **After each of these**, and when an interrupt came: if [`due`], then `cpu.pc` is set to where the
 //!   vCPU would go on, and [`interrupt()`] says whether it goes elsewhere.
+//! - **For a debugger**: [`pstate`], [`stack_pointers`] and [`Place::get`].
 //! - **When the deadline** of [`timer::update`] or [`Effect::Deadline`] is over: `timer::update` again.
 //!
 //! An `MSR`, for example:
@@ -74,10 +75,10 @@ mod registers;
 mod tests;
 pub mod timer;
 
-pub use exception::{Trap, allows, at, eret, raise, reset, set_par};
+pub use exception::{Trap, allows, at, eret, pstate, raise, reset, set_par};
 pub use identity::Identity;
 pub use interrupt::{LOOK, due, interrupt, wakes};
-pub use place::Place;
+pub use place::{Place, stack_pointers};
 pub use registers::{Effect, Refused, Why, paging, plain, read, unmet, write};
 
 use gic::Gic;

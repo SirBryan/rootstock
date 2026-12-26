@@ -12,9 +12,11 @@
 //!
 //! Every page not named here is unmapped.
 use core::ops::Range;
-use core::sync::atomic::Ordering::Release;
+use core::sync::atomic::Ordering::{Relaxed, Release};
 
+use abi::Registers;
 use cache::Addresses;
+use el1::Place;
 use state::{Cpu, Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
@@ -43,12 +45,14 @@ impl El {
     }
 }
 
-/// Guest-physical addresses: of the [`Vcpu`]s, one after the other, and of the return stacks, EL0's
-/// and EL1's of each vCPU.
+/// Guest-physical addresses: of the [`Vcpu`]s, one after the other, of the return stacks, EL0's
+/// and EL1's of each vCPU, and of what the VMM is shown.
 #[derive(Clone, Copy)]
 struct Memory {
     vcpus: u64,
     returns: u64,
+    /// Of each vCPU's [`abi::Registers`].
+    shown: u64,
 }
 
 static MEMORY: Once<Memory> = Once::new();
@@ -63,6 +67,7 @@ pub(crate) fn make(root: u64, l: &Layout, cpus: u32) -> Result<(), Error> {
     let memory = Memory {
         vcpus: block(cpus * size_of::<Vcpu>() as u64)?,
         returns: block(cpus * 2 * RETURNS_LEN)?,
+        shown: block(cpus * size_of::<Registers>() as u64)?,
     };
     let (cpu, shown, private) = (
         size_of::<Cpu>() as u64,
@@ -149,11 +154,59 @@ pub(crate) unsafe fn reset(number: u32) {
     unsafe { vcpu(number, El::El1).write(Vcpu::RESET) };
 }
 
-/// Tells the VMM where the registers are.
+/// Tells the VMM where [`show`] puts the registers.
 pub(crate) fn tell() {
     let shared = log::shared();
-    shared.state_at.store(MEMORY.get().vcpus, Release);
-    shared.state_size.store(size_of::<Vcpu>() as u64, Release);
+    shared
+        .registers_size
+        .store(size_of::<Registers>() as u64, Relaxed);
+    shared.registers_at.store(MEMORY.get().shown, Release);
+}
+
+/// Puts vCPU `number`'s registers where the VMM reads them; `None` is a vCPU that is switched off.
+///
+/// # Safety
+/// This is that vCPU, and it is not in the call [`Parked`](abi::Call::Parked).
+pub(crate) unsafe fn show(number: u32, vcpu: Option<&Vcpu>) {
+    let shown = vcpu.map_or_else(Registers::default, registers);
+    let to = reach(MEMORY.get().shown).cast::<Registers>();
+    // SAFETY: `make` made room for each vCPU.
+    let to = unsafe { to.add(number as usize) };
+    // SAFETY: the VMM reads it only while the vCPU is in that call.
+    unsafe { to.write(shown) };
+}
+
+fn registers(vcpu: &Vcpu) -> Registers {
+    let (cpu, place) = (&vcpu.cpu, |place: Place| place.get(vcpu));
+    let [sp_el0, sp_el1] = el1::stack_pointers(vcpu);
+    Registers {
+        x: cpu.x,
+        sp_el0,
+        sp_el1,
+        pc: cpu.pc,
+        pstate: el1::pstate(vcpu),
+        fpcr: cpu.fpcr,
+        fpsr: cpu.fpsr(),
+        v: cpu.v,
+        tpidr_el0: cpu.tpidr_el0,
+        tpidrro_el0: vcpu.shown.tpidrro_el0,
+        tpidr_el1: vcpu.private.tpidr_el1,
+        sctlr: place(Place::Sctlr),
+        tcr: place(Place::Tcr),
+        ttbr0: place(Place::Ttbr0),
+        ttbr1: place(Place::Ttbr1),
+        mair: place(Place::Mair),
+        cpacr: place(Place::Cpacr),
+        vbar: place(Place::Vbar),
+        esr: place(Place::Esr),
+        far: place(Place::Far),
+        elr: place(Place::Elr),
+        spsr: place(Place::Spsr),
+        par: place(Place::Par),
+        contextidr: place(Place::Contextidr),
+        on: 1,
+        reserved: 0,
+    }
 }
 
 const _: () = {

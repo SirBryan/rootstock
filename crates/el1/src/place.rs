@@ -62,7 +62,9 @@ pub enum Place {
 const _: () = assert!((Place::Dbgwcr1 as usize) < HOST_REGS);
 
 impl Place {
-    pub(crate) fn get(self, vcpu: &Vcpu) -> u64 {
+    /// What the vCPU has there.
+    #[must_use]
+    pub fn get(self, vcpu: &Vcpu) -> u64 {
         vcpu.private.regs[self as usize]
     }
 
@@ -156,6 +158,19 @@ fn bank(el1: bool, own: bool) -> Place {
     } else {
         Place::SpEl0
     }
+}
+
+/// SP_EL0 and SP_EL1, one of which is in use.
+#[must_use]
+pub fn stack_pointers(vcpu: &Vcpu) -> [u64; 2] {
+    let used = bank(at_el1(vcpu), Place::Pstate.get(vcpu) & psr::SP != 0);
+    [Place::SpEl0, Place::SpEl1].map(|place| {
+        if place == used {
+            vcpu.cpu.sp
+        } else {
+            place.get(vcpu)
+        }
+    })
 }
 
 /// Goes to a level and one of its stack pointers, and to the context that belongs to it.

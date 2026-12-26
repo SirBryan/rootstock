@@ -335,11 +335,16 @@ fn windows(number: u32) -> ! {
         peek(user + offset_of!(Vcpu, cpu.x) as u64 + 24),
         u64::from(number) + 7
     );
-    let told = log::shared().state_at.load(Acquire)
-        + log::shared().state_size.load(Acquire) * u64::from(number);
-    // SAFETY: the VMM is told where the registers are, in the monitor's own memory.
-    let vcpu = unsafe { &*heap::reach(told).cast::<Vcpu>() };
-    same!(vcpu.cpu.x[3], u64::from(number) + 7);
+    // SAFETY: this vCPU's own registers, which nobody else uses.
+    let own = unsafe { &*vcpus::vcpu(number, El::El1) };
+    // SAFETY: this vCPU, which is not in a call.
+    unsafe { vcpus::show(number, Some(own)) };
+    let shared = log::shared();
+    let told =
+        shared.registers_at.load(Acquire) + shared.registers_size.load(Acquire) * u64::from(number);
+    // SAFETY: the VMM is told where they are shown, in the monitor's own memory.
+    let shown = unsafe { &*heap::reach(told).cast::<abi::Registers>() };
+    same!(shown.x[3], u64::from(number) + 7);
     end(number)
 }
 

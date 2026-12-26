@@ -132,7 +132,7 @@ fn synchronous(vcpu: &mut Vcpu, esr: u64, far: Option<u64>, from: u64) -> u64 {
 /// Saves the state, with `from` to return to, and goes to the vector `kind` bytes into the four for where
 /// the vCPU comes from.
 pub(crate) fn enter(vcpu: &mut Vcpu, kind: u64, from: u64) -> u64 {
-    let spsr = saved(vcpu);
+    let spsr = pstate(vcpu);
     let from_el1 = at_el1(vcpu);
     let group = match (from_el1, spsr & psr::SP != 0) {
         (true, false) => 0x000,
@@ -157,7 +157,8 @@ pub(crate) fn enter(vcpu: &mut Vcpu, kind: u64, from: u64) -> u64 {
 }
 
 /// PSTATE as an exception saves it in SPSR_EL1.
-fn saved(vcpu: &Vcpu) -> u64 {
+#[must_use]
+pub fn pstate(vcpu: &Vcpu) -> u64 {
     let level = if at_el1(vcpu) { psr::EL1 } else { 0 };
     let nzcv = u64::from(to_arm(FlagsAt::Saved, vcpu.cpu.flags, 0));
     let pan = vcpu.private.pan * psr::PAN;

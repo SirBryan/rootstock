@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 /// "monitor\0"
 pub const MAGIC: u64 = u64::from_le_bytes(*b"monitor\0");
 /// Counted up by any change of this file that the other side can notice.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
@@ -117,11 +117,16 @@ pub struct Shared {
     pub raised: [AtomicU64; 16],
     /// The vCPU that gets the VMM's interrupts, [`VECTOR`] on its local APIC. Written by the monitor; the VMM reads it for each one.
     pub irq_cpu: AtomicU32,
-    /// 1: the VMM wants every vCPU to stop with exact state in its `Cpu`, report [`Call::Parked`] and wait for 0.
+    /// 1: every vCPU is to stop between two ARM instructions, write its [`Registers`] and make the call [`Call::Parked`]. The VMM sets
+    /// it, sends each vCPU [`VECTOR`], and makes it 0 once it has seen enough. Not before `registers_at` is there.
+    ///
+    /// That holds for vCPUs that sleep or are switched off as well. One that waits for another, for its answer to a `dsb`, still gets it:
+    /// whoever parks has let go of all that others may wait for.
     pub park: AtomicU32,
-    /// The monitor's `Cpu` structures, one after the other, and the size of each. Written by the monitor before its first `Ready`.
-    pub state_at: AtomicU64,
-    pub state_size: AtomicU64,
+    /// The vCPUs' [`Registers`], one after the other, and the size of each, which may grow. Written by the monitor before its first
+    /// `Ready`.
+    pub registers_at: AtomicU64,
+    pub registers_size: AtomicU64,
     /// Where the batch to append to the translation file is, inside `Boot::heap` or `Boot::cache`. Written by the monitor before
     /// [`Call::Save`], as is `save_len`. Neither they nor the batch change until `saved` has gone up.
     pub save_at: AtomicU64,
@@ -151,6 +156,44 @@ impl core::fmt::Debug for Log {
     }
 }
 
+/// What the ARM architecture says a vCPU's state is, for the VMM's debugger. The monitor keeps its state in a form of its own and
+/// fills this in for [`Shared::park`]. What the VMM writes here has no effect.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Registers {
+    pub x: [u64; 31],
+    pub sp_el0: u64,
+    pub sp_el1: u64,
+    /// The next instruction.
+    pub pc: u64,
+    /// The level, the flags, the masks and the rest, each bit where SPSR_EL1 has it. Flags that no code reads any more may be older ones.
+    pub pstate: u64,
+    pub fpcr: u32,
+    pub fpsr: u32,
+    /// Each register's low half first.
+    pub v: [[u64; 2]; 32],
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
+    /// This and all that follow are EL1's.
+    pub tpidr_el1: u64,
+    pub sctlr: u64,
+    pub tcr: u64,
+    pub ttbr0: u64,
+    pub ttbr1: u64,
+    pub mair: u64,
+    pub cpacr: u64,
+    pub vbar: u64,
+    pub esr: u64,
+    pub far: u64,
+    pub elr: u64,
+    pub spsr: u64,
+    pub par: u64,
+    pub contextidr: u64,
+    /// 1: PSCI has the vCPU switched on. If not, nothing else here means anything.
+    pub on: u32,
+    pub reserved: u32,
+}
+
 /// The interrupt vector of a changed SPI line or `park`.
 pub const VECTOR: u8 = 0xe0;
 /// What the monitor writes to with `out dx, eax` to call the VMM: a [`Call`].
@@ -167,7 +210,7 @@ pub enum Call {
     Crash = 3,
     /// The log has something new.
     Log = 4,
-    /// This vCPU has stopped for `park`. Returns once `park` is 0.
+    /// This vCPU has stopped for `park`, and its [`Registers`] are written. Returns once `park` is 0.
     Parked = 5,
     /// The monitor has set itself up, from the first vCPU, before the first ARM instruction.
     Ready = 6,
@@ -207,8 +250,8 @@ const _: () = {
             && offset_of!(Shared, park) == 260
     );
     assert!(
-        offset_of!(Shared, state_at) == 264
-            && offset_of!(Shared, state_size) == 272
+        offset_of!(Shared, registers_at) == 264
+            && offset_of!(Shared, registers_size) == 272
             && offset_of!(Shared, save_at) == 280
     );
     assert!(
@@ -217,4 +260,11 @@ const _: () = {
             && offset_of!(Shared, log_end) == 304
     );
     assert!(offset_of!(Shared, log) == 312);
+    assert!(
+        size_of::<Registers>() == 936
+            && offset_of!(Registers, sp_el0) == 248
+            && offset_of!(Registers, fpcr) == 280
+            && offset_of!(Registers, v) == 288
+    );
+    assert!(offset_of!(Registers, sctlr) == 824 && offset_of!(Registers, on) == 928);
 };

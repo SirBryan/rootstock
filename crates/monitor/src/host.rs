@@ -91,6 +91,9 @@ pub(crate) fn boot(number: u32) -> ! {
             if let Some(orders) = system::power()[number as usize].orders() {
                 break orders;
             }
+            if system::parks() {
+                park(number, None);
+            }
             x86::sleep();
         }
     };
@@ -100,6 +103,14 @@ pub(crate) fn boot(number: u32) -> ! {
     host.system.start(vcpu, pc, x0);
     let stopped = run(&mut host, vcpu, &mut translator());
     log::crash(format_args!("the ARM system stopped: {stopped:x?}"))
+}
+
+/// Shows the VMM this vCPU's registers, none if it is switched off, and stops until it has seen them.
+/// Nobody waits for this vCPU meanwhile: the caller has let go of the page tables and the code cache.
+fn park(number: u32, vcpu: Option<&Vcpu>) {
+    // SAFETY: this vCPU's own, before the call.
+    unsafe { vcpus::show(number, vcpu) };
+    x86::call_vmm(abi::Call::Parked);
 }
 
 /// One vCPU's side of [`Host`].
@@ -247,6 +258,17 @@ impl Monitor {
         self.raise(vcpu, Trap::Undefined(word))
     }
 
+    /// Stops for the VMM, if it asks for that.
+    fn park_if_asked(&mut self, vcpu: &Vcpu) {
+        if system::parks() {
+            self.shadow.sleep(&self.here);
+            cache().away(self.here.number);
+            park(self.here.number as u32, Some(vcpu));
+            cache().quiet(self.here.number);
+            self.shadow.wake(&self.here);
+        }
+    }
+
     /// Sleeps until `found` has something: it is asked now, and after every interrupt.
     fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
         // Whoever drops something need not wait for a sleeper.
@@ -256,6 +278,13 @@ impl Monitor {
             self.system.attend(vcpu);
             if let Some(found) = found(&self.system, vcpu) {
                 break found;
+            }
+            if system::parks() {
+                let number = self.here.number;
+                park(
+                    number as u32,
+                    system::power()[number].is_on().then_some(vcpu),
+                );
             }
             if !percpu::me().way.take_noted() {
                 x86::sleep();
@@ -670,6 +699,7 @@ impl Host for Monitor {
         // the code cache before it goes on.
         self.shadow.answer(&self.here);
         self.system.attend(vcpu);
+        self.park_if_asked(vcpu);
         self.system.go_on(vcpu, vcpu.cpu.pc, Next::Resume)
     }
 

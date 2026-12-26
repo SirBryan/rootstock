@@ -159,6 +159,71 @@ mod tests {
         }
     }
 
+    /// The first vCPU counts in a loop, the second one sleeps, and nobody switches the third one on.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_debugger_sees_the_registers_of_vcpus_that_run_sleep_and_are_off() {
+        let words = [
+            0xd2b0_8000u32, // movz x0, #0x8400, lsl #16
+            0xf280_0060,    // movk x0, #3: CPU_ON
+            0xd280_0021,    // mov x1, #1
+            0x1000_01a2,    // adr x2, 16f
+            0xd280_0ee3,    // mov x3, #0x77
+            0xd400_0002,    // hvc #0
+            0xd2a0_0604,    // mov x4, #0x300000
+            0xd518_1044,    // msr cpacr_el1, x4
+            0xd503_3fdf,    // isb
+            0xd28a_aa05,    // mov x5, #0x5550
+            0x9100_00bf,    // mov sp, x5
+            0xd51b_d045,    // msr tpidr_el0, x5
+            0x1e6e_1003,    // fmov d3, #1.0
+            0xeb05_00a7,    // subs x7, x5, x5
+            0x9100_04c6,    // 14: add x6, x6, #1
+            0x54ff_ffe0,    // b.eq 14b, which reads the flags, so they are kept
+            0xd280_0cc5,    // 16: mov x5, #0x66
+            0xd503_207f,    // wfi
+            0x17ff_ffff,    // b to the wfi
+        ];
+        let mut machine = Machine::new(monitor());
+        machine.cpus = 3;
+        let entry = machine.ram.at + 0x8000;
+        machine.arm_entry = entry;
+        let program = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        machine.load.push((entry, program));
+        machine.limit = Duration::from_secs(3);
+        let mut counts = vec![];
+        let outcome = machine
+            .look(Duration::from_millis(2), |vcpus| {
+                let [runs, sleeps, off] = vcpus else { panic!() };
+                assert_eq!(off, &abi::Registers::default());
+                // The first looks may come before they are where they stay.
+                if runs.x[6] == 0 || sleeps.x[5] == 0 {
+                    return;
+                }
+                counts.push(runs.x[6]);
+                assert_eq!((runs.on, runs.x[4], runs.cpacr), (1, 0x30_0000, 0x30_0000));
+                assert_eq!((runs.sp_el1, runs.tpidr_el0), (0x5550, 0x5550));
+                assert_eq!(runs.v[3], [1f64.to_bits(), 0]);
+                assert!((entry + 56..=entry + 60).contains(&runs.pc), "{runs:x?}");
+                // Z and C, all masked, EL1 on its own stack pointer.
+                assert_eq!(runs.pstate, 0x6000_03c5);
+                assert_eq!((sleeps.on, sleeps.x[0], sleeps.x[5]), (1, 0x77, 0x66));
+                assert!(
+                    (entry + 68..=entry + 72).contains(&sleeps.pc),
+                    "{sleeps:x?}"
+                );
+            })
+            .run()
+            .unwrap();
+        ends(&outcome, &End::Late);
+        assert!(counts.len() > 100, "{} looks", counts.len());
+        // On a busy host, two looks may come before it has run at all.
+        assert!(counts.is_sorted(), "{counts:?}");
+        counts.dedup();
+        assert!(counts.len() > 10, "it goes on behind a look");
+        println!("{} looks", counts.len());
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn a_wild_pointer_of_the_arm_kernel_ends_the_machine_with_a_message() {

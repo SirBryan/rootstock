@@ -85,6 +85,12 @@ impl Power {
         Some(orders)
     }
 
+    /// Whether the vCPU runs.
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.state.load(SeqCst) == ON
+    }
+
     /// The vCPU itself is off, and can be switched on again.
     pub fn set_off(&self) {
         self.state.store(OFF, SeqCst);

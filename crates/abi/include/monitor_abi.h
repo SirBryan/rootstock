@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define MONITOR_MAGIC 0x00726f74696e6f6dULL
-#define MONITOR_VERSION 2
+#define MONITOR_VERSION 3
 #define MONITOR_LOW_END 0xfec00000ULL
 #define MONITOR_VECTOR 0xe0
 #define MONITOR_PORT 0x5e00
@@ -59,14 +59,43 @@ typedef struct MonitorShared {
     uint64_t raised[16];
     uint32_t irq_cpu;
     uint32_t park;
-    uint64_t state_at;
-    uint64_t state_size;
+    uint64_t registers_at;
+    uint64_t registers_size;
     uint64_t save_at;
     uint64_t save_len;
     uint64_t saved;
     uint64_t log_end;
     uint8_t log[MONITOR_LOG_LEN];
 } MonitorShared;
+
+typedef struct MonitorRegisters {
+    uint64_t x[31];
+    uint64_t sp_el0;
+    uint64_t sp_el1;
+    uint64_t pc;
+    uint64_t pstate;
+    uint32_t fpcr;
+    uint32_t fpsr;
+    uint64_t v[32][2];
+    uint64_t tpidr_el0;
+    uint64_t tpidrro_el0;
+    uint64_t tpidr_el1;
+    uint64_t sctlr;
+    uint64_t tcr;
+    uint64_t ttbr0;
+    uint64_t ttbr1;
+    uint64_t mair;
+    uint64_t cpacr;
+    uint64_t vbar;
+    uint64_t esr;
+    uint64_t far;
+    uint64_t elr;
+    uint64_t spsr;
+    uint64_t par;
+    uint64_t contextidr;
+    uint32_t on;
+    uint32_t reserved;
+} MonitorRegisters;
 
 enum MonitorCall {
     MONITOR_CALL_OFF = 1,
@@ -88,7 +117,14 @@ static_assert(offsetof(MonitorBoot, gicr) == 152, "gicr");
 static_assert(offsetof(MonitorBoot, store) == 160, "store");
 static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");
 static_assert(offsetof(MonitorShared, irq_cpu) == 256, "irq_cpu");
+static_assert(offsetof(MonitorShared, registers_at) == 264, "registers_at");
 static_assert(offsetof(MonitorShared, save_at) == 280, "save_at");
 static_assert(offsetof(MonitorShared, log) == 312, "log");
+static_assert(sizeof(MonitorRegisters) == 936, "MonitorRegisters");
+static_assert(offsetof(MonitorRegisters, sp_el0) == 248, "sp_el0");
+static_assert(offsetof(MonitorRegisters, fpcr) == 280, "fpcr");
+static_assert(offsetof(MonitorRegisters, v) == 288, "v");
+static_assert(offsetof(MonitorRegisters, sctlr) == 824, "sctlr");
+static_assert(offsetof(MonitorRegisters, on) == 928, "on");
 
 #endif
