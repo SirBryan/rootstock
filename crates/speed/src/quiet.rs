@@ -119,13 +119,14 @@ fn busy() -> Vec<u64> {
         let Some(Ok(cpu)) = cpu.map(str::parse::<usize>) else {
             continue;
         };
-        // User, nice, system, idle, waiting for a disk, interrupts of two kinds, and time the host took.
+        // User, nice, system, idle, waiting for a disk, interrupts of two kinds, and time the host took. Interrupts
+        // count for nobody: those of a program's own threads would pass for somebody else's work.
         let times: Vec<u64> = words.filter_map(|word| word.parse().ok()).collect();
-        let idle = times.iter().skip(3).take(2).sum::<u64>();
+        let left_out = times.iter().skip(3).take(4).sum::<u64>();
         if all.len() <= cpu {
             all.resize(cpu + 1, u64::MAX);
         }
-        all[cpu] = times.iter().take(8).sum::<u64>() - idle;
+        all[cpu] = times.iter().take(8).sum::<u64>() - left_out;
     }
     all
 }
@@ -169,6 +170,59 @@ pub(crate) fn on_cpu(process: Option<u32>) -> u64 {
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
+/// What the kernel says of its huge pages, 2 MiB each. A machine's memory is made of them where there are any free, and
+/// where there are none, its vCPU's thread may first have to move others' pages together.
+pub(crate) struct Memory {
+    /// Huge pages given at a fault, faults that got a small one instead, and times that a thread moved pages for one.
+    counts: [u64; 3],
+    /// MiB.
+    free: u64,
+    /// Those of the free memory that lie in one piece of at least 2 MiB.
+    huge: u64,
+}
+
+impl Memory {
+    pub(crate) fn now() -> Memory {
+        let read = |path| fs::read_to_string(path).unwrap_or_default();
+        Memory::of(
+            &read("/proc/vmstat"),
+            &read("/proc/meminfo"),
+            &read("/proc/buddyinfo"),
+        )
+    }
+
+    fn of(vmstat: &str, meminfo: &str, buddyinfo: &str) -> Memory {
+        let named = |text: &str, name: &str| {
+            let mut lines = text.lines().map(str::split_whitespace);
+            let mut line =
+                lines.find_map(|mut words| (words.next() == Some(name)).then_some(words));
+            let number = line.as_mut().and_then(Iterator::next);
+            number.and_then(|number| number.parse::<u64>().ok())
+        };
+        let count = |name| named(vmstat, name).unwrap_or(0);
+        // `Node 0, zone Normal`, and then how many free pieces there are of 1, 2, 4 and so on pages.
+        let huge = buddyinfo.lines().flat_map(|line| {
+            let pieces = line.split_whitespace().skip(4).enumerate().skip(9);
+            pieces.map(|(order, count)| count.parse::<u64>().unwrap_or(0) << order)
+        });
+        Memory {
+            counts: ["thp_fault_alloc", "thp_fault_fallback", "compact_stall"].map(count),
+            free: named(meminfo, "MemFree:").unwrap_or(0) >> 10,
+            huge: huge.sum::<u64>() >> 8,
+        }
+    }
+
+    /// The counts since then, and what is free now.
+    pub(crate) fn since(&self, then: &Memory) -> String {
+        let [given, small, stalls] =
+            std::array::from_fn(|n| self.counts[n].saturating_sub(then.counts[n]));
+        let Memory { free, huge, .. } = self;
+        format!(
+            "huge pages {given}, small ones instead {small}, stalls {stalls}; {free} MiB free, {huge} of them huge"
+        )
+    }
+}
+
 /// The middle one, and the least and the largest.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Middle {
@@ -210,7 +264,7 @@ impl Middle {
 
 #[cfg(test)]
 mod tests {
-    use super::{Middle, listed, on_cpu};
+    use super::{Memory, Middle, listed, on_cpu};
     use std::hint::spin_loop;
     use std::thread::sleep;
     use std::time::Duration;
@@ -225,6 +279,21 @@ mod tests {
         assert_eq!(four.per_cent().middle, 250.0);
         assert_eq!(of(&[5.0]).spread(), 0.0);
         assert!(of(&[]).middle.is_nan());
+    }
+
+    #[test]
+    fn a_start_is_told_the_huge_pages_that_it_got() {
+        let of = |given, small| {
+            let counts =
+                format!("thp_fault_alloc {given}\nthp_fault_fallback {small}\ncompact_stall 7\n");
+            // 3 pieces of 2 MiB and one of 4, and many small ones.
+            let pieces = "Node 0, zone   Normal  900 1 1 1 1 1 1 1 1 3 1\n";
+            Memory::of(&counts, "MemTotal: 99 kB\nMemFree:  2048000 kB\n", pieces)
+        };
+        assert_eq!(
+            of(110, 25).since(&of(100, 5)),
+            "huge pages 10, small ones instead 20, stalls 0; 2000 MiB free, 10 of them huge"
+        );
     }
 
     #[test]

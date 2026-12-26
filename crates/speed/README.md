@@ -29,8 +29,12 @@ these cores' time in a turn. The programs of `--kernel` are short: they have 20 
 had the least. Whole programs asked for by name have 15. After 7
 minutes no further turn begins, if there are 5.
 
-On a machine that is kept free for it, `ROOTSTOCK_OTHERS_MOST=5` ends the whole with an error as soon as others have more
-than 5 % of a program's cores in a turn.
+On a machine that is kept free for it, `ROOTSTOCK_OTHERS_MOST=5` leaves out a turn in which others had more than 5 % of a
+program's cores, says so and does it again. After 20 such turns it leaves
+out no more, and marks a row as doubtful if a turn counts that is over it.
+
+A machine whose free memory is in small pieces gives a virtual machine few huge pages, and stops its vCPU to make some.
+`ROOTSTOCK_STARTS=FILE` appends a line to that file for each start, of the huge pages that the host gave meanwhile.
 
 To compare two monitors, have `ROOTSTOCK_MONITOR_BEFORE` name the earlier one: it takes part in the same turns, in a
 column of its own. Both must speak to the same `run-vm`.

@@ -4,9 +4,11 @@
 //! the least on these cores.
 
 use std::env;
+use std::fs::File;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
-use crate::quiet::{Middle, go_to_quiet_cores, on_cpu};
+use crate::quiet::{Memory, Middle, go_to_quiet_cores, on_cpu};
 
 /// A native time that differs by more than this between the turns makes its row doubtful.
 const DOUBTFUL: f64 = 0.1;
@@ -72,6 +74,8 @@ pub(crate) fn ended(text: &str) -> Result<Took, String> {
 /// A program, and what it took in each place, turn by turn. The first place is this machine.
 pub(crate) struct Row<'a> {
     pub(crate) name: &'a str,
+    /// A turn counts in which others had more of its cores than was allowed.
+    crowded: bool,
     turns: Vec<Turn>,
 }
 
@@ -104,7 +108,11 @@ impl Row<'_> {
     /// The most that others had of its cores in a turn, how far the native times are apart, and whether that is too much.
     pub(crate) fn doubt(&self) -> String {
         let spread = self.time(0).spread();
-        let doubtful = if spread > DOUBTFUL { " doubtful" } else { "" };
+        let doubtful = if spread > DOUBTFUL || self.crowded {
+            " doubtful"
+        } else {
+            ""
+        };
         let others = self.turns.iter().map(|turn| turn.others * 100.0);
         let most = others.fold(0.0, f64::max);
         format!("{most:3.0} % {:4.0} %{doubtful}", spread * 100.0)
@@ -112,7 +120,11 @@ impl Row<'_> {
 }
 
 /// In the environment: per cent of a program's cores that others may have in a turn, for a machine that is kept free.
+/// A turn with more is left out and done again, or its row marked if there were too many.
 const OTHERS_MOST: &str = "ROOTSTOCK_OTHERS_MOST";
+
+/// So many turns are left out in all.
+const LEFT_OUT: u32 = 20;
 
 fn limit() -> Result<f64, String> {
     let Some(limit) = env::var_os(OTHERS_MOST) else {
@@ -122,6 +134,9 @@ fn limit() -> Result<f64, String> {
     let number = number.ok_or_else(|| format!("{OTHERS_MOST} is {}", limit.display()))?;
     Ok(number / 100.0)
 }
+
+/// In the environment: a file that gets a line for each start, of what the host's memory was like for it.
+const STARTS: &str = "ROOTSTOCK_STARTS";
 
 /// No turn begins after this long, once there are enough.
 const LONGEST: Duration = Duration::from_secs(7 * 60);
@@ -136,54 +151,69 @@ pub(crate) fn in_turns<'a>(
     run: impl Fn(&str, usize) -> Result<Option<Took>, String>,
 ) -> Result<Vec<Row<'a>>, String> {
     let limit = limit()?;
+    let mut notes = match env::var_os(STARTS) {
+        Some(path) => {
+            let file = File::options().create(true).append(true).open(path);
+            Some(file.map_err(|error| format!("{STARTS}: {error}"))?)
+        }
+        None => None,
+    };
     let mut rows: Vec<Row<'a>> = names
         .iter()
         .map(|name| Row {
             name,
+            crowded: false,
             turns: Vec::new(),
         })
         .collect();
     let began = Instant::now();
+    let mut left_out = 0;
     for turn in 0..turns {
         if turn >= count && began.elapsed() > LONGEST {
             break;
         }
         for row in &mut rows {
             let name = row.name;
-            let others = go_to_quiet_cores(cores(name));
-            let mut took_here: Vec<Option<Took>> = Vec::new();
-            for (number, place) in places.iter().enumerate() {
-                let took = run(name, number).map_err(|why| format!("{name}, {place}: {why}"))?;
-                // The very first is from here.
-                let first = row
-                    .turns
-                    .first()
-                    .map_or(&took_here, |turn| &turn.took)
-                    .first();
-                if let (Some(took), Some(Some(first))) = (&took, first)
-                    && took.output != first.output
-                {
-                    return Err(format!("WRONG: {name} wrote something else, {place}"));
+            let (took, others) = loop {
+                let others = go_to_quiet_cores(cores(name));
+                let mut took_here: Vec<Option<Took>> = Vec::new();
+                for (number, place) in places.iter().enumerate() {
+                    let before = notes.as_ref().map(|_| Memory::now());
+                    let took =
+                        run(name, number).map_err(|why| format!("{name}, {place}: {why}"))?;
+                    if let (Some(notes), Some(before), Some(_)) = (&mut notes, before, &took) {
+                        let since = Memory::now().since(&before);
+                        let written = writeln!(notes, "{turn} {name}, {place}: {since}");
+                        written.map_err(|error| format!("{STARTS}: {error}"))?;
+                    }
+                    // The very first is from here.
+                    let first = row
+                        .turns
+                        .first()
+                        .map_or(&took_here, |turn| &turn.took)
+                        .first();
+                    if let (Some(took), Some(Some(first))) = (&took, first)
+                        && took.output != first.output
+                    {
+                        return Err(format!("WRONG: {name} wrote something else, {place}"));
+                    }
+                    took_here.push(took);
                 }
-                took_here.push(took);
-            }
-            let others = others.share();
-            if others > limit {
-                return Err(format!(
-                    "{name}: others had {:.1} % of its cores, and {OTHERS_MOST} allows {:.1} %",
-                    others * 100.0,
-                    limit * 100.0
-                ));
-            }
-            row.turns.push(Turn {
-                took: took_here,
-                others,
-            });
+                let others = others.share();
+                if others <= limit || left_out == LEFT_OUT {
+                    break (took_here, others);
+                }
+                left_out += 1;
+                let part = others * 100.0;
+                println!("left out: turn {turn} of {name}, others had {part:.1} % of its cores");
+            };
+            row.turns.push(Turn { took, others });
         }
     }
     for row in &mut rows {
         row.turns.sort_by(|a, b| a.others.total_cmp(&b.others));
         row.turns.truncate(count);
+        row.crowded = row.turns.iter().any(|turn| turn.others > limit);
     }
     Ok(rows)
 }
