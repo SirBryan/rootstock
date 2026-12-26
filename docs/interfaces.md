@@ -179,7 +179,7 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
   registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands and the key: the same for the same input, and otherwise different, as those who compare its results expect.
-  macOS 26 starts to its desktop this way (tried under QEMU).
+  Under QEMU, macOS 26 starts to its desktop and runs Safari with plain signatures; PACGA was Arm's own there.
 - **A unit changes no guest-visible state it did not get from the ARM code**, and calls nothing but stubs.
 
 ```rust
