@@ -219,7 +219,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
 | `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does, and `Op(1)` the same where data addresses carry a tag |
-| `Mem(n)` | A rare memory form: does its accesses through `Host::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
+| `Mem(n)` | A rare memory form: does its accesses through `Memory::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
 
 ## 6. What a host gives (`Host`)
 
@@ -233,7 +233,14 @@ pub enum AfterFault { Next(Next), ByHand }   // ByHand: the runtime has the inst
 #[repr(C, align(64))] pub struct Frame { pub v: [[u64; 2]; 32], pub gpr: [u64; 16], pub rip: u64, pub eflags: u64, pub mxcsr: u64 }
 pub enum Left { Stub(Stub), Fault(Option<Access>), Float, Interrupted }                // why translated code stopped; None: the CPU told no address
 pub struct Access { pub va: u64, pub write: bool }                                      // the first address that failed
-pub trait Host {
+/// All that an instruction done by hand needs: `xlate::access` takes it, on an arm64 host too.
+pub trait Memory {
+    fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;         // the error: the first address that failed; then nothing was read
+    fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
+    /// One step against other vCPUs: stores the lowest `bytes` of `new` if memory holds those of `old`; what memory held.
+    fn exchange(&mut self, vcpu: &Vcpu, va: u64, bytes: usize, old: u128, new: u128) -> Result<u128, Undone>;
+}
+pub trait Host: Memory {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left;             // loads the frame, runs, saves it again
     fn empty_returns(&self, el1: bool) -> u64;                                          // rsp at the sentinel pair of that level's stack
     fn space(&self, vcpu: &Vcpu) -> SpaceId;
@@ -253,10 +260,6 @@ pub trait Host {
     fn wait(&mut self, vcpu: &mut Vcpu, word: u32) -> Next;                             // wfi, wfe, sev, yield
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next;
     fn call_others(&mut self);                                                          // every other vCPU leaves translated code; does not wait for it
-    fn read(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> Result<(), u64>;         // the error: the first address that failed; then nothing was read
-    fn write(&mut self, vcpu: &Vcpu, va: u64, from: &[u8]) -> Result<(), u64>;
-    /// One step against other vCPUs: stores the lowest `bytes` of `new` if memory holds those of `old`; what memory held.
-    fn exchange(&mut self, vcpu: &Vcpu, va: u64, bytes: usize, old: u128, new: u128) -> Result<u128, Undone>;
 }
 pub enum Undone { Fault(Access), Unaligned(Access), Unknown }                           // why an instruction was not done by hand
 pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }            // words: 4096, or 1024 for a 4 KiB page
@@ -463,7 +466,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
    since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
-   the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Host::read` and `Host::write` do
+   the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Memory::read` and `Memory::write` do
    that inside, so `Stub::Mem` goes through them alone.
 8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
    kernel uses it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
