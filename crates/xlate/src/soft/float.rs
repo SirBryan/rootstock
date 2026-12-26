@@ -105,6 +105,10 @@ impl Format {
     const fn default_nan(self) -> u64 {
         self.infinity(false) | self.quiet()
     }
+
+    const fn two(self) -> u64 {
+        (self.bias() as u64 + 1) << self.fraction
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +120,8 @@ pub(crate) enum Rounding {
     Zero,
     /// To the nearest, of two as near to the one further from zero.
     Away,
+    /// To the neighbour whose last bit is odd: rounding that once more is as rounding once.
+    Odd,
 }
 
 impl Rounding {
@@ -128,6 +134,7 @@ impl Rounding {
             Rounding::Up => !negative && (half || more),
             Rounding::Down => negative && (half || more),
             Rounding::Zero => false,
+            Rounding::Odd => !odd && (half || more),
         }
     }
 }
@@ -238,6 +245,24 @@ fn product(n: Number, m: Number) -> Option<Number> {
         negative: n.negative != m.negative,
         size,
     })
+}
+
+/// The reciprocal of `n / 512`, a number from a half to 1, times 256: 9 bits, from 256 to 511.
+pub(crate) fn reciprocal(n: u32) -> u64 {
+    let middle = 2 * n + 1;
+    ((1 << 19) / u64::from(middle)).div_ceil(2)
+}
+
+/// The same for the reciprocal of the square root of a number from a quarter to 1.
+pub(crate) fn reciprocal_root(n: u32) -> u64 {
+    let middle = if n < 256 {
+        2 * n + 1
+    } else {
+        (n >> 1 << 1 | 1) * 2
+    };
+    // The largest of 10 bits whose square times that is less than 1.
+    let largest = ((1u64 << 28) - 1) / u64::from(middle);
+    largest.isqrt().div_ceil(2)
 }
 
 /// FPCR, and the FPSR bits that operations raised under it. Operands and results are the bits of
@@ -412,11 +437,19 @@ impl Env {
     }
 
     fn sum(&mut self, f: Format, n: Number, m: Number) -> u64 {
+        match self.exact_sum(n, m) {
+            Some(sum) => self.pack(f, sum),
+            None => self.invalid(f),
+        }
+    }
+
+    /// `None` for infinities of two signs.
+    fn exact_sum(&self, n: Number, m: Number) -> Option<Number> {
         // The sign of a zero that is the sum of two unlike numbers.
         let down = self.rounding() == Rounding::Down;
         let sum = match (n.size, m.size) {
             (Magnitude::Infinite, Magnitude::Infinite) if n.negative != m.negative => {
-                return self.invalid(f);
+                return None;
             }
             (Magnitude::Infinite, _) => n,
             (_, Magnitude::Infinite) => m,
@@ -444,7 +477,10 @@ impl Env {
                 } else if b > a {
                     (m.negative, b - a)
                 } else {
-                    return f.sign(down);
+                    return Some(Number {
+                        negative: down,
+                        size: Magnitude::Zero,
+                    });
                 };
                 Number {
                     negative,
@@ -452,7 +488,7 @@ impl Env {
                 }
             }
         };
-        self.pack(f, sum)
+        Some(sum)
     }
 
     pub(crate) fn mul(&mut self, f: Format, n: u64, m: u64) -> u64 {
@@ -469,6 +505,10 @@ impl Env {
     /// `a + n * m`, rounded once.
     pub(crate) fn mul_add(&mut self, f: Format, a: u64, n: u64, m: u64) -> u64 {
         let operands = [self.unpack(f, a), self.unpack(f, n), self.unpack(f, m)];
+        self.add_product(f, operands)
+    }
+
+    fn add_product(&mut self, f: Format, operands: [Value; 3]) -> u64 {
         if let [Err(Nan { quiet: true, .. }), Ok(n), Ok(m)] = operands
             && product(n, m).is_none()
         {
@@ -482,6 +522,73 @@ impl Env {
             },
             Err(nan) => nan,
         }
+    }
+
+    /// FMULX: as [`Env::mul`], but zero times infinity is 2, with the product's sign.
+    pub(crate) fn mul_extended(&mut self, f: Format, n: u64, m: u64) -> u64 {
+        let before = self.raised;
+        let operands = [self.unpack(f, n), self.unpack(f, m)];
+        if let [Ok(n), Ok(m)] = operands
+            && product(n, m).is_none()
+        {
+            return f.sign(n.negative != m.negative) | f.two();
+        }
+        self.raised = before;
+        self.mul(f, n, m)
+    }
+
+    /// FMLAL: `a + n * m`, rounded once, of halves and a single.
+    pub(crate) fn mul_add_long(&mut self, a: u64, n: u64, m: u64) -> u64 {
+        let f = SINGLE;
+        let wide = |operand: Value| {
+            operand.map_err(|nan| Nan {
+                bits: SINGLE.sign(HALF.is_negative(nan.bits))
+                    | SINGLE.infinity(false)
+                    | (nan.bits & ((1 << HALF.fraction) - 1)) << (SINGLE.fraction - HALF.fraction),
+                ..nan
+            })
+        };
+        let operands = [
+            self.unpack(f, a),
+            wide(self.unpack(HALF, n)),
+            wide(self.unpack(HALF, m)),
+        ];
+        self.add_product(f, operands)
+    }
+
+    /// FRECPS: `2 - n * m`, rounded once; zero times infinity counts as 0.
+    pub(crate) fn reciprocal_step(&mut self, f: Format, n: u64, m: u64) -> u64 {
+        self.step(f, n, m, Magnitude::Finite(1, 1), 0)
+    }
+
+    /// FRSQRTS: half of `3 - n * m`, rounded once; zero times infinity counts as 0.
+    pub(crate) fn root_step(&mut self, f: Format, n: u64, m: u64) -> u64 {
+        self.step(f, n, m, Magnitude::Finite(3, 0), -1)
+    }
+
+    fn step(&mut self, f: Format, n: u64, m: u64, from: Magnitude, scale: i32) -> u64 {
+        let operands = [self.unpack(f, n ^ f.sign(true)), self.unpack(f, m)];
+        let [n, m] = match self.numbers(f, operands) {
+            Ok(numbers) => numbers,
+            Err(nan) => return nan,
+        };
+        let from = Number {
+            negative: false,
+            size: from,
+        };
+        let sum = match product(n, m) {
+            Some(product) => match self.exact_sum(from, product) {
+                Some(sum) => sum,
+                // Only infinities of two signs have none, and `from` is none.
+                None => return f.default_nan(),
+            },
+            None => from,
+        };
+        let size = match sum.size {
+            Magnitude::Finite(m, e) => Magnitude::Finite(m, e + scale),
+            size => size,
+        };
+        self.pack(f, Number { size, ..sum })
     }
 
     pub(crate) fn div(&mut self, f: Format, n: u64, m: u64) -> u64 {
@@ -724,6 +831,11 @@ impl Env {
     // ------------------------------------------------------------------ between formats
 
     pub(crate) fn convert(&mut self, from: Format, to: Format, bits: u64) -> u64 {
+        let by = self.rounding();
+        self.convert_by(from, to, bits, by)
+    }
+
+    pub(crate) fn convert_by(&mut self, from: Format, to: Format, bits: u64, by: Rounding) -> u64 {
         let (from, to) = (self.converted(from), self.converted(to));
         let negative = from.is_negative(bits);
         match self.unpack(from, bits) {
@@ -748,8 +860,137 @@ impl Env {
                 self.raised |= fpsr::INVALID;
                 to.sign(negative) | to.mask() >> 1
             }
-            Ok(number) => self.pack(to, number),
+            Ok(number) => self.pack_by(to, number, by),
         }
+    }
+
+    // ------------------------------------------------------------------ estimates
+
+    /// FRECPE: the reciprocal to 8 bits.
+    pub(crate) fn estimate_reciprocal(&mut self, f: Format, n: u64) -> u64 {
+        let operand = self.unpack(f, n);
+        let number = match self.numbers(f, [operand]) {
+            Ok([number]) => number,
+            Err(nan) => return nan,
+        };
+        let (m, e) = match number.size {
+            Magnitude::Infinite => return f.sign(number.negative),
+            Magnitude::Zero => {
+                self.raised |= fpsr::DIVISION_BY_ZERO;
+                return f.infinity(number.negative);
+            }
+            Magnitude::Finite(m, e) => normal(m, e),
+        };
+        // 1 <= m * 2^-125 < 2, and the number is that times 2 to this power.
+        let exponent = e + 125;
+        let estimate = reciprocal((m >> 117) as u32);
+        // Between a half and 1, to 9 bits.
+        let negative = number.negative;
+        if exponent < -f.bias() - 1 {
+            // Its reciprocal is larger than any number. ARM takes the largest for some roundings.
+            let size = Magnitude::Finite(1, 2 * f.bias());
+            return self.pack(f, Number { negative, size });
+        }
+        if exponent >= f.bias() - 1 && self.has(f.flushed_by) {
+            self.raised |= fpsr::UNDERFLOW;
+            return f.sign(negative);
+        }
+        let size = Magnitude::Finite(estimate.into(), -exponent - 9);
+        self.pack_exact(f, Number { negative, size })
+    }
+
+    /// FRSQRTE: the reciprocal of the square root to 8 bits.
+    pub(crate) fn estimate_root(&mut self, f: Format, n: u64) -> u64 {
+        let operand = self.unpack(f, n);
+        let number = match self.numbers(f, [operand]) {
+            Ok([number]) => number,
+            Err(nan) => return nan,
+        };
+        let (m, e) = match number.size {
+            Magnitude::Zero => {
+                self.raised |= fpsr::DIVISION_BY_ZERO;
+                return f.infinity(number.negative);
+            }
+            _ if number.negative => return self.invalid(f),
+            Magnitude::Infinite => return 0,
+            Magnitude::Finite(m, e) => normal(m, e),
+        };
+        let exponent = e + 125;
+        // From a quarter to 1, with an even power of 2 beside it.
+        let (scaled, half) = if exponent & 1 != 0 {
+            ((m >> 117) as u32, (exponent + 1) / 2)
+        } else {
+            ((m >> 118) as u32, (exponent + 2) / 2)
+        };
+        let size = Magnitude::Finite(reciprocal_root(scaled).into(), -half - 8);
+        self.pack_exact(
+            f,
+            Number {
+                negative: false,
+                size,
+            },
+        )
+    }
+
+    /// FRECPX: 2 to the power of minus the exponent, roughly.
+    pub(crate) fn reciprocal_exponent(&mut self, f: Format, n: u64) -> u64 {
+        let operand = self.unpack(f, n);
+        if let Err(nan) = self.numbers(f, [operand]) {
+            return nan;
+        }
+        let exponent = n >> f.fraction & f.largest_exponent();
+        let inverse = match exponent {
+            0 => f.largest_exponent() - 1,
+            _ => exponent ^ f.largest_exponent(),
+        };
+        n & f.sign(true) | inverse << f.fraction
+    }
+
+    /// A number that has bits below the format's last only where ARM cuts them off, and tells nothing.
+    fn pack_exact(&mut self, f: Format, number: Number) -> u64 {
+        let (fpcr, raised) = (self.fpcr, self.raised);
+        self.fpcr = 0;
+        let result = self.pack_by(f, number, Rounding::Zero);
+        (self.fpcr, self.raised) = (fpcr, raised);
+        result
+    }
+
+    // ------------------------------------------------------------------ BFloat16
+
+    /// BFMLAL.
+    pub(crate) fn brain_mul_add(&mut self, a: u64, [n, m]: [u64; 2]) -> u64 {
+        self.mul_add(SINGLE, a, n << 16, m << 16)
+    }
+
+    /// BFDOT, and half of BFMMLA.
+    pub(crate) fn brain_dot(&mut self, a: u64, pairs: [[u64; 2]; 2]) -> u64 {
+        // These have a mode of their own and tell nothing.
+        let mut env = Env::new(fpcr::FZ | fpcr::DN);
+        let mut by_odd = |f: &dyn Fn(&mut Env) -> Result<Number, u64>| match f(&mut env) {
+            Ok(number) => {
+                env.raised = 0;
+                let result = env.pack_by(SINGLE, number, Rounding::Odd);
+                // Nor do they stop at the largest number.
+                result + u64::from(env.raised & fpsr::OVERFLOW != 0)
+            }
+            Err(nan) => nan,
+        };
+        let add = |a: u64, b: u64| {
+            move |env: &mut Env| {
+                let operands = [env.unpack(SINGLE, a), env.unpack(SINGLE, b)];
+                let [a, b] = env.numbers(SINGLE, operands)?;
+                env.exact_sum(a, b).ok_or(SINGLE.default_nan())
+            }
+        };
+        let [first, second] = pairs.map(|[n, m]| {
+            by_odd(&|env| {
+                let operands = [env.unpack(SINGLE, n << 16), env.unpack(SINGLE, m << 16)];
+                let [n, m] = env.numbers(SINGLE, operands)?;
+                product(n, m).ok_or(SINGLE.default_nan())
+            })
+        });
+        let sum = by_odd(&add(first, second));
+        by_odd(&add(a, sum))
     }
 
     /// The format as conversions between formats see it: half precision is never flushed, and may be

@@ -20,7 +20,7 @@ pub(crate) fn operate(cpu: &mut Cpu, inst: &Inst) -> bool {
     .is_some()
 }
 
-const fn format(size: Size) -> Option<Format> {
+pub(super) const fn format(size: Size) -> Option<Format> {
     match size {
         Size::H => Some(HALF),
         Size::S => Some(SINGLE),

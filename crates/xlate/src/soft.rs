@@ -3,6 +3,7 @@
 
 mod float;
 mod fp;
+mod lanes;
 mod system;
 mod vector;
 
@@ -18,6 +19,7 @@ pub(crate) fn operate(cpu: &mut Cpu, number: u16, word: u32) -> bool {
     let inst = a64::decode(word);
     number <= TAGS
         && (fp::operate(cpu, &inst)
+            || lanes::operate(cpu, &inst)
             || vector::operate(cpu, &inst)
             || system::operate(cpu, number == TAGS, &inst))
 }
