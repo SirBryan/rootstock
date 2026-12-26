@@ -4,13 +4,18 @@ use crate::layout::{self, GIB, Layout};
 use crate::paging::{DATA, Error, map};
 use crate::{percpu, start, system, x86};
 
-/// The first 4 GiB of ARM-physical addresses lie apart from the rest: what the RAM has on each side.
-pub(crate) fn parts(b: &abi::Boot) -> [(u64, u64); 2] {
+/// The ARM system's memory in pieces that the VM has whole. The first 4 GiB of ARM-physical addresses lie
+/// apart from the rest, so the RAM may have one on each side.
+pub(crate) fn parts(b: &abi::Boot) -> [(u64, u64); 3] {
     let below = (4 * GIB).saturating_sub(b.ram.at).min(b.ram.len);
-    [(b.ram.at, below), (b.ram.at + below, b.ram.len - below)]
+    [
+        (b.ram.at, below),
+        (b.ram.at + below, b.ram.len - below),
+        (b.firmware.at, b.firmware.len),
+    ]
 }
 
-/// Maps the RAM into the monitor's window under the table `bare`.
+/// Maps all of it into the monitor's window under the table `bare`.
 pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
     for (at, len) in parts(b) {
         // SAFETY: the tables are new, and the window is the monitor's alone.
@@ -19,10 +24,11 @@ pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Where the monitor has the byte at an ARM-physical address, if it is one of the RAM.
+/// Where the monitor has the byte at an ARM-physical address, if it is one of the RAM or the firmware's.
 pub(crate) fn ram(at: u64) -> Option<*mut u8> {
-    let ram = start::boot().ram;
-    (at.wrapping_sub(ram.at) < ram.len).then(|| (layout::get().ram + at) as *mut u8)
+    let b = start::boot();
+    let holds = |span: abi::Span| at.wrapping_sub(span.at) < span.len;
+    (holds(b.ram) || holds(b.firmware)).then(|| (layout::get().ram + at) as *mut u8)
 }
 
 /// One aligned piece of 1, 2, 4 or 8 bytes, which is read or written at once.

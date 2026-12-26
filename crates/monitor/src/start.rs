@@ -8,7 +8,7 @@
     clippy::multiple_unsafe_ops_per_block,
     reason = "the image's own bounds and relocations are read as one table"
 )]
-use crate::layout::{LARGE, Layout, PAGE, RAM_END};
+use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{code, guest, heap, host, layout, log, percpu, traps, vcpus, x86};
 use abi::Boot;
@@ -208,6 +208,14 @@ fn check(b: &Boot) {
     }
     if b.ram.len == 0 || !(b.ram.at | b.ram.len).is_multiple_of(LARGE) || end(b.ram) > RAM_END {
         log::crash(format_args!("RAM is {:x?}", b.ram));
+    }
+    const ARM_PAGE: u64 = 64 << 10;
+    let more = b.firmware;
+    let apart = end(more) <= b.ram.at || end(b.ram) <= more.at;
+    if more.len != 0
+        && (!(more.at | more.len).is_multiple_of(ARM_PAGE) || end(more) > 4 * GIB || !apart)
+    {
+        log::crash(format_args!("the firmware's memory is {more:x?}"));
     }
     let (basic, more, extended) = (
         x86::cpuid(1, 0),

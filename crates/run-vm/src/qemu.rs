@@ -275,6 +275,13 @@ fn options(
         options.push("-device".into());
         options.push(format!("loader,addr={},cpu-num=0", machine.arm_entry).into());
     }
+    let (at, bytes) = &machine.firmware;
+    if !bytes.is_empty() {
+        // `virt` has its own flash memory from address 0 on.
+        let mut flash = vec![0; *at as usize];
+        flash.extend(bytes);
+        options.extend(["-bios".into(), directory.file("flash", &flash)?.into()]);
+    }
     for (n, (at, bytes)) in machine.load.iter().enumerate() {
         let file = directory.file(&format!("load-{n}"), bytes)?;
         options.push("-device".into());

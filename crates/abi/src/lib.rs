@@ -94,6 +94,10 @@ pub struct Boot {
     ///
     /// All of it turns to zeros, at any moment, if the disk fails to give a page. So what is checked and what is then used must be one copy.
     pub store: Span,
+    /// More of the guest's memory, for its firmware: in ARM physical addresses below 4 GiB, apart from `ram`, and whole pages of any
+    /// size that ARM has, so both numbers are multiples of 64 KiB.
+    /// Its length is 0 where there is none.
+    pub firmware: Span,
 }
 
 impl Boot {
@@ -220,7 +224,7 @@ pub enum Call {
 
 const _: () = {
     assert!(
-        size_of::<Boot>() == 176 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
+        size_of::<Boot>() == 192 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
     );
     assert!(
         offset_of!(Boot, image) == 16
@@ -243,7 +247,7 @@ const _: () = {
             && offset_of!(Boot, spis) == 140
     );
     assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
-    assert!(offset_of!(Boot, store) == 160);
+    assert!(offset_of!(Boot, store) == 160 && offset_of!(Boot, firmware) == 176);
     assert!(
         offset_of!(Shared, raised) == 128
             && offset_of!(Shared, irq_cpu) == 256

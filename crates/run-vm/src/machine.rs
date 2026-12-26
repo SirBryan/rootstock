@@ -38,7 +38,9 @@ pub struct Machine<'a> {
     pub cache: u64,
     /// The ARM system's memory, in ARM physical addresses.
     pub ram: Span,
-    /// What is in it at the start: an ARM physical address and the bytes there.
+    /// Memory of the firmware's own, apart from that: where it is, and what is in it at the start.
+    pub firmware: (u64, Vec<u8>),
+    /// What is in the RAM at the start: an ARM physical address and the bytes there.
     pub load: Vec<(u64, Vec<u8>)>,
     pub arm_entry: u64,
     pub arm_x0: u64,
@@ -383,6 +385,7 @@ impl<'a> Machine<'a> {
                 at: 1 << 30,
                 len: 256 * MIB,
             },
+            firmware: (0, Vec::new()),
             load: Vec::new(),
             arm_entry: 1 << 30,
             arm_x0: 0,
@@ -462,6 +465,8 @@ impl<'a> Machine<'a> {
         let tsc_hz = first.call("KVM_GET_TSC_KHZ", kvm::GET_TSC_KHZ, 0)? as u64 * 1000;
 
         let (low, ram) = self.memory(tsc_hz)?;
+        let firmware = Memory::new(self.firmware().len.max(PAGE))?;
+        firmware.put(0, &self.firmware.1)?;
         let low_len = low.len as u64;
         let mut regions = vec![low.region(0, 0, 0, low_len)];
         // ARM physical addresses below 4 GiB lie apart from those above.
@@ -473,8 +478,12 @@ impl<'a> Machine<'a> {
             let at = self.ram.at + below;
             regions.push(ram.region(2, at, below, self.ram.len - below));
         }
+        if self.firmware().len > 0 {
+            let Span { at, len } = self.firmware();
+            regions.push(firmware.region(3, LOW_BASE + at, 0, len));
+        }
         for region in regions {
-            // SAFETY: `low` and `ram` live until after the last vCPU has left.
+            // SAFETY: `low`, `ram` and `firmware` live until after the last vCPU has left.
             unsafe { vm.add_memory(region)? };
         }
 
@@ -514,7 +523,7 @@ impl<'a> Machine<'a> {
         let how = run_all(&common, &vcpus, self.limit, self.look);
         let took = started.elapsed();
         common.take_log();
-        drop(ram);
+        drop((ram, firmware));
         let text = common
             .text
             .into_inner()
@@ -530,6 +539,13 @@ impl<'a> Machine<'a> {
             console: string(text.console),
             took,
         })
+    }
+
+    fn firmware(&self) -> Span {
+        Span {
+            at: self.firmware.0,
+            len: (self.firmware.1.len() as u64).next_multiple_of(64 << 10),
+        }
     }
 
     /// The monitor's memory and the ARM system's, filled for the start.
@@ -578,6 +594,7 @@ impl<'a> Machine<'a> {
             gicd: GICD,
             gicr: GICR,
             store: Span::default(),
+            firmware: self.firmware(),
         };
         let low = Memory::new(end)?;
         // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.

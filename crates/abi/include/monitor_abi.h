@@ -50,6 +50,7 @@ typedef struct MonitorBoot {
     uint64_t gicd;
     uint64_t gicr;
     MonitorSpan store;
+    MonitorSpan firmware;
 } MonitorBoot;
 
 #define MONITOR_LOG_LEN (16384 - 312)
@@ -108,7 +109,7 @@ enum MonitorCall {
 };
 
 static_assert(sizeof(MonitorImageHeader) == 32, "MonitorImageHeader");
-static_assert(sizeof(MonitorBoot) == 176, "MonitorBoot");
+static_assert(sizeof(MonitorBoot) == 192, "MonitorBoot");
 static_assert(offsetof(MonitorBoot, image) == 16, "image");
 static_assert(offsetof(MonitorBoot, shared) == 64, "shared");
 static_assert(offsetof(MonitorBoot, low_base) == 96, "low_base");

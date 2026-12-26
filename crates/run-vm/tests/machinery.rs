@@ -159,6 +159,28 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn firmware_runs_in_memory_of_its_own() {
+        let words = [
+            0x5800_00c0u32, // ldr x0, 6f
+            0xd2a8_0401,    // mov x1, #0x40200000, in the RAM
+            0xf900_0020,    // str x0, [x1]
+            0xf940_0020,    // ldr x0, [x1]
+            0xd400_0002,    // hvc #0
+            0xd503_201f,    // nop
+            0x8400_0008,    // 6: SYSTEM_OFF
+            0,
+        ];
+        let mut machine = Machine::new(monitor());
+        // Its last page is beyond the last 2 MiB that could be mapped at once.
+        machine.firmware = (1 << 20, vec![0; (1 << 20) + 0x5000]);
+        machine.arm_entry = (2 << 20) + 0x4000;
+        let program: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        machine.firmware.1[(1 << 20) + 0x4000..][..program.len()].copy_from_slice(&program);
+        ends(&machine.run().unwrap(), &End::Off);
+    }
+
     /// The first vCPU counts in a loop, the second one sleeps, and nobody switches the third one on.
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
