@@ -205,9 +205,13 @@ impl Emitter<'_> {
         let (join, store) = match size {
             Size::S => (VPUNPCKLDQ, VMOVQ_STORE),
             Size::D if !stack => (VPUNPCKLQDQ, VMOVDQU_STORE),
-            Size::D | Size::Q => {
+            Size::D => {
                 self.store_lane(size, 0, vt, at);
-                self.store_lane(size, 0, vt2, above(at, size.bytes() as i32));
+                self.store_lane(size, 0, vt2, above(at, 8));
+                return Ok(());
+            }
+            Size::Q => {
+                self.store_two(vt, vt2, at);
                 return Ok(());
             }
             _ => return Err(Uncovered),
@@ -285,7 +289,13 @@ impl Emitter<'_> {
 
     fn store_registers(&mut self, q: bool, regs: u8, vt: V, at: Mem) {
         let size = if q { Size::Q } else { Size::D };
-        for n in 0..regs {
+        let mut done = 0;
+        if q && regs >= 2 {
+            // Once something is stored, the upper halves of the CPU's registers may be lost.
+            self.store_two(vt, nth(vt, 1), at);
+            done = 2;
+        }
+        for n in done..regs {
             self.store_lane(size, 0, nth(vt, n), above(at, offset(size, n)));
         }
     }
@@ -444,6 +454,21 @@ impl Emitter<'_> {
             self.asm.vector(high, t2, t0, t1);
             self.asm.vector_store_all(block(2 * n + 1), t2);
         }
+    }
+
+    fn store_two(&mut self, first: V, second: V, at: Mem) {
+        let [t0, ..] = self.vector_scratch();
+        let first = self.vector_read(first, t0);
+        let second = self.vector_operand(second);
+        self.store_both(at, first, second);
+    }
+
+    /// Stores two registers side by side, in one access: CPUs do as many stores of 256 bits in a cycle as
+    /// of 128, or almost.
+    fn store_both(&mut self, at: Mem, first: Xmm, second: impl Into<Vm>) {
+        let [t0, ..] = self.vector_scratch();
+        self.asm.vector_imm(VINSERTI128, t0, first, second, 1);
+        self.asm.vector_store(VMOVUPS_STORE.wide(), at, t0);
     }
 
     fn interleave(&mut self, op: crate::asm::Vop, to: Xmm, a: V, b: V) {

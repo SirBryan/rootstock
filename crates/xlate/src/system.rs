@@ -14,7 +14,7 @@ use unit::{Ctx, Stub};
 use crate::asm::{Alu, Cc, Mem, RAX, RCX, RDX, Shift, Wide, Width};
 use crate::emit::{Away, Done, Emitter, Uncovered};
 use crate::memory::above;
-use crate::vop::{VPCLMULQDQ, VPXOR};
+use crate::vop::{VMOVUPS_STORE, VPCLMULQDQ, VPXOR};
 
 /// Fields only the monitor writes, and those that ring 3 has no address for.
 const fn shown(field: usize) -> Mem {
@@ -103,10 +103,11 @@ impl Emitter<'_> {
                 self.copy(Width::B64, RAX, rt);
                 self.asm.alu_imm(Width::B64, Alu::And, RAX, -64);
                 self.asm.vector(VPXOR, zero, zero, zero);
-                for part in 0..4 {
-                    let at = above(Mem::at(RAX, 0), 16 * part);
-                    self.asm.vector_store_all(at, zero);
-                }
+                let at = |offset| above(Mem::at(RAX, 0), offset);
+                self.asm.vector_store(VMOVUPS_STORE.wide(), at(0), zero);
+                // The upper half may be lost once something is stored.
+                self.asm.vector_store_all(at(32), zero);
+                self.asm.vector_store_all(at(48), zero);
             }
             Inst::Flag { op: FlagOp::Cfinv } => self.invert_c(),
             // `soft` has them.
