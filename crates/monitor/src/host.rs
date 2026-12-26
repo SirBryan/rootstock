@@ -464,7 +464,7 @@ impl Monitor {
         let leave = |asid, drop: &dyn Fn() -> Moment| {
             let ticket = machine.spaces.lock().leave(asid);
             // Before the numbers are given to other tables.
-            machine.regions.renewed();
+            machine.regions.renewed(asid);
             let moment = drop();
             machine.spaces.lock().left(asid, ticket);
             moment
@@ -535,7 +535,7 @@ impl Monitor {
             };
             // No vCPU is in it, so nobody is to let go of anything before the number is given again.
             let _: Moment = cache().drop_spaces(space.in_any());
-            MACHINE.get().regions.renewed();
+            MACHINE.get().regions.renewed(None);
             spaces.lock().left(None, ticket);
         };
         (self.own, self.own_kernel) = (Some((to, own)), false);

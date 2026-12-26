@@ -187,6 +187,11 @@ impl Pool {
             area,
         }
     }
+
+    /// The bytes in use.
+    fn taken(&self) -> u64 {
+        u64::from(self.area.len()) - self.extents.free()
+    }
 }
 
 struct Inner {
@@ -269,6 +274,12 @@ pub struct Tally {
     /// Bytes that what is kept about units takes, and how many it may.
     pub notes: u64,
     pub most_notes: u64,
+    /// Bytes of code for EL0 and EL1, and how many there may be.
+    pub code: [u64; 2],
+    pub most_code: [u64; 2],
+    /// The same for lookup tables.
+    pub tables: [u64; 2],
+    pub most_tables: [u64; 2],
     /// How often a page was put to sleep.
     pub slept: u64,
     /// Units that went to make room for what is kept about others, or for the code of others.
@@ -983,6 +994,10 @@ impl Cache {
             asleep: inner.by_age[1].iter().map(|pages| pages.len() as u64).sum(),
             notes: inner.noted() as u64,
             most_notes: inner.most_notes as u64,
+            code: inner.code.each_ref().map(Pool::taken),
+            most_code: inner.code.each_ref().map(|pool| pool.area.len().into()),
+            tables: inner.tables.each_ref().map(Pool::taken),
+            most_tables: inner.tables.each_ref().map(|pool| pool.area.len().into()),
             slept: inner.slept,
             gone_for_notes: gone(Why::Notes),
             gone_for_code: gone(Why::Code),

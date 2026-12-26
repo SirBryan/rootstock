@@ -32,6 +32,11 @@ impl Extents {
         extents
     }
 
+    /// All that is free.
+    pub(crate) fn free(&self) -> u64 {
+        self.by_offset.values().map(|&len| u64::from(len)).sum()
+    }
+
     pub(crate) fn take(&mut self, len: u32) -> Option<u32> {
         let len = grains(len)?;
         let &(found, at) = self.by_len.range((len, 0)..).next()?;

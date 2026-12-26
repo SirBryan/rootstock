@@ -99,6 +99,12 @@ impl SpaceId {
         SpaceId(SpaceId::FIRST_SHARED | number as u32)
     }
 
+    /// The ASID of one that is a program's.
+    #[must_use]
+    pub const fn asid(self) -> u16 {
+        (self.0 >> SpaceId::ASID) as u16
+    }
+
     /// The number of the region that this is.
     #[must_use]
     pub const fn as_region(self) -> Option<u8> {
@@ -400,7 +406,7 @@ mod tests {
         assert_eq!(region.as_region(), Some(1));
         let none = [own, there, global, SpaceId::FLAT];
         assert_eq!(none.map(SpaceId::as_region), [None; 4]);
-        assert_eq!(there.within(0), own);
+        assert_eq!((there.within(0), there.asid()), (own, 5));
     }
 
     fn row(host: u32, word: u32) -> Row {

@@ -51,8 +51,8 @@ const _: () = assert!(NAMED.len() <= LAND as usize);
 /// Bytes of one stub, and of all.
 const STUB: usize = 32;
 const STUBS: u64 = ((MEM + RARE) as usize * STUB).next_multiple_of(4096) as u64;
-/// A range is shorter than this, so that all of it is in reach.
-const RANGE_MAX: u64 = 1 << 30;
+/// A range is no longer than this, so that all of it is in reach.
+const RANGE_MAX: u64 = (1 << 31) - LARGE;
 
 fn number(stub: Stub) -> Option<u32> {
     match stub {
@@ -96,19 +96,26 @@ pub(crate) fn get() -> &'static Code {
 
 /// Maps the code cache under the table `root`, and writes the stubs. `memory` is the VMM's to give.
 pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error> {
-    let half = (memory.len / 2).min(RANGE_MAX) / LARGE * LARGE;
-    // An entry of 16 bytes is worth a few instructions' code. Whole large pages for both.
-    let tables = (half / 4).next_multiple_of(LARGE);
-    if half < 2 * LARGE {
+    // One kernel has less code than all programs.
+    let kernel = (memory.len / 4).min(RANGE_MAX) / LARGE * LARGE;
+    let user = (memory.len - kernel).min(RANGE_MAX) / LARGE * LARGE;
+    if kernel < 2 * LARGE {
         return Err(Error::Memory);
     }
-    let part = |el: El| Part {
-        run: l.code[el as usize],
-        at: memory.at + el as u64 * half,
-        code: half - tables,
-        tables,
+    let part = |el: El, at: u64, len: u64| {
+        // An entry of 16 bytes is worth a few instructions' code. Whole large pages for both.
+        let tables = (len / 4).next_multiple_of(LARGE);
+        Part {
+            run: l.code[el as usize],
+            at,
+            code: len - tables,
+            tables,
+        }
     };
-    let code = Code([part(El::El0), part(El::El1)]);
+    let code = Code([
+        part(El::El0, memory.at, user),
+        part(El::El1, memory.at + user, kernel),
+    ]);
     let rights = [(USER_TEXT, USER_CONSTANTS), (TEXT, CONSTANTS)];
     for (part, (text, constants)) in code.0.iter().zip(rights) {
         // SAFETY: the tables are new. What can be run and read is code for that ring, and tables.

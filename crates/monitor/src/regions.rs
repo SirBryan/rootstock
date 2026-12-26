@@ -23,6 +23,7 @@
 //!   tables are still in use, and another entry may be there any time from then on. So whoever comes first looks
 //!   at all entries that the `TLBI` was for. macOS does one whenever a program ends,
 //!   for the libraries too, though no page of theirs has changed.
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Range, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering::*};
@@ -36,14 +37,16 @@ use crate::lock::{Held, Lock};
 /// have no region yet, or have replaced a part.
 const REGIONS: usize = 8;
 /// Of so many programs a vCPU remembers which region has all they have.
-const KNOWN: usize = 64;
+const KNOWN: usize = 1024;
+/// So many counts tell ASIDs apart. macOS has 256.
+const ASIDS: usize = 256;
 
 pub(crate) struct Regions {
     regions: [Region; REGIONS],
     /// Counts how often vCPUs have come to a region.
     time: AtomicU64,
-    /// Goes up when tables of ASIDs may have become others.
-    renewed: AtomicU64,
+    /// For ASIDs with these last bits, goes up when their tables may have become others.
+    renewed: [AtomicU64; ASIDS],
 }
 
 struct Region {
@@ -81,7 +84,7 @@ pub(crate) struct Member {
     here: Option<SpaceId>,
     /// For each region, the addresses it has done a `TLBI` for since it looked at the entries.
     unchecked: [Option<RangeInclusive<u64>>; REGIONS],
-    known: [Option<Known>; KNOWN],
+    known: Vec<Option<Known>>,
 }
 
 /// The vCPU was in a region with this program.
@@ -93,13 +96,13 @@ struct Known {
 }
 
 impl Member {
-    pub(crate) const fn new(cpu: usize) -> Member {
+    pub(crate) fn new(cpu: usize) -> Member {
         Member {
             cpu,
             region: 0,
             here: None,
             unchecked: [const { None }; REGIONS],
-            known: [None; KNOWN],
+            known: vec![None; KNOWN],
         }
     }
 
@@ -148,7 +151,7 @@ impl Regions {
                 }
             }; REGIONS],
             time: AtomicU64::new(1),
-            renewed: AtomicU64::new(0),
+            renewed: [const { AtomicU64::new(0) }; ASIDS],
         }
     }
 
@@ -204,7 +207,7 @@ impl Regions {
             member.unchecked[0] = None;
             return;
         };
-        let renewed = self.renewed.load(Acquire);
+        let renewed = self.renewed[usize::from(space.asid()) % ASIDS].load(Acquire);
         let is_known =
             known.is_some_and(|known| (known.region, known.renewed) == (region, renewed));
         let mut unchecked = member.unchecked[region].take();
@@ -313,14 +316,24 @@ impl Regions {
         }
     }
 
-    /// After a `TLBI` for ASIDs: their tables may be other programs' from here on.
-    pub(crate) fn renewed(&self) {
-        self.renewed.fetch_add(1, Release);
+    /// At a `TLBI` for an ASID, or for all: their tables may be other programs' from here on.
+    pub(crate) fn renewed(&self, asid: Option<u16>) {
+        let these = match asid {
+            Some(asid) => {
+                let n = usize::from(asid) % ASIDS;
+                &self.renewed[n..=n]
+            }
+            None => &self.renewed,
+        };
+        for renewed in these {
+            renewed.fetch_add(1, Release);
+        }
     }
 }
 
 fn slot(space: SpaceId) -> usize {
-    (space.0 ^ space.0 >> 14) as usize % KNOWN
+    // The numbers of an ASID's spaces are above the bits for a region, and mostly 0.
+    (usize::from(space.asid()) ^ ((space.0 >> 6) as usize * 41)) % KNOWN
 }
 
 impl Part {
@@ -664,7 +677,7 @@ mod tests {
         for (renewed, frame) in [(false, 6 << 30), (true, 7 << 30)] {
             memory.map(part, 9, 7 << 30, GLOBAL);
             if renewed {
-                machine.regions.renewed();
+                machine.regions.renewed(Some(2));
             }
             machine.regions.leave(&mut machine.members[1]);
             machine.enter(1, &memory, &new);
