@@ -10,9 +10,11 @@ on:
 permissions:
   contents: read
 
+# A run on development goes to its end, or none would where pushes are minutes apart. Of those that wait, GitHub keeps
+# the newest.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
