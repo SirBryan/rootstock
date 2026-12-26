@@ -277,7 +277,7 @@ pub(crate) fn run(room: &mut Room<'_>) -> u64 {
         text[at as usize - 1] = 0;
     }
     // The same again, but for one byte in a hundred.
-    for (twin, byte) in twin.iter_mut().zip(&*text) {
+    for (twin, byte) in twin.iter_mut().zip(&text[..end as usize]) {
         *twin = byte ^ u8::from(random.next() % 100 == 0);
     }
     let mut result = 0u64;
