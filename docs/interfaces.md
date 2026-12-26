@@ -16,7 +16,8 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | Crate | Owns | `no_std` | Lane |
 |---|---|---|---|
 | `a64` | ARM word to typed instruction; what it reads, writes, and whether it can fault | yes | decoder |
-| `state` | The guest CPU in memory, the register plan, flags forms, the ids of runtime entries. No logic | yes | translator |
+| `unit` | What passes from the translator to the cache and the monitor: `Unit` and all it is made of, `Ctx`, `SpaceId`, the ids of runtime entries. No logic but a structure check | yes, `alloc` | cache |
+| `state` | The guest CPU in memory, the register plan, flags forms | yes | translator |
 | `xlate` | Instructions in, a `Unit` out: x86 bytes, entries, side table, relocations | yes, `alloc` | translator |
 | `cache` | Units placed in memory: keys, lookup tables, links, dropping, reuse of space; the file form | yes, `alloc` | cache |
 | `mmu` | Reading ARM page tables; what to put in the x86 ones; TLBI and its generations. Pure logic over a memory trait | yes | monitor |
@@ -35,7 +36,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 
 | Host | Holds |
 |---|---|
-| `rsp` | The return stack: pairs of (ARM return address, host return address). Never an ARM value. All interrupt vectors switch stacks, so it needs no room below it |
+| `rsp` | The return stack: pairs of (ARM return address, host return address). Never an ARM value. One stack for EL0 and another for EL1 (rule 5). All interrupt vectors switch stacks, so it needs no room below it |
 | `rbp` | `&Cpu + 128` |
 | `rax`, `rcx`, `rdx` | Scratch inside one ARM instruction |
 | the other 11 | ARM registers, as the `Plan` says |
@@ -45,24 +46,41 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `MXCSR` | Follows FPCR; set by the FPCR write, all exceptions masked |
 
 ```rust
-#[repr(C, align(64))]
+/// One vCPU: three parts at fixed distances, so `rbp` reaches all of them in ring 0. The vCPUs lie one after the other in guest-physical memory.
+#[repr(C)] pub struct Vcpu { pub cpu: Cpu, pub shown: Shown, pub private: Private }
+
+/// The only part ring 3 can write.
+#[repr(C, align(4096))]
 pub struct Cpu {
     pub x: [u64; 31], pub sp: u64,        // sp: the current one
     pub v: [[u64; 2]; 32],
     pub flags: Flags,                     // in the saved form of section 3.1
     pub pc: u64,                          // valid outside translated code only
-    pub lookup: *const Entry,             // the current table of the current half and level
-    pub lookup_mask: u64,
-    pub ctx: Ctx,
-    pub tpidr_el0: u64, pub tpidrro_el0: u64, pub tpidr_el1: u64,
+    pub tpidr_el0: u64,
     pub fpcr: u32, pub fpsr: u32,
-    pub cntvct_offset: u64, pub cntvct_mul: u64,
     pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read
-    pub pending: u32,                     // work for the next runtime entry
     pub scratch: [u64; 8],
+}
+/// Ring 3 can only read it.
+#[repr(C, align(4096))]
+pub struct Shown {
+    pub lookup: *const Entry,             // ring 3's current table; ring 0's is in `Private`
+    pub lookup_mask: u64,
+    pub tpidrro_el0: u64,
+    pub cntvct_offset: u64, pub cntvct_mul: u64,
+}
+/// Ring 3 has no address for it.
+#[repr(C, align(4096))]
+pub struct Private {
+    pub ctx: Ctx,
+    pub pending: u32,                     // work for the next runtime entry
+    pub lookup: *const Entry, pub lookup_mask: u64,
+    pub tpidr_el1: u64,
     pub regs: [u64; SysReg::COUNT],       // all other system registers, by number; the host's to use
 }
-#[repr(C)] pub struct Entry { pub pc: u64, pub host: u64 }  // pc 1: empty
+/// Read by one aligned 16-byte `vmovdqa` into a scratch register, and written by `lock cmpxchg16b`: two loads could pair one entry's
+/// address with the next one's code.
+#[repr(C, align(16))] pub struct Entry { pub pc: u64, pub host: u64 }  // pc 1: empty
 
 /// Where each ARM register lives. Its number is part of every key and file.
 pub struct Plan { pub id: u32, pub x: [Home; 32], pub v: [Home; 32], pub features: Features }
@@ -131,7 +149,8 @@ pub struct Unit {
     pub used: Vec<Range<u32>>,        // the words read: what must not change
     pub entries: Vec<EntryPoint>,     // { word: u32, host: u32 }, each entered in the plan with flags Saved
     pub side: Vec<Row>,               // sorted by host offset
-    pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, 5 bytes each, patchable
+    pub maps: Vec<RegisterMap>,       // the register maps that rows name, beside the plan
+    pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, a 5-byte `jmp` each, patchable: host + 1 is 4-aligned
     pub relocs: Vec<Reloc>,
 }
 pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 } }
@@ -156,7 +175,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Lookup` | `rax` = ARM address: find or make code, jump there |
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state |
-| `SysRead`, `SysWrite` | A system register that is not a plain field of `Cpu` |
+| `SysRead`, `SysWrite` | A system register that is not a plain field of `Vcpu` |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh`, `Isb` | Where queued maintenance must be finished; `DMB` is emitted inline |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
@@ -170,7 +189,9 @@ The monitor, `run-user` and `run-vm`'s test monitor each implement this, so the 
 ```rust
 pub enum Next { Resume, Goto(u64), Leave }              // Resume: after the instruction; Goto: at this ARM address, in the new context
 pub trait Host {
-    fn code_page(&mut self, cpu: &Cpu, va: u64) -> Result<CodePage, Fault>;  // walks with execute permission for cpu.ctx
+    /// Walks with execute permission for the current context, then copies the page's words with volatile reads: other vCPUs may be writing it,
+    /// and all that is made of it, or compared with it, comes from the one copy.
+    fn code_page(&mut self, cpu: &Cpu, va: u64, to: &mut [u32; 4096]) -> Result<CodePage, Fault>;
     fn exception(&mut self, cpu: &mut Cpu, e: Exception) -> Next;            // svc, hvc, brk, undefined, eret
     fn data_fault(&mut self, cpu: &mut Cpu, va: u64, a: FaultAccess) -> Next;
     fn sys_read(&mut self, cpu: &mut Cpu, r: SysReg) -> Result<u64, Undefined>;
@@ -181,7 +202,7 @@ pub trait Host {
     fn read(&mut self, cpu: &Cpu, va: u64, to: &mut [u8]) -> Result<(), Fault>;
     fn write(&mut self, cpu: &Cpu, va: u64, from: &[u8]) -> Result<(), Fault>;
 }
-pub struct CodePage { pub words: *const [u32; 4096], pub frame: u64, pub space: SpaceId, pub global: bool }
+pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }   // words copied: 4096, or 1024 for a 4 KiB page
 ```
 
 ## 7. Code cache (`cache`)
@@ -189,17 +210,29 @@ pub struct CodePage { pub words: *const [u32; 4096], pub frame: u64, pub space: 
 ```rust
 pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: SpaceId }   // SpaceId::GLOBAL for the kernel and Apple's shared region
 impl Cache {
-    pub fn find(&self, k: &Key, word: u32) -> Option<HostPc>;
-    pub fn place(&mut self, k: Key, u: &Unit) -> HostPc;                     // relocates, writes, then publishes
-    pub fn link(&mut self, exit: ExitId, to: HostPc);
-    pub fn drop_frame(&mut self, frame: u64);                                // the bytes changed: IC, or a write found by a dirty bit
-    pub fn drop_mapping(&mut self, space: SpaceId, va: Range<u64>);          // the address means something else now: TLBI
-    pub fn quiet(&mut self, cpu: usize);                                     // this vCPU runs no translated code now
-    pub fn find_host(&self, host: u64) -> Option<(UnitId, &Row)>;            // for faults and interrupts
+    pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
+    pub fn find(&self, k: &Key, word: u32) -> Option<Found>;                 // the unit and the host address
+    pub fn place(&self, k: Key, since: Moment, words: &[u32], u: &Unit, at: &dyn Addresses) -> Result<UnitId, PlaceError>;
+    pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
+    pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table>;          // address and mask for `lookup`; made when first asked for
+    pub fn enter(&self, t: Table, pc: u64, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
+    pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes changed: IC
+    /// `ic iallu`: has every page copied before it copied again, as if every frame had been dropped, then drops the units whose words differ from
+    /// memory, a few at each taking of the lock.
+    pub fn drop_changed(&self, same: impl FnMut(&Key, u32, &[u32]) -> bool) -> Moment;
+    pub fn drop_mapping(&self, space: Option<SpaceId>, va: RangeInclusive<u64>) -> Moment;    // the address means something else now: TLBI
+    pub fn drop_space(&self, space: SpaceId) -> Moment;                      // an ASID's end: its units and tables
+    pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
+    pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
+    pub fn passed(&self, m: Moment) -> bool;                                 // every vCPU has been quiet since: the `dsb` may return
+    pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for faults and interrupts; also in a dropped unit, while a vCPU may be in it
 }
 ```
 
-Each address space has its own lookup table (`Entry`), the global one is shared, and `Cpu.lookup` points at the current one.
+Each address space and context has its own lookup table (`Entry`), and `lookup` points at the current one.
+
+**Two addresses, two areas.** The cache writes code and tables through an address of its own and hands out another, where both rings can only read (and run) them. EL0's and EL1's
+code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
 
 **File form** (one file for each: translator version, plan id, host features, guest feature set):
 
@@ -252,11 +285,18 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 2. **Interrupts** may arrive at any host byte. `Row.commit` is the first host byte after which the instruction must not be started again: behind its first store, atomic or register
    change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
-   walk of that space's tables, with execute permission, under rule 6.
+   walk of that space's tables, with execute permission, under rule 6. The return stack is the third way in: rule 5 says when it is emptied.
 4. **Links** join two units only when both are in the same space, or the target is global. Dropping a mapping or a frame first cuts every link into it, then its table entries, then the unit.
+   Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
+   **The return stack holds host addresses**, so a vCPU empties both of its own before each `quiet`: it points them at a sentinel pair that matches no
+   ARM address, and a return there goes to `Lookup`. When the space changes, it empties EL0's, and of EL1's the entries for the low half.
+   EL0 and EL1 have a stack each, not two addresses of one: ring 0 never returns through an address that ring 3 could write.
+   **The cache's locks** are held with interrupts off and never while waiting for another vCPU, so whoever waits for one waits a bounded time.
 6. **A page-table fill can lose a race.** Take the generation, walk, take the lock, check the generation, write the entry. A TLBI raises the generation before it clears entries.
+   **So can a translation**: the code changes after its page was copied, and the `ic` or TLBI finds no unit to drop yet. So `Cache::now` is taken before the walk and the copy, every drop is
+   noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk.
 7. **TLBI and `ic` are queued and finished at the `dsb`.** The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
    answers others meanwhile.
 8. **Code changes are seen by `ic`, not by watching writes.** `ic ivau` drops the units of the frame the address is on, whatever address it was reached by. It is the common form: macOS's
@@ -271,8 +311,11 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    accesses inside 16 bytes atomic. Intel promises that within a cache line; AMD promises it within 8 bytes only, so a litmus test on each AMD generation says whether it holds.
 10. **An address space is its ASID, as in an ARM TLB.** Our x86 tables, lookup entries and private units are a cache keyed by it: any of them may be thrown away at any time, and all of an
     ASID's go when the guest drops it. Nothing else says that a space has changed hands.
-11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu`, the return stack and the lookup tables among them. So those have two addresses, one for each ring, and `rbp`, `rsp` and
-    `Cpu.lookup` change with the level. Translated code does not notice.
+11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
+    `lookup` change with the level. Translated code does not notice.
+    **Coming from ring 3, the monitor takes from `Cpu` only what an ARM program could set itself** (X, V, SP, PC, flags, FPCR, FPSR, TPIDR_EL0, the exclusive monitor), and never a pointer.
+    **A wild store of an ARM program reaches nothing that another program or the kernel uses later**: ring 3 can write its own `Cpu` part and its own return stack, and
+    only read `Shown`, the lookup tables and translated code. The monitor writes those through ring 0's addresses.
 12. **The monitor's memory that ring 3 must reach** (the `Cpu`, the return stack, lookup tables, translated code) sits at an address chosen at random at each start, between unmapped pages.
     An ARM program could still hit it with a wild high address, which real ARM would refuse. That is a known weakness inside the guest; the VM's border does not depend on it.
     **A wild store of the ARM kernel (ring 0) can hit any of the monitor's memory.** What limits it: the monitor's text and tables of constants are read-only with CR0.WP set, its data and
@@ -286,7 +329,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 |---|---|
 | `a64` | Every word of a published ARM table decodes to the named operation; no word is claimed twice |
 | `xlate` | `a64-tests`: each case's registers, flags, FPSR and memory equal the ones a real ARM chip gave; again with each memory access made to fault once, which must give the state from before the instruction |
-| `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped |
+| `cache` | Random insert, link, drop from several threads; no lookup ever returns a unit whose frame or mapping was dropped, one that a drop overtook between copy and `place` among them |
 | `mmu` | Random page tables: `walk` equals a plain model of the ARM manual; the race of rule 6, driven step by step |
 | Monitor | Bare ARM test programs in `run-vm`; the same ones run on real ARM hardware |
 | All | Traces against QEMU's translator, block by block |
