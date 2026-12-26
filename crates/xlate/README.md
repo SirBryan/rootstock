@@ -31,6 +31,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `tests/chip.rs` runs every recorded instruction case and compares it with what a real ARM chip did, then again
   with every access done by hand. It names the few accepted differences, and holds how many cases are translated.
 - `tests/by_hand.rs` says what a device sees of an access done by hand, and what one that fails leaves behind.
+- `tests/integer.rs` runs the instructions of `src/integer.rs` against a plain model of them, with every combination of
+  registers that have a home, that have none, and that are the same one, and interrupts them at every host instruction.
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
 - `tests/maps.rs` runs random programs of loops and calls against the same ones translated one instruction at a time,
   and interrupts them at every host instruction.

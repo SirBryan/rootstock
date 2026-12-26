@@ -549,12 +549,19 @@ impl<'a> Emitter<'a> {
 
     /// The instruction after those taken in so far, if nothing else leads to it.
     pub(crate) fn next(&self) -> Option<Inst> {
-        let at = self.at + usize::from(self.fused);
+        Some(self.ahead(0)?.0)
+    }
+
+    /// The instruction `skipped` after [`Emitter::next`], if nothing else leads to it, and the flags that
+    /// are read before they are written behind it. Ask for those before it first.
+    pub(crate) fn ahead(&self, skipped: u8) -> Option<(Inst, u8)> {
+        let by = self.fused + skipped;
+        let at = self.at + usize::from(by);
         let step = self.steps.get(at)?;
-        let follows = step.word == self.word() + u32::from(self.fused)
+        let follows = step.word == self.word() + u32::from(by)
             && !step.leader
             && self.maps.of[at] == self.now;
-        follows.then_some(step.inst)
+        follows.then_some((step.inst, step.live))
     }
 
     /// Makes [`Emitter::next`] a part of this instruction.
@@ -570,6 +577,13 @@ impl<'a> Emitter<'a> {
     /// The flags that are read before they are written again after what was taken in so far.
     pub(crate) fn live_flags(&self) -> u8 {
         self.steps[self.at + usize::from(self.fused) - 1].live
+    }
+
+    /// Whether flags from before this instruction, which sets none, are still to be read, and are in EFLAGS
+    /// alone. Then code that leaves them there is worth an instruction more: it saves saving them, and
+    /// mostly getting them back.
+    pub(crate) fn flags_wait(&self) -> bool {
+        self.live_flags() != 0 && self.flags.host.is_some() && !self.flags.saved
     }
 
     // ------------------------------------------------------------------ registers
