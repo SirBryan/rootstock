@@ -23,10 +23,11 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `runtime` | The loop around units: finds, makes, links and enters them, does what stubs ask for, turns faults and interrupts into the exact ARM state. The `Host` and `Translate` traits | yes, `alloc` |
 | `mmu` | Reading ARM page tables; what to put in the x86 ones; TLBI and its generations. Pure logic over a memory trait | yes |
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
+| `inplace` | For arm64 hosts ([how](arm64-host.md)): which instructions the host's CPU can't do, and what takes their place. Pure logic | yes |
 | `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator |
 | `abi` | What QEMU (or `run-vm`) and the monitor share; writes the C header | yes |
 | `linux-user` | What a static arm64 Linux program needs around its code: loading its file, its first stack, the answers to its system calls | no |
-| `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs | no |
+| `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs. On an arm64 host it runs them in place, by `inplace` | no |
 | `run-vm` | Test host: a small KVM machine for the monitor, with a UART and a timer, no QEMU | no |
 | `speed` | Small programs run by this CPU and translated from ARM, side by side: `cargo xtask speed` | the programs |
 | `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no |
