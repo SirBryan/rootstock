@@ -5,7 +5,7 @@ use runtime::{Host, Reach, Translate};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
 
-use crate::{Request, translate};
+use crate::{Request, soft, translate};
 
 /// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
 const LIMIT: u32 = 512;
@@ -36,8 +36,12 @@ impl Translate for Translator {
         true
     }
 
-    fn operate(&mut self, number: u16, _: &mut Cpu, word: u32) {
-        unreachable!("no unit asks for Op({number}), yet {word:#010x} did");
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        let done = number == 0 && soft::operate(cpu, word);
+        assert!(
+            done,
+            "a unit asks for Op({number}) of {word:#010x}, which is not there"
+        );
     }
 
     fn access(

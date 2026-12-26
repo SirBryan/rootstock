@@ -4,6 +4,7 @@
 //! - `emit`: what every emitter works with: registers, flags, the side table, the ways out.
 //! - `integer`, `branch`, `memory`: one instruction each to host code.
 //! - `asm`: the host code's bytes.
+//! - `soft`: instructions done in Rust, where host code would be long or its answer another one.
 //! - `translator`: all of it as `runtime` asks for it.
 //!
 //! An instruction that no emitter covers becomes a call of [`unit::Stub::Undefined`], which the host
@@ -26,6 +27,7 @@ mod emit;
 mod integer;
 mod memory;
 mod region;
+mod soft;
 mod translator;
 
 use a64::Inst;
