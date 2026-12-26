@@ -9,13 +9,16 @@
 //!
 //! `BLOCKS_EVERY=10 BLOCKS_FIRST=3` takes blocks 3, 13, 23 and so on: a tenth of the work, and ten runs
 //! with other firsts do all of it.
+//!
+//! The large blocks have no end: they are not recorded, and only have to do what their instructions do one at
+//! a time. `BLOCKS_LARGE=5000 BLOCKS_FIRST=3` takes the fourth 5000 of each kind.
 #![cfg(target_arch = "x86_64")]
 
 use std::env;
 use std::error::Error;
 use std::sync::LazyLock;
 
-use a64_tests::block::{Kind, Maker};
+use a64_tests::block::{Kind, LARGE, Maker};
 use a64_tests::compare::{compare_blocks, compare_disturbed};
 use a64_tests::table::Table;
 use run_user::{Tester, features};
@@ -43,9 +46,47 @@ const ONCE_WRONG: [(Kind, u32); 2] = [
     (Kind::Vector, 3835),
 ];
 
+fn number(name: &str) -> Result<Option<u32>, Box<dyn Error>> {
+    let value = env::var(name).ok();
+    Ok(value.map(|value| value.parse()).transpose()?)
+}
+
 /// Compares one block in `every`, or in as many as the environment's `BLOCKS_EVERY` says. At least one
 /// in `known` must be known; one with an instruction that is not translated is not.
 fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Error>> {
+    let first = number("BLOCKS_FIRST")?.unwrap_or(0);
+    let all = number("BLOCKS_EVERY")?;
+    compare(kind, by, known, |_, turn, turns| {
+        let (first, step) = all.map_or((turn * every, turns * every), |every| (first, every));
+        let known_ones = ONCE_WRONG.iter().filter(|(of, _)| *of == kind);
+        let numbers = (first..kind.blocks()).step_by(step as usize);
+        numbers
+            .chain(known_ones.map(|(_, number)| *number))
+            .collect()
+    })
+}
+
+/// Compares so many large blocks, or as many as the environment's `BLOCKS_LARGE` says.
+fn hold_large(kind: Kind, by: By, count: u32) -> Result<(), Box<dyn Error>> {
+    let count = number("BLOCKS_LARGE")?.unwrap_or(count);
+    let first = LARGE + number("BLOCKS_FIRST")?.unwrap_or(0) * count;
+    compare(kind, by, 1000, |maker, _, _| {
+        // Each place in a long one takes as long as all that comes before it.
+        let short = |number: &u32| maker.block(kind, *number).words.len() < 64;
+        let numbers = first..first + count;
+        numbers
+            .filter(|number| by != By::Interrupts || short(number))
+            .collect()
+    })
+}
+
+/// Compares the blocks with these numbers. `numbers` gets which plan it is for, and of how many.
+fn compare(
+    kind: Kind,
+    by: By,
+    known: usize,
+    numbers: impl Fn(&Maker, u32, u32) -> Vec<u32>,
+) -> Result<(), Box<dyn Error>> {
     static TABLE: LazyLock<Table> = LazyLock::new(Table::new);
     let maker = Maker::new(&TABLE);
     // What every CPU has, and all that this one has: other registers, and other code. They take turns.
@@ -58,16 +99,7 @@ fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Erro
             By::Hand => Tester::by_hand(translator, plan),
             _ => Tester::new(translator, plan),
         }?;
-        let (first, step) = match env::var("BLOCKS_EVERY") {
-            Ok(every) => {
-                let first = env::var("BLOCKS_FIRST").map_or(Ok(0), |first| first.parse());
-                (first?, every.parse()?)
-            }
-            Err(_) => (turn * every, turns * every),
-        };
-        let numbers = (first..kind.blocks()).step_by(step as usize);
-        let known_ones = ONCE_WRONG.iter().filter(|(of, _)| *of == kind);
-        let numbers = numbers.chain(known_ones.map(|(_, number)| *number));
+        let numbers = numbers(&maker, turn, turns).into_iter();
         let score = match by {
             By::Themselves | By::Hand => compare_blocks(&mut tester, &maker, kind, numbers),
             _ => compare_disturbed(&mut tester, &maker, kind, numbers, by == By::Faults),
@@ -121,4 +153,28 @@ hold! {
     memory_blocks_by_hand: Memory Hand 50 2;
     vector_memory_blocks_by_hand: VectorMemory Hand 25 2;
     atomic_blocks_by_hand: Atomic Hand 25 1000;
+}
+
+macro_rules! hold_large {
+    ($($name:ident: $kind:ident $by:ident $count:literal;)*) => {
+        $(#[test]
+        fn $name() -> Result<(), Box<dyn Error>> {
+            hold_large(Kind::$kind, By::$by, $count)
+        }
+        )*
+    };
+}
+
+hold_large! {
+    large_integer_blocks: Integer Themselves 100;
+    large_memory_blocks: Memory Themselves 100;
+    large_vector_memory_blocks: VectorMemory Themselves 100;
+    large_atomic_blocks: Atomic Themselves 100;
+    large_float_blocks: Float Themselves 100;
+    large_vector_blocks: Vector Themselves 100;
+    large_memory_blocks_that_fault: Memory Faults 30;
+    large_vector_blocks_that_fault: Vector Faults 30;
+    large_integer_blocks_interrupted: Integer Interrupts 40;
+    large_memory_blocks_interrupted: Memory Interrupts 40;
+    large_vector_blocks_interrupted: Vector Interrupts 40;
 }

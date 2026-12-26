@@ -421,6 +421,23 @@ impl Host for Case<'_, '_> {
         Ok(())
     }
 
+    fn peek(&mut self, _: &Vcpu, va: u64, to: &mut [u8]) -> bool {
+        match &self.by_hand {
+            Some(bytes) => inside(va, to.len()).is_ok_and(|at| {
+                to.copy_from_slice(&bytes[at]);
+                true
+            }),
+            None => {
+                // In a run that is disturbed by faults the window may be closed.
+                let open = self
+                    .disturbed
+                    .as_ref()
+                    .is_none_or(|disturbing| disturbing.open);
+                open && self.window.read(va, to).is_ok()
+            }
+        }
+    }
+
     fn exception(&mut self, vcpu: &mut Vcpu, exception: Exception) -> Next {
         let outcome = match exception {
             _ if !self.has(vcpu.cpu.pc) => Outcome::Done,

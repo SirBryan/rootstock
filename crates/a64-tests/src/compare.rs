@@ -182,6 +182,7 @@ const EXAMPLES: usize = 4;
 /// Runs a machine on recorded blocks, those with these numbers.
 ///
 /// A block must do what its instructions do one at a time, and that must be what they did on the chip.
+/// Of those with a number beyond the recorded ones only the first is asked, so there is no end of them.
 ///
 /// # Errors
 /// Where the recording cannot be read, or was made with other blocks.
@@ -238,19 +239,24 @@ fn each_block<M: Machine>(
     let answers = block::recording(maker, kind)?;
     let mut score = BlockScore::default();
     for number in numbers {
-        let chip = answers.get(number as usize).copied().unwrap_or(0);
-        if chip == 0 {
+        let chip = answers.get(number as usize).copied();
+        if chip == Some(0) {
             continue;
         }
         let mut block = maker.block(kind, number);
-        score.blocks += 1;
         let trace = block::trace(machine, &block, false);
+        if chip.is_none() && trace.is_none() {
+            continue;
+        }
+        score.blocks += 1;
         let outcome = trace.as_ref().map(|trace| trace.outcome);
         if outcome == Some(Outcome::Undefined) {
             score.unknown += 1;
             continue;
         }
-        if trace.is_none_or(|trace| trace.hash.max(1) != chip) {
+        if let Some(chip) = chip
+            && trace.is_none_or(|trace| trace.hash.max(1) != chip)
+        {
             // Which one, the hash does not say.
             score.wrong += 1;
             if score.examples.len() < EXAMPLES {

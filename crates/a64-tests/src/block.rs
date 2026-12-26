@@ -7,6 +7,11 @@
 //!
 //! What a block should do is known from [`trace`]: the same words one at a time. A single instruction is
 //! held to the chip by its own cases, and a recording has a hash of each trace as the chip made it.
+//!
+//! Blocks from number [`LARGE`] on are not recorded. All have what a translator may take together, too:
+//! `switch`es by a table, constants in parts, and vector instructions that come in pairs. Some are short,
+//! some as long as large functions, and some as long as a page of code or longer: a translator has limits to
+//! what it takes at once, and each should be crossed now and then.
 
 use std::fmt::Write as _;
 use std::io;
@@ -58,6 +63,9 @@ impl Kind {
         }
     }
 }
+
+/// The first number of a large block.
+pub const LARGE: u32 = 1 << 24;
 
 /// Encodings of one group, and how often they come beside the others.
 struct Group {
@@ -276,6 +284,9 @@ impl Maker {
             untouched: [true; 2],
             calls,
             kind,
+            large: number >= LARGE,
+            far: false,
+            tables: Vec::new(),
         };
         block.write();
         block.finish()
@@ -307,6 +318,21 @@ struct Block<'a> {
     untouched: [bool; 2],
     calls: bool,
     kind: Kind,
+    /// See [`LARGE`].
+    large: bool,
+    /// Words are far apart, for a long one.
+    far: bool,
+    tables: Vec<Targets>,
+}
+
+/// The table of a `switch`, in the window.
+struct Targets {
+    /// Where in the window it is.
+    at: usize,
+    size: Size,
+    /// The word whose address the branch adds an entry to, and those of the targets.
+    base: usize,
+    to: [usize; 4],
 }
 
 const SP: u8 = 31;
@@ -397,6 +423,10 @@ impl Block<'_> {
 
     /// To one of the next instructions.
     fn ahead(&mut self) -> To {
+        if self.large && self.one_in(3) {
+            let most = if self.far && self.one_in(3) { 2000 } else { 60 };
+            return To::Word(self.words.len() + 2 + self.random.below(most) as usize);
+        }
         To::Word(self.words.len() + 2 + self.random.below(6) as usize)
     }
 
@@ -504,7 +534,8 @@ impl Block<'_> {
             }
             1 | 2 => {
                 // The window is eight pages of 4 KiB before the words, and has four.
-                let page = 0u32.wrapping_sub(8 - self.random.below(4) as u32) & 0x1f_ffff;
+                let within = self.random.below(4) as u32;
+                let page = self.page(within);
                 self.words
                     .push(ADRP | (page & 3) << 29 | page >> 2 << 5 | to);
                 if !self.one_in(4) {
@@ -639,9 +670,233 @@ impl Block<'_> {
         inst.defs().x & !(own | base & written_back) == 0
     }
 
+    /// How far this page of the window is from the one of the next word, as ADRP has it.
+    fn page(&self, within: u32) -> u32 {
+        let here = self.words.len() as u32 / 1024;
+        within.wrapping_sub(8 + here) & 0x1f_ffff
+    }
+
+    /// One or two `switch`es by the same table, as compilers write them: a small number, the table, and a
+    /// branch through a register.
+    fn switch(&mut self) {
+        // LDRB, LDRH and LDRSW, and the ADD for each.
+        const LOADS: [(Size, u32, u32); 3] = [
+            (Size::B, 0x3860_6800, 0x8b00_0800),
+            (Size::H, 0x7860_7800, 0x8b00_0800),
+            (Size::S, 0xb8a0_7800, 0x8b00_0000),
+        ];
+        let [index, table, to] = [(); 3].map(|()| self.shared());
+        if index == table || index == to || table == to {
+            return;
+        }
+        let at = 16 * self.random.below(WINDOW_BYTES as u64 / 16) as usize;
+        let form = LOADS[self.random.below(3) as usize];
+        let mut addresses = Vec::new();
+        if self.one_in(4) {
+            // Past the first one, now and then, or the second would never run.
+            let (word, at_word) = (self.condition(false), self.words.len());
+            self.words.push(word);
+            addresses.push(self.table_branch([index, table, to], at, form));
+            self.jumps.push((at_word, To::Word(self.words.len())));
+        }
+        addresses.push(self.table_branch([index, table, to], at, form));
+        // Both add an entry to this address.
+        let base = self.words.len();
+        for adr in addresses {
+            self.jumps.push((adr, To::Word(base)));
+        }
+        let most = if self.far && form.0 != Size::B {
+            5000
+        } else {
+            12
+        };
+        let targets = [(); 4].map(|()| {
+            let most = if self.one_in(3) { 12 } else { most };
+            base + self.random.below(most) as usize
+        });
+        self.tables.push(Targets {
+            at,
+            size: form.0,
+            base,
+            to: targets,
+        });
+    }
+
+    /// The code of one of them, without the address in its ADR. Returns where that is.
+    fn table_branch(
+        &mut self,
+        [index, table, to]: [u32; 3],
+        at: usize,
+        (_, load, add): (Size, u32, u32),
+    ) -> usize {
+        const AND_3: u32 = 0x9240_0400;
+        const AND_7: u32 = 0x9240_0800;
+        const CMP: u32 = 0xf100_001f;
+        const B_HI: u32 = 0x5400_0008;
+        const ADRP: u32 = 0x9000_0000;
+        const ADD: u32 = 0x9100_0000;
+        const ADR: u32 = 0x1000_0000;
+        const BR: u32 = 0xd61f_0000;
+        // More entries than there are is as good for a hint, and less than a table may have, or more.
+        const LAST: [u32; 6] = [3, 3, 63, 64, 255, 400];
+        const B: u32 = 0x1400_0000;
+        let page = self.page(at as u32 / 4096);
+        let address = [
+            ADRP | (page & 3) << 29 | page >> 2 << 5 | table,
+            ADD | (at as u32 % 4096) << 10 | table << 5 | table,
+        ];
+        // Some have the table's address long before, as compilers do in front of a loop.
+        let early = self.one_in(4);
+        if early {
+            self.words.extend(address);
+            if self.far && self.one_in(2) {
+                let words = 900 + self.random.below(300) as usize;
+                self.jump(B, To::Word(self.words.len() + words));
+                for _ in 1..words {
+                    self.plain(|_| true);
+                }
+            }
+        }
+        let from = self.shared();
+        let from = if early && from == table { index } else { from };
+        if self.one_in(2) {
+            let last = LAST[self.random.below(6) as usize];
+            let and = if last == 3 { AND_7 } else { AND_3 };
+            self.words
+                .extend([and | from << 5 | index, CMP | last << 10 | index << 5]);
+            let default = self.ahead();
+            self.jump(B_HI, default);
+        } else {
+            self.words.push(AND_3 | from << 5 | index);
+        }
+        if !early {
+            self.words.extend(address);
+        }
+        // As many as are looked through for the parts of one computation, or a few more.
+        let between = if self.one_in(6) {
+            18 + self.random.below(8)
+        } else {
+            0
+        };
+        for _ in 0..between {
+            let own = 1 << index | 1 << table;
+            self.plain(|inst| inst.defs().x & own == 0);
+        }
+        self.words.push(load | index << 16 | table << 5 | index);
+        let adr = self.words.len();
+        self.words
+            .extend([ADR | to, add | index << 16 | to << 5 | to, BR | to << 5]);
+        adr
+    }
+
+    /// Integer instructions that one or two of the host's may do.
+    fn together(&mut self) {
+        const MOVN: u32 = 0x9280_0000;
+        const MOVZ: u32 = 0xd280_0000;
+        const MOVK: u32 = 0xf280_0000;
+        const RBIT: u32 = 0xdac0_0000;
+        const CLZ: u32 = 0xdac0_1000;
+        const NARROW: u32 = !(1 << 31);
+        let (to, from) = (self.shared(), self.shared());
+        let sf = if self.one_in(2) { !0 } else { NARROW };
+        match self.random.below(3) {
+            0 => {
+                let first = if self.one_in(3) { MOVN } else { MOVZ };
+                for part in 0..2 + self.random.below(3) {
+                    let word = if part == 0 { first } else { MOVK };
+                    let shift = self.random.below(if sf == NARROW { 2 } else { 4 }) as u32;
+                    let value = self.random.below(1 << 16) as u32;
+                    self.words.push(word & sf | shift << 21 | value << 5 | to);
+                }
+            }
+            1 => self
+                .words
+                .extend([RBIT & sf | from << 5 | to, CLZ & sf | to << 5 | to]),
+            _ => {
+                self.plain(|inst| inst.defs().nzcv == 15);
+                for _ in 0..1 + self.random.below(3) {
+                    self.plain(|inst| {
+                        matches!(inst, Inst::CondCmpReg { .. } | Inst::CondCmpImm { .. })
+                    });
+                }
+                let (word, to) = (self.condition(true), self.ahead());
+                self.jump(word, to);
+            }
+        }
+    }
+
+    /// Vector instructions that come in pairs.
+    fn vectors_together(&mut self) {
+        const Q: u32 = 1 << 30;
+        let [d, e, n, m] = [(); 4].map(|()| self.shared());
+        let signed = (self.random.below(2) as u32) << 29;
+        let size = self.random.below(3) as u32;
+        match self.random.below(4) {
+            // SMULL, SMLAL, SMLSL, SADDL, SSUBL, SABDL, SABAL, by a register or by an element, and SSHLL.
+            0 | 1 => {
+                let long = [0xc, 0x8, 0xa, 0x0, 0x2, 0x7, 0x5][self.random.below(7) as usize];
+                let word = match self.random.below(3) {
+                    0 => 0x0e20_0000 | signed | size << 22 | m << 16 | long << 12,
+                    1 => {
+                        let long = [0xa, 0x2, 0x6][self.random.below(3) as usize];
+                        let lane = self.random.word() & 0x0030_0800;
+                        let size = 1 + size % 2;
+                        0x0f00_0000 | signed | size << 22 | lane | (m & 15) << 16 | long << 12
+                    }
+                    _ => {
+                        let by = self.random.below(8 << size) as u32;
+                        0x0f00_a400 | signed | (8 << size | by) << 16
+                    }
+                };
+                let word = word | n << 5;
+                let upper = if self.one_in(2) { [0, Q] } else { [Q, 0] };
+                self.words
+                    .extend([word | upper[0] | d, word | upper[1] | e]);
+                if self.one_in(2) {
+                    // UZP2 of the two.
+                    let (low, high) = if upper[0] == 0 { (d, e) } else { (e, d) };
+                    let to = self.shared();
+                    let word = 0x4e00_5800 | size << 22 | high << 16 | low << 5 | to;
+                    self.words.push(word);
+                }
+            }
+            2 => {
+                // AESE and AESMC, or AESD and AESIMC.
+                let other = (self.random.below(2) as u32) << 12;
+                self.words.push(0x4e28_4800 | other | n << 5 | d);
+                self.words.push(0x4e28_6800 | other | d << 5 | d);
+            }
+            _ if self.kind != Kind::Integer => {
+                // Loads or stores of Q registers beside each other, one by one or in pairs.
+                let base = u32::from(self.base()) << 5;
+                let load = (self.random.below(2) as u32) << 22;
+                let first = self.random.below(8) as u32;
+                for part in 0..2 + self.random.below(3) as u32 {
+                    let [a, b] = [(); 2].map(|()| self.shared());
+                    if a == b || self.random.below(3) == 0 {
+                        let at = first + 2 * part;
+                        self.words.push(0x3d80_0000 | load | at << 10 | base | a);
+                    } else {
+                        let at = first + 2 * part;
+                        self.words
+                            .push(0xad00_0000 | load | at << 15 | b << 10 | base | a);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Some instructions that belong together, with `depth` loops around them.
     fn piece(&mut self, depth: usize) {
         let accesses = if self.kind == Kind::Integer { 0 } else { 38 };
+        if self.large && self.one_in(12) {
+            return match self.random.below(3) {
+                0 if self.kind != Kind::Integer => self.switch(),
+                0 | 1 => self.together(),
+                _ => self.vectors_together(),
+            };
+        }
         match self.random.below(100) {
             n if n < accesses => self.access(),
             n if n < accesses + 10 => self.flags(),
@@ -682,7 +937,13 @@ impl Block<'_> {
         const RET: u32 = 0xd65f_03c0;
         const PUSH: u32 = 0xa9bf_7bfd;
         const POP: u32 = 0xa8c1_7bfd;
-        let length = 4 + self.random.below(26) as usize;
+        let length = if self.large {
+            let most = [40, 40, 40, 550, 550, 550, 550, 6000][self.random.below(8) as usize];
+            self.far = most == 6000;
+            10 + self.random.below(most) as usize
+        } else {
+            4 + self.random.below(26) as usize
+        };
         while self.words.len() < length {
             self.piece(0);
         }
@@ -724,6 +985,11 @@ impl Block<'_> {
                 *to = (*to).min(end);
             }
         }
+        for table in &mut self.tables {
+            if table.base >= start {
+                table.to = table.to.map(|to| to.min(end));
+            }
+        }
     }
 
     fn finish(mut self) -> Case {
@@ -745,6 +1011,14 @@ impl Block<'_> {
         let mut memory = Box::new([0; WINDOW_BYTES]);
         for bytes in memory.as_chunks_mut::<8>().0 {
             *bytes = self.random.bits().to_le_bytes();
+        }
+        for table in &self.tables {
+            let bytes = table.size.bytes() as usize;
+            for (at, to) in (table.at..).step_by(bytes).zip(table.to) {
+                let entry = 4 * (to - table.base) as u32;
+                let entry = if bytes == 4 { entry } else { entry / 4 };
+                memory[at..at + bytes].copy_from_slice(&entry.to_le_bytes()[..bytes]);
+            }
         }
         Case {
             words: self.words,
@@ -830,6 +1104,8 @@ pub struct Trace {
 
 /// The most instructions of a run. A block that takes more is not one to compare.
 const MOST: u32 = 400;
+/// The same for a large block.
+const MOST_OF_LARGE: u32 = 4000;
 
 /// What a store that faults may have written, which is not compared: this much at each end of the window.
 const EDGE: usize = 64;
@@ -918,12 +1194,18 @@ pub fn trace(machine: &mut dyn Machine, block: &Case, keep: bool) -> Option<Trac
     let (mut state, mut memory) = (block.state, block.memory.clone());
     let mut hash = Hash::default();
     let (mut steps, mut length) = (Vec::new(), 0);
+    let most = if block.words.len() > 100 {
+        MOST_OF_LARGE
+    } else {
+        MOST
+    };
     let outcome = loop {
-        let index = state.pc.wrapping_sub(block.state.pc) / 4;
-        let Some(&word) = block.words.get(index as usize) else {
+        let offset = state.pc.wrapping_sub(block.state.pc);
+        let word = block.words.get((offset / 4) as usize);
+        let Some(&word) = word.filter(|_| offset.is_multiple_of(4)) else {
             break Outcome::Done;
         };
-        if length == MOST || !is_comparable(&decode(word), &state) {
+        if length == most || !is_comparable(&decode(word), &state) {
             return None;
         }
         if keep {
@@ -986,7 +1268,9 @@ fn add_state(hash: &mut Hash, state: &State) {
         hash.add(v as u64);
         hash.add((v >> 64) as u64);
     }
-    for n in [*sp, *pc, (*nzcv).into(), (*fpcr).into(), (*fpsr).into()] {
+    // Whether a branch keeps the tag of an address is up to the system: macOS has it so, and Linux not.
+    let pc = pc & u64::MAX >> 8;
+    for n in [*sp, pc, (*nzcv).into(), (*fpcr).into(), (*fpsr).into()] {
         hash.add(n);
     }
 }
@@ -1107,9 +1391,10 @@ mod tests {
     fn blocks_have_loops_calls_and_flags_and_no_way_out() {
         let (mut back, mut calls, mut conditions, mut accesses) = (0, 0, 0, 0);
         for kind in Kind::ALL {
-            for number in 0..300 {
+            for number in (0..300).chain(LARGE..LARGE + 300) {
                 let words = MAKER.block(kind, number).words;
-                assert!((4..80).contains(&words.len()), "{} words", words.len());
+                let lengths = if number < LARGE { 4..80 } else { 10..12_000 };
+                assert!(lengths.contains(&words.len()), "{} words", words.len());
                 for (at, &word) in (0..).zip(&words) {
                     let inst = decode(word);
                     assert_ne!(inst, Inst::Undefined(word));
