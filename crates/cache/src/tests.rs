@@ -209,6 +209,63 @@ fn a_unit_linked_to_itself_can_be_dropped() {
 }
 
 #[test]
+fn a_unit_that_goes_leaves_the_other_links_to_its_target() {
+    // Of three callers one goes and another is linked elsewhere, in either order; then the target.
+    for case in 0..12 {
+        let (gone, moved, moves_first) = (case % 3, (case + 1 + case / 3 % 2) % 3, case < 6);
+        let left = 3 - gone - moved;
+        let b = bench();
+        let to = b.place(key(9, B, 5), &piece(0, 0)).unwrap();
+        let other = b.place(key(8, B, 5), &piece(0, 0)).unwrap();
+        let callers = [0, 1, 2].map(|n| {
+            let page = A - PAGE * n;
+            let unit = piece(0, (B - page) as i64);
+            b.place(key(n, page, 5), &unit).unwrap()
+        });
+        let exits = callers.map(|caller| b.asked(caller));
+        assert!(exits.iter().all(|&exit| b.cache.link(exit, to)));
+        if moves_first {
+            assert!(b.cache.link(exits[moved], other));
+        }
+        b.cache.drop_frame(gone as u64);
+        if !moves_first {
+            assert!(b.cache.link(exits[moved], other));
+        }
+        assert_eq!(jump(callers[left].host + 3), to.host, "case {case}");
+        b.cache.drop_frame(9);
+        assert_eq!(b.asked(callers[left]), exits[left], "case {case}");
+        assert_eq!(jump(callers[moved].host + 3), other.host, "case {case}");
+        b.cache.drop_frame(8);
+        assert_eq!(b.asked(callers[moved]), exits[moved], "case {case}");
+    }
+}
+
+#[test]
+fn a_unit_goes_from_all_of_its_entries() {
+    let b = bench();
+    b.cache.quiet(0);
+    let mut unit = piece(4, 0);
+    unit.entries.push(EntryPoint { word: 5, host: 3 });
+    let table = b.cache.table(SpaceId(5), EL0).unwrap();
+    let mut hosts = Vec::new();
+    for _ in 0..2 {
+        let first = b.place(key(1, A, 5), &unit).unwrap();
+        let second = b.cache.find(&key(1, A, 5), 5).unwrap();
+        assert_eq!((second.unit, second.host), (first.unit, first.host + 3));
+        assert!(b.cache.enter(table, first) && b.cache.enter(table, second));
+        b.cache.drop_frame(1);
+        for found in [first, second] {
+            assert_eq!(lookup(table, found.pc), Entry::EMPTY);
+            let word = (found.pc % PAGE / 4) as u32;
+            assert_eq!(b.cache.find(&key(1, A, 5), word), None);
+        }
+        b.cache.quiet(0);
+        hosts.push(first.host);
+    }
+    assert_eq!(hosts[0], hosts[1], "its memory was given back once");
+}
+
+#[test]
 fn links_stay_in_a_space_a_context_or_go_to_the_global_one() {
     let global = SpaceId::GLOBAL.0;
     let cases = [
@@ -428,6 +485,27 @@ fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
 }
 
 #[test]
+fn slots_and_exits_are_used_again() {
+    let b = bench();
+    let mut unit = piece(0, 0);
+    unit.code.extend([0x90, 0x90, 0x90, JMP, 0, 0, 0, 0]);
+    unit.exits.push(Exit {
+        host: 11,
+        target: 0,
+    });
+    for _ in 0..10 {
+        for frame in 0..3 {
+            b.place(key(frame, A, 5), &unit).unwrap();
+        }
+        b.cache.drop_mapping(None, 0..=u64::MAX);
+    }
+    // Nobody is waited for, so each page is freed before the next is cut, but for the last.
+    let inner = b.cache.inner.lock();
+    assert!(inner.slots.len() <= 4, "{}", inner.slots.len());
+    assert!(inner.exits.len() <= 8, "{}", inner.exits.len());
+}
+
+#[test]
 fn a_drop_waits_for_a_unit_that_was_dropped_for_another_reason() {
     let b = bench();
     b.cache.quiet(0);
@@ -476,6 +554,30 @@ fn a_search_for_changed_units_waits_for_what_others_dropped_meanwhile() {
     assert!(!b.cache.passed(moment), "vCPU 0 may still be in it");
     b.cache.quiet(0);
     assert!(b.cache.passed(moment));
+}
+
+#[test]
+fn a_quiet_before_the_cut_does_not_count() {
+    let b = bench();
+    b.cache.quiet(0);
+    b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    // The drop is noted by now, but vCPU 0 can still get to the unit.
+    let moment = b.cache.drop_changed(|_, _, _| {
+        b.cache.quiet(0);
+        false
+    });
+    assert!(!b.cache.passed(moment));
+}
+
+#[test]
+fn a_space_that_ends_twice_waits_for_its_tables_twice() {
+    let b = bench();
+    b.cache.quiet(0);
+    b.cache.table(SpaceId(5), EL0).unwrap();
+    let moment = b.cache.drop_space(SpaceId(5));
+    assert!(!b.cache.passed(moment));
+    assert_eq!(b.cache.drop_space(SpaceId(5)), moment);
+    assert!(b.cache.passed(b.cache.drop_space(SpaceId(6))));
 }
 
 #[test]

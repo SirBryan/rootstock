@@ -255,6 +255,8 @@ fn change(cache: &Cache, guest: &Guest, changes: u32) {
             finish(match random.below(8) {
                 0 => cache.drop_space(SpaceId(space)),
                 1 => cache.drop_mapping(None, page * PAGE..=page * PAGE + 3),
+                // Page by page, with the vCPUs going on between two of them.
+                2 => cache.drop_mapping(None, 0..=u64::MAX),
                 _ => cache.drop_mapping(Some(SpaceId(space)), page * PAGE..=page * PAGE),
             });
             let settled = &guest.maps_settled[space as usize][page as usize];

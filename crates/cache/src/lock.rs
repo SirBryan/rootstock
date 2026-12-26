@@ -6,9 +6,14 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) struct Lock<T> {
-    held: AtomicBool,
+    held: Line<AtomicBool>,
     value: UnsafeCell<T>,
 }
+
+/// Something with a cache line of its own, so that whoever waits for it takes none that its neighbours
+/// are on.
+#[repr(align(64))]
+pub(crate) struct Line<T>(pub(crate) T);
 
 // SAFETY: `held` lets one guard exist at a time, so the value is only ever used by one thread.
 unsafe impl<T: Send> Sync for Lock<T> {}
@@ -18,18 +23,35 @@ pub(crate) struct Guard<'a, T>(&'a Lock<T>);
 impl<T> Lock<T> {
     pub(crate) const fn new(value: T) -> Lock<T> {
         Lock {
-            held: AtomicBool::new(false),
+            held: Line(AtomicBool::new(false)),
             value: UnsafeCell::new(value),
         }
     }
 
     pub(crate) fn lock(&self) -> Guard<'_, T> {
-        while self.held.swap(true, Ordering::Acquire) {
-            while self.held.load(Ordering::Relaxed) {
+        while self.held.0.swap(true, Ordering::Acquire) {
+            while self.held.0.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
             }
         }
         Guard(self)
+    }
+}
+
+/// How long the lock is left to others, in turns of a waiting loop: some tenths of a microsecond, in
+/// which a free lock's cache line reaches every CPU that waits for it.
+const LEFT: usize = 20;
+
+impl<'a, T> Guard<'a, T> {
+    /// Lets others have the lock for a while. Giving it up and taking it at once would not do that:
+    /// the CPU that had it is nearly always the first to have it again.
+    pub(crate) fn give_way(self) -> Guard<'a, T> {
+        let lock = self.0;
+        drop(self);
+        for _ in 0..LEFT {
+            core::hint::spin_loop();
+        }
+        lock.lock()
     }
 }
 
@@ -50,6 +72,6 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.0.held.store(false, Ordering::Release);
+        self.0.held.0.store(false, Ordering::Release);
     }
 }

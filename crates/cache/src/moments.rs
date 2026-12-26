@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 use unit::SpaceId;
 
 use crate::Key;
+use crate::lock::Line;
 
 /// A point in the order of drops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,14 +18,11 @@ impl Moment {
     pub(crate) const PAST: Moment = Moment(0);
 }
 
-/// Each vCPU writes its own cache line.
-#[repr(align(64))]
-struct Seen(AtomicU64);
-
 /// The clock of drops, and what each vCPU has seen of it.
 pub(crate) struct Moments {
-    now: AtomicU64,
-    seen: Box<[Seen]>,
+    now: Line<AtomicU64>,
+    /// Each vCPU writes its own.
+    seen: Box<[Line<AtomicU64>]>,
 }
 
 const AWAY: u64 = u64::MAX;
@@ -32,27 +30,27 @@ const AWAY: u64 = u64::MAX;
 impl Moments {
     /// Every vCPU starts away.
     pub(crate) fn new(cpus: usize) -> Moments {
-        let seen = (0..cpus).map(|_| Seen(AtomicU64::new(AWAY))).collect();
+        let seen = (0..cpus).map(|_| Line(AtomicU64::new(AWAY))).collect();
         Moments {
-            now: AtomicU64::new(1),
+            now: Line(AtomicU64::new(1)),
             seen,
         }
     }
 
     pub(crate) fn now(&self) -> Moment {
-        Moment(self.now.load(Ordering::SeqCst))
+        Moment(self.now.0.load(Ordering::SeqCst))
     }
 
     /// The moment of a drop, whose cuts are all written. The caller holds the cache's lock.
     pub(crate) fn next(&self) -> Moment {
         fence(Ordering::SeqCst);
-        Moment(self.now.fetch_add(1, Ordering::SeqCst) + 1)
+        Moment(self.now.0.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     pub(crate) fn quiet(&self, cpu: usize) {
         self.seen[cpu]
             .0
-            .store(self.now.load(Ordering::SeqCst), Ordering::SeqCst);
+            .store(self.now.0.load(Ordering::SeqCst), Ordering::SeqCst);
         // Coming from away: either a drop sees this vCPU here, or this vCPU sees its cuts.
         fence(Ordering::SeqCst);
     }
@@ -86,8 +84,6 @@ pub(crate) enum Dropped {
     Mapping(Option<SpaceId>, RangeInclusive<u64>),
     Space(SpaceId),
     Everything,
-    /// Units whose keys were dropped already.
-    Nothing,
 }
 
 impl Dropped {
@@ -102,7 +98,6 @@ impl Dropped {
             }
             Dropped::Space(space) => *space == key.space,
             Dropped::Everything => true,
-            Dropped::Nothing => false,
         }
     }
 }
@@ -110,21 +105,40 @@ impl Dropped {
 /// How many drops back a translation can be checked against. One that took longer starts again.
 const KEPT: usize = 256;
 
-/// The latest drops, each at its moment modulo the length.
-pub(crate) struct Recent(Box<[Dropped]>);
+/// The latest drops, each with its moment, the newest first.
+pub(crate) struct Recent {
+    /// A ring.
+    drops: Box<[(Moment, Dropped)]>,
+    newest: usize,
+}
 
 impl Recent {
     pub(crate) fn new() -> Recent {
-        Recent((0..KEPT).map(|_| Dropped::Everything).collect())
+        Recent {
+            drops: (0..KEPT)
+                .map(|_| (Moment::PAST, Dropped::Everything))
+                .collect(),
+            newest: 0,
+        }
     }
 
+    /// Notes a drop. `at` is later than every one before.
     pub(crate) fn note(&mut self, at: Moment, dropped: Dropped) {
-        self.0[at.0 as usize % KEPT] = dropped;
+        self.newest = (self.newest + 1) % KEPT;
+        self.drops[self.newest] = (at, dropped);
     }
 
-    /// Whether a drop after `since`, up to `now`, was for `key`, or may have been.
-    pub(crate) fn overtook(&self, key: &Key, since: Moment, now: Moment) -> bool {
-        now.0 - since.0 > KEPT as u64
-            || (since.0 + 1..=now.0).any(|at| self.0[at as usize % KEPT].hits(key))
+    /// Whether a drop after `since` was for `key`, or may have been, as it is not known any more.
+    pub(crate) fn overtook(&self, key: &Key, since: Moment) -> bool {
+        let (newer, older) = self.drops.split_at(self.newest + 1);
+        for (at, dropped) in newer.iter().rev().chain(older.iter().rev()) {
+            if *at <= since {
+                return false;
+            }
+            if dropped.hits(key) {
+                return true;
+            }
+        }
+        true
     }
 }

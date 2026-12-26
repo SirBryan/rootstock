@@ -1,6 +1,7 @@
 //! Hand-written x86 code, entered and left.
 
 use std::arch::asm;
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU32;
 use std::thread;
 
@@ -550,7 +551,7 @@ fn a_wild_access_next_to_the_return_stack_is_a_fault() {
 #[test]
 fn code_that_is_written_over_or_linked_runs_as_it_is_now() {
     let mut b = Bench::new();
-    let mut last = 0;
+    let mut starts = BTreeSet::new();
     for number in 0..20 {
         let mut frame = b.frame(Bytes::default().exit(1));
         let (page, start) = (b.next - cache::PAGE, frame.rip);
@@ -566,9 +567,10 @@ fn code_that_is_written_over_or_linked_runs_as_it_is_now() {
         assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Link), "cut again");
         b.cache.drop_frame(page);
         b.cache.quiet(0);
-        assert!(last == 0 || last == start, "the memory is used again");
-        last = start;
+        starts.insert(start);
     }
+    // The cache frees a page's units at a time.
+    assert!(starts.len() < 5, "the memory is used again: {starts:x?}");
 }
 
 #[test]
