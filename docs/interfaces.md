@@ -28,6 +28,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `linux-user` | What a static arm64 Linux program needs around its code: loading its file, its first stack, the answers to its system calls | no |
 | `run-user` | Test host: a Linux process that runs units on given state and memory, and static ARM programs | no |
 | `run-vm` | Test host: a small KVM machine for the monitor, with a UART and a timer, no QEMU | no |
+| `speed` | Small programs run by this CPU and translated from ARM, side by side: `cargo xtask speed` | the programs |
 | `a64-tests` | Instruction cases, the recorder that runs them on a real ARM chip, the comparer | no |
 | `bare` | Small ARM programs without an operating system, for `run-vm` and QEMU, and what a real ARM chip made of them | the library, yes |
 | `run-hv` | Runs `bare` on an ARM Mac's own CPU, under Apple's hypervisor | no |

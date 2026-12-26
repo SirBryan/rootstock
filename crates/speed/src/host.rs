@@ -1,0 +1,296 @@
+//! The yardstick. Each run is a process of its own, and the two sides take turns, so that both meet the
+//! same noise; of each side the best of its runs counts.
+
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::ops::Range;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use cache::Cache;
+use linux_user::{Program, StdOs};
+use run_user::{End, features, run_then};
+use runtime::{Host, Reach, Translate, Undone};
+use speed::{PROGRAMS, ROOM, Room};
+use state::{Cpu, Plan, Vcpu};
+use unit::{Ctx, Unit};
+use xlate::Translator;
+
+use crate::count::{CYCLES, Counter, INSTRUCTIONS};
+use crate::hot;
+
+/// Runs of each side.
+const TURNS: u32 = 7;
+/// FP and ASIMD, which every arm64 Linux has.
+const HWCAP: [u64; 2] = [0b11, 0];
+
+pub(crate) fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let done = match arguments.as_slice() {
+        ["--native", name] => native(name),
+        ["--translated", file, name] => translated(file, name, |_| ()).map(|(run, _)| run.print()),
+        [file, "--hot", name] => hot::show(file, name),
+        [file, names @ ..] => compare(file, names),
+        [] => Err("usage: speed ARM_FILE [--hot] [NAME...]".to_owned()),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("speed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- one run
+
+/// What one run took. Counts are 0 where the system gives none.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Run {
+    nanoseconds: u64,
+    cycles: u64,
+    instructions: u64,
+    /// Of the translator: its time once it is warm, the ARM instructions it got, and the bytes it made.
+    translating: u64,
+    words: u64,
+    bytes: u64,
+}
+
+impl Run {
+    /// A line for [`Run::parse`].
+    fn print(&self) {
+        let Run {
+            nanoseconds,
+            cycles,
+            instructions,
+            translating,
+            words,
+            bytes,
+        } = self;
+        println!("{nanoseconds} {cycles} {instructions} {translating} {words} {bytes}");
+    }
+
+    fn parse(line: &str) -> Option<Run> {
+        let mut numbers = line.split(' ').map(|number| number.parse().ok());
+        let mut next = || numbers.next().flatten();
+        Some(Run {
+            nanoseconds: next()?,
+            cycles: next()?,
+            instructions: next()?,
+            translating: next()?,
+            words: next()?,
+            bytes: next()?,
+        })
+    }
+
+    /// The least of each.
+    fn best(self, other: Run) -> Run {
+        Run {
+            nanoseconds: self.nanoseconds.min(other.nanoseconds),
+            cycles: self.cycles.min(other.cycles),
+            instructions: self.instructions.min(other.instructions),
+            translating: self.translating.min(other.translating),
+            ..self
+        }
+    }
+}
+
+fn measured<T>(work: impl FnOnce() -> T) -> (Run, T) {
+    let mut counters = [CYCLES, INSTRUCTIONS].map(Counter::new);
+    let start = Instant::now();
+    let result = work();
+    let nanoseconds = start.elapsed().as_nanos() as u64;
+    let [cycles, instructions] = counters
+        .each_mut()
+        .map(|counter| counter.read().unwrap_or(0));
+    (
+        Run {
+            nanoseconds,
+            cycles,
+            instructions,
+            ..Run::default()
+        },
+        result,
+    )
+}
+
+fn native(name: &str) -> Result<(), String> {
+    let program = PROGRAMS.iter().find(|program| program.name == name);
+    let program = program.ok_or_else(|| format!("no program {name}"))?;
+    let mut zeros = vec![0; ROOM / 8];
+    let zeros = zeros.as_mut_array().ok_or("no room")?;
+    let (run, result) = measured(|| (program.run)(&mut Room::new(zeros)));
+    println!("{result:016x}");
+    run.print();
+    Ok(())
+}
+
+/// Runs a program of `file`, which prints its result, and looks at the cache after.
+pub(crate) fn translated<T>(
+    file: &str,
+    name: &str,
+    then: impl FnOnce(&Cache) -> T,
+) -> Result<(Run, T), String> {
+    let bytes = fs::read(file).map_err(|error| format!("{file}: {error}"))?;
+    let program = Program {
+        file: &bytes,
+        path: file.as_bytes(),
+        arguments: &[file.as_bytes(), name.as_bytes()],
+        environment: &[],
+    };
+    let mut os = StdOs::new().map_err(|error| format!("the standard streams: {error}"))?;
+    let plan = Plan::new(features());
+    let mut translator = Watched {
+        translator: Translator::new(plan.clone()),
+        asked: Vec::new(),
+        words: 0,
+        bytes: 0,
+    };
+    let (mut run, ended) =
+        measured(|| run_then(&program, HWCAP, &mut os, &mut translator, &plan, None, then));
+    let (end, seen) = ended.map_err(|error| format!("{name}: {error}"))?;
+    if end != End::Status(0) {
+        return Err(end.to_string());
+    }
+    run.translating = translator.again().as_nanos() as u64;
+    (run.words, run.bytes) = (translator.words, translator.bytes);
+    Ok((run, seen))
+}
+
+/// A translator that remembers what it was asked for.
+struct Watched {
+    translator: Translator,
+    asked: Vec<(Vec<u32>, u32, Ctx)>,
+    words: u64,
+    bytes: u64,
+}
+
+impl Watched {
+    /// The time that all it was asked for takes, once the CPU has seen it before.
+    fn again(&mut self) -> Duration {
+        const TIMES: u32 = 20;
+        let mut unit = Unit::default();
+        let mut all = || {
+            let start = Instant::now();
+            for (words, entry, ctx) in &self.asked {
+                unit = Unit::default();
+                self.translator.translate(words, *entry, *ctx, &mut unit);
+            }
+            start.elapsed()
+        };
+        (0..TIMES).map(|_| all()).min().unwrap_or_default()
+    }
+}
+
+impl Translate for Watched {
+    fn translate(&mut self, words: &[u32], entry: u32, ctx: Ctx, out: &mut Unit) -> bool {
+        self.asked.push((words.to_vec(), entry, ctx));
+        let done = self.translator.translate(words, entry, ctx, out);
+        self.words += out
+            .used
+            .iter()
+            .map(|used: &Range<u32>| used.len() as u64)
+            .sum::<u64>();
+        self.bytes += out.code.len() as u64;
+        done
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.translator.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.translator.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.translator.reach(vcpu, word)
+    }
+}
+
+// ---------------------------------------------------------------------- all of them
+
+/// Runs this program again with these arguments: the program's result, and what it took.
+fn child(arguments: &[&str]) -> Result<(String, Run), String> {
+    let this = env::current_exe().map_err(|error| error.to_string())?;
+    let output = Command::new(this)
+        .args(arguments.iter().map(OsStr::new))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| error.to_string())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let (result, run) = (lines.next(), lines.next().and_then(Run::parse));
+    match (output.status.success(), result, run) {
+        (true, Some(result), Some(run)) => Ok((result.to_owned(), run)),
+        _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+    }
+}
+
+/// The best runs of both sides.
+fn turns(file: &str, name: &str) -> Result<[Run; 2], String> {
+    let mut best: Option<[Run; 2]> = None;
+    for _ in 0..TURNS {
+        let (expected, native) = child(&["--native", name])?;
+        let (result, ours) = child(&["--translated", file, name])?;
+        if result != expected {
+            return Err(format!("WRONG: {result} and not {expected}"));
+        }
+        best = Some(best.map_or([native, ours], |[a, b]| [a.best(native), b.best(ours)]));
+    }
+    best.ok_or_else(|| "never run".to_owned())
+}
+
+fn compare(file: &str, names: &[&str]) -> Result<(), String> {
+    println!("best of {TURNS}            time              cycles  instructions");
+    println!("program    native ms   ours ms    share     share   ours/native");
+    let wanted = |name: &&str| names.is_empty() || names.contains(name);
+    let (mut shares, mut cycles, mut all) = (Vec::new(), Vec::new(), Run::default());
+    for name in PROGRAMS.iter().map(|program| program.name).filter(wanted) {
+        let [native, ours] = match turns(file, name) {
+            Ok(runs) => runs,
+            Err(error) => {
+                println!("{name:<10} {error}");
+                continue;
+            }
+        };
+        let share = native.nanoseconds as f64 / ours.nanoseconds as f64;
+        let by_cycles = native.cycles as f64 / ours.cycles as f64;
+        shares.push(share);
+        cycles.push(by_cycles);
+        println!(
+            "{name:<10} {:9.1} {:9.1} {:6.1} % {:7.1} % {:13.2}",
+            native.nanoseconds as f64 / 1e6,
+            ours.nanoseconds as f64 / 1e6,
+            share * 100.0,
+            by_cycles * 100.0,
+            ours.instructions as f64 / native.instructions as f64,
+        );
+        all.translating += ours.translating;
+        all.words += ours.words;
+        all.bytes += ours.bytes;
+    }
+    let mean = |shares: &[f64]| {
+        100.0 * (shares.iter().map(|share| share.ln()).sum::<f64>() / shares.len() as f64).exp()
+    };
+    println!(
+        "geometric mean of {:<2}         {:6.1} % {:7.1} %",
+        shares.len(),
+        mean(&shares),
+        mean(&cycles)
+    );
+    println!(
+        "translating: {:.0} ns for an ARM instruction, {:.2} bytes for each of its bytes",
+        all.translating as f64 / all.words as f64,
+        all.bytes as f64 / all.words as f64 / 4.0
+    );
+    Ok(())
+}

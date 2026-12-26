@@ -6,6 +6,7 @@ The repository's own commands, run as `cargo xtask COMMAND`:
 |---|---|
 | `check` | What a commit has to pass: format, lints for every target, tests, documentation and manifests, side by side |
 | `referee` | Runs the ARM programs of `bare` on an ARM Mac's own CPU and compares, or records with `--record` |
+| `speed` | Runs small programs translated from ARM and as this CPU's own code, and compares them: [crates/speed](../crates/speed). Needs Linux on x86-64 |
 | `vm` | Builds the monitor with its self-tests and runs them in virtual machines. Needs Linux on x86-64 with `/dev/kvm` |
 
 `src/check.rs` lists the steps of `check`; each builds in a directory of its own under `target/`, so that none waits for

@@ -37,7 +37,7 @@ pub use features::features;
 #[cfg(target_arch = "x86_64")]
 pub use memory::Error;
 #[cfg(target_arch = "x86_64")]
-pub use program::{End, RunError, run};
+pub use program::{End, RunError, run, run_then};
 #[cfg(target_arch = "x86_64")]
 pub use store::{StoreFile, identity};
 #[cfg(target_arch = "x86_64")]

@@ -179,6 +179,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "speed"
+version = "0.1.0"
+dependencies = [
+ "a64",
+ "cache",
+ "libc",
+ "linux-user",
+ "run-user",
+ "runtime",
+ "state",
+ "unit",
+ "xlate",
+]
+
+[[package]]
 name = "state"
 version = "0.1.0"
 dependencies = [

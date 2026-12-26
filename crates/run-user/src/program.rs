@@ -123,6 +123,22 @@ pub fn run(
     plan: &Plan,
     kept: Option<&Kept<'_>>,
 ) -> Result<End, RunError> {
+    run_then(program, hwcap, os, translator, plan, kept, |_| ()).map(|(end, ())| end)
+}
+
+/// [`run`], and then a look at the units it made.
+///
+/// # Errors
+/// As [`run`].
+pub fn run_then<T>(
+    program: &Program<'_>,
+    hwcap: [u64; 2],
+    os: &mut impl Os,
+    translator: &mut impl Translate,
+    plan: &Plan,
+    kept: Option<&Kept<'_>>,
+    then: impl FnOnce(&Cache) -> T,
+) -> Result<(End, T), RunError> {
     let (code, [user, kernel]) = Code::new(CODE, TABLES)?;
     let cache = Cache::new(user, kernel, 1, TABLE_ENTRIES);
     let mut memory = Translated {
@@ -159,7 +175,7 @@ pub fn run(
         kept.save();
     }
     match (stopped, running.end) {
-        (Stopped::Left, Some(end)) => Ok(end),
+        (Stopped::Left, Some(end)) => Ok((end, then(&cache))),
         (stopped, _) => Err(RunError::Stopped(stopped)),
     }
 }
