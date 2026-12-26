@@ -19,7 +19,7 @@ use unit::SpaceId;
 use xlate::Translator;
 
 use crate::blocks::Blocks;
-use crate::counts::What;
+use crate::counts::{Target, What};
 use crate::guest::Piece;
 use crate::lock::Once;
 use crate::system::{self, Said, System};
@@ -732,8 +732,8 @@ impl Host for Monitor {
             // Also for an address with a tag, which a unit may have taken out. If it has not, the runtime
             // does the access by hand.
             Ok(Filled::Mapped) => Next::Resume.into(),
-            Ok(Filled::ByHand(_)) => {
-                counts::about(What::ByHand);
+            Ok(Filled::ByHand(leaf)) => {
+                counts::about(What::ByHand(Target::new(leaf.at(at), leaf.allows.memory)));
                 AfterFault::ByHand
             }
             Err(Failed::Arm(fault)) => {

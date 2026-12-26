@@ -39,7 +39,7 @@ pub(crate) enum What {
     Memory,
     /// A fault that a page was mapped for, one where the access is done by hand, and one that ARM has too.
     Filled,
-    ByHand,
+    ByHand(Target),
     DataAbort,
     FloatFault,
     Interrupted,
@@ -51,6 +51,19 @@ pub(crate) enum What {
     Translate,
     Digest,
     Stored,
+}
+
+/// Where an access that is done by hand goes: the GiB it is in, and above that the kind of memory that ARM's tables
+/// say it is. The devices are below 4 GiB. What a device shares with ARM lies past the RAM, and is to be mapped: by
+/// hand each access takes some 10 us.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Target(u16);
+
+impl Target {
+    pub(crate) fn new(pa: u64, memory: u8) -> Target {
+        let kind = if memory & 0xf0 == 0 { memory >> 2 } else { 4 };
+        Target((pa >> 30) as u16 & 0xfff | u16::from(kind) << 12)
+    }
 }
 
 #[cfg(not(feature = "counts"))]
@@ -84,12 +97,14 @@ mod on {
     use unit::{Ctx, Stub, Unit};
 
     use super::What;
-    use crate::{host, log, percpu, start, x86};
+    use crate::{heap, host, log, percpu, start, x86};
 
     /// Places for different things, more than there are.
     const SLOTS: usize = 512;
     /// Places for instructions that Rust does, or has a part in. Those that come when all are taken are not told.
     const WORDS: usize = 2048;
+    /// What a [`Target`] says of the memory, a device's first.
+    const KINDS: [&str; 5] = ["nGnRnE", "nGnRE", "nGRE", "GRE", "normal memory"];
     /// So many of them the log gets.
     const TOLD: usize = 30;
     const SECONDS: u64 = 10;
@@ -154,7 +169,7 @@ mod on {
             What::Operate => (14, 0),
             What::Memory => (15, 0),
             What::Filled => (16, 0),
-            What::ByHand => (17, 0),
+            What::ByHand(target) => (17, target.0),
             What::DataAbort => (18, 0),
             What::FloatFault => (19, 0),
             What::Interrupted => (20, 0),
@@ -214,7 +229,11 @@ mod on {
             14 => "an instruction's work on registers".into(),
             15 => "an instruction's accesses".into(),
             16 => "fault: mapped".into(),
-            17 => "fault: by hand".into(),
+            17 => format!(
+                "fault: by hand, at {} GiB, {}",
+                detail & 0xfff,
+                KINDS[detail as usize >> 12]
+            ),
             18 => "fault: the ARM system's".into(),
             19 => "fault of floating point".into(),
             20 => "interrupt".into(),
@@ -348,8 +367,9 @@ mod on {
         let total: u64 = all.iter().map(|&(_, (_, cycles))| cycles).sum();
         let mhz = start::boot().tsc_hz / 1_000_000;
         log::log!(
-            "counts: {} ms on all vCPUs together",
-            total / mhz.max(1) / 1000
+            "counts: {} ms on all vCPUs together, {} MiB of heap left",
+            total / mhz.max(1) / 1000,
+            heap::left() >> 8
         );
         for (number, (times, cycles)) in all {
             log::log!(
