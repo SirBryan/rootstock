@@ -10,7 +10,7 @@ use core::arch::asm;
 ///
 /// # Safety
 /// Those 16 bytes are memory that may be read and written, and everybody who accesses it meanwhile
-/// does so with atomic accesses, or is translated code. The CPU has `cmpxchg16b`.
+/// does so with atomic accesses, or is ARM code. An x86-64 CPU has `cmpxchg16b`.
 pub unsafe fn exchange(at: *mut u8, bytes: usize, old: u128, new: u128) -> u128 {
     let offset = at.addr() % 16;
     assert!(
@@ -21,7 +21,7 @@ pub unsafe fn exchange(at: *mut u8, bytes: usize, old: u128, new: u128) -> u128 
     let shift = 8 * offset;
     let part = u128::MAX >> (128 - 8 * bytes) << shift;
     // SAFETY: the caller's word, and `whole` is aligned.
-    let step = |old, new| unsafe { cmpxchg16b(whole, old, new) };
+    let step = |old, new| unsafe { whole_step(whole, old, new) };
     let mut there = step(0, 0);
     loop {
         let found = (there & part) >> shift;
@@ -43,7 +43,8 @@ pub unsafe fn exchange(at: *mut u8, bytes: usize, old: u128, new: u128) -> u128 
 ///
 /// # Safety
 /// As for [`exchange`], and `at` is a multiple of 16.
-unsafe fn cmpxchg16b(at: *mut u8, old: u128, new: u128) -> u128 {
+#[cfg(target_arch = "x86_64")]
+unsafe fn whole_step(at: *mut u8, old: u128, new: u128) -> u128 {
     let (low, high): (u64, u64);
     // SAFETY: the caller's word. `rbx`, which Rust keeps for itself, is put back.
     unsafe {
@@ -56,6 +57,41 @@ unsafe fn cmpxchg16b(at: *mut u8, old: u128, new: u128) -> u128 {
             in("rcx") (new >> 64) as u64,
             inout("rax") old as u64 => low,
             inout("rdx") (old >> 64) as u64 => high,
+            options(nostack),
+        );
+    }
+    u128::from(high) << 64 | u128::from(low)
+}
+
+/// The same. It orders every access before and after it.
+///
+/// # Safety
+/// As for [`exchange`], and `at` is a multiple of 16.
+#[cfg(target_arch = "aarch64")]
+unsafe fn whole_step(at: *mut u8, old: u128, new: u128) -> u128 {
+    let (low, high): (u64, u64);
+    // SAFETY: the caller's word. Only the store says that the two loads were one, so what was there is
+    // stored again if it is not `old`.
+    unsafe {
+        asm!(
+            "2: ldaxp {low}, {high}, [{at}]",
+            "cmp {low}, {old_low}",
+            "ccmp {high}, {old_high}, #0, eq",
+            "csel {a}, {new_low}, {low}, eq",
+            "csel {b}, {new_high}, {high}, eq",
+            "stlxp {failed:w}, {a}, {b}, [{at}]",
+            "cbnz {failed:w}, 2b",
+            "dmb ish",
+            low = out(reg) low,
+            high = out(reg) high,
+            a = out(reg) _,
+            b = out(reg) _,
+            failed = out(reg) _,
+            at = in(reg) at,
+            old_low = in(reg) old as u64,
+            old_high = in(reg) (old >> 64) as u64,
+            new_low = in(reg) new as u64,
+            new_high = in(reg) (new >> 64) as u64,
             options(nostack),
         );
     }
