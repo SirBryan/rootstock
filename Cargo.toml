@@ -14,6 +14,7 @@ repository = "https://github.com/steelbrain/rootstock"
 # Every external dependency is declared here once, with a comment saying what it is for. A crate
 # takes it with `workspace = true`.
 [workspace.dependencies]
+unit = { path = "crates/unit" }
 
 # Every crate takes these with `[lints] workspace = true`; `cargo xtask check` fails one that
 # doesn't, and turns every warning into an error.

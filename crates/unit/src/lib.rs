@@ -1,0 +1,377 @@
+//! A unit: a piece of translated code as the translator writes it, the cache places it and the
+//! monitor reads it back (docs/interfaces.md, section 5).
+//!
+//! Nothing in a unit depends on where it will run but through a [`Reloc`] or an [`Exit`], so the same
+//! bytes serve every address, every process and the file.
+#![no_std]
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+/// What a translation depends on beyond the bytes it was made from. A new dependency is a new bit
+/// here, never an assumption. PAN is none: the CPU checks it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Ctx(pub u32);
+
+impl Ctx {
+    /// The code runs at EL1, in ring 0.
+    pub const EL1: Ctx = Ctx(1 << 0);
+    /// Floating point and NEON trap.
+    pub const FP_TRAPPED: Ctx = Ctx(1 << 1);
+    /// Data addresses carry a tag in their top byte.
+    pub const TBI: Ctx = Ctx(1 << 2);
+    /// One ARM instruction, then an exception.
+    pub const SINGLE_STEP: Ctx = Ctx(1 << 3);
+
+    /// Whether every bit of `bits` is set.
+    #[must_use]
+    pub const fn has(self, bits: Ctx) -> bool {
+        self.0 & bits.0 == bits.0
+    }
+
+    /// Both sets of bits.
+    #[must_use]
+    pub const fn with(self, bits: Ctx) -> Ctx {
+        Ctx(self.0 | bits.0)
+    }
+}
+
+/// An address space: an ASID, or [`SpaceId::GLOBAL`] for what every one of them shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct SpaceId(pub u32);
+
+impl SpaceId {
+    /// The kernel and Apple's shared region.
+    pub const GLOBAL: SpaceId = SpaceId(u32::MAX);
+}
+
+/// Which x86 flags of EFLAGS hold ARM flags; the rest are in the saved form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct HostFlags(pub u8);
+
+/// Where NZCV is at some point of a unit. `state` turns it into ARM's form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlagsAt {
+    /// In `Cpu.flags`.
+    Saved,
+    /// In EFLAGS as `cmp` leaves them: CF is the inverse of C.
+    Borrow,
+    /// In EFLAGS as `add` leaves them.
+    Carry,
+    /// N and Z in EFLAGS; C and V are 0.
+    Logic,
+    /// In EFLAGS as `ucomisd` leaves them.
+    FpCompare {
+        /// The operands were exchanged.
+        swapped: bool,
+    },
+    /// In `Cpu.flags`, and these in EFLAGS as well.
+    SavedAnd(HostFlags),
+}
+
+/// Where an ARM register is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Home {
+    /// In the host register with this number.
+    Reg(u8),
+    /// In its place in `Cpu`.
+    Slot,
+}
+
+/// Where every ARM register is at some point of a unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterMap {
+    /// X0 to X30, then SP.
+    pub x: [Home; 32],
+    /// V0 to V31.
+    pub v: [Home; 32],
+}
+
+/// A row's register map: [`MapId::PLAN`], or an index into [`Unit::maps`] plus one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MapId(pub u16);
+
+impl MapId {
+    /// Every register is where the machine's plan puts it.
+    pub const PLAN: MapId = MapId(0);
+
+    /// The index into [`Unit::maps`], or `None` for the plan.
+    #[must_use]
+    pub const fn index(self) -> Option<usize> {
+        (self.0 as usize).checked_sub(1)
+    }
+}
+
+/// The host code of one ARM instruction, or of a group fused into one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// Its first byte. It ends where the next row starts.
+    pub host: u32,
+    /// The word it was made from, counted from the request's first.
+    pub word: u32,
+    /// How many ARM instructions it is.
+    pub len: u8,
+    /// Where NZCV is at its start.
+    pub flags: FlagsAt,
+    /// Where the registers are at its start.
+    pub map: MapId,
+    /// From this byte of the row on, the instruction must not be started again.
+    pub commit: u16,
+}
+
+/// The row that holds the host offset `host`, in a table sorted by host offset.
+#[must_use]
+pub fn locate(side: &[Row], host: u32) -> Option<&Row> {
+    side.get(
+        side.partition_point(|row| row.host <= host)
+            .checked_sub(1)?,
+    )
+}
+
+/// Where a unit can be entered: registers in the plan, flags saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryPoint {
+    /// The ARM word, counted from the request's first.
+    pub word: u32,
+    /// Its host code.
+    pub host: u32,
+}
+
+/// A direct branch that leaves the unit: a `jmp rel32` whose displacement the cache writes, while
+/// other CPUs may be running it. So the displacement, at `host + 1`, is 4-aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exit {
+    /// The jump's first byte.
+    pub host: u32,
+    /// The ARM address it goes to, in bytes from the request's first word.
+    pub target: i64,
+}
+
+/// Where translated code asks the runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stub {
+    /// `rax` is an ARM address: find or make its code, and go there.
+    Lookup,
+    /// `rax` is the number of an exit that is not linked yet.
+    Link,
+    Svc,
+    Hvc,
+    Brk,
+    Undefined,
+    Eret,
+    /// A system register that is not a plain field of `Vcpu`.
+    SysRead,
+    SysWrite,
+    Tlbi,
+    Ic,
+    Dc,
+    At,
+    /// Where queued maintenance must be finished.
+    DsbIsh,
+    Isb,
+    Wfi,
+    Wfe,
+    Sev,
+    Yield,
+    /// A rare operation without a memory access.
+    Op(u16),
+    /// A rare form of a memory access.
+    Mem(u16),
+}
+
+/// A place in the code that depends on where the unit runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reloc {
+    /// 8 bytes at `at`: the ARM address of the request's first word, plus `add`.
+    GuestPc { at: u32, add: i64 },
+    /// A 4-byte displacement at `at`, counted from its end, to a stub.
+    Stub { at: u32, id: Stub },
+    /// The same, to a known function of the runtime.
+    Known { at: u32, id: u32 },
+}
+
+/// A piece of translated code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unit {
+    /// The host code.
+    pub code: Vec<u8>,
+    /// The words it was made from, sorted: what must not change.
+    pub used: Vec<Range<u32>>,
+    /// Sorted by word.
+    pub entries: Vec<EntryPoint>,
+    /// Sorted by host offset.
+    pub side: Vec<Row>,
+    /// The register maps the rows name, beside the plan.
+    pub maps: Vec<RegisterMap>,
+    pub exits: Vec<Exit>,
+    pub relocs: Vec<Reloc>,
+}
+
+/// What is wrong with a unit. One read from a file may be anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Malformed {
+    /// No code, or 2 GiB of it or more.
+    Code,
+    /// The words are not sorted, or a range is empty.
+    Used,
+    /// There is no entry, or one is out of order, outside the code or of a word not used.
+    Entries,
+    /// A row is out of order, outside the code, of a word not used, or names no map.
+    Side,
+    /// An exit is outside the code, misaligned, or not a `jmp rel32`.
+    Exits,
+    /// A relocation is outside the code.
+    Relocs,
+}
+
+/// The first byte of `jmp rel32`.
+pub const JMP: u8 = 0xe9;
+
+impl Unit {
+    /// Checks everything that placing and reading the unit rely on. It says nothing about whether the
+    /// code is right.
+    pub fn check(&self) -> Result<(), Malformed> {
+        let len = u32::try_from(self.code.len()).map_err(|_| Malformed::Code)?;
+        require(len > 0 && len <= i32::MAX as u32, Malformed::Code)?;
+        let inside = |at: u32, size: u32| at.checked_add(size).is_some_and(|end| end <= len);
+
+        require(
+            self.used.iter().all(|range| range.start < range.end),
+            Malformed::Used,
+        )?;
+        require(
+            self.used.is_sorted_by(|a, b| a.end <= b.start),
+            Malformed::Used,
+        )?;
+
+        require(!self.entries.is_empty(), Malformed::Entries)?;
+        require(
+            self.entries.is_sorted_by(|a, b| a.word < b.word),
+            Malformed::Entries,
+        )?;
+        let good = |entry: &EntryPoint| inside(entry.host, 1) && self.uses(entry.word);
+        require(self.entries.iter().all(good), Malformed::Entries)?;
+
+        require(
+            self.side.is_sorted_by(|a, b| a.host < b.host),
+            Malformed::Side,
+        )?;
+        let map = |row: &Row| row.map.index().is_none_or(|index| index < self.maps.len());
+        let good = |row: &Row| inside(row.host, 1) && self.uses(row.word) && map(row);
+        require(self.side.iter().all(good), Malformed::Side)?;
+
+        let good = |exit: &Exit| {
+            inside(exit.host, 5) && exit.host % 4 == 3 && self.code[exit.host as usize] == JMP
+        };
+        require(self.exits.iter().all(good), Malformed::Exits)?;
+
+        let good = |reloc: &Reloc| match *reloc {
+            Reloc::GuestPc { at, .. } => inside(at, 8),
+            Reloc::Stub { at, .. } | Reloc::Known { at, .. } => inside(at, 4),
+        };
+        require(self.relocs.iter().all(good), Malformed::Relocs)
+    }
+
+    /// Whether the unit was made from `word`.
+    #[must_use]
+    pub fn uses(&self, word: u32) -> bool {
+        let next = self.used.partition_point(|range| range.end <= word);
+        self.used
+            .get(next)
+            .is_some_and(|range| range.contains(&word))
+    }
+}
+
+fn require(holds: bool, or: Malformed) -> Result<(), Malformed> {
+    if holds { Ok(()) } else { Err(or) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn row(host: u32, word: u32) -> Row {
+        Row {
+            host,
+            word,
+            len: 1,
+            flags: FlagsAt::Saved,
+            map: MapId::PLAN,
+            commit: 0,
+        }
+    }
+
+    fn good() -> Unit {
+        Unit {
+            code: vec![0x90, 0x90, 0x90, JMP, 0, 0, 0, 0],
+            used: vec![2..4, 6..7],
+            entries: vec![EntryPoint { word: 2, host: 0 }],
+            side: vec![row(0, 2), row(2, 3), row(3, 6)],
+            exits: vec![Exit {
+                host: 3,
+                target: -8,
+            }],
+            ..Unit::default()
+        }
+    }
+
+    #[test]
+    fn an_offset_belongs_to_the_row_it_is_in() {
+        let side = [row(4, 0), row(9, 1)];
+        assert_eq!(locate(&side, 3), None);
+        assert_eq!(locate(&side, 4).unwrap().word, 0);
+        assert_eq!(locate(&side, 8).unwrap().word, 0);
+        assert_eq!(locate(&side, 9).unwrap().word, 1);
+        assert_eq!(locate(&side, 900).unwrap().word, 1);
+    }
+
+    #[test]
+    fn only_the_words_in_its_ranges_are_used() {
+        let used: Vec<u32> = (0..10).filter(|&word| good().uses(word)).collect();
+        assert_eq!(used, [2, 3, 6]);
+    }
+
+    #[test]
+    fn a_unit_that_would_break_its_reader_is_refused() {
+        type Damage = fn(&mut Unit);
+        let cases: &[(Damage, Malformed)] = &[
+            (|u| u.code.clear(), Malformed::Code),
+            (|u| u.used[1] = 3..5, Malformed::Used),
+            (|u| u.used[0] = 3..3, Malformed::Used),
+            (|u| u.entries.clear(), Malformed::Entries),
+            (|u| u.entries[0].host = 8, Malformed::Entries),
+            (|u| u.entries[0].word = 5, Malformed::Entries),
+            (|u| u.side[1].host = 0, Malformed::Side),
+            (|u| u.side[1].word = 4, Malformed::Side),
+            (|u| u.side[1].map = MapId(1), Malformed::Side),
+            (|u| u.exits[0].host = 4, Malformed::Exits),
+            (|u| u.exits[0].host = u32::MAX, Malformed::Exits),
+            (|u| u.code[3] = 0x90, Malformed::Exits),
+            (
+                |u| u.relocs.push(Reloc::GuestPc { at: 1, add: 0 }),
+                Malformed::Relocs,
+            ),
+            (
+                |u| {
+                    u.relocs.push(Reloc::Known {
+                        at: u32::MAX,
+                        id: 0,
+                    })
+                },
+                Malformed::Relocs,
+            ),
+        ];
+        assert_eq!(good().check(), Ok(()));
+        for (at, (damage, error)) in cases.iter().enumerate() {
+            let mut unit = good();
+            damage(&mut unit);
+            assert_eq!(unit.check(), Err(*error), "case {at}");
+        }
+    }
+}
