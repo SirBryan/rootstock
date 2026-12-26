@@ -213,12 +213,22 @@ the same version, or near it, but not the same code, and this machine's own has 
 
 The kernel's own work is the same: about as many instructions of ARM as of x86-64, and what runs without leaving translated code (`stat`, `open`, a byte of a file) takes 1.6 to 2.1 times as long, as other programs do.
 What takes longer leaves it: by `cargo xtask speed --where`, a first look at a page is three quarters the monitor's (the fault, the return to the program, and one TLBI for each page when it is unmapped).
+The kernel of these numbers was built without CONFIG_ARM64_TLB_RANGE, which distributions have on, as macOS does: with it one TLBI does for all pages of an unmapping, and that row and the build's are to be taken again.
 
-**A build is another matter: 6 % of native speed.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at all of them again, and links them:
-195 ms on this machine, 145 ms in the ordinary VM, and 3 921 ms on the monitor, 2 968 ms with a translation file (`cargo xtask speed --whole`, same machine and day, middle of 5 turns). Of its time on the monitor
-(`--where --whole`, on a Zen 4), 61 % is 171 000 direct branches that had to be linked, at 5.5 us each, and 16 % are 22 000 other ways to code that was not there yet, at 11 us. Translated code itself, the kernel's and the
-programs', has 13 %, translating 2.4 %. Each compiler is a process, an address space gets every unit of its program anew, out of memory, and for the few milliseconds that it lives that is nearly all it does. So units that
-processes with the same program share are worth more to compiles than everything in the table above.
+**A build runs at 24 % of native speed.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at all of them again, and links them: 111 ms on this machine, 90 ms
+in the ordinary VM, 508 ms on the monitor, and 478 ms with a translation file (`cargo xtask speed --whole`, a 13th-generation Core with 2 % of other work, 2026-12-26, middle of 5 turns). A compiler at another address in
+each process, as distributions build it, takes as long. It was 6 % before a process could take over the code of one that has ended: each compiler got every unit of its program anew.
+
+| Of its time on the monitor, on a Zen 4 (`--where --whole`) | |
+|---|--:|
+| Code of the programs, code of the kernel | 26 %, 12 % |
+| Direct branches between pages, linked anew in each process: 1 000 for each, at 0.55 us | 24 % |
+| Translating, once | 13 % |
+| TLBIs, one for each page that is unmapped, as this test kernel is built without ranges | 12 % |
+| Other ways to a page that the process has not come to yet | 6 % |
+| Page faults and returns from the kernel | 6 % |
+
+On 4 CPUs, with 4 compilers at a time, it takes 11 times the CPU time of this machine; why is open.
 
 ### What macOS's kernel asks of the CPU, for M4
 
