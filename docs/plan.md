@@ -46,6 +46,12 @@ The hashes and `gzip` lose, as their loops want more registers than there are an
 that says which registers it leaves alone (0.3 to 0.6 % of the instructions), and taking temporaries for dead that the ABI calls so (0.5 to 1.2 %). What is left is mostly ARM code that saves registers for its caller, so the
 careful compiler gains there only where it joins the call.
 
+Two more were tried on paper, over the same units and exact counts, and are left out of the fast compiler:
+- **Giving registers out anew at each instruction, by which is used next**, and not once for each loop. By a model of it with the same 3 registers, SQLite would execute 3.8 % fewer x86 instructions than with the maps, and awk 1.5 %,
+  Python 1.4 %, the C compiler 0.8 %, sort 0.4 % and Lua none. Moves between registers, which it needs where ways meet, are not in that. Not worth a second allocator.
+- **Joining a small function with its caller when both are on one page.** Of all calls, 5 % in Lua and at most 0.5 % in awk, the C compiler, Python, sort and SQLite go to a function that is on the caller's page, calls nothing and runs
+  10 instructions or fewer. On whatever page, it is 21, 27, 11, 19, 19 and 6 %. So this belongs to the careful compiler, whose units may span pages.
+
 The register plan is data. A second plan for CPUs with 32 general registers is a new table and a few new encodings, not a new translator.
 
 ### 2.2 Monitor (`mmu`, `gic`, `monitor`)
