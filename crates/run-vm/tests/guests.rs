@@ -7,7 +7,7 @@ mod tests {
     use run_vm::{End, Linux, Machine, flat};
     use std::fmt::Write;
     use std::iter::repeat;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     /// Programs of which the monitor cannot do everything yet. Where each stops is told, and is no failure.
@@ -127,7 +127,7 @@ mod tests {
     }
 
     /// The kernels (`Image-*`) of the directory `ROOTSTOCK_LINUX`, which is not part of the repository, and
-    /// its `initramfs.cpio`. `None` if the variable names none.
+    /// its `initramfs.cpio`. `None` if the variable names none, which `cargo xtask vm` says at its end.
     fn linux() -> Option<(Vec<PathBuf>, Vec<u8>)> {
         let Some(directory) = std::env::var_os("ROOTSTOCK_LINUX") else {
             println!("ROOTSTOCK_LINUX names no directory: nothing was tested");
@@ -154,10 +154,31 @@ mod tests {
         std::env::var(variable).map_or(otherwise, |n| n.parse().unwrap())
     }
 
-    /// A machine with `ROOTSTOCK_LINUX_CPUS` vCPUs, or 1, that starts `kernel`.
-    fn start(monitor: &[u8], kernel: &Path, initramfs: &[u8], more: &str) -> Machine<'static> {
+    /// The numbers of vCPUs that `ROOTSTOCK_LINUX_CPUS` lists, as in `1,4`.
+    fn cpus(otherwise: &str) -> Vec<u32> {
+        let list = std::env::var("ROOTSTOCK_LINUX_CPUS").unwrap_or_else(|_| otherwise.into());
+        list.split(',').map(|n| n.parse().unwrap()).collect()
+    }
+
+    /// Each kernel with each number of vCPUs.
+    fn each(kernels: &[PathBuf], cpus: &[u32]) -> Vec<(PathBuf, u32)> {
+        let with = |kernel: &PathBuf| {
+            cpus.iter()
+                .map(|&n| (kernel.clone(), n))
+                .collect::<Vec<_>>()
+        };
+        kernels.iter().flat_map(with).collect()
+    }
+
+    /// A machine that starts `kernel`.
+    fn start(
+        monitor: &[u8],
+        (kernel, cpus): &(PathBuf, u32),
+        initramfs: &[u8],
+        more: &str,
+    ) -> Machine<'static> {
         let mut machine = Machine::new(monitor.to_vec());
-        machine.cpus = number("ROOTSTOCK_LINUX_CPUS", 1);
+        machine.cpus = *cpus;
         machine.limit = Duration::from_secs(100);
         let linux = Linux {
             kernel: std::fs::read(kernel).unwrap(),
@@ -176,12 +197,13 @@ mod tests {
         };
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut failed = Vec::new();
-        for kernel in kernels {
-            let machine = start(&monitor, &kernel, &initramfs, "");
+        for guest in each(&kernels, &cpus("1")) {
+            let machine = start(&monitor, &guest, &initramfs, "");
             let outcome = machine.listen(|line, _| println!("{line}")).run().unwrap();
             println!(
-                "{}: {:?} after {:?}",
-                kernel.display(),
+                "{}, vCPUs: {}: {:?} after {:?}",
+                guest.0.display(),
+                guest.1,
                 outcome.end,
                 outcome.took
             );
@@ -190,14 +212,14 @@ mod tests {
             counts.for_each(|line| println!("{line}"));
             if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
                 println!("{}\n{}", outcome.log, outcome.cpus);
-                failed.push(kernel);
+                failed.push(guest);
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Types a command to the shell of the initramfs, and reads the answer. `ROOTSTOCK_LINUX_STARTS` says how
-    /// often each kernel starts; what one that fails has said is shown.
+    /// often each kernel starts with each number of vCPUs; what one that fails has said is shown.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
     fn linux_starts_to_a_shell_that_answers() {
@@ -207,11 +229,11 @@ mod tests {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let starts = number("ROOTSTOCK_LINUX_STARTS", 1);
         let mut failed = 0;
-        for kernel in kernels {
-            let name = kernel.display();
+        for guest in each(&kernels, &cpus("1,4")) {
+            let name = format!("{}, vCPUs: {}", guest.0.display(), guest.1);
             let mut times = Vec::new();
             for n in 1..=starts {
-                let machine = start(&monitor, &kernel, &initramfs, " guest.shell");
+                let machine = start(&monitor, &guest, &initramfs, " guest.shell");
                 let began = Instant::now();
                 let (mut asked, mut answered) = (None, None);
                 let listening = machine.listen(|line, control| match line {

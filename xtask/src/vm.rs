@@ -50,11 +50,29 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         )
         .current_dir(root)
         .status();
-    if succeeded("the tests on KVM", tests) {
+    let passed = succeeded("the tests on KVM", tests);
+    // These tests pass without a system to start, and that must not look like one that started.
+    match std::env::var_os("ROOTSTOCK_LINUX") {
+        None => eprintln!("xtask: Linux: NOT RUN, as ROOTSTOCK_LINUX is not set"),
+        Some(from) => eprintln!(
+            "xtask: Linux: from {}, initramfs {}",
+            from.display(),
+            checksum(&Path::new(&from).join("initramfs.cpio"))
+        ),
+    }
+    if passed {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Which programs Linux ran decides what the times of two runs say of each other.
+fn checksum(file: &Path) -> String {
+    let output = Command::new("sha256sum").arg(file).output();
+    let text = output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+    let sum = text.ok().and_then(|text| text.get(..12).map(str::to_owned));
+    sum.unwrap_or_else(|| "without a checksum".into())
 }
 
 pub(crate) fn succeeded(what: &str, status: std::io::Result<std::process::ExitStatus>) -> bool {

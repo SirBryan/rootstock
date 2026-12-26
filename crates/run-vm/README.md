@@ -26,8 +26,10 @@ cargo xtask vm code_of_both     # those with this in their names
 ```
 
 `tests/guests.rs` runs the ARM programs of [`bare`](../bare) and compares with a real chip's answers. With
-`ROOTSTOCK_LINUX` naming a directory with `Image-*` kernels and an `initramfs.cpio`, it starts these too, on
-`ROOTSTOCK_LINUX_CPUS` vCPUs. No kernel is part of this repository. What a kernel needs built in: PL011, GICv3, the
+`ROOTSTOCK_LINUX` naming a directory with `Image-*` kernels and an `initramfs.cpio`, it starts these too: once until
+their own tests have run, on 1 vCPU, and to a shell on 1 and on 4, or both on each number that `ROOTSTOCK_LINUX_CPUS`
+lists (`1,4`). Without it these two tests start nothing and pass, and the last line of `cargo xtask vm` says so. No kernel
+is part of this repository. What a kernel needs built in: PL011, GICv3, the
 architected timer, PSCI, an initramfs, and 47 bits of address with 16 KiB pages or 39 with 4 KiB. The archive's last
 line on the console is to be `guest: all is well`, and then the machine is switched off. With `guest.shell` on the
 kernel's command line it is to say `guest: shell`, give the console to a shell, and switch off when that ends.
