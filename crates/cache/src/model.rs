@@ -1,0 +1,305 @@
+//! Several vCPUs run, link and look up units in a small area while others change the bytes and the
+//! mappings the units were made from. No CPU executes the code: each vCPU here is a thread that reads
+//! a unit's stamp, follows its jump, and checks that what it is in is what it may be in.
+extern crate std;
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::vec;
+
+use unit::{EntryPoint, Exit, JMP, Reloc};
+
+use super::*;
+use crate::area::load_16;
+use crate::tests::{At, area};
+
+const VCPUS: usize = 4;
+const SPACES: u32 = 2;
+const PAGES: u64 = 8;
+const FRAMES: u64 = 12;
+const WORDS: u32 = 4;
+/// Too little for every unit there can be, so memory is used again all the time.
+const CODE: usize = 64 * 40;
+
+/// A page's mapping: how often it changed, and the frame.
+fn mapping(generation: u64, frame: u64) -> u64 {
+    generation << 8 | frame
+}
+
+/// The guest: what is written now, and what a finished drop has made certain.
+struct Guest {
+    bytes: [AtomicU32; FRAMES as usize],
+    bytes_settled: [AtomicU32; FRAMES as usize],
+    maps: [[AtomicU64; PAGES as usize]; SPACES as usize],
+    maps_settled: [[AtomicU64; PAGES as usize]; SPACES as usize],
+    stop: AtomicBool,
+}
+
+/// xorshift64.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+}
+
+/// 8 bytes ARM address, 8 bytes mapping, 4 bytes of the frame's version, `nop`s, `jmp`.
+const STAMP: u32 = 27;
+
+fn translate(word: u32, target: i64, map: u64, version: u32) -> Unit {
+    let mut code = vec![0; 8];
+    code.extend(map.to_le_bytes());
+    code.extend(version.to_le_bytes());
+    code.extend([0x90; 7]);
+    code.extend([JMP, 0, 0, 0, 0]);
+    Unit {
+        code,
+        used: core::iter::once(word..word + 1).collect(),
+        entries: vec![EntryPoint { word, host: 0 }],
+        exits: vec![Exit {
+            host: STAMP,
+            target,
+        }],
+        relocs: vec![Reloc::GuestPc {
+            at: 0,
+            add: i64::from(word) * 4,
+        }],
+        ..Unit::default()
+    }
+}
+
+struct Vcpu<'a> {
+    cache: &'a Cache,
+    guest: &'a Guest,
+    at: At,
+    number: usize,
+    space: u32,
+    random: Random,
+    linked: u64,
+    looked_up: u64,
+}
+
+impl Vcpu<'_> {
+    fn quiet(&self) {
+        self.cache.quiet(self.number);
+    }
+
+    /// Finds or makes the code of `pc`. It is quiet when it has to wait for room.
+    fn get(&mut self, pc: u64) -> Found {
+        let (page, word) = (pc / PAGE, (pc % PAGE / 4) as u32);
+        loop {
+            let since = self.cache.now();
+            let map = self.guest.maps[self.space as usize][page as usize].load(Ordering::SeqCst);
+            let frame = map & 0xff;
+            let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
+            let key = Key {
+                frame,
+                va_page: page * PAGE,
+                ctx: Ctx(0),
+                space: SpaceId(self.space),
+            };
+            if let Some(found) = self.cache.find(&key, word) {
+                return found;
+            }
+            if self.random.below(4) == 0 {
+                std::thread::yield_now();
+            }
+            let next = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
+            let target = next.wrapping_sub(key.va_page).cast_signed();
+            let unit = translate(word, target, map, version);
+            match self
+                .cache
+                .place(key, since, &[0; WORDS as usize], &unit, &self.at)
+            {
+                Ok(_) | Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Full) => {
+                    self.cache
+                        .drop_mapping(Some(SpaceId(self.space)), 0..=u64::MAX);
+                    self.quiet();
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+    }
+
+    /// Runs the unit at `host`, which must be the code of `pc`. Returns where its jump goes, by ARM
+    /// address if that is known, and host address.
+    fn run(&mut self, host: u64, pc: u64) -> u64 {
+        if self.random.below(16) == 0 {
+            // The host takes the CPU away for a while, with the unit's address in its hands.
+            for _ in 0..8 {
+                std::thread::yield_now();
+            }
+        }
+        let page = (pc / PAGE) as usize;
+        let map_floor = self.guest.maps_settled[self.space as usize][page].load(Ordering::SeqCst);
+        let versions = self
+            .guest
+            .bytes_settled
+            .each_ref()
+            .map(|v| v.load(Ordering::SeqCst));
+        // SAFETY: a unit's stamp. If the cache is right nobody writes it while this vCPU is here.
+        let (at, map, version) = unsafe { (host as *const (u64, u64, u32)).read_volatile() };
+        assert_eq!(at, pc, "another unit's code");
+        assert!(map >> 8 >= map_floor, "an old mapping's code");
+        assert!(
+            version >= versions[(map & 0xff) as usize],
+            "old bytes' code"
+        );
+        // SAFETY: the jump's displacement, which the cache writes with atomic stores.
+        let distance = unsafe { &*((host + u64::from(STAMP) + 1) as *const AtomicU32) };
+        let distance = distance.load(Ordering::Acquire).cast_signed();
+        (host + u64::from(STAMP) + 5).wrapping_add_signed(distance.into())
+    }
+
+    fn go(&mut self) {
+        for turn in 0.. {
+            if turn % 64 == 0 && self.guest.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            self.space = self.random.below(SPACES.into()) as u32;
+            self.quiet();
+            let table = self.cache.table(SpaceId(self.space), Ctx(0)).unwrap();
+            let mut pc = self.random.below(PAGES) * PAGE + self.random.below(WORDS.into()) * 4;
+            // SAFETY: inside the table by its mask.
+            let entry = unsafe { load_16((table.at + (pc << 2 & table.mask)) as *const Entry) };
+            let mut host = entry.host;
+            if entry.pc == pc {
+                self.looked_up += 1;
+            } else {
+                let found = self.get(pc);
+                self.cache.enter(table, found);
+                host = found.host;
+            }
+            for _ in 0..self.random.below(12) {
+                let next = self.run(host, pc);
+                // SAFETY: a stub's bytes, written before the unit could be found, or a unit's.
+                let stub = unsafe { (next as *const [u8; 5]).read_volatile() };
+                let is_stub = next == host + u64::from(STAMP) + 5;
+                if is_stub {
+                    assert_eq!(stub[0], 0xb8);
+                    let exit = ExitId(u32::from_le_bytes(stub[1..].try_into().unwrap()));
+                    pc = self.cache.target(exit).unwrap();
+                    let page = pc & !(PAGE - 1);
+                    let map = &self.guest.maps[self.space as usize][(page / PAGE) as usize];
+                    let frame = map.load(Ordering::SeqCst) & 0xff;
+                    let space = SpaceId(self.space);
+                    let key = Key {
+                        frame,
+                        va_page: page,
+                        ctx: Ctx(0),
+                        space,
+                    };
+                    // Making it might be quiet, after which the exit has no meaning.
+                    match self.cache.find(&key, (pc % PAGE / 4) as u32) {
+                        Some(to) => {
+                            self.linked += u64::from(self.cache.link(exit, to));
+                            host = to.host;
+                        }
+                        None => host = self.get(pc).host,
+                    }
+                } else {
+                    // The jump goes to a unit: take its word for the address, and hold it to that.
+                    // SAFETY: a unit's stamp, as in `run`.
+                    pc = unsafe { (next as *const u64).read_volatile() };
+                    assert!(
+                        pc / PAGE < PAGES && pc % PAGE < u64::from(WORDS) * 4,
+                        "no unit"
+                    );
+                    host = next;
+                }
+            }
+        }
+        self.cache.away(self.number);
+    }
+}
+
+/// Changes bytes and mappings the way the guest's kernel does: write, drop, wait for the `dsb`.
+fn change(cache: &Cache, guest: &Guest, changes: u32) {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let finish = |moment| {
+        while !cache.passed(moment) {
+            std::thread::yield_now();
+        }
+    };
+    for _ in 0..changes {
+        if random.below(2) == 0 {
+            let frame = random.below(FRAMES) as usize;
+            let version = guest.bytes[frame].fetch_add(1, Ordering::SeqCst) + 1;
+            if random.below(4) == 0 {
+                finish(cache.drop_changed(|key, _, _| key.frame != frame as u64));
+            } else {
+                finish(cache.drop_frame(frame as u64));
+            }
+            guest.bytes_settled[frame].store(version, Ordering::SeqCst);
+        } else {
+            let (space, page) = (random.below(SPACES.into()) as u32, random.below(PAGES));
+            let map = &guest.maps[space as usize][page as usize];
+            let generation = (map.load(Ordering::SeqCst) >> 8) + 1;
+            map.store(mapping(generation, random.below(FRAMES)), Ordering::SeqCst);
+            finish(match random.below(8) {
+                0 => cache.drop_space(SpaceId(space)),
+                1 => cache.drop_mapping(None, page * PAGE..=page * PAGE + 3),
+                _ => cache.drop_mapping(Some(SpaceId(space)), page * PAGE..=page * PAGE),
+            });
+            let settled = &guest.maps_settled[space as usize][page as usize];
+            settled.store(generation, Ordering::SeqCst);
+        }
+    }
+}
+
+#[test]
+fn no_vcpu_runs_what_was_dropped() {
+    let level = || Level {
+        code: area(CODE),
+        tables: area(4096),
+    };
+    let (user, kernel) = (level(), level());
+    let link = user.code.run(0);
+    let cache = Cache::new(user, kernel, VCPUS, 16);
+    let map = || core::array::from_fn(|page| AtomicU64::new(mapping(0, page as u64)));
+    let guest = Guest {
+        bytes: Default::default(),
+        bytes_settled: Default::default(),
+        maps: [map(), map()],
+        maps_settled: Default::default(),
+        stop: AtomicBool::new(false),
+    };
+    std::thread::scope(|scope| {
+        let vcpus: [_; VCPUS] = core::array::from_fn(|number| {
+            let (cache, guest) = (&cache, &guest);
+            scope.spawn(move || {
+                let random = Random(number as u64 + 1);
+                let (space, linked, looked_up) = (0, 0, 0);
+                let at = At(link);
+                let mut vcpu = Vcpu {
+                    cache,
+                    guest,
+                    at,
+                    number,
+                    space,
+                    random,
+                    linked,
+                    looked_up,
+                };
+                // A failed vCPU must not leave the others waiting for its `quiet`.
+                let went = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| vcpu.go()));
+                cache.away(number);
+                went.map(|()| (vcpu.linked, vcpu.looked_up))
+            })
+        });
+        change(&cache, &guest, 20_000);
+        guest.stop.store(true, Ordering::Relaxed);
+        for vcpu in vcpus {
+            let (linked, looked_up) = vcpu.join().unwrap().unwrap();
+            assert!(
+                linked > 100 && looked_up > 100,
+                "{linked} links, {looked_up} table hits"
+            );
+        }
+    });
+}

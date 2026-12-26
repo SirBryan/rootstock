@@ -1,0 +1,489 @@
+//! One vCPU's view: what each call does, in the order a runtime makes them.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use unit::{EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc};
+
+use super::*;
+use crate::area::load_16;
+
+/// Memory for an area, written and read at the same address.
+pub(crate) fn area(len: usize) -> Area {
+    #[repr(C, align(64))]
+    #[derive(Clone)]
+    struct Line([u8; 64]);
+    let memory = Vec::leak(vec![Line([0; 64]); len / 64]);
+    let write = core::ptr::NonNull::from(&mut *memory).cast::<u8>();
+    // SAFETY: leaked, so it lives for ever, and nothing else has it.
+    unsafe { Area::new(write, write.as_ptr() as u64, len) }.unwrap()
+}
+
+/// Every stub and function at one address in reach of the areas.
+pub(crate) struct At(pub(crate) u64);
+
+impl Addresses for At {
+    fn stub(&self, _: Stub, _: Ctx) -> Option<u64> {
+        Some(self.0)
+    }
+    fn known(&self, id: u32, _: Ctx) -> Option<u64> {
+        (id == 0).then_some(self.0)
+    }
+}
+
+fn read<const N: usize>(host: u64) -> [u8; N] {
+    // SAFETY: the tests read only what they placed, from one thread.
+    unsafe { (host as *const [u8; N]).read() }
+}
+
+/// Where the jump at `host` goes.
+fn jump(host: u64) -> u64 {
+    assert_eq!(read::<1>(host), [JMP]);
+    let distance = i32::from_le_bytes(read(host + 1));
+    (host + 5).wrapping_add_signed(distance.into())
+}
+
+fn lookup(table: Table, pc: u64) -> Entry {
+    // SAFETY: inside the table by its mask.
+    unsafe { load_16((table.at + (pc << 2 & table.mask)) as *const Entry) }
+}
+
+const CODE: usize = 4096;
+const EL1: Ctx = Ctx::EL1;
+const EL0: Ctx = Ctx(0);
+const WORDS: [u32; 4096] = [7; 4096];
+
+struct Bench {
+    cache: Cache,
+    at: At,
+}
+
+fn bench() -> Bench {
+    let user = Level {
+        code: area(CODE),
+        tables: area(4096),
+    };
+    let kernel = Level {
+        code: area(CODE),
+        tables: area(4096),
+    };
+    let at = At(user.code.run(0));
+    Bench {
+        cache: Cache::new(user, kernel, 1, 16),
+        at,
+    }
+}
+
+/// Two words, `word` and the next, that jump `target` bytes from the page's start.
+fn piece(word: u32, target: i64) -> Unit {
+    let row = Row {
+        host: 0,
+        word,
+        len: 1,
+        flags: FlagsAt::Saved,
+        map: MapId::PLAN,
+        commit: 0,
+    };
+    Unit {
+        code: vec![0x90, 0x90, 0x90, JMP, 0, 0, 0, 0],
+        used: core::iter::once(word..word + 2).collect(),
+        entries: vec![EntryPoint { word, host: 0 }],
+        side: vec![
+            row,
+            Row {
+                host: 3,
+                word: word + 1,
+                ..row
+            },
+        ],
+        exits: vec![Exit { host: 3, target }],
+        ..Unit::default()
+    }
+}
+
+fn key(frame: u64, va_page: u64, space: u32) -> Key {
+    Key {
+        frame,
+        va_page,
+        ctx: EL0,
+        space: SpaceId(space),
+    }
+}
+
+impl Bench {
+    fn place(&self, key: Key, unit: &Unit) -> Result<Found, PlaceError> {
+        self.cache
+            .place(key, self.cache.now(), &WORDS, unit, &self.at)?;
+        Ok(self.cache.find(&key, unit.entries[0].word).unwrap())
+    }
+
+    /// The exit whose stub the unit's jump goes to.
+    fn asked(&self, found: Found) -> ExitId {
+        let stub = jump(found.host + 3);
+        assert_eq!(read::<1>(stub), [0xb8]);
+        assert_eq!(jump(stub + 5), self.at.0);
+        ExitId(u32::from_le_bytes(read(stub + 1)))
+    }
+}
+
+const A: u64 = 0x10000;
+const B: u64 = 0x20000;
+
+#[test]
+fn a_unit_is_found_by_the_words_it_can_be_entered_at() {
+    let b = bench();
+    let found = b.place(key(1, A, 5), &piece(4, 0)).unwrap();
+    assert_eq!(found.pc, A + 16);
+    assert_eq!(b.cache.find(&key(1, A, 5), 5), None);
+    for other in [
+        key(2, A, 5),
+        key(1, B, 5),
+        key(1, A, 6),
+        Key {
+            ctx: EL1,
+            ..key(1, A, 5)
+        },
+    ] {
+        assert_eq!(b.cache.find(&other, 4), None);
+    }
+}
+
+#[test]
+fn relocations_get_the_address_the_unit_is_at() {
+    let b = bench();
+    let mut unit = piece(0, 0);
+    unit.code.extend([0; 16]);
+    unit.relocs = vec![
+        Reloc::GuestPc { at: 8, add: -4 },
+        Reloc::Stub {
+            at: 16,
+            id: Stub::Svc,
+        },
+        Reloc::Known { at: 20, id: 0 },
+    ];
+    b.place(key(9, B, 5), &piece(0, 0)).unwrap();
+    let host = b.place(key(1, A, 5), &unit).unwrap().host;
+    assert_eq!(u64::from_le_bytes(read(host + 8)), A - 4);
+    for at in [16, 20] {
+        let distance = i32::from_le_bytes(read(host + at));
+        assert_eq!((host + at + 4).wrapping_add_signed(distance.into()), b.at.0);
+    }
+    unit.relocs[2] = Reloc::Known { at: 20, id: 1 };
+    assert_eq!(b.place(key(1, B, 5), &unit), Err(PlaceError::OutOfReach));
+    let far = At(b.at.0 ^ 1 << 40);
+    let placed = b
+        .cache
+        .place(key(1, B, 5), b.cache.now(), &WORDS, &piece(0, 0), &far);
+    assert_eq!(placed, Err(PlaceError::OutOfReach));
+}
+
+#[test]
+fn a_link_is_cut_when_its_target_goes() {
+    let b = bench();
+    let from = b.place(key(1, A, 5), &piece(0, (B - A) as i64)).unwrap();
+    let to = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
+    let exit = b.asked(from);
+    assert_eq!(b.cache.target(exit), Some(B));
+    assert!(b.cache.link(exit, to));
+    assert_eq!(jump(from.host + 3), to.host);
+    b.cache.drop_frame(2);
+    assert_eq!(b.asked(from), exit);
+    assert!(!b.cache.link(exit, to));
+}
+
+#[test]
+fn a_unit_linked_to_itself_can_be_dropped() {
+    let b = bench();
+    let unit = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    assert!(b.cache.link(b.asked(unit), unit));
+    assert_eq!(jump(unit.host + 3), unit.host);
+    b.cache.drop_frame(1);
+    b.asked(unit);
+}
+
+#[test]
+fn links_stay_in_a_space_a_context_or_go_to_the_global_one() {
+    let global = SpaceId::GLOBAL.0;
+    let cases = [
+        (5, EL0, 5, EL0, true),
+        (5, EL0, global, EL0, true),
+        (5, EL0, 6, EL0, false),
+        (global, EL0, 5, EL0, false),
+        (global, EL1, global, EL1, true),
+        (global, EL0, global, EL1, false),
+        (5, EL0, 5, Ctx::FP_TRAPPED, false),
+    ];
+    for (space, ctx, to_space, to_ctx, allowed) in cases {
+        let b = bench();
+        let from = b
+            .place(
+                Key {
+                    ctx,
+                    ..key(1, A, space)
+                },
+                &piece(0, (B - A) as i64),
+            )
+            .unwrap();
+        let to = b
+            .place(
+                Key {
+                    ctx: to_ctx,
+                    ..key(2, B, to_space)
+                },
+                &piece(0, 0),
+            )
+            .unwrap();
+        assert_eq!(
+            b.cache.link(b.asked(from), to),
+            allowed,
+            "{space} to {to_space}"
+        );
+    }
+    let b = bench();
+    let from = b.place(key(1, A, 5), &piece(0, 4)).unwrap();
+    let to = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
+    assert!(!b.cache.link(b.asked(from), to), "the exit goes elsewhere");
+}
+
+#[test]
+fn a_dropped_unit_leaves_every_table_it_was_in() {
+    let b = bench();
+    let shared = b.place(key(1, A, SpaceId::GLOBAL.0), &piece(3, 0)).unwrap();
+    let own = b.place(key(2, B, 5), &piece(5, 0)).unwrap();
+    let tables = [5, 6].map(|space| b.cache.table(SpaceId(space), EL0).unwrap());
+    let entry = Entry {
+        pc: shared.pc,
+        host: shared.host,
+    };
+    for table in tables {
+        assert_eq!(lookup(table, shared.pc), Entry::EMPTY);
+        assert!(b.cache.enter(table, shared));
+        assert_eq!(lookup(table, shared.pc), entry);
+    }
+    assert!(b.cache.enter(tables[0], own));
+    assert!(!b.cache.enter(tables[1], own), "another space's");
+    assert!(
+        !b.cache.enter(b.cache.table(SpaceId(5), EL1).unwrap(), own),
+        "another context's"
+    );
+    b.cache.drop_frame(1);
+    assert_eq!(
+        tables.map(|table| lookup(table, shared.pc)),
+        [Entry::EMPTY; 2]
+    );
+    assert_eq!(lookup(tables[0], own.pc).host, own.host);
+    assert!(!b.cache.enter(tables[0], shared));
+}
+
+#[test]
+fn an_entry_that_took_a_dropped_ones_place_stays() {
+    let b = bench();
+    let table = b.cache.table(SpaceId(5), EL0).unwrap();
+    let old = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    let new = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
+    assert!(b.cache.enter(table, old) && b.cache.enter(table, new));
+    b.cache.drop_frame(1);
+    assert_eq!(
+        lookup(table, new.pc),
+        Entry {
+            pc: new.pc,
+            host: new.host
+        }
+    );
+}
+
+#[test]
+fn each_drop_takes_what_it_names() {
+    let global = SpaceId::GLOBAL.0;
+    let keys = [
+        key(1, A, 5),
+        key(1, B, 6),
+        key(2, A, 6),
+        key(3, A, global),
+        key(4, 0u64.wrapping_sub(PAGE), 5),
+    ];
+    type Act = fn(&Cache) -> Moment;
+    let cases: &[(&str, Act, [bool; 5])] = &[
+        (
+            "frame",
+            |c| c.drop_frame(1),
+            [false, false, true, true, true],
+        ),
+        (
+            "a page of a space",
+            |c| c.drop_mapping(Some(SpaceId(5)), A + 8..=A + 11),
+            [false, true, true, false, true],
+        ),
+        (
+            "a page of all",
+            |c| c.drop_mapping(None, A..=A),
+            [false, true, false, false, true],
+        ),
+        (
+            "the last page",
+            |c| c.drop_mapping(None, B + PAGE..=u64::MAX),
+            [true, true, true, true, false],
+        ),
+        (
+            "a space",
+            |c| c.drop_space(SpaceId(6)),
+            [true, false, false, true, true],
+        ),
+        (
+            "changed",
+            |c| {
+                c.drop_changed(|k, w, was| {
+                    assert_eq!((w, was), (0, &[7, 7][..]));
+                    k.frame != 2
+                })
+            },
+            [true, true, false, true, true],
+        ),
+    ];
+    for (name, act, stay) in cases {
+        let b = bench();
+        for key in keys {
+            b.place(key, &piece(0, 0)).unwrap();
+        }
+        act(&b.cache);
+        assert_eq!(
+            keys.map(|key| b.cache.find(&key, 0).is_some()),
+            *stay,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_translation_that_a_drop_overtook_is_refused() {
+    type Act = fn(&Cache) -> Moment;
+    let cases: &[(Act, bool)] = &[
+        (|c| c.drop_frame(1), true),
+        (|c| c.drop_frame(2), false),
+        (|c| c.drop_mapping(Some(SpaceId(5)), A..=A), true),
+        (|c| c.drop_mapping(None, A + PAGE - 1..=A + PAGE), true),
+        (|c| c.drop_mapping(None, A + PAGE..=u64::MAX), false),
+        (|c| c.drop_mapping(Some(SpaceId(6)), 0..=u64::MAX), false),
+        (|c| c.drop_space(SpaceId(5)), true),
+        (|c| c.drop_space(SpaceId(6)), false),
+        (|c| c.drop_changed(|_, _, _| true), true),
+    ];
+    for (at, (act, refused)) in cases.iter().enumerate() {
+        let b = bench();
+        let since = b.cache.now();
+        // The page is copied here; then another vCPU changes it and finds nothing to drop.
+        act(&b.cache);
+        let placed = b
+            .cache
+            .place(key(1, A, 5), since, &WORDS, &piece(0, 0), &b.at);
+        assert_eq!(placed == Err(PlaceError::Overtaken), *refused, "case {at}");
+        assert!(
+            b.place(key(1, A, 5), &piece(8, 0)).is_ok(),
+            "case {at}, again"
+        );
+    }
+    let b = bench();
+    let since = b.cache.now();
+    for _ in 0..300 {
+        b.cache.drop_frame(2);
+    }
+    let placed = b
+        .cache
+        .place(key(1, A, 5), since, &WORDS, &piece(0, 0), &b.at);
+    assert_eq!(placed, Err(PlaceError::Overtaken), "too long ago to know");
+}
+
+#[test]
+fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
+    let b = bench();
+    b.cache.quiet(0);
+    let mut frames = 0;
+    while b.place(key(frames, A, 5), &piece(0, 0)).is_ok() {
+        frames += 1;
+    }
+    assert_eq!(frames, CODE as u64 / 64);
+    let first = b.cache.find(&key(0, A, 5), 0).unwrap();
+    let moment = b.cache.drop_frame(0);
+    assert!(!b.cache.passed(moment));
+    assert_eq!(
+        b.place(key(frames, A, 5), &piece(0, 0)),
+        Err(PlaceError::Full)
+    );
+    let (id, row) = b.cache.find_host(first.host + 4).unwrap();
+    assert_eq!((id, row.word), (first.unit, 1), "a vCPU may still be in it");
+
+    b.cache.quiet(0);
+    assert!(b.cache.passed(moment));
+    let next = b.place(key(frames, A, 5), &piece(2, 0)).unwrap();
+    assert_eq!(next.host, first.host);
+    assert_ne!(next.unit, first.unit);
+    assert_eq!(b.cache.key(first.unit), None);
+}
+
+#[test]
+fn a_drop_waits_for_a_unit_that_was_dropped_for_another_reason() {
+    let b = bench();
+    b.cache.quiet(0);
+    b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    // Dropped to make room, with vCPU 0 still in it; then its bytes change.
+    let room = b.cache.drop_mapping(None, 0..=u64::MAX);
+    assert_eq!(b.cache.drop_frame(1), room);
+    assert_eq!(b.cache.drop_changed(|_, _, _| true), room);
+    assert!(!b.cache.passed(room));
+    assert!(
+        b.cache.passed(b.cache.drop_frame(2)),
+        "that is another frame's"
+    );
+    b.cache.quiet(0);
+    assert!(b.cache.passed(b.cache.drop_frame(1)));
+}
+
+#[test]
+fn a_vcpu_that_is_away_is_not_waited_for() {
+    let b = bench();
+    b.cache.quiet(0);
+    b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    b.place(key(2, A, 5), &piece(0, 0)).unwrap();
+    b.cache.away(0);
+    let moment = b.cache.drop_frame(1);
+    assert!(b.cache.passed(moment));
+    b.cache.quiet(0);
+    assert!(b.cache.passed(moment));
+    assert!(!b.cache.passed(b.cache.drop_frame(2)));
+    assert!(
+        b.cache.passed(b.cache.drop_frame(3)),
+        "nothing was made of it"
+    );
+}
+
+#[test]
+fn only_a_units_own_code_has_rows() {
+    let b = bench();
+    let found = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
+    let word = |at: u64| b.cache.find_host(found.host + at).map(|(_, row)| row.word);
+    assert_eq!(
+        [0, 2, 3, 7, 8, 64].map(word),
+        [Some(0), Some(0), Some(1), Some(1), None, None]
+    );
+    assert_eq!(b.cache.find_host(found.host - 1), None);
+}
+
+#[test]
+fn a_space_that_ends_gives_its_tables_back() {
+    let b = bench();
+    // Room for 16 tables of 256 bytes.
+    for space in 0..100 {
+        assert!(
+            b.cache.table(SpaceId(space), EL0).is_some(),
+            "space {space}"
+        );
+        b.cache.drop_space(SpaceId(space));
+    }
+}
+
+#[test]
+fn a_unit_with_words_past_its_page_is_refused() {
+    let b = bench();
+    let placed = b.place(key(1, A, 5), &piece(4095, 0));
+    assert_eq!(placed, Err(PlaceError::Malformed(Malformed::Used)));
+}
