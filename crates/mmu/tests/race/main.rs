@@ -272,6 +272,32 @@ mod tests {
             }
         }
 
+        /// The monitor's other wait: until all others have let go of something that is not a table, such
+        /// as code. Each of them may be waiting for this one in `finish` at the same time.
+        fn wait_for_all(&mut self) {
+            let (on, cpu) = (self.on, self.on.cpu);
+            let before: Vec<u64> = {
+                let mut w = on.step();
+                w.cpus.iter_mut().for_each(|c| c.interrupt = true);
+                w.cpus.iter().map(|c| c.quiet).collect()
+            };
+            for (other, before) in before.into_iter().enumerate().filter(|(n, _)| *n != cpu) {
+                loop {
+                    let mut w = on.step();
+                    w.cpus[cpu].quiet += 1;
+                    if w.cpus[other].away || w.cpus[other].quiet > before {
+                        break;
+                    }
+                    let answers = w.broken != Broken::OtherWait;
+                    drop(w);
+                    if answers {
+                        self.shadow.answer(&on);
+                    }
+                    on.pause();
+                }
+            }
+        }
+
         fn act(&mut self) {
             self.boundary();
             match self.below(40) {
@@ -282,9 +308,11 @@ mod tests {
                 3..=14 => self.change_tables(),
                 15 => {
                     self.shadow.sleep(&self.on);
+                    self.on.step().cpus[self.on.cpu].away = true;
                     for _ in 0..self.below(30) {
                         self.on.pause();
                     }
+                    self.on.step().cpus[self.on.cpu].away = false;
                     self.shadow.wake(&self.on);
                 }
                 16 if self.below(4) == 0 => self.shadow.drop_all(&self.on),
@@ -295,6 +323,7 @@ mod tests {
                     };
                     self.shadow.invalidate_here(&self.on, op);
                 }
+                20 => self.wait_for_all(),
                 // The page that the ARM kernel has just been asked for, before the program is back.
                 18 | 19 => {
                     let va = {
@@ -345,6 +374,7 @@ mod tests {
                 on.pause();
             }
             v.shadow.sleep(&on);
+            on.step().cpus[on.cpu].away = true;
         });
         let w = machine.world();
         if end.is_err() && trace {
@@ -429,6 +459,7 @@ mod tests {
             Broken::Keep,
             Broken::Request,
             Broken::ByHand,
+            Broken::OtherWait,
             Broken::StoreOrder,
         ] {
             let (failures, ..) = search(0, 20_000, broken, false);

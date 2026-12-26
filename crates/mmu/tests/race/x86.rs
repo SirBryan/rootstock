@@ -57,6 +57,8 @@ pub(crate) enum Broken {
     Request,
     /// Accesses by hand are not announced.
     ByHand,
+    /// The monitor's other waits do not answer for the tables meanwhile.
+    OtherWait,
     /// Stores become visible in any order.
     StoreOrder,
 }
@@ -115,6 +117,10 @@ pub(crate) struct Cpu {
     pub(crate) interrupt: bool,
     done: bool,
     stalled_until: u64,
+    /// How often it has let go of all but tables, as of translated code, and whether it holds none of
+    /// that for now.
+    pub(crate) quiet: u64,
+    pub(crate) away: bool,
     /// The line of `shadow` that waited last.
     waits_at: u32,
 }
@@ -181,6 +187,8 @@ impl Machine {
             interrupt: false,
             done: false,
             stalled_until: 0,
+            quiet: 0,
+            away: false,
             waits_at: 0,
         });
         Machine {
@@ -551,6 +559,7 @@ impl<'a> On<'a> {
         let now = w.cpus[self.cpu].interrupt && w.random.one_in(rate);
         if now {
             w.cpus[self.cpu].interrupt = false;
+            w.cpus[self.cpu].quiet += 1;
         }
         now
     }

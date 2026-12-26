@@ -19,6 +19,8 @@
 //!    and before it uses a set of tables again. The `dsb` that follows interrupts only the vCPUs
 //!    whose tables in use hold the mapping, and waits until they have worked through the log up to
 //!    it. While it waits it works through the log itself, so two that wait for each other both go on.
+//!    **Whatever else the monitor waits for another vCPU for**, it calls [`Shadow::answer`] on each
+//!    turn, or that one may be waiting for this.
 //! 4. **A vCPU says which tables it uses** before it looks at the log for them, with a full barrier
 //!    between, so a `dsb` that finds others in use knows that the log will be read.
 //! 5. **An access that the monitor does by hand** walks ARM's tables and then uses the physical
