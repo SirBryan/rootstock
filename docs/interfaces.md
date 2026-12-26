@@ -591,6 +591,21 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     - After a TLBI for itself alone, a vCPU does so again before it runs a program, for the entries of those addresses. The code of those that are others is dropped, and the rest stays, with links and table
       entries. This costs a read for each page with code there, however many units it has.
     - Whoever does a TLBI for all vCPUs looks at once, with the tables of each vCPU in the region. macOS does one over the libraries whenever a program ends, and hardly ever has a page of theirs changed.
+
+    **What is kept over a TLBI needs somebody to vouch for it.** ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So an entry that still says the same at the
+    TLBI proves nothing, unless a vCPU's own tables lead to it at that moment: then the memory is not free yet, and before it is there comes another TLBI.
+
+    | What | Who vouches, and when |
+    |---|---|
+    | A region with vCPUs in it, at a TLBI for all | The tables of each of them, all of which must lead there, looked at by whoever does the TLBI |
+    | A region with none in it, at such a TLBI | Nobody. The addresses are noted with the region, and the first vCPU to come in compares the entries there, which its own tables lead to. Both under the lock of the region, so a later TLBI finds that vCPU in it |
+    | Any region, at a TLBI for one vCPU | That vCPU, before it next runs a program |
+    | Any region, at a TLBI by ASID | It is not for global pages. Every program of the ASID is as good as new to its region from then on, and compares all entries |
+    | A space with no vCPU in it, at a TLBI for all, by address or by ASID | Nobody, and none is needed: its units go to sleep whether anything has changed or not, and only a new walk wakes them |
+    | A region that is emptied, to be used for other tables | It has no vCPU in it, and all its code is dropped under its lock. Who comes back is let in by the tables that it has then |
+    | A program that a vCPU remembers to be of a region | Only that it has looked at the entries once. Its tables are looked at each time it comes. It is forgotten at each TLBI of its ASID, before the number of its space can be another's |
+    | The x86 tables of a program that the vCPU does not run, at a TLBI for that vCPU | Nobody. They are compared before they are used again (`mmu`) |
+
 11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
     `lookup` change with the level. Translated code does not notice.
     **Coming from ring 3, the monitor takes from `Cpu` only what an ARM program could set itself** (X, V, SP, PC, flags, FPCR, FPSR, TPIDR_EL0, the exclusive monitor), and never a pointer.
