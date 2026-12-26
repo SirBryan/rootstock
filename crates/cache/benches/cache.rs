@@ -289,7 +289,7 @@ impl Bench {
     }
 
     fn table(&self, space: usize, ctx: Ctx) -> Table {
-        match self.cache.table(SpaceId(space as u32), ctx) {
+        match self.cache.table(0, SpaceId(space as u32), ctx) {
             Some(table) => table,
             None => fail("no room for a table"),
         }

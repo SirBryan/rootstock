@@ -231,7 +231,7 @@ impl Vcpu<'_> {
             }
             self.space = Space::random(&mut self.random);
             self.quiet();
-            let Some(table) = self.cache.table(self.space.id(), Ctx(0)) else {
+            let Some(table) = self.cache.table(self.number, self.space.id(), Ctx(0)) else {
                 self.cache.drop_tables();
                 self.quiet();
                 std::thread::yield_now();

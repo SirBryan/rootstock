@@ -520,7 +520,7 @@ impl Cache {
                 tagged: BTreeMap::new(),
                 changed: BTreeMap::new(),
                 met: alloc::vec![0; MET].into(),
-                lookup: Lookups::new(),
+                lookup: Lookups::new(cpus),
                 asked: 0,
                 idle: [BTreeSet::new(), BTreeSet::new()],
                 retired: Queue::new(),
@@ -742,11 +742,16 @@ impl Cache {
     /// The lookup table for a space and a context, made when first asked for. That of
     /// [`SpaceId::GLOBAL`] is good in every space, as only units of GLOBAL are in it. `None` if there is
     /// no room: [`Cache::drop_tables`] makes some.
+    ///
+    /// From then on vCPU `cpu` uses no other table of this exception level: drops leave in it what they drop.
     #[must_use]
-    pub fn table(&self, space: SpaceId, ctx: Ctx) -> Option<Table> {
+    pub fn table(&self, cpu: usize, space: SpaceId, ctx: Ctx) -> Option<Table> {
         let mut inner = self.inner.lock();
         loop {
             let table = inner.table(space, ctx, &self.moments);
+            if let Some(table) = &table {
+                inner.go_to(cpu, table);
+            }
             if table.is_some() || !self.reclaim(&mut inner) {
                 return table;
             }
@@ -1383,6 +1388,7 @@ impl Inner {
                 unused_since: None,
                 asked: 0,
                 idle: None,
+                clear_to: self.lookup.gone[level].count(),
             })
         };
         let asked = self.asked;
@@ -1397,6 +1403,25 @@ impl Inner {
             ctx,
             number,
         })
+    }
+
+    /// A vCPU begins to use a table: clears it of the units that went while none did.
+    fn go_to(&mut self, cpu: usize, table: &Table) {
+        let level = level(table.ctx);
+        let Some(from) = self.lookup.go(cpu, level, table.number) else {
+            return;
+        };
+        let Some(&Lookup { at, .. }) = self.lookup.of((table.space, table.ctx)) else {
+            return;
+        };
+        let (code, area) = (&self.code[level].area, &mut self.tables[level].area);
+        let Some(gone) = self.lookup.gone[level].since(from) else {
+            return area.empty_entries(at, self.table_len);
+        };
+        for (offset, host) in gone {
+            let offset = offset & table.mask as u32;
+            area.clear_entry(at + offset, code.run(host), Entry::empty(offset));
+        }
     }
 
     /// The end of a drop of spaces, whose tables may not be needed again: an ASID is given to one program
@@ -1664,29 +1689,33 @@ impl Inner {
         }
     }
 
-    /// Takes a page's units out of the lookup tables.
+    /// Takes a page's units out of the lookup tables: of its own space's, and if others lead there, out of those that
+    /// vCPUs use. The rest are cleared when a vCPU comes to them.
     fn clear_entries(&mut self, key: &Key, starts: &[Start]) {
         let level = level(key.ctx);
         let mask = u64::from(self.table_len - size_of::<Entry>() as u32);
-        // Those of all spaces, or its own alone.
-        let first = if key.space == SpaceId::GLOBAL || key.space.as_region().is_some() {
-            SpaceId(0)
-        } else {
-            key.space
-        };
-        for lookup in self.lookup.of(&(first..=key.space)) {
+        let is_shared = key.space == SpaceId::GLOBAL || key.space.as_region().is_some();
+        let others = self.lookup.used(level).filter(|lookup| {
             let (space, ctx) = lookup.whose;
-            if ctx != key.ctx || !space.leads_to(key.space) {
-                continue;
-            }
+            is_shared && ctx == key.ctx && space != key.space && space.leads_to(key.space)
+        });
+        let area = &mut self.tables[level].area;
+        for lookup in self
+            .lookup
+            .of((key.space, key.ctx))
+            .into_iter()
+            .chain(others)
+        {
             for start in starts {
-                let entry = Entry {
-                    pc: key.pc(start.word),
-                    host: self.code[level].area.run(start.host),
-                };
-                let offset = entry_offset(entry.pc, mask);
-                let area = &mut self.tables[level].area;
-                area.clear_entry(lookup.at + offset, entry, Entry::empty(offset));
+                let offset = entry_offset(key.pc(start.word), mask);
+                let host = self.code[level].area.run(start.host);
+                area.clear_entry(lookup.at + offset, host, Entry::empty(offset));
+            }
+        }
+        if is_shared {
+            for start in starts {
+                let offset = entry_offset(key.pc(start.word), u64::MAX);
+                self.lookup.gone[level].note((offset, start.host));
             }
         }
     }

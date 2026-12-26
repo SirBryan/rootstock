@@ -93,7 +93,8 @@ fn bench_of(code: usize) -> Bench {
     };
     let at = At(user.code.run(0));
     Bench {
-        cache: Cache::new(user, kernel, 1, 16),
+        // One that runs, and two whose tables stay in use while it does.
+        cache: Cache::new(user, kernel, 3, 16),
         at,
     }
 }
@@ -242,7 +243,7 @@ fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
     for (case, act) in cases.into_iter().enumerate() {
         let b = bench();
         b.cache.quiet(0);
-        let table = b.cache.table(SpaceId(5), EL0).unwrap();
+        let table = b.cache.table(0, SpaceId(5), EL0).unwrap();
         // One of another page goes to the first word of this one, whose units go to each other.
         let far = piece(0, B.wrapping_sub(A).cast_signed());
         let from = b.place(key(1, A, 5), &far).unwrap();
@@ -283,7 +284,7 @@ fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
         let again = b.find(&key(2, B, 5), 0).unwrap();
         assert_eq!((again.host, again.pc), (to.host, to.pc), "case {case}");
         assert!(!b.cache.enter(table, to), "case {case}: found before");
-        let table = b.cache.table(SpaceId(5), EL0).unwrap();
+        let table = b.cache.table(0, SpaceId(5), EL0).unwrap();
         assert!(b.cache.enter(table, again) && b.cache.link(b.asked(from), again));
         assert!(b.cache.find(&key(2, B, 5), 0, first).is_some());
 
@@ -345,7 +346,7 @@ fn a_unit_goes_from_all_of_its_entries() {
     b.cache.quiet(0);
     let mut unit = piece(4, 0);
     unit.entries.push(EntryPoint { word: 5, host: 3 });
-    let table = b.cache.table(SpaceId(5), EL0).unwrap();
+    let table = b.cache.table(0, SpaceId(5), EL0).unwrap();
     let mut hosts = Vec::new();
     for _ in 0..2 {
         let first = b.place(key(1, A, 5), &unit).unwrap();
@@ -417,6 +418,31 @@ fn links_stay_in_a_space_a_context_or_go_to_what_it_shares() {
 }
 
 #[test]
+fn a_table_that_no_vcpu_used_is_cleared_of_what_went_when_one_comes_to_it() {
+    // How many others go as well: some, as many as are kept, and more.
+    for (others, forgets) in [(0, false), (4095, false), (4096, true)] {
+        let b = bench();
+        let [gone, stays] = [1, 2].map(|n| b.place(key(n, A * n, SpaceId::GLOBAL.0), &piece(3, 0)));
+        let units = [gone.unwrap(), stays.unwrap()];
+        let there = |table| units.map(|unit| hits(table, unit.pc));
+        let table = |space| b.cache.table(0, SpaceId(space), EL0).unwrap();
+        let first = table(5);
+        assert!(units.iter().all(|&unit| b.cache.enter(first, unit)));
+        table(6);
+        b.cache.drop_frame(1);
+        for _ in 0..others {
+            b.cache.inner.lock().lookup.gone[0].note((0, u32::MAX));
+        }
+        assert_eq!(table(5), first);
+        assert_eq!(there(first), [false, !forgets], "{others}");
+        // Now it is in use, so nothing is to be made good.
+        assert!(b.cache.enter(first, units[1]));
+        b.cache.drop_frame(2);
+        assert_eq!(there(first), [false; 2]);
+    }
+}
+
+#[test]
 fn each_region_has_its_own_code_at_an_address_for_the_programs_in_it() {
     const OWN: SpaceId = SpaceId::own(5, 1);
     let region = |region: u8| {
@@ -426,8 +452,8 @@ fn each_region_has_its_own_code_at_an_address_for_the_programs_in_it() {
             let key = key(n.into(), A, SpaceId::region(n).0);
             b.place(key, &piece(0, 0)).unwrap()
         });
-        let own = [own, other].map(|space| {
-            let table = b.cache.table(space, EL0).unwrap();
+        let own = [(0, own), (1, other)].map(|(cpu, space)| {
+            let table = b.cache.table(cpu, space, EL0).unwrap();
             let found = b.place(key(3, B, space.0), &piece(4, 0)).unwrap();
             assert!(b.cache.enter(table, found));
             (table, found)
@@ -503,7 +529,7 @@ fn a_dropped_unit_leaves_every_table_it_was_in() {
     let b = bench();
     let shared = b.place(key(1, A, SpaceId::GLOBAL.0), &piece(3, 0)).unwrap();
     let own = b.place(key(2, B, 5), &piece(5, 0)).unwrap();
-    let tables = [5, 6].map(|space| b.cache.table(SpaceId(space), EL0).unwrap());
+    let tables = [5, 6].map(|n| b.cache.table(n - 5, SpaceId(n as u32), EL0).unwrap());
     let entry = Entry {
         pc: shared.pc,
         host: shared.host,
@@ -516,7 +542,8 @@ fn a_dropped_unit_leaves_every_table_it_was_in() {
     assert!(b.cache.enter(tables[0], own));
     assert!(!b.cache.enter(tables[1], own), "another space's");
     assert!(
-        !b.cache.enter(b.cache.table(SpaceId(5), EL1).unwrap(), own),
+        !b.cache
+            .enter(b.cache.table(0, SpaceId(5), EL1).unwrap(), own),
         "another context's"
     );
     b.cache.drop_frame(1);
@@ -528,7 +555,7 @@ fn a_dropped_unit_leaves_every_table_it_was_in() {
 #[test]
 fn an_empty_entry_is_found_by_no_address() {
     let b = bench();
-    let table = b.cache.table(SpaceId(5), EL0).unwrap();
+    let table = b.cache.table(0, SpaceId(5), EL0).unwrap();
     // Every entry, by aligned and other addresses, below and above the hole, inside it, and tagged.
     let bases = [0, A, 1 << 47, 1 << 63, 0xa5 << 56, 0xa5 << 56 | A, !255];
     let any = || bases.into_iter().flat_map(|base| base..=base + 255);
@@ -544,7 +571,7 @@ fn an_empty_entry_is_found_by_no_address() {
 #[test]
 fn an_entry_that_took_a_dropped_ones_place_stays() {
     let b = bench();
-    let table = b.cache.table(SpaceId(5), EL0).unwrap();
+    let table = b.cache.table(0, SpaceId(5), EL0).unwrap();
     let old = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
     let new = b.place(key(2, B, 5), &piece(0, 0)).unwrap();
     assert!(b.cache.enter(table, old) && b.cache.enter(table, new));
@@ -646,8 +673,8 @@ fn a_vcpu_finds_in_a_table_what_translated_code_would() {
     for (name, act, stays) in cases {
         let b = bench();
         let found = b.place(key(1, A, 5), &piece(3, 0)).unwrap();
-        let [own, other] = [5, 6].map(|space| b.cache.table(SpaceId(space), EL0).unwrap());
-        let el1 = b.cache.table(SpaceId(5), EL1).unwrap();
+        let [own, other] = [5, 6].map(|space| b.cache.table(0, SpaceId(space), EL0).unwrap());
+        let el1 = b.cache.table(0, SpaceId(5), EL1).unwrap();
         assert_eq!(b.cache.look_up(own, found.pc), None);
         assert!(b.cache.enter(own, found));
         assert_eq!(b.cache.look_up(own, found.pc), Some(found.host));
@@ -665,7 +692,7 @@ fn a_vcpu_finds_in_a_table_what_translated_code_would() {
         }
         act(&b.cache);
         // As every vCPU does after its `quiet`.
-        let own = b.cache.table(SpaceId(5), EL0).unwrap();
+        let own = b.cache.table(0, SpaceId(5), EL0).unwrap();
         let still = b.cache.look_up(own, found.pc);
         assert_eq!(still, stays.then_some(found.host), "{name}");
     }
@@ -945,7 +972,7 @@ fn units_of_the_same_bytes_stay_when_their_frame_is_said_to_change() {
 fn a_vcpu_in_code_that_changed_goes_on_there_until_it_is_quiet() {
     let b = bench();
     let (here, elsewhere) = (key(1, A, 5), key(2, B, 5));
-    let table = b.cache.table(here.space, EL0).unwrap();
+    let table = b.cache.table(0, here.space, EL0).unwrap();
     // A loop in the page, and a way to it from another page.
     let first = b.place(here, &piece(0, 32)).unwrap();
     let second = b.place(here, &piece(8, 0)).unwrap();
@@ -1151,7 +1178,7 @@ fn a_quiet_before_the_cut_does_not_count() {
 fn a_new_space_gets_the_table_of_one_that_was_dropped_when_nobody_has_it() {
     let b = bench();
     let global = b.place(key(1, B, SpaceId::GLOBAL.0), &piece(1, 0)).unwrap();
-    let table = |space| b.cache.table(SpaceId(space), EL0).unwrap();
+    let table = |space| b.cache.table(0, SpaceId(space), EL0).unwrap();
     b.cache.quiet(0);
     let old = table(5);
     let own = b.place(key(2, A, 5), &piece(0, 0)).unwrap();
@@ -1186,7 +1213,7 @@ fn the_table_of_all_spaces_takes_only_units_of_all_spaces() {
     let b = bench();
     let own = b.place(key(1, A, 5), &piece(0, 0)).unwrap();
     let global = b.place(key(1, A, SpaceId::GLOBAL.0), &piece(0, 0)).unwrap();
-    let table = b.cache.table(SpaceId::GLOBAL, EL0).unwrap();
+    let table = b.cache.table(0, SpaceId::GLOBAL, EL0).unwrap();
     assert!(!b.cache.enter(table, own));
     assert_eq!(b.cache.look_up(table, own.pc), None);
     assert!(b.cache.enter(table, global));
@@ -1305,33 +1332,36 @@ fn the_tables_asked_for_longest_ago_make_room_and_wait_for_the_vcpus_in_them() {
     b.cache.quiet(0);
     // Room for 16 tables of 256 bytes.
     for space in 0..16 {
-        b.cache.table(SpaceId(space), EL0).unwrap();
+        b.cache.table(0, SpaceId(space), EL0).unwrap();
     }
-    assert!(b.cache.table(SpaceId(16), EL0).is_none());
-    let first = b.cache.table(SpaceId(0), EL0).unwrap();
+    assert!(b.cache.table(0, SpaceId(16), EL0).is_none());
+    let first = b.cache.table(0, SpaceId(0), EL0).unwrap();
     let moment = b.cache.drop_tables();
     assert!(!b.cache.passed(moment));
-    assert!(b.cache.table(SpaceId(1), EL0).is_none(), "a vCPU is in it");
+    assert!(
+        b.cache.table(0, SpaceId(1), EL0).is_none(),
+        "a vCPU is in it"
+    );
     b.cache.quiet(0);
     assert!(b.cache.passed(moment));
     // An eighth of them are gone, and the first was asked for again before.
-    assert_eq!(b.cache.table(SpaceId(0), EL0), Some(first));
+    assert_eq!(b.cache.table(0, SpaceId(0), EL0), Some(first));
     for space in 3..18 {
-        let there = b.cache.table(SpaceId(space), EL0);
+        let there = b.cache.table(0, SpaceId(space), EL0);
         assert!(there.is_some(), "space {space}");
     }
-    assert!(b.cache.table(SpaceId(18), EL0).is_none());
+    assert!(b.cache.table(0, SpaceId(18), EL0).is_none());
     // One of a space that has ended goes before all others.
-    let second = b.cache.table(SpaceId(3), EL0);
+    let second = b.cache.table(0, SpaceId(3), EL0);
     b.cache.drop_spaces(only(17));
     b.cache.drop_tables();
     b.cache.quiet(0);
-    assert_eq!(b.cache.table(SpaceId(3), EL0), second);
+    assert_eq!(b.cache.table(0, SpaceId(3), EL0), second);
     for space in [18, 19] {
-        let there = b.cache.table(SpaceId(space), EL0);
+        let there = b.cache.table(0, SpaceId(space), EL0);
         assert!(there.is_some(), "space {space}");
     }
-    assert_eq!(b.cache.table(SpaceId(0), EL0), None, "it was first");
+    assert_eq!(b.cache.table(0, SpaceId(0), EL0), None, "it was first");
 }
 
 #[test]
@@ -1391,7 +1421,7 @@ fn a_space_that_ends_gives_its_tables_back() {
     // Room for 16 tables of 256 bytes.
     for space in 0..100 {
         assert!(
-            b.cache.table(SpaceId(space), EL0).is_some(),
+            b.cache.table(0, SpaceId(space), EL0).is_some(),
             "space {space}"
         );
         b.cache.drop_spaces(only(space));

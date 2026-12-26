@@ -55,7 +55,7 @@ pub struct Runtime<'a> {
     unit: Unit,
     /// What the return stacks of the vCPU hold and [`Private::ready`](state::Private::ready) says is from
     /// before the last `quiet`.
-    stale: bool,
+    stale: [bool; 2],
     /// The moment of the last `quiet`, and what was current then.
     seen: Option<(Moment, SpaceId)>,
     /// The lookup tables of the current space last used in EL0 and EL1: nearly every system call goes
@@ -98,7 +98,7 @@ impl<'a> Runtime<'a> {
             frame: Box::new(Frame::RESET),
             words: Box::new([0; PAGE_WORDS]),
             unit: Unit::default(),
-            stale: true,
+            stale: [true; 2],
             seen: None,
             tables: [None; 2],
             interrupted: false,
@@ -146,7 +146,7 @@ impl<'a> Runtime<'a> {
                 Way::Stop(stopped) => break stopped,
             };
         };
-        self.stale = true;
+        self.stale = [true; 2];
         self.seen = None;
         self.tables = [None; 2];
         self.cache.away(self.number);
@@ -209,8 +209,10 @@ impl<'a> Runtime<'a> {
             (vcpu.shown.lookup, vcpu.shown.lookup_mask) = (table.at, table.mask);
         }
         registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, start);
-        if core::mem::take(&mut self.stale) {
-            vcpu.private.ready = [Ready::NOT; 2];
+        for (ready, stale) in vcpu.private.ready.iter_mut().zip(&mut self.stale) {
+            if core::mem::take(stale) {
+                *ready = Ready::NOT;
+            }
         }
         let ready = &mut vcpu.private.ready[usize::from(el1)];
         if ready.ctx != ctx || ready.returns == 0 {
@@ -229,7 +231,7 @@ impl<'a> Runtime<'a> {
         if self.seen == Some(now) {
             return false;
         }
-        self.stale = true;
+        self.stale = [true; 2];
         self.tables = [None; 2];
         self.cache.quiet(self.number);
         self.seen = Some(now);
@@ -258,7 +260,9 @@ impl<'a> Runtime<'a> {
             && of != SpaceId::GLOBAL
         {
             // Asked for again: only now it has to be the one that EL1 is in.
-            let own = self.cache.table(host.space(vcpu), table.ctx())?;
+            let own = self
+                .cache
+                .table(self.number, host.space(vcpu), table.ctx())?;
             self.cache.enter(own, found);
             self.tables[1] = Some((table.ctx(), own));
             return Some(own);
@@ -269,7 +273,8 @@ impl<'a> Runtime<'a> {
     /// The current lookup table. In EL1 that is the one all spaces share, until a unit is met that is not
     /// for all.
     fn table(&mut self, space: SpaceId, ctx: Ctx) -> Option<Table> {
-        let last = &mut self.tables[usize::from(ctx.has(Ctx::EL1))];
+        let level = usize::from(ctx.has(Ctx::EL1));
+        let last = &mut self.tables[level];
         if let Some((its_ctx, table)) = *last
             && its_ctx == ctx
         {
@@ -277,7 +282,10 @@ impl<'a> Runtime<'a> {
         }
         let shared = ctx.has(Ctx::EL1) && space != SpaceId::FLAT;
         let of = if shared { SpaceId::GLOBAL } else { space };
-        let table = self.cache.table(of, ctx)?;
+        let table = self.cache.table(self.number, of, ctx)?;
+        // The cache keeps only the last one right. So whatever comes of this, no way into this level that asks nobody
+        // is to lead to the one before.
+        self.stale[level] = true;
         *last = Some((ctx, table));
         Some(table)
     }

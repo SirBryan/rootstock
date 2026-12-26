@@ -120,13 +120,13 @@ impl Area {
         }
     }
 
-    /// Writes `empty` to `at` if `entry` is there.
-    pub(crate) fn clear_entry(&mut self, at: u32, entry: Entry, empty: Entry) {
+    /// Writes `empty` to `at` if what is there leads to `host`.
+    pub(crate) fn clear_entry(&mut self, at: u32, host: u64, empty: Entry) {
         assert!(at.is_multiple_of(16), "an entry is not aligned");
         let from = self.at(at, 16).cast::<Entry>();
         // SAFETY: `at` checked the range and it is aligned. Only this area's holder writes it, so the
         // read races with no write.
-        if unsafe { from.read() } == entry {
+        if unsafe { from.read() }.host == host {
             self.store_entry(at, empty);
         }
     }

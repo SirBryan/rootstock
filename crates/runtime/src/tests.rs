@@ -567,7 +567,7 @@ impl Host for Machine<'_> {
         } else {
             vcpu.shown.lookup
         };
-        let good = [self.space, SpaceId::GLOBAL].map(|space| self.cache.table(space, ctx));
+        let good = [self.space, SpaceId::GLOBAL].map(|space| self.cache.table(1, space, ctx));
         let is_good = good.iter().flatten().any(|good| good.at == table);
         // One that had to make room is another one's by now.
         let full = good.contains(&None);
@@ -852,9 +852,10 @@ fn ready<T>(
     // Before the code area's first byte: nothing runs there.
     let at = user.code.start() - 64;
     let (addresses, stubs) = (Stubs(at), Stubs(at));
-    let cache = Cache::new(user, kernel, 1, 16);
+    // The second one is ours, to see which tables there are.
+    let cache = Cache::new(user, kernel, 2, 16);
     if crowded {
-        let mut others = (2..).map(|space| cache.table(SpaceId(space), Ctx(0)));
+        let mut others = (2..).map(|space| cache.table(1, SpaceId(space), Ctx(0)));
         while let Some(Some(_)) = others.next() {}
     }
     let plan = Plan::new(Features::default());
@@ -1088,6 +1089,37 @@ fn kernel_code_dropped_before_its_table_has_it_leaves_the_kernel_that_table() {
             assert_eq!(next.unwrap().space(), page_space);
         });
     }
+}
+
+#[test]
+fn a_level_whose_vcpu_has_asked_for_another_table_is_entered_only_by_the_runtime() {
+    let setup = Setup {
+        limit: 1,
+        device: false,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        let mut go = |machine: &mut Machine<'_>, vcpu: &mut Vcpu, runtime: &mut Runtime<'_>| {
+            let Way::To(pc, _) = runtime.go(vcpu, machine, translator, None) else {
+                panic!("the program goes on");
+            };
+            vcpu.cpu.pc = pc;
+        };
+        vcpu.private.ctx = Ctx::EL1;
+        go(machine, vcpu, runtime);
+        for asks in [false, true] {
+            vcpu.private.ready[0] = Ready {
+                ctx: Ctx(0),
+                returns: 8,
+            };
+            if asks {
+                runtime.table(machine.space, Ctx::TBI).unwrap();
+            }
+            // Has the machine see to it that EL0 is not ready.
+            machine.let_go = asks;
+            go(machine, vcpu, runtime);
+        }
+    });
 }
 
 #[test]
