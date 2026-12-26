@@ -53,7 +53,6 @@ pub fn untestable(inst: &Inst) -> Option<&'static str> {
             auth: Auth::With { .. },
             ..
         } => "depends on secret keys",
-        Inst::Xpac { .. } => "depends on the size of the system's addresses",
         _ => return None,
     })
 }
@@ -351,6 +350,9 @@ impl Case {
                 let to = CODE_AT + 4 + 4 * random.below(1000);
                 return set(&mut self.state, rn, to);
             }
+            // Every bit that a signature may take, both ways. The answers are for 47-bit addresses, as
+            // macOS has them.
+            Inst::Xpac { rd, .. } => return set(&mut self.state, rd, random.bits()),
             Inst::Cbz { rt, .. } | Inst::Tbz { rt, .. } if rt != Reg::ZR => {
                 if random.below(2) == 0 {
                     x[usize::from(rt.0)] = [0, 1 << 32, 1][random.below(3) as usize];

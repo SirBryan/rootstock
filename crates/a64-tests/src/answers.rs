@@ -385,7 +385,7 @@ fn read_answer(from: &mut impl Read, case: &Case) -> io::Result<Answer> {
 
 #[cfg(test)]
 mod tests {
-    use a64::{Mask, decode};
+    use a64::{Inst, Mask, decode};
 
     use super::*;
 
@@ -414,6 +414,33 @@ mod tests {
             }
             assert!(count > 1000, "{group:?} has {count} cases");
         }
+    }
+
+    /// Addresses have 47 bits, and a program's own have a tag above them, which only a data pointer
+    /// keeps. macOS sets that in TCR_EL1.
+    #[test]
+    fn a_signature_is_replaced_by_bit_55_up_to_the_tag() {
+        let table = Table::new();
+        let recorded = Reader::new(recording(Group::Integer), &table).unwrap();
+        let mut count = 0;
+        for Recorded { encoding, cases } in recorded.map(Result::unwrap) {
+            for (case, answer) in cases.iter().zip(&encoding.answers) {
+                let Inst::Xpac { data, rd, .. } = decode(case.words[0]) else {
+                    continue;
+                };
+                let rd = usize::from(rd.0);
+                let (signed, high) = (case.state.x[rd], case.state.x[rd] >> 55 & 1 != 0);
+                let bits = if data && !high {
+                    0xff << 47
+                } else {
+                    u64::MAX << 47
+                };
+                let plain = if high { signed | bits } else { signed & !bits };
+                assert_eq!(answer.state.x[rd], plain, "{} {signed:#x}", encoding.name);
+                count += 1;
+            }
+        }
+        assert!(count > 80);
     }
 
     #[test]
