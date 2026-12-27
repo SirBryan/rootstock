@@ -8,6 +8,11 @@ fail-fast = false
 filter = "binary(litmus) or (package(cache) and test(model::))"
 threads-required = 4
 
+# They go through thousands of orders of steps each, a minute's work and more on a busy host, so only ten minutes are a hang.
+[[profile.default.overrides]]
+filter = "(package(cache) and test(model::)) or (package(monitor) and test(orders::))"
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # A machine has a limit of its own (`Machine::limit`), which leaves out the time that the host had no CPU for it. That one says which
 # machine hangs, and what it was doing.
 [[profile.default.overrides]]

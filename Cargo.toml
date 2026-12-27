@@ -85,6 +85,16 @@ opt-level = 2
 [profile.dev.package.a64-tests]
 opt-level = 2
 
+# Their tests go through thousands of orders of steps, with all of the cache and the page tables in each step.
+[profile.dev.package.monitor]
+opt-level = 3
+
+[profile.dev.package.cache]
+opt-level = 3
+
+[profile.dev.package.mmu]
+opt-level = 3
+
 # The optimized build for everyday work and profiling: quick to rebuild.
 [profile.release]
 debug = "line-tables-only"
