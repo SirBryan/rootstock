@@ -174,6 +174,20 @@ pub(crate) fn invlpg(va: u64) {
     unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
 }
 
+/// Forgets all that the TLB has, global pages and pointers to lower tables too, under every tag. By both makers'
+/// manuals that is what kind 2 is.
+///
+/// # Safety
+/// The CPU has `invpcid`.
+pub(crate) unsafe fn invpcid_all() {
+    let nothing = [0u64; 2];
+    // SAFETY: the caller's. The page tables say the same as before, and the CPU asks them again.
+    unsafe {
+        asm!("invpcid {}, [{}]", in(reg) 2u64, in(reg) &raw const nothing,
+            options(nostack, preserves_flags))
+    };
+}
+
 /// The address of the last page fault.
 pub(crate) fn read_cr2() -> u64 {
     let value: u64;

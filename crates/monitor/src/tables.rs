@@ -26,6 +26,8 @@ struct Memory {
     cpu_bits: u32,
     /// The CPU's TLB tells tables apart by a tag.
     tags: bool,
+    /// It has the instruction that empties the TLB at once.
+    invpcid: bool,
 }
 
 static MEMORY: Once<Memory> = Once::new();
@@ -65,6 +67,7 @@ pub(crate) fn make(cpus: usize) {
         cpus,
         cpu_bits: order + 9,
         tags: x86::read_cr4() & CR4_PCIDE != 0,
+        invpcid: x86::cpuid(7, 0).ebx & 1 << 10 != 0,
     });
 }
 
@@ -151,6 +154,10 @@ impl Hardware for Here {
     }
 
     fn forget_all(&self) {
+        if MEMORY.get().invpcid {
+            // SAFETY: the CPU has it.
+            return unsafe { x86::invpcid_all() };
+        }
         let now = x86::read_cr4();
         // SAFETY: only whether entries outlive a change of tables. Any change of it empties the TLB.
         unsafe { x86::write_cr4(now & !CR4_PGE) };
