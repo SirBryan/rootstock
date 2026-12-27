@@ -55,11 +55,14 @@ Four more were tried on paper, the first two over the same units and exact count
 - **Not saving the flags in front of a branch or a call whose target writes them before it reads any.** The saves that stand right at a direct way out to such code are 0.25 % of the x86 instructions that Lua executes, 0.16 % of the
   C compiler's, and 0.04 % of Python's and SQLite's. A unit would have to go when another one that it leads to changes.
 
-Two were built, measured and left out:
+Three were built, measured and left out:
 - **Moving a pair of registers with one move of 16 bytes**, through a vector register, for LDP and STP of two X registers. The programs execute 1.0 to 3.3 % fewer x86 instructions, and take no fewer cycles: the C compiler +0.2 %,
   Python 0.0, Lua +5.6 %, awk −0.7 %, sort −0.6 % (Intel, `dist`, 26 December 2026). A pair is mostly saved with its higher register first, which needs a shuffle: 3 instructions and 16 bytes instead of 4 and 18.
 - **BMI, LZCNT and POPCNT for the monitor's own code.** The translator executes 3.0 % fewer instructions in 1 to 2 % fewer cycles (Core Ultra 9), and page faults, `fork`, `exec` and `mmap` take as long as before (Zen 4, `dist`,
   26 December 2026). It would take a check before any Rust runs, as an old CPU would stop at such an instruction without a word.
+- **Keeping a register that a loop writes first at hand at its head as soon as one way there has it there**, and not only if the way that is taken most does. It saves stores in SQLite's loops and adds loads and stores to awk's.
+  Against the maps as they are, SQLite executes 0.8 % fewer x86 instructions in some 0.9 % fewer cycles, and awk 0.4 % more in 1.2 % more; Lua −1.1 %, Python +0.7, the C compiler −0.3 and `gzip` 0.1 % of the cycles
+  (Core Ultra 9, 68 rounds, `dist`, 27 December 2026).
 
 **A second round for hot code** is not worth it by what was tried. What could it gain? C: user cycles, measured on a quiet Core Ultra 9 with the change made in the ARM programs, or in a trial. I: x86 instructions executed, by exact counts or a
 model, which are upper bounds (2026-12-26).
