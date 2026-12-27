@@ -608,12 +608,17 @@ impl Shadow {
 
     /// Writes an entry. Whoever finds it also finds that there is something in its line.
     fn put<H: Hardware>(&self, h: &H, table: usize, index: usize, entry: u64) {
+        self.fill_line(h, table, index);
+        h.store(self.word(table, index), entry);
+    }
+
+    /// An entry in the line of this one is about to be written.
+    fn fill_line<H: Hardware>(&self, h: &H, table: usize, index: usize) {
         let word = self.filled(table);
         let (filled, line) = (h.load(word), 1 << (index / LINE));
         if filled & line == 0 {
             h.store(word, filled | line);
         }
-        h.store(self.word(table, index), entry);
     }
 
     /// Gives back a list of frames.
@@ -1400,11 +1405,28 @@ impl Shadow {
         // All that is mapped at once lies in the same 2 MiB, if it is less.
         let near = leaf.allows.write
             && (own == LARGE_BITS || self.watch.is_near(h, h.guest_physical(leaf.pa)));
+        let all = first..first + (1 << (leaf.bits - own));
+        // One mapping's entries differ in their addresses alone.
+        let value = value(h, leaf, leaf.va, own);
+        let of_part = |n: usize| (n as u64) << own;
+        if !near
+            && all
+                .clone()
+                .all(|index| h.load(self.word(table, index)) == 0)
+        {
+            for line in all.clone().step_by(LINE) {
+                self.fill_line(h, table, line);
+            }
+            for index in all {
+                h.store(self.word(table, index), value + of_part(index - first));
+            }
+            return Ok(());
+        }
         let (mut replaced, mut table_replaced) = (0, false);
-        for n in 0..1usize << (leaf.bits - own) {
+        for n in 0..all.len() {
             let old = h.load(self.word(table, first + n));
-            let at = leaf.va + ((n as u64) << own);
-            let mut new = value(h, leaf, at, own);
+            let at = leaf.va + of_part(n);
+            let mut new = value + of_part(n);
             let is_split = old & SPLIT != 0 && self.view(h).allowed(h, old) == new;
             if is_split || near && self.watch.is_wanted(h, new) {
                 let touched = (va ^ at) >> own == 0;
