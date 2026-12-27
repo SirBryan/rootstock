@@ -3523,18 +3523,21 @@ fn memory_is_used_again_only_after_every_vcpu_was_quiet() {
         frames += 1;
     }
     assert_eq!(frames, CODE as u64 / 64);
-    let first = b.find(&key(0, A), 0).unwrap();
-    let moment = b.cache.drop_frame(0);
-    b.change(0);
+    // The first one has left already, as the last came.
+    assert!(b.find(&key(0, A), 0).is_none());
+    let first = b.find(&key(1, A), 0).unwrap();
+    let moment = b.cache.drop_frame(1);
+    b.change(1);
     assert!(!b.cache.passed(moment));
     assert_eq!(b.place(key(frames, A), &piece(0, 0)), Err(PlaceError::Full));
     let (id, row) = b.cache.find_host(first.host + 4).unwrap();
-    assert_eq!(b.cache.key(id), Some(key(0, A)));
+    assert_eq!(b.cache.key(id), Some(key(1, A)));
     assert_eq!(row.word, 1, "a vCPU may still be in it");
 
     b.cache.quiet(0);
     assert!(b.cache.passed(moment));
-    let next = b.place(key(frames, A), &piece(2, 0)).unwrap();
+    b.place(key(frames, A), &piece(2, 0)).unwrap();
+    let next = b.place(key(frames + 1, A), &piece(2, 0)).unwrap();
     assert_eq!(next.host, first.host);
     assert_ne!(next.unit, first.unit);
     assert_eq!(b.cache.key(first.unit), None);
@@ -3614,9 +3617,11 @@ fn the_pages_that_came_first_make_room() {
         assert!(placed.is_ok(), "{frame}: {placed:?}");
     }
 
+    let there = || (0..units + share).filter(|&frame| !gone(frame)).count();
+    let before = there();
     b.cache.make_room(EL1, 0);
     assert!(b.find(&kernel, 0).is_none());
-    assert!(!gone(share + 1), "EL0's stay when EL1 needs room");
+    assert_eq!(there(), before, "EL0's stay when EL1 needs room");
 
     let digest = |frame: u64| b.cache.digest(&page(frame));
     assert!((0..units - 1).all(|frame| digest(frame) == Some(its_digest(frame))));
@@ -3653,7 +3658,7 @@ fn pages_that_sleep_make_room_before_all_others() {
         (3, vec![1, 5]),
         (5, vec![1]),
     ] {
-        let oldest = b.cache.inner.lock().oldest(0..2);
+        let oldest = b.cache.inner.lock().oldest(0..2, usize::MAX);
         assert_eq!(oldest, Some(pages[gone]));
         b.cache.inner.lock().cut(&pages[gone], None);
         let now: Vec<u64> = left();
@@ -3703,7 +3708,7 @@ fn a_page_that_another_vcpu_has_asked_for_makes_room_after_the_others() {
     for page in pages {
         b.place(page, &piece(0, 0)).unwrap();
     }
-    let oldest = || b.cache.inner.lock().oldest(0..2);
+    let oldest = || b.cache.inner.lock().oldest(0..2, usize::MAX);
     assert_eq!(oldest(), Some(pages[0]));
     assert!(b.cache.find(1, &pages[0], 0, b.cache.now(), all).is_some());
     assert_eq!(oldest(), Some(pages[1]));
@@ -3722,7 +3727,45 @@ fn pages_fall_asleep_one_by_one_as_the_last_eighth_fills() {
         assert!(asleep == 0 || frame > units / 8 * 7, "{asleep}, {frame}");
         before = asleep;
     }
-    assert_eq!(before, units / 8 - 1);
+    // The last one had another make room for the next.
+    assert_eq!(before, units / 8 - 2);
+}
+
+#[test]
+fn whoever_places_finds_room_as_others_quiet_down_in_time() {
+    let b = bench();
+    let units = CODE as u64 / 64;
+    // Three times as much as there is room for. Nobody ever asks for room.
+    for frame in 0..3 * units {
+        let key = key(frame, A + frame * PAGE);
+        assert!(b.place(key, &piece(0, 0)).is_ok(), "{frame}");
+        assert!(b.find(&key, 0).is_some());
+        (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    }
+    let tally = b.cache.tally();
+    assert!(tally.pages > units / 64 * 62, "{} of {units}", tally.pages);
+}
+
+#[test]
+fn who_has_nothing_to_do_leaves_a_32nd_of_the_room_free() {
+    let b = bench();
+    let units = CODE as u64 / 64;
+    let fill = |frames: core::ops::Range<u64>| {
+        for frame in frames {
+            b.place(key(frame, A + frame * PAGE), &piece(0, 0)).unwrap();
+        }
+    };
+    fill(0..units / 32 * 30);
+    assert!(!b.cache.make_room_ahead(), "there is enough");
+    fill(units / 32 * 30..units / 64 * 63);
+    let before = b.cache.tally().pages;
+    while b.cache.make_room_ahead() {}
+    let after = b.cache.tally().pages;
+    assert_eq!((before, after), (units / 64 * 63, units / 64 * 62));
+    // It frees them as well, once all were quiet.
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    while b.cache.make_room_ahead() {}
+    assert_eq!(b.cache.tally().code[0], after * 64);
 }
 
 #[test]

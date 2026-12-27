@@ -164,7 +164,10 @@ mod tests {
             }
             let took = MOST.swap(before, Relaxed) - before - first;
             println!("{units_in_page} units in a page: {took} of {most} bytes, {rooms} times room");
-            assert!(rooms > 1, "{units_in_page}: the bound was not reached");
+            let gone = cache.tally().gone_for_notes;
+            assert!(gone > 1, "{units_in_page}: the bound was not reached");
+            // Whoever comes finds room, as a page or two go with each that is new.
+            assert!(rooms <= 2, "{units_in_page}: {rooms} times room");
             assert!(took <= most, "{units_in_page}: {took} bytes of {most}");
             assert!(took > most / 2, "{units_in_page}: it could have kept more");
             drop(cache);

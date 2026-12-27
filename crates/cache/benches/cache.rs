@@ -1,7 +1,7 @@
 //! What the cache costs with as much code in it as a start of macOS translates: `cargo timed -p cache
 //! --bench cache`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
 //! their way to the file, `-- ranges`: only a program's end,
-//! `-- libraries`: only a program's start beside others.
+//! `-- libraries`: only a program's start beside others, `-- ahead`: only room that is made ahead of need.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
 //! shared region, both global, and a third in 100 programs' spaces, which use the same addresses. Each vCPU has to find
@@ -453,6 +453,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "libraries") {
         return libraries();
     }
+    if std::env::args().any(|arg| arg == "ahead") {
+        return ahead();
+    }
     let (link, [user, kernel, user_tables, kernel_tables]) = areas([128, 80, 16, 16]);
     let level = |code, tables| Level { code, tables };
     COUNT.store(true, Ordering::Relaxed);
@@ -493,8 +496,73 @@ fn main() {
     ranges();
     back_one_by_one();
     libraries();
+    ahead();
     full_store();
     kept();
+}
+
+/// A vCPU without work makes room, a piece at a time. Whoever has something for it waits for one of them at most. All units are linked to
+/// two others, and some to thousands.
+fn ahead() {
+    let (link, [user, kernel, user_tables, kernel_tables]) = areas([256, 2, 16, 1]);
+    let level = |code, tables| Level { code, tables };
+    let b = Bench {
+        cache: Cache::new(
+            level(user, user_tables),
+            level(kernel, kernel_tables),
+            1,
+            TABLE_ENTRIES,
+        )
+        .marking(marks(1)),
+        at: At(link),
+    };
+    let first = KERNEL_PAGES * UNITS_IN_PAGE;
+    let (mut found, mut template) = (Vec::new(), template());
+    let is_full = || {
+        let tally = b.cache.tally();
+        tally.code[0] + tally.most_code[0] / 60 > tally.most_code[0]
+    };
+    while !is_full() {
+        for _ in 0..UNITS_IN_PAGE {
+            let unit = first + found.len();
+            b.place(&mut template, unit);
+            found.push(b.found(unit));
+        }
+        let page = found.len() - UNITS_IN_PAGE..found.len();
+        for (n, index) in page.flat_map(|n| [(n, 0), (n, 1)]) {
+            if let Some(&to) = found.get(targets(first + n)[index] - first) {
+                at_last(|| b.cache.link(exit(found[n], index), to));
+            }
+        }
+        b.cache.quiet(0);
+    }
+    let mut times = Vec::new();
+    loop {
+        let start = Instant::now();
+        let did = b.cache.make_room_ahead();
+        times.push(start.elapsed().as_secs_f64() * 1e6);
+        b.cache.quiet(0);
+        if !did {
+            break;
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "room made ahead of need, in {} pieces of {:.0} us in the middle, {:.0} for all but a tenth and {:.0} at most",
+        times.len(),
+        times[times.len() / 2],
+        times[times.len() * 9 / 10],
+        times[times.len() - 1]
+    );
+    // What whoever finds no room does by itself, before it goes on.
+    let before = b.cache.tally().pages;
+    let start = Instant::now();
+    b.cache.make_room(Ctx(0), 0);
+    println!(
+        "a 64th of the room at once: {} pages in {:.1} ms",
+        before - b.cache.tally().pages,
+        start.elapsed().as_secs_f64() * 1e3
+    );
 }
 
 std::thread_local! {

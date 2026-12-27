@@ -1003,7 +1003,9 @@ impl Monitor {
             }
             Err(self.system.deadline(vcpu))
         };
-        let found = patience::rest(look, || store::rest(&MACHINE.get().kept));
+        let found = patience::rest(look, || {
+            cache().make_room_ahead() || store::rest(&MACHINE.get().kept)
+        });
         // To sleep it may have put the timer off.
         self.system.tell_units(vcpu);
         cache().quiet(self.here.number);

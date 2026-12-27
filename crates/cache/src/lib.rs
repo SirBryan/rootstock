@@ -60,7 +60,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use unit::{Ctx, EntryPoint, JMP, Row, Stub, Words};
 
@@ -337,6 +337,8 @@ pub struct Cache {
     put_off: PutOff,
     /// Frames that `inner` knows no tags of, and no change.
     not_tagged: Absent,
+    /// Something is to do for [`Cache::make_room_ahead`].
+    is_short: AtomicBool,
     none_made_room: Absent,
     not_changed: Absent,
     /// The pages, for whoever has no lock.
@@ -899,6 +901,7 @@ impl Cache {
             tables_dropped: Line(AtomicU64::new(0)),
             busy: AtomicU64::new(0),
             put_off: PutOff::new(),
+            is_short: AtomicBool::new(false),
             not_tagged: tagged.absent(),
             none_made_room: made_room.absent(),
             not_changed: changed.absent(),
@@ -1313,6 +1316,7 @@ impl Cache {
         // Before it is there, as it may be the only one awake.
         if page.is_none() {
             self.tire(&mut inner, level);
+            self.drop_ahead(&mut inner, level, BITE, 2);
         }
         // One alone may take more than there is for all.
         let is_much = |inner: &Inner| {
@@ -1932,6 +1936,51 @@ impl Cache {
         self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
     }
 
+    /// Drops one page if less than a 32nd of the room is left, or frees one that went. Whether there was any. For a vCPU without work, so
+    /// that those that have some find room.
+    pub fn make_room_ahead(&self) -> bool {
+        if !self.is_short.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut inner = self.inner.lock();
+        if self.reclaim(&mut inner) {
+            return true;
+        }
+        for level in [0, 1] {
+            self.tire(&mut inner, level);
+            if self.drop_ahead(&mut inner, level, BITE - 1, 1) {
+                return true;
+            }
+        }
+        self.is_short.store(false, Ordering::Relaxed);
+        false
+    }
+
+    /// Drops up to so many pages that sleep, as long as there is less room left for those of this level than one share of two to a power.
+    /// Nobody waits for that: the memory is free by the time that somebody needs it.
+    fn drop_ahead(&self, inner: &mut Inner, level: usize, share: u32, most: usize) -> bool {
+        let mut did = false;
+        for (what, levels) in [(Why::Notes, 0..2), (Why::Code, level..level + 1)] {
+            for _ in 0..most {
+                let all = inner.most(what, level);
+                let left = all.saturating_sub(inner.stays(what, level));
+                if left < all >> (BITE - 1) {
+                    self.is_short.store(true, Ordering::Relaxed);
+                }
+                if left >= all >> share {
+                    break;
+                }
+                let Some(key) = inner.oldest(levels.clone(), 0) else {
+                    break;
+                };
+                inner.remember(&key);
+                self.cut(inner, key, None, what);
+                did = true;
+            }
+        }
+        did
+    }
+
     /// The same for the host: gives back a 64th of the bytes that notes may take, though there may be room for
     /// more of them. [`Cache::free`] frees them after that moment.
     pub fn give_back(&self) -> Moment {
@@ -1978,7 +2027,7 @@ impl Cache {
             inner = self.sleep_unused(inner);
         }
         while lacks(&inner)
-            && let Some(key) = inner.oldest(levels.clone())
+            && let Some(key) = inner.oldest(levels.clone(), usize::MAX)
         {
             inner.remember(&key);
             self.cut(&mut inner, key, None, why);
@@ -2958,7 +3007,7 @@ impl Inner {
 
     /// The page to make room first, of these levels: one [on trial](trial), the one that has been asleep for longest, or if none is,
     /// awake.
-    fn oldest(&mut self, levels: core::ops::Range<usize>) -> Option<Key> {
+    fn oldest(&mut self, levels: core::ops::Range<usize>, looks: usize) -> Option<Key> {
         let came = |key: &Key| Some(self.pages.get(key)?.came);
         for level in levels.clone() {
             let its = [0, 1].map(|asleep| self.by_age[asleep][level].len());
@@ -2968,7 +3017,7 @@ impl Inner {
                 return tried;
             }
         }
-        self.unused_longest(levels, usize::MAX)
+        self.unused_longest(levels, looks)
     }
 
     /// The same without those on trial. `None`: of so many that are awake somebody has come to each.
