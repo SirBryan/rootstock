@@ -50,6 +50,7 @@ cargo xtask case calls --counts               # what each vCPU and the monitor d
 cargo xtask case opening --code               # what the CPU counted in ARM's code, without the monitor
 cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory
 cargo xtask case apps --file                  # by turns with a translation file that an earlier start has filled
+cargo xtask case ways --rest                  # with an empty translation file, and with what that left there, once after some seconds with nothing to do
 cargo xtask case wake --x86                   # beside what an x86-64 kernel pays for the same in an ordinary virtual machine
 ```
 
@@ -100,6 +101,9 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `kernel-code` | EL1 goes through 1024, 4096 or 16,384 functions of some 32 instructions, each called once by name in a round: in the order in which they first ran, in another one, and that with what is rare having run between them |
 | `imports` | A program calls 1024 functions of another library, as those of macOS do it: by a stub for each, which loads its address from a table, or a message's name before. Beside them the same functions called by name |
 | `jit` | A program writes small functions into pages that it may write to and run, says so by `ic ivau` for each line, and calls them, as the engines of web pages do; and it turns a branch of one that has run to other places. Behind each new function none or all of 16 older ones of its page, which are to stay as they are. Alone, and while three other vCPUs run the older ones. The first call of a function that nobody wrote just now is a part of its own |
+| `sides` | The same as it goes, on one vCPU, with functions of which half never runs, as in whole programs: every other stretch of that ends with a jump to elsewhere, so that its exit says that nobody came. Beside `straight`: what it costs to have them in between |
+| `straight` | The same without the words that never run, and with all the same branches: what no order of the units' code can be better than |
+| `ways` | Code that goes the other way at 40 branches one after the other for the first time, and then again. With `--rest` there is a pause before, in which the monitor gets ready to see which ways are taken: what it costs to be seen |
 | `kicks` | A vCPU does a `TLBI` by address and a `DSB` for a page, of code or not, while three others run code that has nothing to do with it, is in the same program, or in the page's run. It also says what that costs them |
 | `back` | Ways back to places in the middle of a program's code, as after a fault: to 256 of them, and to 1.3 million in 40,000 pages, by eight vCPUs at once that read other memory in between. Its machine gives the monitor 4 GiB |
 | `lookup` | Calls through a register to 64 up to 32,000 places all over 64 MiB of code, some of them much more often than others, and to libraries that begin at like addresses |

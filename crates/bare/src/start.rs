@@ -4,7 +4,7 @@ use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::Ordering::SeqCst;
 
-use bare::{CASES, PROGRAMS};
+use bare::{CASES, PROGRAMS, RESTS_AT};
 
 use crate::cpu::{Frame, raised};
 use crate::{cases, mmu, programs, psci};
@@ -86,7 +86,8 @@ unsafe extern "C" {
 
 extern "C" fn first(asked: u64) -> ! {
     let program = asked as u32 as usize;
-    programs::EFFORT.store((asked >> 32).max(1), SeqCst);
+    programs::EFFORT.store((asked >> 32 & 0xffff).max(1), SeqCst);
+    psci::RESTS.store(asked >> RESTS_AT, SeqCst);
     let case = program.wrapping_sub(PROGRAMS.len());
     match (PROGRAMS.get(program), CASES.get(case)) {
         (Some(of), _) => programs::run(program, of.name),

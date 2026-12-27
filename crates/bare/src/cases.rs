@@ -44,6 +44,7 @@ mod timer;
 mod tiny;
 mod visits;
 mod wake;
+mod ways;
 
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -90,6 +91,9 @@ pub(crate) fn run(number: usize, name: &str) {
         "fill" => fill::run(),
         "begin" => begin::run(),
         "ends" => ends::run(),
+        "sides" => begin::sides(true),
+        "straight" => begin::sides(false),
+        "ways" => ways::run(),
         _ => say!("{name} is listed and not there"),
     }
 }

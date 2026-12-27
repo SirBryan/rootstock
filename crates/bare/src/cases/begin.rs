@@ -61,6 +61,8 @@ const EACH_TIME: usize = 4;
 const AT_ENDS: usize = 40;
 /// Words of a function.
 const WORDS: usize = 480;
+/// And of one with sides that never run.
+const WITH_SIDES: usize = 880;
 
 /// What an address on the list is for, in its low bits.
 const WRITE: u64 = 1;
@@ -107,6 +109,11 @@ static BEGIN: AtomicU64 = AtomicU64::new(0);
 /// Whether the other vCPUs' programs go as they go, and whether they stop.
 static GOES: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicU64 = AtomicU64::new(0);
+/// Whether functions are those that have sides that never run: one of these numbers.
+static SIDES: AtomicU64 = AtomicU64::new(0);
+const WITH: u64 = 1;
+/// They are left out.
+const WITHOUT: u64 = 2;
 
 /// Does what the list from x0 to x1 says.
 fn code() -> u64 {
@@ -153,6 +160,9 @@ const fn place_of(n: usize) -> u64 {
 /// A function that runs from its first word to its last, but for what it jumps over: a branch in seven instructions, one of 16
 /// of them by a number that it has read. It reads numbers from x10 on, and changes x9, x11 and x12.
 fn function(at: u64, random: &mut Random) {
+    if SIDES.load(SeqCst) != 0 {
+        return function_with_sides(at, random);
+    }
     let mut words = [0; WORDS];
     for block in words.as_chunks_mut::<8>().0 {
         let r = random.next();
@@ -178,10 +188,78 @@ fn function(at: u64, random: &mut Random) {
         ];
     }
     words[WORDS - 1] = RET;
-    write(at, &words);
-    for line in (at..at + 4 * WORDS as u64 + 64).step_by(64) {
+    write_code(at, &words);
+}
+
+fn write_code(at: u64, words: &[u32]) {
+    write(at, words);
+    for line in (at..at + 4 * words.len() as u64 + 64).step_by(64) {
         maintain!("dc cvau", reach::<u8>(line) as u64);
     }
+}
+
+/// A function as compilers make them: half of its words never run. 19 words that do and a stretch that doesn't come by turns, of 4 to 40
+/// words and 16 in the mean, as in an interpreter, a compiler and a database. The stretch is jumped over by a branch that always does, or
+/// stands behind an end, and a branch that never does leads to it. Every other one ends with a jump to another page, as an error's way
+/// does, and the rest go on with what runs.
+///
+/// Or the same without the words that never run.
+fn function_with_sides(at: u64, random: &mut Random) {
+    const RUNS: usize = 9;
+    let mut words = [0; WITH_SIDES];
+    let (mut to, mut left_out) = (0, 0);
+    while to + left_out + 60 < WITH_SIDES {
+        for _ in 0..2 {
+            let r = random.next();
+            let (number, bit) = ((r as u32 & 0x7ff) << 10, (r >> 11) as u32 & 31);
+            let over = (r >> 16) as u32 % 3;
+            let jump = match r >> 20 & 15 {
+                0 => 0x3600_000b | bit << 19, // tbz w11, #bit
+                1..3 => 0xb400_001f,          // cbz xzr
+                _ => 0xb500_001f,             // cbnz xzr
+            };
+            let runs: [u32; RUNS] = [
+                0x8b0b_0129,            // add x9, x9, x11
+                0xf940_014b | number,   // ldr x11, [x10, #number]
+                0xca09_016c,            // eor x12, x11, x9
+                jump | (over + 2) << 5, // over up to three
+                0x9100_0529,            // add x9, x9, #1
+                0xaa0c_0d29,            // orr x9, x9, x12, lsl #3
+                0xd343_fd29,            // lsr x9, x9, #3
+                0xcb0b_018c,            // sub x12, x12, x11
+                0x9100_0529,            // add x9, x9, #1
+            ];
+            words[to..to + RUNS].copy_from_slice(&runs);
+            to += RUNS;
+        }
+        let r = random.next();
+        let mut never = [4, 5, 6, 7, 7, 12, 40, 40][r as usize % 8];
+        if SIDES.load(SeqCst) == WITHOUT {
+            left_out += never;
+            never = 0;
+        }
+        if r >> 8 & 1 == 0 {
+            words[to] = 0xb400_001f | (never as u32 + 1) << 5; // cbz xzr, over it
+        } else {
+            words[to] = 0xb500_001f | 2 << 5; // cbnz xzr, to it
+            to += 1;
+            words[to] = 0x1400_0000 | (never as u32 + 1); // b, over it
+        }
+        to += 1;
+        for (n, word) in words[to..to + never].iter_mut().enumerate() {
+            *word = [0x8b0b_0129, 0xf940_014b, 0xaa0c_0d29][n % 3];
+        }
+        to += never;
+        if r >> 9 & 1 == 0 && never != 0 {
+            words[to - 1] = 0x1400_0000 | (PAGE / 4) as u32; // b, to the next page
+        }
+    }
+    let words = &mut words[..WITH_SIDES - left_out];
+    words[to..].fill(0xd503_201f); // nop
+    if let Some(last) = words.last_mut() {
+        *last = RET;
+    }
+    write_code(at, words);
 }
 
 /// A page of data, all over the program's tables.
@@ -239,6 +317,35 @@ extern "C" fn main() {
     GOES.store(1, SeqCst);
     vcpu.as_it_goes("4 at once: as it goes");
     STOP.store(1, SeqCst);
+}
+
+/// The same as it goes, with functions as compilers make them.
+pub(crate) fn sides(with: bool) -> ! {
+    SIDES.store(if with { WITH } else { WITHOUT }, SeqCst);
+    climb(Granule::K16, sides_too)
+}
+
+extern "C" fn sides_too() {
+    make();
+    let name = match SIDES.load(SeqCst) {
+        WITH => "as it goes, with sides that never run",
+        _ => "as it goes, without the sides",
+    };
+    let mut vcpu = Vcpu::new(0);
+    let mut samples = Samples::begin("the first time, as units are made or come from the file");
+    let took = vcpu.goes();
+    // One alone isn't told.
+    // One alone is not told.
+    samples.add(took, 1);
+    samples.add(took, 1);
+    samples.tell();
+    vcpu.as_it_goes(name);
+    // It goes on after the rest, so that somebody can look what it does.
+    if crate::psci::rest() {
+        for _ in 0..WARM {
+            vcpu.goes();
+        }
+    }
 }
 
 pub(crate) fn other(cpu: usize) -> ! {

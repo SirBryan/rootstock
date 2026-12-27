@@ -1,6 +1,7 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --x86 KERNEL]
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --rest | --x86 KERNEL]
 //! MONITOR... -- [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
-//! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`.
+//! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`. With `--rest` each monitor starts with an empty translation
+//! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file.
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod whose;
@@ -12,7 +13,7 @@ mod on_kvm {
     use std::time::Duration;
 
     use abi::Span;
-    use bare::{CASES, COUNTED, Case, DISK, ENGINE, FAR, FAR_LEN, LOAD, PROGRAMS, RAM};
+    use bare::{CASES, COUNTED, Case, DISK, ENGINE, FAR, FAR_LEN, LOAD, PROGRAMS, RAM, RESTS_AT};
     use run_vm::{Control, End, Machine, flat};
 
     use crate::whose::Whose;
@@ -20,6 +21,8 @@ mod on_kvm {
     type Error = Box<dyn std::error::Error>;
 
     const STARTS: usize = 5;
+    /// Of `--rest`, in seconds.
+    const REST: u64 = 4;
     /// The entry that makes a monitor with self-tests run one, by the number in `arm_x0`.
     const SELFTEST: u64 = u64::MAX;
     /// What a case writes for this program alone.
@@ -31,7 +34,7 @@ mod on_kvm {
     const ALWAYS: [(&str, u64); 2] = [("cycles", 0x76), ("instrs", 0xc0)];
     /// A guest has five counters, so these take turns within each part of a case, and each start begins with others. By AMD's
     /// numbers, with what [`Machine::count`] says of them.
-    const BY_TURNS: [[(&str, u64); 3]; 8] = [
+    const BY_TURNS: [[(&str, u64); 3]; 10] = [
         // Slots for operations that nothing came for from the front end; branches that the decoder had to find, as nothing
         // foretold them; and those foretold wrongly.
         [
@@ -67,6 +70,19 @@ mod on_kvm {
             ("from L3", 0x0243),
             ("from mem", 0x4843),
         ],
+        // Cycles in which not one operation came, of those with room for six; branches that the second table of targets had, and not the
+        // first; and operations that the decoder sent, not the cache of them.
+        [
+            ("none came", 0x1_0600_01a0),
+            ("BTB 2", 0x8b),
+            ("decoded", 0x01aa),
+        ],
+        // Lines of code that came into L1 from L2 and from beyond; and operations from the cache of decoded ones.
+        [
+            ("L1i of L2", 0x82),
+            ("L1i of far", 0x83),
+            ("cached", 0x02aa),
+        ],
     ];
     /// So that three starts have each of them first, second or third.
     const NEXT_START: usize = 3;
@@ -85,7 +101,7 @@ mod on_kvm {
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --x86 KERNEL] MONITOR... -- [NAME...]"
+                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --rest | --x86 KERNEL] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
@@ -147,8 +163,8 @@ mod on_kvm {
                     }
                 } else {
                     let sizes: &[bool] = if small { &[true, false] } else { &[false] };
-                    let stores: Vec<_> = (0..monitors.len()).map(store).collect();
-                    let has_file = how == "--file";
+                    let stores: Vec<_> = (0..2 * monitors.len()).map(store).collect();
+                    let (has_file, rests) = (how == "--file", how == "--rest");
                     let (mut names, mut places): (Vec<_>, Vec<_>) = monitors
                         .iter()
                         .zip(&loaded)
@@ -165,14 +181,27 @@ mod on_kvm {
                             })
                         })
                         .unzip();
-                    for ((file, monitor), store) in monitors.iter().zip(&loaded).zip(&stores) {
+                    if rests {
+                        (names, places) = (Vec::new(), Vec::new());
+                    }
+                    let (own, _) = stores.as_chunks::<2>();
+                    for ((file, monitor), [store, other]) in monitors.iter().zip(&loaded).zip(own) {
+                        let place = Place {
+                            monitor,
+                            small_pages: false,
+                            is_x86: false,
+                            store: Some((store, None)),
+                        };
+                        for (store, rest) in
+                            [(store, 0), (other, REST)].into_iter().filter(|_| rests)
+                        {
+                            for (new, has) in [(Some(rest), "empty"), (None, "as that left it")] {
+                                names.push(format!("{file}, file {has}, rest {rest} s"));
+                                let store = Some((store.as_path(), new));
+                                places.push(Place { store, ..place });
+                            }
+                        }
                         if has_file {
-                            let place = Place {
-                                monitor,
-                                small_pages: false,
-                                is_x86: false,
-                                store: Some(store),
-                            };
                             // What the others find there.
                             run(place, &programs, number, case, Look::Times, rings)?;
                             names.push(format!(
@@ -194,7 +223,7 @@ mod on_kvm {
                     let told = compare(&names, &places, kernel.is_none(), |place, turn| {
                         run(place, &programs, number, case, look(turn), rings)
                     });
-                    for store in stores.iter().filter(|_| has_file) {
+                    for store in stores.iter().filter(|store| store.exists()) {
                         std::fs::remove_file(store)?;
                     }
                     told?;
@@ -257,8 +286,8 @@ mod on_kvm {
         small_pages: bool,
         /// Its self-tests do as an x86-64 kernel what the ARM programs do.
         is_x86: bool,
-        /// The translation file.
-        store: Option<&'a Path>,
+        /// The translation file, and for a new one the seconds of rest in the case and behind it.
+        store: Option<(&'a Path, Option<u64>)>,
     }
 
     /// Where the translation file of a monitor is meanwhile.
@@ -378,7 +407,7 @@ mod on_kvm {
         }
         machine.cpus = case.cpus;
         machine.small_pages = place.small_pages;
-        machine.store = place.store.map(Path::to_path_buf);
+        machine.store = place.store.map(|(store, _)| store.to_owned());
         machine.ram = Span {
             at: RAM,
             len: FAR + FAR_LEN - RAM,
@@ -389,6 +418,10 @@ mod on_kvm {
         if place.is_x86 {
             machine.arm_entry = SELFTEST;
             machine.arm_x0 = *case.x86.first().ok_or("no x86-64 kernel does this case")?;
+        }
+        if let Some((store, Some(rest))) = place.store {
+            std::fs::File::create(store)?;
+            machine.arm_x0 |= rest << RESTS_AT;
         }
         let whole = matches!(look, Look::Whose);
         if whole {
@@ -402,6 +435,11 @@ mod on_kvm {
         if outcome.end != End::Off {
             let (end, log, cpus) = (outcome.end, outcome.log, outcome.cpus);
             return Err(format!("ended by {end:?}\n{}\n{log}{cpus}", outcome.console).into());
+        }
+        for line in outcome.log.lines() {
+            if line.contains("more is known of how") {
+                println!("  {line}");
+            }
         }
         // The x86-64 kernel has nothing but the monitor's log.
         let console = if place.is_x86 {
