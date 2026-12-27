@@ -694,19 +694,23 @@ lie in batches with an identity of their own, as they say something of the ARM c
 - A vCPU that the VMM stops comes to that by an interrupt, so the one that works has breathed by then, and touches neither the guest's memory nor the cache until it goes on. At a reset and at the machine's end the monitor ends too, and what is half made with it.
 
 ```rust
-pub fn improve(asked: &Request, page: &mut impl FnMut(Target) -> Option<PageView>, breathe: &mut impl FnMut()) -> Option<Image>;
+pub fn improve(asked: &Improve<'_>, out: &mut Unit) -> Result<(), No>; // `Err`: why there is none, and at which word; `out` is empty then
 
-pub struct Request<'a> { pub ctx: Ctx, pub entry: u32, pub page: PageView<'a>, pub plan: &'a Plan }
-/// A copy of a page's words with what is known of them.
-pub struct PageView<'a> { pub digest: PageDigest, pub words: &'a [u32], pub notes: &'a [u8] }
-/// Where a branch has led: a page counted from the first one, at the distance that it had when the notes were made, and a word of it.
-pub struct Target { pub page: i32, pub digest: PageDigest, pub word: u32 }
+pub struct Improve<'a> {
+    pub words: &'a [u32],   // copies of all its pages, one after the other. The way begins in the first
+    pub pages: &'a [i64],   // how far each is from the first, in bytes. The region is good only where they are at these distances
+    pub entry: u32,         // the head of a loop
+    pub ctx: Ctx,
+    pub tagged: &'a [u16],  // loads and stores that have met an address with a tag
+    pub plan: &'a Plan,
+    pub path: &'a [u16],    // the words that ran one after the other from there on, some turns of the loop
+}
 ```
 
-It takes copies of the words and the notes and gives a unit in the file's form. It knows no address, no lock and nothing of the monitor, so it runs the same in a test. `None`: nothing is to be gained, or it met an instruction that it leaves to the quick version.
-`page` gives `None` if there is no such page at that distance now, or it has another digest: then the region ends there.
+It takes copies and gives a unit. It knows no address, no lock and nothing of the monitor, so it runs the same in a test. Whatever `path` says, the region does what the words do: a wrong way is only one that is left again.
+There is none if nothing closes to a loop, a way comes to an instruction that it leaves to the quick version, or the values don't fit in the registers and the vCPU's scratch words.
 
-<a id="regions"></a>**What it gives is a region: one way through the code, the one that is taken most.** It is entered at one word like any unit, in the plan with the flags saved. From there it follows the usual side of each branch, goes into the functions that are called and out of them again,
+<a id="regions"></a>**What it gives is a region: one way through the code, the one that is taken most.** It is entered at one word like any unit, in the plan with the flags saved: at `entry` or, where the instruction there may have to leave in front of itself, at a later word of the way (`Unit.entries`), as the way out would lead to the gate again. So the quick version needs a unit that begins there. From there it follows the usual side of each branch, goes into the functions that are called and out of them again,
 and over an indirect branch to its usual target, behind a comparison of the address (a guard). At a loop's head it closes. What is taken less often has a second way in the region, up to where it meets the first one again, or leaves it. So a region has:
 - **Words of up to 8 pages.** `Unit.used`, `entries` and `Row.word` count them through these pages, 4,096 for each, wherever they are: word 4,096 is the first one of the second page. So a word has 16 bits there as in every unit, and `Image::new` takes the copies of the pages one after the other. The first page is the one that the region is entered in. What
   is counted in bytes, `Exit.target` and `Reloc::GuestPc`, is real, from the start of the first page. The image names each further page: its distance and its `PageDigest`, by which it is looked for. It is good only where all of them are at these distances
@@ -718,15 +722,19 @@ and over an indirect branch to its usual target, behind a comparison of the addr
 - **Its shut gate leads to the quick unit's gate**, which asks for the first page alone, and not to the runtime: a program for which it never opens must not leave translated code each time. The runtime knows nothing of it: `find` and `follow` give the quick unit, and only links and the lookup tables' entries for its word lead to its gate. What a
   vCPU has lost by a TLBI it gets back from the quick unit, whose links to the other pages ask for them.
 - **It is dropped, never put to sleep**, as soon as one of its pages is dropped, put to sleep, moved to another address or given another run, and comes again from the file. The cache lists it with each of its pages.
-- **No stub is inside a region**, only at its ways out. So nothing that may call `quiet`, change the space or a system register, or do an access by hand, comes between two of its instructions; TLBI, ERET, SVC, MSR and ISB are not in it.
+- **No stub is inside a region**, only at its ways out. So nothing that may call `quiet`, change the space or a system register, or do an access by hand, comes between two of its instructions; TLBI, ERET, SVC and MSR are not in it, but for the setting and clearing of DAIF, which asks nobody
+  unless an interrupt waits, and leaves then. ISB and DSB are as in a quick unit (rule 7).
 - **Rows as every unit has them, so exact state needs nothing new in the monitor.** A row belongs to one ARM instruction, and the rows are in the order in which the ARM CPU would do them on this way. At each place that can fault, or where an interrupt can end an instruction, the map says where every ARM register is. The optimizer writes registers and flags to the vCPU
-  only where it runs out of registers or at a way out, so the map gets homes that say how to work a value out: `Sum { reg, add }`, `Value(i64)` and `Pc(i32)`, an address so many bytes from the first page; and NZCV gets `Of { how, a, b }`, the comparison that it would come from, by its operands' homes. Whoever takes the registers from a stop
-  works these out, as `Smallest` now.
+  only where it runs out of registers or at a way out, so the map says how to work a value out that is nowhere (`RegisterMap::made`): `Sum { reg, add }`, what a host register has plus a number; `Added(by)`, the same of the register's own place in the vCPU; `Kept { word, add }` of one of the vCPU's scratch words; `Value(i64)`; and `Pc(i32)`, an address so
+  many bytes from the first page. NZCV comes from the operands of a comparison (`FlagsAt::Of`), of one and up to two CCMPs behind it, each with its condition and its own flags (`Chain`), or is in its saved form where an operand would be (`Word`). An operand has a home like a register, or `Register { arm, add }`: what that ARM register has once all of them are
+  worked out, plus a number. Whoever takes the registers from a stop does all this once (`Origin::region`), as with `Smallest` now. Where nobody reads NZCV any more before it is written, a row may say `Saved` and have something else there, as a quick unit's does.
+- **An instruction that the optimizer has no form for is the quick unit's code** (vector instructions, floating point, atomics, division), with the general registers where the region has them and the vector registers in the plan, where they
+  are all through a region. What that code would do by a stub is a way out in front of the instruction: the quick version does it. An instruction whose code always asks a stub, or has rows of its own, ends the way.
 - **No row of it is `enter`.** After a fault that is mended, an interrupt, or an instruction done by hand, the vCPU goes on in the quick version, at the word where it was, with the registers in the plan.
 - **A way out is one like any unit's**: all registers where the plan has them, NZCV saved, and then an exit that is linked, or a lookup for a guard that failed. Where it leaves in the middle of a function that it has gone into, it pushes nothing: that function's return finds no pair that matches, leaves the stack as it is
   and looks the address up. So no address of another unit is in a region's code but in its links. For a guard's way out the image needs no more than that: links lead to the quick version, as no region is entered there.
-- **All of rule 9.** Each load and store of the ARM code is done, in its order and size, and none twice. What a load gives may be known before it is done, from a store of the same region to the same address or from a comparison: then the region goes on with that at once, does the load all the same and compares, and leaves behind it with what was loaded
-  if they differ. So nothing waits for such a load, and a wrong guess costs time alone, whatever another CPU has stored or a second mapping of the page leads to.
+- **All of rule 9.** Each load and store of the ARM code is done, in its order and size, and no store twice. What a load gives may be known before it is done, from a store of the same region to the same address or from a comparison: then the region goes on with that at once, does the load all the same and compares, and if they differ leaves in front of the instruction,
+  which the quick version does anew. Of the two loads only the second one's number is ever used, and one of a device faults before it has read anything. So nothing waits for such a load, and a wrong guess costs time alone, whatever another CPU has stored or a second mapping of the page leads to.
 - **It is held to the same tests**: the recordings, random programs against the quick version and against the reference, an interrupt at each host byte and a fault at each access, with the state compared there.
 
 **What it gives is used as follows.**
