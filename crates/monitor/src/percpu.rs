@@ -91,6 +91,9 @@ pub(crate) struct PerCpu {
     pub(crate) turns: Cell<u32>,
     /// The interrupts this vCPU has taken, by vector from 0xe0 on.
     pub(crate) taken: [AtomicU64; 32],
+    /// An interrupt is being handled, on the stack that the next one would start at the top of again.
+    #[cfg(feature = "selftest")]
+    pub(crate) in_interrupt: Cell<bool>,
     /// Who gets exceptions in place of the crash that they are otherwise.
     #[cfg(feature = "selftest")]
     pub(crate) hook: Cell<Option<Hook>>,

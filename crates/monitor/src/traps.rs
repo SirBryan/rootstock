@@ -189,6 +189,8 @@ extern "C" fn trap(f: &mut Frame) -> Back {
     }
     match f.vector as u8 {
         vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER | apic::LOOK) => {
+            #[cfg(feature = "selftest")]
+            assert!(!me.in_interrupt.replace(true), "an interrupt in another");
             me.mark(vector);
             me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
             #[cfg(feature = "counts")]
@@ -197,11 +199,14 @@ extern "C" fn trap(f: &mut Frame) -> Back {
                 me.timer.set(0);
             }
             apic::end();
-            if waits::interrupted(f) {
+            let back = if waits::interrupted(f) {
                 Back::Any
             } else {
                 way::interrupted(f)
-            }
+            };
+            #[cfg(feature = "selftest")]
+            me.in_interrupt.set(false);
+            back
         }
         apic::SPURIOUS => Back::Any,
         _ => {
