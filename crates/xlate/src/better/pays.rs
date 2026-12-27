@@ -115,6 +115,7 @@ impl Quick<'_> {
 
 impl Region {
     /// Whether it is likely to be faster than quick units are. `bytes` are those of the main way's code, and of each beside it.
+    #[inline(never)]
     pub(super) fn pays(&self, asked: &Improve<'_>, turns: &Turns<'_>, bytes: &[usize]) -> bool {
         let leaves = self.leaves();
         let mut quick = Quick {

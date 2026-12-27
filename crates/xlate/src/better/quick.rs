@@ -343,7 +343,7 @@ impl Code<'_> {
             }
         }
         let start = self.start_row();
-        let mut before = self.now.clone();
+        let mut before = Box::new(self.now.clone());
         before.lose_compared();
         let mut buffers = asm::Buffers::default();
         let empty = Asm::new(self.plan.vector_scratch(), Vec::new(), &mut buffers);

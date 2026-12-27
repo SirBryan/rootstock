@@ -8,6 +8,9 @@
 //!
 //! What it makes is a loop: the way from its head back to it, once in front of the loop so that what never changes is known in
 //! it, and the ways beside it that are taken often. All others lead out, to the quick version.
+//!
+//! It runs on one of the monitor's stacks, which are small. So what is large is in boxes, and a function that has some of it in its frame
+//! is never inlined: its caller would have that for as long as it runs.
 
 mod chain;
 mod code;
@@ -15,6 +18,7 @@ mod pays;
 mod quick;
 mod trace;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -124,7 +128,7 @@ struct Beside {
     from: (usize, usize),
     /// How many of the turns take it.
     turns: usize,
-    way: Way,
+    way: Box<Way>,
 }
 
 /// The values at the loop's head that differ from turn to turn.
@@ -344,21 +348,23 @@ struct Region {
     /// How many turns the path has.
     turns: usize,
     /// What the registers have as the region is entered.
-    start: [Sum; 32],
+    start: Box<[Sum; 32]>,
     /// The first turn, in front of the loop, or the way that is all there is.
-    first: Way,
+    first: Box<Way>,
     loops: bool,
     /// What they have at the loop's head.
-    arm: [Sum; 32],
+    arm: Box<[Sum; 32]>,
     flags: Flags,
-    turn: Way,
+    turn: Box<Way>,
     beside: Vec<Beside>,
     changing: Changing,
 }
 
 impl Region {
+    #[inline(never)]
     fn new(asked: &Improve<'_>, turns: &Turns<'_>, values: &mut Values) -> Result<Region, No> {
-        let start: [Sum; 32] = core::array::from_fn(|_| Sum::of(values.new_one(false)));
+        let start: Box<[Sum; 32]> =
+            Box::new(core::array::from_fn(|_| Sum::of(values.new_one(false))));
         let place = asked.place();
         let go =
             |values: &mut Values, from: &State| follow(asked.words, place, turns, values, from);
@@ -367,7 +373,7 @@ impl Region {
         if !first.closes {
             return Err(No::First(first.last()));
         }
-        let (mut arm, mut flags) = (first.arm, first.flags);
+        let (mut arm, mut flags) = (Box::new(first.arm), first.flags);
         let mut before = Changing::default();
         // A register that stays in one round may change in the next, as another that it comes from does.
         for _ in 0..8 {
@@ -377,8 +383,8 @@ impl Region {
             }
             let mut beside = Vec::new();
             besides(&turn, 1, true, &mut beside, &mut |from| go(values, from));
-            let ends: Vec<&Way> = core::iter::once(&turn)
-                .chain(beside.iter().map(|one| &one.way))
+            let ends: Vec<&Way> = core::iter::once(&*turn)
+                .chain(beside.iter().map(|one| &*one.way))
                 .collect();
             let mut changing = Changing::default();
             let mut at_head = |values: &mut Values, was: Sum, first: Sum, last: Vec<Sum>| {
@@ -389,10 +395,10 @@ impl Region {
                 all.extend(last);
                 changing.sum(values, &all)
             };
-            let new: [Sum; 32] = core::array::from_fn(|register| {
+            let new: Box<[Sum; 32]> = Box::new(core::array::from_fn(|register| {
                 let last = ends.iter().map(|way| way.arm[register]).collect();
                 at_head(values, arm[register], first.arm[register], last)
-            });
+            }));
             let shape = |flags: Flags| flags.with_sums(|_| Sum::ZERO);
             let mut all = ends.iter().map(|way| way.flags).chain([flags]);
             let new_flags = if all.all(|flags| shape(flags) == shape(first.flags)) {
@@ -435,15 +441,17 @@ impl Region {
     }
 
     /// Without a loop: from the head to where the path ends or can't be followed.
+    #[inline(never)]
     fn of_way(asked: &Improve<'_>, turns: &Turns<'_>, values: &mut Values) -> Region {
-        let start: [Sum; 32] = core::array::from_fn(|_| Sum::of(values.new_one(false)));
+        let start: Box<[Sum; 32]> =
+            Box::new(core::array::from_fn(|_| Sum::of(values.new_one(false))));
         let place = asked.place();
         let mut go = |from: &State| follow(asked.words, place, turns, values, from);
         let first = go(&State::new(&start, Flags::Saved, turns));
         let mut beside = Vec::new();
         besides(&first, 0, false, &mut beside, &mut go);
         let turn = Way {
-            arm: start,
+            arm: *start,
             flags: Flags::Saved,
             ops: Vec::new(),
             closes: false,
@@ -452,23 +460,24 @@ impl Region {
         };
         Region {
             turns: turns.count(),
+            arm: start.clone(),
             start,
             first,
             loops: false,
-            arm: start,
             flags: Flags::Saved,
-            turn,
+            turn: Box::new(turn),
             beside,
             changing: Changing::default(),
         }
     }
 
     fn all(&self) -> impl Iterator<Item = &Way> + Clone {
-        let beside = self.beside.iter().map(|one| &one.way);
-        [&self.first, &self.turn].into_iter().chain(beside)
+        let beside = self.beside.iter().map(|one| &*one.way);
+        [&*self.first, &*self.turn].into_iter().chain(beside)
     }
 
     /// The code. `keeps` is what [`Code::head`] says.
+    #[inline(never)]
     fn code(&self, asked: &Improve<'_>, values: &mut Values, keeps: bool) -> Result<Made, No> {
         let met = self.all().flat_map(|way| &way.met);
         let mut words: Vec<u32> = met.copied().collect();
@@ -564,6 +573,7 @@ impl Region {
     }
 
     /// The code in front of the loop, and that of the main way.
+    #[inline(never)]
     fn main(
         &self,
         asked: &Improve<'_>,
@@ -590,8 +600,8 @@ impl Region {
         code.head(&new, &self.arm, self.flags, asked.entry, keeps);
         code.is_full = false;
         let head = Head {
-            now: code.now.clone(),
-            homes: code.homes(),
+            now: Box::new(code.now.clone()),
+            homes: Box::new(code.homes()),
             word: asked.entry,
             start: code.align(),
         };
@@ -697,7 +707,7 @@ fn besides(
     number: usize,
     loops: bool,
     all: &mut Vec<Beside>,
-    go: &mut impl FnMut(&State) -> Way,
+    go: &mut impl FnMut(&State) -> Box<Way>,
 ) {
     let mut found = Vec::new();
     for (index, op) in way.ops.iter().enumerate() {
@@ -721,11 +731,11 @@ fn besides(
     for index in first..first + count {
         // Its own is at `index + 1` among the ways of the loop, of which the main one is the first.
         let ops = core::mem::take(&mut all[index].way.ops);
-        let way = Way {
+        let way = Box::new(Way {
             ops,
             met: Vec::new(),
-            ..all[index].way
-        };
+            ..*all[index].way
+        });
         besides(&way, index + 2, loops, all, go);
         all[index].way.ops = way.ops;
     }

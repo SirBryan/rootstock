@@ -3,6 +3,7 @@
 //! A value stays in a register until the register is needed for one that is used sooner. Nothing is written to the vCPU but
 //! then and at a way out. What an ARM register has is known at each instruction of the host, and its row says so.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 
@@ -85,7 +86,7 @@ impl Where {
 #[derive(Debug)]
 pub(super) struct Side {
     pub(super) jumps: Vec<Near>,
-    pub(super) at: Where,
+    pub(super) at: Box<Where>,
     /// As in a [`State`](super::trace::State).
     pub(super) word: u32,
     pub(super) target: i64,
@@ -95,8 +96,8 @@ pub(super) struct Side {
 
 /// How everything is at a loop's head.
 pub(super) struct Head {
-    pub(super) now: Where,
-    pub(super) homes: Homes,
+    pub(super) now: Box<Where>,
+    pub(super) homes: Box<Homes>,
     pub(super) word: u32,
     /// Where its code is.
     pub(super) start: u32,
@@ -183,12 +184,13 @@ pub(super) struct Code<'a> {
 }
 
 impl<'a> Code<'a> {
+    #[inline(never)]
     pub(super) fn new(
         asm: Asm,
         place: quick::Place<'a>,
         values: &'a mut Values,
         arm: &[Sum; 32],
-    ) -> Code<'a> {
+    ) -> Box<Code<'a>> {
         let plan = place.plan;
         let mut now = Where {
             arm: *arm,
@@ -204,7 +206,7 @@ impl<'a> Code<'a> {
                 _ => now.places[register] = Some(*sum),
             }
         }
-        Code {
+        Box::new(Code {
             asm,
             plan,
             place,
@@ -240,7 +242,7 @@ impl<'a> Code<'a> {
             exits: Vec::new(),
             relocs: Vec::new(),
             failed: None,
-        }
+        })
     }
 
     pub(super) fn fail_if(&mut self, wrong: bool) {
@@ -424,6 +426,7 @@ impl<'a> Code<'a> {
     }
 
     /// Sees to it that the instruction of the host that comes now has a row that is true for it.
+    #[inline(never)]
     fn row(&mut self) {
         /// A map that a row has already is looked for among so many of the last ones.
         const NEAR: usize = 64;
@@ -1003,6 +1006,7 @@ impl<'a> Code<'a> {
 
     /// The code of a way's operations. `start` is what [`Code::number`] was given, and `last` what the changing values become at
     /// the way's end: one that the last branch compares may have that already.
+    #[inline(never)]
     pub(super) fn emit(&mut self, ops: &[Op], start: u32, last: &mut [(V, Sum)]) {
         let mut at = start;
         self.readied = None;
@@ -1802,7 +1806,7 @@ impl<'a> Code<'a> {
     pub(super) fn leave_by(&mut self, jumps: Vec<Near>, (word, target): (u32, i64), op: usize) {
         self.sides.push(Side {
             jumps,
-            at: self.now.clone(),
+            at: Box::new(self.now.clone()),
             word,
             target,
             from: (self.way, op),
@@ -1810,18 +1814,20 @@ impl<'a> Code<'a> {
     }
 
     /// Starts the code of a side.
+    #[inline(never)]
     pub(super) fn begin(&mut self, side: &Side) {
         let here = self.asm.position();
         for &jump in &side.jumps {
             self.asm.aim(jump, here);
         }
-        self.now = side.at.clone();
+        self.now.clone_from(&side.at);
         (self.word, self.committed, self.last) = (side.word, None, None);
         self.busy = false;
         self.zeros = Zeros::default();
     }
 
     /// Everything goes where the plan has it, and the vCPU to `target`, as at the start of `word`.
+    #[inline(never)]
     pub(super) fn leave(&mut self, word: u32, target: i64) {
         self.at = END;
         (self.word, self.committed, self.last) = (word, None, None);
@@ -1904,6 +1910,7 @@ impl<'a> Code<'a> {
     }
 
     /// Each register of the host gets what it is to have, all at once. `to` is where everything is then.
+    #[inline(never)]
     fn moves(&mut self, mut wants: [Option<Sum>; 16], to: &Homes) {
         // What isn't there yet is made of what is.
         for want in &mut wants {
@@ -2023,6 +2030,7 @@ impl<'a> Code<'a> {
     /// Makes everything as it is to be at the loop's head: `new` has the values that differ from turn to turn, what each is
     /// now, and whether code uses it or nothing but registers of the ARM CPU have it. With `keeps`, registers of the host have those
     /// too, as many as find a free one, and otherwise as few values as can be.
+    #[inline(never)]
     pub(super) fn head(
         &mut self,
         new: &[(V, Sum, bool)],
@@ -2143,6 +2151,7 @@ impl<'a> Code<'a> {
     }
 
     /// Goes back to the loop's head, with those of `new` for the values that change. All of them are used at [`END`].
+    #[inline(never)]
     pub(super) fn back(&mut self, head: &Head, new: &[(V, Sum)]) {
         let Head {
             now: ref head,
@@ -2203,7 +2212,7 @@ impl<'a> Code<'a> {
             self.asm.turn(back);
             self.asm.aim(back, to);
             // This is the start of the way out.
-            self.now = side.at.clone();
+            self.now.clone_from(&side.at);
             (self.moving, self.last, self.word) = (None, None, side.word);
             side.jumps = Vec::from([self.one().jump()]);
             self.sides.push(side);

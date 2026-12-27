@@ -350,25 +350,26 @@ impl Way {
 }
 
 /// Follows the code from `from` until it is at `head` again, or leaves.
+#[inline(never)]
 pub(super) fn follow(
     words: &[u32],
     place: quick::Place<'_>,
     turns: &Turns<'_>,
     values: &mut Values,
     from: &State,
-) -> Way {
+) -> Box<Way> {
     let mut trace = Trace::new(words, place, turns, values, from);
     let closes = trace.run();
     let end = (trace.word, trace.place.byte(trace.word));
     forget_unread(words, &trace.met, &mut trace.ops);
-    Way {
+    Box::new(Way {
         end,
         arm: trace.arm,
         flags: trace.flags,
         ops: trace.ops,
         closes,
         met: trace.met,
-    }
+    })
 }
 
 /// NZCV that is written again before anything reads it need not be right in between, as in a quick unit: a row may say that it is saved.
@@ -1564,8 +1565,8 @@ impl<'a> Trace<'a> {
 
 impl State {
     /// As a turn begins.
-    pub(super) fn new(arm: &[Sum; 32], flags: Flags, turns: &Turns<'_>) -> State {
-        State {
+    pub(super) fn new(arm: &[Sum; 32], flags: Flags, turns: &Turns<'_>) -> Box<State> {
+        Box::new(State {
             arm: *arm,
             flags,
             known: Vec::new(),
@@ -1575,7 +1576,7 @@ impl State {
             target: 0,
             met: 0,
             turns: (0..turns.count()).collect(),
-        }
+        })
     }
 }
 
