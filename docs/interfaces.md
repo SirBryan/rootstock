@@ -933,6 +933,10 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 4. **Links** join two units of one context, whatever programs have them. **A link to a page of another run goes to the unit's gate. Inside a run it is straight**, once every vCPU has been quiet since either page came there: before that somebody may be in the run who has not found the page, or in the page who has not found the run.
    A TLBI leaves all links as they are. Whoever drops a unit, or puts its page to sleep, cuts every link into it, takes it out of the lookup table, and out of what `follow` finds, before the moment that it waits for.
    Only links inside a page that goes to sleep stay, as its units come back together. Those that lead out of it are cut too: it may wake in another run.
+   **A page comes to a run before the first way leads to its units, and leaves it after the last one is gone.** A vCPU gets a run's mark for the pages that are in it then, between any two steps of whoever has the cache's lock. If a page
+   left first, one that has another page there would get the mark, and a link that is still to be cut would lead it into code that it does not have. So `Cache::join` puts the page into the run, takes the marks of the others, and only then says of
+   the units which run they are of. A page that falls asleep, is cut, or goes to another run has its regions, table entries and links cut before it is taken out (`Inner::leave`, `Cache::split`). For making room and for units that give way it is the same `cut`.
+   Tests, and monitors with `checks`, look at this each time a page leaves.
    Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or a gate or back to the stub.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.

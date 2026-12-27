@@ -291,7 +291,11 @@ impl Inner {
     }
 
     /// Where an address may be in the lookup tables of a page's context, and what stands there when nothing does.
-    fn table_places(&self, key: &Key, pc: u64) -> impl Iterator<Item = (u32, Entry)> + use<> {
+    pub(crate) fn table_places(
+        &self,
+        key: &Key,
+        pc: u64,
+    ) -> impl Iterator<Item = (u32, Entry)> + use<> {
         let level = level(key.ctx);
         let table = self.lookups.iter().find(|lookup| lookup.ctx == key.ctx);
         let mask = u64::from(self.table_len - size_of::<Entry>() as u32);

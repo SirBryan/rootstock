@@ -2141,9 +2141,7 @@ impl Cache {
             inner.places.parts.add(key.va_page);
             // When all is written, as for a cut. There is nothing to free then.
             let moment = self.moments.next();
-            if let (Some(runs), Some(number)) = (&mut inner.runs, number)
-                && runs.part(number, &key)
-            {
+            if let Some(number) = number.and_then(|number| inner.leave(number, &key, &[])) {
                 inner.retired.push_back((moment, Retired::Number(number)));
             }
             if let Some(page) = inner.pages.get_mut(&key) {
@@ -3254,12 +3252,7 @@ impl Inner {
             }
         }
         self.clear_entries(key, &cut);
-        // Last. Who has another page there gets the run's mark as soon as this one is not in it, without the cache's lock, and links from
-        // the run's other pages have led straight here.
-        let gone = number.filter(|&number| {
-            let runs = self.runs.as_mut();
-            runs.is_some_and(|runs| runs.part(number, key))
-        });
+        let gone = number.and_then(|number| self.leave(number, key, &cut));
         (first, slots.len(), gone)
     }
 

@@ -478,6 +478,11 @@ impl Units {
         }
     }
 
+    /// Whether vCPUs find this by the address.
+    pub(crate) fn knows(&self, ctx: Ctx, pc: u64, host: u64) -> bool {
+        self.shared.known.get(ctx, pc) == Entry { pc, host }
+    }
+
     /// The unit and the row that a host address is in.
     pub(crate) fn find_host(&self, host: u64) -> Option<(UnitId, Row)> {
         // SAFETY: only this `Units` takes units out, and it is borrowed.

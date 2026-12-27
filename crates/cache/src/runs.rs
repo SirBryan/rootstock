@@ -44,7 +44,8 @@ use crate::parts::{PART, Wider, is_wide};
 use crate::placed::Chunked;
 use crate::x86::displacement;
 use crate::{
-    Block, Cache, Front, Inner, Key, Moment, NONE, PAGE, around, level, slots_of, without_gates,
+    Block, Cache, Front, Inner, Key, Moment, NONE, PAGE, Start, around, level, slots_of,
+    without_gates,
 };
 
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
@@ -1851,6 +1852,9 @@ impl Cache {
             inner.renumber(key, number, new);
         }
         self.retire_regions(inner);
+        for key in &pages {
+            inner.check_leaves(number, key, &[]);
+        }
         let (Some(mut run), Some(mut to)) = (runs.run(number), runs.run(new)) else {
             return;
         };
@@ -2235,6 +2239,53 @@ impl Inner {
         let own = newest.into_iter().find(may);
         let own = own.or_else(|| self.runs.as_mut()?.make(whose));
         own.map_or(Comes::Nowhere, Comes::To)
+    }
+
+    /// A page is gone, or asleep, and leaves its run. The last step, when nothing leads to its units any more, `gone` or not. Whoever walks
+    /// gets the run's mark without the cache's lock, and as soon as the page isn't in it, a vCPU that has another one there does too.
+    /// The run's number if it is to be [given back](Names::give_back) once all were quiet.
+    pub(crate) fn leave(&mut self, number: u32, key: &Key, gone: &[Start]) -> Option<u32> {
+        self.check_leaves(number, key, gone);
+        self.runs.as_mut()?.part(number, key).then_some(number)
+    }
+
+    /// Nothing in a run leads to a page's units, which are about to be of no run, or of another. What goes wrong if something does shows
+    /// in one order of steps of some hundreds, or thousands. Here tests and `checks` see it each time.
+    fn check_leaves(&self, number: u32, key: &Key, gone: &[Start]) {
+        if !cfg!(any(test, feature = "checks")) {
+            return;
+        }
+        let level = level(key.ctx);
+        let page = self.pages.get(key);
+        assert!(
+            page.is_none_or(|page| page.regions.is_empty()),
+            "a region has {key:x?} as it leaves the run"
+        );
+        let still = page.map_or(&[][..], |page| &page.starts);
+        for start in gone.iter().chain(still) {
+            for exit in self.linked_to(start.slot) {
+                let from = self.exit(level, exit).map(|(_, from, _)| from);
+                let from = from.filter(|from| from.key != *key && from.run() == Some(number));
+                assert!(
+                    from.is_none(),
+                    "a link leads to {key:x?} as it leaves the run: from {:x?}",
+                    from.map(|from| from.key)
+                );
+            }
+            let (pc, host) = (key.pc(start.word), self.host_of(level, start));
+            assert!(
+                !self.placed.knows(key.ctx, pc, host),
+                "vCPUs may still find {pc:#x} of {key:x?} as it leaves the run"
+            );
+            if let Err(crate::Gate(gate)) = start.way() {
+                let way = self.code[level].area.run(gate);
+                let leads = |(place, _)| self.tables[level].area.entry(place).host == way;
+                assert!(
+                    !self.table_places(key, pc).any(leads),
+                    "a table leads to {pc:#x} of {key:x?} as it leaves the run"
+                );
+            }
+        }
     }
 
     /// A page of a run, `from`, is another's now, `to`. Links between the two runs ask, and so does all that leads there from
