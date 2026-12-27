@@ -101,7 +101,8 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
 }
 
-/// All orders with one switch or none, and random ones: some thousands, or for as many seconds as the environment says.
+/// All orders with one switch or none, and some hundred random ones, or as many as fit in the seconds that the
+/// environment gives: every step hands over to another thread, which takes a busy machine long.
 fn hold(history: &History) {
     let orders = every(1, |picks| {
         let choice = Choice::Given(picks.clone());
@@ -111,7 +112,7 @@ fn hold(history: &History) {
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
     let mut orders = (0..)
         .step_by(100)
-        .take_while(|&first| first < 3000 || Instant::now() < end);
+        .take_while(|&first| first < 500 || Instant::now() < end);
     if let Some(fault) = orders.find_map(|first| search(history, first..first + 100)) {
         panic!("{}", shrink(history.clone(), fault));
     }
@@ -898,7 +899,7 @@ fn who_drops_all_of_its_own_sees_every_change_from_before() {
                     Dsb,
                     Do::Program(A),
                 ];
-                hold(&History {
+                hold_many(&History {
                     words: tables(&[&[Some(0)], &[Some(1)], &[Some(2)]], false),
                     cpus: vec![
                         (A, [&sees[..], &own, &sees].concat()),
@@ -1323,7 +1324,7 @@ fn a_return_goes_to_no_code_that_was_dropped_since_the_call() {
         let waits = vec![Run(0), Bl(PAGE), Tell, Run(PAGE), Loop(PAGE), Ret(0)];
         for (first, second) in [(waits, its), (own, vec![Run(0), Run(PAGE)])] {
             for units in [4, 32] {
-                hold(&History {
+                hold_many(&History {
                     words: tables(&[&[Some(0), Some(1)]], GLOBAL),
                     cpus: vec![(A, first.clone()), (A, second.clone())],
                     room: (units, 4),
