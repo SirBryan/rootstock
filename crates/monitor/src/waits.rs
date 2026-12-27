@@ -2,10 +2,13 @@
 //!
 //! `monitorx` and `mwaitx` on AMD's CPUs, `umonitor` and `umwait` on Intel's. Both also end at a time, and by an
 //! interrupt. One that comes before the CPU waits must end it too, so its vector goes on [behind](interrupted) the wait.
-//! Where there is neither, a loop looks at the word, and KVM may take the CPU from it.
+//! Where there is neither, a loop looks at the word, and KVM may take the CPU from it. So does it where KVM has `mwaitx`
+//! leave the machine: it goes on behind it at once then, after 1.6 us in which the CPU did not rest. Whether it does
+//! is for the VMM to say.
 use core::arch::naked_asm;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 
+use crate::start;
 use crate::traps::Frame;
 use crate::x86::{self, cpuid, rdtsc};
 
@@ -30,7 +33,20 @@ pub(crate) fn init() {
         LOOP
     };
     KIND.store(kind, Relaxed);
-    until(&AtomicU32::new(0), 0, 0);
+    if !(0..TRIES).any(|_| waits()) {
+        KIND.store(LOOP, Relaxed);
+    }
+}
+
+/// How often [`init`] looks whether the CPU waits. An interrupt of the host's may end some.
+const TRIES: u32 = 8;
+
+/// Whether the CPU waits for about as long as it is told to.
+fn waits() -> bool {
+    let time = start::boot().tsc_hz / 50_000;
+    let from = rdtsc();
+    until(&AtomicU32::new(0), 0, from + time);
+    rdtsc() - from >= time / 2
 }
 
 /// How the CPU waits, for the log, and whether it does nothing meanwhile.

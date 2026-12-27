@@ -30,6 +30,9 @@ const GET_STATS_FD: c_ulong = 0xaece;
 
 pub(crate) const CAP_TSC_DEADLINE_TIMER: c_ulong = 72;
 pub(crate) const CAP_SPLIT_IRQCHIP: u32 = 121;
+pub(crate) const CAP_DISABLE_EXITS: u32 = 143;
+/// Of these, `mwait` and `mwaitx`.
+pub(crate) const EXITS_OF_MWAIT: u64 = 1;
 
 pub(crate) const MEM_READONLY: u32 = 1 << 1;
 

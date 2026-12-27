@@ -51,6 +51,35 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn the_cpu_waits_for_work_inside_the_machine_or_not_at_all() {
+        let flags = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+        let has = |flag: &str| flags.split_whitespace().any(|word| word == flag);
+        for inside in [true, false] {
+            let mut machine = selftest(1, 2);
+            machine.waits_inside = inside;
+            let outcome = machine
+                .watch(|line, control| {
+                    if line == "raise line 70" {
+                        control.line(70, true).unwrap();
+                    }
+                })
+                .run()
+                .unwrap();
+            ends(&outcome, &End::Off);
+            let by = if has("waitpkg") {
+                "umwait"
+            } else if has("mwaitx") && inside {
+                "mwaitx"
+            } else {
+                "a loop"
+            };
+            let line = format!("waits by {by}\n");
+            assert!(outcome.log.contains(&line), "{line}{}", outcome.log);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn a_stack_that_runs_over_ends_the_machine_with_a_message() {
         let outcome = selftest(2, 1).run().unwrap();
         ends(&outcome, &End::Crash);

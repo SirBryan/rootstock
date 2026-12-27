@@ -61,6 +61,8 @@ pub struct Machine<'a> {
     pub without_sha: bool,
     /// The host has small pages for the ARM memory, as one whose free memory is in pieces.
     pub small_pages: bool,
+    /// The CPU may wait for a word to change without leaving the machine, if this KVM can have it so.
+    pub waits_inside: bool,
     /// The machine is stopped after this long, however it is doing. While a vCPU wants to run and the host has no CPU for
     /// it the time doesn't count, but after ten times this it ends all the same.
     pub limit: Duration,
@@ -484,6 +486,7 @@ impl<'a> Machine<'a> {
             count: Vec::new(),
             without_sha: false,
             small_pages: false,
+            waits_inside: true,
             limit: Duration::from_secs(10),
             linux: None,
             monitor,
@@ -542,6 +545,15 @@ impl<'a> Machine<'a> {
         let system = Fd::system()?;
         let vm = system.make("KVM_CREATE_VM", kvm::CREATE_VM, 0)?;
         vm.enable(kvm::CAP_SPLIT_IRQCHIP, 24)?;
+        // Only before there are vCPUs. `hlt` still leaves the machine, so that a vCPU that sleeps has no CPU.
+        let may = vm.call(
+            "KVM_CHECK_EXTENSION",
+            kvm::CHECK_EXTENSION,
+            kvm::CAP_DISABLE_EXITS.into(),
+        )?;
+        if self.waits_inside && may as u64 & kvm::EXITS_OF_MWAIT != 0 {
+            vm.enable(kvm::CAP_DISABLE_EXITS, kvm::EXITS_OF_MWAIT)?;
+        }
         let run_size = system.call("KVM_GET_VCPU_MMAP_SIZE", kvm::GET_VCPU_MMAP_SIZE, 0)? as usize;
         let deadline = system.call(
             "KVM_CHECK_EXTENSION",
