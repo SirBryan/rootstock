@@ -93,10 +93,14 @@ pub(crate) fn send(cpu: u32, vector: u8) {
 }
 
 /// The same for each of `cpus`, a bit each by number, with one exit for up to 16 of them: x2APIC mode
-/// gives a vCPU the logical address of its number's group of 16, in the high half, and a bit below.
+/// gives a vCPU the logical address of its number's group of 16, in the high half, and a bit below. Newer Intel CPUs send
+/// one to a single vCPU without an exit, but only by its number.
 pub(crate) fn send_set(cpus: u64, vector: u8) {
     const LOGICAL: u64 = 1 << 11;
-    if cpus == 0 {
+    if cpus.count_ones() < 2 {
+        if cpus != 0 {
+            send(cpus.trailing_zeros(), vector);
+        }
         return;
     }
     order();
