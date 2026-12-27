@@ -2393,6 +2393,12 @@ impl Cache {
         unsafe { self.left.still(unit, word) }
     }
 
+    /// Whether [`Cache::still`] has an answer. Each read and write of a device asks this.
+    #[must_use]
+    pub fn is_still(&self, unit: UnitId) -> bool {
+        self.left.generation(unit.slot) == unit.generation
+    }
+
     /// The first byte of the unit's code that has this one.
     ///
     /// # Safety

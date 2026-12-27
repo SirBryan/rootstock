@@ -615,12 +615,11 @@ impl Monitor {
     /// That of [`Cache::origin`].
     pub(crate) unsafe fn site(&mut self, rip: u64) -> Option<&Site> {
         let at = (rip ^ rip >> 6 ^ rip >> 12) as usize % REACHED;
-        // SAFETY: the caller's word.
-        let still = |it: &Reached| it.rip == rip && unsafe { cache().still(it.unit, 0) }.is_some();
+        let still = |it: &Reached| it.rip == rip && cache().is_still(it.unit);
         if !self.reached[at].as_ref().is_some_and(still) {
             let since = regret::now();
             let name = |rip| regret::hash(&[self.here.number as u64, rip]);
-            // SAFETY: the same.
+            // SAFETY: the caller's word.
             let new = unsafe { Reached::find(rip) }?;
             let old = self.reached[at].replace(new);
             if let Some(old) = old.filter(|old| old.rip != rip) {
