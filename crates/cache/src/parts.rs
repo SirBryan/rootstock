@@ -90,3 +90,90 @@ impl Parts {
             && (first..=last).all(|part| self.of(part).load(Ordering::SeqCst) == 0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::lock::Line;
+
+    /// Each of the two writes its own.
+    struct Come([Line<AtomicU64>; 2]);
+
+    impl Come {
+        /// Waits until the other has come as often. Whoever waits for long leaves its CPU to that one.
+        fn meet(&self, me: usize) {
+            let n = self.0[me].0.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut turns = 0u32;
+            while self.0[1 - me].0.load(Ordering::SeqCst) < n {
+                turns += 1;
+                if turns.is_multiple_of(10_000) {
+                    std::thread::yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    /// Some cycles, others in each round: the two are never at the start at the same time.
+    fn delay(round: u64) {
+        (0..round % 16 * 16).for_each(|n| {
+            core::hint::black_box(n);
+        });
+    }
+
+    /// On two real CPUs, as it is their store buffers that this is about. One writes an entry and then looks for code, and the
+    /// other brings the first code there and then walks. Without the fence in `have_none`, x86 lets the look go before the write.
+    #[test]
+    fn a_tlbi_finds_the_first_code_or_who_brings_it_finds_the_new_entry() {
+        const VA: RangeInclusive<u64> = 5 << PART..=5 << PART;
+        let parts = Parts::default();
+        // The entry, and another one beside it.
+        let entries = Line([const { AtomicU64::new(0) }; 2]);
+        let come = Come([const { Line(AtomicU64::new(0)) }; 2]);
+        let (had_none, is_last) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (mut rounds, mut missed) = (0, 0);
+        let end = Instant::now() + Duration::from_secs(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1.. {
+                    come.meet(0);
+                    // It has the count at hand, and its write takes as long as another CPU has the entry's line.
+                    core::hint::black_box(parts.have_none(&VA));
+                    come.meet(0);
+                    delay(round);
+                    // As the guest does, by a store like any other.
+                    entries.0[0].store(round, Ordering::Relaxed);
+                    let has_none = parts.have_none(&VA);
+                    had_none.store(has_none, Ordering::Relaxed);
+                    come.meet(0);
+                    if is_last.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+            for round in 1.. {
+                entries.0[1].store(round, Ordering::SeqCst);
+                come.meet(1);
+                is_last.store(Instant::now() > end, Ordering::Relaxed);
+                come.meet(1);
+                delay(round / 16);
+                parts.add(*VA.start());
+                let found = entries.0[0].load(Ordering::SeqCst);
+                come.meet(1);
+                missed += u64::from(had_none.load(Ordering::Relaxed) && found != round);
+                parts.take(*VA.start());
+                rounds = round;
+                if is_last.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        assert_eq!(missed, 0, "of {rounds} times neither found the other");
+    }
+}
