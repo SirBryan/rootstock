@@ -13,7 +13,7 @@ use crate::layout::PAGE;
 use crate::paging::{self, DATA, map};
 use crate::patience::Own;
 use crate::percpu::{self, me, taken};
-use crate::rest::{self, Cpu};
+use crate::rest::Cpu;
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
 use crate::{apic, heap, log, patience, start, system, x86};
@@ -270,8 +270,25 @@ fn timer() {
 }
 
 /// A nap, of a vCPU whose timer is to come before it, in it, at its end or after it, neither loses that nor tells of its
-/// own.
+/// own. One whose timer comes before it has fallen asleep ends as well, and the vCPU lets interrupts in behind it if it did before.
 fn naps() {
+    apic::deadline(0);
+    patience::GAP.store(5 * Own.moment() / 2, Relaxed);
+    for lets_in in [false, true] {
+        if lets_in {
+            x86::interrupts_on();
+        }
+        patience::nap();
+        assert!(
+            x86::lets_interrupts_in() == lets_in,
+            "a nap has changed whether interrupts are let in"
+        );
+        x86::interrupts_off();
+    }
+    // The others are through as well.
+    meet();
+    patience::GAP.store(0, Relaxed);
+
     let marked = || me().marks.take() >> (apic::TIMER - 0xe0) & 1 != 0;
     marked();
     for step in 0..2000 {
@@ -281,7 +298,7 @@ fn naps() {
         while step % 4 == 0 && x86::rdtsc() < at {
             core::hint::spin_loop();
         }
-        rest::nap(&Own);
+        patience::nap();
         let mut told = marked();
         if told && x86::rdtsc() < at {
             log::crash(format_args!("told of a nap's own end"));

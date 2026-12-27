@@ -18,7 +18,7 @@ use core::sync::atomic::{
 
 use crate::counts::{self, What};
 use crate::percpu::{me, taken, taken_all};
-use crate::rest::{self, Cpu, Word, nap};
+use crate::rest::{self, Cpu, Word};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
@@ -232,12 +232,18 @@ pub(crate) fn is_waited_for() -> bool {
     })
 }
 
+/// [`rest::nap`], also for the [work](idle) that lets interrupts in. The timer's own could come between setting it and the sleep,
+/// if the host has no CPU for this one there, and nothing would end that sleep.
+pub(crate) fn nap() {
+    x86::without_interrupts(|| rest::nap(&Own));
+}
+
 /// Naps, again and again until those run that wait for others. The host may have other programs to run in place of them,
 /// so it is not for long.
 pub(crate) fn nap_until_waiters_run() {
     let end = rdtsc() + 8 * Own.moment();
     loop {
-        nap(&Own);
+        nap();
         if !is_waited_for() || rdtsc() >= end {
             return;
         }
@@ -252,7 +258,7 @@ fn has_no_cpu(wanted: impl Fn(u32, &Seen) -> bool) -> bool {
 /// Naps if so.
 fn nap_for(wanted: impl Fn(u32, &Seen) -> bool) {
     if has_no_cpu(wanted) {
-        nap(&Own);
+        nap();
     }
 }
 
@@ -294,6 +300,10 @@ pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMu
         worked
     })
 }
+
+/// For so many cycles every vCPU does nothing right before it halts, as if the host had no CPU for it there.
+#[cfg(feature = "selftest")]
+pub(crate) static GAP: AtomicU64 = AtomicU64::new(0);
 
 /// This vCPU's CPU.
 pub(crate) struct Own;
@@ -338,6 +348,13 @@ impl Cpu for Own {
     }
 
     fn halt(&self) {
+        #[cfg(feature = "selftest")]
+        {
+            let end = rdtsc() + GAP.load(Relaxed);
+            while rdtsc() < end {
+                core::hint::spin_loop();
+            }
+        }
         without_work(x86::sleep);
     }
 

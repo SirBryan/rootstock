@@ -242,6 +242,9 @@ pub(crate) fn call_vmm(call: abi::Call) {
 /// Sleeps until an interrupt has been handled. Interrupts are off before and after; one that came
 /// before the call ends the sleep at once, as `sti` takes effect only after `hlt` has begun.
 pub(crate) fn sleep() {
+    // Were they on, the one that is to end the sleep might be taken right before it, and nothing would end it.
+    #[cfg(feature = "selftest")]
+    assert!(!lets_interrupts_in(), "a sleep that nothing may end");
     // SAFETY: the interrupts' vectors have stacks of their own and keep every register.
     unsafe { asm!("sti", "hlt", "cli") };
 }
@@ -250,6 +253,25 @@ pub(crate) fn sleep() {
 pub(crate) fn interrupts_for_a_moment() {
     // SAFETY: as in `sleep`. The first instruction behind `sti` still runs before any of them.
     unsafe { asm!("sti", "nop", "nop", "cli") };
+}
+
+/// Whether interrupts are on.
+pub(crate) fn lets_interrupts_in() -> bool {
+    const IF: u64 = 1 << 9;
+    let flags: u64;
+    // SAFETY: it reads the flags, by way of a word below the stack's end, where nobody has anything.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+    flags & IF != 0
+}
+
+/// Runs this with interrupts off. Behind it they are as they were.
+pub(crate) fn without_interrupts(run: impl FnOnce()) {
+    let were_on = lets_interrupts_in();
+    interrupts_off();
+    run();
+    if were_on {
+        interrupts_on();
+    }
 }
 
 /// Lets interrupts in from the instruction behind the next one on.
