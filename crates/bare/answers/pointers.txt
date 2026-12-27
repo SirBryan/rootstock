@@ -1,0 +1,16 @@
+el1: 15016 calls well, 0 not
+el1: esr 8a000000 from 769 of them
+el1: esr 86000007 from 639 of them
+el1: esr 86000004 from 1486 of them
+el1: esr 86000005 from 442 of them
+el1: esr 8600000f from 498 of them
+el1: 1424 times a page was there again behind a fault
+el0: 15178 calls well, 0 not
+el0: esr 82000007 from 734 of them
+el0: esr 8200000f from 792 of them
+el0: esr 82000004 from 1481 of them
+el0: esr 82000005 from 661 of them
+el0: esr 8a000000 from 443 of them
+el0: 1584 times a page was there again behind a fault
+el1: 0 calls went by a pointer from before the one that was told of
+el0: 0 calls went by a pointer from before the one that was told of

@@ -9,6 +9,7 @@ mod floating;
 mod interrupts;
 mod order;
 mod paging;
+mod pointers;
 mod psci;
 mod recode;
 mod regions;
@@ -68,6 +69,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "floating" => floating::run(),
         "signed" => signed::run(),
         "tables" => tables::run(),
+        "pointers" => pointers::run(),
         "paging-16k" => paging::run(Granule::K16),
         "paging-4k" => paging::run(Granule::K4),
         _ => say!("{name} is listed and not there"),
@@ -92,6 +94,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "straddle-16k" | "straddle-4k" => straddle::other(number),
         "interrupts-smp" => interrupts::other(number),
         "wakes" => wakes::other(),
+        "pointers" => pointers::other(),
         "again-smp" => again::other(),
         name => {
             say!("{name} has nothing to do for vCPU {number}");
