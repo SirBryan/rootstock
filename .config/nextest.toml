@@ -23,6 +23,11 @@ priority = 100
 filter = "package(mmu) and binary(race)"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# Some translate and run for most of a minute on a quiet host, and beside two other checks two minutes were not enough.
+[[profile.default.overrides]]
+filter = "package(xlate)"
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # A machine has a limit of its own (`Machine::limit`), which leaves out the time that the host had no CPU for it. That one says which
 # machine hangs, and what it was doing.
 [[profile.default.overrides]]
