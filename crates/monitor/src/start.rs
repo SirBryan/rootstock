@@ -276,9 +276,12 @@ fn check(b: &Boot) {
         x86::cpuid(7, 0),
         x86::cpuid(0x8000_0001, 0),
     );
+    let power = x86::cpuid(0x8000_0007, 0);
     let needs = [
         ("x2APIC", basic.ecx & 1 << 21),
         ("the TSC deadline timer", basic.ecx & 1 << 24),
+        // The guest's time is made of it, for all vCPUs alike.
+        ("time-stamp counter of a constant rate", power.edx & 1 << 8),
         ("XSAVE", basic.ecx & 1 << 26),
         ("CMPXCHG16B", basic.ecx & 1 << 13),
         // What translated code counts on.

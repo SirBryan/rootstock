@@ -4,7 +4,7 @@ use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
 use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
 use crate::stored::Stored;
-use crate::{Error, Linux, qemu};
+use crate::{Error, Linux, clock, qemu};
 use abi::{Boot, Call, Item, Registers, Shared, Span};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -850,6 +850,7 @@ impl<'a> Machine<'a> {
         if let Some(program) = std::env::var_os("ROOTSTOCK_QEMU") {
             return qemu::run(self, program.as_ref());
         }
+        clock::check()?;
         let from = self.from.take();
         if let Some(linux) = self.linux.take_if(|_| from.is_none()) {
             let placed = linux.place(self.cpus, self.ram)?;
@@ -887,7 +888,14 @@ impl<'a> Machine<'a> {
         let Some(first) = vcpus.first() else {
             return Err(Error::new("a machine of no vCPUs"));
         };
-        let tsc_hz = first.call("KVM_GET_TSC_KHZ", kvm::GET_TSC_KHZ, 0)? as u64 * 1000;
+        // By KVM's documentation it fails where the host's counter is unstable.
+        let khz = first.call("KVM_GET_TSC_KHZ", kvm::GET_TSC_KHZ, 0);
+        let khz = khz.map_err(|e| {
+            clock::refusal(&format!(
+                "KVM gives no rate of the time-stamp counter ({e})"
+            ))
+        })?;
+        let tsc_hz = khz as u64 * 1000;
 
         let store = self.store.as_deref();
         let store = store.map(|path| open(path, self.store_len)).transpose()?;
