@@ -28,11 +28,14 @@ with units made by false words (`--misled`):
 
 ```sh
 cargo xtask programs make DIR
+cargo xtask programs record DIR
 cargo xtask programs run DIR [NAME...]
 ```
 
 `run` takes less than a minute and fails if one program ends or writes anything other than there: run it before a change to
-the translator lands. SQLite's larger fuzz files, `fuzzcheck-1` and so on, run only if they are named.
+the translator lands. `record` is for a change to a script of `scripts/programs/src`: it copies those into DIR and notes again
+what each program does, with Docker on an ARM host too. Copy DIR to other hosts as a whole: beside `expected` lies a sum over
+`src`, and where the two don't match `run` says so and compares nothing. SQLite's larger fuzz files, `fuzzcheck-1` and so on, run only if they are named.
 
 `cargo xtask programs speed DIR` compares the time of ten loads with that of the same programs made for x86-64, and
 their output too. `--hot NAME` says where the time of one goes, and `--cost [NAME...]` which kinds of ARM instructions cost

@@ -1,9 +1,10 @@
 //! `cargo xtask programs`: real programs through run-user, against what a real ARM CPU makes of them.
 //!
 //! `make DIR` builds them in a container and notes what each does there: it needs Docker on an ARM
-//! host. `run DIR` then compares, on any host that run-user runs on, and `speed DIR` compares the
-//! loads of `scripts/programs/loads` with the same programs made for this CPU. DIR moves between hosts
-//! as it is; it stays out of the repository, as it holds other people's programs.
+//! host. `record DIR` only notes that again, after a script that they run has changed. `run DIR` then
+//! compares, on any host that run-user runs on, and `speed DIR` compares the loads of
+//! `scripts/programs/loads` with the same programs made for this CPU. DIR moves between hosts as a
+//! whole, and no part of it by itself; it stays out of the repository, as it holds other people's programs.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write as _};
@@ -16,6 +17,8 @@ use crate::vm::succeeded;
 
 const IMAGE: &str = "alpine:3.20";
 const MISLED: &str = "-misled";
+/// The sum over DIR/src that the outputs beside it, in DIR/expected, are of.
+const SOURCES: &str = "expected.sources";
 /// Far more than any takes, even beside other work.
 const LIMIT: Duration = Duration::from_secs(300);
 /// All that a program finds in its environment.
@@ -185,6 +188,7 @@ const AWK_FILE: &str = "{ for (i = 1; i <= NF; i++) seen[$i]++ }
 
 const USAGE: &str = "\
 usage: cargo xtask programs make DIR
+       cargo xtask programs record DIR
        cargo xtask programs run DIR [NAME...]
        cargo xtask programs speed DIR [NAME... | --hot NAME [UNITS] | --cost [NAME...]]";
 
@@ -193,6 +197,9 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
         ["make", directory] => fs::create_dir_all(directory)
             .and_then(|()| fs::canonicalize(directory))
             .and_then(|directory| make(root, &directory)),
+        ["record", directory] => {
+            fs::canonicalize(directory).and_then(|directory| record(root, &directory))
+        }
         ["run", directory, wanted @ ..] => {
             fs::canonicalize(directory).and_then(|directory| compare(root, &directory, wanted))
         }
@@ -214,7 +221,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> ExitCode {
     }
 }
 
-/// Builds the programs, and keeps what each does on this host's CPU in DIR/expected.
+/// Builds the programs, and records what they do.
 fn make(root: &Path, directory: &Path) -> io::Result<bool> {
     let mount = |path: &Path, to: &str| format!("{}:{to}", path.display());
     for cpu in ["arm64", "amd64"] {
@@ -233,6 +240,28 @@ fn make(root: &Path, directory: &Path) -> io::Result<bool> {
         if !succeeded(&format!("building the programs for {cpu}"), status) {
             return Ok(false);
         }
+    }
+    record(root, directory)
+}
+
+/// Gives the programs the repository's scripts, and keeps what each does on this host's CPU in DIR/expected.
+fn record(root: &Path, directory: &Path) -> io::Result<bool> {
+    let mount = |path: &Path, to: &str| format!("{}:{to}", path.display());
+    let sources = directory.join("src");
+    for ours in in_order(&root.join("scripts/programs/src"))? {
+        let theirs = sources.join(ours.file_name().unwrap_or_default());
+        let new = fs::read(&ours)?;
+        if fs::read(&theirs).is_ok_and(|old| old == new) {
+            continue;
+        }
+        if ours.extension().is_some_and(|extension| extension == "c") {
+            eprintln!(
+                "{} is not what the programs were made of: `make` them again",
+                ours.display()
+            );
+            return Ok(false);
+        }
+        fs::write(theirs, new)?;
     }
     let expected = directory.join("expected");
     fs::create_dir_all(&expected)?;
@@ -254,12 +283,64 @@ fn make(root: &Path, directory: &Path) -> io::Result<bool> {
             right = false;
         }
     }
+    // Last, so that outputs of which only some are new have the old sum, or none.
+    if right {
+        fs::write(directory.join(SOURCES), sum(&sources)?)?;
+    }
     Ok(right)
+}
+
+fn in_order(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+/// Another number for other files, names or contents: FNV-1a, by eight bytes at a time.
+fn sum(directory: &Path) -> io::Result<String> {
+    let mut sum = 0xcbf2_9ce4_8422_2325_u64;
+    for path in in_order(directory)? {
+        let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+        let contents = fs::read(&path)?;
+        let lengths = [name.len() as u64, contents.len() as u64];
+        let words = name.chunks(8).chain(contents.chunks(8)).map(|bytes| {
+            let mut word = [0; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(word)
+        });
+        for word in lengths.into_iter().chain(words) {
+            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Ok(format!("{sum:016x}\n"))
+}
+
+/// What is wrong with DIR, where the outputs in it are not of the sources in it.
+fn of_other_sources(directory: &Path) -> io::Result<Option<String>> {
+    let (now, then) = (
+        sum(&directory.join("src"))?,
+        fs::read_to_string(directory.join(SOURCES)).unwrap_or_default(),
+    );
+    Ok((now != then).then(|| {
+        format!(
+            "these outputs are of other sources: {} has {:?} for the sum over src, which is {:?} now. Copy the \
+             directory as a whole, or `record` it again",
+            directory.join(SOURCES).display(),
+            then.trim_end(),
+            now.trim_end(),
+        )
+    }))
 }
 
 /// Runs the programs as they are, then twice with a store: once to fill it, once to take from it. And once with units that
 /// were made with false words around theirs, which must not matter (`crates/run-user/src/misled.rs`).
 fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
+    if let Some(wrong) = of_other_sources(directory)? {
+        eprintln!("xtask: programs: {wrong}");
+        return Ok(false);
+    }
     let target = root.join("target");
     let build = Command::new("cargo")
         .args(["build", "--release", "--locked", "--package=run-user"])
@@ -470,6 +551,29 @@ mod tests {
             r#"line 2: expected "b", got "x""#
         );
         assert_eq!(told("a", "a\n"), r#"line 2: expected nothing, got """#);
+    }
+
+    #[test]
+    fn outputs_of_other_sources_are_told_from_wrong_ones() {
+        let directory = std::env::temp_dir().join(format!("xtask-sources-{}", std::process::id()));
+        let script = directory.join("src/script.sh");
+        fs::create_dir_all(directory.join("src")).unwrap();
+        fs::write(&script, "echo a\n").unwrap();
+        let wrong = || of_other_sources(&directory).unwrap();
+        assert!(wrong().is_some(), "no sum at all");
+        fs::write(
+            directory.join(SOURCES),
+            sum(&directory.join("src")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wrong(), None);
+        fs::write(&script, "echo b\n").unwrap();
+        assert!(wrong().unwrap().contains("of other sources"));
+        fs::write(&script, "echo a\n").unwrap();
+        assert_eq!(wrong(), None);
+        fs::rename(&script, directory.join("src/other.sh")).unwrap();
+        assert!(wrong().is_some(), "another name");
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
