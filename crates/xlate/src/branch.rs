@@ -394,9 +394,8 @@ fn maintenance(op: SysOp) -> Option<Stub> {
 mod tests {
     use alloc::vec::Vec;
 
-    use runtime::NoPeek;
     use state::{Features, Plan};
-    use unit::{Ctx, Reloc, Unit};
+    use unit::{Ctx, NoPeek, Reloc, Unit};
 
     use super::*;
     use crate::{Request, translate};
@@ -455,7 +454,7 @@ mod tests {
     /// Memory in which each pointer leads 1 MiB ahead.
     struct Ahead;
 
-    impl runtime::Peek for Ahead {
+    impl unit::Peek for Ahead {
         fn read(&mut self, _: i64, _: &mut [u8]) -> bool {
             false
         }

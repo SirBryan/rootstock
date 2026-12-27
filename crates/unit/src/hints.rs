@@ -1,0 +1,55 @@
+//! What the translator is told of a page beside its words.
+
+use crate::Words;
+
+/// Guest memory at so many bytes from the first of the words that are translated. What it gives is a hint: a unit is right
+/// whatever memory holds, then or later.
+pub trait Peek {
+    /// False: it can't be read.
+    fn read(&mut self, at: i64, to: &mut [u8]) -> bool;
+
+    /// Where the pointer there leads, from the first word on too. `None`: it can't be read, or whoever peeks is not to
+    /// know.
+    fn pointer(&mut self, at: i64) -> Option<i64> {
+        let _ = at;
+        None
+    }
+}
+
+impl<F: FnMut(i64, &mut [u8]) -> bool> Peek for F {
+    fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
+        self(at, to)
+    }
+}
+
+/// Nothing can be read.
+#[derive(Clone, Copy, Debug)]
+pub struct NoPeek;
+
+impl Peek for NoPeek {
+    fn read(&mut self, _: i64, _: &mut [u8]) -> bool {
+        false
+    }
+}
+
+/// What is known of a page beside its words. A unit is right whatever it says, and may be better for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Hints<'a> {
+    /// The words, in order, that have met addresses with a tag, which x86 has no pages for. In a context with
+    /// [`Ctx::TBI`](crate::Ctx::TBI) the unit is to take the tag out itself there, or the runtime does the instruction each time.
+    pub tagged: &'a [u16],
+    /// Where units of the page are entered already. This one is to leave what follows to them, but for a loop that it
+    /// has the way into: that is to be in one unit, whoever begins in the middle of it.
+    pub ends: &'a Words,
+    /// Which ways the page's conditional branches have been seen to take, a bit for each: on to the next word, and to where
+    /// they lead. Code on ways that were never seen, though the other one was, stands behind the rest. `None`: that is not known.
+    pub ways: Option<[&'a Words; 2]>,
+}
+
+impl Hints<'_> {
+    pub const NONE: Hints<'static> = Hints {
+        tagged: &[],
+        ends: &Words::NONE,
+        ways: None,
+    };
+}

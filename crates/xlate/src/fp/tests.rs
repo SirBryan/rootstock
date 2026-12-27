@@ -13,9 +13,8 @@ use a64_tests::random::Random;
 use a64_tests::values::{Pair, float, integer, partner, product};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::{Error, Tester};
-use runtime::NoPeek;
 use state::{Cpu, Features, Flags, Plan, to_arm};
-use unit::{Ctx, FlagsAt, Unit};
+use unit::{Ctx, FlagsAt, NoPeek, Unit};
 
 use crate::{Request, Translator, soft};
 

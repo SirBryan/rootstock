@@ -628,9 +628,8 @@ mod crc {
 mod tests {
     use alloc::string::String;
 
-    use runtime::NoPeek;
     use state::{Features, Plan};
-    use unit::Unit;
+    use unit::{NoPeek, Unit};
 
     use super::*;
     use crate::{Request, translate};

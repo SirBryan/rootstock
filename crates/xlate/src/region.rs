@@ -6,8 +6,7 @@ use core::mem::take;
 use core::ops::Range;
 
 use a64::{ExcOp, Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
-use runtime::Peek;
-use unit::{Ctx, Words};
+use unit::{Ctx, Peek, Words};
 
 use crate::emptied;
 use crate::maps::members;
@@ -890,7 +889,7 @@ fn flags(steps: &mut [Step]) {
 #[cfg(test)]
 mod tests {
     use alloc::vec;
-    use runtime::NoPeek;
+    use unit::NoPeek;
 
     use super::*;
 

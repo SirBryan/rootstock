@@ -31,10 +31,11 @@ use slots::Slots;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use exchange::exchange;
 pub use host::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next, NoPeek,
-    PAGE_WORDS, Part, Peek, Reach, SysReg, Translate, Undone,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
+    Part, Reach, SysReg, Translate, Undone,
 };
 pub use registers::{Aside, Homes, give, take};
+pub use unit::{Hints, NoPeek, Peek};
 
 /// Why a vCPU does not go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

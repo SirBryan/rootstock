@@ -1258,9 +1258,8 @@ fn exchange(part: &Part, own: &mut Homes, plan: &Homes, class: Set, gains: &mut 
 
 #[cfg(test)]
 mod tests {
-    use runtime::NoPeek;
     use state::{Features, Plan};
-    use unit::Ctx;
+    use unit::{Ctx, NoPeek};
 
     use super::*;
     use crate::region::{self, region};

@@ -48,9 +48,8 @@ use alloc::vec::Vec;
 use core::mem::take;
 
 use a64::Inst;
-use runtime::Peek;
 use state::Plan;
-use unit::{Ctx, Stub, Unit, Words};
+use unit::{Ctx, Peek, Stub, Unit, Words};
 
 pub use by_hand::{Plain, access};
 use emit::{Done, Emitter, Uncovered};
@@ -65,11 +64,11 @@ pub struct Request<'a> {
     /// The index to start from.
     pub entry: u32,
     pub ctx: Ctx,
-    /// Words, in order, that have met addresses with a tag: see [`runtime::Translate::translate`].
+    /// Words, in order, that have met addresses with a tag: see [`unit::Hints::tagged`].
     pub tagged: &'a [u16],
-    /// The words that end the unit: see [`runtime::Hints::ends`].
+    /// The words that end the unit: see [`unit::Hints::ends`].
     pub ends: &'a Words,
-    /// The ways that conditional branches were seen to take: see [`runtime::Hints::ways`].
+    /// The ways that conditional branches were seen to take: see [`unit::Hints::ways`].
     pub ways: Option<[&'a Words; 2]>,
     pub plan: &'a Plan,
     /// ARM instructions at most.
@@ -180,9 +179,8 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
 
 #[cfg(test)]
 mod tests {
-    use runtime::NoPeek;
     use state::Features;
-    use unit::Reloc;
+    use unit::{NoPeek, Reloc};
 
     use super::*;
 
