@@ -152,6 +152,13 @@ fn tests(number: u32, b: &mut Bench) -> ! {
     log::crash(format_args!("the machine is still on"))
 }
 
+/// A copy of a vCPU. It is as large as the room that the translator leaves to all others on the stack, so it is made in a frame that
+/// is gone behind it.
+#[inline(never)]
+fn copy(vcpu: &Vcpu) -> Box<Vcpu> {
+    Box::new(vcpu.clone())
+}
+
 pub(super) fn all(b: &mut Bench) {
     for (name, test) in [
         ("calls", calls as fn(&mut Bench)),
@@ -563,7 +570,7 @@ fn firmware(b: &mut Bench) {
                 }
                 apic::deadline(x86::rdtsc() + round * 200);
                 b.run(at, &registers);
-                let mut long = Box::new(b.vcpu.clone());
+                let mut long = copy(b.vcpu);
                 long.cpu.x = registers.map(|(_, value)| value);
                 let _ = psci::hvc(&mut long, 0, &[]);
                 long.cpu.x[3] = equal.into();
@@ -577,7 +584,7 @@ fn firmware(b: &mut Bench) {
 fn noted(b: &mut Bench) {
     let way = &percpu::me().way;
     // The programs after this go on with the vCPU as it is.
-    let mut vcpu = Box::new(b.vcpu.clone());
+    let mut vcpu = copy(b.vcpu);
     vcpu.private.ctx = Ctx::EL1;
     vcpu.private.regs[el1::Place::Spsr as usize] = 0;
     way.note();
@@ -616,7 +623,7 @@ fn kept(b: &mut Bench) {
     assert_eq!(b.start(b.base + at, &[(3, far)]), Stopped::Left);
     hook.set(None);
     let rip = FAULT[b.number as usize].load(Relaxed);
-    let mut vcpu = Box::new(b.vcpu.clone());
+    let mut vcpu = copy(b.vcpu);
     let deeper = vcpu.private.ready[0].returns - 48;
     b.host.alone = false;
     let short = way::fault_is_short(&mut vcpu, &mut b.host, (rip, deeper), far);
