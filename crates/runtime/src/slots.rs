@@ -53,7 +53,9 @@ impl Slots {
     pub(crate) fn spoil(&self, cpu: &mut Cpu, frame: &Frame, plan: &Plan, origin: Option<&Origin>) {
         let starts = origin.is_none_or(|origin| frame.rip == origin.start);
         let at = origin.map_or(FlagsAt::Saved, |origin| origin.row.flags);
-        let map = origin.and_then(|origin| origin.map.as_ref());
+        let map = origin
+            .and_then(|origin| origin.map)
+            .map(|homes| homes.map());
         if !matches!(at, FlagsAt::Saved | FlagsAt::SavedAnd(_)) {
             if starts {
                 cpu.flags = Flags::from_arm(!to_arm(at, cpu.flags, frame.eflags));
@@ -67,7 +69,7 @@ impl Slots {
             Some(left) => Some(left),
             None => return,
         };
-        let map = map.unwrap_or(&plan.map);
+        let map = map.as_ref().unwrap_or(&plan.map);
         for (at, home) in map.x.iter().enumerate() {
             if *home != Home::Slot {
                 let slot = cpu.x.get_mut(at).unwrap_or(&mut cpu.sp);

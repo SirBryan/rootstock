@@ -21,26 +21,50 @@ pub(crate) struct Maps<'a> {
     bytes: &'a [u8],
 }
 
-/// Where each register is, as [`code_of`] has it: X0 to X30, SP, V0 to V31.
-pub(crate) type Homes = [u8; 64];
+/// Where each register is, a byte each: X0 to X30, SP, V0 to V31. It is a [`RegisterMap`] in an eighth of the bytes, for
+/// whoever is in a hurry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Homes(pub(crate) [u8; 64]);
 
-const BEFORE: Homes = [SLOT; 64];
+impl Homes {
+    /// [`Home::Slot`]: no host has a register 255.
+    pub const SLOT: u8 = u8::MAX;
+    /// From here on it is [`Home::Smallest`], with the number of a vector register. Below, it is that of [`Home::Reg`].
+    pub const SMALLEST: u8 = 0x80;
+
+    #[must_use]
+    pub fn of(map: &RegisterMap) -> Homes {
+        let mut homes = BEFORE;
+        let (x, v) = homes.split_at_mut(32);
+        for (to, home) in x.iter_mut().zip(&map.x) {
+            *to = code_of(*home);
+        }
+        for (to, home) in v.iter_mut().zip(&map.v) {
+            *to = code_of(*home);
+        }
+        Homes(homes)
+    }
+
+    #[must_use]
+    pub fn map(&self) -> RegisterMap {
+        map_of(&self.0)
+    }
+
+    /// Those of X0 to X30 and SP, and those of V0 to V31.
+    #[must_use]
+    pub fn halves(&self) -> [&[u8; 32]; 2] {
+        let [x, v] = self.0.as_chunks().0 else {
+            unreachable!("twice 32 bytes");
+        };
+        [x, v]
+    }
+}
+
+const BEFORE: [u8; 64] = [Homes::SLOT; 64];
 
 const RUN: usize = 8;
 
-pub(crate) fn homes_of(map: &RegisterMap) -> Homes {
-    let mut homes = BEFORE;
-    let (x, v) = homes.split_at_mut(32);
-    for (to, home) in x.iter_mut().zip(&map.x) {
-        *to = code_of(*home);
-    }
-    for (to, home) in v.iter_mut().zip(&map.v) {
-        *to = code_of(*home);
-    }
-    homes
-}
-
-fn map_of(homes: &Homes) -> RegisterMap {
+fn map_of(homes: &[u8; 64]) -> RegisterMap {
     static HOMES: [Home; 256] = {
         let mut homes = [Home::Slot; 256];
         let mut code = 0;
@@ -70,7 +94,7 @@ pub(crate) fn pack(to: &mut Vec<u8>, maps: impl ExactSizeIterator<Item = Homes>)
     let mut runs = Vec::new();
     let mut bytes = Vec::with_capacity(count * 32);
     let mut last = BEFORE;
-    for (n, now) in maps.enumerate() {
+    for (n, Homes(now)) in maps.enumerate() {
         if n > 0 && n.is_multiple_of(RUN) {
             runs.extend((bytes.len() as u32).to_le_bytes());
             last = BEFORE;
@@ -112,19 +136,19 @@ impl<'a> Maps<'a> {
     }
 
     /// Every fault that isn't in the plan asks.
-    pub(crate) fn get(self, index: usize) -> Option<RegisterMap> {
+    pub(crate) fn get(self, index: usize) -> Option<Homes> {
         let mut bytes = self.run(index / RUN);
         let mut homes = BEFORE;
         for _ in 0..=index % RUN {
             unpack(&mut bytes, &mut homes)?;
         }
-        Some(map_of(&homes))
+        Some(Homes(homes))
     }
 
     pub(crate) fn all(self) -> impl Iterator<Item = Homes> + use<'a> {
         (0..=self.runs.len()).flat_map(move |run| {
             let (mut bytes, mut homes) = (self.run(run), BEFORE);
-            core::iter::from_fn(move || unpack(&mut bytes, &mut homes).map(|()| homes))
+            core::iter::from_fn(move || unpack(&mut bytes, &mut homes).map(|()| Homes(homes)))
         })
     }
 
@@ -143,7 +167,7 @@ impl<'a> Maps<'a> {
 }
 
 /// Takes a map off `bytes`, and changes the one before it to that.
-fn unpack(bytes: &mut &[u8], homes: &mut Homes) -> Option<()> {
+fn unpack(bytes: &mut &[u8], homes: &mut [u8; 64]) -> Option<()> {
     let (&which, mut rest) = bytes.split_first()?;
     let mut others = 0_u64;
     for at in members(which.into()) {
@@ -176,24 +200,19 @@ fn members(mut bits: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// No host has a register 255.
-const SLOT: u8 = u8::MAX;
-/// And none has one from here on: with the number of a vector register.
-const SMALLEST: u8 = 0x80;
-
 /// A home as one byte: the number of a host register stands for itself.
 const fn code_of(home: Home) -> u8 {
     match home {
         Home::Reg(number) => number,
-        Home::Slot => SLOT,
-        Home::Smallest(register) => SMALLEST | register,
+        Home::Slot => Homes::SLOT,
+        Home::Smallest(register) => Homes::SMALLEST | register,
     }
 }
 
 const fn home_of(code: u8) -> Home {
     match code {
-        SLOT => Home::Slot,
-        SMALLEST.. => Home::Smallest(code & 31),
+        Homes::SLOT => Home::Slot,
+        Homes::SMALLEST.. => Home::Smallest(code & 31),
         _ => Home::Reg(code),
     }
 }
@@ -229,18 +248,18 @@ mod tests {
         };
         let all = [first, second.clone(), second, empty];
         let mut bytes = Vec::new();
-        pack(&mut bytes, all.iter().map(homes_of));
+        pack(&mut bytes, all.iter().map(Homes::of));
         let maps = Maps::read(&mut Reader(&bytes)).unwrap();
         assert_eq!(maps.bytes.len(), 4 + (4 + 26) + (4 + 4) + (6 + 27));
         assert_eq!((maps.count(), maps.get(4)), (4, None));
-        assert!(maps.all().eq(all.iter().map(homes_of)));
+        assert!(maps.all().eq(all.iter().map(Homes::of)));
         for count in [0, 1, RUN, RUN + 1, 5 * RUN - 1] {
             let many: Vec<_> = all.iter().cycle().take(count).cloned().collect();
             let mut bytes = Vec::new();
-            pack(&mut bytes, many.iter().map(homes_of));
+            pack(&mut bytes, many.iter().map(Homes::of));
             let maps = Maps::read(&mut Reader(&bytes)).unwrap();
             for n in 0..count + RUN {
-                assert_eq!(maps.get(n).as_ref(), many.get(n));
+                assert_eq!(maps.get(n).map(|homes| homes.map()).as_ref(), many.get(n));
             }
         }
     }

@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 
 use cache::{Cache, Origin};
 use state::Plan;
+use unit::FlagsAt;
 
 use crate::registers::Moves;
 
@@ -19,6 +20,22 @@ pub(crate) struct Exit {
     host: u64,
     pub(crate) origin: Origin,
     /// Where the registers are there.
+    pub(crate) moves: Moves,
+    /// The way on once the runtime has done the instruction by hand, from the first time on.
+    pub(crate) behind: Option<Behind>,
+}
+
+/// Where a unit goes on behind an instruction that the runtime has done.
+pub(crate) enum Behind {
+    /// Not in this unit, or not alone.
+    Elsewhere,
+    Row(Box<RowStart>),
+}
+
+/// The start of a row, and where it has the registers and flags.
+pub(crate) struct RowStart {
+    pub(crate) start: u64,
+    pub(crate) flags: FlagsAt,
     pub(crate) moves: Moves,
 }
 
@@ -41,7 +58,7 @@ impl<'a> Exits<'a> {
     pub(crate) fn new(plan: &'a Plan) -> Exits<'a> {
         Exits {
             plan,
-            between: Moves::of(&plan.map),
+            between: Moves::of(&cache::Homes::of(&plan.map)),
             kept: (0..SETS).map(|_| Set::default()).collect(),
         }
     }
@@ -85,6 +102,7 @@ impl<'a> Exits<'a> {
             host,
             moves: self.moves(&origin),
             origin,
+            behind: None,
         }))
     }
 
@@ -112,7 +130,7 @@ mod tests {
 
     use cache::{Asked, Image, Key, Level, Mapping, Moment, UnitId};
     use state::Features;
-    use unit::{Ctx, EntryPoint, FlagsAt, Home, MapId, Row, SpaceId, Unit};
+    use unit::{Ctx, EntryPoint, Home, MapId, Row, SpaceId, Unit};
 
     use super::*;
     use crate::tests::{Stubs, area};
@@ -194,8 +212,8 @@ mod tests {
             // SAFETY: as above.
             let exit = unsafe { exits.at(&self.cache, host) }.unwrap();
             assert_eq!(exit.origin, now);
-            let map = now.map.as_ref().unwrap_or(&exits.plan.map);
-            assert_eq!(exit.moves, Moves::of(map));
+            let map = now.map.unwrap_or(cache::Homes::of(&exits.plan.map));
+            assert_eq!(exit.moves, Moves::of(&map));
             let kept = (&raw const *exit, now.unit);
             exits.keep(exit);
             kept

@@ -1603,14 +1603,23 @@ fn a_vcpu_goes_on_in_the_middle_of_the_unit_that_it_was_interrupted_in() {
             translator.enters = true;
             assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
             assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-            (machine.steps, translator.made)
+            let [searched, known, _] = machine.cache.tally().returns;
+            (machine.steps, translator.made, [searched, known])
         })
     };
     for limit in [3, PROGRAM.len()] {
-        let (steps, made) = run(limit, u64::MAX);
+        let (steps, made, before) = run(limit, u64::MAX);
+        let mut more = [0; 2];
         for at in 1..steps {
-            assert_eq!(run(limit, at).1, made, "{limit} in a unit, at {at}");
+            let (_, its, returns) = run(limit, at);
+            assert_eq!(its, made, "{limit} in a unit, at {at}");
+            for (more, (now, before)) in more.iter_mut().zip(returns.into_iter().zip(before)) {
+                *more += now - before;
+            }
         }
+        // It knows where it was, and looks for that only behind the TLBI, which takes the page from it.
+        let [searched, known] = more;
+        assert!(known > 5 && searched * 2 < known, "{more:?}");
     }
 }
 

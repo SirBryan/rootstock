@@ -329,7 +329,8 @@ fn way_back(b: &Bench, page: &Key, word: u32) -> Option<(Middle, Origin)> {
 
 fn again(b: &Bench, place: &Middle) -> Option<Origin> {
     // SAFETY: as before.
-    unsafe { b.cache.again(0, place) }
+    let may = unsafe { b.cache.again(0, place) };
+    may.then(|| b.origin(place.start).unwrap())
 }
 
 #[test]
@@ -357,6 +358,30 @@ fn whoever_comes_back_to_a_word_goes_on_in_a_unit_that_has_it() {
     assert_eq!(b.cache.tally().returns, [2, 0, 2]);
     // Nor does code come there by itself.
     assert_eq!(b.find(&page, 9), None);
+}
+
+#[test]
+fn a_row_that_was_left_is_the_one_that_a_search_finds() {
+    let b = bench();
+    let page = key(1, A);
+    let [first, second, last] = ways_in(&b, page);
+    // SAFETY: as before.
+    let left = |host| unsafe { b.cache.left_at(&b.origin(host).unwrap()) };
+    for (unit, word) in [(second, 9), (last, 6)] {
+        let (place, row) = way_back(&b, &page, word).unwrap();
+        assert_eq!(left(row.start), Some(place));
+        // An entry is found by itself.
+        assert_eq!(left(unit.host), None);
+    }
+    // Another unit is the nearer one to its word.
+    let place = left(first.host + 3).unwrap();
+    assert_eq!(again(&b, &place).unwrap().start, first.host + 3);
+    // A row where nobody may go on, and one of a unit that is gone.
+    let closed = b.place(page, &piece(12, 0)).unwrap();
+    assert_eq!(left(closed.host + 3), None);
+    b.change(1);
+    assert_eq!(left(first.host + 3), None);
+    assert_eq!(again(&b, &place), None);
 }
 
 /// Between an interrupt and the way back its program may have lost the page, or another one runs.
@@ -4013,7 +4038,7 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
         (second.start, second.pc, second.instruction),
         (host + 3, A + 28, Some(words[7]))
     );
-    assert_eq!(second.map.as_ref(), unit.maps.first());
+    assert_eq!(second.map, unit.maps.first().map(Homes::of));
 
     // A fault before what is done once, and one behind it.
     let mut once = second;

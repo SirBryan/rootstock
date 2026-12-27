@@ -2,71 +2,105 @@
 
 use cache::Origin;
 use state::{ARITHMETIC, Cpu, Flags, Plan, to_arm, to_eflags};
-use unit::{FlagsAt, Home, RegisterMap};
+use unit::FlagsAt;
 
 use crate::Frame;
 
-/// A [`RegisterMap`] as what there is to copy, in few instructions: every way out of a unit does it, and most ways back in.
+/// A register map as what there is to copy, in few instructions: every way out of a unit does it, and most ways back in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Moves {
-    /// An ARM register, by its place in [`RegisterMap::x`] or [`RegisterMap::v`], and the host's that has it. The general
-    /// ones come first, then the vector ones, then what is [`Home::Smallest`], where [`VECTOR`] says of the ARM register
-    /// that it is one.
-    pairs: [(u8, u8); 64],
-    /// Where the vector ones begin, where they end, and where all end.
-    ends: [u8; 3],
+    /// An ARM register, by its place in [`unit::RegisterMap::x`], and the host's that has it.
+    general: Few<(u8, u8), 16>,
+    /// The same for vector registers, of which many that follow one another are in host registers that do so too.
+    vector: Few<Run, 32>,
+    /// What is [`unit::Home::Smallest`], where [`VECTOR`] says of the ARM register that it is one.
+    smallest: Few<(u8, u8), 64>,
 }
 
 const VECTOR: u8 = 32;
 
-impl Moves {
-    pub(crate) fn of(map: &RegisterMap) -> Moves {
-        let (mut pairs, mut count) = ([(0, 0); 64], 0);
-        let mut put = |arm, host| {
-            pairs[usize::from(count)] = (arm, host);
-            count += 1;
-            count
-        };
-        let mut ends = [0; 3];
-        for (end, homes) in ends.iter_mut().zip([&map.x, &map.v]) {
-            for (arm, home) in (0..).zip(homes) {
-                if let Home::Reg(host) = *home {
-                    *end = put(arm, host);
-                }
-            }
+/// So many vector registers from this one of ARM's and that one of the host's on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Run {
+    arm: u8,
+    host: u8,
+    len: u8,
+}
+
+/// A list without an allocation. What is behind its end is as it was at first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Few<T, const MOST: usize> {
+    all: [T; MOST],
+    len: u8,
+}
+
+impl<T: Copy + Default, const MOST: usize> Few<T, MOST> {
+    fn new() -> Self {
+        Few {
+            all: [T::default(); MOST],
+            len: 0,
         }
-        ends[1] = ends[1].max(ends[0]);
-        ends[2] = ends[1];
-        for (kind, homes) in [(0, &map.x), (VECTOR, &map.v)] {
-            for (arm, home) in (kind..).zip(homes) {
-                if let Home::Smallest(host) = *home {
-                    ends[2] = put(arm, host);
-                }
-            }
-        }
-        Moves { pairs, ends }
     }
 
-    /// Those of the general registers, of the vector registers, and what is the smallest byte of one.
-    fn parts(&self) -> [&[(u8, u8)]; 3] {
-        let [general, vector, all] = self.ends.map(usize::from);
-        [
-            &self.pairs[..general],
-            &self.pairs[general..vector],
-            &self.pairs[vector..all],
-        ]
+    fn push(&mut self, what: T) {
+        self.all[usize::from(self.len)] = what;
+        self.len += 1;
+    }
+
+    fn iter(&self) -> core::iter::Copied<core::slice::Iter<'_, T>> {
+        self.all[..usize::from(self.len)].iter().copied()
+    }
+}
+
+impl Moves {
+    pub(crate) fn of(map: &cache::Homes) -> Moves {
+        let mut moves = Moves {
+            general: Few::new(),
+            vector: Few::new(),
+            smallest: Few::new(),
+        };
+        let [x, v] = map.halves();
+        for (arm, &home) in (0..).zip(x) {
+            match home {
+                cache::Homes::SLOT => {}
+                cache::Homes::SMALLEST.. => moves.smallest.push((arm, home & 31)),
+                host => moves.general.push((arm, host)),
+            }
+        }
+        let mut run = Run::default();
+        for (arm, &home) in (0..).zip(v) {
+            match home {
+                cache::Homes::SLOT => {}
+                cache::Homes::SMALLEST.. => moves.smallest.push((VECTOR + arm, home & 31)),
+                host if (run.arm + run.len, run.host + run.len) == (arm, host) => run.len += 1,
+                host => {
+                    if run.len != 0 {
+                        moves.vector.push(run);
+                    }
+                    run = Run { arm, host, len: 1 };
+                }
+            }
+        }
+        if run.len != 0 {
+            moves.vector.push(run);
+        }
+        moves
+    }
+
+    /// The places of a run, in [`Cpu::v`] and [`Frame::v`].
+    fn places(run: Run) -> [core::ops::Range<usize>; 2] {
+        [run.arm, run.host].map(|first| usize::from(first)..usize::from(first + run.len))
     }
 
     /// Every ARM register from the host's, and NZCV from where `flags` says.
     pub(crate) fn store(&self, cpu: &mut Cpu, frame: &mut Frame, flags: FlagsAt) {
-        let [x, v, smallest] = self.parts();
-        for &(arm, host) in x {
+        for (arm, host) in self.general.iter() {
             *general(cpu, arm.into()) = frame.gpr[usize::from(host)];
         }
-        for &(arm, host) in v {
-            cpu.v[usize::from(arm)] = frame.v[usize::from(host)];
+        for [arm, host] in self.vector.iter().map(Moves::places) {
+            cpu.v[arm].copy_from_slice(&frame.v[host]);
         }
-        for &(arm, host) in smallest {
+        for (arm, host) in self.smallest.iter() {
             let bytes = frame.v[usize::from(host)].map(u64::to_le_bytes);
             let value = bytes.as_flattened().iter().copied().fold(u8::MAX, u8::min);
             match arm.checked_sub(VECTOR) {
@@ -82,12 +116,11 @@ impl Moves {
 
     /// The host registers from the ARM CPU's. The others and EFLAGS stay.
     pub(crate) fn load(&self, frame: &mut Frame, cpu: &mut Cpu) {
-        let [x, v, _] = self.parts();
-        for &(arm, host) in x {
+        for (arm, host) in self.general.iter() {
             frame.gpr[usize::from(host)] = *general(cpu, arm.into());
         }
-        for &(arm, host) in v {
-            frame.v[usize::from(host)] = cpu.v[usize::from(arm)];
+        for [arm, host] in self.vector.iter().map(Moves::places) {
+            frame.v[host].copy_from_slice(&cpu.v[arm]);
         }
         frame.mxcsr = mxcsr(cpu.fpcr, cpu.fpsr);
     }
@@ -111,19 +144,22 @@ pub struct Homes {
 impl Homes {
     const NONE: u8 = u8::MAX;
 
-    /// `None`: the vector registers are not where units meet.
+    /// `None`: the vector registers are not where units meet, which `plan` says.
     #[must_use]
-    pub fn of(origin: &Origin, plan: &Plan) -> Option<Homes> {
-        let map = origin.map.as_ref().unwrap_or(&plan.map);
+    pub fn of(origin: &Origin, plan: &cache::Homes) -> Option<Homes> {
+        let [x, v] = origin.map.as_ref().unwrap_or(plan).halves();
+        if v != plan.halves()[1] {
+            return None;
+        }
         let mut general = [Homes::NONE; 16];
-        for (arm, home) in (0..).zip(&map.x) {
-            match *home {
-                Home::Reg(host) => general[usize::from(host)] = arm,
-                Home::Slot => {}
-                Home::Smallest(_) => return None,
+        for (arm, &home) in (0..).zip(x) {
+            match home {
+                cache::Homes::SLOT => {}
+                cache::Homes::SMALLEST.. => return None,
+                host => general[usize::from(host)] = arm,
             }
         }
-        (map.v == plan.map.v).then_some(Homes {
+        Some(Homes {
             general,
             flags: origin.row.flags,
         })
@@ -155,6 +191,23 @@ impl Homes {
         }
         store_flags(cpu, self.flags, eflags);
     }
+
+    /// Whether a vCPU can go to the start of that row with the flags that it has now, or may have changed since it was there.
+    #[must_use]
+    pub fn have_flags(&self, cpu: &Cpu) -> bool {
+        has_flags(cpu, self.flags)
+    }
+
+    /// The other half of [`Homes::take`]: the general registers to go to the start of that row with, and EFLAGS. It is for a vCPU
+    /// that [has the flags](Homes::have_flags).
+    pub fn give(&self, cpu: &mut Cpu, gpr: &mut [u64; 16]) -> u64 {
+        for (&arm, to) in self.general.iter().zip(gpr) {
+            if arm != Homes::NONE {
+                *to = *general(cpu, arm.into());
+            }
+        }
+        eflags(Frame::RESET.eflags, cpu, self.flags)
+    }
 }
 
 /// An instruction that somebody does for a vCPU in place of its code, which changes one general register at most: where that finds
@@ -170,7 +223,12 @@ pub struct Aside {
 impl Aside {
     /// Of `origin`, whose next row is `behind`, if X`changed` is all that it changes. `None`: more is to be moved.
     #[must_use]
-    pub fn of(origin: &Origin, behind: &Origin, changed: Option<u8>, plan: &Plan) -> Option<Aside> {
+    pub fn of(
+        origin: &Origin,
+        behind: &Origin,
+        changed: Option<u8>,
+        plan: &cache::Homes,
+    ) -> Option<Aside> {
         let alone = origin.row.len == 1 && behind.pc == origin.pc.wrapping_add(4);
         let (before, after) = (Homes::of(origin, plan)?, Homes::of(behind, plan)?);
         (alone && before.stays(&after, changed)).then_some(Aside {
@@ -193,7 +251,14 @@ impl Aside {
     }
 }
 
-/// The other half of [`Homes::take`]: the general registers to go to a unit with.
+/// The general registers from where units meet to the ARM CPU's.
+pub fn take(cpu: &mut Cpu, gpr: &[u64; 16], plan: &Plan) {
+    for (arm, host) in plan.general {
+        *general(cpu, arm.into()) = gpr[usize::from(host)];
+    }
+}
+
+/// The general registers to go to a unit with, where units meet.
 pub fn give(gpr: &mut [u64; 16], cpu: &mut Cpu, plan: &Plan) {
     for (arm, host) in plan.general {
         gpr[usize::from(host)] = *general(cpu, arm.into());
@@ -205,14 +270,19 @@ pub fn give(gpr: &mut [u64; 16], cpu: &mut Cpu, plan: &Plan) {
 /// Where the row has them in memory, EFLAGS stay: the code may have loaded the same flags there and go
 /// on with them.
 pub(crate) fn load_flags(frame: &mut Frame, cpu: &Cpu, flags: FlagsAt) -> bool {
-    match flags {
-        FlagsAt::Saved => return true,
-        FlagsAt::SavedAnd(_) => return false,
-        _ => {}
+    if let FlagsAt::SavedAnd(_) = flags {
+        return false;
     }
-    let nzcv = to_arm(FlagsAt::Saved, cpu.flags, 0);
-    frame.eflags = frame.eflags & !ARITHMETIC | to_eflags(flags, nzcv);
+    frame.eflags = eflags(frame.eflags, cpu, flags);
     true
+}
+
+/// EFLAGS as [`load_flags`] makes them of those from before.
+fn eflags(before: u64, cpu: &Cpu, flags: FlagsAt) -> u64 {
+    match flags {
+        FlagsAt::Saved | FlagsAt::SavedAnd(_) => before,
+        _ => before & !ARITHMETIC | to_eflags(flags, to_arm(FlagsAt::Saved, cpu.flags, 0)),
+    }
 }
 
 /// Whether EFLAGS can have the ARM CPU's flags as a row with `flags` expects them. A program may have changed them since the row was
@@ -234,14 +304,20 @@ pub(crate) fn enter(frame: &mut Frame, cpu: &mut Cpu, between: &Moves, host: u64
 }
 
 /// The same in the middle of it, by where the registers are there, for a row that says so and whose flags [`has_flags`] is true of.
-pub(crate) fn enter_row(frame: &mut Frame, cpu: &mut Cpu, moves: &Moves, row: &Origin) {
+pub(crate) fn enter_row(
+    frame: &mut Frame,
+    cpu: &mut Cpu,
+    moves: &Moves,
+    flags: FlagsAt,
+    start: u64,
+) {
     moves.load(frame, cpu);
     frame.eflags = Frame::RESET.eflags;
-    load_flags(frame, cpu, row.row.flags);
-    frame.rip = row.start;
+    load_flags(frame, cpu, flags);
+    frame.rip = start;
 }
 
-/// X0 to X30, then SP, as [`RegisterMap::x`] counts them.
+/// X0 to X30, then SP, as [`unit::RegisterMap::x`] counts them.
 fn general(cpu: &mut Cpu, at: usize) -> &mut u64 {
     cpu.x.get_mut(at).unwrap_or(&mut cpu.sp)
 }
@@ -314,7 +390,7 @@ mod tests {
     use alloc::vec::Vec;
 
     use state::Features;
-    use unit::HostFlags;
+    use unit::{Home, HostFlags, RegisterMap};
 
     use super::*;
 
@@ -407,7 +483,7 @@ mod tests {
             let bytes = frame.v[usize::from(host)].map(u64::to_le_bytes);
             u64::from(*bytes.as_flattened().iter().min().unwrap())
         };
-        let moves = Moves::of(map);
+        let moves = Moves::of(&cache::Homes::of(map));
         let (mut cpu, mut frame) = filled(seed);
         let (mut before, held) = (cpu.clone(), frame.clone());
         moves.store(&mut cpu, &mut frame, FlagsAt::Saved);
@@ -470,7 +546,7 @@ mod tests {
         (map.v[3], frame.v[7]) = (Home::Reg(7), [0x0908_0706_0504_0302, 0xffff_ffff_ffff_ffff]);
         (map.x[2], map.v[1]) = (Home::Smallest(7), Home::Smallest(7));
         let mut cpu = Cpu::RESET;
-        Moves::of(&map).store(&mut cpu, &mut frame, FlagsAt::Saved);
+        Moves::of(&cache::Homes::of(&map)).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!((cpu.x[2], cpu.v[1]), (2, [2, 0]));
     }
 
@@ -485,7 +561,7 @@ mod tests {
                 .for_each(|(at, v)| *v = [200 + at, 300 + at]);
             let mut frame = Frame::RESET;
             let before = cpu.clone();
-            Moves::of(&plan.map).load(&mut frame, &mut cpu);
+            Moves::of(&cache::Homes::of(&plan.map)).load(&mut frame, &mut cpu);
             for (at, home) in plan.map.x.iter().enumerate() {
                 if let Home::Reg(_) = home {
                     *general(&mut cpu, at) = 0;
@@ -496,7 +572,7 @@ mod tests {
                     *v = [0; 2];
                 }
             }
-            Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
+            Moves::of(&cache::Homes::of(&plan.map)).store(&mut cpu, &mut frame, FlagsAt::Saved);
             assert_eq!((cpu.x, cpu.sp, cpu.v), (before.x, before.sp, before.v));
         }
     }
@@ -538,7 +614,7 @@ mod tests {
         let plan = Plan::new(Features::default());
         let mut frame = Frame::RESET;
         frame.mxcsr |= 1 << 2 | 1 << 5;
-        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
+        Moves::of(&cache::Homes::of(&plan.map)).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!(cpu.fpsr, 1 << 3 | 1 << 1 | 1 << 4);
         assert_eq!(frame.mxcsr, Frame::RESET.mxcsr);
     }
@@ -558,7 +634,7 @@ mod tests {
         let plan = Plan::new(Features::default());
         let mut frame = Frame::RESET;
         frame.mxcsr = mxcsr(0, 0) | 1 << 0 | 1 << 5;
-        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
+        Moves::of(&cache::Homes::of(&plan.map)).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!(cpu.fpsr, 1 << 4);
     }
 
@@ -587,9 +663,9 @@ mod tests {
         let mut cpu = Cpu::RESET;
         let mut frame = Frame::RESET;
         frame.eflags |= 1 << 6;
-        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
+        Moves::of(&cache::Homes::of(&plan.map)).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!(to_arm(FlagsAt::Saved, cpu.flags, 0), 0);
-        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Borrow);
+        Moves::of(&cache::Homes::of(&plan.map)).store(&mut cpu, &mut frame, FlagsAt::Borrow);
         assert_eq!(to_arm(FlagsAt::Saved, cpu.flags, 0), 0b0110 << 28);
     }
 

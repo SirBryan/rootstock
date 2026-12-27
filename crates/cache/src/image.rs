@@ -180,7 +180,7 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
 
     let mut rows = side::Packer::new(unit.side.len());
     unit.side.iter().for_each(|row| rows.add(*row));
-    let maps: Vec<Homes> = unit.maps.iter().map(maps::homes_of).collect();
+    let maps: Vec<Homes> = unit.maps.iter().map(Homes::of).collect();
     let relocs: Vec<_> = unit.relocs.iter().copied().map(reloc_code).collect();
     let entries = unit.entries.iter();
     let entries: Vec<_> = entries.map(|entry| pair(entry.word, entry.host)).collect();
@@ -503,7 +503,7 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
         && ends
             .zip(rows)
             .all(|(end, row)| side.locate(end) == Some(*row))
-        && maps.all().eq(unit.maps.iter().map(maps::homes_of))
+        && maps.all().eq(unit.maps.iter().map(Homes::of))
         && rows.iter().all(word)
 }
 
@@ -520,7 +520,7 @@ pub(crate) fn unpack(view: &View<'_>) -> Unit {
         entries: view.entries().collect(),
         side: notes.side.rows().collect(),
         maps: (0..notes.maps.count())
-            .filter_map(|index| notes.maps.get(index))
+            .filter_map(|index| Some(notes.maps.get(index)?.map()))
             .collect(),
         exits: view
             .exits()

@@ -42,6 +42,8 @@ use crate::{
 struct Machine {
     codes: Shared,
     plan: Plan,
+    /// Its map.
+    homes: cache::Homes,
     /// The translation file, where the VMM keeps one.
     kept: Kept<'static>,
 }
@@ -110,6 +112,7 @@ pub(crate) fn make() {
                 .waiting_by(patience::WAITS),
         ),
         kept: store::open(&plan, shares),
+        homes: cache::Homes::of(&plan.map),
         plan,
     });
 }
@@ -132,6 +135,11 @@ pub(crate) fn cache() -> &'static Cache {
 /// Where the machine's units have the ARM registers.
 pub(crate) fn plan() -> &'static Plan {
     &MACHINE.get().plan
+}
+
+/// The same, packed.
+fn homes() -> &'static cache::Homes {
+    &MACHINE.get().homes
 }
 
 /// A translator for the machine's register plan.
@@ -328,7 +336,7 @@ impl Site {
         // SAFETY: as above.
         let behind = unsafe { cache().behind(origin) }?;
         let changed = (!plain.writes()).then_some(plain.rt.0);
-        let aside = Aside::of(origin, &behind, changed, plan())?;
+        let aside = Aside::of(origin, &behind, changed, homes())?;
         let home = |register: Reg, host: fn(&Aside, u8) -> Option<u8>| match register {
             Reg::ZR => Slot::Zero,
             Reg(n) => match (host(&aside, n), register) {
@@ -501,7 +509,7 @@ impl Monitor {
                 mended: origin.mended(rip),
                 unit: origin.unit,
                 word: origin.row.word,
-                homes: Homes::of(&origin, plan())?,
+                homes: Homes::of(&origin, homes())?,
                 inst: a64::decode(origin.instruction?),
             });
             origin.pc

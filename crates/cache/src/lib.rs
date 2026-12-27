@@ -65,7 +65,7 @@ use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use unit::{Ctx, EntryPoint, JMP, RegisterMap, Row, Stub, Words};
+use unit::{Ctx, EntryPoint, JMP, Row, Stub, Words};
 
 pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
@@ -82,6 +82,7 @@ pub use lines::{LINE, Lines};
 use links::{Links, displacement_of};
 pub use lock::Waits;
 use lock::{Guard, Line, Lock};
+pub use maps::Homes;
 use marks::Marks;
 pub use marks::{MARKS, MarkSet};
 pub use moments::Moment;
@@ -196,7 +197,7 @@ pub struct Middle {
     unit: UnitId,
     word: u32,
     /// The host address of the row's first byte.
-    start: u64,
+    pub start: u64,
 }
 
 /// What the code at a host address was made from.
@@ -210,7 +211,7 @@ pub struct Origin {
     /// The host address of the row's first byte.
     pub start: u64,
     /// Where the registers are at the row's start; `None`: where the plan puts them.
-    pub map: Option<RegisterMap>,
+    pub map: Option<Homes>,
     /// The ARM instruction's address, and its word. `None` for integer arithmetic and branches: they are always
     /// done by their code.
     pub pc: u64,
@@ -1088,33 +1089,60 @@ impl Cache {
         found
     }
 
-    /// What [`Cache::row_near`] has found once, if vCPU `cpu` may go there without a walk, as [`Cache::follow`] says of an entry. For
-    /// that the page must still be for the same frame, address and context, and enter that very unit at that word, and this vCPU
-    /// have its mark now. It takes no lock.
+    /// A row that this vCPU has just left, as [`Cache::row_near`] would find it. `None`: nobody may go on there, or its unit is
+    /// gone. It takes no lock.
     ///
     /// # Safety
     ///
-    /// This vCPU is not away, and what is returned is of no use to it after its next [`Cache::quiet`].
+    /// This vCPU is not away.
     #[must_use]
-    pub unsafe fn again(&self, cpu: usize, place: &Middle) -> Option<Origin> {
+    pub unsafe fn left_at(&self, origin: &Origin) -> Option<Middle> {
+        if !origin.row.enter {
+            return None;
+        }
+        let (number, life) = self.records.at_place(&origin.key)?;
+        let code = self.records.code(number)?;
+        let (_, word) = self.entries((code, life), |entries| {
+            let mut near = entries.before(origin.row.word).into_iter().flatten();
+            let its = near.find(|start| start.slot == origin.unit.slot);
+            its.map(|start| start.word)
+        })?;
+        Some(Middle {
+            number,
+            life,
+            unit: origin.unit,
+            word: word?,
+            start: origin.start,
+        })
+    }
+
+    /// Whether vCPU `cpu` may go to such a row without a walk, as [`Cache::follow`] says of an entry. For that the page must still
+    /// be for the same frame, address and context, and enter that very unit at that word, and this vCPU have its mark now. It
+    /// takes no lock, and does not look at the row.
+    ///
+    /// # Safety
+    ///
+    /// This vCPU is not away, and the answer is of no use to it after its next [`Cache::quiet`].
+    #[must_use]
+    pub unsafe fn again(&self, cpu: usize, place: &Middle) -> bool {
         let &Middle {
             number,
             life,
             unit,
             word,
-            start,
+            start: _,
         } = place;
-        let code = self.records.code(number)?;
-        let (run, stands) = self.entries((code, life), |entries| {
-            entries.of(word).any(|start| start.slot == unit.slot)
-                && self.left.generation(unit.slot) == unit.generation
-        })?;
-        if !stands || !self.may(cpu)(run) {
-            return None;
+        let stands = self.records.code(number).and_then(|code| {
+            self.entries((code, life), |entries| {
+                entries.of(word).any(|start| start.slot == unit.slot)
+                    && self.left.generation(unit.slot) == unit.generation
+            })
+        });
+        let may = matches!(stands, Some((run, true)) if self.may(cpu)(run));
+        if may {
+            self.returns[1].fetch_add(1, Ordering::Relaxed);
         }
-        self.returns[1].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the unit is the same as then, and whoever frees it waits for this vCPU.
-        unsafe { self.left.origin(start) }
+        may
     }
 
     fn find_among<T>(
