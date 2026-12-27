@@ -112,14 +112,32 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
         .filter_map(|(event, is_so)| is_so.then_some(event))
 }
 
+/// How many random orders each history gets. A fault that 200 of them passed by was found between the 19th and the 1,388th, from ten
+/// beginnings.
+const ORDERS: u64 = 3000;
+
+/// Each event that it [needs] has to come several times: with an average of one or two in all [`ORDERS`], other random numbers would
+/// have none. So where one is seldom it gets some more orders, and by then that is no chance.
 #[track_caller]
 fn assert_had(history: &History, lacks: &[Event]) {
-    for event in needs(history).filter(|event| !lacks.contains(event)) {
-        assert_ne!(
-            HAD.get()[event as usize],
-            0,
-            "{event:?} in no order of {history:#x?}"
+    const LEAST: u32 = 5;
+    const MORE: u64 = 7000;
+    let needs: Vec<_> = needs(history)
+        .filter(|event| !lacks.contains(event))
+        .collect();
+    let mut more = 0;
+    while let Some(event) = needs
+        .iter()
+        .find(|&&event| HAD.get()[event as usize] < LEAST)
+    {
+        let count = HAD.get()[*event as usize];
+        assert!(
+            more < MORE,
+            "{event:?} in only {count} of {} orders of {history:#x?}",
+            ORDERS + more
         );
+        try_orders(history, ORDERS + more, 100);
+        more += 100;
     }
 }
 
@@ -198,8 +216,7 @@ fn hold(history: &History) {
     hold_without(&[], history);
 }
 
-/// The same for a history that has none of these [events](needs) in any order, or in fewer than one of three hundred: then other random
-/// numbers may well have none.
+/// The same for a history that has none of these [events](needs) in any order, or [too seldom](assert_had) to count on it.
 #[track_caller]
 fn hold_without(lacks: &[Event], history: &History) {
     for history in both_ways(history) {
@@ -264,14 +281,19 @@ fn try_some(history: &History) {
 }
 
 fn try_these(history: &History) {
-    /// A fault that 200 of them passed by was found between the 19th and the 1,388th, from ten beginnings.
-    const ORDERS: u64 = 3000;
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
+    let mut first = 0;
+    while first < ORDERS || Instant::now() < end {
+        try_orders(history, first, 100);
+        first += 100;
+    }
+}
+
+/// So many random orders, from the one with this number on.
+fn try_orders(history: &History, first: u64, count: u64) {
     let from = number("ORDERS_FIRST").unwrap_or(0) << 32;
-    let mut orders = (from..)
-        .step_by(100)
-        .take_while(|&first| first - from < ORDERS || Instant::now() < end);
-    if let Some(fault) = orders.find_map(|first| search(history, first..first + 100)) {
+    let first = from + first;
+    if let Some(fault) = search(history, first..first + count) {
         let (order, first) = (fault.0 - from, from >> 32);
         let smaller = shrink(history.clone(), fault);
         panic!("ORDERS_FIRST={first} goes wrong at its order {order}, and in short:\n{smaller}");
