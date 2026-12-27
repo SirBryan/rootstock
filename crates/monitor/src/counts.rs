@@ -101,14 +101,20 @@ pub(crate) enum Them {
     Asleep,
 }
 
-/// Where an access that is done by hand goes: the GiB it is in, and above that the kind of memory that ARM's tables
-/// say it is. The devices are below 4 GiB. What a device shares with ARM lies past the RAM, and is to be mapped: by
+/// Where an access that is done by hand goes. Below 1 GiB, where the machine's own devices are, it is the 64 KiB, with the
+/// top bit set. From there on it is the GiB, and above that the kind of memory that ARM's tables say it is. The devices
+/// are below 4 GiB. What a device shares with ARM lies past the RAM, and is to be mapped: by
 /// hand each access takes some 10 us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Target(u16);
 
 impl Target {
+    const OWN: u16 = 1 << 15;
+
     pub(crate) fn new(pa: u64, memory: u8) -> Target {
+        if pa < 1 << 30 {
+            return Target((pa >> 16) as u16 | Target::OWN);
+        }
         let kind = if memory & 0xf0 == 0 { memory >> 2 } else { 4 };
         Target((pa >> 30) as u16 & 0xfff | u16::from(kind) << 12)
     }
@@ -166,7 +172,7 @@ mod on {
     use state::{Cpu, Vcpu};
     use unit::{Ctx, Stub, Unit};
 
-    use super::{Them, What};
+    use super::{Target, Them, What};
     pub(crate) use crate::exits::timed as exit;
     use crate::lock::Lock;
     use crate::{
@@ -359,6 +365,12 @@ mod on {
             14 => "an instruction's work on registers".into(),
             15 => "an instruction's accesses".into(),
             16 => "fault: mapped".into(),
+            17 if detail & Target::OWN != 0 => {
+                format!(
+                    "fault: by hand, at {:#x}",
+                    u32::from(detail & !Target::OWN) << 16
+                )
+            }
             17 => format!(
                 "fault: by hand, at {} GiB, {}",
                 detail & 0xfff,
