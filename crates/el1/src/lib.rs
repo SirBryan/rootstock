@@ -80,7 +80,7 @@ pub mod timer;
 
 pub use exception::{Trap, allows, at, eret, pstate, raise, reset, returns, set_par, set_state};
 pub use identity::{Absent, Identity};
-pub use interrupt::{LOOK, due, interrupt, is_quick, quick, wakes};
+pub use interrupt::{LOOK, due, interrupt, is_quick, masks_all, quick, wakes};
 pub use place::{Place, stack_pointers};
 pub use registers::{Effect, Plain, Refused, Why, paging, plain, read, unmet, write};
 

@@ -230,12 +230,21 @@ impl Emitter<'_> {
 
     /// `other`, but for registers that a host does at once.
     fn stub_for(&mut self, register: SysReg, other: Stub) {
-        if self.ctx.has(Ctx::EL1) && el1::is_quick(register) {
-            self.asm.mov_imm(RCX, register.0.into());
-            self.stub(Stub::Quick);
+        let stub = if el1::is_quick(register) {
+            self.quick_or(register, other)
         } else {
-            self.stub(other);
+            other
+        };
+        self.stub(stub);
+    }
+
+    /// [`Stub::Quick`] with what it has to know, but for programs, which have `other`.
+    pub(crate) fn quick_or(&mut self, register: SysReg, other: Stub) -> Stub {
+        if !self.ctx.has(Ctx::EL1) {
+            return other;
         }
+        self.asm.mov_imm(RCX, register.0.into());
+        Stub::Quick
     }
 
     fn write_system(&mut self, register: SysReg, rt: Reg) -> Done {
@@ -589,6 +598,7 @@ mod tests {
             0xd518_c820, // msr icc_eoir0_el1, x0
             0xd518_cc20, // msr icc_eoir1_el1, x0
             0xd518_cba0, // msr icc_sgi1r_el1, x0
+            0xd51b_e300, // msr cntv_tval_el0, x0
         ] {
             let unit = unit(Ctx::EL1, &[word]);
             let at = unit.relocs.iter().find_map(|reloc| match reloc {

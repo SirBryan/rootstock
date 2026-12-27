@@ -109,6 +109,7 @@ pub(crate) fn run() {
     pending();
     waits();
     put_off();
+    over_at_once();
     interrupted();
     set!("cntv_ctl_el0", 0);
     hook(None);
@@ -231,6 +232,37 @@ fn waits() {
     }
     set!("cntkctl_el1", before);
     say!("wfe with an event stream ends");
+}
+
+/// A deadline that is written when it is over already, with interrupts masked: the timer says so at once, and one interrupt comes
+/// when they are let in. Before that it was far away, or the interrupt waited already.
+fn over_at_once() {
+    const FAR: u64 = 1_000_000_000;
+    hook(Some(tick));
+    AGAIN.store(0, SeqCst);
+    for (name, ahead) in [("far away", FAR), ("over before", 0)] {
+        let (mut told, mut before, mut came) = (0, 0, 0);
+        for _ in 0..50 {
+            COUNT.store(0, SeqCst);
+            virt::set_deadline(virt::now() + ahead);
+            virt::set_control(1);
+            if ahead == 0 {
+                settle();
+            }
+            virt::set_left(-1000_i32 as u32);
+            told += u64::from(virt::control() == 5);
+            before += COUNT.load(SeqCst);
+            gic::open();
+            settle();
+            // One that had not reached this vCPU yet.
+            gic::open();
+            came += COUNT.load(SeqCst);
+        }
+        say!(
+            "{name}, then over: told {told} times, {before} came masked, {came} let in, the last {}",
+            LAST.load(SeqCst)
+        );
+    }
 }
 
 /// A deadline that is moved to later before it comes, or whose timer is switched off then: no interrupt comes at the

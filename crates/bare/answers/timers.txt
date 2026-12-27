@@ -42,6 +42,8 @@ wfe with an event stream ends
 put off: 0 early, 50 interrupts of 50
 put off, in wfi: 0 early, 50 interrupts of 50
 switched off: 0 early, 0 interrupts of 50
+far away, then over: told 50 times, 0 came masked, 50 let in, the last 27
+over before, then over: told 50 times, 0 came masked, 50 let in, the last 27
 an endless loop at el1: 50 interrupts
 an endless loop of calls at el1: 50 interrupts
 a loop at el1: true true true

@@ -235,8 +235,14 @@ impl System {
         value
     }
 
-    /// [`el1::quick`]: what is read, if it is done.
-    pub(crate) fn quick(&self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<u64> {
+    /// [`el1::quick`], and the same for the timer: what is read, if it is done. `None`: nothing has changed.
+    pub(crate) fn quick(&mut self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<u64> {
+        if register == SysReg::CNTV_TVAL_EL0 {
+            // Its interrupt may wait behind it.
+            return el1::masks_all(vcpu)
+                .then(|| self.write(vcpu, register, value))?
+                .map(|_| 0);
+        }
         let (read, kicks) = el1::quick(vcpu, &SHARED.get().gic, self.number, register, value)?;
         self.kick_others(kicks);
         Some(read)

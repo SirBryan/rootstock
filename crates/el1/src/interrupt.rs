@@ -63,6 +63,12 @@ pub fn wakes(vcpu: &mut Vcpu, machine: &Machine<'_>) -> bool {
     vcpu.private.pending & LOOK != 0 && ask(vcpu, machine.gic, machine.number).is_some()
 }
 
+/// Whether the vCPU takes no interrupt at all, whatever waits.
+#[must_use]
+pub fn masks_all(vcpu: &Vcpu) -> bool {
+    u64::from(LOOK) & !Place::Pstate.get(vcpu) == 0
+}
+
 /// Whether [`quick()`] may do what `MRS` or `MSR` of this register does. Handlers of interrupts use these again and again, and each
 /// goes in one direction alone.
 #[must_use]
@@ -75,7 +81,7 @@ pub fn is_quick(register: SysReg) -> bool {
 }
 
 /// `MRS` or `MSR` of `register` at EL1, by vCPU `number` itself: what is read, and whom it kicks beside this one. `None`: nothing
-/// is done, as this vCPU might have to take an interrupt behind it.
+/// is done, as this vCPU might have to take an interrupt behind it. Whatever waits behind what is done, [`LOOK`] says.
 ///
 /// A hot path, and one that finds its code in no cache: what it runs is to be little, and in one place.
 pub fn quick(
@@ -85,7 +91,7 @@ pub fn quick(
     register: SysReg,
     value: u64,
 ) -> Option<(u64, Kicks)> {
-    let masked = u64::from(LOOK) & !Place::Pstate.get(vcpu) == 0;
+    let masked = masks_all(vcpu);
     let kicks = match register {
         SysReg::ICC_IAR0_EL1 if masked => {
             return Some((acknowledge(vcpu, gic, number, 0), Kicks::NONE));
