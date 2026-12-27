@@ -1480,6 +1480,7 @@ impl Vcpu<'_> {
                     self.doubt_others().await;
                 }
             }
+            Drop::Pages { .. } => unreachable!("no history here has one"),
             Drop::All | Drop::Asid(_) if all => {
                 let mut is_used = false;
                 let mut sets = Vec::new();

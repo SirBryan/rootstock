@@ -93,6 +93,12 @@ pub(crate) enum Drop {
         asid: Option<u16>,
         last: bool,
     },
+    /// So many pages from `va` on, for the last level alone: `TLBI RVALE1IS` and its kin.
+    Pages {
+        va: u64,
+        count: u64,
+        asid: Option<u16>,
+    },
     /// The code in a frame: `IC IVAU`, and not a `TLBI`.
     Code(u64),
 }
@@ -102,7 +108,7 @@ impl Drop {
     fn table(self, of: u16, part: u64) -> bool {
         match self {
             Drop::All => true,
-            Drop::Code(_) => false,
+            Drop::Code(_) | Drop::Pages { .. } => false,
             Drop::Asid(asid) => asid == of,
             Drop::Page { va, asid, last } => {
                 !last && va / PART == part && asid.is_none_or(|asid| asid == of)
@@ -118,6 +124,11 @@ impl Drop {
             Drop::Asid(asid) => *of == Some(asid),
             Drop::Page { va, asid, .. } => {
                 va / len == at / len && (of.is_none() || asid.is_none() || asid == *of)
+            }
+            Drop::Pages { va, count, asid } => {
+                let first = at / len * len;
+                let is_there = va < first + len && first < va + count * PAGE;
+                is_there && (of.is_none() || asid.is_none() || asid == *of)
             }
         }
     }
@@ -464,6 +475,30 @@ mod tests {
         cpus.done(0);
         assert_eq!(cpus.frames(1, 0), [NEW]);
         assert_eq!(cpus.frames(1, PAGE), []);
+    }
+
+    #[test]
+    fn a_tlbi_for_some_pages_is_for_those_alone() {
+        let entries = (0..PAGES).map(|n| (TABLE + n * 8, page(OLD + n * PAGE, false)));
+        let words = entries.chain([(ROOT, table(TABLE))]).collect();
+        let mut cpus = Cpus::new(words, &[(1, ROOT), (1, ROOT)]);
+        for n in 0..PAGES {
+            cpus.write(0, TABLE + n * 8, 0);
+        }
+        cpus.done(0);
+        let (va, count) = (PAGE, 2);
+        cpus.tlbi(
+            0,
+            Drop::Pages {
+                va,
+                count,
+                asid: Some(1),
+            },
+            true,
+        );
+        cpus.done(0);
+        let left = [0, 1, 2, 3].map(|n| cpus.frames(1, n * PAGE).len());
+        assert_eq!(left, [1, 0, 0, 1]);
     }
 
     #[test]

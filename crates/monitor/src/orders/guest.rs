@@ -634,6 +634,11 @@ impl Host for Own<'_> {
                 va,
                 len: PAGE,
             },
+            Drop::Pages { va, count, asid } => Op::Range {
+                asid,
+                va,
+                len: count * PAGE,
+            },
         };
         let ready = &mut vcpu.private.ready[0];
         self.codes.unmap(self.shared, (op, all), ready);

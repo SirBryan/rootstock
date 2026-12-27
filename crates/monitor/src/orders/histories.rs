@@ -1653,6 +1653,50 @@ fn a_page_that_becomes_global_goes_with_a_tlbi_that_names_another_asid() {
     }
 }
 
+/// One of two pages becomes global, and then a `TLBI` for both names another ASID: it is for the global one.
+#[test]
+fn a_tlbi_for_some_pages_of_another_asid_is_for_the_global_one_among_them() {
+    let runs = [Run(0), Run(PAGE)];
+    let becomes = [
+        Write(last(0) + 8, page(frame(1), GLOBAL)),
+        Dsb,
+        all_at(PAGE, EVERYWHERE),
+        Dsb,
+    ];
+    let both = Drop::Pages {
+        va: 0,
+        count: 2,
+        asid: Some(2),
+    };
+    let goes = [
+        Write(last(0) + 8, page(frame(9), GLOBAL)),
+        Dsb,
+        Tlbi(both, EVERYWHERE),
+        Dsb,
+    ];
+    hold(&History {
+        words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+        cpus: vec![
+            (
+                A,
+                [
+                    &runs[..],
+                    &[Tell, Await(2)],
+                    &runs,
+                    &[Tell, Await(4)],
+                    &runs,
+                ]
+                .concat(),
+            ),
+            (
+                C,
+                [&[Await(1)], &becomes[..], &[Tell, Await(3)], &goes, &[Tell]].concat(),
+            ),
+        ],
+        units: 32,
+    });
+}
+
 /// The same where programs share the page once it is global, and what the first program had of it by itself is still there.
 /// The vCPU that found that goes to another program, and has dropped it for itself before.
 #[test]
@@ -1796,6 +1840,265 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
                 ],
                 units: 32,
             });
+        }
+    }
+}
+
+/// Two vCPUs drop all that a third has, each going through the vCPUs by itself. The one whose `dsb` ends first may find that
+/// the other has just taken from the third what it was to take, and has to wait for that one to let go of it as well.
+#[test]
+fn a_tlbi_waits_for_who_is_made_to_leave_by_another_one_at_the_same_time() {
+    for drop in [Drop::All, Drop::Asid(1)] {
+        let change = [
+            Await(2),
+            Write(last(0), page(frame(9), false)),
+            Dsb,
+            Start,
+            Tlbi(drop, EVERYWHERE),
+            Dsb,
+        ];
+        let history = History {
+            words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+            cpus: vec![
+                (A, vec![Run(0), Tell, Await(3), Tlbi(drop, EVERYWHERE)]),
+                (A, vec![Run(0), Tell, Await(3), Dsb, Run(0)]),
+                (C, change.to_vec()),
+            ],
+            units: 32,
+        };
+        hold(&history);
+        hold_stops(&history, &[(2, 1, 20), (1, 1, 50)], &[0, 2, 1]);
+    }
+}
+
+/// A vCPU is still in a page that it may not come to any more, as another one's `TLBI` by ASID has said, whose `dsb` is yet to
+/// come. The next one is for the page's address, and its `dsb` waits for that vCPU as well. In between, the page may leave
+/// those beside it, as another program has it with others.
+#[test]
+fn a_tlbi_for_an_address_waits_for_who_was_made_to_leave_by_one_for_the_asid() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    words.insert(last(1), page(frame(0), false));
+    let runs = [Run(0), Run(PAGE)];
+    let drops = [Await(1), Tlbi(Drop::Asid(1), EVERYWHERE)];
+    for between in [&[Tell][..], &[Run(0), Tell]] {
+        hold(&History {
+            words: words.clone(),
+            cpus: vec![
+                (A, [&runs[..], &[Tell, Run(PAGE)]].concat()),
+                (B, [&drops[..], between].concat()),
+                (
+                    C,
+                    vec![
+                        Await(2),
+                        Write(last(0) + 8, page(frame(9), false)),
+                        Dsb,
+                        all_at(PAGE, EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// Nobody has run anything at these addresses, and the first who does so comes as the entry changes and its `TLBI` finds no code
+/// there. The vCPU that says so has the kernel's code for it already, so it waits for no lock that the other one has.
+#[test]
+fn a_tlbi_that_finds_no_code_is_heard_by_who_brings_the_first() {
+    let change = |to, drop| {
+        let entry = Write(last(1), page(frame(to), false));
+        [entry, Dsb, drop, Dsb]
+    };
+    let its = Drop::Page {
+        va: PART,
+        asid: Some(1),
+        last: true,
+    };
+    for drop in [
+        all_at(PART, EVERYWHERE),
+        Tlbi(its, EVERYWHERE),
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+        Tlbi(Drop::All, EVERYWHERE),
+    ] {
+        for before in [&[][..], &[Run(0)]] {
+            let goes = [Run(PART), Run(PART), Run(PART + PAGE)];
+            hold(&History {
+                words: tables(&[&[Some(0), Some(1)], &[None], &[None]], false),
+                cpus: vec![
+                    (A, [before, &[Await(1), Tell], &goes].concat()),
+                    (
+                        C,
+                        [
+                            // It goes to EL0 and back, to come to the same instructions again.
+                            &change(8, drop)[..],
+                            &[Run(0), Tell, Await(2)],
+                            &change(9, drop),
+                        ]
+                        .concat(),
+                    ),
+                ],
+                units: 16,
+            });
+        }
+    }
+}
+
+/// Nobody has a program's code any more, so it is what sleeps and then goes when another needs room. Its own vCPU looks for it
+/// again just then.
+#[test]
+fn code_that_makes_room_while_somebody_looks_for_it_again_is_found_or_made_anew() {
+    let needs = |from: u64| (from..from + 8).map(|n| Run(n * 4));
+    for global in [false, GLOBAL] {
+        for drop in [Drop::All, Drop::Asid(1)] {
+            let drops = [Await(1), Tlbi(drop, EVERYWHERE), Dsb];
+            let goes = [Run(0), Run(PAGE), Tell, Await(2), Tell, Run(PAGE), Run(0)];
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(1)], &[None]], global),
+                cpus: vec![
+                    (A, goes.to_vec()),
+                    (
+                        B,
+                        drops
+                            .into_iter()
+                            .chain(needs(0))
+                            .chain([Tell, Await(3)])
+                            .chain(needs(8))
+                            .collect(),
+                    ),
+                ],
+                units: 12,
+            });
+        }
+    }
+}
+
+/// There is no room for the next code, so the oldest goes, with a vCPU still in it. While the one that needs the room waits for
+/// that vCPU, so does a `TLBI` for the address, though there is no code left.
+#[test]
+fn a_tlbi_waits_for_who_is_still_in_code_that_made_room() {
+    let needs = (0..16).map(|n| Run(n * 4));
+    hold(&History {
+        words: tables(&[&[None, Some(1)], &[Some(0)], &[None]], false),
+        cpus: vec![
+            (A, vec![Run(PART), Tell, Run(PART), Run(PART)]),
+            (B, [Await(1)].into_iter().chain(needs).collect()),
+            (
+                C,
+                vec![
+                    Await(1),
+                    Write(last(1), page(frame(9), false)),
+                    Dsb,
+                    all_at(PART, EVERYWHERE),
+                    Dsb,
+                ],
+            ),
+        ],
+        units: 8,
+    });
+}
+
+/// A page's code changes, and what was made of it goes, as the next one looks for it. A vCPU is still in there, whom a `TLBI`
+/// for the page waits for, though nothing is left at that address.
+#[test]
+fn a_tlbi_waits_for_who_is_still_in_code_that_is_gone() {
+    let changes = [
+        Await(1),
+        Code(frame(4)),
+        Dsb,
+        Tlbi(Drop::Code(frame(4)), EVERYWHERE),
+    ];
+    for (program, finds) in [(A, &[Run(PART), Tell][..]), (B, &[Run(0), Tell])] {
+        let mut words = tables(&[&[Some(0), Some(1)], &[Some(2), None], &[None]], false);
+        words.insert(last(2), page(frame(4), false));
+        hold(&History {
+            words,
+            cpus: vec![
+                (A, vec![Run(PART), Tell, Run(PART), Run(PART)]),
+                (program, [&changes[..], finds].concat()),
+                (
+                    C,
+                    vec![
+                        Await(2),
+                        Write(last(1), page(frame(9), false)),
+                        Dsb,
+                        all_at(PART, EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// A vCPU has lost a page by one `TLBI`, and is on its way to find it again, with the page beside it, as the entry changes and
+/// the next `TLBI` comes. What it has walked to by then doesn't count.
+#[test]
+fn what_is_dropped_again_while_somebody_looks_at_it_is_looked_at_again() {
+    for drop in [
+        all_at(0, EVERYWHERE),
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+        Tlbi(Drop::All, EVERYWHERE),
+    ] {
+        for goes in [[Run(PAGE), Run(0)], [Run(0), Run(PAGE)]] {
+            hold(&History {
+                words: tables(&[&[Some(0)], &[None], &[None]], false),
+                cpus: vec![
+                    (
+                        A,
+                        [&[Run(0), Run(PAGE), Tell, Await(2), Tell], &goes[..]].concat(),
+                    ),
+                    (
+                        C,
+                        vec![
+                            Await(1),
+                            all_at(0, EVERYWHERE),
+                            Dsb,
+                            Tell,
+                            Await(3),
+                            Write(last(0), page(frame(9), false)),
+                            Dsb,
+                            drop,
+                            Dsb,
+                        ],
+                    ),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// The same with many pages at once: all have others now, and the `TLBI` is for the first ones of them, for all, or for more
+/// than there are.
+#[test]
+fn many_pages_that_are_dropped_while_somebody_looks_at_them_are_looked_at_again() {
+    let four = |from: u64| (0..PAGES).map(move |n| Run((from + n) % PAGES * PAGE));
+    for (changed, count) in [
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (PAGES, PAGES),
+        (PAGES, PART / PAGE + 1),
+    ] {
+        for asid in [Some(1), None] {
+            for from in [0, PAGES - 1] {
+                let drop = Drop::Pages { va: 0, count, asid };
+                let writes =
+                    (0..changed).map(|n| Write(last(0) + n * 8, page(frame(8 + n), false)));
+                let goes = four(0).chain([Tell, Await(2), Tell]).chain(four(from));
+                let first = [Await(1), Tlbi(drop, EVERYWHERE), Dsb, Tell, Await(3)];
+                let next = [Dsb, Tlbi(drop, EVERYWHERE), Dsb];
+                hold_some(&History {
+                    words: tables(&[&[Some(0)], &[None], &[None]], false),
+                    cpus: vec![
+                        (A, goes.chain(four(0)).collect()),
+                        (C, first.into_iter().chain(writes).chain(next).collect()),
+                    ],
+                    units: 32,
+                });
+            }
         }
     }
 }
@@ -2285,9 +2588,14 @@ fn kernel_step(random: &mut Random, global: bool, list: &mut Vec<Do>) {
         }
         _ => {}
     }
-    let drop = match random.below(6) {
+    let drop = match random.below(8) {
         0 => Drop::All,
         1 | 2 => Drop::Asid(asid),
+        6 | 7 => Drop::Pages {
+            va,
+            count: [2, 3, 4, PART / PAGE + 2][random.below(4) as usize],
+            asid: random.one_in(2).then_some(asid),
+        },
         n => Drop::Page {
             va,
             asid: (n == 3).then_some(asid),
