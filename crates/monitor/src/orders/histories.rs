@@ -1688,6 +1688,49 @@ fn who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came() {
     }
 }
 
+/// The last page of a run falls asleep, which is written with a moment before anybody has lost the mark. A vCPU that has it is quiet since and
+/// goes on, so the run's number may be given again as soon as the mark is gone. The next run with it has another program's page, at an address
+/// where this vCPU has one of its own.
+#[test]
+fn who_was_quiet_before_a_number_lost_its_marks_has_no_mark_of_the_next_run() {
+    use Do::Start;
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    for next in [&[Run(0)][..], &[]] {
+        let history = History {
+            words: tables(&[&[Some(0), Some(1)], &[None], &[None, Some(2)]], false),
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &[Run(0), Tell, Await(2), Dsb, Dsb, Await(3)][..],
+                        next,
+                        &[Run(PART), Run(PART + PAGE), Run(0)],
+                    ]
+                    .concat(),
+                ),
+                (
+                    C,
+                    vec![
+                        Await(1),
+                        Code(frame(0)),
+                        Dsb,
+                        Tell,
+                        Start,
+                        ic,
+                        Dsb,
+                        Run(PART),
+                        Run(PART + PAGE),
+                        Tell,
+                    ],
+                ),
+            ],
+            units: 32,
+        };
+        hold(&history);
+        hold_stops(&history, &[(1, 1, 100), (0, 1, 60)], &[1, 0]);
+    }
+}
+
 /// It goes to another program and back, and EL0 runs nothing in between. Whoever drops the caller's page meanwhile waits
 /// for nobody.
 #[test]
