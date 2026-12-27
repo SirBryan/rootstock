@@ -71,6 +71,8 @@ enum Power {
 
 struct Shared {
     text: Vec<u8>,
+    /// The serial port's.
+    rate: [u64; 2],
     power: Vec<Power>,
     ids: Vec<u64>,
     end: Option<End>,
@@ -90,6 +92,7 @@ fn run(image: &[u8], number: usize, program: &Program) -> Result<(String, End), 
     power[0] = Power::Started(LOAD, number as u64);
     let shared = Shared {
         text: Vec::new(),
+        rate: [0; 2],
         power,
         ids: vec![0; cpus],
         end: None,
@@ -209,7 +212,7 @@ impl Machine {
         }
     }
 
-    /// A load or store outside of memory: the serial port.
+    /// A load or store outside of memory: the serial port. Of its registers those of the rate keep what is written.
     fn device(&self, vcpu: &Vcpu, exit: &Exit) -> Result<(), Error> {
         let syndrome = exit.syndrome;
         let register = (syndrome >> 16 & 31) as u32;
@@ -218,22 +221,39 @@ impl Machine {
         if !known || offset >= 0x1000 {
             return Err(format!("nothing is at {:#x}", exit.physical_address).into());
         }
-        match (offset, write) {
-            (0, true) => {
-                let value = if register == 31 {
-                    0
-                } else {
-                    vcpu.get(register)?
-                };
-                self.lock().text.push(value as u8);
+        if write {
+            let value = if register == 31 {
+                0
+            } else {
+                vcpu.get(register)?
+            };
+            match offset {
+                0 => self.lock().text.push(value as u8),
+                0x24 => self.lock().rate[0] = value & 0xffff,
+                0x28 => self.lock().rate[1] = value & 0x3f,
+                _ => (),
             }
-            (_, true) => (),
-            (_, false) if register == 31 => (),
-            // The flags: nothing to read, all sent.
-            (0x18, false) => vcpu.set(register, 0x90)?,
-            (_, false) => vcpu.set(register, 0)?,
+            return Ok(());
         }
-        Ok(())
+        let value = match offset {
+            // The flags: nothing to read, all sent.
+            0x18 => 0x90,
+            0x24 => self.lock().rate[0],
+            0x28 => self.lock().rate[1],
+            _ => 0,
+        };
+        if register == 31 {
+            return Ok(());
+        }
+        let above = 64 - (8 << (syndrome >> 22 & 3));
+        let (signed, whole) = (syndrome >> 21 & 1 != 0, syndrome >> 15 & 1 != 0);
+        let value = value << above;
+        let value = if signed {
+            (value.cast_signed() >> above).cast_unsigned()
+        } else {
+            value >> above
+        };
+        vcpu.set(register, if whole { value } else { value & 0xffff_ffff })
     }
 
     fn firmware(&self, n: usize, vcpu: &Vcpu) -> Result<(), Error> {

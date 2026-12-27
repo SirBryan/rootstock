@@ -1,6 +1,7 @@
 //! The programs, one to a file.
 mod again;
 mod code;
+mod devices;
 mod endings;
 mod exceptions;
 mod exclusives;
@@ -50,6 +51,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "psci" => psci::run(),
         "exclusives" => exclusives::run(),
         "code" => code::run(),
+        "devices" => devices::run(),
         "order" => order::run(),
         "remap" => remap::run(),
         "recode" => recode::run(),

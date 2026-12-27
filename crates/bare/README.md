@@ -22,6 +22,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
 | `endings` | Short programs of two threads that start and end on 4 vCPUs, with fewer ASIDs than programs, and frames and tables used again at once |
 | `again` | Accesses that fault, are mended and tried again: interrupts, timers, PSTATE, flags, exclusives and other tables that come between |
+| `devices` | Registers of a device, by the same loads and stores again and again: every register and flag beside them; an address that is a device's, then memory's, another space's or nobody's |
 | `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
 All programs are one flat file, built for `aarch64-unknown-none-softfloat`. A machine loads it at `LOAD` and enters it

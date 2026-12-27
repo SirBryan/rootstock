@@ -1,0 +1,231 @@
+a load to each register: 0 registers or flags are not as they should be
+a store of each register: 0 registers, flags or stores are not as they should be
+ldr w5: 0 registers are not as they should be
+ldrh w5: 0 registers are not as they should be
+ldrsh w5: 0 registers are not as they should be
+ldrsh x5: 0 registers are not as they should be
+ldrb w5: 0 registers are not as they should be
+ldrsb w5: 0 registers are not as they should be
+ldrsb x5: 0 registers are not as they should be
+ldrsw x5: 0 registers are not as they should be
+a register's distance: 0 registers are not as they should be
+a distance: 0 registers are not as they should be
+one before: 0 registers are not as they should be
+two in a row: 0 registers are not as they should be
+its own address: 0 registers are not as they should be
+the flags' own: 0 registers are not as they should be
+wzr: 0 registers are not as they should be
+a device and memory by turns: 0 are not as they should be
+a device
+a load: nothing, x0 0x180
+a load: nothing, x0 0x180
+a load: nothing, x0 0x180
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a load: nothing, x0 0x102
+a load: nothing, x0 0x102
+a load: nothing, x0 0x102
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: nothing, x0 0x102
+a load: nothing, x0 0x102
+a load: nothing, x0 0x102
+the device has 0x102, the memory 0x6d65
+memory
+a load: nothing, x0 0x6d65
+a load: nothing, x0 0x6d65
+a load: nothing, x0 0x6d65
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a load: nothing, x0 0x202
+a load: nothing, x0 0x202
+a load: nothing, x0 0x202
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: nothing, x0 0x202
+a load: nothing, x0 0x202
+a load: nothing, x0 0x202
+the device has 0x280, the memory 0x202
+the device again
+a load: nothing, x0 0x380
+a load: nothing, x0 0x380
+a load: nothing, x0 0x380
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a load: nothing, x0 0x302
+a load: nothing, x0 0x302
+a load: nothing, x0 0x302
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: nothing, x0 0x302
+a load: nothing, x0 0x302
+a load: nothing, x0 0x302
+the device has 0x302, the memory 0x202
+the device to read only
+a load: nothing, x0 0x480
+a load: nothing, x0 0x480
+a load: nothing, x0 0x480
+a store: vector 200 esr 9600004f spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 9600004f spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 9600004f spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: nothing, x0 0x480
+a load: nothing, x0 0x480
+a load: nothing, x0 0x480
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: nothing, x0 0x480
+a load: nothing, x0 0x480
+a load: nothing, x0 0x480
+the device has 0x480, the memory 0x202
+nothing
+a load: vector 200 esr 96000007 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 96000007 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 96000007 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 96000047 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 96000047 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 96000047 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 96000007 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 96000007 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 96000007 spsr 600003c5 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 92000007 spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 92000007 spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 92000007 spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 92000047 spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 92000047 spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 92000047 spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 96000007 spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 96000007 spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 96000007 spsr 604003c5 elr +0 far 1000000024 then 004003c5
+the device has 0x580, the memory 0x202
+the device, not accessed yet
+a load: vector 200 esr 9600000b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 9600000b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 9600000b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 9600004b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 9600004b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a store: vector 200 esr 9600004b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 9600000b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 9600000b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 9600000b spsr 600003c5 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000b spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000b spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000b spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004b spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004b spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004b spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: vector 200 esr 9600000b spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 9600000b spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 9600000b spsr 604003c5 elr +0 far 1000000024 then 004003c5
+the device has 0x680, the memory 0x202
+the device for a program
+a load: nothing, x0 0x780
+a load: nothing, x0 0x780
+a load: nothing, x0 0x780
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a load: nothing, x0 0x702
+a load: nothing, x0 0x702
+a load: nothing, x0 0x702
+el0 a load: nothing, x0 0x702
+el0 a load: nothing, x0 0x702
+el0 a load: nothing, x0 0x702
+el0 a store: nothing, x0 0x1000000024
+el0 a store: nothing, x0 0x1000000024
+el0 a store: nothing, x0 0x1000000024
+a load: vector 200 esr 9600000f spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 9600000f spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 9600000f spsr 604003c5 elr +0 far 1000000024 then 004003c5
+the device has 0x710, the memory 0x202
+the device for the kernel
+a load: nothing, x0 0x880
+a load: nothing, x0 0x880
+a load: nothing, x0 0x880
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a load: nothing, x0 0x802
+a load: nothing, x0 0x802
+a load: nothing, x0 0x802
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: nothing, x0 0x802
+a load: nothing, x0 0x802
+a load: nothing, x0 0x802
+the device has 0x802, the memory 0x202
+memory as a device
+a load: nothing, x0 0x202
+a load: nothing, x0 0x202
+a load: nothing, x0 0x202
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a load: nothing, x0 0x902
+a load: nothing, x0 0x902
+a load: nothing, x0 0x902
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a load: vector 400 esr 9200000f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+el0 a store: vector 400 esr 9200004f spsr 60000000 elr +0 far 1000000024 then 000003c5
+a load: nothing, x0 0x902
+a load: nothing, x0 0x902
+a load: nothing, x0 0x902
+the device has 0x980, the memory 0x902
+memory as a device, for a program
+a load: nothing, x0 0x902
+a load: nothing, x0 0x902
+a load: nothing, x0 0x902
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a load: nothing, x0 0xa02
+a load: nothing, x0 0xa02
+a load: nothing, x0 0xa02
+el0 a load: nothing, x0 0xa02
+el0 a load: nothing, x0 0xa02
+el0 a load: nothing, x0 0xa02
+el0 a store: nothing, x0 0x1000000024
+el0 a store: nothing, x0 0x1000000024
+el0 a store: nothing, x0 0x1000000024
+a load: vector 200 esr 9600000f spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 9600000f spsr 604003c5 elr +0 far 1000000024 then 004003c5
+a load: vector 200 esr 9600000f spsr 604003c5 elr +0 far 1000000024 then 004003c5
+the device has 0xa80, the memory 0xa10
+a load: nothing, x0 0xa80
+a load: nothing, x0 0xa80
+a load: nothing, x0 0xa80
+another table
+a load: nothing, x0 0xa10
+a load: nothing, x0 0xa10
+a load: nothing, x0 0xa10
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a store: nothing, x0 0x1000000024
+a device's page and memory's by turns: 0 registers are not as they should be
+tables written as a device's memory: 0 registers are not as they should be
+a device in one space and memory in another: 0 registers are not as they should be
