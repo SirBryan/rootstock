@@ -179,6 +179,23 @@ mod tests {
         bytes.split_off(first.map_or(bytes.len(), |first| first * 4096))
     }
 
+    /// The bytes that a translation file has of units that were made as somebody needed them, by its batches' indexes: `cache`'s
+    /// `store.rs` has their form. What idle vCPUs made of the same pages by what they had learned of them is not in it: the longer a
+    /// start takes, the more there is.
+    fn translated(path: &Path) -> usize {
+        const QUICK: u8 = 0;
+        let bytes = batches(path);
+        let number = |at: usize| {
+            let four = bytes.get(at..at + 4).map(|four| four.try_into().unwrap());
+            four.map_or(0, u32::from_le_bytes) as usize
+        };
+        let starts = (0..bytes.len()).step_by(4096);
+        let starts = starts.filter(|&at| bytes[at..].starts_with(b"rootstk"));
+        let rows = starts.flat_map(|at| (0..number(at + 64)).map(move |row| at + 80 + 40 * row));
+        let quick = rows.filter(|row| bytes.get(row + 28) == Some(&QUICK));
+        quick.map(|row| number(row + 20)).sum()
+    }
+
     /// Has a translation file with other bytes in place of its first batches.
     fn put(path: &Path, bytes: &[u8]) {
         use std::os::unix::fs::FileExt;
@@ -1206,10 +1223,14 @@ mod tests {
                 machine
             };
             let ran = machine().run().unwrap().ran;
-            let first = batches(&path).len();
+            let first = translated(&path);
+            assert!(
+                first > 1 << 20,
+                "{first} bytes of units: is it another form?"
+            );
             let (outcome, hops) = hop(machine, ran, &mut state, |_| ());
             // Each monitor that goes on takes its code from there. What it had translated again would be added.
-            let added = batches(&path).len() - first;
+            let added = translated(&path) - first;
             println!(
                 "{guest:?} ran {ran:?}; suspended {hops} times, {:?}, {added} bytes of translations added to {first}",
                 outcome.end
@@ -1239,14 +1260,18 @@ mod tests {
             machine.store = Some(path.clone());
             machine.store_len = 256 << 20;
             let outcome = machine.run().unwrap();
-            let bytes = batches(&path).len();
-            println!("{guest:?}: {:?}, {bytes} bytes then", outcome.took);
+            let bytes = translated(&path);
+            println!("{guest:?}: {:?}, {bytes} bytes of units then", outcome.took);
             let well = outcome.console.contains("guest: all is well");
             let log = format!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
             assert!(outcome.end == End::Off && well, "{guest:?}\n{log}");
             bytes
         };
         let first = run((kernels[0].clone(), 1));
+        assert!(
+            first > 1 << 20,
+            "{first} bytes of units: is it another form?"
+        );
         let mut filled = first;
         for kernel in &kernels[1..] {
             filled = run((kernel.clone(), 1));
