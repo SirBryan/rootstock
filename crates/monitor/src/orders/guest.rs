@@ -26,7 +26,7 @@ use state::{Cpu, Features, Plan, Ready, Vcpu};
 use unit::{CALL, Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
 
 use super::tlb::{self, Cpus, Drop, KERNEL, KERNEL_ROOT, PAGE, PART, Program};
-use super::turns::{self, Choice, Ran, step, wait};
+use super::turns::{self, Choice, Ran, step, wait, wait_for};
 use crate::codes::{Around, Codes, Shared};
 
 /// What a vCPU is to do next.
@@ -193,8 +193,8 @@ impl Around for Waits<'_> {
         read
     }
 
-    fn pause_for(&mut self, _: usize) {
-        wait();
+    fn pause_for(&mut self, cpu: usize) {
+        wait_for(cpu);
     }
 
     fn is_held(&self, cpu: usize) -> bool {
@@ -675,7 +675,7 @@ impl Host for Own<'_> {
             step();
             let turn = other.by_hand.load(SeqCst);
             while cpu != self.number && turn % 2 == 1 && other.by_hand.load(SeqCst) == turn {
-                wait();
+                wait_for(cpu);
             }
         }
         let behind = self.codes.behind(self.shared, self.guest.each.len());

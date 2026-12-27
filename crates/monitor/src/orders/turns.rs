@@ -32,7 +32,8 @@ pub(crate) enum Choice {
     Seed { state: u64, one_in: u64, naps: u64 },
     /// By number, where there is a choice; none of those from there on.
     Given(Vec<Pick>),
-    /// From where one says [`start`] on: who goes on, and for how many steps, or until it waits.
+    /// From where one says [`start`] on: who goes on, and for how many steps, or until it waits for whatever comes. If it [waits
+    /// for another one](wait_for), that has one step at a time meanwhile, and this one goes on as soon as it can.
     Plan(VecDeque<(usize, usize)>),
 }
 
@@ -56,6 +57,10 @@ struct State {
     naps: Vec<usize>,
     /// The steps of [`Choice::Plan`] count.
     started: bool,
+    /// Whom the one that waits now [waits for](wait_for).
+    other: Option<usize>,
+    /// In a plan: this one goes on behind the next step, as it has waited for who has that.
+    waited: Option<usize>,
     all_are_few: bool,
 }
 
@@ -81,6 +86,14 @@ pub(crate) fn step() {
 
 /// It can't go on before another one has done something.
 pub(crate) fn wait() {
+    ask(true);
+}
+
+/// It can't go on before `other` has done something.
+pub(crate) fn wait_for(other: usize) {
+    if let Some(turns) = NOW.with_borrow(Clone::clone) {
+        turns.state.borrow_mut().other = Some(other);
+    }
     ask(true);
 }
 
@@ -142,6 +155,8 @@ pub(crate) fn run(choice: Choice, tasks: Vec<Box<dyn FnOnce() + '_>>) -> Ran {
             others: Vec::new(),
             naps: vec![0; count],
             started: false,
+            other: None,
+            waited: None,
             all_are_few,
         }),
         paused: (0..=count).map(|_| Paused::default()).collect(),
@@ -236,10 +251,23 @@ impl State {
 
     /// Who goes on at the step `at`, where `me` can or `must` not.
     fn next(&mut self, at: usize, me: usize, must: bool) -> usize {
+        let other = self.other.take();
         if self.started
             && let Choice::Plan(plan) = &mut self.choice
             && let Some(first) = plan.front_mut()
         {
+            // If who is waited for waits as well, the plan goes on without the first one.
+            let waited = self.waited.take();
+            if let Some(waited) = waited.filter(|_| !must || self.is[me] == Is::Done) {
+                return waited;
+            }
+            if let Some(other) = other
+                && waited.is_none()
+                && self.is[other] != Is::Done
+            {
+                self.waited = Some(me);
+                return other;
+            }
             first.1 = first.1.saturating_sub(1);
             if first.1 != 0 && !must {
                 return me;
@@ -362,6 +390,30 @@ mod tests {
             .1
         };
         assert!(seeds.map(by_seed).any(|sum| sum == 1));
+    }
+
+    /// The second one has two steps of its own to do before the first one can go on, and does no more.
+    #[test]
+    fn a_plan_goes_on_where_one_has_waited_for_another() {
+        let (steps, seen) = (Cell::new(0), Cell::new(0));
+        let waits = || {
+            start();
+            step();
+            while steps.get() < 2 {
+                wait_for(1);
+            }
+            seen.set(steps.get());
+        };
+        let goes = || {
+            for _ in 0..10 {
+                step();
+                steps.set(steps.get() + 1);
+            }
+        };
+        let plan = [(0, usize::MAX), (1, usize::MAX)];
+        let tasks: Vec<Box<dyn FnOnce()>> = vec![Box::new(waits), Box::new(goes)];
+        run(Choice::Plan(plan.into()), tasks);
+        assert_eq!((seen.get(), steps.get()), (2, 10));
     }
 
     /// The others unwind, so that what they hold is dropped, and one that has not begun doesn't.
