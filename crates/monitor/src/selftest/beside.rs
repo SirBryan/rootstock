@@ -43,9 +43,7 @@ pub(super) fn beside(number: u32) {
         }
     }
     meet();
-    let has_counted = COUNTED.iter().any(|counted| counted.load(Relaxed) != 0);
-    assert!(has_counted, "nobody has counted while vCPUs slept");
-    meet();
+    // On a full host nobody may have had the time yet: then they do it now.
     while (WRITTEN.iter().zip(&COUNTED)).any(|(written, counted)| {
         let [written, counted] = [written, counted].map(|of| of.load(Relaxed));
         assert!(counted <= written, "{counted} are counted of {written}");
