@@ -4,8 +4,8 @@
 use alloc::boxed::Box;
 use core::ops::Bound;
 
-use unit::Words;
 use unit::notes::{Notes, Ways, is_conditional};
+use unit::{Ctx, Words};
 
 use crate::area::Entries;
 use crate::links::{displacement_of, word_of};
@@ -179,7 +179,66 @@ struct Exit {
     came: Option<bool>,
 }
 
+/// A turn of all pages with units, for whoever has seldom the time to end one: each begins at another page, so that none is always among
+/// those that are left. See [`Cache::next_in_turn`].
+#[derive(Debug, Default)]
+pub struct Round {
+    first: Option<Key>,
+    last: Option<Key>,
+    /// It has come to the end of the cache's order, and went on from the start of that.
+    is_over_the_end: bool,
+}
+
+impl Round {
+    /// One that is to begin.
+    #[must_use]
+    pub const fn new() -> Round {
+        Round {
+            first: None,
+            last: None,
+            is_over_the_end: false,
+        }
+    }
+}
+
 impl Cache {
+    /// The next page of a turn. `None`: all that are there have had it, and the next call begins another one. `number` is to be another one
+    /// each time that a turn begins: it says where.
+    #[must_use]
+    pub fn next_in_turn(&self, turn: &mut Round, number: u64) -> Option<Key> {
+        let next = if let Some(last) = &turn.last {
+            let next = self.next_page(Some(last));
+            if next.is_none() && !turn.is_over_the_end {
+                turn.is_over_the_end = true;
+                self.next_page(None)
+            } else {
+                next
+            }
+        } else {
+            turn.first = self.some_page(number);
+            turn.first
+        };
+        turn.last = next.filter(|_| !turn.is_over_the_end || next < turn.first);
+        if turn.last.is_none() {
+            *turn = Round::new();
+        }
+        turn.last
+    }
+
+    /// The first page in or behind some frame among those that have units.
+    fn some_page(&self, number: u64) -> Option<Key> {
+        let inner = self.inner.lock();
+        let (&first, _) = inner.pages.first_key_value()?;
+        let (last, _) = inner.pages.last_key_value()?;
+        let from = Key {
+            frame: first.frame + number % (last.frame - first.frame + 1),
+            va_page: 0,
+            ctx: Ctx(0),
+        };
+        let mut behind = inner.pages.range(from..);
+        behind.next().map(|(&key, _)| key)
+    }
+
     /// The next page with units behind this one, in an order of the cache's own: for whoever goes over all of them, a page at a time.
     /// `None`: that was the last.
     #[must_use]

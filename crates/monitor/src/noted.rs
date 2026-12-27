@@ -4,7 +4,8 @@
 //! A page's units say it by [stops](Cache::stop_at_ways). They get them at one time, and at a later one somebody looks what has become of
 //! them. So it is asked of code that runs again, and what runs once pays nothing.
 //!
-//! The pages have their turn in the cache's order, some at a time. Once all have had it, it begins again, after longer and longer pauses.
+//! The pages have their turn, some at a time. Once all have had it, it begins again, after longer and longer pauses. A machine that is busy,
+//! or off soon, never gets to the end of one, so each [begins at another page](cache::Round).
 //! With what is new of a page its quick units in the file are made [once more](runtime::renew), so that what never runs is out of the way
 //! at the next start. Those of this run stay as they are.
 //!
@@ -16,8 +17,8 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use by_hand::Translator;
 #[cfg(doc)]
 use cache::Cache;
-use cache::Key;
 use cache::store::{PageDigest, Profile};
+use cache::{Key, Round};
 use runtime::renew::{Page, Renewed, renew};
 use unit::notes::Notes;
 
@@ -40,9 +41,9 @@ struct Own {
     translator: Option<Translator>,
     words: Vec<u32>,
     tagged: Vec<u16>,
-    /// The pages that have stops, and the last one that had its turn.
+    /// The pages that have stops.
     stopped: Vec<Key>,
-    last: Option<Key>,
+    turn: Round,
     /// In seconds.
     pause: u64,
 }
@@ -54,7 +55,7 @@ static OWN: Place = Place(UnsafeCell::new(Own {
     words: Vec::new(),
     tagged: Vec::new(),
     stopped: Vec::new(),
-    last: None,
+    turn: Round::new(),
     pause: FIRST,
 }));
 
@@ -103,8 +104,7 @@ impl Own {
     fn stop_at_others(&mut self) -> bool {
         while host::cache().stops() < STOPS {
             idle::breathe();
-            self.last = host::cache().next_page(self.last.as_ref());
-            let Some(key) = self.last else {
+            let Some(key) = host::cache().next_in_turn(&mut self.turn, x86::rdtsc()) else {
                 return true;
             };
             self.stop(&key);
@@ -118,8 +118,9 @@ impl Own {
             return;
         };
         let [on, jumped] = &known.all_ways(words);
-        host::cache().stop_at_ways(key, words, [on, jumped], &mut idle::breathe);
-        self.stopped.push(*key);
+        if host::cache().stop_at_ways(key, words, [on, jumped], &mut idle::breathe) {
+            self.stopped.push(*key);
+        }
     }
 
     /// Makes the units of a page anew by what they say, and keeps that. `None`: nothing of it is new.

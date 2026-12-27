@@ -3123,11 +3123,11 @@ impl TwoBranches {
     }
 
     /// Of `known`, those that aren't get stops.
-    fn stop(&self, key: &Key, known: &Notes) {
+    fn stop(&self, key: &Key, known: &Notes) -> bool {
         let [on, jumped] = &known.all_ways(&self.words);
         self.b
             .cache
-            .stop_at_ways(key, &self.words, [on, jumped], &mut || ());
+            .stop_at_ways(key, &self.words, [on, jumped], &mut || ())
     }
 
     /// What is known by now of each branch, and whether that is more than before.
@@ -3189,10 +3189,43 @@ fn a_page_says_which_ways_its_branches_took() {
     assert_eq!(all, there);
 }
 
+/// A machine that is busy or soon off gets no further than a third each time, and each of its starts has the same pages in the same order.
+#[test]
+fn turns_that_never_end_come_to_all_pages_by_and_by() {
+    let b = bench();
+    let pages: Vec<Key> = (1..=60).map(|n| key(n, A + 0x4000 * n)).collect();
+    for page in &pages {
+        b.place(*page, &piece(3, 0)).unwrap();
+    }
+    let (mut left, mut number) = (pages.clone(), 0x9e37_79b9_7f4a_7c15_u64);
+    let mut starts = 0;
+    while !left.is_empty() {
+        let mut turn = Round::new();
+        for _ in 0..pages.len() / 3 {
+            number ^= number << 13;
+            number ^= number >> 7;
+            number ^= number << 17;
+            let page = b.cache.next_in_turn(&mut turn, number).unwrap();
+            left.retain(|its| *its != page);
+        }
+        starts += 1;
+        assert!(starts < 40, "{left:?} never had their turn");
+    }
+    // One that ends has each page once, and then another one begins.
+    let mut turn = Round::new();
+    for number in [0, 7, 59, u64::MAX] {
+        let next = || b.cache.next_in_turn(&mut turn, number);
+        let mut all: Vec<Key> = core::iter::from_fn(next).collect();
+        assert_eq!(all[0].frame, 1 + number % 60);
+        all.sort_unstable();
+        assert_eq!(all, pages);
+    }
+}
+
 #[test]
 fn ways_that_are_known_get_no_stop() {
     let two = TwoBranches::new();
-    let (page, mut known) = (key(1, A), Notes::new(&two.words));
+    let (b, page, mut known) = (&two.b, key(1, A), Notes::new(&two.words));
     let unit = two.place(page);
     let ways = Ways {
         on: true,
@@ -3210,6 +3243,13 @@ fn ways_that_are_known_get_no_stop() {
         two.ways(&page, &mut known),
         (true, [(true, true), (false, false)])
     );
+    b.cache.go_by(&page, &mut || ());
+    let both = Ways {
+        on: true,
+        jumped: true,
+    };
+    assert!(known.went(1, both));
+    assert!(!two.stop(&page, &known), "nothing is left to ask");
 }
 
 #[test]

@@ -159,15 +159,16 @@ impl Cache {
 
     /// From now on the units of a page that are there [say](Cache::ways) which ways vCPUs take from its conditional branches, but for
     /// those that are `known` to be taken: on, and to where they lead. Whoever runs them calls [`Cache::pass`]. `words` are the page's.
-    /// `breathe` is called every few microseconds, with no lock held.
+    /// `breathe` is called every few microseconds, with no lock held. False: nothing is left to ask there.
     pub fn stop_at_ways(
         &self,
         key: &Key,
         words: &[u32],
         known: [&Words; 2],
         breathe: &mut impl FnMut(),
-    ) {
+    ) -> bool {
         let code = &self.codes[level(key.ctx)];
+        let mut has_some = false;
         for slot in self.slots_of(key) {
             breathe();
             // While this has the lock no memory of a unit gets free.
@@ -176,12 +177,14 @@ impl Cache {
                 continue;
             };
             if self.stops.of(slot).is_some() {
+                has_some = true;
                 continue;
             }
             let stops = places(unit, code, words, known);
             if stops.is_empty() {
                 continue;
             }
+            has_some = true;
             let hosts: Vec<u32> = stops.iter().map(|stop| stop.host()).collect();
             // Before anybody comes to one.
             self.stops.add(slot, stops);
@@ -189,6 +192,7 @@ impl Cache {
                 code.store_byte(unit.at + host, INT3);
             }
         }
+        has_some
     }
 
     /// The opposite: vCPUs go by where they stopped. `breathe` as there.

@@ -488,11 +488,12 @@ impl Cache {
     /// Which ways the page's conditional branches take, asked for while they run. From `stop_at_ways` on an `int3` stands in the units that are there where each way begins that isn't known, and the first vCPU
     /// that comes to one takes it out by `pass` and goes on: false if the `int3` was no such. `ways` adds those that were taken since, true if any is new, and `go_by` takes the other `int3`s out.
     /// All but `pass` take the lock for one unit or some at a time, and call `breathe` between.
-    pub fn stop_at_ways(&self, k: &Key, words: &[u32], known: [&Words; 2], breathe: &mut impl FnMut());
+    pub fn stop_at_ways(&self, k: &Key, words: &[u32], known: [&Words; 2], breathe: &mut impl FnMut()) -> bool; // false: nothing is left to ask
     pub unsafe fn pass(&self, host: u64) -> bool;
     pub fn ways(&self, k: &Key, words: &[u32], to: &mut Notes, breathe: &mut impl FnMut()) -> bool;
     pub fn go_by(&self, k: &Key, breathe: &mut impl FnMut());
     pub fn next_page(&self, after: Option<&Key>) -> Option<Key>;             // for whoever goes over all pages with units, one at a time
+    pub fn next_in_turn(&self, turn: &mut Round, number: u64) -> Option<Key>; // the same for whoever seldom has the time for all of them: each turn begins at another page
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     /// Where an exit goes, and the code there if this vCPU may enter its page: linked, without a walk. And the same for an address that was not in its table, entered there.
     /// They find it without the lock, and only link or enter it if they can have the lock at once, or once some have come there without. `link` and `enter` as well.
