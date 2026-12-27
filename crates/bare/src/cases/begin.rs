@@ -1,6 +1,7 @@
 //! What it takes to begin a program and to end it, for whom all that it needs is in memory: a space of its own with the
-//! libraries that all share, their code for the first time, pages that it has not touched yet, some of them written to, calls
-//! of the kernel, and at the end a `TLBI` for each range that it had.
+//! libraries that all share, their code and its own for the first time, pages that it has not touched yet, some of them written to, calls
+//! of the kernel, and at the end a `TLBI` for each of the 34 ranges that it had: macOS sends 36 then,
+//! of these sizes.
 //!
 //! First each of these for itself, by a kernel that does no more than it must, so what is left is mostly the machine's part. Then
 //! all together, as it goes in a service or an app in its first 60 ms: most of the time is code, the kernel's and the
@@ -40,6 +41,9 @@ const LIBRARIES: usize = 64;
 const FUNCTIONS_IN: usize = 6;
 
 const FUNCTIONS: usize = LIBRARIES * FUNCTIONS_IN;
+/// And a page of the program's own code beside the data in each of its tables. So most of its `TLBI`s are for addresses near code.
+const CALLED: usize = FUNCTIONS + DATA_PARTS;
+const OWN_CODE: usize = 2000;
 /// Pages of files, which are in memory. The first of them get written to later, so the program gets copies.
 const FILES: usize = 128;
 const COPIES: usize = 64;
@@ -70,10 +74,11 @@ const OTHER_DATA: u64 = 8 << 20;
 const LIBRARY: u64 = MEMORY | USER | READ_ONLY | TABLE;
 const OWN: u64 = MEMORY | USER | NOT_GLOBAL | UXN | TABLE;
 
-/// Physical addresses: the tables that all share, the pages of files, all spaces, an empty root, and data that is nobody's.
+/// Physical addresses: the tables that all share, programs' own code, the pages of files, all spaces, an empty root, and data that is nobody's.
 struct Memory {
     common: AtomicU64,
     libraries: AtomicU64,
+    code: AtomicU64,
     files: AtomicU64,
     spaces: AtomicU64,
     nothing: AtomicU64,
@@ -85,6 +90,7 @@ struct Memory {
 static MEMORY_AT: Memory = Memory {
     common: AtomicU64::new(0),
     libraries: AtomicU64::new(0),
+    code: AtomicU64::new(0),
     files: AtomicU64::new(0),
     spaces: AtomicU64::new(0),
     nothing: AtomicU64::new(0),
@@ -182,6 +188,11 @@ const fn data_at(n: usize) -> u64 {
     DATA_AT + part as u64 * PART + ((n / DATA_PARTS) * 5 + part * 300) as u64 * PAGE
 }
 
+/// The page of a program's own code at one of its tables.
+const fn own_code(part: usize) -> u64 {
+    DATA_AT + part as u64 * PART + OWN_CODE as u64 * PAGE
+}
+
 fn put(table: u64, index: u64, entry: u64) {
     // SAFETY: an entry of a table of ours.
     unsafe { reach::<u64>(table + index * 8).write_volatile(entry) };
@@ -205,6 +216,7 @@ extern "C" fn main() {
         "all these",
     ]);
     vcpu.as_it_goes("as it goes");
+    vcpu.goes_on("20 functions again after a TLBI for all libraries");
     // For four machines with a vCPU each at the same time: what they take more than one is the host's.
     if option_env!("BEGIN_ALONE").is_some() {
         return;
@@ -278,14 +290,19 @@ fn make() {
         put(list, next, what);
         next += 1;
     };
-    let text = fresh(FUNCTIONS as u64);
-    for n in 0..FUNCTIONS {
+    let text = fresh(CALLED as u64);
+    MEMORY_AT.code.store(text + FUNCTIONS as u64 * PAGE, SeqCst);
+    for n in 0..CALLED {
         let (library, page) = (n % LIBRARIES, n / LIBRARIES);
         let page = (page * 7 + library * 3) as u64;
         let frame = text + n as u64 * PAGE;
         let at = place_of(n);
         write(frame + at, &[0x9100_0529, RET]); // add x9, x9, #1
         function(frame + at + 8, &mut random);
+        if n >= FUNCTIONS {
+            add(own_code(n - FUNCTIONS) + at + CALL);
+            continue;
+        }
         put(libraries + library as u64 * PAGE, page, frame | LIBRARY);
         add(LIBRARIES_AT + library as u64 * PART + page * PAGE + at + CALL);
     }
@@ -297,8 +314,8 @@ fn make() {
         // SAFETY: what is on the list already.
         unsafe { reach::<u64>(list + n as u64 * 8).read_volatile() }
     };
-    let others = PARTS.iter().sum::<usize>() - FUNCTIONS;
-    let calls = FUNCTIONS * TIMES;
+    let others = PARTS.iter().sum::<usize>() - CALLED;
+    let calls = CALLED * TIMES;
     let mut done = 0;
     for n in 0..calls {
         let first = n / TIMES;
@@ -311,7 +328,7 @@ fn make() {
         add(what(called) + 8);
         while done * calls < others * (n + 1) {
             // A copy is of a page that the program has read, so these keep their order.
-            add(what(FUNCTIONS + done));
+            add(what(CALLED + done));
             done += 1;
         }
     }
@@ -333,7 +350,7 @@ struct Vcpu {
 }
 
 /// The parts of a program's life on the list, and how many of each.
-const PARTS: [usize; 5] = [FUNCTIONS, FILES, ZEROS, COPIES, CALLS];
+const PARTS: [usize; 5] = [CALLED, FILES, ZEROS, COPIES, CALLS];
 
 impl Vcpu {
     fn new(cpu: usize) -> Vcpu {
@@ -388,6 +405,25 @@ impl Vcpu {
             let since = now();
             self.next_space();
             samples.add(now() - since, 1);
+        }
+        samples.tell();
+    }
+
+    /// A program that goes on after a `TLBI` for its ASID and all the libraries, for which nothing has changed: a function in each of 20
+    /// libraries, which it has called before. macOS does a hundred while an app is opened.
+    fn goes_on(&mut self, name: &'static str) {
+        let mut samples = Samples::begin(name);
+        for _ in 0..ROUNDS / 10 {
+            let space = self.next_space();
+            space.make();
+            space.run(0, CALLED, || ());
+            for _ in 0..10 {
+                let since = now();
+                space.forget(LIBRARIES_AT, 3, 1);
+                space.run(0, 20, || ());
+                samples.add(now() - since, 1);
+            }
+            space.end();
         }
         samples.tell();
     }
@@ -492,6 +528,12 @@ impl Space {
         put(below, 0, MEMORY_AT.common.load(SeqCst));
         for part in 0..DATA_PARTS {
             put(below, 1 + part as u64, self.page(2 + part) | VALID | TABLE);
+            let code = MEMORY_AT.code.load(SeqCst) + part as u64 * PAGE;
+            put(
+                self.page(2 + part),
+                OWN_CODE as u64,
+                code | LIBRARY | NOT_GLOBAL,
+            );
         }
         let libraries = MEMORY_AT.libraries.load(SeqCst);
         for part in 0..LIBRARIES as u64 {
@@ -561,14 +603,27 @@ impl Space {
         settle();
     }
 
-    /// The vCPU leaves the space, and all that it had is forgotten: the program's own pages, and the libraries' addresses.
+    /// All that the program had is forgotten, its own pages and the libraries' addresses, by a `TLBI` for each range that it had
+    /// asked for, in the order of their addresses, as its last thread does it. Then the vCPU leaves the space.
     fn end(&self) {
+        let range = |va, scale, count| self.forget(va, scale, count);
+        for n in 0..DATA_PARTS as u64 {
+            let first = DATA_AT + n * PART + n * 300 * PAGE;
+            range(first, 1, 2);
+            range(first + 128 * PAGE, 0, 16);
+        }
+        let library = |n: u64| LIBRARIES_AT + n * PART;
+        range(library(0), 3, 1);
+        range(library(32), 2, 8);
+        range(library(40), 2, 3);
+        range(library(43), 2, 3);
+        (46..60).for_each(|n| range(library(n), 1, 16));
+        (60..64).for_each(|n| range(library(n) + 3 * n * PAGE, 0, 24));
         set!("ttbr0_el1", MEMORY_AT.nothing.load(SeqCst));
-        let range = |va: u64, scale: u64, count: u64| {
-            let range = self.asid << 48 | 2 << 46 | scale << 44 | (count - 1) << 39 | va >> 14;
-            maintain!(".arch_extension tlb-rmi\ntlbi rvae1is", range);
-        };
-        range(DATA_AT, 2, DATA_PARTS as u64);
-        range(LIBRARIES_AT, 3, (LIBRARIES as u64 * PART) >> 30);
+    }
+    /// A `TLBI` for so many times 2, 64, 2,048 or 65,536 pages from an address on, by a `scale` of 0 to 3.
+    fn forget(&self, va: u64, scale: u64, count: u64) {
+        let range = self.asid << 48 | 2 << 46 | scale << 44 | (count - 1) << 39 | va >> 14;
+        maintain!(".arch_extension tlb-rmi\ntlbi rvae1is", range);
     }
 }
