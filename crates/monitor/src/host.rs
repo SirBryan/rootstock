@@ -1102,14 +1102,6 @@ impl Host for Monitor {
         self.codes.look(shared(), &self.regime, &mut around, pages);
     }
 
-    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
-        let mut around = Waits {
-            shadow: &mut self.shadow,
-            here: &self.here,
-        };
-        self.codes.read_table(&self.regime, &mut around, pages)
-    }
-
     fn is_same(&mut self, says: &Says) -> Option<bool> {
         let mut around = Waits {
             shadow: &mut self.shadow,

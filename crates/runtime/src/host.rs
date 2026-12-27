@@ -262,13 +262,7 @@ pub trait Host: Memory {
         let _ = pages;
     }
 
-    /// As [`Host::look`], for pages that a table of the last level is for. What that says of them, if it says it of all.
-    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
-        self.look(pages);
-        None
-    }
-
-    /// Whether the vCPU's tables say the same now as [`Host::read_table`] has told, or `None` if it is another table.
+    /// Whether the vCPU's tables say the same now as [`Host::look`] has told of pages, or `None` if it is another table.
     fn is_same(&mut self, says: &Says) -> Option<bool> {
         let _ = says;
         None

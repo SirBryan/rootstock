@@ -570,11 +570,6 @@ impl Host for Own<'_> {
             .look(self.shared, &self.regime, &mut around, pages);
     }
 
-    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
-        let mut around = self.around();
-        self.codes.read_table(&self.regime, &mut around, pages)
-    }
-
     fn is_same(&mut self, says: &Says) -> Option<bool> {
         let mut around = self.around();
         self.codes.is_same(&self.regime, &mut around, says)
@@ -1022,16 +1017,24 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
         guest: &guest,
     };
     let mut codes = Codes::new(0);
-    let mut pages = [(0, FRAME), (PAGE, NEXT)].map(|(va_page, frame)| Asked {
-        key: Key {
-            frame: cache::frame(frame, PAGE_WORDS),
-            va_page,
-            ctx: Ctx(0),
-        },
-        found: None,
+    let pages = [(0, FRAME), (PAGE, NEXT)].map(|(va_page, frame)| Key {
+        frame: cache::frame(frame, PAGE_WORDS),
+        va_page,
+        ctx: Ctx(0),
     });
-    let says = codes.read_table(&regime, &mut around, &mut pages).unwrap();
-    assert!(pages.iter().all(|page| page.found.is_some()));
+    let mut pages = pages.map(Asked::new);
+    let mut memory = [const { Vec::new() }; 4];
+    let marks = [Marks::unused()];
+    let (shared, _) = shared(&mut memory, 4, &marks);
+    codes.look(&shared, &regime, &mut around, &mut pages);
+    let entries_of = pages.map(|page| page.entry.unwrap());
+    let [first, other] = entries_of;
+    assert_eq!((first.table, first.at, other.at), (other.table, 0, 1));
+    let says = Says {
+        va: 0,
+        table: first.table,
+        entries: entries_of.map(|entry| (entry.at, entry.says)).into(),
+    };
     let mut now = |at, entry| {
         guest.cpus().write(0, at, entry);
         codes.is_same(&regime, &mut around, &says)

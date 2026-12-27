@@ -7,13 +7,12 @@
 //! All that vCPUs share for it is in [`Shared`], and what is one vCPU's in [`Codes`]. The machine around them, with
 //! the ARM tables to read and the other vCPUs to wait for, is [`Around`]: the monitor's own, or a test's that decides
 //! in which order the vCPUs take their steps.
-use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
-use cache::{Asked, Cache, Key, Mapping, Moment, Says, Sender};
-use mmu::{Access, Fault, Half, LastTable, Leaf, Op, Regime, Tables, Walker};
+use cache::{Asked, Cache, Key, Mapping, Moment, Said, Says, Sender};
+use mmu::{Access, Fault, Half, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::Ready;
 use unit::{Ctx, SpaceId};
@@ -189,8 +188,15 @@ impl Codes {
             let mut walker = Walker::new(tables, regime);
             for page in pages {
                 let (key, el0) = (page.key, !page.key.ctx.has(Ctx::EL1));
-                let leaf = walker.walk(key.va_page, el0).ok();
-                page.found = leaf.and_then(|leaf| found(&leaf, &key, regime));
+                let walked = walker.walk_in_last(key.va_page, el0).ok();
+                page.found = walked.and_then(|(leaf, _)| found(&leaf, &key, regime));
+                // The word that says so, and not one that is read later.
+                let entry = walked.and_then(|(_, entry)| entry);
+                page.entry = entry.map(|(table, says)| Said {
+                    table: table.packed(),
+                    at: table.index(key.va_page),
+                    says,
+                });
                 let is_own = page.found.is_some_and(|mapping| !mapping.global);
                 let is_kernels = !el0 && !is_low(key.va_page) && is_own;
                 self.is_own |= is_kernels;
@@ -200,36 +206,6 @@ impl Codes {
                 }
             }
         });
-    }
-
-    /// As [`Self::look`], for EL0's pages that a table of the last level is for, and what that says of them.
-    pub(crate) fn read_table(
-        &mut self,
-        regime: &Regime,
-        around: &mut impl Around,
-        pages: &mut [Asked],
-    ) -> Option<Says> {
-        around.by_hand(|tables| {
-            let mut walker = Walker::new(tables, regime);
-            let mut entries = Vec::with_capacity(pages.len());
-            let mut first: Option<LastTable> = None;
-            for page in pages.iter_mut() {
-                let walked = walker.walk_in_last(page.key.va_page, true).ok();
-                page.found = walked.and_then(|(leaf, _)| found(&leaf, &page.key, regime));
-                // What was found is what this very word says, and no later one.
-                if let Some((_, Some((table, entry)))) = walked.filter(|_| page.found.is_some())
-                    && *first.get_or_insert(table) == table
-                {
-                    entries.push((table.index(page.key.va_page), entry));
-                }
-            }
-            let table = first.filter(|_| entries.len() == pages.len())?;
-            Some(Says {
-                va: table.va,
-                table: table.packed(),
-                entries,
-            })
-        })
     }
 
     /// Whether the tables say the same now, if it is that table.

@@ -1323,6 +1323,8 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
 struct Own {
     pages: BTreeMap<u64, (u64, u64)>,
     table: u64,
+    /// Whether the pages are this program's alone.
+    alone: bool,
     looks: usize,
     same: usize,
 }
@@ -1331,34 +1333,24 @@ impl Walks for Own {
     fn look(&mut self, pages: &mut [Asked]) {
         self.looks += pages.len();
         for page in pages {
-            let there = self.pages.get(&page.key.va_page);
-            page.found = there
-                .filter(|(frame, _)| *frame == page.key.frame)
-                .map(|_| Mapping {
-                    global: true,
-                    ..Mapping::PAGE
-                });
+            let va = page.key.va_page;
+            let there = self.pages.get(&va).filter(|its| its.0 == page.key.frame);
+            page.found = there.map(|_| Mapping {
+                global: !self.alone,
+                ..Mapping::PAGE
+            });
+            page.entry = there.map(|&(_, says)| Said {
+                table: self.table,
+                at: ((va % (1 << 25)) >> 12) as u16,
+                says,
+            });
         }
-    }
-
-    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
-        self.look(pages);
-        let va = pages[0].key.va_page >> 25 << 25;
-        let entry = |page: &Asked| {
-            let entry = self.pages.get(&page.key.va_page)?.1;
-            Some(((page.key.va_page - va) >> 12, entry)).map(|(at, entry)| (at as u16, entry))
-        };
-        let entries = pages.iter().map(entry).collect::<Option<_>>()?;
-        Some(Says {
-            va,
-            table: self.table,
-            entries,
-        })
     }
 
     fn is_same(&mut self, says: &Says) -> Option<bool> {
         self.same += 1;
-        let entry = |at: u16| self.pages.get(&(says.va + (u64::from(at) << 12)));
+        let first = says.va >> 25 << 25;
+        let entry = |at: u16| self.pages.get(&(first + (u64::from(at) << 12)));
         let is_same = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
         (says.table == self.table).then(|| says.entries.iter().all(is_same))
     }
@@ -1435,14 +1427,16 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
     forget();
     assert!(find(own, 1, first(1)));
     assert_eq!(has(), RUNS - 1);
-    // Another entry that is as good is looked at once, and what it says is known from then on.
+    // Another entry may be as good, but that takes a look at the pages, by whoever asks for one. Then it is known.
     own.pages.insert(last.va_page, (was.0, was.1 + 1));
-    for looks in [PAGES as usize, 0] {
-        forget();
-        own.looks = 0;
-        assert!(find(own, 1, first(1)));
-        assert_eq!((has(), own.looks), (RUNS, looks));
-    }
+    forget();
+    assert!(find(own, 1, first(1)));
+    assert_eq!(has(), RUNS - 1);
+    assert!(find(own, 1, last));
+    forget();
+    own.looks = 0;
+    assert!(find(own, 1, first(1)));
+    assert_eq!((has(), own.looks), (RUNS, 0));
     // When it forgets all addresses, its registers may say something else of the same entries.
     let _: Moment = (b.cache).forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, 0..=u64::MAX);
     own.looks = 0;
@@ -1470,6 +1464,50 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
     }
     assert!(find(own, 1, first(1)));
     assert_eq!(has(), RUNS - 2);
+}
+
+#[test]
+fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_they_said() {
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let keys = [0, 1, 2].map(|n| key(n + 1, A + (n << 25)));
+    let mut own = Own {
+        pages: keys
+            .iter()
+            .map(|key| (key.va_page, (key.frame, key.frame)))
+            .collect(),
+        alone: true,
+        ..Own::default()
+    };
+    for key in keys {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(key, now, None, image, &b.at).unwrap();
+    }
+    b.cache.go_to(1, SpaceId::own(1, 0));
+    let mut find = |key: &Key| {
+        let there = b.cache.find_by(1, key, 0, b.cache.now(), &mut own);
+        b.cache.give_back_taken(1, &mut own);
+        there.is_some()
+    };
+    let range = || {
+        let range = A..=keys[2].va_page;
+        let _: Moment = b.cache.forget(Some(1), SpaceId(0)..=SpaceId::GLOBAL, range);
+    };
+    let has = || {
+        let its = marks[1].iter();
+        its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count()
+    };
+    // What the tables say is noted when it asks for a page again.
+    for _ in 0..2 {
+        assert!(keys.iter().all(&mut find));
+        range();
+    }
+    assert!(find(&keys[0]));
+    assert_eq!(has(), 3);
+    // What a write of such a register makes it forget. The program's own pages keep their marks, as they have an ASID.
+    let _: Moment = (b.cache).forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, 0..=u64::MAX);
+    range();
+    assert!(find(&keys[0]));
+    assert_eq!(has(), 1);
 }
 
 #[test]
@@ -1549,13 +1587,11 @@ fn the_first_mapping_wider_than_a_part_is_walked_to_twice() {
         walks += 1;
         if walks == 1 {
             assert_eq!(b.cache.unmark(None, data..=data), Moment::PAST);
-            b.cache.parts.walk(
-                &mut [Asked {
-                    key: keys[1],
-                    found: None,
-                }],
-                |other: &mut [Asked]| other[0].found = Some(wide),
-            );
+            b.cache
+                .parts
+                .walk(&mut [Asked::new(keys[1])], |other: &mut [Asked]| {
+                    other[0].found = Some(wide)
+                });
         }
         // What was there before the `TLBI`, and nothing after it.
         pages

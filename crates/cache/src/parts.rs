@@ -63,19 +63,15 @@ impl Parts {
     }
 
     /// A vCPU's walk to some pages. If it finds the first mapping of more than a part, it is done again.
-    pub(crate) fn walk<T>(
-        &self,
-        pages: &mut [Asked],
-        mut look: impl FnMut(&mut [Asked]) -> T,
-    ) -> T {
+    pub(crate) fn walk(&self, pages: &mut [Asked], mut look: impl FnMut(&mut [Asked])) {
         loop {
             step();
             // Before the walk: whoever sees it set later than a `TLBI` that saw it unset walks by the new tables.
             let was_known = self.0.has_wider.load(Ordering::SeqCst);
-            let said = look(pages);
+            look(pages);
             let mut found = pages.iter().filter_map(|page| page.found);
             if was_known || !found.any(|mapping| mapping.bits > PART) {
-                return said;
+                return;
             }
             step();
             self.0.has_wider.store(true, Ordering::SeqCst);
@@ -101,10 +97,6 @@ pub(crate) struct Counted<'a>(pub(crate) &'a Parts, pub(crate) &'a mut dyn Walks
 impl Walks for Counted<'_> {
     fn look(&mut self, pages: &mut [Asked]) {
         self.0.walk(pages, |pages| self.1.look(pages));
-    }
-
-    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
-        self.0.walk(pages, |pages| self.1.read_table(pages))
     }
 
     fn is_same(&mut self, says: &Says) -> Option<bool> {

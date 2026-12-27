@@ -969,10 +969,6 @@ impl<H: Host> Walks for Tables<'_, H> {
         self.0.look(pages);
     }
 
-    fn read_table(&mut self, pages: &mut [Asked]) -> Option<Says> {
-        self.0.read_table(pages)
-    }
-
     fn is_same(&mut self, says: &Says) -> Option<bool> {
         self.0.is_same(says)
     }

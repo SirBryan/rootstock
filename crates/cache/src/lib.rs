@@ -83,7 +83,7 @@ use pages::{Code, Gate, Number, Pages, Start, Starts};
 use parts::{Counted, Parts};
 use placed::{Left, Placed, Units};
 use queue::Queue;
-pub use runs::{Asked, Mapping, Says, Sender, Walks};
+pub use runs::{Asked, Mapping, Said, Says, Sender, Walks};
 use runs::{Asking, Looks, Names, Runs};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
