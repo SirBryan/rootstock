@@ -120,7 +120,7 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 | **M4 macOS 26 to SSH** | One vCPU, then again with 2. No unknown register or word in the log | Passed, on macOS 26.6.2: SSH answers with 1, 2 and 4 vCPUs. On 2 and 4 a replay of 41,986 instruction cases inside macOS, six times over, has no wrong answer. It says that System Integrity Protection is on, and is shut down from inside. The log has no unknown register or word |
 | **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | Passed, on macOS 26.6.2 with 4 vCPUs and an AMD integrated GPU: 61 minutes in one piece at 10fbacc3, no new crash report, shut down from inside. Thirteen rounds of Safari with pages, a film and moving canvases, QuickTime with H.264, Finder, Settings, Notes, Preview, Calculator, TextEdit and Terminal, a window resized and moved; 594 rounds of checked work in Terminal (a script compiled, ruby, gzip and libcompression against a reference) without a wrong answer. Two starts before it, of 38 and 23 minutes, were shut down the same way. Open: it is slow under load. In 22 minutes ordinary programs waited 0.1 s or more for a turn 422 times, 139 s in all, mostly because others wanted the vCPUs. Of that, at most 1.8 s at once is known to be ours, by later counts: the cache's lock, held while room is made for units |
 | **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | Passed: SSH answers after 19 % of TCG's time, with 4 and with 8 vCPUs (table below). The litmus tests are clean on a 13th-generation Core and a Zen 4, with 4 vCPUs and with two sets of 4 side by side. macOS 27.3 starts and answers over SSH with 1, 2, 4 and 8 vCPUs. By the owner's rule it isn't run under TCG, so there is nothing to compare. It is slow when vCPUs have no CPU of their own: with 8 on 4 busy CPUs SSH took 87 to 118 s |
-| **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 76 % in the middle for ten real programs on Linux with a translation file, 74 % with nothing translated, from 48 % (Python) to 108 % (SHA-256), on a Zen 4. The careful compiler is not begun |
+| **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 80 % in the middle for ten real programs on Linux with a translation file, 74 % with nothing translated, from 58 % (Python) to 108 % (SHA-256), on a Zen 4. A build of 65 short compiles: 48 % on one vCPU and 26 % on four. The careful compiler is not begun |
 
 ### How fast macOS starts, for M6
 
@@ -138,29 +138,28 @@ The last two rows are by macOS's own clock, of the processes that run at the log
 
 ### How fast whole programs are, for M7
 
-Milliseconds on a CPU, the middle one of five turns with the least in brackets, by `cargo xtask speed --whole` at 1282a6b8 on a Ryzen 7 8745H (Zen 4) on which others had 1 % at most, 2026-12-26. The
+Milliseconds on a CPU, the middle one of five turns with the least in brackets, by `cargo xtask speed --whole` at f1605c79 on a Ryzen 7 8745H (Zen 4) on which others had 1 % at most, 2026-12-26. The
 first start has an empty translation file, the second what the first one left. Cycles and instructions are those of the program's own code in the VM, in times of the native build's (`--whole
 --branches`, middle of three runs).
 
 | Program | On the host | x86-64 guest | First start | Second start | Second, of the host's speed | Cycles, times | Instructions, times |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| awk over a text | 1538 (1531) | 1517 (1512) | 2178 (2162) | 2215 (2179) | 69 % | 1.43 | 1.76 |
-| gzip of a text | 694 (690) | 684 (682) | 773 (773) | 771 (770) | 90 % | 1.11 | 1.81 |
-| A Lua program | 656 (651) | 626 (622) | 1045 (1041) | 1048 (1028) | 63 % | 1.59 | 1.83 |
-| A Python program | 445 (443) | 405 (403) | 1016 (1009) | 924 (917) | 48 % | 1.72 | 1.85 |
-| SHA-256 | 435 (434) | 413 (412) | 406 (405) | 401 (401) | 108 % | 0.95 | 1.02 |
-| SHA-256 by the CPU's own instructions | 130 (128) | 124 (124) | 150 (150) | 139 (138) | 93 % | 1.04 | 1.42 |
-| SHA-3 | 296 (294) | 286 (284) | 404 (400) | 399 (396) | 74 % | 1.36 | 1.45 |
-| sort of a text | 506 (490) | 374 (369) | 529 (522) | 533 (513) | 96 % | 1.25 | 2.15 |
-| SQLite's speed test | 1024 (1016) | 986 (980) | 1448 (1442) | 1418 (1414) | 72 % | 1.32 | 1.91 |
-| A C compiler on a large file | 391 (388) | 325 (325) | 597 (596) | 604 (597) | 65 % | 1.54 | 1.93 |
+| awk over a text | 1567 (1532) | 1530 (1521) | 2224 (2209) | 2204 (2170) | 71 % | 1.39 | 1.76 |
+| gzip of a text | 693 (690) | 684 (683) | 767 (767) | 777 (759) | 89 % | 1.10 | 1.78 |
+| A Lua program | 666 (664) | 633 (631) | 1057 (1041) | 1030 (1026) | 65 % | 1.60 | 1.83 |
+| A Python program | 449 (443) | 410 (407) | 1032 (1023) | 772 (769) | 58 % | 1.73 | 1.85 |
+| SHA-256 | 435 (435) | 413 (412) | 415 (410) | 403 (401) | 108 % | 0.93 | 1.02 |
+| SHA-256 by the CPU's own instructions | 131 (129) | 124 (124) | 156 (155) | 134 (134) | 98 % | 1.04 | 1.43 |
+| SHA-3 | 299 (297) | 289 (287) | 411 (408) | 403 (398) | 74 % | 1.36 | 1.45 |
+| sort of a text | 509 (498) | 372 (370) | 538 (484) | 493 (470) | 105 % | 1.24 | 2.15 |
+| SQLite's speed test | 1025 (1018) | 988 (984) | 1473 (1466) | 1349 (1336) | 76 % | 1.32 | 1.91 |
+| A C compiler on a large file | 393 (387) | 329 (324) | 599 (595) | 540 (535) | 73 % | 1.57 | 1.93 |
 
-In the middle (geometric mean) the second start has 76 % of the host's speed and 70 % of the guest's, the first one 74 and 69 %. The host has its CPU's mitigations on and neither guest's kernel has,
-so what a kernel does is dearer on the host. In `sort` and the C compiler the host and the guest differ by that part, as their own code takes as many cycles in both, to 3 %. Not in this commit yet:
-shorter returns, the libraries' code shared part by part (0fba213b), and calls to libraries linked past their stubs.
+In the middle (geometric mean) the second start has 80 % of the host's speed and 73 % of the guest's, the first one 74 and 68 %. The host has its CPU's mitigations on and neither guest's kernel has,
+so what a kernel does is dearer on the host. In `sort` and the C compiler the host and the guest differ by that part, as their own code takes as many cycles in both, to 3 %.
 
 **More instructions, and not worse ones, are what the programs' own code loses by.** In each program but the hashes the CPU does more of them in a cycle than natively, and it guesses about as many
-branches wrong: in all 29 to 38 million in awk, gzip and SQLite, 0.2 to 6 % away from native, and 7.2 million instead of 6.8 in Python, 12.8 instead of 11.6 in the C compiler. Lua's lost time is
+branches wrong: in all 29 to 38 million in awk, gzip and SQLite, 0.5 to 7 % away from native, and 7.4 million instead of 6.8 in Python, 12.7 instead of 11.5 in the C compiler. Lua's lost time is
 nearly all in its own code. Of what Python loses, about 40 % is outside its own code, in the monitor and the kernel.
 
 ### Where the instructions go, for M7
@@ -247,8 +246,9 @@ No single kind of waiting stands out beside them. Of the places for operations t
 | None taken by the back end | 2.4 | 2.2 | 4.1 | 5.1 | 7.4 | 12 |
 | Operations from the decoders, not the op cache | 27 | 57 | 40 | 66 | 12 | 14 |
 
-So fewer instructions come first, those for registers in the vCPU among them: loads are 2.1 to 2.7 times the native build's and stores 2.3 to 4.1 times, but they hardly wait. The last row is open: why the op cache
-holds less of our code. Other programs ran on the machine meanwhile, which moves both columns of a program, so only the difference between the two says something. Our column was taken before the mend named under "What programs pay in the kernel", and is to be taken again.
+So fewer instructions come first, those for registers in the vCPU among them: loads are 2.1 to 2.7 times the native build's and stores 2.3 to 4.1 times, but they hardly wait. The last row is open: why
+the op cache holds less of our code. Other programs ran on the machine meanwhile, which moves both columns of a program, so only the difference between the two says something. Our column was taken
+when the monitor still changed between the old forms of vector instructions and the VEX ones at each full way out, about 80 ns each on that CPU, and is to be taken again.
 
 **What is left of the flags.** A save is three instructions, there because something overwrites EFLAGS before the next comparison, or because a call or a return leaves the unit, and hardly anybody reads
 what it saves. Each executed save was followed to the next comparison through the whole program, and these are the points of all instructions that would go if nothing on the way overwrote EFLAGS. They are
@@ -299,64 +299,51 @@ thing to make cheaper is a unit that comes from the file.
 
 ### What programs pay in the kernel, for M7
 
-Compiles live on fork, exec, page faults, pipes and small calls about files. One thing done many times, in nanoseconds each: the program for this machine's CPU on this machine, the same in an ordinary virtual machine
-of it, and the ARM one in Linux with pages of 16 KiB on the monitor, all on one CPU. By `cargo xtask speed --kernel` at e8e89038, on a 13th-generation Core that did other work too, 2026-12-26: the least time of the
-turns that count in two runs, as the middle ones are up to twice as long. The instructions are those that QEMU's translator counts for one each, in either machine, with `-icount shift=0`. The two kernels are
-the same version, or near it, but not the same code, and this machine's own has more built in than either: so the ordinary machine is the quickest.
+Compiles live on fork, exec, page faults, pipes and small calls about files. One thing done many times, in nanoseconds each: the program for this machine's CPU on this machine, the same in an ordinary
+virtual machine of it, and the ARM one in Linux with pages of 16 KiB on the monitor, all on one CPU but for the last row. By `cargo xtask speed --kernel` at f1605c79, 2026-12-26, the middle one of the
+5 calmest of 20 turns, on a 13th-generation Core and a Zen 4 without other work. Rows with ° are at 4791e223 beside 5 % of other work, the least of the turns. The instructions are those that QEMU's
+translator counts for one each, in either machine, with `-icount shift=0`. The two kernels are the same version, or near it, but not the same code, and this machine's own has more built in than either
+and its CPU's mitigations on: so the ordinary machine is the quickest.
 
-| | Here | Ordinary VM | On the monitor | Times as long as here | ARM instructions | x86-64 instructions | ns for each ARM one |
-|---|--:|--:|--:|--:|--:|--:|--:|
-| A system call | 78 | 63 | 158 | 2.0 | 287 | 219 | 0.55 |
-| A wake of nobody (futex) | 100 | 83 | 201 | 2.0 | 486 | 436 | 0.41 |
-| `stat` | 275 | 209 | 453 | 1.6 | 1 616 | 1 809 | 0.28 |
-| `open`, `close` | 515 | 304 | 808 | 1.6 | 2 716 | 2 360 | 0.30 |
-| A signal to itself | 1 039 | 669 | 1 385 | 1.3 | 4 041 | 2 880 | 0.34 |
-| `fork`, exit, wait | 21 400 | 14 100 | 46 900 | 2.2 | 53 000 | 105 000 * | 0.88 |
-| `fork`, `exec`, wait | 46 700 | 24 100 | 130 000 | 2.8 | 121 000 | 226 000 * | 1.07 |
-| A byte through a pipe and back, two processes | 2 042 | 1 178 | 5 548 | 2.7 | 6 890 | 6 465 | 0.81 |
-| **A page of zeros read for the first time** | 537 | 401 | 2 835 | **5.3** | 1 102 | 1 199 | 2.57 |
-| 16 KiB mapped, written, unmapped | 2 084 | 1 548 | 6 405 | 3.1 | 10 216 | 14 640 * | 0.63 |
-| 1 MiB mapped, touched every 4 KiB, unmapped | 220 000 | 146 000 | 236 000 | 1.1 | 163 000 | 1 645 000 * | 1.4 |
-| A byte written to a file in memory | 186 | 141 | 385 | 2.1 | 1 286 | 1 155 | 0.30 |
-| A byte read from it | 174 | 116 | 316 | 1.8 | 933 | 904 | 0.34 |
-| 4 KiB written | 288 | 182 | 608 | 2.1 | 1 301 | 5 348 * | 0.47 |
-| 4 KiB read | 273 | 186 | 565 | 2.1 | 952 | 5 108 * | 0.59 |
+| | Core: here | Ordinary VM | On the monitor | Times the VM's | Zen 4: here | Ordinary VM | On the monitor | Times the VM's | ARM instructions | x86-64 instructions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| A system call | 91 | 60 | 140 | 2.3 | 272 | 40 | 121 | 3.0 | 287 | 219 |
+| A wake of nobody (futex) ° | 107 | 80 | 200 | 2.5 | - | - | - | - | 486 | 436 |
+| `stat` ° | 275 | 210 | 450 | 2.1 | - | - | - | - | 1 616 | 1 809 |
+| `open`, `close` ° | 525 | 299 | 872 | 2.9 | - | - | - | - | 2 716 | 2 360 |
+| A signal to itself | 1 092 | 649 | 1 160 | 1.8 | 1 855 | 600 | 899 | 1.5 | 4 041 | 2 880 |
+| A byte written to a file in memory ° | 182 | 148 | 374 | 2.5 | - | - | - | - | 1 286 | 1 155 |
+| A byte read from it ° | 170 | 98 | 341 | 3.5 | - | - | - | - | 933 | 904 |
+| A page of zeros read for the first time | 600 | 390 | 1 074 | 2.8 | 620 | 265 | 871 | 3.3 | 1 102 | 1 199 |
+| 16 KiB mapped, written, unmapped | 2 029 | 1 399 | 4 923 | 3.5 | 3 406 | 1 149 | 4 019 | 3.5 | 10 216 | 14 640 * |
+| A byte through a pipe and back, two processes | 2 635 | 1 200 | 7 692 | 6.4 | 4 374 | 1 194 | 5 691 | 4.8 | 6 890 | 6 465 |
+| `fork`, exit, wait | 39 737 | 13 377 | 35 353 | 2.6 | 47 357 | 9 565 | 28 237 | 3.0 | 53 000 | 105 000 * |
+| `fork`, `exec`, wait | 72 680 | 24 984 | 73 880 | 3.0 | 87 675 | 19 903 | 68 907 | 3.5 | 121 000 | 226 000 * |
+| A timer set and taken back, two calls | 329 | 707 | 1 364 | 1.9 | 740 | 540 | 1 183 | 2.2 | - | - |
+| An interrupt to another CPU, answered | 1 191 | 1 521 | 4 080 | 2.7 | 1 344 | 1 924 | 4 199 | 2.2 | - | - |
 
 \* With copies or zeros by `rep`, of which each byte counts as an instruction.
 
-The kernel's own work is the same: about as many instructions of ARM as of x86-64, and what runs without leaving translated code (`stat`, `open`, a byte of a file) takes 1.6 to 2.1 times as long, as other programs do.
-What takes longer leaves it: by `cargo xtask speed --where`, a first look at a page is three quarters the monitor's (the fault, the return to the program, and one TLBI for each page when it is unmapped).
-The kernel of these numbers was built without CONFIG_ARM64_TLB_RANGE, which distributions have on, as macOS does: with it one TLBI does for all pages of an unmapping. The test kernels have it on now, and these are the rows it moves: ns by the same command with pages of 16 KiB on a Zen 4,
-2026-12-26, the least of the turns that count in two runs each, in turns, with a load of 20 to 50 from other programs.
+The kernel's own work is the same: about as many instructions of ARM as of x86-64. What runs without a switch of programs takes 1.5 to 3.6 times as long as in the ordinary VM. The dearest are two
+processes that take turns. For a round of `pipe` the monitor compares the code that programs share four times, about 0.8 us each (twice before 67ba040f, 3.2 times before 87a9e2ba: 4 604 ns a round on
+the Zen 4 at 6565ff4a for 5 691 now). Pages of code without a space have no such comparison: at 029f0915 a round took 5 692 ns on the Core for 8 275 at 6565ff4a, beside other work. The monitor also
+does the first `LDTR` or `STTR` after a switch by hand, once, 1 to 2 us. The test kernels have CONFIG_ARM64_TLB_RANGE, as distributions do and macOS has its like: one TLBI does for all pages of an
+unmapping. Without it a page read for the first time took 2 109 ns for 1 461, and 1 MiB mapped, touched and unmapped 174 us for 129 (Zen 4, before faults had their short way).
 
-| | Here | Ordinary VM | On the monitor, without ranges | With ranges |
-|---|--:|--:|--:|--:|
-| A page of zeros read for the first time | 578 | 263 | 2 109 | 1 461 |
-| 16 KiB mapped, written, unmapped | 3 434 | 1 301 | 4 775 | 4 699 |
-| 1 MiB mapped, touched every 4 KiB, unmapped | 249 770 | 97 274 | 174 256 | 128 584 |
-| `fork`, exit, wait | 37 940 | 9 453 | 32 507 | 31 467 |
-| `fork`, `exec`, wait | 79 900 | 16 772 | 80 399 | 88 521 |
+**A build runs at 48 % of native speed on a Zen 4, and at 38 % on a 13th-generation Core.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at
+all of them again, and links them. Milliseconds on a CPU by `cargo xtask speed --whole` at f1605c79, the middle one of 5 turns on machines without other work, 2026-12-26; every output is the same as
+on the host:
 
-For `fork` and `exec` the difference is within what the turns differ by, and the monitor's counts for each are the same but for faults on mapped pages (1.3 and 3.1 for each `exec`).
+| | On the host | x86-64 guest | First start | Second start | Second, of the host's speed |
+|---|--:|--:|--:|--:|--:|
+| Zen 4, 1 vCPU | 104 | 57 | 313 | 217 | 48 % |
+| Zen 4, 4 vCPUs, 4 compilers at a time | 117 | 76 | 729 | 444 | 26 % |
+| 13th-generation Core, 1 vCPU | 110 | 84 | 411 | 295 | 38 % |
+| 13th-generation Core, 4 vCPUs | 148 | 104 | 922 | 547 | 27 % |
 
-**What was measured on a 13th-generation Core is too slow by an unknown amount**, here, in the build's times below and in the places for operations above. On that CPU's large cores each change between the old forms
-of vector instructions and the VEX ones takes about 80 ns once a register's upper half has been written, and the monitor made two at each full way out of translated code and back, as did SHA by ARM's instructions. The
-numbers are to be taken again with the mend and the new test kernels. Those of a Zen 4 stand unless it turns out to pay the same.
-
-**A build runs at 24 % of native speed.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at all of them again, and links them: 111 ms on this machine, 90 ms
-in the ordinary VM, 508 ms on the monitor, and 478 ms with a translation file (`cargo xtask speed --whole`, a 13th-generation Core with 2 % of other work, 2026-12-26, middle of 5 turns). A compiler at another address in
-each process, as distributions build it, takes as long. It was 6 % before a process could take over the code of one that has ended: each compiler got every unit of its program anew.
-
-| Of its time on the monitor, on a Zen 4 (`--where --whole`) | |
-|---|--:|
-| Code of the programs, code of the kernel | 26 %, 12 % |
-| Direct branches between pages, linked anew in each process: 1 000 for each, at 0.55 us | 24 % |
-| Translating, once | 13 % |
-| TLBIs, one for each page that is unmapped, as this test kernel is built without ranges | 12 % |
-| Other ways to a page that the process has not come to yet | 6 % |
-| Page faults and returns from the kernel | 6 % |
-
-On 4 CPUs, with 4 compilers at a time, it takes 11 times the CPU time of this machine. A third of that is waiting, for the monitor's lock and for other vCPUs (the table below).
+What each of the 65 compilers costs, on a Zen 4 with one vCPU and a translation file, by the monitor's counts at fafdfb9f: 8.0 ms, of which 3.6 are the program's and the kernel's code. Linux sends ten
+`TLBI ASIDE1IS` for its two forks, its exec and its exits. They put 144 pages of code to sleep, 1.2 ms, and after them 2 160 jumps between pages have to be joined again, 1.9 ms, though the next
+process has the same code at the same place. 503 lookups are 0.7 ms. On 4 vCPUs waiting for the lock is another quarter. The design of pages of code without a space takes this away.
 
 ### What the monitor takes of the time, for M7
 
@@ -382,16 +369,19 @@ Later changes are compared with this one. A second turn 40 minutes later was wit
 The columns from "Linking" on are parts of the second start. Counting is in them: 17 to 20 ns each time that the reason changes and 15 to 17 ns for each part, up to 0.4 % of a program, 1.9 % of the build on one vCPU
 and 0.8 % on 4. On 4 vCPUs a wait for the lock is 10 us long and one for other vCPUs 36 us, part of which is that others had the CPU.
 
-macOS 26 on 4 vCPUs of a Zen 4, without a translation file, from its start to a desktop that has nothing to do, by the monitor's own sums every 10 seconds, on the same day and with the same code:
+macOS 26 on 4 vCPUs of a Zen 4, without a translation file, with an AMD card, from its start to a desktop that has nothing to do, by the monitor's own sums every 10 seconds, one start on the same day
+at 84998379 with 05716334:
 
 | | Awake, of 4 vCPUs | The monitor's | Linking | Lookups | Translating | TLBIs on units | Faults for our tables | Comparing at a switch | Waiting for locks, vCPUs | The kernel's code |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| Start, 75 s | 84 % | 49.1 | 4.9 | 4.5 | 7.1 | 4.9 | 4.4 | 1.2 | 13.4 | 21.9 |
-| Apps opened and ended, 223 s | 62 % | 47.8 | 4.6 | 4.7 | 4.4 | 4.8 | 5.3 | 1.7 | 12.9 | 18.9 |
-| Typing with loops beside it, 53 s | 23 % | 51.5 | 5.5 | 2.7 | 1.1 | 5.1 | 0.9 | 2.1 | 14.2 | 15.5 |
-| Idle, 60 s | 3 % | 40.9 | 1.1 | 1.5 | 0.8 | 1.1 | 1.6 | 5.5 | 3.8 | 31.9 |
+| Start, 56 s | 96 % | 43.7 | 4.4 | 5.2 | 7.9 | 3.5 | 6.1 | 1.6 | 5.9 | 22.6 |
+| Apps opened and ended, 195 s | 57 % | 43.1 | 3.1 | 4.9 | 3.3 | 5.4 | 7.1 | 2.3 | 8.9 | 20.2 |
+| Typing, 53 s | 7 % | 40.6 | 4.7 | 3.7 | 0.5 | 6.6 | 0.8 | 5.2 | 5.7 | 19.2 |
+| Idle, 61 s | 2 % | 42.2 | 0.9 | 2.1 | 1.0 | 2.0 | 3.3 | 8.5 | 3.8 | 31.6 |
+| The whole run | 47 % | 43.4 | 3.6 | 5.0 | 4.8 | 4.8 | 6.6 | 2.2 | 7.8 | 20.9 |
 
-KVM left the virtual machine 43 000 times a second with the apps and 3 000 times when idle. The apps spend 12 of their 48 points waiting for the monitor's lock, which is the first thing to go.
+KVM left the virtual machine 26 000 times a second with the apps and 1 900 times when idle. The same start just before 05716334, by which a `TLBI` for one program leaves what others use, had 53.2 % in
+all, 54.1 % with the apps: waits for locks and for other vCPUs were 18 points of it.
 
 What the translation file does for a start of macOS 26, on 1 vCPU of a Zen 4 that has a load of 11 to 23 from other programs, 4 GiB in the VM, and 6 GiB on the host for it and the file, 2026-12-26. Both forms have what a run made of a page as
 one unit. Starts in turns, each build with its own file; the sums are from other runs, up to 60 s after ssh answers:
