@@ -731,6 +731,27 @@ pub(crate) fn eret_leaves(vcpu: &mut Vcpu, host: &mut Monitor, alone: bool) -> b
     matches!(short, Short::Leave)
 }
 
+/// Has a load at `rip` in a unit of EL0's, with this `rsp`, fault for `va`. Whether that goes the short way.
+#[cfg(feature = "selftest")]
+pub(crate) fn fault_is_short(
+    vcpu: &mut Vcpu,
+    host: &mut Monitor,
+    (rip, rsp): (u64, u64),
+    va: u64,
+) -> bool {
+    let way = &percpu::me().way;
+    way.vcpu.set(vcpu);
+    way.serve(Some(host));
+    let mut left = Frame::RESET;
+    way.frame.set(&mut left);
+    let mut f = traps::Frame::EMPTY;
+    (f.rip, f.rsp) = (rip, rsp);
+    let short = short_fault(way, &mut f, El::El0, Access { va, write: false }).is_some();
+    way.left.set(None);
+    way.inside.set(None);
+    short
+}
+
 /// Has the ARM CPU `take` an exception or come back from one, and looks for the unit where that leads.
 fn go_on(
     way: &Way,

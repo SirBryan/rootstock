@@ -42,6 +42,37 @@ pub(crate) struct Frame {
     pub(crate) ss: u64,
 }
 
+#[cfg(feature = "selftest")]
+impl Frame {
+    /// For tests that call what a vector does.
+    pub(crate) const EMPTY: Frame = Frame {
+        _pad: 0,
+        exceptions: 0,
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rdi: 0,
+        rsi: 0,
+        rbp: 0,
+        rbx: 0,
+        rdx: 0,
+        rcx: 0,
+        rax: 0,
+        vector: 0,
+        error: 0,
+        rip: 0,
+        cs: 0,
+        flags: 0,
+        rsp: 0,
+        ss: 0,
+    };
+}
+
 // 256 pieces of 16 bytes. Those vectors for which the CPU pushes no error code push a 0.
 global_asm!(
     ".text",

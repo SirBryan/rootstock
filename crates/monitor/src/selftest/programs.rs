@@ -1,7 +1,7 @@
 //! Small ARM programs, through the runtime and the translator, on every vCPU at once and at both
 //! exception levels.
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use a64::SysReg;
 use cache::PAGE as ARM_PAGE;
@@ -14,7 +14,7 @@ use xlate::Translator;
 use super::arm::*;
 use super::{meet, rounds};
 use crate::vcpus::{self, El};
-use crate::{apic, guest, host, log, percpu, start, way, x86};
+use crate::{apic, guest, host, log, percpu, start, traps, way, x86};
 
 /// How a program says that all was well, and that it was not.
 pub(super) const WELL: u32 = 7;
@@ -128,6 +128,7 @@ pub(super) fn run(number: u32) -> ! {
     barriers(&mut b);
     stripped(&mut b);
     noted(&mut b);
+    kept(&mut b);
     meet();
     if number != 0 {
         x86::halt();
@@ -493,6 +494,39 @@ fn noted(b: &mut Bench) {
     assert!(!way::eret_leaves(&mut vcpu, &mut b.host, false));
     assert_eq!(vcpu.private.switched, 0);
     assert_eq!(El::of(vcpu.private.ctx), El::El0);
+}
+
+/// Where each vCPU's last exception was.
+static FAULT: [AtomicU64; abi::MAX_CPUS as usize] =
+    [const { AtomicU64::new(0) }; abi::MAX_CPUS as usize];
+
+fn note_fault(f: &mut traps::Frame) -> bool {
+    FAULT[percpu::me().number as usize].store(f.rip, Relaxed);
+    false
+}
+
+/// A fault that is sent to the ARM vector by the CPU's own keeps where the program's return stack is.
+/// Where the load is comes from a fault it makes: what a lookup table gives for an address may be the page's gate, which only
+/// asks for the mark, and not the unit.
+fn kept(b: &mut Bench) {
+    let el = core::mem::replace(&mut b.el, El::El0);
+    let at = own(b.number);
+    load(at, &[ldr(2, 3, 0), svc(WRONG)]);
+    let hook = &percpu::me().hook;
+    hook.set(Some(note_fault));
+    // More bits than an address has.
+    let far = 1 << 54;
+    assert_eq!(b.start(b.base + at, &[(3, far)]), Stopped::Left);
+    hook.set(None);
+    let rip = FAULT[b.number as usize].load(Relaxed);
+    let mut vcpu = Box::new(b.vcpu.clone());
+    let deeper = vcpu.private.ready[0].returns - 48;
+    b.host.alone = false;
+    let short = way::fault_is_short(&mut vcpu, &mut b.host, (rip, deeper), far);
+    (b.host.alone, b.el) = (true, el);
+    assert!(short);
+    assert_eq!(El::of(vcpu.private.ctx), El::El1);
+    assert_eq!(vcpu.private.ready[0].returns, deeper);
 }
 
 /// A loop over a call and a return, in one unit or several.
