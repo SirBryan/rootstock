@@ -331,6 +331,13 @@ other pages of 16 KiB than the jump: Python's loop is longer than one, so it was
 The form without that rule took 5 % longer in python and 2.4 % less in lua on Zen 4, in one layout each. What is less than 5 % needs many layouts. Nor do these jumps go wrong often: 0.04 to 0.11 in 1,000 instructions in these programs on Zen 4, about 1 % of their cycles.
 A small interpreter whose every jump Zen 4 guesses wrong in place (11 million of them, in each of 24 layouts) is guessed right if the lookup is reached by one more jump, but that one costs python 1.4 % and lua 1.3 % on the Core.
 
+**Short jumps inside a unit** were chosen by a guess at how far their target is, as it isn't made yet when they are written; a unit whose guess was wrong was made a second time, with long ones. It is not in. (To shorten
+them at the unit's end cost about 100 instructions for each ARM word, about 5 % of what the translator takes.) User cycles on a Core Ultra 9 against the same code without it, in pairs as above: `tcc` +0.4 %, `lua` -0.1 %, `sqlite` +0.5 %, `awk` +0.2 %,
+`gzip` 0.0 %, 21 to 62 pairs each, and `sqlite` asked the second cache for 8 % more code, though there was less of it (2026-12-26, `dist`).
+
+**The flags within a byte's reach** ([interfaces.md](interfaces.md), section 3; 1.4 to 2 % less code) were in before Zen 4 had said much. Measured again there with many layouts, still beside other work: `lua` +0.6 % (60 pairs, quarters at -0.6 and +2.5 %) and `python` +0.5 % (106 pairs,
+-1.7 and +3.0 %), with as many instructions, and 1 % fewer mispredictions in both. That is no loss that these quarters let one see. The Core has -0.2 to -2.2 % in five programs.
+
 **Units end where others of their page begin** ([interfaces.md](interfaces.md), section 5). What that saves in a first start of macOS 26 without a file, up to 60 s after ssh answers (2026-12-26, one start each, `counts`):
 
 | | before | since |
