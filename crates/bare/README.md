@@ -81,6 +81,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `calls` | A program calls its kernel by `svc`, again and again |
 | `exits` | EL1 reads a register that the machine answers, and calls the firmware, each again and again from one place: ways out of the code and back |
 | `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
+| `device` | EL1 reads and writes registers of a device that the VMM answers for, by one instruction each |
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
 | `kicks` | A vCPU does a `TLBI` by address and a `DSB` for a page, of code or not, while three others run code that has nothing to do with it, is in the same program, or in the page's run. It also says what that costs them |
 | `lookup` | Calls through a register to 64 up to 32,000 places all over 64 MiB of code, some of them much more often than others, and to libraries that begin at like addresses |

@@ -48,6 +48,9 @@ same kernel starts in QEMU's `virt` machine.
 host, against a direct one and against a process. On Zen 4 it is 30 cycles in ring 0 against 8 for a direct one, as the
 CPU doesn't act on its guess there, and in a process both cost the same.
 
+`cargo run --release -p run-vm --example exits` says what an access to a device costs in ring 0 of such a machine: the
+part of `cargo xtask case device` that isn't the monitor's.
+
 The same tests in QEMU, on its `virt` board, with a `qemu-system-aarch64` that has the Rootstock accelerator:
 
 ```sh

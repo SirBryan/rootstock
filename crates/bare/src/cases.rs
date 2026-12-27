@@ -10,6 +10,7 @@ mod branches;
 mod calls;
 mod click;
 pub(crate) mod common;
+mod device;
 mod exits;
 mod far;
 mod fill;
@@ -34,6 +35,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "all" => all::run(),
         "branches" => branches::run(),
         "calls" => calls::run(),
+        "device" => device::run(),
         "exits" => exits::run(),
         "far" => far::run(),
         "kernel-calls" => kernel_calls::run(),

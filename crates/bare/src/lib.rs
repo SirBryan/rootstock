@@ -107,6 +107,7 @@ pub const CASES: &[Case] = cases! {
     "all" 1
     "branches" 1
     "calls" 1
+    "device" 1
     "exits" 1
     "far" 1
     "kernel-calls" 1
