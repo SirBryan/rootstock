@@ -55,6 +55,14 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 (section 8) |
 | `MXCSR` | Follows FPCR; set by the FPCR write. Its flags are part of FPSR. Exceptions are masked, but for those after which x86's answer is not ARM's (section 6) |
 
+**No legacy SSE form anywhere.** Every vector instruction in units, ways, stubs and the monitor has a VEX or EVEX
+prefix. On Intel's large cores each change between one that has none and one that has takes about 80 ns, from the first
+instruction that writes more than 128 bits, be they zeros, up to a `vzeroupper`. That is measured on a 13th-generation
+Core; Zen 4 has no such cost. SHA's instructions have no other form, so a `vzeroupper` comes before them, and no upper
+half is in use there. Rust's code in an ordinary program is of the legacy form: `run-user` runs a `vzeroupper` on the way
+out to it. The monitor's target has no vector registers for Rust. `a64_tests::places` holds units to this, and `cargo
+xtask check` the inline assembly.
+
 ```rust
 /// One vCPU: three parts at fixed distances, so `rbp` reaches all of them in ring 0. The vCPUs lie one after the other in guest-physical memory.
 #[repr(C)] pub struct Vcpu { pub cpu: Cpu, pub shown: Shown, pub private: Private }
