@@ -28,12 +28,14 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 /// "monitor\0"
 pub const MAGIC: u64 = u64::from_le_bytes(*b"monitor\0");
 /// Counted up by any change of this file that the other side can notice.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
 /// vCPUs at most.
 pub const MAX_CPUS: u32 = 64;
+/// The state of a machine has no more bytes than this, whatever machine it is.
+pub const STATE_LEN: u64 = 256 << 10;
 
 /// The image's first 32 bytes.
 #[repr(C)]
@@ -131,6 +133,13 @@ pub struct Boot {
     /// Its length is 0 where there is none.
     pub firmware: Span,
     pub engine: Engine,
+    /// The machine doesn't start at `arm_entry`: it goes on from this, which another monitor has shown at [`Shared::state_at`]. Whole pages of the
+    /// monitor's own memory, apart from the other spans, that only the monitor uses; what is behind the state in them doesn't matter.
+    /// Its length is 0 where the machine starts, and so after every reset.
+    ///
+    /// Before the first vCPU runs, the VMM has put back all memory, all devices, and `level` and `raised` as they were behind the
+    /// devices. It has also marked the state as used, on the disk: a second machine from one state would write over the disk of the first.
+    pub state: Span,
 }
 
 impl Boot {
@@ -156,12 +165,15 @@ impl Boot {
 pub struct Shared {
     /// The level of each SPI, bit 0 of the first word being interrupt 32. Written by the VMM.
     pub level: [AtomicU64; 16],
-    /// An SPI's line has gone up. Set by the VMM after `level`, cleared by the monitor with an exchange.
+    /// An SPI's line has gone up. Set by the VMM after `level`, cleared by the monitor with an exchange. The monitor takes both over once before the
+    /// first ARM instruction, with its interrupts on already. So what stands here then needs no interrupt.
     pub raised: [AtomicU64; 16],
     /// The vCPU that gets the VMM's interrupts, [`VECTOR`] on its local APIC. Written by the monitor; the VMM reads it for each one.
     pub irq_cpu: AtomicU32,
-    /// 1: every vCPU is to stop between two ARM instructions, write its [`Registers`] and make the call [`Call::Parked`]. The VMM sets
-    /// it, sends each vCPU [`VECTOR`], and makes it 0 once it has seen enough. Not before `registers_at` is there.
+    /// Not 0: every vCPU is to stop between two ARM instructions, write its [`Registers`] with this number in `parked`, and make the call
+    /// [`Call::Parked`]. The VMM sets it, sends each vCPU [`VECTOR`], and makes it 0 once it has seen enough, or doesn't want to wait
+    /// any longer: some may not have called by then. Each time it is one more than the last time, and it comes round to 1.
+    /// Not before `registers_at` is there. All are parked once each has called with this number.
     ///
     /// That holds for vCPUs that sleep or are switched off as well. One that waits for another, for its answer to a `dsb`, still gets it:
     /// whoever parks has let go of all that others may wait for.
@@ -190,6 +202,13 @@ pub struct Shared {
     /// Bytes ever written to the log; the next goes to this modulo its length. The VMM prints what is new at [`Call::Log`].
     pub log_end: AtomicU64,
     pub log: Log,
+    /// Where the machine's state is, once all vCPUs are parked with one number and until `park` is 0 again: all of it that is not in memory or in
+    /// devices, for a machine that is suspended. The form is the monitor's own, and [`Boot::state`] takes it. Written before the first `Ready`,
+    /// as is its length of at most [`STATE_LEN`].
+    ///
+    /// Lines may still change while it is taken, as the devices come to rest. Those changes are in `level` and `raised`, which the VMM saves behind them.
+    pub state_at: AtomicU64,
+    pub state_len: AtomicU64,
 }
 
 /// Something to do with the translation file. The VMM reads a list once, as [`Call::Save`] comes, and does its items one after the other.
@@ -226,7 +245,7 @@ pub enum Do {
     ReadAhead = 3,
 }
 
-pub const LOG_LEN: usize = 16384 - 448;
+pub const LOG_LEN: usize = 16384 - 464;
 #[repr(transparent)]
 pub struct Log(pub [core::cell::UnsafeCell<u8>; LOG_LEN]);
 /// SAFETY: one writer at a time, under the monitor's own lock; the VMM is outside of Rust's view.
@@ -277,7 +296,8 @@ pub struct Registers {
     pub contextidr: u64,
     /// 1: PSCI has the vCPU switched on. If not, nothing else here means anything.
     pub on: u32,
-    pub reserved: u32,
+    /// The [`Shared::park`] that this was written for. The call with another one is of a vCPU that is late, and which calls again.
+    pub parked: u32,
 }
 
 /// The interrupt vector of a changed SPI line or `park`.
@@ -296,17 +316,19 @@ pub enum Call {
     Crash = 3,
     /// The log has something new.
     Log = 4,
-    /// This vCPU has stopped for `park`, and its [`Registers`] are written. Returns once `park` is 0.
+    /// This vCPU has stopped for `park`, and its [`Registers`] are written. Returns once `park` is another number than the one there.
     Parked = 5,
     /// The monitor has set itself up, from the first vCPU, before the first ARM instruction.
     Ready = 6,
     /// The [`Item`]s at `Shared::save_at` are to be done. Returns at once; one list at a time.
     Save = 7,
+    /// The machine can't go on from [`Boot::state`], and the log says why. Nothing of the ARM system's memory has changed. It does not return.
+    NoState = 8,
 }
 
 const _: () = {
     assert!(
-        size_of::<Boot>() == 368 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
+        size_of::<Boot>() == 384 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
     );
     assert!(
         offset_of!(Boot, image) == 16
@@ -331,6 +353,7 @@ const _: () = {
     assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
     assert!(offset_of!(Boot, store) == 160 && offset_of!(Boot, firmware) == 176);
     assert!(offset_of!(Boot, engine) == 192 && offset_of!(Engine, key) == 16);
+    assert!(offset_of!(Boot, state) == 368);
     assert!(size_of::<EngineKey>() == 40 && offset_of!(EngineKey, key) == 8);
     assert!(
         offset_of!(Shared, raised) == 128
@@ -352,6 +375,7 @@ const _: () = {
             && offset_of!(Shared, log_end) == 440
             && offset_of!(Shared, log) == 448
     );
+    assert!(offset_of!(Shared, state_at) == 16368 && offset_of!(Shared, state_len) == 16376);
     assert!(
         size_of::<Registers>() == 936
             && offset_of!(Registers, sp_el0) == 248
@@ -361,4 +385,5 @@ const _: () = {
     assert!(size_of::<Item>() == 32 && offset_of!(Item, done) == 4 && offset_of!(Item, at) == 8);
     assert!(offset_of!(Item, to) == 16 && offset_of!(Item, len) == 24);
     assert!(offset_of!(Registers, sctlr) == 824 && offset_of!(Registers, on) == 928);
+    assert!(offset_of!(Registers, parked) == 932);
 };

@@ -815,7 +815,7 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   order, while x86 lets a load go before an earlier store elsewhere: two vCPUs that signal to each other through such memory alone could see that. We accept it, as nobody uses a screen like that. The VMM changes the table while it holds all vCPUs, counts `Shared.plain_changes` up and leaves
   each an interrupt. So whoever still has the old place mapped gives that up before it runs ARM code again: none runs while the VMM writes, units run with interrupts on, and one that sleeps in `hlt` wakes by it.
   **What ARM forbids of a device's memory works there**: an unaligned access and `DC ZVA` are no faults, and exclusives are those of memory. We accept that, so only memory that the VMM itself has for a device is given, as for a screen, and never that of a real device behind it.
-- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, and save.
+- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, save, and no state.
 - **The translation file** (section 7), version 5: a sparse file whose length never changes while the machine runs, `Boot.store.len`, and which the VMM maps read-only behind the ARM machine's first 4 GiB. What the monitor sees
   there is the file as it is, so what this run has written can be read back in it. Where nothing was written it reads as zeros. An address of 0 is none.
   - The monitor asks with a list of up to 64 `Item`s: write these bytes there, give this range back to the disk, or read this one ahead as it will be wanted in the next seconds. It puts the list's place and length in `Shared` and calls save. The VMM reads the list once, does the
@@ -828,9 +828,34 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   - The monitor uses the first 4 GiB for now, as a start looks at every batch's header.
   - A file that isn't in the host's memory is read page by page as the monitor asks, which once cost a start 47 s. **So the monitor's first list asks for what it will read at the start, before it looks for a unit.**
 - **The registers for a debugger**, version 3: ARM's own view of them, `Registers`, is in the monitor's memory at `Shared.registers_at`, one after the other. The monitor's `Vcpu` is no part of the
-  contract. To look, once `registers_at` is there, the VMM sets `Shared.park` to 1 and sends every vCPU the interrupt. Each stops between two ARM instructions, writes its `Registers` and calls parked, which returns once
-  `park` is 0. A vCPU that sleeps does so too, and one that is switched off, which says just that. Before the call it lets go of the page tables and the code cache, so a vCPU that waits for
+  contract. To look, once `registers_at` is there, the VMM sets `Shared.park` to a number, each time one more than the last, and sends every vCPU the interrupt. Each stops between two ARM instructions, writes its `Registers` with that number in `parked`, and calls parked, which returns once
+  `park` is another. A vCPU that sleeps does so too, and one that is switched off, which says just that. Before the call it lets go of the page tables and the code cache, so a vCPU that waits for
   others in a `dsb` gets on and can stop as well. What the VMM writes there changes nothing.
+- **Saving a machine and going on with it**, version 6. [plan.md](plan.md), section 2.5, says what is saved and why. The state is one piece of bytes that the VMM keeps and doesn't look into. Their form is
+  the monitor's own, with a number, and the crate `suspend` has it. They are all that the VMM hasn't got itself.
+  - **All vCPUs are parked when each has made the call with this park's number in its `Registers.parked`.** One that is late for the last park shows the last number: it doesn't count, and calls again. The VMM may make `park` 0
+    while only some have called, when it doesn't want to wait any longer, and may park anew at once.
+  - `Shared.state_at` and `state_len`: where the monitor has the state, whole from the moment when all are parked and until `park` is 0 again. It is written at every park, also one for a debugger. It has `STATE_LEN` bytes at the most, whatever machine it is.
+    `Boot.state`: the bytes to go on with, in whole pages of the monitor's own memory below `LOW_END`, apart from the other spans, or a length of 0.
+  - **A vCPU that sleeps in an instruction is behind it**, in the state and for a debugger: after `wfi`, or after the `hvc` that waits. ARM and PSCI allow each such sleep to end at any time. The vCPU itself stays where it is, as the machine may go on here.
+  - **To save, in this order.** (1) `park` and the interrupts for all vCPUs, until all are parked. (2) The devices come to rest: reads and writes of disks that are on their way are finished. What they do to
+    lines goes to `level` and `raised` as ever, and nobody takes it. (3) RAM, firmware, the devices, then `level` and `raised` as whole words, the numbers in `Boot`, and the state's bytes, by the VMM. (4) The end, or `park` back to 0, and
+    the machine goes on as if nothing had been. The devices come before the memory, as they write into it, and behind the vCPUs, as those ask them for more.
+  - **To go on.** A new machine with the same numbers. The VMM puts back memory and devices, and behind them `level` and `raised`, as some devices set their lines while they are loaded. The rest of `Shared` is as for a first start, `plain` too, which may
+    change until the first ARM instruction, and `Boot` with it but for `Boot.state`. Then all vCPUs start at the monitor's first instruction. The monitor begins with the lines as the saved words have them, and
+    then takes over `level` and `raised`. So a line that went down while all were parked is seen to have done so.
+  - **The monitor takes `level` and `raised` over once before the first ARM instruction, with its interrupts on, at every start.** So a bit that stands in `raised` by then needs no interrupt.
+  - **The VMM marks the state as used before it starts the vCPUs**, and takes none that is marked, or whose disk has changed since. From the first ARM instruction on, the disk is no longer the one that this memory knows. The mark has to
+    outlast a power cut: a file's time that a write changes may not, though its data do. The same holds when the old machine goes on behind a save. Whether a state is whole the VMM says by an end of its own, as a file that was cut short may read as zeros.
+  - **What makes it another machine:** its vCPUs and SPIs by number, `ram`, `firmware`, `gicd`, `gicr`, `counter_hz`, `pa_bits`, and the place and interrupt of the engine have to be as they were. The CPU doesn't: the state has the guest's identity registers with it, and the monitor shows those again, not its own.
+    It refuses the state if one of their fields promises what it, or this host's CPU, can't do. By Arm's rule for these registers a higher value has all that a lower one has; a field for which that isn't so has to be equal.
+    So a newer monitor or CPU goes on with an old state, and one that has lost a feature doesn't.
+  - The bytes' form has a number. A monitor with a new one reads the one before it too, and refuses all others by their number.
+  - **If the bytes are not for this machine**, the monitor makes the call no state, before anything of the guest's has changed, with the reason in its log. The VMM may then start anew.
+  - **The AES engine's keys are never in the state.** They come in `Boot.engine` again.
+  - The monitor copies a state before it checks it, and uses nothing but the copy. It comes from the user's own disk, but a wrong one must not take the monitor along: each register is written as the ARM system would write it, and has to read
+    as it was, or the state is refused. So nothing is dropped without a word, and no state can have what ARM code could not have made.
+  - The first access to a page of the RAM may take milliseconds, also under a lock of the monitor's, if the VMM brings the memory in as it is asked for.
 - **Where the disk fails to give a page of that file, the whole file reads as zeros from then on**, the saving ends, and the VM runs on without it. That can come between two reads of one byte. So
   the monitor copies a record first, then checks the copy and uses nothing but the copy.
 - **The guest's identity registers are the monitor's own**, as only the translator knows what it can do. The VMM gives the address width.

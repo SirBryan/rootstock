@@ -240,7 +240,7 @@ fn registers(vcpu: &Vcpu) -> Registers {
         par: place(Place::Par),
         contextidr: place(Place::Contextidr),
         on: 1,
-        reserved: 0,
+        parked: 0,
     }
 }
 

@@ -910,6 +910,7 @@ impl<'a> Machine<'a> {
             store: stored.map_or(Span::default(), |len| Span { at: STORE, len }),
             firmware: self.firmware(),
             engine: self.engine,
+            state: Span::default(),
         };
         let low = Memory::new(end)?;
         // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.

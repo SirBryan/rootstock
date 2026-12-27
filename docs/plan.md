@@ -121,6 +121,89 @@ monitor and debugger.
 - **Our GPU device, kexts and Metal bundle** see the same registers and rings. The one thing to look at: memory the device shares with the guest must be mapped with the host's own cache type.
 - **`reims-ctl`** picks the accelerator by itself where KVM is there and the CPU suffices, and TCG otherwise. The monitor's file ships beside QEMU, as Ambrosia's does. No setting.
 
+### 2.5 Suspend and resume
+
+Not built. A session of macOS costs a whole start and login today. A machine whose state has been saved could go on where it was: the same disk and the same
+programs. The contract for it is in [interfaces.md](interfaces.md), section 8.
+
+**The rule: only what ARM's architecture knows goes out, in a form of its own, never the monitor's memory.** So a state outlives the monitor that wrote it. What the monitor keeps besides is a cache of that and of the
+guest's memory, and a new monitor makes it again.
+
+| State | Where it is now | |
+|---|---|---|
+| X0 to X30, the stack pointers, PC, PSTATE, V0 to V31, FPCR, FPSR with QC | `state::Cpu`, `Place` | Goes out |
+| EL1's registers for translation, exceptions and threads; TPIDR_EL0, TPIDRRO_EL0 | `Place`, `Shown`, `Private` | Goes out |
+| CSSELR, CNTKCTL, both timers' CTL and CVAL, MDSCR, MDCCINT, the OS lock, breakpoints and watchpoints, the ten halves of the PAC keys | `Place` | Goes out. The keys sign nothing here, but the kernel can read them back |
+| Whether a vCPU is on, and orders to start that it hasn't followed yet | `el1::psci::Power` | Goes out |
+| A kick that a vCPU hasn't had yet, for a lock that macOS waits for | `KICKS` in the monitor | Goes out, a bit for each vCPU. Without it that vCPU would sleep until its next interrupt |
+| Each interrupt's enable, group, priority, route, trigger, pending and active; each vCPU's mask, binary points, mode, active priorities, group enables, and whether its redistributor is awake; the distributor's groups | `gic` | Goes out |
+| The SPIs' lines, and rises not yet taken over | `Shared.level`, `Shared.raised` | The VMM's: it saves both words as they are |
+| The virtual counter | `Shown::cntvct_offset`, from the time-stamp counter | Goes out as one count, read after the last vCPU has stopped, as nothing that anybody has seen may be later. The new monitor makes an offset by which it goes on from there, on its own host's rate. **So the time in between doesn't exist for the counter**, the deadlines of the timers included |
+| The AES engine: key word, beginning, mask, status, last flag, words of an unfinished command, and whether it is QEMU's | `aes` | Goes out. The keys don't: the new machine has them in its `Boot` |
+| RAM, the firmware's memory, memory that devices share with the guest (`Shared.plain`), every device | QEMU | QEMU saves it, but for `plain`: that it makes anew from where the devices are |
+| Shadow tables, watches, address spaces, what is known of faults and sites | `mmu`, `host`, `tables` | Made again by faults |
+| Units, lookup tables, links, return stacks, and the places in units where an exception stopped a vCPU | `cache`, `runtime`, `host` | Made again, from the translation file. A page's code is found by its digest, so the file may have changed meanwhile |
+| Maintenance that a `DSB` has to finish | `Private::unfinished`, the logs | None is left: a new monitor has nothing that is older than the guest's memory |
+| The exclusive monitor and the event register | `Cpu::excl_addr`, `EVENTS` | The first is open, the second set. ARM allows both at any time |
+| Hints of the interrupt controller, `told`, the marks, the timers' lines | `gic`, `percpu`, `Place` | Every vCPU goes in with the marks for a line, a timer and a look, so all three are asked anew |
+
+**What the guest has been promised, and has to find again**, or the resume is refused with a line that says which:
+- the number of vCPUs and SPIs, the memory map, the width of physical addresses, and the counter's frequency;
+- the identity registers, by their values as the guest reads them: it looks once and never again. They are in the state, and the machine that goes on shows them again, whatever its own are. It refuses them field by field, where they promise something
+  that this monitor or this CPU can't do (`Identity::covers` in `el1`). So a monitor with a new feature ends no saved session, and the same comparison answers for a state that was moved to another PC;
+- what a signed pointer looks like: signatures are left out, so it is the pointer itself, and the guest's memory is full of them. If that ever changes, a state from before it has to be refused, or runs in the old way;
+- the line size of the caches, and the block that `DC ZVA` zeroes.
+
+**How the vCPUs come to a whole moment.** `Shared.park` does it today: each stops between two ARM instructions, those that sleep and those that are switched off too, writes its registers and calls parked. Nobody has to wait for a parked one. Four things belong to that:
+1. **A vCPU that sleeps in a call is in the middle of an instruction.** `AwaitKick` has its answer in X0 already, and PC is still at the `hvc`: done again, it would ask for function 0. So a sleeper is shown *behind* its `WFI` or `HVC`,
+   and the resume ends its wait, which ARM and PSCI allow at any time. One in `SYSTEM_SUSPEND` is shown with orders to start. That holds for what is shown alone: the vCPU itself stays where it is, as this machine may go on.
+2. **The registers' places are always current**: a write of TTBR0_EL1 that is noted and not done (`Private::switched`), or a timer's deadline that a unit has moved, is one that the host has not acted on yet, and a new monitor acts on what is there.
+3. **The shared part is written by the last vCPU that parks**: from then on nothing of it changes, so nobody waits. It does what a command of the AES engine may have left to do, first.
+4. **Each park has a number.** The VMM may ask again before the slowest vCPU has come back from the time before, and would then count that one twice. So `park` is 0 or a number that goes up, and the vCPUs are counted by it, those that are switched off among them.
+
+**How a machine is resumed.** The VMM starts the monitor as for a first start, with `Boot.state` naming the bytes. The first vCPU checks them, sets up the interrupt controller, the power words, the counter's offset, the engine, and every vCPU's registers, while the others wait. Each then goes on
+where it would else wait for PSCI's orders, once its switch says that it is on. It goes in with `LOOK` set and all levels taken over anew. A reset later starts at `Boot.arm_entry` as ever, with no state.
+
+**A state is used once.** As soon as the guest runs, its disk goes on from there, and the memory in the state knows of a disk that is no more: a second machine from the same state would write over the first one's file systems.
+So the VMM marks a state as used, on the disk and for good, *before* the first ARM instruction, and refuses it if any file of the machine has changed since it was saved: the disk, the auxiliary storage. Beside the state stand the QEMU, the monitor and the form that it is for.
+Who saves writes to another name, then syncs, renames, and only then ends the old machine; the file goes once the new one runs.
+
+**When a state is refused, the machine starts anew, and its disk is as after a power cut**: the user logs in again, macOS repairs its file system as it does after one, and documents are as their programs last saved them. The user is told which it was, and why, before that start, and nothing deletes the state meanwhile.
+So suspending must never be the only copy of anything: it stands in for leaving the machine on, not for saving. Before it saves, whoever asks for it could have the guest write its files out, which makes that case mild.
+(A test without a disk may take one state twice.)
+
+**What the seconds are.** The mark: from the command to a desktop that can be used in less than 5 s with 8 GiB of memory. Not measured. The monitor's part is some 30 KB of state, then faults and units for what the guest touches first, as after any switch to a program that ran a while ago. The memory decides, and it is best read whole
+into large pages of the machine's own, before the guest runs. Measured on 27 December 2026 on a host with an NVMe disk of 7 GB/s (980 PRO, btrfs), with a file of 2.15 GB that was not in the host's memory: 8 threads that read
+pieces of 2 MiB took 0.85 to 0.99 s, one thread 1.2 s, and 4 KiB at a time 2.2 to 3.1 s. So 8 GiB are 3.5 to 3.9 s, and pages of zeros need not be read. A file mapped privately is there at once, but each page that is touched first costs
+60 µs from the disk and 2.5 from the host's memory, and it has small pages for good.
+
+**What the design leaves to others to answer:**
+- *The graphics device* saves and loads its state for x86-64 guests, on AMD and Intel and not on NVIDIA. Nothing in that is bound to the kind of guest, but for two things: it takes up its way for interrupts again after a load, and ours is another; and it puts pieces of its memory into the
+  guest's addresses after the load and before the guest runs. For the monitor that is `Shared.plain`, as at any time.
+- *The small devices of `vmapple`*: the AES engine, the firmware's block device, the configuration, the clock and the one for panics have no saved state in QEMU yet, and QEMU doesn't say so.
+- *The clock.* The guest's counter stands still, and the machine's clock doesn't. Whether macOS puts its time right by itself, and how soon, is seen in the first resume.
+- *The network.* Connections to the outside are gone after a while, as on any machine that slept.
+- *A state holds all of the guest's memory*, and so passwords and keys. **It lies on the user's disk, never leaves their computer, and has the same rights as the VM's disk image.**
+
+**The thinnest proof, and what comes after it.** Each step has its pass mark:
+
+| Step | Done when |
+|---|---|
+| 1. A bare program in `run-vm` on one vCPU, stopped at a random moment, put into a new monitor, and gone on | All programs of `bare` say what the chip said, stopped 100 times each at random moments. That has the registers, EL0 and EL1, page tables, timers, interrupts, exclusives and code that changes itself |
+| 2. The same with several vCPUs, and twice from one state | The programs with 4 vCPUs too, `order` and `wakes` among them. Planted faults show in it: a register left out, an interrupt that was active or pending, a line that went down while all were parked, the counter not set back, a lost kick, a job of the AES engine that was left, a second park that counts a vCPU of the first |
+| 3. Linux in `run-vm` | It goes on in its tests, 100 of 100, and what it has compiled before runs again from the translation file |
+| 4. Linux in QEMU with a disk and network | Its files are whole after a resume in the middle of a copy, by their sums. A state is refused by a machine with other numbers, by name |
+| 5. macOS without our graphics device, over SSH | It goes on after a resume, ten times one after the other; its log has no complaint of ours, its clock is right within a minute |
+| 6. macOS on its desktop | The picture is there, an app that was open goes on, and the seconds from the command to the first click that is answered |
+
+**What is left.**
+
+| Part | What | Needs |
+|---|---|---|
+| D. QEMU | Section 8's order of steps; memory by the way that is faster; the state of `vmapple`'s small devices; steps 4 and 5 | Its own test: a stand-in monitor that writes known bytes and checks them |
+| E. The graphics device | Its way for interrupts after a load, with our accelerator | D |
+| F. `reims-ctl` | arm64 allowed; where the file is, that it is used once, and a plain start when a state is refused | D |
+
 ## 3. How it is tested
 
 | Level | Test | Runs on |
