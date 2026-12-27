@@ -61,6 +61,11 @@ const fn id(space: usize) -> SpaceId {
     SpaceId::own(asid(space), (space % 2) as u8)
 }
 
+/// Where a frame is in the guest's memory.
+const fn memory(frame: u64) -> u64 {
+    frame * PAGE
+}
+
 /// A page's mapping: how often it changed, and the frame.
 fn mapping(generation: u64, frame: u64) -> u64 {
     generation << 8 | frame
@@ -208,6 +213,12 @@ struct Did {
     made: [u64; 3],
     /// Were in a region.
     ran: u64,
+    /// Placed one where there was one before.
+    replaced: u64,
+    /// Came back to a unit by the return stack, and did so though it had not been quiet since an earlier turn.
+    returned: u64,
+    /// Had a unit or a region dropped that it was in.
+    met: u64,
 }
 
 impl Did {
@@ -218,6 +229,9 @@ impl Did {
         self.kept += more.kept;
         self.made = core::array::from_fn(|what| self.made[what] + more.made[what]);
         self.ran += more.ran;
+        self.replaced += more.replaced;
+        self.returned += more.returned;
+        self.met += more.met;
     }
 }
 
@@ -232,6 +246,10 @@ struct Vcpu<'a> {
     /// The frames that a walk of its own has led to, by the page, in each space.
     found: [[u64; PAGES as usize]; SPACES],
     random: Random,
+    /// The return stack: ARM addresses, and the code there. It asks for no mark, and is empty whenever the vCPU is quiet.
+    returns: Vec<(u64, u64)>,
+    /// The moment before it was last quiet.
+    seen: Option<Moment>,
     did: Did,
 }
 
@@ -240,8 +258,17 @@ impl Vcpu<'_> {
         self.kind != Kind::Bare
     }
 
-    fn quiet(&self) {
+    fn quiet(&mut self) {
+        self.returns.clear();
+        self.seen = Some(self.cache.now());
         self.cache.quiet(self.number);
+    }
+
+    /// As the runtime does it between two units: what it has on its return stack stays good if nothing was dropped.
+    fn settle(&mut self) {
+        if self.seen != Some(self.cache.now()) {
+            self.quiet();
+        }
     }
 
     /// A walk to a page's frame.
@@ -266,7 +293,7 @@ impl Vcpu<'_> {
         let cache = self.cache;
         cache.find(self.number, key, word, since, |pages| {
             for page in pages {
-                let is_there = self.walk(page_of(page.key.va_page)) == page.key.frame;
+                let is_there = memory(self.walk(page_of(page.key.va_page))) == page.key.frame;
                 page.found = is_there.then_some(Mapping::PAGE);
             }
         })
@@ -285,7 +312,7 @@ impl Vcpu<'_> {
             let frame = self.walk(page);
             let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
             let key = Key {
-                frame,
+                frame: memory(frame),
                 va_page: va(page),
                 ctx: Ctx(0),
             };
@@ -322,16 +349,27 @@ impl Vcpu<'_> {
     fn make_region(&mut self, pc: u64) {
         let first = page_of(pc);
         let step = 1 + self.random.below(PAGES - 1);
-        let count = 2 + self.random.below(PAGES - 1);
-        let since = self.cache.now();
-        let mut pages: Vec<(u64, u64, u32)> = Vec::new();
+        // Mostly of a few.
+        let count = 1 + self.random.below(PAGES).min(self.random.below(PAGES));
+        let mut those: Vec<u64> = Vec::new();
         for page in (0..count).map(|n| (first + n * step) % PAGES) {
-            if pages.iter().all(|&(other, ..)| other != page) {
-                let frame = self.walk(page);
-                let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
-                pages.push((page, frame, version));
+            if !those.contains(&page) {
+                those.push(page);
             }
         }
+        // Whoever has one made has most often been in all of its pages, and has their marks.
+        if self.random.below(8) != 0 {
+            for page in &those {
+                let _: Found = self.get(va(*page) + pc % PAGE);
+            }
+        }
+        let since = self.cache.now();
+        let its = |page| {
+            let frame = self.walk(page);
+            let version = self.guest.bytes[frame as usize].load(Ordering::SeqCst);
+            (page, frame, version)
+        };
+        let pages: Vec<(u64, u64, u32)> = those.into_iter().map(its).collect();
         if self.random.below(4) == 0 {
             std::thread::yield_now();
         }
@@ -339,11 +377,12 @@ impl Vcpu<'_> {
         let target = next.wrapping_sub(va(first)).cast_signed();
         let image = region((pc % PAGE / 4) as u32, target, &pages);
         let key = |&(page, frame, _): &_| Key {
-            frame,
+            frame: memory(frame),
             va_page: va(page),
             ctx: Ctx(0),
         };
         let keys: Vec<Key> = pages.iter().map(key).collect();
+        let had = self.cache.has_region(&keys[0], (pc % PAGE / 4) as u32);
         for tries in 0..4 {
             let became = match self.cache.place_region(&keys, since, &image, &self.at) {
                 Ok(_) => 0,
@@ -357,6 +396,7 @@ impl Vcpu<'_> {
                 Err(error) => panic!("{error:?}"),
             };
             self.did.made[became] += 1;
+            self.did.replaced += u64::from(had && became == 0);
             return;
         }
     }
@@ -380,7 +420,7 @@ impl Vcpu<'_> {
         let origin = unsafe { self.cache.origin(host) };
         let its = origin.map(|origin| (origin.key.frame, origin.pc));
         let pc = va(page) + u64::from(word) * 4;
-        assert_eq!(its, Some((frame, pc)), "at {host:x}");
+        assert_eq!(its, Some((memory(frame), pc)), "at {host:x}");
     }
 
     /// Runs the unit at `host`, which must be the code of `pc`. Returns where its jump goes, by ARM
@@ -435,6 +475,30 @@ impl Vcpu<'_> {
         let distance = unsafe { &*((host + u64::from(STAMP) + 1) as *const AtomicU32) };
         let distance = distance.load(Ordering::Acquire).cast_signed();
         (host + u64::from(STAMP) + 5).wrapping_add_signed(distance.into())
+    }
+
+    /// This vCPU is in the unit at `host`. Now and then that is a call, which leaves the way back on the return stack, or the runtime has
+    /// it dropped as it had to help. Where the vCPU goes if it is a return.
+    fn call_or_return(&mut self, host: u64, pc: u64) -> Option<(u64, u64)> {
+        // SAFETY: as in `run`.
+        let is_region = unsafe { ((host + 8) as *const u64).read_volatile() } & REGION != 0;
+        match self.random.below(64) {
+            // A region has none of the pairs of the calls that it goes through.
+            0..20 if !is_region => self.returns.push((pc, host)),
+            20..40 => {
+                let to = self.returns.pop()?;
+                self.did.returned += 1;
+                return Some(to);
+            }
+            40 => {
+                // SAFETY: this vCPU is in the unit, and is quiet only later.
+                let origin = unsafe { self.cache.origin(host + u64::from(NOPS)) };
+                let has_gone = origin.is_some_and(|origin| self.cache.met_unknown(&origin));
+                self.did.met += u64::from(has_gone);
+            }
+            _ => {}
+        }
+        None
     }
 
     /// The unit behind what is at `at`, if that is a gate in front of the code of `pc`. `None` if it is shut.
@@ -517,19 +581,25 @@ impl Vcpu<'_> {
         while !self.guest.is_over() {
             if self.guest.is_ahead() {
                 // Nobody waits for it meanwhile, so the changes catch up at once.
+                self.returns.clear();
+                self.seen = None;
                 self.cache.away(self.number);
                 std::thread::yield_now();
                 continue;
             }
-            self.quiet();
             // Every other turn goes on where the last one began, as what a vCPU has found is mostly gone by the time that it comes
             // to the same place by chance.
             let goes_on = self.random.below(2) == 0;
             if self.is_marking() && !goes_on {
                 self.space = self.random.below(SPACES as u64) as usize;
             }
-            self.cache.go_to(self.number, id(self.space));
-            self.quiet();
+            if goes_on && self.kind == Kind::Regions && self.seen.is_some() {
+                self.settle();
+            } else {
+                self.quiet();
+                self.cache.go_to(self.number, id(self.space));
+                self.quiet();
+            }
             if self.random.below(16) == 0 {
                 // A `TLBI` of its own, for the program or for all.
                 let all = SpaceId::own(0, 0)..=SpaceId::GLOBAL;
@@ -539,16 +609,19 @@ impl Vcpu<'_> {
                 let ranges = [0..=u64::MAX, 0..=va(PAGES)];
                 let range = ranges[self.random.below(2) as usize].clone();
                 self.cache.forget(Some(self.number), spaces, range);
+                // Its own code asks for no mark.
+                self.quiet();
             }
             if self.random.below(64) == 0 {
                 self.cache.drop_table(Ctx(0));
                 self.quiet();
             }
+            let mut pc = if goes_on { last } else { self.random_pc() };
+            last = pc;
             if self.kind == Kind::Regions && self.random.below(8) == 0 {
-                // Mostly one that is entered where this vCPU goes next.
-                let pc = if goes_on { last } else { self.random_pc() };
+                // It is entered where this vCPU goes next.
                 self.make_region(pc);
-                self.quiet();
+                self.settle();
             }
             let Some(table) = self.cache.table(Ctx(0)) else {
                 self.cache.drop_table(Ctx(0));
@@ -562,8 +635,6 @@ impl Vcpu<'_> {
                 // The host takes the CPU away for a while, with a table that is not to become another space's.
                 loses_its_cpu(self.random.below(32));
             }
-            let mut pc = if goes_on { last } else { self.random_pc() };
-            last = pc;
             // As translated code does, or as the runtime does for it.
             let by_itself = self.random.below(2) == 0;
             let known = if by_itself {
@@ -601,6 +672,12 @@ impl Vcpu<'_> {
                     }
                 }
                 let next = self.run(host, pc);
+                if self.kind == Kind::Regions
+                    && let Some((to, at)) = self.call_or_return(host, pc)
+                {
+                    (pc, host) = (to, at);
+                    continue;
+                }
                 // SAFETY: a stub's bytes, written before the unit could be found, or a unit's.
                 let stub = unsafe { (next as *const u8).read_volatile() };
                 // No unit begins with such an address.
@@ -627,7 +704,7 @@ impl Vcpu<'_> {
                     }
                     let since = self.cache.now();
                     let key = Key {
-                        frame: self.walk(page),
+                        frame: memory(self.walk(page)),
                         va_page: pc & !(PAGE - 1),
                         ctx: Ctx(0),
                     };
@@ -686,13 +763,22 @@ fn change(cache: &Cache, guest: &Guest) {
             // Every other time the same bytes are written again.
             let new = random.below(2) as u32;
             let version = guest.bytes[frame].fetch_add(new, Ordering::SeqCst) + new;
-            if random.below(4) == 0 {
+            let now = |at: u64| guest.bytes[(at / PAGE) as usize].load(Ordering::SeqCst);
+            let how = random.below(4);
+            if how == 0 {
+                // The whole line that has the words.
+                let line = Lines::of(memory(frame as u64));
+                finish(cache.drop_lines(&line, |at, to| {
+                    to.fill(now(at));
+                    true
+                }));
+            } else if how == 1 {
                 finish(cache.drop_changed(|key, _, to| {
-                    to.fill(guest.bytes[key.frame as usize].load(Ordering::SeqCst));
+                    to.fill(now(key.frame));
                     true
                 }));
             } else {
-                finish(cache.drop_frame(frame as u64));
+                finish(cache.drop_frame(memory(frame as u64)));
             }
             guest.bytes_settled[frame].store(version, Ordering::SeqCst);
         } else {
@@ -754,7 +840,8 @@ fn run(kind: Kind) {
             && did.kept > 100
             && passed > 200
             && (kind == Kind::Bare || taken_over > 200)
-            && (kind != Kind::Regions || did.ran > 150)
+            && (kind != Kind::Regions
+                || did.ran > 150 && did.replaced > 20 && did.returned > 1_000 && did.met > 100)
         {
             return;
         }
@@ -762,6 +849,17 @@ fn run(kind: Kind) {
     panic!(
         "too little happened in {ROUNDS} rounds: {did:?}, {taken_over} pages were taken over, {passed} stops passed"
     );
+}
+
+/// Ends the round for all threads if its own fails: the others would wait for the turns that it had to take.
+struct Ends<'a>(&'a AtomicBool);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What the vCPUs did, the pages taken over, and the stops that they came to.
@@ -815,6 +913,8 @@ fn round(kind: Kind, number: u64) -> (Did, [u64; 2]) {
                     space: 0,
                     found: Default::default(),
                     random,
+                    returns: Vec::new(),
+                    seen: None,
                     did: Did::default(),
                 };
                 // A failed vCPU must not leave the others waiting for its `quiet`.
@@ -832,6 +932,7 @@ fn round(kind: Kind, number: u64) -> (Did, [u64; 2]) {
         for seed in 1..=2 {
             let (cache, guest) = (&cache, &guest);
             scope.spawn(move || {
+                let _ends = Ends(&guest.stop);
                 let mut random = Random((seeds + seed) << 32);
                 let mut next = 0;
                 while !guest.is_over() {
@@ -842,7 +943,7 @@ fn round(kind: Kind, number: u64) -> (Did, [u64; 2]) {
                     }
                     next = turns + PACE;
                     let _: Moment = match random.below(4) {
-                        0 => cache.drop_frame(random.below(FRAMES)),
+                        0 => cache.drop_frame(memory(random.below(FRAMES))),
                         n => cache.forget(None, SpaceId::all_of((n % 2) as u16), 0..=u64::MAX),
                     };
                     std::thread::yield_now();
@@ -852,6 +953,7 @@ fn round(kind: Kind, number: u64) -> (Did, [u64; 2]) {
         // And one looks which ways are taken.
         let (looks, seen) = (&cache, &guest);
         scope.spawn(move || {
+            let _ends = Ends(&seen.stop);
             let (mut last, mut turns) = (None, 0);
             while !seen.is_over() {
                 last = looks.next_page(last.as_ref());
@@ -866,7 +968,10 @@ fn round(kind: Kind, number: u64) -> (Did, [u64; 2]) {
                 }
             }
         });
-        change(&cache, &guest);
+        {
+            let _ends = Ends(&guest.stop);
+            change(&cache, &guest);
+        }
         let mut all = Did::default();
         for vcpu in vcpus {
             all.add(&vcpu.join().unwrap().unwrap());
