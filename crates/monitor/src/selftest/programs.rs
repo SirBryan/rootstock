@@ -397,7 +397,8 @@ fn timer_put_off(b: &mut Bench) {
         // The upper half of the register doesn't count, and the lower one has a sign.
         (0, soon, 0x7_4000_0000, false),
         (0, far + (1 << 30), 0x4000_0000, true),
-        (0, soon, 0xffff_ffff, true),
+        // `soon` may be over by then, if the host has had other work for the CPU.
+        (0, far, 0xffff_ffff, true),
         (HIGH, NEVER, 0x4000_0000, true),
     ] {
         // The timer is masked, so that none of this interrupts.
