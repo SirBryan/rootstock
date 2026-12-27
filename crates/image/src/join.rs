@@ -159,6 +159,7 @@ impl<'a> Group<'a> {
             words: &self.words,
             rows,
             maps: &maps,
+            trail: &[],
             entries: &entries,
             exits: &exits,
             relocs: &relocs,
@@ -217,6 +218,7 @@ mod tests {
                 }
             }),
             v: [Home::Slot; 32],
+            made: Vec::new(),
         };
         let maps = [random.below(4), random.below(4) + 4].map(map).to_vec();
         let mut unit = Unit {

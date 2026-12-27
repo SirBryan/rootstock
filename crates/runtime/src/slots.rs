@@ -51,12 +51,23 @@ impl Slots {
 
     /// The vCPU goes on with `frame`, in `origin`. `None`: between two units, in a gate or in the stub of an exit.
     pub(crate) fn spoil(&self, cpu: &mut Cpu, frame: &Frame, plan: &Plan, origin: Option<&Origin>) {
+        // A region has other things in these places, which it wants back.
+        if origin.is_some_and(|origin| origin.region.is_some()) {
+            return;
+        }
         let starts = origin.is_none_or(|origin| frame.rip == origin.start);
         let at = origin.map_or(FlagsAt::Saved, |origin| origin.row.flags);
         let map = origin
             .and_then(|origin| origin.map)
             .map(|homes| homes.map());
-        if !matches!(at, FlagsAt::Saved | FlagsAt::SavedAnd(_)) {
+        if !matches!(
+            at,
+            FlagsAt::Saved
+                | FlagsAt::SavedAnd(_)
+                | FlagsAt::Of { .. }
+                | FlagsAt::Chain { .. }
+                | FlagsAt::Word
+        ) {
             if starts {
                 cpu.flags = Flags::from_arm(!to_arm(at, cpu.flags, frame.eflags));
             } else if let Some(left) = &self.0 {

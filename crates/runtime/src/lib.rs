@@ -726,6 +726,8 @@ impl<'a> Runtime<'a> {
                         self.frame.rip = rip.wrapping_add(behind);
                     }
                     let way = self.stub(vcpu, host, translator, stub, &at);
+                    let quick = at.origin.region.is_none();
+                    assert!(quick || way.is_some(), "a region has a stub that returns");
                     self.exits.keep(at);
                     way
                 }
@@ -752,6 +754,10 @@ impl<'a> Runtime<'a> {
                         without_address(vcpu, host, word, reach)
                     };
                     let way = match answer {
+                        // The registers have gone to places where a region has something else.
+                        AfterFault::Next(Next::Resume) if origin.region.is_some() => {
+                            Some(Way::To(origin.pc, None))
+                        }
                         AfterFault::Next(Next::Resume) => {
                             self.frame.rip = origin.mended(rip);
                             None
@@ -891,7 +897,7 @@ impl<'a> Runtime<'a> {
     fn behind(&self, origin: &Origin) -> Behind {
         let pc = origin.pc.wrapping_add(4);
         // Others were done together with it, and they are still to do.
-        let alone = origin.row.len == 1;
+        let alone = origin.row.len == 1 && origin.region.is_none();
         let behind = alone.then(|| {
             // SAFETY: as in `origin`, which found this one since the vCPU left.
             unsafe { self.cache.behind(origin) }
@@ -1031,6 +1037,9 @@ impl<'a> Runtime<'a> {
     /// The ARM CPU's state at the start of the instruction `origin`.
     fn take(&mut self, vcpu: &mut Vcpu, origin: &Origin, moves: &Moves) {
         moves.store(&mut vcpu.cpu, &mut self.frame, origin.row.flags);
+        if let Some(region) = &origin.region {
+            registers::make(region, &mut vcpu.cpu, &self.frame, origin.row.flags);
+        }
         vcpu.cpu.pc = origin.pc;
     }
 
@@ -1215,6 +1224,7 @@ fn clear(unit: &mut Unit) {
     unit.entries.clear();
     unit.side.clear();
     unit.maps.clear();
+    unit.is_region = false;
     unit.exits.clear();
     unit.relocs.clear();
 }

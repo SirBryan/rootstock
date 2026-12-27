@@ -12,6 +12,7 @@ pub mod reader;
 pub mod sha256;
 pub mod side;
 pub mod source;
+pub mod trail;
 
 pub use image::*;
 pub use join::join;

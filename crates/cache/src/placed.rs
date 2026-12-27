@@ -23,8 +23,8 @@ use crate::chunks::CHUNK;
 use crate::orders::step;
 use crate::regions::Region;
 use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses};
-use crate::{Area, Found, Key, NONE, Origin, UnitId, level};
-use image::{GRAIN, Notes};
+use crate::{Area, Found, InRegion, Key, NONE, Origin, UnitId, level};
+use image::{GRAIN, Named, Notes};
 
 pub(crate) struct Placed {
     pub(crate) key: Key,
@@ -285,11 +285,13 @@ impl Shared {
         (is_one || Guesses::may_have_exit(at)).then_some((slot, unit))
     }
 
-    fn origin(&self, slot: u32, unit: &Placed, notes: &Notes<'_>, row: Row) -> Option<Origin> {
-        let map = match row.map.index() {
-            Some(index) => Some(notes.maps.get(index)?),
-            None => None,
-        };
+    fn origin(
+        &self,
+        slot: u32,
+        unit: &Placed,
+        notes: &Notes<'_>,
+        Named { row, map, made }: Named,
+    ) -> Option<Origin> {
         let (key, pc) = unit.place_of(row.word);
         Some(Origin {
             unit: UnitId {
@@ -300,6 +302,10 @@ impl Shared {
             row,
             start: self.areas[level(unit.key.ctx)].run + u64::from(unit.at + row.host),
             map,
+            region: made.map(|made| InRegion {
+                first: unit.key.va_page,
+                made,
+            }),
             pc,
             instruction: notes.source.word(row.word),
         })
@@ -480,7 +486,7 @@ impl Units {
             slot,
             generation: self.generation(slot),
         };
-        Some((id, unit.notes().side.locate(inside)?))
+        Some((id, unit.notes().row(inside)?.row))
     }
 }
 
@@ -504,8 +510,7 @@ impl Left {
         // SAFETY: the caller's word.
         let (slot, unit, inside) = unsafe { self.0.at(host) }?;
         let notes = unit.notes();
-        self.0
-            .origin(slot, unit, &notes, notes.side.locate(inside)?)
+        self.0.origin(slot, unit, &notes, notes.row(inside)?)
     }
 
     /// The page now of a word of a unit that [`Left::origin`] once named, and its address. `None`: the unit is another by now, or
@@ -543,8 +548,8 @@ impl Left {
         // SAFETY: the caller's word.
         let (slot, unit, inside) = unsafe { self.0.at(host) }?;
         let notes = unit.notes();
-        self.0
-            .origin(slot, unit, &notes, notes.side.way_in(inside, word)?)
+        let row = notes.mapped(notes.side.way_in(inside, word)?)?;
+        self.0.origin(slot, unit, &notes, row)
     }
 
     /// The row behind that of `origin`.
@@ -556,8 +561,7 @@ impl Left {
         // SAFETY: the caller's word.
         let (slot, unit, inside) = unsafe { self.0.at(origin.start) }?;
         let notes = unit.notes();
-        self.0
-            .origin(slot, unit, &notes, notes.side.behind(inside)?)
+        self.0.origin(slot, unit, &notes, notes.row_behind(inside)?)
     }
 
     /// The unit of an exit whose data is at a place in a level's area.

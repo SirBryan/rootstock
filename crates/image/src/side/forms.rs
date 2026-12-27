@@ -90,6 +90,7 @@ pub(super) const fn state(flags: FlagsAt) -> Option<u32> {
         FlagsAt::Logic => 3,
         FlagsAt::FpCompare { swapped: false } => 4,
         FlagsAt::FpCompare { swapped: true } => 5,
+        FlagsAt::Of { .. } | FlagsAt::Chain { .. } | FlagsAt::Word => return None,
         FlagsAt::SavedAnd(_) => return None,
     })
 }
@@ -247,6 +248,8 @@ pub(super) const fn flags_code(flags: FlagsAt) -> (u8, u8) {
         FlagsAt::Logic => (3, 0),
         FlagsAt::FpCompare { swapped } => (4, swapped as u8),
         FlagsAt::SavedAnd(HostFlags(flags)) => (5, flags),
+        // None of a quick unit's rows.
+        FlagsAt::Of { .. } | FlagsAt::Chain { .. } | FlagsAt::Word => (6, 0),
     }
 }
 

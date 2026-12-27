@@ -171,6 +171,7 @@ const FREE: u16 = u16::MAX;
 const NOWHERE: RegisterMap = RegisterMap {
     x: [Home::Slot; 32],
     v: [Home::Slot; 32],
+    made: Vec::new(),
 };
 
 /// Puts into a map that has none yet the registers that are held.

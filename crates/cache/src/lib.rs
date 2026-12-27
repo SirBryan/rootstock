@@ -189,6 +189,15 @@ pub struct Middle {
     pub start: u64,
 }
 
+/// What there is to know of a stop in a [region](unit::Unit::is_region).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InRegion {
+    /// The address of the region's first page.
+    pub first: u64,
+    /// [`unit::RegisterMap::made`] of the row.
+    pub made: Vec<(u8, unit::Made)>,
+}
+
 /// What the code at a host address was made from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin {
@@ -201,6 +210,8 @@ pub struct Origin {
     pub start: u64,
     /// Where the registers are at the row's start; `None`: where the plan puts them.
     pub map: Option<Homes>,
+    /// If the unit is a [region](unit::Unit::is_region): whoever has taken the registers from there goes on in other code.
+    pub region: Option<InRegion>,
     /// The ARM instruction's address, and its word. `None` for integer arithmetic and branches: they are always
     /// done by their code.
     pub pc: u64,

@@ -8,7 +8,9 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use unit::{CALL, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Unit};
+use unit::{
+    CALL, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Stub, Unit,
+};
 
 use super::*;
 use crate::area::load_16;
@@ -4076,7 +4078,11 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
     let b = bench();
     let mut unit = piece(6, 0);
     let homes = [Home::Reg(3); 32];
-    unit.maps = vec![RegisterMap { x: homes, v: homes }];
+    unit.maps = vec![RegisterMap {
+        x: homes,
+        v: homes,
+        made: Vec::new(),
+    }];
     unit.side[1].map = MapId(1);
     let mut words = WORDS;
     words[7] = 0xd503_201f;
@@ -4214,6 +4220,36 @@ fn the_table_asked_for_longest_ago_makes_room_and_waits_for_the_vcpus_in_it() {
     assert!(table(1).is_none());
     // The kernel's have room of their own.
     assert!(b.cache.table(EL1).is_some());
+}
+
+#[test]
+fn a_region_with_a_stub_that_returns_is_refused() {
+    let map = RegisterMap {
+        x: [Home::Slot; 32],
+        v: [Home::Slot; 32],
+        made: Vec::new(),
+    };
+    let with = |id| Unit {
+        code: vec![0xcc; 16],
+        used: core::iter::once(0..1).collect(),
+        entries: vec![EntryPoint { word: 0, host: 0 }],
+        side: vec![Row {
+            host: 0,
+            word: 0,
+            len: 1,
+            flags: FlagsAt::Saved,
+            map: MapId(1),
+            commit: u16::MAX,
+            enter: false,
+        }],
+        maps: vec![map.clone()],
+        relocs: vec![Reloc::Stub { at: 4, id }],
+        is_region: true,
+        ..Unit::default()
+    };
+    let made = |id| Image::new(&with(id), &[0; 1024]).err();
+    assert_eq!(made(Stub::Lookup), None);
+    assert_eq!(made(Stub::Op(0)), Some(Malformed::Relocs));
 }
 
 #[test]

@@ -211,6 +211,7 @@ fn template() -> Unit {
         RegisterMap {
             x: core::array::from_fn(at),
             v: core::array::from_fn(at),
+            made: Vec::new(),
         }
     };
     Unit {
@@ -233,6 +234,7 @@ fn template() -> Unit {
             },
             Reloc::Known { at: 60, id: 0 },
         ],
+        is_region: false,
     }
 }
 

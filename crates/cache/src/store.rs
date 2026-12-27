@@ -879,9 +879,11 @@ mod tests {
             maps: vec![RegisterMap {
                 x,
                 v: [Home::Reg(31); 32],
+                made: Vec::new(),
             }],
             exits: vec![Exit { host: 3, target }],
             relocs,
+            is_region: false,
         }
     }
 

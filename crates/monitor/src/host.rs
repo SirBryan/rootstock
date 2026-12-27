@@ -923,7 +923,8 @@ impl Monitor {
         };
         let mut words = vec::Vec::new();
         let words = crate::checks::read(&key, &mut words);
-        if !image.is_of(words) {
+        // A region has a path too, which nobody has kept.
+        if !image.is_of(words) || image.unit().is_region {
             return;
         }
         let (mut known, mut tagged) = (unit::Words::NONE, vec::Vec::new());

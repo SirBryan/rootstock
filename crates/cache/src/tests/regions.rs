@@ -1,7 +1,9 @@
 //! Units with words of several pages.
 
 use super::*;
-use crate::Lines;
+use unit::Made;
+
+use crate::{InRegion, Lines};
 
 /// The first word of the second page.
 const SECOND_WORD: u32 = 4096;
@@ -315,6 +317,58 @@ fn a_row_of_a_region_is_of_the_page_that_its_word_is_in() {
         rows.each_ref().map(|row| two.b.still(row)),
         [Some(A), Some(B)]
     );
+}
+
+/// An interrupt leads out of it, and an ERET to that place into the quick unit: the registers are elsewhere in the region.
+#[test]
+fn nobody_goes_on_in_the_middle_of_a_region() {
+    let two = two();
+    let b = &two.b;
+    let made = vec![(3, Made::Value(5)), (32, Made::Register { arm: 3, add: 1 })];
+    let mut unit = piece(0, 64);
+    unit.is_region = true;
+    let mut map = RegisterMap {
+        x: [Home::Slot; 32],
+        v: [Home::Slot; 32],
+        made: made.clone(),
+    };
+    map.x[3] = Home::Made;
+    unit.maps = vec![map];
+    unit.side.iter_mut().for_each(|row| row.map = MapId(1));
+    let refused = |unit: &Unit| Image::new(unit, &vec![7; 8192]).err();
+    let mut with_way_in = unit.clone();
+    with_way_in.side[1].enter = true;
+    assert_eq!(refused(&with_way_in), Some(Malformed::Side));
+    unit.side[1].word = SECOND_WORD;
+    unit.used = [0..1, SECOND_WORD..SECOND_WORD + 1].into_iter().collect();
+    let image = Image::new(&unit, &vec![7; 8192]).unwrap();
+    let pages = [FIRST, SECOND];
+    let placed = b.cache.place_region(&pages, b.cache.now(), &image, &b.at);
+    let (_, open, _) = gate_of(two.way());
+    let stop = b.origin(open + 3).unwrap();
+    assert_eq!((stop.unit, stop.pc), (placed.unwrap(), B));
+    assert_eq!(stop.region, Some(InRegion { first: A, made }));
+    // SAFETY: nobody frees units meanwhile.
+    assert_eq!(unsafe { b.cache.left_at(&stop) }, None);
+}
+
+/// The translator looks for a map among its last ones only.
+#[test]
+fn two_rows_of_a_region_may_have_the_same_map_twice() {
+    let mut unit = piece(0, 64);
+    unit.is_region = true;
+    let map = |home| RegisterMap {
+        x: [home; 32],
+        v: [Home::Slot; 32],
+        made: Vec::new(),
+    };
+    unit.maps = vec![map(Home::Reg(3)), map(Home::Reg(3))];
+    for (row, number) in unit.side.iter_mut().zip(1..) {
+        row.map = MapId(number);
+    }
+    let again = Image::new(&unit, &vec![7; 8192]).unwrap().unit();
+    assert_eq!(again.maps, [map(Home::Reg(3))]);
+    assert_eq!(again.side.len(), unit.side.len());
 }
 
 /// The word that changes is in the second page, and no other unit has it.

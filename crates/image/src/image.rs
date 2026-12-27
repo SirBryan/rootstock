@@ -20,13 +20,35 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use unit::{CALL, EntryPoint, Exit, JCC, JMP, Malformed, Reloc, Row, Stub, Unit};
+use unit::{
+    CALL, EntryPoint, Exit, JCC, JMP, Made, Malformed, MapId, RegisterMap, Reloc, Row, Stub, Unit,
+};
 
 use crate::maps::{Homes, Maps};
 use crate::reader::{Reader, Short, list, number, pair, varint};
 use crate::side::Side;
 use crate::source::{Source, Words};
+use crate::trail::{self, Trail};
 use crate::{PAGE, REGION_PAGES, maps, side, source};
+
+/// A row and where the registers are there.
+pub struct Named {
+    pub row: Row,
+    /// The unit's own map, if the row names one.
+    pub map: Option<Homes>,
+    /// [`RegisterMap::made`], if it is a region.
+    pub made: Option<Vec<(u8, Made)>>,
+}
+
+impl Named {
+    fn in_region((row, map): (Row, RegisterMap)) -> Named {
+        Named {
+            row,
+            map: Some(Homes::of(&map)),
+            made: Some(map.made),
+        }
+    }
+}
 
 /// A unit as bytes, checked. Copies share them, and so do the units of one record of the file.
 #[derive(Clone, Debug)]
@@ -178,9 +200,21 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
     });
     let exits = exits.collect::<Result<Vec<_>, _>>()?;
 
-    let mut rows = side::Packer::new(unit.side.len());
-    unit.side.iter().for_each(|row| rows.add(*row));
-    let maps: Vec<Homes> = unit.maps.iter().map(Homes::of).collect();
+    let mut trail = Vec::new();
+    let (mut side, mut maps) = (&unit.side[..], &unit.maps[..]);
+    if unit.is_region {
+        // The runtime would take the registers and go on in it, where their places have something else.
+        let returns =
+            |reloc: &Reloc| matches!(reloc, Reloc::Stub { id, .. } if id.behind().is_some());
+        if unit.relocs.iter().any(returns) {
+            return Err(Malformed::Relocs);
+        }
+        trail::pack(&mut trail, side, maps)?;
+        (side, maps) = (&[], &[]);
+    }
+    let mut rows = side::Packer::new(side.len());
+    side.iter().for_each(|row| rows.add(*row));
+    let maps: Vec<Homes> = maps.iter().map(Homes::of).collect();
     let relocs: Vec<_> = unit.relocs.iter().copied().map(reloc_code).collect();
     let entries = unit.entries.iter();
     let entries: Vec<_> = entries.map(|entry| pair(entry.word, entry.host)).collect();
@@ -191,6 +225,7 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
         words,
         rows,
         maps: &maps,
+        trail: &trail,
         entries: &entries,
         exits: &exits,
         relocs: &relocs,
@@ -213,6 +248,8 @@ pub struct Parts<'a> {
     pub words: &'a [u32],
     pub rows: side::Packer,
     pub maps: &'a [Homes],
+    /// The rows and maps of a region, which has none of the others.
+    pub trail: &'a [u8],
     pub entries: &'a [[u8; 8]],
     pub exits: &'a [[u8; 8]],
     pub relocs: &'a [[u8; RELOC]],
@@ -228,6 +265,8 @@ impl Parts<'_> {
         source::pack(bytes, self.used, self.kept, self.words);
         self.rows.finish(bytes);
         maps::pack(bytes, self.maps.iter().copied());
+        varint(bytes, self.trail.len() as u32);
+        bytes.extend(self.trail);
         let mut last = 0;
         for reloc in self.relocs.iter().filter(|reloc| reloc[0] == GUEST_PC) {
             let at = number(reloc, 1);
@@ -405,6 +444,8 @@ pub struct Notes<'a> {
     pub source: Source<'a>,
     pub side: Side<'a>,
     pub maps: Maps<'a>,
+    /// The rows if it is a region: it has none in `side`.
+    pub trail: Trail<'a>,
     /// How far each is behind the one before: [`varint`].
     pcs: &'a [u8],
 }
@@ -429,6 +470,7 @@ impl<'a> Notes<'a> {
             source: Source::read(&mut read)?,
             side: Side::read(&mut read)?,
             maps: Maps::read(&mut read)?,
+            trail: Trail::read(&mut read)?,
             pcs: read.0,
         })
     }
@@ -443,6 +485,34 @@ impl<'a> Notes<'a> {
         let lengths = bytes.len() - known;
         let added = block(bytes) - bytes.len();
         [digest, words, bits, rows, index, maps, pcs, lengths, added]
+    }
+
+    /// The row that holds a host offset.
+    pub fn row(&self, host: u32) -> Option<Named> {
+        if self.trail.is_region() {
+            return self.trail.locate(host).map(Named::in_region);
+        }
+        self.mapped(self.side.locate(host)?)
+    }
+
+    /// The first row that starts behind it.
+    pub fn row_behind(&self, host: u32) -> Option<Named> {
+        if self.trail.is_region() {
+            return self.trail.behind(host).map(Named::in_region);
+        }
+        self.mapped(self.side.behind(host)?)
+    }
+
+    pub fn mapped(&self, row: Row) -> Option<Named> {
+        let map = match row.map.index() {
+            Some(index) => Some(self.maps.get(index)?),
+            None => None,
+        };
+        Some(Named {
+            row,
+            map,
+            made: None,
+        })
     }
 
     /// Where the code has an ARM address.
@@ -487,8 +557,28 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
         return false;
     };
     let Notes {
-        source, side, maps, ..
+        source,
+        side,
+        maps,
+        trail,
+        ..
     } = view.notes();
+    if unit.is_region {
+        // The same map may have several numbers, and is given one.
+        fn of<'a>(maps: &'a [RegisterMap]) -> impl Fn(&Row) -> (Row, Option<&'a RegisterMap>) {
+            let map = |row: &Row| row.map.index().and_then(|index| maps.get(index));
+            move |row| {
+                let named = Row {
+                    map: MapId::PLAN,
+                    ..*row
+                };
+                (named, map(row))
+            }
+        }
+        let (rows, maps) = trail.all();
+        return view.check().is_ok()
+            && (rows.iter().map(of(&maps))).eq(unit.side.iter().map(of(&unit.maps)));
+    }
     let rows = &unit.side;
     let word = |row: &Row| {
         let kept = source.word(row.word);
@@ -510,6 +600,15 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
 /// The unit again.
 pub fn unpack(view: &View<'_>) -> Unit {
     let notes = view.notes();
+    let (side, maps) = if notes.trail.is_region() {
+        notes.trail.all()
+    } else {
+        let maps = (0..notes.maps.count()).filter_map(|index| notes.maps.get(index));
+        (
+            notes.side.rows().collect(),
+            maps.map(|homes| homes.map()).collect(),
+        )
+    };
     Unit {
         code: view.code.into(),
         used: notes
@@ -518,10 +617,8 @@ pub fn unpack(view: &View<'_>) -> Unit {
             .map(|(start, end)| start..end)
             .collect(),
         entries: view.entries().collect(),
-        side: notes.side.rows().collect(),
-        maps: (0..notes.maps.count())
-            .filter_map(|index| Some(notes.maps.get(index)?.map()))
-            .collect(),
+        side,
+        maps,
         exits: view
             .exits()
             .map(|way| Exit {
@@ -530,6 +627,7 @@ pub fn unpack(view: &View<'_>) -> Unit {
             })
             .collect(),
         relocs: view.relocs().flatten().collect(),
+        is_region: notes.trail.is_region(),
     }
 }
 
