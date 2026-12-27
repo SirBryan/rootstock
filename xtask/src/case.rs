@@ -5,14 +5,16 @@ use std::process::{Command, ExitCode};
 
 use crate::vm::{GUEST_TARGET, TARGET, succeeded};
 
-/// `arguments`: `--counts` for a monitor that counts, and shows that in place of a comparison; `--before FILE` for another monitor
-/// to take turns with this tree's, as often as wanted; and the names of cases, or none for all.
+/// `arguments`: `--counts` for a monitor that counts, and shows that in place of a comparison; `--small-pages` for turns in
+/// which the host has only small pages for the ARM memory; `--before FILE` for another monitor to take turns with this tree's,
+/// as often as wanted; and the names of cases, or none for all.
 pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
-    let (mut counts, mut others, mut names) = (false, Vec::new(), Vec::new());
+    let (mut counts, mut small, mut others, mut names) = (false, false, Vec::new(), Vec::new());
     let mut arguments = arguments.iter();
     while let Some(&argument) = arguments.next() {
         match argument {
             "--counts" => counts = true,
+            "--small-pages" => small = true,
             "--before" => others.extend(arguments.next().copied()),
             name => names.push(name),
         }
@@ -57,6 +59,8 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     cases.arg(file([GUEST_TARGET, "release", "bare"]));
     if counts {
         cases.arg("--counts");
+    } else if small {
+        cases.arg("--small-pages");
     }
     // The others first: this tree's is told as a part of the first one's.
     cases

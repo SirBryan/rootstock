@@ -1,4 +1,4 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts] MONITOR... -- [NAME...]`.
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages] MONITOR... -- [NAME...]`.
 //! `cargo xtask case` builds the files and starts this.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -8,7 +8,7 @@ mod on_kvm {
     use std::time::Duration;
 
     use abi::Span;
-    use bare::{CASES, Case, LOAD, PROGRAMS, RAM, RAM_LEN};
+    use bare::{CASES, Case, FAR, FAR_LEN, LOAD, PROGRAMS, RAM};
     use run_vm::{End, Machine, flat};
 
     type Error = Box<dyn std::error::Error>;
@@ -47,10 +47,16 @@ mod on_kvm {
         let at = args.iter().position(|&arg| arg == "--");
         let (files, names) = args.split_at(at.unwrap_or(args.len()));
         let names = names.get(1..).unwrap_or_default();
-        let (programs, monitors, counts) = match files {
-            [programs, "--counts", monitors @ ..] => (programs, monitors, true),
-            [programs, monitors @ ..] => (programs, monitors, false),
-            [] => return Err("usage: case PROGRAMS [--counts] MONITOR... -- [NAME...]".into()),
+        let (programs, monitors, counts, small) = match files {
+            [programs, "--counts", monitors @ ..] => (programs, monitors, true, false),
+            [programs, "--small-pages", monitors @ ..] => (programs, monitors, false, true),
+            [programs, monitors @ ..] => (programs, monitors, false, false),
+            [] => {
+                return Err(
+                    "usage: case PROGRAMS [--counts | --small-pages] MONITOR... -- [NAME...]"
+                        .into(),
+                );
+            }
         };
         let programs = std::fs::read(programs)?;
         let loaded: Vec<_> = monitors
@@ -67,13 +73,32 @@ mod on_kvm {
                 println!("{}", case.name);
                 if counts {
                     for (file, monitor) in monitors.iter().zip(&loaded) {
-                        let Told { console, log, .. } = run(monitor, &programs, number, case, &[])?;
+                        let place = Place {
+                            monitor,
+                            small_pages: false,
+                        };
+                        let Told { console, log, .. } = run(place, &programs, number, case, &[])?;
                         let counts = log.lines().filter(|line| line.contains("counts: "));
                         println!("{file}\n{console}{}", counts.collect::<Vec<_>>().join("\n"));
                     }
                 } else {
-                    compare(monitors, &loaded, |monitor, events| {
-                        run(monitor, &programs, number, case, events)
+                    let sizes: &[bool] = if small { &[true, false] } else { &[false] };
+                    let (names, places): (Vec<_>, Vec<_>) = monitors
+                        .iter()
+                        .zip(&loaded)
+                        .flat_map(|(file, monitor)| {
+                            sizes.iter().map(move |&small_pages| {
+                                let pages = if small_pages { ", small pages" } else { "" };
+                                let place = Place {
+                                    monitor,
+                                    small_pages,
+                                };
+                                (format!("{file}{pages}"), place)
+                            })
+                        })
+                        .unzip();
+                    compare(&names, &places, |place, events| {
+                        run(place, &programs, number, case, events)
                     })?;
                 }
             }
@@ -91,6 +116,14 @@ mod on_kvm {
         })
     }
 
+    /// Where a case runs.
+    #[derive(Clone, Copy)]
+    struct Place<'a> {
+        monitor: &'a [u8],
+        /// The host has only small ones for the ARM memory.
+        small_pages: bool,
+    }
+
     struct Told {
         console: String,
         log: String,
@@ -106,14 +139,14 @@ mod on_kvm {
     }
 
     fn run(
-        monitor: &[u8],
+        place: Place<'_>,
         programs: &[u8],
         number: usize,
         case: &Case,
         events: &[u64],
     ) -> Result<Told, Error> {
         let (mut since, mut part, mut counted) = (None, 0, Vec::new());
-        let mut machine = Machine::new(monitor.to_vec()).listen(|line, control| {
+        let mut machine = Machine::new(place.monitor.to_vec()).listen(|line, control| {
             if line.starts_with("begin ") {
                 since = control.counts();
             } else if let Some(times) = line.strip_prefix("end ") {
@@ -131,9 +164,10 @@ mod on_kvm {
         });
         machine.count = events.to_vec();
         machine.cpus = case.cpus;
+        machine.small_pages = place.small_pages;
         machine.ram = Span {
             at: RAM,
-            len: RAM_LEN,
+            len: FAR + FAR_LEN - RAM,
         };
         machine.load.push((LOAD, programs.to_vec()));
         machine.arm_entry = LOAD;
@@ -152,21 +186,21 @@ mod on_kvm {
         })
     }
 
-    /// The monitors take turns, and the middle of each one's turns counts.
+    /// The places take turns, and the middle of each one's turns counts.
     fn compare(
-        files: &[&str],
-        monitors: &[Vec<u8>],
-        run: impl Fn(&[u8], &[u64]) -> Result<Told, Error>,
+        files: &[String],
+        places: &[Place<'_>],
+        run: impl Fn(Place<'_>, &[u64]) -> Result<Told, Error>,
     ) -> Result<(), Error> {
         let (mut names, mut times) = (Vec::new(), BTreeMap::new());
         let mut counts = Counts::default();
         for some in BY_TURNS {
             let events = [&ALWAYS[..], &some].concat();
             let numbers: Vec<_> = events.iter().map(|(_, number)| *number).collect();
-            for (which, monitor) in monitors.iter().enumerate() {
+            for (which, &place) in places.iter().enumerate() {
                 let Told {
                     console, counted, ..
-                } = run(monitor, &numbers)?;
+                } = run(place, &numbers)?;
                 for part in counted {
                     let its = counts.entry((part.part, which)).or_default();
                     for ((name, _), count) in events.iter().zip(part.of) {
@@ -207,7 +241,7 @@ mod on_kvm {
         for name in &names {
             print!("  {name:56}");
             let mut first = None;
-            for which in 0..monitors.len() {
+            for which in 0..places.len() {
                 let Some(its) = times.get_mut(&(name.clone(), which)) else {
                     print!("{:>36}", "nothing");
                     continue;

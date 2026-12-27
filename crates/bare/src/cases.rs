@@ -7,6 +7,7 @@
 //! in no sample, as it is translated then.
 mod calls;
 pub(crate) mod common;
+mod far;
 mod kernel_calls;
 mod kicks;
 mod lookup;
@@ -21,6 +22,7 @@ pub(crate) fn run(number: usize, name: &str) {
     RUNNING.store(number, SeqCst);
     match name {
         "calls" => calls::run(),
+        "far" => far::run(),
         "kernel-calls" => kernel_calls::run(),
         "kicks" => kicks::run(),
         "lookup" => lookup::run(),

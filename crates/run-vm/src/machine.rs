@@ -59,6 +59,8 @@ pub struct Machine<'a> {
     pub count: Vec<u64>,
     /// The CPU says that it has no instructions for SHA.
     pub without_sha: bool,
+    /// The host has small pages for the ARM memory, as one whose free memory is in pieces.
+    pub small_pages: bool,
     /// The machine is stopped after this long, however it is doing. While a vCPU wants to run and the host has no CPU for
     /// it the time doesn't count, but after ten times this it ends all the same.
     pub limit: Duration,
@@ -197,6 +199,12 @@ unsafe impl Sync for Memory {}
 
 impl Memory {
     fn new(len: u64) -> Result<Memory, Error> {
+        // They make the tests quicker and change nothing else.
+        Memory::with(len, libc::MADV_HUGEPAGE)
+    }
+
+    /// `pages`: `MADV_HUGEPAGE` or `MADV_NOHUGEPAGE`.
+    fn with(len: u64, pages: i32) -> Result<Memory, Error> {
         let len = len as usize;
         let (access, flags) = (
             libc::PROT_READ | libc::PROT_WRITE,
@@ -213,9 +221,9 @@ impl Memory {
                 io::Error::last_os_error()
             )));
         };
-        // Large pages make the tests quicker and change nothing else, so a refusal is no matter.
+        // A refusal is no matter: what runs there is the same.
         // SAFETY: the range is the mapping just made.
-        unsafe { libc::madvise(at, len, libc::MADV_HUGEPAGE) };
+        unsafe { libc::madvise(at, len, pages) };
         Ok(Memory { host, len })
     }
 
@@ -475,6 +483,7 @@ impl<'a> Machine<'a> {
             store_limit: 1 << 30,
             count: Vec::new(),
             without_sha: false,
+            small_pages: false,
             limit: Duration::from_secs(10),
             linux: None,
             monitor,
@@ -718,7 +727,12 @@ impl<'a> Machine<'a> {
             let entry = (n * 2 * MIB) | 0x83;
             low.put(TABLES + 2 * PAGE + n * 8, &entry.to_le_bytes())?;
         }
-        let ram = Memory::new(self.ram.len)?;
+        let pages = if self.small_pages {
+            libc::MADV_NOHUGEPAGE
+        } else {
+            libc::MADV_HUGEPAGE
+        };
+        let ram = Memory::with(self.ram.len, pages)?;
         for (at, bytes) in &self.load {
             let offset = at.checked_sub(self.ram.at);
             ram.put(

@@ -49,6 +49,12 @@ impl Program {
         self.tables.map(va, 3, frame, bits);
     }
 
+    /// Has it read and write 32 MiB of memory by one entry.
+    pub(crate) fn block(&self, va: u64, memory: u64) {
+        let bits = MEMORY | USER | NOT_GLOBAL | UXN;
+        self.tables.map(va, 2, memory, bits);
+    }
+
     /// The entry of a page, to be written anew.
     pub(crate) fn entry(&self, va: u64) -> *mut u64 {
         self.tables.place(va, 3)

@@ -45,6 +45,7 @@ and vCPUs, in which order, but nothing of that system itself. Nobody compares wh
 cargo xtask case                              # all, on this tree's monitor
 cargo xtask case calls --before MONITOR       # one, by turns with another monitor: a file of `cargo build`, or a flat one
 cargo xtask case calls --counts               # what the monitor's time went to
+cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory
 ```
 
 That needs Linux on x86-64 with `/dev/kvm`, and takes seconds. Each case is started 5 times on each monitor, by turns.
@@ -63,6 +64,7 @@ counters.
 | Case | Shape |
 |---|---|
 | `calls` | A program calls its kernel by `svc`, again and again |
+| `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
 | `kicks` | A vCPU does a `TLBI` by address and a `DSB` for a page, of code or not, while three others run code that has nothing to do with it, is in the same program, or in the page's run. It also says what that costs them |
 | `lookup` | Calls through a register to 64 up to 32,000 places all over 64 MiB of code, some of them much more often than others, and to libraries that begin at like addresses |

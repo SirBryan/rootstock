@@ -21,6 +21,9 @@ use core::fmt;
 /// controller with 0x20000 bytes for each vCPU's redistributor. QEMU's `virt` has them here too.
 pub const RAM: u64 = 0x4000_0000;
 pub const RAM_LEN: u64 = 256 << 20;
+/// 512 MiB that the machine has for cases only. It starts with zeros, and no table of [`RAM`]'s has it.
+pub const FAR: u64 = 0x8000_0000;
+pub const FAR_LEN: u64 = 512 << 20;
 pub const SERIAL: u64 = 0x0900_0000;
 pub const GICD: u64 = 0x0800_0000;
 pub const GICR: u64 = 0x080a_0000;
@@ -98,6 +101,7 @@ macro_rules! cases {
 /// All cases. Their places for `x0` are behind those of [`PROGRAMS`].
 pub const CASES: &[Case] = cases! {
     "calls" 1
+    "far" 1
     "kernel-calls" 1
     "kicks" 4
     "lookup" 1
