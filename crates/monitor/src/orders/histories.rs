@@ -133,14 +133,20 @@ fn hold_some(history: &History) {
     }
 }
 
-/// Every order in which the vCPUs take turns as `order` says: one after the other for so many steps, of `(each, most)`
-/// every `each` up to `most`, and the last ones as far as they get. For what takes several stops at the right places.
+/// Every order in which the vCPUs take turns as `order` says, from [`Start`] on: one after the other for so many steps, of
+/// `(each, most)` every `each` up to `most`, and the last ones as far as they get. For what takes several stops at the right
+/// places. What [`Start`] tells is what the others have to wait for.
 fn hold_stops(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
+    // It is this one's turn then, and at the end of its step the first one's.
+    let starts = |(_, list): &(Program, Vec<Do>)| list.iter().any(|does| matches!(does, Start));
+    let starts = history.cpus.iter().position(starts);
+    let starts = starts.expect("one of them starts");
+    let starts = (starts != order[0].0).then_some((starts, 1));
     let mut lengths = vec![1; order.len()];
     loop {
         let stops = order.iter().zip(&lengths).map(|(of, &steps)| (of.0, steps));
         let last = last.iter().map(|&cpu| (cpu, usize::MAX));
-        let plan: VecDeque<_> = stops.chain(last).collect();
+        let plan: VecDeque<_> = starts.into_iter().chain(stops).chain(last).collect();
         if let Err(why) = went(history, Choice::Plan(plan.clone())) {
             panic!("{why}\n{plan:?} of {history:#x?}");
         }
@@ -2048,6 +2054,8 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
 /// the other has just taken from the third what it was to take, and has to wait for that one to let go of it as well.
 #[test]
 fn a_tlbi_waits_for_who_is_made_to_leave_by_another_one_at_the_same_time() {
+    // Behind its `dsb` it comes here by itself, by the mark, and goes along inside the page.
+    let along = [Run(0), Run(4), Run(8), Run(12)];
     for drop in [Drop::All, Drop::Asid(1)] {
         let change = [
             Await(2),
@@ -2061,13 +2069,17 @@ fn a_tlbi_waits_for_who_is_made_to_leave_by_another_one_at_the_same_time() {
             words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
             cpus: vec![
                 (A, vec![Run(0), Tell, Await(3), Tlbi(drop, EVERYWHERE)]),
-                (A, vec![Run(0), Tell, Await(3), Dsb, Run(0)]),
+                (
+                    A,
+                    [&along[..], &[Tell, Await(3), Dsb], &along, &along].concat(),
+                ),
                 (C, change.to_vec()),
             ],
             units: 32,
         };
         hold(&history);
-        hold_stops(&history, &[(2, 1, 20), (1, 1, 50)], &[0, 2, 1]);
+        // It is in the page as it loses the mark, and one of the two stands still where it has just taken that.
+        hold_stops(&history, &[(1, 9, 240), (2, 1, 240)], &[0, 1, 2]);
     }
 }
 
