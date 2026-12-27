@@ -456,11 +456,13 @@ impl Cache {
     pub fn go_to(&self, cpu: usize, space: SpaceId);                         // the vCPU goes by what it has found in that space, from now on. It is in no code, and EL0's return stack is empty
     pub fn drop_table(&self, ctx: Ctx) -> Moment;                            // the lookup table of that level that was asked for longest ago, when there is no room for one more
     pub fn tally(&self) -> Tally;                                            // how full it is, and why units have gone
-    /// No room, in the code area or in the bytes that the cache may take from the allocator for what it keeps about units (`Cache::taking`): drops an
-    /// eighth of it, with what still waits to be freed. The pages that have been asleep for longest go first, then those awake for longest.
+    /// No room, in the code area or in the bytes that the cache may take from the allocator for what it keeps about units (`Cache::taking`): drops a
+    /// 64th of it, with what still waits to be freed, and twice as much for each of `tries`, the times that this was not enough for the same unit, up to an eighth.
+    /// The pages that have been asleep for longest go first, then those awake for longest. While the last eighth fills, `place` puts pages to sleep, until an eighth of them sleeps (12.5).
     /// Nothing they were made from has changed, so it overtakes no translation.
-    pub fn make_room(&self, ctx: Ctx) -> Moment;
+    pub fn make_room(&self, ctx: Ctx, tries: u32) -> Moment;
     pub fn give_back(&self) -> Moment;                                       // the same of the bytes alone, though there is room: when the host's memory is short
+    pub fn free(&self);                                                      // frees what was dropped and what no vCPU can be in any more, which else goes by and by, as units are placed
     pub fn quiet(&self, cpu: usize);                                         // this vCPU runs no translated code now, and its return stacks are empty
                                                                              // from here on it uses no address, Found or ExitId from before
     pub fn tables_dropped(&self) -> u64;                                     // after a `quiet`: a Table asked for since this was the same number is still good
@@ -560,7 +562,7 @@ multiple of 4096:
   have a newer one at each of their entries none is placed. What never runs takes memory, so this ends where a quarter of the room for code or for notes is left.
 - **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
   not kept, nor is anything while `Sink::room` says that memory is short. The runtime asks before it makes a unit (`Kept::has_room`), as no request for one can be refused: `xlate::MOST_BYTES` are what it takes at
-  most. If memory is short, the units at hand go, and then an eighth of what the cache notes (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
+  most. If memory is short, the units at hand go, and then up to an eighth of what the cache notes, a 64th at a time (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
 - **A unit may be in the file more than once.** Which ones a run has added is forgotten for the pages asked for longest ago, once that is too much. One of them that is made again is added again: so the file grows by
   no more than what is made again, and it has its limit. A start takes one of those that are the same.
 - **A file whose index does not fit in memory begins anew.** It serves that start as far as the index goes. The first batch that the start adds says that what lies before it counts no more, and
@@ -815,7 +817,7 @@ Rust 2024, the toolchain in `rust-toolchain.toml`, `#![forbid(unsafe_op_in_unsaf
 | Taking them (12.3), asking (12.4) | Under two short locks, the run's and the vCPU's, with the walks outside of them and a second look. A page that sleeps wakes under the cache's lock | Without that one, once each page has its own (step 7) |
 | Doubt (12.5) | A set in doubt loses all it has found, at once and by whoever does the TLBI. It looks at a run's pages when it next comes there | The same |
 | Runs (12.12) | Several for the addresses of one last-level table. Pages that don't stand for who asks leave together, for one new run, and whoever has the mark of the old one gets that of the new. The log is under the run's lock | |
-| Sleep, `Recent` (12.9) | Kept for three: a page that nobody has been let into yet, one whose frame an `ic` named, and one that may move | Gone |
+| Sleep, `Recent` (12.9) | Kept for four: a page that nobody has been let into yet, one whose frame an `ic` named, one that may move, and one that is to make room if nobody comes back to it (12.5) | Gone |
 | Moving (12.7) | As taking over: a page that sleeps, or whose run nobody has a mark for, once all were quiet. Links in and out are cut | Links that are cut are remembered |
 | Finding (12.8) | By the page's record, with no lock: its place or its address gives the number, and the record the run, the entries, and `life` | The third index, by digest |
 | Lookup tables | One for each context | One for each vCPU and context |
@@ -926,9 +928,10 @@ If EL1 has marks of value 1, which are code of one space, they are taken at a sw
 
 **After every `quiet`**, and before a vCPU enters translated code again, it reads `doubt` of the sets in use. Doubt about EL0's set while EL1 runs makes `Ready` for EL0 `NOT`, so that an `ERET` in translated code comes here first, as it does now.
 
-**A drop for room** takes whole pages, an eighth of the room at a time. `asked` is written at every ask (12.4, step 4) and by nobody else, so it is never cleared. But a page that is used all the time is asked for once and never again, and would look old. So marks are taken to find out:
-a hand goes round the pages, 1/32 of the room ahead of need, and takes marks. What is used is asked for again, at the price of one ask for each vCPU, and is young then. What goes are the pages without marks that were asked for longest ago. Taken only when room is short, all those marks would come back as one wave of asks. Pages without a place go before all. If there are too few without marks, the oldest go with them.
-   Of this there is so far: when room is short, all pages without a mark are put to sleep, and those that sleep go first. The hand is to come, and smaller bites with it: as things are, once no page sleeps any more an eighth of all goes in one go, those first that were asked for longest ago, which may be the libraries that everybody runs.
+**A drop for room** takes whole pages, a 64th of the room at a time, and twice as much each time that this was not enough for the same unit, up to an eighth. A page that somebody has asked for since they were last looked through is passed over once (`used`). But a page that is used all the time is asked for once and never again, and would look old. So pages sleep ahead of need:
+**whoever places the first unit of a page puts up to four others to sleep, those awake for longest, while too few sleep**: none are wanted as long as an eighth of the room is left, and an eighth of all when nothing is, evenly in between. What is used wakes, at the price of a walk and of one ask for its run by each vCPU, and is young then. What goes are the pages asleep for longest, and those that are awake only if none sleeps. Before any goes, all pages that no vCPU has a mark for fall asleep too, behind those. If it was done only when room is short, all of them would wake at once.
+The page may have a vCPU in it as it falls asleep, and nobody waits for that: its code stays, and its ways out ask again. Whoever drops, moves or changes it later, or does a `TLBI` for it, waits for the moment that it fell asleep at.
+What follows is how a page goes once each has its own lock:
 1. Its lock; `life` odd; its place is taken away, so that who asks for it makes a new page. TLBIs and `ic` still find this one by the indexes. 2. **Full barrier.** 3. Its marks are taken in all sets of all vCPUs. 4. Links that lead here back to their stubs; entries for its starts emptied in each vCPU's tables; its own links out of the lists of the pages they lead to, one lock at a time (12.8). 5. Out of the index by digest. 6. `left` is raised to `moments.next()`.
 7. **When all have been quiet since: out of the indexes by frame and by address, and its memory, its record and its number are free.** Nothing else is needed for the number: whoever set a mark late has seen `life` in step 6 of 12.4 and has taken it back, before its own `quiet`.
 
@@ -1050,7 +1053,7 @@ The property of 12 stays as it is: no vCPU is given what its own walk didn't fin
 | An `ic` for the frame of a page | Into the log, and the marks are taken. Who asks compares first |
 | **Asking** (12.4) for a page of a run whose mark is not there | Steps 1 to 3 for that page. Then for each other page of the log that this set hasn't read: one read of ARM's entry, in the last-level table that step 1 has found, still in the same walk as rule 7 sees it. If it still leads to the page's frame, with the right to execute, it stands. Then the mark, the barrier, and step 6 for the log: has anything come to it? Then back to 1 |
 | Such a page does not stand, or the log names it 8 times | **It leaves the run**, for all. While it still has the run's number: cut the straight links to it and out of it, and empty its entries, as their gates test that number; full barrier; `left` of the run it gets = `moments.next()`; only then its number is that of a run of its own, and new gates are made. The asker needs not wait for anybody, but the next TLBI for this page does: a vCPU with the old run's mark may still be in it |
-| A drop of the page for room | Its ways in and out are cut, `left` is raised, and it goes when that has passed, by 12.5. The run keeps its number and its marks. The hand that takes marks to find out what is used takes those of a whole run |
+| A drop of the page for room | Its ways in and out are cut, `left` is raised, and it goes when that has passed, by 12.5. The run keeps its number and its marks. A page that sleeps to find out whether it is used leaves its run, and as it wakes, the one that it comes to loses the marks of all others |
 
 **The mark is 2 if any page of the run is global**, so that no TLBI for another ASID passes over it. That is kept with the run and stays so: whoever asks for a page that is not global writes 2 as well, and who brings the first global page to a run whose mark it has writes 2 over it, before the barrier.
 
