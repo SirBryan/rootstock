@@ -5,7 +5,8 @@ extern crate std;
 
 use core::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use std::vec;
 
 use unit::{CALL, Exit, JMP, Reloc, SpaceId, Unit};
@@ -17,6 +18,8 @@ use crate::queue::BLOCK;
 use crate::tests::{At, MARKED, area, marks};
 
 const VCPUS: usize = 4;
+/// Turns of all vCPUs together. The test ends by them and by nothing that is chance, so it is as long wherever it runs.
+const TURNS: u64 = 16_000;
 /// Turns of the vCPUs between two drops of a thread that drops for no reason.
 const PACE: u64 = 8;
 /// Two of them have one ASID, with other tables.
@@ -65,11 +68,16 @@ struct Guest {
     maps_settled: [[AtomicU64; PAGES as usize]; SPACES],
     /// The frame of each generation of a mapping.
     frames: [[Mutex<Vec<u64>>; PAGES as usize]; SPACES],
+    /// A vCPU failed.
     stop: AtomicBool,
-    /// Turns of all vCPUs.
+    /// Turns of all vCPUs in which they had a table.
     turns: AtomicU64,
-    /// vCPUs that have run enough, or failed.
-    enough: AtomicUsize,
+}
+
+impl Guest {
+    fn is_over(&self) -> bool {
+        self.turns.load(Ordering::Relaxed) >= TURNS || self.stop.load(Ordering::Relaxed)
+    }
 }
 
 /// xorshift64.
@@ -81,6 +89,17 @@ impl Random {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 11) % n
+    }
+}
+
+/// For so many turns others may run. Where they are many, one turn is already a while, and the test isn't to last longer by it.
+fn loses_its_cpu(turns: u64) {
+    let from = Instant::now();
+    for _ in 0..turns {
+        std::thread::yield_now();
+        if from.elapsed() > Duration::from_micros(100) {
+            break;
+        }
     }
 }
 
@@ -213,9 +232,7 @@ impl Vcpu<'_> {
     fn run(&mut self, host: u64, pc: u64) -> u64 {
         if self.random.below(16) == 0 {
             // The host takes the CPU away for a while, with the unit's address in its hands.
-            for _ in 0..8 {
-                std::thread::yield_now();
-            }
+            loses_its_cpu(8);
         }
         let page = page_of(pc) as usize;
         let settled = &self.guest.maps_settled[self.space][page];
@@ -285,22 +302,9 @@ impl Vcpu<'_> {
         is_open.then_some(open)
     }
 
-    fn go(&mut self) {
-        let mut enough = false;
-        for turn in 0.. {
-            if !enough
-                && self.linked >= 100
-                && self.followed >= 100
-                && self.looked_up >= 25
-                && self.kept >= 10
-            {
-                enough = true;
-                self.guest.enough.fetch_add(1, Ordering::Relaxed);
-            }
-            self.guest.turns.fetch_add(1, Ordering::Relaxed);
-            if turn % 64 == 0 && self.guest.stop.load(Ordering::Relaxed) {
-                break;
-            }
+    /// Returns how often it linked, followed an exit, looked up, and kept what a comparison found the same.
+    fn go(&mut self) -> [u64; 4] {
+        while !self.guest.is_over() {
             if self.is_marking {
                 self.space = self.random.below(SPACES as u64) as usize;
             }
@@ -323,11 +327,11 @@ impl Vcpu<'_> {
                 std::thread::yield_now();
                 continue;
             };
+            // Only now: while the memory of tables waits for a vCPU that has lost its CPU, others come by here thousands of times.
+            self.guest.turns.fetch_add(1, Ordering::Relaxed);
             if self.random.below(4) == 0 {
                 // The host takes the CPU away for a while, with a table that is not to become another space's.
-                for _ in 0..self.random.below(32) {
-                    std::thread::yield_now();
-                }
+                loses_its_cpu(self.random.below(32));
             }
             let mut pc = self.random_pc();
             // As translated code does, or as the runtime does for it.
@@ -426,25 +430,26 @@ impl Vcpu<'_> {
             self.come_out();
         }
         self.cache.away(self.number);
+        [self.linked, self.followed, self.looked_up, self.kept]
     }
 }
 
 /// Changes bytes and mappings the way the guest's kernel does: write, drop, wait for the `dsb`.
-/// It goes on until every vCPU has run enough beside it.
-fn change(cache: &Cache, guest: &Guest, changes: u32) {
+/// It keeps to the vCPUs' pace, one change for each turn, as long as they run.
+fn change(cache: &Cache, guest: &Guest) {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let finish = |moment| {
         while !cache.let_go(moment) {
             std::thread::yield_now();
         }
     };
-    for done in 0.. {
-        if done >= changes && guest.enough.load(Ordering::Relaxed) >= VCPUS {
-            // Whether a page is asleep as another address wants it is chance.
-            if done >= 10 * changes || cache.tally().taken_over > 0 {
-                return;
-            }
+    let mut done = 0;
+    while !guest.is_over() {
+        if done > guest.turns.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+            continue;
         }
+        done += 1;
         if random.below(2) == 0 {
             let frame = random.below(FRAMES) as usize;
             // Every other time the same bytes are written again.
@@ -524,7 +529,6 @@ fn run(is_marking: bool) {
         }),
         stop: AtomicBool::new(false),
         turns: AtomicU64::new(0),
-        enough: AtomicUsize::new(0),
     };
     std::thread::scope(|scope| {
         let vcpus: [_; VCPUS] = core::array::from_fn(|number| {
@@ -553,7 +557,7 @@ fn run(is_marking: bool) {
                 cache.come_out(number);
                 cache.away(number);
                 if went.is_err() {
-                    guest.enough.store(VCPUS, Ordering::Relaxed);
+                    guest.stop.store(true, Ordering::Relaxed);
                 }
                 went
             })
@@ -565,7 +569,7 @@ fn run(is_marking: bool) {
             scope.spawn(move || {
                 let mut random = Random(seed << 32);
                 let mut next = 0;
-                while !guest.stop.load(Ordering::Relaxed) {
+                while !guest.is_over() {
                     let turns = guest.turns.load(Ordering::Relaxed);
                     if turns < next {
                         std::thread::yield_now();
@@ -580,16 +584,19 @@ fn run(is_marking: bool) {
                 }
             });
         }
-        change(&cache, &guest, 3_000);
+        change(&cache, &guest);
+        let did = vcpus.map(|vcpu| vcpu.join().unwrap().unwrap());
+        let [linked, followed, looked_up, kept] =
+            core::array::from_fn(|what| did.iter().map(|did| did[what]).sum::<u64>());
         let taken_over = cache.tally().taken_over;
-        guest.stop.store(true, Ordering::Relaxed);
-        for vcpu in vcpus {
-            vcpu.join().unwrap().unwrap();
-        }
-        // Without marks a page only moves in the short time that it is asleep. With them it is some 100 to 1,000 times, the fewer the
-        // more others want the CPUs.
+        // Each is a third of what it usually is, or less. Without marks a page is taken over only in the short time that it is
+        // asleep, which is chance.
         assert!(
-            !is_marking || taken_over > 20,
+            linked > 2_000 && followed > 4_000 && looked_up > 30 && kept > 100,
+            "too little happened: {did:?}"
+        );
+        assert!(
+            !is_marking || taken_over > 200,
             "{taken_over} pages were taken over"
         );
     });
