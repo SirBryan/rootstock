@@ -11,6 +11,8 @@ pub(crate) struct Extents {
     by_offset: BTreeMap<u32, u32>,
     /// (Length, offset).
     by_len: BTreeSet<(u32, u32)>,
+    /// Bytes in them.
+    free: u64,
 }
 
 /// `len` rounded up to whole grains.
@@ -24,6 +26,7 @@ impl Extents {
         let mut extents = Extents {
             by_offset: BTreeMap::new(),
             by_len: BTreeSet::new(),
+            free: 0,
         };
         let len = len / GRAIN * GRAIN;
         if len > 0 {
@@ -34,7 +37,7 @@ impl Extents {
 
     /// All that is free.
     pub(crate) fn free(&self) -> u64 {
-        self.by_offset.values().map(|&len| u64::from(len)).sum()
+        self.free
     }
 
     pub(crate) fn take(&mut self, len: u32) -> Option<u32> {
@@ -70,11 +73,13 @@ impl Extents {
     fn insert(&mut self, at: u32, len: u32) {
         self.by_offset.insert(at, len);
         self.by_len.insert((len, at));
+        self.free += u64::from(len);
     }
 
     fn remove(&mut self, at: u32, len: u32) {
         self.by_offset.remove(&at);
         self.by_len.remove(&(len, at));
+        self.free -= u64::from(len);
     }
 }
 

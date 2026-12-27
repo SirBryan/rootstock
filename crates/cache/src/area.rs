@@ -1,9 +1,12 @@
 //! Memory with two addresses: one the cache writes through, and one that is handed out.
 
+use alloc::sync::Arc;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::extents::Extents;
+use crate::lock::{Lock, Waits};
 use crate::orders::step;
 
 /// A range of memory for code or for tables, at most 2 GiB less one grain.
@@ -72,8 +75,18 @@ impl Area {
         self.len
     }
 
-    pub(crate) fn extents(&self) -> Extents {
-        Extents::new(self.len)
+    /// All of it, free. Whoever takes or gives a part waits for others by `waits`.
+    ///
+    /// # Safety
+    ///
+    /// The area lives as long as the last clone of this, and nothing of it has been given out by another.
+    pub(crate) unsafe fn space(&self, waits: Waits) -> Space {
+        let free = Lock::new(Extents::new(self.len)).waiting_by(waits);
+        Space {
+            write: self.write,
+            run: self.run,
+            free: Arc::new(free),
+        }
     }
 
     /// The address handed out for the byte at `at`.
@@ -162,6 +175,77 @@ impl Area {
     }
 }
 
+/// What is free of an [`Area`].
+#[derive(Clone)]
+pub(crate) struct Space {
+    write: NonNull<u8>,
+    run: u64,
+    free: Arc<Lock<Extents>>,
+}
+
+// SAFETY: it has no tie to a thread, and only gives out what nobody else has.
+unsafe impl Send for Space {}
+// SAFETY: the same, by the lock.
+unsafe impl Sync for Space {}
+
+impl Space {
+    pub(crate) fn take(&self, len: u32) -> Option<Room<'_>> {
+        let at = self.free.lock().take(len)?;
+        Some(Room {
+            space: self,
+            at,
+            len,
+        })
+    }
+
+    /// Gives back what was [kept](Room::keep), once no CPU can be there any more.
+    pub(crate) fn give(&self, at: u32, len: u32) {
+        self.free.lock().give(at, len);
+    }
+
+    /// The bytes that are free.
+    pub(crate) fn free(&self) -> u64 {
+        self.free.lock().free()
+    }
+}
+
+/// A part of an [`Area`] that nobody else knows of, to be written without the cache's lock. It is free again if it isn't kept.
+pub(crate) struct Room<'a> {
+    space: &'a Space,
+    at: u32,
+    len: u32,
+}
+
+impl Room<'_> {
+    /// Copies `bytes` to `at`, from the start of the room.
+    pub(crate) fn copy(&mut self, at: u32, bytes: &[u8]) {
+        assert!(
+            at as usize + bytes.len() <= self.len as usize,
+            "a write outside the room"
+        );
+        // SAFETY: inside the area, as the room is, by the check above.
+        let to = unsafe { self.space.write.add((self.at + at) as usize) };
+        // SAFETY: the same. `Extents` gave this range to nobody else, and no reference points into the area.
+        unsafe { to.copy_from_nonoverlapping(NonNull::from(bytes).cast(), bytes.len()) };
+    }
+
+    /// The address handed out for the byte at `at`.
+    pub(crate) fn run(&self, at: u32) -> u64 {
+        self.space.run + u64::from(self.at + at)
+    }
+
+    /// Somebody will know of it. Returns where it is in the area.
+    pub(crate) fn keep(self) -> u32 {
+        ManuallyDrop::new(self).at
+    }
+}
+
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        self.space.give(self.at, self.len);
+    }
+}
+
 /// The memory of an [`Area`] of tables, to read entries of while the area's holder and other CPUs write
 /// them.
 pub(crate) struct Entries {
@@ -176,6 +260,10 @@ unsafe impl Send for Entries {}
 unsafe impl Sync for Entries {}
 
 impl Entries {
+    pub(crate) fn len(&self) -> u32 {
+        self.len
+    }
+
     /// The address that others have for an offset, as [`Area::run`] says it.
     pub(crate) fn run(&self, at: u32) -> u64 {
         self.run + u64::from(at)

@@ -1224,7 +1224,7 @@ impl Inner {
         let blocks: Vec<u32> = self.blocks(level, slot).collect();
         self.slots[slot].gates = NONE;
         for block in blocks {
-            self.code[level].extents.give(block, Block::LEN);
+            self.code[level].space.give(block, Block::LEN);
         }
     }
 }

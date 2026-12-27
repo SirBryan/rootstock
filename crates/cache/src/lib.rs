@@ -59,10 +59,10 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use unit::{Ctx, EntryPoint, RegisterMap, Row, Stub, Words};
 
-use area::Entries;
 pub use area::{Area, Entry};
+use area::{Entries, Room, Space};
 use chunks::Chunks;
-use extents::{Extents, GRAIN};
+use extents::GRAIN;
 pub use image::Image;
 use image::{View, block};
 pub use lock::Waits;
@@ -80,7 +80,8 @@ use runs::{Asking, Names, Runs};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
 use x86::{
-    EXIT_STUB_LEN, GATE_LEN, GATE_OPCODE, behind_gate, displacement, gate_to, relocate, write_exit,
+    EXIT_STUB_LEN, GATE_LEN, GATE_OPCODE, behind_gate, displacement, gate_to, name_exit, relocate,
+    write_exit,
 };
 
 /// The largest ARM page.
@@ -252,8 +253,9 @@ pub struct Cache {
     put_off: PutOff,
     /// The pages, for whoever has no lock.
     records: Arc<Pages>,
-    /// The memory of the code of EL0 and EL1, as `entries`.
+    /// The memory of the code of EL0 and EL1, as `entries`, and what is free of it.
     codes: [Entries; 2],
+    spaces: [Space; 2],
     inner: Lock<Inner>,
 }
 
@@ -263,7 +265,7 @@ struct PutOff(Box<[AtomicU8]>);
 
 impl PutOff {
     /// To wait for the lock takes as long as so many ways without it, or less.
-    const MOST: u8 = 4;
+    const MOST: u8 = 32;
     const PLACES: usize = 1 << 12;
 
     fn new() -> PutOff {
@@ -284,21 +286,20 @@ impl PutOff {
 }
 
 struct Pool {
+    space: Space,
     area: Area,
-    extents: Extents,
 }
 
 impl Pool {
-    fn new(area: Area) -> Pool {
-        Pool {
-            extents: area.extents(),
-            area,
-        }
+    fn new(area: Area, waits: Waits) -> Pool {
+        // SAFETY: nobody has anything of it yet, and whoever has a clone has the pool as well.
+        let space = unsafe { area.space(waits) };
+        Pool { space, area }
     }
 
     /// The bytes in use.
     fn taken(&self) -> u64 {
-        u64::from(self.area.len()) - self.extents.free()
+        u64::from(self.area.len()) - self.space.free()
     }
 }
 
@@ -704,10 +705,14 @@ impl Cache {
         let placed = Units::new([&user.code, &kernel.code]);
         let places = Places::default();
         let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
+        let codes = [user.code.entries(), kernel.code.entries()];
+        let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
+        let entries_of = [user.tables.entries(), kernel.tables.entries()];
         Cache {
             moments: Moments::new(cpus),
-            entries: [user.tables.entries(), kernel.tables.entries()],
-            codes: [user.code.entries(), kernel.code.entries()],
+            entries: entries_of,
+            codes,
+            spaces: [code[0].space.clone(), code[1].space.clone()],
             records: records.clone(),
             left: placed.left(),
             tables_dropped: Line(AtomicU64::new(0)),
@@ -716,8 +721,8 @@ impl Cache {
             runs: None,
             parts: places.parts.clone(),
             inner: Lock::new(Inner {
-                code: [Pool::new(user.code), Pool::new(kernel.code)],
-                tables: [Pool::new(user.tables), Pool::new(kernel.tables)],
+                code,
+                tables: [user.tables, kernel.tables].map(|area| Pool::new(area, Waits::SPINNING)),
                 table_len,
                 placed,
                 slots: Chunks::new(),
@@ -785,10 +790,19 @@ impl Cache {
     #[must_use]
     pub fn waiting_by(self, waits: Waits) -> Cache {
         let marks = self.runs.as_ref().map(|runs| runs.marks.clone());
-        let cache = Cache {
+        let mut cache = Cache {
             inner: self.inner.waiting_by(waits),
             ..self
         };
+        {
+            let mut inner = cache.inner.lock();
+            for (space, pool) in cache.spaces.iter_mut().zip(&mut inner.code) {
+                assert!(pool.taken() == 0, "somebody has some of it");
+                // SAFETY: nobody has anything of it yet, and the pool lives as long as the cache.
+                *space = unsafe { pool.area.space(waits) };
+                pool.space = space.clone();
+            }
+        }
         match marks {
             Some(marks) => cache.with(marks),
             None => cache,
@@ -896,43 +910,43 @@ impl Cache {
         addresses: &dyn Addresses,
     ) -> Result<(UnitId, u64), PlaceError> {
         let ready = Ready::new(image).ok_or(PlaceError::Full)?;
-        let mut inner = self.inner.lock();
+        let level = level(key.ctx);
         // Units of a frame that nobody has compared since are asleep, all of them.
-        if inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, since) {
+        let is_overtaken = |inner: &Inner| {
+            inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, since)
+        };
+        let (written, mut inner) = loop {
+            // Without the lock, as most of the time goes into this.
+            if let Some(room) = self.spaces[level].take(ready.len) {
+                let written = self.write(&key, &ready, room, addresses);
+                break (written.ok_or(PlaceError::OutOfReach)?, self.inner.lock());
+            }
+            let mut inner = self.inner.lock();
+            if is_overtaken(&inner) {
+                return Err(PlaceError::Overtaken);
+            }
+            if !self.reclaim(&mut inner) {
+                return Err(PlaceError::Full);
+            }
+        };
+        if is_overtaken(&inner) {
             return Err(PlaceError::Overtaken);
         }
         self.reclaim(&mut inner);
-        let level = level(key.ctx);
-        let at = loop {
-            let extents = &mut inner.code[level].extents;
-            let at = extents.take(ready.len);
-            // One alone may take more than there is for all.
-            let much =
-                inner.units > 0 && inner.noted() + ready.kept + PAGE_NOTES > inner.most_notes;
-            if let (Some(at), true) = (at, much) {
-                inner.code[level].extents.give(at, ready.len);
-            }
-            match at.filter(|_| !much) {
-                Some(at) => break at,
-                None if self.reclaim(&mut inner) => {}
-                None => return Err(PlaceError::Full),
-            }
+        // One alone may take more than there is for all.
+        let is_much = |inner: &Inner| {
+            inner.units > 0 && inner.noted() + ready.kept + PAGE_NOTES > inner.most_notes
         };
-        let len = ready.len;
-        while !inner.has_number(&key) {
+        while is_much(&inner) || !inner.has_number(&key) {
             if !self.reclaim(&mut inner) {
-                inner.code[level].extents.give(at, len);
                 return Err(PlaceError::Full);
             }
         }
         let mut starts = Vec::new();
-        let placed = inner.place(key, at, ready, addresses, &mut starts);
+        let placed = inner.place(key, ready, written, &mut starts);
         inner.lead_to(&key, starts);
         self.keep(&mut inner);
-        let Some(placed) = placed else {
-            inner.code[level].extents.give(at, len);
-            return Err(PlaceError::OutOfReach);
-        };
+        let (placed, at) = placed.ok_or(PlaceError::OutOfReach)?;
         if inner.runs.is_none() {
             inner.wake(&key);
         }
@@ -940,6 +954,34 @@ impl Cache {
             page.digest = digest.or(page.digest);
         }
         Ok((placed, inner.code[level].area.run(at)))
+    }
+
+    /// Writes a unit into a room, but for what its exits are called. `None` if something it needs is out of reach. A hot path, so
+    /// without the lock.
+    fn write<'a>(
+        &self,
+        key: &Key,
+        ready: &Ready<'_>,
+        mut room: Room<'a>,
+        addresses: &dyn Addresses,
+    ) -> Option<Written<'a>> {
+        let view = &ready.view;
+        let mut gates = None;
+        if self.runs.is_some() {
+            let its = addresses.gates(key.ctx)?;
+            displacement(room.run(0), its.walk)?;
+            gates = Some(its);
+        }
+        let link = addresses.stub(Stub::Link, key.ctx)?;
+        // Every displacement in the unit lies between these two.
+        displacement(room.run(0), link)?;
+        displacement(room.run(ready.len).wrapping_sub(4), link)?;
+        room.copy(0, view.code);
+        relocate(&mut room, view.relocs().flatten(), key, addresses)?;
+        for (displacement, stub, _) in ready.exits() {
+            write_exit(&mut room, displacement, stub, link);
+        }
+        Some(Written { room, gates })
     }
 
     /// Whether there are no units of a page yet: neither awake nor asleep.
@@ -958,21 +1000,32 @@ impl Cache {
         images: &[Image],
         addresses: &dyn Addresses,
     ) -> bool {
-        let ready: Vec<_> = images.iter().filter_map(Ready::new).collect();
         let level = level(key.ctx);
+        let mut has_room = true;
+        let mut all = Vec::with_capacity(images.len());
+        let space = &self.spaces[level];
+        for ready in images.iter().filter_map(Ready::new) {
+            // So that nothing has to go for them soon either.
+            let has_spare = space.free() > u64::from(self.codes[level].len()) / 4;
+            let Some(room) = has_spare.then(|| space.take(ready.len)).flatten() else {
+                has_room = false;
+                break;
+            };
+            if let Some(written) = self.write(&key, &ready, room, addresses) {
+                all.push((ready, written));
+            }
+        }
         let mut inner = self.inner.lock();
         self.reclaim(&mut inner);
         let mut starts: Vec<Start> = Vec::new();
-        let mut has_room = true;
-        for ready in ready {
+        for (ready, written) in all {
             // `place` may have made room for others meanwhile.
             let stays = inner.pages.get(&key).is_some_and(|page| !page.asleep)
                 && !inner.changed.contains_key(&key.frame)
                 && !inner.recent.overtook(&key, since);
-            // So nothing has to go for them soon either.
-            let spare = |what| inner.stays(what, level) < inner.most(what, level) / 4 * 3;
-            has_room = stays && spare(Why::Notes) && spare(Why::Code);
-            if !has_room {
+            let notes = inner.noted() - inner.waiting();
+            if !stays || notes >= inner.most_notes / 4 * 3 {
+                has_room = false;
                 break;
             }
             let is_there = |entry: EntryPoint| {
@@ -982,17 +1035,7 @@ impl Cache {
             if ready.view.entries().all(is_there) {
                 continue;
             }
-            let len = ready.len;
-            let Some(at) = inner.code[level].extents.take(len) else {
-                has_room = false;
-                break;
-            };
-            if inner
-                .place(key, at, ready, addresses, &mut starts)
-                .is_none()
-            {
-                inner.code[level].extents.give(at, len);
-            }
+            inner.place(key, ready, written, &mut starts);
         }
         // All at once, as each time the page gets a new list.
         inner.lead_to(&key, starts);
@@ -1832,16 +1875,16 @@ impl Inner {
         found
     }
 
-    /// Writes a unit at `at`, where there is room, and adds its entries to `starts`, for [`Inner::lead_to`]. `None`, and nothing
-    /// changes, if something it needs is out of reach.
+    /// Notes a unit that is written, and adds its entries to `starts`, for [`Inner::lead_to`]. Returns it, and where it is in the
+    /// area. `None`, and nothing changes, if it can't have a place in the lists.
     fn place(
         &mut self,
         key: Key,
-        at: u32,
         ready: Ready<'_>,
-        addresses: &dyn Addresses,
+        Written { room, gates }: Written<'_>,
         starts: &mut Vec<Start>,
-    ) -> Option<UnitId> {
+    ) -> Option<(UnitId, u32)> {
+        let all_exits = ready.exits();
         let Ready {
             view,
             len,
@@ -1850,20 +1893,6 @@ impl Inner {
         } = ready;
         let code_len = view.code.len() as u32;
         let level = level(key.ctx);
-        let base = self.code[level].area.run(at);
-        if self.runs.is_some() {
-            let gates = addresses.gates(key.ctx)?;
-            displacement(base, gates.walk)?;
-            self.gates[level] = Some(gates);
-        }
-        let link = addresses.stub(Stub::Link, key.ctx)?;
-        // Every displacement in the unit lies between these two.
-        displacement(base, link)?;
-        displacement(base + u64::from(len) - 4, link)?;
-        let area = &mut self.code[level].area;
-        area.copy(at, view.code);
-        relocate(area, at, view.relocs().flatten(), &key, addresses)?;
-
         let slot = match self.free_slots {
             NONE => self.slots.len() as u32,
             free => free,
@@ -1873,9 +1902,11 @@ impl Inner {
         }
         let record = self.pages.get(&key).map(|page| page.code);
         let record = record.or_else(|| Some(self.records.enter(&key)?.0))?;
+        let at = room.keep();
+        self.gates[level] = gates;
         let mut exits = NONE;
-        for (index, exit) in (0..).zip(view.exits()) {
-            let (displacement, stub) = (at + exit.host + 1, at + code_len + index * EXIT_STUB_LEN);
+        for (displacement, stub, word) in all_exits {
+            let (displacement, stub) = (at + displacement, at + stub);
             exits = self.add_exit(ExitRecord {
                 next: exits,
                 displacement,
@@ -1884,14 +1915,8 @@ impl Inner {
                 before: NONE,
                 after: NONE,
             });
-            self.placed.put_exit(exits, slot, exit.word);
-            write_exit(
-                &mut self.code[level].area,
-                displacement,
-                stub,
-                ExitId(exits),
-                link,
-            );
+            self.placed.put_exit(exits, slot, word);
+            name_exit(&mut self.code[level].area, stub, ExitId(exits));
         }
 
         let id = UnitId {
@@ -1951,7 +1976,7 @@ impl Inner {
             view.entries()
                 .map(|entry| Start::new(entry.word, slot, at + entry.host)),
         );
-        Some(id)
+        Some((id, at))
     }
 
     /// Lets the entries of new units be found, behind what the page has for the same word, which stays the one that is found.
@@ -2162,7 +2187,7 @@ impl Inner {
             lookup.asked = asked;
             lookup.at
         } else {
-            let at = self.tables[level].extents.take(len)?;
+            let at = self.tables[level].space.take(len)?.keep();
             self.tables[level].area.empty_entries(at, len);
             self.lookups.push(Lookup { ctx, at, asked });
             at
@@ -2193,22 +2218,6 @@ impl Inner {
     /// Those of them that come free once every vCPU has been quiet.
     fn waiting(&self) -> usize {
         self.unfreed_notes + self.retired.bytes() + self.old_bytes
-    }
-
-    /// How many bytes there may be, of notes or of a level's code.
-    fn most(&self, what: Why, level: usize) -> usize {
-        match what {
-            Why::Code => self.code[level].area.len() as usize,
-            _ => self.most_notes,
-        }
-    }
-
-    /// The bytes of notes, or of a level's code, that no drop has let go of.
-    fn stays(&self, what: Why, level: usize) -> usize {
-        match what {
-            Why::Code => self.code[level].taken() as usize - self.unfreed[level] as usize,
-            _ => self.noted() - self.waiting(),
-        }
     }
 
     /// How many bytes of notes are made free at once.
@@ -2294,7 +2303,7 @@ impl Inner {
         let mut of_word = starts.entries().of(word);
         let start = of_word.find(|start| start.slot == to.unit.slot)?;
         let level = level(key.ctx);
-        let Pool { area, extents } = &mut self.code[level];
+        let Pool { area, space } = &mut self.code[level];
         if let Err(Gate(gate)) = start.way() {
             return Some(area.run(gate));
         }
@@ -2305,7 +2314,7 @@ impl Inner {
             block => Block::read(area, block),
         };
         let (block, before, n) = if n == Block::GATES {
-            let block = extents.take(Block::LEN)?;
+            let block = space.take(Block::LEN)?.keep();
             self.placed.lend(level, block, start.slot);
             (block, *last, 0)
         } else {
@@ -2541,7 +2550,7 @@ impl Inner {
         let mut dropped = match self.retired.pop_front() {
             None => return,
             Some((_, Retired::Table { level, at, len })) => {
-                return self.tables[level].extents.give(at, len);
+                return self.tables[level].space.give(at, len);
             }
             Some((_, Retired::Number(number))) => {
                 if let Some(runs) = &mut self.runs {
@@ -2571,10 +2580,10 @@ impl Inner {
             let level = level(unit.key.ctx);
             let gates: Vec<u32> = self.blocks(level, slot).collect();
             for block in gates {
-                self.code[level].extents.give(block, Block::LEN);
+                self.code[level].space.give(block, Block::LEN);
                 self.unfreed[level] -= Block::LEN;
             }
-            self.code[level].extents.give(unit.at, len);
+            self.code[level].space.give(unit.at, len);
             self.unfreed[level] -= len.next_multiple_of(GRAIN);
             self.units -= 1;
             self.notes -= notes as usize;
@@ -2604,9 +2613,23 @@ struct Ready<'a> {
     kept: usize,
 }
 
-impl Ready<'_> {
+/// A unit whose code is in the area, where nobody knows of it yet.
+struct Written<'a> {
+    room: Room<'a>,
+    /// Where vCPUs have marks.
+    gates: Option<Gates>,
+}
+
+impl<'a> Ready<'a> {
+    /// Of each exit: where its displacement is in the unit, where its stub is, and the word it goes to.
+    fn exits(&self) -> impl Iterator<Item = (u32, u32, i32)> + use<'a> {
+        let stubs = (self.view.code.len() as u32..).step_by(EXIT_STUB_LEN as usize);
+        let exits = self.view.exits().zip(stubs);
+        exits.map(|(exit, stub)| (exit.host + 1, stub, exit.word))
+    }
+
     /// `None` if it is too long.
-    fn new(image: &Image) -> Option<Ready<'_>> {
+    fn new(image: &'a Image) -> Option<Ready<'a>> {
         let view = image.view();
         let stubs = u32::try_from(view.exits().len()).ok()?;
         let code = u32::try_from(view.code.len()).ok()?;

@@ -408,6 +408,34 @@ fn a_page_is_linked_to_what_is_there_of_its_run_and_to_nothing_else() {
 }
 
 #[test]
+fn a_unit_that_is_written_for_nothing_gives_its_room_back() {
+    let b = bench();
+    let page = key(1, A);
+    let taken = |b: &Bench| b.cache.tally().code[0];
+    b.place(page, &piece(0, 0)).unwrap();
+    let (unit, before, since) = (image(&piece(4, 0)), taken(&b), b.cache.now());
+    let more = |since, units: &[Image]| b.cache.place_more(page, since, units, &b.at);
+
+    // Another vCPU was quicker with the same.
+    assert!(more(since, &images(&[piece(0, 0)])));
+    assert_eq!(taken(&b), before);
+    // The page changed since it was read.
+    b.cache.drop_frame(1);
+    assert!(!more(since, core::slice::from_ref(&unit)));
+    let late = b.cache.place(page, since, None, &unit, &b.at);
+    assert_eq!(late, Err(PlaceError::Overtaken));
+    assert_eq!(taken(&b), before);
+    // Something that it calls is too far away.
+    let (since, far) = (b.cache.now(), At(1));
+    b.cache.compare(1, since, &[]);
+    let placed = b.cache.place(key(2, B), since, None, &unit, &far);
+    assert_eq!(placed, Err(PlaceError::OutOfReach));
+    b.cache.quiet(0);
+    while b.cache.reclaim(&mut b.cache.inner.lock()) {}
+    assert_eq!((taken(&b), b.cache.tally().units), (0, 0));
+}
+
+#[test]
 fn units_that_nobody_asked_for_take_no_room_that_others_will_need() {
     let b = bench();
     let page = key(1, A);
@@ -1678,6 +1706,7 @@ fn a_unit_goes_from_all_of_its_entries() {
             assert_eq!(b.find(&key(1, A), word), None);
         }
         b.cache.quiet(0);
+        assert!(b.cache.reclaim(&mut b.cache.inner.lock()));
         hosts.push(first.host);
     }
     assert_eq!(hosts[0], hosts[1], "its memory was given back once");

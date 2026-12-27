@@ -958,6 +958,7 @@ A build of 64 files makes 120,000 to 140,000 links anew and would make 11,000: c
   3. Into T's list; store the 4 bytes. 4. **Full barrier.** 5. Read S's `life`, and whether the unit still stands: if not, take the link out again, under the same lock.
   **Who drops S** makes `life` odd, or marks the one unit as going; full barrier; and only then reads the `to` of each exit. If there is one, it takes that page's lock, reads `to` again, and takes the exit out of the list. So one of the two sees the other. Without that, T's list would keep an exit whose memory is somebody else's by the next cut.
   **A cut** writes the stub's distance first, and `to` = none last.
+- **A unit is written before anybody can know of it** (built): `place` takes room from what is free, under a short lock of that alone, and writes the code, the relocations and the exits' stubs with no lock. Then it takes the cache's, looks whether the page changed since it was read, gives the exits their numbers and lets the entries be found. A unit that is refused there gives its room back at once. The lock of what is free is the last that anybody takes.
 - **One lock at a time**, so there is no order of locks to keep. Held with interrupts off, never while waiting for another vCPU.
 - Each vCPU has a piece of the code area and of the notes for itself. Only taking a new piece has a lock for all.
 - `Known`'s key loses the space: (address, context) to entry and number, and the mark says whether it may be run.
