@@ -1151,6 +1151,43 @@ fn a_program_that_starts_and_ends_at_ever_other_addresses_has_few_copies() {
 }
 
 #[test]
+fn a_tlbi_for_many_pages_of_a_run_has_all_of_it_looked_at_again() {
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let program = 1 << 32;
+    let key = |n| key(n, program + n * PAGE);
+    for n in 0..40 {
+        let unit = image(&piece(0, 0));
+        b.cache
+            .place(key(n), b.cache.now(), None, &unit, &b.at)
+            .unwrap();
+    }
+    let walked = |n| {
+        let mut walked = Vec::new();
+        let found = b.cache.find(0, &key(n), 0, b.cache.now(), |pages| {
+            for page in pages {
+                page.found = Some(Mapping::PAGE);
+                walked.push(page.key);
+            }
+        });
+        assert!(found.is_some());
+        walked.sort_unstable();
+        walked
+    };
+    for n in 0..40 {
+        assert_eq!(walked(n), [key(n)]);
+    }
+    // How many pages it is for, and how many the vCPU then walks to.
+    for (named, walks) in [(1, 1), (16, 16), (17, 40), (40, 40), (3, 3)] {
+        let last = program + named * PAGE - 1;
+        let gone = b.cache.unmark(None, program..=last);
+        assert!(gone > Moment::PAST);
+        assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
+        assert_eq!(walked(0), (0..walks).map(key).collect::<Vec<_>>());
+        assert_eq!(walked(39), []);
+    }
+}
+
+#[test]
 fn a_run_has_no_more_pages_than_a_vcpu_looks_at_in_one_go() {
     let (b, _) = marking_in(bench_of(1 << 18));
     let program = 1 << 32;

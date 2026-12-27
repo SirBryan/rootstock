@@ -220,6 +220,17 @@ impl Run {
         self.log.push_back((*key, is_tlbi));
     }
 
+    /// The same for some pages that a `TLBI` is for. If there are many, everybody is to look at all: that is less than to read
+    /// them all from the log.
+    fn note_all<'a>(&mut self, pages: impl ExactSizeIterator<Item = &'a Key>) {
+        if pages.len() <= LOG / 2 {
+            return pages.for_each(|key| self.note(key, true));
+        }
+        // Behind all that anybody has read.
+        self.first = self.end() + 1;
+        self.log.clear();
+    }
+
     /// The pages that a set has to look at before it gets the mark, each once, `key` first. And why, as in
     /// [`Vcpu::asks`].
     fn unread(
@@ -826,26 +837,44 @@ impl Cache {
         self.reclaim(inner);
         let mut last = inner.last_retired(&Dropped::Mapping(va.clone()));
         let mut unmarked = 0;
-        for key in inner.places.at(&va).chain(inner.places.within_wide(&va)) {
-            let Some(number) = inner.number(&key) else {
-                continue;
-            };
-            let Some(mut run) = runs.run(number) else {
-                continue;
-            };
-            let is_global = run.pages.get(&key).is_some_and(|by| by.global);
-            let any = runs.take(number, &mut run, |(_, space)| {
-                let is_named = spaces.is_none_or(|spaces| spaces.contains(&space));
-                is_named || is_global || space.is_always()
-            });
-            run.note(&key, true);
-            if any {
-                unmarked += 1;
-                run.left = self.moments.next();
+        let mut unmark = |pages: &mut Vec<(u32, Key)>| {
+            // A kernel names all of a program's addresses in one go when that ends: its runs are gone through once, not once for
+            // each page.
+            pages.sort_unstable();
+            for pages in pages.chunk_by(|one, other| one.0 == other.0) {
+                let Some((number, mut run)) =
+                    (pages.first()).and_then(|&(number, _)| Some((number, runs.run(number)?)))
+                else {
+                    continue;
+                };
+                let is_global =
+                    |(_, key): &(u32, Key)| run.pages.get(key).is_some_and(|by| by.global);
+                let is_global = pages.iter().any(is_global);
+                let any = runs.take(number, &mut run, |(_, space)| {
+                    let is_named = spaces.is_none_or(|spaces| spaces.contains(&space));
+                    is_named || is_global || space.is_always()
+                });
+                run.note_all(pages.iter().map(|(_, key)| key));
+                if any {
+                    unmarked += 1;
+                    run.left = self.moments.next();
+                }
+                // Who lost it before may still be there, and has not been quiet since.
+                last = last.max(run.left);
             }
-            // Who lost it before may still be there, and has not been quiet since.
-            last = last.max(run.left);
+            pages.clear();
+        };
+        let mut pages = Vec::new();
+        for key in inner.places.at(&va).chain(inner.places.within_wide(&va)) {
+            if let Some(number) = inner.number(&key) {
+                pages.push((number, key));
+            }
+            // In one small piece of memory.
+            if pages.len() == MOST_PAGES {
+                unmark(&mut pages);
+            }
         }
+        unmark(&mut pages);
         if let Some(names) = &mut inner.runs {
             names.unmarked += unmarked;
         }
