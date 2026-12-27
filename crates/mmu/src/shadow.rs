@@ -46,6 +46,9 @@
 //!    that they lie on are read-only here: [`watch`].
 //!
 //! `tests/race` runs all of this on a simulated machine.
+use alloc::boxed::Box;
+use alloc::vec;
+
 use crate::regime::Regime;
 use crate::walk::{Access, Fault, LastTable, Leaf, Noted, Tables, Walker};
 
@@ -414,7 +417,8 @@ struct Set {
     looks: u64,
 }
 
-/// One vCPU's tables, for that vCPU alone.
+/// One vCPU's tables, for that vCPU alone. It is handed on by value on a stack of the monitor, once for each function on the
+/// way, so all that there is many of lies on the heap.
 #[derive(Debug)]
 pub struct Shadow {
     shape: Shape,
@@ -422,7 +426,7 @@ pub struct Shadow {
     /// [`Shape::pool`] and [`Shape::about`] of this vCPU.
     pool: usize,
     about: usize,
-    sets: [Set; SETS],
+    sets: Box<[Set; SETS]>,
     /// The set in use.
     now: usize,
     /// Free frames, linked.
@@ -440,13 +444,13 @@ pub struct Shadow {
     followed: u64,
     /// The last `TLBI`s that may concern the low half of any set, and how many there were. A set that is not in
     /// use follows these as it is put to use, and those for its ASID alone at once.
-    for_all: [Op; RECENT],
+    for_all: Box<[Op; RECENT]>,
     for_all_count: u64,
     /// Where the low half has had pages that ARM calls global since [`Shadow::drop_all`]: a bit for each of its
     /// [`pieces`]. A `TLBI` for any ASID drops them, and macOS has them in a few parts of every program.
-    globals: [u64; PIECES / 64],
+    globals: Box<[u64; PIECES / 64]>,
     /// The sets of each group of ASIDs, one bit each.
-    holders: [u64; GROUPS],
+    holders: Box<[u64; GROUPS]>,
     /// The `TLBI`s of this vCPU that no `dsb` has finished: the first few, and the log's number
     /// after the last.
     waiting: [Op; 8],
@@ -455,6 +459,16 @@ pub struct Shadow {
     asleep: bool,
     waiting_for: u64,
     watch: Watch,
+}
+
+const _: () = assert!(size_of::<Shadow>() <= 1024);
+
+/// `N` times the same, made on the heap: `Box::new` would have them on the stack first.
+fn many<T: Clone, const N: usize>(value: T) -> Box<[T; N]> {
+    match vec![value; N].into_boxed_slice().try_into() {
+        Ok(all) => all,
+        Err(_) => unreachable!("a vector of another length"),
+    }
 }
 
 struct NoFrame;
@@ -497,7 +511,7 @@ impl Shadow {
             cpu,
             pool: shape.pool(cpu),
             about: shape.about(cpu),
-            sets: [empty; SETS],
+            sets: many(empty),
             now: 0,
             free: NONE,
             high_root: 0,
@@ -507,10 +521,10 @@ impl Shadow {
             reserved,
             clock: 0,
             followed: h.load(HEAD),
-            for_all: [Op::All; RECENT],
+            for_all: many(Op::All),
             for_all_count: 0,
-            globals: [0; PIECES / 64],
-            holders: [0; GROUPS],
+            globals: many(0),
+            holders: many(0),
             waiting: [Op::All; 8],
             waiting_count: 0,
             asleep: false,
@@ -664,7 +678,7 @@ impl Shadow {
         if self.sets[self.now].key.is_some() {
             self.drop_low(h);
         }
-        self.globals = [0; PIECES / 64];
+        self.globals.fill(0);
         self.drop_high(h);
     }
 
