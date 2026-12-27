@@ -167,6 +167,8 @@ The last two rows are by macOS's own clock, of the processes that run at the log
 
 ### How fast whole programs are, for M7
 
+This table, that of the kernel's programs, the build's and that of the monitor's share are from before 12e32dc4, by which code belongs to its page and not to a program. No later table has been made of them.
+
 Milliseconds on a CPU, the middle one of five turns with the least in brackets, by `cargo xtask speed --whole` at f1605c79 on a Ryzen 7 8745H (Zen 4) on which others had 1 % at most, 2026-12-26. The
 first start has an empty translation file, the second what the first one left. Cycles and instructions are those of the program's own code in the VM, in times of the native build's (`--whole
 --branches`, middle of three runs).
@@ -407,7 +409,7 @@ and its CPU's mitigations on: so the ordinary machine is the quickest.
 
 The kernel's own work is the same: about as many instructions of ARM as of x86-64. What runs without a switch of programs takes 1.5 to 3.6 times as long as in the ordinary VM. The dearest are two
 processes that take turns. For a round of `pipe` the monitor compares the code that programs share four times, about 0.8 us each (twice before 67ba040f, 3.2 times before 87a9e2ba: 4 604 ns a round on
-the Zen 4 at 6565ff4a for 5 691 now). Pages of code without a space have no such comparison: at 029f0915 a round took 5 692 ns on the Core for 8 275 at 6565ff4a, beside other work. The monitor also
+the Zen 4 at 6565ff4a for 5 691 at f1605c79). Since 12e32dc4 there is no such comparison: with a build of it on trial, 029f0915, a round took 5 692 ns on the Core for 8 275 at 6565ff4a, beside other work. The monitor also
 does the first `LDTR` or `STTR` after a switch by hand, once, 1 to 2 us. The test kernels have CONFIG_ARM64_TLB_RANGE, as distributions do and macOS has its like: one TLBI does for all pages of an
 unmapping. Without it a page read for the first time took 2 109 ns for 1 461, and 1 MiB mapped, touched and unmapped 174 us for 129 (Zen 4, before faults had their short way).
 
@@ -424,13 +426,13 @@ on the host:
 
 What each of the 65 compilers costs, on a Zen 4 with one vCPU and a translation file, by the monitor's counts at fafdfb9f: 8.0 ms, of which 3.6 are the program's and the kernel's code. Linux sends ten
 `TLBI ASIDE1IS` for its two forks, its exec and its exits. They put 144 pages of code to sleep, 1.2 ms, and after them 2 160 jumps between pages have to be joined again, 1.9 ms, though the next
-process has the same code at the same place. 503 lookups are 0.7 ms. On 4 vCPUs waiting for the lock is another quarter. The design of pages of code without a space takes this away.
+process has the same code at the same place. 503 lookups are 0.7 ms. On 4 vCPUs waiting for the lock is another quarter. Since 12e32dc4 a `TLBI` puts no page of code to sleep: a vCPU walks to it once more, and goes on.
 
 ### What the monitor takes of the time, for M7
 
 The aim is a monitor that takes next to nothing. Per cent of the time awake, of all vCPUs together, that went to it and not to translated code: `cargo xtask speed --where --whole DIRECTORY` with its output in a file,
 and `cargo xtask budget FILE`, which makes a table of every line for each start. At dc97ed0c, with the test kernel that has TLBIs by range, on a Zen 4 with a load of 35 to 45 from other programs, 2026-12-26, one turn.
-Later changes are compared with this one. A second turn 40 minutes later was within 2 points of the second start's share for each, and within 5 on 4 vCPUs, so one turn of a change shows no less than that.
+Changes up to f1605c79 were compared with this one. A second turn 40 minutes later was within 2 points of the second start's share for each, and within 5 on 4 vCPUs, so one turn of a change shows no less than that.
 
 | | First start | Second start | Linking | Lookups | Translating, and reading the file | TLBIs on units | Waiting for locks and vCPUs | Beside it: the kernel's code |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
