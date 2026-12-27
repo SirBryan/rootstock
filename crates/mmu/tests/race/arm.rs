@@ -45,9 +45,6 @@ pub(crate) const WINDOWS: [u64; 3] = [
     2 << BLOCK_BITS,
 ];
 
-/// Pages that programs have in common.
-pub(crate) const COMMON: u64 = 4 << BLOCK_BITS;
-
 /// The tables as one CPU sees them in one moment.
 struct Seen<'a>(&'a HashMap<u64, u64>, &'a VecDeque<Pending>);
 impl Tables for Seen<'_> {
@@ -93,15 +90,6 @@ struct Region {
     blocks: bool,
     state: State,
     busy: bool,
-    /// Those of its spaces whose tables don't lead to it now, though the others' may.
-    out: Vec<usize>,
-}
-
-impl Region {
-    /// Whether several spaces have it by the same table, and each has its own number for it.
-    fn has_many(&self) -> bool {
-        !self.global && self.asids.len() > 1
-    }
 }
 
 /// A place for a page, or for a run of them.
@@ -154,17 +142,8 @@ pub(crate) struct Use {
 /// What a `TLBI` has to drop.
 #[derive(Clone, Copy, Debug)]
 enum Target {
-    Mapping {
-        region: usize,
-        va: u64,
-        bits: u32,
-    },
+    Mapping { region: usize, va: u64, bits: u32 },
     Space(u16),
-    /// The entry by which one space gets to the tables of a region.
-    Link {
-        region: usize,
-        asid: u16,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -174,8 +153,6 @@ enum After {
     SlotEmpty(usize),
     SlotReady(usize),
     RegionReady(usize),
-    /// The region is no longer in this space.
-    Out(usize, usize),
     /// The region leads nowhere; its tables are used for something else first.
     Reuse(usize),
 }
@@ -385,10 +362,8 @@ impl Guest {
             ];
             g.own.push((space(4 + cpu as u16, low, high), own));
         }
-        let mut near_of = HashMap::new();
         for &n in &full {
             let (near, near_pages, far, far_pages) = (table(), table(), table(), table());
-            near_of.insert(n, near);
             g.first.push((ttbr0[n], near | 3));
             g.region(
                 1 << 25,
@@ -437,18 +412,6 @@ impl Guest {
             shared,
             None,
             &[small(0), small(9)],
-        );
-        // And pages that programs have in common by one table, with entries that are not global, as libraries are.
-        let common = table();
-        let links = full.iter().map(|n| near_of[n] + 4 * 8).collect();
-        g.region(
-            COMMON,
-            &full,
-            false,
-            links,
-            common,
-            None,
-            &[small(0), small(1), small(2), small(130), small(700)],
         );
         let all: Vec<usize> = (0..spaces).collect();
         g.region(
@@ -518,7 +481,6 @@ impl Guest {
             blocks: middle.is_none(),
             state: State::Pages,
             busy: false,
-            out: Vec::new(),
         });
     }
 
@@ -604,7 +566,7 @@ impl Guest {
         let page = page.ok_or("an access goes where no page is")?;
         let (region, va) = page.holder.ok_or("an access reaches a freed page")?;
         let here = &self.regions[region];
-        if !here.spaces.contains(&u.space) || here.out.contains(&u.space) {
+        if !here.spaces.contains(&u.space) {
             return Err("an access reaches a page of another address space".into());
         }
         if u.va.wrapping_sub(va) != u.pa - page.pa {
@@ -647,7 +609,7 @@ impl Guest {
         let rights = Rights {
             flag: !random.one_in(8),
             user: !random.one_in(4),
-            write: self.regions[region].has_many() == random.one_in(4),
+            write: !random.one_in(4),
         };
         let p = &mut self.pages[page];
         p.holder = Some((region, va));
@@ -704,10 +666,6 @@ impl Guest {
         if random.one_in(25) {
             return self.end_space(random);
         }
-        if self.regions[region].has_many() && random.one_in(4) {
-            let space = random.pick(&self.regions[region].spaces);
-            return self.plan_link(region, space);
-        }
         if random.one_in(4) {
             return self.plan_region(random, region);
         }
@@ -722,9 +680,6 @@ impl Guest {
         };
         let slot = self.slots.iter().position(here)?;
         let region = self.slots[slot].region;
-        if self.regions[region].out.contains(&space) {
-            return self.plan_link(region, space);
-        }
         if self.regions[region].state == State::Nothing {
             return self.plan_region(random, region);
         }
@@ -789,46 +744,8 @@ impl Guest {
     }
 
     fn all_links(&self, region: usize, value: u64) -> Vec<Pending> {
-        let links = self.links_in(region).into_iter();
-        links.map(|at| Pending::Table(at, value)).collect()
-    }
-
-    /// Those of the spaces that have the region now.
-    fn links_in(&self, region: usize) -> Vec<u64> {
-        let r = &self.regions[region];
-        if r.out.is_empty() {
-            return r.links.clone();
-        }
-        let both = r.spaces.iter().zip(&r.links);
-        both.filter(|(space, _)| !r.out.contains(space))
-            .map(|(_, link)| *link)
-            .collect()
-    }
-
-    /// Takes a region out of one of its spaces, or puts it back: the others keep it, and the table goes on.
-    fn plan_link(&mut self, region: usize, space: usize) -> Option<Plan> {
-        if !self.idle(region) || self.regions[region].state != State::Pages {
-            return None;
-        }
-        let asid = self.spaces[space].key.asid;
-        let r = &mut self.regions[region];
-        r.busy = true;
-        let n = r.spaces.iter().position(|of| *of == space)?;
-        let link = r.links[n];
-        if let Some(n) = r.out.iter().position(|of| *of == space) {
-            r.out.remove(n);
-            let stores = vec![
-                Pending::Table(link, r.link),
-                Pending::Release(Release::Region(region)),
-            ];
-            return Some(Plan {
-                stores,
-                change: None,
-            });
-        }
-        let after = vec![After::Out(region, space), After::RegionReady(region)];
-        let stores = vec![Pending::Table(link, 0)];
-        Some(self.change(Target::Link { region, asid }, after, stores))
+        let links = self.regions[region].links.iter();
+        links.map(|at| Pending::Table(*at, value)).collect()
     }
 
     /// The region's own tables, empty.
@@ -850,7 +767,7 @@ impl Guest {
             va,
             bits: BLOCK_BITS,
         };
-        let links = self.links_in(region);
+        let links = self.regions[region].links.clone();
         let ready = Pending::Release(Release::Region(region));
         let gone = |g: &Guest| -> Vec<After> {
             let slots = g.slots_of(region);
@@ -980,35 +897,21 @@ impl Guest {
     pub(crate) fn invalidations(&self, random: &mut Random, change: usize) -> Vec<Op> {
         let (region, va, bits) = match self.changes[change].target {
             Target::Space(asid) => return vec![Op::Space(asid)],
-            Target::Link { region, asid } => {
-                return vec![match random.below(6) {
-                    0 => Op::All,
-                    1 => Op::Space(asid),
-                    n => Op::Range {
-                        asid: (n > 2).then_some(asid),
-                        va: self.regions[region].va,
-                        len: 1 << BLOCK_BITS,
-                    },
-                }];
-            }
             Target::Mapping { region, va, bits } => (region, va, bits),
         };
         let r = &self.regions[region];
         let all_asids = [1, 2, 3];
-        let asids = if random.one_in(3) {
-            vec![None]
+        let asid = if random.one_in(3) {
+            None
         } else if r.global {
-            vec![Some(random.pick(&all_asids))]
+            Some(random.pick(&all_asids))
         } else {
-            r.asids.iter().copied().map(Some).collect()
+            Some(r.asids[0])
         };
-        let each = |va: u64, len: u64| {
-            let of = |asid: &Option<u16>| Op::Range {
-                asid: *asid,
-                va,
-                len,
-            };
-            asids.iter().map(of).collect()
+        let whole = Op::Range {
+            asid,
+            va,
+            len: 1 << bits,
         };
         match random.below(12) {
             0 => vec![Op::All],
@@ -1017,14 +920,23 @@ impl Guest {
                 // Far too much, over the ends of the half.
                 let start = if va >> 63 == 0 { 0 } else { 0xff80 << 48 };
                 let start = random.pick(&[start, va]);
-                each(start, random.pick(&[1 << 56, u64::MAX]))
+                let len = random.pick(&[1 << 56, u64::MAX]);
+                vec![Op::Range {
+                    asid,
+                    va: start,
+                    len,
+                }]
             }
             // A page of a block or run stands for all of it.
             4..=8 if bits != PAGE_BITS && self.one_mapping(&self.changes[change]) => {
                 let page = random.next() & ((1 << bits) - 1) & !(PAGE - 1);
-                each(va + page, PAGE)
+                vec![Op::Range {
+                    asid,
+                    va: va + page,
+                    len: PAGE,
+                }]
             }
-            _ => each(va, 1 << bits),
+            _ => vec![whole],
         }
     }
 
@@ -1046,8 +958,7 @@ impl Guest {
             _ => Op::Range {
                 asid: (!random.one_in(3)).then_some(asid),
                 va: self.any_place(random) & !(PAGE - 1),
-                // One for many pages may be done in another way.
-                len: PAGE << random.pick(&[0, 1, 2, 3, 6, 11]),
+                len: PAGE << random.below(4),
             },
         }
     }
@@ -1070,7 +981,6 @@ impl Guest {
                 }
                 After::SlotReady(slot) => self.slots[slot].busy = false,
                 After::RegionReady(region) => self.regions[region].busy = false,
-                After::Out(region, space) => self.regions[region].out.push(space),
                 After::Reuse(region) => {
                     stores.extend(self.rubbish(random, region));
                     stores.push(Pending::Release(Release::Region(region)));

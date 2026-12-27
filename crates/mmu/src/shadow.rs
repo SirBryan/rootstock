@@ -46,24 +46,6 @@
 //! 8. **What nobody has written isn't compared again.** Which of ARM's tables are written is known as the pages
 //!    that they lie on are read-only here: [`watch`]. What the high half is made from is in one list: [`places`].
 //!
-//! 9. **Sets have tables of the last level in common**, as macOS has one for its libraries in all programs: for each 2 MiB of an
-//!    ARM table one of ours, if the ARM tables above it take away the same rights. It maps nothing but what EL0 may read and
-//!    nobody may write. What keeps that right:
-//!
-//!    - Global pages have tables apart. A `TLBI` for an ASID is for them in every space, and which parts of the low half have any
-//!      is known by the faults there. A table with both would bring some to where no fault has asked for one.
-//!    - A set that takes one over compares it with ARM's first, by a walk of its own and behind a full barrier, as a fill
-//!      looks again (2). So it gets what a fault for each page would have given it.
-//!    - What a fault puts in is there for all sets that lead to the table. Each of them would find the same, as long as its
-//!      walk gets to that table. A `TLBI` for one address of ARM's table or more may be about where it gets to, or about a page.
-//!      So each set that it may concern compares, at once if it is in use and else before it is again: whether its walk still gets to
-//!      that table, for all the 2 MiB that this is for, and the pages in the range. macOS does such a `TLBI` for all its
-//!      libraries again and again, and mostly nothing has changed.
-//!    - What goes from the table itself, as a comparison found it out of date, may still be in the TLB under the other sets'
-//!      tags, where another vCPU's `dsb` doesn't find it in their tables. So these tags are of no use then.
-//!    - A table that no set has goes on, for the next one. Now and then all sets leave what they have in common, each before it is
-//!      used again, and what nobody took over since goes. Until then nobody goes by the entries that lead there.
-//!
 //! `tests/race` runs all of this on a simulated machine.
 use alloc::boxed::Box;
 use alloc::vec;
@@ -189,25 +171,7 @@ const FILLED: usize = 1;
 /// what was known then of the page that has it, as [`watch`] says.
 const SEEN: usize = 2;
 const STATE: usize = 3;
-/// Of a table of the last level that every set may use, as it maps nothing but what EL0 may read: [`LastTable::packed`] of the ARM
-/// table that it is for, from bit [`PIECE`] on which 2 MiB of that, and [`FOR_ALL`] if its pages are global, else 0; with [`SHARED`]
-/// once a second set has it.
-const OF: usize = 4;
-const ABOUT: usize = 8;
-const SHARED: u64 = 1 << 63;
-/// The lowest bit of [`Shadow::age`] when a set took it over last.
-const AGE: u32 = 62;
-const MARKS: u64 = SHARED | 1 << AGE;
-const PIECE: u32 = 5;
-/// Global pages and others are never in one table: so a set gets global ones only where it has asked for one, and
-/// [`Shadow::has_globals`] knows.
-const FOR_ALL: u64 = 1 << 9;
-/// Tables are found by the ARM table that they are for: the last one of each group. There are as many places as frames, or so many.
-const SHARES: usize = 128;
-/// So many of them can be for one ARM table.
-const SIDE_BY_SIDE: u64 = 16;
-/// About frame 0, the high half's first table, which is never in common: [`Shadow::lost`].
-const LOST: usize = OF;
+const ABOUT: usize = 4;
 /// Entries that lie in one cache line.
 const LINE: usize = 8;
 /// The bits of [`FILLED`] for a table's upper half.
@@ -322,11 +286,6 @@ const SPLIT: u64 = 1 << 11;
 /// Ours: the size of the ARM mapping that this entry is a part of, in address bits.
 const PART_OF: u32 = 52;
 const NO_EXECUTE: u64 = 1 << 63;
-/// An entry that leads to a table: what may be done is said by the last one.
-const TO_TABLE: u64 = PRESENT | WRITE | USER | USED;
-/// Ours, in an entry of the second level: it leads to a table that sets may have in common. After a `TLBI` for any address of the
-/// ARM table that it is for this set's walk may lead elsewhere, and the entry goes, but not the table.
-const COMMON: u64 = 1 << 58;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 /// The same of ARM's for a page. Of larger pages the lowest bits are 0.
 const ARM_ADDRESS: u64 = 0x0000_ffff_ffff_f000;
@@ -432,19 +391,6 @@ fn is_high(va: u64) -> bool {
     va >> 63 != 0
 }
 
-/// What [`OF`] says of a table that is in common, for ARM's table `of` and around `va`.
-const fn name(of: u64, va: u64, global: bool) -> u64 {
-    of | ((va >> LARGE_BITS) % SIDE_BY_SIDE) << PIECE | if global { FOR_ALL } else { 0 }
-}
-
-/// Where a table with that name is found. Those of one ARM table lie side by side, whatever the tables above it take away: so
-/// that is told apart by the name alone.
-const fn share(name: u64) -> usize {
-    let piece = name >> PIECE & (SIDE_BY_SIDE - 1);
-    let mixed = (name >> PAGE_BITS).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-    (mixed * SIDE_BY_SIDE + piece) as usize
-}
-
 /// The first and last address of a range within the half it begins in. Beyond the half's end there is
 /// nothing, and the same bits of an address name an entry of the tables again.
 fn within_half(va: u64, len: u64) -> Option<(u64, u64)> {
@@ -455,12 +401,6 @@ fn within_half(va: u64, len: u64) -> Option<(u64, u64)> {
         (va, last.min((1 << HALF_BITS) - 1))
     };
     (first <= last).then_some((first, last))
-}
-
-/// The same with all else that the ARM tables of the last level are for that it touches, where a table may be in common.
-const fn whole_tables((first, last): (u64, u64)) -> (u64, u64) {
-    let within = (1 << PIECE_BITS) - 1;
-    (first & !within, last | within)
 }
 
 /// The pieces that a part of the low half touches.
@@ -490,18 +430,8 @@ struct Set {
     /// A `TLBI` for this vCPU alone was about this part of the low half, first and last address, while the set
     /// was not in use: what it has there is compared with ARM's tables before it is used again.
     doubtful: Option<(u64, u64)>,
-    /// The same of a `TLBI` for all vCPUs, and of the tables in common alone.
-    told: Option<(u64, u64)>,
     /// As [`Watch::looks`] was when it was last looked through.
     looks: u64,
-    /// As [`Shadow::lost`] was when it was last in use.
-    lost: u64,
-    /// The [`Shadow::age`] in which it took over all that it has in common.
-    age: u64,
-    /// It may have tables in common.
-    commons: bool,
-    /// Its own tables may have global pages.
-    globals: bool,
 }
 
 /// One vCPU's tables, for that vCPU alone. It is handed on by value on a stack of the monitor, once for each function on the
@@ -522,23 +452,8 @@ pub struct Shadow {
     high_root: usize,
     high_frames: u64,
     high_time: u64,
-    /// The tables of the last level that sets have in common and none of the lists above has, linked, and how many.
-    shared: u64,
-    shared_count: usize,
-    /// Those of the age before, of which it isn't known yet which are still of use, linked. A new age begins when there are many:
-    /// a set that is used again then leaves all it had, and takes over what it needs. Once no set is left from before, the tables
-    /// that nobody took over go.
-    before: u64,
-    age: u64,
-    /// By [`share`], a table that a set may take over, if it still says that it is that one.
-    /// A new one takes the place of an older one, which then only the sets that have it know: the next one faults for its pages anew.
-    shares: Box<[u32]>,
-    /// The part of the set in use where such tables have just come, not yet compared.
-    taken: Option<(u64, u64)>,
     /// The high half holds mappings that are not global: those of this address space, the one in use.
     high_private: Option<u16>,
-    /// How the set in use reads ARM's tables.
-    regime: Option<Regime>,
     /// The high half's entry that is not the ARM system's: its index and value.
     reserved: Option<(usize, u64)>,
     clock: u64,
@@ -596,8 +511,6 @@ enum What {
     All,
     /// Of what ARM's tables of the last level say, nothing.
     Blocks,
-    /// The tables that sets have in common, and nothing else.
-    Common,
 }
 
 /// What a walk leads to.
@@ -631,12 +544,7 @@ impl Shadow {
             closed: false,
             kernels: false,
             doubtful: None,
-            told: None,
             looks: 0,
-            lost: 0,
-            age: 0,
-            commons: false,
-            globals: false,
         };
         let mut s = Shadow {
             shape,
@@ -649,14 +557,7 @@ impl Shadow {
             high_root: 0,
             high_frames: NONE,
             high_time: 1,
-            shared: NONE,
-            shared_count: 0,
-            before: NONE,
-            age: 0,
-            shares: vec![0; shape.frames.next_power_of_two().max(SHARES)].into_boxed_slice(),
-            taken: None,
             high_private: None,
-            regime: None,
             reserved,
             clock: 0,
             followed: h.load(HEAD),
@@ -690,7 +591,6 @@ impl Shadow {
     }
 
     fn release<H: Hardware>(&mut self, h: &H, frame: usize) {
-        h.store(self.about(frame, OF), 0);
         h.store(self.about(frame, LINK), self.free);
         self.free = frame as u64;
     }
@@ -786,156 +686,8 @@ impl Shadow {
         while list != NONE {
             let frame = list as usize;
             list = h.load(self.about(frame, LINK));
-            if h.load(self.about(frame, OF)) & SHARED != 0 {
-                self.keep_shared(h, frame);
-            } else {
-                self.release(h, frame);
-            }
+            self.release(h, frame);
         }
-    }
-
-    /// Frees the tables that sets have in common, and with them all of the low half.
-    fn drop_shared<H: Hardware>(&mut self, h: &H) {
-        for set in 0..self.shape.sets {
-            if self.sets[set].key.is_some() && set != self.now {
-                self.discard(h, set);
-            }
-        }
-        if self.sets[self.now].key.is_some() {
-            self.drop_low(h);
-        }
-        for mut list in [self.shared, self.before] {
-            while list != NONE {
-                let frame = list as usize;
-                list = h.load(self.about(frame, LINK));
-                self.release(h, frame);
-            }
-        }
-        (self.shared, self.shared_count, self.before) = (NONE, 0, NONE);
-    }
-
-    /// A new [age](Shadow::age) of the tables in common.
-    fn begin_age<H: Hardware>(&mut self, h: &H) {
-        self.age += 1;
-        self.before = core::mem::replace(&mut self.shared, NONE);
-        self.shared_count = 0;
-        if self.sets[self.now].key.is_some() {
-            self.leave_common(h, self.now, true);
-        }
-    }
-
-    /// Frees some of the tables that no set has taken over in this age.
-    fn sweep<H: Hardware>(&mut self, h: &H) {
-        /// So few that it takes a few microseconds.
-        const AT_ONCE: usize = 64;
-        for _ in 0..AT_ONCE {
-            if self.before == NONE {
-                return;
-            }
-            let frame = self.before as usize;
-            self.before = h.load(self.about(frame, LINK));
-            if h.load(self.about(frame, OF)) >> AGE & 1 == self.age & 1 {
-                self.keep_shared(h, frame);
-            } else {
-                self.release(h, frame);
-            }
-        }
-    }
-
-    fn keep_shared<H: Hardware>(&mut self, h: &H, frame: usize) {
-        h.store(self.about(frame, LINK), self.shared);
-        self.shared = frame as u64;
-        self.shared_count += 1;
-    }
-
-    /// How often something went from a table that sets have in common. The TLB may still have it for each of them but the one in
-    /// use.
-    fn lost<H: Hardware>(&self, h: &H) -> u64 {
-        h.load(self.about(0, LOST))
-    }
-
-    /// A new table of the last level may be taken over by others, who find it by its `name`.
-    fn offer<H: Hardware>(&mut self, h: &H, frame: usize, name: u64) {
-        h.store(self.about(frame, OF), name);
-        let place = share(name) % self.shares.len();
-        self.shares[place] = frame as u32;
-    }
-
-    /// Has the set in use find again what it [left](Shadow::leave_own) around `va`, in `table`, one of the second level, and where it
-    /// has nothing what others have for the ARM table of `asked`, a [`name`] or 0. It may be out of date until it is
-    /// [compared](Shadow::compare_taken).
-    fn take_over<H: Hardware>(&mut self, h: &H, table: usize, asked: u64, va: u64) {
-        let middle = va >> LARGE_BITS;
-        let first = middle & !(SIDE_BY_SIDE - 1);
-        for (piece, place) in (first..first + SIDE_BY_SIDE).enumerate() {
-            let index = place as usize % WORDS;
-            let left = h.load(self.word(table, index));
-            if left & PRESENT != 0 {
-                continue;
-            }
-            let here = (place << LARGE_BITS, ((place + 1) << LARGE_BITS) - 1);
-            if left != 0 {
-                // While it was left, nobody saw what in it may write.
-                self.withhold(h, (self.view(h).next(left), 1), here);
-                h.store(self.word(table, index), left | PRESENT);
-                self.has_taken(here);
-                continue;
-            }
-            if asked == 0 {
-                continue;
-            }
-            let name = asked & !((SIDE_BY_SIDE - 1) << PIECE) | (piece as u64) << PIECE;
-            let frame = self.shares[share(name) % self.shares.len()] as usize;
-            let its = self.about(frame, OF);
-            if frame == 0 || h.load(its) & !MARKS != name {
-                continue;
-            }
-            h.store(its, name | SHARED | (self.age & 1) << AGE);
-            self.put(h, table, index, self.physical(h, frame) | TO_TABLE | COMMON);
-            self.sets[self.now].commons = true;
-            self.has_taken(here);
-        }
-    }
-
-    fn has_taken(&mut self, (va, last): (u64, u64)) {
-        let old = self.taken.unwrap_or((va, last));
-        self.taken = Some((old.0.min(va), old.1.max(last)));
-    }
-
-    /// Drops what ARM's tables no longer say from the tables just [taken over](Shadow::take_over). They are in the set by now, for
-    /// whoever changes ARM's to find: so either he does, or the change is seen here.
-    fn compare_taken<H: Hardware>(&mut self, h: &H, regime: &Regime) {
-        if let Some(part) = self.taken.take() {
-            h.fence();
-            let root = self.sets[self.now].root;
-            self.compare(h, regime, root, part, (true, What::All));
-        }
-    }
-
-    /// Before an entry comes into `table`, one of the last level for `va`, that isn't of the kind that others may use too, or is of
-    /// another table of ARM's: gives one that is this set's alone, with the same in it.
-    fn set_apart<H: Hardware>(&mut self, h: &H, table: usize, va: u64) -> Result<usize, NoFrame> {
-        let of = h.load(self.about(table, OF));
-        self.sets[self.now].globals |= of & FOR_ALL != 0;
-        let new = if of & SHARED == 0 {
-            h.store(self.about(table, OF), 0);
-            table
-        } else {
-            let new = self.take_for(h, false)?;
-            let filled = h.load(self.filled(table));
-            h.store(self.filled(new), filled);
-            for line in ones(filled) {
-                let word = line * LINE;
-                h.copy(self.word(table, word), self.word(new, word), LINE);
-            }
-            new
-        };
-        let above = self.table(h, va, 2, (0, false))?;
-        let index = (va >> LARGE_BITS) as usize % WORDS;
-        self.put(h, above, index, self.physical(h, new) | TO_TABLE);
-        // The CPU may remember the old table by the one above.
-        h.forget(va);
-        Ok(new)
     }
 
     /// Empties the set in use, but for the high half.
@@ -951,9 +703,8 @@ impl Shadow {
         self.clear(h, root, !UPPER);
         let list = core::mem::replace(&mut self.sets[set].frames, NONE);
         self.release_all(h, list);
-        let set = &mut self.sets[set];
-        (set.kernels, set.commons, set.globals) = (false, false, false);
-        (set.doubtful, set.told) = (None, None);
+        self.sets[set].kernels = false;
+        self.sets[set].doubtful = None;
     }
 
     /// Empties the high half of all sets.
@@ -988,7 +739,14 @@ impl Shadow {
 
     /// Everything goes: the registers that say how to read ARM's tables have changed.
     pub fn drop_all<H: Hardware>(&mut self, h: &H) {
-        self.drop_shared(h);
+        for set in 0..self.shape.sets {
+            if self.sets[set].key.is_some() && set != self.now {
+                self.discard(h, set);
+            }
+        }
+        if self.sets[self.now].key.is_some() {
+            self.drop_low(h);
+        }
         self.globals.fill(0);
         self.drop_high(h);
     }
@@ -1008,17 +766,10 @@ impl Shadow {
         let oldest = (0..self.shape.sets)
             .filter(|&n| n != self.now && self.sets[n].key.is_some())
             .min_by_key(|&n| self.sets[n].used);
-        if self.before == NONE && self.shared_count > self.shape.frames / 2 {
-            self.begin_age(h);
-        }
-        if self.before != NONE {
-            self.sweep(h);
-        } else if let Some(set) = oldest {
+        if let Some(set) = oldest {
             self.discard(h, set);
         } else if self.sets[self.now].frames != NONE {
             self.drop_low(h);
-        } else if self.shared != NONE || self.before != NONE {
-            self.drop_shared(h);
         } else if self.high_frames != NONE {
             self.drop_high(h);
         } else {
@@ -1040,7 +791,6 @@ impl Shadow {
     /// There are too few frames.
     pub fn enter<H: Hardware>(&mut self, h: &H, regime: &Regime, key: Key) -> Result<(), Failed> {
         let old = self.now;
-        self.regime = Some(*regime);
         self.places.follow(regime);
         if self.sets[old].key == Some(key) {
             return Ok(());
@@ -1054,7 +804,6 @@ impl Shadow {
             self.keep_again(h, false);
         }
         self.sets[old].followed = self.for_all_count;
-        self.sets[old].lost = self.lost(h);
         self.clock += 1;
         let sets = 0..self.shape.sets;
         let found = self.held(key.asid).find(|&n| self.sets[n].key == Some(key));
@@ -1086,7 +835,6 @@ impl Shadow {
             (new.closed, new.kernels) = (false, false);
             new.followed = self.for_all_count;
             new.looks = self.watch.looks;
-            new.age = self.age;
             self.holders[usize::from(key.asid) % GROUPS] |= 1 << place;
             place
         };
@@ -1096,43 +844,21 @@ impl Shadow {
             h.store(self.shape.cpu(self.cpu, IN_USE), self.packed(set));
         }
         let mut keep = !self.sets[set].stale;
-        // Before anything else: some of these tables may be used for something else by now, and `withhold_low` stores to what it finds.
-        if self.sets[set].age != self.age {
-            keep &= !self.leave_common(h, set, false);
-        }
         let followed = self.sets[set].followed;
         if self.for_all_count - followed > RECENT as u64 {
             self.empty(h, set);
             keep = false;
         } else {
-            // Nothing is filled in between, so one that asks for no more than the last did needn't be done. macOS does the same one
-            // for its libraries by many ASIDs.
-            let mut last: Option<(bool, (u64, u64))> = None;
             for number in followed..self.for_all_count {
                 let op = self.for_all[number as usize % RECENT];
-                if let Op::Range { asid, va, len } = op {
-                    let Some(part) = within_half(va, len) else {
-                        continue;
-                    };
-                    let here = asid.is_none_or(|asid| asid == key.asid);
-                    let covers = |(all, (va, last)): (bool, (u64, u64))| {
-                        (all || !here) && va <= part.0 && part.1 <= last
-                    };
-                    if last.is_some_and(covers) {
-                        continue;
-                    }
-                    last = Some((here, part));
-                }
                 keep &= !self.apply_low(h, set, &op, false);
             }
         }
-        let all = self.sets[set].doubtful.take().map(|part| (part, What::All));
-        let common = self.sets[set].told.take().map(|part| (part, What::Common));
-        for (part, what) in all.into_iter().chain(common) {
-            keep &= !self.compare(h, regime, self.sets[set].root, part, (false, what));
+        if let Some((va, last)) = self.sets[set].doubtful.take() {
+            let what = (false, What::All);
+            keep &= !self.compare(h, regime, self.sets[set].root, (va, last), what);
         }
         self.withhold_low(h, set);
-        keep &= self.sets[set].lost == self.lost(h);
         if self.sets[set].high != self.high_time {
             self.renew_high(h, set);
         }
@@ -1272,17 +998,8 @@ impl Shadow {
         // ARM's table of the last level that was looked at last: it is for more than one of ours.
         let mut last: Option<LastTable> = None;
         // By what the last level's tables and 2 MiB pages are for.
-        let whole = if is_high(part.0) {
-            part
-        } else {
-            whole_tables(part)
-        };
-        view.visit(h, (root, TOP), 2, whole, &mut |word, entry, at| {
+        view.visit(h, (root, TOP), 2, part, &mut |word, entry, at| {
             let end = at | ((1 << LARGE_BITS) - 1);
-            let is_asked = at <= part.1 && end >= part.0;
-            if (!is_asked || what == What::Common) && entry & COMMON == 0 {
-                return;
-            }
             let here = (at.max(part.0), end.min(part.1));
             if entry & (LARGE | SPLIT) != 0 {
                 // The 2 MiB pages of a block are there together, as are those that a table has for one page of ARM's. So
@@ -1300,22 +1017,6 @@ impl Shadow {
             let table = view.next(entry);
             if last.is_none_or(|last| at < last.va || at > last.end()) {
                 last = walker.last_table(at, false);
-            }
-            if entry & COMMON != 0 {
-                // The name says what a table is for, not which one it is: one made anew for the same does as well, as its entries are
-                // compared next. No other vCPU writes it.
-                let of = h.load(view.about + ABOUT * table + OF) & !MARKS;
-                if last.is_none_or(|last| name(last.packed(), at, of & FOR_ALL != 0) != of) {
-                    h.store(word, 0);
-                    if loaded {
-                        h.forget_space();
-                    }
-                    gone = true;
-                    return;
-                }
-                if !is_asked {
-                    return;
-                }
             }
             let compared = match &last {
                 Some(of) => match Compared::begin(h, &self.watch, &view, (table, at), of) {
@@ -1464,7 +1165,6 @@ impl Shadow {
                     about: self.shape.about(cpu),
                     first,
                     frames: self.shape.frames,
-                    passes: 0,
                 };
                 view.visit(h, (root, TOP), 1, (va, last), &mut |_, entry, _| {
                     held |= here || entry & ARM_GLOBAL != 0;
@@ -1519,7 +1219,6 @@ impl Shadow {
             about: self.about,
             first: h.frame(pool),
             frames: self.shape.frames,
-            passes: 0,
         }
     }
 
@@ -1592,66 +1291,14 @@ impl Shadow {
             }
             Op::Range { asid, va, len } if !is_high(va) => {
                 let here = asid.is_none_or(|asid| asid == key.asid);
-                if !here && !self.has_globals(va, len) {
-                    return false;
-                }
-                let its = &mut self.sets[set];
-                if !loaded
-                    && its.commons
-                    && let Some(part) = within_half(va, len)
-                {
-                    let old = its.told.unwrap_or(part);
-                    its.told = Some((old.0.min(part.0), old.1.max(part.1)));
-                }
-                // Nothing to look for in most sets that missed one for another ASID.
-                (loaded || here || its.globals) && self.drop_range(h, root, va, len, here, loaded)
+                (here || self.has_globals(va, len))
+                    && self.drop_range(h, root, va, len, here, loaded)
             }
             Op::Range { .. } => false,
         }
     }
 
-    /// Has a set no longer use the tables in common. Whether there were any.
-    fn leave_common<H: Hardware>(&mut self, h: &H, set: usize, loaded: bool) -> bool {
-        let its = &mut self.sets[set];
-        its.age = self.age;
-        if !core::mem::take(&mut its.commons) {
-            return false;
-        }
-        let root = its.root;
-        let mut left = false;
-        self.view(h)
-            .visit(h, (root, TOP), 2, LOW, &mut |word, entry, _| {
-                if entry & COMMON != 0 {
-                    h.store(word, 0);
-                    left = true;
-                }
-            });
-        if left && loaded {
-            h.forget_space();
-        }
-        left
-    }
-
-    /// Has the CPU no longer find a set's own tables of the last level for a part of the low half. The next fault near them
-    /// [takes them back](Shadow::take_over). Whether there were any.
-    fn leave_own<H: Hardware>(&self, h: &H, root: usize, part: (u64, u64), loaded: bool) -> bool {
-        let mut left = false;
-        self.view(h)
-            .visit(h, (root, TOP), 2, part, &mut |word, entry, _| {
-                if entry & (LARGE | SPLIT | COMMON) == 0 {
-                    h.store(word, entry & !PRESENT);
-                    left = true;
-                }
-            });
-        if left && loaded {
-            h.forget_space();
-        }
-        left
-    }
-
     /// Drops the mappings that touch a range: all, or with `here` false those ARM calls global.
-    /// What is in tables in common is compared with ARM's instead, here for the set in use. It is as good for the other sets, so they
-    /// go on from there.
     fn drop_range<H: Hardware>(
         &mut self,
         h: &H,
@@ -1664,24 +1311,8 @@ impl Shadow {
         let Some(part) = within_half(va, len) else {
             return false;
         };
-        let mut gone = false;
-        if loaded
-            && !is_high(va)
-            && let Some(regime) = self.regime
-        {
-            gone = self.compare(h, &regime, root, part, (true, What::Common));
-        }
-        let view = View {
-            passes: COMMON,
-            ..self.view(h)
-        };
-        // A `TLBI` for much of a set's own leaves that as it is, until the set is there again: mostly nothing has changed, and to
-        // compare all of it costs less than the faults.
-        if here && !is_high(va) && part.1 - part.0 >= (MANY as u64) << 14 {
-            gone |= self.leave_own(h, root, part, loaded);
-        }
         let goes = |entry, _| here || entry & ARM_GLOBAL != 0;
-        view.drop_where(h, (root, TOP), part, loaded, goes) || gone
+        self.view(h).drop_where(h, (root, TOP), part, loaded, goes)
     }
 
     /// Maps what ARM's tables have at `va`, an address without a tag, for an access that faulted;
@@ -1720,7 +1351,6 @@ impl Shadow {
                 let part = largest_part(leaf, va);
                 let beside = tables.beside(&part, regime.pa_bits);
                 self.map(h, &part, (va, access), walker.packed_last(), &beside)?;
-                self.compare_taken(h, regime);
                 h.fence();
                 // The page's entry and those of its neighbours: all of them stay, or none.
                 if tables.is_same() {
@@ -1841,25 +1471,8 @@ impl Shadow {
             PAGE_BITS
         };
         let level = if own == LARGE_BITS { 2 } else { 1 };
-        let allows = &leaf.allows;
-        // A table for pages of 64 KiB has more of them than [`whole_tables`] says.
-        let name = if level == 1 && !high && leaf.bits < 16 && of != 0 {
-            name(of, leaf.va, allows.global)
-        } else {
-            0
-        };
-        let is_common = name != 0 && allows.user && !allows.write;
         let table = loop {
-            let found = self
-                .table(h, leaf.va, level, (name, is_common))
-                .and_then(|table| {
-                    let of = h.load(self.about(table, OF)) & !MARKS;
-                    if of == 0 || is_common && of == name {
-                        return Ok(table);
-                    }
-                    self.set_apart(h, table, leaf.va)
-                });
-            match found {
+            match self.table(h, leaf.va, level) {
                 Ok(table) => break table,
                 Err(NoFrame) => self.make_room(h)?,
             }
@@ -1874,8 +1487,6 @@ impl Shadow {
             for piece in pieces((leaf.va, leaf.va + ((1 << leaf.bits) - 1))) {
                 self.globals[piece / 64] |= 1 << (piece % 64);
             }
-            let is_own = !is_common || h.load(self.about(table, OF)) == 0;
-            self.sets[self.now].globals |= is_own;
         }
         let first = (leaf.va >> own & 511) as usize;
         // A part of a larger mapping, which the ARM system has replaced and not told yet. Its `TLBI`
@@ -1963,25 +1574,14 @@ impl Shadow {
         Ok(())
     }
 
-    /// The table of `level` that covers `va` in the tables in use, made with those above it. `name`: that of one of the last level, or 0,
-    /// and whether a new one may be in common.
-    fn table<H: Hardware>(
-        &mut self,
-        h: &H,
-        va: u64,
-        level: u32,
-        (name, is_common): (u64, bool),
-    ) -> Result<usize, NoFrame> {
+    /// The table of `level` that covers `va` in the tables in use, made with those above it.
+    fn table<H: Hardware>(&mut self, h: &H, va: u64, level: u32) -> Result<usize, NoFrame> {
         let high = is_high(va);
         let mut table = self.root_of(va);
         for at in (level + 1..=TOP).rev() {
             let index = (va >> shift(at) & 511) as usize;
             let word = self.word(table, index);
-            let mut entry = h.load(word);
-            if entry & PRESENT == 0 && at == 2 && !high {
-                self.take_over(h, table, name, va);
-                entry = h.load(word);
-            }
+            let entry = h.load(word);
             if entry & PRESENT != 0 && entry & (LARGE | SPLIT) == 0 {
                 table = (((entry & ADDRESS) - self.physical(h, 0)) >> PAGE_BITS) as usize;
                 continue;
@@ -1997,12 +1597,7 @@ impl Shadow {
             if high && at == 2 {
                 self.places.add_table(va);
             }
-            let mut value = self.physical(h, new) | TO_TABLE;
-            if at == 2 && is_common {
-                self.offer(h, new, name);
-                self.sets[self.now].commons = true;
-                value |= COMMON;
-            }
+            let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
             self.put(h, table, index, value);
             if high && at == TOP {
                 // The root in use has the high half's entries copied.
@@ -2024,8 +1619,6 @@ struct View {
     about: usize,
     first: u64,
     frames: usize,
-    /// Behind entries with one of these bits it doesn't look.
-    passes: u64,
 }
 
 impl View {
@@ -2110,11 +1703,6 @@ impl View {
         let mut count = 0;
         let mut drop = |h: &H, (word, at): (usize, u64), split: bool| {
             h.store(word, 0);
-            let frame = (word - self.pool) / WORDS;
-            if h.load(self.about + ABOUT * frame + OF) & SHARED != 0 {
-                let lost = self.about + LOST;
-                h.store(lost, h.load(lost) + 1);
-            }
             count += 1;
             if split {
                 // The TLB has its pages one by one.
@@ -2179,7 +1767,7 @@ impl View {
             for index in line.max(first)..(line + LINE).min(end) {
                 let word = self.pool + table * WORDS + index;
                 let entry = h.load(word);
-                if entry & PRESENT == 0 || entry & self.passes != 0 {
+                if entry & PRESENT == 0 {
                     continue;
                 }
                 let at = start | (index as u64) << shift;

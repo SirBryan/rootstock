@@ -44,7 +44,7 @@ const LOW: u64 = 0x10_0000_0000;
 const COMMON: u64 = part_at(PARTS);
 const LIST: u64 = COMMON + PAGE;
 const FIRST: u64 = COMMON + 2 * PAGE;
-/// The first of the pages there that nobody has, and an ASID of nobody.
+/// A page there that nobody has, and an ASID of nobody.
 const NOWHERE: u64 = COMMON + 100 * PAGE;
 const NOBODY: u64 = 0xfff0;
 const LINES: u64 = part_at(PARTS + 1);
@@ -52,8 +52,6 @@ const LINES: u64 = part_at(PARTS + 1);
 /// One of so many pages counts, and one of so many visits.
 const EACH: u64 = 10;
 const MEASURED: usize = 20;
-/// The way back to a program is timed so many times at once.
-const BACK: u64 = 20;
 /// How many lines a program reads before a page that counts: as many as make a fault as dear as it was in macOS, whose programs
 /// do much between two of them.
 const BETWEEN: u64 = 40_000;
@@ -76,8 +74,6 @@ impl Random {
 static ROOTS: [AtomicU64; PROGRAMS] = [const { AtomicU64::new(0) }; PROGRAMS];
 static COUNT: AtomicU64 = AtomicU64::new(0);
 static SUM: AtomicU64 = AtomicU64::new(0);
-/// Which vCPU does its `TLBI`s of all, and how many have.
-static TURN: AtomicU64 = AtomicU64::new(0);
 /// What a missing page cost by now, each cause as often as it was counted: thousandths of a picosecond.
 static MIX: AtomicI64 = AtomicI64::new(0);
 
@@ -173,9 +169,8 @@ fn make() {
     for part in 0..PARTS {
         let touched = touched(part, &mut turns);
         let is_shared = part < SHARED;
-        // The libraries are global, as macOS has its own.
-        let kind = if is_shared { READ_ONLY } else { NOT_GLOBAL };
-        let bits = MEMORY | USER | TABLE | PXN | UXN | kind;
+        let bits =
+            MEMORY | USER | NOT_GLOBAL | TABLE | PXN | UXN | if is_shared { READ_ONLY } else { 0 };
         let table = if is_shared {
             common[part]
         } else {
@@ -285,8 +280,6 @@ struct Visits {
     coming: Samples,
     first: Samples,
     again: Samples,
-    /// A `TLBI` for the libraries.
-    tlbi: Option<Samples>,
 }
 
 /// The names of a part's three times.
@@ -306,15 +299,11 @@ impl Visits {
             coming: Samples::begin(coming),
             first: Samples::begin(first),
             again: Samples::begin(again),
-            tlbi: None,
         }
     }
 
     /// Gives how much longer a page took the first time, in picoseconds.
     fn tell(self) -> i64 {
-        if let Some(tlbi) = self.tlbi {
-            tlbi.tell();
-        }
         let all = [self.first, self.again, self.coming];
         let [first, again, _] = all.map(|samples| samples.tell_middle() as i64);
         first - again
@@ -323,28 +312,13 @@ impl Visits {
 
 struct Vcpu {
     seed: u64,
-    /// `TLBI`s for pages that nobody has.
-    tlbis: u64,
-}
-
-/// A `TLBI` for a program's ASID and all the libraries: six times 2^11 pages.
-fn about_libraries(program: usize) {
-    let asid = (program as u64 + 1) << 48;
-    let range = asid | 2 << 46 | 2 << 44 | (SHARED as u64 - 1) << 39 | LOW >> 14;
-    maintain!(".arch_extension tlb-rmi\ntlbi rvae1is", range);
-}
-
-fn enter_tables(program: usize) {
-    set!(
-        "ttbr0_el1",
-        ROOTS[program].load(SeqCst) | (program as u64 + 1) << 48
-    );
 }
 
 impl Vcpu {
     /// Goes to a program, and has it run its code on some pages that are not measured.
     fn go(&mut self, program: usize) {
-        enter_tables(program);
+        let root = ROOTS[program].load(SeqCst);
+        set!("ttbr0_el1", root | (program as u64 + 1) << 48);
         over(PAGES, 4, None, &mut self.seed);
     }
 
@@ -369,110 +343,38 @@ impl Vcpu {
         }
     }
 
-    /// So many programs, one after the other, and `TLBI`s after each visit.
-    fn round(&mut self, programs: Range<usize>, tlbis: Tlbis, mut visits: Option<&mut Visits>) {
+    /// So many programs, one after the other, and after each visit so many `TLBI`s for a page that nobody has.
+    fn round(&mut self, programs: Range<usize>, tlbis: u64, mut visits: Option<&mut Visits>) {
         let each = programs.len() / MEASURED;
         for (n, program) in programs.enumerate() {
             let is_measured = n % each.max(1) == 0;
             self.visit(program, visits.as_deref_mut().filter(|_| is_measured));
-            match tlbis {
-                Tlbis::Nobodys(count) => {
-                    for _ in 0..count {
-                        self.tlbis += 1;
-                        let page = NOWHERE + self.tlbis % 512 * PAGE;
-                        maintain!("tlbi vae1is", NOBODY << 48 | page >> 12);
-                    }
-                }
-                Tlbis::Libraries => {
-                    let since = now();
-                    about_libraries(program);
-                    if let Some(tlbi) = visits.as_deref_mut().and_then(|v| v.tlbi.as_mut()) {
-                        tlbi.add(now() - since, 1);
-                    }
-                }
+            for _ in 0..tlbis {
+                maintain!("tlbi vae1is", NOBODY << 48 | NOWHERE >> 12);
             }
         }
     }
 
-    /// Between two programs and back, with so many `TLBI`s for the libraries in between.
-    fn back(&mut self, tlbis: usize, name: &'static str) {
-        for program in [0, 1] {
+    /// Programs that were here before, but come back only after a `TLBI` for all their pages, which are as they were.
+    fn told(&mut self, visits: &mut Visits) {
+        for program in 0..MEASURED {
             self.visit(program, None);
-        }
-        let mut back = Samples::begin(name);
-        while !back.is_full() {
-            let mut ticks = 0;
-            for _ in 0..BACK {
-                enter_tables(1);
-                for _ in 0..tlbis {
-                    about_libraries(1);
-                }
-                let since = now();
-                enter_tables(0);
-                ticks += now() - since;
-            }
-            back.add(ticks, BACK);
-        }
-        back.tell();
-    }
-
-    /// Each vCPU in turn does many `TLBI`s of all for itself, as macOS does one at most switches. So the machine finds the
-    /// libraries' tables to be the same again and again, and may keep an eye on them from then on.
-    fn settle(&mut self, cpu: usize) {
-        self.visit(0, None);
-        for turn in (cpu..4 * CPUS).step_by(CPUS) {
-            while TURN.load(SeqCst) != turn as u64 {
-                core::hint::spin_loop();
-            }
-            for _ in 0..500 {
-                maintain!("tlbi vmalle1");
-            }
-            TURN.fetch_add(1, SeqCst);
-        }
-    }
-
-    /// Programs that were here before, but come back only after a `TLBI` for all their pages, which are as they were. In `few`
-    /// they use no more than ten of them then.
-    fn told(&mut self, visits: &mut Visits, few: &mut Samples, tlbis: &mut Samples) {
-        for turn in 0..2 * MEASURED {
-            let program = turn / 2;
-            self.visit(program, None);
-            let since = now();
             for part in 0..PARTS {
                 let range = (program as u64 + 1) << 48 | 2 << 46 | 2 << 44 | part_at(part) >> 14;
                 maintain!(".arch_extension tlb-rmi\ntlbi rvae1is", range);
             }
-            tlbis.add(now() - since, PARTS as u64);
-            if turn % 2 == 0 {
-                self.visit(program, Some(visits));
-                continue;
-            }
-            self.go(program);
-            let from = 1 + self.seed % EACH;
-            let seen = over(0, EACH, Some(from), &mut self.seed);
-            few.add(seen.ticks, seen.count);
+            self.visit(program, Some(visits));
         }
     }
 }
 
-/// `TLBI`s after each visit.
-#[derive(Clone, Copy)]
-enum Tlbis {
-    /// So many, for pages that nobody has, one after the other.
-    Nobodys(u64),
-    /// One for the program that was there, by its ASID and for all the libraries. macOS does it a hundred times while it opens a program.
-    Libraries,
-}
-
-/// How many programs take turns, which `TLBI`s come between two of them, and what the parts are called.
-const ROUNDS: [(usize, Tlbis, [&str; 3]); 7] = [
-    (FEW, Tlbis::Nobodys(0), part!("48 programs")),
-    (72, Tlbis::Nobodys(0), part!("72 programs")),
-    (150, Tlbis::Nobodys(0), part!("150 programs")),
-    (FEW, Tlbis::Nobodys(2), part!("96 TLBIs meanwhile")),
-    (FEW, Tlbis::Nobodys(8), part!("384 TLBIs meanwhile")),
-    (FEW, Tlbis::Libraries, part!("48, a TLBI for libraries")),
-    (100, Tlbis::Libraries, part!("100, a TLBI for libraries")),
+/// How many programs take turns, how many `TLBI`s come between two of them, and what the parts are called.
+const ROUNDS: [(usize, u64, [&str; 3]); 5] = [
+    (FEW, 0, part!("48 programs")),
+    (72, 0, part!("72 programs")),
+    (150, 0, part!("150 programs")),
+    (FEW, 2, part!("96 TLBIs meanwhile")),
+    (FEW, 8, part!("384 TLBIs meanwhile")),
 ];
 
 pub(crate) fn run() -> ! {
@@ -483,28 +385,14 @@ extern "C" fn main() {
     set_up();
     make();
     say!("{} pages each", COUNT.load(SeqCst));
-    let mut vcpu = Vcpu { seed: 1, tlbis: 0 };
-    vcpu.back(1, "back after 1 TLBI, tables just written");
-    for cpu in 1..CPUS as u64 {
-        crate::psci::start(cpu);
-    }
-    vcpu.settle(0);
-    while TURN.load(SeqCst) < 4 * CPUS as u64 {
-        core::hint::spin_loop();
-    }
-    vcpu.back(0, "back to a program");
-    vcpu.back(1, "back after 1 TLBI for libraries");
-    vcpu.back(50, "back after 50 TLBIs for libraries");
+    let mut vcpu = Vcpu { seed: 1 };
     let only = option_env!("FILL_ONLY").is_some();
     let prices = ROUNDS.map(|(programs, tlbis, names)| {
-        if only && programs != 150 {
+        if only && (programs, tlbis) != (150, 0) {
             return 0;
         }
         vcpu.round(0..programs, tlbis, None);
         let mut visits = Visits::begin(names);
-        if matches!(tlbis, Tlbis::Libraries) {
-            visits.tlbi = Some(Samples::begin("a TLBI for libraries"));
-        }
         vcpu.round(0..programs, tlbis, Some(&mut visits));
         visits.tell()
     });
@@ -512,12 +400,8 @@ extern "C" fn main() {
         return;
     }
     let mut visits = Visits::begin(part!("a TLBI for all its pages"));
-    let mut few = Samples::begin("a TLBI for all, and ten used");
-    let mut tlbis = Samples::begin("a TLBI for 32 MiB");
-    vcpu.told(&mut visits, &mut few, &mut tlbis);
+    vcpu.told(&mut visits);
     let told = visits.tell();
-    few.tell();
-    tlbis.tell();
     MIX.store(prices[2] * 404 + prices[4] * 212 + told * 133, SeqCst);
     leave_to(1);
 }
@@ -539,22 +423,15 @@ fn set_up() {
 /// The others come to the programs for the first time.
 pub(crate) fn other(cpu: usize) -> ! {
     set_up();
-    let mut vcpu = Vcpu {
-        seed: cpu as u64,
-        tlbis: 0,
-    };
-    if TURN.load(SeqCst) < 4 * CPUS as u64 {
-        vcpu.settle(cpu);
-        cpu_off();
-    }
+    let mut vcpu = Vcpu { seed: cpu as u64 };
     // Its memory for tables has been used before the first that is measured comes.
-    vcpu.round(150..PROGRAMS, Tlbis::Nobodys(0), None);
+    vcpu.round(150..PROGRAMS, 0, None);
     let mut visits = Visits::begin(part!("on another vCPU before"));
-    vcpu.round(0..MEASURED, Tlbis::Nobodys(0), Some(&mut visits));
+    vcpu.round(0..MEASURED, 0, Some(&mut visits));
     MIX.fetch_add(visits.tell() * 251 / (CPUS as i64 - 1), SeqCst);
-    vcpu.round(150..PROGRAMS, Tlbis::Nobodys(0), None);
+    vcpu.round(150..PROGRAMS, 0, None);
     let mut visits = Visits::begin(part!("on this vCPU too"));
-    vcpu.round(0..MEASURED, Tlbis::Nobodys(0), Some(&mut visits));
+    vcpu.round(0..MEASURED, 0, Some(&mut visits));
     visits.tell();
     if cpu + 1 < CPUS {
         leave_to(cpu + 1);

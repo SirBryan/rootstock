@@ -110,10 +110,6 @@ struct Entry {
 }
 
 /// That the table of `level` for the addresses at `va` is at `table`.
-///
-/// Those of a tag go all together by `INVLPG` under it, whatever address that names, and by a change of tables that keeps nothing.
-/// Those for global pages are no exception, and stay under each tag. So Intel's manual (volume 3A, "Caching Translation
-/// Information") and AMD's (volume 2, 5.5.3, with `EFER.TCE` off).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Pointer {
     va: u64,

@@ -3,7 +3,7 @@
 //! is out of use: no older store to it is still under way, and nothing leads to it afterwards.
 //!
 //! The random runs meet most of these moments and not all: some are two steps wide.
-use crate::arm::{COMMON, MEMORY_MOVED, SPARE_TABLE, Space, TABLES_AT, WINDOWS};
+use crate::arm::{MEMORY_MOVED, SPARE_TABLE, Space, TABLES_AT, WINDOWS};
 use crate::steps::{FAR, KERNEL, MEMORY, NEAR, NOT_GLOBAL, OPEN, PAGE, PRIVATE, machine_of};
 use crate::x86::{Machine, On, Pending, RESERVED};
 use mmu::{Access, Filled, Hardware, Op, Shadow, Tables, walk};
@@ -335,65 +335,6 @@ fn while_it_is_filled_with_the_page_beside_it() {
             assert!(counts.0 > 0 && counts.1 > 0, "{va:#x}: {counts:?}");
         }
     }
-}
-
-/// A page that programs have in common.
-const LIBRARY: u64 = OPEN | 1 << 7 | NOT_GLOBAL;
-
-#[test]
-fn while_a_space_takes_over_what_another_had() {
-    let asked = COMMON + 700 * PAGE;
-    for (to, had) in [
-        (0, true),
-        (0, false),
-        ((MEMORY + 7 * PAGE) | LIBRARY, true),
-        ((MEMORY + 7 * PAGE) | LIBRARY, false),
-    ] {
-        let counts = changed_at_every_point(
-            (1, COMMON),
-            to,
-            40,
-            |v| {
-                v.enter(0);
-                for (va, pa) in [(COMMON, MEMORY), (asked, MEMORY + PAGE)] {
-                    map(v.h.on.machine, 0, va, pa | LIBRARY);
-                }
-                assert!(v.fill(0, COMMON));
-                // Else nothing makes the CPU wait for its own stores: it had no entry for the page before.
-                assert!(!had || v.fill(0, asked));
-                v.enter(1);
-                assert_eq!(v.reach(COMMON), None);
-            },
-            |v| {
-                assert!(v.fill(1, asked));
-            },
-        );
-        assert!(counts.0 > 0 && counts.1 > 0, "{had}: {counts:?}");
-    }
-}
-
-#[test]
-fn while_another_space_finds_it_gone_from_the_table_that_both_have() {
-    let counts = at_every_point(
-        (1, COMMON),
-        40,
-        |v| {
-            map(v.h.on.machine, 0, COMMON, MEMORY | LIBRARY);
-            v.enter(0);
-            assert!(v.fill(0, COMMON));
-            v.enter(1);
-            hold(v, 1, COMMON);
-            v.enter(0);
-            assert_eq!(v.reach(COMMON), Some(MEMORY));
-        },
-        |v| {
-            map(v.h.on.machine, 0, COMMON, 0);
-            v.look();
-            v.enter(1);
-            v.h.fence();
-        },
-    );
-    assert!(counts.0 > 0, "{counts:?}");
 }
 
 #[test]
