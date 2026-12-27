@@ -108,26 +108,24 @@ fn hold(history: &History) {
         went(history, choice).unwrap_or_else(|why| panic!("{why}\n{picks:?} of {history:#x?}"))
     });
     assert!(orders > 10, "{orders} orders");
-    hold_at_random(history, 3000);
+    hold_some(history);
 }
 
-/// So many random orders at least, and more while there is time. The environment says which, so that each run tries others.
-fn hold_at_random(history: &History, least: u64) {
+/// Some thousand random orders, and more while there is time: also alone, for what takes so many steps that one switch at each is too much. The
+/// environment says which, so that each run tries others.
+fn hold_some(history: &History) {
+    /// A fault that 200 of them passed by was found between the 19th and the 1,388th, from ten beginnings.
+    const ORDERS: u64 = 3000;
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
     let from = number("ORDERS_FIRST").unwrap_or(0) << 32;
     let mut orders = (from..)
         .step_by(100)
-        .take_while(|&first| first - from < least || Instant::now() < end);
+        .take_while(|&first| first - from < ORDERS || Instant::now() < end);
     if let Some(fault) = orders.find_map(|first| search(history, first..first + 100)) {
         let (order, first) = (fault.0 - from, from >> 32);
         let smaller = shrink(history.clone(), fault);
         panic!("ORDERS_FIRST={first} goes wrong at its order {order}, and in short:\n{smaller}");
     }
-}
-
-/// Some random orders, for what takes so many steps that one switch at each is too much; or as many as there is time for.
-fn hold_some(history: &History) {
-    hold_at_random(history, 200);
 }
 
 /// Every order in which the vCPUs take turns as `order` says: one after the other for so many steps, of `(each, most)`

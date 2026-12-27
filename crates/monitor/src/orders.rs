@@ -7,15 +7,16 @@
 //! rest. What the vCPUs do is in [`histories`]: each that once was wrong, and random ones. One that goes wrong is made
 //! smaller and printed.
 //!
-//! After a change to spaces, regions, drops, moments or the runtime's way to a unit, give each history a minute and the
-//! random ones ten:
+//! After a change to spaces, regions, drops, moments or the runtime's way to a unit, try each history in other orders than
+//! the last time, and random ones for ten minutes:
 //!
 //! ```sh
-//! ORDERS_SECONDS=60 ORDERS_FIRST=1 cargo test --release -p monitor orders::histories
+//! ORDERS_FIRST=1 cargo test --release -p monitor orders::histories
 //! ORDERS_SECONDS=600 ORDERS_FIRST=1 cargo test --release -p monitor random_histories -- --nocapture
 //! ```
 //!
-//! `ORDERS_FIRST` is another number each time, so that short runs add up; what goes wrong says which it was. Whoever adds
+//! `ORDERS_FIRST` is another number each time, so that short runs add up; what goes wrong says which it was. With
+//! `ORDERS_SECONDS` each history gets so many as well, but no fault has needed more than its first orders yet. Whoever adds
 //! a step that others may see, a load or a store of what vCPUs share, puts a `step()` before it, and has a history for it
 //! that goes wrong without it.
 //!
