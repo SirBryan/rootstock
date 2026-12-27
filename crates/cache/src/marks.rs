@@ -6,8 +6,7 @@
 //! its vCPU goes to the page, and whoever takes one waits, as after every drop, until all were quiet.
 
 use alloc::boxed::Box;
-use alloc::collections::BinaryHeap;
-use core::cmp::Reverse;
+use alloc::vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::orders::step;
@@ -61,39 +60,46 @@ impl Marks {
     }
 }
 
-/// The numbers that no page has.
+/// The numbers that no run has.
 pub(crate) struct Numbers {
-    /// From here on none was ever given out.
-    next: u32,
-    given_back: BinaryHeap<Reverse<u32>>,
+    /// A bit for each, set while nobody has it: so it takes no more memory however many are given back.
+    free: Box<[u64]>,
+    /// No word before this one has a free number.
+    first: usize,
 }
 
 impl Numbers {
-    pub(crate) const fn new() -> Numbers {
+    /// All below `most`, which 64 divides.
+    pub(crate) fn new(most: usize) -> Numbers {
+        assert!(most.is_multiple_of(64), "{most} numbers");
         Numbers {
-            next: 0,
-            given_back: BinaryHeap::new(),
+            free: vec![u64::MAX; most / 64].into(),
+            first: 0,
         }
     }
 
     /// The lowest, so that marks lie in few pages of memory.
     pub(crate) fn take(&mut self) -> Option<u32> {
-        if let Some(Reverse(number)) = self.given_back.pop() {
-            return Some(number);
-        }
-        let number = self.next;
-        self.next += u32::from(self.left() > 0);
-        ((number as usize) < MARKS).then_some(number)
+        let words = &mut self.free[self.first..];
+        let next = words.iter().position(|&word| word != 0);
+        self.first += next.unwrap_or(words.len());
+        let word = self.free.get_mut(self.first)?;
+        let bit = word.trailing_zeros();
+        *word &= *word - 1;
+        Some(self.first as u32 * u64::BITS + bit)
     }
 
     /// Nobody can go by its marks any more, and there are none.
     pub(crate) fn give(&mut self, number: u32) {
-        self.given_back.push(Reverse(number));
+        let (word, bit) = ((number / u64::BITS) as usize, 1 << (number % u64::BITS));
+        assert!(self.free[word] & bit == 0, "a number was given back twice");
+        self.free[word] |= bit;
+        self.first = self.first.min(word);
     }
 
-    /// How many there are.
-    pub(crate) fn left(&self) -> usize {
-        MARKS - self.next as usize + self.given_back.len()
+    /// Whether there is one.
+    pub(crate) fn has_left(&self) -> bool {
+        self.free[self.first..].iter().any(|&word| word != 0)
     }
 }
 
@@ -102,17 +108,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_lowest_number_goes_first_and_there_are_no_more_than_marks() {
-        let mut numbers = Numbers::new();
-        assert_eq!([0, 1, 2].map(|_| numbers.take()), [0, 1, 2].map(Some));
-        numbers.give(1);
-        numbers.give(0);
-        assert_eq!([0, 1, 3].map(|_| numbers.take()), [0, 1, 3].map(Some));
-        for _ in 4..MARKS {
-            assert!(numbers.take().is_some());
+    fn the_lowest_number_goes_first_until_none_is_left() {
+        let mut numbers = Numbers::new(MARKS);
+        for number in 0..MARKS as u32 {
+            assert!(numbers.has_left());
+            assert_eq!(numbers.take(), Some(number));
         }
-        assert_eq!((numbers.left(), numbers.take()), (0, None));
-        numbers.give(7);
-        assert_eq!((numbers.take(), numbers.take()), (Some(7), None));
+        assert_eq!((numbers.has_left(), numbers.take()), (false, None));
+        for number in [70_000, 5, 64] {
+            numbers.give(number);
+        }
+        let taken = [(); 4].map(|()| numbers.take());
+        assert_eq!(taken, [Some(5), Some(64), Some(70_000), None]);
     }
 }

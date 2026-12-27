@@ -1,9 +1,11 @@
 //! What the cache takes from the allocator, by an allocator that counts it as the monitor's gives it.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-use cache::{Addresses, Area, Cache, Image, Key, Level, PlaceError};
+use cache::{
+    Addresses, Area, Asked, Cache, Gates, Image, Key, Level, MARKS, Mapping, MarkSet, PlaceError,
+};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Row, Stub, Unit};
 
 struct Counting;
@@ -53,6 +55,12 @@ mod tests {
     struct At(u64);
 
     impl Addresses for At {
+        fn gates(&self, _: Ctx) -> Option<Gates> {
+            Some(Gates {
+                marks: 1 << 16,
+                walk: self.0,
+            })
+        }
         fn stub(&self, _: Stub, _: Ctx) -> Option<u64> {
             Some(self.0)
         }
@@ -190,5 +198,40 @@ mod tests {
                 "{units_in_page} units in a page: a block of {largest} bytes"
             );
         }
+    }
+
+    #[test]
+    fn it_never_asks_for_more_than_a_chunk_however_many_runs_are_given_back() {
+        const RUNS: u64 = 20_000;
+        let _alone = ALONE.lock();
+        let ([user, kernel], at) = levels();
+        let marks: Vec<_> = (0..MARKS).map(|_| AtomicU8::new(0)).collect();
+        let marks: Box<MarkSet> = marks.into_boxed_slice().try_into().unwrap();
+        let cache = Cache::new(user, kernel, 1, 1024).marking([&*Box::leak(marks)].into());
+        cache.quiet(0);
+        LARGEST.store(0, Relaxed);
+        for n in 0..RUNS {
+            let key = Key {
+                frame: n << 14,
+                // One of ARM's tables for each.
+                va_page: n << 25,
+                ctx: Ctx(0),
+            };
+            let since = cache.now();
+            cache.place(key, since, None, &unit(0), &At(at)).unwrap();
+            let all = |pages: &mut [Asked]| {
+                (pages.iter_mut()).for_each(|page| page.found = Some(Mapping::PAGE));
+            };
+            assert!(cache.find(0, &key, 0, since, all).is_some());
+        }
+        cache.drop_changed(|_, _, _| false);
+        for _ in 0..RUNS {
+            cache.quiet(0);
+            cache.drop_frame(RUNS << 14);
+        }
+        let tally = cache.tally();
+        assert_eq!((tally.units, tally.marked), (0, RUNS));
+        let largest = LARGEST.load(Relaxed);
+        assert!(largest <= 1 << 16, "a block of {largest} bytes");
     }
 }

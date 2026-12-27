@@ -588,7 +588,7 @@ impl Names {
     pub(crate) fn new(marks: Marks, waits: Waits) -> Names {
         Names {
             runs: Arc::new(Runs::new(marks, waits)),
-            numbers: Numbers::new(),
+            numbers: Numbers::new(MARKS),
             at: BTreeMap::new(),
             bytes: 0,
             unmarked: 0,
@@ -598,7 +598,7 @@ impl Names {
 
     /// Whether there is a number for another run.
     pub(crate) fn has_left(&self) -> bool {
-        self.numbers.left() > 0
+        self.numbers.has_left()
     }
 
     pub(crate) fn give_back(&mut self, number: u32) {
