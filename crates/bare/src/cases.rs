@@ -11,7 +11,10 @@ mod far;
 mod kernel_calls;
 mod kicks;
 mod lookup;
+mod page;
+mod range;
 mod switch;
+mod visits;
 
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -27,6 +30,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "kicks" => kicks::run(),
         "lookup" => lookup::run(),
         "switch" => switch::run(),
+        "page" => page::run(),
+        "range" => range::run(),
         _ => say!("{name} is listed and not there"),
     }
 }
@@ -35,6 +40,7 @@ pub(crate) fn run(number: usize, name: &str) {
 pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
         "kicks" => kicks::other(),
+        "page" => page::other(),
         _ => {
             say!("{name} has nothing to do for vCPU {number}");
             crate::psci::off()

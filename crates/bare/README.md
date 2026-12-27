@@ -69,10 +69,14 @@ counters.
 | `kicks` | A vCPU does a `TLBI` by address and a `DSB` for a page, of code or not, while three others run code that has nothing to do with it, is in the same program, or in the page's run. It also says what that costs them |
 | `lookup` | Calls through a register to 64 up to 32,000 places all over 64 MiB of code, some of them much more often than others, and to libraries that begin at like addresses |
 | `switch` | A vCPU goes round 16 programs that share six libraries, each in a run of code of its own |
+| `range` | A `TLBI` of a range for every ASID on the own vCPU alone, and then 400 runs of 10 pages that have not changed |
+| `page` | A `TLBI` for one page of a run, which has not changed, and then the whole run on three other vCPUs |
 
 A new case is a file in `src/cases/`, two lines in `src/cases.rs`, a line in `CASES` and one here. It does what it
 measures some times before, as it is translated then, writes `begin NAME` where a measured part begins, and `end` and
-a line with the times at its end, all by `Samples`, and takes some seconds at most.
+a line with the times at its end, all by `Samples`, and takes some seconds at most. If it is about what something costs, it
+says both times, with it and without. A difference stands only beside them and is never cut off at zero, or noise reads as
+"costs nothing". One run with `--counts` shows that the monitor did what the case is about.
 
 ## Recordings
 

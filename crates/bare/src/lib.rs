@@ -106,6 +106,8 @@ pub const CASES: &[Case] = cases! {
     "kicks" 4
     "lookup" 1
     "switch" 1
+    "range" 1
+    "page" 4
 };
 
 /// The first line in which two answers differ.
