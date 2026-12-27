@@ -24,6 +24,7 @@ mod exits;
 mod far;
 mod fill;
 mod hash;
+mod inside;
 mod jit;
 mod kernel_calls;
 mod kernel_code;
@@ -77,6 +78,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "slept" => slept::run(),
         "slide" => slide::run(),
         "stops" => stops::run(),
+        "inside" => inside::run(),
         "switch" => switch::run(),
         "page" => page::run(),
         "tiny" => tiny::run(),

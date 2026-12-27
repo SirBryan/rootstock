@@ -157,6 +157,7 @@ pub const CASES: &[Case] = cases! {
     "events" 4 x86 13
     "hash" 1 x86 14
     "stops" 1
+    "inside" 1
     "far" 1
     "kernel-calls" 1
     "kernel-code" 1
