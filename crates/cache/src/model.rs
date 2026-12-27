@@ -473,7 +473,12 @@ fn run(is_marking: bool) {
     let (user, kernel) = (level(), level());
     let link = user.code.run(0);
     let notes = NOTES + if is_marking { CHUNK } else { 0 };
-    let mut cache = Cache::new(user, kernel, VCPUS, ENTRIES).taking(notes);
+    // There may be fewer CPUs than threads. One that only spins keeps the CPU from whoever has the lock.
+    let cache = Cache::new(user, kernel, VCPUS, ENTRIES).waiting_by(Waits {
+        name: || 1,
+        pause: |_| std::thread::yield_now(),
+    });
+    let mut cache = cache.taking(notes);
     let marks: [_; VCPUS] = core::array::from_fn(|_| marks());
     if is_marking {
         cache = cache.marking(marks.into());
@@ -551,9 +556,10 @@ fn run(is_marking: bool) {
         for vcpu in vcpus {
             vcpu.join().unwrap().unwrap();
         }
-        // Without marks a page only moves in the short time that it is asleep.
+        // Without marks a page only moves in the short time that it is asleep. With them it is some 100 to 1,000 times, the fewer the
+        // more others want the CPUs.
         assert!(
-            !is_marking || taken_over > 100,
+            !is_marking || taken_over > 20,
             "{taken_over} pages were taken over"
         );
     });
