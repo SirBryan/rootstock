@@ -95,9 +95,8 @@ pub(crate) fn pointer(
         return None;
     }
     let target = peek.pointer(base + i64::from(off));
-    // As far as a branch out of a unit goes.
-    let near = |by: i64| i32::try_from(by).is_ok();
-    let good = |target: i64| target % 4 == 0 && near(target - base) && near(target / 4);
+    // As far as a branch out of a unit goes: macOS's libraries take over 4 GiB.
+    let good = |target: i64| target % 4 == 0 && i32::try_from(target / 4).is_ok();
     target.is_none_or(good).then_some((
         first as u32,
         Pointer {

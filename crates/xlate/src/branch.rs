@@ -453,7 +453,7 @@ mod tests {
     }
 
     /// Memory in which each pointer leads 1 MiB ahead, or is not there yet.
-    struct Ahead(bool);
+    struct Ahead(Option<i64>);
 
     impl unit::Peek for Ahead {
         fn read(&mut self, _: i64, _: &mut [u8]) -> bool {
@@ -461,7 +461,7 @@ mod tests {
         }
 
         fn pointer(&mut self, _: i64) -> Option<i64> {
-            self.0.then_some(1 << 20)
+            self.0
         }
     }
 
@@ -494,12 +494,18 @@ mod tests {
             (&[NOP, LDR, BR], 0),
         ] {
             let branch = [words.len() as u16 - 1];
-            for (is_there, tagged) in [
-                (true, &[][..]),
-                (true, &branch),
-                (false, &[]),
-                (false, &branch),
+            // Over 2 GiB is as good as near, and over 8 GiB no branch out of a unit goes.
+            for (there, tagged) in [
+                (Some(1 << 20), &[][..]),
+                (Some(1 << 20), &branch),
+                (Some(5 << 29), &[]),
+                (Some(-5 << 29), &branch),
+                (Some(1 << 33), &[]),
+                (None, &[]),
+                (None, &branch),
             ] {
+                let goes = there.is_none_or(|by| i32::try_from(by / 4).is_ok());
+                let exits = if goes { exits } else { 0 };
                 let mut unit = Unit::default();
                 let request = Request {
                     words,
@@ -512,11 +518,11 @@ mod tests {
                     plan: &Plan::new(Features::default()),
                     limit: words.len() as u32,
                 };
-                translate(&request, &mut Ahead(is_there), &mut unit);
+                translate(&request, &mut Ahead(there), &mut unit);
                 assert_eq!(unit.check(), Ok(()));
-                let known = unit.exits.iter().filter(|exit| exit.target == 1 << 20);
-                let expected = if is_there { exits } else { 0 };
-                assert_eq!(known.count(), expected, "{words:x?}, {is_there}");
+                let known = unit.exits.iter().filter(|exit| Some(exit.target) == there);
+                let expected = if there.is_some() { exits } else { 0 };
+                assert_eq!(known.count(), expected, "{words:x?}, {there:?}");
                 let has = |stub: Stub| {
                     let is_it =
                         |reloc: &Reloc| matches!(reloc, Reloc::Stub { id, .. } if *id == stub);
@@ -527,7 +533,7 @@ mod tests {
                 assert_eq!(
                     has(Stub::Moved),
                     exits == 1 && tagged.is_empty(),
-                    "{words:x?}, {is_there}"
+                    "{words:x?}, {there:?}"
                 );
             }
         }
