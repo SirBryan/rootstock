@@ -153,8 +153,8 @@ impl Shape {
         self.shared_words() + cpu * self.cpu_words()
     }
 
-    /// For each frame which [`LINE`]s of it have had an entry since it was empty, one bit each. So nobody has
-    /// to read 4 KiB to find a few.
+    /// For each frame which [`LINE`]s of it have had an entry since it was empty, one bit each, so that nobody has
+    /// to read or to clear 4 KiB for a few. All others are 0, in free frames too.
     fn filled(&self, cpu: usize) -> usize {
         self.links(cpu) + self.frames
     }
@@ -310,6 +310,15 @@ fn value<H: Hardware>(h: &H, leaf: &Leaf, va: u64, own: u32) -> u64 {
     h.guest_physical(leaf.at(va)) | flags
 }
 
+/// Which bits of a word are 1.
+fn ones(mut left: u64) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        let bit = left.trailing_zeros() as usize;
+        left &= left.checked_sub(1)?;
+        Some(bit)
+    })
+}
+
 fn is_high(va: u64) -> bool {
     va >> 63 != 0
 }
@@ -453,9 +462,7 @@ impl Shadow {
         for frame in (1..shape.frames).rev() {
             s.release(h, frame);
         }
-        if let Some((index, value)) = reserved {
-            h.store(s.word(0, index), value);
-        }
+        s.reserve(h);
         h.store(shape.cpu(cpu, FOLLOWED), s.followed);
         s
     }
@@ -480,9 +487,24 @@ impl Shadow {
         }
         let frame = self.free as usize;
         self.free = h.load(self.shape.links(self.cpu) + frame);
-        h.clear(self.word(frame, 0), WORDS);
-        h.store(self.filled(frame), 0);
+        self.clear(h, frame, !0);
         Ok(frame)
+    }
+
+    /// Clears those of these [`LINE`]s of a frame that have had an entry: a table mostly has a few.
+    fn clear<H: Hardware>(&self, h: &H, frame: usize, lines: u64) {
+        let filled = h.load(self.filled(frame));
+        for line in ones(filled & lines) {
+            h.clear(self.word(frame, line * LINE), LINE);
+        }
+        h.store(self.filled(frame), filled & !lines);
+    }
+
+    /// Gives the high half that all sets share its entry that is not the ARM system's.
+    fn reserve<H: Hardware>(&self, h: &H) {
+        if let Some((index, value)) = self.reserved {
+            self.put(h, self.high_root, index, value);
+        }
     }
 
     /// The word that says which parts of a frame have entries.
@@ -519,8 +541,7 @@ impl Shadow {
     /// Takes everything out of a set's low half. The TLB is the caller's to see to.
     fn empty<H: Hardware>(&mut self, h: &H, set: usize) {
         let root = self.sets[set].root;
-        h.clear(self.word(root, 0), WORDS / 2);
-        h.store(self.filled(root), h.load(self.filled(root)) & UPPER);
+        self.clear(h, root, !UPPER);
         let list = core::mem::replace(&mut self.sets[set].frames, NONE);
         self.release_all(h, list);
         self.sets[set].kernels = false;
@@ -529,12 +550,9 @@ impl Shadow {
 
     /// Empties the high half of all sets.
     fn drop_high<H: Hardware>(&mut self, h: &H) {
-        // The reserved entry stays all the while: the monitor itself runs through it.
-        let reserved = self.reserved.map_or(WORDS, |(index, _)| index);
-        h.clear(self.word(self.high_root, WORDS / 2), reserved - WORDS / 2);
-        let after = (reserved + 1).min(WORDS);
-        h.clear(self.word(self.high_root, after), WORDS - after);
-        h.store(self.filled(self.high_root), 0);
+        // No CPU uses this table, so it may be without the reserved entry meanwhile.
+        self.clear(h, self.high_root, !0);
+        self.reserve(h);
         self.high_time += 1;
         self.high_private = None;
         if self.sets[self.now].key.is_some() {
@@ -548,14 +566,14 @@ impl Shadow {
     /// Gives a root the high half's present entries.
     fn renew_high<H: Hardware>(&mut self, h: &H, set: usize) {
         let root = self.sets[set].root;
-        let upper = h.load(self.filled(self.high_root)) & UPPER;
-        let lower = h.load(self.filled(root)) & !UPPER;
-        h.store(self.filled(root), upper | lower);
-        h.copy(
-            self.word(self.high_root, WORDS / 2),
-            self.word(root, WORDS / 2),
-            WORDS / 2,
-        );
+        let new = h.load(self.filled(self.high_root)) & UPPER;
+        let old = h.load(self.filled(root));
+        h.store(self.filled(root), new | old);
+        for line in ones(new | old & UPPER) {
+            let word = line * LINE;
+            h.copy(self.word(self.high_root, word), self.word(root, word), LINE);
+        }
+        h.store(self.filled(root), new | old & !UPPER);
         self.sets[set].high = self.high_time;
     }
 
@@ -733,12 +751,7 @@ impl Shadow {
 
     /// The sets whose ASID may be this.
     fn held(&self, asid: u16) -> impl Iterator<Item = usize> + use<> {
-        let mut left = self.holders[usize::from(asid) % GROUPS];
-        core::iter::from_fn(move || {
-            let set = left.trailing_zeros() as usize;
-            left &= left.checked_sub(1)?;
-            Some(set)
-        })
+        ones(self.holders[usize::from(asid) % GROUPS])
     }
 
     /// Whether a page of the low half that ARM calls global may touch a range of it.
