@@ -319,7 +319,7 @@ fn try_orders(history: &History, first: u64, count: u64) {
 }
 
 /// Every order in which the vCPUs take turns as `order` says, from [`Start`] on: one after the other for so many steps, of
-/// `(each, most)` every `each` up to `most`, and the last ones as far as they get. For what takes several stops at the right
+/// `(each, most)` every `each` up to `most`, with 0 as far as it gets, and the last ones too. For what takes several stops at the right
 /// places. What [`Start`] tells is what the others have to wait for.
 #[track_caller]
 fn hold_stops(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
@@ -336,7 +336,8 @@ fn hold_stops_of_this(history: &History, order: &[(usize, usize, usize)], last: 
     let starts = history.cpus.iter().position(starts);
     let starts = starts.expect("one of them starts");
     let starts = (starts != order[0].0).then_some((starts, 1));
-    let mut lengths = vec![1; order.len()];
+    let shortest = |&(_, each, _): &(usize, usize, usize)| if each == 0 { usize::MAX } else { 1 };
+    let mut lengths: Vec<_> = order.iter().map(shortest).collect();
     loop {
         let stops = order.iter().zip(&lengths).map(|(of, &steps)| (of.0, steps));
         let last = last.iter().map(|&cpu| (cpu, usize::MAX));
@@ -353,11 +354,11 @@ fn hold_stops_of_this(history: &History, order: &[(usize, usize, usize)], last: 
             .iter_mut()
             .zip(order)
             .find_map(|(steps, &(_, each, most))| {
-                if *steps + each <= most {
+                if each != 0 && *steps + each <= most {
                     *steps += each;
                     return Some(());
                 }
-                *steps = 1;
+                *steps = if each == 0 { usize::MAX } else { 1 };
                 None
             });
         if more.is_none() {
@@ -7959,4 +7960,295 @@ fn a_return_goes_to_no_code_that_its_vcpu_made_room_out_of() {
             try_orders(&history, 0, 8);
         }
     }
+}
+
+/// The first program has four pages, of which the second one has these at the same addresses, and the third the first two.
+fn four_pages(second: &[u64]) -> BTreeMap<u64, u64> {
+    let mut words = tables(&[&[Some(0)], &[Some(2)], &[Some(1)]], false);
+    for &n in second {
+        words.insert(last(2) + n * 8, page(frame(n), false));
+    }
+    for n in 0..2 {
+        words.insert(last(1) + n * 8, page(frame(n), false));
+    }
+    words
+}
+
+/// Two of a run's four pages leave it, one after the other, as a program comes that has other ones there. In between a vCPU comes to the
+/// first of them, and has the mark of the run that this is in now, but not that of the one that the second comes from: so it loses the
+/// mark while it is in the page. And a `TLBI` for the page that has seen where it is waits for it all the same.
+#[test]
+fn who_is_in_a_page_that_another_one_follows_is_waited_for() {
+    let words = four_pages(&[]);
+    let third = 3 * PAGE;
+    let all = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    let forgets = [Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
+    let change = [
+        Write(last(0) + 3 * 8, page(frame(9), false)),
+        Dsb,
+        Tell,
+        Await(5),
+        Tlbi(page_of(third, Some(1), true), EVERYWHERE),
+        Dsb,
+        Run(third),
+    ];
+    let history = History {
+        words,
+        cpus: vec![
+            (C, vec![Await(1), Start, Run(0), Run(PAGE)]),
+            (
+                A,
+                vec![Await(2), Run(third), Tell, Await(4), Tell, Loop(third)],
+            ),
+            // Of those that wait for nobody but the one in the page, none has a mark of its own left.
+            (A, [&all[..], &forgets, &[Tell, Await(3)], &change].concat()),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    hold_stops(
+        &history,
+        &[
+            // Between the two pages, where nobody has the cache's lock.
+            (0, 1, 100),
+            (1, 0, 0),
+            (2, 0, 0),
+            (1, 0, 0),
+            // It has seen where the page is.
+            (2, 2, 16),
+            // The mark has been taken.
+            (0, 5, 35),
+        ],
+        &[2, 1],
+    );
+}
+
+/// Two pages leave a run, one after the other. A vCPU of another program has the first of them, and another page in place of the second.
+/// It comes to the first in between, and goes on to its own second one while the run's comes there, or behind that. It may have forgotten
+/// what it found meanwhile, and get that back by what its table said.
+#[test]
+fn who_has_another_page_there_loses_the_run_that_it_comes_to() {
+    let (second, third) = (2 * PAGE, 3 * PAGE);
+    let all = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    let goes = [Run(third), Run(second)];
+    for forgets in [&[][..], &[Tlbi(Drop::Asid(2), All::Here), Dsb]] {
+        let history = History {
+            words: four_pages(&[3]),
+            cpus: vec![
+                (C, vec![Await(1), Start, Run(0), Run(PAGE)]),
+                (
+                    B,
+                    [
+                        &[Await(2), Run(third), Tell],
+                        forgets,
+                        &[Await(4)],
+                        &goes,
+                        &goes,
+                    ]
+                    .concat(),
+                ),
+                (A, [&all[..], &[Tell, Await(3), Tell], &all].concat()),
+            ],
+            units: 32,
+        };
+        hold(&history);
+        hold_stops(
+            &history,
+            &[(0, 1, 100), (1, 0, 0), (2, 0, 0), (0, 4, 120)],
+            &[1, 2, 0],
+        );
+    }
+}
+
+/// The second of two pages that leave a run is on the way, and is of both runs. Then its entry changes, and a `TLBI` that has seen it in the
+/// first one waits for a vCPU that is in the page, and has the marks of both.
+#[test]
+fn who_is_in_a_page_that_is_of_two_runs_is_waited_for() {
+    let second = 2 * PAGE;
+    let all = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    let change = [
+        Write(last(0) + 2 * 8, page(frame(9), false)),
+        Dsb,
+        Tell,
+        Await(5),
+        Tlbi(page_of(second, Some(1), true), EVERYWHERE),
+        Dsb,
+        Run(second),
+    ];
+    let history = History {
+        words: four_pages(&[]),
+        cpus: vec![
+            (C, vec![Await(2), Start, Run(0), Run(PAGE)]),
+            (
+                A,
+                vec![Await(1), Run(second), Tell, Await(4), Tell, Loop(second)],
+            ),
+            (A, [&all[..], &[Tell, Await(3)], &change].concat()),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    hold_stops(
+        &history,
+        &[(0, 1, 100), (2, 0, 0), (1, 0, 0), (2, 2, 16), (0, 5, 35)],
+        &[2, 1, 0],
+    );
+}
+
+/// A vCPU has all that is left of a run, but not the page that has left it, as another one goes there too, and is in that. Then somebody who
+/// has both links the two: it goes to its own page behind the one that it is in, and not by the link.
+#[test]
+fn who_is_in_a_page_as_it_leaves_goes_by_no_link_from_there() {
+    let (second, third) = (2 * PAGE, 3 * PAGE);
+    let all = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    let history = History {
+        words: four_pages(&[0, 1, 2]),
+        cpus: vec![
+            (C, vec![Await(1), Start, Run(0), Run(PAGE), Tell]),
+            (B, vec![Await(2), Run(second), Run(third), Run(second)]),
+            (
+                A,
+                [&all[..], &[Tell, Await(3)], &all[2..], &all[2..]].concat(),
+            ),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    hold_stops(
+        &history,
+        &[(0, 1, 100), (1, 3, 120), (0, 0, 0), (2, 0, 0)],
+        &[1],
+    );
+}
+
+/// A `TLBI` that names a page of which one program has a global mapping goes through the runs, as every ASID's counts for that. It has
+/// done with the one that the page comes to before that comes there, and gets to the other when the page has left. The one is of a lower
+/// number, which a run had that has gone.
+#[test]
+fn a_page_that_follows_past_a_tlbi_is_found_by_that_all_the_same() {
+    let second = 2 * PAGE;
+    let mut words = four_pages(&[0, 1, 2, 3]);
+    words.insert(root(0) + 8, to(Some(3)));
+    words.insert(last(3), page(frame(3 * PAGES), false));
+    for n in 2..4 {
+        words.insert(last(2) + n * 8, page(frame(n), GLOBAL));
+    }
+    let ic = [Tlbi(Drop::Code(frame(3 * PAGES)), EVERYWHERE), Dsb];
+    let all = [0, 1, 2, 3].map(|n| Run(n * PAGE));
+    let change = [
+        Write(last(2) + 2 * 8, page(frame(9), GLOBAL)),
+        Dsb,
+        Tell,
+        Await(5),
+        // No program has this ASID.
+        Tlbi(page_of(second, Some(9), true), EVERYWHERE),
+        Dsb,
+        Run(second),
+    ];
+    let history = History {
+        words,
+        cpus: vec![
+            (C, vec![Await(2), Start, Run(0), Run(PAGE)]),
+            (
+                B,
+                [&[Await(1)], &all[..], &[Tell, Await(4), Tell, Loop(second)]].concat(),
+            ),
+            (
+                A,
+                [
+                    &[Run(PART)],
+                    &all[..],
+                    &ic,
+                    // The unit's memory and then the number are given back as others are placed.
+                    &[Run(4), Run(8), Run(12)],
+                    &[Tell, Await(3)],
+                    &change,
+                ]
+                .concat(),
+            ),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    hold_stops(
+        &history,
+        &[
+            (0, 1, 120),
+            (1, 0, 0),
+            (2, 0, 0),
+            (1, 0, 0),
+            (2, 2, 60),
+            (0, 0, 0),
+        ],
+        &[2, 1],
+    );
+}
+
+/// EL1's run has a page that is found by a block, which counts as a mapping of more than a table here, and leaves it behind another one. A
+/// vCPU has found both runs in between, and then loses the old one, and has it again without the page. A `TLBI` that names a part of the
+/// block without code counts for it all the same.
+#[test]
+fn who_has_a_page_by_a_block_is_told_for_as_long_as_that_is_in_any_run() {
+    let mut words = tables(&[&[Some(0), Some(1)], &[], &[None, Some(2)]], false);
+    words.insert(root(0), block(LARGE, false));
+    // The other program has two of these too.
+    for n in [0, 2] {
+        words.insert(last(2) + n * 8, page(frame(PAGES + n), false));
+    }
+    let rest = [0, 2].map(|n| Tlbi(page_of(PART + n * PAGE, Some(1), true), EVERYWHERE));
+    let history = History {
+        words,
+        cpus: vec![
+            (C, vec![Await(1), Start, Call(PART), Tell]),
+            (
+                A,
+                vec![
+                    Await(2),
+                    Call(PART + PAGE),
+                    Call(0),
+                    Await(4),
+                    Call(PART),
+                    Tell,
+                    Await(6),
+                    Call(0),
+                ],
+            ),
+            (
+                A,
+                vec![
+                    Call(0),
+                    Call(PART),
+                    Call(PART + PAGE),
+                    Call(PART + 2 * PAGE),
+                    // Or it would have found the block as well.
+                    Do::Program(B),
+                    Tell,
+                    Await(3),
+                    // For all that the old run has left.
+                    rest[0],
+                    rest[1],
+                    Dsb,
+                    Tell,
+                    Await(5),
+                    // Looks who may still have code by a block, which counts once all were quiet.
+                    rest[0],
+                    Dsb,
+                    Write(root(0), 0),
+                    Dsb,
+                    Tlbi(page_of(3 * PAGE, Some(1), false), EVERYWHERE),
+                    Dsb,
+                    Write(root(0), to(Some(0))),
+                    Dsb,
+                    Tell,
+                ],
+            ),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    hold_stops(
+        &history,
+        &[(0, 1, 120), (1, 0, 0), (0, 0, 0), (2, 0, 0), (1, 0, 0)],
+        &[2, 1],
+    );
 }
