@@ -216,6 +216,19 @@ return leads to is not known when it is translated, and some code does read them
 `ldr x30, [sp], #16` and `ret`, with `b.ne` behind the call. A trial that dropped them where no reader was in sight took 6 % of the instructions from `tcc` and `sqlite`, and `python` crashed (2026-12-26). Looking ahead
 in the page for code that writes the flags first saves nothing more, as units reach that far by themselves.
 
+**What was tried for calls and returns, and is not in.** A call takes 24 bytes and a return 12, and together nine instructions. Each of these passes the tests of units and runs fewer instructions, and each
+loses somewhere (2026-12-26, `dist`, Zen 4 and a Core Ultra 9, builds in turns):
+
+- *The return compares X30 with the constant of the call's own `mov r64, imm64`*, 13 bytes before the host's return address: 15 bytes a call, six instructions. `wide` takes 3 % longer on Zen 4 and 1.8 % on the Core,
+  and `deep` 8 % longer on Zen 4; six whole programs run 1.4 to 2.9 % fewer instructions in the same cycles, within 1.2 %. The constant is code that is read as data. In a run of `wide` on the Core, the loads that miss the
+  first cache of data go from 5.2 to 20.3 million, and 15 million reads from the second cache are about the 235 million cycles that it takes longer. So no form that reads code as data is worth building for code that comes round rarely.
+- *The code behind the call compares X30 with that constant, and RET is the host's alone*: 28 bytes a call. It had another form of the lookup table in it as well, whose entries are one address and whose code
+  checks. `tcc` lost 1 to 3 % on the Core.
+- *The pair is pushed from X30, and `ret 8` drops it*: 17 bytes a call. `ret 8` is predicted as well as `ret` on both, but a short function takes 2.4 cycles with it on the Core, for 1.4. `wide` on Zen 4: no difference.
+- *The same with a `pop` behind the call*: 18 bytes. `wide` runs at 59.2 % of native speed on Zen 4, for 58.8, which is less than the runs differ among themselves, and `deep` at 49 %, for 64. Placement alone moves `deep` a
+  lot, so part of that may be luck. On the Core only the bare call and return were measured, which cost the same.
+- *CBZ by JRCXZ where the flags then stay*: `sort` runs 1 % fewer instructions, and the cycles of five programs change by -1.2 to +4.5 %.
+
 ### What programs pay in the kernel, for M7
 
 Compiles live on fork, exec, page faults, pipes and small calls about files. One thing done many times, in nanoseconds each: the program for this machine's CPU on this machine, the same in an ordinary virtual machine
