@@ -49,6 +49,7 @@ impl Translate for Translator {
             ctx,
             tagged: hints.tagged,
             ends: hints.ends,
+            ways: hints.ways,
             plan: &self.plan,
             limit: LIMIT,
         };

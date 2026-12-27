@@ -1322,7 +1322,7 @@ impl Emitter<'_> {
         self.done(length as u8);
         self.land_with_flags();
         let test = self.test(cond);
-        self.go_if(test, to);
+        self.go_with(test, to, None);
         self.land_at(length, &mut jumps);
         true
     }

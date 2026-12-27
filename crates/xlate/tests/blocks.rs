@@ -23,7 +23,9 @@ use a64_tests::case::Case;
 use a64_tests::compare::{compare_blocks, compare_disturbed, compare_program};
 use a64_tests::table::Table;
 use run_user::{Tester, features};
-use state::{Features, Plan};
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
+use state::{Cpu, Features, Plan, Vcpu};
+use unit::{Ctx, Unit, Words};
 use xlate::Translator;
 
 /// How the blocks are run.
@@ -37,6 +39,65 @@ enum By {
     Faults,
     /// With each access to memory done by the runtime.
     Hand,
+}
+
+/// The translator, which may be told of the ways that branches were seen to take.
+struct Told {
+    translator: Translator,
+    /// It is told of some at random. Many of them are wrong, and the units are to be right.
+    by_chance: bool,
+}
+
+impl Translate for Told {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        let (mut on, mut to) = (Words::NONE, Words::NONE);
+        for (at, word) in (0u32..).zip(words) {
+            // One way or the other for three of four, and for the rest both or none.
+            let mix = (word ^ at.wrapping_mul(0x9e37_79b9)).wrapping_mul(0x85eb_ca6b) >> 29;
+            if mix % 2 == 0 && mix != 0 || mix == 1 {
+                on.add(at);
+            }
+            if mix % 2 != 0 {
+                to.add(at);
+            }
+        }
+        let hints = Hints {
+            ways: self.by_chance.then_some([&on, &to]),
+            ..*hints
+        };
+        self.translator
+            .translate(words, entry, ctx, &hints, peek, out)
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        self.translator.goes_on(word, ctx)
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.translator.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.translator.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.translator.reach(vcpu, word)
+    }
 }
 
 /// Blocks that were wrong once when they were interrupted: they always run.
@@ -56,10 +117,10 @@ fn number(name: &str) -> Result<Option<u32>, Box<dyn Error>> {
 
 /// Compares one block in `every`, or in as many as the environment's `BLOCKS_EVERY` says. At least one
 /// in `known` must be known; one with an instruction that is not translated is not.
-fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Error>> {
+fn hold(kind: Kind, by: By, told: bool, every: u32, known: usize) -> Result<(), Box<dyn Error>> {
     let first = number("BLOCKS_FIRST")?.unwrap_or(0);
     let all = number("BLOCKS_EVERY")?;
-    compare(kind, by, known, |_, turn, turns| {
+    compare(kind, by, told, known, |_, turn, turns| {
         let (first, step) = all.map_or((turn * every, turns * every), |every| (first, every));
         let known_ones = ONCE_WRONG.iter().filter(|(of, _)| *of == kind);
         let numbers = (first..kind.blocks()).step_by(step as usize);
@@ -70,10 +131,16 @@ fn hold(kind: Kind, by: By, every: u32, known: usize) -> Result<(), Box<dyn Erro
 }
 
 /// Compares so many blocks from [`LARGE`] or [`EDGES`] on, or as many as the environment's `BLOCKS_LARGE` says.
-fn hold_large(kind: Kind, by: By, count: u32, first: u32) -> Result<(), Box<dyn Error>> {
+fn hold_large(
+    kind: Kind,
+    by: By,
+    told: bool,
+    count: u32,
+    first: u32,
+) -> Result<(), Box<dyn Error>> {
     let count = number("BLOCKS_LARGE")?.unwrap_or(count);
     let first = first + number("BLOCKS_FIRST")?.unwrap_or(0) * count;
-    compare(kind, by, 1000, |maker, _, _| {
+    compare(kind, by, told, 1000, |maker, _, _| {
         // Each place in a long one takes as long as all that comes before it.
         let short = |number: &u32| maker.block(kind, *number).words.len() < 64;
         let numbers = first..first + count;
@@ -83,10 +150,11 @@ fn hold_large(kind: Kind, by: By, count: u32, first: u32) -> Result<(), Box<dyn 
     })
 }
 
-/// Compares the blocks with these numbers. `numbers` gets which plan it is for, and of how many.
+/// Compares the blocks with these numbers. `numbers` gets which plan it is for, and of how many. `told`: see [`Told`].
 fn compare(
     kind: Kind,
     by: By,
+    told: bool,
     known: usize,
     numbers: impl Fn(&Maker, u32, u32) -> Vec<u32>,
 ) -> Result<(), Box<dyn Error>> {
@@ -99,7 +167,10 @@ fn compare(
     let plans = plans.as_flattened();
     let turns = plans.len() as u32;
     for (turn, plan) in (0..).zip(plans) {
-        let translator = Translator::new(plan.clone());
+        let translator = Told {
+            translator: Translator::new(plan.clone()),
+            by_chance: told,
+        };
         let mut tester = match by {
             By::Hand => Tester::by_hand(translator, plan.clone()),
             _ => Tester::new(translator, plan.clone()),
@@ -111,7 +182,7 @@ fn compare(
         };
         let score = score?;
         println!(
-            "{kind:?} by {by:?}, plan {}, {:?}: {} blocks, {} unknown, {} wrong",
+            "{kind:?} by {by:?}, told {told}, plan {}, {:?}: {} blocks, {} unknown, {} wrong",
             plan.id, plan.features, score.blocks, score.unknown, score.wrong
         );
         for example in &score.examples {
@@ -131,7 +202,7 @@ macro_rules! hold {
     ($($name:ident: $kind:ident $by:ident $every:literal $known:literal;)*) => {
         $(#[test]
         fn $name() -> Result<(), Box<dyn Error>> {
-            hold(Kind::$kind, By::$by, $every, $known)
+            hold(Kind::$kind, By::$by, false, $every, $known)
         }
         )*
     };
@@ -164,7 +235,7 @@ macro_rules! hold_large {
     ($($name:ident: $first:ident $kind:ident $by:ident $count:literal;)*) => {
         $(#[test]
         fn $name() -> Result<(), Box<dyn Error>> {
-            hold_large(Kind::$kind, By::$by, $count, $first)
+            hold_large(Kind::$kind, By::$by, false, $count, $first)
         }
         )*
     };
@@ -192,6 +263,34 @@ hold_large! {
     vector_blocks_at_edges_interrupted: EDGES Vector Interrupts 20;
     memory_blocks_at_edges_by_hand: EDGES Memory Hand 100;
     vector_memory_blocks_at_edges_by_hand: EDGES VectorMemory Hand 100;
+}
+
+macro_rules! told {
+    ($($name:ident: $first:ident $kind:ident $by:ident $count:literal;)*) => {
+        $(#[test]
+        fn $name() -> Result<(), Box<dyn Error>> {
+            hold_large(Kind::$kind, By::$by, true, $count, $first)
+        }
+        )*
+    };
+}
+
+// Code that stands aside, as a branch was seen to go the other way, does the same as in its place.
+told! {
+    integer_blocks_with_code_aside: LARGE Integer Themselves 100;
+    memory_blocks_with_code_aside: LARGE Memory Themselves 100;
+    float_blocks_with_code_aside: LARGE Float Themselves 50;
+    vector_blocks_with_code_aside: LARGE Vector Themselves 50;
+    memory_blocks_with_code_aside_that_fault: LARGE Memory Faults 30;
+    integer_blocks_with_code_aside_interrupted: LARGE Integer Interrupts 40;
+    memory_blocks_with_code_aside_interrupted: LARGE Memory Interrupts 40;
+    vector_blocks_with_code_aside_interrupted: LARGE Vector Interrupts 40;
+}
+
+#[test]
+fn small_integer_blocks_with_code_aside() -> Result<(), Box<dyn Error>> {
+    hold(Kind::Integer, By::Themselves, true, 8, 2)?;
+    hold(Kind::Integer, By::Interrupts, true, 200, 2)
 }
 
 /// How often each encoding is tried.

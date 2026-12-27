@@ -60,6 +60,7 @@ impl Translate for Either {
                 ctx,
                 tagged: hints.tagged,
                 ends: hints.ends,
+                ways: hints.ways,
                 plan: &self.plan,
                 limit: 1,
             };
@@ -707,6 +708,7 @@ fn a_store_that_is_missing_is_told() {
                 ctx: Ctx(0),
                 tagged: &[],
                 ends: &unit::Words::NONE,
+                ways: None,
                 plan: &plan,
                 limit: 512,
             };

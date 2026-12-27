@@ -15,7 +15,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 
 ## Where things are
 
-- `src/region.rs`: which instructions become one unit, and which flags are still read.
+- `src/region.rs`: which instructions become one unit, which of them stand behind the rest as they were never seen to run, and which
+  flags are still read.
 - `src/switch.rs`: where a branch through a compiler's table goes, so that the cases of a `switch` are in the unit.
 - `src/maps.rs`: which ARM registers the unit and each of its loops have in host registers, and when they come and go.
 - `src/emit.rs`: what every emitter works with: registers, flags, the side table, the ways out.
@@ -31,6 +32,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 
 - `tests/chip.rs` runs every recorded instruction case and compares it with what a real ARM chip did, then again
   with every access done by hand. It names the few accepted differences, and holds how many cases are translated.
+- `tests/blocks.rs` runs recorded blocks of instructions, undisturbed and disturbed, some of them told at random which ways their
+  branches go.
 - `tests/by_hand.rs` says what a device sees of an access done by hand, and what one that fails leaves behind.
 - `tests/integer.rs` runs the instructions of `src/integer.rs` against a plain model of them, with every combination of
   registers that have a home, that have none, and that are the same one, and interrupts them at every host instruction.

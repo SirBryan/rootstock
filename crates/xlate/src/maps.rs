@@ -387,14 +387,14 @@ impl Maps {
     }
 
     /// All but the plan's, as a unit has them.
-    pub(crate) fn finish(self, out: &mut Vec<RegisterMap>, buffers: &mut Buffers) {
+    pub(crate) fn finish(&mut self, out: &mut Vec<RegisterMap>, buffers: &mut Buffers) {
         out.extend_from_slice(&self.named);
-        buffers.homes = emptied(self.homes);
-        buffers.part = emptied(self.part);
-        buffers.fixed = emptied(self.fixed);
-        buffers.states = emptied(self.states);
-        buffers.leans = emptied(self.leans);
-        buffers.named = emptied(self.named);
+        buffers.homes = emptied(take(&mut self.homes));
+        buffers.part = emptied(take(&mut self.part));
+        buffers.fixed = emptied(take(&mut self.fixed));
+        buffers.states = emptied(take(&mut self.states));
+        buffers.leans = emptied(take(&mut self.leans));
+        buffers.named = emptied(take(&mut self.named));
     }
 }
 
@@ -489,7 +489,7 @@ struct Block {
     shares: [u32; 2],
     /// How many ways out of it lead out of the region.
     out: u32,
-    /// It ends the program, or leads only to what does, so it hardly ever runs.
+    /// It ends the program, or leads only to what does, or stands aside: so it hardly ever runs.
     dies: bool,
     /// How often it runs.
     often: u32,
@@ -868,7 +868,7 @@ fn blocks(region: &Region, entry: usize, blocks: &mut Blocks) -> usize {
                 Inst::Undefined(_) | Inst::Exc { op: ExcOp::Brk, .. }
             );
         // A call that nothing comes behind doesn't come back.
-        block.dies = brk || calls(last) && !is_next;
+        block.dies = brk || calls(last) && !is_next || last.aside;
         // Where a branch with known targets goes to another one is not worth a guess.
         let all = u32::from(last.next) + u32::from(last.jumps());
         let known = u32::from(next != none) + u32::from(jump != none);

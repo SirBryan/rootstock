@@ -487,6 +487,7 @@ impl<'a> Runtime<'a> {
                     let hints = Hints {
                         tagged: &self.tagged,
                         ends: &self.ends,
+                        ways: None,
                     };
                     let unit = &mut self.unit;
                     if !translator.translate(words, word, key.ctx, &hints, &mut peek, unit) {

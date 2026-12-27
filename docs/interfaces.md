@@ -210,6 +210,7 @@ pub struct Request<'a> {
     pub ctx: Ctx,
     pub tagged: &'a [u16],    // words that have met addresses with a tag
     pub ends: &'a Words,      // words of the page, a bit each, that its units are entered at already
+    pub ways: Option<[&'a Words; 2]>, // the conditional branches that were seen to go on, and those that were seen to jump
     pub plan: &'a Plan,
     pub limit: u32,           // ARM instructions at most
 }
@@ -249,6 +250,9 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 - **A unit ends where another of its page begins.** `ends` has all words at which units of the page are entered already, those in the translation file among them, and the unit goes only as far as the first of them on each
   way: code that several ways lead to is translated for one of them. A word in the middle of a loop doesn't end a unit that comes from outside of it, or the loop would pay for the border each time round. A unit made earlier
   stays as it is when a later one begins in the middle of it, so both have the words from there to the next entry. `ends` is part of no key: the way on is an exit like any other, so a unit is right whatever `ends` said.
+- **Code that never ran stands behind the code that did.** Where `ways` says that a conditional branch was seen to go only one way, what is reached by its other way alone is emitted after the rest, and the branch
+  is turned round if its target then comes next. So the CPU fetches what runs without the lines in between. A branch that was never seen, or both ways, changes nothing. `ways` is part of no key, as the unit has the same
+  words, and does the same whichever way a branch goes. The ways between the two kinds of code are jumps, with the registers and flags where every jump has them; but where only such a branch leads is no entry for anybody else.
 - **A vCPU that comes back to the middle of a unit goes on in that unit**, at a row that says it may be entered (`enter`, below). An interrupt or a fault can stop it at any instruction, and the way back is a jump there that no code
   has. The unit need not be the one that it left, nor the vCPU the same: `Cache::find_back` asks what `find` asks, and gives the last entries before the word, and `Cache::row_near` looks for it behind these,
   both without the lock. A vCPU remembers some of these places and goes there without a walk, as by a lookup table (`Cache::again`). No table or link ever leads to such a place, as the registers are not where units meet.

@@ -385,12 +385,16 @@ pub struct Hints<'a> {
     /// Where units of the page are entered already. This one is to leave what follows to them, but for a loop that it
     /// has the way into: that is to be in one unit, whoever begins in the middle of it.
     pub ends: &'a Words,
+    /// Which ways the page's conditional branches have been seen to take, a bit for each: on to the next word, and to where
+    /// they lead. Code on ways that were never seen, though the other one was, stands behind the rest. `None`: that is not known.
+    pub ways: Option<[&'a Words; 2]>,
 }
 
 impl Hints<'_> {
     pub const NONE: Hints<'static> = Hints {
         tagged: &[],
         ends: &Words::NONE,
+        ways: None,
     };
 }
 

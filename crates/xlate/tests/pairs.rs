@@ -47,6 +47,7 @@ impl Translate for Either {
                 ctx,
                 tagged: hints.tagged,
                 ends: hints.ends,
+                ways: hints.ways,
                 plan: &self.plan,
                 limit: 1,
             };

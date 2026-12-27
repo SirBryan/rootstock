@@ -217,6 +217,11 @@ pub(crate) struct Emitter<'a> {
     at: usize,
     /// The step the region is entered at.
     entry: usize,
+    /// Whether the steps that stand [aside](Step::aside) are being emitted, and not those before them.
+    aside: bool,
+    /// Where the branch leads that is being emitted, if that is what comes next. Behind the branch are steps that stand aside or, where
+    /// it is among those, that don't: if it is one that goes there at times, a jump leads to them.
+    turned: Option<usize>,
     /// How many ARM instructions it has taken in.
     fused: u8,
     /// How many of them are done where the code is now, with the registers and flags they leave.
@@ -290,12 +295,11 @@ impl<'a> Emitter<'a> {
         plan: &'a Plan,
         ctx: Ctx,
         region: &'a Region,
-        entry: u32,
         out: &'a mut Unit,
         buffers: &'a mut Buffers,
     ) -> Emitter<'a> {
         let steps = &region.steps[..];
-        let entry = region.find(entry.into()).unwrap_or_default();
+        let entry = region.entry;
         let maps = choose(region, entry, &plan.map, &mut buffers.maps);
         let now = maps.plan();
         let mut places = take(&mut buffers.places);
@@ -309,6 +313,8 @@ impl<'a> Emitter<'a> {
             steps,
             entry,
             at: 0,
+            aside: false,
+            turned: None,
             fused: 1,
             done: 0,
             rowed: 0,
@@ -371,10 +377,35 @@ impl<'a> Emitter<'a> {
     // ------------------------------------------------------------------ the unit
 
     /// Emits all of the region, and what is off its main way.
-    pub(crate) fn run(mut self, emit: Emit) {
+    // By reference, as is `finish`: it is large, and each copy would be in the largest frame of the monitor.
+    pub(crate) fn run(&mut self, emit: Emit) {
+        let entry = self.entry;
+        self.stretches(emit);
+        if self.steps.iter().any(|step| step.aside) {
+            (self.aside, self.at) = (true, 0);
+            self.stretches(emit);
+        }
+        let is_door = self.is_door(entry);
+        if !is_door && self.doors.iter().all(|&(step, _)| step != entry) {
+            self.now = self.maps.plan();
+            self.flags = Flags::SAVED;
+            self.open = false;
+            self.doors.push((entry, self.asm.position()));
+            self.count(self.steps[entry].word, [RDX, RCX]);
+            self.go_on_in(entry, self.steps[entry].word);
+        }
+        self.finish(emit);
+    }
+
+    /// Emits those steps that stand aside, or those that don't, in the order of their addresses.
+    fn stretches(&mut self, emit: Emit) {
         let (entry, steps) = (self.entry, self.steps);
         let mut comes = false;
         while let Some(step) = steps.get(self.at) {
+            if step.aside != self.aside {
+                self.at += 1;
+                continue;
+            }
             if step.leader {
                 self.zeros = Zeros::default();
                 self.tested = Tested::default();
@@ -403,22 +434,23 @@ impl<'a> Emitter<'a> {
             }
             let last = &steps[self.at + usize::from(self.fused) - 1];
             self.at += usize::from(self.fused);
-            comes = last.next && self.fall_through(last);
+            comes = (last.next || self.turned.is_some()) && self.fall_through(last);
         }
-        let is_door = self.is_door(entry);
-        if !is_door && self.doors.iter().all(|&(step, _)| step != entry) {
-            self.now = self.maps.plan();
-            self.flags = Flags::SAVED;
-            self.open = false;
-            self.doors.push((entry, self.asm.position()));
-            self.count(self.steps[entry].word, [RDX, RCX]);
-            self.go_on_in(entry, self.steps[entry].word);
-        }
-        self.finish(emit);
     }
 
     /// From the end of `last` to the next word, wherever its code is. False if that is not what comes now.
     fn fall_through(&mut self, last: &Step) -> bool {
+        if let Some(to) = self.turned.take() {
+            // The branch is taken here, so until its target has everything it may be done again.
+            let there = &self.steps[to];
+            if there.needs != 0 {
+                self.save(last.word, 1);
+            }
+            self.rearrange(self.leads_to(to), last.word, NEVER);
+            self.open_users(there.open, last.word, NEVER);
+            self.at = to;
+            return true;
+        }
         let next = last.word + 1;
         let follows = self.steps.get(self.at).filter(|step| step.word == next);
         let Some(follows) = follows else {
@@ -437,6 +469,10 @@ impl<'a> Emitter<'a> {
             // Here the function comes back to, in the plan.
             debug_assert!(self.now == self.maps.plan(), "a call from another map");
             self.doors.push((self.at, self.asm.position()));
+        }
+        if follows.aside != self.aside {
+            self.go_on_in(self.at, next);
+            return false;
         }
         if let Some(there) = self.maps.fixed(self.at) {
             self.rearrange(there, next, NEVER);
@@ -711,7 +747,7 @@ impl<'a> Emitter<'a> {
         self.zeros = before.zeros;
         self.tested = before.tested;
         (self.now, self.gains) = (before.now, before.gains);
-        self.displaced = None;
+        (self.displaced, self.turned) = (None, None);
         self.out.relocs.truncate(before.relocs);
         self.out.exits.truncate(before.exits);
         self.cold.truncate(before.cold);
@@ -885,7 +921,7 @@ impl<'a> Emitter<'a> {
         self.push_row(self.asm.position(), word, flags, commit);
     }
 
-    fn finish(mut self, emit: Emit) {
+    fn finish(&mut self, emit: Emit) {
         self.fused = 1;
         self.again = true;
         // The other way of doing an instruction may leave some to the runtime, and adds that here.
@@ -978,7 +1014,7 @@ impl<'a> Emitter<'a> {
                     self.gains = before.map_or(0, |(_, gains)| gains);
                     self.begin();
                     let inst = again.inst;
-                    let done = emit(&mut self, &inst);
+                    let done = emit(self, &inst);
                     debug_assert!(done.is_ok(), "it had code before");
                     self.end(word);
                     // Those that it made may be the CPU's, for the next instruction to use.
@@ -998,10 +1034,13 @@ impl<'a> Emitter<'a> {
             self.asm.aim(jump, place.unwrap_or_default());
         }
         self.doors.sort_unstable();
+        // A call that stands aside may come back to the step that the unit is entered at.
+        self.doors.dedup_by_key(|&mut (step, _)| step);
         let mut doors = self.doors.iter().peekable();
         for (at, step) in self.steps.iter().enumerate() {
             let door = doors.next_if(|&&(to, _)| to == at).map(|&(_, host)| host);
-            let place = self.places[at].filter(|_| step.leader && self.is_door(at));
+            let is_place = step.leader && !step.follows && self.is_door(at);
+            let place = self.places[at].filter(|_| is_place);
             if let Some(host) = door.or(place) {
                 self.out.entries.push(EntryPoint {
                     word: step.word,
@@ -1013,13 +1052,13 @@ impl<'a> Emitter<'a> {
                 _ => self.out.used.push(step.word..step.word + 1),
             }
         }
-        let buffers = self.buffers;
+        let buffers = &mut *self.buffers;
         self.out.code = self.asm.finish(&mut buffers.asm);
         self.maps.finish(&mut self.out.maps, &mut buffers.maps);
-        buffers.places = emptied(self.places);
-        buffers.doors = emptied(self.doors);
-        buffers.jumps = emptied(self.jumps);
-        buffers.cold = emptied(self.cold);
+        buffers.places = emptied(take(&mut self.places));
+        buffers.doors = emptied(take(&mut self.doors));
+        buffers.jumps = emptied(take(&mut self.jumps));
+        buffers.cold = emptied(take(&mut self.cold));
     }
 
     // ------------------------------------------------------------------ fusing
@@ -1421,8 +1460,24 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------------ ways on
 
-    /// Goes to an ARM word if `test` holds. Flags are where that word expects them.
+    /// Goes to an ARM word if `test` holds, at the end of a branch to there. Flags are where that word expects them.
     pub(crate) fn go_if(&mut self, test: Test, word: i64) {
+        let next = self.at + usize::from(self.fused);
+        let is_aside =
+            |step: &&Step| step.aside != self.aside && step.word == self.steps[next - 1].word + 1;
+        if let Some(behind) = self.steps.get(next).filter(is_aside) {
+            // Where it leads comes next, if that is the next of those that are being emitted.
+            let on = self.steps[next..]
+                .iter()
+                .position(|step| step.aside == self.aside);
+            if let Some(on) = on.map(|on| next + on)
+                && self.region.find(word) == Some(on)
+            {
+                self.go_with(test.not(), behind.word.into(), None);
+                self.turned = Some(on);
+                return;
+            }
+        }
         self.go_with(test, word, None);
     }
 

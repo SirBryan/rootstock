@@ -1609,7 +1609,7 @@ impl Asm {
 
     /// The finished code, with its constants behind it, at a multiple of 16. Units are placed at
     /// multiples of 64, so that holds in memory too.
-    pub(crate) fn finish(mut self, buffers: &mut Buffers) -> Vec<u8> {
+    pub(crate) fn finish(&mut self, buffers: &mut Buffers) -> Vec<u8> {
         if !self.to_constants.is_empty() {
             self.code.resize(self.code.len().next_multiple_of(16), 0xcc);
             let start = self.code.len();
@@ -1632,9 +1632,9 @@ impl Asm {
                 self.code.extend_from_slice(&distance.to_le_bytes());
             }
         }
-        buffers.constants = emptied(self.constants);
-        buffers.to_constants = emptied(self.to_constants);
-        self.code
+        buffers.constants = emptied(take(&mut self.constants));
+        buffers.to_constants = emptied(take(&mut self.to_constants));
+        take(&mut self.code)
     }
 }
 

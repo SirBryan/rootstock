@@ -79,7 +79,8 @@ impl Emitter<'_> {
         self.steps_of(&search);
         self.asm.test(Width::B32, RCX, RCX);
         self.done(search.length - 1);
-        self.go_if(Test::One(if search.nz { Cc::E } else { Cc::Ne }), search.to);
+        let test = Test::One(if search.nz { Cc::E } else { Cc::Ne });
+        self.go_with(test, search.to, None);
         true
     }
 
@@ -294,11 +295,11 @@ impl Emitter<'_> {
             self.land(Some(found));
             self.zero_of(search);
             self.count_again(count);
-            self.go_if(Test::Always, search.to);
+            self.go_with(Test::Always, search.to, None);
             self.land(Some(found_first));
             self.flags = Flags::SAVED;
             self.zero_of(search);
-            self.go_if(Test::Always, search.to);
+            self.go_with(Test::Always, search.to, None);
             self.fused = search.length + 2;
         } else {
             let again = self.asm.jump_if(Cc::E);

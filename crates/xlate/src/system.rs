@@ -646,6 +646,7 @@ mod tests {
             ctx,
             tagged: &[],
             ends: &unit::Words::NONE,
+            ways: None,
             plan: &Plan::new(Features::default()),
             limit: 100,
         };

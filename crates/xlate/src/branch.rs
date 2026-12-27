@@ -385,6 +385,7 @@ mod tests {
             ctx,
             tagged: &[],
             ends: &unit::Words::NONE,
+            ways: None,
             plan: &Plan::new(Features::default()),
             limit: words.len() as u32,
         };
@@ -465,6 +466,7 @@ mod tests {
                 ctx: Ctx::default(),
                 tagged: &[],
                 ends: &unit::Words::NONE,
+                ways: None,
                 plan: &Plan::new(Features::default()),
                 limit: words.len() as u32,
             };

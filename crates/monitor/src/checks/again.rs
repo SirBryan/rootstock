@@ -68,6 +68,7 @@ pub(crate) fn make(
             let hints = Hints {
                 tagged,
                 ends: &ends,
+                ways: None,
             };
             let mut notes = Notes {
                 peek: &mut *peek,
