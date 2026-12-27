@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use cache::Cache;
 use linux_user::{Program, StdOs};
 use run_user::{End, HWCAP, features, run_then};
-use runtime::{Host, Peek, Reach, Translate, Undone};
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use speed::{PROGRAMS, ROOM, Room};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Row, Unit};
@@ -270,7 +270,7 @@ impl Watched {
                     &asked.words,
                     asked.entry,
                     asked.ctx,
-                    &[],
+                    &Hints::NONE,
                     &mut peek,
                     &mut unit,
                 );
@@ -287,7 +287,7 @@ impl Translate for Watched {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        tagged: &[u16],
+        hints: &Hints<'_>,
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -299,7 +299,7 @@ impl Translate for Watched {
         };
         let done = self
             .translator
-            .translate(words, entry, ctx, tagged, &mut noting, out);
+            .translate(words, entry, ctx, hints, &mut noting, out);
         self.asked.push(Asked {
             words: words.to_vec(),
             entry,

@@ -11,7 +11,7 @@ use a64_tests::compare::compare;
 use a64_tests::table::Table;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
-use runtime::{Host, Peek, Reach, Translate, Undone};
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
 use xlate::Translator;
@@ -39,15 +39,18 @@ impl Translate for Counting {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        tagged: &[u16],
+        hints: &Hints<'_>,
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
         self.counts.made.update(|made| made + 1);
         let all: Vec<u16> = (0..words.len() as u16).collect();
-        let tagged = if self.always { &all } else { tagged };
+        let hints = &Hints {
+            tagged: if self.always { &all } else { hints.tagged },
+            ..*hints
+        };
         self.translator
-            .translate(words, entry, ctx, tagged, peek, out)
+            .translate(words, entry, ctx, hints, peek, out)
     }
 
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {

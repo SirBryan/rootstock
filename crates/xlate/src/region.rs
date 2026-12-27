@@ -4,37 +4,21 @@ use alloc::vec::Vec;
 
 use a64::{Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use runtime::Peek;
-use unit::Ctx;
+use unit::{Ctx, Words};
 
 use crate::switch::targets;
 use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
 
-/// The most words a request has: a page of 16 KiB.
-pub(crate) const MOST_WORDS: usize = 4096;
 /// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
 /// target to its last.
 pub(crate) const MOST_PLACES: u32 = 1024;
-
-/// A set of words.
-#[derive(Clone, Debug)]
-struct Words([u64; MOST_WORDS / 64]);
-
-impl Words {
-    fn has(&self, word: u32) -> bool {
-        self.0[word as usize / 64] >> (word % 64) & 1 != 0
-    }
-
-    fn add(&mut self, word: u32) {
-        self.0[word as usize / 64] |= 1 << (word % 64);
-    }
-}
 
 /// The places of a region's words among its steps, by the count of those before each: no search.
 #[derive(Clone, Debug)]
 struct Places {
     words: Words,
     /// How many of them are before each 64.
-    before: [u16; MOST_WORDS / 64],
+    before: [u16; Words::MOST / 64],
 }
 
 impl Places {
@@ -298,6 +282,14 @@ pub(crate) fn waits(op: HintOp) -> bool {
     )
 }
 
+/// Whether a unit that has the instruction `word` goes on with the next one, and only code that looks for it there
+/// would begin at that.
+pub(crate) fn goes_on(word: u32, ctx: Ctx) -> bool {
+    let inst = decode(word);
+    let flow = inst.flow();
+    after(0, &inst, flow, ctx).next && Kind::from(flow) != Kind::Call
+}
+
 /// Whether functions begin like this. Behind a call, it means that the call does not come back, and what
 /// follows it is another function. Where it does come back, the unit is left there.
 fn begins_function(inst: &Inst) -> bool {
@@ -322,12 +314,14 @@ fn begins_function(inst: &Inst) -> bool {
     )
 }
 
-/// Everything reached from `entry` without leaving `words`, up to `limit` instructions.
+/// Everything reached from `entry` without leaving `words`, up to `limit` instructions, but for the words in `ends`
+/// and what is reached from those alone.
 pub(crate) fn region(
     words: &[u32],
     entry: u32,
     limit: u32,
     ctx: Ctx,
+    ends: &Words,
     peek: &mut Peek<'_>,
 ) -> Region {
     let inside = |word: i64| {
@@ -335,7 +329,7 @@ pub(crate) fn region(
             .ok()
             .filter(|&w| (w as usize) < words.len())
     };
-    let mut seen = Words([0; MOST_WORDS / 64]);
+    let mut seen = Words::NONE;
     let mut leaders = seen.clone();
     leaders.add(entry);
     let mut steps = Vec::new();
@@ -346,7 +340,11 @@ pub(crate) fn region(
     while let Some(start) = open.pop() {
         let mut word = start;
         stretches.push(steps.len());
-        while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
+        while (word as usize) < words.len()
+            && !seen.has(word)
+            && (word == entry || !ends.has(word))
+            && (steps.len() as u32) < limit
+        {
             seen.add(word);
             let inst = decode(words[word as usize]);
             let flow = inst.flow();
@@ -486,10 +484,15 @@ fn flags(steps: &mut [Step]) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     fn reach(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
-        region(words, entry, limit, Ctx::EL1, &mut |_, _| false).steps
+        region(words, entry, limit, Ctx::EL1, &Words::NONE, &mut |_, _| {
+            false
+        })
+        .steps
     }
 
     const RET: u32 = 0xd65f_03c0;
@@ -524,6 +527,28 @@ mod tests {
         assert_eq!(leaders(&steps), [1, 4]);
         let steps = reach(&code, 5, 100);
         assert_eq!(words(&steps), [5, 6]);
+    }
+
+    #[test]
+    fn a_region_ends_where_it_is_told_to() {
+        //          0    1        2    3      4    5
+        let code = [NOP, b_eq(3), NOP, b(-2), NOP, RET];
+        let mut ends = Words::NONE;
+        let mut reach = |entry, end| {
+            ends.add(end);
+            let region = region(&code, entry, 100, Ctx::EL1, &ends, &mut |_, _| false);
+            let jumps = region.steps.iter().map(|step| step.jump);
+            (words(&region.steps), jumps.collect::<Vec<_>>())
+        };
+        let (never, out) = (Jump::Never, Jump::Out);
+        // Its first word is there, whoever else begins at it.
+        let all = vec![never, Jump::To(4), never, Jump::To(1), never, never];
+        assert_eq!(reach(0, 0), (vec![0, 1, 2, 3, 4, 5], all));
+        assert_eq!(
+            reach(0, 4),
+            (vec![0, 1, 2, 3], vec![never, out, never, Jump::To(1)])
+        );
+        assert_eq!(reach(2, 1), (vec![2, 3], vec![never, out]));
     }
 
     #[test]
@@ -565,7 +590,7 @@ mod tests {
 
     /// Which instructions start with the pages of programs open.
     fn open(code: &[u32]) -> Vec<bool> {
-        let mut region = region(code, 0, 100, Ctx::EL1, &mut |_, _| false);
+        let mut region = region(code, 0, 100, Ctx::EL1, &Words::NONE, &mut |_, _| false);
         region.open_for_users();
         region.steps.iter().map(|step| step.open).collect()
     }

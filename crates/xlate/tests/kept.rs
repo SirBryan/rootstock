@@ -39,6 +39,7 @@ fn no_instruction_needs_what_an_interrupt_loses() {
                         entry: 0,
                         ctx: Ctx::TBI,
                         tagged,
+                        ends: &unit::Words::NONE,
                         plan,
                         limit: 8,
                     };
@@ -69,6 +70,7 @@ fn nor_do_instructions_done_together() {
                     entry: 0,
                     ctx: Ctx::TBI,
                     tagged: &[],
+                    ends: &unit::Words::NONE,
                     plan: &plan,
                     limit: 4096,
                 };

@@ -40,7 +40,7 @@ mod tests {
     use a64_tests::table::Table;
     use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
     use cache::{Addresses, Area, Cache, Key, Level};
-    use runtime::Translate;
+    use runtime::{Hints, Translate};
     use state::{Features, Plan};
     use unit::{Ctx, SpaceId, Stub, Unit};
     use xlate::{MOST_BYTES, Translator};
@@ -122,6 +122,10 @@ mod tests {
         };
         let kept = Kept::open(&Nothing, identity, Room::of(1 << 28));
         let tagged: Vec<u16> = (0..words.len() as u16).collect();
+        let hints = Hints {
+            tagged: &tagged,
+            ..Hints::NONE
+        };
         let mut translator = Translator::new(plan.clone());
         let mut peek = |at: i64, to: &mut [u8]| {
             let from = usize::try_from(at - 4 * WORDS as i64).ok();
@@ -137,7 +141,7 @@ mod tests {
         let before = BYTES.load(Relaxed);
         MOST.store(before, Relaxed);
         let mut unit = Unit::default();
-        assert!(translator.translate(words, 0, ctx, &tagged, &mut peek, &mut unit));
+        assert!(translator.translate(words, 0, ctx, &hints, &mut peek, &mut unit));
         cache
             .place(key, cache.now(), words, None, &unit, &At(memory.at()))
             .unwrap();

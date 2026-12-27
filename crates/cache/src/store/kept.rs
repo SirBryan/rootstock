@@ -8,7 +8,7 @@ use core::array::from_fn;
 use core::cmp::Reverse;
 use core::mem::{replace, take};
 
-use unit::{Ctx, Unit};
+use unit::{Ctx, Unit, Words};
 
 use super::{Batch, File, Identity, Packed, PageDigest, Store, pack, units, unpack, uses};
 use crate::lock::Lock;
@@ -289,6 +289,20 @@ impl<'a> Kept<'a> {
         })?;
         self.new.lock().tally.found += 1;
         Some(unit)
+    }
+
+    /// Adds to `to` the words of a page that units of it can be entered at, of this run or an earlier one.
+    pub fn known(&self, page: PageDigest, ctx: Ctx, to: &mut Words) {
+        let (key, mut gone) = ((page, ctx), Vec::new());
+        let mut new = self.new.lock();
+        if new.places(&key, &mut gone).is_none() {
+            drop(new);
+            self.read(key);
+            new = self.new.lock();
+        }
+        if let Some(places) = new.places(&key, &mut gone) {
+            places.iter().for_each(|place| to.add(place.made.0.into()));
+        }
     }
 
     /// Whether there is memory for what is allocated for a moment. If not, the units at hand go first, which can be

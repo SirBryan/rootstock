@@ -1,10 +1,11 @@
 //! The translator as the runtime asks for it.
 
 use a64::{Addr, Extend, Inst, Reg, Wb, decode};
-use runtime::{Host, Peek, Reach, Translate, Undone};
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
 
+use crate::region::goes_on;
 use crate::system::cleans_address;
 use crate::{Request, by_hand, soft, translate};
 
@@ -34,7 +35,7 @@ impl Translate for Translator {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        tagged: &[u16],
+        hints: &Hints<'_>,
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -42,12 +43,17 @@ impl Translate for Translator {
             words,
             entry,
             ctx,
-            tagged,
+            tagged: hints.tagged,
+            ends: hints.ends,
             plan: &self.plan,
             limit: LIMIT,
         };
         translate(&request, peek, out);
         true
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        goes_on(word, ctx)
     }
 
     fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {

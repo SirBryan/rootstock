@@ -637,7 +637,7 @@ mod tests {
     use std::thread;
 
     use a64_tests::CODE_AT;
-    use runtime::{Peek, Reach};
+    use runtime::{Hints, Peek, Reach};
     use state::{Cpu, Features};
     use unit::{Ctx, EntryPoint, MapId, Row, Unit};
 
@@ -826,7 +826,7 @@ mod tests {
             _: &[u32],
             entry: u32,
             _: Ctx,
-            _: &[u16],
+            _: &Hints<'_>,
             _: &mut Peek<'_>,
             out: &mut Unit,
         ) -> bool {

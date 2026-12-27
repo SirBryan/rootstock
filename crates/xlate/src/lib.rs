@@ -47,7 +47,7 @@ mod vop;
 use a64::Inst;
 use runtime::Peek;
 use state::Plan;
-use unit::{Ctx, Stub, Unit};
+use unit::{Ctx, Stub, Unit, Words};
 
 pub use by_hand::access;
 use emit::{Done, Emitter, Uncovered};
@@ -64,6 +64,8 @@ pub struct Request<'a> {
     pub ctx: Ctx,
     /// Words, in order, that have met addresses with a tag: see [`runtime::Translate::translate`].
     pub tagged: &'a [u16],
+    /// The words that end the unit: see [`runtime::Hints::ends`].
+    pub ends: &'a Words,
     pub plan: &'a Plan,
     /// ARM instructions at most.
     pub limit: u32,
@@ -76,7 +78,8 @@ pub struct Request<'a> {
 /// `peek` reads the tables of the code's switches. The unit is right whatever it gives.
 pub fn translate(request: &Request<'_>, peek: &mut Peek<'_>, out: &mut Unit) {
     let limit = request.limit.max(1);
-    let mut region = region::region(request.words, request.entry, limit, request.ctx, peek);
+    let (words, entry, ctx) = (request.words, request.entry, request.ctx);
+    let mut region = region::region(words, entry, limit, ctx, request.ends, peek);
     if request.ctx.has(Ctx::EL1) {
         region.open_for_users();
     }
@@ -140,6 +143,7 @@ mod tests {
                     entry: 0,
                     ctx,
                     tagged: &[],
+                    ends: &Words::NONE,
                     plan: &plan,
                     limit: 1,
                 };
@@ -180,6 +184,7 @@ mod tests {
                 entry: 0,
                 ctx,
                 tagged: &[],
+                ends: &Words::NONE,
                 plan: &plan,
                 limit: 5,
             };

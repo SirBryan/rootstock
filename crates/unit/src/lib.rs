@@ -325,6 +325,30 @@ pub enum Reloc {
     Region { at: u32, add: u32 },
 }
 
+/// Some of the words of a page of 16 KiB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Words(pub [u64; Words::MOST / 64]);
+
+impl Words {
+    /// How many the page has.
+    pub const MOST: usize = 4096;
+    pub const NONE: Words = Words([0; Words::MOST / 64]);
+    pub const ALL: Words = Words([!0; Words::MOST / 64]);
+
+    #[must_use]
+    pub fn has(&self, word: u32) -> bool {
+        let words = self.0.get(word as usize / 64);
+        words.is_some_and(|words| words >> (word % 64) & 1 != 0)
+    }
+
+    /// Adds a word, if the page has it.
+    pub fn add(&mut self, word: u32) {
+        if let Some(words) = self.0.get_mut(word as usize / 64) {
+            *words |= 1 << (word % 64);
+        }
+    }
+}
+
 /// A piece of translated code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unit {

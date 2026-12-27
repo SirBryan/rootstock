@@ -132,7 +132,7 @@ mod on {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
     use a64::{SysOp, SysReg};
-    use runtime::{Host, Left, Peek, Reach, Translate, Undone};
+    use runtime::{Hints, Host, Left, Peek, Reach, Translate, Undone};
     use state::{Cpu, Vcpu};
     use unit::{Ctx, Stub, Unit};
 
@@ -604,13 +604,17 @@ mod on {
             words: &[u32],
             entry: u32,
             ctx: Ctx,
-            tagged: &[u16],
+            hints: &Hints<'_>,
             peek: &mut Peek<'_>,
             out: &mut Unit,
         ) -> bool {
             part(What::Translate, || {
-                self.0.translate(words, entry, ctx, tagged, peek, out)
+                self.0.translate(words, entry, ctx, hints, peek, out)
             })
+        }
+
+        fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+            self.0.goes_on(word, ctx)
         }
 
         fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {

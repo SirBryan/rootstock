@@ -295,7 +295,9 @@ mod tests {
         use a64_tests::table::Table;
         use a64_tests::{CODE_AT, WINDOW_AT};
 
-        use crate::region::{MOST_PLACES, MOST_WORDS, region};
+        use unit::Words;
+
+        use crate::region::{MOST_PLACES, region};
         use crate::translator::LIMIT;
 
         static TABLE: OnceLock<Table> = OnceLock::new();
@@ -304,8 +306,8 @@ mod tests {
         let [mut words, mut steps, mut wide, mut near, mut far, mut bound] = [[0u32; 2]; 6];
         for number in LARGE..LARGE + 1000 {
             let block = maker.block(Kind::Memory, number);
-            words[usize::from(block.words.len() > MOST_WORDS)] += 1;
-            let page = &block.words[..block.words.len().min(MOST_WORDS)];
+            words[usize::from(block.words.len() > Words::MOST)] += 1;
+            let page = &block.words[..block.words.len().min(Words::MOST)];
             let mut peek = |offset: i64, to: &mut [u8]| {
                 let at = CODE_AT.wrapping_add_signed(offset).wrapping_sub(WINDOW_AT);
                 let from = usize::try_from(at).ok().and_then(|at| {
@@ -314,7 +316,7 @@ mod tests {
                 });
                 from.inspect(|from| to.copy_from_slice(from)).is_some()
             };
-            let taken = region(page, 0, LIMIT, unit::Ctx::TBI, &mut peek);
+            let taken = region(page, 0, LIMIT, unit::Ctx::TBI, &Words::NONE, &mut peek);
             steps[usize::from(taken.steps.len() == LIMIT as usize)] += 1;
             let code = Code { words: page };
             for step in &taken.steps {
@@ -353,7 +355,7 @@ mod tests {
             }
         }
         let limits = [
-            ("MOST_WORDS", words),
+            ("Words::MOST", words),
             ("LIMIT", steps),
             ("MOST_PLACES", wide),
             ("NEAR", near),

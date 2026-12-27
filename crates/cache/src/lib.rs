@@ -51,7 +51,7 @@ use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use unit::{Ctx, Malformed, RegisterMap, Reloc, Row, SpaceId, Stub, Unit};
+use unit::{Ctx, Malformed, RegisterMap, Reloc, Row, SpaceId, Stub, Unit, Words};
 
 use area::Entries;
 pub use area::{Area, Entry};
@@ -897,6 +897,15 @@ impl Cache {
         to.clear();
         if let Some(words) = self.inner.lock().tagged.get(&frame) {
             to.extend(words);
+        }
+    }
+
+    /// Adds to `to` the words of a page that its units can be entered at.
+    pub fn known(&self, key: &Key, to: &mut Words) {
+        let inner = self.inner.lock();
+        let starts = inner.pages.get(key).map(|page| page.starts.as_slice());
+        for start in starts.unwrap_or_default() {
+            to.add(start.word);
         }
     }
 

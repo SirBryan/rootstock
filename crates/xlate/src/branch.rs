@@ -349,6 +349,7 @@ mod tests {
             entry: 0,
             ctx,
             tagged: &[],
+            ends: &unit::Words::NONE,
             plan: &Plan::new(Features::default()),
             limit: words.len() as u32,
         };

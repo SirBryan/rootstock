@@ -991,7 +991,7 @@ mod tests {
     }
 
     fn reach(code: &[u32]) -> Region {
-        region(code, 0, 100, Ctx(0), &mut |_, _| false)
+        region(code, 0, 100, Ctx(0), &unit::Words::NONE, &mut |_, _| false)
     }
 
     /// The blocks and the parts.

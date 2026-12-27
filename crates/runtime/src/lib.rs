@@ -18,15 +18,15 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 use cache::store::{Kept, PageDigest};
 use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table, Walk};
 use state::{Plan, Ready, Vcpu, host::RETURNS};
-use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit};
+use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit, Words};
 
 use slots::Slots;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use exchange::exchange;
 pub use host::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS,
-    Peek, Reach, SysReg, Translate, Undone,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next,
+    PAGE_WORDS, Peek, Reach, SysReg, Translate, Undone,
 };
 pub use registers::{give, take};
 
@@ -72,6 +72,8 @@ pub struct Runtime<'a> {
     slots: Slots,
     /// The words of the page that is translated whose units take tags out.
     tagged: Vec<u16>,
+    /// And those that end the unit.
+    ends: Words,
 }
 
 /// How often a unit or a table finds the cache full, though room was just made, before there is none for
@@ -82,7 +84,7 @@ const TRIES: u32 = 32;
 /// Who has the vCPU come for the code of an address.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asks {
-    /// The host, or a link.
+    /// The host, a link, or an `ERET` to EL0 that the host did by itself.
     Host,
     /// Code that has not found it in its table.
     Code,
@@ -123,6 +125,7 @@ impl<'a> Runtime<'a> {
             float_traps: 0,
             slots: Slots::NONE,
             tagged: Vec::new(),
+            ends: Words::NONE,
         }
     }
 
@@ -193,6 +196,8 @@ impl<'a> Runtime<'a> {
         }
         let ctx = ctx(vcpu);
         let asks = core::mem::replace(&mut self.asks, Asks::Host);
+        // It may go on in the middle of what one unit has already.
+        let returns = exit.is_none() && asks == Asks::Host;
         let mut tries = 0;
         let (start, [first, second]) = loop {
             // Translated code would go there without asking, so the way back from a system call or an
@@ -205,7 +210,7 @@ impl<'a> Runtime<'a> {
             {
                 break (start, tables);
             }
-            let (found, of) = match self.code(vcpu, host, translator, &mut exit) {
+            let (found, of) = match self.code(vcpu, host, translator, returns, &mut exit) {
                 Ok(Ok(found)) => found,
                 Ok(Err(fault)) => {
                     return after(host.exception(vcpu, Exception::Fetch(fault)), pc);
@@ -353,11 +358,16 @@ impl<'a> Runtime<'a> {
     }
 
     /// Finds the code of `vcpu.cpu.pc` and the space it is of, or has it made. `exit` is forgotten if that took a `quiet`.
+    ///
+    /// The vCPU `returns` if no code went there. Then it was mostly stopped there by an interrupt or a fault, which can be
+    /// at any instruction, and what follows is in some unit already. The one for the way back to that goes only as far as
+    /// the next word where others begin, and nobody keeps it, as the place is another one each time.
     fn code(
         &mut self,
         vcpu: &Vcpu,
         host: &mut impl Host,
         translator: &mut impl Translate,
+        returns: bool,
         exit: &mut Option<ExitId>,
     ) -> Result<Result<(Found, SpaceId), Fault>, Stopped> {
         let (mut tries, mut gave) = (0, false);
@@ -427,8 +437,21 @@ impl<'a> Runtime<'a> {
                         host.peek(vcpu, va_page.wrapping_add_signed(offset), to)
                     };
                     self.cache.tagged(frame, &mut self.tagged);
-                    let (tagged, unit) = (&self.tagged, &mut self.unit);
-                    if !translator.translate(words, word, key.ctx, tagged, &mut peek, unit) {
+                    let before = word.checked_sub(1).map(|before| words[before as usize]);
+                    self.ends = Words::NONE;
+                    if returns && before.is_some_and(|before| translator.goes_on(before, key.ctx)) {
+                        match kept {
+                            Some((kept, digest)) => kept.known(digest, key.ctx, &mut self.ends),
+                            None => self.cache.known(&key, &mut self.ends),
+                        }
+                    }
+                    let is_copy = self.ends != Words::NONE;
+                    let hints = Hints {
+                        tagged: &self.tagged,
+                        ends: &self.ends,
+                    };
+                    let unit = &mut self.unit;
+                    if !translator.translate(words, word, key.ctx, &hints, &mut peek, unit) {
                         return Err(Stopped::NoRoom);
                     }
                     if !self.unit.entries.iter().any(|entry| entry.word == word) {
@@ -440,7 +463,10 @@ impl<'a> Runtime<'a> {
                         placed,
                         Err(PlaceError::Malformed(_) | PlaceError::OutOfReach)
                     );
-                    if sound && let Some((kept, digest)) = kept {
+                    if sound
+                        && !is_copy
+                        && let Some((kept, digest)) = kept
+                    {
                         kept.add(digest, key.ctx, word, &self.unit, words);
                     }
                     placed
@@ -495,6 +521,7 @@ impl<'a> Runtime<'a> {
                 let (slots, frame) = (&self.slots, &self.frame);
                 slots.spoil(&mut vcpu.cpu, frame, self.plan, origin.as_ref());
             }
+            let was_el1 = vcpu.private.ctx.has(Ctx::EL1);
             // SAFETY: `go` made the frame for an entry of a unit just found, and set the table and `rsp`.
             // After that only what a stub or a fault was to change did, and this vCPU has not been quiet.
             let left = unsafe { host.enter(vcpu, &mut self.frame) };
@@ -514,7 +541,13 @@ impl<'a> Runtime<'a> {
                         self.go_straight(found);
                         None
                     } else {
-                        self.asks = if shut { Asks::Gate } else { Asks::Code };
+                        self.asks = if shut {
+                            Asks::Gate
+                        } else if was_el1 && level == 0 {
+                            Asks::Host
+                        } else {
+                            Asks::Code
+                        };
                         self.store(vcpu, None, FlagsAt::Saved);
                         Some(Way::To(pc, None))
                     }

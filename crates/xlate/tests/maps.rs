@@ -10,7 +10,7 @@ use a64_tests::compare::compare_program;
 use a64_tests::places::{What, wrong};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
-use runtime::{Host, Peek, Reach, Translate, Undone};
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
 use xlate::{Request, Translator, translate};
@@ -44,7 +44,7 @@ impl Translate for Either {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        tagged: &[u16],
+        hints: &Hints<'_>,
         _: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -53,7 +53,8 @@ impl Translate for Either {
                 words,
                 entry,
                 ctx,
-                tagged,
+                tagged: hints.tagged,
+                ends: hints.ends,
                 plan: &self.plan,
                 limit: 1,
             };
@@ -72,7 +73,7 @@ impl Translate for Either {
             };
             ENTRIES.with_borrow_mut(|entries| entries.push(entry));
             self.translator
-                .translate(words, entry, ctx, tagged, &mut peek, out);
+                .translate(words, entry, ctx, hints, &mut peek, out);
             MAPPED.fetch_add(u32::from(out.maps.len() > 1), Ordering::Relaxed);
         }
         assert_eq!(out.check(), Ok(()));
@@ -614,6 +615,7 @@ fn a_store_that_is_missing_is_told() {
             entry: 0,
             ctx: Ctx(0),
             tagged: &[],
+            ends: &unit::Words::NONE,
             plan: &plan,
             limit: 512,
         };

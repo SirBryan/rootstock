@@ -1,7 +1,7 @@
 //! A translator of a few instructions, for the tests of this crate that need to know what the units
 //! are: which words make one, and which stub they call.
 
-use runtime::{Access, Host, Peek, Reach, Translate, Undone};
+use runtime::{Access, Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Flags, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, Home, JMP, MapId, Reloc, Row, Stub, Unit};
 
@@ -98,7 +98,7 @@ impl Translate for Small {
         words: &[u32],
         entry: u32,
         _: Ctx,
-        _: &[u16],
+        _: &Hints<'_>,
         _: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {

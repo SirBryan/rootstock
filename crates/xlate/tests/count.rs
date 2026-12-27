@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
-use runtime::{Host, Peek, Reach, Translate, Undone};
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
 use xlate::Translator;
@@ -26,13 +26,13 @@ impl Translate for Keeps {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        tagged: &[u16],
+        hints: &Hints<'_>,
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
         let done = self
             .translator
-            .translate(words, entry, ctx, tagged, peek, out);
+            .translate(words, entry, ctx, hints, peek, out);
         assert_eq!(out.check(), Ok(()));
         self.units.borrow_mut().push(Unit {
             code: out.code.clone(),

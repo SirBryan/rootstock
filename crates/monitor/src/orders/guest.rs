@@ -14,8 +14,8 @@ use std::vec::Vec;
 use cache::{Addresses, Area, Cache, Entry, Gates, Level, Moment};
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Peek,
-    Reach, Runtime, Stopped, SysReg, Translate, Undone,
+    AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next, PAGE_WORDS,
+    Peek, Reach, Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::host::RETURNS;
 use state::{Cpu, Features, Plan, Vcpu};
@@ -691,7 +691,7 @@ impl Translate for One {
         _: &[u32],
         entry: u32,
         _: Ctx,
-        _: &[u16],
+        _: &Hints<'_>,
         _: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {

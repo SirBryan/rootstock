@@ -2,7 +2,7 @@
 //! (docs/interfaces.md, section 6).
 
 use state::{Cpu, Vcpu};
-use unit::{Ctx, SpaceId, Stub, Unit};
+use unit::{Ctx, SpaceId, Stub, Unit, Words};
 
 /// The CPU's registers as translated code left them, or as it is to find them. A host's assembly
 /// fills and loads it; what the registers mean is the runtime's to say.
@@ -318,25 +318,44 @@ pub trait Host: Memory {
 /// be read. What it gives is a hint: a unit is right whatever memory holds, then or later.
 pub type Peek<'a> = dyn FnMut(i64, &mut [u8]) -> bool + 'a;
 
+/// What is known of a page beside its words. A unit is right whatever it says, and may be better for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Hints<'a> {
+    /// The words, in order, that have met addresses with a tag, which x86 has no pages for. In a context with
+    /// [`Ctx::TBI`] the unit is to take the tag out itself there, or [`Translate::access`] does the instruction each time.
+    pub tagged: &'a [u16],
+    /// Words of other units, which this one is to leave to them: it ends before each.
+    pub ends: &'a Words,
+}
+
+impl Hints<'_> {
+    pub const NONE: Hints<'static> = Hints {
+        tagged: &[],
+        ends: &Words::NONE,
+    };
+}
+
 /// The translator, or a stand-in for it.
 pub trait Translate {
     /// Makes the unit entered at `words[entry]`. `out` is empty. False: there is no room.
     ///
     /// The address of the words is not told: a unit is kept across runs, and is good wherever the same
     /// words are. What needs it has a [`unit::Reloc::GuestPc`].
-    ///
-    /// `tagged` are words, in order, that have met addresses with a tag, which x86 has no pages for. In a
-    /// context with [`Ctx::TBI`] the unit is to take the tag out itself there, or [`Translate::access`] does
-    /// the instruction each time. That is a hint: the unit is right either way.
     fn translate(
         &mut self,
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        tagged: &[u16],
+        hints: &Hints<'_>,
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool;
+
+    /// Whether a unit that has the instruction `word` goes on with the next one, and nothing goes to that by itself, as
+    /// it does behind a call. If so, a vCPU that is to go on there was stopped between the two.
+    fn goes_on(&self, _word: u32, _ctx: Ctx) -> bool {
+        false
+    }
 
     /// [`Stub::Op`]: does the instruction `word` on the registers, or the part of it that `number`
     /// stands for. 0 is all of it, and what the runtime asks for after [`Left::Float`] too.

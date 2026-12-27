@@ -23,7 +23,7 @@ use a64_tests::random::Random;
 use a64_tests::values::{self, Class};
 use a64_tests::{CODE_AT, State, WINDOW_AT, WINDOW_BYTES};
 use run_user::{Tester, features};
-use runtime::Translate;
+use runtime::{Hints, Translate};
 use state::{Features, Plan};
 use unit::{Ctx, Unit};
 use xlate::Translator;
@@ -174,7 +174,7 @@ fn found_code_can_be_translated_from_every_word() -> Result<(), Box<dyn Error>> 
                 let made = catch_unwind(AssertUnwindSafe(|| {
                     let mut unit = Unit::default();
                     let peek = &mut |_: i64, _: &mut [u8]| false;
-                    translator.translate(&words, start, Ctx::TBI, &[], peek, &mut unit);
+                    translator.translate(&words, start, Ctx::TBI, &Hints::NONE, peek, &mut unit);
                 }));
                 if made.is_err() {
                     wrong += 1;

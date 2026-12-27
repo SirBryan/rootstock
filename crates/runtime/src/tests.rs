@@ -202,6 +202,8 @@ struct Translator {
     hands: bool,
     plan: Plan,
     made: u32,
+    /// It says where an instruction is in the middle of a unit.
+    middles: bool,
 }
 
 impl Translator {
@@ -239,7 +241,7 @@ impl Translate for Translator {
         words: &[u32],
         entry: u32,
         ctx: Ctx,
-        _: &[u16],
+        hints: &Hints<'_>,
         peek: &mut Peek<'_>,
         out: &mut Unit,
     ) -> bool {
@@ -255,7 +257,7 @@ impl Translate for Translator {
         });
         let mut at = entry;
         let mut open = true;
-        while open && ((at - entry) as usize) < self.limit {
+        while open && ((at - entry) as usize) < self.limit && (at == entry || !hints.ends.has(at)) {
             let word = words[at as usize];
             let (op, operand, register) = (word >> 24, word >> 5 & 0xffff, word & 31);
             let row = |code: &[u8], commit| Row {
@@ -372,6 +374,11 @@ impl Translate for Translator {
         true
     }
 
+    fn goes_on(&self, word: u32, _: Ctx) -> bool {
+        let on = [ADD, LOAD, OP, MRS, MSR, MEM, TLBI, FLOAT, FLOAT_ADD];
+        self.middles && on.contains(&(word >> 24))
+    }
+
     fn operate(&mut self, number: u16, cpu: &mut Cpu, _: u32) {
         assert!([0, 7].contains(&number));
         cpu.x[3] += cpu.x[0];
@@ -416,6 +423,10 @@ struct Machine<'a> {
     /// Addresses that can be read. Others fault once.
     mapped: BTreeSet<u64>,
     faults: u32,
+    /// How often each does.
+    tries: u32,
+    /// The next unit ends with an `ERET` to this address, which the host does.
+    eret: Option<u64>,
     /// The memory is a device's: the CPU never reads it, but [`Memory::read`] does.
     device: bool,
     /// How often the CPU was refused it.
@@ -645,6 +656,11 @@ impl Host for Machine<'_> {
         self.both_ready |= other.returns != 0;
         // As if this stay had been at the other level as well.
         *other = Ready { ctx, returns: 8 };
+        if let Some(to) = self.eret.take() {
+            vcpu.private.ctx = Ctx(0);
+            frame.gpr[0] = to;
+            return Left::Stub(Stub::Lookup);
+        }
         let parts = &vcpu.shown.parts;
         // None is for an address of the kernel.
         let shut = self.page_space.as_region().is_some() && !parts.has(PAGE);
@@ -738,7 +754,9 @@ impl Host for Machine<'_> {
             return AfterFault::ByHand;
         }
         self.faults += 1;
-        assert!(self.mapped.insert(va));
+        if self.faults.is_multiple_of(self.tries) {
+            assert!(self.mapped.insert(va));
+        }
         if self.device && self.faults % 2 == 0 {
             AfterFault::ByHand
         } else {
@@ -941,6 +959,8 @@ fn ready<T>(
         expected: expected(),
         mapped: BTreeSet::new(),
         faults: 0,
+        tries: 1,
+        eret: None,
         device,
         by_hand: 0,
         failed: false,
@@ -969,6 +989,7 @@ fn ready<T>(
         hands,
         plan: plan.clone(),
         made: 0,
+        middles: false,
     };
     let mut runtime = Runtime::new(&cache, &addresses, &plan, 0);
     if let Some(kept) = kept {
@@ -1203,7 +1224,7 @@ fn kernel_code_dropped_before_its_table_has_it_leaves_the_kernel_that_table() {
             vcpu.private.ctx = Ctx::EL1;
             let tables = runtime.tables(machine.space, Ctx::EL1).unwrap();
             let (found, of) = runtime
-                .code(vcpu, machine, translator, &mut None)
+                .code(vcpu, machine, translator, false, &mut None)
                 .unwrap()
                 .unwrap();
             // As another vCPU may, between the two.
@@ -1365,6 +1386,7 @@ fn a_load_that_nobody_can_do_by_hand_is_undefined() {
 }
 
 /// A translation file in memory. What is appended shows at the next start.
+#[derive(Default)]
 struct Disk {
     start: Vec<u8>,
     added: Mutex<Vec<u8>>,
@@ -1408,21 +1430,20 @@ struct Did {
     copies: u32,
 }
 
+const IDENTITY: Identity = Identity {
+    translator: 0,
+    plan: 0,
+    host_features: 0,
+    guest_features: 0,
+};
+
 fn runs_in_a_row(limit: usize, code: usize, short: bool) -> [Did; 3] {
-    let identity = Identity {
-        translator: 0,
-        plan: 0,
-        host_features: 0,
-        guest_features: 0,
-    };
     let mut disk = Disk {
-        start: Vec::new(),
-        added: Mutex::default(),
-        reads: AtomicU32::new(0),
         short,
+        ..Disk::default()
     };
     [(); 3].map(|()| {
-        let kept = Kept::open(&disk, identity, Room::of(8 << 20));
+        let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
         disk.reads.store(0, Ordering::Relaxed);
         let setup = Setup {
             limit,
@@ -1443,6 +1464,108 @@ fn runs_in_a_row(limit: usize, code: usize, short: bool) -> [Did; 3] {
             copies,
         }
     })
+}
+
+#[test]
+fn the_way_back_from_an_interrupt_goes_to_the_next_unit_and_is_not_kept() {
+    // Units that are kept, and host instructions.
+    let run = |interrupt_at, middles| {
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+        let setup = Setup {
+            limit: PROGRAM.len(),
+            interrupt_at,
+            device: false,
+            ..DEVICE
+        };
+        let steps = ready(setup, Some(&kept), |machine, vcpu, runtime, translator| {
+            translator.middles = middles;
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            machine.steps
+        });
+        (kept.tally().made, steps)
+    };
+    let (none, steps) = run(u64::MAX, true);
+    let mut more = 0;
+    for at in 1..steps {
+        let [with, without] = [true, false].map(|middles| run(at, middles));
+        assert!(with.0 <= none, "interrupted at {at}");
+        more += usize::from(without.0 > none);
+    }
+    assert!(more > 5, "{more}");
+}
+
+/// However often it is interrupted, and wherever: a page has one such unit for a word at most.
+#[test]
+fn a_vcpu_that_comes_back_to_a_word_again_finds_the_unit_it_had_there() {
+    let disk = Disk::default();
+    let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+    for kept in [None, Some(&kept)] {
+        ready(DEVICE, kept, |machine, vcpu, runtime, translator| {
+            translator.middles = true;
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            // There nothing is dropped, and what FPCR says is still the same.
+            let part = PAGE + 9 * 4..=PAGE + u64::from(FPCR_AT) * 4;
+            let states = machine.expected.iter().filter(|(pc, _)| part.contains(pc));
+            let states: Vec<Seen> = states.copied().collect();
+            let mut made = [0; 3];
+            for made in &mut made {
+                let before = translator.made;
+                for (pc, x) in &states {
+                    *vcpu = Vcpu::RESET;
+                    (vcpu.cpu.pc, machine.written) = (*pc, None);
+                    vcpu.cpu.x[..20].copy_from_slice(x);
+                    vcpu.private.ctx = Ctx(0);
+                    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                }
+                *made = translator.made - before;
+            }
+            assert!(made[0] > 2 && made[0] <= states.len() as u32, "{made:?}");
+            assert_eq!(made[1..], [0, 0]);
+        });
+    }
+}
+
+/// The host may do the `ERET` by itself, and finds no unit there.
+#[test]
+fn what_an_eret_of_the_host_goes_on_in_the_middle_of_is_not_kept() {
+    let disk = Disk::default();
+    let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+    ready(DEVICE, Some(&kept), |machine, vcpu, runtime, translator| {
+        translator.middles = true;
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        let mut states = machine.expected.iter().copied();
+        let (pc, x) = states.find(|(pc, _)| *pc == PAGE + 4 * 4).unwrap();
+        let before = (translator.made, kept.tally().made);
+        *vcpu = Vcpu::RESET;
+        (vcpu.cpu.pc, vcpu.private.ctx) = (PAGE, Ctx::EL1);
+        vcpu.cpu.x[..20].copy_from_slice(&x);
+        (machine.eret, machine.written) = (Some(pc), None);
+        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+        assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+        // Of EL1 it is one. What the TLBI drops is in the file.
+        assert!(translator.made > before.0 + 1);
+        assert_eq!(kept.tally().made, before.1 + 1);
+    });
+}
+
+#[test]
+fn an_instruction_that_faults_again_and_again_is_translated_once() {
+    let made = |tries| {
+        let setup = Setup {
+            device: false,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            (machine.tries, translator.middles) = (tries, true);
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(machine.faults, 5 * tries);
+            translator.made
+        })
+    };
+    assert_eq!(made(1), made(100));
 }
 
 #[test]

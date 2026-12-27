@@ -4,7 +4,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use cache::PAGE as ARM_PAGE;
-use runtime::{Access, Frame, Left, Translate};
+use runtime::{Access, Frame, Hints, Left, Translate};
 use state::{BIAS, Features, Plan, Vcpu};
 use unit::{Ctx, Home, SpaceId, Stub};
 use xlate::Translator;
@@ -315,7 +315,7 @@ fn jump_by_register(b: &mut Bench) {
         let mut jump = Bytes::default();
         let mut peek = |_, _: &mut [u8]| false;
         let ctx = b.vcpu.private.ctx;
-        let made = translator.translate(&[BR_X0], 0, ctx, &[], &mut peek, &mut jump.0);
+        let made = translator.translate(&[BR_X0], 0, ctx, &Hints::NONE, &mut peek, &mut jump.0);
         assert!(made, "a unit");
         let mut frame = b.frame_in(space, jump);
         for pc in [PC, OWN, NEITHER] {

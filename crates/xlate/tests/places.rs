@@ -62,6 +62,7 @@ fn every_unit_of_a_file_has_its_registers_where_it_says() {
                                 entry: entry as u32,
                                 ctx,
                                 tagged: &[],
+                                ends: &unit::Words::NONE,
                                 plan,
                                 limit: 512,
                             };
