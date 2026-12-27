@@ -194,6 +194,7 @@ impl Space {
         Some(Room {
             space: self,
             at,
+            front: 0,
             len,
         })
     }
@@ -213,30 +214,41 @@ impl Space {
 pub(crate) struct Room<'a> {
     space: &'a Space,
     at: u32,
+    /// What is counted from here on, and not from the start.
+    front: u32,
     len: u32,
 }
 
-impl Room<'_> {
-    /// Copies `bytes` to `at`, from the start of the room.
+impl<'a> Room<'a> {
+    /// The same, with all places so much further on.
+    pub(crate) fn behind(self, front: u32) -> Room<'a> {
+        assert!(front <= self.len, "a room has less");
+        let mut room = self;
+        room.front = front;
+        room
+    }
+
+    /// Copies `bytes` to `at`.
     pub(crate) fn copy(&mut self, at: u32, bytes: &[u8]) {
         assert!(
-            at as usize + bytes.len() <= self.len as usize,
+            (self.front + at) as usize + bytes.len() <= self.len as usize,
             "a write outside the room"
         );
         // SAFETY: inside the area, as the room is, by the check above.
-        let to = unsafe { self.space.write.add((self.at + at) as usize) };
+        let to = unsafe { self.space.write.add((self.at + self.front + at) as usize) };
         // SAFETY: the same. `Extents` gave this range to nobody else, and no reference points into the area.
         unsafe { to.copy_from_nonoverlapping(NonNull::from(bytes).cast(), bytes.len()) };
     }
 
     /// The address handed out for the byte at `at`.
     pub(crate) fn run(&self, at: u32) -> u64 {
-        self.space.run + u64::from(self.at + at)
+        self.space.run + u64::from(self.at + self.front + at)
     }
 
-    /// Somebody will know of it. Returns where it is in the area.
+    /// Somebody will know of it. Returns where 0 is in the area.
     pub(crate) fn keep(self) -> u32 {
-        ManuallyDrop::new(self).at
+        let room = ManuallyDrop::new(self);
+        room.at + room.front
     }
 }
 

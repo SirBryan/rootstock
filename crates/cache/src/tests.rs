@@ -522,13 +522,20 @@ fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
 
 /// Where the gate at `host` leads, the ARM address it is for, and the number of its page, if it asks for a mark.
 fn gate(host: u64) -> (u64, u64, Option<u32>) {
-    let [0x80, 0xbd, f0, f1, f2, f3, 0, 0x0f, 0x85, to @ ..] = read::<13>(host) else {
+    let [0x80, 0xbd, f0, f1, f2, f3, 0, 0x0f, jump, to @ ..] = read::<13>(host) else {
         panic!("no gate");
     };
     let to = (host + 13).wrapping_add_signed(i32::from_le_bytes(to).into());
+    // One in front of a unit is open to what follows, and its other part is where it jumps to if it is shut.
+    let (open, shut) = match jump {
+        0x84 => (host + 13, to),
+        0x85 => (to, host + 13),
+        _ => panic!("no gate"),
+    };
+    assert_eq!(read(shut), [0x48, 0xb8]);
     let byte = u32::from_le_bytes([f0, f1, f2, f3]);
-    let pc = u64::from_le_bytes(read(host + 15));
-    (to, pc, byte.checked_sub(MARKED))
+    let pc = u64::from_le_bytes(read(shut + 2));
+    (open, pc, byte.checked_sub(MARKED))
 }
 
 /// An address in another table's part than [`A`] and [`B`].
@@ -1834,8 +1841,8 @@ fn a_unit_has_gates_for_the_entries_that_somebody_came_to_and_they_go_with_it() 
         }
     }
     assert_eq!(gates.len(), 5);
-    // Two to a line, beside the units' own.
-    assert_eq!(b.cache.tally().code[0], 2 * without + 3 * 64);
+    // The first entry's is in the unit's own memory, and the others are two to a line.
+    assert_eq!(b.cache.tally().code[0], 2 * without + 2 * 64);
     b.change(1);
     b.cache.quiet(0);
     b.change(3);

@@ -58,7 +58,7 @@ use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use unit::{Ctx, EntryPoint, RegisterMap, Row, Stub, Words};
+use unit::{Ctx, EntryPoint, JMP, RegisterMap, Row, Stub, Words};
 
 pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
@@ -82,8 +82,8 @@ use runs::{Asking, Names, Runs};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
 use x86::{
-    EXIT_STUB_LEN, GATE_LEN, GATE_OPCODE, behind_gate, displacement, gate_to, name_exit, relocate,
-    write_exit,
+    EXIT_STUB_LEN, FRONT, FRONT_GATE_LEN, GATE_LEN, GATE_OPCODE, SHUT_JMP, SHUT_LEN, SHUT_OPCODE,
+    behind_gate, displacement, front_gate, gate_to, name_exit, relocate, write_exit,
 };
 
 /// The largest ARM page.
@@ -590,9 +590,12 @@ struct Slot {
     notes: u32,
     /// Its last block of gates, or [`NONE`].
     gates: u32,
+    /// There is a gate in front of it, or was: somebody may still be there, who found it when its page was of another run.
+    front: bool,
 }
 
-/// A place for two gates of a unit. In front of them is how many it has, and the unit's block before it.
+/// A place for two gates of a unit, of those that aren't in front of its code. At its start is how many it has, and the unit's block
+/// before it.
 struct Block;
 
 impl Block {
@@ -623,15 +626,24 @@ const _: () = assert!(Block::gate(0, Block::GATES) <= Block::LEN);
 /// area. From [`GATE_SHUT`] on, the gate was shut.
 #[must_use]
 pub fn in_gate(host: u64, byte: impl Fn(u64) -> u8) -> Option<u32> {
-    let block = host & !(u64::from(Block::LEN) - 1);
-    let gates = (0..Block::GATES).map(|n| block + u64::from(Block::gate(0, n)));
-    let mut gates = gates.filter(|gate| (*gate..gate + u64::from(GATE_LEN)).contains(&host));
-    let gate = gates.next()?;
-    let is_one = GATE_OPCODE
-        .into_iter()
-        .zip(gate..)
-        .all(|(opcode, at)| byte(at) == opcode);
-    is_one.then_some((host - gate) as u32)
+    let has = |at: u64, all: &[u8]| (at..).zip(all).all(|(at, its)| byte(at) == *its);
+    // Both kinds have the same two instructions there, but one of them has them far from its start.
+    let is_shut = |at: u64| has(at, &SHUT_OPCODE) && has(at + u64::from(SHUT_JMP), &[JMP]);
+    if is_shut(host) {
+        return Some(GATE_SHUT);
+    }
+    if byte(host) == JMP && is_shut(host - u64::from(SHUT_JMP)) {
+        return Some(GATE_SHUT + SHUT_JMP);
+    }
+    let grain = host & !(u64::from(GRAIN) - 1);
+    let in_blocks = (0..Block::GATES).map(|n| Block::gate(0, n));
+    let mut gates = in_blocks
+        .chain([FRONT - FRONT_GATE_LEN])
+        .map(|at| grain + u64::from(at));
+    let gate = gates.find(|&gate| {
+        (gate..gate + u64::from(GATE_SHUT)).contains(&host) && has(gate, &GATE_OPCODE)
+    })?;
+    Some((host - gate) as u32)
 }
 
 /// Dropped, with memory that a vCPU may still be using.
@@ -921,7 +933,8 @@ impl Cache {
         image: &Image,
         addresses: &dyn Addresses,
     ) -> Result<(UnitId, u64), PlaceError> {
-        let ready = Ready::new(image).ok_or(PlaceError::Full)?;
+        let has_gates = self.runs.is_some();
+        let ready = Ready::new(image, has_gates).ok_or(PlaceError::Full)?;
         let level = level(key.ctx);
         // Units of a frame that nobody has compared since are asleep, all of them.
         let is_overtaken = |inner: &Inner| {
@@ -978,16 +991,21 @@ impl Cache {
         addresses: &dyn Addresses,
     ) -> Option<Written<'a>> {
         let view = &ready.view;
-        let mut gates = None;
-        if self.runs.is_some() {
-            let its = addresses.gates(key.ctx)?;
-            displacement(room.run(0), its.walk)?;
-            gates = Some(its);
-        }
         let link = addresses.stub(Stub::Link, key.ctx)?;
         // Every displacement in the unit lies between these two.
-        displacement(room.run(0), link)?;
-        displacement(room.run(ready.len).wrapping_sub(4), link)?;
+        let ends = [room.run(0), room.run(ready.len).wrapping_sub(4)];
+        let mut gates = None;
+        for at in ends {
+            displacement(at, link)?;
+        }
+        if self.runs.is_some() {
+            let its = addresses.gates(key.ctx)?;
+            for at in ends {
+                displacement(at, its.walk)?;
+            }
+            gates = Some(its);
+            room = room.behind(FRONT);
+        }
         room.copy(0, view.code);
         relocate(&mut room, view.relocs().flatten(), key, addresses)?;
         for (displacement, stub, _) in ready.exits() {
@@ -1016,7 +1034,9 @@ impl Cache {
         let mut has_room = true;
         let mut all = Vec::with_capacity(images.len());
         let space = &self.spaces[level];
-        for ready in images.iter().filter_map(Ready::new) {
+        let has_gates = self.runs.is_some();
+        let ready = |image| Ready::new(image, has_gates);
+        for ready in images.iter().filter_map(ready) {
             // So that nothing has to go for them soon either.
             let has_spare = space.free() > u64::from(self.codes[level].len()) / 4;
             let Some(room) = has_spare.then(|| space.take(ready.len)).flatten() else {
@@ -1961,6 +1981,7 @@ impl Inner {
             next: NONE,
             notes: kept as u32,
             gates: NONE,
+            front: false,
         };
         if slot as usize == self.slots.len() {
             self.slots.push(state);
@@ -1974,7 +1995,8 @@ impl Inner {
             notes,
             number: AtomicU32::new(number.unwrap_or(NONE)),
         };
-        self.placed.put(slot, len, placed);
+        let memory = at / GRAIN * GRAIN;
+        self.placed.put(slot, memory..memory + len, placed);
         if is_new {
             self.places.parts.add(key.va_page);
             // One that needs marks is for nobody yet: `find` lets the first in.
@@ -2327,7 +2349,7 @@ impl Inner {
     }
 
     /// Where the code is for who comes from elsewhere: that itself, or where vCPUs have marks the gate in front of it, which
-    /// the first to come has made. `None`: there is no room.
+    /// the first to come has made: of a unit's first entry right there, of the others in a [`Block`]. `None`: there is no room.
     fn way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
         let Some(number) = self.number(key) else {
             return Some(to.host);
@@ -2342,7 +2364,20 @@ impl Inner {
             return Some(area.run(gate));
         }
         let gates = self.gates[level]?;
-        let last = &mut self.slots[start.slot].gates;
+        let unit = &mut self.slots[start.slot];
+        let at = self.placed.of(start.slot).at;
+        if start.way() == Ok(at) && !unit.front {
+            let shut = at - FRONT + unit.len - SHUT_LEN;
+            let number = gates.marks + number;
+            let (front, end) = front_gate(to.host, number, to.pc, area.run(shut), gates.walk);
+            // Others may be in the unit, but nobody has come here yet.
+            area.copy(shut, &end);
+            area.copy(at - FRONT_GATE_LEN, &front);
+            unit.front = true;
+            start.set_way(Err(Gate(at - FRONT_GATE_LEN)));
+            return Some(area.run(at - FRONT_GATE_LEN));
+        }
+        let last = &mut unit.gates;
         let (before, n) = match *last {
             NONE => (NONE, Block::GATES),
             block => Block::read(area, block),
@@ -2617,7 +2652,7 @@ impl Inner {
                 self.code[level].space.give(block, Block::LEN);
                 self.unfreed[level] -= Block::LEN;
             }
-            self.code[level].space.give(unit.at, len);
+            self.code[level].space.give(unit.at / GRAIN * GRAIN, len);
             self.unfreed[level] -= len.next_multiple_of(GRAIN);
             self.units -= 1;
             self.notes -= notes as usize;
@@ -2639,7 +2674,7 @@ impl Inner {
 /// What placing a unit takes, as far as it is known before the lock is taken.
 struct Ready<'a> {
     view: View<'a>,
-    /// The bytes of its code with the stubs of its exits.
+    /// The bytes of its code with the stubs of its exits, and room for a gate in front of it.
     len: u32,
     /// What is kept about it.
     notes: Box<[u8]>,
@@ -2663,13 +2698,16 @@ impl<'a> Ready<'a> {
     }
 
     /// `None` if it is too long.
-    fn new(image: &'a Image) -> Option<Ready<'a>> {
+    fn new(image: &'a Image, has_gates: bool) -> Option<Ready<'a>> {
         let view = image.view();
         let stubs = u32::try_from(view.exits().len()).ok()?;
         let code = u32::try_from(view.code.len()).ok()?;
         let notes: Box<[u8]> = view.notes.into();
+        let gate = if has_gates { FRONT + SHUT_LEN } else { 0 };
         Some(Ready {
-            len: code.checked_add(stubs.checked_mul(EXIT_STUB_LEN)?)?,
+            len: gate
+                .checked_add(code)?
+                .checked_add(stubs.checked_mul(EXIT_STUB_LEN)?)?,
             // The block that a page's vector is in may be twice as large as what it needs.
             kept: UNIT_NOTES + block(&*notes) + 2 * view.entries().len() * size_of::<Start>(),
             view,

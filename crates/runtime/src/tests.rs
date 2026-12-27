@@ -564,7 +564,7 @@ impl Machine<'_> {
                     gpr[0] = u64::from_le_bytes(bytes(frame.rip + 2));
                     frame.rip += 10;
                 }
-                // A gate's `cmp` of a flag with 0, and `jne`.
+                // A gate's `cmp` of a flag with 0, and `je` or `jne`.
                 0x80 => {
                     let number = u32::from_le_bytes(bytes(frame.rip + 2));
                     let mark = &self.marks.unwrap()[number as usize];
@@ -574,7 +574,8 @@ impl Machine<'_> {
                 }
                 0x0f => {
                     let distance = i32::from_le_bytes(bytes(frame.rip + 2));
-                    let taken = frame.eflags & ZF == 0;
+                    let of_equal = bytes(frame.rip) == [0x0f, 0x84];
+                    let taken = (frame.eflags & ZF != 0) == of_equal;
                     let by = if taken { distance.into() } else { 0 };
                     frame.rip = (frame.rip + 6).wrapping_add_signed(by);
                 }

@@ -3,6 +3,7 @@
 use unit::{JMP, Reloc};
 
 use crate::area::Room;
+use crate::extents::GRAIN;
 use crate::{Addresses, Area, ExitId, Key};
 
 /// `mov eax, exit; jmp Link`.
@@ -18,8 +19,18 @@ const GATE_FLAG: u32 = 2;
 const GATE_IN: u32 = 9;
 /// What it goes on with when it is shut.
 pub const GATE_SHUT: u32 = 13;
+/// `mov rax, imm64`, and the place of the `jmp` behind it.
+pub(crate) const SHUT_OPCODE: [u8; 2] = [0x48, 0xb8];
+pub(crate) const SHUT_JMP: u32 = 10;
 /// And the ARM address.
 const GATE_PC: u32 = 15;
+
+/// How far into its first [`GRAIN`] a unit begins that may have a gate in front of it. A multiple of 4, as its displacements are to
+/// be aligned.
+pub(crate) const FRONT: u32 = 16;
+/// The two parts that [`front_gate`] makes.
+pub(crate) const FRONT_GATE_LEN: u32 = 13;
+pub(crate) const SHUT_LEN: u32 = 15;
 
 /// The displacement from the end of the 4 bytes at `at` to `to`.
 pub(crate) fn displacement(at: u64, to: u64) -> Option<u32> {
@@ -85,15 +96,42 @@ pub(crate) fn gate_to(
     put(GATE_FLAG, &flag.to_le_bytes());
     put(6, &[0, 0x0f, 0x85]); // jne, to the unit
     put(GATE_IN, &near(GATE_IN, entry));
-    put(GATE_SHUT, &[0x48, 0xb8]); // mov rax, imm64
+    put(GATE_SHUT, &SHUT_OPCODE); // mov rax, imm64
     put(GATE_PC, &pc.to_le_bytes());
     put(23, &[JMP]);
     put(24, &near(24, walk));
     code
 }
 
-/// Where the gate at an offset of an area leads to. `load` reads 4 bytes of that.
+/// The same for the first entry of a unit, in two parts. The first is right in front of the entry, which an open gate falls
+/// through to, so it is on the way there already and takes no jump and no line of its own. The other is at `shut`.
+pub(crate) fn front_gate(
+    entry: u64,
+    flag: u32,
+    pc: u64,
+    shut: u64,
+    walk: u64,
+) -> ([u8; FRONT_GATE_LEN as usize], [u8; SHUT_LEN as usize]) {
+    let near = |from: u64, to: u64| (to.wrapping_sub(from + 4) as u32).to_le_bytes();
+    let mut front = [0; FRONT_GATE_LEN as usize];
+    put(&mut front, 0, &GATE_OPCODE); // cmp byte ptr [rbp + disp32], imm8
+    put(&mut front, GATE_FLAG, &flag.to_le_bytes());
+    put(&mut front, 6, &[0, 0x0f, 0x84]); // je, to the other part
+    put(&mut front, 9, &near(entry - 4, shut));
+    let mut end = [0; SHUT_LEN as usize];
+    put(&mut end, 0, &SHUT_OPCODE); // mov rax, imm64
+    put(&mut end, 2, &pc.to_le_bytes());
+    put(&mut end, SHUT_JMP, &[JMP]);
+    put(&mut end, 11, &near(shut + 11, walk));
+    (front, end)
+}
+
+/// Where the gate at an offset of an area leads to. `load` reads 4 bytes of that. A gate in front of a unit lies where no other
+/// does.
 pub(crate) fn behind_gate(gate: u32, load: impl FnOnce(u32) -> u32) -> u32 {
+    if gate % GRAIN == FRONT - FRONT_GATE_LEN {
+        return gate + FRONT_GATE_LEN;
+    }
     let at = gate + GATE_IN;
     (at + 4).wrapping_add(load(at))
 }
@@ -109,12 +147,20 @@ mod tests {
 
     #[test]
     fn an_address_in_a_gate_is_told_from_one_beside_it() {
-        const BLOCK: u64 = 0x1_0000;
-        let mut block = [0; 64];
-        block[32..60].copy_from_slice(&gate_to(BLOCK + 32, 0, 0, 0, 0));
-        let into = |at| in_gate(BLOCK + at, |at| block[(at - BLOCK) as usize]);
-        assert_eq!([into(32), into(59)], [Some(0), Some(27)]);
+        const AT: u64 = 0x1_0000;
+        let mut code = [0; 3 * GRAIN as usize];
+        code[32..60].copy_from_slice(&gate_to(AT + 32, 0, 0, 0, 0));
+        // And one in front of a unit, with its other part at the end of that.
+        let unit = GRAIN + FRONT;
+        let (front, end) = front_gate(AT + u64::from(unit), 0, 0, AT + 150, 0);
+        put(&mut code, unit - FRONT_GATE_LEN, &front);
+        put(&mut code, 150, &end);
+        let into = |at| in_gate(AT + at, |at| code[(at - AT) as usize]);
+        for (start, shut) in [(32, 45), (67, 150)] {
+            assert_eq!([start, start + 7].map(into), [Some(0), Some(7)]);
+            assert_eq!([shut, shut + 10].map(into), [Some(GATE_SHUT), Some(23)]);
+        }
         // No gate is there yet, and none can be.
-        assert_eq!([into(4), into(31), into(0), into(60)], [None; 4]);
+        assert_eq!([4, 31, 0, 60, 80].map(into), [None; 5]);
     }
 }

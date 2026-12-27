@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
+use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
@@ -323,11 +324,11 @@ impl Units {
         }
     }
 
-    /// Puts a unit of `len` bytes, with its stubs, into a slot that has none.
-    pub(crate) fn put(&mut self, slot: u32, len: u32, unit: Placed) {
+    /// Puts a unit that takes this memory, with its stubs, into a slot that has none.
+    pub(crate) fn put(&mut self, slot: u32, memory: Range<u32>, unit: Placed) {
         assert!(self.get(slot).is_none(), "a slot has two units");
         let area = &self.shared.areas[level(unit.key.ctx)];
-        let grains = unit.at / GRAIN..(unit.at + len).div_ceil(GRAIN);
+        let grains = memory.start / GRAIN..memory.end.div_ceil(GRAIN);
         if let Some(slot) = self.shared.slot(slot) {
             // SAFETY: this is the only `Units`, and it is borrowed mutably. No vCPU is in the unit yet, so none
             // reads it.

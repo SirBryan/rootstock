@@ -242,17 +242,36 @@ impl Vcpu<'_> {
     fn pass(&self, at: u64, pc: u64) -> Option<u64> {
         // SAFETY: a gate's bytes, or a unit's, all written before anything led here.
         let bytes = unsafe { (at as *const [u8; 13]).read_volatile() };
-        let [0x80, 0xbd, f0, f1, f2, f3, 0, 0x0f, 0x85, to @ ..] = bytes else {
+        let [
+            0x80,
+            0xbd,
+            f0,
+            f1,
+            f2,
+            f3,
+            0,
+            0x0f,
+            jump @ (0x84 | 0x85),
+            to @ ..,
+        ] = bytes
+        else {
             return Some(at);
         };
+        let (behind, distance) = (at + 13, u32::from_le_bytes(to).cast_signed());
+        let to = behind.wrapping_add_signed(distance.into());
+        // One in front of a unit is open to what follows.
+        let (open, shut) = if jump == 0x84 {
+            (behind, to)
+        } else {
+            (to, behind)
+        };
         // SAFETY: the same.
-        let its = unsafe { ((at + 15) as *const u64).read_unaligned() };
+        let its = unsafe { ((shut + 2) as *const u64).read_unaligned() };
         assert_eq!(its, pc, "a gate to elsewhere");
         let byte = u32::from_le_bytes([f0, f1, f2, f3]);
         let number = byte - MARKED;
         let is_open = self.marks[number as usize].load(Ordering::SeqCst) != 0;
-        let distance = u32::from_le_bytes(to).cast_signed();
-        is_open.then(|| (at + 13).wrapping_add_signed(distance.into()))
+        is_open.then_some(open)
     }
 
     fn go(&mut self) {

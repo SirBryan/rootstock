@@ -339,8 +339,8 @@ impl<'a> Own<'a> {
     /// a gate that is shut.
     fn pass(&self, at: u64) -> Result<u64, u64> {
         // SAFETY: a gate's bytes, or a unit's. If the cache is wrong they are others by now, which `check` finds.
-        let bytes = unsafe { (at as *const [u8; 23]).read_volatile() };
-        // cmp byte ptr [rbp + the flag's or the mark's place], 0; jne the unit; mov rax, the address
+        let bytes = unsafe { (at as *const [u8; 13]).read_volatile() };
+        // cmp byte ptr [rbp + the mark's place], 0; jne the unit, or for one right in front of it, je the other part
         let [
             0x80,
             0xbd,
@@ -350,19 +350,21 @@ impl<'a> Own<'a> {
             f3,
             0,
             0x0f,
-            0x85,
-            d0,
-            d1,
-            d2,
-            d3,
-            0x48,
-            0xb8,
-            pc @ ..,
+            jump @ (0x84 | 0x85),
+            to @ ..,
         ] = bytes
         else {
             return Ok(at);
         };
-        let pc = u64::from_le_bytes(pc);
+        let (behind, distance) = (at + 13, i32::from_le_bytes(to));
+        let to = behind.wrapping_add_signed(distance.into());
+        let (open, shut) = if jump == 0x84 {
+            (behind, to)
+        } else {
+            (to, behind)
+        };
+        // SAFETY: mov rax, the address: a part of the gate, written with it.
+        let pc = unsafe { ((shut + 2) as *const u64).read_unaligned() };
         let byte = u32::from_le_bytes([f0, f1, f2, f3]);
         step();
         let number = byte - MARKED;
@@ -371,8 +373,7 @@ impl<'a> Own<'a> {
             return Err(pc);
         }
         step();
-        let distance = i32::from_le_bytes([d0, d1, d2, d3]);
-        Ok((at + 13).wrapping_add_signed(distance.into()))
+        Ok(open)
     }
 
     /// Runs units from the one at `frame.rip` on, until one asks for something.

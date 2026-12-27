@@ -1344,6 +1344,7 @@ impl Inner {
     pub(crate) fn free_gates(&mut self, level: usize, slot: u32) {
         let blocks: Vec<u32> = self.blocks(level, slot).collect();
         self.slots[slot].gates = NONE;
+        self.slots[slot].front = false;
         for block in blocks {
             self.code[level].space.give(block, Block::LEN);
         }
