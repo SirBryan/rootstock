@@ -156,6 +156,8 @@ extern "C" fn trap(f: &mut Frame) -> Back {
         vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER | apic::LOOK) => {
             me.mark(vector);
             me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
+            #[cfg(feature = "counts")]
+            crate::exits::taken(vector);
             if vector == apic::TIMER {
                 me.timer.set(0);
             }

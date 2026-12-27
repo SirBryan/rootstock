@@ -16,6 +16,15 @@
 //! The log gets the sum of all vCPUs when the ARM system switches itself off, and when a program asks for it
 //! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing. For a system whose programs don't,
 //! it gets the sum since the start every 10 seconds, and with it the ARM instructions that Rust did the most for.
+/// What the monitor leaves the virtual machine for by itself.
+#[derive(Clone, Copy)]
+pub(crate) enum Exit {
+    Timer,
+    End,
+    Send,
+    Device,
+}
+
 #[cfg(not(feature = "counts"))]
 pub(crate) use off::*;
 #[cfg(feature = "counts")]
@@ -104,7 +113,7 @@ impl Target {
 
 #[cfg(not(feature = "counts"))]
 mod off {
-    use super::{Them, What};
+    use super::{Exit, Them, What};
     use runtime::Left;
 
     pub(crate) fn enter() {}
@@ -112,6 +121,9 @@ mod off {
     pub(crate) fn short(_: bool, _: What) {}
     pub(crate) fn about(_: What) {}
     pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
+        run()
+    }
+    pub(crate) fn exit<T>(_: Exit, run: impl FnOnce() -> T) -> T {
         run()
     }
     pub(crate) fn waits(turn: impl FnOnce()) {
@@ -142,8 +154,9 @@ mod on {
     use unit::{Ctx, Stub, Unit};
 
     use super::{Them, What};
+    pub(crate) use crate::exits::timed as exit;
     use crate::lock::Lock;
-    use crate::{heap, host, late, log, patience, percpu, start, x86};
+    use crate::{exits, heap, host, late, log, patience, percpu, start, x86};
 
     /// Places for different things, more than there are.
     const SLOTS: usize = 512;
@@ -591,6 +604,7 @@ mod on {
             );
         }
         late::tell();
+        exits::tell();
         log::log!("counts: units {:?}", host::kept().tally());
         log::log!("counts: cache {:?}", host::cache_tally());
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.

@@ -1,5 +1,6 @@
 //! What is at ARM-physical addresses, as the monitor reaches it: the RAM, and devices, which are the
 //! VMM's. ARM code has both through its own page tables ([`tables`](crate::tables)).
+use crate::counts::{self, Exit};
 use crate::layout::{self, GIB, Layout};
 use crate::paging::{DATA, Error, map};
 use crate::{percpu, start, system, x86};
@@ -78,8 +79,10 @@ impl Piece {
             Piece::Ram(at) if bytes == 16 => unsafe { x86::load_16(at) },
             // SAFETY: the RAM is mapped for good.
             Piece::Ram(at) => unsafe { x86::load(at, bytes) }.into(),
-            // SAFETY: the window has the page, and what a device does is the ARM system's affair.
-            Piece::Device(pa) => unsafe { x86::load(window(pa), bytes) }.into(),
+            Piece::Device(pa) => {
+                // SAFETY: the window has the page, and what a device does is the ARM system's affair.
+                counts::exit(Exit::Device, || unsafe { x86::load(window(pa), bytes) }).into()
+            }
         }
     }
 
@@ -96,7 +99,9 @@ impl Piece {
             // SAFETY: likewise.
             Piece::Ram(at) => unsafe { x86::store(at, bytes, low) },
             // SAFETY: as in `load`.
-            Piece::Device(pa) => unsafe { x86::store(window(pa), bytes, low) },
+            Piece::Device(pa) => counts::exit(Exit::Device, || unsafe {
+                x86::store(window(pa), bytes, low)
+            }),
         }
     }
 }

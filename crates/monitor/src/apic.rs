@@ -8,7 +8,7 @@
 use core::arch::asm;
 use core::sync::atomic::AtomicU32;
 
-use crate::counts::{self, Them, What};
+use crate::counts::{self, Exit, Them, What};
 use crate::percpu::me;
 use crate::x86::{self, MSR_APIC_BASE, MSR_TSC_DEADLINE, rdmsr, wrmsr};
 
@@ -77,7 +77,7 @@ pub(crate) fn end() {
         return;
     }
     // SAFETY: the register takes 0 at any time.
-    unsafe { wrmsr(END, 0) };
+    counts::exit(Exit::End, || unsafe { wrmsr(END, 0) });
 }
 
 /// Interrupts vCPU `cpu` with `vector`. What was written before is seen by its handler.
@@ -88,7 +88,7 @@ pub(crate) fn send(cpu: u32, vector: u8) {
     counts::sends(
         kind(vector),
         |other| other == cpu,
-        || unsafe { wrmsr(COMMAND, command) },
+        || counts::exit(Exit::Send, || unsafe { wrmsr(COMMAND, command) }),
     );
 }
 
@@ -110,7 +110,9 @@ pub(crate) fn send_set(cpus: u64, vector: u8) {
             if members != 0 {
                 let to = group << 16 | members;
                 // SAFETY: as in `send`.
-                unsafe { wrmsr(COMMAND, to << 32 | LOGICAL | 1 << 14 | u64::from(vector)) };
+                counts::exit(Exit::Send, || unsafe {
+                    wrmsr(COMMAND, to << 32 | LOGICAL | 1 << 14 | u64::from(vector))
+                });
             }
         }
     };
@@ -126,7 +128,7 @@ pub(crate) fn send_others(vector: u8) {
     counts::sends(
         kind(vector),
         |_| true,
-        || unsafe { wrmsr(COMMAND, command) },
+        || counts::exit(Exit::Send, || unsafe { wrmsr(COMMAND, command) }),
     );
 }
 
@@ -172,5 +174,5 @@ pub(crate) fn ticks(on: bool) {
 pub(crate) fn deadline(at: u64) {
     me().timer.set(at);
     // SAFETY: the register takes any value.
-    unsafe { wrmsr(MSR_TSC_DEADLINE, at) };
+    counts::exit(Exit::Timer, || unsafe { wrmsr(MSR_TSC_DEADLINE, at) });
 }
