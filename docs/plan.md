@@ -213,6 +213,22 @@ macOS's column is an estimate. 59,784 samples of the program counter on Zen 4 sa
 its instructions: so one that waits for memory weighs more than it was run. The two others are exact. What stands out: registers in memory weigh most there, flags and calls little, and ADRP is 8 % of all
 ARM instructions, nearly all of them in the stubs through which one library calls another.
 
+**Little of it is in loops.** Of the time in macOS's translated code from its start to the login, 10 % in programs and 17 % in the kernel, 7 of it waiting, is in innermost loops of 40 instructions or fewer. The rest is long straight code
+with calls that comes round a few times, so what a unit does where it is entered and left weighs more than what a loop body has. By kind of loop, in per cent of all that time (the same samples, 2026-12-26):
+
+| Innermost loops that | Programs | Kernel |
+|---|--:|--:|
+| load a byte at a time | 3.3 | 2.8 |
+| move pairs of X registers | 0.4 | 1.4 |
+| move pairs of Q registers | 0.3 | 0.4 |
+| take the minimum or maximum over 16 bytes | 0.7 | 0.1 |
+| zero by DC ZVA | 0.1 | 0.4 |
+
+- *The loops of single bytes have no mistake in common.* Six of the longest-running have 1.3 to 2.3 x86 instructions for each of ARM. One of the kernel's keeps three of its registers in memory, and another saves the flags
+  in every turn, as an ORR stands between SUBS and B.NE. Half of the time in these loops is on the load itself, 12 % (programs) and 21 % (kernel) on registers in memory, 2 and 6 % on flags.
+- *Pairs of X registers that are only passed on are rare.* Of the programs' LDP of two X registers, 0.4 % are stored whole and read by nothing else; 83 % give a caller its registers back. The kernel has its loop for copying pages, 1 % of its time. Compilers copy with Q registers.
+- *Native versions of library functions, by name, would bring little.* Copies, fills, comparisons, compression, hashes and pixels are 6 % of the time in translated code. If each ran like code for this CPU, 2 to 3 % would go, and half as much of all CPU time.
+
 **Where the code lies is worth little.** Counting only runs with nobody on the core's other thread (2026-12-26): over 6 to 8 random placements of all units, the user cycles of `python` change by 1 %
 on a 13th-generation Core and by 1.6 % on Zen 4, and those of `lua` by 0.6 % on Zen 4. Of the small loops, `interp` changes by 1 % on the Core CPUs and by 13 % on Zen 4 (more of its indirect jumps are
 guessed wrong), and `deep` by up to 4 % on a Core Ultra 9 and 25 % on the 13th-generation Core. Differences of 10 to 30 % between equal code came from the core's second thread, so a comparison of
