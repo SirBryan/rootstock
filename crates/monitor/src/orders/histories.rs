@@ -7237,3 +7237,125 @@ fn who_sleeps_in_the_monitor_returns_by_no_pair_from_before() {
         hold_without(lacks, &history);
     }
 }
+
+/// Two programs have some of a run's pages, each other ones, and both come to one of them at once: each finds by walks which of the
+/// others aren't its own, and has those leave the run, though they may have left it already. Then one of them changes for all.
+#[test]
+fn two_that_find_other_pages_wrong_in_one_run_split_it_once() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[Some(2)]], GLOBAL);
+    for n in [0, 2] {
+        words.insert(last(1) + n * 8, page(frame(n), GLOBAL));
+    }
+    words.insert(last(2), page(frame(0), GLOBAL));
+    let all = [Run(0), Run(PAGE), Run(2 * PAGE)];
+    for at in [0, 2] {
+        // The first one's own table and those of the others lead to another frame there.
+        let write = |table: u64| Write(last(table) + at * 8, page(frame(9), GLOBAL));
+        let change = [write(0), write(1), Dsb, all_at(at * PAGE, EVERYWHERE), Dsb];
+        let history = History {
+            words: words.clone(),
+            cpus: vec![
+                (A, [&all[..], &[Tell, Start], &all, &change, &all].concat()),
+                (B, [&[Await(2)], &all[..], &all].concat()),
+                (C, [&[Await(2)], &all[..], &all].concat()),
+            ],
+            units: 48,
+        };
+        hold(&history);
+        hold_stops(&history, &[(1, 5, 250), (2, 5, 250)], &[1, 2, 0]);
+        hold_stops(&history, &[(1, 5, 250), (0, 5, 250)], &[1, 0, 2]);
+    }
+}
+
+/// A page sleeps, and two wake it at once: one finds it by a global mapping, and one by a mapping of its ASID alone.
+#[test]
+fn a_page_that_is_global_for_one_and_an_asids_for_another_wakes_for_both() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)]], GLOBAL);
+    words.insert(last(1), page(frame(0), false));
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let runs = [Run(0), Run(PAGE), Run(0)];
+    let history = History {
+        words,
+        cpus: vec![
+            (
+                A,
+                [
+                    &runs[..],
+                    &[Tell, Await(2), Code(frame(0)), Dsb, ic, Dsb, Start],
+                    &runs,
+                ]
+                .concat(),
+            ),
+            (B, [&runs[..], &[Tell, Await(3)], &runs].concat()),
+        ],
+        units: 32,
+    };
+    // The change comes before the plan.
+    hold_without(&[Event::Overtaken], &history);
+    hold_stops(&history, &[(0, 4, 250), (1, 4, 250)], &[0, 1]);
+    hold_stops(&history, &[(1, 4, 250), (0, 4, 250)], &[1, 0]);
+}
+
+/// A vCPU looks for a page, beside others that it has or has not, while another one changes that page, its code or one of those beside
+/// it, for all.
+#[test]
+fn a_page_that_is_looked_for_changes_or_one_beside_it_does() {
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let entry = |n: u64| {
+        let write = Write(last(0) + n * 8, page(frame(9), GLOBAL));
+        [write, Dsb, all_at(n * PAGE, EVERYWHERE), Dsb]
+    };
+    let all = [Run(0), Run(PAGE), Run(2 * PAGE)];
+    for change in [[Code(frame(0)), Dsb, ic, Dsb], entry(0), entry(1)] {
+        for has in [&[][..], &all[1..]] {
+            let history = History {
+                words: tables(&[&[Some(0)]], GLOBAL),
+                cpus: vec![
+                    (
+                        A,
+                        [&all[..], &[Tell, Await(2), Start], &change, &all].concat(),
+                    ),
+                    (
+                        A,
+                        [&[Await(1)], has, &[Tell, Await(3)], &all, &all].concat(),
+                    ),
+                ],
+                units: 32,
+            };
+            hold(&history);
+            hold_stops(&history, &[(1, 2, 250), (0, 9, 250)], &[1, 0]);
+        }
+    }
+}
+
+/// A vCPU comes to a page that nobody has run yet, beside others that it finds first, so that the page may join them. Meanwhile one
+/// of those changes for all, or falls out of their run, and what it had found of them counts no more.
+#[test]
+fn a_page_joins_no_run_whose_mark_was_lost_since_the_walk_to_it() {
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let entry = [
+        Write(last(0) + 8, page(frame(9), GLOBAL)),
+        Dsb,
+        all_at(PAGE, EVERYWHERE),
+        Dsb,
+    ];
+    let both = [Run(0), Run(PAGE)];
+    let new = [Run(2 * PAGE), Run(PAGE), Run(0), Run(2 * PAGE)];
+    for change in [entry, [Code(frame(0)), Dsb, ic, Dsb]] {
+        let history = History {
+            words: tables(&[&[Some(0)]], GLOBAL),
+            cpus: vec![
+                (
+                    A,
+                    [&both[..], &[Tell, Start], &change, &both, &new].concat(),
+                ),
+                (A, [&[Await(2)], &new[..], &new].concat()),
+            ],
+            units: 32,
+        };
+        hold(&history);
+        hold_stops(&history, &[(1, 1, 400)], &[0, 1]);
+        // The page's own way in has the cache's lock, and who takes the mark has had it by then.
+        hold_stops(&history, &[(0, 1, 100), (1, 1, 300)], &[0, 1]);
+    }
+}
