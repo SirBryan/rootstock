@@ -25,8 +25,10 @@ global_asm!(
     "_start:",
     "jmp 2f",
     ".balign 8, 0xcc",
-    // The rest of `abi::ImageHeader`, which the file's maker fills in.
-    ".skip 24, 0",
+    // The rest of `abi::ImageHeader`. The file's maker fills in all but the version.
+    ".skip 8, 0",
+    ".long {version}",
+    ".skip 12, 0",
     "2:",
     "cli",
     "cld",
@@ -91,6 +93,7 @@ global_asm!(
     port = const abi::PORT,
     crash = const abi::Call::Crash as u32,
     stack = sym STACK,
+    version = const abi::VERSION,
     stack_size = const STACK_SIZE,
     first = sym first,
     tables = sym TABLES,

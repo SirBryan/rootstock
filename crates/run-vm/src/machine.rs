@@ -814,10 +814,16 @@ impl<'a> Machine<'a> {
         let at = |field: usize| self.monitor.get(field..field + 8)?.try_into().ok();
         let magic = at(8).map(u64::from_le_bytes);
         let (Some(abi::MAGIC), Some(size)) = (magic, at(24).map(u64::from_le_bytes)) else {
-            return Err(Error::new(
-                "the monitor's file has no header of this version",
-            ));
+            return Err(Error::new("the monitor's file has no header"));
         };
+        // The other half is the header's `reserved`.
+        let version = at(16).map_or(0, u64::from_le_bytes) as u32;
+        if version != abi::VERSION {
+            return Err(Error::new(format!(
+                "this monitor speaks version {version} and its starter {}: build both from one commit",
+                abi::VERSION
+            )));
+        }
         let heap = IMAGE + size.next_multiple_of(2 * MIB);
         let cache = heap + self.heap;
         let end = cache + self.cache;
@@ -1200,6 +1206,24 @@ fn registers(number: u32, vcpu: &Fd) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_monitor_of_another_version_is_refused_by_name() {
+        let told = |version: u32| {
+            let mut file = vec![0; 4096];
+            file[8..16].copy_from_slice(&abi::MAGIC.to_le_bytes());
+            file[16..20].copy_from_slice(&version.to_le_bytes());
+            file[24..32].copy_from_slice(&4096_u64.to_le_bytes());
+            let memory = Machine::new(file).memory(1, None);
+            memory.err().map(|error| error.to_string())
+        };
+        let (own, other) = (abi::VERSION, abi::VERSION - 1);
+        assert_eq!(told(own), None);
+        let expected = format!(
+            "this monitor speaks version {other} and its starter {own}: build both from one commit"
+        );
+        assert_eq!(told(other), Some(expected));
+    }
 
     #[test]
     fn time_without_a_cpu_does_not_count_but_every_machine_ends() {

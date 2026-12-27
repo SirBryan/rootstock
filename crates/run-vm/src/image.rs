@@ -48,18 +48,23 @@ pub fn flat(elf: &[u8]) -> Result<Vec<u8>, Error> {
         }
         memory = memory.max(address + in_memory);
     }
-    let start = offset_of!(abi::ImageHeader, magic);
-    if image.len() < size_of::<abi::ImageHeader>() || image[start..32].iter().any(|b| *b != 0) {
+    let [magic, version, last] = [
+        offset_of!(abi::ImageHeader, magic),
+        offset_of!(abi::ImageHeader, version),
+        offset_of!(abi::ImageHeader, reserved),
+    ];
+    let is_empty = |bytes: &[u8]| bytes.iter().all(|byte| *byte == 0);
+    if image.len() < size_of::<abi::ImageHeader>()
+        || !is_empty(&image[magic..version])
+        || !is_empty(&image[last..size_of::<abi::ImageHeader>()])
+    {
         return Err(Error::new(
             "the monitor's file doesn't begin with room for a header",
         ));
     }
     let mut put = |at: usize, value: &[u8]| image[at..at + value.len()].copy_from_slice(value);
-    put(start, &abi::MAGIC.to_le_bytes());
-    put(
-        offset_of!(abi::ImageHeader, version),
-        &abi::VERSION.to_le_bytes(),
-    );
+    // The version is the monitor's own word, as it may be of another time than this.
+    put(magic, &abi::MAGIC.to_le_bytes());
     let memory = memory.next_multiple_of(4096) as u64;
     put(offset_of!(abi::ImageHeader, memory), &memory.to_le_bytes());
     Ok(image)
