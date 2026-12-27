@@ -26,6 +26,7 @@ use crate::emptied;
 use crate::maps::{self, Held, Maps, Set, choose, is_border, is_system, members};
 use crate::memory::Tested;
 use crate::region::{Kind, Region, Step, is_users};
+use crate::system::SWITCHED;
 use crate::translator;
 use crate::vector::Zeros;
 
@@ -189,8 +190,12 @@ pub(crate) enum Away {
     For(Stub),
     /// To the runtime, which does the branch at this word to the address in `rax`, not where the unit was made for.
     Moved(u32),
-    /// To the runtime, which does the access by hand, and then to the next instruction by a way out.
-    ByHand,
+    /// To the runtime, which does the access by hand, and then to the next instruction by a way out. But if a unit has
+    /// written a register of the page tables since the host last followed them, as [`Away::Tables`].
+    ByHand(Option<u32>),
+    /// Has the host follow the page tables, and then back into the same instruction at this position, where nothing has been
+    /// done yet and no scratch register holds anything.
+    Tables(u32),
     /// To other code for the instruction, the step with this number, and back to what follows it.
     Again(usize, u32),
     /// Into the middle of the same row at this position, with this NZCV in EFLAGS. See
@@ -793,6 +798,15 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// [`Away::Tables`].
+    fn follow_tables(&mut self, back: u32, word: u32, commit: u16) {
+        let start = self.asm.position();
+        self.stub(Stub::Tables);
+        let jump = self.asm.jump();
+        self.asm.aim(jump, back);
+        self.push_row(start, word, FlagsAt::Saved, commit);
+    }
+
     /// Whether other units can be entered from here as things are.
     fn is_ready_to_leave(&self) -> bool {
         self.is_at(&self.maps.plan()) && self.flags.are_saved() && !self.open
@@ -853,7 +867,16 @@ impl<'a> Emitter<'a> {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(stub);
                 }
-                Away::ByHand => {
+                Away::Tables(back) => self.follow_tables(back, word, commit),
+                Away::ByHand(back) => {
+                    if let Some(back) = back {
+                        let start = self.asm.position();
+                        self.asm.test_imm(Width::B32, SWITCHED, 1);
+                        let current = self.asm.skip_if(Cc::E);
+                        self.push_row(start, word, FlagsAt::Saved, commit);
+                        self.follow_tables(back, word, commit);
+                        self.asm.land(current);
+                    }
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.stub(Stub::Mem(0));
                     self.flags = Flags::SAVED;
@@ -1457,7 +1480,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn lead_out(&mut self, from: Near, to: Away, changed: bool) {
-        if let Away::Through(..) | Away::Again(..) = to {
+        if let Away::Through(..) | Away::Again(..) | Away::Tables(_) | Away::ByHand(Some(_)) = to {
             self.vector_halves_may_be_written();
         }
         self.cold.push(Cold {
@@ -1487,10 +1510,10 @@ impl<'a> Emitter<'a> {
     }
 
     /// The same for an instruction that accesses memory: all of it is done by hand. The vCPU goes on with the
-    /// next one through a lookup, as this unit may count on what `cc` says from here on.
-    pub(crate) fn by_hand_if(&mut self, cc: Cc) {
+    /// next one through a lookup, as this unit may count on what `cc` says from here on. `tables`: as [`Away::ByHand`] has it.
+    pub(crate) fn by_hand_if(&mut self, cc: Cc, tables: Option<u32>) {
         let jump = self.asm.jump_if(cc);
-        self.leave(jump, Away::ByHand, false);
+        self.leave(jump, Away::ByHand(tables), false);
     }
 
     /// Has code for the other way of doing the instruction, off the main way, do it if `cc` holds. Nothing

@@ -49,6 +49,8 @@ pub(crate) struct Way {
     /// Where EL1's `Stub::Eret` goes: [`short_eret`], or the same. And the address behind the `syscall`
     /// of EL0's `Stub::Svc`, or 0 if it goes no other way than the others.
     leave_eret: Cell<u64>,
+    /// The same for `Stub::Tables`.
+    leave_tables: Cell<u64>,
     svc: Cell<u64>,
     /// Where EL0's [`land`] is, once this vCPU has been in translated code, and the words that it loads.
     land: Cell<u64>,
@@ -83,6 +85,7 @@ const BEHIND: usize = GS_WAY + offset_of!(Way, behind);
 const LEAVE: usize = GS_WAY + offset_of!(Way, leave);
 const WIDE: usize = GS_WAY + offset_of!(Way, wide);
 const LEAVE_ERET: usize = GS_WAY + offset_of!(Way, leave_eret);
+const LEAVE_TABLES: usize = GS_WAY + offset_of!(Way, leave_tables);
 const SVC: usize = GS_WAY + offset_of!(Way, svc);
 const LAND: usize = GS_WAY + offset_of!(Way, land);
 const TO: usize = GS_WAY + offset_of!(Way, to);
@@ -120,6 +123,7 @@ impl Way {
         self.wide.set(u64::from(wide));
         self.leave.set(leave_el1 as *const () as u64);
         self.leave_eret.set(leave_el1 as *const () as u64);
+        self.leave_tables.set(leave_el1 as *const () as u64);
         // `syscall` loads the kernel's selectors; `sysret` this one plus 8 and 16, for ring 3's.
         const { assert!(USER_DATA == (KERNEL_DATA + 8) | 3 && USER_CODE == (KERNEL_DATA + 16) | 3) };
         // AMD's takes the ring from there as well, and Intel's is always 3.
@@ -142,15 +146,17 @@ impl Way {
     /// Whether `SVC` and `ERET` take the short way. That is for an ARM system with a kernel, whose
     /// exceptions go to its vectors.
     pub(crate) fn take_short(&self, on: bool) {
-        let (svc, eret) = if on {
+        let (svc, eret, tables) = if on {
             let stub = code::get().stub(Stub::Svc, Ctx(0));
             let behind = el0_stub(true).len as u64;
-            (stub.map_or(0, |at| at + behind), short_eret as *const ())
+            let svc = stub.map_or(0, |at| at + behind);
+            (svc, short_eret as *const (), short_tables as *const ())
         } else {
-            (0, leave_el1 as *const ())
+            (0, leave_el1 as *const (), leave_el1 as *const ())
         };
         self.svc.set(svc);
         self.leave_eret.set(eret as u64);
+        self.leave_tables.set(tables as u64);
     }
 
     /// Whom the short ways ask, from now on until the next [`enter`] is over: it is its caller's caller.
@@ -230,10 +236,10 @@ pub(crate) fn stub_el1(number: u32, called: bool) -> [u8; 32] {
     // mov qword gs:[at], number
     code.put(&[0x65, 0x48, 0xc7, 0x04, 0x25]);
     code.word(NUMBER as u32).word(number);
-    let leave = if code::stub(number) == Some(Stub::Eret) {
-        LEAVE_ERET
-    } else {
-        LEAVE
+    let leave = match code::stub(number) {
+        Some(Stub::Eret) => LEAVE_ERET,
+        Some(Stub::Tables) => LEAVE_TABLES,
+        _ => LEAVE,
     };
     code.put(&[0x65, 0xff, 0x24, 0x25]).word(leave as u32); // jmp gs:[at]
     code.bytes
@@ -555,6 +561,44 @@ unsafe extern "sysv64" fn short_eret() {
     )
 }
 
+/// [`Stub::Tables`] of EL1. It goes back to the unit, with all but the scratch registers as they were.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn short_tables() {
+    naked_asm!(
+        "cli",
+        "mov gs:[{RSP}], rsp",
+        "mov rsp, gs:[{HOST_RSP}]",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "pushfq",
+        "clac",
+        "cld",
+        "call {tables}",
+        "movzx eax, al",
+        "test eax, eax",
+        "jz {short}",
+        "popfq",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "mov rsp, gs:[{RSP}]",
+        "sti",
+        "jmp gs:[{BEHIND}]",
+        RSP = const RSP,
+        HOST_RSP = const HOST_RSP,
+        BEHIND = const BEHIND,
+        tables = sym tables,
+        short = sym short,
+    )
+}
+
 /// The registers that a Rust function may change, but for the scratch ones, as [`short_svc`] and
 /// [`short_eret`] push them.
 #[repr(C)]
@@ -640,6 +684,16 @@ unsafe extern "sysv64" fn svc(pushed: &mut Pushed, behind: u64, immediate: u64) 
     go_on(way, vcpu, pushed, What::Svc, |vcpu| {
         el1::raise(vcpu, Trap::Svc(immediate as u16))
     })
+}
+
+/// Whether the host has followed the tables. If not, nothing has happened.
+unsafe extern "sysv64" fn tables() -> bool {
+    let way = &percpu::me().way;
+    counts::short(true, What::Operate);
+    // SAFETY: as in `eret`.
+    let done = unsafe { way.short() }.is_some();
+    counts::enter();
+    done
 }
 
 unsafe extern "sysv64" fn eret(pushed: &mut Pushed) -> Short {

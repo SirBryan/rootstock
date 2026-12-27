@@ -5,11 +5,12 @@
 //! **Choices.** Where nothing comes between, a store-exclusive may fail as well, so one success is enough. SPSR_EL1.SS
 //! is left out: what it does without a debugger is up to nobody. BTYPE is masked, as in `exceptions`.
 use core::arch::{asm, global_asm};
+use core::fmt::Display;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::{each_took, now};
-use crate::cpu::{Frame, enter, hook, user};
+use crate::cpu::{Frame, enter, hook, step_over, user};
 use crate::gic::{self, ENABLE, VIRTUAL, acknowledge, end, mark, send, set_priority, waiting};
 use crate::mmu::{
     Granule, MEMORY, NOT_GLOBAL, READ_ONLY, Tables, USER, climb, fresh, reach, use_low,
@@ -20,6 +21,8 @@ const DATA: u64 = 0x10_0000_0000;
 /// What is mapped all the time.
 const STAYS: u64 = 0x18_0000_0000;
 const ROUNDS: usize = 32;
+/// The same for what is timed.
+const TIMES: u64 = 20_000;
 /// An SGI.
 const SENT: u64 = 5;
 const NZCV: u64 = 0xf << 28;
@@ -164,11 +167,13 @@ extern "C" fn main() {
     set!("sctlr_el1", read!("sctlr_el1") & !SPAN);
     bench.spaces();
     bench.by_el1();
+    bench.behind_a_switch();
+    bench.rights_behind_a_switch();
     bench.times();
 }
 
 /// What a case came to, in each round.
-fn rounds<const N: usize>(what: &str, mut case: impl FnMut(usize) -> [u64; N]) {
+fn rounds<const N: usize>(what: impl Display, mut case: impl FnMut(usize) -> [u64; N]) {
     let mut last: Option<([u64; N], usize)> = None;
     for round in 0..ROUNDS {
         let came = case(round);
@@ -185,6 +190,20 @@ fn rounds<const N: usize>(what: &str, mut case: impl FnMut(usize) -> [u64; N]) {
     if let Some((came, times)) = last {
         say!("{what}: {came:x?} {times} times");
     }
+}
+
+/// Takes the timer's interrupt, and notes that.
+fn timed(_: &mut Frame) {
+    let interrupt = acknowledge();
+    set!("cntv_ctl_el0", 2);
+    end(interrupt);
+    SEEN.store(interrupt, SeqCst);
+}
+
+/// Notes why an access was refused, and goes on behind it.
+fn refused(frame: &mut Frame) {
+    SEEN.store(frame.esr, SeqCst);
+    step_over(frame);
 }
 
 /// Has the vCPU use a space, with this ASID.
@@ -267,7 +286,6 @@ impl Bench {
 
     /// How long the ways between EL0 and EL1 take, with those of this program's handler.
     fn times(&self) {
-        const TIMES: u64 = 20_000;
         self.put(0, 0);
         let took = |frame: &mut Frame| {
             let start = *frame;
@@ -507,7 +525,7 @@ impl Bench {
         let load = || {
             let value: u64;
             // SAFETY: a page of ours is there, or the handler maps one.
-            unsafe { asm!("ldr {v}, [{at}]", v = out(reg) value, at = in(reg) DATA + 8) };
+            unsafe { asm!("ldr {v}, [{at}]", v = out(reg) value, at = inout(reg) DATA + 8 => _) };
             value
         };
         PLACE.store(first.place(DATA, 3) as u64, SeqCst);
@@ -542,6 +560,168 @@ impl Bench {
         maintain!("tlbi vmalle1is");
     }
 
+    /// EL1 goes to another program, and the first thing of that one's that it touches is its memory: with that one's rights,
+    /// or its own.
+    fn behind_a_switch(&self) {
+        const N: u64 = 1 << 31;
+        const LEFT: [u64; 5] = [0x11, 0x22, 0x33, 0x44, 0x55];
+        let bases = [0x1000, 0x2000];
+        for (space, frame) in self.tables.iter().zip(self.frames) {
+            space.map(DATA, 3, frame, BITS);
+        }
+        maintain!("tlbi vmalle1is");
+        macro_rules! accesses {
+            ($name:literal, $($line:literal)*) => {
+                rounds($name, |round| {
+                    let to = round % 2;
+                    let root = self.tables[to].root | (1 + to as u64) << 48;
+                    let (mut value, second, flags): (u64, u64, u64);
+                    value = bases[to] + 0xabc;
+                    let [mut a, mut b, mut c, mut d, mut e] = LEFT;
+                    // SAFETY: a page of ours is there in both spaces, and nothing else of the low half is in use.
+                    unsafe {
+                        asm!(
+                            ".arch_extension pan",
+                            "msr pan, #1",
+                            "mov {flags}, #1",
+                            "cmp {flags}, #2",
+                            "msr ttbr0_el1, {root}",
+                            "isb",
+                            $($line,)*
+                            "mrs {flags}, nzcv",
+                            "msr pan, #0",
+                            root = in(reg) root, flags = out(reg) flags, at = inout(reg) DATA + 8 => _,
+                            value = inout(reg) value, second = out(reg) second,
+                            inout("x0") a, inout("x1") b, inout("x2") c, inout("x20") d, inout("x21") e,
+                        )
+                    };
+                    // SAFETY: a page of ours.
+                    let word = unsafe { reach::<u64>(self.frames[to]).add(2) };
+                    // SAFETY: as above.
+                    let stored = unsafe { word.read_volatile() } - bases[to];
+                    // SAFETY: as above.
+                    unsafe { word.write_volatile(bases[to] + 2) };
+                    [value.wrapping_sub(bases[to]), second.wrapping_sub(bases[to]), stored, flags ^ N, u64::from([a, b, c, d, e] == LEFT)]
+                });
+            };
+        }
+        accesses!("ldtr behind a switch", "ldtr {value}, [{at}]" "ldtr {second}, [{at}, #16]");
+        accesses!("sttr behind a switch", "sttr {value}, [{at}, #8]" "ldtr {second}, [{at}]" "ldtr {value}, [{at}, #8]");
+        accesses!("with pan off behind a switch", "msr pan, #0" "ldr {value}, [{at}], #8" "ldr {second}, [{at}]");
+        // An interrupt still ends a loop behind it.
+        hook(Some(timed));
+        rounds("ldtr behind a switch, and the timer then", |round| {
+            let to = round % 2;
+            SEEN.store(0, SeqCst);
+            set!("cntv_cval_el0", read!("cntvct_el0") + 1000);
+            set!("cntv_ctl_el0", 1);
+            let value: u64;
+            // SAFETY: as above; the handler keeps all registers.
+            unsafe {
+                asm!(
+                    ".arch_extension pan",
+                    "msr pan, #1",
+                    "msr daifclr, #3",
+                    "msr ttbr0_el1, {root}",
+                    "isb",
+                    "ldtr {value}, [{at}]",
+                    "1:",
+                    "ldr {seen}, [{flag}]",
+                    "cbz {seen}, 1b",
+                    "msr daifset, #3",
+                    "msr pan, #0",
+                    root = in(reg) self.tables[to].root | (1 + to as u64) << 48, at = in(reg) DATA + 8,
+                    value = out(reg) value, seen = out(reg) _, flag = in(reg) SEEN.as_ptr(),
+                )
+            };
+            [value - bases[to], SEEN.load(SeqCst)]
+        });
+        hook(None);
+        let roots = [0, 1].map(|to| self.tables[to].root | (1 + to as u64) << 48);
+        let since = now();
+        for round in 0..TIMES {
+            // SAFETY: as above.
+            unsafe {
+                asm!(".arch_extension pan", "msr pan, #1", "msr ttbr0_el1, {root}", "isb", "sttr xzr, [{at}]",
+                    "msr pan, #0", root = in(reg) roots[round as usize % 2], at = in(reg) DATA + 4096)
+            };
+        }
+        let took = each_took(since, TIMES);
+        say!("# {took} ns for a switch and a store with the rights of that program");
+        go(&self.tables[0], 0);
+    }
+
+    /// The same where the page may be read alone, or is EL1's own, and with PAN on and off. The page has got these rights
+    /// before the switch, or gets them between that and the access.
+    fn rights_behind_a_switch(&self) {
+        let own = BITS & !USER;
+        hook(Some(refused));
+        macro_rules! access {
+            ($what:literal, $($line:literal)*) => {
+                for (page, before, bits) in [
+                    ("a program's", BITS | READ_ONLY, BITS),
+                    ("a program's to read", BITS, BITS | READ_ONLY),
+                    ("el1's", BITS, own),
+                    ("el1's to read", BITS, own | READ_ONLY),
+                ] {
+                    for (when, between) in [("before", 0_u64), ("behind", 1)] {
+                        rounds(format_args!("{}, a page {page} since {when} the switch", $what), |round| {
+                            let to = round % 2;
+                            let (space, frame) = (&self.tables[to], self.frames[to]);
+                            go(&self.tables[1 - to], 2 - to as u64);
+                            let last = frame | bits | 2;
+                            space.set(DATA, 3, if between == 1 { frame | before | 2 } else { last });
+                            maintain!("tlbi vaae1is", DATA >> 12);
+                            SEEN.store(0, SeqCst);
+                            let base = [0x1000, 0x2000][to];
+                            let mut value = base + 0xabc;
+                            // SAFETY: the page is there in both spaces, and the handler steps over what is refused.
+                            unsafe {
+                                asm!(
+                                    ".arch_extension pan",
+                                    "msr pan, #1",
+                                    "msr ttbr0_el1, {root}",
+                                    "isb",
+                                    "cbz {between}, 1f",
+                                    "str {last}, [{place}]",
+                                    "dsb ishst",
+                                    "tlbi vaae1is, {page}",
+                                    "dsb ish",
+                                    "isb",
+                                    "1:",
+                                    $($line,)*
+                                    "msr pan, #0",
+                                    root = in(reg) space.root | (1 + to as u64) << 48, between = in(reg) between,
+                                    last = in(reg) last, place = in(reg) space.place(DATA, 3), page = in(reg) DATA >> 12,
+                                    at = in(reg) DATA + 8, value = inout(reg) value,
+                                )
+                            };
+                            // SAFETY: a page of ours.
+                            let word = unsafe { reach::<u64>(frame).add(1) };
+                            // SAFETY: as above.
+                            let stored = unsafe { word.read_volatile() } - base;
+                            // SAFETY: as above.
+                            unsafe { word.write_volatile(base + 1) };
+                            [value - base, stored, SEEN.load(SeqCst)]
+                        });
+                    }
+                }
+            };
+        }
+        access!("ldtr", "ldtr {value}, [{at}]");
+        access!("sttr", "sttr {value}, [{at}]");
+        access!("ldr with pan", "ldr {value}, [{at}]");
+        access!("str with pan", "str {value}, [{at}]");
+        access!("ldr without pan", "msr pan, #0" "ldr {value}, [{at}]");
+        access!("str without pan", "msr pan, #0" "str {value}, [{at}]");
+        hook(None);
+        for (space, frame) in self.tables.iter().zip(self.frames) {
+            space.map(DATA, 3, frame, BITS);
+        }
+        maintain!("tlbi vmalle1is");
+        go(&self.tables[0], 0);
+    }
+
     /// EL1's own accesses to a program's memory, on either stack pointer. The handler maps the page.
     fn by_el1(&self) {
         PLACE.store(self.tables[0].place(DATA, 3) as u64, SeqCst);
@@ -565,7 +745,7 @@ impl Bench {
                     unsafe {
                         asm!("mov x9, sp", "msr sp_el0, x9", "cbnz {own}, 1f", "msr spsel, #0", "1:",
                             "msr daifclr, #3", "ldtr {v}, [{at}]", "msr daifset, #3", "msr spsel, #1",
-                            v = inout(reg) value, at = in(reg) DATA + 8, own = in(reg) u64::from(own), out("x9") _)
+                            v = inout(reg) value, at = inout(reg) DATA + 8 => _, own = in(reg) u64::from(own), out("x9") _)
                     };
                     hook(None);
                     [value - [0x1000, 0x2000][round % 2], SEEN.load(SeqCst)]

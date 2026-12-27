@@ -11,7 +11,7 @@ use super::arm::*;
 use super::programs::{self, Bench, FLAGS, SERIAL, WELL, WRONG, load, own, shared};
 use super::{end, meet, rounds, sharing};
 use crate::vcpus::El;
-use crate::{apic, guest, host, log, start, x86};
+use crate::{apic, guest, host, log, percpu, start, x86};
 
 pub(super) const MIB: u64 = 1 << 20;
 
@@ -559,6 +559,7 @@ fn switches(t: &Test, b: &mut Bench) {
         }
     };
     let before = b.vcpu.private.regs;
+    let way = &percpu::me().way;
     for in_ttbr1 in [false, true] {
         let [first, second] = [241, 242].map(|n| t.asid(b, n) << 48);
         let [low, high] = if in_ttbr1 {
@@ -685,6 +686,8 @@ fn switches(t: &Test, b: &mut Bench) {
             regs(b, &used);
             b.vcpu.private.pan = 1;
             let pc = t.program(b, 0, &program);
+            // By the way out and without it.
+            way.take_short(round % 2 == 0);
             // Between any two of a unit's instructions.
             apic::deadline(x86::rdtsc() + round * 100);
             assert_eq!(b.start(pc, &registers_of), Stopped::Left);
@@ -692,6 +695,7 @@ fn switches(t: &Test, b: &mut Bench) {
             assert_eq!(b.vcpu.cpu.x[1..5], [!round, round, !round, round]);
             let stored = [data, data + size].map(|page| at(page + 8).load(SeqCst));
             assert_eq!(stored, [!round, 0], "stored in the first's page alone");
+            way.take_short(false);
             // Both have been read by LDTR, so the units may note it by now.
             let noted = b.vcpu.private.may_switch;
             assert!(round < 2 || noted == 1, "{round}");

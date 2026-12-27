@@ -32,7 +32,7 @@ const fn place(place: Place) -> Mem {
 /// [`el1::LOOK`]: PSTATE's I and F, if an interrupt may be waiting.
 const PENDING: Mem = private(offset_of!(Private, pending));
 /// The page tables in use are those from before a write of a TTBR.
-const SWITCHED: Mem = private(offset_of!(Private, switched));
+pub(crate) const SWITCHED: Mem = private(offset_of!(Private, switched));
 const PSTATE: Mem = place(Place::Pstate);
 /// Its bits, where SPSR_EL1 has them: SPSel, DAIF, SSBS, UAO and DIT.
 const OWN_STACK: i32 = 1;
@@ -145,10 +145,11 @@ impl Emitter<'_> {
                 imm,
             } if el1 => {
                 if imm & 1 == 0 {
+                    let start = self.asm.position();
                     // PAN is all that keeps EL1 from the tables of before.
                     self.asm.test_imm(Width::B32, SWITCHED, 1);
                     let first = self.asm.jump_if(Cc::Ne);
-                    self.leave(first, Away::Through(Stub::SysWrite, 0), false);
+                    self.leave(first, Away::Tables(start), false);
                 }
                 // The field first: whoever comes in between sets AC from it.
                 let field = private(offset_of!(Private, pan));

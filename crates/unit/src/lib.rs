@@ -311,6 +311,9 @@ pub enum Stub {
     Yield,
     /// `rax` is the ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made.
     Moved,
+    /// Only has the host follow the page tables, if a unit has written another register of them (`Private::switched`). The
+    /// instruction that found out begins again, or does without.
+    Tables,
     /// A rare operation without a memory access. 0: all that the instruction does.
     Op(u16),
     /// A rare form of a memory access.

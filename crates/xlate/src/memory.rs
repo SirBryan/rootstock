@@ -327,6 +327,7 @@ impl Emitter<'_> {
     /// One test does for all accesses that follow in the same page or so, up from there, and from the same
     /// base: [`Tested`].
     fn allowed(&mut self, user: bool, addr: Addr) -> Place {
+        let start = self.asm.position();
         let place = self.place(addr);
         // The code for the other way of an instruction is reached behind the test.
         if !self.is_open() || self.is_again() || self.tested.has(user, addr) {
@@ -337,11 +338,11 @@ impl Emitter<'_> {
         if user {
             let end = offset_of!(Vcpu, private) + offset_of!(Private, low_end);
             self.asm.alu(Width::B64, Alu::Cmp, RAX, Mem::state(end));
-            self.by_hand_if(Cc::Ae);
+            self.by_hand_if(Cc::Ae, Some(start));
         } else {
             // As signed numbers the high half is below 0. From its last page on they may go round to 0.
             self.asm.alu_imm(Width::B64, Alu::Cmp, RAX, -Tested::REACH);
-            self.by_hand_if(Cc::Ge);
+            self.by_hand_if(Cc::Ge, None);
         }
         self.tested.add(user, addr);
         place

@@ -842,6 +842,11 @@ impl<'a> Runtime<'a> {
                 self.load(vcpu, origin.map.as_ref());
                 return None;
             }
+            Stub::Tables => {
+                // The host has seen to them as the vCPU left the unit.
+                self.load(vcpu, origin.map.as_ref());
+                return None;
+            }
             Stub::Op(number) => {
                 translator.operate(number, &mut vcpu.cpu, word);
                 self.load(vcpu, origin.map.as_ref());
