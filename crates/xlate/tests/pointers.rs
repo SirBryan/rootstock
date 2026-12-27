@@ -142,11 +142,10 @@ fn a_stub_can_be_left_and_entered_again_at_any_instruction() {
 fn a_stub_that_is_entered_at_its_load_goes_by_the_base_register_that_is_there_then() {
     let mut tester = tester().unwrap();
     for stub in 0..5 {
-        assert_eq!(
-            compare_changed(&mut tester, &program(stub)),
-            None,
-            "stub {stub}"
-        );
+        let mut case = program(stub);
+        // Each place takes as long as all that comes before it, and the second call says no more than the first.
+        case.words[0] = 0xd280_0034; // mov x20, #1
+        assert_eq!(compare_changed(&mut tester, &case), None, "stub {stub}");
     }
 }
 
