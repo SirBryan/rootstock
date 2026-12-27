@@ -29,7 +29,9 @@ it can't show.
 To see where the time goes, `cargo xtask vm --counts --no-capture linux_runs` starts Linux on a monitor with the
 feature `counts`. It names everything that translated code is left for, how often that was and how long it took. A program
 can ask for the same between two of its own instructions: see [`counts.rs`](src/counts.rs). `cargo xtask budget LOG` makes
-of the log a table of the shares of the time awake, and says what of it is counting.
+of the log a table of the shares of the time awake, and says what of it is counting. Two turns of the same differ by up to 2
+points in the monitor's share, and by up to 5 on 4 vCPUs, on a machine with other work: a smaller difference between two
+monitors takes several turns of both, side by side.
 
 ## Where things are
 

@@ -316,7 +316,7 @@ On 4 CPUs, with 4 compilers at a time, it takes 11 times the CPU time of this ma
 
 The aim is a monitor that takes next to nothing. Per cent of the time awake, of all vCPUs together, that went to it and not to translated code: `cargo xtask speed --where --whole DIRECTORY` with its output in a file,
 and `cargo xtask budget FILE`, which makes a table of every line for each start. At dc97ed0c, with the test kernel that has TLBIs by range, on a Zen 4 with a load of 35 to 45 from other programs, 2026-12-26, one turn.
-Later changes are compared with this one.
+Later changes are compared with this one. A second turn 40 minutes later was within 2 points of the second start's share for each, and within 5 on 4 vCPUs, so one turn of a change shows no less than that.
 
 | | First start | Second start | Linking | Lookups | Translating, and reading the file | TLBIs on units | Waiting for locks and vCPUs | Beside it: the kernel's code |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -335,6 +335,17 @@ Later changes are compared with this one.
 
 The columns from "Linking" on are parts of the second start. Counting is in them: 17 to 20 ns each time that the reason changes and 15 to 17 ns for each part, up to 0.4 % of a program, 1.9 % of the build on one vCPU
 and 0.8 % on 4. On 4 vCPUs a wait for the lock is 10 us long and one for other vCPUs 36 us, part of which is that others had the CPU.
+
+macOS 26 on 4 vCPUs of a Zen 4, without a translation file, from its start to a desktop that has nothing to do, by the monitor's own sums every 10 seconds, on the same day and with the same code:
+
+| | Awake, of 4 vCPUs | The monitor's | Linking | Lookups | Translating | TLBIs on units | Faults for our tables | Comparing at a switch | Waiting for locks, vCPUs | The kernel's code |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Start, 75 s | 84 % | 49.1 | 4.9 | 4.5 | 7.1 | 4.9 | 4.4 | 1.2 | 13.4 | 21.9 |
+| Apps opened and ended, 223 s | 62 % | 47.8 | 4.6 | 4.7 | 4.4 | 4.8 | 5.3 | 1.7 | 12.9 | 18.9 |
+| Typing with loops beside it, 53 s | 23 % | 51.5 | 5.5 | 2.7 | 1.1 | 5.1 | 0.9 | 2.1 | 14.2 | 15.5 |
+| Idle, 60 s | 3 % | 40.9 | 1.1 | 1.5 | 0.8 | 1.1 | 1.6 | 5.5 | 3.8 | 31.9 |
+
+KVM left the virtual machine 43 000 times a second with the apps and 3 000 times when idle. The apps spend 12 of their 48 points waiting for the monitor's lock, which is the first thing to go.
 
 ### What macOS's kernel asks of the CPU, for M4
 
