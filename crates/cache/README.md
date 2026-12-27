@@ -42,8 +42,11 @@ It works on two areas of memory for each exception level that its user maps, and
 macOS start has:
 
 ```sh
-cargo bench -p cache --profile dist
+cargo bench -p cache --profile dist --bench cache
 ```
 
 With `-- full` it only times a store that stays full while four threads run, link and place more code than it holds.
 With `-- kept` it only times what each new unit costs on its way to the translation file.
+
+`--bench again` counts instead: how many units a start has to make anew after one that was ended without a word, for a
+start of macOS's size.

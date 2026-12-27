@@ -21,5 +21,9 @@ unit.workspace = true
 name = "cache"
 harness = false
 
+[[bench]]
+name = "again"
+harness = false
+
 [lints]
 workspace = true
