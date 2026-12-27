@@ -259,7 +259,7 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   words, and does the same whichever way a branch goes. The ways between the two kinds of code are jumps, with the registers and flags where every jump has them; but where only such a branch leads is no entry for anybody else.
 - **A vCPU that comes back to the middle of a unit goes on in that unit**, at a row that says it may be entered (`enter`, below). An interrupt or a fault can stop it at any instruction, and the way back is a jump there that no code
   has. The unit need not be the one that it left, nor the vCPU the same: `Cache::find_back` asks what `find` asks, and gives the last entries before the word, and `Cache::row_near` looks for it behind these,
-  both without the lock. A vCPU remembers some of these places and goes there without a walk, as by a lookup table (`Cache::again`). No table or link ever leads to such a place, as the registers are not where units meet.
+  both without the lock. A vCPU remembers some of these places with where the registers are there, and the row that an interrupt or a fault has just stopped it at (`Cache::left_at`), and goes there without a walk, as by a lookup table (`Cache::again`). No table or link ever leads to such a place, as the registers are not where units meet.
   Where there is no such row, or a vCPU has come back so often that the way by the runtime has cost more, it gets a unit that begins there. If the word before goes on to this one (`Translate::goes_on`), that is in the cache like any other, but not in the translation file or at hand: the next interrupt is at another place.
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
@@ -363,11 +363,24 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   other level may be entered if `Private::ready` has its `Ctx` as it is now, with the fields for floating point, and `returns` is not 0: then the level's lookup table is current and nothing in it or on that return
   stack was dropped before the vCPU was last let go. The host keeps the `rsp` of the level it leaves in that one's `returns`. Where there is no code yet, `enter` ends at the new level with
   `Left::Stub(Lookup)`, or after an `Eret` with `Left::Back`, which the runtime takes for a way back to the middle of a unit (section 5); the ARM address in `rax`, and that level's `rsp`, or 0 if it is not ready. An interrupt that comes meanwhile must still end `enter` before a unit runs on.
-- **The same holds for an access that faults.** `runtime::take` brings the ARM CPU's registers home from the row where the CPU stopped, `data_fault` answers as it does the runtime, and then the vCPU goes on: in the unit, where the
+- **The same holds for an access that faults.** `Homes::take` brings the ARM CPU's registers home from the row where the CPU stopped, `data_fault` answers as it does the runtime, and then the vCPU goes on: in the unit, where the
   runtime would, for `Next::Resume`; or at the address of `Next::Goto`, with the registers of `runtime::give`. The vector registers stay in the CPU, so a row that has them elsewhere than the plan is the runtime's. So is every other answer:
   then `enter` ends with the `Left::Fault` that it is, and the runtime begins anew, as nothing has been done.
   **First the host maps the page if the level may use it like that**, without asking which instruction it was, and the vCPU goes on at that same host instruction, whatever its row: as at a miss of the TLB, nothing that translated
   code can see has changed. `LDTR` counts as EL1's own there; where units do it, no page of the low half is mapped that EL0 may not touch (section 8).
+- **An interrupt that comes in translated code need not end `enter`** if nobody has asked for the vCPU: no `dsb`, no cache that waits for memory (`call_others`), no VMM. The host does what `interrupted` does, and then the vCPU goes on at the
+  vector, or at the start of the row, **never at the host instruction where it was**: that one may be about to go by something that was read before and is otherwise now, as whether an interrupt waits. For that the CPU must have stopped before the
+  `commit` of a row, and at its first byte unless it says `enter`; to go to the vector, one that has the vector registers where the plan has them, as for a fault. Anything else ends with `Left::Interrupted`.
+  What the row had loaded until then is loaded once more, as after any fault or interrupt (section 9, rule 2). A row that has stored to memory is behind its `commit`, so no store is done twice.
+  Loading twice is right for memory, and nothing else can have been: a device's page is in no table of the CPU's, so an access to it has faulted.
+  Attending it changes nothing that a unit has asked in an earlier row and still goes by, which is PAN, the context and `low_end`: where an address lies is asked once for all accesses by a base (a build with `checks` ends there if it did).
+- **An `Eret` back to where a fault or an interrupt stopped the vCPU** goes on at the start of that row, with all general registers and the flags as the ARM CPU has them then (`Homes::give`) and the vector registers as they are in the CPU, which
+  is where the plan has them at an `Eret` too. For that the address and the context are the same, the flags some that the row can have (`Homes::have_flags`), and `Cache::again` allows it: it asks what a gate and a lookup table ask, so
+  after a drop, a `TLBI` or a switch to other tables the vCPU goes the long way.
+  Only the last step is another one than of any `Eret`. Until then all is done that an `ERET` does: the exclusive monitor is open, so a `STXR` there fails; an interrupt that the new masks let in is taken instead; PAN is as SPSR has it. SPSR.IL,
+  or a mode that there is no way to, ends `enter`. SPSR.SS does nothing by any way, as nothing here steps. The level is `ready`, with its return stack, or `enter` ends with `Left::Back` as above.
+  What else the kernel may have changed without a drop is in the context, so the addresses do not fit then: CPACR_EL1.FPEN, and of FPCR all but what MXCSR has, which follows each write of FPCR and FPSR.
+  Interrupts are off from the question to the way in. One that asks for the vCPU in between stops it at the first instruction there, as behind a gate.
 - **FPCR and FPSR are the units' and the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. xlate's units read both and write FPSR; a write that changes FPCR is the runtime's. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
 - **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 once units do `LDTR` there (section 8). Neither is in the CPU's tables then, so both
@@ -448,7 +461,8 @@ impl Cache {
     /// The same for a vCPU that no code sent there: where no unit begins, the last entries before it, and the row behind one of them to go on with. That is good as long as a unit that was found.
     pub fn find_back(&self, cpu: usize, k: &Key, word: u32, since: Moment, look: impl FnMut(&mut [Asked])) -> Option<WayBack>;   // Entry(Found) or Near(Near)
     pub unsafe fn row_near(&self, near: &Near, word: u32) -> Option<(Middle, Origin)>;   // no lock
-    pub unsafe fn again(&self, cpu: usize, place: &Middle) -> Option<Origin>;   // without a walk, if that very unit still stands and the vCPU has its page's mark; no lock
+    pub unsafe fn left_at(&self, origin: &Origin) -> Option<Middle>;   // the same for the row that the vCPU has just left; no lock
+    pub unsafe fn again(&self, cpu: usize, place: &Middle) -> bool;   // whether it may go there without a walk: that very unit still stands and the vCPU has its page's mark; no lock
     /// `compare` and `tagged` take the lock only for a frame that may have been dropped or met a tag, and `digest` only for a page without units.
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
     pub fn place(&self, k: Key, walk: impl Into<Walk>, digest: Option<PageDigest>, u: &Image, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
