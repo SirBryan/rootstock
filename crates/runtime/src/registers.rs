@@ -9,8 +9,8 @@ use crate::Frame;
 /// A register map as what there is to copy, in few instructions: every way out of a unit does it, and most ways back in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Moves {
-    /// An ARM register, by its place in [`unit::RegisterMap::x`], and the host's that has it.
-    general: Few<(u8, u8), 16>,
+    /// An ARM register, by its place in [`unit::RegisterMap::x`], and the host's that has it. In a region one of the host's may have several.
+    general: Few<(u8, u8), 32>,
     /// The same for vector registers, of which many that follow one another are in host registers that do so too.
     vector: Few<Run, 32>,
     /// What is [`unit::Home::Smallest`], where [`VECTOR`] says of the ARM register that it is one.
@@ -427,6 +427,15 @@ mod tests {
     use unit::{Home, HostFlags, How};
 
     use super::*;
+
+    #[test]
+    fn many_registers_may_be_in_one_of_the_hosts() {
+        let mut map = Plan::new(Features::default()).map;
+        map.x = [Home::Reg(3); 32];
+        let (mut cpu, mut frame) = filled(5);
+        Moves::of(&cache::Homes::of(&map)).store(&mut cpu, &mut frame, FlagsAt::Saved);
+        assert_eq!(cpu.x[..31], [frame.gpr[3]; 31]);
+    }
 
     #[test]
     fn a_regions_registers_are_worked_out_from_what_the_stop_has() {
