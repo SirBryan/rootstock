@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use a64::SysReg;
-use mmu::Registers;
+use mmu::{Regime, Registers};
 use runtime::{Access, Host, Memory, Stopped, Undone};
 
 use super::arm::*;
@@ -243,6 +243,7 @@ pub(super) fn run(number: u32) -> ! {
             b.el = el;
             for (name, test) in [
                 ("refusals", refusals as fn(&Test, &mut Bench)),
+                ("other registers", other_registers),
                 ("a kernel's copies", copies),
                 ("cleaning", cleaning),
                 ("switches", switches),
@@ -483,6 +484,158 @@ fn refusals(t: &Test, b: &mut Bench) {
             assert_eq!(b.vcpu.cpu.pc, pc + at);
         }
         b.vcpu.private.pan = 0;
+    }
+}
+
+/// The same tables under the same ASID say something else as soon as TCR_EL1, MAIR_EL1 or SCTLR_EL1 does: nothing that was mapped stays. By
+/// TTBR0_EL1 and TTBR1_EL1 alone it does, as those only choose among them.
+fn other_registers(t: &Test, b: &mut Bench) {
+    /// TCR_EL1.HPD0: the tables above the last one take nothing away.
+    const FLAT: u64 = 1 << 41;
+    /// An entry of theirs: nobody writes below it.
+    const NO_WRITE_BELOW: u64 = 1 << 62;
+    let (form, asid) = (t.form, t.asid(b, 0));
+    let mut low = Tables::new(form, own_tables(b.number));
+    let mine = own(b.number) + 4 * cache::PAGE;
+    low.map(LOW, mine, form.size(), form.page, USER | NOT_GLOBAL);
+    let above = low.entry(LOW, form.block());
+    at(above).store(at(above).load(SeqCst) | NO_WRITE_BELOW, SeqCst);
+    let first = registers(form, asid, low.root, t.high);
+    let write = t.program(b, 0, &[ISB, str(2, 0, 8), svc(WELL)]);
+    for flat in [true, false, true, false] {
+        let tcr = first.tcr | if flat { FLAT } else { 0 };
+        b.host.translate(b.vcpu, &Registers { tcr, ..first });
+        assert_eq!(b.start(write, &[(0, LOW), (2, 0)]), Stopped::Left);
+        let at = if flat { 8 } else { 4 };
+        assert_eq!(b.vcpu.cpu.pc, write + at, "HPD0 {flat}");
+    }
+    let regime =
+        |r: &Registers| Regime::new(r).unwrap_or_else(|why| log::crash(format_args!("{why:?}")));
+    let keeps = |r: &Registers| host::keeps_mappings(&regime(&first), &regime(r));
+    for (what, stays, other) in [
+        (
+            "TTBR0",
+            true,
+            Registers {
+                ttbr0: first.ttbr0 ^ (1 << 48 | 1 << 20),
+                ..first
+            },
+        ),
+        (
+            "TTBR1",
+            true,
+            Registers {
+                ttbr1: first.ttbr1 ^ 1 << 20,
+                ..first
+            },
+        ),
+        (
+            "the first size",
+            false,
+            Registers {
+                tcr: first.tcr + 1,
+                ..first
+            },
+        ),
+        (
+            "the second size",
+            false,
+            Registers {
+                tcr: first.tcr + (1 << 16),
+                ..first
+            },
+        ),
+        (
+            "no walks of the low half",
+            false,
+            Registers {
+                tcr: first.tcr | 1 << 7,
+                ..first
+            },
+        ),
+        (
+            "no walks of the high half",
+            false,
+            Registers {
+                tcr: first.tcr | 1 << 23,
+                ..first
+            },
+        ),
+        (
+            "another granule",
+            false,
+            Registers {
+                tcr: first.tcr ^ 2 << 14,
+                ..first
+            },
+        ),
+        (
+            "tags in the low half",
+            false,
+            Registers {
+                tcr: first.tcr | 1 << 37,
+                ..first
+            },
+        ),
+        (
+            "tags in the high half",
+            false,
+            Registers {
+                tcr: first.tcr | 1 << 38,
+                ..first
+            },
+        ),
+        (
+            "flat tables of the low half",
+            false,
+            Registers {
+                tcr: first.tcr | FLAT,
+                ..first
+            },
+        ),
+        (
+            "flat tables of the high half",
+            false,
+            Registers {
+                tcr: first.tcr | 1 << 42,
+                ..first
+            },
+        ),
+        (
+            "fewer physical addresses",
+            false,
+            Registers {
+                tcr: first.tcr & !(7 << 32),
+                ..first
+            },
+        ),
+        (
+            "MAIR",
+            false,
+            Registers {
+                mair: first.mair ^ 0xff,
+                ..first
+            },
+        ),
+        (
+            "another byte of MAIR",
+            false,
+            Registers {
+                mair: first.mair ^ 0xff << 56,
+                ..first
+            },
+        ),
+        (
+            "WXN",
+            false,
+            Registers {
+                sctlr: first.sctlr | 1 << 19,
+                ..first
+            },
+        ),
+        ("the MMU off", false, Registers { sctlr: 0, ..first }),
+    ] {
+        assert_eq!(keeps(&other), stays, "{what}");
     }
 }
 

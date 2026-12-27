@@ -455,6 +455,11 @@ fn common(regime: &Regime) -> Regime {
     }
 }
 
+/// Whether all that a vCPU has mapped by one regime means the same by another.
+pub(crate) fn keeps_mappings(before: &Regime, after: &Regime) -> bool {
+    common(before) == common(after)
+}
+
 impl Monitor {
     /// This vCPU's, with the ARM MMU off. There is one for each vCPU, for good, as its page tables
     /// are.
@@ -493,7 +498,7 @@ impl Monitor {
         patience::may_wait();
         let regime = Regime::new(registers).unwrap_or_else(refused);
         let before = replace(&mut self.regime, regime);
-        if common(&before) != common(&regime) {
+        if !keeps_mappings(&before, &regime) {
             self.shadow.drop_all(&self.here);
         }
         self.enter_space();
