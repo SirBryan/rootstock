@@ -53,7 +53,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | the other 13 `xmm` (29 with AVX-512) | ARM V registers, as the `Plan` says |
 | `gs` base | The monitor's per-vCPU data. Translated code does not use it |
 | `EFLAGS` | ARM flags, between a flag-setting instruction and its use, as the side table says. DF is 0. AC is the inverse of PAN in ring 0 (section 8) |
-| `MXCSR` | Follows FPCR; set by the FPCR write. Its flags are part of FPSR. Exceptions are masked, but for those after which x86's answer is not ARM's (section 6) |
+| `MXCSR` | Follows FPCR, and with FPCR.FZ also FPSR; set by a write of either. Its flags are part of FPSR. Exceptions are masked, but for those after which x86's answer is not ARM's (section 6) |
 
 **No legacy SSE form anywhere.** Every vector instruction in units, ways, stubs and the monitor has a VEX or EVEX
 prefix. On Intel's large cores each change between one that has none and one that has takes about 80 ns, from the first
@@ -403,9 +403,12 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   - **WFE returns soon by itself.** ARM wakes it when another CPU writes to the address of the last LDXR, and kernels wait for a lock that way. Here nothing tells:
     the monitor compares what is at `excl_addr` with `excl_val` until it differs, a vCPU does SEV or a microsecond is over. Then it lets another vCPU run that has no CPU.
 - **Floating-point exceptions (#XM) are how x86 says that ARM's answer is another one.** MXCSR leaves unmasked what leads there: an invalid operation, as the NaN it makes differs in sign and the
-  one it takes over may be the other operand's; and with FPCR.FZ set also denormal operands, underflow and a division by zero, so x86's own modes for denormal numbers stay off. The CPU does
+  one it takes over may be the other operand's; and with FPCR.FZ set also denormal operands, underflow and a division by zero, as x86's own modes for denormal numbers tell of them otherwise. The CPU does
   not do such an instruction, and the host says `Left::Float` with `rip` at it. The runtime then has `Translate::operate(0, ...)` do the ARM instruction of that row, forgets MXCSR's flags for
   what is not masked, and goes on at the next row, with the flags where that one expects them. So ordinary numbers cost no check, and EFLAGS stay.
+  Once FPSR has told of a denormal operand and of an inexact result (IDC and IXC), there is nothing more to tell until a program clears those bits, and x86's mode for operands (DAZ) is on; the same
+  with an underflow and an inexact result (UFC and IXC) and the mode for results (FTZ). Either takes IXC, as x86 notes that before it traps for an underflow. So MXCSR goes by FPCR and FPSR: the runtime makes it anew whenever it loads the registers, also behind its own write of FPSR, and
+  a unit's `MSR FPSR` goes to the runtime if a mode is on. x86 rounds before it looks whether a result is denormal, in its mode too, so with FZ units test for the least normal number either way.
   **What this asks of a host**: CR4.OSXMMEXCPT set, or `SIGFPE` taken; nothing else, as the frame has `mxcsr`. Ring 0 code raises #XM as well as ring 3's.
   **What it asks of a unit**: an instruction that may raise one is not in code that lies apart from its row, and comes before any change of an ARM register.
   `Runtime::float_traps` counts them, each a few hundred nanoseconds. One kind is common enough to be tested for instead: a number that no integer of the size is near enough to, which
