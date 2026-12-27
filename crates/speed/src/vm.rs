@@ -12,6 +12,7 @@ use std::env;
 use std::fmt::Write;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use run_vm::{Control, End, Linux, Machine, Outcome, flat};
 use speed::PROGRAMS;
 
 use crate::host::{child, mean};
+use crate::quiet::{Middle, go_to_quiet_cores, on_cpu};
 use crate::turns::{Stopwatch, Took, between, ended, in_turns, some, with_least};
 
 /// Turns of all places.
@@ -373,6 +375,114 @@ pub(crate) fn one_file(file: &str, small: &str, lines: &str, data: &str) -> Resu
         }
     }
     Ok(())
+}
+
+/// Runs whole programs [`ROUNDS`] times in one machine, and says how long some of the rounds took: a system that has long been
+/// up must not be slower than a fresh one. The first round has an empty translation file.
+pub(crate) fn rounds(
+    file: &str,
+    small: &str,
+    [lines, data]: [&str; 2],
+    wanted: &[&str],
+) -> Result<(), String> {
+    const ROUNDS: usize = 50;
+    const SHOWN: [(&str, Range<usize>); 5] = [
+        ("first", 0..1),
+        ("second", 1..2),
+        ("3 to 6", 2..6),
+        ("10 to 14", 9..14),
+        ("46 to 50", 45..50),
+    ];
+    const MACHINES: usize = 3;
+    let ours = with_whole(file, lines, data)?;
+    let mut machines = vec![("VM", ours.clone())];
+    if env::var_os(BEFORE).is_some() {
+        let monitor = monitor(BEFORE)?;
+        machines.push(("before", Files { monitor, ..ours }));
+    }
+    let mut other = Ordinary::find(small, |archive| add_whole(archive, lines, data, HERE))?;
+    if let Some(other) = &mut other {
+        other.mib = WHOLE_MEMORY;
+    }
+    let store = PathBuf::from(format!("{small}.store"));
+    let times = ROUNDS.to_string();
+    println!("load before: {}", load());
+    println!(
+        "ms on a CPU of each round of {ROUNDS} in one machine: the middle one, and the least, of {MACHINES} machines"
+    );
+    print!("{:<12} {:<10}", "", "");
+    SHOWN.iter().for_each(|(what, _)| print!(" {what:>13}"));
+    println!();
+    for name in names_in(lines)? {
+        if !wanted.is_empty() && !wanted.contains(&name.as_str()) {
+            continue;
+        }
+        let named = ["--rounds", &times, &name];
+        // Of each place, the rounds of every machine.
+        let mut took = vec![Vec::new(); 1 + machines.len()];
+        for _ in 0..MACHINES {
+            let _ = go_to_quiet_cores(cpus_in(&name) as usize);
+            if let Some(other) = &other {
+                let mut each = Rounds::default();
+                let console = other.run(&named, cpus_in(&name), |line, process| {
+                    each.hear(line, Some(process));
+                })?;
+                took[0].push(each.of(&console, ROUNDS)?);
+            }
+            for ((_, files), took) in machines.iter().zip(&mut took[1..]) {
+                let _ = fs::remove_file(&store);
+                let mut each = Rounds::default();
+                let outcome = files.start(&named, Some(&store), |line| each.hear(line, None))?;
+                took.push(each.of(&outcome.console, ROUNDS)?);
+            }
+        }
+        let places = ["KVM guest"]
+            .into_iter()
+            .chain(machines.iter().map(|(place, _)| *place));
+        for (place, took) in places.zip(&took) {
+            print!("{name:<12} {place:<10}");
+            for (_, rounds) in SHOWN {
+                let of_each = took.iter().flat_map(|all| &all[rounds.clone()]);
+                let time = Middle::of(of_each.copied().collect());
+                print!(" {:>13}", with_least(time, 1e6));
+            }
+            println!();
+        }
+    }
+    let _ = fs::remove_file(&store);
+    println!("load after:  {}", load());
+    Ok(())
+}
+
+/// How long a machine ran for each round of a program.
+#[derive(Default)]
+struct Rounds {
+    begun: u64,
+    took: Vec<f64>,
+}
+
+impl Rounds {
+    fn hear(&mut self, line: &str, process: Option<u32>) {
+        let line = line.trim();
+        if line.starts_with("begin ") {
+            self.begun = on_cpu(process);
+        } else if line.starts_with("end ") {
+            self.took.push((on_cpu(process) - self.begun) as f64);
+        }
+    }
+
+    fn of(self, console: &str, rounds: usize) -> Result<Vec<f64>, String> {
+        let lines = console
+            .lines()
+            .filter(|line| line.trim().starts_with("time "));
+        let ended: Vec<Took> = lines.map(ended).collect::<Result<_, _>>()?;
+        let is_same = ended.iter().all(|took| took.output == ended[0].output);
+        if is_same && [ended.len(), self.took.len()] == [rounds; 2] {
+            Ok(self.took)
+        } else {
+            Err(format!("not {rounds} times the same\n{console}"))
+        }
+    }
 }
 
 /// How many CPUs a whole program is to have: `NAME:4` has four.

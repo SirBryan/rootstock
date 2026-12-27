@@ -71,6 +71,9 @@ pub(crate) fn main() -> ExitCode {
         [file, "--whole", small, "--one-file", lines, data] => {
             vm::one_file(file, small, lines, data)
         }
+        [file, "--whole", small, "--rounds", lines, data, names @ ..] => {
+            vm::rounds(file, small, [lines, data], names)
+        }
         [file, "--whole", small, "--memory", lines, data, names @ ..] => {
             counted::whole(&counted::MEMORY, file, small, [lines, data], names)
         }

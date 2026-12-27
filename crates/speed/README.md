@@ -48,6 +48,9 @@ from the front end, or not taken by the back end; how many branches were guessed
 thread ran, which takes its part of the decoders and of the op cache. Where that is more than about 1 %, hold the
 numbers of one place against the other's only.
 
+`--whole --rounds LINES DIRECTORY [NAME...]` runs each program 50 times in one machine, and gives the time of the first
+rounds and of the 10th to 14th and the 46th to 50th: a system that has long been up must not be slower than a fresh one.
+
 `--whole --one-file LINES DIRECTORY` is a test and measures nothing: the programs run twice with one translation file for
 all of them, and must write what they write in this machine.
 

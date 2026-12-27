@@ -12,7 +12,7 @@
 //!
 //! As the first process of a machine it runs each program it is given the name of in a process of its own,
 //! prints `NAME RESULT NANOSECONDS` for the first kind too, and switches the machine off. `--whole NAME`
-//! is for those in the machine's own files.
+//! is for those in the machine's own files, and `--rounds NUMBER NAME` runs one of them so many times.
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::asm;
@@ -201,38 +201,66 @@ fn first_process(path: &CStr, mut names: impl Iterator<Item = &'static CStr>) ->
         0,
     ];
     while let Some(name) = names.next() {
+        if name == c"--rounds" {
+            let rounds = names.next().map_or(0, number);
+            let name = names.next().unwrap_or_else(|| exit(2));
+            for _ in 0..rounds {
+                in_a_child(|| whole_here(false, path, name));
+            }
+            continue;
+        }
         let counted = name == c"+--whole";
         let whole = if counted || name == c"--whole" {
             names.next()
         } else {
             None
         };
-        let child = sys::fork();
-        if child == 0 {
+        in_a_child(|| {
             if let Some(name) = whole {
-                whole::warm_up(path);
-                // One of them opens its standard output by name, through this.
-                const PROC: &CStr = c"proc";
-                let what = PROC.as_ptr() as u64;
-                // SAFETY: it reads the names.
-                unsafe { sys::done(sys::MOUNT, [what, c"/proc".as_ptr() as u64, what, 0, 0, 0]) };
-                let places = Places {
-                    lines: c"/loads",
-                    data: c"/data",
-                    programs: c"programs/",
-                    out: c"/out",
-                };
-                one_whole(counted, places, name);
+                whole_here(counted, path, name);
             } else if !kernel(path, name) {
                 timed(name);
             }
-            exit(0);
-        }
-        sys::wait(child);
+        });
     }
     // SAFETY: nothing is left to lose.
     unsafe { sys::call(sys::REBOOT, OFF) };
     exit(1)
+}
+
+fn in_a_child(run: impl FnOnce()) {
+    let child = sys::fork();
+    if child == 0 {
+        run();
+        exit(0);
+    }
+    sys::wait(child);
+}
+
+/// A whole program of the machine's own files.
+fn whole_here(counted: bool, path: &CStr, name: &CStr) {
+    whole::warm_up(path);
+    // One of them opens its standard output by name, through this.
+    const PROC: &CStr = c"proc";
+    let what = PROC.as_ptr() as u64;
+    // It fails if a round before did it.
+    // SAFETY: it reads the names.
+    unsafe { sys::call(sys::MOUNT, [what, c"/proc".as_ptr() as u64, what, 0, 0, 0]) };
+    let places = Places {
+        lines: c"/loads",
+        data: c"/data",
+        programs: c"programs/",
+        out: c"/out",
+    };
+    one_whole(counted, places, name);
+}
+
+/// A decimal number.
+fn number(text: &CStr) -> u32 {
+    let digits = text.to_bytes().iter();
+    digits.fold(0, |all, digit| {
+        all * 10 + u32::from(digit.wrapping_sub(b'0'))
+    })
 }
 
 // ---------------------------------------------------------------------- those of the first kind
