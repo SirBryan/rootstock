@@ -12,7 +12,7 @@ use crate::layout;
 use crate::lock::Once;
 use crate::paging::ADDRESS;
 use crate::x86::{self, CR4_PCIDE, CR4_PGE};
-use crate::{apic, guest, heap, log, patience, start};
+use crate::{apic, guest, heap, log, patience, shares, start};
 
 /// 64 bits of a table.
 const WORD: u64 = 8;
@@ -39,8 +39,6 @@ static MEMORY: Once<Memory> = Once::new();
 
 /// Takes the memory from the heap: half of what is left. The first vCPU calls it once.
 pub(crate) fn make(cpus: usize) {
-    /// 32 MiB, whose last tables map 16 GiB.
-    const MOST: u32 = 13;
     /// 128 KiB. A vCPU that sleeps through more `TLBI`s than this throws all its tables away: macOS does some 15,000 in a busy
     /// second, and an idle vCPU may sleep for some 100 ms. To work through as many takes about as long as to fill a few hundred
     /// pages again, so more would gain little.
@@ -55,10 +53,7 @@ pub(crate) fn make(cpus: usize) {
     } else {
         0
     };
-    let order = (heap::left() / 2 / cpus as u64)
-        .checked_ilog2()
-        .unwrap_or_default()
-        .min(MOST);
+    let order = shares::page_tables(heap::left(), cpus as u64);
     // Each vCPU has a power of two of frames, of which the first few hold words about the others and the RAM.
     let all = 1usize << order;
     let shape = |frames| Shape {

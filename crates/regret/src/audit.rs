@@ -63,9 +63,9 @@ const NOT_YET: &[&str] = &[
     "monitor/host.rs REACHED",
     // Without its place a vCPU goes back to a program by a lookup.
     "monitor/host.rs STOPS",
+    "monitor/shares.rs MOST",
     "monitor/spaces.rs MOST",
     "monitor/tables.rs LOG",
-    "monitor/tables.rs MOST",
     "runtime/exits.rs SETS",
     "runtime/exits.rs WAYS",
     "runtime/lib.rs PLACES",

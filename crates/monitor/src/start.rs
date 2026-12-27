@@ -193,7 +193,7 @@ unsafe extern "C" fn first(at: *mut Boot) -> Crossing {
     let (heap, cache) = (&mut boot.heap, &mut boot.cache);
     let end = cache.at + cache.len;
     if heap.at + heap.len == cache.at {
-        cache.at = shares::divide(heap.at, end);
+        cache.at = shares::divide(heap.at, end, boot.cpus.into());
         (heap.len, cache.len) = (cache.at - heap.at, end - cache.at);
     }
     let boot = &boot;

@@ -1,8 +1,9 @@
 //! Who may take how much of the memory. All shares and their reasons are here.
 //!
-//! [`divide`] gives nine sixteenths of all to the heap and seven to translated code, so that both run full at once. A page of a
-//! program's code takes about as much for its code as for what is kept about it: macOS 26 had 61,000 pages after its login
-//! and a few apps, with 12.3 KB of code and 12.6 KB of notes for each. Of the memory for code the kernel's has an eighth, three times what
+//! [`divide`] puts the border between the heap and translated code where programs' code and what is kept about it have as much
+//! room, so that both run full at once: a page of a program's code takes about as much of one as of the other. macOS 26 had 61,000
+//! pages after its login and a few apps, with 12.3 KB of code and 12.6 KB of notes for each. With 4 GiB and eight vCPUs that is
+//! seven sixteenths for code. Of the memory for code the kernel's has an eighth, three times what
 //! its code took after ten minutes of use. If that runs full all the same, the kernel's pages go that nobody has used for longest, and
 //! come back from the translation file: a program's go only for programs. Up to 64 MiB, half of all is for code, and a
 //! quarter of that the kernel's. In EL0's part 32 MiB are for
@@ -28,6 +29,8 @@
 //! had to go for others while 40 % of the heap were free. Of the units it wanted, 420,000 were at hand and 390,000 had to be
 //! made, with 250 MiB for the units at hand and the file.
 
+use crate::frames::FRAME;
+
 /// Bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shares {
@@ -41,11 +44,34 @@ pub(crate) struct Shares {
 
 /// Where the memory for translated code is to begin, if the VMM gave the heap in `heap` and right behind it that for code up to `end`: where
 /// one ends and the other begins is for the monitor to say.
-pub(crate) fn divide(heap: u64, end: u64) -> u64 {
+pub(crate) fn divide(heap: u64, end: u64, cpus: u64) -> u64 {
     let all = end - heap;
-    let code = (all / 16 * 7).max((all / 2).min(64 * MIB));
-    // It is mapped with large pages.
-    (end - code).next_multiple_of(2 * MIB)
+    let least = (all / 2).min(64 * MIB);
+    let is_enough = |code: &u64| programs(*code) >= notes(all - code, cpus);
+    let code = (least..all).step_by(LARGE as usize).find(is_enough);
+    (end - code.unwrap_or(least)).next_multiple_of(LARGE)
+}
+
+/// How much of `code` bytes for translated code programs' units have.
+fn programs(code: u64) -> u64 {
+    let part = code - kernel(code);
+    part - lookups_of_programs(part)
+}
+
+/// How much of a heap of so many bytes there is for what is kept about units.
+fn notes(heap: u64, cpus: u64) -> u64 {
+    let page_tables = (FRAME * cpus) << page_tables(heap / FRAME, cpus);
+    Shares::of(heap - page_tables).notes
+}
+
+/// How many frames of x86 page tables each vCPU has if so many are free, as a power of two.
+pub(crate) fn page_tables(frames: u64, cpus: u64) -> u32 {
+    /// 32 MiB, whose last tables map 16 GiB.
+    const MOST: u32 = 13;
+    (frames / 2 / cpus)
+        .checked_ilog2()
+        .unwrap_or_default()
+        .min(MOST)
 }
 
 /// How much of the memory for translated code is the kernel's.
@@ -70,6 +96,8 @@ pub(crate) fn second_entries(tables: u64) -> u32 {
 }
 
 const MIB: u64 = 1 << 20;
+/// The code is mapped with pages of so many bytes.
+const LARGE: u64 = 2 * MIB;
 /// `xlate::MOST_BYTES`, or more.
 const UNIT: u64 = 5 << 19;
 
@@ -92,28 +120,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notes_and_programs_code_have_as_much_room_as_a_page_needs_of_each() {
-        let start = divide(7 * MIB, 4096 * MIB);
-        assert_eq!(start, 2308 * MIB);
-        let code = 4096 * MIB - start;
-        let part = code - kernel(code);
-        let tables = [lookups(kernel(code)), lookups_of_programs(part)];
+    fn notes_and_programs_code_have_as_much_room() {
+        for (all, cpus) in [
+            (4096, 8),
+            (4096, 2),
+            (2048, 4),
+            (1024, 2),
+            (512, 4),
+            (288, 1),
+            (256, 1),
+        ] {
+            let start = divide(7 * MIB, all * MIB, cpus);
+            assert_eq!(start % LARGE, 0);
+            let (code, notes) = (all * MIB - start, notes(start - 7 * MIB, cpus));
+            let programs = programs(code);
+            assert!(
+                programs.abs_diff(notes) <= 4 * MIB,
+                "{programs} and {notes} of {all} MiB, {cpus} vCPUs"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_has_seven_sixteenths_for_code() {
+        let code = 4096 * MIB - divide(7 * MIB, 4096 * MIB, 8);
+        assert!(code.abs_diff(1792 * MIB) < 32 * MIB, "{} MiB", code / MIB);
+        let kernel = kernel(code);
+        let tables = [lookups(kernel), lookups_of_programs(code - kernel)];
         assert_eq!(tables, [16, 32].map(|mib| mib * MIB));
         assert_eq!(second_entries(tables[1]), 1 << 18);
-        // With the page tables of eight vCPUs.
-        let notes = Shares::of(start - (7 + 8 * 32) * MIB).notes;
-        let by_code = (part - tables[1]) / 12_300;
-        let by_notes = notes / 12_600;
-        assert!(
-            by_code.abs_diff(by_notes) < by_code / 16,
-            "{by_code} and {by_notes} pages"
-        );
     }
 
     #[test]
     fn a_machine_with_little_memory_has_enough_for_its_lookup_tables() {
         // What the tests' machines have: 64 MiB of each.
-        let start = divide(8 * MIB, 136 * MIB);
+        let start = divide(8 * MIB, 136 * MIB, 2);
         let code = 136 * MIB - start;
         let kernel = kernel(code);
         let parts = [code - kernel, kernel];
