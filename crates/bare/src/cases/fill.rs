@@ -431,15 +431,26 @@ impl Vcpu {
         }
     }
 
-    /// Programs that were here before, but come back only after a `TLBI` for all their pages, which are as they were.
-    fn told(&mut self, visits: &mut Visits) {
-        for program in 0..MEASURED {
+    /// Programs that were here before, but come back only after a `TLBI` for all their pages, which are as they were. In `few`
+    /// they use no more than ten of them then.
+    fn told(&mut self, visits: &mut Visits, few: &mut Samples, tlbis: &mut Samples) {
+        for turn in 0..2 * MEASURED {
+            let program = turn / 2;
             self.visit(program, None);
+            let since = now();
             for part in 0..PARTS {
                 let range = (program as u64 + 1) << 48 | 2 << 46 | 2 << 44 | part_at(part) >> 14;
                 maintain!(".arch_extension tlb-rmi\ntlbi rvae1is", range);
             }
-            self.visit(program, Some(visits));
+            tlbis.add(now() - since, PARTS as u64);
+            if turn % 2 == 0 {
+                self.visit(program, Some(visits));
+                continue;
+            }
+            self.go(program);
+            let from = 1 + self.seed % EACH;
+            let seen = over(0, EACH, Some(from), &mut self.seed);
+            few.add(seen.ticks, seen.count);
         }
     }
 }
@@ -501,8 +512,12 @@ extern "C" fn main() {
         return;
     }
     let mut visits = Visits::begin(part!("a TLBI for all its pages"));
-    vcpu.told(&mut visits);
+    let mut few = Samples::begin("a TLBI for all, and ten used");
+    let mut tlbis = Samples::begin("a TLBI for 32 MiB");
+    vcpu.told(&mut visits, &mut few, &mut tlbis);
     let told = visits.tell();
+    few.tell();
+    tlbis.tell();
     MIX.store(prices[2] * 404 + prices[4] * 212 + told * 133, SeqCst);
     leave_to(1);
 }

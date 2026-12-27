@@ -861,29 +861,45 @@ impl Shadow {
         self.shares[place] = frame as u32;
     }
 
-    /// Takes over what other sets have for the ARM table of `asked`, a [`name`], around `va`, where the set in use has nothing, into
-    /// `table`, one of the second level. It may be out of date until it is [compared](Shadow::compare_taken).
+    /// Has the set in use find again what it [left](Shadow::leave_own) around `va`, in `table`, one of the second level, and where it
+    /// has nothing what others have for the ARM table of `asked`, a [`name`] or 0. It may be out of date until it is
+    /// [compared](Shadow::compare_taken).
     fn take_over<H: Hardware>(&mut self, h: &H, table: usize, asked: u64, va: u64) {
         let middle = va >> LARGE_BITS;
         let first = middle & !(SIDE_BY_SIDE - 1);
         for (piece, place) in (first..first + SIDE_BY_SIDE).enumerate() {
+            let index = place as usize % WORDS;
+            let left = h.load(self.word(table, index));
+            if left & PRESENT != 0 {
+                continue;
+            }
+            let here = (place << LARGE_BITS, ((place + 1) << LARGE_BITS) - 1);
+            if left != 0 {
+                // While it was left, nobody saw what in it may write.
+                self.withhold(h, (self.view(h).next(left), 1), here);
+                h.store(self.word(table, index), left | PRESENT);
+                self.has_taken(here);
+                continue;
+            }
+            if asked == 0 {
+                continue;
+            }
             let name = asked & !((SIDE_BY_SIDE - 1) << PIECE) | (piece as u64) << PIECE;
             let frame = self.shares[share(name) % self.shares.len()] as usize;
             let its = self.about(frame, OF);
             if frame == 0 || h.load(its) & !MARKS != name {
                 continue;
             }
-            let index = place as usize % WORDS;
-            if h.load(self.word(table, index)) != 0 {
-                continue;
-            }
             h.store(its, name | SHARED | (self.age & 1) << AGE);
             self.put(h, table, index, self.physical(h, frame) | TO_TABLE | COMMON);
             self.sets[self.now].commons = true;
-            let here = (place << LARGE_BITS, ((place + 1) << LARGE_BITS) - 1);
-            let taken = self.taken.get_or_insert(here);
-            taken.1 = here.1;
+            self.has_taken(here);
         }
+    }
+
+    fn has_taken(&mut self, (va, last): (u64, u64)) {
+        let old = self.taken.unwrap_or((va, last));
+        self.taken = Some((old.0.min(va), old.1.max(last)));
     }
 
     /// Drops what ARM's tables no longer say from the tables just [taken over](Shadow::take_over). They are in the set by now, for
@@ -914,7 +930,7 @@ impl Shadow {
             }
             new
         };
-        let above = self.table(h, va, 2, 0)?;
+        let above = self.table(h, va, 2, (0, false))?;
         let index = (va >> LARGE_BITS) as usize % WORDS;
         self.put(h, above, index, self.physical(h, new) | TO_TABLE);
         // The CPU may remember the old table by the one above.
@@ -1616,6 +1632,23 @@ impl Shadow {
         left
     }
 
+    /// Has the CPU no longer find a set's own tables of the last level for a part of the low half. The next fault near them
+    /// [takes them back](Shadow::take_over). Whether there were any.
+    fn leave_own<H: Hardware>(&self, h: &H, root: usize, part: (u64, u64), loaded: bool) -> bool {
+        let mut left = false;
+        self.view(h)
+            .visit(h, (root, TOP), 2, part, &mut |word, entry, _| {
+                if entry & (LARGE | SPLIT | COMMON) == 0 {
+                    h.store(word, entry & !PRESENT);
+                    left = true;
+                }
+            });
+        if left && loaded {
+            h.forget_space();
+        }
+        left
+    }
+
     /// Drops the mappings that touch a range: all, or with `here` false those ARM calls global.
     /// What is in tables in common is compared with ARM's instead, here for the set in use. It is as good for the other sets, so they
     /// go on from there.
@@ -1642,6 +1675,11 @@ impl Shadow {
             passes: COMMON,
             ..self.view(h)
         };
+        // A `TLBI` for much of a set's own leaves that as it is, until the set is there again: mostly nothing has changed, and to
+        // compare all of it costs less than the faults.
+        if here && !is_high(va) && part.1 - part.0 >= (MANY as u64) << 14 {
+            gone |= self.leave_own(h, root, part, loaded);
+        }
         let goes = |entry, _| here || entry & ARM_GLOBAL != 0;
         view.drop_where(h, (root, TOP), part, loaded, goes) || gone
     }
@@ -1804,21 +1842,23 @@ impl Shadow {
         };
         let level = if own == LARGE_BITS { 2 } else { 1 };
         let allows = &leaf.allows;
-        let is_common = level == 1 && !high && allows.user && !allows.write;
         // A table for pages of 64 KiB has more of them than [`whole_tables`] says.
-        let common = if is_common && leaf.bits < 16 && of != 0 {
+        let name = if level == 1 && !high && leaf.bits < 16 && of != 0 {
             name(of, leaf.va, allows.global)
         } else {
             0
         };
+        let is_common = name != 0 && allows.user && !allows.write;
         let table = loop {
-            let found = self.table(h, leaf.va, level, common).and_then(|table| {
-                let of = h.load(self.about(table, OF)) & !MARKS;
-                if of == 0 || of == common {
-                    return Ok(table);
-                }
-                self.set_apart(h, table, leaf.va)
-            });
+            let found = self
+                .table(h, leaf.va, level, (name, is_common))
+                .and_then(|table| {
+                    let of = h.load(self.about(table, OF)) & !MARKS;
+                    if of == 0 || is_common && of == name {
+                        return Ok(table);
+                    }
+                    self.set_apart(h, table, leaf.va)
+                });
             match found {
                 Ok(table) => break table,
                 Err(NoFrame) => self.make_room(h)?,
@@ -1834,7 +1874,7 @@ impl Shadow {
             for piece in pieces((leaf.va, leaf.va + ((1 << leaf.bits) - 1))) {
                 self.globals[piece / 64] |= 1 << (piece % 64);
             }
-            let is_own = common == 0 || h.load(self.about(table, OF)) == 0;
+            let is_own = !is_common || h.load(self.about(table, OF)) == 0;
             self.sets[self.now].globals |= is_own;
         }
         let first = (leaf.va >> own & 511) as usize;
@@ -1923,14 +1963,14 @@ impl Shadow {
         Ok(())
     }
 
-    /// The table of `level` that covers `va` in the tables in use, made with those above it. `common`: if one of the last level may be
-    /// in common, its [`name`], else 0.
+    /// The table of `level` that covers `va` in the tables in use, made with those above it. `name`: that of one of the last level, or 0,
+    /// and whether a new one may be in common.
     fn table<H: Hardware>(
         &mut self,
         h: &H,
         va: u64,
         level: u32,
-        common: u64,
+        (name, is_common): (u64, bool),
     ) -> Result<usize, NoFrame> {
         let high = is_high(va);
         let mut table = self.root_of(va);
@@ -1938,8 +1978,8 @@ impl Shadow {
             let index = (va >> shift(at) & 511) as usize;
             let word = self.word(table, index);
             let mut entry = h.load(word);
-            if entry == 0 && at == 2 && common != 0 {
-                self.take_over(h, table, common, va);
+            if entry & PRESENT == 0 && at == 2 && !high {
+                self.take_over(h, table, name, va);
                 entry = h.load(word);
             }
             if entry & PRESENT != 0 && entry & (LARGE | SPLIT) == 0 {
@@ -1958,8 +1998,8 @@ impl Shadow {
                 self.places.add_table(va);
             }
             let mut value = self.physical(h, new) | TO_TABLE;
-            if at == 2 && common != 0 {
-                self.offer(h, new, common);
+            if at == 2 && is_common {
+                self.offer(h, new, name);
                 self.sets[self.now].commons = true;
                 value |= COMMON;
             }

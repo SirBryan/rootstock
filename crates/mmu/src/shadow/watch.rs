@@ -403,7 +403,7 @@ impl Shadow {
         if more {
             self.watch.looks += 1;
             let set_in_use = self.now;
-            self.withhold(h, self.high_root, HIGH);
+            self.withhold(h, (self.high_root, TOP), HIGH);
             self.withhold_low(h, set_in_use);
             h.forget_all();
         }
@@ -420,13 +420,14 @@ impl Shadow {
     /// then: it was emptied when they did.
     pub(super) fn withhold_low<H: Hardware>(&mut self, h: &H, set: usize) {
         if core::mem::replace(&mut self.sets[set].looks, self.watch.looks) != self.watch.looks {
-            self.withhold(h, self.sets[set].root, LOW);
+            self.withhold(h, (self.sets[set].root, TOP), LOW);
         }
     }
 
-    fn withhold<H: Hardware>(&self, h: &H, root: usize, part: (u64, u64)) {
+    /// Goes through a table of some level, and those below it. The TLB is the caller's to see to.
+    pub(super) fn withhold<H: Hardware>(&self, h: &H, table: (usize, u32), part: (u64, u64)) {
         self.view(h)
-            .visit(h, (root, TOP), 0, part, &mut |word, entry, _| {
+            .visit(h, table, 0, part, &mut |word, entry, _| {
                 if entry & WRITE != 0 && self.watch.is_wanted(h, entry) {
                     h.store(word, withheld(entry));
                 }

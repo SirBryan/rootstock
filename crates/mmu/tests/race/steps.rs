@@ -2378,3 +2378,66 @@ fn a_cpu_does_not_go_by_the_way_to_a_table_that_its_space_has_left() {
         assert_eq!(one.reach(own), Some(MEMORY + 9 * PAGE), "seed {seed}");
     }
 }
+
+#[test]
+fn after_a_tlbi_for_much_one_fault_brings_what_has_not_changed() {
+    for (asid, inside) in [
+        (Some(1), true),
+        (None, true),
+        (Some(1), false),
+        (None, false),
+    ] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        for (n, more) in [(0, 0), (5, 0), (9, 1 << 7), (700, 1 << 7)] {
+            one.set(
+                NEAR + n * PAGE,
+                (MEMORY + n * PAGE) | OPEN | NOT_GLOBAL | more,
+            );
+            one.touch(NEAR + n * PAGE);
+        }
+        one.set(NEAR + 5 * PAGE, (MEMORY + 6 * PAGE) | OPEN | NOT_GLOBAL);
+        if !inside {
+            one.enter(1);
+        }
+        one.invalidate(asid, NEAR, 1 << 25);
+        one.enter(0);
+        // That one is in a table that others may have too, and is compared at once.
+        assert_eq!(one.reach(NEAR + 700 * PAGE), Some(MEMORY + 700 * PAGE));
+        for n in [0, 5, 9] {
+            assert_eq!(one.reach(NEAR + n * PAGE), None, "{asid:?} {inside} {n}");
+        }
+        one.touch(NEAR);
+        for (n, there) in [(5, false), (9, true), (700, true)] {
+            let right = there.then_some(MEMORY + n * PAGE);
+            assert_eq!(one.reach(NEAR + n * PAGE), right, "{asid:?} {inside} {n}");
+        }
+        // It is nobody else's.
+        one.enter(1);
+        assert_eq!(one.reach(NEAR), None);
+        one.set(NEAR, (MEMORY + PAGE) | OPEN | NOT_GLOBAL);
+        one.touch(NEAR);
+        assert_eq!(one.reach(NEAR + 700 * PAGE), None);
+    }
+}
+
+#[test]
+fn a_table_that_was_away_does_not_write_unseen_when_it_is_back() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.touch_kernel();
+    let table = machine.world().guest.entry_of(0, KERNEL) & !(PAGE - 1);
+    one.set(NEAR, table | OPEN | NOT_GLOBAL);
+    one.touch(NEAR);
+    let writes = |va: u64| {
+        let mut w = machine.world();
+        w.translate(0, va, true, false, true).is_some()
+    };
+    assert!(writes(NEAR), "nobody keeps the table yet");
+    one.invalidate(Some(1), NEAR, 1 << 25);
+    // Now this CPU keeps the pages of ARM's tables.
+    one.settle();
+    assert!(machine.world().kept()[0] > 0);
+    one.touch(NEAR);
+    assert!(!writes(NEAR), "a store to the table goes through unseen");
+}

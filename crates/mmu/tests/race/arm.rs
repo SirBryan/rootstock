@@ -1046,7 +1046,8 @@ impl Guest {
             _ => Op::Range {
                 asid: (!random.one_in(3)).then_some(asid),
                 va: self.any_place(random) & !(PAGE - 1),
-                len: PAGE << random.below(4),
+                // One for many pages may be done in another way.
+                len: PAGE << random.pick(&[0, 1, 2, 3, 6, 11]),
             },
         }
     }
