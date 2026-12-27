@@ -430,7 +430,11 @@ fn start(random: &mut Random, program: &Program) -> State {
         nzcv: (random.below(16) as u32) << 28,
         v: core::array::from_fn(|_| u128::from(random.bits()) << 64 | u128::from(random.bits())),
         fpcr: fpcr(random),
-        fpsr: if random.below(2) == 0 { 0 } else { 1 << 27 },
+        // QC, and what lets x86's own modes for denormal numbers be on.
+        fpsr: [1 << 27, 1 << 7, 1 << 4, 1 << 3]
+            .into_iter()
+            .filter(|_| random.below(2) == 0)
+            .fold(0, |all, bits| all | bits),
     };
     for register in program.generals {
         if let Some(x) = state.x.get_mut(usize::from(register)) {
@@ -604,6 +608,126 @@ fn programs_on_vectors_with_this_cpus_features_give_the_same() {
     run(&mut tester(features).unwrap(), &all, 30_000, 3);
 }
 
+/// FPSR has told of all that denormal numbers can cause, so x86's own modes for them are on. Then nothing traps for a result on the way
+/// to an instruction's that is one.
+#[test]
+fn programs_that_flush_denormal_numbers_give_the_same_once_fpsr_has_told_of_them() {
+    let (scalar, vector) = (forms(), vector_forms());
+    let all: Vec<&Vec<u32>> = scalar.values().chain(vector.values()).collect();
+    let of_results = UNDERFLOW | INEXACT;
+    for told in [
+        INPUT_DENORMAL | INEXACT,
+        of_results,
+        INPUT_DENORMAL | of_results,
+    ] {
+        run_with(
+            &mut tester(Features::default()).unwrap(),
+            &all,
+            60_000 * more(),
+            1,
+            [FZ, told],
+        );
+    }
+}
+
+/// x86 tells nothing of a denormal operand beside a NaN, nor of a half that it rounds up to the least normal one. Where another lane has
+/// something that traps, the runtime tells of these too. It must not be missing once a mode of x86's has taken that trap away.
+#[test]
+fn a_lane_that_x86_says_nothing_of_is_told_of_whatever_the_others_have() {
+    const NAN: [u64; 2] = [0x7fc0_0001, 0x7ff8_0000_0000_0001];
+    const DENORMAL: [u64; 2] = [0x1234, 0x1234];
+    // One and a half of the least normal number, which less one of them is denormal, as is a quarter of it.
+    const SMALL: [u64; 2] = [0x00c0_0000, 0x0018_0000_0000_0000];
+    const OTHERS: [[u64; 2]; 3] = [
+        [0x0080_0000, 0x0010_0000_0000_0000],
+        [0x8080_0000, 0x8010_0000_0000_0000],
+        [0x4080_0000, 0x4010_0000_0000_0000],
+    ];
+    // Of v2, from v0 and v1. By size and Q: FADD, FSUB, FABD, FDIV, FADDP and FCADD both ways.
+    let sums = [
+        0x0e21_d402,
+        0x0ea1_d402,
+        0x2ea1_d402,
+        0x2e21_fc02,
+        0x2e21_d402,
+    ];
+    let turned = [0x2e81_e402, 0x2e81_f402];
+    let both = |word: u32| [(word, 0), (word | 1 << 30, 0), (word | 1 << 30, 1)];
+    let of_size = |(word, size)| (word | (size as u32) << 22, size);
+    let words = sums
+        .iter()
+        .chain(&turned)
+        .flat_map(|&word| both(word))
+        .map(of_size);
+    let lanes = |of: &[u64], size: usize| {
+        let bits = 32 << size;
+        (0..128 / bits).fold(0, |all, n| all | u128::from(of[n % of.len()]) << (n * bits))
+    };
+    let mut cases = Vec::new();
+    for (word, size) in words {
+        for other in OTHERS {
+            let (n, m) = ([DENORMAL[size], SMALL[size]], [NAN[size], other[size]]);
+            for turn in 0..4 {
+                let [mut n, mut m] = [n, m];
+                if turn & 1 != 0 {
+                    n.reverse();
+                }
+                if turn & 2 != 0 {
+                    m.reverse();
+                }
+                cases.push((word, [lanes(&n, size), lanes(&m, size)]));
+                cases.push((word, [lanes(&m, size), lanes(&n, size)]));
+            }
+        }
+    }
+    // FCVTN and FCVTN2, of a number just below the least normal half, beside one that traps.
+    for word in [0x0e21_6802, 0x4e21_6802] {
+        for beside in [DENORMAL[0], 0x3f80_0000, 0x3380_0000] {
+            cases.push((word, [lanes(&[0x387f_ffff, beside], 0), 0]));
+        }
+    }
+    for features in [Features::default(), run_user::features()] {
+        let mut tester = tester(features).unwrap();
+        let mut window = Box::new([0; WINDOW_BYTES]);
+        let told = [
+            0,
+            INPUT_DENORMAL | INEXACT,
+            UNDERFLOW | INEXACT,
+            INPUT_DENORMAL | UNDERFLOW | INEXACT,
+        ];
+        let modes = [0, DN].map(|nan| told.map(|told| (nan, told)));
+        for &(word, [n, m]) in &cases {
+            for &(nan, told) in modes.as_flattened() {
+                let mut before = State {
+                    x: [0; 31],
+                    sp: 0,
+                    pc: CODE_AT,
+                    nzcv: 0,
+                    v: [0; 32],
+                    fpcr: FZ | nan,
+                    fpsr: told,
+                };
+                before.v[..2].copy_from_slice(&[n, m]);
+                let (mut after, _) = expected(&before, &[word]);
+                let mut now = before;
+                let mut memory = Window {
+                    at: WINDOW_AT,
+                    bytes: &mut window,
+                };
+                let outcome = tester.run(&[word], &mut now, &mut memory);
+                // Of a flushed result x86 has noted that before it trapped.
+                after.fpsr |= now.fpsr & INEXACT;
+                let what = decode(word);
+                assert_eq!(
+                    (outcome, now),
+                    (Outcome::Done, after),
+                    "{what} of {n:#x} and {m:#x}, {told:#x}"
+                );
+            }
+        }
+    }
+}
+
 /// Some at once are seen to by other code than one alone, so every lane has another one.
 #[test]
 fn conversions_to_integers_end_where_those_of_arm_do() {
@@ -758,15 +882,34 @@ fn tester(features: Features) -> Result<Tester<Translator>, Error> {
     Tester::new(Translator::new(plan.clone()), plan)
 }
 
+/// How many times as many programs as usual, by the environment, after a change to what this is about.
+fn more() -> usize {
+    let more = std::env::var("PROGRAMS_TIMES").ok();
+    more.and_then(|more| more.parse().ok()).unwrap_or(1)
+}
+
 /// Runs random programs of the `forms`.
 fn run(tester: &mut Tester<Translator>, all: &[&Vec<u32>], programs: usize, most: u64) {
+    run_with(tester, all, programs, most, [0; 2]);
+}
+
+/// The same with these bits of FPCR and FPSR set in each.
+fn run_with(
+    tester: &mut Tester<Translator>,
+    all: &[&Vec<u32>],
+    programs: usize,
+    most: u64,
+    set: [u32; 2],
+) {
     let mut random = Random(1);
     let mut window = Box::new([0; WINDOW_BYTES]);
     let mut failed = BTreeMap::new();
     for _ in 0..programs {
         let program = program(&mut random, all, most);
         for _ in 0..6 {
-            let before = start(&mut random, &program);
+            let mut before = start(&mut random, &program);
+            before.fpcr |= set[0];
+            before.fpsr |= set[1];
             let (after, loose) = expected(&before, &program.words);
             let mut now = before;
             let mut memory = Window {

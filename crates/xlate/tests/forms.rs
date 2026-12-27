@@ -11,12 +11,17 @@
 use std::env;
 use std::error::Error;
 
+use a64_tests::Machine;
 use a64_tests::answers::Group;
 use a64_tests::forms::compare;
 use a64_tests::table::Table;
 use run_user::{Tester, features};
 use state::{Features, Plan};
 use xlate::Translator;
+
+mod told;
+
+use told::Told;
 
 /// Compares one form in `every`, or in as many as the environment's `FORMS_EVERY` says.
 fn hold(group: Group, by_hand: bool, every: u32) -> Result<(), Box<dyn Error>> {
@@ -30,16 +35,17 @@ fn hold(group: Group, by_hand: bool, every: u32) -> Result<(), Box<dyn Error>> {
     let mut wrong = 0;
     for (turn, plan) in (0..).zip(plans) {
         let translator = Translator::new(plan.clone());
-        let mut tester = if by_hand {
-            Tester::by_hand(translator, plan.clone())
+        let mut tester: Box<dyn Machine> = if by_hand {
+            Box::new(Tester::by_hand(translator, plan.clone())?)
         } else {
-            Tester::new(translator, plan.clone())
-        }?;
+            // Those that flush denormal numbers run with x86's own modes for them as well.
+            Box::new(Told(Tester::new(translator, plan.clone())?))
+        };
         let (first, step) = match env::var("FORMS_EVERY") {
             Ok(every) => (0, every.parse()?),
             Err(_) => (turn * every, turns * every),
         };
-        let scores = compare(&mut tester, &table, group, first, step)?;
+        let scores = compare(&mut *tester, &table, group, first, step)?;
         let sum = |of: fn(&a64_tests::forms::Score) -> usize| scores.iter().map(of).sum::<usize>();
         let (forms, unknown) = (sum(|s| s.forms as usize), sum(|s| s.unknown as usize));
         let nearly = sum(|s| s.nearly as usize);

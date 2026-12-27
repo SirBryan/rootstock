@@ -488,11 +488,59 @@ impl Emitter<'_> {
         self.asm.vector_mask_imm(op, value, value, EQUAL);
     }
 
+    /// x86 tells nothing of a denormal operand beside a NaN. Nor does code here for one lane, but where another lane traps for its
+    /// result, the runtime does all lanes and tells of it. x86's mode for results takes that trap away. So when a sum, a difference
+    /// or a quotient has a NaN, all is done [again](Emitter::is_again) with a look at the operands. A product with one goes to the runtime.
+    /// Overwrites the last two scratch registers.
+    fn look_beside_nans(&mut self, shape: Shape, value: Xmm) {
+        // With FPCR.DN each NaN goes to the runtime.
+        let is_seen = self.one_nan() || self.is_again();
+        if !self.flushes() || shape.lanes == Lanes::One || is_seen {
+            return;
+        }
+        let [_, u, _] = self.vector_scratch();
+        self.compare_into(shape, UNORDERED, u, value, value);
+        let op = shape.packed(VMOVMSKPS, VMOVMSKPD);
+        self.asm.general_from(op, Width::B32, RAX, u);
+        self.asm.test(Width::B32, RAX, RAX);
+        self.again_if(Cc::Ne);
+    }
+
+    /// Leaves it to the runtime if any lane is a denormal number. Overwrites the last scratch register.
+    fn look_for_denormals(&mut self, shape: Shape, n: Xmm, m: Vm) {
+        let [_, _, w] = self.vector_scratch();
+        self.between_zero_and(least(shape.esz), shape, w, n);
+        self.rare_if_any(shape, w);
+        self.vector1(VMOVAPS, w, m);
+        self.between_zero_and(least(shape.esz), shape, w, w);
+        self.rare_if_any(shape, w);
+    }
+
+    /// `to` = ones where a lane is no zero, and without its sign below 2 to the power of `exponent`. No number traps here.
+    fn between_zero_and(&mut self, exponent: i32, shape: Shape, to: Xmm, n: Xmm) {
+        // The sign bit minus a magnitude, as numbers with a sign: 0 wraps to the least one, and the
+        // smallest magnitudes are above all others.
+        let sign = sign(shape.esz);
+        let digits = self.asm.constant(splat(shape.esz, sign - 1));
+        let minus_one = self.asm.constant(u128::MAX);
+        let limit = sign - power(shape.esz, exponent);
+        let limit = self.asm.constant(splat(shape.esz, limit));
+        self.asm.vector(VPANDN, to, n, digits);
+        let subtract = shape.packed(VPSUBD, VPSUBQ);
+        self.asm.vector(subtract, to, to, minus_one);
+        let greater = shape.packed(VPCMPGTD, VPCMPGTQ);
+        self.asm.vector(greater, to, to, limit);
+    }
+
     // ------------------------------------------------------------------ arithmetic
 
     /// `op` of each two lanes. `clear`: `n` is zero above them.
     fn calculate(&mut self, op: Float, shape: Shape, vd: V, n: Xmm, m: Vm, clear: bool) {
         let checked = self.is_checked();
+        let is_sum = op.all[0] != VMULPS;
+        if is_sum && self.is_again() {
+            self.look_for_denormals(shape, n, m);
+        }
         // Zeros of 64 bits stay zeros, but for a difference that is rounded down: that is -0.
         let clear = match shape.lanes {
             Lanes::Full => true,
@@ -501,7 +549,10 @@ impl Emitter<'_> {
         };
         let to = self.place_for(vd, clear && !checked);
         self.asm.vector(shape.of(op), to, n, m);
-        self.check_lanes(shape, to, op.all[0] == VMULPS);
+        if is_sum {
+            self.look_beside_nans(shape, to);
+        }
+        self.check_lanes(shape, to, !is_sum);
         self.write_lanes(vd, shape, to, clear);
     }
 
@@ -528,7 +579,11 @@ impl Emitter<'_> {
         let [t, u, _] = self.vector_scratch();
         let n = self.source(vn, shape, t);
         let m = self.second(vm, shape, u);
+        if self.is_again() {
+            self.look_for_denormals(shape, n, m);
+        }
         self.asm.vector(shape.of(SUB), t, n, m);
+        self.look_beside_nans(shape, t);
         self.check_lanes(shape, t, false);
         // Of one lane, what is beside it goes too.
         let digits = match shape.lanes {
@@ -704,27 +759,14 @@ impl Emitter<'_> {
     }
 
     /// FRSQRTS: half of 3 - n * m, rounded once. So it is 1.5 - n/2 * m, but where the half is a denormal
-    /// number, which can be short of a bit.
+    /// number, which can be short of a bit, and with FPCR.FZ set would be zero.
     fn root_step(&mut self, shape: Shape, vd: V, vn: V, vm: V) {
         let [t, u, w] = self.vector_scratch();
         let n = self.source(vn, shape, w);
         let m = self.source(vm, shape, u);
         self.trap_nans(shape, t, n, m.into());
-        if !self.flushes() {
-            // The sign bit minus a magnitude, as numbers with a sign: 0 wraps to the least one, and the
-            // smallest magnitudes are above all others.
-            let sign = sign(shape.esz);
-            let digits = self.asm.constant(splat(shape.esz, sign - 1));
-            let minus_one = self.asm.constant(u128::MAX);
-            let normal = sign - power(shape.esz, least(shape.esz) + 1);
-            let normal = self.asm.constant(splat(shape.esz, normal));
-            self.asm.vector(VPANDN, t, n, digits);
-            let subtract = shape.packed(VPSUBD, VPSUBQ);
-            self.asm.vector(subtract, t, t, minus_one);
-            let greater = shape.packed(VPCMPGTD, VPCMPGTQ);
-            self.asm.vector(greater, t, t, normal);
-            self.rare_if_any(shape, t);
-        }
+        self.between_zero_and(least(shape.esz) + 1, shape, t, n);
+        self.rare_if_any(shape, t);
         let half = self.lanes_of(shape, power(shape.esz, -1));
         self.asm.vector(shape.of(MUL), w, n, half);
         let from = self.lanes_of(shape, one_and_a_half(shape.esz));
@@ -1297,6 +1339,16 @@ impl Emitter<'_> {
                 self.check_lanes(shape(Lanes::Full, Size::S), n, false);
             }
             self.asm.vector_into(VCVTPS2PH, to, n, Some(AS_MXCSR));
+            if self.flushes() {
+                // The least normal half may be one that was rounded up to it, and ARM looks before that. As beside a NaN, another
+                // lane's trap would tell of it.
+                let least = self.asm.constant(splat(Size::H, 0x0400 << 1));
+                self.asm.vector(VPADDW, u, to, to);
+                self.asm.vector(VPCMPEQW, u, u, least);
+                self.asm.general_from(VPMOVMSKB, Width::B32, RAX, u);
+                self.asm.test(Width::B32, RAX, RAX);
+                self.rare_if(Cc::Ne);
+            }
         } else {
             let n = self.vector_operand(vn);
             self.vector1(VCVTPD2PS, to, n);

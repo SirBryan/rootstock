@@ -871,6 +871,8 @@ impl<'a> Runtime<'a> {
             }
             Stub::SysWrite if SysReg(immediate) == SysReg::FPSR => {
                 vcpu.cpu.set_fpsr(value as u32);
+                // MXCSR's modes go by it.
+                self.load(vcpu, moves);
                 return None;
             }
             Stub::SysRead => {

@@ -89,7 +89,7 @@ impl Moves {
         for &(arm, host) in v {
             frame.v[usize::from(host)] = cpu.v[usize::from(arm)];
         }
-        frame.mxcsr = mxcsr(cpu.fpcr);
+        frame.mxcsr = mxcsr(cpu.fpcr, cpu.fpsr);
     }
 }
 
@@ -198,16 +198,32 @@ fn general(cpu: &mut Cpu, at: usize) -> &mut u64 {
 const MXCSR_FLAGS: u64 = 0x3f;
 /// How far above them the bits are that mask them.
 const MXCSR_MASKS: u32 = 7;
+/// Denormal operands are zeros, and denormal results.
+const MXCSR_ZERO_OPERANDS: u64 = 1 << 6;
+const MXCSR_ZERO_RESULTS: u64 = 1 << 15;
 
-/// MXCSR for an FPCR: its rounding, no exception noted, and all masked but those after which x86's
+/// MXCSR for an FPCR and an FPSR: the rounding, no exception noted, and all masked but those after which x86's
 /// answer is not ARM's. These lead to [`crate::Left::Float`].
 ///
 /// An invalid operation gives another NaN than ARM's. With FPCR.FZ set, ARM takes denormal operands
-/// and results for zero, as x86's own modes for that do; but they round a result before they look
-/// whether it is denormal, and tell of all this otherwise in their flags. So those modes stay off, and
-/// what they are for is trapped. That includes a division by zero, which x86 finds before the denormal
-/// number that is divided.
-fn mxcsr(fpcr: u32) -> u64 {
+/// and results for zero, as x86's own modes for that do; but those tell of it otherwise: of an operand not at all, and
+/// of a result that it is inexact as well. So what they are for is trapped, until FPSR has the bits: they stay until a
+/// program clears them, and from then on there is nothing to tell, and the modes are on. A loop over
+/// denormal numbers traps once, and not for each of them. While operands trap, so does a division by zero, which x86
+/// finds before the denormal number that is divided.
+///
+/// The bit for an inexact result has to be there for either mode: an operation on an operand taken for zero can still trap for its
+/// result, and x86 has noted that it is inexact before that. Nearly every sum sets it.
+///
+/// So this goes by FPSR too, and is made anew wherever a program may have written that: [`Moves::load`] is behind all that Rust
+/// does, and a unit's own write of FPSR leaves the unit if a mode is on.
+///
+/// x86 rounds a result before it looks whether it is denormal, in its mode too. Translated code looks for that.
+fn mxcsr(fpcr: u32, fpsr: u32) -> u64 {
+    const FLUSHES: u32 = 1 << 24;
+    const INEXACT: u32 = 1 << 4;
+    const MET_DENORMAL: u32 = 1 << 7 | INEXACT;
+    const UNDERFLOWED: u32 = 1 << 3 | INEXACT;
     let rounding = match fpcr >> 22 & 3 {
         0 => 0,
         // Up and down have each other's number.
@@ -216,12 +232,20 @@ fn mxcsr(fpcr: u32) -> u64 {
         _ => 3,
     };
     // Invalid, denormal operand, division by zero, overflow, underflow, inexact.
-    let masked = if fpcr & 1 << 24 != 0 {
-        0b10_1000
-    } else {
-        0b11_1110
-    };
-    masked << MXCSR_MASKS | rounding << 13
+    let (mut masked, mut modes) = (0b11_1110, 0);
+    if fpcr & FLUSHES != 0 {
+        if fpsr & MET_DENORMAL == MET_DENORMAL {
+            modes |= MXCSR_ZERO_OPERANDS;
+        } else {
+            masked &= !0b110;
+        }
+        if fpsr & UNDERFLOWED == UNDERFLOWED {
+            modes |= MXCSR_ZERO_RESULTS;
+        } else {
+            masked &= !0b1_0000;
+        }
+    }
+    masked << MXCSR_MASKS | rounding << 13 | modes
 }
 
 /// FPSR's cumulative bits for the exceptions in MXCSR.
@@ -396,15 +420,32 @@ mod tests {
 
     #[test]
     fn rounding_and_what_is_masked_follow_fpcr() {
-        assert_eq!(mxcsr(0), 0x1f00, "invalid operations trap");
-        assert_eq!(mxcsr(1 << 22) >> 13 & 3, 2, "towards plus infinity");
-        assert_eq!(mxcsr(2 << 22) >> 13 & 3, 1, "towards minus infinity");
-        assert_eq!(mxcsr(3 << 22) >> 13 & 3, 3, "towards zero");
+        assert_eq!(mxcsr(0, 0), 0x1f00, "invalid operations trap");
+        assert_eq!(mxcsr(1 << 22, 0) >> 13 & 3, 2, "towards plus infinity");
+        assert_eq!(mxcsr(2 << 22, 0) >> 13 & 3, 1, "towards minus infinity");
+        assert_eq!(mxcsr(3 << 22, 0) >> 13 & 3, 3, "towards zero");
         assert_eq!(
-            mxcsr(1 << 24),
+            mxcsr(1 << 24, 0),
             0x1400,
             "all that denormal numbers can cause"
         );
+    }
+
+    #[test]
+    fn denormal_numbers_trap_until_fpsr_has_told_of_them() {
+        const FZ: u32 = 1 << 24;
+        let [operand, underflow, inexact] = [7, 3, 4].map(|bit| 1 << bit);
+        let zeros = MXCSR_ZERO_OPERANDS;
+        // Underflow is all that still traps, and with it on its own no operand is zero.
+        assert_eq!(mxcsr(FZ, operand | inexact), 0x1700 | zeros);
+        for told in [operand, underflow, inexact, operand | underflow] {
+            assert_eq!(mxcsr(FZ, told), mxcsr(FZ, 0), "{told:#x}");
+        }
+        let results = mxcsr(FZ, underflow | inexact);
+        assert_eq!(results, 0x1c00 | MXCSR_ZERO_RESULTS);
+        let both = mxcsr(FZ, operand | underflow | inexact);
+        assert_eq!(both, 0x1f00 | zeros | MXCSR_ZERO_RESULTS);
+        assert_eq!(mxcsr(0, !0), mxcsr(0, 0), "ARM keeps denormal numbers");
     }
 
     #[test]
@@ -433,7 +474,7 @@ mod tests {
         let mut cpu = Cpu::RESET;
         let plan = Plan::new(Features::default());
         let mut frame = Frame::RESET;
-        frame.mxcsr = mxcsr(0) | 1 << 0 | 1 << 5;
+        frame.mxcsr = mxcsr(0, 0) | 1 << 0 | 1 << 5;
         Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!(cpu.fpsr, 1 << 4);
     }

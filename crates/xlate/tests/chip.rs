@@ -12,6 +12,10 @@ use run_user::{Error, Tester, features};
 use state::{Features, Plan};
 use xlate::Translator;
 
+mod told;
+
+use told::Told;
+
 /// How many cases of a group are translated, at least. What is not is `Undefined`, and never a guess.
 fn translated(group: Group) -> usize {
     match group {
@@ -127,6 +131,22 @@ fn every_case_ends_as_on_the_chip_or_is_undefined() {
     for features in [plain, features()] {
         assert!(
             judge(&mut interrupted(features), &vectors, &ACCEPTED).unwrap(),
+            "see above"
+        );
+    }
+}
+
+#[test]
+fn denormal_numbers_are_the_chips_too_once_fpsr_has_told_of_them() {
+    let _alone = alone();
+    for features in [Features::default(), features()] {
+        assert!(
+            judge(
+                &mut Told(tester(features).unwrap()),
+                &[Group::Float, Group::Vector],
+                &ACCEPTED
+            )
+            .unwrap(),
             "see above"
         );
     }

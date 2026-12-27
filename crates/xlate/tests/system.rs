@@ -60,6 +60,66 @@ fn a_write_of_fpsr_replaces_what_instructions_before_it_have_noted() {
     }
 }
 
+/// A denormal number is told of each time that FPSR has been cleared since, by whichever way: MXCSR's modes for them are on after the
+/// first.
+#[test]
+fn fpsr_tells_of_denormal_numbers_again_once_it_is_cleared() {
+    /// `fmul s2, s0, s1`, which has a denormal operand, and `fmul s3, s4, s4`, whose result is denormal.
+    const OPERAND: u32 = 0x1e21_0802;
+    const RESULT: u32 = 0x1e24_0883;
+    const READ: [u32; 4] = [0xd53b_4425, 0xd53b_4426, 0xd53b_4427, 0xd53b_4428]; // mrs x5 to x8, FPSR
+    const CLEAR: u32 = 0xd51b_443f; // msr FPSR, xzr
+    const FLUSH: u32 = 0xd51b_4409; // msr FPCR, x9
+    const KEEP: u32 = 0xd51b_441f; // msr FPCR, xzr
+    const TOLD: u64 = 1 << 7;
+    const FLUSHED: u64 = 1 << 3;
+    /// As nearly any sum notes it. Without it the modes stay off.
+    const INEXACT: u32 = 1 << 4;
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let run = |words: &[u32], fpcr, fpsr| {
+        let plan = Plan::new(Features::default());
+        let mut tester = Tester::new(Translator::new(plan.clone()), plan).unwrap();
+        let mut state = State {
+            fpcr,
+            fpsr,
+            ..START
+        };
+        state.x[9] = 1 << 24;
+        state.v[0] = 5;
+        state.v[1] = f32::to_bits(1.5).into();
+        state.v[4] = f32::to_bits(1e-30).into();
+        let mut memory = Window {
+            at: WINDOW_AT,
+            bytes: &mut Box::new([0; WINDOW_BYTES]),
+        };
+        let outcome = tester.run(words, &mut state, &mut memory);
+        assert_eq!(outcome, Outcome::Done);
+        state
+    };
+    for (word, bit, kept) in [(OPERAND, TOLD, 8), (RESULT, FLUSHED, 0)] {
+        let its = |state: &State| [5, 6, 7, 8].map(|n| state.x[n] & (TOLD | FLUSHED));
+        let result = |state: &State| state.v[if word == OPERAND { 2 } else { 3 }];
+        // In one unit, twice each, and cleared between.
+        let words = [word, word, READ[0], CLEAR, READ[1], word, word, READ[2]];
+        for before in [0, INEXACT, 1 << 7 | 1 << 3 | INEXACT] {
+            let state = run(&words, 1 << 24, before);
+            let [first, cleared, second, _] = its(&state);
+            assert_eq!([first & bit, cleared, second], [bit, 0, bit], "{before:#x}");
+            assert_eq!(result(&state), 0);
+        }
+        // Between them the program has FPCR keep such numbers, and then not.
+        let words = [word, KEEP, CLEAR, word, READ[0], FLUSH, word, READ[1]];
+        let state = run(&words, 1 << 24, INEXACT);
+        let [kept_them, again, ..] = its(&state);
+        // Kept, one is exact and the other, whose nearest number is 0, still tells of an underflow.
+        assert_eq!([kept_them & TOLD, again], [0, bit | kept_them]);
+        assert_eq!(result(&state), 0);
+        // And ends with them kept, although FPSR has told of them.
+        let state = run(&[word, word, KEEP, word], 1 << 24, INEXACT);
+        assert_eq!(result(&state), kept);
+    }
+}
+
 #[test]
 fn a_program_sets_and_reads_dit() {
     const WRITE_AND_READ: [u32; 6] = [

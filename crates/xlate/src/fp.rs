@@ -6,6 +6,14 @@
 //! things of the code here. What may trap comes before the destination is written, which may be a source
 //! too. And where ARM looks at an operand that x86 passes over, an instruction is added that looks.
 //!
+//! With FPCR.FZ set, x86's own modes for denormal numbers may be on or off, as FPSR says: then such a number is zero
+//! for each x86 instruction, and nothing traps. That is what ARM does with operands and results of its instructions, but not
+//! with what lies between them. So where an ARM instruction takes several of x86's, none before the last may have a denormal
+//! result, or it is tested for. By that rule FRSQRTS, whose first step halves an operand, and FCVT of a double to a half,
+//! which goes by way of a single, test; FJCVTZS compares with the operand's own bits, as ARM does. In all the
+//! others what lies between is an integer or its fraction, a product or sum of halves as singles or doubles, or has an MXCSR of
+//! its own (`products`), and none of these is a denormal number.
+//!
 //! What x86 says nothing about is tested for: `Emitter::rare_if` leaves it to the runtime. In FPCR's
 //! default state that is only numbers too large for a rounding, and those at the end of the integers.
 //!
@@ -558,6 +566,24 @@ impl Emitter<'_> {
         }
     }
 
+    /// With FPCR.FZ set, leaves a double to the runtime that is no zero and would be a denormal single. x86 may take that for zero, as
+    /// [the module above](self) says, but here it is on the way to a half, which is not zero in each rounding.
+    fn leave_tiny(&mut self, value: Xmm) {
+        if !self.flushes() {
+            return;
+        }
+        let [_, u, w] = self.vector_scratch();
+        let digits = self.asm.constant(sign(Size::D) - 1);
+        let least = self.asm.constant(power(Size::D, -126).into());
+        self.asm.vector(VANDPS, u, value, digits);
+        self.asm.vector_flags(VUCOMISD, u, least);
+        let ordinary = self.asm.skip_if(Cc::Ae);
+        self.zero(w);
+        self.asm.vector_flags(VUCOMISD, u, w);
+        self.rare_if(Cc::Ne);
+        self.asm.land(ordinary);
+    }
+
     /// `t` = the double there as a single, with a last bit that is set if anything was lost: so rounding
     /// that once more is as rounding once.
     fn narrow_to_odd(&mut self, t: Xmm) {
@@ -785,6 +811,7 @@ impl Emitter<'_> {
                 self.look_at(from, n);
                 self.asm.vector(VMOVQ, t, Xmm(0), n);
                 self.check_nan(from, t);
+                self.leave_tiny(t);
                 self.narrow_to_odd(t);
                 self.write_half(vd, t);
             }
@@ -1226,7 +1253,7 @@ impl Emitter<'_> {
             self.again_unless_below(Size::D, n, 31);
             self.cut(Size::D, Width::B32, RAX, n);
             if live {
-                // Exact, and not a negative zero.
+                // Exact, and not a negative zero. Nor a denormal number, which is not exact even where FPCR.FZ makes it zero.
                 self.zero(w);
                 self.asm.vector_from(VCVTSI2SD, Width::B32, t, w, RAX);
                 self.asm.low_half(RCX, t);

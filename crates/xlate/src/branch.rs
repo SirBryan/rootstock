@@ -288,8 +288,18 @@ impl Emitter<'_> {
     /// The same for a write.
     fn set_float_status(&mut self, rt: Reg) {
         const NOTED: i32 = 0x3f;
+        /// MXCSR's modes for denormal numbers.
+        const MODES: i32 = 1 << 15 | 1 << 6;
         let bits = (Cpu::FPSR_BITS & !Cpu::QC) as i32;
         self.copy(Width::B32, RAX, rt);
+        if self.ctx.has(Ctx::FP_FLUSH) {
+            // They are on because FPSR has told of such numbers. The runtime sees whether it still does.
+            let now = Mem::state(offset_of!(Cpu, scratch));
+            self.asm.store_mxcsr(now);
+            self.asm.test_imm(Width::B32, now, MODES);
+            let is_on = self.asm.jump_if(Cc::Ne);
+            self.leave(is_on, Away::Through(Stub::SysWrite, 0), false);
+        }
         self.asm.mov(Width::B32, RCX, RAX);
         self.asm.alu_imm(Width::B32, Alu::And, RAX, bits);
         self.asm.alu_imm(Width::B32, Alu::And, RCX, Cpu::QC as i32);
