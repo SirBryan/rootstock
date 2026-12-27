@@ -442,6 +442,8 @@ pub(crate) unsafe fn enter(vcpu: &mut Vcpu, frame: &mut Frame, open: bool) -> Le
 /// be, and where to go, [`land`] has from the `Cpu` page. In ring 0 no interrupt can come between `sti` and what follows the
 /// jump, where it finds a unit.
 ///
+/// Behind each `sysretq` is an `int3`: the CPU has begun what follows before it knows that it is to go elsewhere, and that stops it.
+///
 /// What `sysretq` is known for can't happen: it faults in ring 0 for an address that is not canonical, but ours is
 /// always `land`'s; it does not load `rsp`, so an interrupt or fault before it is over finds translated code's, but
 /// interrupts are off and all vectors have stacks of their own; and AMD's leaves the attributes of `ss` as they are, of which
@@ -496,6 +498,7 @@ unsafe extern "sysv64" fn go(frame: *mut Frame, interrupted: &[u64; 5], vcpu: *m
         "mov rsi, [rdi + {GPR} + 48]",
         "mov rdi, [rdi + {GPR} + 56]",
         "sysretq",
+        "int3",
         // One instruction.
         "3:",
         "push qword ptr [rsi + 32]",
@@ -693,6 +696,7 @@ unsafe extern "sysv64" fn short() {
         "mov rsp, gs:[{TO_RSP}]",
         "mov r11d, {FLAGS}",
         "sysretq",
+        "int3",
         // To EL1. An interrupt can come behind the jump, not before.
         "1:",
         "cmp qword ptr gs:[{TO_OPEN}], 0",
@@ -1170,6 +1174,7 @@ pub(crate) unsafe extern "sysv64" fn back() {
         "mov r11, [rsp + 32]",
         "mov rsp, [rsp + 40]",
         "sysretq",
+        "int3",
         // To code of EL1 that needs its flags.
         "2:",
         ".irp r, r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rbp, rbx, rdx, rcx, rax",
