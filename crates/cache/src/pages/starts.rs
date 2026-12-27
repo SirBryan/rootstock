@@ -104,6 +104,10 @@ impl<'a> Entries<'a> {
         others: &[],
     };
 
+    pub(crate) fn all(self) -> impl Iterator<Item = &'a Start> {
+        self.sorted.iter().chain(self.others)
+    }
+
     /// Those for a word.
     pub(crate) fn of(self, word: u32) -> impl Iterator<Item = &'a Start> {
         let first = self.sorted.partition_point(|start| start.word < word);

@@ -482,14 +482,17 @@ fn fill(b: &Bench) {
     );
 }
 
+/// Asks again while others have the lock: the cache puts it off some times and waits for them then.
+fn at_last(ask: impl Fn() -> bool) -> bool {
+    (0..1000).any(|_| ask())
+}
+
 fn find_and_link(b: &Bench, found: &[Found]) {
     let random = |n| mix(n) % UNITS;
     let link = |n: usize| {
         let (unit, index) = (nth(n / 2), n % 2);
-        if !b
-            .cache
-            .link(exit(found[unit], index), found[targets(unit)[index]])
-        {
+        let to = found[targets(unit)[index]];
+        if !at_last(|| b.cache.link(exit(found[unit], index), to)) {
             fail("a link is refused");
         }
     };
@@ -549,7 +552,7 @@ fn find_and_link(b: &Bench, found: &[Found]) {
             let unit = random(n);
             let page = unit / UNITS_IN_PAGE;
             let table = tables[usize::from(page < KERNEL_PAGES)];
-            assert!(b.cache.enter(table, found[unit]));
+            assert!(at_last(|| b.cache.enter(table, found[unit])));
         },
     );
     // As vCPUs do that come to the same function of the kernel.
@@ -575,7 +578,7 @@ fn find_and_link(b: &Bench, found: &[Found]) {
             let (page, word) = position(mix(n) % 1000);
             let to_now = b.walk(0, &key(page), 0, word);
             assert_eq!(to_now.map(|to| to.host), Some(to.host));
-            assert!(b.cache.enter(table, *to));
+            assert!(at_last(|| b.cache.enter(table, *to)));
         },
     );
     b.time(
@@ -840,7 +843,8 @@ fn flush_and_return(spaces: usize) {
         b.cache.go_to(0, SpaceId(space as u32));
         let table = b.table(Ctx(0));
         for n in 0..ENTRIES {
-            if !b.cache.enter(table, b.found(first + nth(n))) {
+            let to = b.found(first + nth(n));
+            if !at_last(|| b.cache.enter(table, to)) {
                 fail("an entry is refused");
             }
         }
@@ -848,7 +852,7 @@ fn flush_and_return(spaces: usize) {
     let links = || {
         for n in 0..LINKS {
             let (from, to) = (b.found(first + nth(n)), b.found(first + next(nth(n))));
-            if !b.cache.link(exit(from, 1), to) {
+            if !at_last(|| b.cache.link(exit(from, 1), to)) {
                 fail("a link is refused");
             }
         }

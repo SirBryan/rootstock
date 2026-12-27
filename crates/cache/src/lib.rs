@@ -24,6 +24,7 @@ extern crate alloc;
 mod area;
 mod chunks;
 mod extents;
+mod frames;
 mod image;
 mod lock;
 mod maps;
@@ -63,6 +64,7 @@ pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
 use chunks::Chunks;
 use extents::GRAIN;
+use frames::{Absent, Frames};
 pub use image::Image;
 use image::{View, block};
 pub use lock::Waits;
@@ -251,6 +253,9 @@ pub struct Cache {
     parts: Parts,
     /// By [`Cache::lock_for`].
     put_off: PutOff,
+    /// Frames that `inner` knows no tags of, and no change.
+    not_tagged: Absent,
+    not_changed: Absent,
     /// The pages, for whoever has no lock.
     records: Arc<Pages>,
     /// The memory of the code of EL0 and EL1, as `entries`, and what is free of it.
@@ -347,10 +352,10 @@ struct Inner {
     /// The digests of pages that `make_room` or `met` dropped, until their frames change.
     made_room: BTreeMap<Key, PageDigest>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
-    tagged: BTreeMap<u64, Vec<u16>>,
+    tagged: Frames<Vec<u16>>,
     /// The frames with units whose bytes may be others since then. The units are right only for whoever finds
     /// that they are not, and all of their pages are asleep until then.
-    changed: BTreeMap<u64, Changed>,
+    changed: Frames<Changed>,
     /// Where the last access by hand for a tag was, at a place by its ARM physical address.
     met: Box<[u64]>,
     lookups: Vec<Lookup>,
@@ -704,6 +709,7 @@ impl Cache {
         let table_len = entries.clamp(4, 1 << 24).next_power_of_two() * size_of::<Entry>() as u32;
         let placed = Units::new([&user.code, &kernel.code]);
         let places = Places::default();
+        let (tagged, changed) = (Frames::new(), Frames::new());
         let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
         let codes = [user.code.entries(), kernel.code.entries()];
         let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
@@ -718,6 +724,8 @@ impl Cache {
             tables_dropped: Line(AtomicU64::new(0)),
             busy: AtomicU64::new(0),
             put_off: PutOff::new(),
+            not_tagged: tagged.absent(),
+            not_changed: changed.absent(),
             runs: None,
             parts: places.parts.clone(),
             inner: Lock::new(Inner {
@@ -745,8 +753,8 @@ impl Cache {
                 ages: 0,
                 made_room: BTreeMap::new(),
                 runs: None,
-                tagged: BTreeMap::new(),
-                changed: BTreeMap::new(),
+                tagged,
+                changed,
                 met: alloc::vec![0; MET].into(),
                 lookups: Vec::new(),
                 asked: 0,
@@ -873,6 +881,10 @@ impl Cache {
     /// are left. A kernel says so of each page of code it brings in, and most have the bytes they had. False if
     /// nobody said so, or somebody else has compared them, and there is nothing new to find.
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool {
+        // Nearly always.
+        if self.not_changed.has(frame) {
+            return false;
+        }
         let mut inner = self.inner.lock();
         if inner
             .changed
@@ -881,7 +893,7 @@ impl Cache {
         {
             return false;
         }
-        inner.changed.remove(&frame);
+        inner.changed.remove(frame);
         let mut last = Bound::Included(first_of(frame));
         while let Some((&key, page)) = inner.pages.range((last, Bound::Unbounded)).next()
             && key.frame == frame
@@ -891,7 +903,7 @@ impl Cache {
                 if inner.placed.of(slot).notes().source.is_of(words) {
                     continue;
                 }
-                inner.tagged.remove(&frame);
+                inner.tagged.remove(frame);
                 self.cut(&mut inner, key, Some(slot), Why::Changed);
             }
         }
@@ -987,7 +999,7 @@ impl Cache {
     /// Whether there are no units of a page yet: neither awake nor asleep.
     #[must_use]
     pub fn is_new(&self, key: &Key) -> bool {
-        !self.inner.lock().pages.contains_key(key)
+        self.records.at_place(key).is_none()
     }
 
     /// Puts more units in place of a page that has some. Nobody has asked for these, so nothing goes to make room for them.
@@ -1103,7 +1115,7 @@ impl Cache {
             if inner.tagged.len() >= inner.most_remembered() {
                 inner.tagged.clear();
             }
-            let words = inner.tagged.entry(frame).or_default();
+            let words = inner.tagged.get_or_insert_with(frame, Vec::new);
             if let Err(at) = words.binary_search(&word) {
                 words.insert(at, word);
             }
@@ -1120,6 +1132,9 @@ impl Cache {
     /// without them.
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>) {
         to.clear();
+        if self.not_tagged.has(frame) {
+            return;
+        }
         if let Some(words) = self.inner.lock().tagged.get(&frame) {
             to.extend(words);
         }
@@ -1127,11 +1142,14 @@ impl Cache {
 
     /// Adds to `to` the words of a page that its units can be entered at.
     pub fn known(&self, key: &Key, to: &mut Words) {
-        let inner = self.inner.lock();
-        let starts = inner.pages.get(key).map(|page| &*page.starts);
-        for start in starts.unwrap_or_default() {
-            to.add(start.word);
-        }
+        let page = self.records.at_place(key);
+        let Some(code) = page.and_then(|(number, _)| self.records.code(number)) else {
+            return;
+        };
+        // They may be another page's by now. That is no harm, as a unit is right whatever `to` has.
+        // SAFETY: the vCPU is not away, and what is read goes no further than this call.
+        let starts = unsafe { code.starts() };
+        starts.all().for_each(|start| to.add(start.word));
     }
 
     /// Where an exit goes. It answers for a dropped unit too.
@@ -1486,7 +1504,7 @@ impl Cache {
         // A kernel says it of each line of a page.
         if let Dropped::Frames(frames) = dropped
             && frames.start() == frames.end()
-            && let Some(changed) = inner.changed.get_mut(frames.start())
+            && let Some(changed) = inner.changed.get_mut(*frames.start())
             && changed.all_asleep
         {
             changed.since = moment;
@@ -1501,7 +1519,7 @@ impl Cache {
             let to = next(&inner, last);
             if let (Dropped::Frames(_), Some(Key { frame, .. })) = (dropped, last)
                 && to.is_none_or(|key| key.frame != frame)
-                && let Some(changed) = inner.changed.get_mut(&frame)
+                && let Some(changed) = inner.changed.get_mut(frame)
             {
                 changed.all_asleep |= noted == Some(changed.number);
             }
@@ -1515,7 +1533,7 @@ impl Cache {
                 if let Some(page) = inner.pages.get_mut(&key) {
                     page.digest = None;
                 }
-                let changed = inner.changed.entry(key.frame).or_insert_with(|| {
+                let changed = inner.changed.get_or_insert_with(key.frame, || {
                     inner.ages += 1;
                     Changed {
                         number: inner.ages,
@@ -2287,7 +2305,7 @@ impl Inner {
         let met: Vec<u64> = self.tagged.range(frames.clone()).map(|(&f, _)| f).collect();
         for frame in met {
             if !self.has_page(frame) {
-                self.tagged.remove(&frame);
+                self.tagged.remove(frame);
             }
         }
     }
@@ -2404,7 +2422,7 @@ impl Inner {
             self.pages.remove(key);
             self.places.parts.take(key.va_page);
             if self.changed.contains_key(&key.frame) && !self.has_page(key.frame) {
-                self.changed.remove(&key.frame);
+                self.changed.remove(key.frame);
             }
         }
         let slots = slots_of(&cut);
