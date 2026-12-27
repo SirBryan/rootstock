@@ -280,6 +280,11 @@ impl<'a, T: Tables> Walker<'a, T> {
         }
     }
 
+    /// [`LastTable::packed`] of the last level's table that was used last, or 0.
+    pub(crate) fn packed_last(&self) -> u64 {
+        self.last.map_or(0, |(_, table)| table.packed())
+    }
+
     /// The table of the last level that says where `va` is, if the walk gets to one.
     pub fn last_table(&mut self, va: u64, user: bool) -> Option<LastTable> {
         if !self.regime.on {
@@ -362,10 +367,21 @@ enum Step {
 }
 
 impl Table {
+    /// In one word, never 0: which table it is, and what those above it take away.
+    const fn packed(&self) -> u64 {
+        self.at
+            | 1 << 4
+            | (self.no_user as u64) << 3
+            | (self.read_only as u64) << 2
+            | (self.no_run_user as u64) << 1
+            | self.no_run_kernel as u64
+    }
+
     fn last(&self, r: &Regime, va: u64) -> LastTable {
         LastTable {
             va: va & !ones(0, self.width),
             at: self.at,
+            packed: self.packed(),
             width: self.width,
             page: self.half.granule.bits(),
             no_user: self.no_user,
@@ -384,6 +400,7 @@ pub struct LastTable {
     /// The first address that it is for.
     pub va: u64,
     at: u64,
+    packed: u64,
     width: u32,
     page: u32,
     no_user: bool,
@@ -412,6 +429,16 @@ impl LastTable {
         ((va - self.va) >> self.page) as u16
     }
 
+    /// The physical address of an entry.
+    pub(crate) const fn place(&self, index: u16) -> u64 {
+        self.at + index as u64 * 8
+    }
+
+    /// [`Table::packed`]. `va` and what the registers say aren't in it.
+    pub(crate) const fn packed(&self) -> u64 {
+        self.packed
+    }
+
     /// The addresses of an entry.
     pub const fn page(&self, index: u16) -> RangeInclusive<u64> {
         let va = self.va + ((index as u64) << self.page);
@@ -420,7 +447,7 @@ impl LastTable {
 
     /// What that entry says now.
     pub fn entry(&self, tables: &impl Tables, index: u16) -> Option<u64> {
-        let entry = tables.read(self.at + u64::from(index) * 8)?;
+        let entry = tables.read(self.place(index))?;
         Some(entry & LastTable::SAYS)
     }
 }

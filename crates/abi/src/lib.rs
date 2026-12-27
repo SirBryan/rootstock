@@ -109,6 +109,12 @@ impl Boot {
             arm
         }
     }
+
+    /// The ARM physical address of what the VM has at `at`, if it has one.
+    pub const fn arm_physical(&self, at: u64) -> u64 {
+        let low = at.wrapping_sub(self.low_base);
+        if low < 1 << 32 { low } else { at }
+    }
 }
 
 /// Written by both while the machine runs. All zero at the start.

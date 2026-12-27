@@ -15,7 +15,7 @@ of address in the high half, is `Refused` when the registers are read, and not a
 
 **`Shadow`** is one vCPU's x86 page tables. They are filled page by page as code touches memory, and emptied as the ARM
 system's `TLBI`s say. A `dsb` waits only for the vCPUs that hold what was dropped. The
-[module's documentation](src/shadow.rs) gives the seven rules that keep a mapping from being used after it is gone.
+[module's documentation](src/shadow.rs) gives the rules that keep a mapping from being used after it is gone.
 
 **`tlbi`** says what a `TLBI` instruction drops, in the form that `Shadow` takes.
 
@@ -28,6 +28,7 @@ traits `Tables` and `Hardware`, so the tests run in an ordinary process on any h
 - `src/walk.rs`: the walk. `tests/walk.rs` compares it with a second one, written from the Arm manual's tables.
 - `src/shadow.rs`: the x86 tables. `tests/race/` runs them on a simulated machine with store buffers, a TLB that fills
   by itself and late interrupts, below an ARM system that changes its mappings, and checks every access.
+- `src/shadow/watch.rs`: which of ARM's tables somebody has written, so that a `TLBI` for one vCPU compares no others.
 - `src/tlbi.rs`: the `TLBI` instructions. `tests/tlbi.rs` puts each together as the manual writes it.
 
 `RACE_SEEDS` sets how many random runs `tests/race` makes, as more find more.

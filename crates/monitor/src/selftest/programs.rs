@@ -89,8 +89,9 @@ impl Bench {
 }
 
 impl Bench {
-    /// Once for each vCPU.
-    pub(super) fn new(number: u32) -> Bench {
+    /// Once for each vCPU. Not on the stack, which has no room for several of these.
+    #[inline(never)]
+    pub(super) fn new(number: u32) -> Box<Bench> {
         if number == 0 {
             host::make();
         }
@@ -101,7 +102,7 @@ impl Bench {
         host.alone = true;
         // SCTLR_EL1 with UCI, nTWE and nTWI: programs may use `ic`, `wfe` and `wfi`.
         vcpu.private.regs[el1::Place::Sctlr as usize] = 1 << 26 | 1 << 18 | 1 << 16;
-        Bench {
+        Box::new(Bench {
             number,
             el: El::El0,
             vcpu,
@@ -109,7 +110,7 @@ impl Bench {
             base: 0,
             tags: false,
             translator: host::translator(),
-        }
+        })
     }
 }
 

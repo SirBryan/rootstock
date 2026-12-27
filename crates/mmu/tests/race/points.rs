@@ -3,7 +3,7 @@
 //! is out of use: no older store to it is still under way, and nothing leads to it afterwards.
 //!
 //! The random runs meet most of these moments and not all: some are two steps wide.
-use crate::arm::{MEMORY_MOVED, Space};
+use crate::arm::{MEMORY_MOVED, SPARE_TABLE, Space, TABLES_AT, WINDOWS};
 use crate::steps::{FAR, KERNEL, MEMORY, NEAR, NOT_GLOBAL, OPEN, PAGE, PRIVATE, machine_of};
 use crate::x86::{Machine, On, Pending, RESERVED};
 use mmu::{Access, Filled, Hardware, Op, Shadow, Tables, walk};
@@ -75,6 +75,9 @@ impl Hardware for Watched<'_> {
     fn is_memory(&self, pa: u64) -> bool {
         self.on.is_memory(pa)
     }
+    fn page(&self, at: u64) -> Option<usize> {
+        self.on.page(at)
+    }
 }
 
 /// The vCPU that is watched.
@@ -83,8 +86,6 @@ struct Vcpu<'a> {
     shadow: Shadow,
     /// The page has been unmapped and the `dsb` was over without a wait.
     gone: &'a Cell<bool>,
-    /// The CPU looks nothing up by itself.
-    rests: &'a Cell<bool>,
 }
 
 impl Vcpu<'_> {
@@ -94,11 +95,19 @@ impl Vcpu<'_> {
     }
 
     fn fill(&mut self, space: usize, va: u64) -> bool {
+        self.fill_for(space, va, Access::Read)
+    }
+
+    fn fill_for(&mut self, space: usize, va: u64, access: Access) -> bool {
         let regime = self.h.on.machine.world().guest.spaces[space].regime;
-        let filled = self
-            .shadow
-            .fill(&self.h, &regime, va, Access::Read, false, false);
+        let filled = self.shadow.fill(&self.h, &regime, va, access, false, false);
         filled == Ok(Filled::Mapped)
+    }
+
+    /// A `TLBI` of all for itself, in the first space.
+    fn look(&mut self) {
+        let regime = self.h.on.machine.world().guest.spaces[0].regime;
+        self.shadow.invalidate_here(&self.h, &regime, Op::All);
     }
 
     fn reach(&self, va: u64) -> Option<u64> {
@@ -118,6 +127,14 @@ struct Waits;
 /// Something that the ARM system never reads, for a store that is seen to go by.
 const MARK: u64 = 8;
 
+/// The kernel's window to all tables, a block of 32 MiB.
+const TABLES: u64 = WINDOWS[0];
+
+/// Where the entry for it is.
+fn window_entry(machine: &Machine) -> u64 {
+    machine.world().guest.table_above(0, KERNEL) + (TABLES >> 25 & 0x7ff) * 8
+}
+
 /// Does `before`, then `during` again and again, with the page at `va` of `space` unmapped by another
 /// vCPU before another step each time. How often that had no need to wait, and how often it had.
 fn at_every_point(
@@ -134,10 +151,15 @@ fn at_every_point(
         for point in 0.. {
             let (machine, shape) = machine_of(1, tags, frames, 2);
             machine.world().forwards = forwards;
-            let entry = machine.world().guest.entry_of(space, va);
-            let global = if va == KERNEL { 0 } else { NOT_GLOBAL };
-            let mapped = MEMORY | OPEN | global;
-            machine.world().tables.insert(entry, mapped);
+            let is_kernels = va == KERNEL || va == TABLES;
+            let entry = if va == TABLES {
+                window_entry(&machine)
+            } else {
+                let entry = machine.world().guest.entry_of(space, va);
+                let global = if is_kernels { 0 } else { NOT_GLOBAL };
+                machine.world().tables.insert(entry, MEMORY | OPEN | global);
+                entry
+            };
             let on = |cpu| On {
                 machine: &machine,
                 cpu,
@@ -152,11 +174,8 @@ fn at_every_point(
             };
             let other = RefCell::new(Shadow::new(&unmaps, shape, 0, Some(RESERVED)));
             let (left, gone, fired) = (Cell::new(None), Cell::new(false), Cell::new(false));
-            let rests = Cell::new(false);
             let watch = |_| {
-                if !rests.get() {
-                    machine.world().load_translation(1, va);
-                }
+                machine.world().load_translation(1, va);
                 match left.get() {
                     Some(0) => left.set(None),
                     Some(n) => return left.set(Some(n - 1)),
@@ -166,7 +185,7 @@ fn at_every_point(
                 machine.world().drain(1, out);
                 machine.world().tables.insert(entry, 0);
                 let mut other = other.borrow_mut();
-                let asid = (va != KERNEL).then_some(machine.world().guest.spaces[space].key.asid);
+                let asid = (!is_kernels).then_some(machine.world().guest.spaces[space].key.asid);
                 let done = catch_unwind(AssertUnwindSafe(|| {
                     let op = Op::Range {
                         asid,
@@ -192,7 +211,6 @@ fn at_every_point(
                 shadow: Shadow::new(&h, shape, 1, Some(RESERVED)),
                 h,
                 gone: &gone,
-                rests: &rests,
             };
             before(&mut v);
             left.set(Some(point));
@@ -272,31 +290,6 @@ fn while_it_is_filled() {
         );
         assert!(counts.0 > 0 && counts.1 > 0, "{va:#x}: {counts:?}");
     }
-}
-
-#[test]
-fn while_the_table_that_has_it_is_looked_at_again() {
-    let counts = at_every_point(
-        (0, KERNEL),
-        24,
-        |v| {
-            v.enter(0);
-            hold(v, 0, KERNEL);
-            map(v.h.on.machine, 0, KERNEL + PAGE, (MEMORY + PAGE) | OPEN);
-            let regime = v.h.on.machine.world().guest.spaces[0].regime;
-            // The second time the CPU has not gone by it since the first.
-            v.rests.set(true);
-            for _ in 0..2 {
-                v.shadow.invalidate_here(&v.h, &regime, Op::All);
-            }
-            v.rests.set(false);
-            assert_eq!(v.reach(KERNEL), None);
-        },
-        |v| {
-            v.fill(0, KERNEL + PAGE);
-        },
-    );
-    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
 }
 
 #[test]
@@ -436,7 +429,6 @@ fn an_entry_of_the_log_is_not_read_while_it_is_written_over() {
                 shadow: Shadow::new(&h, shape, 1, Some(RESERVED)),
                 h,
                 gone: &gone,
-                rests: &Cell::new(false),
             };
             v.enter(0);
             hold(&mut v, 0, NEAR);
@@ -463,4 +455,271 @@ fn an_entry_of_the_log_is_not_read_while_it_is_written_over() {
         }
     }
     assert!(finished > 0);
+}
+
+/// Has the window's block in use, and in it a table that the vCPU keeps: a store to that is what splits the block.
+fn keep_a_table(v: &mut Vcpu<'_>) {
+    v.enter(0);
+    map(v.h.on.machine, 0, KERNEL, (MEMORY + PAGE) | OPEN);
+    assert!(v.fill(0, KERNEL));
+    for _ in 0..6 {
+        v.look();
+    }
+    assert!(v.fill(0, TABLES));
+    assert_eq!(v.reach(TABLES), Some(TABLES_AT));
+}
+
+/// Has a writable mapping of the table that maps `va`.
+fn store_to_table_of(v: &mut Vcpu<'_>, va: u64) {
+    let entry = v.h.on.machine.world().guest.entry_of(0, va);
+    v.fill_for(0, TABLES + (entry - TABLES_AT), Access::Write);
+}
+
+fn split(v: &mut Vcpu<'_>) {
+    keep_a_table(v);
+    store_to_table_of(v, KERNEL);
+    // Its pages are in the TLB by themselves from here on.
+    assert_eq!(v.reach(TABLES), Some(TABLES_AT));
+    let on = v.h.on;
+    on.machine.world().push(on.cpu, Pending::Table(MARK, 1));
+}
+
+/// How often the one that unmaps the window had to wait.
+fn waits_for_window(
+    frames: usize,
+    before: impl Fn(&mut Vcpu<'_>),
+    during: impl Fn(&mut Vcpu<'_>),
+) -> usize {
+    let counts = at_every_point((0, TABLES), frames, before, during);
+    assert!(counts.0 + counts.1 > 0);
+    counts.1
+}
+
+fn while_a_block_that_has_it_is_split_or_was(frames: usize) {
+    let mut waited = waits_for_window(frames, keep_a_table, |v| store_to_table_of(v, KERNEL));
+    waited += waits_for_window(frames, split, |v| store_to_table_of(v, NEAR));
+    // Each needs a table of its own.
+    waited += waits_for_window(frames, split, |v| {
+        for n in 1..8 {
+            let va = NEAR + n * (2 << 20);
+            map(v.h.on.machine, 0, va, MEMORY | OPEN);
+            v.fill_for(0, va, Access::Write);
+        }
+        store_to_table_of(v, FAR);
+    });
+    assert!(waited > 0);
+}
+
+/// As few frames as there may be.
+#[test]
+fn while_a_block_that_has_it_is_split_or_was_and_room_is_short() {
+    while_a_block_that_has_it_is_split_or_was(16);
+}
+
+#[test]
+fn while_a_block_that_has_it_is_split_or_was_and_there_is_room() {
+    while_a_block_that_has_it_is_split_or_was(40);
+}
+
+#[test]
+fn while_a_split_block_that_has_it_goes_or_becomes_something_else() {
+    let entry_is = |v: &Vcpu<'_>, value: fn(u64) -> u64| {
+        let entry = window_entry(v.h.on.machine);
+        let mut w = v.h.on.machine.world();
+        // Not if it is gone already.
+        if let Some(entry) = w.tables.get_mut(&entry).filter(|entry| **entry != 0) {
+            *entry = value(*entry);
+        }
+    };
+    let mut waited = waits_for_window(40, split, |v| v.look());
+    waited += waits_for_window(40, split, |v| v.enter(1));
+    // Pages where the block was.
+    waited += waits_for_window(40, split, |v| {
+        let table = SPARE_TABLE + 9 * 8;
+        let mut w = v.h.on.machine.world();
+        w.tables.insert(table, MEMORY | OPEN);
+        drop(w);
+        entry_is(v, |_| SPARE_TABLE | 3);
+        v.fill(0, TABLES + 9 * PAGE);
+    });
+    // Another block, which only lets be read.
+    waited += waits_for_window(40, split, |v| {
+        entry_is(v, |entry| entry | 1 << 7);
+        v.fill(0, TABLES + 9 * PAGE);
+        v.fill(0, TABLES + PAGE);
+    });
+    waited += waits_for_window(40, split, |v| {
+        let machine = v.h.on.machine;
+        let regime = machine.world().guest.spaces[0].regime;
+        let at = machine.world().guest.entry_of(0, NEAR);
+        let gone = v.gone;
+        v.shadow.by_hand_with(&v.h, |shadow, h| {
+            let was_gone = gone.get();
+            let found = walk(h, &regime, TABLES + (at - TABLES_AT), false).is_ok();
+            if found {
+                shadow.writes(h, at);
+            }
+            (h.before)(false);
+            let went = found && was_gone != gone.get();
+            assert!(!went, "a page went under an access");
+        });
+    });
+    assert!(waited > 0);
+}
+
+/// One vCPU moves a page of the kernel's, and another does a `TLBI` of all for itself, each time that one of them has gone a step further. Once
+/// the store is there to see, the next `TLBI` of the other has to find it.
+#[test]
+fn a_store_to_a_table_is_found_by_the_next_tlbi_of_all() {
+    let new = (MEMORY + 5 * PAGE) | OPEN;
+    // Looks in the middle of a write that found what was there to see, and stores in the middle of a look.
+    let found = [Cell::new(0), Cell::new(0)];
+    let ways = WINDOWS.into_iter().map(Some).chain([None]);
+    let ways = ways.flat_map(|way| [(way, false, None), (way, true, None)]);
+    // The writer has few frames, and as many tables of the low half: with some number of them there is none for the split.
+    let full = (4..12).map(|tables| (Some(WINDOWS[0]), true, Some(tables)));
+    for (window, forwards, tables) in ways.chain(full) {
+        // Which of the two goes on at each step of the other's.
+        // `new_table`: the looker has forgotten what it has compared, and the writer does a `TLBI` of its own behind the store.
+        for (looker_stops, new_table) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            for (point, out) in (0..).flat_map(|point| [(point, 0), (point, usize::MAX)]) {
+                let frames = if tables.is_some() { 16 } else { 60 };
+                let (machine, shape) = machine_of(1, true, frames, 2);
+                machine.world().forwards = forwards;
+                let entry = machine.world().guest.entry_of(0, KERNEL);
+                map(&machine, 0, KERNEL, MEMORY | OPEN);
+                let on = |cpu| On {
+                    machine: &machine,
+                    cpu,
+                };
+                let regime = machine.world().guest.spaces[0].regime;
+                let nothing = |_| {};
+                let plain = |cpu| Watched {
+                    on: on(cpu),
+                    before: &nothing,
+                };
+                let shadow = |cpu| {
+                    let h = plain(cpu);
+                    let mut shadow = Shadow::new(&h, shape, cpu, Some(RESERVED));
+                    let Space { key, regime } = machine.world().guest.spaces[0];
+                    assert_eq!(shadow.enter(&h, &regime, key), Ok(()));
+                    RefCell::new(shadow)
+                };
+                let (looker, writer) = (shadow(0), shadow(1));
+                let look = |h: &Watched<'_>| {
+                    let mut shadow = looker.borrow_mut();
+                    shadow.invalidate_here(h, &regime, Op::All);
+                };
+                let write = |h: &Watched<'_>, at: u64, value: u64| {
+                    let store = || on(1).step().push(1, Pending::Table(at, value));
+                    let mut shadow = writer.borrow_mut();
+                    let Some(window) = window else {
+                        return shadow.by_hand_with(h, |shadow, h| {
+                            shadow.writes(h, at);
+                            h.step();
+                            store();
+                        });
+                    };
+                    let va = window + (at - TABLES_AT);
+                    while (machine.world().translate(1, va, true, false, true)).is_none() {
+                        let filled = shadow.fill(h, &regime, va, Access::Write, false, false);
+                        assert_eq!(filled, Ok(Filled::Mapped));
+                    }
+                    h.step();
+                    store();
+                };
+                let reach = || {
+                    let filled = looker.borrow_mut().fill(
+                        &plain(0),
+                        &regime,
+                        KERNEL,
+                        Access::Read,
+                        false,
+                        false,
+                    );
+                    assert_eq!(filled, Ok(Filled::Mapped));
+                };
+                // Both have mappings, the writer one that writes, until nobody can write unseen.
+                reach();
+                write(&plain(1), entry + 8, 0);
+                for _ in 0..8 {
+                    look(&plain(0));
+                    writer
+                        .borrow_mut()
+                        .invalidate_here(&plain(1), &regime, Op::All);
+                }
+                for n in 0..tables.unwrap_or(0) {
+                    let va = NEAR + (n + 1) * (2 << 20);
+                    map(&machine, 0, va, MEMORY | OPEN);
+                    let mut shadow = writer.borrow_mut();
+                    let filled = shadow.fill(&plain(1), &regime, va, Access::Read, false, false);
+                    assert_eq!(filled, Ok(Filled::Mapped));
+                }
+                if new_table {
+                    looker.borrow_mut().drop_all(&plain(0));
+                    reach();
+                }
+                machine.world().drain(0, usize::MAX);
+                machine.world().drain(1, usize::MAX);
+                assert!(machine.world().kept()[0] > 0);
+                assert!(
+                    machine
+                        .world()
+                        .translate(0, KERNEL, false, false, true)
+                        .is_some()
+                );
+
+                let (left, fired) = (Cell::new(Some(point)), Cell::new(false));
+                let meanwhile = |_| {
+                    match left.get() {
+                        Some(0) => left.set(None),
+                        Some(n) => return left.set(Some(n - 1)),
+                        None => return,
+                    }
+                    fired.set(true);
+                    if looker_stops {
+                        machine.world().drain(0, out);
+                        write(&plain(1), entry, new);
+                        if new_table {
+                            writer
+                                .borrow_mut()
+                                .invalidate_here(&plain(1), &regime, Op::All);
+                        }
+                        machine.world().drain(1, out);
+                    } else {
+                        machine.world().drain(1, out);
+                        let there = machine.world().tables[&entry] == new;
+                        look(&plain(0));
+                        check(&machine, there);
+                        found[0].set(found[0].get() + usize::from(there));
+                    }
+                };
+                fn check(machine: &Machine, there: bool) {
+                    let mut w = machine.world();
+                    let reached = w.translate(0, KERNEL, false, false, true);
+                    assert!(!there || reached.is_none(), "a store went unseen");
+                }
+                let h = Watched {
+                    on: on(if looker_stops { 0 } else { 1 }),
+                    before: &meanwhile,
+                };
+                if looker_stops {
+                    look(&h);
+                } else {
+                    write(&h, entry, new);
+                }
+                left.set(None);
+                if !fired.get() {
+                    break;
+                }
+                machine.world().drain(1, usize::MAX);
+                look(&plain(0));
+                check(&machine, true);
+                found[1].set(found[1].get() + usize::from(looker_stops));
+            }
+        }
+    }
+    assert!(found.iter().all(|n| n.get() > 0), "{found:?}");
 }

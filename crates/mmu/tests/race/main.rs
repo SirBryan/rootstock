@@ -17,18 +17,27 @@ mod x86;
 
 #[cfg(test)]
 mod tests {
-    use crate::arm::{Counts, Guest, MEMORY_MOVED, Question, Space, Use};
+    use crate::arm::{
+        Counts, Guest, MEMORY_MOVED, Move, Own, PAGES_OF_TABLES, Question, Release, Space, Use,
+        WINDOWS, page_of_tables,
+    };
     use crate::x86::{Broken, Machine, On, Pending, RESERVED, Random, Rates};
     use mmu::{Access, Failed, Filled, Hardware, Op, Regime, Shadow, Shape, walk};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+    /// Where the vCPUs' own pages are, four places for each.
+    const FRAMES: u64 = 0x4_0000_0000;
+
     /// A vCPU: `shadow`, used the way the monitor is to use it, and the ARM code on it.
     struct Vcpu<'a> {
         on: On<'a>,
         shadow: Shadow,
         space: usize,
+        /// What the CPU's registers say now, and whether that is the space of its own.
+        regime: Regime,
+        in_own: bool,
         /// Where the pages of `Guest::own` are, or 0.
         own: [u64; 2],
     }
@@ -36,10 +45,13 @@ mod tests {
     impl Vcpu<'_> {
         fn new(on: On<'_>, shape: Shape) -> Vcpu<'_> {
             let shadow = Shadow::new(&on, shape, on.cpu, Some(RESERVED));
+            let regime = on.step().guest.spaces[0].regime;
             let mut v = Vcpu {
                 on,
                 shadow,
                 space: 0,
+                regime,
+                in_own: false,
                 own: [0; 2],
             };
             v.enter(on.cpu % 2);
@@ -54,7 +66,7 @@ mod tests {
             let Space { key, regime } = self.on.step().guest.spaces[space];
             let done = self.shadow.enter(&self.on, &regime, key);
             assert_eq!(done, Ok(()));
-            self.space = space;
+            (self.space, self.regime, self.in_own) = (space, regime, false);
         }
 
         /// Between two ARM instructions.
@@ -146,6 +158,12 @@ mod tests {
                     .and_then(|leaf| leaf.check(access, what.user, pan).map(|()| leaf));
                 if let Ok(leaf) = leaf {
                     let (pa, by_hand) = (leaf.at(what.va), true);
+                    let mut w = on.machine.world();
+                    if w.broken == Broken::ByHand {
+                        // The host takes the CPU away now, or it takes hundreds of runs until one shows it.
+                        w.cpus[on.cpu].stalled_until = w.steps + 2000;
+                    }
+                    drop(w);
                     Self::reach(
                         *on,
                         Use {
@@ -208,14 +226,68 @@ mod tests {
             result
         }
 
-        fn store_all(&self, stores: &[Pending]) {
-            // A run's entries are alike, so others need not get between any two of them.
-            for some in stores.chunks(8) {
-                let mut w = self.on.step();
-                for store in some {
-                    w.push(self.on.cpu, store.clone());
+        fn store_all(&mut self, stores: &[Pending]) {
+            let page = |store: &Pending| match store {
+                Pending::Table(at, _) => page_of_tables(*at),
+                _ => None,
+            };
+            for same in stores.chunk_by(|a, b| page(a) == page(b)) {
+                // A run's entries are alike, so others need not get between any two of them.
+                for some in same.chunks(8) {
+                    match some[0] {
+                        Pending::Table(at, _) => self.store_tables(at, some),
+                        _ => self.push_all(some),
+                    }
                 }
             }
+        }
+
+        fn push_all(&self, stores: &[Pending]) {
+            let mut w = self.on.step();
+            for store in stores {
+                w.push(self.on.cpu, store.clone());
+            }
+        }
+
+        /// Stores to one page of ARM's tables, the first one to `at`, by any of the ways that lead there.
+        fn store_tables(&mut self, at: u64, stores: &[Pending]) {
+            let on = self.on;
+            let has_low = !self.in_own && self.space != 2;
+            let va = WINDOWS[self.below(if has_low { 3 } else { 2 })] + (at - 0x1000_0000);
+            let mut by_hand = self.below(4) == 0;
+            for _ in 0..300 {
+                self.boundary();
+                if by_hand {
+                    let regime = self.regime;
+                    self.shadow.by_hand_with(&on, |shadow, h| {
+                        let leaf = walk(h, &regime, va, false).expect("the tables are mapped");
+                        assert_eq!(leaf.at(va), at);
+                        if h.step().broken != Broken::Writes {
+                            shadow.writes(h, at);
+                        }
+                        let mut w = h.step();
+                        stores.iter().for_each(|s| w.push(h.cpu, s.clone()));
+                    });
+                    return;
+                }
+                {
+                    let mut w = on.step();
+                    if let Some(pa) = w.translate(on.cpu, va, true, false, true) {
+                        if pa != at + MEMORY_MOVED {
+                            w.fail("a store to a table goes elsewhere");
+                        }
+                        stores.iter().for_each(|s| w.push(on.cpu, s.clone()));
+                        return;
+                    }
+                }
+                let regime = self.regime;
+                let filled = self
+                    .shadow
+                    .fill(&on, &regime, va, Access::Write, false, false);
+                by_hand = matches!(filled, Ok(Filled::ByHand(_)));
+                assert!(filled.is_ok(), "{filled:?}");
+            }
+            on.step().fail("a store to a table never gets done");
         }
 
         fn invalidate(&mut self, change: usize) {
@@ -331,11 +403,13 @@ mod tests {
         /// CPU, or a program that has run on one. If the tables of that program are not in use, no ARM CPU
         /// walks them. So a kernel may do the `TLBI` before it writes them, and says nothing then.
         fn change_own(&mut self) {
-            const FRAMES: u64 = 0x4_0000_0000;
             let (on, before) = (self.on, self.space);
             let (own, pages) = on.step().guest.own[on.cpu];
             let outside = on.step().guest.spaces[before].regime;
             let which = self.below(2);
+            if !self.may_move(on.cpu, which) {
+                return;
+            }
             let (page, of_program) = (pages[which], which == 0);
             for _ in 0..=self.below(3) {
                 let to = FRAMES + (on.cpu * 4 + self.below(4)) as u64 * 0x4000;
@@ -378,11 +452,69 @@ mod tests {
                     self.reach_own(&outside, page.va, to);
                 }
             }
+            self.push_all(&[Pending::Release(Release::Own(on.cpu, which, None))]);
+        }
+
+        fn may_move(&self, cpu: usize, which: usize) -> bool {
+            let mut w = self.on.step();
+            let state = &mut w.guest.moves[cpu][which];
+            let may = *state == Move::Anybody;
+            if may {
+                *state = Move::Busy;
+            }
+            may
+        }
+
+        /// Moves the own page of another vCPU, and leaves the `TLBI` to that one.
+        fn move_others(&mut self) {
+            let cpus = self.on.step().cpus.len();
+            let (cpu, which) = (self.below(cpus), self.below(2));
+            if cpu == self.on.cpu || !self.may_move(cpu, which) {
+                return;
+            }
+            let page = self.on.step().guest.own[cpu].1[which];
+            let to = FRAMES + (cpu * 4 + self.below(4)) as u64 * 0x4000;
+            self.store_all(&[
+                Pending::Table(page.entry, page.at(to)),
+                Pending::Release(Release::Own(cpu, which, Some(to))),
+            ]);
+        }
+
+        /// Another vCPU has moved a page of this one's own, and said so.
+        fn follow_moves(&mut self) {
+            let (on, before) = (self.on, self.space);
+            for which in 0..2 {
+                let Move::Told(to) = on.step().guest.moves[on.cpu][which] else {
+                    continue;
+                };
+                let (own, pages) = on.step().guest.own[on.cpu];
+                let Own { va, .. } = pages[which];
+                if which == 0 {
+                    self.enter_own(&own);
+                }
+                let regime = self.regime;
+                let range = Op::Range {
+                    asid: None,
+                    va,
+                    len: 0x4000,
+                };
+                let op = if self.below(3) == 0 { range } else { Op::All };
+                self.shadow.invalidate_here(&on, &regime, op);
+                self.own[which] = to;
+                self.reach_own(&regime, va, to);
+                if which == 0 {
+                    self.enter(before);
+                }
+                let mut w = on.step();
+                w.guest.counts.moved += 1;
+                w.guest.moves[on.cpu][which] = Move::Anybody;
+            }
         }
 
         fn enter_own(&mut self, own: &Space) {
             let done = self.shadow.enter(&self.on, &own.regime, own.key);
             assert_eq!(done, Ok(()));
+            (self.regime, self.in_own) = (own.regime, true);
         }
 
         /// A load that has to reach the page at `pa`.
@@ -408,6 +540,12 @@ mod tests {
 
         fn act(&mut self) {
             self.boundary();
+            self.follow_moves();
+            let dice = self.below(8);
+            if dice < self.on.step().rates.all {
+                let regime = self.regime;
+                self.shadow.invalidate_here(&self.on, &regime, Op::All);
+            }
             match self.below(40) {
                 0..=2 => {
                     let spaces = self.on.step().guest.spaces.len();
@@ -434,6 +572,7 @@ mod tests {
                 }
                 20 => self.wait_for_all(),
                 21 => self.change_own(),
+                22 | 23 => self.move_others(),
                 // The page that the ARM kernel has just been asked for, before the program is back.
                 18 | 19 => {
                     let va = {
@@ -455,6 +594,8 @@ mod tests {
             frames: random.pick(&[16, 17, 20, 30, 100]),
             sets: 2 + random.below(3),
             log: random.pick(&[4, 16, 64]),
+            pages: PAGES_OF_TABLES,
+            settled: random.pick(&[1, 1, 2]),
         };
         let rates = Rates {
             switch: random.pick(&[2, 6, 20, 60]),
@@ -464,6 +605,7 @@ mod tests {
             hold: random.pick(&[2, 10, 50]),
             interrupt: random.pick(&[1, 3]),
             as_user: random.pick(&[1, 5, 40]),
+            all: random.pick(&[0, 3, 8]),
         };
         let spaces = 2 + random.below(3);
         let guest = Guest::new(&mut random, spaces, shape.cpus);
@@ -494,7 +636,13 @@ mod tests {
                 println!("{line}");
             }
         }
-        end.map(|()| (w.guest.counts, w.steps))
+        let [kept, written] = w.kept();
+        let counts = Counts {
+            kept,
+            written,
+            ..w.guest.counts
+        };
+        end.map(|()| (counts, w.steps))
     }
 
     fn setting(name: &str, otherwise: u64) -> u64 {
@@ -574,6 +722,7 @@ mod tests {
             Broken::StoreOrder,
             Broken::LowEnd,
             Broken::Held,
+            Broken::Writes,
         ] {
             let (failures, ..) = search(0, 20_000, broken, false);
             println!("{broken:?}: {failures:?}");

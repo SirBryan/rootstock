@@ -1,5 +1,7 @@
 //! `shadow` step by step on one CPU: what is seldom enough, or exact enough, to be spelled out.
-use crate::arm::{Guest, MEMORY_ENDS, MEMORY_MOVED, SPARE_TABLE, Space};
+use crate::arm::{
+    Guest, MEMORY_ENDS, MEMORY_MOVED, PAGES_OF_TABLES, SPARE_TABLE, Space, TABLES_AT, WINDOWS,
+};
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
 use mmu::{Access, Failed, Fault, Filled, Key, Op, Reason, Regime, Registers, Shadow, Shape};
 
@@ -24,6 +26,8 @@ pub(crate) fn machine_of(seed: u64, tags: bool, frames: usize, cpus: usize) -> (
         frames,
         sets: 3,
         log: 8,
+        pages: PAGES_OF_TABLES,
+        settled: 2,
     };
     let never = usize::MAX;
     let rates = Rates {
@@ -34,6 +38,7 @@ pub(crate) fn machine_of(seed: u64, tags: bool, frames: usize, cpus: usize) -> (
         hold: never,
         interrupt: 1,
         as_user: 1,
+        all: 0,
     };
     let mut random = Random(seed);
     let guest = Guest::new(&mut random, 4, cpus);
@@ -95,6 +100,44 @@ impl<'a> One<'a> {
     fn reach(&self, va: u64) -> Option<u64> {
         let pa = self.on.machine.world().translate(0, va, false, false, true);
         pa.map(|pa| pa - MEMORY_MOVED)
+    }
+
+    /// The kernel writes ARM's entry for the page at `va` through a window, or by hand. How often that faulted.
+    fn write(&mut self, window: Option<u64>, va: u64, value: u64) -> usize {
+        let at = self.on.machine.world().guest.entry_of(self.space, va);
+        let Some(window) = window else {
+            let shadow = &mut self.shadow;
+            shadow.by_hand_with(&self.on, |shadow, h| shadow.writes(h, at));
+            self.on.machine.world().tables.insert(at, value);
+            return 0;
+        };
+        let to = window + (at - TABLES_AT);
+        for faults in 0..3 {
+            let mut w = self.on.machine.world();
+            if w.translate(0, to, true, false, true).is_some() {
+                w.tables.insert(at, value);
+                return faults;
+            }
+            drop(w);
+            let regime = self.on.machine.world().guest.spaces[self.space].regime;
+            let filled = self
+                .shadow
+                .fill(&self.on, &regime, to, Access::Write, false, false);
+            assert_eq!(filled, Ok(Filled::Mapped));
+        }
+        panic!("the store faults again and again")
+    }
+
+    /// `TLBI`s of all until nobody can write the tables in use unseen. How many of ARM's words the last one read.
+    fn settle(&mut self) -> u64 {
+        (0..8).map(|_| self.look()).last().unwrap()
+    }
+
+    /// One, and how many of ARM's words it read.
+    fn look(&mut self) -> u64 {
+        let before = self.on.machine.world().reads;
+        self.invalidate_here(Op::All);
+        self.on.machine.world().reads - before
     }
 
     /// `TLBI` for this CPU alone.
@@ -596,87 +639,6 @@ fn a_tlbi_for_one_cpu_reaches_the_kernels_half() {
 }
 
 #[test]
-fn a_tlbi_of_all_puts_off_the_kernels_tables_that_the_cpu_has_not_gone_by() {
-    let (machine, shape) = machine(false, 40);
-    let mut one = One::new(&machine, shape);
-    let there = KERNEL + (1 << 21);
-    let [used, same, goes] = [KERNEL, there, there + PAGE];
-    let [moves, told] = [9, 17].map(|n| there + n * PAGE);
-    for (n, va) in (0..).zip([used, same, goes, moves, told]) {
-        one.set(va, (MEMORY + n * PAGE) | OPEN);
-        one.touch(va);
-    }
-    one.invalidate_here(Op::All);
-    assert!(one.reach(used).is_some());
-    one.set(goes, 0);
-    one.set(moves, (MEMORY + 7 * PAGE) | OPEN);
-    one.invalidate_here(Op::All);
-    assert_eq!(one.reach(used), Some(MEMORY));
-    for va in [same, goes, moves, told] {
-        assert_eq!(one.reach(va), None);
-    }
-    // Another vCPU's finds nothing to drop there now.
-    one.set(told, 0);
-    one.invalidate(None, told, PAGE);
-    one.touch(same);
-    assert_eq!(one.reach(same), Some(MEMORY + PAGE));
-    for va in [goes, moves, told] {
-        assert_eq!(one.reach(va), None);
-    }
-    one.touch(moves);
-    assert_eq!(one.reach(moves), Some(MEMORY + 7 * PAGE));
-}
-
-#[test]
-fn a_table_that_is_put_off_outlives_what_happens_meanwhile() {
-    let there = KERNEL + (1 << 21);
-    // Another vCPU's `TLBI`s, twice, a further one of this vCPU, other address spaces, more of them than there is room
-    // for, and all tables given up.
-    let meanwhile: [fn(&mut One<'_>, u64); 5] = [
-        |one, va| {
-            one.set(va, (MEMORY + 5 * PAGE) | OPEN);
-            one.invalidate(None, va, PAGE);
-            one.set(va, (MEMORY + 6 * PAGE) | OPEN);
-            one.invalidate(None, va, PAGE);
-        },
-        |one, _| one.invalidate_here(Op::All),
-        |one, _| [1, 0].into_iter().for_each(|space| one.enter(space)),
-        |one, _| {
-            for space in [1, 3, 0] {
-                one.enter(space);
-                for va in [NEAR, NEAR + (1 << 21), NEAR + (2 << 21), FAR] {
-                    one.set(va, (MEMORY + 7 * PAGE) | OPEN | NOT_GLOBAL);
-                    one.touch(va);
-                }
-            }
-        },
-        |one, _| {
-            one.shadow.drop_all(&one.on);
-            one.touch_kernel();
-        },
-    ];
-    for (n, happens) in meanwhile.into_iter().enumerate() {
-        let (machine, shape) = machine(true, 16);
-        let mut one = One::new(&machine, shape);
-        for page in [0, 9] {
-            one.set(there + page * PAGE, (MEMORY + page * PAGE) | OPEN);
-            one.touch(there + page * PAGE);
-        }
-        one.invalidate_here(Op::All);
-        one.invalidate_here(Op::All);
-        assert_eq!(one.reach(there), None);
-        happens(&mut one, there);
-        assert_eq!(one.reach(there), None, "{n}");
-        // By another page of it, and then itself.
-        one.touch(there + 9 * PAGE);
-        let now = if n == 0 { MEMORY + 6 * PAGE } else { MEMORY };
-        assert!([None, Some(now)].contains(&one.reach(there)), "{n}");
-        one.touch(there);
-        assert_eq!(one.reach(there), Some(now), "{n}");
-    }
-}
-
-#[test]
 fn a_block_that_became_pages_goes_as_a_whole() {
     let (machine, shape) = machine(false, 40);
     let mut one = One::new(&machine, shape);
@@ -912,4 +874,344 @@ fn a_space_keeps_its_tables_while_another_of_its_asid_is_used() {
     assert_eq!(one.reach(NEAR), None);
     one.enter(0);
     assert_eq!(one.reach(NEAR), Some(MEMORY));
+}
+
+/// The ways to write a table: the windows, and by hand.
+fn ways() -> impl Iterator<Item = Option<u64>> {
+    WINDOWS.into_iter().map(Some).chain([None])
+}
+
+#[test]
+fn tables_that_nobody_writes_are_not_read_again_and_others_are() {
+    for way in ways() {
+        for base in [NEAR, KERNEL] {
+            for changed in 0..4 {
+                let (machine, shape) = machine(true, 60);
+                let mut one = One::new(&machine, shape);
+                let page = |n: u64| base + n * PAGE;
+                for n in 0..4 {
+                    one.set(page(n), (MEMORY + n * PAGE) | OPEN);
+                    one.touch(page(n));
+                }
+                // Writing by a window before they are kept leaves a mapping that writes.
+                one.write(way, page(7), 0);
+                let first = one.look();
+                let settled = one.settle();
+                // Two tables on the way, and those of the windows.
+                assert!(settled + 4 <= first, "{first} words, then {settled}");
+                assert_eq!(one.look(), settled);
+                // To read a table stops nobody from keeping it.
+                let [_, stopped] = machine.world().kept();
+                for window in WINDOWS {
+                    let table = machine.world().guest.entry_of(0, base);
+                    one.invalidate(None, window, PAGE);
+                    one.touch(window + (table - TABLES_AT));
+                    let mut w = machine.world();
+                    let written = w.translate(0, window + (table - TABLES_AT), true, false, true);
+                    assert_eq!(written, None, "a store goes through unseen");
+                }
+                assert_eq!(machine.world().kept()[1], stopped);
+                let settled = one.settle();
+                for round in 0..3 {
+                    let faults = one.write(way, page(changed), 0);
+                    assert!(faults > 0 || way.is_none(), "nobody asked before a store");
+                    assert_eq!(one.reach(page(changed)), Some(MEMORY + changed * PAGE));
+                    assert!(one.look() > settled, "round {round}");
+                    for n in 0..4 {
+                        let there = (n != changed).then_some(MEMORY + n * PAGE);
+                        assert_eq!(one.reach(page(n)), there, "{way:x?}, {n}, round {round}");
+                    }
+                    // Not twice in a row, or it would be let go.
+                    one.look();
+                    one.write(way, page(changed), (MEMORY + changed * PAGE) | OPEN);
+                    one.touch(page(changed));
+                    one.look();
+                    assert_eq!(one.settle(), settled, "round {round}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_that_is_written_all_the_time_costs_no_faults() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.set(KERNEL, MEMORY | OPEN);
+    one.touch(KERNEL);
+    one.settle();
+    let entry = |n: u64| (MEMORY + (n & 3) * PAGE) | OPEN;
+    let faults: Vec<usize> = (1..40)
+        .map(|n| {
+            let faults = one.write(Some(WINDOWS[0]), KERNEL, entry(n));
+            one.invalidate_here(Op::All);
+            assert_eq!(one.reach(KERNEL), None);
+            one.touch(KERNEL);
+            faults
+        })
+        .collect();
+    assert!(faults.iter().sum::<usize>() < 8, "{faults:?}");
+}
+
+#[test]
+fn tables_that_were_not_in_use_may_not_write_unseen_either() {
+    let low = WINDOWS[2];
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.set(KERNEL, MEMORY | OPEN);
+    one.touch(KERNEL);
+    // This space writes there now, and another one is used while the page comes to be kept.
+    one.enter(1);
+    one.write(Some(low), KERNEL + PAGE, 0);
+    one.enter(0);
+    one.settle();
+    for _ in 0..3 {
+        one.enter(1);
+        assert!(one.write(Some(low), KERNEL, 0) > 0);
+        // The mapping that writes stays behind once more.
+        one.enter(0);
+        one.look();
+        assert_eq!(one.reach(KERNEL), None);
+        one.set(KERNEL, MEMORY | OPEN);
+        one.touch(KERNEL);
+        one.settle();
+    }
+}
+
+#[test]
+fn what_comes_from_another_table_meanwhile_is_compared() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    one.set(NEAR, MEMORY | OPEN);
+    one.touch(NEAR);
+    one.settle();
+    // For a moment another table is there, or this one with a right less, and a page is touched just then. All
+    // of that is above the tables that are kept.
+    let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+    let table = machine.world().tables[&link];
+    machine
+        .world()
+        .tables
+        .insert(SPARE_TABLE + 8, (MEMORY + 9 * PAGE) | OPEN);
+    one.set(NEAR + PAGE, (MEMORY + PAGE) | OPEN);
+    one.settle();
+    for (other, reached) in [
+        (SPARE_TABLE | 3, MEMORY + 9 * PAGE),
+        (table | 1 << 62, MEMORY + PAGE),
+    ] {
+        machine.world().tables.insert(link, other);
+        one.touch(NEAR + PAGE);
+        assert_eq!(one.reach(NEAR + PAGE), Some(reached));
+        machine.world().tables.insert(link, table);
+        one.look();
+        assert_eq!(one.reach(NEAR + PAGE), None);
+        assert_eq!(one.reach(NEAR), Some(MEMORY));
+        one.settle();
+    }
+}
+
+/// The kernel's window to all tables, a block of 32 MiB, once one of its pages has been written while others are
+/// kept. That page is in the window's first 2 MiB, which are pages in x86 now.
+fn with_a_split_block(then: impl Fn(&mut One<'_>, &Machine, u64)) {
+    for touched in [&[][..], &[1, 5]] {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        let window = WINDOWS[0];
+        one.set(KERNEL, MEMORY | OPEN);
+        one.touch(KERNEL);
+        one.write(Some(window), KERNEL, MEMORY | OPEN);
+        for n in touched {
+            one.touch(window + (n << 21));
+        }
+        one.settle();
+        assert_eq!(one.write(Some(window), KERNEL, MEMORY | OPEN), 1);
+        let link = machine.world().guest.table_above(0, KERNEL) + (window >> 25 & 0x7ff) * 8;
+        then(&mut one, &machine, link);
+    }
+}
+
+#[test]
+fn what_lies_beside_a_table_in_a_block_is_written_without_a_fault() {
+    with_a_split_block(|one, _, _| {
+        for round in 0..3 {
+            for va in [WINDOWS[0] + (1 << 20), WINDOWS[0] + (2 << 21) - 8] {
+                let mut w = one.on.machine.world();
+                let reached = w.translate(0, va, true, false, true);
+                assert!(reached.is_some(), "{va:#x}, round {round}");
+            }
+            one.look();
+            // The table itself is kept again, and can still be read.
+            assert_eq!(one.write(Some(WINDOWS[0]), KERNEL, MEMORY | OPEN), 1);
+            one.look();
+            let table = one.on.machine.world().guest.entry_of(0, KERNEL);
+            assert_eq!(one.reach(WINDOWS[0] + (table - TABLES_AT)), Some(table));
+            one.settle();
+        }
+    });
+}
+
+#[test]
+fn a_split_block_goes_as_a_whole_too() {
+    let window = WINDOWS[0];
+    let everywhere = || (0..16).flat_map(|n| [window + (n << 21), window + (n << 21) + 0x12_3456]);
+    let range = |va, len| Op::Range {
+        asid: None,
+        va,
+        len,
+    };
+    for op in [
+        Op::All,
+        range(window + 5 * PAGE, PAGE),
+        range(window + (5 << 21), PAGE),
+    ] {
+        with_a_split_block(|one, machine, link| {
+            // What ARM still says stays.
+            one.invalidate_here(op);
+            assert_eq!(one.reach(window), Some(TABLES_AT));
+            let block = machine.world().tables.insert(link, 0x3_0000_0401);
+            one.invalidate_here(op);
+            for va in everywhere() {
+                assert_eq!(one.reach(va), None, "{op:?}, {va:#x}");
+            }
+            machine.world().tables.extend(block.map(|b| (link, b)));
+        });
+        with_a_split_block(|one, _, _| {
+            one.shadow.invalidate(&one.on, op);
+            one.shadow.finish(&one.on, 0);
+            for va in everywhere() {
+                assert_eq!(one.reach(va), None, "{op:?}, {va:#x}");
+            }
+        });
+    }
+}
+
+#[test]
+fn pages_where_a_split_block_was_replace_all_of_it() {
+    with_a_split_block(|one, machine, link| {
+        let window = WINDOWS[0];
+        let mut w = machine.world();
+        w.tables.insert(link, SPARE_TABLE | 3);
+        w.tables.insert(SPARE_TABLE + 9 * 8, MEMORY | OPEN);
+        drop(w);
+        one.touch(window + 9 * PAGE);
+        assert_eq!(one.reach(window + 9 * PAGE), Some(MEMORY));
+        for va in [window, window + (1 << 21), window + (5 << 21)] {
+            assert_eq!(one.reach(va), None);
+        }
+    });
+}
+
+#[test]
+fn an_access_by_hand_to_two_pages_stops_keeping_both_however_many_were_written() {
+    // How many were written before it since the last `TLBI`.
+    for written in 0..18 {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        // Entries on each of the four pages that a table takes.
+        let tables = [NEAR, FAR, KERNEL, PRIVATE, 3 << 25];
+        let pages: Vec<u64> = (tables.iter())
+            .flat_map(|base| (0..4).map(move |n| base + n * 512 * PAGE))
+            .collect();
+        for &va in &pages {
+            one.set(va, MEMORY | OPEN);
+            one.touch(va);
+        }
+        one.settle();
+        let at: Vec<u64> = {
+            let w = machine.world();
+            let at = pages.iter().map(|&va| w.guest.entry_of(0, va));
+            at.collect()
+        };
+        let keepers = |at| machine.world().keepers(at);
+        assert!(at.iter().all(|&at| keepers(at) == 1));
+        for &at in &at[..written] {
+            let shadow = &mut one.shadow;
+            shadow.by_hand_with(&one.on, |shadow, h| shadow.writes(h, at));
+            assert_eq!(keepers(at), 0);
+        }
+        let both = [at[18], at[19]];
+        one.shadow.by_hand_with(&one.on, |shadow, h| {
+            both.iter().for_each(|&at| shadow.writes(h, at));
+            assert_eq!(both.map(keepers), [0; 2], "{written} before it");
+        });
+    }
+}
+
+#[test]
+fn what_a_frame_was_compared_with_is_forgotten_when_it_becomes_another_table() {
+    // All three have their entries in one table of ARM's, the last two on another page of it than the first.
+    let [before, now, beside] = [0, 512, 512 + 128].map(|n| KERNEL + n * PAGE);
+    for looks in 0..8 {
+        let (machine, shape) = machine(true, 60);
+        let mut one = One::new(&machine, shape);
+        for va in [before, now, beside] {
+            one.set(va, MEMORY | OPEN);
+        }
+        one.touch(before);
+        one.settle();
+        // Somebody asks for the second page, and at some time it is kept.
+        one.touch(beside);
+        for _ in 0..looks {
+            one.look();
+        }
+        // The frame that the first had is the next one to be a table of the last level.
+        one.shadow.drop_all(&one.on);
+        one.touch(now);
+        one.write(None, now, (MEMORY + PAGE) | OPEN);
+        one.look();
+        assert_eq!(one.reach(now), None, "after {looks}");
+    }
+}
+
+#[test]
+fn a_look_at_a_part_of_a_table_does_not_speak_for_the_rest() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    // What lies in one cache line of ours is looked at together.
+    let pages = [KERNEL, KERNEL + 8 * PAGE];
+    for va in pages {
+        one.set(va, MEMORY | OPEN);
+        one.touch(va);
+    }
+    one.settle();
+    one.write(Some(WINDOWS[2]), pages[0], 0);
+    // The window is of the low half, so the page is kept again when the space is left, and nothing is compared then.
+    one.enter(1);
+    one.enter(0);
+    one.invalidate_here(Op::Range {
+        asid: None,
+        va: pages[1],
+        len: PAGE,
+    });
+    assert_eq!(one.reach(pages[1]), Some(MEMORY));
+    one.look();
+    assert_eq!(pages.map(|va| one.reach(va)), [None, Some(MEMORY)]);
+}
+
+#[test]
+fn a_block_that_was_written_whole_for_want_of_a_frame_is_kept_again() {
+    // With some number of tables there is no frame left for the block's pages.
+    for tables in 0..14 {
+        let (machine, shape) = machine(true, 16);
+        let mut one = One::new(&machine, shape);
+        for n in 0..tables {
+            one.set(NEAR + (n << 21), MEMORY | OPEN);
+        }
+        one.set(KERNEL, MEMORY | OPEN);
+        one.touch(KERNEL);
+        one.settle();
+        for round in 0..3 {
+            for n in 0..tables {
+                one.touch(NEAR + (n << 21));
+            }
+            one.write(Some(WINDOWS[0]), KERNEL, MEMORY | OPEN);
+            one.touch(KERNEL);
+            one.settle();
+            one.write(Some(WINDOWS[0]), KERNEL, 0);
+            one.look();
+            let how = format!("{tables} tables, round {round}");
+            assert_eq!(one.reach(KERNEL), None, "{how}");
+            one.set(KERNEL, MEMORY | OPEN);
+        }
+    }
 }

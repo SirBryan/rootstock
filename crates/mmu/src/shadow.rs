@@ -42,9 +42,16 @@
 //! neither, as [`Shadow::low_end`] tells them. The first one done by hand closes it, for as long as the set
 //! exists: such pages go, none comes, and units do the rest. All of it is this vCPU's own.
 //!
+//! 8. **What nobody has written isn't compared again.** Which of ARM's tables are written is known as the pages
+//!    that they lie on are read-only here: [`watch`].
+//!
 //! `tests/race` runs all of this on a simulated machine.
 use crate::regime::Regime;
-use crate::walk::{Access, Fault, Leaf, Noted, Tables, Walker, walk};
+use crate::walk::{Access, Fault, LastTable, Leaf, Noted, Tables, Walker};
+
+mod watch;
+
+use watch::{Compared, Watch};
 
 /// The machine around the tables: words of memory that all vCPUs see, and this vCPU's TLB. The
 /// words are read and written at once, and in the order x86 gives ordinary moves.
@@ -94,6 +101,8 @@ pub trait Hardware: Tables {
     fn guest_physical(&self, pa: u64) -> u64;
     /// Whether ARM physical `pa` is ordinary memory.
     fn is_memory(&self, pa: u64) -> bool;
+    /// Which of [`Shape::pages`] is at physical `at`, if one is. Those of 2 MiB at a multiple of that lie side by side.
+    fn page(&self, at: u64) -> Option<usize>;
 }
 
 /// How much room there is, the same for every vCPU of a machine.
@@ -106,6 +115,11 @@ pub struct Shape {
     pub sets: usize,
     /// Entries of the log of `TLBI`s. A vCPU that falls further behind throws its tables away.
     pub log: usize,
+    /// Of the ARM system's memory, 4 KiB each, those of which it is known when they are written, a multiple of 512.
+    pub pages: usize,
+    /// After so many `TLBI`s of all that found one of ARM's tables unchanged it is worth knowing when it is written,
+    /// and a vCPU looks as seldom for more of those. At least 1.
+    pub settled: u32,
 }
 
 /// Address spaces a vCPU can keep tables for.
@@ -133,44 +147,59 @@ const IN_USE: usize = 1;
 /// Odd while the vCPU does an ARM access by hand.
 const BY_HAND: usize = 2;
 const WORDS: usize = 512;
+/// What a vCPU has about each of its frames, by the words after one another. The next frame of its list.
+const LINK: usize = 0;
+/// Which [`LINE`]s of it have had an entry since it was empty, one bit each, so that nobody has to read or to clear
+/// 4 KiB for a few. All others are 0, in free frames too.
+const FILLED: usize = 1;
+/// Of a table of the last level: [`LastTable::packed`] of ARM's that all its entries were compared with, or 0; and
+/// what was known then of the page that has it, as [`watch`] says.
+const SEEN: usize = 2;
+const STATE: usize = 3;
+const ABOUT: usize = 4;
 /// Entries that lie in one cache line.
 const LINE: usize = 8;
-/// The bits of [`Shape::filled`] for a table's upper half.
+/// The bits of [`FILLED`] for a table's upper half.
 const UPPER: u64 = !0 << 32;
 
 impl Shape {
     /// Words before the first vCPU's frames: whole frames, zero at the start.
     pub const fn shared_words(&self) -> usize {
-        (self.cpu(self.cpus, 0)).next_multiple_of(WORDS)
+        (self.cpu(self.cpus, 0) + watch::SHARED).next_multiple_of(WORDS)
     }
 
-    /// Words of a vCPU: two for each frame, then the frames. Physically contiguous.
+    /// Words of a vCPU, a power of two: those about its frames and about [`Shape::pages`], then the frames. Physically
+    /// contiguous.
     pub const fn cpu_words(&self) -> usize {
-        ((2 * self.frames).div_ceil(WORDS) + self.frames) * WORDS
+        ((self.before_frames() + self.frames) * WORDS).next_power_of_two()
     }
 
-    /// All words.
+    /// All words. Behind the vCPUs' there is one for each of [`Shape::pages`].
     pub const fn words(&self) -> usize {
+        self.states() + self.pages
+    }
+
+    /// Where the words begin that say what is known of each page.
+    pub const fn states(&self) -> usize {
         self.shared_words() + self.cpus * self.cpu_words()
+    }
+
+    const fn before_frames(&self) -> usize {
+        (ABOUT * self.frames + watch::words(self.pages)).div_ceil(WORDS)
     }
 
     const fn cpu(&self, cpu: usize, word: usize) -> usize {
         ENTRIES + self.log * LOG_WORDS + cpu * CPU_WORDS + word
     }
 
-    /// For each frame the next one of its list.
-    fn links(&self, cpu: usize) -> usize {
+    /// The words about a vCPU's frames, [`ABOUT`] for each.
+    fn about(&self, cpu: usize) -> usize {
         self.shared_words() + cpu * self.cpu_words()
     }
 
-    /// For each frame which [`LINE`]s of it have had an entry since it was empty, one bit each, so that nobody has
-    /// to read or to clear 4 KiB for a few. All others are 0, in free frames too.
-    fn filled(&self, cpu: usize) -> usize {
-        self.links(cpu) + self.frames
-    }
-
-    fn pool(&self, cpu: usize) -> usize {
-        self.links(cpu) + (2 * self.frames).div_ceil(WORDS) * WORDS
+    /// The first of a vCPU's frames, as a word.
+    pub const fn pool(&self, cpu: usize) -> usize {
+        self.shared_words() + cpu * self.cpu_words() + self.before_frames() * WORDS
     }
 }
 
@@ -230,15 +259,15 @@ impl From<Fault> for Failed {
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
-/// The CPU has found its way by this entry.
-const ACCESSED: u64 = 1 << 5;
-/// Accessed and dirty, set from the start: the CPU need not write them, and nobody reads them, but the first of an
-/// entry that leads to pages of the high half: [`Shadow::compare`].
-const USED: u64 = ACCESSED | 1 << 6;
+/// Accessed and dirty, set from the start: nobody reads them, and the CPU need not write them.
+const USED: u64 = 1 << 5 | 1 << 6;
 const LARGE: u64 = 1 << 7;
 const GLOBAL: u64 = 1 << 8;
 /// Ours: ARM calls the mapping global.
 const ARM_GLOBAL: u64 = 1 << 9;
+/// Ours, in an entry of the second level: it leads to a table, and stands for one page of 2 MiB all the same. Its 512
+/// entries are all there, and come and go with it. So one page among them can be watched by itself.
+const SPLIT: u64 = 1 << 11;
 /// Ours: the size of the ARM mapping that this entry is a part of, in address bits.
 const PART_OF: u32 = 52;
 const NO_EXECUTE: u64 = 1 << 63;
@@ -266,7 +295,7 @@ fn part_of(entry: u64) -> u32 {
 
 /// The address bits that an entry for a page covers.
 fn size(entry: u64) -> u32 {
-    if entry & LARGE != 0 {
+    if entry & (LARGE | SPLIT) != 0 {
         LARGE_BITS
     } else {
         PAGE_BITS
@@ -286,7 +315,11 @@ fn largest_part(leaf: Leaf, va: u64) -> Leaf {
 }
 
 /// Whether ARM's tables no longer say what an entry does, by the entry and its address, for addresses in order.
-fn differs<H: Hardware>(h: &H, walker: &mut Walker<'_, H>) -> impl FnMut(u64, u64) -> bool {
+fn differs<H: Hardware>(
+    h: &H,
+    view: &View,
+    walker: &mut Walker<'_, H>,
+) -> impl FnMut(u64, u64) -> bool {
     // The last mapping found: x86's entries for one lie side by side.
     let mut known: Option<Leaf> = None;
     move |entry, at| {
@@ -297,7 +330,9 @@ fn differs<H: Hardware>(h: &H, walker: &mut Walker<'_, H>) -> impl FnMut(u64, u6
         };
         known = leaf.ok();
         !leaf.is_ok_and(|leaf| {
-            leaf.bits >= own && !leaf.allows.device && entry == value(h, &leaf, at, own)
+            leaf.bits >= own
+                && !leaf.allows.device
+                && view.allowed(h, entry) == value(h, &leaf, at, own)
         })
     }
 }
@@ -375,6 +410,8 @@ struct Set {
     /// A `TLBI` for this vCPU alone was about this part of the low half, first and last address, while the set
     /// was not in use: what it has there is compared with ARM's tables before it is used again.
     doubtful: Option<(u64, u64)>,
+    /// As [`Watch::looks`] was when it was last looked through.
+    looks: u64,
 }
 
 /// One vCPU's tables, for that vCPU alone.
@@ -382,6 +419,9 @@ struct Set {
 pub struct Shadow {
     shape: Shape,
     cpu: usize,
+    /// [`Shape::pool`] and [`Shape::about`] of this vCPU.
+    pool: usize,
+    about: usize,
     sets: [Set; SETS],
     /// The set in use.
     now: usize,
@@ -414,6 +454,7 @@ pub struct Shadow {
     /// Between [`Shadow::sleep`] and [`Shadow::wake`].
     asleep: bool,
     waiting_for: u64,
+    watch: Watch,
 }
 
 struct NoFrame;
@@ -449,10 +490,13 @@ impl Shadow {
             closed: false,
             kernels: false,
             doubtful: None,
+            looks: 0,
         };
         let mut s = Shadow {
             shape,
             cpu,
+            pool: shape.pool(cpu),
+            about: shape.about(cpu),
             sets: [empty; SETS],
             now: 0,
             free: NONE,
@@ -471,6 +515,7 @@ impl Shadow {
             waiting_count: 0,
             asleep: false,
             waiting_for: 0,
+            watch: Watch::new(&shape, cpu),
         };
         for frame in (1..shape.frames).rev() {
             s.release(h, frame);
@@ -481,15 +526,15 @@ impl Shadow {
     }
 
     fn word(&self, frame: usize, index: usize) -> usize {
-        self.shape.pool(self.cpu) + frame * WORDS + index
+        self.pool + frame * WORDS + index
     }
 
     fn physical<H: Hardware>(&self, h: &H, frame: usize) -> u64 {
-        h.frame(self.shape.pool(self.cpu)) + ((frame as u64) << PAGE_BITS)
+        h.frame(self.pool) + ((frame as u64) << PAGE_BITS)
     }
 
     fn release<H: Hardware>(&mut self, h: &H, frame: usize) {
-        h.store(self.shape.links(self.cpu) + frame, self.free);
+        h.store(self.about(frame, LINK), self.free);
         self.free = frame as u64;
     }
 
@@ -499,9 +544,24 @@ impl Shadow {
             return Err(NoFrame);
         }
         let frame = self.free as usize;
-        self.free = h.load(self.shape.links(self.cpu) + frame);
+        self.free = h.load(self.about(frame, LINK));
         self.clear(h, frame, !0);
+        // It may come to stand for other addresses, and so for another page of the same table.
+        h.store(self.about(frame, SEEN), 0);
         Ok(frame)
+    }
+
+    /// The same, for the tables in use: their high half, or the low one.
+    fn take_for<H: Hardware>(&mut self, h: &H, high: bool) -> Result<usize, NoFrame> {
+        let new = self.take(h)?;
+        let list = if high {
+            &mut self.high_frames
+        } else {
+            &mut self.sets[self.now].frames
+        };
+        let next = core::mem::replace(list, new as u64);
+        h.store(self.about(new, LINK), next);
+        Ok(new)
     }
 
     /// Clears those of these [`LINE`]s of a frame that have had an entry: a table mostly has a few.
@@ -520,9 +580,13 @@ impl Shadow {
         }
     }
 
+    fn about(&self, frame: usize, what: usize) -> usize {
+        self.about + ABOUT * frame + what
+    }
+
     /// The word that says which parts of a frame have entries.
     fn filled(&self, frame: usize) -> usize {
-        self.shape.filled(self.cpu) + frame
+        self.about(frame, FILLED)
     }
 
     /// Writes an entry. Whoever finds it also finds that there is something in its line.
@@ -539,7 +603,7 @@ impl Shadow {
     fn release_all<H: Hardware>(&mut self, h: &H, mut list: u64) {
         while list != NONE {
             let frame = list as usize;
-            list = h.load(self.shape.links(self.cpu) + frame);
+            list = h.load(self.about(frame, LINK));
             self.release(h, frame);
         }
     }
@@ -652,6 +716,9 @@ impl Shadow {
         if self.high_private.is_some_and(|asid| asid != key.asid) {
             self.drop_high(h);
         }
+        if self.has_open_low() {
+            self.keep_again(h, false);
+        }
         self.sets[old].followed = self.for_all_count;
         self.clock += 1;
         let sets = 0..self.shape.sets;
@@ -683,6 +750,7 @@ impl Shadow {
             (new.key, new.root, new.frames, new.high) = (Some(key), root, NONE, 0);
             (new.closed, new.kernels) = (false, false);
             new.followed = self.for_all_count;
+            new.looks = self.watch.looks;
             self.holders[usize::from(key.asid) % GROUPS] |= 1 << place;
             place
         };
@@ -705,6 +773,7 @@ impl Shadow {
         if let Some((va, last)) = self.sets[set].doubtful.take() {
             keep &= !self.compare(h, regime, self.sets[set].root, (va, last), false);
         }
+        self.withhold_low(h, set);
         if self.sets[set].high != self.high_time {
             self.renew_high(h, set);
         }
@@ -792,6 +861,9 @@ impl Shadow {
     /// what they still say stays. macOS does one over gigabytes at most switches between programs, as a rule
     /// for nothing that has changed.
     pub fn invalidate_here<H: Hardware>(&mut self, h: &H, regime: &Regime, op: Op) {
+        if op == Op::All {
+            self.watch_again(h);
+        }
         let (low, high) = match op {
             Op::All | Op::Space(_) => (Some(LOW), Some(HIGH)),
             Op::Range { va, len, .. } => match within_half(va, len) {
@@ -824,11 +896,6 @@ impl Shadow {
     /// Drops the mappings between two addresses that ARM's tables no longer have like that. What was doubtful
     /// before now is not any more: a later change comes with a `TLBI` of its own. `loaded`: the CPU is using
     /// these tables. Whether anything went.
-    ///
-    /// Of all of the high half only those tables of the last level are compared that the CPU has gone by since the
-    /// last time. The entries that lead to the others lose [`PRESENT`] and keep the rest, and [`Shadow::table`]
-    /// compares such a table when something there is touched. A kernel has thousands of them, and touches some
-    /// hundred from one time to the next.
     fn compare<H: Hardware>(
         &self,
         h: &H,
@@ -838,39 +905,44 @@ impl Shadow {
         loaded: bool,
     ) -> bool {
         let (view, mut walker, mut gone) = (self.view(h), Walker::new(h, regime), false);
-        let puts_off = part == HIGH;
-        // Then the TLB forgets everything at the end, and until then nothing uses it.
-        let one_by_one = loaded && !puts_off;
+        // ARM's table of the last level that was looked at last: it is for more than one of ours.
+        let mut last: Option<LastTable> = None;
         // By what the last level's tables and 2 MiB pages are for.
         view.visit(h, (root, TOP), 2, part, &mut |word, entry, at| {
-            let here = (at.max(part.0), (at | ((1 << LARGE_BITS) - 1)).min(part.1));
-            let table = if entry & LARGE == 0 {
-                if puts_off {
-                    if entry & ACCESSED == 0 {
-                        h.store(word, entry & !PRESENT);
-                        return;
-                    }
-                    h.store(word, entry & !ACCESSED);
-                }
-                let table = view.next(entry);
-                if view.is_same(h, &mut walker, table, here) {
-                    return;
-                }
-                (table, 1)
-            } else {
+            let end = at | ((1 << LARGE_BITS) - 1);
+            let here = (at.max(part.0), end.min(part.1));
+            if entry & (LARGE | SPLIT) != 0 {
                 // The 2 MiB pages of a block are there together, as are those that a table has for one page of ARM's. So
                 // the first says it for all, if the range has it. A kernel maps all memory by blocks.
                 let first = at & !((1 << part_of(entry)) - 1);
-                if first != at && first >= part.0 {
-                    return;
+                if (first == at || first < part.0) && differs(h, &view, &mut walker)(entry, at) {
+                    let table = ((word - view.pool) / WORDS, 2);
+                    gone |= view.drop_where(h, table, here, loaded, |_, _| true);
                 }
-                ((word - view.pool) / WORDS, 2)
+                return;
+            }
+            let table = view.next(entry);
+            if last.is_none_or(|last| at < last.va || at > last.end()) {
+                last = walker.last_table(at, false);
+            }
+            let compared = match &last {
+                Some(of) => match Compared::begin(h, &self.watch, &view, (table, at), of) {
+                    Some(begun) => Some(begun),
+                    None => return,
+                },
+                None => None,
             };
-            gone |= view.drop_where(h, table, here, one_by_one, differs(h, &mut walker));
+            let same = view.is_same(h, &mut walker, table, here);
+            if let Some(compared) = compared
+                && here == (at, end)
+            {
+                compared.end(h, &self.watch, same);
+            }
+            if !same {
+                let differs = differs(h, &view, &mut walker);
+                gone |= view.drop_where(h, (table, 1), here, loaded, differs);
+            }
         });
-        if puts_off {
-            h.forget_all();
-        }
         gone
     }
 
@@ -997,7 +1069,7 @@ impl Shadow {
                 let first = h.frame(pool);
                 let view = View {
                     pool,
-                    filled: self.shape.filled(cpu),
+                    about: self.shape.about(cpu),
                     first,
                     frames: self.shape.frames,
                 };
@@ -1048,10 +1120,10 @@ impl Shadow {
     }
 
     fn view<H: Hardware>(&self, h: &H) -> View {
-        let pool = self.shape.pool(self.cpu);
+        let pool = self.pool;
         View {
             pool,
-            filled: self.shape.filled(self.cpu),
+            about: self.about,
             first: h.frame(pool),
             frames: self.shape.frames,
         }
@@ -1171,14 +1243,15 @@ impl Shadow {
         );
         loop {
             let tables = Noted::new(h);
+            let mut walker = Walker::new(&tables, regime);
             let allowed = |leaf: Leaf| leaf.check(access, user, pan).map(|()| leaf);
-            let leaf = walk(&tables, regime, va, user).and_then(allowed);
+            let leaf = walker.walk(va, user).and_then(allowed);
             let found = leaf
                 .map_err(Failed::from)
                 .and_then(|leaf| self.kind(h, regime, va, leaf));
             if let Ok(Found::Page(leaf)) = found {
                 let part = largest_part(leaf, va);
-                self.map(h, regime, &part)?;
+                self.map(h, &part, (va, access), walker.packed_last())?;
                 h.fence();
                 if tables.is_same() {
                     return Ok(Filled::Mapped);
@@ -1219,15 +1292,27 @@ impl Shadow {
         Ok(Found::Page(leaf))
     }
 
-    /// Runs `access`, which walks ARM's tables with [`walk`] and then reads or writes ARM's memory at
+    /// Runs `access`, which walks ARM's tables with [`walk`](crate::walk::walk) and then reads or writes ARM's memory at
     /// the physical address it found. No `dsb` for a mapping that it uses returns before it is done.
     /// It must not wait for another vCPU.
     pub fn by_hand<H: Hardware, T>(&mut self, h: &H, access: impl FnOnce(&H) -> T) -> T {
+        self.by_hand_with(h, |_, h| access(h))
+    }
+
+    /// The same for an access that may write, to two pages at most. Before it does, it calls [`Shadow::writes`] for each.
+    pub fn by_hand_with<H: Hardware, T>(
+        &mut self,
+        h: &H,
+        access: impl FnOnce(&mut Shadow, &H) -> T,
+    ) -> T {
+        if !self.watch.has_room(watch::IN_ONE) {
+            self.keep_again(h, false);
+        }
         let word = self.shape.cpu(self.cpu, BY_HAND);
         let turn = h.load(word);
         h.store(word, turn + 1);
         h.fence();
-        let result = access(h);
+        let result = access(self, h);
         h.store(word, turn + 2);
         result
     }
@@ -1241,8 +1326,15 @@ impl Shadow {
     }
 
     /// Writes the entries of one ARM mapping, or of the part of it that one x86 page covers where
-    /// it is a run of entries.
-    fn map<H: Hardware>(&mut self, h: &H, regime: &Regime, leaf: &Leaf) -> Result<(), Failed> {
+    /// it is a run of entries, for an access to `va`. `of`: ARM's table of the last level that says so, as
+    /// [`LastTable::packed`] gives it, or 0.
+    fn map<H: Hardware>(
+        &mut self,
+        h: &H,
+        leaf: &Leaf,
+        (va, access): (u64, Access),
+        of: u64,
+    ) -> Result<(), Failed> {
         let high = is_high(leaf.va);
         let own = if leaf.bits >= LARGE_BITS {
             LARGE_BITS
@@ -1251,7 +1343,7 @@ impl Shadow {
         };
         let level = if own == LARGE_BITS { 2 } else { 1 };
         let table = loop {
-            match self.table(h, regime, leaf.va, level) {
+            match self.table(h, leaf.va, level) {
                 Ok(table) => break table,
                 Err(NoFrame) => self.make_room(h)?,
             }
@@ -1274,17 +1366,50 @@ impl Shadow {
         if old & PRESENT != 0 && part_of(old) > leaf.bits {
             self.drop_range(h, self.root_of(leaf.va), leaf.va, 1, true, true);
         }
+        if own == PAGE_BITS {
+            let seen = self.about(table, SEEN);
+            if h.load(seen) != of {
+                h.store(seen, 0);
+            }
+        }
+        if !self.watch.has_room(1) {
+            self.keep_again(h, false);
+        }
+        // All that is mapped at once lies in the same 2 MiB, if it is less.
+        let near = leaf.allows.write
+            && (own == LARGE_BITS || self.watch.is_near(h, h.guest_physical(leaf.pa)));
         let (mut replaced, mut table_replaced) = (0, false);
         for n in 0..1usize << (leaf.bits - own) {
             let old = h.load(self.word(table, first + n));
-            let new = value(h, leaf, leaf.va + ((n as u64) << own), own);
+            let at = leaf.va + ((n as u64) << own);
+            let mut new = value(h, leaf, at, own);
+            let is_split = old & SPLIT != 0 && self.view(h).allowed(h, old) == new;
+            if is_split || near && self.watch.is_wanted(h, new) {
+                let touched = (va ^ at) >> own == 0;
+                if touched && access == Access::Write {
+                    new = self.open(h, (old, new), va);
+                    if new == old {
+                        // It is split, and the page is as it is to be.
+                        h.forget(va);
+                        continue;
+                    }
+                } else if self.view(h).allowed(h, old) == new {
+                    // It may be one that writes, and is listed.
+                    if !touched {
+                        continue;
+                    }
+                    new = old;
+                } else {
+                    new = watch::withheld(new);
+                }
+            }
             self.put(h, table, first + n, new);
             // An entry with other rights, or a table of smaller pages, may be in the TLB.
             if old & PRESENT != 0 {
                 table_replaced |= own == LARGE_BITS && old & LARGE == 0;
                 replaced += 1;
                 if replaced <= MANY {
-                    h.forget(leaf.va + ((n as u64) << own));
+                    h.forget(at);
                 }
             }
         }
@@ -1299,33 +1424,15 @@ impl Shadow {
     }
 
     /// The table of `level` that covers `va` in the tables in use, made with those above it.
-    fn table<H: Hardware>(
-        &mut self,
-        h: &H,
-        regime: &Regime,
-        va: u64,
-        level: u32,
-    ) -> Result<usize, NoFrame> {
+    fn table<H: Hardware>(&mut self, h: &H, va: u64, level: u32) -> Result<usize, NoFrame> {
         let high = is_high(va);
         let mut table = self.root_of(va);
         for at in (level + 1..=TOP).rev() {
             let index = (va >> shift(at) & 511) as usize;
             let word = self.word(table, index);
             let entry = h.load(word);
-            if entry & PRESENT != 0 && entry & LARGE == 0 {
+            if entry & PRESENT != 0 && entry & (LARGE | SPLIT) == 0 {
                 table = (((entry & ADDRESS) - self.physical(h, 0)) >> PAGE_BITS) as usize;
-                continue;
-            }
-            if entry != 0 && entry & (PRESENT | LARGE) == 0 {
-                // First it is there again, and then it is compared: whoever takes one of its mappings away meanwhile
-                // finds it, or has written before this reads. From here on the CPU may load what is out of date by
-                // itself, so what differs goes from the TLB too.
-                h.store(word, entry | PRESENT | ACCESSED);
-                h.fence();
-                let first = va & !((1 << LARGE_BITS) - 1);
-                let part = (first, first | ((1 << LARGE_BITS) - 1));
-                self.compare(h, regime, self.root_of(va), part, true);
-                table = self.view(h).next(entry);
                 continue;
             }
             if entry & PRESENT != 0 {
@@ -1335,14 +1442,7 @@ impl Shadow {
                 let root = self.root_of(va);
                 self.drop_range(h, root, page, 1 << LARGE_BITS, true, true);
             }
-            let new = self.take(h)?;
-            let list = if high {
-                &mut self.high_frames
-            } else {
-                &mut self.sets[self.now].frames
-            };
-            let next = core::mem::replace(list, new as u64);
-            h.store(self.shape.links(self.cpu) + new, next);
+            let new = self.take_for(h, high)?;
             let value = self.physical(h, new) | PRESENT | WRITE | USER | USED;
             self.put(h, table, index, value);
             if high && at == TOP {
@@ -1362,12 +1462,21 @@ impl Shadow {
 /// than that the vCPU may use a mapping, or that it was in the monitor and did not.
 struct View {
     pool: usize,
-    filled: usize,
+    about: usize,
     first: u64,
     frames: usize,
 }
 
 impl View {
+    /// What ARM lets be done by an entry, as if nothing were [`watch::WITHHELD`] and no page [`SPLIT`].
+    fn allowed<H: Hardware>(&self, h: &H, entry: u64) -> u64 {
+        if entry & SPLIT == 0 {
+            return watch::allowed(entry);
+        }
+        let first = h.load(self.pool + self.next(entry) * WORDS);
+        watch::allowed(first) | LARGE
+    }
+
     /// The frame of the table that an entry leads to.
     fn next(&self, entry: u64) -> usize {
         ((entry & ADDRESS).wrapping_sub(self.first) >> PAGE_BITS) as usize
@@ -1395,8 +1504,8 @@ impl View {
         // What is not the address in an entry and in ARM's, in the last pair that was looked at closely. The next ones
         // are most often of the same kind.
         let mut kinds = (0, 0);
-        let mut differs = differs(h, walker);
-        for line in ones(h.load(self.filled + table) & lines) {
+        let mut differs = differs(h, self, walker);
+        for line in ones(h.load(self.about + ABOUT * table + FILLED) & lines) {
             let end = (line + 1) * LINE;
             let mut next = (line * LINE + step - 1) & !(step - 1);
             // Which of them are there is as good as by chance, so the CPU isn't made to guess it.
@@ -1438,9 +1547,13 @@ impl View {
         mut goes: impl FnMut(u64, u64) -> bool,
     ) -> bool {
         let mut count = 0;
-        let mut drop = |h: &H, word: usize, at: u64| {
+        let mut drop = |h: &H, (word, at): (usize, u64), split: bool| {
             h.store(word, 0);
             count += 1;
+            if split {
+                // The TLB has its pages one by one.
+                count += MANY;
+            }
             if loaded && count <= MANY {
                 h.forget(at);
             }
@@ -1457,12 +1570,10 @@ impl View {
             let start = index & !(run - 1);
             for other in start..start + run {
                 let word = word - index as usize + other as usize;
-                if h.load(word) & PRESENT != 0 {
-                    drop(
-                        h,
-                        word,
-                        at.wrapping_sub(index << own).wrapping_add(other << own),
-                    );
+                let entry = h.load(word);
+                if entry & PRESENT != 0 {
+                    let at = at.wrapping_sub(index << own).wrapping_add(other << own);
+                    drop(h, (word, at), entry & SPLIT != 0);
                 }
             }
         });
@@ -1478,7 +1589,7 @@ impl View {
 
     /// Calls `with` for each entry that touches a range: its word, its value and its first address. It goes through
     /// `table`, one of some level, and those below it down to the level `to`, but no further than to an entry for a
-    /// page. `with` may clear entries.
+    /// page. One that is [`SPLIT`] counts as a page, but for `to` 0, which goes on to all there are. `with` may clear entries.
     fn visit<H: Hardware>(
         &self,
         h: &H,
@@ -1495,7 +1606,7 @@ impl View {
         let (first, end) = (index(va), index(last) + 1);
         let start = va >> shift >> 9 << 9 << shift;
         let lines = !0 << (first / LINE) & !0 >> (63 - (end - 1) / LINE);
-        let mut filled = h.load(self.filled + table) & lines;
+        let mut filled = h.load(self.about + ABOUT * table + FILLED) & lines;
         while filled != 0 {
             let line = filled.trailing_zeros() as usize * LINE;
             filled &= filled - 1;
@@ -1506,7 +1617,7 @@ impl View {
                     continue;
                 }
                 let at = start | (index as u64) << shift;
-                if level == to || entry & LARGE != 0 {
+                if level == to.max(1) || entry & LARGE != 0 || entry & SPLIT != 0 && to != 0 {
                     with(word, entry, at);
                 } else {
                     let part = (at.max(va), (at | ((1 << shift) - 1)).min(last));

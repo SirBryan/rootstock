@@ -592,10 +592,10 @@ Each vCPU has x86 tables of its own, a set for each address space (`Key`: the AS
 - What a set misses of the `TLBI`s while it is not in use it reads from their log when it is used again. If the log has moved on too far, it starts empty.
 - **A `TLBI` for one vCPU** drops what ARM's tables no longer say, and leaves the rest: an ARM CPU may walk them again right behind it. The set in use is compared at once, the others when they are used
   again. macOS does one over the whole shared region at most switches between programs, and as a rule nothing has changed.
-- **A `TLBI` of all for one vCPU compares only those last tables of the high half that the CPU has gone by since the last one**, which it notes in the entry that leads there. The entries to the others lose their
-  present bit and keep the rest, so whatever touches something there faults, and the fault compares that table. A CPU may go on by an entry that it has cached without noting it (Intel SDM volume 3, "Accessed and
-  Dirty Flags"), and use one that is not present any more. So the TLB forgets everything then, global pages and upper entries too: INVPCID of kind 2 does that
-  by both makers' manuals, and where the CPU has none a change of CR4.PGE. The CPU may also load by itself, at any time, what an entry leads to that is present again: what the compare then takes away goes from the TLB too.
+- **Only what was written is compared again.** One of ARM's tables of the last level that was found unchanged a few times is read-only in every vCPU's x86 tables, although ARM lets it be written. The first store there faults:
+  the vCPU adds to the word of that 4 KiB, which all share, and may write from then on until its own next `TLBI` of all. Each x86 table remembers which of ARM's it was compared with, and that word: while both are the
+  same nothing of it is read. **So whatever of the monitor's writes to the ARM system's memory by hand says so first**: `Shadow::writes`, inside `by_hand_with`. **What a device or the VMM writes is not seen.** A table that is in use is written by
+  a CPU alone; what was written before it came into use is no matter. ARM's tables above the last level are walked each time.
 
 ```rust
 pub trait Tables { fn read(&self, pa: u64) -> Option<u64>; }                     // ARM page-table words
@@ -606,6 +606,8 @@ impl Shadow {                                                                   
     pub fn enter(&mut self, h: &H, r: &Regime, key: Key) -> Result<(), Failed>;  // use the tables of an address space
     pub fn fill(&mut self, h: &H, r: &Regime, va: u64, a: Access, user: bool, pan: bool) -> Result<Filled, Failed>;    // after a fault: mapped, to be done by hand, or ARM's fault
     pub fn by_hand<T>(&mut self, h: &H, access: impl FnOnce(&H) -> T) -> T;      // an access by a walk of its own, which a `dsb` waits for
+    pub fn by_hand_with<T>(&mut self, h: &H, access: impl FnOnce(&mut Shadow, &H) -> T) -> T;    // the same for one that may write, which calls
+    pub fn writes(&mut self, h: &H, pa: u64);                                    // before it does
     pub fn low_end(&self) -> u64;                                                // for `Private.low_end`
     pub fn close(&mut self, h: &H);                                              // units do `LDTR` and `STTR` here from now on
     pub fn invalidate(&mut self, h: &H, op: Op);                                 // a TLBI for all vCPUs, finished by

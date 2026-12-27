@@ -597,11 +597,15 @@ impl Monitor {
             self.shadow.close(&self.here);
         }
         let regime = &self.regime;
-        self.shadow.by_hand(&self.here, |here| {
-            let find = |va: u64| {
+        self.shadow.by_hand_with(&self.here, |shadow, here| {
+            let mut find = |va: u64| {
                 let at = regime.untag(va, false);
                 let leaf = walk(*here, regime, vcpu, at, access, user);
-                leaf.map(|leaf| Piece::at(leaf.at(at))).map_err(|_| va)
+                let pa = leaf.map_err(|_| va)?.at(at);
+                if access == Access::Write {
+                    shadow.writes(here, pa);
+                }
+                Ok::<_, u64>(Piece::at(pa))
             };
             let parts = [(0, first), (first, len)];
             let mut found = [None; 2];

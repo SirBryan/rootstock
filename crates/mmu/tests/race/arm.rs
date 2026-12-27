@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 const PAGE: u64 = 0x4000;
 const TABLES: u64 = 0x1000_0000;
 const TABLES_END: u64 = TABLES + 64 * PAGE;
+pub(crate) const PAGES_OF_TABLES: usize = 512;
 /// Room for a table that [`Guest`] leaves alone. There is no other: a walk that leads out of these
 /// tables ends in an external abort.
 pub(crate) const SPARE_TABLE: u64 = TABLES_END - PAGE;
@@ -29,6 +30,20 @@ pub(crate) fn read(tables: &HashMap<u64, u64>, at: u64) -> Option<u64> {
         .contains(&at)
         .then(|| tables.get(&at).copied().unwrap_or(0))
 }
+
+/// Which 4 KiB of the tables, and of what is behind them up to 2 MiB, are at an ARM physical address.
+pub(crate) fn page_of_tables(at: u64) -> Option<usize> {
+    let page = at.checked_sub(TABLES)? >> 12;
+    (page < PAGES_OF_TABLES as u64).then_some(page as usize)
+}
+
+/// Where the kernel has all tables: as one block, page by page, and in the low half of each program that has one.
+pub(crate) const TABLES_AT: u64 = TABLES;
+pub(crate) const WINDOWS: [u64; 3] = [
+    !0 << 47 | 10 << 36 | 3 << BLOCK_BITS,
+    !0 << 47 | 10 << 36 | 4 << BLOCK_BITS,
+    2 << BLOCK_BITS,
+];
 
 /// The tables as one CPU sees them in one moment.
 struct Seen<'a>(&'a HashMap<u64, u64>, &'a VecDeque<Pending>);
@@ -151,6 +166,18 @@ pub(crate) enum Release {
     Slot(usize),
     Region(usize),
     Change(usize),
+    /// A vCPU's first or second own page is at another place, or it has moved it itself.
+    Own(usize, usize, Option<u64>),
+}
+
+/// Who may change the entry for a vCPU's own page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Move {
+    Anybody,
+    /// Somebody is at it.
+    Busy,
+    /// Another vCPU has moved it there. The one whose page it is may count on that after a `TLBI` for itself alone.
+    Told(u64),
 }
 
 /// An access that `fill` is asked about, and each right answer since it began.
@@ -180,6 +207,11 @@ pub(crate) struct Counts {
     /// A `dsb` did not wait for a CPU that was asked and stood still.
     pub(crate) held: u64,
     pub(crate) reused_tables: u64,
+    /// Another vCPU moved one's own page.
+    pub(crate) moved: u64,
+    /// Pages of tables that nobody could write unseen at the end, and how often one was written after that.
+    pub(crate) kept: u64,
+    pub(crate) written: u64,
 }
 
 impl Counts {
@@ -194,6 +226,9 @@ impl Counts {
         self.alone += other.alone;
         self.held += other.held;
         self.reused_tables += other.reused_tables;
+        self.moved += other.moved;
+        self.kept += other.kept;
+        self.written += other.written;
     }
 }
 
@@ -220,6 +255,7 @@ pub(crate) struct Guest {
     pub(crate) spaces: Vec<Space>,
     /// For each CPU an address space with a page of its own, and a page of the kernel's.
     pub(crate) own: Vec<(Space, [Own; 2])>,
+    pub(crate) moves: Vec<[Move; 2]>,
     regions: Vec<Region>,
     slots: Vec<Slot>,
     /// Those that most of what happens is about.
@@ -261,6 +297,7 @@ impl Guest {
         let mut g = Guest {
             spaces: Vec::new(),
             own: Vec::new(),
+            moves: vec![[Move::Anybody; 2]; cpus],
             regions: Vec::new(),
             slots: Vec::new(),
             hot: Vec::new(),
@@ -292,6 +329,14 @@ impl Guest {
         let small = |at: u64| (at, PAGE_BITS);
         let windows = table();
         g.first.push((kernel + 2 * 8, windows | 3));
+        // All tables, for the kernel alone.
+        let all_tables = table();
+        g.first.push((kernel + 3 * 8, TABLES | 0x401));
+        g.first.push((kernel + 4 * 8, all_tables | 3));
+        for n in 0..64 {
+            g.first
+                .push((all_tables + n * 8, (TABLES + n * PAGE) | 0x403));
+        }
         for cpu in 0..cpus as u64 {
             let (low, near, pages, high) = (table(), table(), table(), table());
             g.first.push((low, near | 3));
@@ -322,6 +367,7 @@ impl Guest {
                 &[small(0), small(1), small(5), small(700), (128, RUN_BITS)],
             );
             g.first.push((near + 3 * 8, shared | 3));
+            g.first.push((near + 2 * 8, TABLES | 0x401 | 1 << 11));
             g.region(
                 1000 << 36 | 5 << 25,
                 &[n],
@@ -439,6 +485,9 @@ impl Guest {
             Release::Slot(slot) => self.slots[slot].busy = false,
             Release::Region(region) => self.regions[region].busy = false,
             Release::Change(change) => self.changes[change].seen = true,
+            Release::Own(cpu, which, to) => {
+                self.moves[cpu][which] = to.map_or(Move::Anybody, Move::Told);
+            }
         }
     }
 
@@ -479,6 +528,15 @@ impl Guest {
             (slot.va, slot.bits)
         };
         from.0 + (random.next() & ((1 << from.1) - 1))
+    }
+
+    /// The same, or one by which the tables are written.
+    pub(crate) fn any_place(&self, random: &mut Random) -> u64 {
+        if random.one_in(6) {
+            random.pick(&WINDOWS) + (random.next() % (TABLES_END - TABLES))
+        } else {
+            self.any_address(random)
+        }
     }
 
     /// An address for an access in `space`: mostly one that is mapped there.
@@ -891,7 +949,7 @@ impl Guest {
             1 => Op::Space(asid),
             _ => Op::Range {
                 asid: (!random.one_in(3)).then_some(asid),
-                va: self.any_address(random) & !(PAGE - 1),
+                va: self.any_place(random) & !(PAGE - 1),
                 len: PAGE << random.below(4),
             },
         }

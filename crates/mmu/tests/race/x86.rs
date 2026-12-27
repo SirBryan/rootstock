@@ -14,7 +14,7 @@
 use crate::arm::{Guest, Use};
 use mmu::{Hardware, Shape, Tables};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 pub(crate) struct Random(pub(crate) u64);
 impl Random {
@@ -65,6 +65,8 @@ pub(crate) enum Broken {
     LowEnd,
     /// Who was asked counts as off its CPU wherever it is.
     Held,
+    /// Nobody says it when ARM's tables are written by hand.
+    Writes,
 }
 
 /// How often things happen: one in so many steps.
@@ -79,6 +81,8 @@ pub(crate) struct Rates {
     pub(crate) interrupt: usize,
     /// Of the accesses that could be `LDTR` or `STTR`, those that are.
     pub(crate) as_user: usize,
+    /// Before how many of 8 actions there is a `TLBI` of all for one vCPU.
+    pub(crate) all: usize,
 }
 
 /// A store that others don't see yet.
@@ -126,7 +130,7 @@ pub(crate) struct Cpu {
     /// Somebody relies on that, so the interrupt comes before the next instruction.
     known: bool,
     done: bool,
-    stalled_until: u64,
+    pub(crate) stalled_until: u64,
     /// How often it has let go of all but tables, as of translated code, and whether it holds none of
     /// that for now.
     pub(crate) quiet: u64,
@@ -160,6 +164,8 @@ pub(crate) struct World {
     /// How many CPUs have done all they had to do.
     pub(crate) through: usize,
     pub(crate) steps: u64,
+    /// Words of ARM's tables that were read.
+    pub(crate) reads: u64,
     pub(crate) failed: Option<String>,
     pub(crate) trace: Option<VecDeque<String>>,
 }
@@ -219,14 +225,16 @@ impl Machine {
                 turn: 0,
                 through: 0,
                 steps: 0,
+                reads: 0,
                 failed: None,
                 trace: None,
             }),
         }
     }
 
+    /// Also after a panic of who had it, or the others would wait for ever for a CPU that is no more.
     pub(crate) fn world(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap()
+        self.world.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs `program` on every CPU to its end. The first thing that went wrong, if any.
@@ -269,7 +277,7 @@ impl Machine {
     fn wait<'a>(&'a self, cpu: usize, w: MutexGuard<'a, World>) -> MutexGuard<'a, World> {
         let w = self.turns[cpu]
             .wait_while(w, |w| w.turn != cpu && w.failed.is_none())
-            .unwrap();
+            .unwrap_or_else(PoisonError::into_inner);
         self.go_on(w)
     }
 
@@ -325,7 +333,7 @@ impl World {
             self.drain(cpu, some);
         }
         if self.random.one_in(self.rates.speculate) {
-            let va = self.guest.any_address(&mut self.random);
+            let va = self.guest.any_place(&mut self.random);
             self.load_translation(cpu, va);
         }
     }
@@ -368,6 +376,24 @@ impl World {
             self.drain(cpu, 1);
         }
         self.cpus[cpu].buffer.push_back(store);
+    }
+
+    /// How many pages of ARM's tables all vCPUs keep from being written, and how often one stopped to.
+    pub(crate) fn kept(&self) -> [u64; 2] {
+        let states = &self.words[self.shape.states()..];
+        let all = states
+            .iter()
+            .filter(|&word| (word & 0xff) as usize == self.shape.cpus);
+        [
+            all.count() as u64,
+            states.iter().map(|word| word >> 8).sum(),
+        ]
+    }
+
+    /// How many vCPUs keep the page with ARM's entry at `at`.
+    pub(crate) fn keepers(&self, at: u64) -> u64 {
+        let page = crate::arm::page_of_tables(at).expect("it is one of a table");
+        self.words[self.shape.states() + page] & 0xff
     }
 
     /// A word of the monitor's as `cpu` reads it.
@@ -474,8 +500,6 @@ impl World {
                 }
                 return true;
             }
-            // The CPU notes that it has gone this way.
-            self.words[at as usize] |= (self.words[at as usize] & 1) << 5;
             level -= 1;
             table = to;
             let new = Pointer {
@@ -495,8 +519,8 @@ impl World {
 
     /// The words of a CPU's own frames.
     fn pool(&self, cpu: usize) -> std::ops::Range<usize> {
-        let end = self.shape.shared_words() + (cpu + 1) * self.shape.cpu_words();
-        end - self.shape.frames * 512..end
+        let start = self.shape.pool(cpu);
+        start..start + self.shape.frames * 512
     }
 
     /// The translation of `va` that a load or store takes, or `None` for a page fault. `user`: from
@@ -584,7 +608,8 @@ impl<'a> On<'a> {
 
 impl Tables for On<'_> {
     fn read(&self, at: u64) -> Option<u64> {
-        let w = self.step();
+        let mut w = self.step();
+        w.reads += 1;
         let own = w.cpus[self.cpu].buffer.iter().rev();
         let waiting = own
             .filter_map(|p| match p {
@@ -730,5 +755,9 @@ impl Hardware for On<'_> {
 
     fn is_memory(&self, pa: u64) -> bool {
         pa < crate::arm::MEMORY_ENDS
+    }
+
+    fn page(&self, at: u64) -> Option<usize> {
+        crate::arm::page_of_tables(at.wrapping_sub(crate::arm::MEMORY_MOVED))
     }
 }

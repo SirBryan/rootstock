@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use mmu::{Hardware, SETS, Shadow, Shape, Tables};
 
+use crate::frames::FRAME;
 use crate::heap::{reach, zeroed};
 use crate::layout;
 use crate::lock::Once;
@@ -24,6 +25,10 @@ struct Memory {
     /// Of each vCPU's own words, which are a power of two of them.
     cpus: Vec<u64>,
     cpu_bits: u32,
+    /// Of the words about each page of the ARM system's RAM.
+    pages: u64,
+    /// The first ARM-physical address of those.
+    ram: u64,
     /// The CPU's TLB tells tables apart by a tag.
     tags: bool,
     /// It has the instruction that empties the TLB at once.
@@ -37,26 +42,38 @@ pub(crate) fn make(cpus: usize) {
     /// 32 MiB, whose last tables map 16 GiB.
     const MOST: u32 = 13;
     const LOG: usize = 1024;
+    /// Large pages of the RAM are told apart by whole ones.
+    const LARGE: u64 = 1 << 21;
+    /// macOS does some hundred `TLBI`s of all in a second when much is going on.
+    const SETTLED: u32 = 32;
+    let ram = start::boot().ram;
+    let pages = if ram.at.is_multiple_of(LARGE) {
+        (ram.len / LARGE * LARGE / FRAME) as usize
+    } else {
+        0
+    };
     let order = (heap::left() / 2 / cpus as u64)
         .checked_ilog2()
         .unwrap_or_default()
         .min(MOST);
-    // Each vCPU has a power of two of frames, of which the first few hold two words for each of the others.
+    // Each vCPU has a power of two of frames, of which the first few hold words about the others and the RAM.
     let all = 1usize << order;
-    let shape = Shape {
+    let shape = |frames| Shape {
         cpus,
-        frames: all - all.div_ceil(256),
+        frames,
         sets: SETS,
         log: LOG,
+        pages,
+        settled: SETTLED,
     };
-    assert!(
-        shape.cpu_words() == all * 512,
-        "{shape:?} is no power of two"
-    );
+    let fits = |frames: &usize| shape(*frames).cpu_words() <= all * 512;
+    let shape = shape((1..all).rev().find(fits).unwrap_or_default());
     let shared = (shape.shared_words() / 512).next_power_of_two().ilog2();
-    let (Some(shared), Some(cpus)) = (
+    let of_pages = (pages / 512).max(1).next_power_of_two().ilog2();
+    let (Some(shared), Some(cpus), Some(of_pages)) = (
         zeroed(shared as usize),
         (0..cpus).map(|_| zeroed(order as usize)).collect(),
+        zeroed(of_pages as usize),
     ) else {
         log::crash(format_args!("the heap has no room for page tables"))
     };
@@ -66,6 +83,8 @@ pub(crate) fn make(cpus: usize) {
         shared_words: shape.shared_words(),
         cpus,
         cpu_bits: order + 9,
+        pages: of_pages,
+        ram: ram.at,
         tags: x86::read_cr4() & CR4_PCIDE != 0,
         invpcid: x86::cpuid(7, 0).ebx & 1 << 10 != 0,
     });
@@ -92,7 +111,10 @@ fn physical(word: usize) -> u64 {
     let m = MEMORY.get();
     let (start, word) = match word.checked_sub(m.shared_words) {
         None => (m.shared, word),
-        Some(word) => (m.cpus[word >> m.cpu_bits], word & ((1 << m.cpu_bits) - 1)),
+        Some(own) => match m.cpus.get(own >> m.cpu_bits) {
+            Some(cpu) => (*cpu, own & ((1 << m.cpu_bits) - 1)),
+            None => (m.pages, word - m.shape.states()),
+        },
     };
     start + word as u64 * WORD
 }
@@ -198,5 +220,11 @@ impl Hardware for Here {
 
     fn is_memory(&self, pa: u64) -> bool {
         guest::ram(pa).is_some()
+    }
+
+    fn page(&self, at: u64) -> Option<usize> {
+        let m = MEMORY.get();
+        let page = (start::boot().arm_physical(at).wrapping_sub(m.ram) / FRAME) as usize;
+        (page < m.shape.pages).then_some(page)
     }
 }
