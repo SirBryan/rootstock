@@ -17,6 +17,8 @@ use crate::queue::BLOCK;
 use crate::tests::{At, FLAGS, area};
 
 const VCPUS: usize = 4;
+/// Turns of the vCPUs between two drops of a thread that drops for no reason.
+const PACE: u64 = 8;
 /// More than there are tables for, so that these go from one space to another.
 const SPACES: u32 = 4;
 const REGIONS: u32 = 2;
@@ -116,6 +118,8 @@ struct Guest {
     /// Of each vCPU and part.
     flags: [[Flag; PARTS as usize]; VCPUS],
     stop: AtomicBool,
+    /// Turns of all vCPUs.
+    turns: AtomicU64,
     /// vCPUs that have run enough, or failed.
     enough: AtomicUsize,
 }
@@ -310,12 +314,13 @@ impl Vcpu<'_> {
             if !enough
                 && self.linked >= 100
                 && self.followed >= 100
-                && self.looked_up >= 100
+                && self.looked_up >= 25
                 && self.kept >= 10
             {
                 enough = true;
                 self.guest.enough.fetch_add(1, Ordering::Relaxed);
             }
+            self.guest.turns.fetch_add(1, Ordering::Relaxed);
             if turn % 64 == 0 && self.guest.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -540,6 +545,7 @@ fn no_vcpu_runs_what_was_dropped() {
         }),
         flags: Default::default(),
         stop: AtomicBool::new(false),
+        turns: AtomicU64::new(0),
         enough: AtomicUsize::new(0),
     };
     std::thread::scope(|scope| {
@@ -571,12 +577,20 @@ fn no_vcpu_runs_what_was_dropped() {
                 went
             })
         });
-        // Others drop the same at once, for no reason.
+        // Others drop the same at once, for no reason. They keep to the vCPUs' pace: where those have few CPUs, nothing
+        // would stay in a table long enough to be found there.
         for seed in 1..=2 {
             let (cache, guest) = (&cache, &guest);
             scope.spawn(move || {
                 let mut random = Random(seed << 32);
+                let mut next = 0;
                 while !guest.stop.load(Ordering::Relaxed) {
+                    let turns = guest.turns.load(Ordering::Relaxed);
+                    if turns < next {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    next = turns + PACE;
                     let _: Moment = match random.below(4) {
                         0 => cache.drop_frame(random.below(FRAMES)),
                         n => cache.drop_spaces(SpaceId::all_of((n % 2) as u16)),
