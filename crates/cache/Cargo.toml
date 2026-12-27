@@ -29,5 +29,9 @@ harness = false
 name = "again"
 harness = false
 
+[[bench]]
+name = "pages"
+harness = false
+
 [lints]
 workspace = true
