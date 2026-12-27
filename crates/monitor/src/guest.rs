@@ -1,9 +1,11 @@
 //! What is at ARM-physical addresses, as the monitor reaches it: the RAM, and devices, which are the
 //! VMM's. ARM code has both through its own page tables ([`tables`](crate::tables)).
+use core::sync::atomic::Ordering::Relaxed;
+
 use crate::counts::{self, Exit};
 use crate::layout::{self, GIB, Layout};
 use crate::paging::{DATA, Error, map};
-use crate::{percpu, start, system, x86};
+use crate::{log, percpu, start, system, x86};
 
 /// The ARM system's memory in pieces that the VM has whole. The first 4 GiB of ARM-physical addresses lie
 /// apart from the rest, so the RAM may have one on each side.
@@ -30,6 +32,16 @@ pub(crate) fn ram(at: u64) -> Option<*mut u8> {
     let b = start::boot();
     let holds = |span: abi::Span| at.wrapping_sub(span.at) < span.len;
     (holds(b.ram) || holds(b.firmware)).then(|| (layout::get().ram + at) as *mut u8)
+}
+
+/// Whether all of this is in memory that a device has: [`abi::Shared::plain`]. If the VMM changes that meanwhile, the answer may be
+/// wrong, and this vCPU has an interrupt waiting for which it gives up what it has mapped.
+pub(crate) fn is_plain(at: u64, len: u64) -> bool {
+    log::shared().plain.iter().any(|span| {
+        let [start, all] = span.each_ref().map(|word| word.load(Relaxed));
+        let before = at.wrapping_sub(start);
+        before < all && len <= all - before
+    })
 }
 
 /// Where a piece of 1, 2, 4, 8 or 16 bytes is, which is read or written at once.

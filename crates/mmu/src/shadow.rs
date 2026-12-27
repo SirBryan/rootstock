@@ -112,6 +112,10 @@ pub trait Hardware: Tables {
     fn is_memory(&self, pa: u64) -> bool;
     /// Which of [`Shape::pages`] is at physical `at`, if one is. Those of 2 MiB at a multiple of that lie side by side.
     fn page(&self, at: u64) -> Option<usize>;
+    /// Whether all `len` bytes at ARM physical `pa` are a device's, and plain memory for the machine all the same.
+    fn is_plain(&self, _pa: u64, _len: u64) -> bool {
+        false
+    }
 }
 
 /// How much room there is, the same for every vCPU of a machine.
@@ -325,6 +329,11 @@ fn largest_part(leaf: Leaf, va: u64) -> Leaf {
     }
 }
 
+/// Whether an access to this, the [`largest_part`] of a mapping, must be done by hand, as it does more than memory does.
+fn is_device<H: Hardware>(h: &H, part: &Leaf) -> bool {
+    part.allows.device && !h.is_plain(part.pa, 1 << part.bits)
+}
+
 /// Whether ARM's tables no longer say what an entry does, by the entry and its address, for addresses in order.
 fn differs<H: Hardware>(
     h: &H,
@@ -342,7 +351,7 @@ fn differs<H: Hardware>(
         known = leaf.ok();
         !leaf.is_ok_and(|leaf| {
             leaf.bits >= own
-                && !leaf.allows.device
+                && !is_device(h, &leaf)
                 && view.allowed(h, entry) == value(h, &leaf, at, own)
         })
     }
@@ -1383,7 +1392,7 @@ impl Shadow {
         let kernel_only = closed && regime.on && !is_high(va) && !leaf.allows.user;
         let nothing_there = !regime.on && !h.is_memory(leaf.pa);
         let beyond = !is_high(va) && va >> HALF_BITS != 0;
-        if leaf.allows.device || kernel_only || nothing_there || beyond {
+        if is_device(h, &largest_part(leaf, va)) || kernel_only || nothing_there || beyond {
             return Ok(Found::ByHand(leaf));
         }
         let top = (va >> shift(TOP) & 511) as usize;

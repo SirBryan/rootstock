@@ -230,4 +230,8 @@ impl Hardware for Here {
         let page = (start::boot().arm_physical(at).wrapping_sub(m.ram) / FRAME) as usize;
         (page < m.shape.pages).then_some(page)
     }
+
+    fn is_plain(&self, pa: u64, len: u64) -> bool {
+        guest::is_plain(pa, len)
+    }
 }

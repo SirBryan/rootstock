@@ -111,6 +111,11 @@ struct Rights {
     write: bool,
 }
 
+/// Where a device's memory is plain memory too: in every second 256 KiB.
+pub(crate) fn is_plain(pa: u64, len: u64) -> bool {
+    pa >> 18 & 1 == 1 && pa >> 18 == (pa + len - 1) >> 18
+}
+
 /// Physical memory of one size, and what the ARM system may count on for it.
 #[derive(Debug)]
 struct Page {
@@ -571,7 +576,7 @@ impl Guest {
         if !r.flag || u.write && !r.write || u.user && !r.user {
             return Err(format!("an access uses a right that is gone: {r:?}"));
         }
-        if page.device && !u.by_hand {
+        if page.device && !is_plain(u.pa, 1) && !u.by_hand {
             return Err("an ordinary access reaches a device".into());
         }
         Ok(())

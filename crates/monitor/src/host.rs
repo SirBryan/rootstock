@@ -5,9 +5,10 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use core::hint::cold_path;
+use core::mem::replace;
 use core::sync::atomic::{
     AtomicU8, AtomicU32,
-    Ordering::{Relaxed, SeqCst},
+    Ordering::{Acquire, Relaxed, SeqCst},
 };
 
 use a64::{Inst, Reg, SysOp};
@@ -205,6 +206,8 @@ pub(crate) struct Monitor {
     known: Box<[Option<Known>]>,
     reached: Box<[Option<Reached>]>,
     system: System,
+    /// The last of [`abi::Shared::plain_changes`] that this vCPU knows of.
+    plain_changes: u64,
     /// How many of [`EVENTS`] this vCPU knows of. Another number: its event register is set.
     events: u32,
     row: Row,
@@ -387,6 +390,7 @@ impl Monitor {
             known: vec![None; KNOWN].into(),
             reached: vec![None; REACHED].into(),
             system: System::new(number as usize),
+            plain_changes: log::shared().plain_changes.load(Acquire),
             events: EVENTS.load(Relaxed),
             row: Row::default(),
             told: Moment::default(),
@@ -403,7 +407,7 @@ impl Monitor {
     /// The registers that say how addresses are translated are others now.
     pub(crate) fn translate(&mut self, vcpu: &mut Vcpu, registers: &Registers) {
         let regime = Regime::new(registers).unwrap_or_else(refused);
-        let before = core::mem::replace(&mut self.regime, regime);
+        let before = replace(&mut self.regime, regime);
         if common(&before) != common(&regime) {
             self.shadow.drop_all(&self.here);
         }
@@ -777,6 +781,16 @@ impl Monitor {
         self.checks.came(number, &key, &came);
     }
 
+    /// Gives up all it has mapped if the memory that devices have is elsewhere now. The VMM has sent an interrupt for that, so
+    /// this comes before the next ARM instruction.
+    fn follow_devices(&mut self) {
+        let changes = log::shared().plain_changes.load(Acquire);
+        if replace(&mut self.plain_changes, changes) != changes {
+            self.shadow.drop_all(&self.here);
+            self.enter_space();
+        }
+    }
+
     /// Stops for the VMM, if it asks for that.
     fn park_if_asked(&mut self, vcpu: &Vcpu) {
         if system::parks() {
@@ -822,6 +836,7 @@ impl Monitor {
         if system::parks() {
             percpu::me().way.note();
         }
+        self.follow_devices();
         found
     }
 
@@ -1416,6 +1431,7 @@ impl Host for Monitor {
             self.make_way();
         }
         self.system.attend(vcpu);
+        self.follow_devices();
         self.park_if_asked(vcpu);
         self.system.go_on(vcpu, vcpu.cpu.pc, Next::Resume)
     }

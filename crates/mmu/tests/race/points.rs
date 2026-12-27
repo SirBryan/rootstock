@@ -78,6 +78,9 @@ impl Hardware for Watched<'_> {
     fn page(&self, at: u64) -> Option<usize> {
         self.on.page(at)
     }
+    fn is_plain(&self, pa: u64, len: u64) -> bool {
+        self.on.is_plain(pa, len)
+    }
 }
 
 /// The vCPU that is watched.

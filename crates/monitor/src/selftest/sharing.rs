@@ -6,13 +6,13 @@ use runtime::Stopped;
 
 use super::arm::*;
 use super::pages::{
-    FLAG, Form, LOOK, LOW, MIB, NOT_GLOBAL, PAGES, READ_ONLY, TABLE, Tables, Test, USER, at, block,
-    by_address, by_range, change, look, own_tables, ram,
+    DEVICE, FLAG, Form, LOOK, LOW, MIB, NOT_GLOBAL, PAGES, READ_ONLY, TABLE, Tables, Test, USER,
+    at, block, by_address, by_range, change, look, own_tables, ram,
 };
 use super::programs::{Bench, WELL, own, shared};
 use super::{meet, rounds};
 use crate::vcpus::El;
-use crate::{start, x86};
+use crate::{apic, log, start, x86};
 
 /// Several entries that say of themselves that they are one mapping.
 const CONTIGUOUS: u64 = 1 << 52;
@@ -432,4 +432,76 @@ pub(super) fn rights_from_afar(t: &Test, b: &mut Bench) {
             assert_eq!(b.vcpu.cpu.pc, pc + 8);
         }
     }
+}
+
+/// Memory that a device has is mapped only where the VMM says so, and until it says otherwise: then whoever sleeps and
+/// whoever is in the middle of a loop finds what ARM's tables have, before its next access.
+pub(super) fn devices_memory(t: &Test, b: &mut Bench) {
+    let form = t.form;
+    let first = b.number == 0;
+    let cpus = u64::from(start::boot().cpus);
+    let page = ram(80 * MIB);
+    let words = || (1..cpus).map(|cpu| at(page + cpu * 64));
+    let tell = |span: [u64; 2]| {
+        let shared = log::shared();
+        for (word, value) in shared.plain[3].iter().zip(span) {
+            word.store(value, SeqCst);
+        }
+        shared.plain_changes.fetch_add(1, SeqCst);
+        apic::send_others(abi::VECTOR);
+        apic::send(0, abi::VECTOR);
+    };
+    let mut entry = 0;
+    let open = form.value(page, form.page, USER | NOT_GLOBAL | DEVICE);
+    meet();
+    if first {
+        entry = Tables::new(form, common_tables(0)).entry(LOW, form.page);
+        set(t, b, entry, open, (TLBI_VMALLE1IS, 0));
+        words().for_each(|word| word.store(0, SeqCst));
+    }
+    meet();
+    t.space(b, ASID, common_tables(0));
+    let own = LOW + u64::from(b.number) * 64;
+    // Nobody says when an entry goes, and by hand each access sees that at once.
+    for reached in [true, false] {
+        meet();
+        assert_eq!(allowed(t, b, ldr(2, 0, 8), own), reached);
+        meet();
+        if first {
+            at(entry).store(if reached { 0 } else { open }, SeqCst);
+        }
+    }
+    if first {
+        tell([page, 64 << 10]);
+    }
+    meet();
+    if !first {
+        let sleeps = b.number % 2 == 1;
+        let program = if sleeps {
+            // Any interrupt wakes it.
+            [ISB, str(1, 10, 0), WFI, branch(-2)]
+        } else {
+            [ISB, str(1, 10, 0), add(1, 1, 1), branch(-2)]
+        };
+        let pc = t.program(b, 0, &program);
+        assert_eq!(b.start(pc, &[(1, 1), (10, own)]), Stopped::Left);
+        assert_eq!(b.vcpu.cpu.pc, pc + 4);
+        return;
+    }
+    let come_by = |more: u64| {
+        for (cpu, word) in (1..).zip(words()) {
+            let last = word.load(SeqCst);
+            while word.load(SeqCst) == 0 || cpu % 2 == 0 && word.load(SeqCst) < last + more {
+                core::hint::spin_loop();
+            }
+        }
+    };
+    come_by(1);
+    assert!(allowed(t, b, ldr(2, 0, 8), own));
+    // The x86 tables have it now, and need not follow before a TLBI.
+    at(entry).store(0, SeqCst);
+    come_by(1000);
+    assert!(allowed(t, b, ldr(2, 0, 8), own));
+    tell([0; 2]);
+    assert!(!allowed(t, b, ldr(2, 0, 8), own));
 }

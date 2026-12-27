@@ -760,4 +760,8 @@ impl Hardware for On<'_> {
     fn page(&self, at: u64) -> Option<usize> {
         crate::arm::page_of_tables(at.wrapping_sub(crate::arm::MEMORY_MOVED))
     }
+
+    fn is_plain(&self, pa: u64, len: u64) -> bool {
+        crate::arm::is_plain(pa, len)
+    }
 }

@@ -696,7 +696,8 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
 - **Memory that a device has**, version 4: a screen's is a slot of the VM like the RAM, only that its place is up to the guest, which may move it. `Shared.plain` says where such memory is, and ARM code reaches it by
   the x86 tables then. ARM's tables call it a device's, so without that each access is a fault and done by hand: macOS clears a screen with 4 million stores of 4 bytes, at 1 µs each. x86's plain memory keeps every
   promise that ARM makes for a device's, but that an access happens once, by itself and as wide as it was, which memory does not notice. The VMM changes the table while it holds all vCPUs, counts `Shared.plain_changes` up and leaves
-  each an interrupt. So whoever still has the old place mapped gives that up before it runs ARM code again.
+  each an interrupt. So whoever still has the old place mapped gives that up before it runs ARM code again: none runs while the VMM writes, units run with interrupts on, and one that sleeps in `hlt` wakes by it.
+  **What ARM forbids of a device's memory works there**: an unaligned access and `DC ZVA` are no faults, and exclusives are those of memory. We accept that, so only memory that the VMM itself has for a device is given, as for a screen, and never that of a real device behind it.
 - `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, and from version 2 on, save.
 - **The translation file** (section 7), version 2: the VMM maps it read-only behind the ARM machine's first 4 GiB, as it is at the start: `Boot.store`. Length 0 is a new file, address 0 is none.
   To save, the monitor fills a buffer of its own, puts its place and length in `Shared` and calls save. The VMM appends it on a thread of its own, at the next multiple of 4096, and counts

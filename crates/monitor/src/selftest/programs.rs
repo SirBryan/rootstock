@@ -116,22 +116,28 @@ impl Bench {
 
 pub(super) fn run(number: u32) -> ! {
     let mut b = Bench::new(number);
-    by_hand(&mut b);
+    tests(number, &mut b)
+}
+
+/// Apart from [`run`], as making the bench takes as much of the stack as these do.
+#[inline(never)]
+fn tests(number: u32, b: &mut Bench) -> ! {
+    by_hand(b);
     for el in [El::El0, El::El1] {
         b.el = el;
-        all(&mut b);
+        all(b);
     }
-    kernel_state(&mut b);
-    firmware(&mut b);
-    kernel_registers(&mut b);
-    let_in(&mut b);
-    timer_control(&mut b);
-    timer_put_off(&mut b);
-    control(&mut b);
-    barriers(&mut b);
-    stripped(&mut b);
-    noted(&mut b);
-    kept(&mut b);
+    kernel_state(b);
+    firmware(b);
+    kernel_registers(b);
+    let_in(b);
+    timer_control(b);
+    timer_put_off(b);
+    control(b);
+    barriers(b);
+    stripped(b);
+    noted(b);
+    kept(b);
     meet();
     if number != 0 {
         x86::halt();

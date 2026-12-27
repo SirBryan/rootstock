@@ -19,7 +19,7 @@ pub(super) const MIB: u64 = 1 << 20;
 const BLOCK: u64 = 1;
 pub(super) const TABLE: u64 = 3;
 /// Of the memory attributes, those in MAIR_EL1's second byte: a device's.
-const DEVICE: u64 = 1 << 2;
+pub(super) const DEVICE: u64 = 1 << 2;
 pub(super) const USER: u64 = 1 << 6;
 pub(super) const READ_ONLY: u64 = 1 << 7;
 pub(super) const NOT_GLOBAL: u64 = 1 << 11;
@@ -260,6 +260,7 @@ pub(super) fn run(number: u32) -> ! {
                 ("blocks and pages in turn", sharing::split_blocks),
                 ("rights", sharing::rights),
                 ("rights taken by others", sharing::rights_from_afar),
+                ("a device's memory", sharing::devices_memory),
                 ("programs", the_programs),
             ] {
                 meet();

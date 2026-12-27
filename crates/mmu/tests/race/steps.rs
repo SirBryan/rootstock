@@ -1,6 +1,7 @@
 //! `shadow` step by step on one CPU: what is seldom enough, or exact enough, to be spelled out.
 use crate::arm::{
     Guest, MEMORY_ENDS, MEMORY_MOVED, PAGES_OF_TABLES, SPARE_TABLE, Space, TABLES_AT, WINDOWS,
+    is_plain,
 };
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
 use mmu::{Access, Failed, Fault, Filled, Key, Op, Reason, Regime, Registers, Shadow, Shape};
@@ -888,6 +889,29 @@ fn what_a_block_became_is_looked_at_piece_by_piece() {
         reached,
         [Some(pa(pages[0])), Some(pa(pages[1])), None, None]
     );
+}
+
+#[test]
+fn a_devices_page_is_mapped_where_it_is_plain_memory() {
+    const DEVICE: u64 = 4;
+    let (machine, shape) = machine(false, 16);
+    let mut one = One::new(&machine, shape);
+    for page in 0..64 {
+        let pa = MEMORY + page * PAGE;
+        one.set(NEAR, pa | OPEN | DEVICE);
+        one.invalidate(None, NEAR, PAGE);
+        let filled = one.fill(NEAR);
+        if is_plain(pa, PAGE) {
+            assert_eq!(filled, Ok(Filled::Mapped));
+            assert_eq!(one.reach(NEAR), Some(pa));
+            // It is as good as any other: a TLBI for this CPU alone finds that nothing has changed.
+            one.invalidate_here(Op::All);
+            assert_eq!(one.reach(NEAR), Some(pa));
+        } else {
+            assert!(matches!(filled, Ok(Filled::ByHand(leaf)) if leaf.pa == pa));
+            assert_eq!(one.reach(NEAR), None);
+        }
+    }
 }
 
 #[test]
