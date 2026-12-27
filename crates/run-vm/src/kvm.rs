@@ -27,6 +27,8 @@ const SET_MSRS: c_ulong = 0x4008_ae89;
 const ENABLE_CAP: c_ulong = 0x4068_aea3;
 const SIGNAL_MSI: c_ulong = 0x4020_aea5;
 const GET_STATS_FD: c_ulong = 0xaece;
+const SET_DEVICE_ATTR: c_ulong = 0x4018_aee1;
+const GET_DEVICE_ATTR: c_ulong = 0x4018_aee2;
 const IOEVENTFD: c_ulong = 0x4040_ae79;
 
 pub(crate) const CAP_TSC_DEADLINE_TIMER: c_ulong = 72;
@@ -175,6 +177,18 @@ struct Msr {
     value: u64,
 }
 
+/// Names one of a vCPU's own settings, all zero for the first of the first group: how far its time-stamp counter is
+/// from the CPU's.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct DeviceAttr {
+    flags: u32,
+    group: u32,
+    attr: u64,
+    /// Where its value is, in our memory.
+    at: u64,
+}
+
 const MSRS: usize = 16;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -245,12 +259,15 @@ const _: () = {
     assert!(size_of::<MemoryRegion>() == 0x20 && size_of::<EnableCap>() == 0x68);
     assert!(size_of::<IoEvent>() == 0x40);
     assert!(size_of::<Msi>() == 0x20 && size_of::<CpuidEntry>() == 40);
+    assert!(size_of::<DeviceAttr>() == 0x18);
     assert!(size_of::<Msr>() == 16 && size_of::<Msrs>() == 8 + 16 * MSRS);
     assert!(std::mem::offset_of!(Run, words) == 32);
 };
 
 /// The first of the registers of AMD's counters: what one counts, and behind it how much that was.
 const COUNTERS: u32 = 0xc001_0200;
+/// When the local APIC's timer is due, by the vCPU's time-stamp counter. 0: it is off.
+const TSC_DEADLINE: u32 = 0x6e0;
 
 /// One of KVM's three kinds of file: the system, a machine, a vCPU.
 pub(crate) struct Fd(OwnedFd);
@@ -432,6 +449,47 @@ impl Fd {
             })
             .collect();
         all.chunks(MSRS).all(|some| self.set_msrs(some))
+    }
+
+    /// What KVM adds to the CPU's time-stamp counter to have this vCPU's.
+    pub(crate) fn tsc_offset(&self) -> Result<u64, Error> {
+        let mut offset = 0u64;
+        let mut which = DeviceAttr {
+            at: &raw mut offset as u64,
+            ..DeviceAttr::default()
+        };
+        // SAFETY: the structure is the one the request reads, and what it names has 64 bits.
+        unsafe { self.with("KVM_GET_DEVICE_ATTR", GET_DEVICE_ATTR, &mut which)? };
+        Ok(offset)
+    }
+
+    pub(crate) fn set_tsc_offset(&self, offset: u64) -> Result<(), Error> {
+        let mut which = DeviceAttr {
+            at: &raw const offset as u64,
+            ..DeviceAttr::default()
+        };
+        // SAFETY: as above.
+        unsafe { self.with("KVM_SET_DEVICE_ATTR", SET_DEVICE_ATTR, &mut which) }
+    }
+
+    pub(crate) fn deadline(&self) -> Result<u64, Error> {
+        let mut one = Msrs {
+            count: 1,
+            ..Msrs::default()
+        };
+        one.entries[0].index = TSC_DEADLINE;
+        // SAFETY: the structure is the one the request reads and fills, and has as many entries as it says.
+        if unsafe { self.with_answer(GET_MSRS, &mut one) } == 1 {
+            Ok(one.entries[0].value)
+        } else {
+            Err(failed("KVM_GET_MSRS of the timer's deadline"))
+        }
+    }
+
+    pub(crate) fn set_deadline(&self, at: u64) -> Result<(), Error> {
+        let set = self.set_msrs(&[(TSC_DEADLINE, at)]);
+        set.then_some(())
+            .ok_or_else(|| failed("KVM_SET_MSRS of the timer's deadline"))
     }
 
     /// What the first `many` of them say.

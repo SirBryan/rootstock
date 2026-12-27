@@ -31,6 +31,8 @@ mod qemu;
 )]
 mod serial;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod sleep;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stored;
 mod tree;
 

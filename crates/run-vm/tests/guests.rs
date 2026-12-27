@@ -1173,6 +1173,102 @@ mod tests {
         });
     }
 
+    /// Two vCPUs read the counter, each against what both have seen before. One does nothing else; the other sleeps for its timer 50
+    /// times, for 0.96 s together, and then reads 2,000 times each: with one reading it could be half a microsecond ahead unseen. In the
+    /// middle of that the host sleeps, and its own counter runs on by three minutes, or goes back by as many. The guest starts the machine
+    /// anew if it sees time go back or jump by a minute, or if its timer is early or a minute late.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_guest_sees_nothing_of_the_hosts_sleep() {
+        let program = [
+            0x1000_08f4_u32, // adr x20, 8f
+            0xaa1f_03f3,     // mov x19, xzr
+            0xd2b8_8000,     // mov x0, #0xc4000000
+            0x9100_0c00,     // add x0, x0, #3: CPU_ON
+            0xd280_0021,     // mov x1, #1
+            0x1000_0562,     // adr x2, 3f
+            0xaa1f_03e3,     // mov x3, xzr
+            0xd400_0002,     // hvc #0
+            0xd2a1_0002,     // mov x2, #0x8000000: the distributor
+            0x5280_0243,     // mov w3, #0x12
+            0xb900_0043,     // str w3, [x2]: GICD_CTLR
+            0x9142_8042,     // add x2, x2, #0xa0, lsl #12: the redistributor
+            0xb900_145f,     // str wzr, [x2, #0x14]: GICR_WAKER
+            0x9140_4042,     // add x2, x2, #0x10, lsl #12
+            0x1280_0003,     // mov w3, #-1
+            0xb900_8043,     // str w3, [x2, #0x80]: GICR_IGROUPR0
+            0x52a1_0003,     // mov w3, #0x8000000: the virtual timer
+            0xb901_0043,     // str w3, [x2, #0x100]: GICR_ISENABLER0
+            0xd280_1fe3,     // mov x3, #0xff
+            0xd518_4603,     // msr icc_pmr_el1, x3
+            0xd280_0026,     // mov x6, #1
+            0xd518_cce6,     // msr icc_igrpen1_el1, x6
+            0xd280_064a,     // mov x10, #50: rounds
+            0xd53b_e04b,     // 1: mrs x11, cntvct_el0
+            0xd2a0_00ec,     // mov x12, #0x70000: 19 ms
+            0x8b0c_016b,     // add x11, x11, x12
+            0xd51b_e34b,     // msr cntv_cval_el0, x11
+            0xd51b_e326,     // msr cntv_ctl_el0, x6
+            0xd503_207f,     // 2: wfi
+            0xd280_fa0f,     // mov x15, #2000
+            0x9400_0016,     // 9: bl 5f
+            0xf100_05ef,     // subs x15, x15, #1
+            0x54ff_ffc1,     // b.ne 9b
+            0xd53b_e32c,     // mrs x12, cntv_ctl_el0
+            0x3617_ff4c,     // tbz x12, #2, 2b: not due yet
+            0xd503_3fdf,     // isb
+            0xd53b_e049,     // mrs x9, cntvct_el0
+            0xeb0b_013f,     // cmp x9, x11
+            0x5400_03c3,     // b.lo 7f
+            0xcb0b_0129,     // sub x9, x9, x11
+            0xeb0d_013f,     // cmp x9, x13
+            0x5400_0368,     // b.hi 7f
+            0xd51b_e33f,     // msr cntv_ctl_el0, xzr
+            0xf100_054a,     // subs x10, x10, #1
+            0x54ff_fd61,     // b.ne 1b
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
+            0xd400_0002,     // hvc #0
+            0x1000_02f4,     // 3: adr x20, 8f
+            0xd280_0113,     // mov x19, #8
+            0x9400_0002,     // 4: bl 5f
+            0x17ff_ffff,     // b 4b
+            0xd2aa_ba8d,     // 5: mov x13, #0x55d40000: 60 s
+            0xd27d_026e,     // eor x14, x19, #8
+            0xf873_6a87,     // ldr x7, [x20, x19]
+            0xf86e_6a88,     // ldr x8, [x20, x14]
+            0xd503_3fdf,     // isb
+            0xd53b_e049,     // mrs x9, cntvct_el0
+            0xeb07_013f,     // cmp x9, x7
+            0x5400_0123,     // b.lo 7f
+            0xeb08_013f,     // cmp x9, x8
+            0x5400_00e3,     // b.lo 7f
+            0xb400_0087,     // cbz x7, 6f
+            0xcb07_0127,     // sub x7, x9, x7
+            0xeb0d_00ff,     // cmp x7, x13
+            0x5400_0068,     // b.hi 7f
+            0xf833_6a89,     // 6: str x9, [x20, x19]
+            0xd65f_03c0,     // ret
+            0xd2b0_8000,     // 7: mov x0, #0x84000000
+            0x9100_2400,     // add x0, x0, #9: SYSTEM_RESET
+            0xd400_0002,     // hvc #0
+        ];
+        let bytes: Vec<u8> = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        for seconds in [180, -180] {
+            let mut machine = Machine::new(monitor.clone());
+            machine.cpus = 2;
+            machine.arm_entry = machine.ram.at + 0x8000;
+            machine.load.push((machine.arm_entry, bytes.clone()));
+            machine.host_sleeps = Some((Duration::from_millis(400), seconds));
+            let outcome = machine.run().unwrap();
+            assert_eq!(outcome.end, End::Off, "{}\n{}", outcome.log, outcome.cpus);
+            println!("{seconds} s: ran {:?}", outcome.ran);
+            // Its own 0.96 s, and the 0.3 s in which no vCPU ran.
+            assert!(outcome.ran > Duration::from_millis(1250));
+        }
+    }
+
     /// Runs a program given by its words, each part at its place behind the first instruction.
     fn runs_to_its_end(parts: &[(u64, &[u32])]) {
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());

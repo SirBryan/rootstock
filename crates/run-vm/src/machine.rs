@@ -3,6 +3,7 @@ use crate::exits::Counts;
 use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
 use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
+use crate::sleep::Stop;
 use crate::stored::Stored;
 use crate::{Error, Linux, clock, qemu};
 use abi::{Boot, Call, Item, Registers, Shared, Span};
@@ -136,6 +137,9 @@ pub struct Machine<'a> {
     pub from: Option<Saved>,
     /// It is suspended when it has been ready for so long, if it runs so long. That ends it here, by [`End::Suspended`].
     pub suspend: Option<Duration>,
+    /// The host sleeps once, when the machine has been ready for so long. Its time-stamp counter has run on by so many seconds
+    /// then, or gone back, as one that began anew. The guest is to see nothing of it.
+    pub host_sleeps: Option<(Duration, i64)>,
     pub(crate) is_there: Option<IsThere<'a>>,
     pub(crate) linux: Option<Linux>,
     pub(crate) monitor: Vec<u8>,
@@ -585,6 +589,8 @@ struct Common<'a> {
     /// How many of its own each vCPU has, if KVM gave them.
     counters: Option<usize>,
     turns: Turns,
+    /// For the host's sleep.
+    stands: Stop,
 }
 
 struct Text<'a> {
@@ -796,6 +802,7 @@ impl<'a> Machine<'a> {
             look: None,
             from: None,
             suspend: None,
+            host_sleeps: None,
             is_there: None,
         }
     }
@@ -977,6 +984,7 @@ impl<'a> Machine<'a> {
             run_size,
             stop: AtomicBool::new(false),
             gone: AtomicBool::new(false),
+            stands: Stop::default(),
             serial: Mutex::new(serial),
             text: Mutex::new(text),
             faults: AtomicU64::new(0),
@@ -989,14 +997,16 @@ impl<'a> Machine<'a> {
             counters: counted.then_some(self.count.len()),
             turns: Turns::new(vcpus.len() as u32),
         };
+        let ticks = |seconds: i64| seconds.wrapping_mul(tsc_hz as i64).cast_unsigned();
+        let sleep = self.host_sleeps.map(|(after, by)| (after, ticks(by)));
         let started = Instant::now();
         let how = run_all(
             &common,
             &vcpus,
             self.limit,
             self.look,
-            self.suspend,
-            self.is_there,
+            (self.suspend, self.is_there),
+            sleep,
             self.forgets,
         );
         let took = started.elapsed();
@@ -1289,8 +1299,8 @@ fn run_all(
     vcpus: &[Fd],
     limit: Duration,
     mut look: Option<(Duration, Look)>,
-    mut suspend: Option<Duration>,
-    mut is_there: Option<IsThere>,
+    (mut suspend, mut is_there): (Option<Duration>, Option<IsThere>),
+    mut sleep: Option<(Duration, u64)>,
     forgets: Option<Duration>,
 ) -> End {
     extern "C" fn nothing(_: libc::c_int) {}
@@ -1301,6 +1311,14 @@ fn run_all(
     // SAFETY: the handler does nothing, which is safe at any point.
     unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
 
+    let interrupt_all = || {
+        for thread in &common.turns.threads {
+            let to = thread.load(SeqCst);
+            if to != 0 {
+                interrupt(to);
+            }
+        }
+    };
     std::thread::scope(|scope| {
         // They run before the vCPUs do, as the monitor's start waits for them, and end behind them.
         if let Some(stored) = &common.store {
@@ -1341,7 +1359,16 @@ fn run_all(
         let end = loop {
             let put_off = tasks.iter().map(|task| put_off(task.load(SeqCst))).sum();
             let left = left(limit, started.elapsed(), put_off);
+            let is_due =
+                |(after, _): &mut _| common.ready.get().is_some_and(|at| at.elapsed() >= *after);
+            if let Some((_, by)) = sleep.take_if(is_due) {
+                let is_over = || lock(&common.end).is_some();
+                if let Err(e) = common.stands.sleep(vcpus, by, interrupt_all, is_over) {
+                    common.end(End::Broken(e.to_string()));
+                }
+            }
             let wait = look.as_ref().map_or(left, |(every, _)| left.min(*every));
+            let wait = sleep.map_or(wait, |(after, _)| wait.min(after));
             let is_ready = common.ready.get();
             let suspends = suspend.zip(is_ready);
             let suspends = suspends.map(|(after, since)| after.saturating_sub(since.elapsed()));
@@ -1491,6 +1518,7 @@ fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<()
     let mut heard = 0;
     while !common.stop.load(SeqCst) {
         common.turns.answer(number, vcpu, &mut heard);
+        common.stands.wait(|| common.stop.load(SeqCst));
         // SAFETY: a plain call on a vCPU that only this thread runs.
         let answer = unsafe { libc::ioctl(vcpu.raw(), kvm::RUN, 0) };
         if answer < 0 {
