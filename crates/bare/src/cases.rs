@@ -11,6 +11,7 @@ mod calls;
 mod click;
 pub(crate) mod common;
 mod device;
+mod events;
 mod exits;
 mod far;
 mod fill;
@@ -22,8 +23,10 @@ mod page;
 mod range;
 mod slept;
 mod switch;
+mod timer;
 mod tiny;
 mod visits;
+mod wake;
 
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -38,6 +41,9 @@ pub(crate) fn run(number: usize, name: &str) {
         "calls" => calls::run(),
         "device" => device::run(),
         "exits" => exits::run(),
+        "events" => events::run(),
+        "timer" => timer::run(),
+        "wake" => wake::run(),
         "far" => far::run(),
         "kernel-calls" => kernel_calls::run(),
         "kicks" => kicks::run(),
@@ -59,6 +65,8 @@ pub(crate) fn run(number: usize, name: &str) {
 pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
         "click" | "opening" => click::other(number),
+        "events" => events::other(),
+        "wake" => wake::other(),
         "kicks" => kicks::other(),
         "own-page" => own_page::other(),
         "page" => page::other(),
@@ -177,4 +185,19 @@ impl Samples {
         }
         all.get(all.len() / 2).copied().unwrap_or(0)
     }
+}
+
+/// A part of a case that is nothing but `each`, which does a thing `times` times.
+pub(crate) fn measure(name: &'static str, times: u64, mut each: impl FnMut()) {
+    let mut each = || {
+        let since = now();
+        each();
+        now() - since
+    };
+    each();
+    let mut samples = Samples::begin(name);
+    while !samples.is_full() {
+        samples.add(each(), times);
+    }
+    samples.tell();
 }

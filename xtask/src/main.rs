@@ -22,7 +22,8 @@ commands:
   arm64    build the tests that need an arm64 Linux machine; [HOST [NAME...]] runs them there, by ssh
   budget   what a run's time went to, from the log of a monitor that counts: LOG [FROM TO]
   case     how long the slow cases of real systems take, each as a small ARM program without a system: [NAME...],
-           --before MONITOR to take turns with another monitor's file, --counts for what the time went to
+           --before MONITOR to take turns with another monitor's file, --x86 for an x86-64 kernel beside it,
+           --counts for what the time went to
   check    format, lints, docs and every test, side by side: what a commit must pass
   frames   what the functions of the monitor take of a stack, as users get it, and whether one takes too much
   programs real programs through run-user: `make DIR` on an ARM host, then `run DIR` or `speed DIR`

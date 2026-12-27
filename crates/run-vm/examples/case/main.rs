@@ -1,5 +1,5 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code] MONITOR... -- [NAME...]`.
-//! `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --x86 KERNEL] MONITOR... --
+//! [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`.
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -20,6 +20,8 @@ mod on_kvm {
     type Error = Box<dyn std::error::Error>;
 
     const STARTS: usize = 5;
+    /// The entry that makes a monitor with self-tests run one, by the number in `arm_x0`.
+    const SELFTEST: u64 = u64::MAX;
     /// What a case writes for this program alone.
     const MARKS: [&str; 3] = ["begin ", "turn ", "end "];
 
@@ -78,17 +80,23 @@ mod on_kvm {
         let (files, names) = args.split_at(at.unwrap_or(args.len()));
         let names = names.get(1..).unwrap_or_default();
         let (programs, how, monitors) = match files {
+            [programs, "--x86", _, monitors @ ..] => (programs, "--x86", monitors),
             [programs, how, monitors @ ..] if how.starts_with("--") => (programs, *how, monitors),
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case PROGRAMS [--counts | --small-pages | --code] MONITOR... -- [NAME...]"
+                    "usage: case PROGRAMS [--counts | --small-pages | --code | --x86 KERNEL] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
         };
         let (counts, small) = (how == "--counts", how == "--small-pages");
         let rings = if how == "--code" { RING_3 } else { 0 };
+        // With it nothing is counted: a guest with counters pays some microseconds more for each way out of the machine and back.
+        let kernel = match files {
+            [_, "--x86", kernel, ..] => Some(monitor(kernel)?),
+            _ => None,
+        };
         let programs = std::fs::read(programs)?;
         let loaded: Vec<_> = monitors
             .iter()
@@ -107,8 +115,9 @@ mod on_kvm {
                         let place = Place {
                             monitor,
                             small_pages: false,
+                            is_x86: false,
                         };
-                        let told = run(place, &programs, number, case, None, rings)?;
+                        let told = run(place, &programs, number, case, Look::Whose, rings)?;
                         if let Some(file) = std::env::var_os("ROOTSTOCK_TIMELINE") {
                             let file = format!("{}-{}", file.display(), case.name);
                             std::fs::write(file, &told.timeline)?;
@@ -126,7 +135,7 @@ mod on_kvm {
                     }
                 } else {
                     let sizes: &[bool] = if small { &[true, false] } else { &[false] };
-                    let (names, places): (Vec<_>, Vec<_>) = monitors
+                    let (mut names, mut places): (Vec<_>, Vec<_>) = monitors
                         .iter()
                         .zip(&loaded)
                         .flat_map(|(file, monitor)| {
@@ -135,13 +144,23 @@ mod on_kvm {
                                 let place = Place {
                                     monitor,
                                     small_pages,
+                                    is_x86: false,
                                 };
                                 (format!("{file}{pages}"), place)
                             })
                         })
                         .unzip();
-                    compare(&names, &places, |place, turn| {
-                        run(place, &programs, number, case, Some(turn), rings)
+                    if let Some(kernel) = kernel.as_ref().filter(|_| !case.x86.is_empty()) {
+                        names.push("an x86-64 kernel in place of all that".to_owned());
+                        places.push(Place {
+                            monitor: kernel,
+                            small_pages: false,
+                            is_x86: true,
+                        });
+                    }
+                    let look = |turn| kernel.as_ref().map_or(Look::Cpu(turn), |_| Look::Times);
+                    compare(&names, &places, kernel.is_none(), |place, turn| {
+                        run(place, &programs, number, case, look(turn), rings)
                     })?;
                 }
             }
@@ -200,6 +219,18 @@ mod on_kvm {
         monitor: &'a [u8],
         /// The host has only small ones for the ARM memory.
         small_pages: bool,
+        /// Its self-tests do as an x86-64 kernel what the ARM programs do.
+        is_x86: bool,
+    }
+
+    /// What a start is to tell.
+    #[derive(Clone, Copy)]
+    enum Look {
+        Times,
+        /// And what the CPU counts, from this turn on.
+        Cpu(usize),
+        /// And what the monitor counts, with who worked and who waited.
+        Whose,
     }
 
     struct Told {
@@ -237,7 +268,7 @@ mod on_kvm {
         programs: &[u8],
         number: usize,
         case: &Case,
-        first: Option<usize>,
+        look: Look,
         rings: u64,
     ) -> Result<Told, Error> {
         let (mut part, mut turn, mut counted) = (None, 0, Vec::new());
@@ -248,6 +279,11 @@ mod on_kvm {
             several.then(|| control.others(&numbers(turn, rings)))?
         };
         let mut machine = Machine::new(place.monitor.to_vec()).listen(|line, control| {
+            let first = match look {
+                Look::Times => return,
+                Look::Cpu(first) => Some(first),
+                Look::Whose => None,
+            };
             let Some(first) = first else {
                 if let Some(name) = line.strip_prefix("begin ") {
                     part = Some(name.to_owned());
@@ -288,7 +324,9 @@ mod on_kvm {
                 }
             }
         });
-        machine.count = first.map(|turn| numbers(turn, rings)).unwrap_or_default();
+        if let Look::Cpu(turn) = look {
+            machine.count = numbers(turn, rings);
+        }
         machine.cpus = case.cpus;
         machine.small_pages = place.small_pages;
         machine.ram = Span {
@@ -298,11 +336,16 @@ mod on_kvm {
         machine.load.push((LOAD, programs.to_vec()));
         machine.arm_entry = LOAD;
         machine.arm_x0 = (PROGRAMS.len() + number) as u64;
-        if first.is_none() {
+        if place.is_x86 {
+            machine.arm_entry = SELFTEST;
+            machine.arm_x0 = *case.x86.first().ok_or("no x86-64 kernel does this case")?;
+        }
+        let whole = matches!(look, Look::Whose);
+        if whole {
             machine.arm_x0 |= COUNTED << 32;
         }
         // A monitor that counts takes 32 MiB for its timeline, and is to keep as much code as others.
-        let heap = if first.is_none() { 288 } else { 256 };
+        let heap = if whole { 288 } else { 256 };
         machine.heap = machine.heap.max(heap << 20);
         machine.limit = Duration::from_secs(60);
         let outcome = machine.run()?;
@@ -310,8 +353,14 @@ mod on_kvm {
             let (end, log, cpus) = (outcome.end, outcome.log, outcome.cpus);
             return Err(format!("ended by {end:?}\n{}\n{log}{cpus}", outcome.console).into());
         }
+        // The x86-64 kernel has nothing but the monitor's log.
+        let console = if place.is_x86 {
+            outcome.log.clone()
+        } else {
+            outcome.console
+        };
         Ok(Told {
-            console: outcome.console,
+            console,
             log: outcome.log,
             timeline: outcome.timeline,
             whose,
@@ -323,6 +372,7 @@ mod on_kvm {
     fn compare(
         files: &[String],
         places: &[Place<'_>],
+        counts_too: bool,
         run: impl Fn(Place<'_>, usize) -> Result<Told, Error>,
     ) -> Result<(), Error> {
         let (mut names, mut times) = (Vec::new(), BTreeMap::new());
@@ -357,16 +407,15 @@ mod on_kvm {
                     .lines()
                     .filter(|line| !MARKS.iter().any(|mark| line.starts_with(mark)))
                 {
-                    let Some((name, rest)) = line.rsplit_once(": ") else {
-                        println!("  {line}");
-                        continue;
-                    };
-                    let time = rest
-                        .split(" ns")
-                        .next()
-                        .and_then(|time| time.parse::<f64>().ok());
-                    let Some(time) = time else {
-                        println!("  {line}");
+                    let part = line.rsplit_once(": ").and_then(|(name, rest)| {
+                        let time = rest.split(" ns").next()?;
+                        Some((name, time.parse::<f64>().ok()?))
+                    });
+                    let Some((name, time)) = part else {
+                        // A monitor with self-tests says more than its times.
+                        if !place.is_x86 {
+                            println!("  {line}");
+                        }
                         continue;
                     };
                     if !names.iter().any(|known| known == name) {
@@ -401,7 +450,9 @@ mod on_kvm {
             }
             println!();
         }
-        tell_counts(&names, &counts);
+        if counts_too {
+            tell_counts(&names, &counts);
+        }
         Ok(())
     }
 

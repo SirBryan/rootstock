@@ -92,11 +92,13 @@ pub const PROGRAMS: &[Program] = programs! {
 pub struct Case {
     pub name: &'static str,
     pub cpus: u32,
+    /// The monitor's self-test, if there is one, that does the same as an x86-64 kernel: what an ordinary guest pays for it.
+    pub x86: &'static [u64],
 }
 
 macro_rules! cases {
-    ($($name:literal $cpus:literal)*) => {
-        &[$(Case { name: $name, cpus: $cpus }),*]
+    ($($name:literal $cpus:literal $(x86 $x86:literal)?)*) => {
+        &[$(Case { name: $name, cpus: $cpus, x86: &[$($x86)?] }),*]
     };
 }
 
@@ -110,6 +112,9 @@ pub const CASES: &[Case] = cases! {
     "calls" 1
     "device" 1
     "exits" 1
+    "timer" 1 x86 11
+    "wake" 2 x86 12
+    "events" 4 x86 13
     "far" 1
     "kernel-calls" 1
     "kicks" 4

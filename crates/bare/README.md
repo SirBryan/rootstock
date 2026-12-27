@@ -49,10 +49,12 @@ cargo xtask case calls --before MONITOR       # one, by turns with another monit
 cargo xtask case calls --counts               # what each vCPU and the monitor did with the time
 cargo xtask case opening --code               # what the CPU counted in ARM's code, without the monitor
 cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory
+cargo xtask case wake --x86                   # beside what an x86-64 kernel pays for the same in an ordinary virtual machine
 ```
 
 That needs Linux on x86-64 with `/dev/kvm`, and takes seconds. Each case is started 5 times on each monitor, by turns.
-The table has the middle time of the 5, and the least and the most.
+The table has the middle time of the 5, and the least and the most. With `--x86` nothing is counted: a guest with counters
+pays some microseconds more for each way out of the machine and back, which would be most of what is compared there.
 
 Something is slow because the CPU had more to do, or because it did nothing for a while. Below the times stands what it
 counted for each of what was measured, in the vCPU that tells of it: cycles and instructions; slots for operations that
@@ -81,6 +83,9 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `branches` | A conditional branch whose target wants a register that only the other way has used, taken and not taken |
 | `calls` | A program calls its kernel by `svc`, again and again |
 | `exits` | EL1 reads a register that the machine answers, and calls the firmware, each again and again from one place: ways out of the code and back |
+| `timer` | The deadline of the virtual timer put off, set earlier, and let come |
+| `wake` | A vCPU sleeps for 20 us to 5 ms until another one sends it an interrupt |
+| `events` | One of each: a call, faults, interrupts, a device's register, another program's tables, and the `tlbi` of a page that 0, 1 or 3 other vCPUs read |
 | `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
 | `device` | EL1 reads and writes registers of a device that the VMM answers for, by one instruction each |
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
@@ -95,6 +100,24 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `fill` | Up to 150 programs take turns, each with 243 pages at like addresses, which it had before: what one costs that a machine with tables of its own has to find again, because other programs came between, or `TLBI`s, or because the program was on another vCPU |
 | `slept` | A vCPU sleeps for 20 or 100 ms while three others do 15,000 `TLBI`s a second for a page that nobody has, and goes on in its program of 512 pages, which are as they were |
 | `tiny` | Two rows of numbers made into one, by a weight for each, with FPCR.FZ: ordinary numbers, denormal ones, the least normal ones, and NaNs |
+
+The x86-64 kernel is in the monitor's self-tests, `src/selftest/cases.rs` of [`monitor`](../monitor), and has the parts of
+`timer`, `wake` and `events` under the same names.
+
+What some of them cost, by `cargo xtask case --x86` with `dist` on a Zen 4 with load 18 to 30, 27 December 2026, each the
+middle of 5 starts:
+
+| | here | an x86-64 kernel |
+|---|---|---|
+| A call and back | 95 ns | 22 ns |
+| A program's fault and back | 237 ns | 152 ns |
+| An interrupt to itself, taken and ended | 1,310 ns | 1,643 ns |
+| A read of a device | 8,817 ns | 6,308 ns |
+| Other tables, and a load by them | 567 ns | 54 ns |
+| A `TLBI` of a page and a load, nobody else at it | 1,179 ns | 74 ns |
+| The same with 3 others at it | 5,153 ns | 2,731 ns |
+| An interrupt to another vCPU, until it is taken | 4,092 ns | 2,105 ns |
+| A deadline that comes, taken, ended and put off | 8,569 ns | 4,282 ns |
 
 A new case is a file in `src/cases/`, two lines in `src/cases.rs`, a line in `CASES` and one here. It does what it
 measures some times before, as it is translated then, writes `begin NAME` where a measured part begins, and `end` and
