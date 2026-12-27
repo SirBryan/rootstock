@@ -794,6 +794,57 @@ fn programs_with_one_asid_take_turns() {
     }
 }
 
+/// The same with both programs on a vCPU each all the time, which swap them and say so to themselves alone: before the switch, behind it, or
+/// on the way through tables without a page. A third vCPU makes gates shut meanwhile and asks at them, in either program or in one of its
+/// own with the same frames.
+#[test]
+fn programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates() {
+    const OTHER: Program = (1, root(1));
+    const NONE: Program = (0, root(2));
+    // Two pages of other code in each, and one that both have.
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None], &[Some(0)]], false);
+    words.insert(last(1) + 2 * 8, page(frame(2), false));
+    let runs = [Run(0), Run(PAGE), Run(2 * PAGE)];
+    let own = [Tlbi(Drop::Asid(1), All::Here), Dsb];
+    let ways: [fn(Program) -> [Do; 4]; 3] = [
+        |to| [Tlbi(Drop::Asid(1), All::Here), Dsb, Do::Program(to), Dsb],
+        |to| [Do::Program(to), Tlbi(Drop::Asid(1), All::Here), Dsb, Dsb],
+        |to| {
+            let own = Tlbi(Drop::Asid(1), All::Here);
+            [Do::Program(NONE), own, Dsb, Do::Program(to)]
+        },
+    ];
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let code = [Code(frame(0)), Dsb, ic, Dsb];
+    let change = |to| {
+        [
+            Write(last(0) + 2 * 8, page(frame(to), false)),
+            Dsb,
+            all_at(2 * PAGE, EVERYWHERE),
+            Dsb,
+        ]
+    };
+    for way in ways {
+        let goes = |to| [&way(to)[..], &runs].concat();
+        for (its, third) in [
+            (A, [&runs[..], &own, &runs, &own, &runs].concat()),
+            (OTHER, [&runs[..], &goes(A), &goes(OTHER)].concat()),
+            ((4, root(3)), [&runs[..], &change(9), &runs].concat()),
+            (A, [&runs[..], &code, &runs, &own, &runs].concat()),
+        ] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&runs[..], &goes(OTHER), &goes(A)].concat()),
+                    (OTHER, [&runs[..], &goes(A), &goes(OTHER)].concat()),
+                    (its, third),
+                ],
+                units: 48,
+            });
+        }
+    }
+}
+
 /// Small pages become a block, and a block small pages. In between there is nothing, and each small page has its `TLBI`,
 /// or the block one for one of its addresses.
 #[test]
