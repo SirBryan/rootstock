@@ -3380,6 +3380,61 @@ fn a_page_that_sleeps_ahead_of_need_is_waited_for_by_whatever_changes_it_later()
     }
 }
 
+/// Goes to each of these pages in turn, and says how many had to be made.
+fn go_round(b: &Bench, pages: core::ops::Range<u64>) -> usize {
+    let is_new = |n: &u64| {
+        let key = key(*n, A + n * PAGE);
+        b.cache.quiet(0);
+        if b.find(&key, 0).is_some() {
+            return false;
+        }
+        let mut tries = 0;
+        while let Err(error) = b.place(key, &piece(0, 0)) {
+            assert_eq!(error, PlaceError::Full);
+            b.cache.make_room(EL0, tries);
+            b.cache.quiet(0);
+            tries += 1;
+        }
+        true
+    };
+    pages.filter(is_new).count()
+}
+
+/// So many pages there is room for in the tests of who goes round.
+const ROOM: u64 = 256;
+
+#[test]
+fn a_round_that_is_too_long_keeps_most_of_what_fits() {
+    for (more, most) in [(8, 40), (ROOM / 2, ROOM / 2 + 40)] {
+        let b = bench_of(ROOM as usize * 64);
+        let made: Vec<_> = (0..12).map(|_| go_round(&b, 0..ROOM + more)).collect();
+        std::println!("{more} too many: {made:?}");
+        assert!(
+            made[4..].iter().all(|&made| made as u64 <= most),
+            "{made:?}"
+        );
+    }
+}
+
+/// The first is one of three that ran in turn, and the other is new.
+#[test]
+fn whoever_goes_on_with_one_program_soon_has_all_of_it() {
+    const EACH: u64 = ROOM / 2;
+    for (next, visits) in [(0, 6), (3, 1)] {
+        let b = bench_of(ROOM as usize * 64);
+        for _ in 0..6 {
+            go_round(&b, 0..3 * EACH);
+        }
+        let pages = next * EACH..(next + 1) * EACH;
+        let made: Vec<_> = (0..8).map(|_| go_round(&b, pages.clone())).collect();
+        std::println!("program {next}: {made:?}");
+        assert!(
+            made[visits..].iter().all(|&made| made == 0),
+            "program {next}: {made:?}"
+        );
+    }
+}
+
 /// Programs come and stay, each with pages that run once, as it starts, and all run the same libraries all the time. There is
 /// room for the libraries and a few programs.
 #[test]

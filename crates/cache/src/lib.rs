@@ -51,6 +51,7 @@ mod source;
 pub mod store;
 #[cfg(test)]
 mod tests;
+mod trial;
 mod x86;
 
 use alloc::boxed::Box;
@@ -86,6 +87,7 @@ use queue::Queue;
 pub use runs::{Asked, Look, Mapping, Said, Says, Sender, Walks};
 use runs::{Asking, Looks, Names, Runs, Turn};
 use store::PageDigest;
+use trial::Trial;
 pub use x86::GATE_SHUT;
 use x86::{
     EXIT_CALL, EXIT_LEN, EXIT_WORD, FRONT, FRONT_GATE_LEN, GATE_LEN, GATE_OPCODE, SHUT_JMP,
@@ -402,8 +404,10 @@ struct Inner {
     by_age: [[BTreeMap<u64, Key>; 2]; 2],
     /// How often a page has.
     ages: u64,
-    /// The digests of pages that `make_room` or `met` dropped, until their frames change.
-    made_room: Frames<PageDigest>,
+    /// Of each level, the pages that went and came back, and are to go before the others.
+    trials: [Trial; 2],
+    /// What is known of the pages that `make_room` or `met` dropped, until their frames change.
+    made_room: Frames<Gone>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: Frames<Vec<u16>>,
     /// The frames with units whose bytes may be others since then. The units are right only for whoever finds
@@ -429,6 +433,13 @@ struct Inner {
     /// What [`Inner::noted`] is to stay below.
     most_notes: usize,
     recent: Recent,
+}
+
+/// What is known of a page that went to make room.
+struct Gone {
+    digest: Option<PageDigest>,
+    /// Its [`Page::used`], or 0 once it has come back.
+    used: u64,
 }
 
 struct Changed {
@@ -627,6 +638,9 @@ struct Page {
     starts: Starts,
     /// Its place in `by_age`.
     age: u64,
+    /// Its age when it came, and when somebody was last seen to need it.
+    came: u64,
+    used: u64,
     /// Its address, or its space, was dropped, and nothing leads to its units. They are right for whoever
     /// finds the same frame there again, in a walk begun after every drop of it. Until then a TLBI
     /// passes it by, as it is not in `places`.
@@ -758,6 +772,9 @@ enum Old {
 /// The bytes that a page takes besides its units' and its entries': in four trees, whose nodes may be half empty.
 const PAGE_NOTES: usize = 512;
 
+/// The same for what is known of a page that has gone, or of one with tags: in one tree.
+const GONE_NOTES: usize = 128;
+
 /// The share of the code area, or of the bytes for notes, that is made free at once: one of two to this power. Whoever needs
 /// it waits for that, and every vCPU is asked to let go, so it is neither to be much nor often.
 const BITE: u32 = 6;
@@ -841,7 +858,8 @@ impl Cache {
                 linking: [0; 4],
                 copies: [0; 3],
                 by_age: Default::default(),
-                ages: 0,
+                ages: 1,
+                trials: Default::default(),
                 made_room,
                 runs: None,
                 tagged,
@@ -1361,9 +1379,10 @@ impl Cache {
         let same = |its_key: &Key| its_key.frame == key.frame;
         let pages = inner.pages.range(first..);
         let mut pages = pages.take_while(|(its_key, _)| same(its_key));
-        pages
-            .find_map(|(_, page)| digest(page))
-            .or_else(|| inner.made_room.get(&key.frame).copied())
+        pages.find_map(|(_, page)| digest(page)).or_else(|| {
+            let gone = inner.made_room.get(&key.frame)?;
+            gone.digest
+        })
     }
 
     /// The runtime had to help the instruction `origin` for nothing but its address: an access with a tag in it, or a
@@ -2282,6 +2301,7 @@ impl Inner {
         if core::mem::take(&mut page.asleep) {
             let [awake, asleep] = &mut self.by_age;
             let from = core::mem::replace(&mut page.age, self.ages);
+            page.used = self.ages;
             asleep[level(key.ctx)].remove(&from);
             awake[level(key.ctx)].insert(self.ages, *key);
             self.ages += 1;
@@ -2407,10 +2427,19 @@ impl Inner {
             self.places.parts.add(key.va_page);
             // One that needs marks is for nobody yet: `find` lets the first in.
             let asleep = self.runs.is_some();
+            let gone = self.made_room.get_mut(key.frame);
+            let used = gone.map_or(0, |gone| core::mem::take(&mut gone.used));
+            if used != 0 {
+                let next = self.unused_longest(level..level + 1, LOOKS);
+                let next = next.and_then(|key| Some(self.pages.get(&key)?.used));
+                self.trials[level].comes_back(key, self.ages, used, next);
+            }
             let page = Page {
                 code: record,
                 starts: Starts::NONE,
                 age: self.ages,
+                came: self.ages,
+                used: self.ages,
                 asleep,
                 slept: Moment::PAST,
                 number: None,
@@ -2693,10 +2722,16 @@ impl Inner {
 
     /// The bytes that everything kept about units takes from the allocator.
     fn noted(&self) -> usize {
-        let runs = self.runs.as_ref().map_or(0, Names::bytes);
+        let runs = self.runs.as_ref().map_or(0, Names::bytes) + self.notes_of_gone();
         let records = self.slots.bytes() + self.links.bytes() + self.placed.bytes() + runs;
         let old = self.old.bytes() + self.old_bytes + self.records.bytes();
         self.notes + self.retired.bytes() + old + records + self.free_notes()
+    }
+
+    /// Those of them that say which pages made room, and which came back.
+    fn notes_of_gone(&self) -> usize {
+        let tried = self.trials.iter().map(Trial::bytes).sum::<usize>();
+        tried + self.made_room.len() * GONE_NOTES
     }
 
     /// Those of them that say which code is free.
@@ -2743,16 +2778,28 @@ impl Inner {
     }
 
     fn most_remembered(&self) -> usize {
-        /// Of one digest or list, and its key.
-        const EACH: usize = 128;
-        REMEMBERED.min(self.most_notes / 16 / EACH)
+        REMEMBERED.min(self.most_notes / 16 / GONE_NOTES)
     }
 
-    /// The page to make room first, of these levels: the one that has been asleep for longest, or if none is,
+    /// The page to make room first, of these levels: one [on trial](trial), the one that has been asleep for longest, or if none is,
     /// awake.
     fn oldest(&mut self, levels: core::ops::Range<usize>) -> Option<Key> {
+        let came = |key: &Key| Some(self.pages.get(key)?.came);
+        for level in levels.clone() {
+            let its = [0, 1].map(|asleep| self.by_age[asleep][level].len());
+            let count = its.into_iter().sum();
+            let tried = self.trials[level].next(count, self.ages, came);
+            if tried.is_some() {
+                return tried;
+            }
+        }
+        self.unused_longest(levels, usize::MAX)
+    }
+
+    /// The same without those on trial. `None`: of so many that are awake somebody has come to each.
+    fn unused_longest(&mut self, levels: core::ops::Range<usize>, looks: usize) -> Option<Key> {
         let asleep = first(&self.by_age[1][levels.clone()]).map(|(_, key)| key);
-        asleep.or_else(|| self.awake_longest(levels, usize::MAX))
+        asleep.or_else(|| self.awake_longest(levels, looks))
     }
 
     /// The page of these levels that has been awake for longest since anybody came to it. `None` if it is not among so many.
@@ -2766,21 +2813,25 @@ impl Inner {
             // Somebody has come to it since, so others go before it.
             let by_age = &mut self.by_age[0][level(key.ctx)];
             by_age.remove(&age);
-            page.age = self.ages;
+            (page.age, page.used) = (self.ages, self.ages);
             by_age.insert(page.age, key);
             self.ages += 1;
         }
         None
     }
 
-    /// Keeps the digest of a page whose units are about to go, though its words stay.
+    /// Keeps the digest of a page whose units are about to go, though its words stay, and when it was used.
     fn remember(&mut self, key: &Key) {
-        if let Some(digest) = self.code_at(key).and_then(Code::digest) {
-            if self.made_room.len() >= self.most_remembered() {
-                self.made_room.clear();
-            }
-            *self.made_room.get_or_insert_with(key.frame, || digest) = digest;
+        let digest = self.code_at(key).and_then(Code::digest);
+        let used = self.pages.get(key).map_or(0, |page| page.used);
+        if self.made_room.len() >= self.most_remembered() {
+            self.made_room.clear();
         }
+        let gone = Gone { digest, used: 0 };
+        let gone = self.made_room.get_or_insert_with(key.frame, || gone);
+        // The words are the same as long as this is here.
+        gone.digest = digest.or(gone.digest);
+        gone.used = used;
     }
 
     /// Whether anything is made from a frame.
@@ -3013,6 +3064,8 @@ impl Inner {
         if can {
             let [awake, asleep] = &mut self.by_age;
             let from = core::mem::replace(&mut page.age, self.ages);
+            // A vCPU that has the page's mark asks nobody, so until now somebody may have used it.
+            page.used = self.ages;
             awake[level(key.ctx)].remove(&from);
             asleep[level(key.ctx)].insert(self.ages, *key);
             self.ages += 1;
