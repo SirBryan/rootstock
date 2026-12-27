@@ -2065,6 +2065,639 @@ fn a_global_page_that_leaves_the_others_goes_with_a_tlbi_that_names_another_asid
     });
 }
 
+/// What is global is every program's, as long as the TLB has it. A `TLBI` for its address takes it out whatever ASID that names, and
+/// then only who finds it by its own tables has it again: not a program that has something else there, though its CPU has been in
+/// the page as another program. The entry is what it was.
+#[test]
+fn what_was_global_is_no_longer_another_programs_once_a_tlbi_has_named_it() {
+    for is_last in [true, false] {
+        for asid in [None, Some(1), Some(4)] {
+            let drop = Tlbi(
+                Drop::Page {
+                    va: 0,
+                    asid,
+                    last: is_last,
+                },
+                EVERYWHERE,
+            );
+            let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+            words.insert(last(0), page(frame(0), GLOBAL));
+            let comes = [Run(0), Do::Program(B), Run(PAGE), Tell, Await(2)];
+            hold(&History {
+                words,
+                cpus: vec![
+                    (A, [&comes[..], &[Run(0), Run(PAGE), Run(0)]].concat()),
+                    (C, vec![Await(1), drop, Dsb, Tell]),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// Two programs share a table of global pages, and one of them gets another in its place while it runs. The other keeps what it has,
+/// and the first is dropped as a whole as well, or the other one is taken from the table too.
+#[test]
+fn who_loses_a_shared_table_finds_nothing_of_it_whatever_is_dropped_next() {
+    let its = |asid| Drop::Page {
+        va: 0,
+        asid: Some(asid),
+        last: false,
+    };
+    let runs = [Run(0), Run(PAGE)];
+    let loses = |program: Program| {
+        let write = Write(program.1, table(last(1)));
+        [write, Dsb, Tlbi(its(program.0), EVERYWHERE), Dsb]
+    };
+    let whole = [Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
+    let ways = [&[][..], &whole, &loses(B)];
+    for (next, global) in ways.iter().flat_map(|next| [(next, GLOBAL), (next, false)]) {
+        let words = tables(&[&[Some(0)], &[Some(0)], &[Some(1)]], global);
+        for there in [&[][..], &[Do::Program(B), Run(0), Do::Program(A)]] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&runs[..], there, &[Tell, Await(2)], &runs].concat()),
+                    (B, [&runs[..], &[Await(2)], &runs].concat()),
+                    (C, [&[Await(1)], &loses(A)[..], *next, &[Tell]].concat()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// Two programs share a table of global pages, and one gets another in its place. The `TLBI` for that names an address where nobody
+/// has run anything, and later one for the last level alone names the page: its entry in the shared table is what it was.
+#[test]
+fn who_has_another_table_finds_the_old_pages_until_each_was_named() {
+    let named = |va, asid, last| Tlbi(Drop::Page { va, asid, last }, EVERYWHERE);
+    let write = Write(root(0), table(last(1)));
+    let runs = [Run(0), Run(PAGE)];
+    // Or it names the ASID.
+    let whole = Tlbi(Drop::Asid(1), EVERYWHERE);
+    let ways = [None, Some(1), Some(2)];
+    let ways = ways.map(|asid| [(asid, named(3 * PAGE, Some(1), false)), (asid, whole)]);
+    for (asid, drop) in ways.into_iter().flatten() {
+        for back in [&[][..], &[Do::Program(C), Run(0), Do::Program(A)]] {
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(0)], &[Some(1)]], GLOBAL),
+                cpus: vec![
+                    (A, [&runs[..], &[Tell, Await(2)], back, &runs].concat()),
+                    (B, [&runs[..], &[Await(2)], &runs].concat()),
+                    (
+                        C,
+                        vec![
+                            Await(1),
+                            write,
+                            Dsb,
+                            drop,
+                            Dsb,
+                            named(0, asid, true),
+                            Dsb,
+                            Tell,
+                        ],
+                    ),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// The same where all code of the table's addresses goes in between, and another program on the same vCPU brings it again.
+#[test]
+fn who_has_another_table_finds_nothing_that_comes_there_later() {
+    let its = Drop::Page {
+        va: PART + 3 * PAGE,
+        asid: Some(1),
+        last: false,
+    };
+    let runs = [Run(PART), Run(PART + PAGE)];
+    let needs = (0..12).map(|n| Run(n * 4));
+    let mut words = tables(&[&[None, Some(1)], &[None, Some(1)], &[Some(0)]], GLOBAL);
+    words.insert(root(2) + 8, 0);
+    hold(&History {
+        words,
+        cpus: vec![
+            (
+                A,
+                [
+                    &runs[..],
+                    &[Tell, Await(3), Do::Program(B)],
+                    &runs,
+                    &[Do::Program(A), Run(PART)],
+                ]
+                .concat(),
+            ),
+            (
+                C,
+                [Await(1)].into_iter().chain(needs).chain([Tell]).collect(),
+            ),
+            (
+                C,
+                vec![
+                    Await(2),
+                    Write(root(0) + 8, table(last(2))),
+                    Dsb,
+                    Tlbi(its, EVERYWHERE),
+                    Dsb,
+                    Tell,
+                ],
+            ),
+        ],
+        units: 8,
+    });
+}
+
+/// Nobody has a table of global pages any more, and it is written anew for the next program, at the same addresses. No `TLBI` says so of
+/// what is in it, as nothing leads there meanwhile. One of its pages is what it was.
+#[test]
+fn a_shared_table_that_nobody_had_meanwhile_is_a_new_one() {
+    let named = |va, asid| {
+        let last = false;
+        Tlbi(Drop::Page { va, asid, last }, EVERYWHERE)
+    };
+    let runs = [Run(0), Run(PAGE)];
+    for asid in [None, Some(1)] {
+        hold(&History {
+            words: tables(&[&[Some(0)], &[None], &[Some(1)]], GLOBAL),
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &runs[..],
+                        &[Tell, Await(2), Do::Program(B), Run(PAGE)],
+                        &runs,
+                    ]
+                    .concat(),
+                ),
+                (
+                    C,
+                    vec![
+                        Await(1),
+                        Write(root(0), 0),
+                        Dsb,
+                        named(0, asid),
+                        named(PAGE, asid),
+                        Dsb,
+                        Write(last(0), page(frame(9), GLOBAL)),
+                        Dsb,
+                        Write(root(1), table(last(0))),
+                        Dsb,
+                        Tell,
+                    ],
+                ),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// Nobody has a page any more, as the tables that lead there may have changed, and its entry has not. The first who comes again walks by
+/// it as it changes, before anybody knows by which entry he came.
+#[test]
+fn who_comes_first_again_to_a_page_hears_of_a_change_of_its_entry() {
+    let its = |is_last| Drop::Page {
+        va: 0,
+        asid: None,
+        last: is_last,
+    };
+    for global in [false, GLOBAL] {
+        hold(&History {
+            words: tables(&[&[Some(0)], &[None], &[None]], global),
+            cpus: vec![
+                (A, vec![Run(0), Tell, Await(2), Tell, Run(0), Run(0)]),
+                (
+                    C,
+                    vec![
+                        Await(1),
+                        Tlbi(its(false), EVERYWHERE),
+                        Dsb,
+                        Tell,
+                        Await(3),
+                        Write(last(0), page(frame(9), global)),
+                        Dsb,
+                        Tlbi(its(true), EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// Two programs have a page by tables of their own, and the second looks for it for the first time as its entry changes. What is known of
+/// the page is the other entry, which is what it was.
+#[test]
+fn who_comes_by_another_entry_hears_of_a_change_of_that() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    words.insert(last(1), page(frame(0), false));
+    for asid in [None, Some(2)] {
+        let its = Drop::Page {
+            va: 0,
+            asid,
+            last: true,
+        };
+        hold(&History {
+            words: words.clone(),
+            cpus: vec![
+                (A, vec![Run(0), Run(0), Tell]),
+                (B, vec![Await(1), Tell, Run(0), Run(0)]),
+                (
+                    C,
+                    vec![
+                        Await(2),
+                        Write(last(1), page(frame(9), false)),
+                        Dsb,
+                        Tlbi(its, EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// A program gets another table in the place of one while it runs. The `TLBI` for that names an address where nobody has run anything,
+/// and the next one, for the last level alone, the page: its entry in the old table is what it was, but that is no longer the program's.
+#[test]
+fn an_entry_that_nothing_leads_to_any_more_says_nothing_of_a_page() {
+    let runs = [Run(0), Run(PAGE)];
+    for global in [false, GLOBAL] {
+        for asid in [None, Some(1)] {
+            let named = |va, last| Tlbi(Drop::Page { va, asid, last }, EVERYWHERE);
+            let pages = Drop::Pages {
+                va: 0,
+                count: 2,
+                asid,
+            };
+            for drop in [named(0, true), Tlbi(pages, EVERYWHERE)] {
+                let changes = [
+                    Await(1),
+                    Write(root(0), table(last(1))),
+                    Dsb,
+                    named(3 * PAGE, false),
+                    Dsb,
+                ];
+                hold(&History {
+                    words: tables(&[&[Some(0)], &[None], &[Some(1)]], global),
+                    cpus: vec![
+                        (A, [&runs[..], &[Tell, Await(2)], &runs].concat()),
+                        (A, [&runs[..], &runs].concat()),
+                        (C, [&changes[..], &[drop, Dsb, Tell]].concat()),
+                    ],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
+/// A `TLBI` finds that an entry says what it said, and only then that changes. Who had other tables all the while can't have read it in
+/// between, so the page is another one as he comes back, though no `TLBI` was after the change. He has run something there, or nothing,
+/// or the tables of nobody are in the place of his own, as the kernel has it while a program is at EL1.
+#[test]
+fn an_entry_that_changes_while_a_vcpu_has_other_tables_is_read_again() {
+    let runs = [Run(0), Run(PAGE)];
+    let away = [(A, &runs[..]), (A, &[]), (C, &[]), ((B.0, C.1), &[])];
+    for (to, there) in away {
+        for (asid, last) in [
+            (None, true),
+            (None, false),
+            (Some(1), true),
+            (Some(2), true),
+        ] {
+            let named = Drop::Page {
+                va: PAGE,
+                asid,
+                last,
+            };
+            for (at, entry) in [
+                (self::last(1) + 8, page(frame(10), GLOBAL)),
+                (root(1), table(self::last(2))),
+            ] {
+                // Where a table leads is still known behind a `TLBI` for the last level alone, or for another program.
+                if at == root(1) && last {
+                    continue;
+                }
+                let change = [Await(1), Tlbi(named, EVERYWHERE), Dsb, Write(at, entry)];
+                hold(&History {
+                    words: tables(&[&[Some(0)], &[Some(1)], &[None], &[Some(2)]], GLOBAL),
+                    cpus: vec![
+                        (
+                            B,
+                            [
+                                &runs[..],
+                                &[Do::Program(to)],
+                                there,
+                                &[Tell, Await(2), Do::Program(B)],
+                                &runs,
+                            ]
+                            .concat(),
+                        ),
+                        (C, [&change[..], &[Dsb, Tell]].concat()),
+                        (B, runs.to_vec()),
+                    ],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
+/// The same for a table that the vCPU knows by one program, while it is in another that gets the table only then.
+#[test]
+fn an_entry_that_changes_before_a_program_gets_its_table_is_read_again() {
+    let runs = [Run(0), Run(PAGE)];
+    for last in [true, false] {
+        for there in [&[][..], &[Run(PART)]] {
+            let named = Drop::Page {
+                va: PAGE,
+                asid: None,
+                last,
+            };
+            let change = [
+                Await(1),
+                Tlbi(named, EVERYWHERE),
+                Dsb,
+                Write(self::last(0) + 8, page(frame(10), GLOBAL)),
+                Write(root(1), table(self::last(0))),
+                Dsb,
+                Tell,
+            ];
+            hold(&History {
+                words: tables(&[&[Some(0)], &[None, Some(1)], &[None]], GLOBAL),
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[Do::Program(B)],
+                            there,
+                            &[Tell, Await(2)],
+                            &runs,
+                            &[Do::Program(A)],
+                            &runs,
+                        ]
+                        .concat(),
+                    ),
+                    (C, change.to_vec()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// A `TLBI` for many addresses goes through the runs while others have the cache's lock. Meanwhile somebody finds that one page of a run
+/// is another one now, so that the old one gets a run of its own, whose mark all have who had the first one's. They lose it too.
+#[test]
+fn a_page_that_gets_a_run_of_its_own_during_a_tlbi_for_many_addresses_goes_as_well() {
+    let runs = [Run(0), Run(PAGE)];
+    for asid in [None, Some(1), Some(3)] {
+        for (entry, comes) in [(page(frame(9), GLOBAL), PAGE), (0, 0)] {
+            let named = Drop::Pages {
+                va: 0,
+                count: 2,
+                asid,
+            };
+            let change = [
+                Await(1),
+                Write(last(0) + 8, entry),
+                Dsb,
+                Tlbi(named, EVERYWHERE),
+                Dsb,
+                Tell,
+            ];
+            let then = if comes == 0 { Run(0) } else { Run(PAGE) };
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(0)], &[None]], GLOBAL),
+                cpus: vec![
+                    (A, [&runs[..], &[Tell, Await(2), Run(0), then]].concat()),
+                    (C, change.to_vec()),
+                    (B, vec![Await(1), Run(0), then]),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// The same while somebody finds one of the pages for an ASID alone. So it sleeps, and comes to another run. Whoever is in it since
+/// before that is waited for.
+#[test]
+fn who_is_in_a_page_that_sleeps_during_a_tlbi_for_many_addresses_is_waited_for() {
+    for asid in [None, Some(1), Some(3)] {
+        for beside in [&[][..], &[Run(0)]] {
+            let named = Drop::Pages {
+                va: PAGE,
+                count: 2,
+                asid,
+            };
+            let change = [
+                Await(2),
+                Write(last(0) + 8, page(frame(9), GLOBAL)),
+                Dsb,
+                Tlbi(named, EVERYWHERE),
+                Dsb,
+            ];
+            let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+            words.insert(last(1) + 8, page(frame(1), false));
+            hold(&History {
+                words,
+                cpus: vec![
+                    (A, [beside, &[Run(PAGE), Tell, Loop(PAGE)]].concat()),
+                    (C, change.to_vec()),
+                    (B, vec![Run(2 * PAGE), Tell, Run(PAGE)]),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// EL1's pages are one run for half of all addresses. A `TLBI` for a few of them that are in another table than the first ones takes its mark
+/// as well, by each of the ways: for few pages, for many, and of one vCPU for itself.
+#[test]
+fn code_of_el1_goes_with_a_tlbi_for_the_table_of_any_of_its_pages() {
+    let calls = [Call(0), Call(PART), Call(PART + PAGE), Call(0)];
+    for global in [false, GLOBAL] {
+        for (asid, all) in [
+            (None, EVERYWHERE),
+            (Some(1), EVERYWHERE),
+            (None, All::Here),
+            (Some(1), All::Here),
+        ] {
+            for count in [1, 2, PAGES] {
+                let named = Drop::Pages {
+                    va: PART,
+                    count,
+                    asid,
+                };
+                let change = [
+                    Write(last(1), page(frame(9), global)),
+                    Dsb,
+                    Tlbi(named, all),
+                    Dsb,
+                ];
+                let words = tables(&[&[Some(0), Some(1)], &[None], &[None]], global);
+                let cpus = if all == All::Here {
+                    vec![
+                        (A, [&calls[..], &change, &calls].concat()),
+                        (A, calls.to_vec()),
+                    ]
+                } else {
+                    let goes = [&calls[..], &[Tell, Await(2)], &calls].concat();
+                    let change = [&[Await(1)][..], &change, &[Tell]].concat();
+                    vec![(A, goes), (C, change)]
+                };
+                hold(&History {
+                    words,
+                    cpus,
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
+/// EL1 comes to code of the low half by a gate that is shut for it alone: another vCPU has made that code. Another program has another
+/// page there.
+#[test]
+fn el1_that_came_by_a_shut_gate_finds_the_next_programs_code() {
+    let calls = [Call(0), Call(PAGE)];
+    for global in [false, GLOBAL] {
+        for first in [&[][..], &[Run(0)]] {
+            let goes = [
+                &[Await(1)][..],
+                first,
+                &calls,
+                &[Do::Program(B)],
+                &calls,
+                &[Do::Program(A)],
+                &calls,
+            ];
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(1)], &[None]], global),
+                cpus: vec![
+                    (A, [&calls[..], &[Tell], &calls].concat()),
+                    (A, goes.concat()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// A gate is shut for a vCPU that has walked, and as it does so the page goes: its code changes, another page comes to the address, or
+/// it sleeps and wakes in the run of another program. The entry that leads to the gate is the same all along, or that of the new unit.
+#[test]
+fn who_is_let_in_at_a_shut_gate_is_in_no_page_that_went_meanwhile() {
+    let runs = [Run(0), Run(PAGE)];
+    for global in [false, GLOBAL] {
+        let at = page(frame(9), global);
+        for change in [
+            &[
+                Code(frame(1)),
+                Dsb,
+                Tlbi(Drop::Code(frame(1)), EVERYWHERE),
+                Dsb,
+            ][..],
+            &[Write(last(0) + 8, at), Dsb, all_at(PAGE, EVERYWHERE), Dsb],
+            &[
+                Tlbi(Drop::Asid(1), EVERYWHERE),
+                Dsb,
+                Do::Program(B),
+                Run(PAGE),
+            ],
+        ] {
+            let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], global);
+            words.insert(last(1) + 8, page(frame(1), !global));
+            let again = [Tell, Await(2)];
+            hold(&History {
+                words,
+                cpus: vec![
+                    (A, [&runs[..], &again, &runs].concat()),
+                    (A, [&[Await(1)][..], &runs, &runs].concat()),
+                    (
+                        A,
+                        [&runs[..], &[Await(1)], change, &[Tell, Run(PAGE)]].concat(),
+                    ),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// Two `TLBI`s for that at once, of two vCPUs, and the program is still in the page.
+#[test]
+fn the_second_that_takes_a_shared_table_away_waits_as_well() {
+    let its = Drop::Page {
+        va: 0,
+        asid: Some(1),
+        last: false,
+    };
+    let drop = Tlbi(its, EVERYWHERE);
+    let write = Write(root(0), table(last(1)));
+    hold(&History {
+        words: tables(&[&[Some(0)], &[Some(0)], &[Some(1)]], GLOBAL),
+        cpus: vec![
+            (A, vec![Run(0), Run(PAGE), Tell, Run(0), Run(PAGE)]),
+            (B, vec![Await(1), write, Dsb, drop, Tell, Run(0), Dsb]),
+            (C, vec![Await(2), drop, Dsb]),
+        ],
+        units: 32,
+    });
+}
+
+/// Two programs have a global page by tables of their own. The entry of one of them changes, that by which the page was found first or
+/// the other.
+#[test]
+fn a_page_with_two_entries_goes_with_a_change_of_either() {
+    let runs = [Run(0), Run(PAGE), Run(0)];
+    for of in [0, 1] {
+        for asid in [None, Some(1), Some(2)] {
+            let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL);
+            words.insert(last(1), page(frame(0), GLOBAL));
+            words.insert(last(1) + 8, page(frame(1), GLOBAL));
+            let drop = Drop::Page {
+                va: 0,
+                asid,
+                last: true,
+            };
+            let change = [
+                Write(last(of), page(frame(9), GLOBAL)),
+                Dsb,
+                Tlbi(drop, EVERYWHERE),
+                Dsb,
+            ];
+            hold(&History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[Do::Program(B)],
+                            &runs,
+                            &[Do::Program(A)],
+                            &runs,
+                        ]
+                        .concat(),
+                    ),
+                    (B, [&runs[..], &runs, &runs].concat()),
+                    (C, change.to_vec()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
 /// Nobody has run anything at these addresses, and the first who does so comes as the entry changes and its `TLBI` finds no code
 /// there. The vCPU that says so has the kernel's code for it already, so it waits for no lock that the other one has.
 #[test]
