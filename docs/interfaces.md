@@ -713,6 +713,9 @@ position-independent. A guest kernel with more than 47 bits is refused (build te
 Each vCPU has x86 tables of its own, a set for each address space (`Key`: the ASID and the low half's table) it ran lately, with one high half for all of its sets.
 - **All pages of the high half are global in x86.** Those that ARM calls private go before another ASID is entered. Pages of the low half that ARM calls global are not global in x86: another
   set may hold them, and only the set in use is looked at when one goes.
+- **Libraries are in common.** Where programs get to the same ARM table of the last level at the same rights, a vCPU's sets have one x86 table for each 2 MiB of it, if that maps nothing but what EL0 may read and nobody may write. A set
+  that takes one over compares it with ARM's table first, so its first fault in 32 MiB brings all that other programs had there. Global pages and private ones are in tables apart. A `TLBI` by address that may concern such a table, for any ASID where it has global pages, drops nothing
+  by itself: each set compares, the one in use at once and the others when they are used again.
 - A process switch loads CR3; where the CPU has PCID it keeps entries, and the design needs none.
 - What a set misses of the `TLBI`s while it is not in use it reads from their log when it is used again. If the log has moved on too far, it starts empty.
 - **A `TLBI` for one vCPU** drops what ARM's tables no longer say, and leaves the rest: an ARM CPU may walk them again right behind it. The set in use is compared at once, the others when they are used
