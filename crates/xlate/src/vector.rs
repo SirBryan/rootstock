@@ -146,8 +146,27 @@ pub(crate) struct Spread {
 }
 
 impl Zeros {
+    /// Asked for each row, so it takes the bytes of `numbers` eight at a time.
     pub(crate) fn is_any(&self) -> bool {
-        *self != Zeros::default()
+        let Zeros {
+            from_32,
+            from_64,
+            same,
+            rounds,
+            spread,
+            numbers,
+            clear,
+        } = self;
+        let numbers = numbers.as_chunks::<8>().0;
+        let numbers = numbers
+            .iter()
+            .fold(0, |all, &of| all | u64::from_ne_bytes(of));
+        from_32 | from_64 != 0
+            || numbers != 0
+            || same.is_some()
+            || rounds.is_some()
+            || spread.is_some()
+            || clear.is_some()
     }
 }
 

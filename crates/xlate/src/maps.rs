@@ -76,6 +76,21 @@ struct Homes {
 const NONE: u8 = u8::MAX;
 
 impl Homes {
+    fn of_plan(plan: &RegisterMap) -> Homes {
+        let (mut of, mut all) = ([NONE; 64], 0);
+        for (at, home) in plan.x.iter().chain(&plan.v).enumerate() {
+            if let Home::Reg(host) = home {
+                of[at] = *host;
+                all |= 1 << at;
+            }
+        }
+        Homes {
+            of,
+            own: 0,
+            plan: all,
+        }
+    }
+
     fn host(&self, register: usize) -> Option<u8> {
         Some(self.of[register]).filter(|&host| host != NONE)
     }
@@ -172,17 +187,12 @@ fn put(held: &Held, homes: &[Homes], map: &mut RegisterMap) {
 
 impl Maps {
     fn new(plan: &RegisterMap, steps: &[Step], buffers: &mut Buffers) -> Maps {
-        let mut of = [NONE; 64];
-        let mut all = 0;
-        for (at, home) in plan.x.iter().chain(&plan.v).enumerate() {
-            if let Home::Reg(host) = home {
-                of[at] = *host;
-                all |= 1 << at;
-            }
-        }
+        let homes = buffers.plan.get_or_insert_with(|| Homes::of_plan(plan));
+        debug_assert_eq!(homes.of, Homes::of_plan(plan).of, "another plan");
+        let homes = homes.clone();
         let held = Held {
             part: PLAN,
-            plan: all,
+            plan: homes.plan,
             own: 0,
             changed: 0,
         };
@@ -197,11 +207,7 @@ impl Maps {
             ids: take(&mut buffers.ids),
         };
         maps.ids.resize(IDS, (held, MapId::PLAN));
-        maps.homes.push(Homes {
-            of,
-            own: 0,
-            plan: all,
-        });
+        maps.homes.push(homes);
         maps.part.resize(steps.len(), PLAN);
         maps.fixed.extend(steps.iter().map(fixed));
         maps.states.push(held);
@@ -620,6 +626,8 @@ pub(crate) struct Buffers {
     parts: Vec<Part>,
     loops: Vec<(usize, usize)>,
     gains: Vec<u64>,
+    /// The plan's homes, once they were asked for. All units that these are for have one plan.
+    plan: Option<Homes>,
     /// Those of [`Maps`].
     homes: Vec<Homes>,
     part: Vec<u16>,

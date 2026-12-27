@@ -1,5 +1,6 @@
 //! Which ARM instructions a unit is made of, and which of the flags each one's successors read.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::take;
 use core::ops::Range;
@@ -17,36 +18,110 @@ use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
 /// target to its last.
 pub(crate) const MOST_PLACES: u32 = 1024;
 
+/// Some words of a page. Most units have them in one or two of its 64 pieces, and nothing looks at the others.
+#[derive(Clone, Debug)]
+struct Few {
+    all: Words,
+    /// A bit for each number of `all` that has any.
+    pieces: u64,
+}
+
+impl Default for Few {
+    fn default() -> Few {
+        Few {
+            all: Words::NONE,
+            pieces: 0,
+        }
+    }
+}
+
+impl Few {
+    fn clear(&mut self) {
+        for piece in members(take(&mut self.pieces)) {
+            self.all.0[piece] = 0;
+        }
+    }
+
+    fn has(&self, word: u32) -> bool {
+        self.all.has(word)
+    }
+
+    /// Adds a word, which the page has.
+    fn add(&mut self, word: u32) {
+        self.all.add(word);
+        self.pieces |= 1 << (word / 64);
+    }
+
+    /// Takes some words out.
+    fn remove(&mut self, words: Range<u32>) {
+        let (first, last) = (words.start as usize, words.end as usize);
+        for piece in members(self.pieces) {
+            let at = piece * 64;
+            if first < at + 64 && at < last {
+                let start = !0 << first.saturating_sub(at);
+                let end = u64::MAX >> (at + 64).saturating_sub(last);
+                let all = &mut self.all.0[piece];
+                *all &= !(start & end);
+                self.pieces &= !(u64::from(*all == 0) << piece);
+            }
+        }
+    }
+
+    /// Those that are in the other set too.
+    fn both(&self, other: &Words) -> Few {
+        let mut both = Few::default();
+        for piece in members(self.pieces) {
+            let all = self.all.0[piece] & other.0[piece];
+            both.all.0[piece] = all;
+            both.pieces |= u64::from(all != 0) << piece;
+        }
+        both
+    }
+
+    /// In their order.
+    fn iter(&self) -> impl Iterator<Item = u32> {
+        members(self.pieces).flat_map(|piece| {
+            let words = members(self.all.0[piece]);
+            words.map(move |at| (piece * 64 + at) as u32)
+        })
+    }
+}
+
 /// The places of a region's words among its steps, by the count of those before each: no search.
 #[derive(Clone, Debug)]
 struct Places {
-    words: Words,
-    /// How many of them are before each 64.
+    words: Few,
+    /// How many of them are before each 64, where there are any.
     before: [u16; Words::MOST / 64],
+    count: u16,
+}
+
+impl Default for Places {
+    fn default() -> Places {
+        Places {
+            words: Few::default(),
+            before: [0; Words::MOST / 64],
+            count: 0,
+        }
+    }
 }
 
 impl Places {
-    fn new(words: Words) -> Places {
-        let mut sum = 0;
-        let before = words.0.map(|of| {
-            let before = sum;
-            sum += of.count_ones() as u16;
-            before
-        });
-        Places { words, before }
+    /// The words are all there.
+    fn number(&mut self) {
+        self.count = 0;
+        for piece in members(self.words.pieces) {
+            self.before[piece] = self.count;
+            self.count += self.words.all.0[piece].count_ones() as u16;
+        }
     }
 
     fn of(&self, word: i64) -> Option<usize> {
         let word = usize::try_from(word).ok()?;
-        let all = self.words.0.get(word / 64)?;
+        let all = self.words.all.0.get(word / 64)?;
         let own = 1 << (word % 64);
         let below = (all & (own - 1)).count_ones() as usize;
         (all & own != 0).then(|| usize::from(self.before[word / 64]) + below)
-    }
-
-    fn count(&self) -> usize {
-        let last = self.before.len() - 1;
-        usize::from(self.before[last]) + self.words.0[last].count_ones() as usize
     }
 }
 
@@ -160,7 +235,7 @@ pub(crate) struct Region {
     pub(crate) pointers: Vec<Pointer>,
     /// The place of the step it is entered at.
     pub(crate) entry: usize,
-    places: Places,
+    places: Box<Places>,
 }
 
 impl Region {
@@ -444,8 +519,8 @@ fn ways(raw: u32, word: u32, ctx: Ctx, sure: bool) -> (After, Kind) {
 
 /// The words that a region is made of, and what the way through them found.
 struct Reached {
-    seen: Words,
-    leaders: Words,
+    seen: Box<Places>,
+    leaders: Box<Few>,
     /// Where the branches through a register with known targets are, and those.
     switches: Vec<(u32, Vec<u32>)>,
     /// The pointers that other such branches go to, and the word that each one's place is computed from.
@@ -460,12 +535,26 @@ pub(crate) struct Buffers {
     open: Vec<u32>,
     /// The branches backwards, from and to.
     back: Vec<(u32, u32)>,
+    /// Two sets without a word: to clear one of all pages' words takes longer than most units' way through them.
+    places: Option<Box<Places>>,
+    leaders: Option<Box<Few>>,
 }
 
 impl Buffers {
     /// The region is done with.
     pub(crate) fn take_back(&mut self, region: Region) {
         self.steps = emptied(region.steps);
+        self.take_back_places(region.places);
+    }
+
+    fn take_back_places(&mut self, mut places: Box<Places>) {
+        places.words.clear();
+        self.places = Some(places);
+    }
+
+    fn take_back_leaders(&mut self, mut leaders: Box<Few>) {
+        leaders.clear();
+        self.leaders = Some(leaders);
     }
 }
 
@@ -494,13 +583,15 @@ fn reached(
         ctx,
         sure,
     } = from;
+    let mut places = buffers.places.take().unwrap_or_default();
+    let mut leaders = buffers.leaders.take().unwrap_or_default();
+    let seen = &mut places.words;
     let Buffers { open, back, .. } = buffers;
     let inside = |word: i64| {
         u32::try_from(word)
             .ok()
             .filter(|&w| (w as usize) < words.len())
     };
-    let (mut seen, mut leaders) = (Words::NONE, Words::NONE);
     leaders.add(entry);
     let mut switches = Vec::new();
     let mut pointers = Vec::new();
@@ -548,48 +639,45 @@ fn reached(
             }
         }
     }
-    let mut stops = Words::NONE;
-    let mut any = 0;
-    for ((stop, seen), end) in stops.0.iter_mut().zip(&seen.0).zip(&ends.0) {
-        *stop = seen & end;
-        any |= *stop;
-    }
-    if any != 0 {
-        remove(&mut stops, entry..entry + 1);
+    if members(seen.pieces).any(|piece| seen.all.0[piece] & ends.0[piece] != 0) {
+        let mut stops = seen.both(ends);
+        stops.remove(entry..entry + 1);
         // A word in the middle of a loop ends nothing, or the loop would be in two units, unless the entry is in the
         // middle of it too: then this is only the way back to it.
         for &mut (from, to) in back {
             if seen.has(to) && !(to < entry && entry <= from) {
-                remove(&mut stops, to + 1..from + 1);
+                stops.remove(to + 1..from + 1);
             }
         }
-        if stops != Words::NONE {
-            (seen, leaders) = cut(from, &seen, &stops, &switches, open);
+        if stops.pieces != 0 {
+            let all = take(seen);
+            leaders.clear();
+            cut(from, [&all, &stops], &switches, [seen, &mut leaders], open);
         }
     }
+    places.number();
     Reached {
-        seen,
+        seen: places,
         leaders,
         switches,
         pointers,
     }
 }
 
-/// The words of `all` and the leaders among them that are left if none of `stops` is gone through.
+/// Has the words of `all` and the leaders among them that are left if none of `stops` is gone through.
 fn cut(
     from: Start<'_>,
-    all: &Words,
-    stops: &Words,
+    [all, stops]: [&Few; 2],
     switches: &[(u32, Vec<u32>)],
+    [seen, leaders]: [&mut Few; 2],
     open: &mut Vec<u32>,
-) -> (Words, Words) {
+) {
     let Start {
         words,
         entry,
         ctx,
         sure,
     } = from;
-    let (mut seen, mut leaders) = (Words::NONE, Words::NONE);
     leaders.add(entry);
     open.clear();
     open.push(entry);
@@ -605,7 +693,8 @@ fn cut(
             let own = own.and_then(|_| switches.iter().find(|(at, _)| *at == word));
             let targets = own.map_or(&[][..], |(_, targets)| targets);
             let jump = after.jump.and_then(|to| u32::try_from(to).ok());
-            for &to in targets.iter().chain(&jump) {
+            // Those that are not in `all` say nothing, and need not be the page's.
+            for &to in targets.iter().chain(&jump).filter(|&&to| all.has(to)) {
                 leaders.add(to);
                 open.push(to);
             }
@@ -613,12 +702,11 @@ fn cut(
                 break;
             }
             word += 1;
-            if kind == Kind::Call {
+            if kind == Kind::Call && all.has(word) {
                 leaders.add(word);
             }
         }
     }
-    (seen, leaders)
 }
 
 /// Everything reached from `entry` without leaving `words`, up to `limit` instructions, but for the words in `ends`
@@ -647,18 +735,6 @@ pub(crate) fn region(
     }
 }
 
-/// Takes some words out of a set.
-fn remove(from: &mut Words, words: Range<u32>) {
-    let (first, last) = (words.start as usize, words.end as usize);
-    for (at, all) in (0..).step_by(64).zip(&mut from.0) {
-        if first < at + 64 && at < last {
-            let start = !0 << first.saturating_sub(at);
-            let end = u64::MAX >> (at + 64).saturating_sub(last);
-            *all &= !(start & end);
-        }
-    }
-}
-
 /// The region of these words. `None`: one of them is no instruction, which was not known on the way through it.
 fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Region> {
     let Start {
@@ -668,12 +744,11 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
         sure,
     } = from;
     let Reached {
-        seen,
+        seen: places,
         leaders,
         switches: mut branches,
         pointers,
     } = reached;
-    let places = Places::new(seen);
     for (_, targets) in &mut branches {
         // Some may have been too many for the limit.
         targets.retain(|&to| places.of(to.into()).is_some());
@@ -696,13 +771,14 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
     pointers.sort_unstable_by_key(|pointer| pointer.load);
     let mut steps = take(&mut buffers.steps);
     steps.clear();
-    steps.reserve(places.count());
-    let all = places.words.0.iter().zip((0..).step_by(64));
-    let all = all.flat_map(|(&all, first)| members(all).map(move |at| first + at as u32));
-    for word in all {
+    steps.reserve(places.count.into());
+    let mut is_sure = true;
+    for word in places.words.iter() {
         let raw = words[word as usize];
         let inst = decode(raw);
         let is_none = matches!(inst, Inst::Undefined(_));
+        // A call has its function's number in X0, and its answer.
+        let mut own = Mask::default();
         let (after, kind) = if is_plain(raw) && !is_none {
             let next = After {
                 next: true,
@@ -710,9 +786,10 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
             };
             (next, Kind::Next)
         } else if is_plain(raw) && !sure {
-            buffers.steps = steps;
-            return None;
+            is_sure = false;
+            break;
         } else {
+            own.x = is_call(&inst, ctx).into();
             let flow = inst.flow();
             (after(word, &inst, flow, ctx), Kind::of(&inst, flow, ctx))
         };
@@ -722,11 +799,6 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
                 .map(|at| at as u16)
         } else {
             None
-        };
-        // A call has its function's number in X0, and its answer.
-        let own = Mask {
-            x: is_call(&inst, ctx).into(),
-            ..Mask::default()
         };
         steps.push(Step {
             word,
@@ -749,6 +821,12 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
             aside: false,
             follows: false,
         });
+    }
+    buffers.take_back_leaders(leaders);
+    if !is_sure {
+        buffers.steps = steps;
+        buffers.take_back_places(places);
+        return None;
     }
     flags(&mut steps);
     let place = |to: u32| places.of(to.into()).unwrap_or_default() as u32;
@@ -842,6 +920,47 @@ mod tests {
     }
     const fn bl(words: i32) -> u32 {
         0x9400_0000 | words as u32 & 0x03ff_ffff
+    }
+
+    #[test]
+    fn words_by_pieces_are_the_same_words() {
+        const MOST: u32 = Words::MOST as u32;
+        let (mut few, mut all) = (Few::default(), Words::NONE);
+        let others = Words(core::array::from_fn(|at| {
+            (at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }));
+        let mut at = 7;
+        for step in 0..2000 {
+            at = (at * 1103 + 12345) % MOST;
+            if step % 9 == 8 {
+                let words = at..(at + 1 + at % 200).min(MOST);
+                few.remove(words.clone());
+                let has = |word: &u32| all.has(*word) && !words.contains(word);
+                let left: Vec<u32> = (0..MOST).filter(has).collect();
+                all = Words::NONE;
+                left.iter().for_each(|&word| all.add(word));
+            } else {
+                few.add(at);
+                all.add(at);
+            }
+            let is_there = |piece: usize| few.pieces >> piece & 1 != 0;
+            assert_eq!(few.all, all, "step {step}");
+            assert!((0..64).all(|piece| is_there(piece) == (all.0[piece] != 0)));
+        }
+        let its = |of: &dyn Fn(u32) -> bool| (0..MOST).filter(|&word| of(word)).collect::<Vec<_>>();
+        assert_eq!(few.iter().collect::<Vec<_>>(), its(&|word| all.has(word)));
+        let both = few.both(&others).iter().collect::<Vec<_>>();
+        assert_eq!(both, its(&|word| all.has(word) && others.has(word)));
+        let mut places = Places {
+            words: few,
+            ..Places::default()
+        };
+        places.number();
+        for (place, word) in (0..).zip(its(&|word| all.has(word))) {
+            assert_eq!(places.of(word.into()), Some(place));
+        }
+        places.words.clear();
+        assert_eq!(places.words.all, Words::NONE);
     }
 
     #[test]
