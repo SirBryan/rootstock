@@ -143,8 +143,7 @@ mod tests {
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn code_of_both_rings_is_entered_and_left_with_exact_state() {
         for cpus in [1, 2, 4, 16] {
-            let mut machine = selftest(7, cpus);
-            machine.limit = Duration::from_secs(30);
+            let machine = selftest(7, cpus);
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);
@@ -155,8 +154,7 @@ mod tests {
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn small_arm_programs_run_and_see_code_changed_under_them() {
         for cpus in [1, 2, 4, 16] {
-            let mut machine = selftest(9, cpus);
-            machine.limit = Duration::from_secs(30);
+            let machine = selftest(9, cpus);
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);
             assert_eq!(outcome.console, "by hand\n");
@@ -170,8 +168,6 @@ mod tests {
         for cpus in [1, 2, 4, 16] {
             let mut machine = selftest(10, cpus);
             machine.ram.len = 512 << 20;
-            // On a host with less than 16 CPUs to spare, vCPUs wait for others that the host has put off.
-            machine.limit = Duration::from_secs(100);
             let outcome = machine.run().unwrap();
             ends(&outcome, &End::Off);
             println!("{cpus} vCPUs: {:?}\n{}", outcome.took, outcome.log);

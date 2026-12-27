@@ -17,7 +17,8 @@ use crate::{Gic, Id, Kicks, REDISTRIBUTOR_SIZE, Signal};
 struct Turns {
     /// The threads that still run, whose turn it is, and one in how many steps changes that.
     state: Mutex<(Random, Vec<usize>, usize, usize)>,
-    changed: Condvar,
+    /// For each thread: its turn has come. So nobody wakes for another's, of which there are some millions.
+    came: Vec<Condvar>,
 }
 
 thread_local! {
@@ -40,7 +41,7 @@ impl Turns {
         let rarely = random.of(&[2, 5, 15]);
         let turns = Arc::new(Turns {
             state: Mutex::new((random, (0..threads).collect(), 0, rarely)),
-            changed: Condvar::new(),
+            came: (0..threads).map(|_| Condvar::new()).collect(),
         });
         thread::scope(|scope| {
             for me in 0..threads {
@@ -59,7 +60,7 @@ impl Turns {
     fn wait(&self, me: usize) {
         let state = self.state.lock().unwrap();
         drop(
-            self.changed
+            self.came[me]
                 .wait_while(state, |state| state.2 != me)
                 .unwrap(),
         );
@@ -74,10 +75,11 @@ impl Turns {
         if live.is_empty() || !done && random.below(*rarely) != 0 {
             return;
         }
-        *turn = random.of(live);
-        if *turn != me {
+        let next = random.of(live);
+        *turn = next;
+        if next != me {
             drop(state);
-            self.changed.notify_all();
+            self.came[next].notify_one();
             if !done {
                 self.wait(me);
             }
@@ -154,13 +156,12 @@ const CPUS: usize = 2;
 
 /// Two vCPUs and a VMM each do a few things at once, from a random state. When all is still, each
 /// vCPU that is signalled something has been kicked and finds it, or knows it from its last answer,
-/// and each line is as the VMM left it.
-fn race(seed: u64) {
+/// and each line is as the VMM left it. `narrow`: they do so by [`one_interrupt`], and else [`anything`].
+fn race(seed: u64, narrow: bool) {
     let mut random = Random(seed);
     let (cpus, spis) = memory(CPUS, 64);
     let gic = Gic::new(&cpus, &spis).unwrap();
     gic.start();
-    let narrow = random.of(&[false, true]);
     let choose = if narrow { one_interrupt } else { anything };
     if !narrow {
         let _ = gic.poke(DIST, 0, 3);
@@ -233,9 +234,9 @@ fn race(seed: u64) {
     }
 }
 
-#[test]
-fn no_order_of_steps_loses_a_wake_up_or_a_line() {
-    const RUNS: u64 = 60_000;
+/// Each run has threads of its own that hand each other their turn, so on a full host most of the time is waiting for a CPU.
+fn races(narrow: bool) {
+    const RUNS: u64 = 30_000;
     let next = core::sync::atomic::AtomicU64::new(0);
     thread::scope(|scope| {
         for _ in 0..4 {
@@ -245,11 +246,21 @@ fn no_order_of_steps_loses_a_wake_up_or_a_line() {
                     if seed >= RUNS {
                         break;
                     }
-                    race(seed);
+                    race(seed, narrow);
                 }
             });
         }
     });
+}
+
+#[test]
+fn no_order_of_steps_loses_a_wake_up_or_a_line() {
+    races(false);
+}
+
+#[test]
+fn no_order_of_steps_about_one_interrupt_loses_a_wake_up_or_its_line() {
+    races(true);
 }
 
 /// vCPUs send each other SGIs and wait until each was handled, handling others meanwhile, while a
@@ -296,7 +307,7 @@ fn vcpus_that_wait_for_each_other_all_get_on() {
     };
     let get_on = |what: &str| {
         thread::yield_now();
-        assert!(start.elapsed() < Duration::from_secs(40), "stuck: {what}");
+        assert!(start.elapsed() < Duration::from_secs(240), "stuck: {what}");
     };
     thread::scope(|scope| {
         for me in 0..CPUS {

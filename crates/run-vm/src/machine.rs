@@ -35,6 +35,9 @@ pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
 /// All vCPUs have stopped for a look by then, or never will.
 const PARKING: Duration = Duration::from_secs(2);
+/// Whatever has run for so long hangs. A machine that needs 9 s of a CPU on a quiet host has needed 100 on a full one whose cores were shared
+/// and slow.
+const HANGS: Duration = Duration::from_secs(300);
 
 /// A machine that was suspended: all of it but its translation file. With [`Machine::from`] it goes on in a new monitor.
 pub struct Saved {
@@ -777,7 +780,7 @@ impl<'a> Machine<'a> {
             without_steal_time: false,
             small_pages: false,
             waits_inside: true,
-            limit: Duration::from_secs(10),
+            limit: HANGS,
             linux: None,
             monitor,
             watcher: Box::new(|_, _| ()),
@@ -1310,12 +1313,15 @@ fn left(limit: Duration, elapsed: Duration, put_off: Duration) -> Duration {
 
 /// For how long the host had no CPU for one of our threads that wanted to run, as far as it tells.
 fn put_off(task: u32) -> Duration {
+    ran_and_put_off(task)[1]
+}
+
+/// For how long one of our threads had a CPU, and for how long it wanted one.
+fn ran_and_put_off(task: u32) -> [Duration; 2] {
     let told = std::fs::read_to_string(format!("/proc/self/task/{task}/schedstat"));
-    // The time it ran, the time it waited, and how often it ran.
-    let waited = told
-        .ok()
-        .and_then(|told| told.split(' ').nth(1)?.parse().ok());
-    Duration::from_nanos(waited.unwrap_or(0))
+    let told = told.unwrap_or_default();
+    let mut times = told.split(' ').map(|time| time.parse().unwrap_or(0));
+    std::array::from_fn(|_| Duration::from_nanos(times.next().unwrap_or(0)))
 }
 
 fn run_one(common: &Common, number: u32, vcpu: &Fd) -> Result<(), Error> {
@@ -1342,6 +1348,10 @@ fn run_one(common: &Common, number: u32, vcpu: &Fd) -> Result<(), Error> {
     // SAFETY: the mapping is the one made above, and `run_loop` is done with it.
     unsafe { libc::munmap(page, size) };
     let state = registers(number, vcpu)?;
+    // SAFETY: asks for this thread's number.
+    let [ran, put_off] = ran_and_put_off(unsafe { libc::gettid() } as u32);
+    let state =
+        format!("{state}vCPU {number}: on a CPU for {ran:.1?}, without one for {put_off:.1?}\n");
     lock(&common.text).cpus.insert(number, state);
     result
 }

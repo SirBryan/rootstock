@@ -132,7 +132,6 @@ mod tests {
         machine.load.push((LOAD, programs.to_vec()));
         machine.arm_entry = LOAD;
         machine.arm_x0 = number as u64;
-        machine.limit = Duration::from_secs(60);
         machine
     }
 
@@ -448,7 +447,6 @@ mod tests {
             machine.arm_entry = LOAD;
             machine.arm_x0 = (PROGRAMS.len() + number) as u64 | 8 << RESTS_AT;
             machine.store = Some(path.clone());
-            machine.limit = Duration::from_secs(120);
             let outcome = machine.run().unwrap();
             assert_eq!(
                 outcome.end,
@@ -665,7 +663,6 @@ mod tests {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let machine = || {
             let mut machine = Machine::new(monitor.clone());
-            machine.limit = Duration::from_secs(10);
             machine.arm_entry = machine.ram.at + 0x8000;
             for &(at, words) in parts {
                 let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -861,7 +858,6 @@ mod tests {
             for start in [1, 2] {
                 let mut machine = Machine::new(monitor.clone());
                 assert_eq!(machine.heap, 64 << 20);
-                machine.limit = Duration::from_secs(100);
                 machine.cpus = cpus;
                 machine.store = Some(path.clone());
                 machine.arm_entry = machine.ram.at + 0x8000;
@@ -1085,9 +1081,7 @@ mod tests {
         let kept = unsafe { libc::sched_setaffinity(0, size_of_val(&one), &raw const one) };
         assert_eq!(kept, 0, "{}", std::io::Error::last_os_error());
         let before = used();
-        let wrong = run(&monitor, &programs, number, program, |machine| {
-            machine.limit = Duration::from_secs(100);
-        });
+        let wrong = run(&monitor, &programs, number, program, |_| ());
         assert_eq!(wrong, None);
         let used = used() - before;
         println!("used the CPU for {used:?}");
@@ -1161,7 +1155,6 @@ mod tests {
     ) -> Machine<'static> {
         let mut machine = Machine::new(monitor.to_vec());
         machine.cpus = *cpus;
-        machine.limit = Duration::from_secs(100);
         machine.store = std::env::var_os("ROOTSTOCK_STORE").map(|directory| {
             let name = kernel.file_name().unwrap();
             Path::new(&directory).join(name).with_extension("store")
@@ -1312,7 +1305,6 @@ mod tests {
             let mut saved = first.run().unwrap().saved.expect("nobody ended the shell");
             saved.send(b"echo $((6 * 7))\rexit\r");
             let mut second = machine();
-            second.limit = Duration::from_secs(20);
             second.from = Some(saved);
             let second = second.run().unwrap();
             println!("{guest:?}: {:?} after {:?}", second.end, second.ran);

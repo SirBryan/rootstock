@@ -1,6 +1,8 @@
-# A test still running after two minutes is a hang: nextest kills it and fails the run.
+# These limits are by the clock, and a host may have ten times as much to do as it has CPUs. So they are only there to end what hangs, well
+# over what a full host has needed. How fast something is no test asks: `cargo xtask case` and the benches do.
+# Whoever runs them all gives them longer than any one of these, or a hang ends without the name of its test.
 [profile.default]
-slow-timeout = { period = "30s", terminate-after = 4 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 fail-fast = false
 
 # Up to four vCPUs that wait for each other at each step.
@@ -8,25 +10,16 @@ fail-fast = false
 filter = "binary(litmus) or (package(cache) and test(model::))"
 threads-required = 4
 
-# They go through thousands of orders of steps each, a minute's work and more on a busy host, so only ten minutes are a hang.
+# Orders of steps by the thousand, on a thread for every CPU in mmu's, and blocks of code by the thousand: up to a minute's work each on a quiet
+# host, and five on a full one.
 [[profile.default.overrides]]
-filter = "(package(cache) and test(model::)) or (package(monitor) and test(orders::))"
+filter = "(package(cache) and test(model::)) or (package(monitor) and test(orders::)) or (package(mmu) and binary(race)) or package(xlate)"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 # The longest of all begin first: begun last, one of them ran alone for minutes after everything else.
 [[profile.default.overrides]]
 filter = "package(monitor) and test(orders::)"
 priority = 100
-
-# Each goes through millions of orders of steps, on a thread for every CPU, so on a busy host they take each other's time.
-[[profile.default.overrides]]
-filter = "package(mmu) and binary(race)"
-slow-timeout = { period = "60s", terminate-after = 10 }
-
-# Some translate and run for most of a minute on a quiet host, and beside two other checks two minutes were not enough.
-[[profile.default.overrides]]
-filter = "package(xlate)"
-slow-timeout = { period = "60s", terminate-after = 10 }
 
 # A machine has a limit of its own (`Machine::limit`), which leaves out the time that the host had no CPU for it. That one says which
 # machine hangs, and what it was doing.
