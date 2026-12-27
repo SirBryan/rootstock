@@ -14,6 +14,7 @@ mod far;
 mod kernel_calls;
 mod kicks;
 mod lookup;
+mod own_page;
 mod page;
 mod range;
 mod switch;
@@ -34,6 +35,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "kernel-calls" => kernel_calls::run(),
         "kicks" => kicks::run(),
         "lookup" => lookup::run(),
+        "own-page" => own_page::run(),
         "click" => click::click(),
         "opening" => click::opening(),
         "switch" => switch::run(),
@@ -48,6 +50,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
         "click" | "opening" => click::other(number),
         "kicks" => kicks::other(),
+        "own-page" => own_page::other(),
         "page" => page::other(),
         _ => {
             say!("{name} has nothing to do for vCPU {number}");
