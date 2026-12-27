@@ -19,6 +19,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
+| `endings` | Short programs of two threads that start and end on 4 vCPUs, with fewer ASIDs than programs, and frames and tables used again at once |
 | `again` | Accesses that fault, are mended and tried again: interrupts, timers, PSTATE, flags, exclusives and other tables that come between |
 | `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
@@ -27,7 +28,7 @@ there with a program's number in `x0`. The program writes lines to the serial po
 [library](src/lib.rs) says the rest: where memory and devices are, the list of programs, each one's recorded answer, and
 `differences`, which compares.
 
-`order`, `remap`, `recode`, `regions` and `straddle` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+`order`, `remap`, `recode`, `regions`, `endings` and `straddle` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables.

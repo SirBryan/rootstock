@@ -1,6 +1,7 @@
 //! The programs, one to a file.
 mod again;
 mod code;
+mod endings;
 mod exceptions;
 mod exclusives;
 mod floating;
@@ -52,6 +53,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "remap" => remap::run(),
         "recode" => recode::run(),
         "regions" => regions::run(),
+        "endings" => endings::run(),
         "straddle-16k" => straddle::run(Granule::K16),
         "straddle-4k" => straddle::run(Granule::K4),
         "timers" => timers::run(),
@@ -79,6 +81,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "remap" => remap::other(number),
         "recode" => recode::other(number),
         "regions" => regions::other(number),
+        "endings" => endings::other(number),
         "straddle-16k" | "straddle-4k" => straddle::other(number),
         "interrupts-smp" => interrupts::other(number),
         name => {

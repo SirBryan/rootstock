@@ -1,0 +1,11 @@
+# seed 30266fd0fead
+programs that take turns: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
+# 16000 compared, 0 ended, 0 pages changed, 0 regions anew, 145 interrupts, 6039 switches, 2506 ns a call
+programs that end: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
+# 15893 compared, 1868 ended, 0 pages changed, 0 regions anew, 436 interrupts, 8846 switches, 22315 ns a call
+pages that change: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
+# 14573 compared, 6 ended, 9905 pages changed, 0 regions anew, 367 interrupts, 9614 switches, 7709 ns a call
+regions made anew: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
+# 15901 compared, 1875 ended, 0 pages changed, 137 regions anew, 397 interrupts, 8706 switches, 33549 ns a call
+all of these: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
+# 15003 compared, 1019 ended, 2445 pages changed, 21 regions anew, 209 interrupts, 8170 switches, 4463 ns a call
