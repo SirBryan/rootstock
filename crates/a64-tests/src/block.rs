@@ -9,7 +9,7 @@
 //! held to the chip by its own cases, and a recording has a hash of each trace as the chip made it.
 //!
 //! Blocks from number [`LARGE`] on are not recorded. All have what a translator may take together, too:
-//! `switch`es by a table, constants in parts, and vector instructions that come in pairs. Some are short,
+//! `switch`es by a table, stubs that go where a pointer leads, constants in parts, and vector instructions that come in pairs. Some are short,
 //! some as long as large functions, and some as long as a page of code or longer: a translator has limits to
 //! what it takes at once, and each should be crossed now and then.
 
@@ -299,6 +299,7 @@ impl Maker {
             edges,
             far: false,
             tables: Vec::new(),
+            pointers: Vec::new(),
         };
         block.write();
         block.finish()
@@ -336,6 +337,8 @@ struct Block<'a> {
     /// Words are far apart, for a long one.
     far: bool,
     tables: Vec<Targets>,
+    /// The pointers of stubs: where in the window each is, the word before which nothing goes there, and the word it leads to.
+    pointers: Vec<(usize, usize, usize)>,
 }
 
 /// The table of a `switch`, in the window.
@@ -802,6 +805,41 @@ impl Block<'_> {
         adr
     }
 
+    /// A branch to where a pointer in the window leads, as the stubs of a library have it: for a function, or for a message, whose
+    /// selector is loaded first.
+    fn stub(&mut self) {
+        const ADRP: u32 = 0x9000_0000;
+        const ADD: u32 = 0x9100_0000;
+        const LDR: u32 = 0xf940_0000;
+        const BR: u32 = 0xd61f_0000;
+        let [selector, base, to] = [(); 3].map(|()| self.shared());
+        if self.one_in(2) {
+            let within = self.random.below(4) as u32;
+            let page = self.page(within);
+            let at = self.random.below(256) as u32;
+            self.words.extend([
+                ADRP | (page & 3) << 29 | page >> 2 << 5 | selector,
+                LDR | at << 10 | selector << 5 | selector,
+            ]);
+        }
+        let start = self.words.len();
+        let at = 8 * self.random.below(WINDOW_BYTES as u64 / 8) as usize;
+        let page = self.page(at as u32 / 4096);
+        let within = at as u32 % 4096;
+        self.words
+            .push(ADRP | (page & 3) << 29 | page >> 2 << 5 | base);
+        if self.one_in(2) {
+            self.words
+                .extend([ADD | within << 10 | base << 5 | base, LDR | base << 5 | to]);
+        } else {
+            self.words.push(LDR | (within / 8) << 10 | base << 5 | to);
+        }
+        self.words.push(BR | to << 5);
+        if let To::Word(word) = self.ahead() {
+            self.pointers.push((at, start, word));
+        }
+    }
+
     /// Integer instructions that one or two of the host's may do.
     fn together(&mut self) {
         const MOVN: u32 = 0x9280_0000;
@@ -949,9 +987,10 @@ impl Block<'_> {
             return self.copy();
         }
         if self.large && self.one_in(12) {
-            return match self.random.below(3) {
+            return match self.random.below(4) {
                 0 if self.kind != Kind::Integer => self.switch(),
                 0 | 1 => self.together(),
+                2 => self.stub(),
                 _ => self.vectors_together(),
             };
         }
@@ -1054,6 +1093,11 @@ impl Block<'_> {
                 table.to = table.to.map(|to| to.min(end));
             }
         }
+        for (_, from, to) in &mut self.pointers {
+            if *from >= start {
+                *to = (*to).min(end);
+            }
+        }
     }
 
     fn finish(mut self) -> Case {
@@ -1083,6 +1127,10 @@ impl Block<'_> {
                 let entry = if bytes == 4 { entry } else { entry / 4 };
                 memory[at..at + bytes].copy_from_slice(&entry.to_le_bytes()[..bytes]);
             }
+        }
+        for &(at, _, to) in &self.pointers {
+            let pointer = CODE_AT + 4 * to as u64;
+            memory[at..at + 8].copy_from_slice(&pointer.to_le_bytes());
         }
         Case {
             words: self.words,

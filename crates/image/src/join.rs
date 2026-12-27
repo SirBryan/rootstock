@@ -318,7 +318,8 @@ mod tests {
 
     #[test]
     fn units_of_a_page_are_one_with_the_newest_at_each_entry_and_straight_ways_between_them() {
-        let words: Vec<u32> = (0..2 * NEAR).map(|word| word * 77).collect();
+        let words = (0..2 * NEAR).map(|word: u32| word.wrapping_mul(0x9e37_79b9));
+        let words: Vec<u32> = words.collect();
         let mut random = Random(0x9e37_79b9);
         for _ in 0..400 {
             let units: Vec<Unit> = (0..1 + random.below(20))
@@ -350,10 +351,22 @@ mod tests {
                 let (part, host) = newest[&entry.word];
                 assert!(is_at(part, entry.host - host, &one));
             }
+            // What is done by hand is done by these, so none is missing and none is another's.
+            let of = |image: &Image, word| image.view().notes().source.word(word);
+            let is_there = |unit: &Unit| {
+                let mut entries = unit.entries.iter();
+                entries.any(|entry| core::ptr::eq(newest[&entry.word].0, unit))
+            };
+            let parts = units.iter().zip(&images);
+            let parts: Vec<_> = parts.filter(|(unit, _)| is_there(unit)).collect();
             for word in 0..2 * NEAR {
-                let used = units.iter().any(|unit| unit.uses(word));
-                assert!(!one.uses(word) || used);
+                let used = parts.iter().any(|(unit, _)| unit.uses(word));
+                assert_eq!(one.uses(word), used);
                 assert!(!newest.contains_key(&word) || one.uses(word));
+                let its = of(&all[0], word);
+                assert!(its.is_none_or(|its| its == words[word as usize]));
+                let asked = parts.iter().any(|(_, image)| of(image, word).is_some());
+                assert!(!asked || its.is_some());
             }
             // It takes no more than the units did, but for the digest that a few words do without.
             let len = |images: &[Image]| {

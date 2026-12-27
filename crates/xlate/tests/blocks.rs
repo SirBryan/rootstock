@@ -41,6 +41,113 @@ enum By {
     Hand,
 }
 
+/// What the units are made with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum How {
+    /// Nothing but the words.
+    Plain,
+    /// As [`Told`] has it.
+    Told,
+    /// The same, and joined to one unit as [`Joined`] has it.
+    Joined,
+}
+
+/// A translator whose units are as the next start finds them in the translation file: made one after the other from several places of the
+/// page, joined, and read back.
+struct Joined {
+    told: Told,
+    /// Otherwise each is as it was made.
+    joins: bool,
+}
+
+impl Translate for Joined {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        if !self.joins {
+            return self.told.translate(words, entry, ctx, hints, peek, out);
+        }
+        let mut mix = words.iter().fold(entry, |mix, word| {
+            (mix ^ word).wrapping_mul(0x9e37_79b9).rotate_left(13)
+        });
+        // Mostly near each other, so that they meet.
+        let most = words.len().min(if mix % 3 == 0 { words.len() } else { 60 });
+        let mut asked = Vec::new();
+        for _ in 0..8 {
+            mix = mix.wrapping_mul(0x85eb_ca6b).rotate_left(11) ^ entry;
+            let word = (mix >> 8) % most as u32;
+            if word != entry && !asked.contains(&word) {
+                asked.push(word);
+            }
+        }
+        // Those that come later are entered from those before, and the other way round.
+        asked.insert(mix as usize % (asked.len() + 1), entry);
+        if mix >> 7 & 1 != 0 {
+            asked.reverse();
+        }
+        let (mut ends, mut images) = (Words::NONE, Vec::new());
+        for word in asked {
+            let hints = Hints {
+                ends: &ends,
+                ..*hints
+            };
+            let mut unit = Unit::default();
+            if !self
+                .told
+                .translate(words, word, ctx, &hints, peek, &mut unit)
+            {
+                return false;
+            }
+            if unit.entries.iter().all(|its| its.word != word) {
+                continue;
+            }
+            unit.entries.iter().for_each(|its| ends.add(its.word));
+            // It is said to have no room then, and that is none of the ends that are right.
+            let Ok(image) = image::Image::new(&unit, words) else {
+                return false;
+            };
+            images.push(image);
+        }
+        let mut bytes = Vec::new();
+        image::join(&images, &mut bytes);
+        let all: Vec<_> = image::Image::all_of(&std::sync::Arc::new(bytes), 0).collect();
+        let Some(one) = all.iter().find(|one| one.entry(entry).is_some()) else {
+            return false;
+        };
+        assert!(one.is_of(words));
+        *out = one.unit();
+        true
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        self.told.goes_on(word, ctx)
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.told.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.told.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.told.reach(vcpu, word)
+    }
+}
+
 /// The translator, which may be told of the ways that branches were seen to take.
 struct Told {
     translator: Translator,
@@ -117,10 +224,10 @@ fn number(name: &str) -> Result<Option<u32>, Box<dyn Error>> {
 
 /// Compares one block in `every`, or in as many as the environment's `BLOCKS_EVERY` says. At least one
 /// in `known` must be known; one with an instruction that is not translated is not.
-fn hold(kind: Kind, by: By, told: bool, every: u32, known: usize) -> Result<(), Box<dyn Error>> {
+fn hold(kind: Kind, by: By, how: How, every: u32, known: usize) -> Result<(), Box<dyn Error>> {
     let first = number("BLOCKS_FIRST")?.unwrap_or(0);
     let all = number("BLOCKS_EVERY")?;
-    compare(kind, by, told, known, |_, turn, turns| {
+    compare(kind, by, how, known, |_, turn, turns| {
         let (first, step) = all.map_or((turn * every, turns * every), |every| (first, every));
         let known_ones = ONCE_WRONG.iter().filter(|(of, _)| *of == kind);
         let numbers = (first..kind.blocks()).step_by(step as usize);
@@ -131,16 +238,10 @@ fn hold(kind: Kind, by: By, told: bool, every: u32, known: usize) -> Result<(), 
 }
 
 /// Compares so many blocks from [`LARGE`] or [`EDGES`] on, or as many as the environment's `BLOCKS_LARGE` says.
-fn hold_large(
-    kind: Kind,
-    by: By,
-    told: bool,
-    count: u32,
-    first: u32,
-) -> Result<(), Box<dyn Error>> {
+fn hold_large(kind: Kind, by: By, how: How, count: u32, first: u32) -> Result<(), Box<dyn Error>> {
     let count = number("BLOCKS_LARGE")?.unwrap_or(count);
     let first = first + number("BLOCKS_FIRST")?.unwrap_or(0) * count;
-    compare(kind, by, told, 1000, |maker, _, _| {
+    compare(kind, by, how, 1000, |maker, _, _| {
         // Each place in a long one takes as long as all that comes before it.
         let short = |number: &u32| maker.block(kind, *number).words.len() < 64;
         let numbers = first..first + count;
@@ -150,11 +251,11 @@ fn hold_large(
     })
 }
 
-/// Compares the blocks with these numbers. `numbers` gets which plan it is for, and of how many. `told`: see [`Told`].
+/// Compares the blocks with these numbers. `numbers` gets which plan it is for, and of how many. `how`: see [`How`].
 fn compare(
     kind: Kind,
     by: By,
-    told: bool,
+    how: How,
     known: usize,
     numbers: impl Fn(&Maker, u32, u32) -> Vec<u32>,
 ) -> Result<(), Box<dyn Error>> {
@@ -167,22 +268,25 @@ fn compare(
     let plans = plans.as_flattened();
     let turns = plans.len() as u32;
     for (turn, plan) in (0..).zip(plans) {
-        let translator = Told {
-            translator: Translator::new(plan.clone()),
-            by_chance: told,
+        let translator = Joined {
+            told: Told {
+                translator: Translator::new(plan.clone()),
+                by_chance: how != How::Plain,
+            },
+            joins: how == How::Joined,
         };
+        let numbers = numbers(&maker, turn, turns).into_iter();
         let mut tester = match by {
             By::Hand => Tester::by_hand(translator, plan.clone()),
             _ => Tester::new(translator, plan.clone()),
         }?;
-        let numbers = numbers(&maker, turn, turns).into_iter();
         let score = match by {
             By::Themselves | By::Hand => compare_blocks(&mut tester, &maker, kind, numbers),
             _ => compare_disturbed(&mut tester, &maker, kind, numbers, by == By::Faults),
         };
         let score = score?;
         println!(
-            "{kind:?} by {by:?}, told {told}, plan {}, {:?}: {} blocks, {} unknown, {} wrong",
+            "{kind:?} by {by:?}, {how:?}, plan {}, {:?}: {} blocks, {} unknown, {} wrong",
             plan.id, plan.features, score.blocks, score.unknown, score.wrong
         );
         for example in &score.examples {
@@ -202,7 +306,7 @@ macro_rules! hold {
     ($($name:ident: $kind:ident $by:ident $every:literal $known:literal;)*) => {
         $(#[test]
         fn $name() -> Result<(), Box<dyn Error>> {
-            hold(Kind::$kind, By::$by, false, $every, $known)
+            hold(Kind::$kind, By::$by, How::Plain, $every, $known)
         }
         )*
     };
@@ -235,7 +339,7 @@ macro_rules! hold_large {
     ($($name:ident: $first:ident $kind:ident $by:ident $count:literal;)*) => {
         $(#[test]
         fn $name() -> Result<(), Box<dyn Error>> {
-            hold_large(Kind::$kind, By::$by, false, $count, $first)
+            hold_large(Kind::$kind, By::$by, How::Plain, $count, $first)
         }
         )*
     };
@@ -266,17 +370,17 @@ hold_large! {
 }
 
 macro_rules! told {
-    ($($name:ident: $first:ident $kind:ident $by:ident $count:literal;)*) => {
+    ($how:ident $($name:ident: $first:ident $kind:ident $by:ident $count:literal;)*) => {
         $(#[test]
         fn $name() -> Result<(), Box<dyn Error>> {
-            hold_large(Kind::$kind, By::$by, true, $count, $first)
+            hold_large(Kind::$kind, By::$by, How::$how, $count, $first)
         }
         )*
     };
 }
 
 // Code that stands aside, as a branch was seen to go the other way, does the same as in its place.
-told! {
+told! { Told
     integer_blocks_with_code_aside: LARGE Integer Themselves 100;
     memory_blocks_with_code_aside: LARGE Memory Themselves 100;
     float_blocks_with_code_aside: LARGE Float Themselves 50;
@@ -287,10 +391,34 @@ told! {
     vector_blocks_with_code_aside_interrupted: LARGE Vector Interrupts 40;
 }
 
+// The one unit that the translation file makes of a page's, entered in the middle and with straight ways between its parts.
+told! { Joined
+    integer_blocks_joined: LARGE Integer Themselves 60;
+    memory_blocks_joined: LARGE Memory Themselves 60;
+    vector_memory_blocks_joined: LARGE VectorMemory Themselves 60;
+    atomic_blocks_joined: LARGE Atomic Themselves 30;
+    float_blocks_joined: LARGE Float Themselves 60;
+    vector_blocks_joined: LARGE Vector Themselves 60;
+    vector_memory_blocks_joined_that_fault: LARGE VectorMemory Faults 30;
+    memory_blocks_joined_interrupted: LARGE Memory Interrupts 40;
+    vector_blocks_joined_interrupted: LARGE Vector Interrupts 40;
+    short_memory_blocks_joined: EDGES Memory Themselves 1000;
+    short_vector_memory_blocks_joined: EDGES VectorMemory Themselves 1000;
+    short_vector_blocks_joined: EDGES Vector Themselves 1000;
+}
+
+#[test]
+fn small_blocks_joined() -> Result<(), Box<dyn Error>> {
+    hold(Kind::Integer, By::Themselves, How::Joined, 8, 2)?;
+    hold(Kind::Float, By::Themselves, How::Joined, 5, 2)?;
+    hold(Kind::Vector, By::Themselves, How::Joined, 4, 1000)?;
+    hold(Kind::Vector, By::Interrupts, How::Joined, 60, 1000)
+}
+
 #[test]
 fn small_integer_blocks_with_code_aside() -> Result<(), Box<dyn Error>> {
-    hold(Kind::Integer, By::Themselves, true, 8, 2)?;
-    hold(Kind::Integer, By::Interrupts, true, 200, 2)
+    hold(Kind::Integer, By::Themselves, How::Told, 8, 2)?;
+    hold(Kind::Integer, By::Interrupts, How::Told, 200, 2)
 }
 
 /// How often each encoding is tried.
