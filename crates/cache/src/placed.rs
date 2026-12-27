@@ -227,7 +227,10 @@ impl Shared {
     }
 
     fn origin(&self, slot: u32, unit: &Placed, notes: &Notes<'_>, row: Row) -> Option<Origin> {
-        let map = row.map.index().and_then(|index| notes.maps.get(index));
+        let map = match row.map.index() {
+            Some(index) => Some(notes.maps.get(index)?),
+            None => None,
+        };
         Some(Origin {
             unit: UnitId {
                 slot,

@@ -1620,8 +1620,8 @@ impl Inner {
         for slot in slots_of(&page.starts) {
             if further != 0 {
                 let unit = self.placed.of(slot);
-                for at in unit.notes().pcs {
-                    let at = unit.at + u32::from_le_bytes(*at);
+                for at in unit.notes().pcs() {
+                    let at = unit.at + at;
                     self.code[level(key.ctx)].area.add(at, further);
                 }
             }

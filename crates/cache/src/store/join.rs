@@ -133,11 +133,8 @@ impl<'a> Group<'a> {
             let base = grains as u32;
             unit.code.extend(view.code);
             let notes = view.notes();
-            let maps: Vec<MapId> = notes
-                .maps
-                .all()
-                .map(|map| id_of(&mut unit.maps, map))
-                .collect();
+            let maps = (0..notes.maps.count()).filter_map(|index| notes.maps.get(index));
+            let maps: Vec<MapId> = maps.map(|map| id_of(&mut unit.maps, map)).collect();
             unit.side.extend(notes.side.rows().map(|row| Row {
                 host: base + row.host,
                 map: row.map.index().map_or(MapId::PLAN, |index| maps[index]),
@@ -374,7 +371,7 @@ mod tests {
                 assert!(!one.uses(word) || used);
                 assert!(!newest.contains_key(&word) || one.uses(word));
             }
-            // It takes no more than the units did, if they were not tiny.
+            // It takes no more than the units did, but for the digest that a few words do without.
             let len = |images: &[Image]| {
                 images
                     .iter()
@@ -382,7 +379,7 @@ mod tests {
                     .sum::<usize>()
             };
             assert!(
-                len(&all) <= len(&images),
+                len(&all) <= len(&images) + 40,
                 "{} of {}",
                 len(&all),
                 len(&images)

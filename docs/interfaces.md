@@ -499,7 +499,7 @@ begun after every drop of the new key, and bytes that nobody has said to have ch
 | The space it was of, which comes back to the page | It finds nothing, as after making room, or something else that is asleep. It has the page whole or not at all, as a page changes hands under the lock |
 | Marks of a frame: changed bytes, digests, words that met tags; `Kept`'s | They go by frame and digest, and are the same for all |
 
-**Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: loads, stores, system and
+**Of the words that a unit was made from, the cache keeps their SHA-256 digest** and compares that; of up to 8, the words themselves. `Origin.instruction` is there only for what the CPU or a stub may leave the unit for: loads, stores, system and
 floating-point instructions, and any with a `Reloc::Stub` in its row; `None` for other arithmetic and branches. A host that shows code reads the memory for those.
 Dropping spaces takes no table away. The entries of its units go with them, and those that are left lead to global units, which a TLBI of an ASID leaves alone on ARM too.
 
@@ -517,7 +517,7 @@ multiple of 4096:
 | Records | One after the other: the units made from a page in a context, each as an `Image` without its words |
 
 - **A start reads the indexes alone.** A page is looked up by its hash (`PageDigest`) when it is first run, and only then are its records read and their sums checked, once in a run. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
-- **A unit has one form, the `Image`, in the file, at hand and on its way into the cache**: a run of bytes with what the cache keeps about it (the digest of its words, its rows, their register maps, the places of its page's address), its entries,
+- **A unit has one form, the `Image`, in the file, at hand and on its way into the cache**: a run of bytes with what the cache keeps about it (the digest of its words, its rows in some 1.5 bytes each, their register maps, the places of its page's address), its entries,
   its ways out, its relocations and its code. It is little-endian, has no pointers, and nothing in it depends on a space or an address. So a unit is packed once, when it is made, and placing it copies its code and its notes, and goes once through its ways out and its relocations.
 - **What one run made of a page is one unit in the file** (`cache::store::join`), but for units that were made from other words and what is more than 64 KiB of code: with the entries of all, the newest unit's where two have one, and with the branches from one to
   the other going straight there. So a start finds, checks and places it at once. It is dropped as one, too, if one of its words changes.

@@ -1,295 +1,350 @@
-//! Side tables, packed: some 3 bytes for a row instead of 16. macOS runs some 22 million different
+//! Side tables, packed: some 1.4 bytes for a row instead of 16. macOS runs some 22 million different
 //! instructions from its start to a desktop with a few apps, and each has a row.
+//!
+//! Most rows say one of few things: how long their code is, how much of it is before `commit`, and that their word and
+//! map go on from the row before. [`forms`] has the most frequent ones, and a row is the number of one of them.
 //!
 //! Rows are read where the CPU left a unit in the middle, so they may take a moment to unpack.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
-use unit::{FlagsAt, HostFlags, MapId, Row};
+use unit::{MapId, Row};
 
-use crate::reader::{Reader, Short, list, number};
+use crate::reader::{Reader, Short, number, short, varint};
+
+mod forms;
+
+use forms::{Form, MapIs, WordIs};
 
 /// Rows in the order of their host offsets.
 #[derive(Clone, Copy)]
 pub(crate) struct Side<'a> {
-    /// Where each run of [`BLOCK`] rows starts, so that a search reads one run alone: its first row's host offset and word,
-    /// and its first byte.
-    blocks: &'a [[u8; 12]],
-    /// The length, flags and map that rows share, the most frequent first, named by their index: [`Kind`].
-    kinds: &'a [[u8; 5]],
-    /// The rows. The first byte has the row's form in its low bits:
-    /// - 0 to [`LONG`] - 1: a row of the kind with that number, whose word is the one behind the row before. The
-    ///   other bits are the host bytes since that row, and a byte for `commit` follows.
-    /// - [`LONG`] with neither [`MOVED`] nor [`WIDE`]: the kind is in the upper 4 bits, or if they are [`FAR`] in a byte that
-    ///   follows. Then a byte each for the host bytes and `commit`. With [`MOVED`], the word comes after them, in 2 bytes.
-    /// - [`LONG`] with [`WIDE`]: kind, `commit`, host bytes and word follow, in 4, 2, 4 and 4 bytes.
+    /// Where the first begins.
+    first: u32,
+    /// Where each run of [`BLOCK`] rows but the first starts, so that a search reads one run alone: [`Start`].
+    index: &'a [[u8; Start::LEN]],
+    /// The rows. The first byte of each is the number of its form in [`forms`], or one of these:
+    /// - [`RARE`]: the form itself follows, in 4 bytes.
+    /// - [`WIDE`]: all that is in a row, in 16 bytes.
+    ///
+    /// Behind the form comes the number of the map in a byte if it is [`MapIs::Other`]. Then the word, as the distance from
+    /// the one it would be in a byte if it is [`WordIs::Near`], or in 2 bytes if [`WordIs::Far`].
     bytes: &'a [u8],
 }
 
-type Kind = (u8, FlagsAt, MapId);
+const RARE: u8 = 254;
+const WIDE: u8 = 255;
 
-const LONG: u8 = 3;
-const MOVED: u8 = 1 << 2;
-const WIDE: u8 = 1 << 3;
-const FAR: u8 = 15;
 /// Stands for `u16::MAX` in a byte for `commit`: the instruction may always be started again.
 const NEVER: u8 = u8::MAX;
 
 const BLOCK: usize = 64;
 
-/// Adds the table of these rows, sorted by host offset, to `to`.
-pub(crate) fn pack(to: &mut Vec<u8>, rows: &[Row]) {
-    let (kinds, of) = kinds(rows);
-    let mut blocks = Vec::with_capacity(rows.len().div_ceil(BLOCK));
-    let mut bytes = Vec::with_capacity(rows.len() * 4);
-    for (run, of) in rows.chunks(BLOCK).zip(of.chunks(BLOCK)) {
-        let (mut host, mut word) = (run[0].host, run[0].word);
-        blocks.push([host, word, bytes.len() as u32]);
-        for (row, &kind) in run.iter().zip(of) {
-            pack_row(&mut bytes, row, kind, host, word);
-            (host, word) = (row.host, row.word.wrapping_add(row.len.into()));
+/// Where a row begins, and what the one before it leaves: the word behind its own, and its map.
+#[derive(Clone, Copy, Default)]
+struct Start {
+    host: u32,
+    at: u32,
+    word: u16,
+    map: u16,
+}
+
+impl Start {
+    const LEN: usize = 12;
+
+    fn code(self) -> [u8; Start::LEN] {
+        let mut bytes = [0; Start::LEN];
+        bytes[..4].copy_from_slice(&self.host.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.at.to_le_bytes());
+        bytes[8..10].copy_from_slice(&self.word.to_le_bytes());
+        bytes[10..].copy_from_slice(&self.map.to_le_bytes());
+        bytes
+    }
+
+    fn of(bytes: &[u8; Start::LEN]) -> Start {
+        Start {
+            host: number(bytes, 0),
+            at: number(bytes, 4),
+            word: short(bytes, 8),
+            map: short(bytes, 10),
         }
     }
-    list(
-        to,
-        blocks.iter().map(|block| {
-            let mut bytes = [0; 12];
-            for (to, number) in bytes.as_chunks_mut().0.iter_mut().zip(block) {
-                *to = number.to_le_bytes();
-            }
-            bytes
-        }),
-    );
-    list(to, kinds.into_iter().map(kind_code));
-    to.extend((bytes.len() as u32).to_le_bytes());
-    to.extend(bytes);
+}
+
+/// Packs rows one after the other, in the order of their host offsets. Every unit that is made goes through here, so it
+/// has no branch that the rows' contents decide, but for those that are rare.
+pub(crate) struct Packer {
+    first: u32,
+    count: u32,
+    index: Vec<u8>,
+    /// The first `len` are the rows. Behind them are some to write to.
+    bytes: Vec<u8>,
+    len: usize,
+    /// Behind all rows but the last.
+    now: Start,
+    last: Option<Row>,
+}
+
+/// The bytes of the largest row.
+const MOST: usize = 16;
+
+impl Packer {
+    /// For about so many rows.
+    pub(crate) fn new(rows: usize) -> Packer {
+        Packer {
+            first: 0,
+            count: 0,
+            index: Vec::with_capacity(rows / BLOCK * Start::LEN),
+            bytes: vec![0; rows * 2 + MOST],
+            len: 0,
+            now: Start::default(),
+            last: None,
+        }
+    }
+
+    pub(crate) fn add(&mut self, row: Row) {
+        match self.last.replace(row) {
+            Some(last) => self.pack(&last, row.host - last.host),
+            None => (self.first, self.now.host) = (row.host, row.host),
+        }
+    }
+
+    /// Adds a row whose code is `own` bytes.
+    fn pack(&mut self, row: &Row, own: u32) {
+        if self.count > 0 && (self.count as usize).is_multiple_of(BLOCK) {
+            self.now.at = self.len as u32;
+            self.index.extend(self.now.code());
+        }
+        self.count += 1;
+
+        let map = u32::from(row.map.0);
+        let state = forms::state(row.flags);
+        let is_wide = own > 255
+            || row.commit >= NEVER.into() && row.commit != u16::MAX
+            || map > 255
+            || row.word > u16::MAX.into()
+            || state.is_none();
+        if is_wide {
+            self.put(wide(row, own), MOST);
+        } else {
+            let is_new = u32::from(map != self.now.map.into());
+            let is_other = is_new * u32::from(map != 0);
+            let map_is = is_new + is_other;
+            // The words that it is ahead, or 65,536 more.
+            let ahead = row.word.wrapping_sub(self.now.word.into());
+            let is_far = u32::from(ahead.wrapping_add(128) > 255);
+            let is_away = u32::from(ahead.wrapping_add(1) > 1);
+            let word_is = is_away + is_far + u32::from(ahead != 0);
+            let code = own
+                | u32::from(row.commit as u8) << 8
+                | u32::from(row.len) << 16
+                | (state.unwrap_or(0) | map_is << 3 | word_is << 5) << 24;
+            let (mut value, mut len) = match forms::number(code) {
+                Some(number) => (number.into(), 1),
+                None => (u64::from(RARE) | u64::from(code) << 8, 5),
+            };
+            value |= u64::from(map * is_other) << (8 * len);
+            len += is_other;
+            // Too many bytes of it do no harm: the next row goes over them.
+            value |= u64::from(if is_far == 0 { ahead & 255 } else { row.word }) << (8 * len);
+            len += is_away + is_far;
+            self.put(value.into(), len as usize);
+        }
+        self.now.host = row.host + own;
+        self.now.word = behind(row);
+        self.now.map = row.map.0;
+    }
+
+    /// Adds the first `len` bytes of `value`.
+    fn put(&mut self, value: u128, len: usize) {
+        if self.bytes.len() < self.len + MOST {
+            self.bytes.resize(2 * self.bytes.len(), 0);
+        }
+        self.bytes[self.len..][..MOST].copy_from_slice(&value.to_le_bytes());
+        self.len += len;
+    }
+
+    /// Adds the table to `to`.
+    pub(crate) fn finish(mut self, to: &mut Vec<u8>) {
+        if let Some(last) = self.last.take() {
+            // Where the last one ends is nobody's question, so it gets what most have.
+            let own = match last.commit {
+                u16::MAX => 4,
+                0 => 5,
+                commit => commit.into(),
+            };
+            self.pack(&last, own);
+        }
+        varint(to, self.count);
+        varint(to, self.first);
+        varint(to, self.len as u32);
+        to.extend(self.index);
+        to.extend(&self.bytes[..self.len]);
+    }
+}
+
+/// The word behind a row's own. No page has 65,536 of them.
+const fn behind(row: &Row) -> u16 {
+    (row.word as u16).wrapping_add(row.len as u16)
+}
+
+/// All that is in a row, behind [`WIDE`].
+fn wide(row: &Row, own: u32) -> u128 {
+    let (tag, value) = forms::flags_code(row.flags);
+    u128::from(u32::from_le_bytes([WIDE, row.len, tag, value]))
+        | u128::from(own) << 32
+        | u128::from(row.word) << 64
+        | u128::from(row.commit) << 96
+        | u128::from(row.map.0) << 112
 }
 
 impl<'a> Side<'a> {
     pub(crate) fn read(read: &mut Reader<'a>) -> Result<Side<'a>, Short> {
-        let (blocks, kinds) = (read.list()?, read.list()?);
-        let len = read.u32()? as usize;
+        let (count, first, len) = (read.varint()?, read.varint()?, read.varint()?);
+        let index = (count as usize).div_ceil(BLOCK).saturating_sub(1);
+        let index = read.bytes(index.checked_mul(Start::LEN).ok_or(Short)?)?;
         Ok(Side {
-            blocks,
-            kinds,
-            bytes: read.bytes(len)?,
+            first,
+            index: index.as_chunks().0,
+            bytes: read.bytes(len as usize)?,
         })
     }
 
-    /// Whether every kind means something, and its map is one of so many.
-    pub(crate) fn is_sound(self, maps: usize) -> bool {
-        let good = |kind: &[u8; 5]| {
-            kind_of_code(*kind).is_some_and(|(.., map)| map.index().is_none_or(|map| map < maps))
-        };
-        self.kinds.iter().all(good)
-    }
-
-    /// The row that holds the host offset `host`: what [`unit::locate`] finds in the rows.
+    /// The row that holds the host offset `host`: what [`unit::locate`] finds in the rows. Every fault asks, so it goes over
+    /// the rows before it without unpacking them.
     pub(crate) fn locate(self, host: u32) -> Option<Row> {
-        self.run(self.block_of(host)?)
-            .take_while(|row| row.host <= host)
-            .last()
+        if host < self.first {
+            return None;
+        }
+        let (mut bytes, mut now) = self.block(self.block_of(host));
+        let mut last = (bytes, now);
+        while let Some((&number, rest)) = bytes.split_first() {
+            last = (bytes, now);
+            let step = forms::step(number);
+            let end = now.host + u32::from(step.own);
+            if step.is_plain && end <= host {
+                bytes = rest;
+                now.host = end;
+                now.word = now.word.wrapping_add(step.word.into());
+                now.map &= step.map;
+            } else {
+                unpack(&mut bytes, &mut now)?;
+                if now.host > host {
+                    break;
+                }
+            }
+        }
+        // Behind the last one's bytes the code is still its.
+        let (mut bytes, mut now) = last;
+        unpack(&mut bytes, &mut now)
     }
 
     /// The first row that starts behind `host`.
     pub(crate) fn behind(self, host: u32) -> Option<Row> {
         let block = self.block_of(host);
-        block
-            .and_then(|block| self.run(block).find(|row| row.host > host))
-            .or_else(|| self.run(block.map_or(0, |block| block + 1)).next())
+        let mut rows = self.run(block).chain(self.run(block + 1));
+        rows.find(|row| row.host > host)
     }
 
     pub(crate) fn rows(self) -> impl Iterator<Item = Row> + use<'a> {
-        (0..self.blocks.len()).flat_map(move |block| self.run(block))
+        (0..=self.index.len()).flat_map(move |block| self.run(block))
     }
 
-    /// The last block that starts no later.
-    fn block_of(self, host: u32) -> Option<usize> {
-        self.blocks
-            .partition_point(|block| number(block, 0) <= host)
-            .checked_sub(1)
+    /// The last block that starts no later, or the first.
+    fn block_of(self, host: u32) -> usize {
+        self.index.partition_point(|start| number(start, 0) <= host)
     }
 
-    /// The rows of a block; none if there is no such block.
+    /// Where a block starts. `None`: there is none.
+    fn start(self, block: usize) -> Option<Start> {
+        match block.checked_sub(1) {
+            None => Some(Start {
+                host: self.first,
+                ..Start::default()
+            }),
+            Some(before) => self.index.get(before).map(Start::of),
+        }
+    }
+
+    /// The bytes of a block, and what is known before them; none if there is no such block.
+    fn block(self, block: usize) -> (&'a [u8], Start) {
+        let start = self.start(block).unwrap_or_default();
+        let end = self.start(block + 1).map(|next| next.at as usize);
+        let end = end.unwrap_or(self.bytes.len());
+        let bytes = self.bytes.get(start.at as usize..end);
+        let is_there = block <= self.index.len();
+        (bytes.filter(|_| is_there).unwrap_or_default(), start)
+    }
+
+    /// The rows of a block.
     fn run(self, block: usize) -> impl Iterator<Item = Row> + use<'a> {
-        let at = |block: usize| {
-            self.blocks
-                .get(block)
-                .map(|block| number(block, 8) as usize)
-        };
-        let bytes = at(block).and_then(|start| {
-            let end = at(block + 1).unwrap_or(self.bytes.len());
-            self.bytes.get(start..end)
-        });
-        let mut bytes = bytes.unwrap_or_default();
-        let start = self.blocks.get(block);
-        let (mut host, mut word) =
-            start.map_or((0, 0), |start| (number(start, 0), number(start, 4)));
-        core::iter::from_fn(move || {
-            let row = self.unpack(&mut bytes, host, word)?;
-            (host, word) = (row.host, row.word.wrapping_add(row.len.into()));
-            Some(row)
-        })
+        let (mut bytes, mut now) = self.block(block);
+        core::iter::from_fn(move || unpack(&mut bytes, &mut now))
     }
+}
 
-    /// Takes a row off `bytes`. The row before began at `host`, and its last word is the one before `word`.
-    fn unpack(self, bytes: &mut &[u8], host: u32, word: u32) -> Option<Row> {
-        fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
-            let (these, rest) = bytes.split_first_chunk()?;
-            *bytes = rest;
-            Some(*these)
-        }
-        let [form] = take(bytes)?;
-        let (kind, step, commit, word) = if form & LONG != LONG {
-            let [commit] = take(bytes)?;
-            (
-                (form & LONG).into(),
-                u32::from(form >> 2),
-                narrow(commit),
-                word,
-            )
-        } else if form & WIDE == 0 {
-            let kind = match form >> 4 {
-                FAR => take::<1>(bytes)?[0],
-                kind => kind,
-            };
-            let [step, commit] = take(bytes)?;
-            let word = if form & MOVED == 0 {
-                word
-            } else {
-                u16::from_le_bytes(take(bytes)?).into()
-            };
-            (kind.into(), step.into(), narrow(commit), word)
-        } else {
-            let kind = u32::from_le_bytes(take(bytes)?) as usize;
-            let commit = u16::from_le_bytes(take(bytes)?);
-            let step = u32::from_le_bytes(take(bytes)?);
-            (kind, step, commit, u32::from_le_bytes(take(bytes)?))
-        };
-        let (len, flags, map) = kind_of_code(*self.kinds.get::<usize>(kind)?)?;
-        Some(Row {
-            host: host.wrapping_add(step),
-            word,
+/// Takes a row off `bytes`, and goes on to the next one.
+fn unpack(bytes: &mut &[u8], now: &mut Start) -> Option<Row> {
+    fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+        let (these, rest) = bytes.split_first_chunk()?;
+        *bytes = rest;
+        Some(*these)
+    }
+    let [first] = take(bytes)?;
+    let (row, own) = if first == WIDE {
+        let [len, tag, value] = take(bytes)?;
+        let own = u32::from_le_bytes(take(bytes)?);
+        let row = Row {
+            host: now.host,
+            word: u32::from_le_bytes(take(bytes)?),
             len,
-            flags,
-            map,
-            commit,
-        })
-    }
-}
-
-const fn kind_of(row: &Row) -> Kind {
-    (row.len, row.flags, row.map)
-}
-
-/// The kinds of the rows, the most frequent first, and which one each row is of.
-fn kinds(rows: &[Row]) -> (Vec<Kind>, Vec<u32>) {
-    let mut counts: Vec<(u32, u32, Kind)> = Vec::new();
-    let mut of = Vec::with_capacity(rows.len());
-    let mut last = 0;
-    for row in rows {
-        let kind = kind_of(row);
-        // Mostly one of the last.
-        if counts.get(last).is_none_or(|its| its.2 != kind) {
-            let found = counts.iter().rposition(|its| its.2 == kind);
-            last = found.unwrap_or(counts.len());
-            if found.is_none() {
-                counts.push((0, last as u32, kind));
+            flags: forms::flags_of(tag, value)?,
+            commit: u16::from_le_bytes(take(bytes)?),
+            map: MapId(u16::from_le_bytes(take(bytes)?)),
+        };
+        (row, own)
+    } else {
+        let form = match first {
+            RARE => Form::of(take(bytes)?)?,
+            number => Form::with(number)?,
+        };
+        let map = match form.map {
+            MapIs::Same => now.map,
+            MapIs::Plan => 0,
+            MapIs::Other => take::<1>(bytes)?[0].into(),
+        };
+        let word = match form.word {
+            WordIs::Next => now.word,
+            WordIs::Again => now.word.wrapping_sub(1),
+            WordIs::Near => {
+                let [away] = take(bytes)?;
+                now.word.wrapping_add_signed(away.cast_signed().into())
             }
-        }
-        counts[last].0 += 1;
-        of.push(last as u32);
-    }
-    counts.sort_unstable_by_key(|&(count, first, _)| (core::cmp::Reverse(count), first));
-    let mut places = alloc::vec![0; counts.len()];
-    for (place, &(_, first, _)) in (0..).zip(&counts) {
-        places[first as usize] = place;
-    }
-    of.iter_mut().for_each(|of| *of = places[*of as usize]);
-    (counts.into_iter().map(|(.., kind)| kind).collect(), of)
-}
-
-fn kind_code((len, flags, map): Kind) -> [u8; 5] {
-    let (tag, value) = flags_code(flags);
-    let [low, high] = map.0.to_le_bytes();
-    [len, tag, value, low, high]
-}
-
-fn kind_of_code([len, tag, value, low, high]: [u8; 5]) -> Option<Kind> {
-    let map = MapId(u16::from_le_bytes([low, high]));
-    Some((len, flags_of(tag, value)?, map))
-}
-
-fn flags_code(flags: FlagsAt) -> (u8, u8) {
-    match flags {
-        FlagsAt::Saved => (0, 0),
-        FlagsAt::Borrow => (1, 0),
-        FlagsAt::Carry => (2, 0),
-        FlagsAt::Logic => (3, 0),
-        FlagsAt::FpCompare { swapped } => (4, swapped.into()),
-        FlagsAt::SavedAnd(HostFlags(flags)) => (5, flags),
-    }
-}
-
-fn flags_of(tag: u8, value: u8) -> Option<FlagsAt> {
-    Some(match (tag, value) {
-        (0, 0) => FlagsAt::Saved,
-        (1, 0) => FlagsAt::Borrow,
-        (2, 0) => FlagsAt::Carry,
-        (3, 0) => FlagsAt::Logic,
-        (4, 0 | 1) => FlagsAt::FpCompare {
-            swapped: value == 1,
-        },
-        (5, flags) => FlagsAt::SavedAnd(HostFlags(flags)),
-        _ => return None,
-    })
-}
-
-/// Adds a row to `bytes`: `host` and `word` are what [`Side::unpack`] will be given.
-fn pack_row(bytes: &mut Vec<u8>, row: &Row, kind: u32, host: u32, word: u32) {
-    let step = row.host - host;
-    let commit = match row.commit {
-        u16::MAX => Some(NEVER),
-        commit => u8::try_from(commit).ok().filter(|&commit| commit != NEVER),
+            WordIs::Far => u16::from_le_bytes(take(bytes)?),
+        };
+        let row = Row {
+            host: now.host,
+            word: word.into(),
+            len: form.len,
+            flags: form.flags,
+            map: MapId(map),
+            commit: match form.commit {
+                NEVER => u16::MAX,
+                commit => commit.into(),
+            },
+        };
+        (row, form.own.into())
     };
-    let moved = row.word != word;
-    let narrow = (u8::try_from(kind), u8::try_from(step), commit);
-    match (narrow, u16::try_from(row.word)) {
-        ((Ok(kind @ ..LONG), Ok(step @ ..64), Some(commit)), _) if !moved => {
-            bytes.extend([step << 2 | kind, commit]);
-        }
-        ((Ok(kind), Ok(step), Some(commit)), Ok(word)) => {
-            let form = LONG | if moved { MOVED } else { 0 };
-            if kind < FAR {
-                bytes.push(kind << 4 | form);
-            } else {
-                bytes.extend([FAR << 4 | form, kind]);
-            }
-            bytes.extend([step, commit]);
-            if moved {
-                bytes.extend(word.to_le_bytes());
-            }
-        }
-        _ => {
-            bytes.push(LONG | WIDE);
-            bytes.extend(kind.to_le_bytes());
-            bytes.extend(row.commit.to_le_bytes());
-            bytes.extend(step.to_le_bytes());
-            bytes.extend(row.word.to_le_bytes());
-        }
-    }
-}
-
-const fn narrow(commit: u8) -> u16 {
-    match commit {
-        NEVER => u16::MAX,
-        commit => commit as u16,
-    }
+    now.host = now.host.wrapping_add(own);
+    now.word = behind(&row);
+    now.map = row.map.0;
+    Some(row)
 }
 
 #[cfg(test)]
 mod tests {
-    use unit::locate;
+    use unit::{FlagsAt, HostFlags, locate};
 
     use super::*;
 
@@ -344,7 +399,9 @@ mod tests {
 
     fn packed(rows: &[Row]) -> Vec<u8> {
         let mut bytes = Vec::new();
-        pack(&mut bytes, rows);
+        let mut packer = Packer::new(rows.len());
+        rows.iter().for_each(|row| packer.add(*row));
+        packer.finish(&mut bytes);
         bytes
     }
 
@@ -398,12 +455,16 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_row_takes_less_than_three_bytes() {
+    fn an_ordinary_row_takes_little_more_than_a_byte() {
         let mut rows = rows(4096, 0);
-        for row in rows.iter_mut().filter(|row| row.commit != u16::MAX) {
-            row.commit %= 16;
+        for (row, host) in rows.iter_mut().zip((0..).step_by(4)) {
+            (row.host, row.commit, row.flags) = (host, 4, FlagsAt::Saved);
+            row.len = 1;
+        }
+        for (row, word) in rows.iter_mut().zip(0..) {
+            row.word = word;
         }
         let size = packed(&rows).len();
-        assert!(size < 4096 * 3, "{size} bytes");
+        assert!(size < 4096 * 5 / 4, "{size} bytes");
     }
 }

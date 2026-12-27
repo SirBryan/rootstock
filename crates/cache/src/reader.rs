@@ -25,10 +25,28 @@ impl<'a> Reader<'a> {
         self.array().map(u32::from_le_bytes)
     }
 
+    /// A number as [`varint`] writes it.
+    pub(crate) fn varint(&mut self) -> Result<u32, Short> {
+        let mut value = 0;
+        for shift in (0..u32::BITS).step_by(7) {
+            let [byte] = self.array()?;
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+        }
+        Err(Short)
+    }
+
     /// The items of a list, `N` bytes each: [`list`].
     pub(crate) fn list<const N: usize>(&mut self) -> Result<&'a [[u8; N]], Short> {
-        let count = self.u32()? as usize;
-        let bytes = self.bytes(count.checked_mul(N).ok_or(Short)?)?;
+        let count = self.u32()?;
+        self.items(count)
+    }
+
+    /// `count` items of `N` bytes each.
+    pub(crate) fn items<const N: usize>(&mut self, count: u32) -> Result<&'a [[u8; N]], Short> {
+        let bytes = self.bytes((count as usize).checked_mul(N).ok_or(Short)?)?;
         Ok(bytes.as_chunks().0)
     }
 }
@@ -42,6 +60,21 @@ pub(crate) fn list<const N: usize>(
     for item in items {
         to.extend(item);
     }
+}
+
+/// Adds a number in as few bytes as it takes, 7 bits in each, and the highest set in all but the last.
+pub(crate) fn varint(to: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        to.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    to.push(value as u8);
+}
+
+/// The number of 2 bytes at `at` of an item.
+pub(crate) fn short(item: &[u8], at: usize) -> u16 {
+    let bytes = item.get(at..).and_then(|rest| rest.first_chunk());
+    bytes.map_or(0, |bytes| u16::from_le_bytes(*bytes))
 }
 
 /// The number at `at` of an item.

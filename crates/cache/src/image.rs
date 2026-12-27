@@ -22,10 +22,10 @@ use core::ops::Range;
 
 use unit::{CALL, EntryPoint, Exit, JCC, JMP, Malformed, Reloc, Row, Stub, Unit};
 
-use crate::maps::Maps;
-use crate::reader::{Reader, Short, list, number, pair};
+use crate::maps::{Homes, Maps};
+use crate::reader::{Reader, Short, list, number, pair, varint};
 use crate::side::Side;
-use crate::source::Source;
+use crate::source::{Source, Words};
 use crate::{PAGE, maps, side, source};
 
 /// A unit as bytes, checked. Copies share them, and so do the units of one record of the file.
@@ -41,7 +41,7 @@ pub(crate) struct View<'a> {
     pub(crate) notes: &'a [u8],
     entries: &'a [[u8; 8]],
     exits: &'a [[u8; 8]],
-    relocs: &'a [[u8; 13]],
+    relocs: &'a [[u8; RELOC]],
     words: &'a [[u8; 4]],
     pub(crate) code: &'a [u8],
 }
@@ -147,12 +147,12 @@ impl Image {
     }
 }
 
-/// Adds a unit to `bytes`, with its words if `kept`.
+/// Adds a unit to `bytes`, with its words if `whole`.
 pub(crate) fn write(
     bytes: &mut Vec<u8>,
     unit: &Unit,
     words: &[u32],
-    kept: bool,
+    whole: bool,
 ) -> Result<(), Malformed> {
     unit.check()?;
     let most = words.len().min(PAGE as usize / 4);
@@ -167,41 +167,79 @@ pub(crate) fn write(
     });
     let exits = exits.collect::<Result<Vec<_>, _>>()?;
 
-    bytes.reserve(unit.code.len() + 4 * unit.side.len() + 16 * unit.relocs.len() + 256);
+    let mut rows = side::Packer::new(unit.side.len());
+    unit.side.iter().for_each(|row| rows.add(*row));
+    let maps: Vec<Homes> = unit.maps.iter().map(maps::homes_of).collect();
+    let relocs: Vec<_> = unit.relocs.iter().copied().map(reloc_code).collect();
+    let entries = unit.entries.iter();
+    let entries: Vec<_> = entries.map(|entry| pair(entry.word, entry.host)).collect();
     let start = bytes.len();
-    bytes.extend([0; 8]);
-    source::pack(bytes, unit, words);
-    side::pack(bytes, &unit.side);
-    maps::pack(bytes, &unit.maps);
-    let pcs = unit.relocs.iter().filter_map(|reloc| match reloc {
-        Reloc::GuestPc { at, .. } => Some(at.to_le_bytes()),
-        _ => None,
-    });
-    let pcs: Vec<_> = pcs.collect();
-    list(bytes, pcs.into_iter());
-    fill(bytes, start + 4);
-
-    list(
-        bytes,
-        unit.entries
-            .iter()
-            .map(|entry| pair(entry.word, entry.host)),
-    );
-    list(bytes, exits.into_iter());
-    list(bytes, unit.relocs.iter().map(|&reloc| reloc_code(reloc)));
-    let used = unit.used.iter().filter(|_| kept);
-    let used: Vec<_> = used
-        .flat_map(|range| &words[range.start as usize..range.end as usize])
-        .map(|word| word.to_le_bytes())
-        .collect();
-    list(bytes, used.into_iter());
-    bytes.extend(&unit.code);
-    fill(bytes, start);
+    let parts = Parts {
+        used: &unit.used,
+        kept: &source::kept_of(unit, words),
+        words,
+        rows,
+        maps: &maps,
+        entries: &entries,
+        exits: &exits,
+        relocs: &relocs,
+        code: &unit.code,
+    };
+    parts.write(bytes, whole);
     debug_assert!(
         is_exact(unit, words, &bytes[start + 4..]),
         "a unit's bytes say something else"
     );
     Ok(())
+}
+
+/// What a unit's bytes are made of.
+pub(crate) struct Parts<'a> {
+    /// The words that it was made from, and which of them are kept. `words` has all of its page's.
+    pub(crate) used: &'a [Range<u32>],
+    pub(crate) kept: &'a Words,
+    pub(crate) words: &'a [u32],
+    pub(crate) rows: side::Packer,
+    pub(crate) maps: &'a [Homes],
+    pub(crate) entries: &'a [[u8; 8]],
+    pub(crate) exits: &'a [[u8; 8]],
+    pub(crate) relocs: &'a [[u8; RELOC]],
+    pub(crate) code: &'a [u8],
+}
+
+impl Parts<'_> {
+    /// Adds the unit to `bytes`, with the words it was made from if `whole`.
+    pub(crate) fn write(self, bytes: &mut Vec<u8>, whole: bool) {
+        bytes.reserve(self.code.len() * 2 + 13 * self.relocs.len() + 256);
+        let start = bytes.len();
+        bytes.extend([0; 8]);
+        source::pack(bytes, self.used, self.kept, self.words);
+        self.rows.finish(bytes);
+        maps::pack(bytes, self.maps.iter().copied());
+        let mut last = 0;
+        for reloc in self.relocs.iter().filter(|reloc| reloc[0] == GUEST_PC) {
+            let at = number(reloc, 1);
+            // They are in the order of the code. If one were not, the sum would come round to it.
+            varint(bytes, at.wrapping_sub(last));
+            last = at;
+        }
+        fill(bytes, start + 4);
+
+        list(bytes, self.entries.iter().copied());
+        list(bytes, self.exits.iter().copied());
+        list(bytes, self.relocs.iter().copied());
+        let words = bytes.len();
+        bytes.extend([0; 4]);
+        for range in self.used.iter().filter(|_| whole) {
+            for word in &self.words[range.start as usize..range.end as usize] {
+                bytes.extend(word.to_le_bytes());
+            }
+        }
+        let count = (bytes.len() - words - 4) as u32 / 4;
+        bytes[words..words + 4].copy_from_slice(&count.to_le_bytes());
+        bytes.extend(self.code);
+        fill(bytes, start);
+    }
 }
 
 /// Writes at `at` how many bytes there are behind these 4.
@@ -213,7 +251,7 @@ fn fill(bytes: &mut [u8], at: usize) {
 /// In the place of a way out: the unit has its address in `rax`. No code is so long that it needs the bit.
 const IN_RAX: u32 = 1 << 31;
 
-fn way(exit: &Exit, word: i32) -> [u8; 8] {
+pub(crate) fn way(exit: &Exit, word: i32) -> [u8; 8] {
     let in_rax = if exit.in_rax { IN_RAX } else { 0 };
     pair(exit.host | in_rax, word.cast_unsigned())
 }
@@ -250,14 +288,13 @@ impl<'a> View<'a> {
         let notes = Notes::read(self.notes).map_err(|Short| Malformed::Side)?;
         let need = |holds: bool, or: Malformed| if holds { Ok(()) } else { Err(or) };
         need(notes.source.is_sound(PAGE as u32 / 4), Malformed::Used)?;
-        need(notes.side.is_sound(notes.maps.count()), Malformed::Side)?;
-        let pcs = notes.pcs.iter().map(|at| number(at, 0));
+
         let mut relocs = self.relocs();
         let own = relocs.clone().flatten().filter_map(|reloc| match reloc {
             Reloc::GuestPc { at, .. } => Some(at),
             _ => None,
         });
-        need(pcs.eq(own), Malformed::Relocs)?;
+        need(notes.pcs().eq(own), Malformed::Relocs)?;
         let sized = |reloc: Option<Reloc>| match reloc {
             Some(Reloc::GuestPc { at, .. }) => inside(at, 8),
             Some(Reloc::Stub { at, .. } | Reloc::Known { at, .. } | Reloc::Region { at, .. }) => {
@@ -331,7 +368,8 @@ pub(crate) struct Notes<'a> {
     pub(crate) source: Source<'a>,
     pub(crate) side: Side<'a>,
     pub(crate) maps: Maps<'a>,
-    pub(crate) pcs: &'a [[u8; 4]],
+    /// How far each is behind the one before: [`varint`].
+    pcs: &'a [u8],
 }
 
 impl<'a> Notes<'a> {
@@ -341,7 +379,17 @@ impl<'a> Notes<'a> {
             source: Source::read(&mut read)?,
             side: Side::read(&mut read)?,
             maps: Maps::read(&mut read)?,
-            pcs: read.list()?,
+            pcs: read.0,
+        })
+    }
+
+    /// Where the code has an ARM address.
+    pub(crate) fn pcs(&self) -> impl Iterator<Item = u32> + use<'a> {
+        let mut read = Reader(self.pcs);
+        let mut at = 0_u32;
+        core::iter::from_fn(move || {
+            at = at.wrapping_add(read.varint().ok()?);
+            Some(at)
         })
     }
 
@@ -388,7 +436,7 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
         && ends
             .zip(rows)
             .all(|(end, row)| side.locate(end) == Some(*row))
-        && maps.all().eq(unit.maps.iter().cloned())
+        && maps.all().eq(unit.maps.iter().map(maps::homes_of))
         && rows.iter().all(word)
 }
 
@@ -404,7 +452,9 @@ pub(crate) fn unpack(view: &View<'_>) -> Unit {
             .collect(),
         entries: view.entries().collect(),
         side: notes.side.rows().collect(),
-        maps: notes.maps.all().collect(),
+        maps: (0..notes.maps.count())
+            .filter_map(|index| notes.maps.get(index))
+            .collect(),
         exits: view
             .exits()
             .map(|way| Exit {
@@ -417,24 +467,28 @@ pub(crate) fn unpack(view: &View<'_>) -> Unit {
     }
 }
 
-fn reloc_code(reloc: Reloc) -> [u8; 13] {
+/// The bytes of a relocation: what it is, where, and a number of 8 bytes.
+pub(crate) const RELOC: usize = 13;
+const GUEST_PC: u8 = 0;
+
+fn reloc_code(reloc: Reloc) -> [u8; RELOC] {
     let (tag, at, value): (u8, u32, i64) = match reloc {
-        Reloc::GuestPc { at, add } => (0, at, add),
+        Reloc::GuestPc { at, add } => (GUEST_PC, at, add),
         Reloc::Known { at, id } => (1, at, id.into()),
         Reloc::Stub { at, id } => (2, at, stub_code(id).into()),
         Reloc::Region { at, add } => (3, at, add.into()),
     };
-    let mut bytes = [tag; 13];
+    let mut bytes = [tag; RELOC];
     bytes[1..5].copy_from_slice(&at.to_le_bytes());
     bytes[5..].copy_from_slice(&value.to_le_bytes());
     bytes
 }
 
-fn reloc_of(bytes: [u8; 13]) -> Option<Reloc> {
+fn reloc_of(bytes: [u8; RELOC]) -> Option<Reloc> {
     let at = number(&bytes, 1);
     let value = i64::from(number(&bytes, 9).cast_signed()) << 32 | i64::from(number(&bytes, 5));
     Some(match bytes[0] {
-        0 => Reloc::GuestPc { at, add: value },
+        GUEST_PC => Reloc::GuestPc { at, add: value },
         1 => Reloc::Known {
             at,
             id: value.try_into().ok()?,
