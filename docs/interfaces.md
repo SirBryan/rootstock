@@ -23,6 +23,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `runtime` | The loop around units: finds, makes, links and enters them, does what stubs ask for, turns faults and interrupts into the exact ARM state. The `Host` and `Translate` traits | yes, `alloc` |
 | `mmu` | Reading ARM page tables; each vCPU's x86 tables that stand for them; what a TLBI drops, and the wait for it. Pure logic over a trait for the machine | yes |
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
+| `regret` | Which bounds throw something away, and in a monitor that counts: how often that was needed again, and what it cost. `cache` and `runtime` tell it; without the feature `counts` every call is empty | yes |
 | `inplace` | For arm64 hosts ([how](arm64-host.md)): which instructions the host's CPU can't do, and what takes their place. Pure logic | yes |
 | `monitor` | The program: start, x86 tables, vectors, system registers, exceptions, timers, all vCPUs, devices' exits | yes, own allocator |
 | `monitor-arm64` | The same program for arm64 hosts, by `inplace` instead of the translator: start, page tables, copies of code and their stubs, all vCPUs | the program |
