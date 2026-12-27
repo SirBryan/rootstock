@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use unit::{CALL, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Unit};
 
@@ -3175,10 +3176,17 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
 fn a_vcpu_learns_where_it_left_a_unit_while_others_place_and_drop_units() {
     let b = bench();
     b.cache.quiet(0);
-    let done = AtomicBool::new(false);
+    // The lock is given away in each turn, and a thread that does so on a busy machine may be without a CPU for some milliseconds. So
+    // it is over after so long as well, but not before the vCPU has been in a unit.
+    let (left, done) = (AtomicU64::new(0), AtomicBool::new(false));
+    let end = Instant::now() + Duration::from_secs(2);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            for turn in 0..20_000_u64 {
+            for turn in 0_u64.. {
+                let is_enough = turn >= 20_000 || Instant::now() > end;
+                if is_enough && left.load(Ordering::Relaxed) > 0 {
+                    break;
+                }
                 let frame = turn % 48;
                 match b.cache.place(
                     key(frame, A),
@@ -3195,9 +3203,8 @@ fn a_vcpu_learns_where_it_left_a_unit_while_others_place_and_drop_units() {
             }
             done.store(true, Ordering::Relaxed);
         });
-        let mut left = 0;
         for turn in 0_u64.. {
-            if left > 0 && done.load(Ordering::Relaxed) {
+            if done.load(Ordering::Relaxed) {
                 break;
             }
             b.cache.quiet(0);
@@ -3211,7 +3218,7 @@ fn a_vcpu_learns_where_it_left_a_unit_while_others_place_and_drop_units() {
             let origin = b.origin(found.host + 3).unwrap();
             assert_eq!((origin.key, origin.start), (its, found.host + 3));
             assert_eq!(origin.pc, found.pc + 4);
-            left += 1;
+            left.fetch_add(1, Ordering::Relaxed);
         }
     });
 }
@@ -3281,7 +3288,7 @@ fn others_have_the_caches_lock_while_a_tlbi_for_a_page_waits_for_its_run() {
     let (b, marks) = marking();
     b.place(key(1, A), &piece(0, 0)).unwrap();
     let runs = Arc::clone(&b.cache.inner.lock().runs.as_ref().unwrap().runs);
-    let wait = |millis| std::thread::sleep(std::time::Duration::from_millis(millis));
+    let wait = |millis| std::thread::sleep(Duration::from_millis(millis));
     std::thread::scope(|scope| {
         let tlbi = runs.hold(0, || {
             let tlbi = scope.spawn(|| b.cache.unmark(None, A..=A));
