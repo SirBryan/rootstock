@@ -72,11 +72,15 @@ impl Cache {
         let Some(key) = pages.first() else {
             return Err(PlaceError::Alone);
         };
-        let is_other = |at: usize| pages[..at].iter().all(|key| *key != pages[at]);
-        assert!(
-            (0..pages.len()).all(|at| pages[at].ctx == key.ctx && is_other(at)),
-            "a region is of one context, and has each page once: {pages:x?}"
-        );
+        // A page of the same address in another frame is another program's, or was there before: nobody has both.
+        let is_other = |at: usize| {
+            pages[..at]
+                .iter()
+                .all(|key| key.va_page != pages[at].va_page)
+        };
+        if !(0..pages.len()).all(|at| pages[at].ctx == key.ctx && is_other(at)) {
+            return Err(PlaceError::Alone);
+        }
         // So it has a few as well.
         if self.runs.is_none() || image.pages() != pages.len() {
             return Err(PlaceError::Alone);
@@ -432,8 +436,9 @@ impl Inner {
         assert!(unit.live, "a region was cut twice");
         unit.live = false;
         unit.next = NONE;
-        self.unfreed[level] += unit.len.next_multiple_of(GRAIN);
-        self.unfreed_notes += unit.notes as usize;
+        let (len, notes) = (unit.len, unit.notes);
+        self.unfreed[level] += len.next_multiple_of(GRAIN) + self.guess_bytes(slot);
+        self.unfreed_notes += notes as usize;
         self.cut_regions.push(Cut { slot, pages });
     }
 

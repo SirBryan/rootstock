@@ -2681,13 +2681,7 @@ impl Inner {
         };
         self.units += 1;
         self.notes += kept;
-        if regret::ON {
-            let parts = image::Notes::parts(&notes);
-            self.parts
-                .iter_mut()
-                .zip(parts)
-                .for_each(|(all, its)| *all += its);
-        }
+        self.count_parts(&notes);
         let state = Slot {
             live: true,
             page: record,
@@ -3058,6 +3052,17 @@ impl Inner {
     /// Those of them that come free once every vCPU has been quiet.
     fn waiting(&self) -> usize {
         self.unfreed_notes + self.retired.bytes() + self.old_bytes
+    }
+
+    /// Counts what the parts of a new unit's notes take, if anybody wants to know.
+    fn count_parts(&mut self, notes: &[u8]) {
+        if regret::ON {
+            let its = image::Notes::parts(notes);
+            self.parts
+                .iter_mut()
+                .zip(its)
+                .for_each(|(all, its)| *all += its);
+        }
     }
 
     /// How many bytes there may be, of notes or of a level's code.

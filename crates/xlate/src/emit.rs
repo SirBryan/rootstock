@@ -350,7 +350,8 @@ impl Alone<'_> {
             count: usize::from(emitter.fused),
             zeros: emitter.zeros,
         });
-        let is_ours = |reloc: &Reloc| !matches!(reloc, Reloc::Stub { .. });
+        // Nor may it count from the first of its words where it is: the word may be another page's, wherever that is.
+        let is_ours = |reloc: &Reloc| !matches!(reloc, Reloc::Stub { .. } | Reloc::GuestPc { .. });
         let made = made.filter(|made| made.relocs.iter().all(is_ours));
         (emitter.asm, made)
     }

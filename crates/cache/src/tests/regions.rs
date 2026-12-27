@@ -411,3 +411,60 @@ fn a_region_goes_alone_as_one_of_its_words_changes() {
     assert!(!b.cache.passed(moment), "somebody may be in it");
     assert!(b.find(&first, 0).is_some() && b.find(&second, 0).is_some());
 }
+
+#[test]
+fn a_region_has_no_two_pages_at_one_address() {
+    // A page that is in another frame now is still known by the one of before, to whoever tells how the code goes.
+    let two = two();
+    let b = &two.b;
+    let again = key(5, B);
+    b.place(again, &piece(0, 0)).unwrap();
+    let mut unit = piece(0, 64);
+    unit.side[1].word = 2 * SECOND_WORD;
+    unit.used = vec![
+        0..1,
+        SECOND_WORD..SECOND_WORD + 1,
+        2 * SECOND_WORD..2 * SECOND_WORD + 1,
+    ];
+    let image = Image::new(&unit, &vec![7; 3 * SECOND_WORD as usize]).unwrap();
+    let place = |pages: [Key; 3]| b.cache.place_region(&pages, b.cache.now(), &image, &b.at);
+    assert_eq!(place([FIRST, SECOND, again]), Err(PlaceError::Alone));
+    // As a translation file has it, where both have the same words.
+    assert_eq!(place([FIRST, SECOND, SECOND]), Err(PlaceError::Alone));
+    let other = Key {
+        ctx: Ctx::EL1,
+        ..SECOND
+    };
+    assert_eq!(place([FIRST, SECOND, other]), Err(PlaceError::Alone));
+}
+
+#[test]
+fn a_regions_guesses_are_counted_as_they_come_free() {
+    let two = two();
+    let b = &two.b;
+    let mut unit = piece(0, 0);
+    unit.side[1].word = SECOND_WORD;
+    unit.used = vec![0..1, SECOND_WORD..SECOND_WORD + 1];
+    // A jump that is a site, whose lookup is at byte 8.
+    unit.code = vec![0x90, 0x90, 0x90, JMP, 0, 0, 0, 0, 0xcc];
+    (unit.relocs, unit.exits) = (vec![Reloc::Site { at: 4 }], vec![]);
+    let (len, image) = (
+        unit.code.len() as u64,
+        Image::new(&unit, &vec![7; 8192]).unwrap(),
+    );
+    let now = b.cache.now();
+    b.cache
+        .place_region(&[FIRST, SECOND], now, &image, &b.at)
+        .unwrap();
+    let (_, entry, _) = gate_of(two.way());
+    let site = SiteId(entry + len + u64::from(EXIT_CALL));
+    let guesses = [(); 3].map(|()| b.cache.guess(site, FAR, &b.at));
+    assert!(guesses.iter().any(Option::is_some), "it has one now");
+    b.cache.drop_frame(SECOND.frame);
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    let mut inner = b.cache.inner.lock();
+    while b.cache.reclaim(&mut inner) {}
+    assert_eq!((inner.unfreed, inner.unfreed_notes), ([0; 2], 0));
+    let parts: usize = inner.parts.iter().sum();
+    assert!(parts <= inner.notes, "{parts} of {}", inner.notes);
+}
