@@ -281,6 +281,22 @@ loses somewhere (2026-12-26, `dist`, Zen 4 and a Core Ultra 9, builds in turns):
   lot, so part of that may be luck. On the Core only the bare call and return were measured, which cost the same.
 - *CBZ by JRCXZ where the flags then stay*: `sort` runs 1 % fewer instructions, and the cycles of five programs change by -1.2 to +4.5 %.
 
+**Leaving out what nothing has gone to** was built and is not in: a unit ended before the target of a conditional branch that nothing had taken yet, took it in once something had, and was made anew with it at the next start.
+User cycles against the same code without it (2026-12-26, `dist`, second and later starts, a Core Ultra 9, runs in turns):
+
+| | python | tcc | sqlite | lua | awk | wide |
+|---|--:|--:|--:|--:|--:|--:|
+| Built so | -1.6 % | -3.3 % | -0.7 % | +1.0 % | 0.0 % | +0.9 % |
+| Told beforehand what an earlier run had executed | -5.7 % | -4.5 % | -1.5 % | +1.5 % | +6.9 % | -0.3 % |
+| The same, only in the pages with 95 % of what runs | -3.0 % | -3.9 % | -0.2 % | | | |
+| Its first run without a file, against a first run without it | -2.3 % * | -0.4 % * | | +2.4 % | +4.3 % | +15 % |
+
+\* On a Zen 4, less quiet.
+
+The first run is made of more and smaller units, with registers stored and loaded where they meet, and python's file had 39 MiB instead of 28. On a machine with other work python seemed to gain 6 %, so only a quiet core counts.
+For python the second line is not from denser code: in profiles, translated code took as long in all three. The runtime took less, as it read, checked and placed 18 MiB of units and not 28: about 12 % of the run instead of 16. So the
+thing to make cheaper is a unit that comes from the file.
+
 ### What programs pay in the kernel, for M7
 
 Compiles live on fork, exec, page faults, pipes and small calls about files. One thing done many times, in nanoseconds each: the program for this machine's CPU on this machine, the same in an ordinary virtual machine
