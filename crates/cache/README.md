@@ -9,7 +9,9 @@ What makes that hard is that ARM code changes while other vCPUs run it. The cach
   that spaces share are in the tables of hundreds of programs. Only the tables that vCPUs use are cleared at once: who
   comes to another one first clears it of what went meanwhile.
 - Each drop gets a `Moment`. A vCPU calls `quiet` whenever it is outside translated code, and a unit's memory is used
-  again only after every vCPU has been quiet since. `passed` tells whether that is so, which is what a `dsb` waits for.
+  again only after every vCPU has been quiet since. `passed` tells whether that is so. A `dsb`
+  waits for less, `let_go`: that nobody is in translated code who has not been quiet since. A vCPU says by `go_in` and
+  `come_out` whether it is there, and asks each time it goes in whether it has `missed` a moment that was waited for.
 - A unit made from bytes that were read before a drop is refused, and its maker starts again.
 - When there is no room, the pages that came first are dropped, an eighth of the memory at a time. How long a page has
   been there is known without a word from translated code. How often it runs is not, so no unit counts that.

@@ -10,7 +10,7 @@ use std::vec::Vec;
 use super::guest::{All, Do, History, KERNEL_FRAME, run};
 use super::tlb::{Drop, PAGE, PAGES, PART, PARTS, Program, block, page, table};
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
-use Do::{Await, Bl, Call, Code, Dsb, Loop, Ret, Run, Start, Tell, Tlbi, Write};
+use Do::{Await, Bl, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Write};
 
 const GLOBAL: bool = true;
 
@@ -208,6 +208,56 @@ fn a_page_that_is_taken_away_is_left() {
             room: (32, 4),
         });
     }
+}
+
+/// No `dsb` waits for a vCPU that is out of translated code: on its way to a unit that it has found, asleep, or at EL1
+/// for something else that the monitor does. From there it goes back to EL0 by itself.
+#[test]
+fn who_was_out_while_a_dsb_passed_goes_into_nothing_that_went() {
+    for (drop, out) in [
+        (all_at(PAGE, EVERYWHERE), Dsb),
+        (all_at(PAGE, EVERYWHERE), Sleep(1)),
+        (all_at(PAGE, All::Here), Dsb),
+        // The kernel's code goes as well, in which it is asleep.
+        (Tlbi(Drop::All, EVERYWHERE), Sleep(1)),
+    ] {
+        hold(&History {
+            words: tables(&[&[Some(0)]], GLOBAL),
+            cpus: vec![
+                (A, vec![Run(0), Run(PAGE), out, Run(PAGE), Run(0)]),
+                (
+                    A,
+                    vec![
+                        Run(PAGE),
+                        Write(last(0) + 8, page(frame(9), GLOBAL)),
+                        Dsb,
+                        drop,
+                        Dsb,
+                        Tell,
+                    ],
+                ),
+            ],
+            room: (32, 4),
+        });
+    }
+}
+
+/// A vCPU stays in one unit and goes on in it after each interrupt. The first change has it interrupted, and the second
+/// one's `dsb` may pass before it is back in.
+#[test]
+fn who_is_out_of_a_loop_while_a_dsb_passes_does_not_go_on_in_it() {
+    let change = |va: u64, to: u64| {
+        let entry = Write(last(0) + va / PAGE * 8, page(frame(to), GLOBAL));
+        [entry, Dsb, all_at(va, EVERYWHERE), Dsb]
+    };
+    hold(&History {
+        words: tables(&[&[Some(0)]], GLOBAL),
+        cpus: vec![
+            (A, vec![Run(0), Loop(0)]),
+            (A, [change(PAGE, 9), change(0, 8)].concat()),
+        ],
+        room: (32, 4),
+    });
 }
 
 /// Nobody else has had the program, so a `TLBI` for one vCPU will do.
@@ -1483,7 +1533,7 @@ fn random(number: u64) -> History {
         let mut list = Vec::new();
         for _ in 0..3 + random.below(6) {
             let va = random.below(PARTS) * PART + random.below(2) * PAGE;
-            match random.below(14) {
+            match random.below(15) {
                 0..5 => list.push(Run(va)),
                 5 => {
                     let by = [PAGE, PART][random.below(2) as usize];
@@ -1494,6 +1544,8 @@ fn random(number: u64) -> History {
                 8 => list.extend([Run(va), Bl(va ^ PAGE)]),
                 9 => list.push(Ret(va)),
                 10 | 11 => list.push(Do::Program(PROGRAMS[random.below(4) as usize])),
+                // It only has the cache believe so.
+                12 => list.push(Sleep(0)),
                 _ => kernel_step(random, global, &mut list),
             }
         }

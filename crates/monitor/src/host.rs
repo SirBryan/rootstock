@@ -5,8 +5,8 @@
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use a64::{Inst, SysOp};
-use cache::Cache;
 use cache::store::Kept;
+use cache::{Cache, Moment};
 use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
@@ -108,7 +108,6 @@ pub(crate) fn translator() -> Translator {
 /// Runs ARM code on this vCPU from the state in `vcpu`, until it stops.
 pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Translate) -> Stopped {
     let (number, machine) = (host.here.number, MACHINE.get());
-    host.shadow.wake(&host.here);
     percpu::me().way.take_short(!host.is_alone());
     let mut runtime = Runtime::new(&machine.codes.cache, code::get(), &machine.plan, number);
     if !host.is_alone() {
@@ -116,9 +115,7 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     }
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
-    let stopped = runtime.run(vcpu, host, translator);
-    host.shadow.sleep(&host.here);
-    stopped
+    runtime.run(vcpu, host, translator)
 }
 
 /// The ARM system from its first instruction, on the first vCPU. The others wait to be switched on.
@@ -167,6 +164,8 @@ pub(crate) struct Monitor {
     system: System,
     /// How many of [`EVENTS`] this vCPU knows of. Another number: its event register is set.
     events: u32,
+    /// The last moment that [`Monitor::go_in`] has come back for.
+    told: Moment,
     /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
     #[cfg(feature = "selftest")]
     pub(crate) alone: bool,
@@ -216,7 +215,6 @@ impl Monitor {
         let mut monitor = Monitor {
             here: Here {
                 number: number as usize,
-                lets_go: false,
             },
             shadow: tables::shadow(number as usize),
             regime,
@@ -224,11 +222,12 @@ impl Monitor {
             aborted: None,
             system: System::new(number as usize),
             events: EVENTS.load(Relaxed),
+            told: Moment::default(),
             #[cfg(feature = "selftest")]
             alone: false,
         };
-        monitor.enter_space();
         monitor.shadow.sleep(&monitor.here);
+        monitor.enter_space();
         monitor
     }
 
@@ -240,13 +239,6 @@ impl Monitor {
             self.shadow.drop_all(&self.here);
         }
         self.enter_space();
-    }
-
-    /// The same between two [`run`]s, when nobody is to wait for this vCPU.
-    #[cfg(feature = "selftest")]
-    pub(crate) fn translate_at_rest(&mut self, registers: &Registers) {
-        self.translate(registers);
-        self.shadow.sleep(&self.here);
     }
 
     fn enter_space(&mut self) {
@@ -273,7 +265,7 @@ impl Monitor {
         let user = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let word = self.shadow.by_hand(&self.here, |here| {
-            let leaf = walk(here, regime, vcpu, vcpu.cpu.pc, Access::Fetch, user).ok()?;
+            let leaf = walk(*here, regime, vcpu, vcpu.cpu.pc, Access::Fetch, user).ok()?;
             word(leaf.at(vcpu.cpu.pc))
         });
         word.map(a64::decode)
@@ -357,33 +349,41 @@ impl Monitor {
         self.raise(vcpu, Trap::Undefined(word))
     }
 
-    /// Stops for the VMM, if it asks for that.
-    fn park_if_asked(&mut self, vcpu: &Vcpu) {
-        if system::parks() {
-            self.shadow.sleep(&self.here);
-            cache().away(self.here.number);
-            park(self.here.number as u32, Some(vcpu));
-            cache().quiet(self.here.number);
-            self.shadow.wake(&self.here);
+    /// From here on others wait for this vCPU where it may use what they drop. It has let go of what they dropped before,
+    /// or [`way::enter`] is to come back at once, for the runtime to do that.
+    fn go_in(&mut self) {
+        cache().go_in(self.here.number);
+        self.shadow.wake(&self.here);
+        // Once for each change: the rest of an instruction is done in the unit it began in.
+        if let Some(moment) = cache().missed(self.here.number)
+            && self.told != moment
+        {
+            self.told = moment;
+            percpu::me().way.note();
         }
     }
 
-    /// After another vCPU's request: if that waits and does not run, this one lets it. It uses nothing that was dropped
-    /// meanwhile, so to be away is the answer.
+    /// Stops for the VMM, if it asks for that.
+    fn park_if_asked(&mut self, vcpu: &Vcpu) {
+        if system::parks() {
+            cache().away(self.here.number);
+            park(self.here.number as u32, Some(vcpu));
+            cache().quiet(self.here.number);
+        }
+    }
+
+    /// After another vCPU's request: if that waits and does not run, this one lets it.
     fn make_way(&mut self) {
         if patience::is_waited_for() {
-            self.shadow.sleep(&self.here);
             cache().away(self.here.number);
             patience::nap_until_waiters_run();
             cache().quiet(self.here.number);
-            self.shadow.wake(&self.here);
         }
     }
 
     /// Sleeps until `found` has something: it is asked now, and after every interrupt.
     fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
-        // Whoever drops something need not wait for a sleeper.
-        self.shadow.sleep(&self.here);
+        // Whoever wants a dropped unit's memory need not wait for a sleeper.
         cache().away(self.here.number);
         let found = loop {
             self.system.attend(vcpu);
@@ -405,7 +405,6 @@ impl Monitor {
             }
         };
         cache().quiet(self.here.number);
-        self.shadow.wake(&self.here);
         found
     }
 
@@ -527,7 +526,7 @@ impl Monitor {
         self.shadow.by_hand(&self.here, |here| {
             let find = |va: u64| {
                 let at = regime.untag(va, false);
-                let leaf = walk(here, regime, vcpu, at, access, user);
+                let leaf = walk(*here, regime, vcpu, at, access, user);
                 leaf.map(|leaf| Piece::at(leaf.at(at))).map_err(|_| va)
             };
             let parts = [(0, first), (first, len)];
@@ -559,7 +558,6 @@ impl Monitor {
 
     /// The machine is about to stop; until it does, this vCPU must do nothing more.
     fn end(&mut self, call: abi::Call) -> ! {
-        self.shadow.sleep(&self.here);
         cache().away(self.here.number);
         store::finish(&MACHINE.get().kept);
         x86::call_vmm(call);
@@ -695,7 +693,7 @@ impl Monitor {
         let regime = &self.regime;
         let at = regime.untag(pc, true);
         self.shadow.by_hand(&self.here, |here| {
-            let leaf = walk(here, regime, vcpu, at, Access::Fetch, user);
+            let leaf = walk(*here, regime, vcpu, at, Access::Fetch, user);
             let leaf = leaf.map_err(mmu::Fault::status)?;
             word(leaf.at(at)).map(drop).ok_or(NO_MEMORY.0 as u8)
         })
@@ -715,13 +713,8 @@ impl Around for Waits<'_> {
         self.shadow.by_hand(self.here, read)
     }
 
-    fn call_others(&mut self) {
-        apic::send_others(apic::REQUEST);
-    }
-
     fn pause_for(&mut self, behind: impl Fn(usize) -> bool) {
         patience::pause_for(|cpu| behind(cpu as usize));
-        self.shadow.answer(self.here);
     }
 }
 
@@ -733,8 +726,12 @@ impl Host for Monitor {
         let own: *mut Monitor = self;
         percpu::me().way.serve((!self.is_alone()).then_some(own));
         counts::enter();
+        self.go_in();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
         let left = unsafe { way::enter(vcpu, frame, open) };
+        // All loads and stores of ARM's are done.
+        self.shadow.sleep(&self.here);
+        cache().come_out(self.here.number);
         counts::left(El::of(vcpu.private.ctx) == El::El1, &left);
         self.catch_up(vcpu);
         left
@@ -802,7 +799,7 @@ impl Host for Monitor {
             let mut done = 0;
             while done < to.len() {
                 let at = regime.untag(va.wrapping_add(done as u64), false);
-                let Ok(leaf) = walk(here, regime, vcpu, at, Access::Read, el0) else {
+                let Ok(leaf) = walk(*here, regime, vcpu, at, Access::Read, el0) else {
                     return false;
                 };
                 let len = (to.len() - done).min((PAGE - at % PAGE) as usize);
@@ -882,7 +879,7 @@ impl Host for Monitor {
                     Some(access) if write && access.load => {
                         let regime = &self.regime;
                         let read = self.shadow.by_hand(&self.here, |here| {
-                            walk(here, regime, vcpu, at, Access::Read, user)
+                            walk(*here, regime, vcpu, at, Access::Read, user)
                         });
                         read.map_or_else(|fault| (false, fault), |_| (true, fault))
                     }
@@ -937,12 +934,8 @@ impl Host for Monitor {
 
     fn synchronize(&mut self, vcpu: &mut Vcpu, _: u32) -> Next {
         counts::about(What::Dsb);
-        // Whoever this waits for may itself wait for this vCPU to let go of translated code.
-        let here = Here {
-            lets_go: true,
-            ..self.here
-        };
-        self.shadow.finish(&here);
+        let others = self.codes.behind(shared(), start::boot().cpus as usize);
+        self.shadow.finish(&self.here, others);
         let mut around = Waits {
             shadow: &mut self.shadow,
             here: &self.here,
@@ -988,9 +981,7 @@ impl Host for Monitor {
     }
 
     fn interrupted(&mut self, vcpu: &mut Vcpu) -> Next {
-        // A request of another vCPU is for this one to let go of what was dropped. The runtime sees to
-        // the code cache before it goes on.
-        self.shadow.answer(&self.here);
+        // A request of another vCPU is for this one to come out of translated code, which it has done.
         if percpu::me().marks.get() >> (apic::REQUEST - 0xe0) & 1 != 0 {
             self.make_way();
         }
@@ -1043,14 +1034,14 @@ impl Memory for Monitor {
 
 /// Finds the mapping of `va` for an access with the rights of EL0 (`user`) or EL1.
 fn walk(
-    here: &Here,
+    here: Here,
     regime: &Regime,
     vcpu: &Vcpu,
     va: u64,
     access: Access,
     user: bool,
 ) -> Result<Leaf, mmu::Fault> {
-    let leaf = mmu::walk(here, regime, va, user)?;
+    let leaf = mmu::walk(&here, regime, va, user)?;
     check(&leaf, regime, vcpu, access, user)?;
     Ok(leaf)
 }

@@ -1622,6 +1622,25 @@ fn a_search_for_changed_units_waits_for_what_others_dropped_meanwhile() {
 }
 
 #[test]
+fn who_goes_in_is_kept_out_by_what_is_waited_for_and_not_by_what_makes_room() {
+    let b = bench();
+    b.cache.quiet(0);
+    let moment = b.cache.drop_tables();
+    b.cache.go_in(0);
+    assert_eq!(b.cache.missed(0), None, "room for another");
+    assert!(!b.cache.let_go(moment), "it is in code");
+    b.cache.come_out(0);
+    assert!(b.cache.let_go(moment));
+    b.cache.go_in(0);
+    assert_eq!(b.cache.missed(0), Some(moment));
+    b.cache.come_out(0);
+    b.cache.quiet(0);
+    b.cache.go_in(0);
+    assert_eq!(b.cache.missed(0), None);
+    assert!(b.cache.let_go(moment));
+}
+
+#[test]
 fn a_quiet_before_the_cut_does_not_count() {
     let b = bench();
     b.cache.quiet(0);

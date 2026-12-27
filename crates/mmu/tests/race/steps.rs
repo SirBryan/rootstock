@@ -107,7 +107,7 @@ impl<'a> One<'a> {
     fn invalidate(&mut self, asid: Option<u16>, va: u64, len: u64) {
         self.shadow
             .invalidate(&self.on, Op::Range { asid, va, len });
-        self.shadow.finish(&self.on);
+        self.shadow.finish(&self.on, 0);
     }
 }
 
@@ -722,7 +722,7 @@ fn a_set_catches_up_on_the_tlbis_that_concern_it() {
                 }
                 one.enter(1);
                 one.shadow.invalidate(&one.on, op);
-                one.shadow.finish(&one.on);
+                one.shadow.finish(&one.on, 0);
                 for _ in 0..others_after {
                     one.invalidate(others, FAR, PAGE);
                 }

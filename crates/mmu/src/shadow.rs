@@ -19,8 +19,9 @@
 //!    and before it uses a set of tables again. The `dsb` that follows interrupts only the vCPUs
 //!    whose tables in use hold the mapping, and waits until they have worked through the log up to
 //!    it. While it waits it works through the log itself, so two that wait for each other both go on.
-//!    **Whatever else the monitor waits for another vCPU for**, it calls [`Shadow::answer`] on each
-//!    turn, or that one may be waiting for this.
+//!    A vCPU that says it uses none, between [`Shadow::sleep`] and [`Shadow::wake`], is neither asked
+//!    nor waited for. **Whatever else the monitor waits for another vCPU for**, it does so then, or
+//!    calls [`Shadow::answer`] on each turn, or that one may be waiting for this.
 //! 4. **A vCPU says which tables it uses** before it looks at the log for them, with a full barrier
 //!    between, so a `dsb` that finds others in use knows that the log will be read.
 //! 5. **An access that the monitor does by hand** walks ARM's tables and then uses the physical
@@ -72,10 +73,15 @@ pub trait Hardware: Tables {
     /// TLB. `keep`: what the TLB has under that tag may stay.
     fn use_tables(&self, root: u64, tag: u16, keep: bool);
 
-    /// Asks vCPU `cpu` to call [`Shadow::answer`].
-    fn request(&self, cpu: usize);
+    /// Asks these vCPUs, a bit for each, to call [`Shadow::answer`].
+    fn request(&self, cpus: u64);
     /// One turn of waiting for another vCPU.
     fn pause(&self);
+    /// The same, for that one.
+    #[track_caller]
+    fn pause_for(&self, _cpu: usize) {
+        self.pause();
+    }
 
     /// Where the machine has an ARM physical address.
     fn guest_physical(&self, pa: u64) -> u64;
@@ -383,6 +389,8 @@ pub struct Shadow {
     /// after the last.
     waiting: [Op; 8],
     waiting_count: usize,
+    /// Between [`Shadow::sleep`] and [`Shadow::wake`].
+    asleep: bool,
     waiting_for: u64,
 }
 
@@ -439,6 +447,7 @@ impl Shadow {
             holders: [0; GROUPS],
             waiting: [Op::All; 8],
             waiting_count: 0,
+            asleep: false,
             waiting_for: 0,
         };
         for frame in (1..shape.frames).rev() {
@@ -648,7 +657,9 @@ impl Shadow {
         };
         self.now = set;
         self.sets[set].used = self.clock;
-        h.store(self.shape.cpu(self.cpu, IN_USE), self.packed(set));
+        if !self.asleep {
+            h.store(self.shape.cpu(self.cpu, IN_USE), self.packed(set));
+        }
         let mut keep = !self.sets[set].stale;
         let followed = self.sets[set].followed;
         if self.for_all_count - followed > RECENT as u64 {
@@ -739,11 +750,13 @@ impl Shadow {
 
     /// This vCPU runs no ARM code until [`Shadow::wake`], and need not be asked meanwhile.
     pub fn sleep<H: Hardware>(&mut self, h: &H) {
+        self.asleep = true;
         h.store(self.shape.cpu(self.cpu, IN_USE), 0);
     }
 
-    /// The end of [`Shadow::sleep`].
+    /// The end of [`Shadow::sleep`]. It has a full barrier, and then a look at what the vCPU has missed.
     pub fn wake<H: Hardware>(&mut self, h: &H) {
+        self.asleep = false;
         h.store(self.shape.cpu(self.cpu, IN_USE), self.packed(self.now));
         h.fence();
         self.answer(h);
@@ -856,31 +869,38 @@ impl Shadow {
 
     /// The `dsb` after [`Shadow::invalidate`]: when it returns, no vCPU uses what was dropped, and
     /// all that they did with it is done.
-    pub fn finish<H: Hardware>(&mut self, h: &H) {
+    ///
+    /// `others`, a bit for each, are vCPUs that are to be asked too, for something else that nobody waits for here.
+    pub fn finish<H: Hardware>(&mut self, h: &H, others: u64) {
+        let mut asked = 0u64;
+        if self.waiting_count != 0 {
+            h.fence();
+            for cpu in (0..self.shape.cpus).filter(|&cpu| cpu != self.cpu) {
+                if h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for && self.may_use(h, cpu)
+                {
+                    asked |= 1 << cpu;
+                }
+            }
+        }
+        if asked | others != 0 {
+            h.request(asked | others);
+        }
         if self.waiting_count == 0 {
             return;
-        }
-        h.fence();
-        let mut asked = 0u64;
-        for cpu in (0..self.shape.cpus).filter(|&cpu| cpu != self.cpu) {
-            if h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for && self.may_use(h, cpu) {
-                asked |= 1 << cpu;
-                h.request(cpu);
-            }
         }
         self.answer(h);
         let own = self.cpu;
         for cpu in (0..self.shape.cpus).filter(|&cpu| cpu != own) {
             let by_hand = h.load(self.shape.cpu(cpu, BY_HAND));
             while by_hand & 1 != 0 && h.load(self.shape.cpu(cpu, BY_HAND)) == by_hand {
-                h.pause();
+                h.pause_for(cpu);
                 self.answer(h);
             }
             while asked >> cpu & 1 != 0
                 && h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for
                 && h.load(self.shape.cpu(cpu, IN_USE)) != 0
             {
-                h.pause();
+                h.pause_for(cpu);
                 self.answer(h);
             }
         }

@@ -1343,13 +1343,40 @@ impl Cache {
         self.moments.away(cpu);
     }
 
-    /// Whether every vCPU has been quiet since `moment`: what a `dsb` waits for.
+    /// Whether every vCPU has been quiet since `moment`, so that the memory of what was dropped then may be used again.
     #[must_use]
     pub fn passed(&self, moment: Moment) -> bool {
         self.moments.passed(moment)
     }
 
-    /// Whether vCPU `cpu` is one that [`Cache::passed`] still says no for.
+    /// This vCPU is about to go into translated code. It has a full barrier next, and then asks
+    /// [`Cache::missed`].
+    pub fn go_in(&self, cpu: usize) {
+        self.moments.go_in(cpu);
+    }
+
+    /// The latest moment that somebody waits for, or has, if this vCPU was not quiet since. Nobody waits for this one, so
+    /// it goes into no unit that it took from the cache before, but to do the rest of an instruction.
+    ///
+    /// What was dropped to make room is not among these until it is waited for. If that kept vCPUs out as well, those that
+    /// have room for one of them alone would take it from each other for ever, and none would run an instruction.
+    #[must_use]
+    pub fn missed(&self, cpu: usize) -> Option<Moment> {
+        self.moments.missed(cpu)
+    }
+
+    /// This vCPU has come out of translated code. What it was in stays as it is until it is quiet.
+    pub fn come_out(&self, cpu: usize) {
+        self.moments.come_out(cpu);
+    }
+
+    /// Whether nobody runs what was dropped at `moment`, nor will: what a `dsb` waits for.
+    #[must_use]
+    pub fn let_go(&self, moment: Moment) -> bool {
+        self.moments.let_go(moment)
+    }
+
+    /// Whether vCPU `cpu` is one that [`Cache::let_go`] still says no for.
     #[must_use]
     pub fn is_behind(&self, cpu: usize, moment: Moment) -> bool {
         self.moments.is_behind(cpu, moment)

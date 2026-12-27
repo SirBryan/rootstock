@@ -285,7 +285,7 @@ mod tests {
         /// vCPU began it.
         fn finish(&mut self, changes: &[(usize, bool)]) {
             if self.below(2) != 0 || !self.shadow.finish_alone(&self.on) {
-                self.shadow.finish(&self.on);
+                self.shadow.finish(&self.on, 0);
             }
             assert!(!self.shadow.unfinished());
             for &(change, joined) in changes {

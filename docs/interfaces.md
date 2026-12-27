@@ -312,14 +312,13 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 ```
 
 - **While the host is asked, the vCPU is out of translated code** and holds nothing of the cache, but in `data_fault`, `Exception::Unaligned`, `sys_read`, `sys_write`, `read`, `write` and
-  `exchange`, which can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume` or `ByHand`. So a `dsb` may call
-  `Cache::quiet` for its own vCPU, then wait for the others.
+  `exchange`, which can go on where they were in the unit. In those it must not call `Cache::quiet` and then say `Resume` or `ByHand`.
 - **`code_page` is asked only for code that translated code would not find either.** After a stub, a fault or an interrupt the runtime calls `quiet` if anything was dropped, then looks in the vCPU's
   current lookup table, and enters what is there. So a host that changes what an address means, or may be run, drops it (`Cache::drop_mapping`) or gives another `space`; the walk of the next
   `code_page` alone does not make it so.
 - **Nobody waits for a vCPU that was not asked.** When the cache is full, the pages that came first are dropped (`Cache::make_room`), and their memory is free once every vCPU has been `quiet`. One that loops inside a unit never
   is by itself, so the runtime calls `call_others` first. An interrupt that arrives as `Left::Interrupted` is enough: the runtime of the other then calls `quiet` before it goes on. The host remembers
-  one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits, in the runtime or in a host's `dsb`, calls its own `quiet` again and again
+  one that comes while the vCPU is outside translated code, and lets the next `enter` end with it at once. Whoever waits for memory calls its own `quiet` again and again
   meanwhile, so that waits don't add up, or go in a circle. A vCPU that sleeps in the host is `away`.
 - **`enter` may do `Svc` and `Eret` by itself** and stay in translated code, as `exception` and the runtime would: at both stubs every register is where the plan has it, and NZCV is saved. Code of the
   other level may be entered if `Private::ready` has its `Ctx` as it is now, with the fields for floating point, and `returns` is not 0: then the level's lookup table is current and nothing in it or on that return
@@ -429,7 +428,11 @@ impl Cache {
     pub fn tables_dropped(&self) -> u64;                                     // after a `quiet`: a Table asked for since this was the same number is still good
     pub fn away(&self, cpu: usize);                                          // the same, and it runs none until its next `quiet`
     pub fn moment(&self) -> Moment;                                          // now, for whoever has taken back a flag of another vCPU: once this has passed, nobody goes on by it
-    pub fn passed(&self, m: Moment) -> bool;                                 // every vCPU has been quiet since: the `dsb` may return
+    pub fn passed(&self, m: Moment) -> bool;                                 // every vCPU has been quiet since: the memory may be used again
+    pub fn go_in(&self, cpu: usize);                                         // before a unit is entered: from here on a `dsb` waits for this vCPU. Then a full barrier, then
+    pub fn missed(&self, cpu: usize) -> Option<Moment>;                      // the latest moment that was waited for, if it was not quiet since
+    pub fn come_out(&self, cpu: usize);                                      // out of translated code
+    pub fn let_go(&self, m: Moment) -> bool;                                 // nobody is in translated code who has not been quiet since: the `dsb` may return
     pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one has not
     pub fn waiting_by(self, pause: fn()) -> Cache;                           // `pause` is called at every turn of a wait for the lock
     pub fn pause(&self);                                                     // and here, by whoever waits for others in a loop of its own
@@ -565,7 +568,7 @@ impl Shadow {                                                                   
     pub fn low_end(&self) -> u64;                                                // for `Private.low_end`
     pub fn close(&mut self, h: &H);                                              // units do `LDTR` and `STTR` here from now on
     pub fn invalidate(&mut self, h: &H, op: Op);                                 // a TLBI for all vCPUs, finished by
-    pub fn finish(&mut self, h: &H);                                             // the `dsb`; `unfinished` says whether one has something to wait for
+    pub fn finish(&mut self, h: &H, others: u64);                                // the `dsb`, which asks `others` too; `unfinished` says whether one has something to wait for
     pub fn finish_alone(&mut self, h: &H) -> bool;                               // the same if nobody has to be waited for: whether it is done
     pub fn invalidate_here(&mut self, h: &H, r: &Regime, op: Op);                // a TLBI for this vCPU, done at once
     pub fn drop_all(&mut self, h: &H);                                           // TCR, MAIR or SCTLR changed
@@ -635,12 +638,17 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    well: no `dsb` waits for a fill's walk, so a table may be given up and used for something else under it.
    **So can a translation**: the code changes after its page was copied, and the `ic` or TLBI finds no unit to drop yet. So `Cache::now` is taken before the walk and the copy, every drop is
    noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk.
-7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The host says which `dsb` that is: `Private.unfinished` is not 0 from a TLBI or an `ic` on, of either level and whatever it dropped, until a `dsb` has finished it, or at once where no other vCPU has to be waited for. Any other `dsb` of EL1 is a locked operation in the unit; EL0 cannot read the field, so all of its leave. The `dsb` returns only when every vCPU that may hold the space has dropped its entries and said so. A vCPU waiting for an answer
-   answers others meanwhile.
+7. **TLBI and `ic` are queued and finished at the `dsb`.** `ISB` has nothing left to do: such a `dsb` leaves the unit, and a write of a register that changes how code runs does, too. The host says which `dsb` that is: `Private.unfinished` is not 0 from a TLBI or an `ic` on, of either level and whatever it dropped, until a `dsb` has finished it, or at once where no other vCPU has to be waited for. Any other `dsb` of EL1 is a locked operation in the unit; EL0 cannot read the field, so all of its leave. The `dsb` returns only when no vCPU uses what was dropped, or will.
+   **It asks and waits only for vCPUs that are in translated code.** `enter` says that this vCPU is, in two words of its own: which x86 tables it uses, and that it is in units. Then it has a full barrier, works through the log of
+   TLBIs, and compares the latest moment that a `dsb` has waited for with the one at which it was last quiet. If it was not quiet since, it ends at once with `Left::Interrupted`, and the runtime looks the unit up again. Every way out clears both words by plain
+   stores, which come behind all of the unit's own loads and stores, as x86 keeps their order. A `dsb` says which moment it waits for, and has a full barrier before it reads the words. So either the `dsb` sees the
+   vCPU there, and interrupts it and waits, or the vCPU sees the drop. One interrupt goes to all that are to be asked, for page tables and for code together.
+   A vCPU that came out in the middle of an instruction does the rest of it, step by step, in the unit where it began, even if a `dsb` has returned meanwhile: ARM too may end an instruction that was fetched before. What it still
+   loads and stores goes through the x86 tables as they are now.
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
    since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
    For page tables there is no such case: what a vCPU removes from its tables it removes from its TLB before it goes back to translated code.
-   **Two that wait for each other both get on**: whatever else the monitor waits for another vCPU for, it calls `Shadow::answer` on each turn.
+   **Two that wait for each other both get on**, as neither is in translated code.
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
    the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Memory::read` and `Memory::write` do
    that inside, so `Stub::Mem` goes through them alone.
@@ -681,7 +689,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     - An entry that was changed, with no TLBI for its page since by any vCPU, may still be used by one that comes, even if that one never had the table. ARM allows that only among CPUs that share their TLB (TTBR.CnP).
       It is so for a program's own pages and the kernel's too, as all vCPUs use the same translated code: [plan.md](plan.md), section 6.
     - **Whoever does a TLBI for all vCPUs, by address, by ASID or of everything, takes back at once the flags of each vCPU** whose tables no longer lead to the region's, in the parts that the TLBI is for. Such a vCPU may be on its way
-      through a gate, or in a loop of that part. So the `dsb` waits until each has let go of all code since then, with its return stacks (rule 5), as it does for code that was dropped.
+      through a gate, or in a loop of that part. So the `dsb` waits until each in translated code has let go of all code since then, with its return stacks (rule 5), as it does for code that was dropped.
       The code stays, for the others: macOS takes a program's tables apart whenever one ends, and hardly ever has a page of the libraries changed.
     - It also waits until no vCPU runs what the region has dropped, not only what this TLBI had dropped: who drops code after a TLBI for itself alone does not wait for the others.
 

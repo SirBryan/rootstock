@@ -33,8 +33,6 @@ pub(crate) trait Around {
     type Tables: Tables;
     /// Has `read` read ARM's tables. No `dsb` of another vCPU returns before it is done.
     fn by_hand<T>(&mut self, read: impl FnOnce(&Self::Tables) -> T) -> T;
-    /// Interrupts the vCPUs that run translated code.
-    fn call_others(&mut self);
     /// One turn of a wait for those vCPUs that are `behind`.
     fn pause_for(&mut self, behind: impl Fn(usize) -> bool);
 }
@@ -62,8 +60,6 @@ fn look_over(
 
 /// What one vCPU may run.
 pub(crate) struct Codes {
-    /// The vCPU's number.
-    number: usize,
     /// The space it is in, as far as code goes, and what for. EL1 may use other tables meanwhile: see
     /// [`Codes::space`].
     own: Option<(Program, SpaceId)>,
@@ -118,7 +114,6 @@ impl Codes {
     /// `parts` is what the vCPU's translated code asks.
     pub(crate) fn new(number: usize, parts: &'static Parts) -> Codes {
         Codes {
-            number,
             own: None,
             member: Member::new(number, parts),
             looked: None,
@@ -396,8 +391,7 @@ impl Codes {
     /// [`Codes::finish`] if there is nobody to wait for. Whether it is done.
     pub(crate) fn finish_alone(&mut self, shared: &Shared) -> bool {
         if let Some(moment) = self.queued {
-            shared.cache.quiet(self.number);
-            if !shared.cache.passed(moment) {
+            if !shared.cache.let_go(moment) {
                 return false;
             }
             self.queued = None;
@@ -405,21 +399,24 @@ impl Codes {
         true
     }
 
-    /// At a `dsb`: waits until every vCPU has let go of what this one has dropped. This one is out of
-    /// translated code. It goes on answering, so two that wait for each other both get on.
-    pub(crate) fn finish(&mut self, shared: &Shared, around: &mut impl Around) {
-        let (cache, number) = (&shared.cache, self.number);
-        let Some(moment) = self.queued.take() else {
-            return;
+    /// The vCPUs, a bit for each, that a `dsb` has to interrupt, as they are in translated code and may run what this one
+    /// has dropped. Whoever goes in from now on finds out itself.
+    pub(crate) fn behind(&self, shared: &Shared, cpus: usize) -> u64 {
+        let Some(moment) = self.queued.filter(|&moment| !shared.cache.let_go(moment)) else {
+            return 0;
         };
-        cache.quiet(number);
-        if cache.passed(moment) {
-            return;
-        }
-        around.call_others();
-        while !cache.passed(moment) {
-            around.pause_for(|cpu| cache.is_behind(cpu, moment));
-            cache.quiet(number);
+        let behind = (0..cpus).filter(|&cpu| shared.cache.is_behind(cpu, moment));
+        behind.fold(0, |all, cpu| all | 1 << cpu)
+    }
+
+    /// At a `dsb`: waits until every vCPU has let go of what this one has dropped. This one is out of translated code, so
+    /// nobody waits for it.
+    pub(crate) fn finish(&mut self, shared: &Shared, around: &mut impl Around) {
+        let cache = &shared.cache;
+        if let Some(moment) = self.queued.take() {
+            while !cache.let_go(moment) {
+                around.pause_for(|cpu| cache.is_behind(cpu, moment));
+            }
         }
     }
 }

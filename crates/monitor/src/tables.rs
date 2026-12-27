@@ -11,7 +11,7 @@ use crate::layout;
 use crate::lock::Once;
 use crate::paging::ADDRESS;
 use crate::x86::{self, CR4_PCIDE, CR4_PGE};
-use crate::{apic, guest, heap, host, log, patience, start};
+use crate::{apic, guest, heap, log, patience, start};
 
 /// 64 bits of a table.
 const WORD: u64 = 8;
@@ -74,10 +74,7 @@ pub(crate) fn shadow(number: usize) -> Shadow {
     let at = start::bare() + slot as u64 * WORD;
     // SAFETY: the monitor's own table, which nobody changes any more.
     let ours = unsafe { reach(at).cast::<u64>().read() };
-    let here = Here {
-        number,
-        lets_go: false,
-    };
+    let here = Here { number };
     Shadow::new(&here, MEMORY.get().shape, number, Some((slot, ours)))
 }
 
@@ -85,9 +82,6 @@ pub(crate) fn shadow(number: usize) -> Shadow {
 #[derive(Clone, Copy)]
 pub(crate) struct Here {
     pub(crate) number: usize,
-    /// It is out of translated code. So while it waits for another vCPU, it also lets go of what was
-    /// dropped from the code cache, for which that one may be waiting.
-    pub(crate) lets_go: bool,
 }
 
 /// The physical address of a word.
@@ -175,15 +169,16 @@ impl Hardware for Here {
         unsafe { x86::write_cr3(value) };
     }
 
-    fn request(&self, cpu: usize) {
-        apic::send(cpu as u32, apic::REQUEST);
+    fn request(&self, cpus: u64) {
+        apic::send_set(cpus, apic::REQUEST);
     }
 
     fn pause(&self) {
         patience::pause_for(|_| true);
-        if self.lets_go {
-            host::cache().quiet(self.number);
-        }
+    }
+
+    fn pause_for(&self, cpu: usize) {
+        patience::pause_for(|other| other as usize == cpu);
     }
 
     fn guest_physical(&self, pa: u64) -> u64 {

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
-use cache::{Addresses, Area, Cache, Entry, Gates, Level};
+use cache::{Addresses, Area, Cache, Entry, Gates, Level, Moment};
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Peek,
@@ -49,6 +49,8 @@ pub(crate) enum Do {
     Dsb,
     /// Goes on once this has been said so often.
     Await(usize),
+    /// The same, but it sleeps in the monitor until then.
+    Sleep(usize),
     Tell,
     /// Tells, and the plan of [`Choice::Plan`] begins.
     Start,
@@ -151,6 +153,8 @@ struct Own<'a> {
     to: u64,
     /// EL0's return stack from its end down: ARM addresses, each with the host's.
     returns: Vec<(u64, u64)>,
+    /// The last drop that it has come out for by itself.
+    told: Moment,
 }
 
 struct Waits<'a> {
@@ -171,21 +175,32 @@ impl Around for Waits<'_> {
         read
     }
 
-    fn call_others(&mut self) {
-        for (cpu, other) in self.guest.each.iter().enumerate() {
-            if cpu != self.number {
-                step();
-                other.asked.store(true, SeqCst);
-            }
-        }
-    }
-
     fn pause_for(&mut self, _: impl Fn(usize) -> bool) {
         wait();
     }
 }
 
 impl<'a> Own<'a> {
+    fn call(&self, cpus: u64) {
+        for (cpu, other) in self.guest.each.iter().enumerate() {
+            if cpus >> cpu & 1 != 0 {
+                step();
+                other.asked.store(true, SeqCst);
+            }
+        }
+    }
+
+    /// As the monitor does.
+    fn go_in(&mut self) {
+        self.shared.cache.go_in(self.number);
+        if let Some(moment) = self.shared.cache.missed(self.number)
+            && self.told != moment
+        {
+            self.told = moment;
+            self.guest.each[self.number].asked.store(true, SeqCst);
+        }
+    }
+
     fn around(&self) -> Waits<'a> {
         Waits {
             number: self.number,
@@ -447,6 +462,7 @@ impl<'a> Own<'a> {
                 Some(Do::Program(_)) => return asks(frame, Stub::SysWrite),
                 Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
                 Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
+                Some(Do::Sleep(_)) => return asks(frame, Stub::Wfi),
             };
             if !matches!(next, Some(Do::Loop(_))) {
                 self.list.pop_front();
@@ -495,7 +511,10 @@ impl<'a> Own<'a> {
 
 impl Host for Own<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
-        self.execute(vcpu, frame)
+        self.go_in();
+        let left = self.execute(vcpu, frame);
+        self.shared.cache.come_out(self.number);
+        left
     }
 
     fn empty_returns(&self, _: bool) -> u64 {
@@ -618,10 +637,10 @@ impl Host for Own<'_> {
             step();
             let turn = other.by_hand.load(SeqCst);
             while cpu != self.number && turn % 2 == 1 && other.by_hand.load(SeqCst) == turn {
-                self.shared.cache.quiet(self.number);
                 wait();
             }
         }
+        self.call(self.codes.behind(self.shared, self.guest.each.len()));
         let mut around = self.around();
         self.codes.finish(self.shared, &mut around);
         self.guest.cpus().done(self.number);
@@ -629,6 +648,14 @@ impl Host for Own<'_> {
     }
 
     fn wait(&mut self, _: &mut Vcpu, _: u32) -> Next {
+        let Some(Do::Sleep(times)) = self.list.pop_front() else {
+            unreachable!("another list");
+        };
+        self.shared.cache.away(self.number);
+        while self.guest.told.load(SeqCst) < times {
+            wait();
+        }
+        self.shared.cache.quiet(self.number);
         Next::Resume
     }
 
@@ -637,7 +664,7 @@ impl Host for Own<'_> {
     }
 
     fn call_others(&mut self) {
-        self.around().call_others();
+        self.call(!(1 << self.number));
     }
 }
 
@@ -802,6 +829,7 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
                 list: cpu.1.iter().copied().collect(),
                 to: 0,
                 returns: Vec::new(),
+                told: Moment::default(),
             };
             vcpu.private.ctx = Ctx::EL1;
             vcpu.cpu.pc = KERNEL;

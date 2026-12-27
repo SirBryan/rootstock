@@ -679,12 +679,14 @@ impl Hardware for On<'_> {
         }
     }
 
-    fn request(&self, cpu: usize) {
-        let mut w = self.step();
-        if w.broken != Broken::Request {
-            w.guest.counts.requests += 1;
-            w.note(|| format!("cpu {} asks cpu {cpu}", self.cpu));
-            w.cpus[cpu].interrupt = true;
+    fn request(&self, cpus: u64) {
+        for cpu in (0..64).filter(|cpu| cpus >> cpu & 1 != 0) {
+            let mut w = self.step();
+            if w.broken != Broken::Request {
+                w.guest.counts.requests += 1;
+                w.note(|| format!("cpu {} asks cpu {cpu}", self.cpu));
+                w.cpus[cpu].interrupt = true;
+            }
         }
     }
 

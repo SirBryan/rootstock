@@ -186,6 +186,17 @@ impl Vcpu<'_> {
         u64::from(SpaceId::part(pc)) < PARTS && self.flag(pc).is_set()
     }
 
+    /// Whether it may run what it has found since it was quiet.
+    fn go_in(&self) -> bool {
+        self.cache.go_in(self.number);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.cache.missed(self.number).is_none()
+    }
+
+    fn come_out(&self) {
+        self.cache.come_out(self.number);
+    }
+
     fn flag(&self, pc: u64) -> &Flag {
         &self.guest.flags[self.number][(pc >> SpaceId::PART_BITS) as usize]
     }
@@ -384,12 +395,23 @@ impl Vcpu<'_> {
                     found.host
                 }
             };
+            let mut inside = false;
             for _ in 0..self.random.below(12) {
+                while !inside {
+                    inside = self.go_in();
+                    if !inside {
+                        self.come_out();
+                        self.quiet();
+                        host = self.get(pc).host;
+                    }
+                }
                 let next = self.run(host, pc);
                 // SAFETY: a stub's bytes, written before the unit could be found, or a unit's.
                 let stub = unsafe { (next as *const [u8; 5]).read_volatile() };
                 // No unit begins with such an address.
                 if stub[0] == 0xb8 {
+                    self.come_out();
+                    inside = false;
                     assert!(next - host < 64, "another unit's stub");
                     let exit = ExitId(u32::from_le_bytes(stub[1..].try_into().unwrap()));
                     // SAFETY: it read the exit from the unit it is in.
@@ -446,6 +468,7 @@ impl Vcpu<'_> {
                     host = next;
                 }
             }
+            self.come_out();
         }
         self.cache.away(self.number);
     }
@@ -456,7 +479,7 @@ impl Vcpu<'_> {
 fn change(cache: &Cache, guest: &Guest, changes: u32) {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let finish = |moment| {
-        while !cache.passed(moment) {
+        while !cache.let_go(moment) {
             std::thread::yield_now();
         }
     };
@@ -570,6 +593,7 @@ fn no_vcpu_runs_what_was_dropped() {
                 };
                 // A failed vCPU must not leave the others waiting for its `quiet`.
                 let went = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| vcpu.go()));
+                cache.come_out(number);
                 cache.away(number);
                 if went.is_err() {
                     guest.enough.store(VCPUS, Ordering::Relaxed);

@@ -63,8 +63,8 @@ impl Hardware for Watched<'_> {
     fn use_tables(&self, root: u64, tag: u16, keep: bool) {
         self.step().use_tables(root, tag, keep);
     }
-    fn request(&self, cpu: usize) {
-        self.step().request(cpu);
+    fn request(&self, cpus: u64) {
+        self.step().request(cpus);
     }
     fn pause(&self) {
         (self.before)(true);
@@ -169,7 +169,7 @@ fn at_every_point(
                         len: PAGE,
                     };
                     other.invalidate(&unmaps, op);
-                    other.finish(&unmaps);
+                    other.finish(&unmaps, 0);
                 }));
                 gone.set(done.is_ok());
                 if done.is_ok() {

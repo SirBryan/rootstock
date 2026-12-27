@@ -2,7 +2,7 @@
 
 use alloc::boxed::Box;
 use core::ops::RangeInclusive;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use unit::SpaceId;
 
@@ -22,8 +22,17 @@ impl Moment {
 /// The clock of drops, and what each vCPU has seen of it.
 pub(crate) struct Moments {
     now: Line<AtomicU64>,
+    /// The latest moment that somebody has waited for in [`Moments::let_go`].
+    awaited: Line<AtomicU64>,
     /// Each vCPU writes its own.
-    seen: Box<[Line<AtomicU64>]>,
+    seen: Box<[Line<Seen>]>,
+}
+
+struct Seen {
+    /// When the vCPU was quiet last, or [`AWAY`].
+    quiet: AtomicU64,
+    /// It is in translated code, or about to be.
+    inside: AtomicBool,
 }
 
 const AWAY: u64 = u64::MAX;
@@ -31,9 +40,14 @@ const AWAY: u64 = u64::MAX;
 impl Moments {
     /// Every vCPU starts away.
     pub(crate) fn new(cpus: usize) -> Moments {
-        let seen = (0..cpus).map(|_| Line(AtomicU64::new(AWAY))).collect();
+        let seen = || Seen {
+            quiet: AtomicU64::new(AWAY),
+            inside: AtomicBool::new(false),
+        };
+        let seen = (0..cpus).map(|_| Line(seen())).collect();
         Moments {
             now: Line(AtomicU64::new(1)),
+            awaited: Line(AtomicU64::new(Moment::PAST.0)),
             seen,
         }
     }
@@ -54,14 +68,41 @@ impl Moments {
         step();
         let now = self.now.0.load(Ordering::SeqCst);
         step();
-        self.seen[cpu].0.store(now, Ordering::SeqCst);
+        self.seen[cpu].0.quiet.store(now, Ordering::SeqCst);
         // Coming from away: either a drop sees this vCPU here, or this vCPU sees its cuts.
         fence(Ordering::SeqCst);
     }
 
     pub(crate) fn away(&self, cpu: usize) {
         step();
-        self.seen[cpu].0.store(AWAY, Ordering::SeqCst);
+        self.seen[cpu].0.quiet.store(AWAY, Ordering::SeqCst);
+    }
+
+    pub(crate) fn go_in(&self, cpu: usize) {
+        step();
+        self.seen[cpu].0.inside.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn missed(&self, cpu: usize) -> Option<Moment> {
+        step();
+        let awaited = self.awaited.0.load(Ordering::SeqCst);
+        (self.seen[cpu].0.quiet.load(Ordering::Relaxed) < awaited).then_some(Moment(awaited))
+    }
+
+    pub(crate) fn come_out(&self, cpu: usize) {
+        step();
+        self.seen[cpu].0.inside.store(false, Ordering::Release);
+    }
+
+    /// Whether nobody is in translated code who has not been quiet since `moment`.
+    pub(crate) fn let_go(&self, moment: Moment) -> bool {
+        step();
+        if self.awaited.0.load(Ordering::Relaxed) < moment.0 {
+            self.awaited.0.fetch_max(moment.0, Ordering::SeqCst);
+        }
+        // Either a vCPU that goes in is seen here, or it sees `moment`.
+        fence(Ordering::SeqCst);
+        moment == Moment::PAST || (0..self.seen.len()).all(|cpu| !self.is_behind(cpu, moment))
     }
 
     /// Whether every vCPU has been quiet since `moment`.
@@ -70,8 +111,11 @@ impl Moments {
     }
 
     pub(crate) fn is_behind(&self, cpu: usize, moment: Moment) -> bool {
-        let seen = self.seen.get(cpu);
-        seen.is_some_and(|seen| seen.0.load(Ordering::SeqCst) < moment.0)
+        self.seen.get(cpu).is_some_and(|Line(seen)| {
+            step();
+            // In this order: whoever has come out may go in again, but not without a look at `moment`.
+            seen.inside.load(Ordering::SeqCst) && seen.quiet.load(Ordering::SeqCst) < moment.0
+        })
     }
 
     /// The latest moment that every vCPU has seen.
@@ -81,7 +125,7 @@ impl Moments {
         let seen = self
             .seen
             .iter()
-            .map(|seen| seen.0.load(Ordering::SeqCst))
+            .map(|seen| seen.0.quiet.load(Ordering::SeqCst))
             .min();
         Moment(seen.unwrap_or(AWAY))
     }

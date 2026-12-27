@@ -269,7 +269,7 @@ pub(super) fn run(number: u32) -> ! {
                 test(&t, &mut b);
             }
         }
-        b.host.translate_at_rest(&host::reset());
+        b.host.translate(&host::reset());
     }
     end(number)
 }
@@ -278,7 +278,7 @@ impl Test {
     /// Uses the tables `low`, for the address space `asid`.
     pub(super) fn space(&self, b: &mut Bench, asid: u64, low: u64) {
         b.host
-            .translate_at_rest(&registers(self.form, asid, low, self.high));
+            .translate(&registers(self.form, asid, low, self.high));
     }
 
     /// An ASID of this vCPU's own.
@@ -469,7 +469,7 @@ fn refusals(t: &Test, b: &mut Bench) {
     for off in [false, true, false] {
         let mut registers = registers(form, asid, low.root, t.high);
         registers.tcr |= u64::from(off) << 7;
-        b.host.translate_at_rest(&registers);
+        b.host.translate(&registers);
         assert_eq!(b.start(read, &[(0, LOW)]), Stopped::Left);
         assert_eq!(b.vcpu.cpu.pc, read + if off { 4 } else { 8 });
     }
@@ -611,13 +611,13 @@ fn switches(t: &Test, b: &mut Bench) {
             &[ldr(3, 0, 0), svc(WELL)],
         ]
         .concat();
-        b.host.translate_at_rest(&host::reset());
+        b.host.translate(&host::reset());
         load(data, &[1; 2]);
         load(data + size, &[2; 2]);
         let mut at_the_kernels = registers_of;
         at_the_kernels[0].1 = LOW + size;
         for _ in 0..4 {
-            b.host.translate_at_rest(&used);
+            b.host.translate(&used);
             regs(b, &used);
             b.vcpu.private.pan = 1;
             let pc = t.program(b, 0, &kernels);
@@ -639,7 +639,7 @@ fn switches(t: &Test, b: &mut Bench) {
         at_the_private.extend([(5, form.all(entry)), (6, value(1)), (7, second)]);
         for _ in 0..4 {
             at(entry).store(value(0), SeqCst);
-            b.host.translate_at_rest(&used);
+            b.host.translate(&used);
             regs(b, &used);
             b.vcpu.private.pan = 1;
             let pc = t.program(b, 0, &privates);
@@ -648,7 +648,7 @@ fn switches(t: &Test, b: &mut Bench) {
             assert_eq!(b.vcpu.cpu.x[1..3], [1, 2].map(|n| n << 32 | n));
         }
         at(entry).store(0, SeqCst);
-        b.host.translate_at_rest(&host::reset());
+        b.host.translate(&host::reset());
         // An IC of an address that means another page after the switch than before it.
         let recall = [&[ic_ivau(0)][..], &to(1), &[ic_ivau(0), svc(WELL)]].concat();
         // Code of EL1 that is for one ASID alone.
@@ -666,7 +666,7 @@ fn switches(t: &Test, b: &mut Bench) {
         load(data + size, &[movz(1, 2, 0), RET]);
         for _ in 0..4 {
             at(entry).store(value(0), SeqCst);
-            b.host.translate_at_rest(&used);
+            b.host.translate(&used);
             regs(b, &used);
             b.vcpu.private.pan = 1;
             let pc = t.program(b, 0, &codes);
@@ -675,13 +675,13 @@ fn switches(t: &Test, b: &mut Bench) {
             assert_eq!([3, 1].map(|n| b.vcpu.cpu.x[n]), [1, 2]);
         }
         at(entry).store(0, SeqCst);
-        b.host.translate_at_rest(&host::reset());
+        b.host.translate(&host::reset());
         for round in 0..rounds(200) {
             load(data, &[0; 4]);
             load(data + size, &[0; 4]);
             at(data).store(round, SeqCst);
             at(data + size).store(!round, SeqCst);
-            b.host.translate_at_rest(&used);
+            b.host.translate(&used);
             regs(b, &used);
             b.vcpu.private.pan = 1;
             let pc = t.program(b, 0, &program);
@@ -696,7 +696,7 @@ fn switches(t: &Test, b: &mut Bench) {
             let noted = b.vcpu.private.may_switch;
             assert!(round < 2 || noted == 1, "{round}");
 
-            b.host.translate_at_rest(&used);
+            b.host.translate(&used);
             regs(b, &used);
             let pc = t.program(b, 1, &recall);
             assert_eq!(b.start(pc, &registers_of), Stopped::Left);
@@ -705,7 +705,7 @@ fn switches(t: &Test, b: &mut Bench) {
             assert_eq!(b.vcpu.private.recalled, LOW);
         }
     }
-    b.host.translate_at_rest(&host::reset());
+    b.host.translate(&host::reset());
     b.vcpu.private.regs = before;
     b.vcpu.private.pan = 0;
 }
@@ -905,7 +905,7 @@ fn tags(t: &Test, b: &mut Bench) {
     let mut registers = registers(form, asid, low.root, t.high);
     for (tcr, stops) in [(registers.tcr, true), (registers.tcr | TAGGED, false)] {
         registers.tcr = tcr;
-        b.host.translate_at_rest(&registers);
+        b.host.translate(&registers);
         for (va, pa) in [
             (LOW, mine),
             (LOW + size - 4, mine + size - 4),
