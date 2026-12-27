@@ -160,7 +160,7 @@ pub(crate) fn done() {
 /// whoever else has no CPU: it is done sooner than a nap is.
 pub(crate) fn pause_for_holder(holder: u32) {
     let is_it = |cpu, _: &Seen| cpu + 1 == holder;
-    counts::waits(|| {
+    counts::waits(holder, || {
         if turn() && has_no_cpu(is_it) {
             // It may just be coming back.
             (0..TURNS).for_each(|_| core::hint::spin_loop());
@@ -180,7 +180,7 @@ pub(crate) const WAITS: cache::Waits = cache::Waits {
 
 /// The same where nobody knows who holds it.
 pub(crate) fn pause_for_lock() {
-    counts::waits(pause_for_unknown);
+    counts::waits(0, pause_for_unknown);
 }
 
 /// One turn of a loop that waits for some vCPU, which does not wait itself.

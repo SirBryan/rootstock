@@ -364,6 +364,8 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     patience::done();
     if number == 0 {
         vcpus::tell();
+        #[cfg(feature = "counts")]
+        crate::timeline::init();
         let b = boot();
         log::log!(
             "monitor: {} vCPUs, {} MiB of heap left, waits by {}",

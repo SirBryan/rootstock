@@ -14,7 +14,7 @@
 //! share each thing has, and what of it is counting at most.
 //!
 //! The log gets the sum of all vCPUs when the ARM system switches itself off, and when a program asks for it
-//! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing. For a system whose programs don't,
+//! by the instruction `hlt #0x7a12`; `hlt #0x7a11` begins again from nothing, and `hlt #0x7a13` only marks the time in the `timeline`. For a system whose programs don't,
 //! it gets the sum since the start every 10 seconds, and with it the ARM instructions that Rust did the most for.
 /// What the monitor leaves the virtual machine for by itself.
 #[derive(Clone, Copy)]
@@ -117,6 +117,7 @@ impl Target {
 #[cfg(not(feature = "counts"))]
 mod off {
     use super::{Exit, Them, What};
+    use a64::SysReg;
     use runtime::Left;
     use state::Vcpu;
 
@@ -132,7 +133,13 @@ mod off {
         run()
     }
     pub(crate) fn device(_: u64, _: Option<u64>) {}
-    pub(crate) fn waits(turn: impl FnOnce()) {
+    pub(crate) fn calls(_: u64) {}
+    pub(crate) fn heard() {}
+    pub(crate) fn timer(_: u64) {}
+    pub(crate) fn interrupts() {}
+    pub(crate) fn reads(_: SysReg, _: Option<u64>) {}
+    pub(crate) fn writes(_: SysReg, _: u64) {}
+    pub(crate) fn waits(_: u32, turn: impl FnOnce()) {
         turn();
     }
     pub(crate) fn waits_for(_: impl Fn(u32) -> bool, turn: impl FnOnce()) {
@@ -151,7 +158,7 @@ mod off {
 mod on {
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
-    use core::cell::Cell;
+    use core::cell::{Cell, UnsafeCell};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
     use a64::{SysOp, SysReg};
@@ -162,8 +169,9 @@ mod on {
     use super::{Them, What};
     pub(crate) use crate::exits::timed as exit;
     use crate::lock::Lock;
-    pub(crate) use crate::quiet::device;
-    use crate::{exits, heap, host, late, log, patience, percpu, samples, start, x86};
+    use crate::{
+        apic, exits, heap, host, late, log, patience, percpu, quiet, samples, start, timeline, x86,
+    };
 
     /// Places for different things, more than there are.
     const SLOTS: usize = 512;
@@ -193,9 +201,11 @@ mod on {
         waited: Cell<(u64, What)>,
         /// What each vCPU was at when this one last sent it an interrupt, for the same reason that is on now.
         sent: [Cell<Them>; abi::MAX_CPUS as usize],
+        /// The same as `now` for whoever asks when it was.
+        line: UnsafeCell<timeline::Line>,
     }
 
-    // SAFETY: `now`, `waited` and `sent` are its own vCPU's alone.
+    // SAFETY: `now`, `waited`, `sent` and `line` are its own vCPU's alone.
     unsafe impl Sync for Table {}
 
     #[derive(Clone, Copy)]
@@ -222,6 +232,7 @@ mod on {
             }),
             waited: Cell::new((0, What::Locked)),
             sent: [const { Cell::new(Them::Runs) }; abi::MAX_CPUS as usize],
+            line: UnsafeCell::new(timeline::Line::NEW),
         };
     }
 
@@ -390,6 +401,25 @@ mod on {
             add(&self.slots, number(what), cycles, 1);
         }
 
+        fn line<T>(&self, with: impl FnOnce(&mut timeline::Line) -> T) -> T {
+            // SAFETY: a table is one vCPU's, and what is done with its line counts nothing, so there is no other reference.
+            with(unsafe { &mut *self.line.get() })
+        }
+
+        fn changes(&self, now: u64, to: What) {
+            let is_tried = core::ptr::eq(self, &TRIED);
+            self.line(|line| timeline::change(line, now, number(to) as u32, !is_tried));
+        }
+
+        /// What is going on is this.
+        fn about(&self, what: What) {
+            self.now.set(Now {
+                what,
+                ..self.now.get()
+            });
+            self.line(|line| line.rename(number(what) as u32));
+        }
+
         /// What was going on is over, and `next` begins, at the time that this gives.
         fn turn(&self, next: What) -> u64 {
             let now = x86::rdtsc();
@@ -406,6 +436,7 @@ mod on {
                 }
             }
             self.sent.iter().for_each(|them| them.set(Them::Runs));
+            self.changes(now, next);
             now
         }
 
@@ -413,10 +444,29 @@ mod on {
         fn part<T>(&self, what: What, run: impl FnOnce() -> T) -> T {
             let around = self.now.get();
             self.now.set(Now { parts: 0, ..around });
-            let from = x86::rdtsc();
+            let is_rest = matches!(what, What::Asleep | What::Watches);
+            let taken = || is_rest.then(|| (percpu::taken_all(), percpu::taken(apic::TIMER)));
+            let (from, before) = (x86::rdtsc(), taken());
+            self.changes(from, what);
             let result = run();
-            let cycles = x86::rdtsc() - from;
+            let to = x86::rdtsc();
+            let cycles = to - from;
+            if is_rest {
+                let (called, after) = (timeline::heard(), taken());
+                let timers = |taken: Option<(u64, u64)>| taken.map(|(_, timers)| timers);
+                let cause = if called != 0 {
+                    called
+                } else if timers(after) != timers(before) {
+                    timeline::TIMER
+                } else if after != before {
+                    timeline::OTHER
+                } else {
+                    0
+                };
+                self.line(|line| line.because(cause));
+            }
             let now = self.now.get();
+            self.changes(to, now.what);
             self.add(what, cycles - now.parts);
             self.now.set(Now {
                 parts: around.parts + cycles,
@@ -464,8 +514,7 @@ mod on {
 
     /// What is going on is this.
     pub(crate) fn about(what: What) {
-        let now = &mine().now;
-        now.set(Now { what, ..now.get() });
+        mine().about(what);
     }
 
     /// Runs a part of what is going on, whose time is not to count as that.
@@ -484,12 +533,65 @@ mod on {
                 them
             });
         let last = them.max().unwrap_or_default();
+        if let What::Ask(_) = what(last) {
+            timeline::instant(number(what(last)) as u32, bits(wanted));
+        }
         part(what(last), send);
     }
 
-    /// One turn of a wait for a lock.
-    pub(crate) fn waits(turn: impl FnOnce()) {
-        waits_as(|| What::Locked, turn);
+    /// An access to a device by hand, and the value if it is a write.
+    pub(crate) fn device(pa: u64, written: Option<u64>) {
+        let values = pa & 0xffff_ffff | written.unwrap_or(0) << 32;
+        timeline::instant(42 << 16 | u32::from(written.is_some()), values);
+        quiet::device(pa, written);
+    }
+
+    /// The timer interrupt of the ARM system is due at `at` by the time-stamp counter, or never, which is 0.
+    pub(crate) fn timer(at: u64) {
+        timeline::instant(43 << 16, at);
+    }
+
+    /// The ARM system takes an interrupt.
+    pub(crate) fn interrupts() {
+        timeline::instant(44 << 16, timeline::last_heard());
+    }
+
+    /// The ARM system has read a register, by which it may ask which interrupt that is.
+    pub(crate) fn reads(register: SysReg, value: Option<u64>) {
+        if register == SysReg::ICC_IAR1_EL1 {
+            timeline::instant(46 << 16 | value.unwrap_or(0) as u32 & 0xffff, 0);
+        }
+    }
+
+    /// The ARM system writes a register, by which it may go to another program.
+    pub(crate) fn writes(register: SysReg, value: u64) {
+        if register == SysReg::TTBR0_EL1 {
+            timeline::instant(45 << 16, value);
+        }
+    }
+
+    /// The other vCPUs that are `wanted`, a bit for each by number.
+    fn bits(wanted: impl Fn(u32) -> bool) -> u64 {
+        let others = patience::others().filter(|&(cpu, _)| wanted(cpu));
+        others.fold(0, |all, (cpu, _)| all | 1 << cpu)
+    }
+
+    /// This vCPU is about to call `cpus`, a bit each by number, as there is something for them.
+    pub(crate) fn calls(cpus: u64) {
+        late::calls(cpus);
+        timeline::instant(number(What::Call(Them::Runs)) as u32, cpus);
+        timeline::calls(cpus);
+    }
+
+    /// This vCPU is about to look for what it was called for.
+    pub(crate) fn heard() {
+        late::heard();
+        timeline::heard();
+    }
+
+    /// One turn of a wait for a lock, whose holder has that name, or 0.
+    pub(crate) fn waits(holder: u32, turn: impl FnOnce()) {
+        waits_as(|| What::Locked, || holder.into(), turn);
     }
 
     /// One turn of a wait for those of the other vCPUs that are `wanted`.
@@ -501,19 +603,22 @@ mod on {
                 .map(|(_, them)| them.get());
             What::Others(them.max().unwrap_or_default())
         };
-        waits_as(them, turn);
+        waits_as(them, || bits(&wanted), turn);
     }
 
     /// Runs one turn of a wait. What lies between two turns is waiting too, if it is short enough to be no more than
     /// the look at what is waited for, and both are one wait.
-    fn waits_as(what: impl FnOnce() -> What, turn: impl FnOnce()) {
+    fn waits_as(what: impl FnOnce() -> What, cause: impl FnOnce() -> u64, turn: impl FnOnce()) {
         const SHORT: u64 = 500;
         let mine = mine();
         let (from, (last, before)) = (x86::rdtsc(), mine.waited.get());
         let goes_on = from - last < SHORT;
         let what = if goes_on { before } else { what() };
+        mine.changes(from, what);
         turn();
         let to = x86::rdtsc();
+        mine.line(|line| line.because(cause()));
+        mine.changes(to, mine.now.get().what);
         let cycles = to - if goes_on { last } else { from };
         mine.waited.set((to, what));
         add(&mine.slots, number(what), cycles, (!goes_on).into());
@@ -544,10 +649,16 @@ mod on {
     /// Whether the instruction `word`, which the ARM system does not know, was a program's wish for this.
     pub(crate) fn asked(word: u32) -> bool {
         const HLT: u32 = 0xd440_0000;
-        match word {
-            _ if word == HLT | 0x7a11 << 5 => {}
-            _ if word == HLT | 0x7a12 << 5 => tell(),
-            _ => return false,
+        const MARK: u32 = 41 << 16;
+        let wish = (word ^ HLT) >> 5;
+        if word & 0x1f != 0 || !(0x7a11..=0x7a13).contains(&wish) {
+            return false;
+        }
+        timeline::instant(MARK | wish & 0xf, 0);
+        match wish {
+            0x7a11 => {}
+            0x7a12 => tell(),
+            _ => return true,
         }
         ASKED.store(true, Relaxed);
         // Another vCPU may be adding to its own meanwhile, and then keeps a count that was to go.

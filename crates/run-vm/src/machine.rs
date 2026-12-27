@@ -98,6 +98,8 @@ pub struct Outcome {
     /// errors, and the registers of the vCPU that stopped the machine.
     pub cpus: String,
     pub took: Duration,
+    /// What each vCPU did when, if the monitor counts and this machine is no QEMU's: `timeline.rs` in the monitor has its form.
+    pub timeline: Vec<u8>,
 }
 
 /// What a watcher can do to the running machine.
@@ -656,13 +658,17 @@ impl<'a> Machine<'a> {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         let string = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+        let log = string(text.log);
         Ok(Outcome {
+            timeline: timeline(&log)
+                .and_then(|(at, len)| common.low.copy(at, len))
+                .unwrap_or_default(),
             cpus: match how {
                 End::Off | End::Reset => String::new(),
                 _ => text.cpus.into_values().collect(),
             },
             end: how,
-            log: string(text.log),
+            log,
             console: string(text.console),
             took,
         })
@@ -754,6 +760,14 @@ impl<'a> Machine<'a> {
         }
         Ok((low, ram))
     }
+}
+
+/// Where the monitor's log says that the timeline is, and its length.
+fn timeline(log: &str) -> Option<(u64, u64)> {
+    let (_, said) = log.split_once("counts: timeline at 0x")?;
+    let (at, rest) = said.split_once(", ")?;
+    let (len, _) = rest.split_once(' ')?;
+    Some((u64::from_str_radix(at, 16).ok()?, len.parse().ok()?))
 }
 
 /// The translation file, open to add to it, and what it has.

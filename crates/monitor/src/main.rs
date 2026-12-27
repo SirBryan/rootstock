@@ -47,6 +47,9 @@ mod sizes;
 mod slabs;
 #[cfg(any(target_os = "none", test))]
 mod spaces;
+#[cfg(any(all(target_os = "none", feature = "counts"), test))]
+#[cfg_attr(test, expect(dead_code, reason = "its users are not in the tests"))]
+mod timeline;
 
 #[cfg(target_os = "none")]
 mod apic;

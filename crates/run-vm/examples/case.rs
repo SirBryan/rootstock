@@ -1,5 +1,6 @@
 //! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages] MONITOR... -- [NAME...]`.
-//! `cargo xtask case` builds the files and starts this.
+//! `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
+//! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod on_kvm {
@@ -77,7 +78,12 @@ mod on_kvm {
                             monitor,
                             small_pages: false,
                         };
-                        let Told { console, log, .. } = run(place, &programs, number, case, &[])?;
+                        let told = run(place, &programs, number, case, &[])?;
+                        if let Some(file) = std::env::var_os("ROOTSTOCK_TIMELINE") {
+                            let file = format!("{}-{}", file.display(), case.name);
+                            std::fs::write(file, &told.timeline)?;
+                        }
+                        let Told { console, log, .. } = told;
                         let counts = log.lines().filter(|line| line.contains("counts: "));
                         println!("{file}\n{console}{}", counts.collect::<Vec<_>>().join("\n"));
                     }
@@ -127,6 +133,7 @@ mod on_kvm {
     struct Told {
         console: String,
         log: String,
+        timeline: Vec<u8>,
         counted: Vec<Counted>,
     }
 
@@ -182,6 +189,7 @@ mod on_kvm {
         Ok(Told {
             console: outcome.console,
             log: outcome.log,
+            timeline: outcome.timeline,
             counted,
         })
     }

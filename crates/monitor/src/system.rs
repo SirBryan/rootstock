@@ -20,7 +20,7 @@ use runtime::Next;
 use state::Vcpu;
 
 use crate::lock::{Lock, Once};
-use crate::{apic, log, patience, percpu, rest, start, x86};
+use crate::{apic, counts, log, patience, percpu, rest, start, x86};
 #[cfg(feature = "counts")]
 use crate::{late, quiet};
 
@@ -97,8 +97,7 @@ pub(crate) fn wake(cpu: usize) {
 /// The same for a set of them, a bit each by number.
 fn call(cpus: u64) {
     if cpus != 0 {
-        #[cfg(feature = "counts")]
-        late::calls(cpus);
+        counts::calls(cpus);
         apic::send_set(patience::call(cpus), apic::LOOK);
     }
 }
@@ -168,8 +167,7 @@ impl System {
             self.arm(vcpu, next);
         }
         if marked(apic::LOOK) {
-            #[cfg(feature = "counts")]
-            late::heard();
+            counts::heard();
             vcpu.private.pending |= el1::LOOK;
         }
     }
@@ -181,7 +179,11 @@ impl System {
             return next;
         }
         vcpu.cpu.pc = at;
-        el1::interrupt(vcpu, &self.machine(vcpu)).map_or(next, Next::Goto)
+        let taken = el1::interrupt(vcpu, &self.machine(vcpu));
+        if taken.is_some() {
+            counts::interrupts();
+        }
+        taken.map_or(next, Next::Goto)
     }
 
     /// Whether there is what ends a `wfi`.
@@ -191,7 +193,9 @@ impl System {
 
     pub(crate) fn read(&self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64> {
         let read = el1::read(vcpu, &self.machine(vcpu), register);
-        read.map_err(|refused| self.missing(vcpu, refused)).ok()
+        let value = read.map_err(|refused| self.missing(vcpu, refused)).ok();
+        counts::reads(register, value);
+        value
     }
 
     /// `None`: undefined here. What is left to do is only [`Effect::Paging`].
@@ -201,6 +205,7 @@ impl System {
         register: SysReg,
         value: u64,
     ) -> Option<Effect> {
+        counts::writes(register, value);
         let written = el1::write(vcpu, &self.machine(vcpu), register, value);
         let effect = written
             .map_err(|refused| self.missing(vcpu, refused))
@@ -233,6 +238,7 @@ impl System {
     /// Asks for the timer's interrupt when the counter gets to `at`.
     fn arm(&mut self, vcpu: &Vcpu, at: Option<u64>) {
         self.deadline = tsc(vcpu, at);
+        counts::timer(self.deadline);
         if self.deadline != 0 {
             rest::deadline_by(&patience::Own, self.deadline);
         }
