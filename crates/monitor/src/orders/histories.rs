@@ -1770,25 +1770,18 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
     let runs = [Run(0), Run(FAR), Run(0)];
     let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
     words.insert(last(1), page(frame(0), false));
-    let its = |asid| Drop::Page {
+    let its = Drop::Page {
         va: 0,
-        asid: Some(asid),
+        asid: Some(1),
         last: true,
     };
-    // The third is for the other one first, which finds the same as before.
-    let before = Tlbi(its(2), EVERYWHERE);
-    for (before, drop) in [
-        (None, Drop::Asid(1)),
-        (None, its(1)),
-        (Some(before), its(1)),
-    ] {
+    for drop in [Drop::Asid(1), its] {
         let change = [
             Write(last(0), page(frame(9), false)),
             Dsb,
             Tlbi(drop, EVERYWHERE),
             Dsb,
         ];
-        let change: Vec<_> = before.into_iter().chain(change).collect();
         let turn = |to| [&[Do::Program(to)][..], &runs].concat();
         // Told of it while it is in the other program, or whenever.
         for waits in [&[Tell, Await(2)][..], &[Tell]] {
@@ -1804,6 +1797,59 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
                 units: 32,
             });
         }
+    }
+}
+
+/// Two programs have the same two pages. A `TLBI` for the first page is for one of them, and the next for the other, which
+/// comes back by the second page and goes on to the first.
+#[test]
+fn a_tlbi_for_one_program_and_then_for_the_other_is_heard_by_both() {
+    let runs = [Run(0), Run(PAGE)];
+    let back = [Run(PAGE), Run(0)];
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    for n in 0..2 {
+        words.insert(last(1) + n * 8, page(frame(n), false));
+    }
+    let its = |asid| Drop::Page {
+        va: 0,
+        asid: Some(asid),
+        last: true,
+    };
+    for (waits, told) in [(2, &[Tell][..]), (1, &[])] {
+        hold(&History {
+            words: words.clone(),
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &runs[..],
+                        &[Do::Program(B)],
+                        &runs,
+                        &[Tell, Await(waits), Do::Program(A)],
+                        &back,
+                        &[Do::Program(B)],
+                        &back,
+                    ]
+                    .concat(),
+                ),
+                (
+                    C,
+                    [
+                        &[
+                            Await(1),
+                            Tlbi(its(2), EVERYWHERE),
+                            Write(last(0), page(frame(9), false)),
+                            Dsb,
+                            Tlbi(its(1), EVERYWHERE),
+                            Dsb,
+                        ],
+                        told,
+                    ]
+                    .concat(),
+                ),
+            ],
+            units: 32,
+        });
     }
 }
 
