@@ -127,6 +127,9 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     if machine.from.is_some() || machine.suspend.is_some() {
         return Err(Error::new("a machine in QEMU is QEMU's to suspend"));
     }
+    if machine.without_sha {
+        return Err(Error::new("QEMU shows all that the host's CPU has"));
+    }
     let directory = Directory::new()?;
     let bind = |name: &str| {
         let path = directory.0.join(name);

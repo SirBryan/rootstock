@@ -78,6 +78,12 @@ mod tests {
         std::fs::read(path).unwrap()
     }
 
+    /// Whether there are machines with another CPU than the host's, and such as macOS's. The one that is made in QEMU has the host's CPU, and
+    /// its firmware is where Linux has it.
+    fn has_other_machines() -> bool {
+        std::env::var_os("ROOTSTOCK_QEMU").is_none()
+    }
+
     /// Where a program's run is not what the chip's was, as text.
     fn run(
         monitor: &[u8],
@@ -363,20 +369,27 @@ mod tests {
         let same = "it was written by the same translator";
         assert!(added(&another_text, |_| (), same) < few, "another text");
         let cpu = "the CPU's features\n";
-        assert!(added(&monitor, without_sha, cpu) > all);
+        if has_other_machines() {
+            assert!(added(&monitor, without_sha, cpu) > all);
+        }
         let sources = "other are the sources of what makes units";
         assert!(added(&another, |_| (), sources) > all);
-        // Its code has another size, so what it would write by itself is the measure.
-        let alone = new_path("macos");
-        let whole = kept(&monitor, &alone, of_macos).len();
-        std::fs::remove_file(alone).unwrap();
-        let settings = "the translator's settings";
-        assert!(added(&monitor, of_macos, settings) > whole * 9 / 10);
+        if has_other_machines() {
+            // Its code has another size, so what it would write by itself is the measure.
+            let alone = new_path("macos");
+            let whole = kept(&monitor, &alone, of_macos).len();
+            std::fs::remove_file(alone).unwrap();
+            let settings = "the translator's settings";
+            assert!(added(&monitor, of_macos, settings) > whole * 9 / 10);
+            assert!(added(&monitor, |_| (), settings) < few);
+        }
         // Each finds its own again, whoever wrote last.
-        assert!(added(&monitor, |_| (), settings) < few);
+        assert!(added(&monitor, |_| (), "") < few);
         assert!(added(&another, |_| (), "") < few);
-        assert!(added(&monitor, without_sha, "") < few);
-        assert!(added(&another_text, of_macos, "") < few);
+        if has_other_machines() {
+            assert!(added(&monitor, without_sha, "") < few);
+            assert!(added(&another_text, of_macos, "") < few);
+        }
         assert!(
             added(&monitor, with_uefi, "") < few,
             "Linux behind firmware"
@@ -398,7 +411,7 @@ mod tests {
         for start in 0..4 {
             let there = kept(&monitor, &path, |machine| {
                 machine.store_len = len;
-                machine.without_sha = start % 2 == 1;
+                machine.without_sha = has_other_machines() && start % 2 == 1;
             });
             assert!(there.len() as u64 > len / 2, "{} of {len}", there.len());
             assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
