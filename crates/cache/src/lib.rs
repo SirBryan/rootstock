@@ -1449,7 +1449,7 @@ impl Cache {
             }
             if to == inner.slots.len() {
                 // Which of the units that others dropped meanwhile had changed, nobody knows.
-                return inner.last_retired(&Dropped::Everything);
+                return inner.last_retired(&Dropped::Everything, &self.moments);
             }
             from = to;
             inner = inner.give_way();
@@ -1555,7 +1555,7 @@ impl Cache {
             && changed.all_asleep
         {
             changed.since = moment;
-            return inner.last_retired(dropped);
+            return inner.last_retired(dropped, &self.moments);
         }
         let (mut last, mut passed_by) = (None, 0);
         // The note about the last page's frame that has been there since the drop came to it. Without one somebody
@@ -1571,7 +1571,7 @@ impl Cache {
                 changed.all_asleep |= noted == Some(changed.number);
             }
             let Some(key) = to else {
-                return inner.last_retired(dropped);
+                return inner.last_retired(dropped, &self.moments);
             };
             let first = last.is_none_or(|last| last.frame != key.frame);
             last = Some(key);
@@ -1686,7 +1686,7 @@ impl Cache {
             split: inner.runs.as_ref().map_or(0, |runs| runs.split),
             asks,
             marked,
-            unmarked: inner.runs.as_ref().map_or(0, |runs| runs.unmarked),
+            unmarked: runs.map_or(0, |runs| runs.unmarked.load(Ordering::Relaxed)),
             taken_over: inner.taken_over,
             copies: inner.copies,
             links: [
@@ -2653,15 +2653,20 @@ impl Inner {
         }
     }
 
-    /// When the last unit or table that `dropped` is for was cut, of those that still have their
-    /// memory.
-    fn last_retired(&self, dropped: &Dropped) -> Moment {
-        let hit = |retired: &Retired| match retired {
-            Retired::Units(key, _, wide) => dropped.hits(key, *wide),
-            Retired::Table { .. } | Retired::Number(_) | Retired::Came(_) => false,
-        };
-        let last = self.retired.iter().rfind(|(_, retired)| hit(retired));
-        last.map_or(Moment::PAST, |&(moment, _)| moment)
+    /// When the last unit that `dropped` is for was cut, of those that a vCPU may still be in.
+    fn last_retired(&self, dropped: &Dropped, moments: &Moments) -> Moment {
+        let oldest = moments.oldest();
+        for (moment, retired) in self.retired.iter().rev() {
+            match retired {
+                // Of an earlier moment than what is before it, maybe.
+                Retired::Came(_) => {}
+                // Nor in what was cut before that.
+                _ if *moment <= oldest => break,
+                Retired::Units(key, _, wide) if dropped.hits(key, *wide) => return *moment,
+                Retired::Units(..) | Retired::Table { .. } | Retired::Number(_) => {}
+            }
+        }
+        Moment::PAST
     }
 
     /// Frees what was dropped first. No vCPU can be in it.

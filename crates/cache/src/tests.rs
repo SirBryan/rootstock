@@ -2798,3 +2798,26 @@ fn a_unit_with_words_past_its_page_is_refused() {
     let made = Image::new(&piece(4095, 0), &WORDS);
     assert_eq!(made.err(), Some(Malformed::Used));
 }
+
+#[test]
+fn others_have_the_caches_lock_while_a_tlbi_for_a_page_waits_for_its_run() {
+    let (b, marks) = marking();
+    b.place(key(1, A), &piece(0, 0)).unwrap();
+    let runs = Arc::clone(&b.cache.inner.lock().runs.as_ref().unwrap().runs);
+    let wait = |millis| std::thread::sleep(std::time::Duration::from_millis(millis));
+    std::thread::scope(|scope| {
+        let tlbi = runs.hold(0, || {
+            let tlbi = scope.spawn(|| b.cache.unmark(None, A..=A));
+            wait(20);
+            let is_free = |_| {
+                wait(1);
+                b.cache.inner.try_lock().is_some()
+            };
+            // Or it would never end.
+            assert!((0..1000).any(is_free) && !tlbi.is_finished());
+            tlbi
+        });
+        assert_ne!(tlbi.join().unwrap(), Moment::PAST);
+    });
+    assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
+}

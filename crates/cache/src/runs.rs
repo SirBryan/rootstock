@@ -31,6 +31,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use unit::{Ctx, SpaceId};
 
@@ -121,6 +122,8 @@ pub(crate) struct Runs {
     pub(crate) marks: Marks,
     all: Chunked<Lock<Run>>,
     vcpus: Box<[Lock<Vcpu>]>,
+    /// How often a `TLBI` for a page took marks.
+    pub(crate) unmarked: AtomicU64,
     /// How vCPUs wait for one of these locks.
     waits: Waits,
 }
@@ -136,8 +139,6 @@ pub(crate) struct Names {
     /// How many there are.
     count: usize,
     bytes: usize,
-    /// How often a `TLBI` for a page took marks.
-    pub(crate) unmarked: u64,
     /// How often pages left a run for another.
     pub(crate) split: u64,
 }
@@ -401,6 +402,7 @@ impl Runs {
             all: Chunked::new(MARKS, || Lock::new(Run::new())),
             vcpus: (0..marks.cpus()).map(|_| Lock::new(Vcpu::new())).collect(),
             marks,
+            unmarked: AtomicU64::new(0),
             waits,
         }
     }
@@ -497,8 +499,8 @@ impl Runs {
         vcpu.marked += 1;
     }
 
-    /// A `TLBI` is for these pages of a run, some of them global or not, of these spaces or of all. Whether a vCPU may be in it by
-    /// a mark that this took. Who lost it before may still be there as well: [`Run::left`] is for both.
+    /// A `TLBI` is for these pages of a run, some of them global or not, of these spaces or of all. A vCPU may be in it by a mark that
+    /// this took, or that it lost before: [`Run::left`] is for both.
     fn unmark(
         &self,
         number: u32,
@@ -506,7 +508,7 @@ impl Runs {
         (pages, is_global): (&[Key], bool),
         spaces: Option<&RangeInclusive<SpaceId>>,
         moments: &Moments,
-    ) -> bool {
+    ) {
         let any = self.take(number, run, |(_, space)| {
             let is_named = spaces.is_none_or(|spaces| spaces.contains(&space));
             is_named || is_global || space.is_always()
@@ -514,8 +516,15 @@ impl Runs {
         run.note_all(pages.iter());
         if any {
             run.left = moments.next();
+            self.unmarked.fetch_add(1, Ordering::Relaxed);
         }
-        any
+    }
+
+    /// Somebody else has the run's lock during `act`.
+    #[cfg(test)]
+    pub(crate) fn hold<T>(&self, number: u32, act: impl FnOnce() -> T) -> T {
+        let _held = self.run(number);
+        act()
     }
 
     /// Whether no vCPU has the mark, nor is there still.
@@ -735,7 +744,6 @@ impl Names {
             for_all: BTreeSet::new(),
             count: 0,
             bytes: 0,
-            unmarked: 0,
             split: 0,
         }
     }
@@ -997,53 +1005,49 @@ impl Cache {
         if self.parts.have_none(&va) {
             return Moment::PAST;
         }
-        let mut guard = self.inner.lock();
-        let inner = &mut *guard;
-        // Or this list grows: nothing else asks for it while code only comes.
-        self.reclaim(inner);
-        let mut last = inner.last_retired(&Dropped::Mapping(va.clone()));
-        let mut unmarked = 0;
-        let mut unmark = |pages: &mut Vec<(u32, Key)>| {
-            // A kernel names all of a program's addresses in one go when that ends: its runs are gone through once, not once for
-            // each page.
+        let dropped = Dropped::Mapping(va.clone());
+        // The order model's `TLBI`s name few, and are to go both ways.
+        let few = if orders::is_asked() { 1 } else { FEW_PAGES };
+        let mut last = Moment::PAST;
+        let mut pages: Vec<(u32, Key)> = Vec::new();
+        loop {
+            let mut inner = self.inner.lock();
+            // Or this list grows: nothing else asks for it while code only comes.
+            self.reclaim(&mut inner);
+            last = last.max(inner.last_retired(&dropped, &self.moments));
+            let named = || inner.places.at(&va).chain(inner.places.within_wide(&va));
+            if named().nth(few).is_some() {
+                return last.max(self.unmark_runs(inner, runs, spaces, &va));
+            }
+            pages.clear();
+            pages.extend(named().filter_map(|key| Some((inner.number(&key)?, key))));
+            drop(inner);
+            // Others have the cache's lock while this waits for the runs. A page may go to another run then, with the marks
+            // that the old one has, or fall asleep, with somebody on the way into it. So it is looked for again.
+            let mut has_moved = false;
             pages.sort_unstable();
             for pages in pages.chunk_by(|one, other| one.0 == other.0) {
                 let Some((number, mut run)) =
                     (pages.first()).and_then(|&(number, _)| Some((number, runs.run(number)?)))
                 else {
+                    has_moved = true;
                     continue;
                 };
-                let pages: Vec<Key> = pages.iter().map(|&(_, key)| key).collect();
-                let is_global = |key: &Key| run.pages.get(key).is_some_and(|by| by.global);
-                let is_global = pages.iter().any(is_global);
-                let pages = (&pages[..], is_global);
-                let any = runs.unmark(number, &mut run, pages, spaces, &self.moments);
-                unmarked += u64::from(any);
+                let in_run = |&(_, key): &(u32, Key)| Some((key, run.pages.get(&key)?.global));
+                let its: Vec<(Key, bool)> = pages.iter().filter_map(in_run).collect();
+                has_moved |= its.len() < pages.len();
+                if its.is_empty() {
+                    continue;
+                }
+                let is_global = its.iter().any(|&(_, is_global)| is_global);
+                let keys: Vec<Key> = its.into_iter().map(|(key, _)| key).collect();
+                runs.unmark(number, &mut run, (&keys, is_global), spaces, &self.moments);
                 last = last.max(run.left);
             }
-            pages.clear();
-        };
-        let named = || inner.places.at(&va).chain(inner.places.within_wide(&va));
-        // The order model's `TLBI`s name few, and are to go both ways.
-        let few = if orders::is_asked() { 1 } else { FEW_PAGES };
-        if named().nth(few).is_some() {
-            return last.max(self.unmark_runs(guard, runs, spaces, &va));
-        }
-        let mut pages = Vec::new();
-        for key in named() {
-            if let Some(number) = inner.number(&key) {
-                pages.push((number, key));
-            }
-            // In one small piece of memory.
-            if pages.len() == PIECE {
-                unmark(&mut pages);
+            if !has_moved {
+                return last;
             }
         }
-        unmark(&mut pages);
-        if let Some(names) = &mut inner.runs {
-            names.unmarked += unmarked;
-        }
-        last
     }
 
     /// The same for addresses with many pages of code, most of them other programs' than the `TLBI` is for. A kernel names all of a
@@ -1065,13 +1069,11 @@ impl Cache {
         let mut last = Moment::PAST;
         let mut forgotten = None;
         let mut done = BTreeSet::new();
-        let mut unmarked = 0;
         loop {
             let wide = inner.places.widened(va.clone());
             let Some(names) = &mut inner.runs else {
                 return last;
             };
-            names.unmarked += core::mem::take(&mut unmarked);
             let parts = part(*wide.start())..=part(*wide.end());
             let halves = halves(&parts).map(|half| half..=half);
             let its = halves.chain([parts.clone()]);
@@ -1084,7 +1086,7 @@ impl Cache {
             let new: Vec<u32> = its.filter(|number| !done.contains(number)).collect();
             if new.is_empty() && forgotten.as_ref() == Some(&wide) {
                 // A page that fell asleep meanwhile is in no run, and somebody may be on the way into it.
-                return last.max(inner.last_retired(&Dropped::Mapping(va.clone())));
+                return last.max(inner.last_retired(&Dropped::Mapping(va.clone()), &self.moments));
             }
             drop(inner);
             if forgotten.as_ref() != Some(&wide) {
@@ -1100,8 +1102,7 @@ impl Cache {
                 let (pages, is_global) = run.pages.named(va, &wide);
                 if !pages.is_empty() {
                     let pages = (&pages[..], is_global);
-                    let any = runs.unmark(number, &mut run, pages, spaces, &self.moments);
-                    unmarked += u64::from(any);
+                    runs.unmark(number, &mut run, pages, spaces, &self.moments);
                     last = last.max(run.left);
                 }
             }
@@ -1156,12 +1157,13 @@ impl Cache {
         let Some(runs) = &self.runs else {
             return self.drop_mapping(va);
         };
-        // Runs are looked at as a whole, which are as large as most of the larger mappings. With the lock held, nobody finds
-        // a page by another one meanwhile. A half of all addresses has each mapping as a whole.
-        let inner = (around(&va, WIDEST) != va).then(|| self.inner.lock());
-        let va = inner
-            .as_ref()
-            .map_or(va.clone(), |inner| inner.places.widened(va));
+        // Runs are looked at as a whole, which are as large as most of the larger mappings. A half of all addresses has each
+        // mapping as a whole. Whoever notes a page's mapping after this walks again then, and so finds what is there now.
+        let va = if around(&va, WIDEST) == va {
+            va
+        } else {
+            self.inner.lock().places.widened(va)
+        };
         let gone = runs.forget(cpu, &spaces, &va, &self.moments);
         gone.unwrap_or(Moment::PAST)
     }
