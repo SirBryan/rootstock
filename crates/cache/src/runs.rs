@@ -215,9 +215,11 @@ struct Vcpu {
     marked: u64,
     /// As [`Tally::asks`](crate::Tally::asks).
     asks: [(u64, u64); 4],
-    /// From the first to the last addresses of the runs whose marks a `TLBI` for a range took from this vCPU alone since it
-    /// [looked](Runs::give_back) last.
-    taken: Option<(u64, u64)>,
+    /// Whether a `TLBI` for a range took marks from this vCPU alone since it [looked](Runs::give_back) last.
+    is_taken: bool,
+    /// From the first to the last addresses of the runs that such ones named and that it may have again. The next program's lie beside
+    /// those of the last, and it had no mark for them.
+    named: Option<(u64, u64)>,
     /// As [`Tally::given_back`](crate::Tally::given_back).
     given_back: [u64; 3],
 }
@@ -555,7 +557,8 @@ impl Vcpu {
             lost: VecDeque::new(),
             marked: 0,
             asks: [(0, 0); 4],
-            taken: None,
+            is_taken: false,
+            named: None,
             given_back: [0; 3],
         }
     }
@@ -1051,12 +1054,15 @@ impl Runs {
     pub(crate) fn give_back(&self, cpu: usize, walks: &mut dyn Walks) {
         let ((first, last), sets) = {
             let vcpu = &mut *self.vcpu(cpu);
-            let Some(taken) = vcpu.taken.take() else {
+            if !core::mem::take(&mut vcpu.is_taken) {
+                return;
+            }
+            let Some(named) = vcpu.named.take() else {
                 return;
             };
             vcpu.given_back[0] += 1;
             // What a program found for its ASID alone, no other one's walk says anything of.
-            (taken, [SpaceId::COMMON, vcpu.now])
+            (named, [SpaceId::COMMON, vcpu.now])
         };
         let (mut lost, mut looks) = (Vec::with_capacity(TOGETHER), Vec::with_capacity(TOGETHER));
         for space in sets {
@@ -1213,7 +1219,8 @@ impl Runs {
                 now,
                 sets,
                 lost,
-                taken,
+                is_taken,
+                named,
                 meant,
                 ..
             } = vcpu;
@@ -1237,10 +1244,9 @@ impl Runs {
                     }
                     let is_known = seen.known.as_ref().is_some_and(|its| its.meant == *meant);
                     if may_come_back && is_known {
-                        if seen.has {
-                            let (first, last) = taken.unwrap_or((part, part));
-                            *taken = Some((first.min(part), last.max(part)));
-                        }
+                        *is_taken |= seen.has;
+                        let (first, last) = named.unwrap_or((part, part));
+                        *named = Some((first.min(part), last.max(part)));
                         (seen.has, seen.to) = (false, None);
                         return false;
                     }
@@ -1248,8 +1254,8 @@ impl Runs {
                 };
                 // Only those that are named are looked at: a kernel says so of a part of what a vCPU has found again and again.
                 for parts in halves.clone().chain([parts.clone()]) {
-                    let named = (*parts.start(), 0)..=(*parts.end(), u32::MAX);
-                    for _ in runs.extract_if(named, &mut forget) {}
+                    let its = (*parts.start(), 0)..=(*parts.end(), u32::MAX);
+                    for _ in runs.extract_if(its, &mut forget) {}
                 }
             }
             // Only these are looked at: a kernel may have had thousands of programs.

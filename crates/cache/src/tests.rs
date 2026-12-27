@@ -1479,6 +1479,53 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
 }
 
 #[test]
+fn a_vcpu_has_the_runs_again_of_a_program_whose_libraries_lie_beside_the_last_ones() {
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let keys = [0, 1, 2, 3].map(|n| key(n + 1, A + (n << 25)));
+    for key in keys {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(key, now, None, image, &b.at).unwrap();
+    }
+    // The one has the first two, and the other the last two.
+    let mut programs = [&keys[..2], &keys[2..]].map(|keys| {
+        let its = |key: &Key| (key.va_page, (key.frame, key.frame));
+        let own = Own {
+            pages: keys.iter().map(its).collect(),
+            table: keys[0].frame,
+            ..Own::default()
+        };
+        (keys, own)
+    });
+    b.cache.go_to(1, SpaceId::own(1, 0));
+    let has = || {
+        let its = marks[1].iter();
+        its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count()
+    };
+    // For all of them at once, or for each program's.
+    let all = A..=keys[3].va_page;
+    let each = [A..=keys[1].va_page, keys[2].va_page..=keys[3].va_page];
+    for ranges in [core::slice::from_ref(&all), &each] {
+        for turn in 0..4 {
+            for (keys, own) in &mut programs {
+                for range in ranges {
+                    let spaces = SpaceId(0)..=SpaceId::GLOBAL;
+                    let _: Moment = b.cache.forget(Some(1), spaces, range.clone());
+                }
+                b.cache.give_back_taken(1, own);
+                if turn > 1 {
+                    assert_eq!(has(), 2, "turn {turn} by {} ranges", ranges.len());
+                }
+                let now = b.cache.now();
+                assert!(
+                    keys.iter()
+                        .all(|key| b.cache.find_by(1, key, 0, now, own).is_some())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_they_said() {
     let (b, marks) = marking_in(bench_of(1 << 16));
     let keys = [0, 1, 2].map(|n| key(n + 1, A + (n << 25)));
