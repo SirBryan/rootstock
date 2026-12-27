@@ -12,7 +12,7 @@ use xlate::better::{Improve, No};
 
 use crate::hot::{self, Fate};
 use crate::path::{self, Code};
-use crate::{code, guest, host, idle, log, shares, start, store, x86};
+use crate::{code, follow, guest, host, idle, log, shares, start, store, x86};
 
 /// Between two goes of a way.
 pub(crate) const BREAK: u16 = u16::MAX;
@@ -51,6 +51,8 @@ static HAS_MEMORY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn begin(rest: u64) {
     HAS_MEMORY.store(shares::has_better(rest), Relaxed);
 }
+/// The optimizer, its settings and the CPU's features, as one number: another one may make something of what this one can't.
+pub(crate) static MADE_BY: AtomicU64 = AtomicU64::new(0);
 /// Whether all that runs at all is to run in better code as soon as can be, for the tests: `cargo xtask vm --better`.
 pub(crate) const IS_FORCED: bool = cfg!(feature = "better");
 /// Whether the log has what became of all samples and ways.
@@ -70,6 +72,8 @@ pub(crate) struct Told {
     known: AtomicU64,
     split: AtomicU64,
     refused: AtomicU64,
+    /// Of these, those that were known to be.
+    spared: AtomicU64,
     changed: AtomicU64,
     not_placed: AtomicU64,
     /// Of these, those that were placed later.
@@ -91,6 +95,7 @@ pub(crate) static TOLD: Told = Told {
     known: AtomicU64::new(0),
     split: AtomicU64::new(0),
     refused: AtomicU64::new(0),
+    spared: AtomicU64::new(0),
     changed: AtomicU64::new(0),
     not_placed: AtomicU64::new(0),
     later: AtomicU64::new(0),
@@ -130,10 +135,11 @@ pub(crate) fn tell_all() {
         );
         let of = |what: &AtomicU64| what.load(Relaxed);
         log::log!(
-            "regions: of the other ways {} had no loop, {} one already, {} were refused, {} changed, {} not placed, {} of these later, {} overtaken; the cache took up to {} us; samples {} inside, {} in quick code; {} ms idle",
+            "regions: of the other ways {} had no loop, {} one already, {} were refused, {} of these as before, {} changed, {} not placed, {} of these later, {} overtaken; the cache took up to {} us; samples {} inside, {} in quick code; {} ms idle",
             of(&TOLD.no_loop),
             of(&TOLD.known),
             of(&TOLD.refused),
+            of(&TOLD.spared),
             of(&TOLD.changed),
             of(&TOLD.not_placed),
             of(&TOLD.later),
@@ -161,7 +167,7 @@ pub(crate) fn tell(now: u64, second: u64) {
     }
     let of = |what: &AtomicU64| what.load(Relaxed);
     log::log!(
-        "regions: at {} ms: samples inside {}, in quick code {}, of these {} lost; ways {}: made {}, no loop {}, had one {}, split {}, refused {}, changed {}, not placed {}, {} of these later, {} overtaken; the cache took up to {} us; {} ms of idle vCPUs",
+        "regions: at {} ms: samples inside {}, in quick code {}, of these {} lost; ways {}: made {}, no loop {}, had one {}, split {}, refused {}, {} of these as before, changed {}, not placed {}, {} of these later, {} overtaken; the cache took up to {} us; {} ms of idle vCPUs",
         now / (second / 1000),
         of(&TOLD.inside),
         of(&TOLD.quick),
@@ -172,6 +178,7 @@ pub(crate) fn tell(now: u64, second: u64) {
         of(&TOLD.known),
         of(&TOLD.split),
         of(&TOLD.refused),
+        of(&TOLD.spared),
         of(&TOLD.changed),
         of(&TOLD.not_placed),
         of(&TOLD.later),
@@ -274,9 +281,21 @@ fn place(pages: &[Key], mut path: Vec<u16>, loops: bool, since: u64, is_inner: b
     if later.any(|its| its.pages[0] == pages[0] && its.path[0] == path[0]) {
         return Fate::Alone;
     }
+    let sign = path::sign(MADE_BY.load(Relaxed) ^ u64::from(loops), &path, &all);
+    if follow::is_refused(&pages[0], sign) {
+        TOLD.spared.fetch_add(1, Relaxed);
+        return Fate::Slower;
+    }
     let image = match improve(&all, &pages, &path, loops) {
         Ok(image) => image,
-        Err(fate) => return fate,
+        Err(fate) => {
+            // There was no room for it now, or it isn't made for these at all.
+            if fate != Fate::NoRoom {
+                follow::refuse(&pages[0], sign);
+                hot::has_news(&pages[0]);
+            }
+            return fate;
+        }
     };
     if is_inner {
         return split(&pages[0], path[0]);

@@ -13,7 +13,7 @@ pub const PIECE: usize = 32;
 /// Pieces in a page.
 pub const PIECES: usize = 4096 / PIECE;
 /// What the first byte says. Counted up by any change of the form.
-const FORM: u8 = 2;
+const FORM: u8 = 3;
 
 /// Of a page in one context.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +22,9 @@ pub struct Notes {
     ways: Vec<Ways>,
     /// How often a sample was in each piece.
     samples: [u8; PIECES],
-    /// Of the branches in hot code, how often they took which. That which closes a loop says how often it goes round.
-    pub counted: Vec<Counted>,
+    /// Ways through hot code that begin in the page and that no second version was faster on, the newest first: a hash of each and of the
+    /// optimizer that found it so.
+    pub refused: Vec<u32>,
     /// Where calls of hot code led, by BL or BLR: to the first words of functions, whatever lay between.
     pub jumps: Vec<Jump>,
     /// The other way round: by the first words of functions, the calls that led there.
@@ -36,14 +37,6 @@ pub struct Ways {
     /// To the next word.
     pub on: bool,
     pub jumped: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Counted {
-    /// Which of the page's words the branch is.
-    pub word: u16,
-    pub on: u16,
-    pub jumped: u16,
 }
 
 /// A word of the page and those that it goes with.
@@ -112,6 +105,9 @@ pub const fn is_conditional(word: u32) -> bool {
 }
 
 impl Notes {
+    /// So many of [`Notes::refused`] are kept.
+    pub const REFUSED: usize = 24;
+
     /// Of a page of which nothing is known yet.
     #[must_use]
     pub fn new(words: &[u32]) -> Notes {
@@ -119,7 +115,7 @@ impl Notes {
         Notes {
             ways: branches.map(|_| Ways::default()).collect(),
             samples: [0; PIECES],
-            counted: Vec::new(),
+            refused: Vec::new(),
             jumps: Vec::new(),
             callers: Vec::new(),
         }
@@ -183,20 +179,20 @@ impl Notes {
             sums.map(|sum| (sum >> halved) as u8 | u8::from(sum != 0 && sum >> halved == 0));
     }
 
-    /// The bytes to keep. If they are too many, what was seen least goes first, and the ways last.
+    /// The bytes to keep. If they are too many, the refusals go first, the oldest before the others, then of the calls what was seen least,
+    /// and the ways last.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut counted = self.counted.clone();
-        counted.sort_by_key(|one| Reverse(u32::from(one.on) + u32::from(one.jumped)));
-        // More have no place anyway, and their numbers are to fit in a byte.
-        counted.truncate(MOST_BYTES / 6);
+        let mut refused = self.refused.clone();
+        refused.truncate(Notes::REFUSED);
         let mut lists = [self.jumps.clone(), self.callers.clone()];
         for list in &mut lists {
             list.sort_by_key(|one| Reverse(one.times()));
+            // More have no place anyway, and their number is to fit in a byte.
             list.truncate(MOST_BYTES / 15);
         }
         loop {
-            let bytes = self.bytes(&self.ways, &counted, &lists);
+            let bytes = self.bytes(&self.ways, &refused, &lists);
             if bytes.len() <= MOST_BYTES {
                 return bytes;
             }
@@ -207,13 +203,13 @@ impl Notes {
             } else {
                 callers
             };
-            if counted.pop().is_none() && list.pop().is_none() {
+            if refused.pop().is_none() && list.pop().is_none() {
                 return self.bytes(&[], &[], &[const { Vec::new() }; 2]);
             }
         }
     }
 
-    fn bytes(&self, ways: &[Ways], counted: &[Counted], lists: &[Vec<Jump>; 2]) -> Vec<u8> {
+    fn bytes(&self, ways: &[Ways], refused: &[u32], lists: &[Vec<Jump>; 2]) -> Vec<u8> {
         let mut to = Vec::with_capacity(2 * MOST_BYTES);
         to.push(FORM);
         to.extend((ways.len() as u16).to_le_bytes());
@@ -227,14 +223,8 @@ impl Notes {
             .filter(|&(_, samples)| samples != 0);
         to.push(met.clone().count() as u8);
         to.extend(met.flat_map(|(piece, samples)| [piece, samples]));
-        to.push(counted.len() as u8);
-        for &Counted { word, on, jumped } in counted {
-            to.extend(
-                [word, on, jumped]
-                    .iter()
-                    .flat_map(|half| half.to_le_bytes()),
-            );
-        }
+        to.push(refused.len() as u8);
+        to.extend(refused.iter().flat_map(|one| one.to_le_bytes()));
         for list in lists {
             to.push(list.len() as u8);
             for jump in list {
@@ -280,8 +270,7 @@ impl Notes {
             *notes.samples.get_mut(usize::from(piece))? = samples;
         }
         for _ in 0..from.byte()? {
-            let [word, on, jumped] = [from.half()?, from.half()?, from.half()?];
-            notes.counted.push(Counted { word, on, jumped });
+            notes.refused.push(from.take().map(u32::from_le_bytes)?);
         }
         for list in [&mut notes.jumps, &mut notes.callers] {
             for _ in 0..from.byte()? {
@@ -362,12 +351,7 @@ mod tests {
             assert!(!notes.went(n, ways), "once is enough");
         }
         notes.met(&from_fn(|n| u16::from(n % 4 == 0) * n as u16));
-        let counted = |n: u16| Counted {
-            word: 9 * n,
-            on: 1000 - n,
-            jumped: 7,
-        };
-        notes.counted = (0..10).map(counted).collect();
+        notes.refused = (0..10).map(|n| u32::MAX - 1000 * n).collect();
         let to = |n: u16| (target(-300_000, 4 * n), 100 - n);
         notes.jumps = vec![Jump {
             word: 99,
@@ -431,22 +415,16 @@ mod tests {
         let back = Notes::decode(&notes.encode(), &words).unwrap();
         assert_eq!(back.samples, notes.samples);
         assert_eq!(back.ways(0), Some(Ways::default()));
-        assert!(back.counted.is_empty() && back.jumps.is_empty() && back.callers.is_empty());
+        assert!(back.refused.is_empty() && back.jumps.is_empty() && back.callers.is_empty());
 
         let words = page();
         let mut notes = full(&words);
-        let counted = |n: u16| Counted {
-            word: n,
-            on: n,
-            jumped: 0,
-        };
-        notes.counted = (0..2000).map(counted).collect();
-        let bytes = notes.encode();
-        assert!((MOST_BYTES - 5..=MOST_BYTES).contains(&bytes.len()));
-        let back = Notes::decode(&bytes, &words).unwrap();
+        notes.refused = (0..2000).collect();
+        let back = Notes::decode(&notes.encode(), &words).unwrap();
         assert_eq!((&back.ways, &back.jumps), (&notes.ways, &notes.jumps));
-        assert_eq!(back.counted.first().map(|one| one.word), Some(1999));
-        assert!(back.counted.is_sorted_by(|a, b| a.on > b.on));
+        let left = back.refused.len() as u32;
+        assert!(left > 10 && left <= Notes::REFUSED as u32);
+        assert!(back.refused.into_iter().eq(0..left), "the newest stay");
     }
 
     #[test]
@@ -462,7 +440,7 @@ mod tests {
         let bytes = notes.encode();
         assert!((MOST_BYTES - 15..=MOST_BYTES).contains(&bytes.len()));
         let back = Notes::decode(&bytes, &words).unwrap();
-        assert!(back.counted.is_empty());
+        assert!(back.refused.is_empty());
         let mut left: Vec<u16> = back
             .jumps
             .iter()

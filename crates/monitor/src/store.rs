@@ -13,7 +13,7 @@ use crate::counts::{self, What};
 use crate::layout::PAGE;
 use crate::lock::Lock;
 use crate::shares::Shares;
-use crate::{heap, hearing, log, noted, start, x86};
+use crate::{better, heap, hearing, log, noted, start, x86};
 
 /// Of the file no more than this is used.
 const STORE_MAX: u64 = 64 << 30;
@@ -75,6 +75,7 @@ pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
         settings,
         cpu,
     } = Maker::new(plan.clone()).made_by();
+    better::MADE_BY.store(sources ^ settings ^ cpu, Relaxed);
     let kept = Kept::open(
         &FILE,
         Identity {

@@ -223,6 +223,27 @@ fn end(way: &[u16], code: &Code<'_>) -> Option<usize> {
     (way.len() >= LONGEST).then_some(LONGEST)
 }
 
+/// A number for a path and the optimizer that it is for: the same again for what goes the same usual way through the same instructions, however
+/// often it left that. `words` are those of its pages.
+pub(crate) fn sign(by: u64, path: &[u16], words: &[u32]) -> u32 {
+    let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+    for &word in path {
+        *counts.entry(word).or_default() += 1;
+    }
+    let times = path.first().and_then(|first| counts.get(first));
+    let times = times.copied().unwrap_or(0);
+    // By the words' numbers, as it may have left its way in the first turn.
+    let usual = counts.into_iter().filter(|&(_, count)| 2 * count >= times);
+    let mut hash = by ^ path.first().map_or(0, |&first| u64::from(first));
+    for (word, _) in usual {
+        let what = words.get(usize::from(word)).copied().unwrap_or(0);
+        hash ^= u64::from(word) << 32 | u64::from(what);
+        hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^= hash >> 29;
+    }
+    (hash >> 32) as u32
+}
+
 /// The whole, of which [`worth`] counts parts.
 const ONE: usize = 1 << 16;
 
@@ -524,6 +545,22 @@ mod tests {
         code.must_pay = false;
         let path = straight(&go, GAP, 100, &code);
         assert_eq!(path, Some((through(100), false)));
+    }
+
+    #[test]
+    fn a_path_has_the_same_sign_for_the_same_usual_way() {
+        let words = functions();
+        let way = through(100);
+        let by = |by, way: &[&[u16]], words: &[u32]| sign(by, &way.concat(), words);
+        let its = by(7, &[&way, &way, &way], &words);
+        assert_eq!(by(7, &[&way, &way], &words), its);
+        // Once it went elsewhere.
+        assert_eq!(by(7, &[&way, &[100, 390], &way], &words), its);
+        assert_ne!(by(8, &[&way, &way], &words), its);
+        assert_ne!(by(7, &[&way[1..], &way[1..]], &words), its);
+        let mut others = words;
+        others[215] ^= 1;
+        assert_ne!(by(7, &[&way, &way], &others), its);
     }
 
     #[test]

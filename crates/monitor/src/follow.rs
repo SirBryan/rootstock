@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use cache::Key;
 use cache::store::Profile;
 use unit::Words;
-use unit::notes::{Jump, PIECE, PIECES, Target};
+use unit::notes::{Jump, Notes, PIECE, PIECES, Target};
 
 use crate::better::{self, BREAK, Way};
 use crate::calls::{self, Site};
@@ -56,6 +56,8 @@ struct Own {
     ways: BTreeMap<Key, Box<[Words; 2]>>,
     /// The samples of earlier starts in each piece of a page, of those that have some.
     before: BTreeMap<Key, Vec<(u8, u8)>>,
+    /// Paths that begin in a page and that no better code came of, by [`sign`](crate::path::sign), the newest first.
+    refused: BTreeMap<Key, Vec<u32>>,
 }
 struct Place(UnsafeCell<Own>);
 // SAFETY: only the work uses it, which one vCPU does at a time.
@@ -64,6 +66,7 @@ static OWN: Place = Place(UnsafeCell::new(Own {
     asked: BTreeMap::new(),
     ways: BTreeMap::new(),
     before: BTreeMap::new(),
+    refused: BTreeMap::new(),
 }));
 
 /// Pages that had their turn for what earlier starts knew of them, and regions of the translation file that these had already.
@@ -79,6 +82,24 @@ fn own() -> &'static mut Own {
 pub(crate) fn forget() {
     own().ways.clear();
     own().before.clear();
+    own().refused.clear();
+}
+
+/// Whether nothing came of this path, in this start or an earlier one.
+pub(crate) fn is_refused(key: &Key, sign: u32) -> bool {
+    let known = own().refused.get(key);
+    known.is_some_and(|known| known.contains(&sign))
+}
+
+/// Nothing came of this path that begins in the page.
+pub(crate) fn refuse(key: &Key, sign: u32) {
+    let refused = &mut own().refused;
+    if refused.len() >= MOST {
+        refused.clear();
+    }
+    let its = refused.entry(*key).or_default();
+    its.insert(0, sign);
+    its.truncate(Notes::REFUSED);
 }
 
 /// Has the page, hot `since` then with so many samples, say from now on which ways its branches go.
@@ -136,6 +157,9 @@ pub(crate) fn look_at(key: &Key, has: &mut impl FnMut(&Key, Box<Words>, u32)) {
     let Some((digest, notes)) = noted::known(key, words) else {
         return;
     };
+    if !notes.refused.is_empty() {
+        own().refused.insert(*key, notes.refused.clone());
+    }
     let samples = (0..PIECES).map(|piece| (piece as u8, notes.samples(piece * PIECE)));
     let samples: Vec<(u8, u8)> = samples.filter(|&(_, samples)| samples != 0).collect();
     let all: u32 = samples.iter().map(|its| u32::from(its.1)).sum();
@@ -182,6 +206,9 @@ pub(crate) fn keep(key: &Key, samples: &[u16; PIECES]) {
         return;
     };
     notes.met(samples);
+    if let Some(refused) = own().refused.get(key) {
+        notes.refused.clone_from(refused);
+    }
     let [led, called] = hot::calls().of_page(key, &mut words_of);
     for (list, met) in [(&mut notes.jumps, led), (&mut notes.callers, called)] {
         for (word, sites) in met {

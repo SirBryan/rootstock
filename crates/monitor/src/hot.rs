@@ -307,6 +307,18 @@ pub(crate) fn came_to(key: &Key, words: &Words, fate: Fate) {
     }
 }
 
+/// Something is known of a page that later starts are to know as well. The work's alone.
+pub(crate) fn has_news(key: &Key) {
+    // SAFETY: as above.
+    let counted = unsafe { &mut *COUNTED.0.get() };
+    if let Some(page) = counted.pages.get_mut(key)
+        && !page.is_told
+    {
+        page.is_told = true;
+        counted.told.push(*key);
+    }
+}
+
 /// Words of a page, in order, and how many samples.
 pub(crate) type Met = Vec<(u16, u16)>;
 
