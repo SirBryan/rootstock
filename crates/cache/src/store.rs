@@ -29,6 +29,7 @@
 mod join;
 mod kept;
 mod memory;
+mod regions;
 mod ring;
 mod sums;
 mod table;
@@ -49,6 +50,7 @@ use crate::reader::{Reader, Short};
 use join::join;
 pub use kept::{Act, All, Kept, Room, Sink, Tally};
 pub use memory::InMemory;
+pub use regions::Region;
 use ring::{Blocks, Ring};
 pub use sums::PageDigest;
 use sums::sum;
@@ -93,6 +95,8 @@ enum Kind {
     Profile,
     /// As [`Kind::Quick`], and in place of all the page's quick ones before it.
     Anew,
+    /// A [`Region`], in a record of the page that it is entered in.
+    Region,
 }
 
 impl Kind {
@@ -102,6 +106,7 @@ impl Kind {
             1 => Some(Kind::Optimized),
             2 => Some(Kind::Profile),
             3 => Some(Kind::Anew),
+            4 => Some(Kind::Region),
             _ => None,
         }
     }
@@ -173,6 +178,7 @@ struct OfPage {
     /// They stand for all quick ones that were written before.
     anew: bool,
     optimized: Vec<Image>,
+    regions: Vec<Region>,
     profile: Option<Profile>,
 }
 
@@ -181,13 +187,15 @@ impl OfPage {
     fn records(&self) -> usize {
         usize::from(!self.quick.is_empty())
             + self.optimized.len()
+            + self.regions.len()
             + usize::from(self.profile.is_some())
     }
 
     fn len(&self) -> usize {
         let units = self.quick.iter().chain(&self.optimized);
         let units: usize = units.map(|unit| unit.bytes().len()).sum();
-        units + self.profile.as_ref().map_or(0, |its| its.0.len())
+        let regions: usize = self.regions.iter().map(regions::len).sum();
+        units + regions + self.profile.as_ref().map_or(0, |its| its.0.len())
     }
 }
 
@@ -200,6 +208,14 @@ impl Batch {
     /// The same for one that was made with more care.
     fn add_optimized(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
         self.put((page, ctx), |its| push(&mut its.optimized, unit))
+    }
+
+    /// Adds one that is entered in this page, in place of what was to be written for the same entry.
+    fn add_region(&mut self, page: PageDigest, ctx: Ctx, region: Region) {
+        self.put((page, ctx), |its| {
+            its.regions.retain(|other| !regions::is_for(other, &region));
+            its.regions.push(region);
+        });
     }
 
     /// From now on these are the quick units of a page, and those that were written before are not.
@@ -304,6 +320,11 @@ impl Batch {
                 bytes.extend(unit.bytes());
                 record(&bytes, from, Kind::Optimized);
             }
+            for region in &its.regions {
+                let from = bytes.len();
+                regions::write(region, &mut bytes);
+                record(&bytes, from, Kind::Region);
+            }
             if let Some(profile) = &its.profile {
                 let from = bytes.len();
                 bytes.extend(profile.bytes());
@@ -336,6 +357,10 @@ impl Batch {
     fn units(&self, page: &(PageDigest, Ctx)) -> [&[Image]; 2] {
         let its = self.pages_with.get(page);
         its.map_or([&[], &[]], |its| [&its.quick[..], &its.optimized])
+    }
+
+    fn regions(&self, page: &(PageDigest, Ctx)) -> &[Region] {
+        self.pages_with.get(page).map_or(&[], |its| &its.regions)
     }
 
     /// Whether the page's quick units before those here count no more.
@@ -871,7 +896,7 @@ mod tests {
     fn found(file: &dyn File, page: PageDigest, ctx: Ctx, words: &[u32]) -> Vec<Unit> {
         let unpacked = |record: Vec<u8>| {
             let record = Arc::new(record);
-            let units = Image::all_of(&record).filter(|unit| unit.is_of(words));
+            let units = Image::all_of(&record, 0).filter(|unit| unit.is_of(words));
             units.map(|unit| unit.unit()).collect::<Vec<_>>()
         };
         units(file, page, ctx)
@@ -1095,7 +1120,7 @@ mod tests {
                 seal(&mut changed);
                 let file = Bytes(&changed);
                 for record in units(&file, ONE, Ctx(0)) {
-                    for unit in Image::all_of(&Arc::new(record)) {
+                    for unit in Image::all_of(&Arc::new(record), 0) {
                         use_it(&b, &unit);
                     }
                 }

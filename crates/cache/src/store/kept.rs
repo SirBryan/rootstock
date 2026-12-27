@@ -9,6 +9,7 @@ use core::cmp::Reverse;
 use core::iter::once;
 use core::mem::{replace, take};
 use core::ops::Range;
+use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use regret::{Again, Bound};
@@ -18,11 +19,11 @@ use super::ring::{Blocks, Placed, Ring};
 use super::table::{Filter, Has, Merge, Shape, Step};
 use super::{
     ALIGN, Batch, File, Identity, Index, Kind, MOST_RECORDS, Opened, PROFILES, PageDigest, Profile,
-    Record, Store, Written, wanted,
+    Record, Region, Store, Written, regions, wanted,
 };
-use crate::Image;
 use crate::image::block;
 use crate::lock::Lock;
+use crate::{Image, REGION_PAGES};
 
 /// The file, and what is to be done with it.
 pub trait Sink: File {
@@ -102,6 +103,8 @@ pub struct Room {
     pub index: usize,
     /// What is known of pages, at hand.
     pub profiles: usize,
+    /// Units of several pages, at hand.
+    pub regions: usize,
 }
 
 impl Room {
@@ -109,10 +112,11 @@ impl Room {
     #[must_use]
     pub const fn of(bytes: usize) -> Room {
         Room {
-            at_hand: bytes / 2 + bytes / 4,
+            at_hand: bytes / 2 + bytes / 8 + bytes / 16,
             waiting: bytes / 8,
             index: bytes / 32,
             profiles: bytes / 32,
+            regions: bytes / 16,
         }
     }
 }
@@ -145,6 +149,7 @@ pub struct Kept<'a> {
     going: Going<Place>,
     forgotten: Going<Record>,
     unknown: Going<Profile>,
+    parted: Going<Region>,
 }
 
 /// Lists for pages that had to go. A half has thousands, and to free them all takes a vCPU some 10 milliseconds, so whoever
@@ -282,6 +287,8 @@ struct New {
     at_hand: Halves<Place>,
     /// What is known of pages, by the file or by this run. An empty list: nothing.
     profiles: Halves<Profile>,
+    /// Units of several pages, under each of these.
+    regions: Halves<Region>,
     /// Pages of which the file has more than may be at hand. It gets nothing more for them: what is not at hand would be
     /// added again at every start.
     partly: BTreeSet<Page>,
@@ -330,6 +337,8 @@ struct Sources {
     anew: bool,
     /// What is known of it, if that is on its way.
     profile: Option<Profile>,
+    /// The same of units of several pages that are entered in it, the newest last.
+    regions: Vec<Region>,
     outdated: Vec<(u32, u64)>,
 }
 
@@ -371,6 +380,12 @@ impl OfEntry for Made {
 impl OfEntry for Profile {
     fn made(&self) -> Made {
         (0, 0)
+    }
+}
+
+impl OfEntry for Region {
+    fn made(&self) -> Made {
+        (regions::entry(self).unwrap_or(0) as u16, 0)
     }
 }
 
@@ -609,7 +624,7 @@ impl New {
     /// Where to look for a page's units. `found_by`: see [`Store::salted`]. The table is left to the caller, as it takes a read.
     fn sources(&mut self, page: &Page, found_by: &[Page; 2]) -> Sources {
         let mut waiting: Vec<(Image, bool)> = Vec::new();
-        let mut anew = false;
+        let (mut anew, mut regions) = (false, Vec::new());
         let outdated = self.outdated.get(page).cloned().unwrap_or_default();
         let leaving = self.leaving.as_ref().map(|its| &*its.batch);
         for (batch, is_leaving) in leaving
@@ -624,6 +639,7 @@ impl New {
                         .iter()
                         .any(|&(word, before)| before == u64::MAX && unit.uses(word))
             };
+            regions.extend(batch.regions(page).iter().cloned());
             if batch.is_anew(page) {
                 anew = true;
                 waiting.retain(|(_, optimized)| *optimized);
@@ -653,6 +669,7 @@ impl New {
             age,
             anew,
             profile,
+            regions,
             outdated,
         }
     }
@@ -666,7 +683,7 @@ impl New {
 
     /// Has these units of a page go to the file once more, but for those that are on their way there. `start`: the number of the start
     /// that used them last, if that is an earlier one.
-    fn add_again(&mut self, page: &Page, places: &[Place], start: Option<u32>) {
+    fn add_again(&mut self, page: &Page, places: &[Place], regions: &[Region], start: Option<u32>) {
         let start = start.filter(|_| !self.batch.has(page));
         let mut places: Vec<&Place> = places.iter().collect();
         // The newest last, as they were added.
@@ -685,7 +702,36 @@ impl New {
                 self.batch.add(page.0, page.1, &place.unit);
             }
         }
+        for region in regions {
+            let mut waits = self.batch.regions(page).iter();
+            if !waits.any(|other| regions::is_for(other, region)) {
+                self.batch.add_region(page.0, page.1, region.clone());
+            }
+        }
         self.batch.used_by(page, start);
+    }
+
+    /// Has a unit of several pages at hand, under each of them. `is_new`: it takes the place of another one for its entry.
+    fn list(&mut self, ctx: Ctx, region: &Region, is_new: bool, gone: &mut Vec<Half<Region>>) {
+        let bytes = regions_size(slice::from_ref(region)).unwrap_or(0);
+        for (at, (_, page)) in region.0.iter().enumerate() {
+            if region.0[..at].iter().any(|(_, before)| before == page) {
+                continue;
+            }
+            let page = (*page, ctx);
+            if let Some(list) = self.regions.get(&page, regions_size, gone) {
+                let is_there = list.iter().any(|other| regions::is_for(other, region));
+                if is_there && !is_new {
+                    continue;
+                }
+                list.retain(|other| !regions::is_for(other, region));
+                list.push(region.clone());
+                self.regions.grow(bytes, gone);
+            } else {
+                self.regions.grow(bytes, gone);
+                self.regions.of[0].insert(page, Vec::from([region.clone()]));
+            }
+        }
     }
 }
 
@@ -758,6 +804,7 @@ impl<'a> Kept<'a> {
                 again: [const { BTreeSet::new() }; 2],
                 at_hand: Halves::new(Bound::AtHand, room.at_hand),
                 profiles: Halves::new(Bound::Profiles, room.profiles),
+                regions: Halves::new(Bound::Regions, room.regions),
                 partly: BTreeSet::new(),
                 most_waiting: room.waiting,
                 tally: Tally {
@@ -768,6 +815,7 @@ impl<'a> Kept<'a> {
             going: Going::new(),
             forgotten: Going::new(),
             unknown: Going::new(),
+            parted: Going::new(),
         };
         kept.new.lock().note(&newest, usize::MAX);
         kept
@@ -949,11 +997,16 @@ impl<'a> Kept<'a> {
     #[must_use]
     pub fn has_room(&self) -> bool {
         self.file.room() || {
-            let mut gone = self.going.gone();
-            self.new.lock().at_hand.clear(&mut gone.lists);
-            drop(gone);
+            let (mut gone, mut parted) = (self.going.gone(), self.parted.gone());
+            {
+                let mut new = self.new.lock();
+                new.at_hand.clear(&mut gone.lists);
+                new.regions.clear(&mut parted.lists);
+            }
+            drop((gone, parted));
             self.going.free_all();
             self.unknown.free_all();
+            self.parted.free_all();
             self.forgotten.free_all();
             self.file.room()
         }
@@ -963,10 +1016,12 @@ impl<'a> Kept<'a> {
     /// are too many.
     fn read(&self, key: (PageDigest, Ctx)) {
         let (mut gone, mut unknown) = (self.going.gone(), self.unknown.gone());
+        let mut parted = self.parted.gone();
         self.store.use_page(key.0);
         let from = self.sources(&key);
         let places = self.places(&from);
         let profile = self.read_profile(&from);
+        let regions = self.read_regions(&from);
         let counted = places.and_then(|(places, all)| Some((taken(&places)?, places, all)));
         let (bytes, places, all) = match counted {
             Some((bytes, ..)) if bytes > self.at_hand / 2 => (0, Vec::new(), false),
@@ -989,6 +1044,25 @@ impl<'a> Kept<'a> {
         if !known {
             new.know(&key, profile, &mut unknown.lists);
         }
+        for region in &regions {
+            new.list(key.1, region, false, &mut parted.lists);
+        }
+    }
+
+    /// The units of several pages that are entered in a page, one for an entry.
+    fn read_regions(&self, from: &Sources) -> Vec<Region> {
+        let [records, _] = &from.records;
+        let records = records.iter().rev();
+        let read =
+            |record: &Record| regions::read(&Arc::new(self.read_record(record, from.first)?));
+        let records = records.filter(|record| record.kind() == Some(Kind::Region));
+        let mut found: Vec<Region> = Vec::new();
+        for region in (from.regions.iter().rev().cloned()).chain(records.filter_map(read)) {
+            if !found.iter().any(|newer| regions::is_for(newer, &region)) {
+                found.push(region);
+            }
+        }
+        found
     }
 
     /// Where the units of a page are that aren't at hand, and whether that is all of them. `None`: there is no memory for
@@ -1007,7 +1081,10 @@ impl<'a> Kept<'a> {
         let [records, _] = &from.records;
         for record in records.iter().rev() {
             let place = u64::from(record.batch);
-            let Some(kind) = record.kind().filter(|kind| *kind != Kind::Profile) else {
+            let Some(kind) = record
+                .kind()
+                .filter(|kind| !matches!(kind, Kind::Profile | Kind::Region))
+            else {
                 continue;
             };
             let optimized = kind == Kind::Optimized;
@@ -1024,7 +1101,7 @@ impl<'a> Kept<'a> {
                 all = false;
                 break;
             }
-            let mut units: Vec<Image> = Image::all_of(&Arc::new(record)).collect();
+            let mut units: Vec<Image> = Image::all_of(&Arc::new(record), 0).collect();
             while let Some(unit) = units.pop() {
                 count += 1;
                 let mut outdated = from.outdated.iter();
@@ -1261,6 +1338,57 @@ impl<'a> Kept<'a> {
         true
     }
 
+    /// Keeps a unit made from several pages, in place of an earlier one for the same entry: at hand, and for the file as long as those
+    /// that were [made with more care](Kept::add_optimized). `pages` says how many bytes each is from the first one, where the unit is
+    /// entered, and what is in it. None is kept if there are more than [`REGION_PAGES`]. No other call gives such a unit out, and
+    /// [`Kept::outdate`] doesn't touch it.
+    pub fn add_region(&self, ctx: Ctx, pages: &[(i64, PageDigest)], unit: &Image) {
+        let mut parted = self.parted.gone();
+        let region = (pages.into(), unit.clone());
+        let Some((_, page)) = pages.first() else {
+            return;
+        };
+        if pages.len() > REGION_PAGES || regions::entry(&region).is_none() || !self.has_room() {
+            return;
+        }
+        {
+            let mut new = self.new.lock();
+            new.list(ctx, &region, true, &mut parted.lists);
+            if new.most_waiting == 0 {
+                return;
+            }
+            if new.batch.size() >= new.most_waiting / 2 * 3 {
+                new.tally.lost += 1;
+                return;
+            }
+            new.batch.add_region(*page, ctx, region);
+            if new.busy || new.batch.size() < self.held {
+                return;
+            }
+        }
+        self.hand_over(UNITS, self.held, u64::MAX, PIECE, Who::Works);
+    }
+
+    /// The units of several pages of which this is one: those that are entered in it, and of the others those whose first page was asked
+    /// for in this run. So whoever asks for each page as it comes finds each unit by the last one of its pages. It reads the file only
+    /// if the page's own units aren't at hand either.
+    pub fn regions(&self, page: PageDigest, ctx: Ctx) -> Vec<Region> {
+        let key = (page, ctx);
+        let (mut gone, mut parted) = (self.going.gone(), self.parted.gone());
+        let listed = |new: &mut New, parted: &mut Vec<_>| {
+            let list = new.regions.get(&key, regions_size, parted);
+            list.map_or(Vec::new(), |list| list.clone())
+        };
+        {
+            let mut new = self.new.lock();
+            if new.places(&key, &mut gone.lists).is_some() {
+                return listed(&mut new, &mut parted.lists);
+            }
+        }
+        self.read(key);
+        listed(&mut self.new.lock(), &mut parted.lists)
+    }
+
     /// Forgets the units made from this word of a page, among others: others are to be made, which the file
     /// gets too. The next start then takes these.
     pub fn outdate(&self, page: PageDigest, ctx: Ctx, word: u32) {
@@ -1323,6 +1451,7 @@ impl<'a> Kept<'a> {
         if self.going.free(FREED_AT_REST)
             || self.forgotten.free(FREED_AT_REST)
             || self.unknown.free(FREED_AT_REST)
+            || self.parted.free(FREED_AT_REST)
         {
             return true;
         }
@@ -1379,7 +1508,7 @@ impl<'a> Kept<'a> {
         let places: Vec<Place> =
             places.map_or_else(Vec::new, |all| all.iter().filter(its).cloned().collect());
         if !places.is_empty() {
-            new.add_again(&page, &places, None);
+            new.add_again(&page, &places, &[], None);
             new.tally.lost = new.tally.lost.saturating_sub(count);
         }
         true
@@ -1636,7 +1765,8 @@ impl<'a> Kept<'a> {
                     }
                 }
             } else if let Some((places, _)) = self.places(&from) {
-                self.new.lock().add_again(&page, &places, start);
+                let regions = self.read_regions(&from);
+                self.new.lock().add_again(&page, &places, &regions, start);
             }
         }
         false
@@ -1676,6 +1806,15 @@ fn taken(places: &[Place]) -> Option<usize> {
     records.dedup_by(|a, b| Arc::ptr_eq(a, b));
     let records: usize = records.iter().map(|record| block(record.as_slice())).sum();
     Some(NODE + records + block(places))
+}
+
+/// What a list of units of several pages takes, of each what is one page's share.
+fn regions_size(list: &[Region]) -> Option<usize> {
+    let size = |region: &Region| {
+        let bytes = block(region.1.bytes()) + block(&*region.0);
+        bytes / region.0.len().max(1) + NODE
+    };
+    Some(list.iter().map(size).sum())
 }
 
 /// The bytes that what is known of a page takes, if that is there.
@@ -1851,7 +1990,7 @@ mod tests {
         let records = pages
             .into_iter()
             .flat_map(|(page, ctx)| units(disk, page, ctx));
-        let units = records.map(|record| Image::all_of(&Arc::new(record)).count());
+        let units = records.map(|record| Image::all_of(&Arc::new(record), 0).count());
         units.sum()
     }
 
@@ -1871,6 +2010,7 @@ mod tests {
         waiting: WAITING,
         index: AT_HAND,
         profiles: AT_HAND,
+        regions: AT_HAND,
     };
 
     #[test]
@@ -2227,6 +2367,62 @@ mod tests {
             }
             drop(kept);
             assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 0));
+            disk = disk.restarted();
+        }
+    }
+
+    #[test]
+    fn a_unit_of_several_pages_is_found_by_the_last_of_them_and_by_nothing_else() {
+        const OTHER: PageDigest = PageDigest(2);
+        const THIRD: PageDigest = PageDigest(3);
+        let mut disk = Disk::default();
+        let made = |target| Image::new(&full(target), &WORDS).unwrap();
+        let there = |kept: &Kept<'_>, page| -> Vec<_> {
+            let all = kept.regions(page, Ctx(0));
+            let target = |unit: &Image| unit.unit().exits[0].target;
+            all.iter()
+                .map(|(pages, unit)| (pages.to_vec(), target(unit)))
+                .collect()
+        };
+        let pages = [
+            (0, PAGE),
+            (-0x4000, OTHER),
+            (1 << 40, THIRD),
+            (0x8000, OTHER),
+        ];
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        kept.add_region(Ctx(0), &pages, &made(4));
+        kept.add_region(Ctx(0), &pages[..2], &made(8));
+        kept.add_region(Ctx(0), &[], &made(4));
+        kept.add_region(Ctx(0), &[(0, PAGE); REGION_PAGES + 1], &made(4));
+        let last = |target| Vec::from([(pages[..2].to_vec(), target)]);
+        assert_eq!(there(&kept, PAGE), last(8));
+        assert_eq!(there(&kept, OTHER), last(8));
+        assert!(kept.save());
+        drop(kept);
+        disk = disk.restarted();
+        for run in 1..4 {
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            // It isn't known yet that there is one, and this page has it once its first one comes.
+            assert_eq!(there(&kept, OTHER), []);
+            assert!(kept.get(PAGE, Ctx(0), 3, &WORDS).is_none());
+            assert!(kept.units(PAGE, Ctx(0)).list.is_empty());
+            kept.outdate(PAGE, Ctx(0), 3);
+            for page in [OTHER, PAGE] {
+                assert_eq!(
+                    there(&kept, page),
+                    last(4 + 4 * run),
+                    "{page:?} in run {run}"
+                );
+            }
+            assert_eq!(
+                kept.regions(PAGE, Ctx(1)).len() + kept.regions(THIRD, Ctx(0)).len(),
+                0
+            );
+            kept.add_region(Ctx(0), &pages[..2], &made(8 + 4 * run));
+            assert_eq!(there(&kept, OTHER), last(8 + 4 * run));
+            assert!(kept.save());
+            drop(kept);
             disk = disk.restarted();
         }
     }
@@ -2630,6 +2826,7 @@ mod tests {
         unit.code.resize(PIECE / 2, 0x90);
         let careful = Image::new(&full(8), &WORDS).unwrap();
         let profile = Profile::new(&[7; 100]).unwrap();
+        let parted = |page| [(0, PageDigest(page)), (0x4000, PageDigest(500 + page))];
         let mut others = 1000_u64..;
         for run in 0..6 {
             let kept = Kept::open(&disk, IDENTITY, ROOM);
@@ -2644,6 +2841,7 @@ mod tests {
                 for page in DEAR {
                     kept.add_optimized(PageDigest(page), Ctx(0), &careful);
                     kept.profiled(PageDigest(page), Ctx(0), &profile);
+                    kept.add_region(Ctx(0), &parted(page), &careful);
                 }
             }
             for (n, page) in others.by_ref().take(300).enumerate() {
@@ -2662,6 +2860,7 @@ mod tests {
             assert_eq!(kept.get(PageDigest(page), Ctx(0), 3, &WORDS), Some(full(8)));
             let known = kept.profile(PageDigest(page), Ctx(0));
             assert_eq!(known.as_ref(), Some(&profile));
+            assert_eq!(kept.regions(PageDigest(500 + page), Ctx(0)).len(), 1);
         }
         // Of the others the newest are there.
         let last = others.next().unwrap();

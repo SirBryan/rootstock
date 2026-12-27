@@ -271,7 +271,7 @@ mod tests {
     fn joined(images: &[Image]) -> Vec<Image> {
         let mut bytes = Vec::new();
         join(images, &mut bytes);
-        Image::all_of(&Arc::new(bytes)).collect()
+        Image::all_of(&Arc::new(bytes), 0).collect()
     }
 
     /// Whether the code of `part`, a unit, is at `base` of one it went into.

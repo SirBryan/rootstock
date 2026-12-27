@@ -72,9 +72,9 @@ impl Image {
         })
     }
 
-    /// The units of a record. It ends at what is none, and one that can't be placed is left out.
-    pub(crate) fn all_of(record: &Arc<Vec<u8>>) -> impl Iterator<Item = Image> {
-        let mut rest = Reader(record);
+    /// The units of a record from this byte on. It ends at what is none, and one that can't be placed is left out.
+    pub(crate) fn all_of(record: &Arc<Vec<u8>>, from: usize) -> impl Iterator<Item = Image> {
+        let mut rest = Reader(record.get(from..).unwrap_or_default());
         core::iter::from_fn(move || {
             let at = u32::try_from(record.len() - rest.0.len()).ok()?;
             let len = rest.u32().ok()? as usize;

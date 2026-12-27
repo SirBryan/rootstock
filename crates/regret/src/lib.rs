@@ -43,6 +43,8 @@ bounds! {
     LinkRun "links as a page changed its run" [],
     /// There were more profiles of pages at hand than may be.
     Profiles "profiles at hand" [],
+    /// The same of units of several pages.
+    Regions "units of several pages at hand" [],
 }
 
 /// Cycles of the CPU's clock, or 0 if nothing is counted.
