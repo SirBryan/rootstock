@@ -5678,6 +5678,9 @@ enum Before {
     /// One, by pages, which has a larger mapping of the same in their place then. That changes at once, as another one comes for the first
     /// time. All are one program.
     Larger,
+    /// Two, by one table, and one of them stays in the code. The other one's `TLBI` for a range has no `dsb` yet as the third changes one of
+    /// the pages, and by then nobody has the mark.
+    Lost,
 }
 
 /// What macOS does, more often than it comes about by chance: two programs have the same pages, by the same entry or by another kind, for all ASIDs or
@@ -5696,8 +5699,9 @@ enum Before {
 ///   nobody ran, or another ASID; and one of the two has noted the mapping before the other goes on.
 /// - *The same for who does the `TLBI`*: it has the mark, and its own table has the larger mapping since; it has looked, and another vCPU's
 ///   `TLBI` for the mapping by an address without code comes between that and the lock, as does the note of a third, who had walked before.
-/// - *Who lost the mark is not waited for*: a vCPU is in the code; a `TLBI` takes its mark, and has no `dsb` yet; somebody else comes to the
-///   run by a walk; and a second `TLBI` for the page has its `dsb` while the first vCPU is still there.
+/// - *Who lost the mark is not waited for*: a vCPU is in the code; a `TLBI` for a range takes its mark, and has no `dsb` yet; nobody has the
+///   mark by then, who sent that neither, as another loss is waited for by all; and a second `TLBI`, for one of the pages, has its `dsb`
+///   while the first vCPU is still there.
 /// - *A mark for a run that is gone*: a vCPU knows the run by its table, and has another program's space as a `TLBI` for a range takes the mark;
 ///   the run's last page goes then; the vCPU comes back and finds the same words; the next run gets the number, and the vCPU goes by its gate
 ///   without a walk; and a `TLBI` for a page alone asks who has walked. `who_comes_back_to_a_program_gets_no_run_that_went_meanwhile`.
@@ -5744,10 +5748,12 @@ fn random_of_shapes(number: u64) -> History {
         Before::TwoLate,
         Before::ByOneTable,
         Before::Larger,
-    ][random.below(5) as usize];
+        Before::Lost,
+    ][random.below(6) as usize];
+    let by_table = matches!(before, Before::ByOneTable | Before::Lost);
     let mut is_large = [random.one_in(2), random.one_in(2)];
     is_large[hot as usize] |= before == Before::TwoLate && !random.one_in(4);
-    is_large[hot as usize] &= before != Before::ByOneTable;
+    is_large[hot as usize] &= !by_table;
     is_large[hot as usize] |= before == Before::Larger;
     let entry = |random: &mut Random, part: usize| {
         if is_large[part] {
@@ -5760,7 +5766,7 @@ fn random_of_shapes(number: u64) -> History {
     let apart = random.below(3);
     for part in 0..PARTS {
         let most = match before {
-            Before::ByOneTable if part == hot => code[0],
+            Before::ByOneTable | Before::Lost if part == hot => code[0],
             Before::Larger if part == hot => to(Some(BY_PAGE)),
             // What two find first by a larger mapping, the third had by pages.
             Before::TwoLate if part == hot && is_large[part as usize] => {
@@ -5769,7 +5775,7 @@ fn random_of_shapes(number: u64) -> History {
             _ => entry(random, part as usize),
         };
         for program in 0..3 {
-            let is_other = program == apart && before != Before::ByOneTable || random.one_in(4);
+            let is_other = program == apart && !by_table || random.one_in(4);
             let by_page = if before == Before::TwoLate { 4 } else { 2 };
             let its = if is_other && is_large[part as usize] && !random.one_in(by_page) {
                 to(Some(BY_PAGE))
@@ -5886,8 +5892,9 @@ fn random_of_shapes(number: u64) -> History {
         }
     };
     let programs = [A, B, C, (1, root(1))];
-    let count =
-        2 + usize::from(matches!(before, Before::TwoLate | Before::Larger) || !random.one_in(4));
+    let count = 2 + usize::from(
+        matches!(before, Before::TwoLate | Before::Larger | Before::Lost) || !random.one_in(4),
+    );
     let late = (apart + 1 + random.below(2)) % 3;
     let list = |random: &mut Random, cpu: usize| {
         let changes = cpu == 0 || random.one_in(4);
@@ -5896,12 +5903,18 @@ fn random_of_shapes(number: u64) -> History {
             Before::TwoLate | Before::Larger => cpu == 0,
             Before::Any => random.one_in(2),
             Before::ByOneTable => true,
+            Before::Lost => cpu < 2,
         };
+        let next = hot * PART + (beside + PAGE) % (3 * PAGE);
         let mut list = Vec::new();
         if was_there {
             let mut there = Vec::new();
-            if matches!(before, Before::TwoLate | Before::Larger) {
-                there.push(Run(hot * PART + beside));
+            if !matches!(before, Before::Any | Before::Late | Before::ByOneTable) {
+                let at = hot * PART + beside;
+                there.push(Run(at));
+                if before == Before::Lost {
+                    there.extend([next, at, next, at].map(Run));
+                }
             }
             (0..=random.below(2)).for_each(|_| go(random, &mut there));
             list.extend(&there);
@@ -5918,7 +5931,10 @@ fn random_of_shapes(number: u64) -> History {
         }
         list.extend([Tell, Await(count)]);
         // The others are to have looked by then, as they come for the first time, and that takes them some steps.
-        if matches!((before, cpu), (Before::TwoLate, 0) | (Before::Larger, 0..2)) {
+        if matches!(
+            (before, cpu),
+            (Before::TwoLate, 0) | (Before::Larger, 0..2) | (Before::Lost, 2)
+        ) {
             let away = (1 - hot) * PART;
             list.extend((0..random.below(8)).map(|_| Run(away + random.below(3) * PAGE)));
         }
@@ -5932,6 +5948,29 @@ fn random_of_shapes(number: u64) -> History {
                 list.extend([Write(root(late) + hot * 8, same), Dsb, tlbi, Dsb]);
             }
             Before::Larger if cpu == 1 => change(random, &mut list, Some(late)),
+            Before::Lost => {
+                let asid = |random: &mut Random| random.one_in(2).then_some(1 + late as u16);
+                let (at, entry) = (hot * PART + beside, last(0) + beside / PAGE * 8);
+                let range = Drop::Pages {
+                    va: hot * PART,
+                    count: PAGES,
+                    asid: asid(random),
+                };
+                let page_of_it = page_of(at, asid(random), random.one_in(2));
+                match cpu {
+                    // From elsewhere, as it would have the mark again else, and its loss is one that is waited for.
+                    0 => {
+                        let away = (1 - hot) * PART;
+                        list.extend([Run(away), Tlbi(range, EVERYWHERE), Run(away), Dsb]);
+                    }
+                    // By the jumps between two pages it never comes out.
+                    1 => (0..6).for_each(|n| list.push(Run(if n % 2 == 0 { next } else { at }))),
+                    _ => {
+                        list.extend([Write(entry, page(frame(12), global)), Dsb]);
+                        list.extend([Tlbi(page_of_it, EVERYWHERE), Dsb]);
+                    }
+                }
+            }
             Before::TwoLate | Before::Larger => list.push(Run(hot * PART + beside)),
             _ => {}
         }
@@ -5974,7 +6013,7 @@ fn random_of_shapes(number: u64) -> History {
         .map(|cpu| {
             let its = match (before, cpu) {
                 (Before::Late, 1) | (Before::TwoLate, 0) => apart,
-                (Before::TwoLate | Before::Larger, _) => late,
+                (Before::TwoLate | Before::Larger | Before::Lost, _) => late,
                 _ => random.below(4),
             };
             (programs[its as usize], list(random, cpu))
