@@ -120,9 +120,10 @@ fn door(goes: &[Vec<u16>], head: u16, wish: u16, code: &Code<'_>) -> Option<u16>
             if to != from + 1 || (code.is_led)(from, to) {
                 let flow = code.flow(from);
                 let is_far = matches!(flow, Flow::Call(_) | Flow::CallReg | Flow::JumpReg);
-                // A return comes to where the unit with the call goes on, and nowhere else.
-                let is_led =
-                    is_far || flow != Flow::Ret && (!code.must_pay || (code.is_led)(from, to));
+                // A return comes to where the unit with the call goes on, and that leads elsewhere if the unit ends behind the call.
+                let is_return = flow == Flow::Ret && to > 0;
+                let by = if is_return { to - 1 } else { from };
+                let is_led = is_far || !is_return && !code.must_pay || (code.is_led)(by, to);
                 let known = led.entry(to).or_default();
                 *known = (known.0 | is_led, known.1 | is_far, known.2 + 1);
                 *its.entry(to).or_default() += 1;
@@ -222,7 +223,7 @@ fn worth(mut ways: Vec<(&[u16], bool)>, code: &Code<'_>) -> usize {
     const WORD: usize = 1;
     const LINK: usize = 6;
     const LOOKUP: usize = 45;
-    const LEAVES: usize = 90;
+    const LEAVES: usize = 45;
     let (mut stay, mut all, mut each, mut at) = (ONE, 0, 0, 1);
     while stay > 0 {
         let before = ways[0].0[at - 1];

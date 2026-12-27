@@ -247,9 +247,10 @@ fn site_of(from: &Key, target: &Target) -> Option<Site> {
 
 /// Words that samples were at and those where their vCPUs had come into its units, in order, and how many: those of this start and of
 /// earlier ones. Of the latter only the piece is known, and the first unit there stands for it.
-fn met(key: &Key) -> [Met; 2] {
+fn met(key: &Key) -> [Met; 3] {
     let before = own().before.get(key).cloned().unwrap_or_default();
-    hot::met(key).map(|mut met| {
+    let [met, doors, inner] = hot::met(key);
+    let [met, doors] = [met, doors].map(|mut met| {
         met.extend(before.iter().map(|&(piece, samples)| {
             let first = u16::from(piece) * PIECE as u16;
             let mut its = first..first + PIECE as u16;
@@ -265,7 +266,8 @@ fn met(key: &Key) -> [Met; 2] {
             is_same
         });
         met
-    })
+    });
+    [met, doors, inner]
 }
 
 /// Goes on with a page that has been asked for long enough, if there is one.
@@ -467,7 +469,8 @@ pub(crate) fn tell() {
 }
 
 /// Makes better code from each word of a page on where the vCPUs that were met came into its units, unless there is some already. So whoever
-/// was met in a quick unit comes to the better code the next time, whichever words another region has.
+/// was met in a quick unit comes to the better code the next time, whichever words another region has. Where they had come to in the middle of
+/// a unit there is to be one of its own first, and the page has another turn once there is.
 fn make(key: &Key, asked: &Asked) {
     /// So few are chance.
     const FEW: u16 = if better::IS_FORCED { 1 } else { 3 };
@@ -475,14 +478,25 @@ fn make(key: &Key, asked: &Asked) {
         return;
     };
     let mut land = Known::default();
-    let mut doors = met(key)[1].clone();
-    doors.sort_by_key(|&(_, count)| Reverse(count));
+    let [_, doors, inner] = met(key);
     let mut unknown: Vec<Key> = Vec::new();
+    let mut is_split = false;
     let cache = host::cache();
-    let is_open =
-        |door: &u16| cache.is_start(key, (*door).into()) && !cache.has_region(key, (*door).into());
-    let doors = doors.into_iter().filter(|(door, _)| is_open(door));
-    for (door, samples) in doors.take_while(|its| its.1 >= FEW).take(DOORS) {
+    // Those that units end at already are as good as the others.
+    let doors = doors.into_iter().map(|its| (its, false));
+    let inner = inner.into_iter();
+    let inner = inner.map(|its| (its, !cache.is_split(key.frame, its.0)));
+    let mut doors: Vec<((u16, u16), bool)> = doors.chain(inner).collect();
+    let is_open = |door: u16, is_inner: bool| {
+        is_inner || cache.is_start(key, door.into()) && !cache.has_region(key, door.into())
+    };
+    doors.retain(|&((door, samples), is_inner)| samples >= FEW && is_open(door, is_inner));
+    doors.sort_by_key(|&((_, samples), _)| Reverse(samples));
+    for ((door, samples), is_inner) in doors.into_iter().take(DOORS) {
+        // One may be there twice, or a region has come to it on the way.
+        if !is_open(door, is_inner) {
+            continue;
+        }
         idle::breathe();
         let mut walk = Walk::new(first.clone(), &mut land);
         let words = walk.goes((0, door), BREAK);
@@ -505,10 +519,15 @@ fn make(key: &Key, asked: &Asked) {
             since: asked.since,
             pages: walk.grounds.iter().map(|ground| ground.key).collect(),
             door,
+            is_inner,
             leads: leads(&walk.grounds),
             words,
         });
+        is_split |= fate == Fate::Split;
         hot::came_to(key, &its, fate);
+    }
+    if is_split {
+        ask_for(key, asked.since, asked.waited, false);
     }
     if unknown.is_empty() {
         return;

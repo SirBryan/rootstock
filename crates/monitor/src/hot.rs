@@ -120,6 +120,9 @@ struct Page {
     /// The words where the vCPUs that were met came into their units, in order, and how many. Whoever was met in a function that a unit
     /// calls counts for that unit as well: better code that begins there goes through the call.
     doors: Vec<(u16, u16)>,
+    /// Words in the middle of units where these vCPUs had come back to from a call though there is a region where the unit is entered, or that
+    /// begin a loop in the unit. To have a region there takes [another unit](cache::Cache::split_at).
+    inner: Vec<(u16, u16)>,
     /// How many of these were in such functions.
     called: u32,
     /// The samples in each piece that later starts aren't told of yet, and how many they are.
@@ -183,6 +186,8 @@ pub(crate) enum Fate {
     Waits,
     /// Its way was asked for, and is not all there yet.
     Asked,
+    /// Units are to end where it is entered, first.
+    Split,
     /// The way goes through more pages than are noted.
     ManyPages,
     /// It comes back to no word often enough.
@@ -213,11 +218,12 @@ pub(crate) enum Fate {
     /// The same, and the region has gone.
     Dropped,
 }
-const FATES: usize = 23;
+const FATES: usize = 24;
 const NAMES: [Fate; FATES] = [
     Fate::Cold,
     Fate::Waits,
     Fate::Asked,
+    Fate::Split,
     Fate::ManyPages,
     Fate::NoLoop,
     Fate::OneUnit,
@@ -286,13 +292,14 @@ pub(crate) fn came_to(key: &Key, words: &Words, fate: Fate) {
 /// Words of a page, in order, and how many samples.
 pub(crate) type Met = Vec<(u16, u16)>;
 
-/// The words of a page that samples were at, and those where their vCPUs had come into its units. The work's alone.
-pub(crate) fn met(key: &Key) -> [Met; 2] {
+/// The words of a page that samples were at, those where their vCPUs had come into its units, and those in the middle of units that were as
+/// good. The work's alone.
+pub(crate) fn met(key: &Key) -> [Met; 3] {
     // SAFETY: as above.
     let counted = unsafe { &*COUNTED.0.get() };
     let page = counted.get(key);
     page.map_or_else(Default::default, |page| {
-        [page.met.clone(), page.doors.clone()]
+        [page.met.clone(), page.doors.clone(), page.inner.clone()]
     })
 }
 
@@ -584,6 +591,7 @@ fn page_of<'a>(counted: &'a mut BTreeMap<Key, Box<Page>>, key: &Key) -> &'a mut 
             built: Vec::new(),
             met: Vec::new(),
             doors: Vec::new(),
+            inner: Vec::new(),
             called: 0,
             fresh: Vec::new(),
             fresh_all: 0,
@@ -618,6 +626,33 @@ fn add(to: &mut Met, word: u16) {
     }
 }
 
+/// The last word in front of one in a unit where a region would have caught whoever ran there, but for the unit's own entry `door`: the head
+/// of the loop that it is in, or if there is a region at the entry the word behind a call. `None`: there is none.
+///
+/// It goes by the words as they stand, and may be wrong about what is in the unit.
+fn inner(key: &Key, door: u16, word: u16) -> Option<u16> {
+    /// So far behind the word is looked for the branch of its loop.
+    const NEAR: u16 = 256;
+    let flow = |word: u16| guest::word(key, word).map(|word| a64::decode(word).flow());
+    let is_call = |word: &u16| matches!(flow(*word), Some(Flow::Call(_) | Flow::CallReg));
+    let call = (door..word).rev().find(is_call).map(|call| call + 1);
+    let to = |at: u16| match flow(at) {
+        Some(Flow::Jump(bytes) | Flow::Cond(bytes)) if bytes <= 0 => {
+            u16::try_from(i64::from(at) + bytes / 4).ok()
+        }
+        _ => None,
+    };
+    let end = word.saturating_add(NEAR).min(runtime::PAGE_WORDS as u16);
+    let heads = (word..end).filter_map(to);
+    let head = heads.filter(|head| (door..=word).contains(head)).max();
+    let has_region = || host::cache().has_region(key, door.into());
+    if head.is_some() || call.is_some() && has_region() {
+        head.max(call)
+    } else {
+        None
+    }
+}
+
 fn count(counted: &mut BTreeMap<Key, Box<Page>>, sample: Sample) {
     let Sample {
         key,
@@ -637,15 +672,19 @@ fn count(counted: &mut BTreeMap<Key, Box<Page>>, sample: Sample) {
             key: page,
             word: at,
         };
-        let at = Site {
+        let is_at = Site {
             key,
             word: word as u16,
         };
-        calls().met(at, call, is, &mut idle::breathe);
+        calls().met(is_at, call, is, &mut idle::breathe);
         // The byte in front of where the call comes back to is the call's.
         if let Some((caller, door)) = host::cache().entered(sample.call[0] - 1) {
+            let inner = inner(&caller, door, at);
             let page = page_of(counted, &caller);
             add(&mut page.doors, door);
+            if let Some(inner) = inner {
+                add(&mut page.inner, inner);
+            }
             page.called = page.called.saturating_add(1);
             if page.since == 0 {
                 page.since = x86::rdtsc();
@@ -664,6 +703,9 @@ fn count(counted: &mut BTreeMap<Key, Box<Page>>, sample: Sample) {
     let door = door.map(|(_, door)| door);
     if let Some(door) = door {
         add(&mut page.doors, door);
+        if let Some(inner) = inner(&key, door, word as u16) {
+            add(&mut page.inner, inner);
+        }
     }
     let piece = (word / PIECE) as u8;
     match page.fresh.iter_mut().find(|its| its.0 == piece) {

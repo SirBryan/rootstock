@@ -24,6 +24,9 @@ pub(crate) struct Way {
     pub(crate) pages: Vec<Key>,
     /// The word of the first page where vCPUs come in.
     pub(crate) door: u16,
+    /// Whether a vCPU that comes there goes on in the middle of a unit. Then the page's units are to end there first, if there is anything to
+    /// win.
+    pub(crate) is_inner: bool,
     /// Which words of these pages are linked to which.
     pub(crate) leads: BTreeSet<(u16, u16)>,
     /// With a [`BREAK`] behind each go.
@@ -64,6 +67,7 @@ pub(crate) struct Told {
     ways: AtomicU64,
     no_loop: AtomicU64,
     known: AtomicU64,
+    split: AtomicU64,
     refused: AtomicU64,
     changed: AtomicU64,
     not_placed: AtomicU64,
@@ -78,6 +82,7 @@ pub(crate) static TOLD: Told = Told {
     ways: AtomicU64::new(0),
     no_loop: AtomicU64::new(0),
     known: AtomicU64::new(0),
+    split: AtomicU64::new(0),
     refused: AtomicU64::new(0),
     changed: AtomicU64::new(0),
     not_placed: AtomicU64::new(0),
@@ -143,7 +148,7 @@ pub(crate) fn tell(now: u64, second: u64) {
     }
     let of = |what: &AtomicU64| what.load(Relaxed);
     log::log!(
-        "regions: at {} ms: samples inside {}, in quick code {}; ways {}: made {}, no loop {}, had one {}, refused {}, changed {}, not placed {}; {} ms of idle vCPUs",
+        "regions: at {} ms: samples inside {}, in quick code {}; ways {}: made {}, no loop {}, had one {}, split {}, refused {}, changed {}, not placed {}; {} ms of idle vCPUs",
         now / (second / 1000),
         of(&TOLD.inside),
         of(&TOLD.quick),
@@ -151,6 +156,7 @@ pub(crate) fn tell(now: u64, second: u64) {
         of(&TOLD.made),
         of(&TOLD.no_loop),
         of(&TOLD.known),
+        of(&TOLD.split),
         of(&TOLD.refused),
         of(&TOLD.changed),
         of(&TOLD.not_placed),
@@ -166,6 +172,7 @@ pub(crate) fn make(way: Way) -> Fate {
         since,
         pages,
         door,
+        is_inner,
         leads,
         words,
     } = way;
@@ -178,22 +185,23 @@ pub(crate) fn make(way: Way) -> Fate {
             usize::from(word) % PAGE_WORDS,
         );
         let key = pages.get(page);
-        key.is_some_and(|key| host::cache().is_start(key, word as u32))
+        is_inner && page == 0 && word == usize::from(door)
+            || key.is_some_and(|key| host::cache().is_start(key, word as u32))
     };
     let code = Code {
         words: &all,
         pages: &at,
         is_start: &is_start,
-        is_led: &|from, to| leads.contains(&(from, to)),
+        is_led: &|from, to| is_inner && to == door || leads.contains(&(from, to)),
         must_pay: !IS_FORCED,
     };
     idle::breathe();
     if cfg!(feature = "counts") {
-        tell_way(&pages, &all, &words);
+        tell_way("way", &pages, &all, &words);
     }
     let around = path::of(&words, BREAK, door, &code);
     let mut fate = match around {
-        Ok(path) => place(&pages, path, since),
+        Ok(path) => place(&pages, path, since, is_inner),
         Err(path::No::Loop) => Fate::NoLoop,
         Err(path::No::Door) => Fate::OneUnit,
     };
@@ -205,7 +213,7 @@ pub(crate) fn make(way: Way) -> Fate {
     ) {
         idle::breathe();
         if let Some(path) = path::straight(&words, BREAK, door, &code) {
-            fate = place(&pages, path, since);
+            fate = place(&pages, path, since, is_inner);
         }
     }
     count(match fate {
@@ -214,13 +222,14 @@ pub(crate) fn make(way: Way) -> Fate {
         Fate::NoLoop | Fate::OneUnit | Fate::ManyPages => &TOLD.no_loop,
         Fate::Changed => &TOLD.changed,
         Fate::Alone | Fate::Overtaken | Fate::NoRoom => &TOLD.not_placed,
+        Fate::Split => &TOLD.split,
         _ => &TOLD.refused,
     });
     fate
 }
 
-/// Makes a better unit of a path through these pages, and puts it in place.
-fn place(pages: &[Key], mut path: Vec<u16>, since: u64) -> Fate {
+/// Makes a better unit of a path through these pages, and puts it in place, or if `is_inner` has units end there first.
+fn place(pages: &[Key], mut path: Vec<u16>, since: u64, is_inner: bool) -> Fate {
     let begun = x86::rdtsc();
     // The region begins with the page where it is entered, and has none that it doesn't come to.
     let pages: Vec<Key> = path::number_anew(&mut path)
@@ -234,15 +243,22 @@ fn place(pages: &[Key], mut path: Vec<u16>, since: u64) -> Fate {
     let mut all = Vec::new();
     copy(&pages, &mut all);
     if cfg!(feature = "counts") {
-        log::log!("better: {} pages: {path:x?}", pages.len());
+        tell_way("path", &pages, &all, &path);
     }
     if host::cache().has_region(&pages[0], path[0].into()) {
+        if is_inner {
+            // Older units go past it.
+            return split(&pages[0], path[0]);
+        }
         return Fate::Known;
     }
     let image = match improve(&all, &pages, &path) {
         Ok(image) => image,
         Err(fate) => return fate,
     };
+    if is_inner {
+        return split(&pages[0], path[0]);
+    }
     // They may have become others meanwhile. From this moment on the cache sees to that.
     let now = host::cache().now();
     copy(&pages, &mut all);
@@ -285,11 +301,24 @@ fn place(pages: &[Key], mut path: Vec<u16>, since: u64) -> Fate {
     Fate::Beside
 }
 
-/// Writes a way to the log, all numbers but the lengths as hexadecimal ones: its pages, the ARM words that it
+/// Has the units of a page end in front of a word, in this start and in the file.
+fn split(key: &Key, word: u16) -> Fate {
+    // The file first, or a vCPU would have the old ones from there again.
+    if let Some(digest) = host::cache().digest(key) {
+        host::kept().outdate(digest, key.ctx, word.into());
+    }
+    if host::cache().split_at(key, word) {
+        Fate::Split
+    } else {
+        Fate::Alone
+    }
+}
+
+/// Writes a way or the path that is made of it to the log, all numbers but the lengths as hexadecimal ones: its pages, the ARM words that it
 /// comes to by number, and then their numbers in order, `FIRST+COUNT` for those that follow one another.
-fn tell_way(pages: &[Key], code: &[u32], words: &[u16]) {
+fn tell_way(what: &str, pages: &[Key], code: &[u32], words: &[u16]) {
     const A_LINE: usize = 32;
-    log::log!("way: pages {pages:x?}");
+    log::log!("{what}: pages {pages:x?}");
     let mut known: Vec<u16> = words.to_vec();
     known.sort_unstable();
     known.dedup();
@@ -299,13 +328,13 @@ fn tell_way(pages: &[Key], code: &[u32], words: &[u16]) {
         .collect();
     for some in known.chunks(A_LINE) {
         idle::breathe();
-        log::log!("way: words {some:x?}");
+        log::log!("{what}: words {some:x?}");
     }
     let runs: Vec<&[u16]> = words.chunk_by(|a, b| *a != BREAK && a + 1 == *b).collect();
     for some in runs.chunks(A_LINE) {
         idle::breathe();
         let some: Vec<(u16, usize)> = some.iter().map(|run| (run[0], run.len())).collect();
-        log::log!("way: runs {some:x?}");
+        log::log!("{what}: runs {some:x?}");
     }
 }
 
