@@ -1770,18 +1770,25 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
     let runs = [Run(0), Run(FAR), Run(0)];
     let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
     words.insert(last(1), page(frame(0), false));
-    let its = Drop::Page {
+    let its = |asid| Drop::Page {
         va: 0,
-        asid: Some(1),
+        asid: Some(asid),
         last: true,
     };
-    for drop in [Drop::Asid(1), its] {
+    // The third is for the other one first, which finds the same as before.
+    let before = Tlbi(its(2), EVERYWHERE);
+    for (before, drop) in [
+        (None, Drop::Asid(1)),
+        (None, its(1)),
+        (Some(before), its(1)),
+    ] {
         let change = [
             Write(last(0), page(frame(9), false)),
             Dsb,
             Tlbi(drop, EVERYWHERE),
             Dsb,
         ];
+        let change: Vec<_> = before.into_iter().chain(change).collect();
         let turn = |to| [&[Do::Program(to)][..], &runs].concat();
         // Told of it while it is in the other program, or whenever.
         for waits in [&[Tell, Await(2)][..], &[Tell]] {
@@ -1849,6 +1856,38 @@ fn a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it() {
             }
         }
     }
+}
+
+/// The code of a page changes, so it is no longer among those that a `TLBI` looks for. A vCPU may still be in it, whom the
+/// `TLBI` for another page of its block waits for.
+#[test]
+fn a_tlbi_waits_for_who_is_still_in_a_page_of_the_block_whose_code_changed() {
+    let mut words = tables(&[&[None], &[Some(1)], &[None]], false);
+    words.insert(root(0), block(LARGE, false));
+    let its = Drop::Page {
+        va: 3 * PAGE,
+        asid: Some(1),
+        last: true,
+    };
+    hold(&History {
+        words,
+        cpus: vec![
+            (A, vec![Run(0), Tell, Run(0), Run(0)]),
+            (C, vec![Await(1), Tlbi(Drop::Code(LARGE), EVERYWHERE), Tell]),
+            (
+                C,
+                vec![
+                    Await(1),
+                    Write(root(0), 0),
+                    Dsb,
+                    Await(2),
+                    Tlbi(its, EVERYWHERE),
+                    Dsb,
+                ],
+            ),
+        ],
+        units: 32,
+    });
 }
 
 /// EL0 and EL1 run code at one address, of one program after the other.
