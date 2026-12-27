@@ -12,6 +12,8 @@
 //! that are read before they are written or a border comes, if one of the ways has them. One that is written
 //! first stays in hand if the way that is taken most has it, as it needn't be stored then.
 //!
+//! What is to be moved on the way to a branch's target is moved before the branch if it is little ([`Maps::lean`]).
+//!
 //! A part starts from the homes around it. It then takes in the register that gains most, in place of the one
 //! it uses least or in a home that is free, as long as that saves more than the moves cost. Each use and each
 //! move counts as often as it is likely to happen: a loop goes round [`TURNS`] times, and a branch goes
@@ -37,6 +39,8 @@ const ONCE: u32 = 1 << 9;
 const MOST: u32 = ONCE << 9;
 /// A region with fewer instructions, and without a loop, is left in the plan.
 const SMALL: usize = 6;
+/// So many registers are stored or loaded before a branch, and more on the way to its target.
+const LEAN: u32 = 2;
 
 /// A set of registers: X0 to X30 and SP in the lower half, and V0 to V31 in the upper one.
 pub(crate) type Set = u64;
@@ -131,6 +135,9 @@ pub(crate) struct Maps {
     /// bring, and [`FREE`] for the others.
     fixed: Vec<u16>,
     states: Vec<Held>,
+    /// The conditional branches before which what the way to their target needs may be done, by their steps in order,
+    /// and what the loop writes that each is in.
+    leans: Vec<(u32, Set)>,
     /// The maps that rows name.
     named: Vec<RegisterMap>,
     /// Some of them, each at a place that [`Held`] says. One that has lost its place gets another number.
@@ -166,6 +173,7 @@ impl Maps {
             part: take(&mut buffers.part),
             fixed: take(&mut buffers.fixed),
             states: take(&mut buffers.states),
+            leans: take(&mut buffers.leans),
             named: take(&mut buffers.named),
             ids: [(held, MapId::PLAN); IDS],
         };
@@ -278,6 +286,41 @@ impl Maps {
         held.changed |= 1 << register;
     }
 
+    /// Where the registers are to be before a conditional branch, if they are `now` as the step before it has left
+    /// them, so that nothing is left to do on the way to its target, which has them `there`: what the vCPU lacks is
+    /// stored, and what is missing comes home. `None`: as they are.
+    ///
+    /// Done on the way it would be in a piece at the unit's end, and that is a jump more. Before the branch it is done on
+    /// the other way too: so only little, not for a way that ends the program, and no store that the loop makes
+    /// again each time round.
+    pub(crate) fn lean(&self, now: &Held, step: usize, to: Option<usize>) -> Option<Held> {
+        let at = self
+            .leans
+            .binary_search_by_key(&step, |&(at, _)| at as usize);
+        let (_, writes) = self.leans[at.ok()?];
+        let there = to.map_or(Some(self.plan()), |to| self.fixed(to))?;
+        let Way { stores, loads, .. } = self.way(now, &there);
+        let is_back = to.is_some_and(|to| to <= step);
+        let part = self.part[step];
+        // The steps behind the branch are in the branch's part, or say where the registers are.
+        let is_at_home = part == there.part && (now.own == 0 || now.part == part);
+        if stores | loads == 0
+            || stores.count_ones() + loads.count_ones() > LEAN
+            || stores & (now.plan | if is_back { 0 } else { writes }) != 0
+            || loads != 0 && (!is_at_home || loads & (there.plan | now.own) != 0)
+            || self.in_the_way(there.part, loads) & now.plan != 0
+        {
+            return None;
+        }
+        let before = Held {
+            part: if loads == 0 { now.part } else { part },
+            own: now.own | loads,
+            changed: now.changed & !stores,
+            ..*now
+        };
+        self.way(&before, &there).is_none().then_some(before)
+    }
+
     /// What is to be done between two places.
     pub(crate) fn way(&self, from: &Held, to: &Held) -> Way {
         let mut same = from.plan & to.plan;
@@ -350,6 +393,7 @@ impl Maps {
         buffers.part = emptied(self.part);
         buffers.fixed = emptied(self.fixed);
         buffers.states = emptied(self.states);
+        buffers.leans = emptied(self.leans);
         buffers.named = emptied(self.named);
     }
 }
@@ -373,6 +417,8 @@ struct Part {
     plan: u32,
     /// The number of its homes.
     homes: u16,
+    /// What is written in it. Of the whole region it doesn't say that.
+    writes: Set,
 }
 
 impl Part {
@@ -387,6 +433,7 @@ impl Part {
             ways: 0,
             plan: 0,
             homes: PLAN,
+            writes: 0,
         }
     }
 
@@ -558,6 +605,7 @@ pub(crate) struct Buffers {
     part: Vec<u16>,
     fixed: Vec<u16>,
     states: Vec<Held>,
+    leans: Vec<(u32, Set)>,
     named: Vec<RegisterMap>,
 }
 
@@ -665,7 +713,7 @@ fn scan(blocks: &mut Blocks, parts: &mut [Part], steps: &[Step]) {
 
 /// Finds what is in hand where each block begins. `back` are the ways back, from one block to another. What
 /// they lead through is gone through twice, and what isn't settled by then costs a move too many.
-fn flow(blocks: &mut Blocks, order: &[u16], parts: &[Part], back: &[(u16, u16)]) {
+fn flow(blocks: &mut Blocks, order: &[u16], parts: &mut [Part], back: &[(u16, u16)]) {
     // From the first place in the order that a way leads back to, to the last that one comes from.
     let place = |block: u16| order.iter().position(|&at| at == block);
     let first = back.iter().filter_map(|&(_, to)| place(to)).min();
@@ -676,13 +724,14 @@ fn flow(blocks: &mut Blocks, order: &[u16], parts: &[Part], back: &[(u16, u16)])
         backwards(blocks, &order[loops]);
     }
     let mut at = 0;
-    for part in &parts[1..] {
+    for part in &mut parts[1..] {
         while blocks.all[at].start != part.start {
             at += 1;
         }
         let inside = blocks.all[at..].iter().take_while(|b| b.start < part.end);
         let writes = inside.fold(0, |all, block| all | block.defs);
         (blocks.all[at].loop_end, blocks.all[at].loop_writes) = (part.end, writes);
+        part.writes = writes;
     }
     forwards(blocks, order);
     if let Some(loops) = loops {
@@ -744,6 +793,11 @@ fn fix(maps: &mut Maps, steps: &[Step], blocks: &Blocks, parts: &[Part]) {
     for block in blocks.real() {
         let part = parts[block.part].homes;
         maps.part[block.start..block.end].fill(part);
+        let last = block.end - 1;
+        let dies = |to: usize| blocks.all[usize::from(blocks.number[to])].dies;
+        if steps[last].kind == Kind::Cond && !steps[last].to().is_some_and(dies) {
+            maps.leans.push((last as u32, parts[block.part].writes));
+        }
         if steps[block.start].leader || part != before {
             let homes = &maps.homes[usize::from(part)];
             let own = block.comes & homes.own;

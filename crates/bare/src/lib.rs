@@ -101,6 +101,7 @@ macro_rules! cases {
 /// All cases. Their places for `x0` are behind those of [`PROGRAMS`].
 pub const CASES: &[Case] = cases! {
     "all" 1
+    "branches" 1
     "calls" 1
     "exits" 1
     "far" 1

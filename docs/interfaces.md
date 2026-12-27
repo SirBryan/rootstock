@@ -130,6 +130,7 @@ registers that have a home in it. A home that the plan gave to another register 
   unit doesn't know, and a stub that leaves it.
 - **Behind a call the unit starts with the plan again**: the load comes in front of the first use, or on the way into the loop that has it. This is code of the return point, which belongs to the caller.
 - **Where ways meet**, all of them bring the same registers: those with a home there that one of the ways has and that are read before they are written or a border comes. One that is written first comes along if the way that is taken most has it, so that it isn't stored for nothing. What else has changed is stored first.
+- **What a conditional branch's target wants moved is moved before the branch**, if that is at most two stores or loads of registers' places in the vCPU: on both ways then, so that the way to the target is one jump and not two. More of them, and those towards the end of the program, are done on that way, in a piece at the unit's end.
 
 So nothing about a unit's own registers is known to another unit, and links, drops and a callee that is translated again need no check for it. Rules 1 and 2 hold as they stand: the map of a row says for
 every ARM register whether its value is in the host register or in the vCPU, at each host instruction, so faults, interrupts and `Row` need nothing new. **No register is taken for dead by the ABI**: a

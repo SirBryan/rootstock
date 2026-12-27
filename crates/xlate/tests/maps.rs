@@ -652,6 +652,47 @@ fn a_loop_finds_what_a_function_wrote_to_a_register_that_only_the_outer_one_keep
     }
 }
 
+/// Two branches over instructions that use registers without a host register in the plan. The first one's target wants
+/// X12, which only the other way has used, and the second one's wants X13 in the vCPU, where the next unit looks for it.
+const BRANCHES: [u32; 9] = [
+    0xb400_0062, // cbz x2, over two
+    0x9100_418c, // add x12, x12, #16
+    0x9100_418c, // add x12, x12, #16
+    0x8b0c_0183, // add x3, x12, x12
+    0x8b03_01ad, // add x13, x13, x3
+    0xb400_0064, // cbz x4, over two
+    0x8b0c_01a5, // add x5, x13, x12
+    0x8b0d_00a5, // add x5, x5, x13
+    0xd503_201f, // nop
+];
+
+/// A register is loaded or stored before the branch, and the branch leads right to its target: no code lies behind that of
+/// the last word. Whoever stops the program on either way finds the registers.
+#[test]
+fn a_branch_whose_target_wants_a_register_moved_is_one_jump() {
+    for plan in plans() {
+        let mut unit = Unit::default();
+        let mut translator = Translator::new(plan.clone());
+        let (hints, peek) = (Hints::NONE, &mut NoPeek);
+        translator.translate(&BRANCHES, 0, Ctx(0), &hints, peek, &mut unit);
+        assert!(unit.maps.len() > 1, "no register came home");
+        let in_order = unit.side.is_sorted_by_key(|row| row.word);
+        assert!(in_order, "{:#?}", unit.side);
+        let mut tester = Tester::new(translator, plan).unwrap();
+        for ways in 0..4 {
+            let (mut state, memory) = start(ways);
+            (state.x[2], state.x[4]) = (ways & 1, ways >> 1);
+            let program = Case {
+                words: BRANCHES.to_vec(),
+                state,
+                memory,
+            };
+            let wrong = compare_program(&mut tester, &program);
+            assert!(wrong.is_none(), "ways {ways}: {}", wrong.unwrap());
+        }
+    }
+}
+
 /// Nearly every store of a register to its place, taken out of a unit, is missed: by the row behind it or by who
 /// reads the place next. Else the test on every unit here says little. The few others store what is there.
 #[test]

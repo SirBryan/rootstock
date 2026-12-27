@@ -524,6 +524,9 @@ impl<'a> Emitter<'a> {
             self.rearrange(there, step.word, NEVER);
             self.gains = gains;
         }
+        if step.kind == Kind::Cond {
+            self.lean(step);
+        }
         let before = self.start();
         let mut result = emit(self, &step.inst);
         let lost = self.lost.or(self.asm.flags_lost()).is_some();
@@ -573,6 +576,21 @@ impl<'a> Emitter<'a> {
         let there = to.map_or(self.maps.plan(), |to| self.leads_to(to));
         self.rearrange(there, branch.word, NEVER);
         self.open_users(to.is_some_and(|to| self.steps[to].open), branch.word, NEVER);
+    }
+
+    /// Before a conditional branch: moves the registers so that the jump may lead right to its target, if that is worth it.
+    fn lean(&mut self, branch: &Step) {
+        let to = branch.to();
+        let (open, needs) = to.map_or((false, 0xf), |to| {
+            (self.steps[to].open, self.steps[to].needs)
+        });
+        if open != self.open || needs != 0 && !self.flags.are_saved() {
+            // The jump leads to a piece in any case.
+            return;
+        }
+        if let Some(there) = self.maps.lean(&self.now, self.at, to) {
+            self.rearrange(there, branch.word, NEVER);
+        }
     }
 
     /// Goes to the code of a step, from another map.

@@ -6,6 +6,7 @@
 //! has counted from the one line to the other. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod all;
+mod branches;
 mod calls;
 mod click;
 pub(crate) mod common;
@@ -29,6 +30,7 @@ pub(crate) fn run(number: usize, name: &str) {
     RUNNING.store(number, SeqCst);
     match name {
         "all" => all::run(),
+        "branches" => branches::run(),
         "calls" => calls::run(),
         "exits" => exits::run(),
         "far" => far::run(),
