@@ -4039,6 +4039,46 @@ fn who_comes_back_to_pages_in_a_row_hears_of_a_tlbi_for_another_one_of_them() {
     }
 }
 
+/// A vCPU finds code by the first larger mapping in a part, just as that changes. The `TLBI` names another page of it, where no code is, so
+/// that whoever does it may think that there is nobody to wait for. Or the vCPU is there already.
+#[test]
+fn a_tlbi_for_a_page_without_code_is_for_the_code_that_the_same_mapping_has() {
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[None], &[None]], global);
+        for n in 0..PAGES {
+            words.insert(last(1) + n * 8, page_of_row(LARGE + n * PAGE, global));
+            words.insert(last(2) + n * 8, page_of_row(LARGE + ROW + n * PAGE, global));
+        }
+        for (before, after) in [
+            (to(Some(1)), to(Some(2))),
+            (block(LARGE, global), block(LARGE + PART, global)),
+        ] {
+            words.insert(root(0) + 8, before);
+            for asid in [None, Some(1)] {
+                let change = [
+                    Write(root(0) + 8, 0),
+                    Dsb,
+                    Tlbi(page_of(PART + 3 * PAGE, asid, false), EVERYWHERE),
+                    Dsb,
+                    Write(root(0) + 8, after),
+                    Dsb,
+                ];
+                let runs = [Run(PART), Run(PART)];
+                let history = History {
+                    words: words.clone(),
+                    cpus: vec![
+                        (A, [&[Run(0), Await(1), Start][..], &runs, &runs].concat()),
+                        (C, [&[Tell, Await(2)][..], &change].concat()),
+                    ],
+                    units: 32,
+                };
+                hold(&history);
+                hold_stops(&history, &[(0, 1, 200)], &[1, 0]);
+            }
+        }
+    }
+}
+
 /// Two vCPUs find a page by the first larger mapping in a part, for two programs. For one of them it changes, and the `TLBI`, which names a
 /// page without code, saw nobody's note of such a mapping. If the other program's vCPU notes it next, that is no word for the first
 /// one, which has walked before the change: it must not take that for a note from before its walk.
