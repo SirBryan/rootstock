@@ -596,6 +596,52 @@ fn a_tlbi_for_one_cpu_finds_that_a_table_is_gone() {
 }
 
 #[test]
+fn a_table_that_was_given_up_and_used_for_something_else_is_not_walked() {
+    for told in [false, true] {
+        let (machine, shape) = machine(false, 40);
+        let mut one = One::new(&machine, shape);
+        one.set(NEAR, MEMORY | OPEN);
+        one.touch(NEAR);
+        let link = machine.world().guest.table_above(0, NEAR) + (NEAR >> 25) * 8;
+        let table = machine.world().tables[&link];
+        // Nothing leads to the table any more, and then it holds something that looks like an entry.
+        machine.world().tables.insert(link, 0);
+        if told {
+            one.invalidate_here(Op::All);
+        }
+        one.set(NEAR + PAGE, (MEMORY + PAGE) | OPEN);
+        let missing = |level| {
+            Err(Failed::Arm(Fault {
+                reason: Reason::Translation,
+                level,
+            }))
+        };
+        assert_eq!(one.fill(NEAR + PAGE), missing(2));
+        assert_eq!(one.reach(NEAR + PAGE), None);
+        // Another table takes its place.
+        machine.world().tables.insert(link, SPARE_TABLE | 3);
+        assert_eq!(one.fill(NEAR + PAGE), missing(3));
+        // And the first one again.
+        machine.world().tables.insert(link, table);
+        one.touch(NEAR + PAGE);
+        assert_eq!(one.reach(NEAR + PAGE), Some(MEMORY + PAGE));
+    }
+}
+
+#[test]
+fn a_page_beside_the_last_one_is_found_by_the_tables_of_its_own_space() {
+    let (machine, shape) = machine(true, 40);
+    let mut one = One::new(&machine, shape);
+    for (space, page) in [(0, 1), (1, 2), (0, 3), (1, 4)] {
+        one.enter(space);
+        let va = NEAR + page * PAGE;
+        one.set(va, (MEMORY + (page + 10) * PAGE) | OPEN | NOT_GLOBAL);
+        one.touch(va);
+        assert_eq!(one.reach(va), Some(MEMORY + (page + 10) * PAGE));
+    }
+}
+
+#[test]
 fn pages_that_became_a_run_go_with_any_address_of_it() {
     const RUN: u64 = 1 << 52;
     let (machine, shape) = machine(false, 40);

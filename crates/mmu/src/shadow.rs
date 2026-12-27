@@ -50,7 +50,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 
 use crate::regime::Regime;
-use crate::walk::{Access, Fault, LastTable, Leaf, Noted, Tables, Walker};
+use crate::walk::{Access, Fault, LastTable, Leaf, Noted, Path, Tables, Walker};
 
 mod watch;
 
@@ -459,9 +459,11 @@ pub struct Shadow {
     asleep: bool,
     waiting_for: u64,
     watch: Watch,
+    /// How the last walk for a fault in the low and in the high half got to its last table. The next one mostly gets to the same.
+    paths: [Option<Path>; 2],
 }
 
-const _: () = assert!(size_of::<Shadow>() <= 1024);
+const _: () = assert!(size_of::<Shadow>() <= 1536);
 
 /// `N` times the same, made on the heap: `Box::new` would have them on the stack first.
 fn many<T: Clone, const N: usize>(value: T) -> Box<[T; N]> {
@@ -530,6 +532,7 @@ impl Shadow {
             asleep: false,
             waiting_for: 0,
             watch: Watch::new(&shape, cpu),
+            paths: [None; 2],
         };
         for frame in (1..shape.frames).rev() {
             s.release(h, frame);
@@ -1257,9 +1260,14 @@ impl Shadow {
         );
         loop {
             let tables = Noted::new(h);
-            let mut walker = Walker::new(&tables, regime);
+            let path = &mut self.paths[usize::from(is_high(va))];
+            let mut walker = Walker::along(&tables, regime, path.as_ref(), va);
+            let is_along = walker.is_along();
             let allowed = |leaf: Leaf| leaf.check(access, user, pan).map(|()| leaf);
             let leaf = walker.walk(va, user).and_then(allowed);
+            if !is_along && let Some(new) = walker.path(va) {
+                *path = Some(new);
+            }
             let found = leaf
                 .map_err(Failed::from)
                 .and_then(|leaf| self.kind(h, regime, va, leaf));

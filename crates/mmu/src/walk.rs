@@ -17,44 +17,108 @@ impl<T: Tables + ?Sized> Tables for &T {
     }
 }
 
+/// The most levels that tables have.
+const LEVELS: usize = 4;
+
 /// Tables that note what one [`walk`] reads of them. The same walk would read just that again, one word after the other, as
 /// long as each is the same: so if all are, it would end the same.
 pub(crate) struct Noted<'a, T> {
     tables: &'a T,
-    words: Cell<[(u64, Option<u64>); Noted::<()>::LEVELS]>,
+    words: [Cell<(u64, Option<u64>)>; LEVELS],
     count: Cell<usize>,
-}
-
-impl<T> Noted<'_, T> {
-    const LEVELS: usize = 4;
 }
 
 impl<'a, T: Tables> Noted<'a, T> {
     pub(crate) fn new(tables: &'a T) -> Noted<'a, T> {
         Noted {
             tables,
-            words: Cell::new([(0, None); Noted::<()>::LEVELS]),
+            words: [const { Cell::new((0, None)) }; LEVELS],
             count: Cell::new(0),
         }
     }
 
     /// Whether all that was read is still so.
     pub(crate) fn is_same(&self) -> bool {
-        let words = self.words.get();
-        let mut read = words.iter().take(self.count.get());
-        read.all(|&(at, word)| self.tables.read(at) == word)
+        let mut read = self.words.iter().take(self.count.get()).map(Cell::get);
+        read.all(|(at, word)| self.tables.read(at) == word)
     }
 }
 
 impl<T: Tables> Tables for Noted<'_, T> {
     fn read(&self, at: u64) -> Option<u64> {
         let word = self.tables.read(at);
-        let (mut words, count) = (self.words.get(), self.count.get());
-        assert!(count < words.len(), "a walk of more than {count} levels");
-        words[count] = (at, word);
-        self.words.set(words);
+        let count = self.count.get();
+        assert!(count < LEVELS, "a walk of more than {count} levels");
+        self.words[count].set((at, word));
         self.count.set(count + 1);
         word
+    }
+}
+
+/// How a [`walk`] got to a table of the last level, for later ones of addresses that this table is for too.
+///
+/// It says nothing of what is there now, so nobody has to be told of a `TLBI`. Whoever goes along it reads all of its entries
+/// again, and takes it only if each is what it was: by the registers, a walk begins at the first of them, and each says where the
+/// next is. So it is the walk that a new one would be, without the time that a CPU waits for one entry to know where the next is.
+/// A table that has been given up since, and holds something else now, is not on it: one of the entries has led elsewhere since.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Path {
+    /// Where it begins, and the width that physical addresses had: they are all that a walk takes from the registers on its way.
+    first: Table,
+    pa_bits: u32,
+    /// The entries on it, each with its address, as many as are not 0: one of a table never is.
+    entries: [(u64, u64); LEVELS - 1],
+    /// Where it ends, as in [`Walker::last`].
+    last: (u64, Table),
+}
+
+impl<'a, 'b, T: Tables> Walker<'a, Noted<'b, T>> {
+    /// As [`Walker::new`], for one walk of `va` that may go along `path`.
+    pub(crate) fn along(
+        tables: &'a Noted<'b, T>,
+        regime: &'a Regime,
+        path: Option<&Path>,
+        va: u64,
+    ) -> Walker<'a, Noted<'b, T>> {
+        let is_same = |path: &Path| {
+            let mut entries = path.entries.iter().take_while(|entry| entry.1 != 0);
+            va >> path.last.1.width == path.last.0
+                && path.pa_bits == regime.pa_bits
+                && first_table(regime, va) == Ok(path.first)
+                && entries.all(|&(at, entry)| tables.read(at) == Some(entry))
+        };
+        let last = path.filter(|path| is_same(path)).map(|path| path.last);
+        if last.is_none() {
+            tables.count.set(0);
+        }
+        Walker {
+            tables,
+            regime,
+            last,
+        }
+    }
+
+    /// Whether it goes along the path that it was given. Before it has walked.
+    pub(crate) fn is_along(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// The way that the walk of `va` went, if it got to a table of the last level below another one.
+    pub(crate) fn path(&self, va: u64) -> Option<Path> {
+        let last = self.last?;
+        let mut entries = [(0, 0); LEVELS - 1];
+        let read = self.tables.words.iter().map(Cell::get);
+        // Behind them is the last level's own.
+        let before = self.tables.count.get() - 1;
+        for (to, (at, entry)) in entries.iter_mut().zip(read).take(before) {
+            *to = (at, entry?);
+        }
+        Some(Path {
+            first: first_table(self.regime, va).ok()?,
+            pa_bits: self.regime.pa_bits,
+            entries,
+            last,
+        })
     }
 }
 
@@ -191,7 +255,7 @@ pub struct Walker<'a, T> {
 }
 
 /// A table on the way to a mapping.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Table {
     half: Half,
     at: u64,
@@ -542,5 +606,94 @@ fn run_bits(h: &Half, level: u32) -> u32 {
         (K4, _) => 4,
         (K16, 2) | (K64, _) => 5,
         (K16, _) => 7,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::{LEVELS, Noted, Path, Tables, Walker, walk};
+    use crate::regime::{Regime, Registers};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    const PAGE: u64 = 0x4000;
+    /// So many pages from this on may be tables. Some of them are beyond physical addresses of `NARROW` bits.
+    const AT: u64 = (1 << NARROW) - 3 * PAGE;
+    const NARROW: u32 = 35;
+    const PAGES: u64 = 6;
+
+    #[derive(Default)]
+    struct Memory {
+        words: RefCell<HashMap<u64, u64>>,
+        reads: Cell<usize>,
+    }
+
+    impl Tables for Memory {
+        fn read(&self, at: u64) -> Option<u64> {
+            self.reads.set(self.reads.get() + 1);
+            let there = (AT..AT + PAGES * PAGE).contains(&at);
+            there.then(|| self.words.borrow().get(&at).copied().unwrap_or(0))
+        }
+    }
+
+    /// 16 KiB pages and 47 bits: tables of 2048, 2048 and 2048 entries below one of as many.
+    fn regime(table: u64, pa_bits: u32, flat: bool) -> Regime {
+        let registers = Registers {
+            sctlr: 1,
+            tcr: 17 | 2 << 14 | 1 << 23 | 5 << 32 | u64::from(flat) << 41,
+            ttbr0: table,
+            pa_bits,
+            ..Registers::default()
+        };
+        Regime::new(&registers).unwrap()
+    }
+
+    #[test]
+    fn a_walk_along_a_path_ends_as_a_new_one_does_whatever_has_changed() {
+        let mut state = 1_u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) % n
+        };
+        let memory = Memory::default();
+        let mut path: Option<Path> = None;
+        let (mut along, mut table) = (0, AT);
+        let (mut pa_bits, mut flat) = (48, false);
+        for _ in 0..200_000 {
+            match below(40) {
+                0 => table = AT + below(PAGES) * PAGE,
+                1 => pa_bits = if pa_bits == 48 { NARROW } else { 48 },
+                2 => flat = !flat,
+                3..8 => {
+                    // A few entries of a few tables: to other tables and pages, with rights above them, or to nothing.
+                    let at = AT + below(PAGES) * PAGE + below(3) * 8;
+                    let rights = [0, 0, 1 << 59, 1 << 60, 1 << 61, 1 << 62][below(6) as usize];
+                    let entry = (AT + below(PAGES) * PAGE) | 0x443 | rights;
+                    let entry = if below(6) == 0 { 0 } else { entry };
+                    memory.words.borrow_mut().insert(at, entry);
+                }
+                _ => {}
+            }
+            let regime = regime(table, pa_bits, flat);
+            let va = [14, 25, 36].map(|shift| below(8).min(2) << shift);
+            let (va, user) = (va.iter().sum::<u64>() + 0x123, below(2) == 0);
+            let expected = walk(&memory, &regime, va, user);
+            let tables = Noted::new(&memory);
+            let mut walker = Walker::along(&tables, &regime, path.as_ref(), va);
+            let is_along = walker.is_along();
+            assert_eq!(walker.walk(va, user), expected);
+            memory.reads.set(0);
+            assert!(tables.is_same());
+            if is_along {
+                along += 1;
+                assert_eq!(memory.reads.get(), 3, "all that it stands on");
+            } else if let Some(new) = walker.path(va) {
+                path = Some(new);
+            }
+        }
+        assert!(along > 20_000, "{along}");
+        assert!(path.unwrap().entries.len() < LEVELS);
     }
 }
