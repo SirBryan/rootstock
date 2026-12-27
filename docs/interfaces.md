@@ -245,8 +245,10 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 - **A unit ends where another of its page begins.** `ends` has all words at which units of the page are entered already, those in the translation file among them, and the unit goes only as far as the first of them on each
   way: code that several ways lead to is translated for one of them. A word in the middle of a loop doesn't end a unit that comes from outside of it, or the loop would pay for the border each time round. A unit made earlier
   stays as it is when a later one begins in the middle of it, so both have the words from there to the next entry. `ends` is part of no key: the way on is an exit like any other, so a unit is right whatever `ends` said.
-- **Where a vCPU comes back to the middle of a unit, nobody keeps what it gets.** An interrupt or a fault can stop it at any instruction, and the way back is a jump there that no code has. So if the word before goes on to
-  this one (`Translate::goes_on`) and no code asked for it, the unit is in the cache like any other, but not in the translation file or at hand: the next interrupt is at another place.
+- **A vCPU that comes back to the middle of a unit goes on in that unit**, at a row that says it may be entered (`enter`, below). An interrupt or a fault can stop it at any instruction, and the way back is a jump there that no code
+  has. The unit need not be the one that it left, nor the vCPU the same: `Cache::find_back` asks what `find` asks, and gives the last entries before the word, and `Cache::row_near` looks for it behind these,
+  both without the lock. A vCPU remembers some of these places and goes there without a walk, as by a lookup table (`Cache::again`). No table or link ever leads to such a place, as the registers are not where units meet.
+  Where there is no such row, or a vCPU has come back so often that the way by the runtime has cost more, it gets a unit that begins there. If the word before goes on to this one (`Translate::goes_on`), that is in the cache like any other, but not in the translation file or at hand: the next interrupt is at another place.
 - **A unit reads words of one 16 KiB page only**, when made at run time. Ahead of time it may span pages; then its key holds all of them.
 - **Signing a pointer gives the pointer, and checking one gives it back, always.** Speed is worth more here than the protection. The guest still sees pointer authentication in its identity
   registers, as arm64e code asks for it. PACGA gives a cheap mix of its operands: the same for the same ones, and otherwise different, as those who compare its results expect. The key is left out, as ring 3 has no address for it.
@@ -260,9 +262,14 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 
 ```rust
 /// One ARM instruction's (or fused group's) host range. Rule 1 of section 9 is written in these.
-pub struct Row { pub host: u32, pub word: u32, pub len: u8, pub flags: FlagsAt, pub map: MapId, pub commit: u16 }
+pub struct Row { pub host: u32, pub word: u32, pub len: u8, pub flags: FlagsAt, pub map: MapId, pub commit: u16, pub enter: bool }
 pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 ```
+
+**`enter` says that a vCPU may go on at the row's start whatever it did before**, with the registers where the row's map has them and NZCV where `flags` says. Every register is in its place in the vCPU as well then, which the runtime has filled: the code may count on that until it changes the register, as on what it has stored there itself. So the code from there on counts on nothing but the ARM CPU's state:
+in between a debugger may have written registers, or a signal's handler have been left. False is always right, and is what a row says unless its emitter knows better. It is false where a later row of the unit counts on something that
+an earlier instruction left: a vector register's upper bits known to be zero or its lanes no NaN, a scratch register that still holds a value, flags that are in EFLAGS as well as in memory, the sum that a switch's index comes from, an ISB
+that has done the next one's work. It is false also for whatever is no start of an ARM instruction on the unit's main way, and while the pages of programs are open to EL1.
 
 **Stubs**: where translated code asks the runtime. `call` with `rax`, `rcx`, `rdx` as arguments and results; every other register is kept unless the table says otherwise.
 
@@ -420,6 +427,10 @@ impl Cache {
     pub fn marking(self, sets: Box<[&'static MarkSet]>) -> Cache;            // each vCPU finds pages by itself: these are the marks of each. For all of the monitor's; `run-user` has one program and no marks
     /// The unit and the host address, which this vCPU may enter from now on. `None` if there is no unit, `look` does not find the page, or its bytes may have changed after `since` or wait for `compare`.
     pub fn find(&self, cpu: usize, k: &Key, word: u32, since: Moment, look: impl FnMut(&mut [Asked])) -> Option<Found>;
+    /// The same for a vCPU that no code sent there: where no unit begins, the last entries before it, and the row behind one of them to go on with. That is good as long as a unit that was found.
+    pub fn find_back(&self, cpu: usize, k: &Key, word: u32, since: Moment, look: impl FnMut(&mut [Asked])) -> Option<WayBack>;   // Entry(Found) or Near(Near)
+    pub unsafe fn row_near(&self, near: &Near, word: u32) -> Option<(Middle, Origin)>;   // no lock
+    pub unsafe fn again(&self, cpu: usize, place: &Middle) -> Option<Origin>;   // without a walk, if that very unit still stands and the vCPU has its page's mark; no lock
     /// `compare` and `tagged` take the lock only for a frame that may have been dropped or met a tag, and `digest` only for a page without units.
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
     pub fn place(&self, k: Key, walk: impl Into<Walk>, digest: Option<PageDigest>, u: &Image, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
