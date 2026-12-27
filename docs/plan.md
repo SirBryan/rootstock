@@ -456,6 +456,15 @@ at 84998379 with 05716334:
 KVM left the virtual machine 26 000 times a second with the apps and 1 900 times when idle. The same start just before 05716334, by which a `TLBI` for one program leaves what others use, had 53.2 % in
 all, 54.1 % with the apps: waits for locks and for other vCPUs were 18 points of it.
 
+**What was tried for the faults of our tables, and is not in.** A start of macOS 26 like that one, 330 s, each form once with every fault counted, on a loaded Zen 4, so the counts say more than the times
+(2026-12-26). It has 3.47 million faults that only fill our tables. In 13 % a vCPU sees the page for the first time. Nearly all others fill what was there before and had not changed: 28 % after another program on the vCPU, as
+each has tables of its own, 23 % after a `TLBI` for all vCPUs of that one page, 15 % after the program's tables were thrown away and 13 % after it had missed too many `TLBI`s to be told of each.
+
+- *A fault fills the pages beside its own as well*, up to the eight whose entries lie in one line of ARM's table: 43 % fewer faults, 1.98 million. But each took 4.3 us and not 2.4, 8.4 s together both times. In a test
+  program on plain memory a fill takes 780 cycles with seven neighbours and 425 without.
+- *An entry that a `TLBI` for all vCPUs names stays if ARM's table still says the same*: 32 % fewer faults, 2.37 million. For that 56 million entries were read again, 0.9 million of which had changed, and a change of
+  tables took 15.4 us and not 5.5.
+
 What the translation file does for a start of macOS 26, on 1 vCPU of a Zen 4 that has a load of 11 to 23 from other programs, 4 GiB in the VM, and 6 GiB on the host for it and the file, 2026-12-26. Both forms have what a run made of a page as
 one unit. Starts in turns, each build with its own file; the sums are from other runs, up to 60 s after ssh answers:
 
