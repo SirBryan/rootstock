@@ -4,7 +4,9 @@ use crate::arm::{
     is_plain,
 };
 use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
-use mmu::{Access, Failed, Fault, Filled, Key, Op, Reason, Regime, Registers, Shadow, Shape};
+use mmu::{
+    Access, Failed, Fault, Filled, Hardware, Key, Op, Reason, Regime, Registers, Shadow, Shape,
+};
 
 pub(crate) const PAGE: u64 = 0x4000;
 pub(crate) const NEAR: u64 = 1 << 25;
@@ -150,6 +152,14 @@ impl<'a> One<'a> {
     fn invalidate_here(&mut self, op: Op) {
         let regime = self.on.machine.world().guest.spaces[self.space].regime;
         self.shadow.invalidate_here(&self.on, &regime, op);
+    }
+
+    /// The `TLBI`s that take away what several programs had by a table, and one `dsb`.
+    fn tell(&mut self, each: bool, va: u64, len: u64) {
+        for op in to_all(self.on.machine, each, va, len) {
+            self.shadow.invalidate(&self.on, op);
+        }
+        self.shadow.finish(&self.on, 0);
     }
 
     /// `TLBI` and `dsb`.
@@ -1598,6 +1608,17 @@ const GLOBAL: u64 = OPEN | 1 << 7;
 /// The ASID of a program that ends, whose `TLBI`s name all that it had: what is global there goes from every space.
 const ENDED: u16 = 0xfff0;
 
+/// One for `each` ASID, or one for all.
+fn to_all(machine: &Machine, each: bool, va: u64, len: u64) -> Vec<Op> {
+    let mut asids: Vec<Option<u16>> = vec![None];
+    if each {
+        let w = machine.world();
+        asids = w.guest.spaces.iter().map(|s| Some(s.key.asid)).collect();
+    }
+    let op = |asid| Op::Range { asid, va, len };
+    asids.into_iter().map(op).collect()
+}
+
 /// Where a space's entry is that leads to the table of [`COMMON`].
 fn link_of(machine: &Machine, space: usize) -> u64 {
     machine.world().guest.table_above(space, NEAR) + (COMMON >> 25) * 8
@@ -1658,9 +1679,9 @@ fn a_tlbi_for_one_asid_takes_nothing_from_others_where_nobody_wrote() {
     }
 }
 
-/// A `TLBI` for one ASID takes global pages from every space, also where only what leads to their table has changed.
+/// A table that programs share goes from all of them by a `TLBI` for each ASID, as what leads there goes for the ASID named alone, or by one for all.
 #[test]
-fn a_library_that_leaves_every_program_goes_from_all_by_a_tlbi_for_one_asid() {
+fn a_library_that_leaves_every_program_goes_from_all_once_each_is_told() {
     // Nothing is there then, a block, another table with the same entries, or the same one, which takes the right to run from its pages.
     for to in [
         0,
@@ -1670,7 +1691,7 @@ fn a_library_that_leaves_every_program_goes_from_all_by_a_tlbi_for_one_asid() {
     ] {
         for len in [1 << 25, 4 << 25, PAGE] {
             // Before the others are back, one of them may find what is there now.
-            for finds in [false, true] {
+            for (finds, each) in [(false, false), (false, true), (true, false), (true, true)] {
                 let (machine, shape) = machine(true, 80);
                 let library = TABLES_AT + 40 * PAGE;
                 for table in [library, library + PAGE] {
@@ -1696,8 +1717,8 @@ fn a_library_that_leaves_every_program_goes_from_all_by_a_tlbi_for_one_asid() {
                     let link = link_of(&machine, space);
                     machine.world().tables.insert(link, to);
                 }
-                one.invalidate(Some(ENDED), COMMON, len);
-                let case = format!("{to:#x}, {len:#x}, {finds}");
+                one.tell(each, COMMON, len);
+                let case = format!("{to:#x}, {len:#x}, {finds}, {each}");
                 assert_eq!(one.reach(COMMON), None, "{case}");
                 if finds && to != 0 {
                     one.touch(COMMON);
@@ -1711,7 +1732,80 @@ fn a_library_that_leaves_every_program_goes_from_all_by_a_tlbi_for_one_asid() {
     }
 }
 
-/// One program may do less with a library than another by its own entry above the table, and then the other no more than that either.
+/// Nobody owes a `TLBI` for what is written to a table that nothing leads to. If it is back in its old place before a space that had pages of
+/// it is used again, the way there is the one that the space knew.
+#[test]
+fn a_library_that_was_away_and_came_back_as_another_goes_from_all() {
+    for (sleeps, finds, each, quarter) in
+        (0..32).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0, n / 8 * 512))
+    {
+        let (machine, shape) = machine_of(1, true, 80, 2);
+        let library = TABLES_AT + 40 * PAGE;
+        let pages = [0, 1].map(|n| COMMON + (quarter + n) * PAGE);
+        let ats = [0, 1].map(|n| library + (quarter + n) * 8);
+        for (n, at) in (0..).zip(ats) {
+            let entry = (MEMORY + n * PAGE) | GLOBAL;
+            machine.world().tables.insert(at, entry);
+        }
+        let mut one = One::new(&machine, shape);
+        let on = On { cpu: 1, ..one.on };
+        let mut other = Shadow::new(&on, shape, 1, Some(RESERVED));
+        let spaces = [0, 1, 3];
+        for space in spaces {
+            let link = link_of(&machine, space);
+            machine.world().tables.insert(link, library | 3);
+        }
+        for round in 0..9 {
+            one.enter(spaces[round % 3]);
+            pages.iter().for_each(|&va| one.touch(va));
+            one.invalidate(Some(ENDED), COMMON, 1 << 25);
+            one.settle();
+        }
+        for space in spaces {
+            one.enter(space);
+            pages.iter().for_each(|&va| one.touch(va));
+        }
+        for space in spaces {
+            let link = link_of(&machine, space);
+            machine.world().tables.insert(link, 0);
+        }
+        let case = format!("{sleeps}, {finds}, {each}, {quarter}");
+        if sleeps {
+            one.shadow.sleep(&one.on);
+            // A store leaves its CPU's buffer in time, but here only if told to, and the other vCPU waits until it sees this one asleep.
+            Hardware::fence(&one.on);
+            for op in to_all(&machine, each, COMMON, 1 << 25) {
+                other.invalidate(&on, op);
+            }
+            other.finish(&on, 0);
+        } else {
+            one.tell(each, COMMON, 1 << 25);
+            assert_eq!(pages.map(|va| one.reach(va)), [None; 2], "{case}");
+        }
+        one.write_at(None, ats[0], (MEMORY + 5 * PAGE) | GLOBAL);
+        for space in spaces {
+            let link = link_of(&machine, space);
+            machine.world().tables.insert(link, library | 3);
+        }
+        if sleeps {
+            one.shadow.wake(&one.on);
+            assert_eq!(one.reach(pages[0]), None, "{case}");
+        }
+        if finds {
+            one.touch(pages[0]);
+            assert_eq!(one.reach(pages[0]), Some(MEMORY + 5 * PAGE), "{case}");
+        }
+        for space in [0, 1] {
+            one.enter(space);
+            let left = pages.map(|va| one.reach(va));
+            assert_eq!(left, [None; 2], "{case}: {space}");
+            one.touch(pages[0]);
+            assert_eq!(one.reach(pages[0]), Some(MEMORY + 5 * PAGE), "{case}");
+        }
+    }
+}
+
+/// One program may do less with a library than another by its own entry above the table. If the other comes to that, it is told by its ASID.
 #[test]
 fn a_library_goes_where_it_loses_a_right_that_another_program_never_had() {
     const NEVER_RUN: u64 = 1 << 60;
@@ -1732,7 +1826,8 @@ fn a_library_goes_where_it_loses_a_right_that_another_program_never_had() {
     one.touch(COMMON);
     let link = link_of(&machine, 0);
     machine.world().tables.insert(link, library | 3 | NEVER_RUN);
-    one.invalidate(Some(ENDED), COMMON, 1 << 25);
+    let asid = machine.world().guest.spaces[0].key.asid;
+    one.invalidate(Some(asid), COMMON, 1 << 25);
     assert_eq!(one.reach(COMMON), None);
 }
 
@@ -1887,8 +1982,7 @@ fn libraries_come_to_stay_as_programs_change() {
         }
         let before = machine.world().reads;
         one.invalidate(Some(ENDED), COMMON, 1 << 25);
-        // The walk to the table reads one word of each above it.
-        looks += usize::from(machine.world().reads > before + 2);
+        looks += usize::from(machine.world().reads != before);
     }
     assert_eq!(gone, 2, "once for each space");
     // While everyone keeps it, and nobody has written to it, the entries are not looked at.
