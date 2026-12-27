@@ -138,7 +138,7 @@ guest's memory, and a new monitor makes it again.
 | A kick that a vCPU hasn't had yet, for a lock that macOS waits for | `KICKS` in the monitor | Goes out, a bit for each vCPU. Without it that vCPU would sleep until its next interrupt |
 | Each interrupt's enable, group, priority, route, trigger, pending and active; each vCPU's mask, binary points, mode, active priorities, group enables, and whether its redistributor is awake; the distributor's groups | `gic` | Goes out |
 | The SPIs' lines, and rises not yet taken over | `Shared.level`, `Shared.raised` | The VMM's: it saves both words as they are |
-| The virtual counter | `Shown::cntvct_offset`, from the time-stamp counter | Goes out as one count, read after the last vCPU has stopped, as nothing that anybody has seen may be later. The new monitor makes an offset by which it goes on from there, on its own host's rate. **So the time in between doesn't exist for the counter**, the deadlines of the timers included |
+| The virtual counter | `Shown::cntvct_offset`, from the time-stamp counter | Goes out as one count, read after the last vCPU has stopped, as nothing that anybody has seen may be later. The new monitor makes an offset by which it goes on from there, on its own host's rate. **So the time in between doesn't exist for the counter**, the deadlines of the timers included; why, see *The clock* below |
 | The AES engine: key word, beginning, mask, status, last flag, words of an unfinished command, and whether it is QEMU's | `aes` | Goes out. The keys don't: the new machine has them in its `Boot` |
 | RAM, the firmware's memory, memory that devices share with the guest (`Shared.plain`), every device | QEMU | QEMU saves it, but for `plain`: that it makes anew from where the devices are |
 | Shadow tables, watches, address spaces, what is known of faults and sites | `mmu`, `host`, `tables` | Made again by faults |
@@ -166,23 +166,31 @@ where it would else wait for PSCI's orders, once its switch says that it is on. 
 
 **A state is used once.** As soon as the guest runs, its disk goes on from there, and the memory in the state knows of a disk that is no more: a second machine from the same state would write over the first one's file systems.
 So the VMM marks a state as used, on the disk and for good, *before* the first ARM instruction, and refuses it if any file of the machine has changed since it was saved: the disk, the auxiliary storage. Beside the state stand the QEMU, the monitor and the form that it is for.
-Who saves writes to another name, then syncs, renames, and only then ends the old machine; the file goes once the new one runs.
+Who saves writes to another name, then syncs, renames, and only then ends the old machine; the file goes once the new one runs. A save that was cut off leaves that other name behind, with the user's memory in it, so the next
+start of this machine removes it. A state never lies in memory that programs share (`/dev/shm`), where it would outlive whoever wrote it and nobody would count it.
+(A test without a disk may take one state twice.)
+
+**How it is seen that a file has not changed:** by its length and by the time of its last change, in nanoseconds, for every file of the machine, those that a disk is an overlay of included. Nobody reads a whole disk to find out. So one gap stays: a disk that somebody puts back
+with other contents, the old length and the old time is taken for the right one, and a copy that keeps times does just that. A disk that has no such time, as a partition or a logical volume that the guest may write to, can't be told from a used one: such a machine isn't saved, is told so, and runs on.
 
 **When a state is refused, the machine starts anew, and its disk is as after a power cut**: the user logs in again, macOS repairs its file system as it does after one, and documents are as their programs last saved them. The user is told which it was, and why, before that start, and nothing deletes the state meanwhile.
 So suspending must never be the only copy of anything: it stands in for leaving the machine on, not for saving. Before it saves, whoever asks for it could have the guest write its files out, which makes that case mild.
-(A test without a disk may take one state twice.)
 
-**What the seconds are.** The mark: from the command to a desktop that can be used in less than 5 s with 8 GiB of memory. Not measured. The monitor's part is some 30 KB of state, then faults and units for what the guest touches first, as after any switch to a program that ran a while ago. The memory decides, and it is best read whole
+**What the seconds are.** The mark: from the command to a desktop that can be used in less than 5 s with 8 GiB of memory. Measured on 27 December 2026, macOS 26 with 8 GiB on a host with Intel's graphics (Iris Xe), three runs, the memory packed by QEMU's own zstd streams: 3.4 to 3.6 s to suspend, and 2.0 to 2.5 s from the new QEMU's start to the first right picture.
+Not packed is for fast disks. The monitor's part is some 30 KB of state, then faults and units for what the guest touches first, as after any switch to a program that ran a while ago. The memory decides, and it is best read whole
 into large pages of the machine's own, before the guest runs. Measured on 27 December 2026 on a host with an NVMe disk of 7 GB/s (980 PRO, btrfs), with a file of 2.15 GB that was not in the host's memory: 8 threads that read
 pieces of 2 MiB took 0.85 to 0.99 s, one thread 1.2 s, and 4 KiB at a time 2.2 to 3.1 s. So 8 GiB are 3.5 to 3.9 s, and pages of zeros need not be read. A file mapped privately is there at once, but each page that is touched first costs
 60 µs from the disk and 2.5 from the host's memory, and it has small pages for good.
+To read it while the VMM still starts, a starter makes the memory and hands it over: a memfd that is sealed against shrinking (`F_SEAL_SHRINK`), as the kernel lets the graphics device share no other. The starter sees to that before the start, or the machine could never be saved.
 
 **What the design leaves to others to answer:**
 - *The graphics device* saves and loads its state for x86-64 guests, on AMD and Intel and not on NVIDIA. Nothing in that is bound to the kind of guest, but for two things: it takes up its way for interrupts again after a load, and ours is another; and it puts pieces of its memory into the
   guest's addresses after the load and before the guest runs. For the monitor that is `Shared.plain`, as at any time.
 - *The small devices of `vmapple`*: the AES engine, the firmware's block device, the configuration, the clock and the one for panics have no saved state in QEMU yet, and QEMU doesn't say so.
-- *The clock.* The guest's counter stands still, and the machine's clock doesn't. Whether macOS puts its time right by itself, and how soon, is seen in the first resume.
-- *The network.* Connections to the outside are gone after a while, as on any machine that slept.
+- *The clock.* The guest's counter stands still while its state is away, however long that is, and so its time of day is behind by the pause. After a resume QEMU's side takes the network's cable out for 0.2 s: macOS then asks its time server at once. Without a network the time stays behind.
+  The other way, a counter that goes on later by the pause, was tried on 27 December 2026 and is not in the contract. macOS 26 bore jumps of up to 12 hours, without a report of a hang and with its time right, but Safari's open WebGL page lost its picture: on macOS 26 at a jump of 2 minutes, on 27.3 in a save that took 18 s.
+  Linux went on as well, but after hours it reported CPUs that hung, and a program with a time limit of its own ended early.
+- *The network* answers about 8 s after that. Connections that were open are gone: with QEMU's user-mode network they end with the old QEMU.
 - *A state holds all of the guest's memory*, and so passwords and keys. **It lies on the user's disk, never leaves their computer, and has the same rights as the VM's disk image.**
 
 **The thinnest proof, and what comes after it.** Each step has its pass mark:
