@@ -115,7 +115,7 @@ fn may(inst: &Inst) -> bool {
 const BASE: Reg = Reg(0);
 const INDEX: Reg = Reg(1);
 
-const NZCV: u8 = 15;
+pub(super) const NZCV: u8 = 15;
 
 impl Trace<'_> {
     /// Any instruction but a branch.
@@ -325,7 +325,8 @@ impl Code<'_> {
                 Some(&(_, out)) => {
                     let is_kept = ![RCX, RDX].contains(&host) && !quick.scratch.contains(&host);
                     let owner = sum.of.filter(|_| sum.add == 0 && is_kept);
-                    let ends = super::code::ends(rest, op.turn, out);
+                    let (ends, others) = super::code::ends(rest, op.turn, out);
+                    let ends = if others.is_empty() { ends } else { Vec::new() };
                     let owner = owner.map(|value| (value, host));
                     let to = self.over(out, owner, host, Width::B64, &keep, &ends);
                     keep.push(to);

@@ -3,6 +3,7 @@
 //! - `trace`: follows one way through the ARM code, over branches, calls and returns, and says what it does with values.
 //! - `chain`: comparisons that are made on the condition of others.
 //! - `quick`: an instruction that has no form of its own here, by the quick version's code.
+//! - `pays`: whether the code is likely to be faster than the quick version's.
 //! - `code`: gives registers of the host to these values, and writes the code with its rows.
 //!
 //! What it makes is a loop: the way from its head back to it, once in front of the loop so that what never changes is known in
@@ -10,11 +11,13 @@
 
 mod chain;
 mod code;
+mod pays;
 mod quick;
 mod trace;
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use state::Plan;
 use unit::{Ctx, EntryPoint, Malformed, Unit};
@@ -62,6 +65,10 @@ struct Turns<'a> {
     tagged: &'a [u16],
     /// They are turns: each ends at the head. Or they are ways from there to somewhere.
     loops: bool,
+    /// Whether what was stored and is loaded again is taken for known also where no register has it any more.
+    takes_far: bool,
+    /// There was such a value.
+    met_far: Cell<bool>,
 }
 
 impl<'a> Turns<'a> {
@@ -93,6 +100,8 @@ impl<'a> Turns<'a> {
             long,
             tagged: asked.tagged,
             loops,
+            takes_far: loops,
+            met_far: Cell::new(false),
         }
     }
 
@@ -222,7 +231,11 @@ pub fn improve(asked: &Improve<'_>, out: &mut Unit) -> Result<(), No> {
         return Err(no);
     }
     let way = made_from(asked, false).map(|unit| *out = unit);
-    way.map_err(|why| if no == No::Turns { why } else { no })
+    // If only the gain is missing, there may be another way that has it.
+    way.map_err(|why| match (no, why) {
+        (No::Turns, _) | (_, No::Slower) => why,
+        _ => no,
+    })
 }
 
 fn loop_of(asked: &Improve<'_>) -> Result<Unit, No> {
@@ -248,42 +261,56 @@ fn loop_of(asked: &Improve<'_>) -> Result<Unit, No> {
 }
 
 fn made_from(asked: &Improve<'_>, loops: bool) -> Result<Unit, No> {
-    let turns = Turns::new(asked, loops);
+    let mut turns = Turns::new(asked, loops);
     if turns.count() == 0 {
         return Err(No::Turns);
     }
+    let all = made(asked, &turns);
+    if !loops || !turns.met_far.get() {
+        return all.map(|made| made.0);
+    }
+    turns.takes_far = false;
+    match (all, made(asked, &turns)) {
+        (Ok((all, cost)), Ok((_, other))) if cost <= other => Ok(all),
+        (_, Ok((some, _))) => Ok(some),
+        (all, Err(_)) => all.map(|made| made.0),
+    }
+}
+
+/// The unit, and what it costs.
+fn made(asked: &Improve<'_>, turns: &Turns<'_>) -> Result<(Unit, usize), No> {
+    let loops = turns.loops;
     let mut values = Values::default();
     let region = if loops {
-        Region::new(asked, &turns, &mut values)?
+        Region::new(asked, turns, &mut values)?
     } else {
-        Region::of_way(asked, &turns, &mut values)
+        Region::of_way(asked, turns, &mut values)
     };
     if region.first.met.is_empty() {
         return Err(No::First(asked.entry));
     }
-    if asked.must_pay && !region.pays(asked, &turns) {
-        return Err(No::Slower);
-    }
-    let met = region.all().flat_map(|way| &way.met);
-    let mut words: Vec<u32> = met.copied().collect();
     // With all that fits in registers. If something had to go for another, the other way is worth a try: which is quicker says the
     // code.
-    let mut others = (values.clone(), words.clone());
-    let mut unit = match region.code(asked, &mut values, &mut words, true) {
-        Ok((unit, _, false)) => unit,
-        first if loops => {
-            let second = region.code(asked, &mut others.0, &mut others.1, false);
-            match (first, second) {
-                (Ok((first, cost, _)), Ok((_, other, _))) if cost <= other => first,
-                (_, Ok((second, ..))) => {
-                    words = others.1;
-                    second
-                }
-                (first, Err(_)) => first?.0,
-            }
+    let mut others = values.clone();
+    let first = region.code(asked, &mut values, true);
+    let made = if loops && !matches!(first, Ok(Made { is_full: false, .. })) {
+        match (first, region.code(asked, &mut others, false)) {
+            (Ok(first), Ok(second)) if first.cost <= second.cost => first,
+            (_, Ok(second)) => second,
+            (first, Err(_)) => first?,
         }
-        first => first?.0,
+    } else {
+        first?
     };
+    if asked.must_pay && !region.pays(asked, turns, &made.bytes) {
+        return Err(No::Slower);
+    }
+    let Made {
+        mut unit,
+        cost,
+        mut words,
+        ..
+    } = made;
     words.sort_unstable();
     words.dedup();
     for word in words {
@@ -297,7 +324,20 @@ fn made_from(asked: &Improve<'_>, loops: bool) -> Result<Unit, No> {
         host: 0,
     });
     unit.check().map_err(No::Unit)?;
-    Ok(unit)
+    Ok((unit, cost))
+}
+
+/// What came of a region.
+struct Made {
+    unit: Unit,
+    /// The words that it was made from, and those that ways out lead to.
+    words: Vec<u32>,
+    /// How many instructions of the host all the turns take together.
+    cost: usize,
+    /// The bytes of the main way's code, and of each beside it.
+    bytes: Vec<usize>,
+    /// There were too few registers.
+    is_full: bool,
 }
 
 struct Region {
@@ -423,64 +463,15 @@ impl Region {
         }
     }
 
-    /// Whether the region is likely to be faster than quick units are. Those are as good within a loop of theirs, but each way from
-    /// one to another, as with a call, costs them the registers and the flags. And so does each way out of the region.
-    ///
-    /// Counted in instructions of the host. The timed loops and the programs of `speed` say how many.
-    fn pays(&self, asked: &Improve<'_>, turns: &Turns<'_>) -> bool {
-        const CROSSING: usize = 8;
-        const LEAVING: usize = 50;
-        let is_far = |[from, to]: &[u32; 2]| {
-            let word = asked.words.get(*from as usize).copied().unwrap_or(0);
-            // BL; BR, BLR and RET; and to another page.
-            word >> 26 == 0b10_0101
-                || word >> 25 == 0b110_1011
-                || from / quick::Place::WORDS != to / quick::Place::WORDS
-        };
-        let mut leaves = Vec::new();
-        for (number, way) in self.all().enumerate().skip(usize::from(self.loops)) {
-            for (index, op) in way.ops.iter().enumerate() {
-                if let Do::If { then, .. } | Do::Tests { then, .. } | Do::Is { then, .. } = &op.what
-                    && !self.beside.iter().any(|one| one.from == (number, index))
-                {
-                    leaves.extend_from_slice(&then.turns);
-                }
-            }
-        }
-        if !self.loops {
-            let stay = turns.count() - leaves.len().min(turns.count());
-            let far = self.first.met.array_windows().filter(|way| is_far(way));
-            // Each leaves at its end, if not before.
-            let costs = turns.count() * LEAVING + stay * self.first.met.len() / 8;
-            return far.count() * CROSSING * stay > costs;
-        }
-        let (mut words, mut crossings) = (0, 0);
-        for (index, turn) in turns.all.iter().enumerate() {
-            words += turn.len() + 1;
-            if !leaves.contains(&index) {
-                let turn = turn.iter().map(|&word| u32::from(word));
-                let all: Vec<u32> = [turns.head].into_iter().chain(turn).collect();
-                crossings += all.array_windows().filter(|way| is_far(way)).count();
-            }
-        }
-        crossings * CROSSING > (leaves.len() + turns.long) * LEAVING + words / 8
-    }
-
     fn all(&self) -> impl Iterator<Item = &Way> + Clone {
         let beside = self.beside.iter().map(|one| &one.way);
         [&self.first, &self.turn].into_iter().chain(beside)
     }
 
-    /// The code, and how many instructions of the host all the turns take together, and whether they found too few
-    /// registers. `words` gets those that ways out lead to, and
-    /// `keeps` is what [`Code::head`] says.
-    fn code(
-        &self,
-        asked: &Improve<'_>,
-        values: &mut Values,
-        words: &mut Vec<u32>,
-        keeps: bool,
-    ) -> Result<(Unit, usize, bool), No> {
+    /// The code. `keeps` is what [`Code::head`] says.
+    fn code(&self, asked: &Improve<'_>, values: &mut Values, keeps: bool) -> Result<Made, No> {
+        let met = self.all().flat_map(|way| &way.met);
+        let mut words: Vec<u32> = met.copied().collect();
         let mut buffers = asm::Buffers::default();
         let asm = Asm::new(asked.plan.vector_scratch(), Vec::new(), &mut buffers);
         let mut code = Code::new(asm, asked.place(), values, &self.start);
@@ -491,13 +482,19 @@ impl Region {
             code.store_costs = 8;
         }
         let mut cost = 0;
+        let mut bytes = Vec::new();
         let head = if self.loops {
-            Some(self.main(asked, &mut code, &uses, keeps, &mut cost))
+            let head = self.main(asked, &mut code, &uses, keeps, &mut cost);
+            bytes.push((code.asm.position() - head.start) as usize);
+            Some(head)
         } else {
+            let others: usize = self.beside.iter().map(|one| one.turns).sum();
             self.number(&mut code, &self.first, 0, 0);
             code.emit(&self.first.ops, 0, &mut []);
             words.push(self.first.end.0);
             code.leave(self.first.end.0, self.first.end.1);
+            cost = code.count * self.turns.saturating_sub(others);
+            bytes.push(code.asm.position() as usize);
             None
         };
         // Then the ways beside it, and at the end those out.
@@ -518,7 +515,7 @@ impl Region {
             };
             let Beside { way, turns, .. } = &self.beside[hot];
             let before = code.count;
-            code.align();
+            let start = code.align();
             code.begin(&side);
             code.forget_uses();
             self.number(&mut code, way, hot + 2, 0);
@@ -534,6 +531,9 @@ impl Region {
                 code.leave(way.end.0, way.end.1);
             }
             cost += (code.count - before) * turns;
+            // In the order of `beside`, whatever comes in between.
+            bytes.resize(bytes.len().max(hot + 2), 0);
+            bytes[hot + 1] = (code.asm.position() - start) as usize;
             sides.extend(code.sides.drain(..));
         }
         code.forget_uses();
@@ -554,7 +554,13 @@ impl Region {
             is_region: true,
             ..Unit::default()
         };
-        Ok((unit, cost, code.is_full))
+        Ok(Made {
+            unit,
+            words,
+            cost,
+            bytes,
+            is_full: code.is_full,
+        })
     }
 
     /// The code in front of the loop, and that of the main way.
@@ -891,6 +897,74 @@ mod tests {
     }
 
     #[test]
+    fn a_way_goes_through_more_frames_than_there_are_places_for() {
+        /// Functions that each save registers of the caller's and call the next. The first makes values of its own.
+        const FUNCTIONS: [[u32; 11]; 2] = [
+            [
+                0xa9be_7bfd, // stp x29, x30, [sp, #-32]!
+                0xa901_4ff4, // stp x20, x19, [sp, #16]
+                0x9100_03fd, // mov x29, sp
+                0xaa00_03f3, // mov x19, x0
+                0xd240_0014, // eor x20, x0, #1
+                0x9400_0006, // bl, to behind this one
+                0xca14_0000, // eor x0, x0, x20
+                0x8b13_0000, // add x0, x0, x19
+                0xa941_4ff4, // ldp x20, x19, [sp, #16]
+                0xa8c2_7bfd, // ldp x29, x30, [sp], #32
+                0xd65f_03c0, // ret
+            ],
+            [
+                0xa9be_7bfd, // stp x29, x30, [sp, #-32]!
+                0xf900_0bf3, // str x19, [sp, #16]
+                0x9100_03fd, // mov x29, sp
+                0xaa00_03f3, // mov x19, x0
+                0x9100_0c00, // add x0, x0, #3
+                0x9400_0006, // bl, to behind this one
+                0x8b00_0408, // add x8, x0, x0, lsl #1
+                0x8b13_0100, // add x0, x8, x19
+                0xf940_0bf3, // ldr x19, [sp, #16]
+                0xa8c2_7bfd, // ldp x29, x30, [sp], #32
+                0xd65f_03c0, // ret
+            ],
+        ];
+        const LEAF: [u32; 6] = [
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+            0x9100_03fd, // mov x29, sp
+            0x5280_0068, // mov w8, #3
+            0xaa00_0900, // orr x0, x8, x0, lsl #2
+            0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+            0xd65f_03c0, // ret
+        ];
+        for (function, depth) in [(0, 14), (1, 14), (1, 30)] {
+            let mut words = FUNCTIONS[function].repeat(depth);
+            words.extend(LEAF);
+            let down = (0..depth).flat_map(|at| at * 11..at * 11 + 6);
+            let up = (0..depth).rev().flat_map(|at| at * 11 + 6..at * 11 + 11);
+            let turn = down.chain(depth * 11..words.len()).chain(up);
+            let path: Vec<u16> = turn.map(|word| word as u16).collect();
+            let plan = Plan::for_macos(Features::default());
+            let asked = Improve {
+                words: &words,
+                pages: &[0],
+                entry: 0,
+                ctx: Ctx(0),
+                tagged: &[],
+                plan: &plan,
+                path: &path.repeat(4),
+                must_pay: true,
+            };
+            let mut unit = Unit::default();
+            let made = improve(&asked, &mut unit);
+            assert_eq!(made, Ok(()), "{function} {depth}");
+            let whole = depth * 11 + 6 < 200;
+            assert!(
+                !whole
+                    || unit.used.iter().map(ExactSizeIterator::len).sum::<usize>() == words.len()
+            );
+        }
+    }
+
+    #[test]
     fn a_loops_pages_may_lie_anywhere() {
         const PAGE: usize = 4096;
         const FAR: usize = PAGE + 7;
@@ -953,15 +1027,29 @@ mod tests {
             path: &[4, 5, 6, 4, 5, 6, 4, 5, 6, 4],
             must_pay: false,
         };
-        let is_made = made_from(&asked, true).is_ok();
-        // It has no call, so the quick version is as good.
-        let must_pay = Improve {
+        made_from(&asked, true).is_ok()
+    }
+
+    #[test]
+    fn a_way_that_is_as_fast_in_the_quick_version_does_not_pay() {
+        const NOP: u32 = 0xd503_201f;
+        // The last one is svc, where a way ends.
+        let words = [NOP, NOP, NOP, 0xd400_0001];
+        let plan = Plan::for_macos(Features::default());
+        let mut asked = Improve {
+            words: &words,
+            pages: &[0],
+            entry: 0,
+            ctx: Ctx(0),
+            tagged: &[],
+            plan: &plan,
+            path: &[0, 1, 2, 3].repeat(8),
             must_pay: true,
-            ..asked
         };
-        let refused = improve(&must_pay, &mut Unit::default());
-        assert!(!is_made || refused == Err(No::Slower), "{refused:?}");
-        is_made
+        let mut unit = Unit::default();
+        assert_eq!(improve(&asked, &mut unit), Err(No::Slower));
+        asked.must_pay = false;
+        assert_eq!(improve(&asked, &mut unit), Ok(()));
     }
 
     #[test]

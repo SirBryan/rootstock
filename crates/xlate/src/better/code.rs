@@ -1107,7 +1107,7 @@ impl<'a> Code<'a> {
         self.ends.clear();
         self.compares.clear();
         if let [out] = super::results(&op.what)[..] {
-            self.ends = ends(rest, op.turn, out);
+            (self.ends, self.compares) = ends(rest, op.turn, out);
             for next in rest.iter().take_while(|next| next.turn == op.turn) {
                 if let Do::Flags(_) = next.what {
                     let of = operands(&next.what);
@@ -1132,7 +1132,7 @@ impl<'a> Code<'a> {
                 b,
                 out,
             } => {
-                let ends = ends(rest, op.turn, out);
+                let ends = self.ends.clone();
                 self.two(two, wide, a, b, out, &ends);
             }
             Do::Low { a, out } => {
@@ -1475,10 +1475,18 @@ impl<'a> Code<'a> {
         }
         // It is made there.
         let mut all = keep.to_vec();
-        all.extend(a.of.map(|value| self.hold(value, keep)));
+        let from = a.of.map(|value| self.hold(value, keep));
+        all.extend(from);
         self.at += 1;
+        // Nobody may need the operand any more from here on, but it is still in its register.
         let to = self.fresh(out, &all);
-        self.bring(to, a, &all);
+        match from {
+            Some(from) => {
+                let sum = Mem::at(from, a.add as i32);
+                self.one().lea(Width::B64, to, sum);
+            }
+            None => self.make_number(to, a),
+        }
         to
     }
 
@@ -2255,19 +2263,21 @@ fn shift(op: Two) -> Shift {
     }
 }
 
-/// The registers that get `out`, if the instruction does nothing after making that but to give it to them.
-pub(super) fn ends(rest: &[Op], turn: u32, out: V) -> Vec<usize> {
-    let mut all = Vec::new();
+/// The registers of ARM's that change with an operation's result `out`, all at once, and the values that others of them get, which have
+/// to be in registers for that. Nothing, if the instruction does more than that.
+pub(super) fn ends(rest: &[Op], turn: u32, out: V) -> (Vec<usize>, Vec<V>) {
+    let (mut all, mut values) = (Vec::new(), Vec::new());
     for op in rest.iter().take_while(|op| op.turn == turn) {
         match op.what {
-            Do::Set { register, to } if to.of.is_none_or(|value| value == out) => {
+            Do::Set { register, to } => {
                 all.push(usize::from(register));
+                values.extend(to.of.filter(|&value| value != out));
             }
             Do::Flags(_) => {}
-            _ => return Vec::new(),
+            _ => return (Vec::new(), Vec::new()),
         }
     }
-    all
+    (all, values)
 }
 
 /// The values that an operation's code reads.

@@ -205,6 +205,15 @@ impl Translate for Twice {
     }
 }
 
+/// macOS's is the one that counts, on this CPU and on an older one.
+fn plans() -> [Plan; 3] {
+    [
+        Plan::for_macos(features()),
+        Plan::for_macos(Features::default()),
+        Plan::new(features()),
+    ]
+}
+
 const RET: u32 = 0xd65f_03c0;
 /// `stp x29, x30, [sp, #-32]!`, `ldp x29, x30, [sp], #32` and `mov x29, sp`
 const PUSH: u32 = 0xa9be_7bfd;
@@ -600,7 +609,7 @@ fn show(words: &[u32], wish: &Wish) {
 fn a_loops_second_version_does_what_its_instructions_do() -> Result<(), Box<dyn Error>> {
     let count = number("BETTER")?.unwrap_or(25);
     let first = number("BETTER_FIRST")?.unwrap_or(0) * count;
-    for plan in [Plan::new(features()), Plan::for_macos(Features::default())] {
+    for plan in plans() {
         let twice = Twice::new(&plan, Wish::default());
         let wish = twice.wish.clone();
         let mut tester = Tester::new(twice, plan.clone())?;
@@ -688,7 +697,7 @@ const FINDS: [u32; 13] = [
 fn what_another_address_changed_is_what_a_loops_second_version_finds() -> Result<(), Box<dyn Error>>
 {
     const TURNS: u64 = 7;
-    for plan in [Plan::new(features()), Plan::for_macos(Features::default())] {
+    for plan in plans() {
         let twice = Twice::new(&plan, Wish::of_loop(&FINDS, 1, 13));
         let wish = twice.wish.clone();
         let mut tester = Tester::new(twice, plan)?;

@@ -23,7 +23,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
   kind of instruction each.
 - `src/asm.rs`, `src/vop.rs`: x86's encodings.
-- `src/better/`: a second version of a loop that runs often, made at leisure ([docs/interfaces.md](../../docs/interfaces.md), section 7).
+- `src/better/`: a second version of a loop, or of a way through several functions, that runs often, made at leisure
+  ([docs/interfaces.md](../../docs/interfaces.md), section 7).
 - `src/maker.rs`: `Maker`, all of it with the settings of a machine. [`by-hand`](../by-hand) has it as [`runtime`](../runtime) uses it,
   with the instructions that are done in Rust.
 

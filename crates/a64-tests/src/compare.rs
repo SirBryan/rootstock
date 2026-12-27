@@ -564,7 +564,7 @@ fn disturbed(
 }
 
 /// For each word of a block, the flags of NZCV that some way on from there may read before it writes them.
-/// Nothing is known of the ways that leave the block, or go to an address in a register or into a function.
+/// Nothing is known of the ways that leave the block, or go to an address in a register.
 fn live_flags(words: &[u32]) -> Vec<u32> {
     const ALL: u32 = 15 << 28;
     let mut live = vec![0; words.len()];
@@ -579,7 +579,7 @@ fn live_flags(words: &[u32]) -> Vec<u32> {
             };
             let after = match inst.flow() {
                 Flow::Next => to(4),
-                Flow::Jump(offset) => to(offset),
+                Flow::Jump(offset) | Flow::Call(offset) => to(offset),
                 Flow::Cond(offset) => to(4) | to(offset),
                 _ => ALL,
             };

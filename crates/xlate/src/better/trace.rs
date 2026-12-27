@@ -4,8 +4,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use a64::{
-    Addr, AtomicOp, BitfieldOp, BranchOp, Cond, Extend, Fill, HintOp, Inst, LogicOp, MovOp, Order,
-    Reg, SelOp, Size, UnaryOp, Wb, decode,
+    Addr, AtomicOp, BitfieldOp, BranchOp, Cond, Extend, Fill, Flow, HintOp, Inst, LogicOp, MovOp,
+    Order, Reg, SelOp, Size, UnaryOp, Wb, decode,
 };
 use unit::Ctx;
 
@@ -360,6 +360,7 @@ pub(super) fn follow(
     let mut trace = Trace::new(words, place, turns, values, from);
     let closes = trace.run();
     let end = (trace.word, trace.place.byte(trace.word));
+    forget_unread(words, &trace.met, &mut trace.ops);
     Way {
         end,
         arm: trace.arm,
@@ -367,6 +368,33 @@ pub(super) fn follow(
         ops: trace.ops,
         closes,
         met: trace.met,
+    }
+}
+
+/// NZCV that is written again before anything reads it need not be right in between, as in a quick unit: a row may say that it is saved.
+/// Whoever leaves the way there comes to the same instructions.
+fn forget_unread(words: &[u32], met: &[u32], ops: &mut [Op]) {
+    let mut live = quick::NZCV;
+    let mut unread = Vec::new();
+    for (at, &word) in met.iter().enumerate().rev() {
+        let inst = decode(words.get(word as usize).copied().unwrap_or(0));
+        if live == 0 {
+            unread.push(at as u32 + 1);
+        }
+        live = match inst.flow() {
+            Flow::Next | Flow::Jump(_) | Flow::Call(_) => {
+                inst.uses().nzcv | live & !inst.defs().nzcv
+            }
+            // It may go elsewhere.
+            _ => quick::NZCV,
+        };
+    }
+    for op in ops {
+        if let Do::Flags(flags) = &mut op.what
+            && unread.contains(&op.turn)
+        {
+            *flags = Flags::Saved;
+        }
     }
 }
 
@@ -823,10 +851,17 @@ impl<'a> Trace<'a> {
         }
     }
 
-    /// What is likely there.
+    /// What is likely there. A number is to be compared anyway, if it is a return address. Any other value that no register has
+    /// would have to wait somewhere for the comparison, which is no better than the load alone, but for one that a loop goes
+    /// round with.
     fn known(&self, at: Sum) -> Option<Sum> {
         let known = self.known.iter().find(|known| known.0 == at);
-        known.map(|known| known.1)
+        let value = known.map(|known| known.1)?;
+        let is_at_hand = value.of.is_none() || self.arm.contains(&value);
+        if !is_at_hand {
+            self.all.met_far.set(true);
+        }
+        (is_at_hand || self.all.takes_far).then_some(value)
     }
 
     fn keep(&mut self, at: Sum, value: Sum) {

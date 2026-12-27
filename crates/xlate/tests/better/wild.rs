@@ -2,6 +2,7 @@
 //! exclusives, all atomics, chains of comparisons, and ways that other registers led to.
 
 use super::*;
+use a64::{Flow, decode};
 
 use a64_tests::compare::in_all_ways;
 
@@ -416,6 +417,31 @@ fn wild_body(random: &mut Random, pool: &Pool, count: u32, words: &mut Vec<u32>)
     }
 }
 
+/// Whether a program's loop begins with a jump, and its second version too.
+fn jumps_first(number: u32) -> bool {
+    number % 5 < 2
+}
+
+/// A jump through a register to one of three places, by how many turns are left.
+fn jump(random: &mut Random, pool: &Pool, words: &mut Vec<u32>) {
+    let start = words.len();
+    words.extend([
+        0x1000_0010, // adr x16, the first
+        0x1000_0011, // adr x17, the second
+        0xf240_005f, // tst x2, #1
+        0x9a91_1210, // csel x16, x16, x17, ne
+        0x1000_0011, // adr x17, the third
+        0xf27f_005f, // tst x2, #2
+        0x9a91_1210,
+        random.of(&[0xd61f_0200, 0xd61f_0200, 0xd65f_0200]), // br x16, ret x16
+    ]);
+    for at in [0, 1, 4] {
+        words[start + at] |= ((words.len() - start - at) as u32) << 5;
+        let some = random.below(4);
+        wild_body(random, pool, some, words);
+    }
+}
+
 fn wild_program(number: u32) -> Case {
     let random = &mut Random::new(number ^ 0x5bd1_e995);
     let mut general: Vec<u32> = (4..16).chain(19..29).collect();
@@ -425,10 +451,18 @@ fn wild_program(number: u32) -> Case {
     let mut words = vec![0xd280_0002 | (3 + random.below(6)) << 5];
     let mut calls: Vec<(usize, usize)> = Vec::new();
     let head = words.len();
+    if jumps_first(number) {
+        jump(random, &pool, &mut words);
+    }
     for _ in 0..1 + random.below(3) {
         let some = random.below(12);
         wild_body(random, &pool, some, &mut words);
-        match random.below(6) {
+        if random.one_in(if jumps_first(number) { 3 } else { 9 }) {
+            // msr tpidr_el0: a region has no such thing, so a loop with it is none, and a way ends there.
+            words.push(0xd51b_d040 | random.of(&pool.0));
+        }
+        match random.below(7) {
+            6 => jump(random, &pool, &mut words),
             0 | 1 => {
                 calls.push((words.len(), random.below(3) as usize));
                 words.push(0x9400_0000);
@@ -589,7 +623,18 @@ fn wrong(
     path.iter()
         .for_each(|&word| *times.entry(word).or_insert(0) += 1);
     times.retain(|_, times| *times > 2);
-    let heads: Vec<u16> = times.into_keys().collect();
+    let mut heads: Vec<u16> = times.into_keys().collect();
+    if jumps_first(number) {
+        // Where it begins with a jump, what is left in front of that has done nothing yet.
+        let jumps = |&word: &u16| {
+            let word = case.words.get(usize::from(word));
+            word.is_some_and(|&word| matches!(decode(word).flow(), Flow::JumpReg | Flow::Ret))
+        };
+        let begins: Vec<u16> = heads.iter().copied().filter(jumps).collect();
+        if !begins.is_empty() {
+            heads = begins;
+        }
+    }
     if heads.is_empty() {
         return None;
     }
@@ -601,10 +646,22 @@ fn wrong(
         heads[0]
     };
     let from = path.iter().position(|&word| word == entry).unwrap_or(0);
+    // What comes later is seen by the region alone.
+    let visits = if number % 3 == 1 {
+        1 + number as usize / 3 % 3
+    } else {
+        usize::MAX
+    };
+    let end = path
+        .iter()
+        .enumerate()
+        .filter(|one| *one.1 == entry)
+        .nth(visits);
+    let end = end.map_or(path.len(), |end| end.0 + 1);
     {
         let mut wish = wish.borrow_mut();
         (wish.words, wish.entry) = (case.words.clone(), entry.into());
-        wish.path = path[from..].to_vec();
+        wish.path = path[from..end].to_vec();
     }
     in_all_ways(tester, case)
 }
@@ -638,7 +695,7 @@ fn smaller(
 fn tell(case: &Case, what: &str) {
     println!("  {}", &what[..what.len().min(700)]);
     for (at, &word) in case.words.iter().enumerate().filter(|one| *one.1 != NOP) {
-        println!("  {at:3}: {word:08x} {}", a64::decode(word));
+        println!("  {at:3}: {word:08x} {}", decode(word));
     }
 }
 
@@ -646,7 +703,7 @@ fn tell(case: &Case, what: &str) {
 fn programs_of_all_kinds_do_what_their_instructions_do() -> Result<(), Box<dyn Error>> {
     let count = number("BETTER")?.unwrap_or(25);
     let first = number("BETTER_FIRST")?.unwrap_or(0) * count;
-    for plan in [Plan::new(features()), Plan::for_macos(Features::default())] {
+    for plan in plans() {
         let twice = Twice::new(&plan, Wish::default());
         let wish = twice.wish.clone();
         let mut tester = Tester::new(twice, plan.clone())?;
@@ -707,7 +764,7 @@ fn check(body: &[u32], change: impl Fn(&mut State)) -> Result<(), Box<dyn Error>
         state,
         memory,
     };
-    for plan in [Plan::new(features()), Plan::for_macos(Features::default())] {
+    for plan in plans() {
         let twice = Twice::new(&plan, Wish::default());
         let wish = twice.wish.clone();
         let mut tester = Tester::new(twice, plan)?;
@@ -793,7 +850,7 @@ fn by_both_on(body: &[u32], path: &[u16]) -> Result<Outcome, Box<dyn Error>> {
     let (words, mut state) = loop_of(body);
     (state.v[2], state.v[3]) = (1 << 62, 3 << 60);
     let mut first = None;
-    for plan in [Plan::new(features()), Plan::for_macos(Features::default())] {
+    for plan in plans() {
         for quick in [true, false] {
             let wish = Wish {
                 quick,
