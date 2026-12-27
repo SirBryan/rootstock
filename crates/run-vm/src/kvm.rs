@@ -22,6 +22,8 @@ const GET_SREGS: c_ulong = 0x8138_ae83;
 const SET_SREGS: c_ulong = 0x4138_ae84;
 const SET_CPUID2: c_ulong = 0x4008_ae90;
 const SET_MP_STATE: c_ulong = 0x4004_ae99;
+const GET_MSRS: c_ulong = 0xc008_ae88;
+const SET_MSRS: c_ulong = 0x4008_ae89;
 const ENABLE_CAP: c_ulong = 0x4068_aea3;
 const SIGNAL_MSI: c_ulong = 0x4020_aea5;
 const GET_STATS_FD: c_ulong = 0xaece;
@@ -152,6 +154,23 @@ struct Msi {
     pad: [u8; 12],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Msr {
+    index: u32,
+    pad: u32,
+    value: u64,
+}
+
+const MSRS: usize = 16;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Msrs {
+    count: u32,
+    pad: u32,
+    entries: [Msr; MSRS],
+}
+
 /// The head of the page a vCPU shares with us, with the largest of its unions we read.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -212,8 +231,12 @@ const _: () = {
     assert!(size_of::<Regs>() == 0x90 && size_of::<Sregs>() == 0x138);
     assert!(size_of::<MemoryRegion>() == 0x20 && size_of::<EnableCap>() == 0x68);
     assert!(size_of::<Msi>() == 0x20 && size_of::<CpuidEntry>() == 40);
+    assert!(size_of::<Msr>() == 16 && size_of::<Msrs>() == 8 + 16 * MSRS);
     assert!(std::mem::offset_of!(Run, words) == 32);
 };
+
+/// The first of the registers of AMD's counters: what one counts, and behind it how much that was.
+const COUNTERS: u32 = 0xc001_0200;
 
 /// One of KVM's three kinds of file: the system, a machine, a vCPU.
 pub(crate) struct Fd(OwnedFd);
@@ -263,13 +286,21 @@ impl Fd {
     /// # Safety
     /// `T` is what the request reads and writes.
     unsafe fn with<T>(&self, name: &str, request: c_ulong, what: &mut T) -> Result<(), Error> {
-        // SAFETY: the caller's; the pointer is good for the call.
-        let answer = unsafe { libc::ioctl(self.raw(), request, &raw mut *what) };
-        if answer < 0 {
+        // SAFETY: the caller's.
+        if unsafe { self.with_answer(request, what) } < 0 {
             Err(failed(name))
         } else {
             Ok(())
         }
+    }
+
+    /// The same for one whose answer is a number.
+    ///
+    /// # Safety
+    /// `T` is what the request reads and writes.
+    unsafe fn with_answer<T>(&self, request: c_ulong, what: &mut T) -> c_int {
+        // SAFETY: the caller's; the pointer is good for the call.
+        unsafe { libc::ioctl(self.raw(), request, &raw mut *what) }
     }
 
     pub(crate) fn supported_cpuid(&self) -> Result<Box<Cpuid>, Error> {
@@ -348,6 +379,52 @@ impl Fd {
     pub(crate) fn set_sregs(&self, sregs: &mut Sregs) -> Result<(), Error> {
         // SAFETY: the structure is the one the request reads.
         unsafe { self.with("KVM_SET_SREGS", SET_SREGS, sregs) }
+    }
+
+    /// Has the vCPU count these events, by the numbers that AMD gives them, whatever it runs, but not what the host does
+    /// for it. False if this KVM gives it no such counters, or not so many.
+    pub(crate) fn count(&self, events: &[u64]) -> bool {
+        /// Turns on those that have been told what to count, on CPUs that have a register for all together.
+        const ALL: (u32, u64) = (0xc000_0301, 0x3f);
+        const EVERYWHERE_AND_ON: u64 = 1 << 16 | 1 << 17 | 1 << 22;
+        let _ = self.set_msrs(&[ALL]);
+        let each = (0..).zip(events);
+        let all: Vec<_> = each
+            .flat_map(|(n, event)| {
+                let select = COUNTERS + 2 * n;
+                [(select + 1, 0), (select, event | EVERYWHERE_AND_ON)]
+            })
+            .collect();
+        all.chunks(MSRS).all(|some| self.set_msrs(some))
+    }
+
+    /// What the first `many` of them say.
+    pub(crate) fn counted(&self, many: usize) -> Option<Vec<u64>> {
+        let mut all = Msrs {
+            count: many as u32,
+            ..Msrs::default()
+        };
+        for (n, msr) in (0..).zip(all.entries.get_mut(..many)?) {
+            msr.index = COUNTERS + 2 * n + 1;
+        }
+        // SAFETY: the structure is the one the request reads and fills, and has as many entries as it says.
+        let read = unsafe { self.with_answer(GET_MSRS, &mut all) };
+        let read = usize::try_from(read).ok()? == many;
+        read.then(|| all.entries[..many].iter().map(|msr| msr.value).collect())
+    }
+
+    /// False if the vCPU has not all of them.
+    fn set_msrs(&self, values: &[(u32, u64)]) -> bool {
+        let mut all = Msrs {
+            count: values.len() as u32,
+            ..Msrs::default()
+        };
+        for (msr, &(index, value)) in all.entries.iter_mut().zip(values) {
+            (msr.index, msr.value) = (index, value);
+        }
+        // SAFETY: the structure is the one the request reads, and has as many entries as it says.
+        let set = unsafe { self.with_answer(SET_MSRS, &mut all) };
+        usize::try_from(set) == Ok(values.len())
     }
 
     /// The vCPU runs from the start, and waits for no other's start signal.

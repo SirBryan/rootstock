@@ -4,7 +4,7 @@
 mod tests {
     use abi::Span;
     use bare::{LOAD, PROGRAMS, Program, RAM, RAM_LEN, differences};
-    use run_vm::{End, Linux, Machine, flat};
+    use run_vm::{Control, End, Linux, Machine, flat};
     use std::fmt::Write;
     use std::iter::repeat;
     use std::os::unix::fs::PermissionsExt;
@@ -83,7 +83,19 @@ mod tests {
         program: &Program,
         set: impl FnOnce(&mut Machine<'_>),
     ) -> Option<String> {
-        let mut machine = Machine::new(monitor.to_vec());
+        run_heard(monitor, programs, number, program, set, |_, _| ())
+    }
+
+    /// The same, and `listen` hears each line it writes.
+    fn run_heard(
+        monitor: &[u8],
+        programs: &[u8],
+        number: usize,
+        program: &Program,
+        set: impl FnOnce(&mut Machine<'_>),
+        listen: impl FnMut(&str, &Control) + Send,
+    ) -> Option<String> {
+        let mut machine = Machine::new(monitor.to_vec()).listen(listen);
         machine.cpus = program.cpus;
         machine.ram = Span {
             at: RAM,
@@ -129,6 +141,37 @@ mod tests {
         };
         assert_eq!(run(monitor, &programs, number, program, set), None);
         std::fs::read(path).unwrap()
+    }
+
+    /// Cycles, instructions and mispredicted branches of a program, from one of its lines to the next. Where the host's
+    /// KVM gives a guest no counters, there is nothing to look at.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_vcpu_tells_at_each_line_what_it_has_counted() {
+        let (number, program) = (0..)
+            .zip(PROGRAMS)
+            .find(|(_, program)| program.name == "exceptions")
+            .unwrap();
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let mut counted = Vec::new();
+        let set = |machine: &mut Machine<'_>| machine.count = vec![0x76, 0xc0, 0xc3];
+        let listen = |_: &str, control: &Control| counted.push(control.counts());
+        let programs = file("ROOTSTOCK_BARE");
+        assert_eq!(
+            run_heard(&monitor, &programs, number, program, set, listen),
+            None
+        );
+        if counted.iter().all(Option::is_none) {
+            println!("no counters here");
+            return;
+        }
+        let counted: Vec<_> = counted.into_iter().map(Option::unwrap).collect();
+        assert!(counted.len() > 10);
+        for lines in counted.windows(2) {
+            let [cycles, instructions, wrong] = [0, 1, 2].map(|n| lines[1][n] - lines[0][n]);
+            assert!(cycles > 100 && instructions > 100, "{lines:?}");
+            assert!(wrong < instructions, "{lines:?}");
+        }
     }
 
     fn new_path(name: &str) -> PathBuf {

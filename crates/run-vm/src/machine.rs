@@ -54,6 +54,9 @@ pub struct Machine<'a> {
     /// The translation file gets no larger than this. One that nearly is at the start is begun anew: it may hold
     /// little but what other builds of the monitor have made.
     pub store_limit: u64,
+    /// What each vCPU counts of itself for [`Control::counts`]: events of the CPU by AMD's numbers, the unit's mask in
+    /// bits 8 to 15 and what is above 255 of the number from bit 32 on. A guest has five counters at least.
+    pub count: Vec<u64>,
     /// The CPU says that it has no instructions for SHA.
     pub without_sha: bool,
     /// The machine is stopped after this long, however it is doing. While a vCPU wants to run and the host has no CPU for
@@ -107,6 +110,8 @@ pub(crate) struct Own<'a> {
     shared: &'a Shared,
     serial: &'a Mutex<Serial>,
     exits: &'a [Counts],
+    /// The one that waits, and how many counters it has.
+    writer: Option<(&'a Fd, usize)>,
 }
 
 impl Control<'_> {
@@ -130,6 +135,16 @@ impl Control<'_> {
             own.exits.iter().for_each(|counts| counts.add_to(&mut sums));
         }
         sums
+    }
+
+    /// How much there was so far of each of [`Machine::count`], in the vCPU that wrote the line and waits. `None` if there
+    /// is no such vCPU, if this KVM gives it no such counters, as on Intel's CPUs with cores of two kinds, or in QEMU.
+    #[must_use]
+    pub fn counts(&self) -> Option<Vec<u64>> {
+        match &self.0 {
+            Devices::Own(own) => own.writer.and_then(|(vcpu, many)| vcpu.counted(many)),
+            Devices::Qemu(_) => None,
+        }
     }
 
     /// Types something into the serial port.
@@ -287,6 +302,8 @@ struct Common<'a> {
     parked: AtomicU32,
     /// Of each vCPU that KVM tells of.
     exits: Vec<Counts>,
+    /// How many of its own each vCPU has, if KVM gave them.
+    counters: Option<usize>,
 }
 
 struct Text<'a> {
@@ -374,22 +391,24 @@ impl Common<'_> {
         self.ended.notify_all();
     }
 
-    fn devices(&self) -> Own<'_> {
+    fn devices<'b>(&'b self, vcpu: Option<&'b Fd>) -> Own<'b> {
         Own {
             vm: &self.vm,
             shared: self.low.shared(),
             serial: &self.serial,
             exits: &self.exits,
+            writer: vcpu.zip(self.counters),
         }
     }
 
     /// A byte from the serial port. The listener hears of each whole line.
-    fn sent(&self, byte: u8) {
+    fn sent(&self, vcpu: &Fd, byte: u8) {
         let text = &mut *lock(&self.text);
         text.console.push(byte);
         if byte == b'\n' {
             let line = String::from_utf8_lossy(&text.console[text.heard..]);
-            (text.listener)(line.trim_end(), &Control(Devices::Own(self.devices())));
+            let control = Control(Devices::Own(self.devices(Some(vcpu))));
+            (text.listener)(line.trim_end(), &control);
             text.heard = text.console.len();
         }
     }
@@ -431,7 +450,7 @@ impl Common<'_> {
         while let Some(len) = text.log[text.seen..].iter().position(|b| *b == b'\n') {
             let line = String::from_utf8_lossy(&text.log[text.seen..text.seen + len]).into_owned();
             text.seen += len + 1;
-            (text.watcher)(&line, &Control(Devices::Own(self.devices())));
+            (text.watcher)(&line, &Control(Devices::Own(self.devices(None))));
         }
     }
 }
@@ -454,6 +473,7 @@ impl<'a> Machine<'a> {
             arm_x0: 0,
             store: None,
             store_limit: 1 << 30,
+            count: Vec::new(),
             without_sha: false,
             limit: Duration::from_secs(10),
             linux: None,
@@ -565,6 +585,7 @@ impl<'a> Machine<'a> {
         }
 
         let cpuid = system.supported_cpuid()?;
+        let mut counted = true;
         for (n, vcpu) in (0..).zip(&vcpus) {
             let mut own = cpuid.clone();
             let count = own.count as usize;
@@ -576,6 +597,7 @@ impl<'a> Machine<'a> {
             }
             vcpu.set_cpuid(&mut own)?;
             start_state(vcpu, n)?;
+            counted &= vcpu.count(&self.count);
         }
 
         let text = Text {
@@ -601,6 +623,7 @@ impl<'a> Machine<'a> {
             ended: Condvar::new(),
             parked: AtomicU32::new(0),
             exits: vcpus.iter().filter_map(Fd::counts).collect(),
+            counters: counted.then_some(self.count.len()),
         };
         let started = Instant::now();
         let how = run_all(&common, &vcpus, self.limit, self.look);
@@ -931,7 +954,7 @@ fn run_loop(common: &Common, vcpu: &Fd, page: *mut u8) -> Result<(), Error> {
             }
             kvm::EXIT_MMIO => {
                 let m = state.mmio();
-                let answer = device(common, m.at, m.write.then_some(m.data))?;
+                let answer = device(common, vcpu, m.at, m.write.then_some(m.data))?;
                 if !m.write {
                     // SAFETY: the value's place in this kind of exit.
                     let data = unsafe { page.add(40) };
@@ -975,7 +998,7 @@ fn call(common: &Common, value: u32) {
 }
 
 /// An access outside of memory: `value` is what is written, the result what is read.
-fn device(common: &Common, at: u64, value: Option<u64>) -> Result<u64, Error> {
+fn device(common: &Common, vcpu: &Fd, at: u64, value: Option<u64>) -> Result<u64, Error> {
     let offset = at.wrapping_sub(LOW_BASE + SERIAL);
     if offset >= SERIAL_LEN {
         let what = value.map_or("read".to_owned(), |v| format!("written: {v:#x}"));
@@ -985,12 +1008,12 @@ fn device(common: &Common, at: u64, value: Option<u64>) -> Result<u64, Error> {
         )));
         return Ok(0);
     }
-    let devices = common.devices();
+    let devices = common.devices(Some(vcpu));
     let Some(value) = value else {
         return Ok(devices.serial(|serial| serial.read(offset))?.into());
     };
     if let Some(byte) = devices.serial(|serial| serial.write(offset, value as u32))? {
-        common.sent(byte);
+        common.sent(vcpu, byte);
     }
     Ok(0)
 }
