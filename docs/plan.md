@@ -177,6 +177,28 @@ Behind them are single instructions: shifted operands and bit fields in `gzip` a
 Nothing is to be had there: each two of the 64 rounds wait 4 cycles for the two before, as in a native build. A block takes 24.7 ns on a Core Ultra 9, which is little more than that, and without the shuffle that brings half
 of the state into ARM's order it takes 23.8.
 
+**macOS's own programs** are another mixture. The same count for what macOS 27.3 runs at EL0 from its start to the login and 60 s on, beside two programs of the table, all with the translator of 0b49bf3a (2026-12-26):
+
+| | macOS | python | tcc |
+|---|--:|--:|--:|
+| The ARM instructions themselves | 55 % | 53 % | 57 % |
+| Registers loaded from the vCPU | 8.5 % | 6.8 % | 5.9 % |
+| Registers stored to it | 12 % | 9.3 % | 8.6 % |
+| Of these two, at the borders of units and loops | 7.2 % | 6.4 % | 5.5 % |
+| Moves, as x86 overwrites an operand | 1.7 % | 1.7 % | 1.9 % |
+| Flags | 4.7 % | 6.6 % | 8.4 % |
+| Addresses that need an instruction | 1.9 % | 1.7 % | 1.9 % |
+| Constants | 1.3 % | 0.9 % | 0.9 % |
+| Calls and returns | 3.0 % | 6.0 % | 4.4 % |
+| Other branches to a register | 4.7 % | 6.0 % | 1.3 % |
+| Jumps between units and in them | 1.0 % | 2.7 % | 3.4 % |
+| The rest | 5.7 % | 5.3 % | 6.7 % |
+| x86 for each ARM instruction | 1.90 | 2.02 | 1.99 |
+
+macOS's column is an estimate. 59,784 samples of the program counter on Zen 4 say how long each stretch of code between two branches took, its pages were translated again, and the time of a stretch is spread evenly over
+its instructions: so one that waits for memory weighs more than it was run. The two others are exact. What stands out: registers in memory weigh most there, flags and calls little, and ADRP is 8 % of all
+ARM instructions, nearly all of them in the stubs through which one library calls another.
+
 **Where the code lies is worth little.** Counting only runs with nobody on the core's other thread (2026-12-26): over 6 to 8 random placements of all units, the user cycles of `python` change by 1 %
 on a 13th-generation Core and by 1.6 % on Zen 4, and those of `lua` by 0.6 % on Zen 4. Of the small loops, `interp` changes by 1 % on the Core CPUs and by 13 % on Zen 4 (more of its indirect jumps are
 guessed wrong), and `deep` by up to 4 % on a Core Ultra 9 and 25 % on the 13th-generation Core. Differences of 10 to 30 % between equal code came from the core's second thread, so a comparison of
