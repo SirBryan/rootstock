@@ -15,8 +15,9 @@
 //! | Line | Places |
 //! |---|---|
 //! | `samples: EVENT in N cycles, one of P` | none: N cycles, all vCPUs' together, were watched for this event. A place with S samples had S x P of it in them |
-//! | `samples: EVENT el1` | instructions of the ARM system's kernel, by address, without its top six bits |
+//! | `samples: EVENT el1` | instructions of the ARM system's kernel, by address, without its top seven bits |
 //! | `samples: EVENT el0` | those of its programs |
+//! | `samples: EVENT el1-words`, `el0-words` | the same samples by the word of the instruction that had just ended, whatever its address |
 //! | `samples: EVENT monitor` | this program, counted from its first byte: the linker's file names the functions. From bit 24 on, the last call before it that is on the stack |
 //! | `samples: EVENT between` | code that is no unit's: 1 in the lowest bit is EL1's. Above it the number of a stub from 100 on, 1 for a gate that is entered, 2 for one that is shut, or 0 |
 
@@ -28,7 +29,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::vcpus::El;
 use crate::x86::{self, cpuid, rdmsr, wrmsr};
-use crate::{code, heap, host, log, percpu, start, traps, way};
+use crate::{code, guest, heap, host, log, percpu, start, traps, way};
 
 /// Of each vCPU's samples until they are told: 512 KiB of them.
 const ORDER: usize = 7;
@@ -54,7 +55,7 @@ const fn event(name: &'static str, period: u64, amd: u64, intel: u64) -> Event {
         intel,
     }
 }
-const EVENTS: [Event; 8] = [
+const EVENTS: [Event; 9] = [
     // While the CPU isn't halted: some thousand samples a second.
     event("cycles", 4_000_037, 0x76, 0x3c),
     // The host's.
@@ -72,9 +73,11 @@ const EVENTS: [Event; 8] = [
     event("far-fetches", 20_011, 0x0164, 0x2424),
     // Addresses of data that were in no TLB.
     event("data-walks", 20_011, 0xf045, 0x0e12),
+    // Loads that had to wait for a store before them to reach the cache, as it did not hold all that they read.
+    event("unforwarded", 5_003, 0x0224, 0x8203),
 ];
 /// The events in turn. Half of the time is for cycles, which the others are compared with.
-const TURNS: [usize; 14] = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7];
+const TURNS: [usize; 16] = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8];
 /// A turn takes so many cycles, and until the next sample.
 const TURN: u64 = 40_000_000;
 
@@ -252,8 +255,10 @@ fn listen() {
 }
 
 /// What a sample says: the place in the low bits, above it what that is, and in the top four bits the event.
-const KINDS: [&str; 4] = ["monitor", "el0", "el1", "between"];
-const KIND_AT: u32 = 58;
+const KINDS: [&str; 6] = ["monitor", "el0", "el1", "between", "el0-words", "el1-words"];
+/// What is behind the kinds of translated code to have those by words.
+const WORDS: u64 = 3;
+const KIND_AT: u32 = 57;
 const EVENT_AT: u32 = 60;
 const PLACE: u64 = (1 << KIND_AT) - 1;
 
@@ -268,13 +273,11 @@ pub(crate) fn taken(f: &mut traps::Frame) -> bool {
     // Else it was on its way when the turn ended.
     if count >> (WIDTH - 1) & 1 == 0 {
         let event = TURNS[mine.turn.get()];
-        let (kind, place) = place(f);
-        let sample = (event as u64) << EVENT_AT | kind << KIND_AT | place & PLACE;
-        let written = mine.written.load(Relaxed);
-        if let Some(to) = mine.samples().get((written % ROOM) as usize) {
-            to.store(sample, Relaxed);
+        let (kind, place, word) = place(f);
+        keep(mine, event, kind, place);
+        if let Some(word) = word {
+            keep(mine, event, kind + WORDS, word.into());
         }
-        mine.written.store(written + 1, Relaxed);
         wind(counters, &EVENTS[event]);
         next(mine, counters);
     }
@@ -283,16 +286,37 @@ pub(crate) fn taken(f: &mut traps::Frame) -> bool {
     true
 }
 
-fn place(f: &traps::Frame) -> (u64, u64) {
+fn keep(mine: &Mine, event: usize, kind: u64, place: u64) {
+    let written = mine.written.load(Relaxed);
+    if let Some(to) = mine.samples().get((written % ROOM) as usize) {
+        let sample = (event as u64) << EVENT_AT | kind << KIND_AT | place & PLACE;
+        to.store(sample, Relaxed);
+    }
+    mine.written.store(written + 1, Relaxed);
+}
+
+/// The kind, the place, and the instruction's word if it is translated code.
+fn place(f: &traps::Frame) -> (u64, u64, Option<u32>) {
     let Some(el) = way::running(f) else {
         let at = f.rip.wrapping_sub(start::image());
-        return (0, at & 0xff_ffff | called(f) << 24);
+        return (0, at & 0xff_ffff | called(f) << 24, None);
     };
     let el = u64::from(el == El::El1);
     // SAFETY: the vCPU is in the unit now, if it is in one.
-    match unsafe { host::cache().origin(f.rip) } {
-        Some(origin) => (1 + el, origin.pc),
-        None => (3, el | between(f.rip) << 1),
+    let origin = |at| unsafe { host::cache().origin(at) };
+    match origin(f.rip) {
+        Some(here) => {
+            // What took long has just ended: the instruction in front of this address, but where a branch led here.
+            let last = origin(f.rip - 1).filter(|last| last.unit == here.unit);
+            let origin = last.unwrap_or(here.clone());
+            let page = origin.key.frame & !3;
+            let word = guest::ram(page + (origin.pc - origin.key.va_page));
+            // SAFETY: an aligned word of the ARM system's memory, which is mapped for good. Other vCPUs may write it, and
+            // whatever is read then is as good.
+            let word = word.map(|at| unsafe { at.cast::<u32>().read_volatile() });
+            (1 + el, here.pc, word)
+        }
+        None => (3, el | between(f.rip) << 1, None),
     }
 }
 
