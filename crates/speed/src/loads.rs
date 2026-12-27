@@ -129,12 +129,21 @@ fn without_times(output: &[u8]) -> Vec<&[u8]> {
 fn same(ours: &Path, native: &Path) -> Result<(), String> {
     let read = |path: &Path| fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
     let (ours, native) = (read(ours)?, read(native)?);
-    if without_times(&ours) == without_times(&native) {
+    let (ours, native) = (without_times(&ours), without_times(&native));
+    if ours == native {
         return Ok(());
     }
-    let (ours, native) = (ours.len(), native.len());
+    let same = ours.iter().zip(&native).take_while(|(our, its)| our == its);
+    let at = same.count();
+    let from = |words: &[&[u8]]| {
+        let some = words.iter().skip(at).take(4);
+        let some: Vec<_> = some.map(|word| String::from_utf8_lossy(word)).collect();
+        some.join(" ")
+    };
     Err(format!(
-        "another output than natively: {ours} bytes, not {native}"
+        "another output than natively, from word {at} on: {:?}, not {:?}",
+        from(&ours),
+        from(&native)
     ))
 }
 
