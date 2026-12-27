@@ -113,6 +113,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `slept` | A vCPU sleeps for 20 or 100 ms while three others do 15,000 `TLBI`s a second for a page that nobody has, and goes on in its program of 512 pages, which are as they were |
 | `slide` | A program of 32 pages begins again and again at other addresses, on one vCPU and on four at once: its code is the same memory each time |
 | `tiny` | Two rows of numbers made into one, by a weight for each, with FPCR.FZ: ordinary numbers, denormal ones, the least normal ones, and NaNs |
+| `stops` | The timer's interrupt somewhere in a long run of the kernel's, at another place each time, with warm and with cold caches |
 
 The x86-64 kernel is in the monitor's self-tests, `src/selftest/cases.rs` of [`monitor`](../monitor), and has the parts of
 `timer`, `wake`, `events` and `hash` under the same names. `cargo xtask referee NAME`, on an ARM Mac, runs a case on that Mac's

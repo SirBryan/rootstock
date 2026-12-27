@@ -35,6 +35,7 @@ mod range;
 mod send;
 mod slept;
 mod slide;
+mod stops;
 mod switch;
 mod timer;
 mod tiny;
@@ -75,6 +76,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "opening" => click::opening(),
         "slept" => slept::run(),
         "slide" => slide::run(),
+        "stops" => stops::run(),
         "switch" => switch::run(),
         "page" => page::run(),
         "tiny" => tiny::run(),
