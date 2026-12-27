@@ -550,7 +550,8 @@ impl Cache {
     pub fn missed(&self, cpu: usize) -> Option<Moment>;                      // the latest moment that was waited for, if it was not quiet since
     pub fn come_out(&self, cpu: usize);                                      // out of translated code
     pub fn let_go(&self, m: Moment) -> bool;                                 // nobody is in translated code who has not been quiet since: the `dsb` may return
-    pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one has not
+    pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one is there, and has not
+    pub fn who_is_behind(&self, m: Moment) -> (u64, Moment);                 // those `let_go` says no for, and the moment each of them is behind until it has let go. After a TLBI by marks: only who lost one
     pub fn waiting_by(self, waits: Waits) -> Cache;                          // the name of the vCPU that asks, and a turn of a wait for the one that has a lock, by its name
     pub fn pause(&self);                                                     // and here, by whoever waits for others in a loop of its own
     pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for any address, under the lock; also in a dropped unit, until its memory is used again
@@ -971,7 +972,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    A vCPU that came out in the middle of an instruction does the rest of it, step by step, in the unit where it began, even if a `dsb` has returned meanwhile: ARM too may end an instruction that was fetched before. What it still
    loads and stores goes through the x86 tables as they are now.
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked
-   since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns.
+   since may still be using it. The same holds when two vCPUs drop one page and the second finds the entry gone. A TLBI or `ic` that then finds nothing to drop has not finished until that vCPU has let go. `Cache` counts this in the `Moment` it returns, and for marks in a word of each vCPU.
    For page tables there is no such case: what a vCPU removes from its tables it removes from its TLB before it goes back to translated code.
    **Two that wait for each other both get on**, as neither is in translated code.
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
@@ -1136,6 +1137,7 @@ Between 1 and 6 nobody waits, takes a lock or is interrupted.
 
 - **A mark of 0 does not say that nobody is in the page.** Another may have taken it a moment ago, with its vCPU still on the way out. So a `dsb` or a move that depends on nobody being there asks for `left`, whoever wrote it: read the mark, then `leaving`, then `left`. If `leaving` is not 0, take a `moments.next()` of one's own, and spin on nothing: it is later than the mark that one has seen go.
   Then wait until every vCPU has been quiet since. If that has passed, or no set in use had a mark now or since `left`, there is nothing to wait for.
+- **A `dsb` interrupts only those that lost a mark** (built). Whoever takes a mark that gates read notes at the vCPU when that was, before it gives that vCPU's lock back. The `dsb` asks each vCPU that is in code and has not been quiet since *its own* last loss. So it doesn't matter who took the mark, or how long ago: a TLBI that finds a vCPU without one, still on its way out of the page, waits for it too. It waits for a loss of another run as well, which that TLBI's `dsb` has asked for just then or is about to. Memory is still freed only when all have been quiet, and a page that was dropped or put to sleep still has one moment for all.
 - **A page stays in the indexes by address and by frame until its `left` has passed**, also one that is dropped, moves or has lost its place. A TLBI or an `ic` has to find it.
 - **Whoever takes a mark of its own set in use** empties its return stacks, which lead past gates. And it does not go on in the unit where it was, but by the ARM address, through a gate or a lookup: links inside a page are straight, so a loop in it would never come to a gate again.
 - The barrier of step 3 has its other half in a switch (`in_use = s`, full barrier, then gates read marks): either the taker sees the set in use, or the vCPU sees the mark gone.
