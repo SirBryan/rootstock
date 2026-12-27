@@ -190,6 +190,7 @@ impl Around for Waits<'_> {
         let read = read(self.guest);
         step();
         turn.fetch_add(1, SeqCst);
+        turns::looked();
         read
     }
 

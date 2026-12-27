@@ -4962,23 +4962,222 @@ fn random(number: u64) -> History {
     History { words, cpus, units }
 }
 
-/// Random histories, each in some orders: for three seconds, or as many as the environment says.
-#[test]
-fn no_vcpu_runs_what_it_may_not_in_random_histories() {
+/// Tables of the last level by which some lead to pages that others have as well: one of whose pages some are a program's own, one for a
+/// large piece of memory page by page, one with all of that [in a row](page_of_row), and one with the next in its place.
+const OWN: u64 = 1;
+const BY_PAGE: u64 = 3;
+const IN_A_ROW: u64 = 4;
+const NEXT_ROW: u64 = 5;
+
+/// What macOS does, more often than it comes about by chance: two programs have the same pages, by the same entry or by another kind, for all ASIDs or
+/// each for its own. All have run there before, or some come late. One vCPU changes what one of them has, by the rules, and names an address of
+/// it, which may be another than any that was run, while the others go on, change programs, and drop what they have found for themselves.
+fn random_of_shapes(number: u64) -> History {
+    let random = &mut Random::new(number);
+    let global = random.one_in(2);
+    let mut words = tables(&[], global);
+    for n in 0..PAGES {
+        // One of a program's pages is its own, beside those that are global.
+        words.insert(last(0) + n * 8, page(frame(n), global));
+        let (own, its) = if n < 2 {
+            (frame(n), global)
+        } else {
+            (frame(4 + n), false)
+        };
+        words.insert(last(OWN) + n * 8, page(own, its));
+        words.insert(last(2) + n * 8, page(frame(8 + n), global));
+        words.insert(
+            last(BY_PAGE) + n * 8,
+            page(LARGE + n * PAGE, global && random.one_in(2)),
+        );
+        words.insert(
+            last(IN_A_ROW) + n * 8,
+            page_of_row(LARGE + n * PAGE, global),
+        );
+        words.insert(
+            last(NEXT_ROW) + n * 8,
+            page_of_row(LARGE + ROW + n * PAGE, global),
+        );
+    }
+    let code = [0, OWN, 2].map(|table| to(Some(table)));
+    let large = [
+        block(LARGE, global),
+        to(Some(IN_A_ROW)),
+        to(Some(BY_PAGE)),
+        block(LARGE + PART, global),
+        to(Some(NEXT_ROW)),
+    ];
+    let is_large = [random.one_in(2), random.one_in(2)];
+    let entry = |random: &mut Random, part: usize| {
+        if is_large[part] {
+            large[random.below(5).min(random.below(5)) as usize]
+        } else {
+            code[random.below(3) as usize]
+        }
+    };
+    // Two have the same there, and the third the same pages by another entry, or others.
+    let apart = random.below(3);
+    for part in 0..PARTS {
+        let most = entry(random, part as usize);
+        for program in 0..3 {
+            let is_other = program == apart || random.one_in(4);
+            let its = if is_other && is_large[part as usize] && random.one_in(2) {
+                to(Some(BY_PAGE))
+            } else if is_other {
+                entry(random, part as usize)
+            } else {
+                most
+            };
+            words.insert(root(program) + part * 8, its);
+        }
+    }
+    // They meet at one page more often than not.
+    let (hot, beside) = (random.below(PARTS), random.below(3) * PAGE);
+    let part = |random: &mut Random| {
+        if random.one_in(3) {
+            random.below(PARTS)
+        } else {
+            hot
+        }
+    };
+    let va = |random: &mut Random| {
+        let at = if random.one_in(3) {
+            random.below(3) * PAGE
+        } else {
+            beside
+        };
+        part(random) * PART + at
+    };
+    let change = |random: &mut Random, list: &mut Vec<Do>| {
+        let (part, at) = (part(random), random.below(PAGES));
+        let program = random.below(3);
+        let (place, to) = if random.one_in(4) {
+            let table = random.below(4);
+            let its = [frame(12 + at), frame(at), LARGE + at * PAGE][random.below(3) as usize];
+            let its = page(its, global && !random.one_in(4));
+            (last(table) + at * 8, its)
+        } else {
+            (root(program) + part * 8, entry(random, part as usize))
+        };
+        // The page itself, one that nobody runs, or any.
+        let of = [at, PAGES - 1, random.below(PAGES)][random.below(3) as usize];
+        let of = part * PART + of * PAGE;
+        let asid = (!random.one_in(3)).then_some(1 + program as u16);
+        let drop = match random.below(8) {
+            0 => Drop::Asid(1 + program as u16),
+            1 | 2 => Drop::Pages {
+                va: part * PART,
+                count: [PAGES, PART / PAGE][random.below(2) as usize],
+                asid,
+            },
+            n => page_of(of, asid, n == 3),
+        };
+        let all = if random.one_in(8) {
+            All::Here
+        } else {
+            All::Cpus
+        };
+        if random.one_in(3) {
+            list.extend([Write(place, to), Dsb, Tlbi(drop, all), Dsb]);
+        } else {
+            list.extend([Write(place, 0), Dsb, Tlbi(drop, all), Dsb]);
+            list.extend([Write(place, to), Dsb]);
+        }
+    };
+    let programs = [A, B, C, (1, root(1))];
+    let count = 2 + usize::from(!random.one_in(4));
+    // One has run there, and the others come for the first time just as something changes, or all are where they like.
+    let first_time = random.one_in(2);
+    let list = |random: &mut Random, cpu: usize| {
+        let changes = cpu == 0 || random.one_in(4);
+        let was_there = if first_time {
+            cpu == 1
+        } else {
+            random.one_in(2)
+        };
+        let mut list = Vec::new();
+        if was_there {
+            list.extend((0..=random.below(3)).map(|_| Run(va(random))));
+        }
+        list.extend([Tell, Await(count)]);
+        if first_time && cpu == 0 {
+            change(random, &mut list);
+        }
+        // To another program, where it finds the code by other entries.
+        if random.one_in(2) {
+            list.push(Do::Program(programs[random.below(3) as usize]));
+            list.push(Run(va(random)));
+        }
+        for _ in 0..1 + random.below(4) {
+            match random.below(if changes { 14 } else { 9 }) {
+                0..4 => list.push(Run(va(random))),
+                4 => list.push(Do::Program(programs[random.below(4) as usize])),
+                5 => list.push(Dsb),
+                6 | 7 => {
+                    // As at a change of program: what this vCPU had found there is for nobody.
+                    let drop = Drop::Pages {
+                        va: random.below(PARTS) * PART,
+                        count: [PAGES, PART / PAGE + PAGES][random.below(2) as usize],
+                        asid: None,
+                    };
+                    list.extend([Tlbi(drop, All::Here), Dsb]);
+                }
+                8 if changes => {
+                    let frame = [frame(random.below(4)), LARGE][random.below(2) as usize];
+                    list.extend([Code(frame), Dsb, Tlbi(Drop::Code(frame), All::Cpus), Dsb]);
+                }
+                8 => list.push(Sleep(0)),
+                _ => change(random, &mut list),
+            }
+        }
+        list.extend([Run(va(random)), Run(va(random))]);
+        list
+    };
+    let cpus = (0..count)
+        .map(|cpu| {
+            let its = if first_time && cpu == 1 {
+                apart
+            } else {
+                random.below(4)
+            };
+            (programs[its as usize], list(random, cpu))
+        })
+        .collect();
+    let units = 8 + random.below(24) as usize;
+    History { words, cpus, units }
+}
+
+/// Such histories, each in some orders: for three seconds, or as many as the environment says.
+fn hold_random_ones(random: impl Fn(u64) -> History) {
     let (first, seconds) = (number("ORDERS_FIRST"), number("ORDERS_SECONDS"));
-    let end = Instant::now() + Duration::from_secs(seconds.unwrap_or(3));
+    let begun = Instant::now();
+    let end = begun + Duration::from_secs(seconds.unwrap_or(3));
     let mut at = number("ORDERS_AT").unwrap_or(first.unwrap_or(0) << 32);
     let first = at;
     let mut fault = None;
     while fault.is_none() && Instant::now() < end {
         let history = random(at);
-        fault = search(&history, 0..8).map(|fault| (at, shrink(history, fault)));
+        fault = search(&history, 0..8).map(|fault| (at, history, fault));
         at += 1;
     }
-    std::println!("{} histories", at - first);
-    if let Some((at, fault)) = fault {
-        panic!("history {at}, {fault}");
+    std::println!(
+        "{} histories in {} s",
+        at - first,
+        begun.elapsed().as_secs()
+    );
+    if let Some((at, history, fault)) = fault {
+        panic!("history {at}, {}", shrink(history, fault));
     }
+}
+
+#[test]
+fn no_vcpu_runs_what_it_may_not_in_random_histories() {
+    hold_random_ones(random);
+}
+
+#[test]
+fn no_vcpu_runs_what_it_may_not_in_random_histories_of_shapes() {
+    hold_random_ones(random_of_shapes);
 }
 
 /// A program ends, and the kernel names all addresses of a table of the last level at once, or of one and a page more, where all

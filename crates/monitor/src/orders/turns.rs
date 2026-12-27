@@ -61,6 +61,8 @@ struct State {
     other: Option<usize>,
     /// In a plan: this one goes on behind the next step, as it has waited for who has that.
     waited: Option<usize>,
+    /// The one whose turn it is has just looked at something without a lock.
+    has_looked: bool,
     all_are_few: bool,
     /// Whether that made a difference: some code asked for it.
     few_asked: bool,
@@ -97,6 +99,14 @@ pub(crate) fn wait_for(other: usize) {
         turns.state.borrow_mut().other = Some(other);
     }
     ask(true);
+}
+
+/// The task has looked at what others may change, and goes by it from here on. By random numbers it often stops right here for long: that
+/// finds what it takes for granted.
+pub(crate) fn looked() {
+    if let Some(turns) = NOW.with_borrow(Clone::clone) {
+        turns.state.borrow_mut().has_looked = true;
+    }
 }
 
 /// How many are few, for what has another way for many: one, so that no history needs many. But in half of the orders all are few, as
@@ -169,6 +179,7 @@ pub(crate) fn run(choice: Choice, all_are_few: bool, tasks: Vec<Box<dyn FnOnce()
             started: false,
             other: None,
             waited: None,
+            has_looked: false,
             all_are_few,
             few_asked: false,
         }),
@@ -268,6 +279,7 @@ impl State {
     /// Who goes on at the step `at`, where `me` can or `must` not.
     fn next(&mut self, at: usize, me: usize, must: bool) -> usize {
         let other = self.other.take();
+        let has_looked = core::mem::take(&mut self.has_looked);
         if self.started
             && let Choice::Plan(plan) = &mut self.choice
             && let Some(first) = plan.front_mut()
@@ -326,7 +338,8 @@ impl State {
                 *state ^= *state >> 7;
                 *state ^= *state << 17;
                 let random = *state >> 11;
-                let napping = *naps != 0 && (random >> 20).is_multiple_of(*naps);
+                let naps = if has_looked { naps.div_ceil(8) } else { *naps };
+                let napping = naps != 0 && (random >> 20).is_multiple_of(naps);
                 if awake.is_empty() || !random.is_multiple_of(*one_in) && !napping {
                     return me;
                 }
