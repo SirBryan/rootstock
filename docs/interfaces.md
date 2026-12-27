@@ -466,6 +466,8 @@ impl Cache {
     /// Addresses mean something else now, for all vCPUs, in every space or in these and wherever the mapping is global: a TLBI by address. Who wants to go there walks first. Nothing is dropped.
     /// With more than 64 pages of code there, whosever they are, all runs of these spaces with an address in the same tables of the last level are forgotten.
     pub fn unmark(&self, spaces: Option<&RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;
+    /// The same, but the vCPU that does the TLBI keeps its marks if its tables, those of the space that it goes by, still lead to all that is named.
+    pub fn unmark_by(&self, sender: Option<Sender<'_>>, spaces: Option<&RangeInclusive<SpaceId>>, va: RangeInclusive<u64>) -> Moment;   // Sender { cpu, look }
     /// All that was found in these spaces at these addresses is forgotten, by every vCPU or by one: a TLBI of an ASID or of everything, one of a vCPU for itself alone, or other tables for the space.
     pub fn forget(&self, cpu: Option<usize>, spaces: RangeInclusive<SpaceId>, va: RangeInclusive<u64>) -> Moment;
     pub fn go_to(&self, cpu: usize, space: SpaceId);                         // the vCPU goes by what it has found in that space, from now on. It is in no code, and EL0's return stack is empty
@@ -507,6 +509,7 @@ So links inside a run are straight, and a program's jumps from one of its pages 
 - **Several runs may be for the addresses of one table**, as programs have the same library beside others that differ. A new page comes to a run that the vCPU has the mark of, or else to one whose every page its tables lead to, or to a new one.
   **Pages that a vCPU does not find leave the run together, for a run of their own.** Whoever has the mark of the old one has found them all, so it has that of the new one too, and nobody lets go of anything. Links between the two go to gates from then on. So in the end a run is what always goes together.
 - **A TLBI by address takes the mark of the page's run, and leaves the page awake** (`unmark`): links, table entries and every `Found` stay, and each vCPU walks once, to that page alone, before it enters the run again. A page that comes to a run takes the marks of the other vCPUs in the same way.
+  **The vCPU that does it walks at once** (`unmark_by`), and if it still finds the page as the run has it, by the tables that it uses at that moment, it keeps its mark, and nobody waits for it. A kernel names a page that has not gone anywhere where it has only set the entry's access flag or its rights. It takes no other mark back: whether another vCPU uses the tables of a space, that one knows alone.
   One of an ASID, of everything or of one vCPU for itself alone takes what was found in those spaces (`forget`), and the vCPU looks at a run's every page when it comes there again.
 - **A new page is reached by gates until every vCPU has been quiet since it came**: one may be in the run that has not found it, or in the page since before it slept (`Page::came`). Then the links there are made straight (`straighten`).
 - **What was found is kept for each space**, and `go_to` puts the marks of another where gates read them. Those of `GLOBAL`, for EL1's contexts, are always there.
@@ -783,8 +786,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | Of an ASID or of everything, for all | All that every vCPU has found in these spaces. For an ASID also what EL1 has found by the low half's tables, and in the high half only where a kernel has code there that is one ASID's |
     | The same three, for this vCPU alone | Its own, for these addresses or spaces. It empties its return stacks and leaves the unit |
 
-    **No TLBI touches a unit, a link or a table entry**, and none looks at what has changed: whoever wants to run the code again walks. By address that is one walk for each vCPU that still uses the run, to the one page. After one of a whole space it is one for each page of a run, when the vCPU comes to that run again.
-    ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So nothing that was found before a TLBI is good after it because the entry still says the same, and here nothing is.
+    **No TLBI touches a unit, a link or a table entry**, and none looks at what has changed: whoever wants to run the code again walks, the vCPU that does a TLBI by address for all at once. By address that is one walk for each vCPU that still uses the run, to the one page. After one of a whole space it is one for each page of a run, when the vCPU comes to that run again.
+    ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So nothing that was found before a TLBI is good after it because the entry still says the same, and here nothing is: that walk begins at the first table.
     A `dsb` waits for a TLBI for all as for a drop, until every vCPU that may be in the code by a mark that was taken has been quiet. If no vCPU that is in one of the spaces has had a mark there since the last such wait, there is nobody to wait for.
     A vCPU that has not walked to a page before its entry changed doesn't get it afterwards, even if others still may run it, as each asks its own tables. One that had walked, and has not got the mark yet, looks a second time (section 7): if the TLBI has come meanwhile, it walks again, and else the TLBI takes the mark.
 
