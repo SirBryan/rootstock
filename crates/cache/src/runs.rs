@@ -381,6 +381,15 @@ struct Before {
     says: Arc<Says>,
 }
 
+/// Why a vCPU is made to forget what it has found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// Tables may say something else. Those that say the same as before lead to the same pages.
+    Tlbi,
+    /// Its registers may say something else of tables.
+    Registers,
+}
+
 /// The vCPU that does a `TLBI`, in the space of the tables that it uses at that moment.
 pub struct Sender<'a> {
     pub cpu: usize,
@@ -1222,7 +1231,7 @@ impl Runs {
     /// to the run's log since then: one walk and a look at some words side by side.
     ///
     /// A page is found by its entry, by the rights that the tables above leave, and by what the registers say of tables. The
-    /// first two are compared, and the last is why a vCPU that is made to forget all addresses at once forgets this too.
+    /// first two are compared, and the last is why [`Cache::change_registers`] forgets this too.
     fn has_again(&self, cpu: usize, number: u32, walks: &mut dyn Walks) -> bool {
         let (space, its, times, says) = {
             let Some(run) = self.run(number) else {
@@ -1294,7 +1303,7 @@ impl Runs {
     /// which none is in code by a mark that was taken, here or by whoever else does the same at once. `None`: none is in one of the spaces.
     fn forget(
         &self,
-        cpu: Option<usize>,
+        (cpu, by): (Option<usize>, By),
         spaces: &RangeInclusive<SpaceId>,
         va: &RangeInclusive<u64>,
         moments: &Moments,
@@ -1303,7 +1312,7 @@ impl Runs {
         let mut any = false;
         for number in cpus {
             let vcpu = &mut *self.vcpu(number);
-            any |= self.lose(number, vcpu, spaces, va, cpu.is_some(), moments);
+            any |= self.lose(number, vcpu, spaces, va, by, moments);
         }
         // Now, and not the last of theirs: another may have made some vCPU forget first, but after that one.
         any.then(|| moments.next())
@@ -1329,41 +1338,34 @@ impl Runs {
                 vcpu,
                 spaces.unwrap_or(&programs),
                 va,
-                false,
+                By::Tlbi,
                 moments,
             );
             if !parts.is_empty() {
-                any |= self.lose(number, vcpu, &common, &its, false, moments);
+                any |= self.lose(number, vcpu, &common, &its, By::Tlbi, moments);
             }
         }
         if any { moments.next() } else { Moment::PAST }
     }
 
-    /// The same for one vCPU: whether it may be in code of one of the spaces. `alone`: the others keep theirs.
+    /// The same for one vCPU: whether it may be in code of one of the spaces.
     fn lose(
         &self,
         cpu: usize,
         vcpu: &mut Vcpu,
         spaces: &RangeInclusive<SpaceId>,
         va: &RangeInclusive<u64>,
-        alone: bool,
+        by: By,
         moments: &Moments,
     ) -> bool {
         let parts = part(*va.start())..=part(*va.end());
         let halves = halves(&parts).map(|half| half..=half);
         let is_range = *va != (0..=u64::MAX);
-        // At a range of a program's addresses that say something else now for this vCPU alone.
-        let is_other = is_range && alone && spaces.end().is_always();
-        // Or a program has ended. Its `TLBI` names what all have in common too, but that is mostly as it was.
-        let is_end = is_range && *spaces == (SpaceId::COMMON..=SpaceId::COMMON);
-        let may_come_back = is_other || is_end;
-        // The registers may say something else of tables from now on.
-        let may_mean_others = alone && !may_come_back;
         vcpu.times += 1;
         while vcpu.lost.front().is_some_and(|&(at, _)| moments.passed(at)) {
             vcpu.lost.pop_front();
         }
-        vcpu.meant += u64::from(may_mean_others);
+        vcpu.meant += u64::from(by == By::Registers);
         let may_be_in = spaces.contains(&vcpu.now) || spaces.end().is_always();
         let Vcpu {
             now,
@@ -1382,7 +1384,8 @@ impl Runs {
         let mut gone = Vec::new();
         for (&space, runs) in sets.range_mut(spaces.clone()) {
             let is_in_use = space.is_always() || *now == space;
-            let may_come_back = may_come_back && space != SpaceId::GLOBAL;
+            // Of a whole program that is away, nothing is kept: a kernel may have had thousands.
+            let may_come_back = is_range || is_in_use;
             let mut forget = |&(part, number): &Its, seen: &mut Seen| {
                 if seen.has && is_in_use {
                     self.marks.take(cpu, number);
@@ -2029,10 +2032,30 @@ impl Cache {
     }
 
     /// These spaces mean something else now, or a part of them: for all vCPUs, or for one that has done a `TLBI` for itself
-    /// alone, or gone to other tables. It finds each page of code there again by a walk before it enters it.
+    /// alone. It finds each page of code there again by a walk before it enters it.
     pub fn forget(
         &self,
         cpu: Option<usize>,
+        spaces: RangeInclusive<SpaceId>,
+        va: RangeInclusive<u64>,
+    ) -> Moment {
+        self.forget_by((cpu, By::Tlbi), spaces, va)
+    }
+
+    /// The same for a vCPU whose registers say something else now of tables, or where they are. What tables said to it before is no
+    /// word for where they lead now.
+    pub fn change_registers(
+        &self,
+        cpu: usize,
+        spaces: RangeInclusive<SpaceId>,
+        va: RangeInclusive<u64>,
+    ) -> Moment {
+        self.forget_by((Some(cpu), By::Registers), spaces, va)
+    }
+
+    fn forget_by(
+        &self,
+        who: (Option<usize>, By),
         spaces: RangeInclusive<SpaceId>,
         va: RangeInclusive<u64>,
     ) -> Moment {
@@ -2046,7 +2069,7 @@ impl Cache {
         } else {
             self.inner.lock().places.widened(va)
         };
-        let gone = runs.forget(cpu, &spaces, &va, &self.moments);
+        let gone = runs.forget(who, &spaces, &va, &self.moments);
         gone.unwrap_or(Moment::PAST)
     }
 }

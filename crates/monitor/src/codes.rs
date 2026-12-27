@@ -290,7 +290,7 @@ impl Codes {
             ..*regime
         };
         if meaning(before) != meaning(now) {
-            self.forget(shared, COMMON, ALL);
+            let _: Moment = shared.cache.change_registers(self.number, COMMON, ALL);
         }
         if low(before) != low(now) && core::mem::take(&mut self.is_low) {
             self.forget(shared, KERNEL, LOW);

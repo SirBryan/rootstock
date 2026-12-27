@@ -1476,8 +1476,13 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
     own.looks = 0;
     assert!(find(own, 1, first(1)));
     assert_eq!((has(), own.looks), (RUNS, 0));
-    // When it forgets all addresses, its registers may say something else of the same entries.
-    let _: Moment = (b.cache).forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, 0..=u64::MAX);
+    // A TLBI for all that it has found says nothing against what tables said.
+    let _: Moment = (b.cache).forget(Some(1), SpaceId(0)..=SpaceId::GLOBAL, EVERYWHERE);
+    own.looks = 0;
+    assert!(find(own, 1, first(1)));
+    assert_eq!(own.looks, 0);
+    // But its registers may say something else of the same entries.
+    let _: Moment = (b.cache).change_registers(1, SpaceId::COMMON..=SpaceId::COMMON, EVERYWHERE);
     own.looks = 0;
     assert!(find(own, 1, first(1)));
     assert_eq!(own.looks, PAGES as usize);
@@ -1725,9 +1730,8 @@ fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_
     let all = |find: &mut dyn FnMut(&Key) -> usize| keys.iter().map(find).max();
     // What a write of such a register makes it forget. The program's own pages keep their marks, as they have an ASID.
     let write = || {
-        let _: Moment = b
-            .cache
-            .forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, EVERYWHERE);
+        let common = SpaceId::COMMON..=SpaceId::COMMON;
+        let _: Moment = b.cache.change_registers(1, common, EVERYWHERE);
     };
     // Before a `TLBI` for a range takes the marks, or behind it.
     let orders: [&[&dyn Fn()]; 2] = [&[&write, &range], &[&range, &write]];

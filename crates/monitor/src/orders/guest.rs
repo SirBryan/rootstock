@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
 use cache::{
-    Addresses, Area, Asked, Cache, Entry, Gates, Image, Key, Level, Look, MARKS, MarkSet, Moment,
-    Says, SiteId,
+    Addresses, Area, Asked, Cache, Entry, Found, Gates, Image, Key, Level, Look, MARKS, MarkSet,
+    Moment, Says, SiteId, Walks,
 };
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
@@ -1134,12 +1134,43 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
         let since = shared.cache.now();
         let placed = shared.cache.place(key, since, None, &image, &At(link));
         assert!(placed.is_ok());
-        let look = |pages: &mut [Asked]| codes.look(&shared, &regimes[0], &mut around, pages);
-        assert!(shared.cache.find(0, &key, 0, since, look).is_some());
-        assert!(has());
+        // What the table says is noted when the vCPU looks at the run again.
+        for _ in 0..2 {
+            let common = SpaceId::COMMON..=SpaceId::COMMON;
+            let _: Moment = shared.cache.forget(Some(0), common, 0..=u64::MAX);
+            let look = |pages: &mut [Asked]| codes.look(&shared, &regimes[0], &mut around, pages);
+            assert!(shared.cache.find(0, &key, 0, since, look).is_some());
+            assert!(has());
+        }
         let mut ready = Ready::NOT;
         codes.follow(&shared, (&regimes[0], &regimes[1]), &mut ready);
         assert_eq!(has(), stays, "{after:x?}");
+        // Nor by what a table said, as that says it still.
+        let mut walks = Followed {
+            of: (&mut codes, &shared, &regimes[1], &mut around),
+            looked: false,
+        };
+        let _: Option<Found> = shared.cache.find_by(0, &key, 0, since, &mut walks);
+        assert_eq!(walks.looked, !stays, "{after:x?}");
+    }
+}
+
+/// A vCPU's walks after its registers have changed, and whether it looked at a page.
+struct Followed<'a> {
+    of: (&'a mut Codes, &'a Shared, &'a Regime, &'a mut Waits<'a>),
+    looked: bool,
+}
+
+impl Walks for Followed<'_> {
+    fn look(&mut self, pages: &mut [Asked]) {
+        let (codes, shared, regime, around) = &mut self.of;
+        codes.look(shared, regime, *around, pages);
+        self.looked = true;
+    }
+
+    fn compare(&mut self, looks: &mut [Look]) {
+        let (codes, _, regime, around) = &mut self.of;
+        codes.compare(regime, *around, looks);
     }
 }
 

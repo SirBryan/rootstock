@@ -1,6 +1,6 @@
 //! A kernel has its programs' libraries mapped for all of them, and some programs have others at the same addresses. As it goes
 //! from one kind to the other it does a TLBI for all these addresses, on its own vCPU alone. Then the program runs what it ran
-//! before, in some 400 last-level tables, and nothing there has changed.
+//! before, in some 400 last-level tables, and nothing there has changed. Often it also does one for the ASID of a new program.
 use crate::cases::visits::{FUNCTIONS, PAGE, PART, Program};
 use crate::cases::{Samples, now};
 use crate::mmu::{Granule, climb, fresh, reach};
@@ -56,6 +56,13 @@ extern "C" fn main() {
     part("a run that the vCPU may enter", PARTS, nothing_before, run);
     part("a TLBI for the range", 1, nothing_before, forget);
     part("a run after such a TLBI", PARTS, forget, run);
+    let forget_both = || {
+        // The first program's ASID: its number is given to another one, and nothing of the libraries is its own.
+        maintain!("tlbi aside1", 1u64 << 48);
+        forget();
+    };
+    let name = "a run after a TLBI for the ASID and one for the range";
+    part(name, PARTS, forget_both, run);
     let forget_and_read = || {
         forget();
         read(data);
