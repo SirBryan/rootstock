@@ -210,8 +210,11 @@ pub struct Request<'a> {
     pub plan: &'a Plan,
     pub limit: u32,           // ARM instructions at most
 }
-pub type Peek<'a> = dyn FnMut(i64, &mut [u8]) -> bool + 'a;           // reads guest memory so many bytes from words[0]; false: it can't be read
-pub fn translate(r: &Request, peek: &mut Peek, out: &mut Unit);       // an unknown word becomes Stub::Undefined
+pub trait Peek {                                                      // guest memory so many bytes from words[0]
+    fn read(&mut self, at: i64, to: &mut [u8]) -> bool;               // false: it can't be read
+    fn pointer(&mut self, at: i64) -> Option<i64>;                    // where the pointer there leads, from words[0] on too
+}
+pub fn translate(r: &Request, peek: &mut dyn Peek, out: &mut Unit);   // an unknown word becomes Stub::Undefined
 
 /// What a translation depends on beyond the bytes. A new dependency is a new bit here, never an assumption.
 #[repr(transparent)] pub struct Ctx(pub u32);  // el1, fp_trapped, tbi (TCR_EL1.TBI0: data addresses of the low half have a tag), single_step, three of FPCR, wxn (SCTLR_EL1.WXN: which code may run), page size, the guest's feature set number
@@ -222,7 +225,7 @@ pub struct Unit {
     pub entries: Vec<EntryPoint>,     // { word: u32, host: u32 }, each entered in the plan with flags Saved
     pub side: Vec<Row>,               // sorted by host offset
     pub maps: Vec<RegisterMap>,       // the register maps that rows name, beside the plan
-    pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
+    pub exits: Vec<Exit>,             // { host: u32, target: i64, in_rax: bool }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
     pub relocs: Vec<Reloc>,
 }
 pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 },
@@ -230,9 +233,15 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
 ```
 
 - **A unit has no address in it but by a relocation.** The same bytes serve every slide, every process and the file.
-- **What `peek` gives is a hint.** It is for the tables of a compiler's switches, whose cases then are in one unit. Memory may be another one a moment later, or in another space that shares the
-  unit, so a unit is right whatever `peek` said: a branch compares the address it computed with those it knows, and looks up any other. What was peeked is no part of `used`, and the file
-  keeps nothing of it. False for what would fault, for devices, and where there is no memory behind the words, as ahead of time.
+- **What `peek` gives is a hint.** It is for the tables of a compiler's switches, whose cases then are in one unit, and for the pointers through which one library calls another. Memory may be another one a
+  moment later, or in another space that shares the unit, so a unit is right whatever `peek` said: a branch compares the address it computed with those it knows, and looks up any other. What was peeked is no
+  part of `used`. False for what would fault, for devices, and where there is no memory behind the words, as ahead of time.
+- **A stub between libraries goes straight to where its pointer led.** Behind ADRP, perhaps ADD, and LDR, the unit compares the pointer with the one that was there when the unit was made, and leaves by a branch
+  out like any other if it is the same; if not, the BR looks it up. The unit holds how far the pointer leads from its own place, so it is good where all of them have moved together. `Exit.in_rax` says that
+  `rax` has the address then: the target may be code that the unit may not be linked to (rule 4), as a region's stub leads into a program that has replaced a function. Such a branch goes to `Lookup` from the first
+  refusal on, and does not ask in vain each time.
+  Many a pointer leads to a function that puts another in its place at the first call, which is when the unit is made. So with another pointer the unit asks the runtime (`Moved`), which has it made again with
+  the pointer as it is then. The BR's word is in `tagged` from then on, and a unit made with it there never asks: another pointer costs it a lookup, so programs that differ can't have it made in turns.
 - **`tagged` is a hint too**: words of the page, in order, that have met addresses with a tag in the top byte. x86 has no page for these, so each such access is done by hand, which takes microseconds.
   In a context with `tbi`, a unit takes the tag out before the accesses at these words, and before any other from the same base register. As most pointers have no tag, the others pay nothing.
   Such a unit is right for an address without a tag as well, so `tagged` is part of no key, and nobody has to know which of the two a unit is. An address of the high half stays as it is, and what is
@@ -270,6 +279,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
 | `DsbIsh` | Where queued maintenance must be finished: in EL1 only if `Private.unfinished` says so; `DMB` is emitted inline, and `ISB` is nothing (rule 7) |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
+| `Moved` | `rax` = ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made |
 | `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does |
 | `Mem(n)` | A rare memory form: does its accesses through `Memory::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
 
@@ -358,7 +368,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId, pub 
   host if `Private.pending` has `el1::LOOK`, and is the unit's own otherwise. So a host sets that bit before the vCPU goes on in translated code, whenever an interrupt may be waiting, masked or not.
 - **The runtime needs no operands of stubs.** It takes the ARM word from the unit: those of `Svc` are for a host that does it by itself, and `SysRead` and `SysWrite` have only the value, in `rax`.
 - **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
-  the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on at the next instruction, through a lookup.
+  the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on through a lookup, at the next instruction, or behind `Moved` where the branch goes.
 - **The host sets `rbp`** in `enter`, as the vCPU has one address for each ring (rule 11). The runtime leaves it alone.
 - An interrupt inside an instruction that must not be started again (rule 2) is taken after it: the runtime sets the trap flag in `Frame.eflags` and enters again.
 - **The trap flag is good for one entry**, and clear in every frame that comes back. The entry ends as `Interrupted` after one host instruction, or as `Fault` or `Stub` if that instruction
@@ -367,7 +377,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId, pub 
   runtime asks the translator what the ARM word accesses with the registers from before it (`Translate::reach`). If part of that is not canonical, it is a `data_fault` at the first such address;
   if not, it is `Exception::Unaligned`. So a unit uses an instruction that needs alignment only where ARM does too, or behind a test.
 - **An address with a tag** (TCR_EL1.TBI0) is such a one. `data_fault` gets it as it is, tag and all, as FAR_EL1 does. If the page is there the host says `Resume`, and the runtime has the instruction
-  done by hand, so `read`, `write` and `exchange` take tags too. The second time at the same word the unit is dropped (`Cache::met_tag`), and the next one takes the tag out;
+  done by hand, so `read`, `write` and `exchange` take tags too. The second time at the same word the unit is dropped (`Cache::met`), and the next one takes the tag out;
   the translation file is told that its units of that word are outdated (`Kept::outdate`), and gets the new ones. An access of that one that
   fails is a `data_fault` at the address with its tag. The high half has no tags in macOS (TBI1 is 0); where it has, each access is done by hand.
 - **A fault with an address is ARM's, not x86's**: the runtime asks `reach` there too. An atomic faults as a write even where x86 only reads first, and an address below the one ARM has
@@ -410,7 +420,7 @@ impl Cache {
     pub fn is_new(&self, k: &Key) -> bool;
     pub fn place_more(&self, k: Key, walk: impl Into<Walk>, units: &[Image], at: &dyn Addresses) -> bool;
     pub fn link_page(&self, k: &Key);
-    pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
+    pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it; then an exit with `in_rax` goes to `Lookup` from now on
     /// Where an exit goes, and the code there if its page is awake: linked, without a walk. And the same for an address that was in neither table, entered there. `may` is `Parts::has`.
     /// Where vCPUs went lately they find without the lock, and only link or enter it if they can have the lock at once.
     pub unsafe fn follow(&self, exit: ExitId, may: impl Fn(u64) -> bool) -> Option<(u64, Option<Found>)>;
@@ -422,7 +432,7 @@ impl Cache {
     /// at every stub and fault, about the unit it left, whose memory rule 5 keeps until it is quiet. Whoever asks for another address must know as much.
     pub unsafe fn origin(&self, host: u64) -> Option<Origin>;
     pub unsafe fn behind(&self, o: &Origin) -> Option<Origin>;              // behind a unit's last instruction there may be other code: compare `pc`
-    pub fn met_tag(&self, o: &Origin) -> bool;                               // an access was done by hand for its tag; true: its unit is dropped, and others are to take the tag out
+    pub fn met(&self, o: &Origin) -> bool;                                   // an access was done by hand for its tag, or a branch met another pointer; true: the unit is dropped, and others are to do without help
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn known(&self, k: &Key, to: &mut Words);                            // adds the words that the page's units can be entered at: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
@@ -644,7 +654,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    The runtime uses the table as translated code does (`Cache::look_up`), and walks only for what is not there. The return stack is the third way in: rule 5 says when it is emptied.
 4. **Links** join two units only when both are in the same space, or the target is global, or of the region that the space is in. A drop cuts every link into a unit and takes it out of the tables that vCPUs use, and out of what `follow` finds, before the moment that it waits for; the other tables are cleared of it before a vCPU uses them again. Only links inside a page that goes to sleep stay, as its units come back together.
    **A link into a region from elsewhere, or from another part of it, goes to the unit's gate** (rule 10), which tests the part's flag at each pass. Inside one part of the region a link is straight.
-   Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit or back to the stub.
+   Other vCPUs may be running a link while it is written, so only its aligned 4-byte displacement ever changes, in one store, to a unit, back to the stub, or to `Lookup`.
 5. **No memory of a dropped unit is reused** until every vCPU has called `quiet` since. The drop asks the others by an interrupt. A vCPU interrupted in translated code **leaves its unit at
    the next row** (rule 2), handles the request, calls `quiet` and is sent on through the lookup table. So a unit that loops inside itself for ever is left as well, and no loop needs a check.
    **What the cache knows of a unit stays as long as its memory**, and is freed in the same step. It changes only as another space takes the unit over, once every vCPU has been quiet since nothing leads there any more. So a vCPU that left a unit may read it without the lock until its own next
