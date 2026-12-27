@@ -56,7 +56,7 @@ pub use regions::Region;
 use ring::{Blocks, Ring};
 pub use sums::PageDigest;
 use sums::sum;
-use table::{Filter, Shape};
+use table::Filter;
 
 /// A batch starts with this. Its last byte is the version of the form. Raise it too with the mend of any fault by which a wrong unit may
 /// have got into a file, wherever that was: a monitor with the same translator goes on with the file, and no digest can know of it.
@@ -483,7 +483,6 @@ fn push(units: &mut Vec<Image>, unit: &Image) -> bool {
 
 /// What is known of the file's records, but for where the newest are.
 struct Store {
-    shape: Shape,
     /// Where the records of a batch count from for their sums: units, and profiles.
     places: [u64; 2],
     /// A bit for the pages that this run has asked for, by their digests. Two may have the same.
@@ -619,7 +618,6 @@ impl Store {
         };
         let filter = Filter::open(file, ring.shape(), ring.wide());
         let store = Store {
-            shape: ring.shape(),
             places: wanted.each_ref().map(|wanted| place(wanted)),
             used: (0..USED / 64).map(|_| AtomicU64::new(0)).collect(),
         };

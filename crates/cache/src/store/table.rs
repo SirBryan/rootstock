@@ -12,8 +12,12 @@
 //!
 //! In front of the table is a [`Filter`], which is in memory as well: for each block 1,024 bits, four of which each of its pages sets.
 //! So that the file has nothing of a page is known without a read of it, but for one page in some hundred.
+//!
+//! The rows of the blocks that were looked at or written stay in memory ([`Rows`]), up to a bound: a page's digest is as good as a random number, so
+//! what lies beside a block in the file is of no use for the next page. For a file of 1 GiB they take some 10 MiB, a third of what its table has.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,9 +25,11 @@ use core::ops::{Bound, Range};
 
 use regret::Bound as Kind;
 
-use super::kept::{Half, Page, named};
+use super::kept::{Half, NODE, Page, named};
 use super::sums::sum;
 use super::{ALIGN, Act, File, PageDigest, Record};
+use crate::lock::Lock;
+use crate::queue::Queue;
 use image::reader::{Reader, Short};
 
 const ROW: usize = size_of::<Record>();
@@ -84,14 +90,6 @@ impl Shape {
         self.from + self.blocks.div_ceil(LINES as u64)
     }
 
-    /// The rows of a page in a context, by the order of the file, but for those of batches before `first`. `wide`: so many blocks are
-    /// in use.
-    pub(super) fn rows(self, file: &dyn File, wide: u64, page: &Page, first: u64) -> Vec<Record> {
-        let mut rows = self.read(file, slot(page.0, wide));
-        rows.retain(|row| row.key() == *page && u64::from(row.batch) >= first);
-        rows
-    }
-
     /// The bytes of the filter that are in use, and those of the table.
     pub(super) const fn used(self, wide: u64) -> [Range<usize>; 2] {
         let (from, table) = (self.from as usize * ALIGN, self.table() as usize * ALIGN);
@@ -125,13 +123,13 @@ impl Shape {
         (0..count).map(|_| read.array().map(Record::of)).collect()
     }
 
-    fn write(self, slot: u64, rows: &[Record]) -> (Act, (u64, Line)) {
+    fn write(self, slot: u64, rows: Vec<Record>) -> Write {
         let mut line = [0; LINE];
         let mut bytes = Vec::with_capacity(ALIGN);
         bytes.extend([0; 8]);
         bytes.extend((slot as u32).to_le_bytes());
         bytes.extend((rows.len() as u32).to_le_bytes());
-        for row in rows {
+        for row in &rows {
             bytes.extend(row.bytes());
             bits(row.page).for_each(|(at, bit)| line[at] |= bit);
         }
@@ -139,8 +137,127 @@ impl Shape {
         let its_sum = sum(slot, &bytes[8..]).to_le_bytes();
         bytes[..8].copy_from_slice(&its_sum);
         let to = self.at(slot);
-        (Act::Write { to, bytes }, (slot, line))
+        Write {
+            act: Act::Write { to, bytes },
+            slot,
+            line,
+            rows,
+        }
     }
+}
+
+/// The table as whoever looks for a page sees it: what was read of it once stays, up to a bound.
+pub(super) struct Rows {
+    shape: Shape,
+    has: Lock<Blocks>,
+}
+
+struct Blocks {
+    /// By their numbers, and whether somebody has looked at it since it was last its turn to go.
+    of: BTreeMap<u64, (Vec<Record>, bool)>,
+    /// Each of those, the next to go first.
+    order: Queue<u64>,
+    bytes: usize,
+    most: usize,
+    /// So often some were written. What was read before that is old.
+    written: u64,
+    /// So many were read from the file.
+    read: u64,
+}
+
+impl Rows {
+    pub(super) const fn new(shape: Shape, most: usize) -> Rows {
+        let has = Blocks {
+            of: BTreeMap::new(),
+            order: Queue::new(),
+            bytes: 0,
+            most,
+            written: 0,
+            read: 0,
+        };
+        Rows {
+            shape,
+            has: Lock::new(has),
+        }
+    }
+
+    pub(super) const fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// So many blocks were read from the file, and so many bytes the rows take.
+    pub(super) fn counts(&self) -> (u64, u64) {
+        let has = self.has.lock();
+        (has.read, has.bytes as u64)
+    }
+
+    /// The rows of a page in a context, by the order of the file, but for those of batches before `first`. `wide`: so many blocks are
+    /// in use.
+    pub(super) fn of(&self, file: &dyn File, wide: u64, page: &Page, first: u64) -> Vec<Record> {
+        let is_its = |row: &&Record| row.key() == *page && u64::from(row.batch) >= first;
+        self.look(file, slot(page.0, wide), |rows| {
+            rows.iter().filter(is_its).copied().collect()
+        })
+    }
+
+    /// Does `then` with the rows of a block.
+    fn look<T>(&self, file: &dyn File, slot: u64, then: impl FnOnce(&[Record]) -> T) -> T {
+        let mut has = self.has.lock();
+        if let Some((rows, is_used)) = has.of.get_mut(&slot) {
+            *is_used = true;
+            return then(rows);
+        }
+        let written = has.written;
+        drop(has);
+        let rows = self.shape.read(file, slot);
+        let done = then(&rows);
+        let mut has = self.has.lock();
+        has.read += 1;
+        if has.written == written {
+            has.put(slot, rows);
+        }
+        done
+    }
+
+    /// These were handed to the host to be written, so that whoever reads them now has them like this.
+    pub(super) fn written(&self, blocks: Vec<(u64, Vec<Record>)>) {
+        let mut has = self.has.lock();
+        has.written += 1;
+        for (slot, rows) in blocks {
+            has.put(slot, rows);
+        }
+    }
+}
+
+impl Blocks {
+    fn put(&mut self, slot: u64, mut rows: Vec<Record>) {
+        rows.shrink_to_fit();
+        self.bytes += taken(&rows);
+        if let Some((old, _)) = self.of.insert(slot, (rows, true)) {
+            self.bytes -= taken(&old);
+        } else {
+            self.order.push_back(slot);
+        }
+        while self.bytes > self.most
+            && let Some(slot) = self.order.pop_front()
+        {
+            match self.of.get_mut(&slot) {
+                Some((_, is_used)) if *is_used => {
+                    *is_used = false;
+                    self.order.push_back(slot);
+                }
+                _ => {
+                    let gone = self.of.remove(&slot);
+                    self.bytes -= gone.map_or(0, |(rows, _)| taken(&rows));
+                }
+            }
+        }
+    }
+}
+
+/// What a block's rows take in memory.
+fn taken(rows: &[Record]) -> usize {
+    NODE + image::block(rows)
 }
 
 /// Which of so many blocks has the rows of a page. [Those](super::salted) of one block follow each other, however many there are.
@@ -150,6 +267,15 @@ const fn slot(page: PageDigest, wide: u64) -> u64 {
 
 /// What the filter says of a block.
 type Line = [u64; LINE];
+
+/// Of a block.
+pub(super) struct Write {
+    pub(super) act: Act,
+    pub(super) slot: u64,
+    /// What the filter says of it.
+    pub(super) line: Line,
+    pub(super) rows: Vec<Record>,
+}
 
 /// Four of a line's bits. The highest ones of the number chose the line.
 fn bits(page: PageDigest) -> impl Iterator<Item = (usize, u64)> {
@@ -195,12 +321,10 @@ impl Filter {
         bits(page).all(|(at, bit)| block[line + at] & bit != 0)
     }
 
-    pub(super) fn put(&mut self, lines: Vec<(u64, Line)>) {
-        for (slot, line) in lines {
-            let (block, at) = Filter::at(slot);
-            self.grow(block + 1);
-            self.0[block][at..at + LINE].copy_from_slice(&line);
-        }
+    pub(super) fn put(&mut self, slot: u64, line: &Line) {
+        let (block, at) = Filter::at(slot);
+        self.grow(block + 1);
+        self.0[block][at..at + LINE].copy_from_slice(line);
     }
 
     fn grow(&mut self, blocks: usize) {
@@ -254,8 +378,8 @@ pub(super) struct Merge {
 
 /// What is to be done next. All that came before has to be in the file.
 pub(super) enum Step {
-    /// These writes, and the filter gets the lines.
-    Blocks(Vec<Act>, Vec<(u64, Line)>),
+    /// These writes, and the filter gets their lines.
+    Blocks(Vec<Write>),
     /// Writes of these blocks of the filter.
     Filter(Range<usize>),
     /// A head that says that so many blocks are in use.
@@ -298,15 +422,15 @@ impl Merge {
     }
 
     /// `first`: what is before this place has left the ring.
-    pub(super) fn step(&mut self, file: &dyn File, shape: Shape, first: u64) -> Step {
+    pub(super) fn step(&mut self, file: &dyn File, table: &Rows, first: u64) -> Step {
         let is_split = self.wide < self.needed;
-        let (acts, lines) = if is_split {
-            self.split(file, shape, first)
+        let writes = if is_split {
+            self.split(file, table, first)
         } else {
-            self.add(file, shape, first)
+            self.add(file, table, first)
         };
-        if !acts.is_empty() {
-            return Step::Blocks(acts, lines);
+        if !writes.is_empty() {
+            return Step::Blocks(writes);
         }
         let wide = if is_split { 2 * self.wide } else { self.wide };
         let blocks = (wide as usize).div_ceil(LINES);
@@ -327,24 +451,24 @@ impl Merge {
     }
 
     /// Gives some blocks their second ones.
-    fn split(&mut self, file: &dyn File, shape: Shape, first: u64) -> (Vec<Act>, Vec<(u64, Line)>) {
+    fn split(&mut self, file: &dyn File, table: &Rows, first: u64) -> Vec<Write> {
         let some = self.split..self.wide.min(self.split + STEP as u64);
         self.split = some.end;
         let writes = some.map(|from| {
             let to = from + self.wide;
-            let mut rows = shape.read(file, from);
+            let mut rows = table.look(file, from, <[_]>::to_vec);
             rows.retain(|row| slot(row.page, 2 * self.wide) == to && u64::from(row.batch) >= first);
-            shape.write(to, &rows)
+            table.shape.write(to, rows)
         });
-        writes.unzip()
+        writes.collect()
     }
 
     /// Adds the next rows to their blocks.
-    fn add(&mut self, file: &dyn File, shape: Shape, first: u64) -> (Vec<Act>, Vec<(u64, Line)>) {
+    fn add(&mut self, file: &dyn File, table: &Rows, first: u64) -> Vec<Write> {
         let from = self.last.map_or(Bound::Unbounded, Bound::Excluded);
         let mut pages = self.rows.range((from, Bound::Unbounded)).peekable();
-        let mut writes = (Vec::with_capacity(STEP), Vec::with_capacity(STEP));
-        while writes.0.len() < STEP
+        let mut writes = Vec::with_capacity(STEP);
+        while writes.len() < STEP
             && let Some((page, _)) = pages.peek()
         {
             let its = slot(page.0, self.wide);
@@ -353,7 +477,7 @@ impl Merge {
                 self.last = Some(*page);
                 new.extend(rows);
             }
-            let mut rows = shape.read(file, its);
+            let mut rows = table.look(file, its, <[_]>::to_vec);
             rows.retain(|row| slot(row.page, self.wide) == its);
             let before = rows.len() as u64;
             // A merge that didn't come to its end may have been here before.
@@ -364,9 +488,7 @@ impl Merge {
             let gone = rows.drain(..rows.len().saturating_sub(ROWS));
             gone.for_each(|row| regret::thrown(Kind::Added, named(&row.key(), (0, 0))));
             self.there = (self.there + rows.len() as u64).saturating_sub(before);
-            let (act, line) = shape.write(its, &rows);
-            writes.0.push(act);
-            writes.1.push(line);
+            writes.push(table.shape.write(its, rows));
         }
         writes
     }

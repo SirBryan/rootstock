@@ -15,7 +15,7 @@ use regret::{Again, Bound};
 use unit::{Ctx, Words};
 
 use super::ring::{Blocks, Placed, Ring};
-use super::table::{Filter, Has, Merge, Shape, Step};
+use super::table::{Filter, Has, Merge, Rows, Shape, Step, Write};
 use super::{
     ALIGN, Batch, File, Found, IDENTITY, Identity, Index, Kind, MOST_RECORDS, Opened, PageDigest,
     Profile, Record, Region, Store, Written, bit, regions, wanted,
@@ -104,18 +104,21 @@ pub struct Room {
     pub profiles: usize,
     /// Units of several pages, at hand.
     pub regions: usize,
+    /// Where the file has what, as its table says it.
+    pub table: usize,
 }
 
 impl Room {
-    /// Shares of `bytes`. A 16th is left for the filter of the file's table.
+    /// Shares of `bytes`. A 32nd is left for the filter of the file's table.
     #[must_use]
     pub const fn of(bytes: usize) -> Room {
         Room {
-            at_hand: bytes / 2 + bytes / 8 + bytes / 16,
+            at_hand: bytes / 2 + bytes / 8 + bytes / 32,
             waiting: bytes / 8,
             index: bytes / 32,
             profiles: bytes / 32,
             regions: bytes / 16,
+            table: bytes / 16,
         }
     }
 }
@@ -127,6 +130,7 @@ pub struct Kept<'a> {
     identities: [[u8; IDENTITY]; 2],
     found: Found,
     store: Store,
+    table: Rows,
     blocks: Blocks,
     /// [`Room::at_hand`].
     at_hand: usize,
@@ -241,6 +245,8 @@ pub struct Tally {
     pub pages: u64,
     /// The bytes that the units at hand take: no more than these.
     pub at_hand: u64,
+    /// So many blocks of the file's table were read, and the bytes that their rows take in memory.
+    pub table: (u64, u64),
 }
 
 struct New {
@@ -414,7 +420,7 @@ pub(super) fn named((page, ctx): &Page, (word, made): Made) -> u64 {
 }
 
 /// What a page takes in a tree, whose nodes may be half empty.
-const NODE: usize = 128;
+pub(super) const NODE: usize = 128;
 /// What a row takes that waits for the table: mostly it is a page's only one.
 const WAITS: usize = NODE + 2 * size_of::<Record>();
 
@@ -918,6 +924,7 @@ impl<'a> Kept<'a> {
         let kept = Kept {
             file,
             store,
+            table: Rows::new(ring.shape(), room.table),
             blocks: ring.blocks(),
             identities,
             found,
@@ -985,6 +992,7 @@ impl<'a> Kept<'a> {
         let new = self.new.lock();
         Tally {
             at_hand: (new.at_hand.bytes + new.at_hand.before) as u64,
+            table: self.table.counts(),
             ..new.tally
         }
     }
@@ -1084,9 +1092,8 @@ impl<'a> Kept<'a> {
         drop(settled);
         if may_have {
             // Behind the look at the newest: they are there until the table has them.
-            let shape = self.store.shape;
             let list = &mut from.records;
-            list.extend(shape.rows(self.file, wide, &page, from.first));
+            list.extend(self.table.of(self.file, wide, &page, from.first));
             // While they are on their way they are in both.
             list.sort_unstable_by_key(Record::order);
             list.dedup_by_key(|record| record.order());
@@ -1691,7 +1698,7 @@ impl<'a> Kept<'a> {
             return false;
         }
         let its = new.merge.take();
-        let Some(mut merge) = its.or_else(|| new.begin(self.rows, self.store.shape)) else {
+        let Some(mut merge) = its.or_else(|| new.begin(self.rows, self.table.shape())) else {
             return false;
         };
         new.busy = true;
@@ -1700,15 +1707,21 @@ impl<'a> Kept<'a> {
         drop(new);
         drop(settled);
         let mut is_done = false;
-        let act = match merge.step(self.file, self.store.shape, first) {
-            Step::Blocks(acts, lines) => {
-                self.new.lock().filter.put(lines);
-                acts
+        let mut written = Vec::new();
+        let act = match merge.step(self.file, &self.table, first) {
+            Step::Blocks(blocks) => {
+                let filter = &mut self.new.lock().filter;
+                let act = |block: Write| {
+                    filter.put(block.slot, &block.line);
+                    written.push((block.slot, block.rows));
+                    block.act
+                };
+                blocks.into_iter().map(act).collect()
             }
             Step::Filter(blocks) => {
                 let from = blocks.start;
                 let bytes = self.new.lock().filter.bytes(blocks);
-                Vec::from([Filter::write(self.store.shape, from, bytes)])
+                Vec::from([Filter::write(self.table.shape(), from, bytes)])
             }
             Step::Wider(wide) => {
                 let ring = &mut self.new.lock().ring;
@@ -1725,6 +1738,8 @@ impl<'a> Kept<'a> {
             }
         };
         self.file.hand(act);
+        // Nobody may keep what was read before that.
+        self.table.written(written);
         let mut new = self.new.lock();
         new.busy = false;
         new.merges = true;
@@ -2171,6 +2186,7 @@ mod tests {
         index: AT_HAND,
         profiles: AT_HAND,
         regions: AT_HAND,
+        table: AT_HAND,
     };
 
     #[test]
@@ -2365,6 +2381,40 @@ mod tests {
         let kept = Kept::open(&disk, IDENTITY, ROOM);
         kept.outdate(PAGE, Ctx(0), 4);
         assert_eq!(kept.get(PAGE, Ctx(0), 3, &WORDS), None);
+    }
+
+    #[test]
+    fn rows_without_room_in_memory_are_read_again_and_no_new_one_is_missed() {
+        const PAGES: u64 = 400;
+        let mut unit = full(0);
+        unit.code.resize(ALIGN / 2, 0x90);
+        let read = [0, AT_HAND].map(|table| {
+            let disk = Disk::default();
+            let room = Room {
+                at_hand: 16 * ALIGN,
+                table,
+                ..few_rows(20)
+            };
+            let kept = Kept::open(&disk, IDENTITY, room);
+            let has = |page| kept.get(PageDigest(page), Ctx(0), 3, &WORDS).is_some();
+            for page in 0..PAGES {
+                kept.put(PageDigest(page), Ctx(0), 3, &unit, &WORDS);
+                kept.rest(page, 1);
+                for page in [page, page / 2, page / 3] {
+                    assert!(has(page), "{page} with room for {table}");
+                }
+            }
+            while !kept.save() {}
+            while kept.merge() || kept.new.lock().merges {}
+            for page in 0..PAGES {
+                assert!(has(page), "{page} behind them, with room for {table}");
+            }
+            let (read, bytes) = kept.tally().table;
+            let is_right = bytes <= table as u64 && (bytes == 0) == (table == 0);
+            assert!(is_right, "{bytes} of {table}, {read} read");
+            read
+        });
+        assert!(read[1] < 64 && read[0] > 10 * read[1], "{read:?}");
     }
 
     #[test]
