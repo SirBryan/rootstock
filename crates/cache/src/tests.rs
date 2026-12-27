@@ -2879,6 +2879,19 @@ fn a_vcpu_finds_what_others_found_while_somebody_has_the_lock() {
 }
 
 #[test]
+fn what_was_put_off_waits_for_its_own_times_alone() {
+    let put_off = PutOff::new();
+    // Of so many pages none has its place to itself.
+    let others = || (1..=16 * PutOff::PLACES as u64).map(|n| n << 14);
+    for _ in 0..2 * PutOff::MOST {
+        let waits = others().filter(|&other| put_off.is_enough(other)).count();
+        assert_eq!(waits, 0, "they waited for others' times");
+    }
+    let times = (0..).take_while(|_| !put_off.is_enough(7)).count();
+    assert_eq!(times, PutOff::MOST as usize);
+}
+
+#[test]
 fn a_vcpu_waits_for_the_lock_once_it_was_put_off_often_enough() {
     let b = bench();
     b.cache.quiet(0);

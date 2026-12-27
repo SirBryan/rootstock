@@ -57,7 +57,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use unit::{Ctx, EntryPoint, JMP, Row, Stub, Words};
 
@@ -344,28 +344,33 @@ pub struct Cache {
     inner: Box<Lock<Inner>>,
 }
 
-/// How often something was put off because the lock was taken, at a place by a hash of what it was for. Those with one place count
-/// together.
-struct PutOff(Box<[AtomicU8]>);
+/// How often something was put off because the lock was taken, at a place by a hash of what it was for. A place knows what it counts,
+/// and begins again for something else, so that only what comes again and again waits.
+struct PutOff(Box<[AtomicU16]>);
 
 impl PutOff {
     /// To wait for the lock takes as long as so many ways without it, or less.
-    const MOST: u8 = 32;
-    const PLACES: usize = 1 << 12;
+    const MOST: u16 = 32;
+    const PLACES: usize = 1 << 11;
+    /// The bits of a count. The others are for a name.
+    const COUNT: u16 = 0x3f;
 
     fn new() -> PutOff {
-        PutOff((0..PutOff::PLACES).map(|_| AtomicU8::new(0)).collect())
+        PutOff((0..PutOff::PLACES).map(|_| AtomicU16::new(0)).collect())
     }
 
     /// Counts one more. Whether it was as often as it may be: then it begins again.
     fn is_enough(&self, what: u64) -> bool {
-        let place =
-            what.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - PutOff::PLACES.ilog2());
-        let times = &self.0[place as usize];
-        let before = times.load(Ordering::Relaxed);
+        let hash = what.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let times = &self.0[(hash >> (u64::BITS - PutOff::PLACES.ilog2())) as usize];
+        let name = (hash >> 32) as u16 & !PutOff::COUNT;
+        let had = times.load(Ordering::Relaxed);
+        let is_its = had & !PutOff::COUNT == name;
+        let before = if is_its { had & PutOff::COUNT } else { 0 };
         // If two count at once, one of them is not counted.
         let is_enough = before >= PutOff::MOST;
-        times.store(if is_enough { 0 } else { before + 1 }, Ordering::Relaxed);
+        let now = if is_enough { 0 } else { before + 1 };
+        times.store(name | now, Ordering::Relaxed);
         is_enough
     }
 }
