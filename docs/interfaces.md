@@ -830,6 +830,7 @@ impl Shadow {                                                                   
     pub fn by_hand<T>(&mut self, h: &H, access: impl FnOnce(&H) -> T) -> T;      // an access by a walk of its own, which a `dsb` waits for
     pub fn by_hand_with<T>(&mut self, h: &H, access: impl FnOnce(&mut Shadow, &H) -> T) -> T;    // the same for one that may write, which calls
     pub fn writes(&mut self, h: &H, pa: u64);                                    // before it does
+    pub fn look<T>(&mut self, h: &H, look: impl FnMut(&H) -> T) -> T;            // what a walk finds, for no access: no `dsb` waits for it, and it may run again
     pub fn has_device(&self, va: u64) -> bool;                                   // whether `fill` has lately found a device's page there, and
     pub fn device(&self, h: &H, r: &Regime, va: u64, (write, user, pan): (bool, bool, bool)) -> Option<&Leaf>;    // in `by_hand_with`: it, if all that the walk read is still so
     pub fn low_end(&self) -> u64;                                                // for `Private.low_end`
@@ -978,6 +979,17 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **It waits for accesses the monitor does by hand, too** (devices, rare instructions, kernel-only low pages): one walks ARM's tables and then uses the physical address, with nothing in
    the x86 tables to show for it. So it is announced before the walk and withdrawn after the access, and a `dsb` waits for those announced before its TLBI. `Memory::read` and `Memory::write` do
    that inside, so `Stub::Mem` goes through them alone.
+   **It does not wait for a look**: a walk of ARM's tables that ends in no access, as before a page of code is let in, or for what an instruction is or what `AT` answers (`Shadow::look`). Two things
+   could go wrong without the wait, and each has a cure of its own.
+   *The table on its way is another one's by now.* Before a kernel uses the memory of a table for anything else there is a TLBI for the entry that led there, and that adds to the log's end behind the
+   kernel's store. So a look reads the log's end, walks, and reads it again. x86 keeps loads of plain memory in order, and all of the ARM system's RAM is mapped as such for
+   everybody; a fence before the second reading has the compiler keep them too. So whoever has read a word that was written after the TLBI finds another end behind it, and looks again. A
+   page of memory that the look reads at the end of its walk is no different from a table. After three times in vain it is announced as an access is, so that it comes to an end.
+   *What it found is out of date when it is used.* No wait ever helped here, as the look is over by then: the `dsb` returns, and only then comes the mark for the page. **So what a look finds is a hint,
+   and the mark has the last word.** Whoever gives a mark (a) has read what the run and its own vCPU were told so far *before* the look; (b) compares that with now, and sets the mark; both in one hold of the locks
+   under which a TLBI tells and takes. If the TLBI had the lock first, (b) finds that something was told since, and there is no mark. If the mark was first, the TLBI takes it, and its `dsb` waits for the
+   vCPU, which lost one. Without a lock it takes the order mark, full barrier, compare: 12.4 does so. A TLBI that takes no lock, as there is no code at its address, reads a count behind a
+   full barrier: whoever brings the first code there raises that before its look, so either the count is seen, or the look is by the new entry.
 8. **Code changes are seen by `ic`, not by watching writes.** EL1's `ic ivau` puts the units of the frame to sleep that the address is on, whatever address it was reached by, until they are compared (section 7). macOS's
    kernel does it for every page of code it brings in, and `ic iallu` only as a CPU starts. For `ic iallu(is)`, the words each unit was made from are compared with memory, and the units that
    differ are dropped. No dirty bit can stand in for that, as a device's writes set none. CTR_EL0.DIC reads 0, so that programs announce their code; IDC reads 1.
@@ -1144,7 +1156,7 @@ Between 1 and 6 nobody waits, takes a lock or is interrupted.
 
 ### 12.4 Asking: a shut gate, or an address that no table has
 
-`Walk` and `Lookup` come here with an ARM address. The set in use is `s`. **This is the only place where a mark is set.** Every walk here, and every read of ARM's entries for a set in doubt or for a log (12.12), is one by hand in the sense of rule 7: announced before its first read and withdrawn after its last, and the `dsb` of a TLBI waits for those announced before it. So a table that a walk has come to is not another's before the walk is over.
+`Walk` and `Lookup` come here with an ARM address. The set in use is `s`. **This is the only place where a mark is set.** Every walk here, and every read of ARM's entries for a set in doubt or for a log (12.12), is a look in the sense of rule 7: no `dsb` waits for it, and it counts if no TLBI came since it began. So no word counts of a table that is another's by now.
 
 1. Walk this vCPU's own tables with the right to execute: frame, global or not. A fault is walked for twice (rule 6) and is ARM's. If the mapping is larger than a page, note its size with the page, as now.
 2. Find the page for (frame, address, context). None: 12.6 or 12.7 gives one. Read `life`, then `place`: `life` odd, or `place` not what was looked for: this is not the page, look on. An index may have been read just before a move.
