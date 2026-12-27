@@ -123,6 +123,7 @@ impl Gic<'_> {
             for hints in &to.hints {
                 hints.store(u64::MAX, SeqCst);
             }
+            to.hinted.store((1 << WORDS) - 1, SeqCst);
         }
         let gather = |bit: u32| {
             let on = |own: &Own| u64::from(own.on >> bit & 1);

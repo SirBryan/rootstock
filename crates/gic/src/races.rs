@@ -215,6 +215,7 @@ fn race(seed: u64) {
         // Without the hints: as if every interrupt might be waiting.
         for intid in 0..96 {
             cpus[cpu].hints[intid / 64].fetch_or(1 << (intid % 64), SeqCst);
+            cpus[cpu].hinted.fetch_or(1 << (intid / 64), SeqCst);
         }
         let truth = gic.signalled(cpu);
         assert!(

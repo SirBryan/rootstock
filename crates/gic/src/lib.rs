@@ -270,6 +270,8 @@ pub struct Cpu {
     control: AtomicU32,
     /// The [`Signal`]s this vCPU has been told of since it last asked, a bit each.
     told: AtomicU32,
+    /// Which words of `hints` may have a bit, a bit each: nobody reads the others.
+    hinted: AtomicU32,
     /// Interrupts that may be waiting for it, by their numbers.
     hints: [AtomicU64; WORDS],
     /// Its SGIs and PPIs.
@@ -289,6 +291,7 @@ impl Cpu {
             active: AtomicU64::new(0),
             control: AtomicU32::new(Control::RESET.0),
             told: AtomicU32::new(0),
+            hinted: AtomicU32::new(0),
             hints: [const { AtomicU64::new(0) }; WORDS],
             private,
         }
@@ -300,6 +303,22 @@ impl Cpu {
 
     fn control(&self) -> Control {
         Control(self.control.load(SeqCst))
+    }
+
+    /// This interrupt may be waiting.
+    fn hint(&self, intid: u32) {
+        let at = intid / 64;
+        self.hints[at as usize].fetch_or(1 << (intid % 64), SeqCst);
+        // In this order. Whoever clears the bit looks at the word again behind that.
+        if self.hinted.load(SeqCst) & 1 << at == 0 {
+            self.hinted.fetch_or(1 << at, SeqCst);
+        }
+    }
+
+    /// The words of `hints` that may have a bit.
+    fn hinted(&self) -> impl Iterator<Item = (usize, &AtomicU64)> {
+        let some = bits(self.hinted.load(SeqCst).into());
+        some.filter_map(|at| Some((at, self.hints.get(at)?)))
     }
 }
 
@@ -556,8 +575,7 @@ impl Gic<'_> {
         let Some(cpu) = self.target(id, state) else {
             return Kicks::NONE;
         };
-        let intid = id.intid();
-        self.cpus[cpu].hints[intid as usize / 64].fetch_or(1 << (intid % 64), SeqCst);
+        self.cpus[cpu].hint(id.intid());
         self.tell(cpu)
     }
 
@@ -580,14 +598,22 @@ impl Gic<'_> {
     /// One may have come back in between, and its hint must then be there again. As others may miss
     /// it meanwhile, the caller looks at everything afterwards.
     fn tidy(&self, cpu: usize) {
-        for (at, word) in self.cpus[cpu].hints.iter().enumerate() {
+        let own = &self.cpus[cpu];
+        for (at, word) in own.hinted() {
             for bit in bits(word.load(SeqCst)) {
                 let intid = (64 * at + bit) as u32;
                 if self.waiting(cpu, intid).is_none() {
                     word.fetch_and(!(1 << bit), SeqCst);
                     if self.waiting(cpu, intid).is_some() {
-                        word.fetch_or(1 << bit, SeqCst);
+                        // Somebody else may have found no bit in between.
+                        own.hint(intid);
                     }
+                }
+            }
+            if word.load(SeqCst) == 0 {
+                own.hinted.fetch_and(!(1 << at), SeqCst);
+                if word.load(SeqCst) != 0 {
+                    own.hinted.fetch_or(1 << at, SeqCst);
                 }
             }
         }
@@ -606,7 +632,7 @@ impl Gic<'_> {
     /// The most urgent interrupt in `groups` that waits for `cpu`.
     fn first(&self, cpu: usize, groups: u32) -> Option<(u32, State)> {
         let mut first: Option<(u32, State)> = None;
-        for (at, word) in self.cpus[cpu].hints.iter().enumerate() {
+        for (at, word) in self.cpus[cpu].hinted() {
             for bit in bits(word.load(SeqCst)) {
                 let intid = (64 * at + bit) as u32;
                 if let Some(state) = self.waiting(cpu, intid)

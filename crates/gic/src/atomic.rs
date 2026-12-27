@@ -37,6 +37,10 @@ mod tested {
                     step();
                     self.0.fetch_or(value, order)
                 }
+                pub fn fetch_and(&self, value: $value, order: Ordering) -> $value {
+                    step();
+                    self.0.fetch_and(value, order)
+                }
             }
         };
     }
@@ -51,10 +55,6 @@ mod tested {
         pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
             step();
             self.0.fetch_add(value, order)
-        }
-        pub fn fetch_and(&self, value: u64, order: Ordering) -> u64 {
-            step();
-            self.0.fetch_and(value, order)
         }
         pub fn compare_exchange(
             &self,
