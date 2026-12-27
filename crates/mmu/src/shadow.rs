@@ -32,7 +32,9 @@
 //!    before the walk, and a `dsb` waits for those that had begun.
 //! 6. **No `dsb` waits for a walk that `fill` makes**, so the tables under it may be given up and used
 //!    for something else. What it says of an access, a fault above all, counts when a second look
-//!    finds the same words.
+//!    finds the same words. **Nor for one of [`Shadow::look`]**, which says what the tables say and has no use of it. It
+//!    counts if no `TLBI` came into the log since it began: before a table is used for something else there is
+//!    one for the entry that led there, and whoever reads the new words finds that in the log behind them.
 //! 7. **A `TLBI` for this vCPU alone** drops only what ARM's tables no longer say, since an ARM CPU may walk
 //!    them again right behind it. In the set in use that is found out at once, in the others when they are used
 //!    again. One walk is enough for that: an entry that stays was there before it, so if another vCPU takes the
@@ -50,6 +52,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use core::ops::Range;
+use core::sync::atomic::{Ordering, fence};
 
 use regret::Bound;
 
@@ -146,6 +149,8 @@ const GROUPS: usize = 64;
 /// mostly isn't there. An empty set takes a fault for each page that is used again, of 1 to 2 µs, so this many cost no more
 /// than some 20 pages do.
 const RECENT: usize = 512;
+/// So often [`Shadow::look`] tries before it has others wait for it.
+const LOOKS: usize = 3;
 /// The first and the last address of each half.
 const LOW: (u64, u64) = (0, (1 << HALF_BITS) - 1);
 const HIGH: (u64, u64) = (!0 << HALF_BITS, !0);
@@ -1554,6 +1559,22 @@ impl Shadow {
         let result = access(self, h);
         h.store(word, turn + 2);
         result
+    }
+
+    /// What `look` finds in ARM's tables, and at the addresses they lead to if it only reads there. No `dsb` waits for it: all
+    /// that it read was so at some time since it began, and need not be so any more. It may run a few times.
+    pub fn look<H: Hardware, T>(&mut self, h: &H, mut look: impl FnMut(&H) -> T) -> T {
+        for _ in 0..LOOKS {
+            // This load is before all of `look`'s, and those are before the next one: x86 keeps them so, and here the compiler does. A
+            // `TLBI` adds to the word before its `dsb`, with a full barrier.
+            let begun = h.load(HEAD);
+            let found = look(h);
+            fence(Ordering::Acquire);
+            if h.load(HEAD) == begun {
+                return found;
+            }
+        }
+        self.by_hand(h, look)
     }
 
     /// Whether [`Shadow::device`] may know the page at `va`, an address without a tag. It is quick to say.

@@ -69,8 +69,11 @@ impl Meanings {
 /// The machine around one vCPU.
 pub(crate) trait Around {
     type Tables: Tables;
-    /// Has `read` read ARM's tables. No `dsb` of another vCPU returns before it is done.
-    fn by_hand<T>(&mut self, read: impl FnOnce(&Self::Tables) -> T) -> T;
+    /// Has `read` read ARM's tables, maybe more than once: all that it finds in the end was there at some time since it began. No
+    /// `dsb` waits for it, so what is made of it has to be asked for again.
+    ///
+    /// What it finds before that may be anything, so it leaves nothing behind but what the next time overwrites.
+    fn look<T>(&mut self, read: impl FnMut(&Self::Tables) -> T) -> T;
     /// One turn of a wait for that vCPU.
     fn pause_for(&mut self, cpu: usize);
     /// Whether that vCPU, which was interrupted by now, is known to run no more translated code before it has looked at
@@ -206,7 +209,7 @@ impl Codes {
         (at, el0): (u64, bool),
         check: impl Fn(&Leaf) -> Result<(), Fault>,
     ) -> Result<CodePage, Fault> {
-        let leaf = around.by_hand(|tables| {
+        let leaf = around.look(|tables| {
             let leaf = Walker::new(tables, regime).walk(at, el0)?;
             check(&leaf).map(|()| leaf)
         })?;
@@ -248,9 +251,9 @@ impl Codes {
         pages: &mut [Asked],
     ) {
         let means = self.means(shared, regime);
-        around.by_hand(|tables| {
+        around.look(|tables| {
             let mut walker = Walker::new(tables, regime);
-            for page in pages {
+            for page in pages.iter_mut() {
                 let (key, el0) = (page.key, !page.key.ctx.has(Ctx::EL1));
                 let walked = walker.walk_in_last(key.va_page, el0).ok();
                 page.found = walked.and_then(|(leaf, _)| found(&leaf, &key, regime));
@@ -262,15 +265,20 @@ impl Codes {
                     at: table.index(key.va_page),
                     says,
                 });
-                let is_own = page.found.is_some_and(|mapping| !mapping.global);
-                let is_kernels = !el0 && !is_low(key.va_page) && is_own;
-                self.is_own |= is_kernels;
-                if is_kernels && !shared.kernels_own.load(SeqCst) {
-                    step();
-                    shared.kernels_own.store(true, SeqCst);
-                }
             }
         });
+        // Before anybody gets a mark for them.
+        let is_kernels_own = |page: &Asked| {
+            let is_kernels = page.key.ctx.has(Ctx::EL1) && !is_low(page.key.va_page);
+            is_kernels && page.found.is_some_and(|mapping| !mapping.global)
+        };
+        if pages.iter().any(is_kernels_own) {
+            self.is_own = true;
+            if !shared.kernels_own.load(SeqCst) {
+                step();
+                shared.kernels_own.store(true, SeqCst);
+            }
+        }
     }
 
     /// Whether the tables say the same now, of each where it is that table.
@@ -282,9 +290,9 @@ impl Codes {
         looks: &mut [Look],
     ) {
         let means = self.means(shared, regime);
-        around.by_hand(|tables| {
+        around.look(|tables| {
             let mut walker = Walker::new(tables, regime);
-            for Look { says, is_same } in looks {
+            for Look { says, is_same } in looks.iter_mut() {
                 // `None`: there is another table.
                 let mut of = |its: &OfTable| {
                     let table = walker.last_table(its.va, says.user)?;
@@ -310,10 +318,12 @@ impl Codes {
                     }
                 }
                 *is_same = all;
-                // As a look at each page would have it. Whoever looked first has told all others.
-                self.is_own |= !says.user && says.is_own && *is_same == Some(true);
             }
         });
+        // As a look at each page would have it. Whoever looked first has told all others.
+        self.is_own |= looks
+            .iter()
+            .any(|Look { says, is_same }| !says.user && says.is_own && *is_same == Some(true));
     }
 
     /// Goes to the space of the tables that are used now, if it is not there.

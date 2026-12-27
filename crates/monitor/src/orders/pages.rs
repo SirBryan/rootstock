@@ -107,8 +107,8 @@ enum At {
     Now,
     Seen(usize),
     Asked(usize),
-    /// Goes up as a walk by hand begins, and behind its last read. So it is odd meanwhile.
-    Walks(usize),
+    /// How many `TLBI`s for all vCPUs there were.
+    Tlbis,
     Told,
     /// A vCPU's lookup table: the entry of a place and a word.
     Entry(usize, usize, usize),
@@ -153,7 +153,7 @@ impl At {
             At::Told => (17, 1),
             At::Seen(cpu) => (18, cpu),
             At::Asked(cpu) => (19, cpu),
-            At::Walks(cpu) => (24, cpu),
+            At::Tlbis => (24, 0),
             At::Run(page) => (25, page),
             At::Loose(page) => (26, page),
             At::Fresh(page) => (27, page),
@@ -304,9 +304,8 @@ struct Vcpu<'a> {
     here: Option<usize>,
     /// The return stack: the ARM address, and the unit as long as that is good.
     returns: Vec<((usize, usize), Option<usize>)>,
-    /// What its next `dsb` waits for: a moment, and the walks that were under way.
+    /// The moment that its next `dsb` waits for.
     queued: u64,
-    walks: Vec<(usize, u64)>,
     /// How often it has been quiet.
     quiets: u64,
     /// When each set was last used.
@@ -514,23 +513,20 @@ impl Vcpu<'_> {
     }
 
     async fn walk_as(&self, program: Program, place: usize) -> Walked {
-        let begun = self.begins().await;
-        let table = self.table(program, place).await;
-        let found = self.entry(table, place).await;
-        self.ends(begun).await;
-        found
+        loop {
+            let begun = self.load(At::Tlbis).await;
+            let table = self.table(program, place).await;
+            let found = self.entry(table, place).await;
+            if self.counts(begun).await {
+                return found;
+            }
+        }
     }
 
-    /// A walk by hand begins. Until it ends, this vCPU waits for nobody.
-    async fn begins(&self) -> u64 {
-        let turn = self.load(At::Walks(self.me)).await;
-        self.store(At::Walks(self.me), turn + 1).await;
-        self.barrier("behind the start of a walk").await;
-        turn
-    }
-
-    async fn ends(&self, begun: u64) {
-        self.store(At::Walks(self.me), begun + 2).await;
+    /// Whether what this vCPU has read of ARM's tables counts, as no `TLBI` came since there were so many. Nobody waits for a
+    /// walk, so a table on its way may be something else by now.
+    async fn counts(&self, begun: u64) -> bool {
+        self.load(At::Tlbis).await == begun || !self.world.with("looks whether a TLBI came")
     }
 
     /// The table of the last level.
@@ -615,27 +611,23 @@ impl Vcpu<'_> {
     /// Finds the unit of a word. `None`: ARM's fault.
     async fn ask(&mut self, place: usize, word: usize) -> Option<(usize, usize)> {
         for _ in 0..300 {
-            let begun = self.begins().await;
+            let begun = self.load(At::Tlbis).await;
             let table = self.table(self.now, place).await;
             let Some((frame, global)) = self.entry(table, place).await else {
-                self.ends(begun).await;
                 self.walk(place).await?;
                 continue;
             };
             let Some((page, life)) = self.find(frame, place).await else {
-                self.ends(begun).await;
                 self.new_page(frame, place).await;
                 continue;
             };
             let its = place_of(frame, place);
             if life % 2 == 1 {
-                self.ends(begun).await;
                 self.pause().await;
                 continue;
             }
             let changes = self.load(At::Changes(frame)).await;
             if self.load(At::GoodFor(page)).await != changes + 1 {
-                self.ends(begun).await;
                 self.compare(page, life).await;
                 continue;
             }
@@ -643,12 +635,13 @@ impl Vcpu<'_> {
             // Others have the run's mark still who have not walked to a page that is just coming.
             let comes = run >= NUMBERS && self.load(At::Fresh(page)).await == AWAY;
             if comes && self.world.with("nobody before who brings it") {
-                self.ends(begun).await;
                 self.pause().await;
                 continue;
             }
             let read = self.reads_log(run, table, page).await;
-            self.ends(begun).await;
+            if !self.counts(begun).await {
+                continue;
+            }
             let head = match read {
                 Ok(head) => head,
                 Err(Unread::Leaves(page)) => {
@@ -674,7 +667,7 @@ impl Vcpu<'_> {
             };
             let mark = if is_global { 2 } else { 1 };
             self.store(At::Mark(self.me, self.set, run), mark).await;
-            // Then a full barrier, which is that at the start of the walk.
+            self.barrier("behind a mark").await;
             let walks =
                 !self.world.with("walks again") || self.walk(place).await == Some((frame, global));
             let lives = !self.world.with("life again")
@@ -1432,15 +1425,10 @@ impl Vcpu<'_> {
 
     async fn tlbi(&mut self, drop: Drop, all: bool) {
         self.world.arm.borrow_mut().tlbi(self.me, drop, all);
-        self.barrier("before the pages").await;
-        if self.world.with("waits for walks") {
-            for cpu in (0..self.world.cpus).filter(|&cpu| cpu != self.me) {
-                let walks = self.load(At::Walks(cpu)).await;
-                if walks % 2 == 1 {
-                    self.walks.push((cpu, walks));
-                }
-            }
+        if all && !matches!(drop, Drop::Code(_)) {
+            self.change(At::Tlbis, |n| n + 1).await;
         }
+        self.barrier("before the pages").await;
         match drop {
             Drop::Code(frame) | Drop::Line(frame) => {
                 let frame = frame_at(frame);
@@ -1522,11 +1510,6 @@ impl Vcpu<'_> {
 
     async fn dsb(&mut self) {
         self.barrier("dsb").await;
-        for (cpu, walks) in core::mem::take(&mut self.walks) {
-            while self.load(At::Walks(cpu)).await == walks {
-                self.pause().await;
-            }
-        }
         let queued = core::mem::take(&mut self.queued);
         if queued != 0 {
             self.quiet().await;
@@ -1885,7 +1868,6 @@ fn run(history: &History, order: u64, without: &'static str) -> u64 {
             here: None,
             returns: Vec::new(),
             queued: 0,
-            walks: Vec::new(),
             quiets: 0,
             used: [0; SETS],
             switches: 0,

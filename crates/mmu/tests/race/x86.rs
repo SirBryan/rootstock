@@ -57,6 +57,8 @@ pub(crate) enum Broken {
     Request,
     /// Accesses by hand are not announced.
     ByHand,
+    /// Whoever only looks at the tables doesn't ask whether a `TLBI` came meanwhile.
+    Look,
     /// The monitor's other waits do not answer for the tables meanwhile.
     OtherWait,
     /// Stores become visible in any order.
@@ -131,6 +133,8 @@ pub(crate) struct Cpu {
     known: bool,
     done: bool,
     pub(crate) stalled_until: u64,
+    /// It is in the middle of something that others are to have time to change.
+    pub(crate) is_slow: bool,
     /// How often it has let go of all but tables, as of translated code, and whether it holds none of
     /// that for now.
     pub(crate) quiet: u64,
@@ -205,6 +209,7 @@ impl Machine {
             known: false,
             done: false,
             stalled_until: 0,
+            is_slow: false,
             quiet: 0,
             away: false,
             waits_at: 0,
@@ -573,7 +578,8 @@ impl<'a> On<'a> {
             w.fail(&format!("no end is in sight: waits at line, done: {at:?}"));
         }
         w.hardware();
-        if w.random.one_in(rates.stall) {
+        let is_slow = w.cpus[cpu].is_slow && w.random.one_in(4);
+        if is_slow || w.random.one_in(rates.stall) {
             w.cpus[cpu].stalled_until = w.steps + w.random.below(2000) as u64;
         }
         let stalled = w.cpus[cpu].stalled_until > w.steps;

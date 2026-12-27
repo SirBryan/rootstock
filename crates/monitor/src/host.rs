@@ -525,7 +525,7 @@ impl Monitor {
     fn instruction(&mut self, vcpu: &Vcpu) -> Option<Inst> {
         let user = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
-        let word = self.shadow.by_hand(&self.here, |here| {
+        let word = self.shadow.look(&self.here, |here| {
             let leaf = walk(*here, regime, vcpu, vcpu.cpu.pc, Access::Fetch, user).ok()?;
             word(leaf.at(vcpu.cpu.pc))
         });
@@ -787,7 +787,7 @@ impl Monitor {
                 let (write, fault) = match done {
                     Some(access) if write && access.load => {
                         let regime = &self.regime;
-                        let read = self.shadow.by_hand(&self.here, |here| {
+                        let read = self.shadow.look(&self.here, |here| {
                             walk(*here, regime, vcpu, at, Access::Read, user)
                         });
                         read.map_or_else(|fault| (false, fault), |_| (true, fault))
@@ -1264,7 +1264,7 @@ impl Monitor {
         if let Some((access, user, pan)) = el1::at(vcpu, op) {
             let regime = &self.regime;
             let at = regime.untag(value, false);
-            let found = self.shadow.by_hand(&self.here, |here| {
+            let found = self.shadow.look(&self.here, |here| {
                 let leaf = mmu::walk(here, regime, at, user)?;
                 // Without the MMU nothing is EL0's.
                 leaf.check(access, user, pan && regime.on).map(|()| leaf)
@@ -1368,7 +1368,7 @@ impl Monitor {
     fn maintained(&mut self, vcpu: &mut Vcpu, va: u64) -> Result<u64, Next> {
         let user = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
-        let found = self.shadow.by_hand(&self.here, |here| {
+        let found = self.shadow.look(&self.here, |here| {
             let at = regime.untag(va, false);
             let leaf = mmu::walk(here, regime, at, user)?;
             leaf.check(Access::Read, user, false)?;
@@ -1384,7 +1384,7 @@ impl Monitor {
         let user = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let at = regime.untag(pc, true);
-        self.shadow.by_hand(&self.here, |here| {
+        self.shadow.look(&self.here, |here| {
             let leaf = walk(*here, regime, vcpu, at, Access::Fetch, user);
             let leaf = leaf.map_err(mmu::Fault::status)?;
             word(leaf.at(at)).map(drop).ok_or(NO_MEMORY.0 as u8)
@@ -1401,8 +1401,8 @@ struct Waits<'a> {
 impl Around for Waits<'_> {
     type Tables = Here;
 
-    fn by_hand<T>(&mut self, read: impl FnOnce(&Here) -> T) -> T {
-        self.shadow.by_hand(self.here, read)
+    fn look<T>(&mut self, read: impl FnMut(&Here) -> T) -> T {
+        self.shadow.look(self.here, read)
     }
 
     fn pause_for(&mut self, cpu: usize) {
@@ -1508,7 +1508,7 @@ impl Host for Monitor {
     fn peek(&mut self, vcpu: &Vcpu, va: u64, to: &mut [u8]) -> bool {
         let el0 = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
-        self.shadow.by_hand(&self.here, |here| {
+        self.shadow.look(&self.here, |here| {
             let mut done = 0;
             while done < to.len() {
                 let at = regime.untag(va.wrapping_add(done as u64), false);

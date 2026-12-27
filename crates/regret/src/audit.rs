@@ -151,6 +151,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/store/kept.rs AHEAD",
             "cache/store/kept.rs BYTES",
             "cache/store/kept.rs UNITS",
+            "mmu/shadow.rs LOOKS",
             "mmu/shadow.rs MANY",
             "mmu/shadow/origins.rs PARTS",
             "mmu/shadow/places.rs MOST_UPPER",

@@ -238,6 +238,42 @@ mod tests {
             result
         }
 
+        /// Looks where an address leads, and does nothing there.
+        fn look(&mut self) {
+            let (on, access, user) = (self.on, Access::Read, self.below(2) == 0);
+            let (regime, va) = {
+                let w = &mut *on.step();
+                let va = w.guest.address_in(&mut w.random, self.space);
+                (w.guest.spaces[self.space].regime, va)
+            };
+            on.step().ask(
+                on.cpu,
+                Question {
+                    regime,
+                    va,
+                    access,
+                    user,
+                    pan: false,
+                    answers: Vec::new(),
+                },
+            );
+            // Between two reads of one walk a table goes and is another one, which takes many steps.
+            let is_slow = self.below(4) == 0;
+            on.step().cpus[on.cpu].is_slow = is_slow;
+            let look = |on: &On<'_>| {
+                let leaf = walk(on, &regime, va, user)?;
+                leaf.check(access, user, false).map(|()| leaf)
+            };
+            let found = if on.step().broken == Broken::Look {
+                look(&on)
+            } else {
+                self.shadow.look(&on, look)
+            };
+            let mut w = on.step();
+            w.cpus[on.cpu].is_slow = false;
+            w.answered(on.cpu, Some(&found));
+        }
+
         fn store_all(&mut self, stores: &[Pending]) {
             let page = |store: &Pending| match store {
                 Pending::Table(at, _) => page_of_tables(*at),
@@ -583,6 +619,7 @@ mod tests {
                     self.shadow.invalidate_here(&self.on, &regime, op);
                 }
                 20 => self.wait_for_all(),
+                24..=26 => self.look(),
                 21 => self.change_own(),
                 22 | 23 => self.move_others(),
                 // The page that the ARM kernel has just been asked for, before the program is back.
@@ -731,6 +768,7 @@ mod tests {
             Broken::Keep,
             Broken::Request,
             Broken::ByHand,
+            Broken::Look,
             Broken::OtherWait,
             Broken::StoreOrder,
             Broken::LowEnd,

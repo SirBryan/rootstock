@@ -421,6 +421,53 @@ fn a_page_that_is_taken_away_is_left() {
     }
 }
 
+/// Nobody waits for a vCPU that looks where a page is. That is nowhere any more, but the vCPU has asked for it before. The table that it has
+/// just come to is given up meanwhile, by a `TLBI` for an address of it that never had code, so there is nothing to tell of that. Then its
+/// memory is another table, which has the page at the same place, and that is not for this program.
+#[test]
+fn who_looks_while_a_table_becomes_another_ones_looks_again() {
+    let goes = [
+        Run(0),
+        Start,
+        Write(last(0), 0),
+        Dsb,
+        Tlbi(page_of(0, Some(1), true), EVERYWHERE),
+        Dsb,
+        // The other one begins to look within these.
+        Dsb,
+        Dsb,
+        Dsb,
+        Dsb,
+    ];
+    let becomes = [
+        Write(root(0), to(Some(2))),
+        Dsb,
+        Tlbi(page_of(3 * PAGE, Some(1), false), EVERYWHERE),
+        Dsb,
+        Write(last(0), page(frame(0), false)),
+        Dsb,
+    ];
+    let history = History {
+        words: tables(&[&[Some(0)]], false)
+            .into_iter()
+            .chain([(last(2), page(frame(8), false))])
+            .collect(),
+        cpus: vec![
+            (A, [&goes[..], &becomes].concat()),
+            (A, [&[Await(1)][..], &[Run(0); 4]].concat()),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    // The second one has asked for the page after some 80 steps, and 25 more are left until it looks. The first one has taken it away after 140,
+    // and then is among its waits for 380.
+    hold_stops(
+        &history,
+        &[(1, 10, 111), (0, 150, 451), (1, 1, 60)],
+        &[0, 1],
+    );
+}
+
 /// A vCPU has lost its mark, and finds that its table says of all pages what it said before. While it looks, one of them changes, and
 /// what tells of that takes no mark from it, as it has none.
 #[test]
@@ -430,9 +477,9 @@ fn who_finds_its_table_as_it_was_hears_of_a_change_meanwhile() {
         asid: Some(1),
         last: true,
     };
-    let many = Drop::Pages {
+    let many = |count| Drop::Pages {
         va: 0,
-        count: PAGES,
+        count,
         asid: Some(1),
     };
     let runs = [Run(0), Run(PAGE)];
@@ -440,7 +487,9 @@ fn who_finds_its_table_as_it_was_hears_of_a_change_meanwhile() {
     let begins = [&runs[..], &[Tell, Await(2)], &runs, &[Tell, Await(4)]].concat();
     let all = [Tlbi(Drop::All, EVERYWHERE), Dsb];
     for global in [false, GLOBAL] {
-        for drop in [Drop::Asid(1), Drop::All, many, its] {
+        // Of a whole table, all vCPUs may have again what it says as before.
+        let ranges = [PAGES, PART / PAGE].map(many);
+        for drop in [Drop::Asid(1), Drop::All, its].into_iter().chain(ranges) {
             if global && matches!(drop, Drop::Asid(_)) {
                 continue;
             }

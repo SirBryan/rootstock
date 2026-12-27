@@ -779,9 +779,9 @@ fn each_step_of_moves_is_needed() {
 fn each_step_of_taking_and_asking_is_needed() {
     let steps = [
         "behind the marks",
-        "behind the start of a walk",
+        "behind a mark",
         "walks again",
-        "waits for walks",
+        "looks whether a TLBI came",
         "changes again",
         "leaving",
         "asks who else has taken",

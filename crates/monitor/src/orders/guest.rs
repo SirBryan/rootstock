@@ -178,13 +178,13 @@ struct Guest {
     stopped: AtomicU64,
     /// The code that somebody ran last at each page.
     ran: Mutex<BTreeMap<u64, (u64, u16)>>,
+    /// How many `TLBI`s for all vCPUs there were.
+    tlbis: AtomicU64,
 }
 
 /// What the others see of a vCPU.
 #[derive(Default)]
 struct Each {
-    /// Odd while it reads tables by hand.
-    by_hand: AtomicU64,
     /// It is to leave translated code.
     asked: AtomicBool,
     /// It may be off its CPU: from when it leaves translated code until right before it looks whether it is to, and at
@@ -281,22 +281,25 @@ enum Goes {
 }
 
 struct Waits<'a> {
-    number: usize,
     guest: &'a Guest,
 }
 
 impl Around for Waits<'_> {
     type Tables = Guest;
 
-    fn by_hand<T>(&mut self, read: impl FnOnce(&Guest) -> T) -> T {
-        let turn = &self.guest.each[self.number].by_hand;
-        step();
-        turn.fetch_add(1, SeqCst);
-        let read = read(self.guest);
-        step();
-        turn.fetch_add(1, SeqCst);
-        turns::looked();
-        read
+    fn look<T>(&mut self, mut read: impl FnMut(&Guest) -> T) -> T {
+        // As the shadow tables do it, but for their waiting if it takes long: a history has an end.
+        let tlbis = &self.guest.tlbis;
+        loop {
+            step();
+            let begun = tlbis.load(SeqCst);
+            let read = read(self.guest);
+            step();
+            if tlbis.load(SeqCst) == begun {
+                turns::looked();
+                return read;
+            }
+        }
     }
 
     fn pause_for(&mut self, cpu: usize) {
@@ -341,10 +344,7 @@ impl<'a> Own<'a> {
     }
 
     fn around(&self) -> Waits<'a> {
-        Waits {
-            number: self.number,
-            guest: self.guest,
-        }
+        Waits { guest: self.guest }
     }
 
     /// The unit at the host address `at` is what the vCPU runs now: it must be one that an ARM CPU could run. Returns the ARM
@@ -1036,6 +1036,10 @@ impl Host for Own<'_> {
                 len: count * PAGE,
             },
         };
+        if all {
+            step();
+            self.guest.tlbis.fetch_add(1, SeqCst);
+        }
         let (mut around, ready) = (self.around(), &mut vcpu.private.ready[0]);
         self.codes
             .unmap(self.shared, &self.regime, &mut around, (op, all), ready);
@@ -1050,14 +1054,6 @@ impl Host for Own<'_> {
             guest.copy(cache::frame(from, PAGE_WORDS), words);
             true
         });
-        // As the shadow tables do it: whoever is reading ARM's tables may be at an old entry.
-        for (cpu, other) in self.guest.each.iter().enumerate() {
-            step();
-            let turn = other.by_hand.load(SeqCst);
-            while cpu != self.number && turn % 2 == 1 && other.by_hand.load(SeqCst) == turn {
-                wait_for(cpu);
-            }
-        }
         let behind = self.codes.behind(self.shared);
         if behind != 0 {
             self.guest.has(Event::Waits);
@@ -1328,6 +1324,7 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
         changes: AtomicU64::new(0),
         stopped: AtomicU64::new(0),
         ran: Mutex::default(),
+        tlbis: AtomicU64::new(0),
     };
     let mut memory = [const { Vec::new() }; 4];
     let marks: Vec<_> = (0..count).map(|_| Marks::unused()).collect();
@@ -1421,6 +1418,7 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
             changes: AtomicU64::new(0),
             stopped: AtomicU64::new(0),
             ran: Mutex::default(),
+            tlbis: AtomicU64::new(0),
         };
         let mut memory = [const { Vec::new() }; 4];
         let marks = [Marks::unused()];
@@ -1434,10 +1432,7 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
             va_page: 0,
             ctx: Ctx(0),
         };
-        let mut around = Waits {
-            number: 0,
-            guest: &guest,
-        };
+        let mut around = Waits { guest: &guest };
         let regimes = [before, after].map(|registers| Regime::new(&registers).unwrap());
         let mut codes = Codes::new(0);
         codes.space(&shared, &regimes[0], true);
@@ -1506,11 +1501,9 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
         changes: AtomicU64::new(0),
         stopped: AtomicU64::new(0),
         ran: Mutex::default(),
+        tlbis: AtomicU64::new(0),
     };
-    let mut around = Waits {
-        number: 0,
-        guest: &guest,
-    };
+    let mut around = Waits { guest: &guest };
     let mut codes = Codes::new(0);
     let pages = [(0, FRAME), (PAGE, NEXT)].map(|(va_page, frame)| Key {
         frame: cache::frame(frame, PAGE_WORDS),

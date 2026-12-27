@@ -218,7 +218,7 @@ impl Checks {
                 continue;
             }
             self.compared[0] += 1;
-            let is = around.by_hand(|tables| found(tables, regime, &key, el0));
+            let is = around.look(|tables| found(tables, regime, &key, el0));
             self.borrowed += u64::from(is.is_borrowed(is_common));
             let is_right = is == Found::Same || is.is_borrowed(is_common);
             let is_new = !self.doubts.iter().any(|doubt| doubt.key == key);
@@ -251,7 +251,7 @@ impl Checks {
                 self.doubts.push(doubt);
                 continue;
             }
-            let is = around.by_hand(|tables| found(tables, regime, &key, el0));
+            let is = around.look(|tables| found(tables, regime, &key, el0));
             let is_right = is == Found::Same || is.is_borrowed(is_common);
             if !is_right && cache.lets_in(cpu, number, &key) {
                 self.say(
@@ -281,7 +281,7 @@ impl Checks {
             };
             let key = origin.key;
             self.compared[1] += 1;
-            let is = around.by_hand(|tables| found(tables, regime, &key, el == El::El0));
+            let is = around.look(|tables| found(tables, regime, &key, el == El::El0));
             // A call may be the last word of its page. Its unit goes on from there to the next page as any other does.
             let is_there = pc.wrapping_sub(key.va_page) <= cache::PAGE;
             let goes_on = [0, 4].map(|before| origin.pc.wrapping_add(before));
