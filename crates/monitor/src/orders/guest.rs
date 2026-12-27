@@ -15,7 +15,7 @@ use std::vec::Vec;
 
 use cache::{
     Addresses, Area, Asked, Cache, Entry, Gates, Image, Key, Level, Look, MARKS, MarkSet, Moment,
-    Says,
+    Says, SiteId,
 };
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
@@ -35,6 +35,8 @@ use crate::codes::{Around, Codes, Shared};
 pub(crate) enum Do {
     /// EL0 runs an instruction there.
     Run(u64),
+    /// The same by a branch that may have a guess of where it goes. A run of a history is short, so it asks twice the first time.
+    Branch(u64),
     /// The same again and again, until all others are done, or do the same.
     Loop(u64),
     /// EL0 calls a function there. It comes back to the caller's own address.
@@ -90,8 +92,8 @@ const SVC: u32 = 0xd400_0001;
 /// `dsb ish`: any word that the runtime asks the host about.
 const DSB: u32 = 0xd503_3b9f;
 
-/// The bytes that a unit takes with the stub of its exit, and the entries of a lookup table.
-const UNIT: usize = 96;
+/// Three quarters of the bytes that a unit takes with its stubs and gates, and the entries of a lookup table.
+const UNIT: usize = 144;
 const ENTRIES: u32 = 4;
 /// The unit's jumps: where they are, each with its displacement at a multiple of 4, and how far they go.
 const JUMPS: [(u32, u64); 3] = [(3, 4), (11, PAGE), (19, PART)];
@@ -100,8 +102,13 @@ const JUMP_LEN: u32 = 5;
 const ITS_PC: u32 = 24;
 /// Where the unit's second instruction is, between them.
 const SECOND: u32 = 8;
-/// A jump that is not linked goes to its stub, which is so near to the unit's start. No other unit is.
-const STUBS: u64 = 83;
+/// The jump that an address in a register is taken by, and where it goes at first: to look for the address in the table.
+const SITE: u32 = 35;
+const LOOKS: u32 = 40;
+/// The call of a stub, which a jump goes to that is not linked. No unit and no gate begins with one.
+const STUB_LEN: u32 = 5;
+/// So far behind the others is the stub for a branch that asks.
+const ASKS: u64 = 16;
 
 /// `rsp` of an empty return stack, and the bytes of a pair.
 const EMPTY: u64 = 1 << 16;
@@ -174,6 +181,20 @@ struct Own<'a> {
     told: Moment,
     /// [`Do::Unkept`] was the last thing.
     unkept: bool,
+    /// Where EL0 is to be, once it has been sent anywhere.
+    is_at: Option<u64>,
+    /// That of [`At`].
+    stubs: u64,
+}
+
+/// Where a branch to an address in a register goes.
+enum Goes {
+    /// To the code of a unit, or its gate.
+    There,
+    /// To the lookup table.
+    Looks,
+    /// To a stub, which it calls: that of the site, or of a guess that is not linked.
+    Asks(Stub),
 }
 
 struct Waits<'a> {
@@ -277,6 +298,52 @@ impl<'a> Own<'a> {
         // SAFETY: the jump's displacement, which the cache writes with atomic stores.
         let distance = unsafe { &*from }.load(SeqCst).cast_signed();
         (at + u64::from(JUMP_LEN)).wrapping_add_signed(distance.into())
+    }
+
+    /// The stub that is called at `at`, where a jump led.
+    fn called(at: u64) -> Option<Stub> {
+        // SAFETY: the bytes of a stub, a gate, a unit or a guess, which were there before the jump led there.
+        let [call, distance @ ..] = unsafe { (at as *const [u8; 5]).read_unaligned() };
+        if call != CALL {
+            return None;
+        }
+        // Nobody writes it later, so it may lie anywhere.
+        let distance = i32::from_le_bytes(distance);
+        let to = (at + u64::from(JUMP_LEN)).wrapping_add_signed(distance.into());
+        Some(match to % (2 * ASKS) == ASKS {
+            true => Stub::Site,
+            false => Stub::Link,
+        })
+    }
+
+    /// Where the unit's branch to the address `to` goes, by its guesses. `rip` gets where that is.
+    fn branch(rip: &mut u64, to: u64) -> Goes {
+        let unit = *rip;
+        let mut at = Own::jump(unit + u64::from(SITE));
+        loop {
+            step();
+            if at == unit + u64::from(LOOKS) {
+                return Goes::Looks;
+            }
+            if let Some(stub) = Own::called(at) {
+                *rip = at + u64::from(STUB_LEN);
+                return Goes::Asks(stub);
+            }
+            // SAFETY: a gate's bytes, or a unit's, a stub's or a guess's. If the cache is wrong, `check` finds it, or this.
+            let bytes = unsafe { (at as *const [u8; 13]).read_unaligned() };
+            match bytes {
+                // mov rcx, an address; cmp rcx, rax; jne; three prefixes and a jump
+                [0x48, 0xb9, pc @ .., 0x48, 0x39, 0xc1] => {
+                    let is_it = u64::from_le_bytes(pc) == to;
+                    // Of either the opcode's last byte is in front of the displacement.
+                    at = Own::jump(at + if is_it { 22 } else { 14 });
+                }
+                _ => {
+                    *rip = at;
+                    return Goes::There;
+                }
+            }
+        }
     }
 
     /// The other vCPUs have nothing more to do.
@@ -417,9 +484,14 @@ impl<'a> Own<'a> {
             }
             let (pc, host) = self.check(frame.rip);
             let el1 = vcpu.private.ctx.has(Ctx::EL1);
+            if !el1 {
+                let now = if frame.rip == host { pc } else { pc + 4 };
+                let is_at = self.is_at.unwrap_or(now);
+                assert_eq!(now, is_at, "vCPU {} went elsewhere", self.number);
+            }
             let next = self.list.front().copied();
             let to = match next {
-                Some(Do::Run(to)) => to,
+                Some(Do::Run(to) | Do::Branch(to)) => to,
                 Some(Do::Loop(to)) if !el1 && pc == to => {
                     idle.store(true, SeqCst);
                     if self.is_last() {
@@ -437,6 +509,7 @@ impl<'a> Own<'a> {
                 }
                 Some(Do::Ret(to)) if !el1 => {
                     if self.pop(frame, to) {
+                        self.is_at = Some(to);
                         self.list.pop_front();
                         continue;
                     }
@@ -498,23 +571,40 @@ impl<'a> Own<'a> {
                 self.list.pop_front();
             }
             let calls = matches!(next, Some(Do::Call(_)));
+            if !el1 || !calls {
+                self.is_at = Some(to);
+            }
             if el1 && !calls && !self.goes_by_itself(vcpu, frame, Ctx(0)) {
                 self.to = to;
                 frame.gpr[0] = to;
                 return asks(frame, Stub::Eret);
             }
-            if !el1 && let Some(jump) = JUMPS.iter().find(|jump| to == pc + jump.1) {
+            let branches = matches!(next, Some(Do::Branch(_)));
+            let mut jumps = JUMPS.iter().filter(|_| !el1 && !branches);
+            if let Some(jump) = jumps.find(|jump| to == pc + jump.1) {
                 // The next one's code, its gate or, if the jump is not linked, a stub that asks for the link.
                 let next = Own::jump(host + u64::from(jump.0));
-                if (host..host + STUBS).contains(&next) {
-                    // SAFETY: a stub's bytes, which were there before the unit.
-                    let stub = unsafe { (next as *const u8).read_volatile() };
-                    assert_eq!(stub, CALL, "a stub");
-                    frame.rip = next + 5;
-                    return Left::Stub(Stub::Link);
+                if let Some(stub) = Own::called(next) {
+                    frame.rip = next + u64::from(STUB_LEN);
+                    return Left::Stub(stub);
                 }
                 frame.rip = next;
                 continue;
+            }
+            if !el1 && branches {
+                frame.rip = host;
+                match Own::branch(&mut frame.rip, to) {
+                    Goes::There => continue,
+                    Goes::Asks(stub) => {
+                        if stub == Stub::Site {
+                            let (site, at) = (SiteId(frame.rip), At(self.stubs));
+                            let _ = self.shared.cache.guess(site, to, &at);
+                            frame.gpr[0] = to;
+                        }
+                        return Left::Stub(stub);
+                    }
+                    Goes::Looks => {}
+                }
             }
             let Some(found) = self.look_up(vcpu, to) else {
                 frame.gpr[0] = to;
@@ -758,6 +848,9 @@ impl One {
             add: i64::from(entry) * 4,
         });
         out.code.extend([0; 8]);
+        out.code.resize(SITE as usize, NOP);
+        out.relocs.push(Reloc::Site { at: SITE + 1 });
+        out.code.extend([JMP, 0, 0, 0, 0, NOP]);
     }
 }
 
@@ -786,12 +879,12 @@ impl Translate for One {
     }
 }
 
-/// Every stub at one address, which nobody goes to.
+/// Every stub but one at this address, which nobody goes to.
 struct At(u64);
 
 impl Addresses for At {
-    fn stub(&self, _: Stub, _: Ctx) -> Option<u64> {
-        Some(self.0)
+    fn stub(&self, stub: Stub, _: Ctx) -> Option<u64> {
+        Some(self.0 + if stub == Stub::Site { ASKS } else { 0 })
     }
     fn known(&self, _: u32, _: Ctx) -> Option<u64> {
         None
@@ -904,6 +997,8 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Ran {
                 returns: Vec::new(),
                 told: Moment::default(),
                 unkept: false,
+                is_at: None,
+                stubs: link,
             };
             vcpu.private.ctx = Ctx::EL1;
             vcpu.cpu.pc = KERNEL;

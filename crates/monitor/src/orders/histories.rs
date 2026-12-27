@@ -15,7 +15,8 @@ use super::tlb::{
 };
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
-    Await, Back, Bl, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Unkept, Write,
+    Await, Back, Bl, Branch, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Unkept,
+    Write,
 };
 
 const GLOBAL: bool = true;
@@ -130,9 +131,28 @@ fn hold(history: &History) {
     hold_some(history);
 }
 
+/// The same with branches that may have guesses, if it has any branch.
+fn branching(history: &History) -> Option<History> {
+    let mut history = history.clone();
+    let mut has_any = false;
+    for step in history.cpus.iter_mut().flat_map(|cpu| &mut cpu.1) {
+        if let Run(to) = *step {
+            (*step, has_any) = (Branch(to), true);
+        }
+    }
+    has_any.then_some(history)
+}
+
 /// Some thousand random orders, and more while there is time: also alone, for what takes so many steps that one switch at each is too much. The
 /// environment says which, so that each run tries others.
 fn hold_some(history: &History) {
+    hold_these(history);
+    if let Some(history) = branching(history) {
+        hold_these(&history);
+    }
+}
+
+fn hold_these(history: &History) {
     /// A fault that 200 of them passed by was found between the 19th and the 1,388th, from ten beginnings.
     const ORDERS: u64 = 3000;
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
@@ -279,6 +299,113 @@ fn who_finds_its_table_as_it_was_hears_of_a_change_meanwhile() {
             hold_stops(&history, &[(0, 1, 120)], &[1, 0]);
         }
     }
+}
+
+/// Each unit's branch has gone to the other one before, and has a guess.
+#[test]
+fn a_guess_leads_to_no_page_that_was_taken_away() {
+    let there = [Branch(PAGE), Branch(0)];
+    for (global, drop) in [
+        (false, all_at(PAGE, EVERYWHERE)),
+        (GLOBAL, all_at(PAGE, EVERYWHERE)),
+        (false, all_at(PAGE, All::Here)),
+        // The branch's own page.
+        (false, all_at(0, EVERYWHERE)),
+        (GLOBAL, Tlbi(Drop::All, EVERYWHERE)),
+    ] {
+        let change = [
+            Write(last(0) + 8, page(frame(9), global)),
+            Dsb,
+            drop,
+            all_at(PAGE, EVERYWHERE),
+            Dsb,
+        ];
+        let runs = [there; 2].concat();
+        hold(&History {
+            words: tables(&[&[Some(0)]], global),
+            cpus: vec![
+                (A, [&runs[..], &there, &[Loop(0)]].concat()),
+                (A, [&runs[..], &change, &runs].concat()),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// A page with a branch that has guesses falls asleep, and wakes for another program: at the same address, where that has other pages
+/// beside it, or at another one, where that has the same pages as far from each other. There it goes to the address that was guessed before
+/// as well.
+#[test]
+fn a_branch_with_guesses_is_right_for_the_next_program() {
+    let went = [Branch(0), Branch(PAGE), Branch(0), Branch(PAGE), Branch(0)];
+    let same = {
+        let mut words = tables(&[&[Some(0)], &[Some(1)]], false);
+        words.insert(last(1), page(frame(0), false));
+        (words, went.to_vec())
+    };
+    let moved = {
+        let mut words = tables(&[&[Some(0)], &[Some(1), Some(2)]], false);
+        words.insert(last(2), page(frame(0), false));
+        words.insert(last(2) + 8, page(frame(1), false));
+        let to = [0, PAGE, 0].map(|at| Branch(PART + at));
+        (words, [&to[..], &[Branch(PAGE)], &to].concat())
+    };
+    let ics = [0, 1].map(|n| Tlbi(Drop::Code(frame(n)), EVERYWHERE));
+    let ends = [Write(root(0), 0), Dsb, Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
+    for (words, its) in [same, moved] {
+        for (sleeps, last) in [
+            (&[ics[0], Dsb][..], Branch(PAGE)),
+            (&ics, Branch(PAGE)),
+            (&ends, Tell),
+        ] {
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&went[..], &[Tell, last]].concat()),
+                    (B, [&[Await(1)], sleeps, &[Dsb], &its].concat()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// A vCPU stands behind the comparison of a guess, and another one has its unit go: the code is another, or others need the room. Then what
+/// comes next has the memory: the same page again, with guesses of its own, or gates.
+#[test]
+fn who_is_in_a_guess_whose_unit_goes_is_let_out() {
+    let goes = [Branch(0), Branch(PAGE)].repeat(3);
+    let again = [
+        Branch(0),
+        Branch(2 * PAGE),
+        Branch(0),
+        Branch(PART),
+        Branch(0),
+    ];
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let changes = [&[Code(frame(0)), Dsb, ic][..], &again, &[Dsb], &again].concat();
+    let needs = (0..12).map(|n| Branch(PART + n * 4)).collect();
+    for (its, units) in [(changes, 32), (needs, 6), (again.repeat(3), 4)] {
+        hold(&History {
+            words: tables(&[&[Some(0), Some(1)]], false),
+            cpus: vec![
+                (A, [&goes[..], &[Tell], &goes].concat()),
+                (A, [&[Await(1)], &its[..]].concat()),
+            ],
+            units,
+        });
+    }
+}
+
+/// Two vCPUs take the same branch at once, so one may be where the other writes a guess.
+#[test]
+fn a_guess_is_written_before_anybody_is_led_there() {
+    let goes = |to: [u64; 2]| to.map(|to| [Branch(to), Branch(0)]).concat().repeat(2);
+    hold(&History {
+        words: tables(&[&[Some(0), Some(1)]], false),
+        cpus: vec![(A, goes([PAGE, PART])), (A, goes([PART, 2 * PAGE]))],
+        units: 32,
+    });
 }
 
 /// No `dsb` waits for a vCPU that is out of translated code: on its way to a unit that it has found, asleep, or at EL1

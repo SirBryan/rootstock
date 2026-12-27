@@ -27,6 +27,7 @@ mod checks;
 mod chunks;
 mod extents;
 mod frames;
+mod guesses;
 mod image;
 mod links;
 mod lock;
@@ -71,6 +72,8 @@ pub use checks::{Flaw, Marked, Place};
 use chunks::Chunks;
 use extents::GRAIN;
 use frames::{Absent, Frames};
+pub use guesses::SiteId;
+use guesses::Sites;
 pub use image::Image;
 use image::{View, block};
 use links::{Links, displacement_of};
@@ -381,6 +384,8 @@ struct Inner {
     free_slots: u32,
     /// Of the exits that are linked.
     links: Links,
+    /// Of the sites that asked.
+    sites: Sites,
     /// The pages with live units.
     pages: BTreeMap<Key, Page>,
     /// What others read of them.
@@ -503,6 +508,9 @@ pub struct Tally {
     /// How often an exit was linked, and how often not, so that its next jump comes here again: a unit was gone, the page that it
     /// leaves was asleep, there was no memory for a gate, somebody else had the lock.
     pub links: [u64; 5],
+    /// Branches to an address in a register that asked where to go, those that remember one address or more, two or more, three or
+    /// more and four, and those that gave up before.
+    pub guesses: [u64; 6],
     /// How often somebody needed a page at another address, how many of it were awake then at others, and how
     /// many of these nobody used.
     pub copies: [u64; 3],
@@ -670,6 +678,8 @@ struct Slot {
     len: u32,
     /// The bytes of the latter.
     exits: u32,
+    /// The bytes of the stubs of its sites, behind those.
+    sites: u32,
     /// The first of the [links](links::Link) to it, or [`NONE`].
     linked_here: u32,
     /// Of a dropped unit the next one that was dropped with it, of a free slot the next free one, or [`NONE`].
@@ -846,6 +856,7 @@ impl Cache {
                 gates: [None; 2],
                 free_slots: NONE,
                 links: Links::new(),
+                sites: Sites::new(),
                 pages: BTreeMap::new(),
                 places,
                 records,
@@ -1273,6 +1284,16 @@ impl Cache {
         relocate(&mut room, view.relocs().flatten(), key, addresses)?;
         for (displacement, stub, word) in ready.exits() {
             write_exit(&mut room, displacement, stub, word, link);
+        }
+        let mut sites = ready.sites().peekable();
+        if sites.peek().is_some() {
+            let site = addresses.stub(Stub::Site, key.ctx)?;
+            for at in ends {
+                displacement(at, site)?;
+            }
+            for (at, stub, lookup) in sites {
+                write_exit(&mut room, at, stub, lookup, site);
+            }
         }
         Some(Written { room, gates, front })
     }
@@ -2023,6 +2044,7 @@ impl Cache {
             named: runs.map_or_else(Default::default, |runs| Runs::read(&runs.named)),
             waited: [self.inner.waited(), of_runs, of_vcpus],
             taken_over: inner.taken_over,
+            guesses: inner.sites.told,
             copies: inner.copies,
             returns: self
                 .returns
@@ -2227,6 +2249,7 @@ impl Inner {
                 self.code[level(key.ctx)].area.add(at, further);
             }
             self.free_gates(level(key.ctx), slot);
+            self.move_guesses(key.ctx, slot, further);
             self.placed.give(slot, *key);
         }
         for slot in slots_of(&page.starts) {
@@ -2365,6 +2388,7 @@ impl Inner {
         } = ready;
         let code_len = view.code.len() as u32;
         let exits = view.exits().len() as u32 * EXIT_LEN;
+        let sites = view.sites().count() as u32 * EXIT_LEN;
         let level = level(key.ctx);
         let slot = match self.free_slots {
             NONE => self.slots.len() as u32,
@@ -2400,6 +2424,7 @@ impl Inner {
             page: record,
             len,
             exits,
+            sites,
             linked_here: NONE,
             next: NONE,
             notes: kept as u32,
@@ -2723,7 +2748,8 @@ impl Inner {
     /// The bytes that everything kept about units takes from the allocator.
     fn noted(&self) -> usize {
         let runs = self.runs.as_ref().map_or(0, Names::bytes) + self.notes_of_gone();
-        let records = self.slots.bytes() + self.links.bytes() + self.placed.bytes() + runs;
+        let kept = self.slots.bytes() + self.links.bytes() + self.sites.bytes();
+        let records = kept + self.placed.bytes() + runs;
         let old = self.old.bytes() + self.old_bytes + self.records.bytes();
         let parts = self.places.parts.bytes();
         self.notes + self.retired.bytes() + old + records + parts + self.free_notes()
@@ -3013,7 +3039,8 @@ impl Inner {
             unit.next = core::mem::replace(&mut first, slot);
             let (len, notes) = (unit.len, unit.notes);
             let gates = self.blocks(level, slot).count() as u32 * Block::LEN;
-            self.unfreed[level] += len.next_multiple_of(GRAIN) + gates;
+            let guesses = self.guess_bytes(slot);
+            self.unfreed[level] += len.next_multiple_of(GRAIN) + gates + guesses;
             self.unfreed_notes += notes as usize;
             for exit in self.exits_of(slot) {
                 self.tell_cut(level, exit, regret::Bound::LinkGone);
@@ -3150,10 +3177,12 @@ impl Inner {
                 len, notes, next, ..
             } = self.slots[slot];
             dropped = next;
+            let guesses = self.free_sites_of(slot);
             let Some(unit) = self.placed.take(slot) else {
                 continue;
             };
             let level = level(unit.key.ctx);
+            self.unfreed[level] -= guesses;
             let gates: Vec<u32> = self.blocks(level, slot).collect();
             for block in gates {
                 self.code[level].space.give(block, Block::LEN);
@@ -3209,10 +3238,18 @@ impl<'a> Ready<'a> {
         exits.map(|(exit, stub)| (exit.host + 1, stub, exit.word))
     }
 
+    /// Of each site: where its displacement is in the unit, where its stub is, behind those of the exits, and where its lookup is.
+    fn sites(&self) -> impl Iterator<Item = (u32, u32, i32)> + use<'a> {
+        let first = self.view.code.len() as u32 + self.view.exits().len() as u32 * EXIT_LEN;
+        let stubs = (first..).step_by(EXIT_LEN as usize);
+        let sites = self.view.sites().zip(stubs);
+        sites.map(|((at, lookup), stub)| (at, stub, lookup.cast_signed()))
+    }
+
     /// `None` if it is too long.
     fn new(image: &'a Image, has_gates: bool) -> Option<Ready<'a>> {
         let view = image.view();
-        let stubs = u32::try_from(view.exits().len()).ok()?;
+        let stubs = u32::try_from(view.exits().len() + view.sites().count()).ok()?;
         let code = u32::try_from(view.code.len()).ok()?;
         let notes: Box<[u8]> = view.notes.into();
         let gate = if has_gates { FRONT + SHUT_LEN } else { 0 };

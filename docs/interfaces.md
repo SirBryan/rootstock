@@ -233,7 +233,7 @@ pub struct Unit {
     pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
     pub relocs: Vec<Reloc>,
 }
-pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 } }
+pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 }, Site { at: u32 } }
 ```
 
 - **A unit has no address in it but by a relocation.** The same bytes serve every slide, every process and the file.
@@ -244,6 +244,9 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   out like any other if it is the same. The unit holds how far the pointer leads from its own place, so it is good where both have moved together.
   Many a pointer leads to a function that puts another in its place at the first call, which is when the unit is made. So with another pointer the unit asks the runtime (`Moved`), which has it made again with
   the pointer as it is then. The BR's word is in `tagged` from then on, and a unit made with it there never asks: another pointer costs it a lookup, so programs that differ can't have it made in turns.
+- **At EL1 the cache remembers where BLR and BR go**, as ring 0 may not go by the CPU's guess: where the host has automatic IBRS, a jump to an address in a register waits for it, some 25 cycles, however often it
+  went there before. A comparison and a direct jump do go by the CPU's prediction. So the jump to `Lookup` of such a branch is behind a `jmp` or `call` of its own with an aligned displacement (`Reloc::Site`), with the address in `rax`, `rcx`
+  free, and all else as at an exit. The cache may lead that to a comparison with an address and a jump to its code first (section 7). In ring 3 nothing is held back, and a unit of EL0 has no such place.
 - **`tagged` is a hint too**: words of the page, in order, that have met addresses with a tag in the top byte. x86 has no page for these, so each such access is done by hand, which takes microseconds.
   In a context with `tbi`, a unit takes the tag out before the accesses at these words, and before any other from the same base register. As most pointers have no tag, the others pay nothing.
   Such a unit is right for an address without a tag as well, so `tagged` is part of no key, and nobody has to know which of the two a unit is. An address of the high half stays as it is, and what is
@@ -284,9 +287,10 @@ that has done the next one's work. It is false also for whatever is no start of 
 
 | Stub | Meaning |
 |---|---|
-| `Lookup` | `rax` = ARM address: find or make code, jump there. The host looks into the level's lookup table first, for all units, which changes `rcx`, `rdx`, `xmm0` and the flags; the monitor then into EL0's second one. A BR does the same in its unit, so that each has a jump of its own for the CPU to guess |
+| `Lookup` | `rax` = ARM address: find or make code, jump there. The host looks into the level's lookup table first, for all units, which changes `rcx`, `rdx`, `xmm0` and the flags; the monitor then into EL0's second one. EL0's BR does the same in its unit, so that each has a jump of its own for the CPU to guess |
 | `Walk` | The same behind a gate that was shut (section 7): the runtime does not ask the lookup table, which led there or has nothing better. No unit names it. In the monitor a shut gate comes here by code that asks the table first (`way::shut`), and goes on by itself if the entry's gate is open |
 | `Link` | A direct branch not yet linked: the address behind the call is its `ExitId` |
+| `Site` | The branch at a `Reloc::Site`, which goes to the ARM address in `rax`: as `Lookup`, but the cache may remember the address there. The address behind the call is its `SiteId`. No unit names it |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |
 | `Hvc` in EL1 | Only for what the unit does not answer itself: `hvc #0` with one of `el1::psci::OFTEN` in W0, by which macOS sets keys at each switch between programs, is X0 = 0 and nothing else, as nothing here has a key |
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
@@ -458,6 +462,7 @@ impl Cache {
     /// They find it without the lock, and only link or enter it if they can have the lock at once, or once some have come there without. `link` and `enter` as well.
     pub unsafe fn follow(&self, cpu: usize, exit: ExitId) -> Option<(u64, Option<Found>)>;
     pub unsafe fn follow_in(&self, cpu: usize, t: Table, pc: u64) -> Option<Found>;
+    pub fn guess(&self, site: SiteId, pc: u64, addrs: &dyn Addresses) -> Option<ExitId>;   // the exit for this address that a branch in a register has remembered, or remembers from now on: to `follow` or link. `None`: look it up
     pub fn table(&self, ctx: Ctx) -> Option<Table>;                          // address and mask for `lookup`: one table for a context, for all vCPUs and programs, made when first asked for. Every drop clears it
     /// The row at a host address, and all of the ARM state's places there; the next row, where an instruction's code ends. They take no lock: a vCPU asks
     /// at every stub and fault, about the unit it left, whose memory rule 5 keeps until it is quiet. Whoever asks for another address must know as much.
@@ -509,6 +514,11 @@ impl Cache {
     pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for any address, under the lock; also in a dropped unit, until its memory is used again
 }
 ```
+
+**A guess** is what a branch to an address in a register remembers: `mov rcx, pc; cmp rcx, rax; jne other; jmp code`, in memory of its own that goes with the unit. Its jump is an exit of the unit like any other, with a stub of its own
+behind the comparisons: linked, straight or by a gate, cut and linked again by the same rules. A place has such a stub too, which calls `Site`; only one that has asked has a record elsewhere. A place asks at its first turns, twelve at most, and remembers an address that comes for the second time within three turns, four addresses at most;
+from then on, what is no guess goes to the lookup and asks nobody. Whoever has the lock writes a guess where nobody runs, and leads there by one store of a displacement. No guess is written again, but where its page goes to another address: nobody is in the unit then, and the addresses move as far as
+the page, as its exits do. The translation file has the places and no guesses.
 
 **A page's code belongs to no program.** All that have the frame at that address, in that context, run the same units, and the kernel's are no different. What belongs to a program is the way there: **a vCPU enters a page only after a walk of its own, in the space it is in, since the last TLBI for it** (section 9, rule 3). For a global mapping, a walk in any space is one.
 Where the cache is `marking`, as the monitor's is, a unit is entered from elsewhere by a gate that asks for that: `cmp byte [rbp + the marks + the number of its run], 0; jne entry; mov rax, pc; jmp Walk`. `enter` and `link` make the gate when the first comes to that entry, and it goes

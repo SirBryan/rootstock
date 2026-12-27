@@ -52,7 +52,7 @@ pub use sums::PageDigest;
 use sums::sum;
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x0f";
+pub const MAGIC: [u8; 8] = *b"rootstk\x10";
 
 /// Batches start at multiples of this.
 pub const ALIGN: usize = 4096;

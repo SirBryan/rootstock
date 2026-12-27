@@ -338,6 +338,12 @@ other pages of 16 KiB than the jump: Python's loop is longer than one, so it was
 The form without that rule took 5 % longer in python and 2.4 % less in lua on Zen 4, in one layout each. What is less than 5 % needs many layouts. Nor do these jumps go wrong often: 0.04 to 0.11 in 1,000 instructions in these programs on Zen 4, about 1 % of their cycles.
 A small interpreter whose every jump Zen 4 guesses wrong in place (11 million of them, in each of 24 layouts) is guessed right if the lookup is reached by one more jump, but that one costs python 1.4 % and lua 1.3 % on the Core.
 
+**Calls and jumps to an address in a register at EL1** wait for the address in ring 0, as Linux's automatic IBRS holds in its guests too (`run-vm`'s example `jumps` measures it). By samples of cycles these branches and what follows them are 8 to 9 % of
+what macOS's kernel takes, and guesses (interfaces.md, section 7) can win 5 to 8 % of it. Two ideas for the same lookups are not in:
+
+- *A second lookup table for EL1 without gates*, for a vCPU that has found all of the kernel's run. A gate at a lookup is two instructions. It saved 1 to 3 cycles of 50 where 16 functions take turns, and nothing where 256 do, by the CPU's counters.
+- *A new page of the kernel's code that takes no marks*, as it can be in the way of nobody. New pages were 9,313 of the asks in a start, 0.1 % of the time.
+
 **Short jumps inside a unit** were chosen by a guess at how far their target is, as it isn't made yet when they are written; a unit whose guess was wrong was made a second time, with long ones. It is not in. (To shorten
 them at the unit's end cost about 100 instructions for each ARM word, about 5 % of what the translator takes.) User cycles on a Core Ultra 9 against the same code without it, in pairs as above: `tcc` +0.4 %, `lua` -0.1 %, `sqlite` +0.5 %, `awk` +0.2 %,
 `gzip` 0.0 %, 21 to 62 pairs each, and `sqlite` asked the second cache for 8 % more code, though there was less of it (2026-12-26, `dist`).

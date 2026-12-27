@@ -213,6 +213,9 @@ pub enum Stub {
     Walk,
     /// `rax` is the number of an exit that is not linked yet.
     Link,
+    /// The branch at a [`Reloc::Site`] calls it, with the ARM address that it goes to in `rax`: find or make its code, and go there.
+    /// The cache may remember it for the next time.
+    Site,
     Svc,
     Hvc,
     Brk,
@@ -268,6 +271,10 @@ pub enum Reloc {
     Stub { at: u32, id: Stub },
     /// The same, to a known function of the runtime.
     Known { at: u32, id: u32 },
+    /// An aligned displacement at `at` of a jump or a call to where the unit goes on to [`Stub::Lookup`], with the ARM address in
+    /// `rax`. The cache may have it lead elsewhere first: to a comparison with an address that it goes to often. Every register but `rax` and `rcx`
+    /// and the flags are as at an [`Exit`].
+    Site { at: u32 },
 }
 
 /// Some of the words of a page of 16 KiB.
@@ -383,6 +390,7 @@ impl Unit {
         let good = |reloc: &Reloc| match *reloc {
             Reloc::GuestPc { at, .. } => inside(at, 8),
             Reloc::Stub { at, .. } | Reloc::Known { at, .. } => inside(at, 4),
+            Reloc::Site { at } => at % 4 == 0 && inside(at, 4),
         };
         require(self.relocs.iter().all(good), Malformed::Relocs)
     }

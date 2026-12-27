@@ -54,13 +54,13 @@ pub(crate) fn marks() -> &'static MarkSet {
     Vec::leak(marks).first_chunk().unwrap()
 }
 
-fn read<const N: usize>(host: u64) -> [u8; N] {
+pub(crate) fn read<const N: usize>(host: u64) -> [u8; N] {
     // SAFETY: the tests read only what they placed, from one thread.
     unsafe { (host as *const [u8; N]).read() }
 }
 
 /// Where the jump at `host` goes.
-fn jump(host: u64) -> u64 {
+pub(crate) fn jump(host: u64) -> u64 {
     assert_eq!(read::<1>(host), [JMP]);
     let distance = i32::from_le_bytes(read(host + 1));
     (host + 5).wrapping_add_signed(distance.into())
@@ -129,7 +129,7 @@ pub(crate) struct Bench {
     pub(crate) at: At,
 }
 
-fn bench() -> Bench {
+pub(crate) fn bench() -> Bench {
     bench_of(CODE)
 }
 
@@ -167,7 +167,7 @@ pub(crate) fn bench_of(code: usize) -> Bench {
 }
 
 /// Two words, `word` and the next, that jump `target` bytes from the page's start.
-fn image(unit: &Unit) -> Image {
+pub(crate) fn image(unit: &Unit) -> Image {
     Image::new(unit, &WORDS).unwrap()
 }
 
@@ -175,7 +175,7 @@ fn images(units: &[Unit]) -> Vec<Image> {
     units.iter().map(image).collect()
 }
 
-fn piece(word: u32, target: i64) -> Unit {
+pub(crate) fn piece(word: u32, target: i64) -> Unit {
     let row = Row {
         host: 0,
         word,
@@ -202,7 +202,7 @@ fn piece(word: u32, target: i64) -> Unit {
     }
 }
 
-const fn key(frame: u64, va_page: u64) -> Key {
+pub(crate) const fn key(frame: u64, va_page: u64) -> Key {
     Key {
         frame,
         va_page,
@@ -217,11 +217,11 @@ fn all(pages: &mut [Asked]) {
         .for_each(|page| page.found = Some(Mapping::PAGE));
 }
 
-const EVERYWHERE: RangeInclusive<u64> = 0..=u64::MAX;
+pub(crate) const EVERYWHERE: RangeInclusive<u64> = 0..=u64::MAX;
 
 impl Bench {
     /// What a walk begun now finds.
-    fn find(&self, key: &Key, word: u32) -> Option<Found> {
+    pub(crate) fn find(&self, key: &Key, word: u32) -> Option<Found> {
         self.cache.find(0, key, word, self.cache.now(), all)
     }
 
@@ -232,12 +232,12 @@ impl Bench {
     }
 
     /// The bytes of a frame change, and someone comes there who sees that.
-    fn change(&self, frame: u64) {
+    pub(crate) fn change(&self, frame: u64) {
         self.cache.drop_frame(frame);
         self.cache.compare(frame, self.cache.now(), &[]);
     }
 
-    fn place(&self, key: Key, unit: &Unit) -> Result<Found, PlaceError> {
+    pub(crate) fn place(&self, key: Key, unit: &Unit) -> Result<Found, PlaceError> {
         self.cache
             .place(key, self.cache.now(), None, &image(unit), &self.at)?;
         Ok(self.find(&key, unit.entries[0].word).unwrap())
@@ -248,7 +248,7 @@ impl Bench {
         unsafe { self.cache.origin(host) }
     }
 
-    fn follow(&self, exit: ExitId) -> Option<(u64, Option<Found>)> {
+    pub(crate) fn follow(&self, exit: ExitId) -> Option<(u64, Option<Found>)> {
         // SAFETY: as in `origin`.
         unsafe { self.cache.follow(0, exit) }
     }
@@ -280,8 +280,8 @@ impl Bench {
     }
 }
 
-const A: u64 = 0x10000;
-const B: u64 = 0x20000;
+pub(crate) const A: u64 = 0x10000;
+pub(crate) const B: u64 = 0x20000;
 
 #[test]
 fn a_unit_is_found_by_the_words_it_can_be_entered_at() {

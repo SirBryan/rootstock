@@ -297,6 +297,8 @@ impl<'a> View<'a> {
         let sized = |reloc: Option<Reloc>| match reloc {
             Some(Reloc::GuestPc { at, .. }) => inside(at, 8),
             Some(Reloc::Stub { at, .. } | Reloc::Known { at, .. }) => inside(at, 4),
+            // Where it leads in the unit is read from the code as it was made.
+            Some(Reloc::Site { at }) => at % 4 == 0 && inside(at, 4) && inside(self.leads(at), 1),
             None => false,
         };
         need(relocs.all(sized), Malformed::Relocs)?;
@@ -343,6 +345,22 @@ impl<'a> View<'a> {
             moved[1..5].copy_from_slice(&(number(reloc, 1) + further).to_le_bytes());
             moved
         })
+    }
+
+    /// Where the displacement at `at` leads.
+    fn leads(&self, at: u32) -> u32 {
+        (at + 4).wrapping_add(number(&self.code[at as usize..], 0))
+    }
+
+    /// The places of [`Reloc::Site`], each with where it leads in the unit.
+    pub(crate) fn sites(&self) -> impl Iterator<Item = (u32, u32)> + Clone + use<'a> {
+        let view = *self;
+        view.relocs()
+            .flatten()
+            .filter_map(move |reloc| match reloc {
+                Reloc::Site { at } => Some((at, view.leads(at))),
+                _ => None,
+            })
     }
 
     /// `None` for one that means nothing.
@@ -511,6 +529,7 @@ fn reloc_code(reloc: Reloc) -> [u8; RELOC] {
         Reloc::GuestPc { at, add } => (GUEST_PC, at, add),
         Reloc::Known { at, id } => (1, at, id.into()),
         Reloc::Stub { at, id } => (2, at, stub_code(id).into()),
+        Reloc::Site { at } => (3, at, 0),
     };
     let mut bytes = [tag; RELOC];
     bytes[1..5].copy_from_slice(&at.to_le_bytes());
@@ -531,12 +550,13 @@ fn reloc_of(bytes: [u8; RELOC]) -> Option<Reloc> {
             at,
             id: stub_of(value.try_into().ok()?)?,
         },
+        3 => Reloc::Site { at },
         _ => return None,
     })
 }
 
 /// The stubs without a number, by their code. A new one goes to the end.
-pub(crate) const STUBS: [Stub; 22] = [
+pub(crate) const STUBS: [Stub; 23] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -559,6 +579,7 @@ pub(crate) const STUBS: [Stub; 22] = [
     Stub::Walk,
     Stub::Moved,
     Stub::Tables,
+    Stub::Site,
 ];
 const OP: u32 = 1 << 16;
 const MEM: u32 = 2 << 16;
@@ -587,6 +608,7 @@ fn stub_code(stub: Stub) -> u32 {
         Stub::Walk => 19,
         Stub::Moved => 20,
         Stub::Tables => 21,
+        Stub::Site => 22,
         Stub::Op(number) => OP | u32::from(number),
         Stub::Mem(number) => MEM | u32::from(number),
     }

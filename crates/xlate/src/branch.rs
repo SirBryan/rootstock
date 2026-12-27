@@ -69,8 +69,13 @@ impl Emitter<'_> {
                 BranchOp::Br => self.branch_to(rn),
                 BranchOp::Blr => {
                     self.copy(Width::B64, RAX, rn);
-                    let call = self.call(Asm::call);
-                    self.looks_up(call);
+                    if self.has_sites() {
+                        let call = self.call(Asm::exit_call);
+                        self.leave(call, Away::Site, true);
+                    } else {
+                        let call = self.call(Asm::call);
+                        self.looks_up(call);
+                    }
                     self.come_back();
                 }
                 BranchOp::Ret => {
@@ -485,6 +490,47 @@ mod tests {
             };
             assert!(unit.relocs.iter().any(asks), "the way for another pointer");
         }
+    }
+
+    /// With each way that the code before it is long.
+    #[test]
+    fn a_branch_to_an_address_in_a_register_has_a_place_for_guesses_at_el1() {
+        const BLR: u32 = 0xd63f_0120; // blr x9
+        const BR: u32 = 0xd61f_0120; // br x9
+        const ADD: u32 = 0x9100_0421; // add x1, x1, #1
+        for (words, opcode) in [
+            (&[BLR][..], unit::CALL),
+            (&[ADD, BLR], unit::CALL),
+            (&[BR], unit::JMP),
+            (&[ADD, BR], unit::JMP),
+            (&[ADD, ADD, ADD, BR], unit::JMP),
+        ] {
+            let unit = unit(Ctx::EL1, words);
+            assert_eq!(unit.check(), Ok(()));
+            let sites = unit.relocs.iter().filter_map(|reloc| match *reloc {
+                Reloc::Site { at } => Some(at as usize),
+                _ => None,
+            });
+            let sites: Vec<_> = sites.collect();
+            let [at] = sites[..] else {
+                panic!("{words:x?} has places {sites:?}");
+            };
+            assert_eq!((unit.code[at - 1], at % 4), (opcode, 0));
+            // To `mov` or `lea` of the lookup, which is in the unit.
+            let distance = unit.code[at..].first_chunk().unwrap();
+            let to = at + 4 + u32::from_le_bytes(*distance) as usize;
+            let looks = unit.relocs.iter().find_map(|reloc| match *reloc {
+                Reloc::Stub {
+                    at,
+                    id: Stub::Lookup,
+                } => Some(at as usize),
+                _ => None,
+            });
+            assert!(looks.is_some_and(|looks| (to..to + 60).contains(&looks)));
+        }
+        let user = unit(Ctx::default(), &[BLR]);
+        let is_site = |reloc: &Reloc| matches!(reloc, Reloc::Site { .. });
+        assert!(!user.relocs.iter().any(is_site));
     }
 
     /// The first stub that the unit of one word calls.

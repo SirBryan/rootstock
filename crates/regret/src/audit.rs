@@ -96,9 +96,12 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/store/kept.rs NEW",
             "cache/store/ring.rs HEAD",
             "cache/store/sums.rs BLOCK",
+            "cache/x86.rs CODE",
+            "cache/x86.rs EACH",
             "cache/x86.rs EXIT_LEN",
             "cache/x86.rs FRONT_GATE_LEN",
             "cache/x86.rs GATE_LEN",
+            "cache/x86.rs LEN",
             "cache/x86.rs SHUT_LEN",
             "mmu/shadow.rs PAGES",
             "mmu/shadow.rs WORDS",
@@ -176,6 +179,10 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/sizes.rs MOST",
             "monitor/slabs.rs LARGE",
         ],
+    ),
+    (
+        "A branch keeps the guesses that it has, and goes by the lookup for every other address. The cache's tally says how many have all",
+        &["cache/guesses.rs BLOCKS"],
     ),
     (
         "The machine does not start with more",

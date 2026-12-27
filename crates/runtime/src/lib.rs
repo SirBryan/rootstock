@@ -19,7 +19,7 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 use cache::store::{Kept, PageDigest};
 use cache::{
     Addresses, Asked, Cache, ExitId, Found, Image, Key, Look, Middle, Moment, Origin, PlaceError,
-    Table, Walks, WayBack,
+    SiteId, Table, Walks, WayBack,
 };
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
@@ -634,6 +634,27 @@ impl<'a> Runtime<'a> {
             vcpu.private.ready[level].returns = self.frame.gpr[usize::from(RETURNS)];
             let rip = self.frame.rip;
             let way = match left {
+                Left::Stub(Stub::Site) => {
+                    let (pc, site) = (self.frame.gpr[0], SiteId(rip));
+                    // One with a tag, or that isn't aligned, goes another way each time.
+                    let guess = || self.cache.guess(site, pc, self.addresses);
+                    let exit = (host.target(vcpu, pc) == pc).then(guess).flatten();
+                    let found = match exit {
+                        // SAFETY: the vCPU left the unit that it is of just now.
+                        Some(exit) => unsafe { self.cache.follow(self.number, exit) }
+                            .and_then(|(_, found)| found)
+                            .filter(|_| !self.interrupted),
+                        None => self.jump(vcpu, host, pc),
+                    };
+                    if let Some(found) = found {
+                        self.go_straight(found);
+                        None
+                    } else {
+                        self.asks = Asks::Code;
+                        self.store_between(vcpu);
+                        Some(Way::To(pc, exit))
+                    }
+                }
                 Left::Back | Left::Stub(Stub::Lookup | Stub::Walk) => {
                     let pc = self.frame.gpr[0];
                     let shut = left == Left::Stub(Stub::Walk);
@@ -948,7 +969,7 @@ impl<'a> Runtime<'a> {
                 host.synchronize(vcpu, word)
             }
             Stub::Wfi | Stub::Wfe | Stub::Sev | Stub::Yield => host.wait(vcpu, word),
-            Stub::Lookup | Stub::Walk | Stub::Link => {
+            Stub::Lookup | Stub::Walk | Stub::Link | Stub::Site => {
                 return Some(Way::Stop(Stopped::Lost(self.frame.rip)));
             }
         };

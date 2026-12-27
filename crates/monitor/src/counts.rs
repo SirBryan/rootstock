@@ -526,7 +526,7 @@ mod on {
         about(What::Units(el1));
         tell_if_due(mine().turn(match left {
             Left::Back | Left::Stub(Stub::Lookup) => What::Lookup,
-            Left::Stub(Stub::Link) => What::Link,
+            Left::Stub(Stub::Link | Stub::Site) => What::Link,
             Left::Stub(Stub::Walk) => What::Shut,
             Left::Stub(Stub::Mem(_)) => What::Memory,
             Left::Stub(_) => What::Operate,
@@ -865,6 +865,10 @@ mod on {
         let [inside, again, none] = cache.returns;
         log::log!(
             "counts: returns to where no unit begins: {inside} into the middle of one, {again} to the same place again, {none} to words that none has in a row to enter"
+        );
+        let [asked, one, two, three, four, ended] = cache.guesses;
+        log::log!(
+            "counts: {asked} branches to an address in a register asked, {one} remember one, {two} two, {three} three, {four} four; {ended} gave up"
         );
         // By instruction, what was done on registers.
         let numbers = summed(TABLES.iter().flat_map(|table| &table.numbers));

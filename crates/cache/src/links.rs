@@ -72,19 +72,21 @@ pub(crate) fn word_of(area: &Area, exit: u32) -> i32 {
 }
 
 impl Inner {
-    /// The exits of a unit.
+    /// The exits of a unit, those of its [guesses](crate::guesses) included.
     pub(crate) fn exits_of(&self, slot: u32) -> impl Iterator<Item = u32> + use<> {
         let unit = self.placed.of(slot);
         let first = unit.at + unit.code_len;
         (first..first + self.slots[slot].exits)
             .step_by(EXIT_LEN as usize)
             .map(|stub| stub + EXIT_CALL)
+            .chain(self.guessed_exits(slot))
     }
 
     /// The slot of an exit's unit, that unit, and the address that the exit goes to. `None` if there is no exit.
     pub(crate) fn exit(&self, level: usize, exit: u32) -> Option<(u32, &Placed, u64)> {
         let (slot, unit) = self.placed.whose_exit(level, exit)?;
-        if exit >= unit.at + unit.code_len + self.slots[slot].exits {
+        let own = exit.wrapping_sub(unit.at + unit.code_len) < self.slots[slot].exits;
+        if !own && !self.guessed_exits(slot).any(|guessed| guessed == exit) {
             return None;
         }
         Some((

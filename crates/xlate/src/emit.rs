@@ -175,6 +175,8 @@ pub(crate) enum Away {
     Step(usize),
     /// To the ARM address in this register.
     Address(Gpr),
+    /// The same with the address in `rax`, from a displacement that is aligned for a [`Reloc::Site`].
+    Site,
     /// To a stub that does the instruction, then back into the unit at this position. 0 is for what
     /// follows the instruction.
     Through(Stub, u32),
@@ -960,6 +962,11 @@ impl<'a> Emitter<'a> {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.look_up(register);
                 }
+                Away::Site => {
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
+                    self.site(cold.from);
+                    self.look_up(RAX);
+                }
                 Away::Moved(branch, to) => {
                     self.push_row(self.asm.position(), branch, FlagsAt::Saved, NEVER);
                     if to != RAX {
@@ -1677,7 +1684,8 @@ impl<'a> Emitter<'a> {
     }
 
     /// Goes to the code of the ARM address in `register`, or to the runtime for it: [`Stub::Lookup`], where the host looks
-    /// into the lookup table for all units. This is for the ways that few take. A BR has [`Emitter::look_up_here`].
+    /// into the lookup table for all units. This is for the ways that few take. EL0's BR has
+    /// [`Emitter::look_up_here`].
     pub(crate) fn look_up(&mut self, register: Gpr) {
         self.asm.mov(Width::B64, RAX, register);
         let jump = self.asm.jump();
@@ -1692,20 +1700,11 @@ impl<'a> Emitter<'a> {
         });
     }
 
-    /// The same by code of its own, in place. An interpreter goes on to its next operation by BR, and the CPU guesses worse
-    /// where all of them do so by one jump: Lua took 1.1 % more cycles on Zen 4.
+    /// The same by code of its own, in place, for EL0. An interpreter goes on to its next operation by BR, and the CPU guesses worse
+    /// where all of them do so by one jump: Lua took 1.1 % more cycles on Zen 4. In EL1 the cache's guesses are in front.
     fn look_up_here(&mut self, register: Gpr) {
-        let (table, mask) = if self.ctx.has(Ctx::EL1) {
-            (
-                offset_of!(Vcpu, private) + offset_of!(state::Private, lookup),
-                offset_of!(Vcpu, private) + offset_of!(state::Private, lookup_mask),
-            )
-        } else {
-            (
-                offset_of!(Vcpu, shown) + offset_of!(state::Shown, lookup),
-                offset_of!(Vcpu, shown) + offset_of!(state::Shown, lookup_mask),
-            )
-        };
+        let table = offset_of!(Vcpu, shown) + offset_of!(state::Shown, lookup);
+        let mask = offset_of!(Vcpu, shown) + offset_of!(state::Shown, lookup_mask);
         let [entry, ..] = self.plan.vector_scratch().map(Xmm);
         self.asm.mov(Width::B64, RAX, register);
         self.asm.lea_scaled(Width::B64, RCX, RAX, 2);
@@ -1729,6 +1728,17 @@ impl<'a> Emitter<'a> {
         self.looks_up(miss);
     }
 
+    /// Whether the cache may remember where branches to an address in a register go. In ring 3 the CPU does it as well.
+    pub(crate) fn has_sites(&self) -> bool {
+        self.ctx.has(Ctx::EL1)
+    }
+
+    /// Lets the cache put something between this jump or call and the lookup for `rax` that it leads to.
+    fn site(&mut self, from: Near) {
+        let at = Asm::displacement(from);
+        self.out.relocs.push(Reloc::Site { at });
+    }
+
     /// Goes to the address in `register`: to one of the places the region knows for this branch, without
     /// leaving the unit, or else by [`Emitter::look_up`].
     pub(crate) fn branch_to(&mut self, register: Reg) {
@@ -1741,8 +1751,15 @@ impl<'a> Emitter<'a> {
             Some((number, word(first), word(last)))
         });
         let Some((number, first, last)) = words else {
-            let to = self.read(register, RAX);
-            return self.look_up_here(to);
+            if !self.has_sites() {
+                let to = self.read(register, RAX);
+                return self.look_up_here(to);
+            }
+            self.copy(Width::B64, RAX, register);
+            let jump = self.asm.exit();
+            self.site(jump);
+            self.asm.aim(jump, self.asm.position());
+            return self.look_up(RAX);
         };
         // How many words behind the first one it goes. An address between two words, or before the first,
         // becomes a large number.

@@ -139,6 +139,7 @@ fn moved(reloc: Reloc, by: u32) -> Reloc {
         Reloc::GuestPc { at, add } => Reloc::GuestPc { at: at + by, add },
         Reloc::Stub { at, id } => Reloc::Stub { at: at + by, id },
         Reloc::Known { at, id } => Reloc::Known { at: at + by, id },
+        Reloc::Site { at } => Reloc::Site { at: at + by },
     }
 }
 

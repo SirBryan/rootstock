@@ -83,7 +83,7 @@ pub(crate) fn kept_of(unit: &Unit, words: &[u32]) -> Words {
     }
     for reloc in &unit.relocs {
         if let Reloc::Stub { at, id } = *reloc
-            && !matches!(id, Stub::Lookup | Stub::Link)
+            && !matches!(id, Stub::Lookup | Stub::Link | Stub::Site)
             && let Some(row) = locate(&unit.side, at)
         {
             kept.add(row.word);

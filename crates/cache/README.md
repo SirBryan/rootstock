@@ -30,7 +30,7 @@ It works on two areas of memory for each exception level that its user maps, and
 - `src/area.rs`, `src/extents.rs`, `src/chunks.rs`, `src/queue.rs`: memory for code, tables and records. `src/lock.rs`: the lock.
 - `src/placed.rs`: what a vCPU reads without the lock, of the unit that it leaves and of the one it goes to.
 - `src/runs.rs`: which vCPU may enter which page, by `src/marks.rs`.
-- `src/image.rs`: a unit as bytes, as the cache and the file have it. Of its parts, `src/side.rs` packs the side table, `src/maps.rs` the register maps and `src/source.rs` what it was made from, with `src/sha256.rs`. `src/x86.rs`: the few x86 bytes the cache writes itself.
+- `src/image.rs`: a unit as bytes, as the cache and the file have it. Of its parts, `src/side.rs` packs the side table, `src/maps.rs` the register maps and `src/source.rs` what it was made from, with `src/sha256.rs`. `src/x86.rs`: the few x86 bytes the cache writes itself. `src/guesses.rs`: what branches to an address in a register remember.
 - `src/pages.rs`: pages of code without a space, by number, and `src/pages/`: the indexes that find them without a lock. docs/interfaces.md, section 12.8.
 - `src/frames.rs`: what is known of a few frames, and an answer without the lock for all others.
 - `src/store.rs`: the form in which units are kept in a file. `src/store/kept.rs`: that file while a machine runs: what it

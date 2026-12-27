@@ -23,7 +23,7 @@ use crate::chunks::CHUNK;
 use crate::extents::GRAIN;
 use crate::image::Notes;
 use crate::orders::step;
-use crate::x86::{EXIT_CALL, EXIT_LEN};
+use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses};
 use crate::{Area, Found, Key, NONE, Origin, UnitId, level};
 
 pub(crate) struct Placed {
@@ -268,8 +268,10 @@ impl Shared {
         // SAFETY: the caller's word.
         let (slot, unit) = unsafe { self.of_grain(&self.areas[level], at) }?;
         let first = unit.at + unit.code_len + EXIT_CALL;
-        let behind = at.checked_sub(first)?;
-        behind.is_multiple_of(EXIT_LEN).then_some((slot, unit))
+        let behind = at.checked_sub(first);
+        // One of a guess is outside of the unit.
+        let is_one = behind.is_some_and(|behind| behind.is_multiple_of(EXIT_LEN));
+        (is_one || Guesses::may_have_exit(at)).then_some((slot, unit))
     }
 
     fn origin(&self, slot: u32, unit: &Placed, notes: &Notes<'_>, row: Row) -> Option<Origin> {

@@ -37,6 +37,8 @@ pub enum Flaw {
     Code { at: u32, is: u8, was: u8 },
     /// Its exit to an ARM address leads to a host address that is not the way there.
     Exit { pc: u64, host: u64 },
+    /// A branch to an address in a register, or one of its guesses, leads to neither its next guess nor its end.
+    Branch { host: u64 },
     /// A gate has another mark or another entry than its own.
     Gate { pc: u64, host: u64 },
     /// The lookup table leads to something else than the way to the ARM address.
@@ -271,6 +273,11 @@ impl Inner {
                 }
                 Reloc::Stub { at, id } => (at, addresses.stub(id, unit.key.ctx)),
                 Reloc::Known { at, id } => (at, addresses.known(id, unit.key.ctx)),
+                // As those of exits: where it leads is looked at with them.
+                Reloc::Site { at } => {
+                    put(at, &is[at as usize..][..4]);
+                    continue;
+                }
             };
             if let Some(to) = to.and_then(|to| displacement(area.run(unit.at + at), to)) {
                 put(at, &to.to_le_bytes());
@@ -296,13 +303,18 @@ impl Inner {
         let unit = self.placed.of(slot);
         let level = level(unit.key.ctx);
         let area = &self.code[level].area;
-        let mut exits = self.exits_of(slot).zip(unit.image.view().exits());
-        exits.find_map(|(exit, way)| {
-            let at = unit.at + way.host + 1;
+        let guessed = match self.guesses_in_memory(slot) {
+            Ok(guessed) => guessed,
+            Err(host) => return Some(Flaw::Branch { host }),
+        };
+        let ways = unit.image.view().exits();
+        let ways = ways.map(|way| (unit.at + way.host + 1, unit.address(way.word)));
+        let mut exits = self.exits_of(slot).zip(ways.chain(guessed));
+        exits.find_map(|(exit, (at, pc))| {
             let distance = i64::from(area.load(at).cast_signed());
             let host = area.run(at + 4).wrapping_add_signed(distance);
-            let pc = unit.address(way.word);
-            let is_own = displacement_of(area, exit) == at && word_of(area, exit) == way.word;
+            let is_own =
+                displacement_of(area, exit) == at && unit.address(word_of(area, exit)) == pc;
             let asks = host == area.run(exit - EXIT_CALL);
             let leads = || {
                 let to = self.link_of(level, exit)?.to;

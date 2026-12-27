@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
-use cache::{Found, PAGE as ARM_PAGE};
+use cache::{Found, PAGE as ARM_PAGE, SiteId};
 use runtime::{Access, Frame, Hints, Left, Translate};
 use state::{BIAS, Features, Plan, Vcpu};
 use unit::{Ctx, Home, SpaceId, Stub};
@@ -317,7 +317,8 @@ fn second_table(b: &mut Bench) {
     b.no_table();
 }
 
-/// A jump through a register goes by itself to a unit that the lookup table has.
+/// A jump through a register goes by itself to a unit that the lookup table has. At EL1 it asks for a guess first, and no more once
+/// it went elsewhere each time.
 fn jump_by_register(b: &mut Bench) {
     const BR_X0: u32 = 0xd61f_0000;
     let plan = Plan::new(features());
@@ -332,6 +333,25 @@ fn jump_by_register(b: &mut Bench) {
     let made = translator.translate(&[BR_X0], 0, ctx, &Hints::NONE, &mut peek, &mut jump.0);
     assert!(made, "a unit");
     let mut frame = b.frame(jump);
+    let mut asked = 0;
+    let mut site = |b: &mut Bench, pc| {
+        frame.gpr[usize::from(x0)] = pc;
+        let mut after = frame.clone();
+        let asks = b.enter(&mut after) == Left::Stub(Stub::Site);
+        asks.then(|| (after.gpr[0], SiteId(after.rip)))
+    };
+    // More often than it asks, as the cache puts it off while another has the lock.
+    while let Some((pc, site)) = site(b, PC + asked * 4) {
+        assert_eq!(pc, PC + asked * 4);
+        assert_eq!(
+            cache().guess(site, pc, code::get()),
+            None,
+            "it was never there"
+        );
+        asked += 1;
+        assert!(asked < 1_000_000, "it asks for ever");
+    }
+    assert_eq!(asked != 0, b.el == El::El1);
     for pc in NEITHER {
         frame.gpr[usize::from(x0)] = pc;
         let left = b.enter(&mut frame.clone());
@@ -339,8 +359,9 @@ fn jump_by_register(b: &mut Bench) {
     }
     frame.gpr[usize::from(x0)] = PC;
     assert_eq!(b.enter(&mut frame.clone()), Left::Stub(Stub::Brk));
+    // From the site to the lookup for all, through that with its two comparisons, and the gate.
     let steps = b.steps_to(&mut frame, unit);
-    assert!(steps < 14, "{steps} steps");
+    assert!(steps < 16, "{steps} steps");
     b.no_table();
 }
 

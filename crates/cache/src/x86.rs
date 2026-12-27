@@ -62,6 +62,8 @@ pub(crate) fn relocate(
             }
             Reloc::Stub { at, id } => (at, addresses.stub(id, key.ctx)),
             Reloc::Known { at, id } => (at, addresses.known(id, key.ctx)),
+            // It gets a stub, as an exit does.
+            Reloc::Site { .. } => continue,
         };
         let to = displacement(room.run(at), to?)?;
         room.copy(at, &to.to_le_bytes());
@@ -71,21 +73,87 @@ pub(crate) fn relocate(
 
 /// Points the exit with this displacement at a stub of its own, which asks for the link: a call, and behind it the exit's data.
 /// It goes to `word` of its page. Both are places in the room, and `link` is in reach.
+///
+/// The stub of a [`Reloc::Site`] is the same, with a call of `Stub::Site`: its `word` is where the lookup is in the unit, and its
+/// `EXIT_LINK` the number of what is known of it.
 pub(crate) fn write_exit(room: &mut Room<'_>, displacement: u32, stub: u32, word: i32, link: u64) {
-    room.copy(
-        displacement,
-        &stub.wrapping_sub(displacement + 4).to_le_bytes(),
-    );
-    let mut code = [0; EXIT_LEN as usize];
-    code[0] = CALL;
-    let data = stub + EXIT_CALL;
-    let mut put = |at: u32, value: u32| put(&mut code, at, &value.to_le_bytes());
-    put(1, link.wrapping_sub(room.run(data)) as u32);
-    put(EXIT_CALL + EXIT_WORD, word.cast_unsigned());
-    put(EXIT_CALL + EXIT_BACK, data - displacement);
-    put(EXIT_CALL + EXIT_LINK, NONE);
+    let to = stub.wrapping_sub(displacement + 4);
+    room.copy(displacement, &to.to_le_bytes());
+    let code = exit_stub(room.run(stub), stub + EXIT_CALL - displacement, word, link);
     room.copy(stub, &code);
 }
+
+/// The stub to be at the address `at`, whose data is so far `back` behind the displacement of the exit.
+pub(crate) fn exit_stub(at: u64, back: u32, word: i32, link: u64) -> [u8; EXIT_LEN as usize] {
+    let mut code = [0; EXIT_LEN as usize];
+    code[0] = CALL;
+    let mut put = |at: u32, value: u32| put(&mut code, at, &value.to_le_bytes());
+    put(1, link.wrapping_sub(at + u64::from(EXIT_CALL)) as u32);
+    put(EXIT_CALL + EXIT_WORD, word.cast_unsigned());
+    put(EXIT_CALL + EXIT_BACK, back);
+    put(EXIT_CALL + EXIT_LINK, NONE);
+    code
+}
+
+/// A place for two guesses of a site: comparisons of the ARM address in `rax` with one that it was before, each with the way to
+/// the code of that and the way for another address. The stubs of these two exits are in a line of their own.
+pub(crate) struct Guesses;
+
+impl Guesses {
+    pub(crate) const LEN: u32 = 2 * GRAIN;
+    pub(crate) const EACH: u32 = 2;
+    const CODE: u32 = 27;
+
+    /// Where a guess begins, so that its two displacements are aligned.
+    pub(crate) const fn at(n: u32) -> u32 {
+        1 + n * (Guesses::CODE + 1)
+    }
+
+    /// Where it has the address.
+    pub(crate) const fn pc(n: u32) -> u32 {
+        Guesses::at(n) + 2
+    }
+
+    /// Its displacement for another address.
+    pub(crate) const fn other(n: u32) -> u32 {
+        Guesses::at(n) + 15
+    }
+
+    /// Its displacement for this one: an exit.
+    pub(crate) const fn exit(n: u32) -> u32 {
+        Guesses::at(n) + 23
+    }
+
+    /// The stub of that exit.
+    pub(crate) const fn stub(n: u32) -> u32 {
+        GRAIN + n * EXIT_LEN
+    }
+
+    /// Whether the data of an exit can be at this place in an area.
+    pub(crate) fn may_have_exit(at: u32) -> bool {
+        (0..Guesses::EACH).any(|n| at % GRAIN == Guesses::stub(n) % GRAIN + EXIT_CALL)
+    }
+
+    /// `mov rcx, pc; cmp rcx, rax; jne; jmp`, with both displacements still to be written.
+    pub(crate) fn code(pc: u64) -> [u8; Guesses::CODE as usize] {
+        /// In front of the jump they do nothing, and a NOP would be an operation.
+        const CS: u8 = 0x2e;
+        let mut code = [0; Guesses::CODE as usize];
+        put(&mut code, 0, &[0x48, 0xb9]);
+        put(&mut code, 2, &pc.to_le_bytes());
+        put(&mut code, 10, &[0x48, 0x39, 0xc1]);
+        put(&mut code, 13, &[0x0f, 0x85]);
+        put(&mut code, 19, &[CS, CS, CS, JMP]);
+        code
+    }
+}
+
+const _: () = {
+    assert!(Guesses::other(0).is_multiple_of(4) && Guesses::other(1).is_multiple_of(4));
+    assert!(Guesses::exit(0).is_multiple_of(4) && Guesses::exit(1).is_multiple_of(4));
+    assert!(Guesses::exit(1) + 4 <= GRAIN);
+    assert!(Guesses::stub(1) + EXIT_LEN <= Guesses::LEN);
+};
 
 /// A way into a unit for code from elsewhere, to be at the address `at`: to `entry` if the byte is not 0 that is so
 /// far from the state register, and otherwise to `walk`, with the ARM address `pc`. Both are in reach of the area. Flags of
