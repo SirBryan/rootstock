@@ -7,6 +7,10 @@
 //! rest. What the vCPUs do is in [`histories`]: each that once was wrong, and random ones. One that goes wrong is made
 //! smaller and printed.
 //!
+//! A named history also fails if none of its orders has what it is about ([`guest::Event`]): that a vCPU runs other code at
+//! an address than before, that a `dsb` waits for one, that a change comes as one looks for its code. What a history lacks
+//! by its nature it says itself, with the reason.
+//!
 //! After a change to spaces, regions, drops, moments or the runtime's way to a unit, try each history in other orders than
 //! the last time, and random ones for ten minutes:
 //!

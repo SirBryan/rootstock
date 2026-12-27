@@ -11,7 +11,7 @@ use std::string::String;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use super::guest::{All, Do, History, KERNEL_FRAME, KERNEL_TABLE, gone_on_in_regions, run};
+use super::guest::{All, Do, EVENTS, Event, History, KERNEL_FRAME, KERNEL_TABLE, Went, run};
 use super::tlb::{
     Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, ROW, block, page, page_of_row, table,
     unused,
@@ -63,12 +63,64 @@ fn tables(programs: &[&[Option<u64>]], global: bool) -> BTreeMap<u64, u64> {
     words
 }
 
+std::thread_local! {
+    /// In how many orders the history at work has had each [`Event`].
+    static HAD: Cell<[u32; EVENTS]> = const { Cell::new([0; EVENTS]) };
+}
+
 /// Runs a history in this order, or says what is wrong.
 fn went(history: &History, choice: Choice, all_are_few: bool) -> Result<Ran, String> {
-    catch_unwind(AssertUnwindSafe(|| run(history, choice, all_are_few))).map_err(|panic| {
-        let text = panic.downcast::<String>().map(|text| *text);
-        text.unwrap_or_else(|panic| panic.downcast_ref::<&str>().map_or("?", |text| text).into())
-    })
+    match catch_unwind(AssertUnwindSafe(|| run(history, choice, all_are_few))) {
+        Ok(Went { ran, events }) => {
+            HAD.set(core::array::from_fn(|at| {
+                HAD.get()[at] + (events >> at & 1)
+            }));
+            Ok(ran)
+        }
+        Err(panic) => Err(match panic.downcast::<String>() {
+            Ok(text) => *text,
+            Err(panic) => panic.downcast_ref::<&str>().map_or("?", |text| text).into(),
+        }),
+    }
+}
+
+/// What a history is to have in one of its orders at least. One that never has it holds nothing, whatever its name says.
+fn needs(history: &History) -> impl Iterator<Item = Event> {
+    let any = |of: &dyn Fn(&Do) -> bool| history.cpus.iter().flat_map(|cpu| &cpu.1).any(of);
+    let is_told = |does: &Do| match does {
+        // Of a line that is as it was nothing goes.
+        Tlbi(Drop::Line(frame), _) => any(&|does| matches!(does, Code(its) if its == frame)),
+        Tlbi(_, All::Cpus) => true,
+        _ => false,
+    };
+    // Its `dsb` has others to wait for.
+    let waits = history.cpus.iter().any(|(_, list)| {
+        let mut behind = list.iter().skip_while(|does| !is_told(does));
+        behind.any(|does| matches!(does, Dsb))
+    });
+    let changes = any(&|does| matches!(does, Write(..) | Code(_) | Tlbi(_, All::Cpus)));
+    let regions = any(&|does| matches!(does, Do::Region(_)));
+    let others = history.cpus.len() > 1;
+    let needs = [
+        (Event::Other, true),
+        (Event::Waits, waits && others),
+        (Event::Overtaken, changes && others),
+        (Event::InRegion, regions),
+    ];
+    needs
+        .into_iter()
+        .filter_map(|(event, is_so)| is_so.then_some(event))
+}
+
+#[track_caller]
+fn assert_had(history: &History, lacks: &[Event]) {
+    for event in needs(history).filter(|event| !lacks.contains(event)) {
+        assert_ne!(
+            HAD.get()[event as usize],
+            0,
+            "{event:?} in no order of {history:#x?}"
+        );
+    }
 }
 
 fn seed(number: u64) -> Choice {
@@ -141,13 +193,23 @@ fn both_ways(history: &History) -> impl Iterator<Item = History> {
 
 /// All orders with one switch or none, with [one page as many](super::turns::few) and without, and random ones: some thousands, or for as
 /// many seconds as the environment says.
+#[track_caller]
 fn hold(history: &History) {
+    hold_without(&[], history);
+}
+
+/// The same for a history that has none of these [events](needs) in any order, or in fewer than one of three hundred: then other random
+/// numbers may well have none.
+#[track_caller]
+fn hold_without(lacks: &[Event], history: &History) {
     for history in both_ways(history) {
-        hold_this(&history);
+        hold_this(lacks, &history);
     }
 }
 
-fn hold_this(history: &History) {
+#[track_caller]
+fn hold_this(lacks: &[Event], history: &History) {
+    HAD.take();
     // Where nobody asks what is few, both ways are the same.
     let few_asked = Cell::new(true);
     for all_are_few in [false, true].into_iter().filter(|_| few_asked.get()) {
@@ -162,7 +224,8 @@ fn hold_this(history: &History) {
         });
         assert!(orders > 10, "{orders} orders");
     }
-    hold_some_of_this(history);
+    try_some(history);
+    assert_had(history, lacks);
 }
 
 /// The same with branches that may have guesses, if it has any branch.
@@ -179,20 +242,28 @@ fn branching(history: &History) -> Option<History> {
 
 /// Some thousand random orders, and more while there is time: also alone, for what takes so many steps that one switch at each is too much. The
 /// environment says which, so that each run tries others.
+#[track_caller]
 fn hold_some(history: &History) {
+    hold_some_without(&[], history);
+}
+
+#[track_caller]
+fn hold_some_without(lacks: &[Event], history: &History) {
     for history in both_ways(history) {
-        hold_some_of_this(&history);
+        HAD.take();
+        try_some(&history);
+        assert_had(&history, lacks);
     }
 }
 
-fn hold_some_of_this(history: &History) {
-    hold_these(history);
+fn try_some(history: &History) {
+    try_these(history);
     if let Some(history) = branching(history) {
-        hold_these(&history);
+        try_these(&history);
     }
 }
 
-fn hold_these(history: &History) {
+fn try_these(history: &History) {
     /// A fault that 200 of them passed by was found between the 19th and the 1,388th, from ten beginnings.
     const ORDERS: u64 = 3000;
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
@@ -210,12 +281,15 @@ fn hold_these(history: &History) {
 /// Every order in which the vCPUs take turns as `order` says, from [`Start`] on: one after the other for so many steps, of
 /// `(each, most)` every `each` up to `most`, and the last ones as far as they get. For what takes several stops at the right
 /// places. What [`Start`] tells is what the others have to wait for.
+#[track_caller]
 fn hold_stops(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
     for history in both_ways(history) {
+        HAD.take();
         hold_stops_of_this(&history, order, last);
     }
 }
 
+#[track_caller]
 fn hold_stops_of_this(history: &History, order: &[(usize, usize, usize)], last: &[usize]) {
     // It is this one's turn then, and at the end of its step the first one's.
     let starts = |(_, list): &(Program, Vec<Do>)| list.iter().any(|does| matches!(does, Start));
@@ -247,6 +321,13 @@ fn hold_stops_of_this(history: &History, order: &[(usize, usize, usize)], last: 
                 None
             });
         if more.is_none() {
+            let mut meets = needs(history)
+                .filter(|event| matches!(event, Event::Waits | Event::Overtaken))
+                .peekable();
+            assert!(
+                meets.peek().is_none() || meets.any(|event| HAD.get()[event as usize] != 0),
+                "nobody meets anybody in these orders"
+            );
             return;
         }
     }
@@ -404,14 +485,23 @@ fn a_branch_with_guesses_is_right_for_the_next_program() {
             (&ics, Branch(PAGE)),
             (&ends, Tell),
         ] {
-            hold(&History {
-                words: words.clone(),
-                cpus: vec![
-                    (A, [&went[..], &[Tell, last]].concat()),
-                    (B, [&[Await(1)], sleeps, &[Dsb], &its].concat()),
-                ],
-                units: 32,
-            });
+            // A program that ends does nothing meanwhile.
+            let lacks = if matches!(last, Tell) {
+                &[Event::Overtaken][..]
+            } else {
+                &[]
+            };
+            hold_without(
+                lacks,
+                &History {
+                    words: words.clone(),
+                    cpus: vec![
+                        (A, [&went[..], &[Tell, last]].concat()),
+                        (B, [&[Await(1)], sleeps, &[Dsb], &its].concat()),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -431,15 +521,25 @@ fn who_is_in_a_guess_whose_unit_goes_is_let_out() {
     let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
     let changes = [&[Code(frame(0)), Dsb, ic][..], &again, &[Dsb], &again].concat();
     let needs = (0..12).map(|n| Branch(PART + n * 4)).collect();
-    for (its, units) in [(changes, 32), (needs, 6), (again.repeat(3), 4)] {
-        hold(&History {
-            words: tables(&[&[Some(0), Some(1)]], false),
-            cpus: vec![
-                (A, [&goes[..], &[Tell], &goes].concat()),
-                (A, [&[Await(1)], &its[..]].concat()),
-            ],
-            units,
-        });
+    // Only the first one has other code there than before. Both are in code nearly all the time, so few orders have a change that comes
+    // while one of them looks for it.
+    let same = &[Event::Other][..];
+    for (its, units, lacks) in [
+        (changes, 32, &[Event::Overtaken][..]),
+        (needs, 6, same),
+        (again.repeat(3), 4, same),
+    ] {
+        hold_without(
+            lacks,
+            &History {
+                words: tables(&[&[Some(0), Some(1)]], false),
+                cpus: vec![
+                    (A, [&goes[..], &[Tell], &goes].concat()),
+                    (A, [&[Await(1)], &its[..]].concat()),
+                ],
+                units,
+            },
+        );
     }
 }
 
@@ -447,11 +547,15 @@ fn who_is_in_a_guess_whose_unit_goes_is_let_out() {
 #[test]
 fn a_guess_is_written_before_anybody_is_led_there() {
     let goes = |to: [u64; 2]| to.map(|to| [Branch(to), Branch(0)]).concat().repeat(2);
-    hold(&History {
-        words: tables(&[&[Some(0), Some(1)]], false),
-        cpus: vec![(A, goes([PAGE, PART])), (A, goes([PART, 2 * PAGE]))],
-        units: 32,
-    });
+    // Nothing changes.
+    hold_without(
+        &[Event::Other],
+        &History {
+            words: tables(&[&[Some(0), Some(1)]], false),
+            cpus: vec![(A, goes([PAGE, PART])), (A, goes([PART, 2 * PAGE]))],
+            units: 32,
+        },
+    );
 }
 
 /// The kernel writes an entry, and before its `TLBI` a program finds the new page: it comes to the run that has the old one still. A vCPU
@@ -624,33 +728,37 @@ fn a_page_behind_a_table_that_went_goes_on_until_a_tlbi_for_it() {
             let program = (asid, root(1));
             let mut words = tables(&[&[Some(0)], &[Some(0), Some(2)]], global);
             words.extend([(last(1), page(frame(9), global))]);
-            hold_some(&History {
-                words,
-                cpus: vec![
-                    (
-                        program,
-                        vec![
-                            Write(root(1) + 8, to(part)),
-                            Dsb,
-                            all_at(PART + 3 * PAGE, all),
-                            Dsb,
-                            Do::Program(B),
-                            Run(PART),
-                            Run(PART + PAGE),
-                            all_at(PART, all),
-                            Dsb,
-                            Tell,
-                            Run(PART),
-                        ],
-                    ),
-                    (
-                        A,
-                        vec![Do::Program(B), Run(PART), Run(PART + PAGE), Loop(PART)],
-                    ),
-                    (A, vec![Await(1), Do::Program(B), Run(PART)]),
-                ],
-                units: 32,
-            });
+            // It may go on with what it has, so in some of these nothing else is ever run there.
+            hold_some_without(
+                &[Event::Other],
+                &History {
+                    words,
+                    cpus: vec![
+                        (
+                            program,
+                            vec![
+                                Write(root(1) + 8, to(part)),
+                                Dsb,
+                                all_at(PART + 3 * PAGE, all),
+                                Dsb,
+                                Do::Program(B),
+                                Run(PART),
+                                Run(PART + PAGE),
+                                all_at(PART, all),
+                                Dsb,
+                                Tell,
+                                Run(PART),
+                            ],
+                        ),
+                        (
+                            A,
+                            vec![Do::Program(B), Run(PART), Run(PART + PAGE), Loop(PART)],
+                        ),
+                        (A, vec![Await(1), Do::Program(B), Run(PART)]),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -825,18 +933,23 @@ fn nobody_has_what_each_vcpu_has_dropped_for_itself() {
                 };
                 let changes = [&[Await(2)][..], change, &[Tell], &own];
                 // One waits until all have dropped it, and one comes when it has itself.
-                hold_some(&History {
-                    words,
-                    cpus: vec![
-                        (A, its(6)),
-                        (A, its(4)),
-                        (
-                            C,
-                            [&changes.concat()[..], &[Await(6), Do::Program(next)], &runs].concat(),
-                        ),
-                    ],
-                    units: 32,
-                });
+                // In some nothing else is there in the end, or the `TLBI` for all is for a page that nobody runs.
+                hold_some_without(
+                    &[Event::Other, Event::Waits],
+                    &History {
+                        words,
+                        cpus: vec![
+                            (A, its(6)),
+                            (A, its(4)),
+                            (
+                                C,
+                                [&changes.concat()[..], &[Await(6), Do::Program(next)], &runs]
+                                    .concat(),
+                            ),
+                        ],
+                        units: 32,
+                    },
+                );
             }
         }
     }
@@ -1749,14 +1862,18 @@ fn who_comes_back_for_code_finds_all_of_it_or_none() {
         let drop = Tlbi(Drop::Asid(asid), EVERYWHERE);
         [Run(va), Run(va + PAGE), Run(va), drop, Dsb]
     };
-    hold(&History {
-        words: frames_in_common(),
-        cpus: vec![
-            (A, [again(0, 1), again(0, 1), again(0, 1)].concat()),
-            (B, [again(PART, 2), again(PART, 2), again(PART, 2)].concat()),
-        ],
-        units: 32,
-    });
+    // The frames stay the same.
+    hold_without(
+        &[Event::Other],
+        &History {
+            words: frames_in_common(),
+            cpus: vec![
+                (A, [again(0, 1), again(0, 1), again(0, 1)].concat()),
+                (B, [again(PART, 2), again(PART, 2), again(PART, 2)].concat()),
+            ],
+            units: 32,
+        },
+    );
 }
 
 /// It has another address then, and other neighbours.
@@ -1932,25 +2049,33 @@ fn a_return_goes_to_no_code_that_another_program_took_over() {
         Dsb,
         Ret(0),
     ];
-    hold_some(&History {
-        words: frames_in_common(),
-        cpus: vec![
-            (A, [&[Run(0), Bl(PAGE)], &own[..]].concat()),
-            (B, [&[Await(1)], &runs[..], &drop, &runs].concat()),
-        ],
-        units: 32,
-    });
-    hold(&History {
-        words: frames_in_common(),
-        cpus: vec![
-            (
-                A,
-                vec![Run(0), Bl(PAGE), Tell, Run(PAGE), Loop(PAGE), Ret(0)],
-            ),
-            (B, [&[Await(1)], &drop[..], &runs, &runs].concat()),
-        ],
-        units: 32,
-    });
+    // The frames stay the same.
+    hold_some_without(
+        &[Event::Other],
+        &History {
+            words: frames_in_common(),
+            cpus: vec![
+                (A, [&[Run(0), Bl(PAGE)], &own[..]].concat()),
+                (B, [&[Await(1)], &runs[..], &drop, &runs].concat()),
+            ],
+            units: 32,
+        },
+    );
+    // The frames stay the same.
+    hold_without(
+        &[Event::Other],
+        &History {
+            words: frames_in_common(),
+            cpus: vec![
+                (
+                    A,
+                    vec![Run(0), Bl(PAGE), Tell, Run(PAGE), Loop(PAGE), Ret(0)],
+                ),
+                (B, [&[Await(1)], &drop[..], &runs, &runs].concat()),
+            ],
+            units: 32,
+        },
+    );
 }
 
 /// Two programs have the same page at the same address, and other pages beside it. Then those of each change.
@@ -2046,15 +2171,19 @@ fn an_asid_that_is_given_again_is_the_next_programs_on_every_vcpu() {
     for first in [0, PAGES] {
         let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
         words.insert(last(1), page(frame(first), false));
-        hold_some(&History {
-            words,
-            cpus: vec![
-                (A, comes.clone()),
-                (B, [&gives[..], &[Do::Program(NEXT)], &runs, &runs].concat()),
-                (A, comes.clone()),
-            ],
-            units: 32,
-        });
+        // The ASID is given while the others wait.
+        hold_some_without(
+            &[Event::Overtaken],
+            &History {
+                words,
+                cpus: vec![
+                    (A, comes.clone()),
+                    (B, [&gives[..], &[Do::Program(NEXT)], &runs, &runs].concat()),
+                    (A, comes.clone()),
+                ],
+                units: 32,
+            },
+        );
     }
 }
 
@@ -2175,23 +2304,26 @@ fn a_line_of_a_page_that_sleeps_counts_for_who_wakes_it() {
     let [page, line] = [Drop::Code, Drop::Line].map(|of| Tlbi(of(frame(0)), EVERYWHERE));
     for (first, then) in [(page, line), (line, page), (line, line)] {
         for own in [vec![], vec![write, Dsb]] {
-            hold_this(&History {
-                words: tables(&[&[Some(0)], &[Some(0)]], false),
-                cpus: vec![
-                    (
-                        A,
-                        [
-                            &[Run(0), Tell],
-                            &own[..],
-                            &[first, Dsb, write, Dsb, then, Dsb, Run(0)],
-                        ]
-                        .concat(),
-                    ),
-                    (A, vec![Run(0), Await(1), Run(0), Run(0), Run(0)]),
-                    (B, vec![Run(0), Await(1), Run(0), Run(0)]),
-                ],
-                units: 32,
-            });
+            hold_this(
+                &[],
+                &History {
+                    words: tables(&[&[Some(0)], &[Some(0)]], false),
+                    cpus: vec![
+                        (
+                            A,
+                            [
+                                &[Run(0), Tell],
+                                &own[..],
+                                &[first, Dsb, write, Dsb, then, Dsb, Run(0)],
+                            ]
+                            .concat(),
+                        ),
+                        (A, vec![Run(0), Await(1), Run(0), Run(0), Run(0)]),
+                        (B, vec![Run(0), Await(1), Run(0), Run(0)]),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -2335,14 +2467,18 @@ fn a_return_after_two_switches_goes_to_no_code_that_was_dropped_in_between() {
             &there[..],
             &[Tell, Do::Program(B), Do::Program(A), Await(2)],
         ] {
-            hold(&History {
-                words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
-                cpus: vec![
-                    (A, [&[Run(0), Bl(PAGE)], its, &[Ret(0), Run(PAGE)]].concat()),
-                    (C, [&[Await(1)], &change[..], &[Tell]].concat()),
-                ],
-                units: 32,
-            });
+            // The change comes while it waits there or here, and on no way.
+            hold_without(
+                &[Event::Overtaken],
+                &History {
+                    words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+                    cpus: vec![
+                        (A, [&[Run(0), Bl(PAGE)], its, &[Ret(0), Run(PAGE)]].concat()),
+                        (C, [&[Await(1)], &change[..], &[Tell]].concat()),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -2409,27 +2545,31 @@ fn a_tlbi_for_some_pages_of_another_asid_is_for_the_global_one_among_them() {
         Tlbi(both, EVERYWHERE),
         Dsb,
     ];
-    hold(&History {
-        words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
-        cpus: vec![
-            (
-                A,
-                [
-                    &runs[..],
-                    &[Tell, Await(2)],
-                    &runs,
-                    &[Tell, Await(4)],
-                    &runs,
-                ]
-                .concat(),
-            ),
-            (
-                C,
-                [&[Await(1)], &becomes[..], &[Tell, Await(3)], &goes, &[Tell]].concat(),
-            ),
-        ],
-        units: 32,
-    });
+    // Each change comes while it waits.
+    hold_without(
+        &[Event::Overtaken],
+        &History {
+            words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &runs[..],
+                        &[Tell, Await(2)],
+                        &runs,
+                        &[Tell, Await(4)],
+                        &runs,
+                    ]
+                    .concat(),
+                ),
+                (
+                    C,
+                    [&[Await(1)], &becomes[..], &[Tell, Await(3)], &goes, &[Tell]].concat(),
+                ),
+            ],
+            units: 32,
+        },
+    );
 }
 
 /// The same where programs share the page once it is global, and what the first program had of it by itself is still there.
@@ -2564,17 +2704,21 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
         let turn = |to| [&[Do::Program(to)][..], &runs].concat();
         // Told of it while it is in the other program, or whenever.
         for waits in [&[Tell, Await(2)][..], &[Tell]] {
-            hold_some(&History {
-                words: words.clone(),
-                cpus: vec![
-                    (
-                        A,
-                        [&runs[..], &turn(B), waits, &runs, &turn(A), &turn(B)].concat(),
-                    ),
-                    (C, [&[Await(1)], &change[..], &[Tell]].concat()),
-                ],
-                units: 32,
-            });
+            // The change may come while the vCPU stands still in the other program.
+            hold_some_without(
+                &[Event::Overtaken],
+                &History {
+                    words: words.clone(),
+                    cpus: vec![
+                        (
+                            A,
+                            [&runs[..], &turn(B), waits, &runs, &turn(A), &turn(B)].concat(),
+                        ),
+                        (C, [&[Await(1)], &change[..], &[Tell]].concat()),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -2854,11 +2998,17 @@ fn what_a_vcpu_dropped_for_itself_comes_back_only_where_it_still_is() {
                 if behind.is_empty() {
                     cpus.push((A, runs.to_vec()));
                 }
-                hold(&History {
-                    words: words.clone(),
-                    cpus,
-                    units: 48,
-                });
+                // One that only goes has no other in its place.
+                let goes = matches!(first, Write(_, 0));
+                let lacks = if goes { &[Event::Other][..] } else { &[] };
+                hold_without(
+                    lacks,
+                    &History {
+                        words: words.clone(),
+                        cpus,
+                        units: 48,
+                    },
+                );
             }
         }
     }
@@ -3020,17 +3170,21 @@ fn what_comes_back_for_one_program_alone_is_not_the_next_ones() {
         Tell,
     ];
     let own = [Tell, Await(2), Tlbi(range, All::Here), Dsb];
-    hold(&History {
-        words,
-        cpus: vec![
-            (
-                A,
-                [&runs[..], &own, &runs, &runs, &[Do::Program(B)], &runs].concat(),
-            ),
-            (C, change.to_vec()),
-        ],
-        units: 48,
-    });
+    // The change comes while it waits.
+    hold_without(
+        &[Event::Overtaken],
+        &History {
+            words,
+            cpus: vec![
+                (
+                    A,
+                    [&runs[..], &own, &runs, &runs, &[Do::Program(B)], &runs].concat(),
+                ),
+                (C, change.to_vec()),
+            ],
+            units: 48,
+        },
+    );
 }
 
 /// Another program goes on from a page that both have to one of its own, and links the two, just as the first gets the page back that it had
@@ -3151,14 +3305,18 @@ fn what_was_global_is_no_longer_another_programs_once_a_tlbi_has_named_it() {
             let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
             words.insert(last(0), page(frame(0), GLOBAL));
             let comes = [Run(0), Do::Program(B), Run(PAGE), Tell, Await(2)];
-            hold(&History {
-                words,
-                cpus: vec![
-                    (A, [&comes[..], &[Run(0), Run(PAGE), Run(0)]].concat()),
-                    (C, vec![Await(1), drop, Dsb, Tell]),
-                ],
-                units: 32,
-            });
+            // The `TLBI` comes while it waits.
+            hold_without(
+                &[Event::Overtaken],
+                &History {
+                    words,
+                    cpus: vec![
+                        (A, [&comes[..], &[Run(0), Run(PAGE), Run(0)]].concat()),
+                        (C, vec![Await(1), drop, Dsb, Tell]),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -3245,37 +3403,41 @@ fn who_has_another_table_finds_nothing_that_comes_there_later() {
     let needs = (0..12).map(|n| Run(n * 4));
     let mut words = tables(&[&[None, Some(1)], &[None, Some(1)], &[Some(0)]], GLOBAL);
     words.insert(root(2) + 8, 0);
-    hold(&History {
-        words,
-        cpus: vec![
-            (
-                A,
-                [
-                    &runs[..],
-                    &[Tell, Await(3), Do::Program(B)],
-                    &runs,
-                    &[Do::Program(A), Run(PART)],
-                ]
-                .concat(),
-            ),
-            (
-                C,
-                [Await(1)].into_iter().chain(needs).chain([Tell]).collect(),
-            ),
-            (
-                C,
-                vec![
-                    Await(2),
-                    Write(root(0) + 8, table(last(2))),
-                    Dsb,
-                    Tlbi(its, EVERYWHERE),
-                    Dsb,
-                    Tell,
-                ],
-            ),
-        ],
-        units: 8,
-    });
+    // The other table has no pages, and it comes while nobody else runs.
+    hold_without(
+        &[Event::Other, Event::Waits],
+        &History {
+            words,
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &runs[..],
+                        &[Tell, Await(3), Do::Program(B)],
+                        &runs,
+                        &[Do::Program(A), Run(PART)],
+                    ]
+                    .concat(),
+                ),
+                (
+                    C,
+                    [Await(1)].into_iter().chain(needs).chain([Tell]).collect(),
+                ),
+                (
+                    C,
+                    vec![
+                        Await(2),
+                        Write(root(0) + 8, table(last(2))),
+                        Dsb,
+                        Tlbi(its, EVERYWHERE),
+                        Dsb,
+                        Tell,
+                    ],
+                ),
+            ],
+            units: 8,
+        },
+    );
 }
 
 /// Nobody has a table of global pages any more, and it is written anew for the next program, at the same addresses. No `TLBI` says so of
@@ -3596,25 +3758,29 @@ fn a_page_whose_access_flag_is_clear_is_run_by_nobody() {
                 Dsb,
                 Tell,
             ];
-            hold(&History {
-                words: tables(&[&[Some(0)], &[Some(0)], &[None]], global),
-                cpus: vec![
-                    (
-                        A,
-                        [
-                            &runs[..],
-                            &[Bl(PAGE), Tell, Await(3)],
-                            &runs,
-                            &[Ret(PAGE), Await(4)],
-                            &runs,
-                        ]
-                        .concat(),
-                    ),
-                    (A, [&runs[..], &[Tell], &runs, &runs].concat()),
-                    (C, change.to_vec()),
-                ],
-                units: 32,
-            });
+            // It is the same page as before.
+            hold_without(
+                &[Event::Other],
+                &History {
+                    words: tables(&[&[Some(0)], &[Some(0)], &[None]], global),
+                    cpus: vec![
+                        (
+                            A,
+                            [
+                                &runs[..],
+                                &[Bl(PAGE), Tell, Await(3)],
+                                &runs,
+                                &[Ret(PAGE), Await(4)],
+                                &runs,
+                            ]
+                            .concat(),
+                        ),
+                        (A, [&runs[..], &[Tell], &runs, &runs].concat()),
+                        (C, change.to_vec()),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -3640,15 +3806,19 @@ fn a_page_that_gets_a_run_of_its_own_during_a_tlbi_for_many_addresses_goes_as_we
                 Tell,
             ];
             let then = if comes == 0 { Run(0) } else { Run(PAGE) };
-            hold(&History {
-                words: tables(&[&[Some(0)], &[Some(0)], &[None]], GLOBAL),
-                cpus: vec![
-                    (A, [&runs[..], &[Tell, Await(2), Run(0), then]].concat()),
-                    (C, change.to_vec()),
-                    (B, vec![Await(1), Run(0), then]),
-                ],
-                units: 32,
-            });
+            // Where the entry goes, nothing else comes there.
+            hold_without(
+                &[Event::Other],
+                &History {
+                    words: tables(&[&[Some(0)], &[Some(0)], &[None]], GLOBAL),
+                    cpus: vec![
+                        (A, [&runs[..], &[Tell, Await(2), Run(0), then]].concat()),
+                        (C, change.to_vec()),
+                        (B, vec![Await(1), Run(0), then]),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -3757,11 +3927,15 @@ fn code_of_el1_goes_with_a_tlbi_for_the_table_of_any_of_its_pages() {
                     let change = [&[Await(1)][..], &change, &[Tell]].concat();
                     vec![(A, goes), (C, change)]
                 };
-                hold(&History {
-                    words,
-                    cpus,
-                    units: 32,
-                });
+                // The other vCPU's change comes while this one waits.
+                hold_without(
+                    &[Event::Overtaken],
+                    &History {
+                        words,
+                        cpus,
+                        units: 32,
+                    },
+                );
             }
         }
     }
@@ -3820,18 +3994,24 @@ fn who_is_let_in_at_a_shut_gate_is_in_no_page_that_went_meanwhile() {
             let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], global);
             words.insert(last(1) + 8, page(frame(1), !global));
             let again = [Tell, Await(2)];
-            hold(&History {
-                words,
-                cpus: vec![
-                    (A, [&runs[..], &again, &runs].concat()),
-                    (A, [&[Await(1)][..], &runs, &runs].concat()),
-                    (
-                        A,
-                        [&runs[..], &[Await(1)], change, &[Tell, Run(PAGE)]].concat(),
-                    ),
-                ],
-                units: 32,
-            });
+            // Without a change of memory, both programs have the same page there.
+            let is_same = matches!(change[0], Tlbi(..));
+            let lacks = if is_same { &[Event::Other][..] } else { &[] };
+            hold_without(
+                lacks,
+                &History {
+                    words,
+                    cpus: vec![
+                        (A, [&runs[..], &again, &runs].concat()),
+                        (A, [&[Await(1)][..], &runs, &runs].concat()),
+                        (
+                            A,
+                            [&runs[..], &[Await(1)], change, &[Tell, Run(PAGE)]].concat(),
+                        ),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -3952,22 +4132,26 @@ fn code_that_makes_room_while_somebody_looks_for_it_again_is_found_or_made_anew(
         for drop in [Drop::All, Drop::Asid(1)] {
             let drops = [Await(1), Tlbi(drop, EVERYWHERE), Dsb];
             let goes = [Run(0), Run(PAGE), Tell, Await(2), Tell, Run(PAGE), Run(0)];
-            hold(&History {
-                words: tables(&[&[Some(0)], &[Some(1)], &[None]], global),
-                cpus: vec![
-                    (A, goes.to_vec()),
-                    (
-                        B,
-                        drops
-                            .into_iter()
-                            .chain(needs(0))
-                            .chain([Tell, Await(3)])
-                            .chain(needs(8))
-                            .collect(),
-                    ),
-                ],
-                units: 12,
-            });
+            // The code goes while its vCPU waits.
+            hold_without(
+                &[Event::Overtaken],
+                &History {
+                    words: tables(&[&[Some(0)], &[Some(1)], &[None]], global),
+                    cpus: vec![
+                        (A, goes.to_vec()),
+                        (
+                            B,
+                            drops
+                                .into_iter()
+                                .chain(needs(0))
+                                .chain([Tell, Await(3)])
+                                .chain(needs(8))
+                                .collect(),
+                        ),
+                    ],
+                    units: 12,
+                },
+            );
         }
     }
 }
@@ -4272,18 +4456,22 @@ fn two_that_come_to_a_frame_at_new_addresses_take_nothing_from_each_other() {
         for (first, next) in [(0, 3 * PAGE), (PART, 3 * PAGE), (PART, PART + 2 * PAGE)] {
             let one = [Run(next), Run(next + 4), Run(next)];
             let other = [Run(PAGE), Run(PAGE + 4), Run(PAGE)];
-            hold(&History {
-                words: words.clone(),
-                cpus: vec![
-                    (A, [&[Await(1)], &one[..]].concat()),
-                    (B, [&[Await(1)], &other[..]].concat()),
-                    (
-                        A,
-                        vec![Run(first), all_at(first, EVERYWHERE), Dsb, Tell, Run(first)],
-                    ),
-                ],
-                units: 32,
-            });
+            // No code changes.
+            hold_without(
+                &[Event::Other],
+                &History {
+                    words: words.clone(),
+                    cpus: vec![
+                        (A, [&[Await(1)], &one[..]].concat()),
+                        (B, [&[Await(1)], &other[..]].concat()),
+                        (
+                            A,
+                            vec![Run(first), all_at(first, EVERYWHERE), Dsb, Tell, Run(first)],
+                        ),
+                    ],
+                    units: 32,
+                },
+            );
         }
     }
 }
@@ -4329,11 +4517,15 @@ fn a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it() {
                 let by_page = [&runs[..], first, &runs, &turn(B), &turn(A)].concat();
                 let by_block = [&runs[..], second, &change, &runs, &turn(A), &turn(B)].concat();
                 let beside = [&turn(A)[..], &turn(B), &turn(A), &turn(B)].concat();
-                hold_some(&History {
-                    words: words.clone(),
-                    cpus: vec![(A, by_page), (B, by_block), (C, beside)],
-                    units: 48,
-                });
+                // What is global stays where the `TLBI` is for an ASID, and then nobody has anything else there.
+                hold_some_without(
+                    &[Event::Other],
+                    &History {
+                        words: words.clone(),
+                        cpus: vec![(A, by_page), (B, by_block), (C, beside)],
+                        units: 48,
+                    },
+                );
             }
         }
     }
@@ -4359,7 +4551,10 @@ fn a_tlbi_for_data_counts_for_code_beside_it_for_as_long_as_somebody_has_the_blo
         }
         words.insert(root(0), block(LARGE, global));
         // The same again, for other pages, or the same block back in its place.
-        for next in [to(Some(1)), block(LARGE, global)] {
+        for (next, lacks) in [
+            (to(Some(1)), &[][..]),
+            (block(LARGE, global), &[Event::Other]),
+        ] {
             for named in [0, 3] {
                 let change = [
                     &[Write(root(0), to(Some(0)))][..],
@@ -4380,11 +4575,14 @@ fn a_tlbi_for_data_counts_for_code_beside_it_for_as_long_as_somebody_has_the_blo
                     &[Do::Program(A)],
                     &runs,
                 ];
-                hold_some(&History {
-                    words: words.clone(),
-                    cpus: vec![(A, goes.concat()), (C, change), (A, runs.to_vec())],
-                    units: 48,
-                });
+                hold_some_without(
+                    lacks,
+                    &History {
+                        words: words.clone(),
+                        cpus: vec![(A, goes.concat()), (C, change), (A, runs.to_vec())],
+                        units: 48,
+                    },
+                );
             }
         }
     }
@@ -4584,15 +4782,19 @@ fn a_tlbi_for_data_waits_for_who_is_still_in_code_that_it_found_by_a_block() {
             Tell,
         ];
         let others = [&[Await(2)][..], &elsewhere, &elsewhere, &at(3 * PAGE, 1)];
-        hold(&History {
-            words: words.clone(),
-            cpus: vec![
-                (A, vec![Run(0), Tell, Run(0), Run(0), Loop(0)]),
-                (B, takes),
-                (C, others.concat()),
-            ],
-            units: 32,
-        });
+        // The page goes, and no other comes.
+        hold_without(
+            &[Event::Other],
+            &History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, vec![Run(0), Tell, Run(0), Run(0), Loop(0)]),
+                    (B, takes),
+                    (C, others.concat()),
+                ],
+                units: 32,
+            },
+        );
     }
 }
 
@@ -4733,25 +4935,29 @@ fn a_tlbi_waits_for_who_is_still_in_a_page_of_the_block_whose_code_changed() {
         asid: Some(1),
         last: true,
     };
-    hold(&History {
-        words,
-        cpus: vec![
-            (A, vec![Run(0), Tell, Run(0), Run(0)]),
-            (C, vec![Await(1), Tlbi(Drop::Code(LARGE), EVERYWHERE), Tell]),
-            (
-                C,
-                vec![
-                    Await(1),
-                    Write(root(0), 0),
-                    Dsb,
-                    Await(2),
-                    Tlbi(its, EVERYWHERE),
-                    Dsb,
-                ],
-            ),
-        ],
-        units: 32,
-    });
+    // Nothing comes in its place.
+    hold_without(
+        &[Event::Other],
+        &History {
+            words,
+            cpus: vec![
+                (A, vec![Run(0), Tell, Run(0), Run(0)]),
+                (C, vec![Await(1), Tlbi(Drop::Code(LARGE), EVERYWHERE), Tell]),
+                (
+                    C,
+                    vec![
+                        Await(1),
+                        Write(root(0), 0),
+                        Dsb,
+                        Await(2),
+                        Tlbi(its, EVERYWHERE),
+                        Dsb,
+                    ],
+                ),
+            ],
+            units: 32,
+        },
+    );
 }
 
 /// What the three programs have in one part: the first two pages are the same ones, and the third is each one's own or, as
@@ -5223,11 +5429,15 @@ fn who_comes_back_to_the_middle_of_a_unit_finds_its_own_programs_code() {
             // Both have the one page.
             words.insert(root(1), to(Some(0)));
         }
-        hold(&History {
-            words,
-            cpus: vec![(A, first), (other, [&runs, &drops[..], &runs].concat())],
-            units: 32,
-        });
+        // Where both programs have the one page there is no other.
+        hold_without(
+            if global { &[Event::Other] } else { &[] },
+            &History {
+                words,
+                cpus: vec![(A, first), (other, [&runs, &drops[..], &runs].concat())],
+                units: 32,
+            },
+        );
     }
 }
 
@@ -6452,10 +6662,8 @@ fn hold_regions(
     // Not all four, as each takes seconds, and nothing asks for both.
     for (is_far, global) in [(false, false), (true, GLOBAL)] {
         let history = history(is_far, global);
-        gone_on_in_regions();
         hold(&history);
         hold_stops(&history, order, last);
-        assert!(gone_on_in_regions() > 0, "nobody was in the region");
     }
 }
 
@@ -6643,7 +6851,7 @@ fn a_region_of_one_run_goes_when_its_pages_come_apart() {
 #[test]
 fn the_way_out_of_a_region_goes_with_it() {
     for units in [12, 64] {
-        hold_regions(&[(0, 5, 60)], &[1, 0], |is_far, global| {
+        hold_regions(&[(1, 5, 150)], &[0, 1], |is_far, global| {
             let (words, second, its, _) = two_pages(is_far, global);
             let runs = [Run(0), Run(second), Run(second + PAGE)];
             let region = Do::Region([(frame(0), 0), (its, second)]);
@@ -6664,7 +6872,7 @@ fn the_way_out_of_a_region_goes_with_it() {
                 words,
                 cpus: vec![
                     (A, parts.concat()),
-                    (A, [&[Tell][..], &runs, &others, &runs].concat()),
+                    (A, [&[Tell, Await(2)][..], &runs, &others, &runs].concat()),
                 ],
                 units,
             }

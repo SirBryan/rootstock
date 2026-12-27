@@ -5,7 +5,6 @@
 //! that is linked, or wherever the list says, as a branch to a register does. So a program's code does nothing, and is
 //! wrong only where it is another page's than the vCPU may run. A unit holds two that do the same: the second is for who
 //! comes back to the middle.
-use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
@@ -87,6 +86,13 @@ pub(crate) struct History {
     pub(crate) units: usize,
 }
 
+/// How a history went.
+pub(crate) struct Went {
+    pub(crate) ran: Ran,
+    /// The [`Event`]s that it had, a bit for each.
+    pub(crate) events: u32,
+}
+
 /// EL1's page, its table, and that one's.
 pub(crate) const KERNEL_FRAME: u64 = 0x7000_0000;
 pub(crate) const KERNEL_TABLE: u64 = 0x7100_0000;
@@ -121,19 +127,32 @@ const IN_REGION: u8 = 0x9b;
 const EMPTY: u64 = 1 << 16;
 const PAIR: u64 = 16;
 
-std::thread_local! {
-    static GONE_ON: Cell<u64> = const { Cell::new(0) };
+/// What a history may be about, and is to have in one of its orders at least.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// A vCPU runs other code at an address than was run there last, by whatever vCPU and in whatever program.
+    Other,
+    /// A `dsb` waits for a vCPU that is in translated code.
+    Waits,
+    /// Another vCPU's store to a table or to code, or its `TLBI`, comes while a vCPU looks for the code that it goes to next.
+    Overtaken,
+    /// A vCPU goes from one page to the other in a region.
+    InRegion,
 }
 
-/// How often a vCPU of this thread's orders went from one page to the other in a region, since this was asked last.
-pub(crate) fn gone_on_in_regions() -> u64 {
-    GONE_ON.take()
-}
+/// How many kinds there are.
+pub(crate) const EVENTS: usize = 4;
 
 struct Guest {
     cpus: Mutex<Cpus>,
     each: Vec<Each>,
     told: AtomicUsize,
+    /// The [`Event`]s that there were, a bit for each.
+    events: AtomicU32,
+    /// How many stores to tables and code and `TLBI`s there were.
+    changes: AtomicU64,
+    /// The code that somebody ran last at each page.
+    ran: Mutex<BTreeMap<u64, (u64, u16)>>,
 }
 
 /// What the others see of a vCPU.
@@ -164,6 +183,10 @@ impl Guest {
         } else {
             SVC | code
         });
+    }
+
+    fn has(&self, event: Event) {
+        self.events.fetch_or(1 << event as u32, Relaxed);
     }
 }
 
@@ -214,6 +237,9 @@ struct Own<'a> {
     is_at: Option<u64>,
     /// That of [`At`].
     stubs: u64,
+    /// How many of the [changes](Guest::changes) are its own, and how many others there were as it left translated code.
+    own: u64,
+    since: u64,
 }
 
 /// Where a branch to an address in a register goes.
@@ -256,6 +282,16 @@ impl Around for Waits<'_> {
 }
 
 impl<'a> Own<'a> {
+    fn changes(&mut self) {
+        self.guest.changes.fetch_add(1, Relaxed);
+        self.own += 1;
+    }
+
+    /// How many changes there were by others.
+    fn others(&self) -> u64 {
+        self.guest.changes.load(Relaxed) - self.own
+    }
+
     fn call(&self, cpus: u64) {
         for (cpu, other) in self.guest.each.iter().enumerate() {
             if cpus >> cpu & 1 != 0 {
@@ -318,6 +354,13 @@ impl<'a> Own<'a> {
             cpus.frames(self.number, page),
             cpus.code(origin.key.frame),
         );
+        let ran = self.guest.ran.lock();
+        let last = ran
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(page, has);
+        if last.is_some_and(|last| last != has) {
+            self.guest.has(Event::Other);
+        }
         (its_pc, host)
     }
 
@@ -617,11 +660,13 @@ impl<'a> Own<'a> {
                 Some(Do::Write(at, entry)) => {
                     self.list.pop_front();
                     self.guest.cpus().write(self.number, at, entry);
+                    self.changes();
                     continue;
                 }
                 Some(Do::Code(frame)) => {
                     self.list.pop_front();
                     self.guest.cpus().write_code(self.number, frame);
+                    self.changes();
                     continue;
                 }
                 Some(Do::Await(times)) => {
@@ -670,7 +715,7 @@ impl<'a> Own<'a> {
                     // To its other page. No gate is there.
                     frame.rip = next;
                     step();
-                    GONE_ON.set(GONE_ON.get() + 1);
+                    self.guest.has(Event::InRegion);
                     let (its_pc, _) = self.check(next);
                     assert_eq!(its_pc, to, "vCPU {} is elsewhere", self.number);
                     continue;
@@ -750,7 +795,11 @@ impl<'a> Own<'a> {
 impl Host for Own<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         self.go_in();
+        if self.others() != self.since {
+            self.guest.has(Event::Overtaken);
+        }
         let left = self.execute(vcpu, frame);
+        self.since = self.others();
         // The host may put it off its CPU anywhere in the monitor.
         self.guest.each[self.number].held.store(true, SeqCst);
         self.shared.cache.come_out(self.number);
@@ -848,6 +897,7 @@ impl Host for Own<'_> {
         let all = all == All::Cpus;
         step();
         self.guest.cpus().tlbi(self.number, drop, all);
+        self.changes();
         let op = match drop {
             Drop::Line(frame) => {
                 let guest = self.guest;
@@ -899,6 +949,9 @@ impl Host for Own<'_> {
             }
         }
         let behind = self.codes.behind(self.shared, self.guest.each.len());
+        if behind != 0 {
+            self.guest.has(Event::Waits);
+        }
         self.call(behind);
         let mut around = self.around();
         self.codes.finish(self.shared, &mut around, behind);
@@ -1141,7 +1194,7 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
 }
 
 /// Runs a history in one order, as [`turns::run`] does. It panics where a vCPU runs what it may not.
-pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Ran {
+pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went {
     cache::orders::ask(step, turns::few);
     let mut words = history.words.clone();
     words.insert(KERNEL_ROOT, tlb::table(KERNEL_TABLE));
@@ -1153,6 +1206,9 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Ran {
         cpus: Mutex::new(Cpus::new(words, &programs)),
         each: (0..count).map(|_| Each::default()).collect(),
         told: AtomicUsize::new(0),
+        events: AtomicU32::new(0),
+        changes: AtomicU64::new(0),
+        ran: Mutex::default(),
     };
     let mut memory = [const { Vec::new() }; 4];
     let marks: Vec<_> = (0..count).map(|_| Marks::unused()).collect();
@@ -1178,6 +1234,8 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Ran {
                 stops: BTreeMap::new(),
                 is_at: None,
                 stubs: link,
+                own: 0,
+                since: 0,
             };
             vcpu.private.ctx = Ctx::EL1;
             vcpu.cpu.pc = KERNEL;
@@ -1190,13 +1248,14 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Ran {
         Box::new(task) as Box<dyn FnOnce() + '_>
     });
     let ran = turns::run(choice, all_are_few, tasks.collect());
+    let events = guest.events.load(Relaxed);
     let cache = &shared.cache;
     let flaw = cache.look_over_all(&At(link));
     assert_eq!(flaw, None, "a unit when all is done");
     assert_eq!(cache.look_over_marks(), None, "a mark then");
     // It is so small that one look goes through all of it.
     assert_eq!(cache.look_over_table(Ctx(0), 0), None, "a table then");
-    ran
+    Went { ran, events }
 }
 
 /// No history can have this: with the MMU off there is no code for EL1 to come to, and the other registers never change.
@@ -1237,6 +1296,9 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
             cpus: Mutex::new(Cpus::new(words.into(), &[program])),
             each: vec![Each::default()],
             told: AtomicUsize::new(0),
+            events: AtomicU32::new(0),
+            changes: AtomicU64::new(0),
+            ran: Mutex::default(),
         };
         let mut memory = [const { Vec::new() }; 4];
         let marks = [Marks::unused()];
@@ -1318,6 +1380,9 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
         cpus: Mutex::new(Cpus::new(words.into(), &[program])),
         each: vec![Each::default()],
         told: AtomicUsize::new(0),
+        events: AtomicU32::new(0),
+        changes: AtomicU64::new(0),
+        ran: Mutex::default(),
     };
     let mut around = Waits {
         number: 0,
