@@ -428,6 +428,35 @@ impl Runs {
         self.marks.has(cpu, number)
     }
 
+    /// Whether the run is of a common space, and some of its pages behind the first `seen`. `None`: it is of the other level.
+    #[cfg(feature = "checks")]
+    pub(crate) fn pages_of(
+        &self,
+        number: u32,
+        el1: bool,
+        seen: usize,
+        most: usize,
+    ) -> Option<(bool, Vec<Key>)> {
+        let run = self.run(number)?;
+        let (ctx, _, is_common) = run.whose;
+        let pages = run.pages.iter().skip(seen).take(most);
+        (ctx.has(Ctx::EL1) == el1).then(|| (is_common, pages.map(|(key, _)| key).collect()))
+    }
+
+    #[cfg(feature = "checks")]
+    pub(crate) fn has_page(&self, number: u32, key: &Key) -> bool {
+        self.run(number)
+            .is_some_and(|run| run.pages.get(key).is_some())
+    }
+
+    /// Does something with the locks of a run and of a vCPU held.
+    #[cfg(feature = "checks")]
+    pub(crate) fn holding<T>(&self, cpu: usize, number: u32, act: impl FnOnce() -> T) -> T {
+        let _run = self.run(number);
+        let _vcpu = self.vcpu(cpu);
+        act()
+    }
+
     /// Another space's marks go to where gates read them. The vCPU is in no code of the one before, nor will it come back
     /// there but by a gate.
     fn go_to(&self, cpu: usize, space: SpaceId) {

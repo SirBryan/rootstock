@@ -22,6 +22,8 @@
 extern crate alloc;
 
 mod area;
+#[cfg(feature = "checks")]
+mod checks;
 mod chunks;
 mod extents;
 mod frames;
@@ -63,6 +65,8 @@ use unit::{Ctx, EntryPoint, JMP, RegisterMap, Row, Stub, Words};
 
 pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
+#[cfg(feature = "checks")]
+pub use checks::{Marked, Place};
 use chunks::Chunks;
 use extents::GRAIN;
 use frames::{Absent, Frames};

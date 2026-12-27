@@ -135,6 +135,20 @@ pub(crate) fn last_pair(number: u32, el: El) -> *mut [u64; 2] {
     reach(MEMORY.get().returns + end - 16).cast()
 }
 
+/// The pair so many places above `rsp`, the host code and the ARM address, if that is in the return stack.
+#[cfg(feature = "checks")]
+pub(crate) fn pair(number: u32, el: El, rsp: u64, above: u64) -> Option<[u64; 2]> {
+    let Range { start, end } = returns(number, el);
+    let at = rsp.wrapping_add(above * 16);
+    if !(start..end).contains(&at) || !at.is_multiple_of(16) {
+        return None;
+    }
+    let from_last = (end - 16 - at) / 16;
+    let pair = last_pair(number, el).wrapping_sub(from_last as usize);
+    // SAFETY: the vCPU's own return stack, and it is in the monitor now.
+    Some(unsafe { pair.read_volatile() })
+}
+
 /// `rsp` for an empty return stack: it points at a pair that no ARM address matches and whose code is
 /// [`code::unreturned`]. The pair is written here each time, as a program may have written over its own.
 pub(crate) fn empty(number: u32, el: El) -> u64 {

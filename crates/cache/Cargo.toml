@@ -11,6 +11,8 @@ repository.workspace = true
 [features]
 # For tests that decide in which order vCPUs take their steps: each step asks.
 orders = []
+# For a monitor that compares what a vCPU may enter with ARM's tables.
+checks = []
 
 [dependencies]
 unit.workspace = true

@@ -143,7 +143,7 @@ const STEPS: &[Step] = &[
             "--locked",
             "--target=x86_64-unknown-none",
             "--package=monitor",
-            "--features=selftest,counts",
+            "--features=selftest,counts,checks",
         ],
         packages: Packages::Named,
         rest: DENY_WARNINGS,

@@ -16,6 +16,8 @@ workspace = true
 selftest = []
 # Counts what leaves translated code, and how long that takes.
 counts = []
+# Compares what vCPUs may enter with ARM's tables.
+checks = ["cache/checks"]
 
 [target.'cfg(target_os = "none")'.dependencies]
 a64.workspace = true

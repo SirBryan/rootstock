@@ -96,6 +96,12 @@ impl Moments {
         (self.seen[cpu].0.quiet.load(Ordering::Relaxed) < awaited).then_some(Moment(awaited))
     }
 
+    /// Whether the vCPU has been quiet since every moment that there is.
+    #[cfg(feature = "checks")]
+    pub(crate) fn is_quiet_since_all(&self, cpu: usize) -> bool {
+        self.seen[cpu].0.quiet.load(Ordering::SeqCst) == self.now.0.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn come_out(&self, cpu: usize) {
         step();
         self.seen[cpu].0.inside.store(false, Ordering::Release);

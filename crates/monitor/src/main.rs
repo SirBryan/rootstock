@@ -50,6 +50,8 @@ mod spaces;
 
 #[cfg(target_os = "none")]
 mod apic;
+#[cfg(all(target_os = "none", feature = "checks"))]
+mod checks;
 #[cfg(target_os = "none")]
 mod code;
 #[cfg(target_os = "none")]

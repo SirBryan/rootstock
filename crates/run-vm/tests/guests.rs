@@ -113,6 +113,13 @@ mod tests {
         if let Some(difference) = differences(&expected, &given) {
             writeln!(text, "{difference}").unwrap();
         }
+        // From a monitor that looks: `cargo xtask vm --checks`.
+        for line in outcome.log.lines().filter(|line| line.contains("checks: ")) {
+            println!("{line}");
+            if line.contains("WRONG") {
+                writeln!(text, "{line}").unwrap();
+            }
+        }
         if outcome.end != End::Off {
             writeln!(
                 text,
@@ -276,8 +283,12 @@ mod tests {
             machine.limit *= effort;
         };
         let mut failed = Vec::new();
+        let only = std::env::var("BARE_ONLY").ok();
         for (number, program) in PROGRAMS.iter().enumerate() {
             let name = program.name;
+            if only.as_ref().is_some_and(|only| only != name) {
+                continue;
+            }
             match (
                 run(&monitor, &programs, number, program, harder),
                 NOT_YET.contains(&name),

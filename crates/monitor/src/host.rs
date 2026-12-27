@@ -195,6 +195,8 @@ pub(crate) struct Monitor {
     row: Row,
     /// The last moment that [`Monitor::go_in`] has come back for.
     told: Moment,
+    #[cfg(feature = "checks")]
+    checks: crate::checks::Checks,
     /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
     #[cfg(feature = "selftest")]
     pub(crate) alone: bool,
@@ -284,6 +286,8 @@ impl Monitor {
             events: EVENTS.load(Relaxed),
             row: Row::default(),
             told: Moment::default(),
+            #[cfg(feature = "checks")]
+            checks: crate::checks::Checks::new(),
             #[cfg(feature = "selftest")]
             alone: false,
         };
@@ -553,6 +557,19 @@ impl Monitor {
             self.told = moment;
             percpu::me().way.note();
         }
+    }
+
+    /// Compares what the vCPU may enter with ARM's tables.
+    #[cfg(feature = "checks")]
+    fn check(&mut self, vcpu: &Vcpu, frame: &Frame) {
+        let mut around = Waits {
+            shadow: &mut self.shadow,
+            here: &self.here,
+        };
+        let who = (self.here.number, &self.codes, shared());
+        let rsp = frame.gpr[usize::from(state::host::RETURNS)];
+        let at = (El::of(vcpu.private.ctx), rsp);
+        self.checks.look(who, &self.regime, &mut around, at);
     }
 
     /// Stops for the VMM, if it asks for that.
@@ -966,6 +983,8 @@ impl Host for Monitor {
         let own: *mut Monitor = self;
         percpu::me().way.serve(Some(own));
         counts::enter();
+        #[cfg(feature = "checks")]
+        self.check(vcpu, frame);
         self.go_in();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
         let left = unsafe { way::enter(vcpu, frame, open) };

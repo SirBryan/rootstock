@@ -54,7 +54,7 @@ pub(crate) trait Around {
 }
 
 /// The words of the page of code that a mapping is, or that it is a part of.
-fn words(regime: &Regime, leaf: &Leaf) -> usize {
+pub(crate) fn words(regime: &Regime, leaf: &Leaf) -> usize {
     // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
     if leaf.bits < KNOWN && regime.on {
         PAGE_WORDS / 4
@@ -104,6 +104,12 @@ impl Shared {
 }
 
 impl Codes {
+    /// Whether the marks of programs that it goes by are those of the regime's tables.
+    #[cfg(feature = "checks")]
+    pub(crate) fn is_in(&self, regime: &Regime) -> bool {
+        self.own.is_some_and(|(own, _)| own == program(regime))
+    }
+
     pub(crate) fn new(number: usize) -> Codes {
         Codes {
             number,

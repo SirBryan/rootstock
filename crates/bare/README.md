@@ -28,6 +28,9 @@ there with a program's number in `x0`. The program writes lines to the serial po
 [library](src/lib.rs) says the rest: where memory and devices are, the list of programs, each one's recorded answer, and
 `differences`, which compares.
 
+`BARE_ONLY=NAME cargo xtask vm bare_programs_see` runs one of them. `cargo xtask vm --checks bare_programs_see` has the monitor
+compare what vCPUs may enter with ARM's tables meanwhile: see the monitor's [`checks.rs`](../monitor/src/checks.rs).
+
 `order`, `remap`, `recode`, `regions`, `endings` and `straddle` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
