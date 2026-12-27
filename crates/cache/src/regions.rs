@@ -320,7 +320,7 @@ impl Inner {
         let Some(distance) = crate::x86::displacement(self.code[level].area.run(at), to) else {
             return false;
         };
-        self.add_link(level, exit, region);
+        self.add_link(level, exit, region, false);
         self.code[level].area.store(at, distance);
         true
     }

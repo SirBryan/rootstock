@@ -46,10 +46,12 @@ mod placed;
 mod queue;
 mod regions;
 mod runs;
+mod stops;
 pub mod store;
 #[cfg(test)]
 mod tests;
 mod trial;
+mod ways;
 mod x86;
 
 use alloc::boxed::Box;
@@ -88,6 +90,7 @@ use queue::Queue;
 use regions::{Cut, Region};
 pub use runs::{Asked, Look, Mapping, Said, Says, Sender, Walks};
 use runs::{Asking, Looks, Names, Runs, Turn};
+use stops::Stops;
 use store::PageDigest;
 use trial::Trial;
 pub use x86::GATE_SHUT;
@@ -341,6 +344,8 @@ pub struct Cache {
     /// The memory of the code of EL0 and EL1, as `entries`, and what is free of it.
     codes: [Entries; 2],
     spaces: [Space; 2],
+    /// Those of all units, which `inner` has as well.
+    stops: Arc<Stops>,
     /// On the heap, so that who makes a cache moves only a pointer about.
     inner: Box<Lock<Inner>>,
 }
@@ -402,6 +407,7 @@ struct Inner {
     table_len: u32,
     /// Bytes of the second table right behind each of EL0's, a power of two, or 0 if there is none.
     second_len: u32,
+    stops: Arc<Stops>,
     /// The units, and what changes about them, at the same places.
     placed: Units,
     slots: Chunks<Slot>,
@@ -880,12 +886,14 @@ impl Cache {
         let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
         let codes = [user.code.entries(), kernel.code.entries()];
         let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
+        let stops = Arc::new(Stops::new(Waits::SPINNING));
         let entries_of = [user.tables.entries(), kernel.tables.entries()];
         Cache {
             moments: Moments::new(cpus),
             entries: entries_of,
             codes,
             spaces: [code[0].space.clone(), code[1].space.clone()],
+            stops: stops.clone(),
             records: records.clone(),
             left: placed.left(),
             tables_dropped: Line(AtomicU64::new(0)),
@@ -902,6 +910,7 @@ impl Cache {
                 tables: [user.tables, kernel.tables].map(|area| Pool::new(area, Waits::SPINNING)),
                 table_len,
                 second_len: 0,
+                stops,
                 placed,
                 slots: Chunks::new(),
                 gates: [None; 2],
@@ -991,6 +1000,8 @@ impl Cache {
                 *space = unsafe { pool.area.space(waits) };
                 pool.space = space.clone();
             }
+            self.stops = Arc::new(Stops::new(waits));
+            inner.stops = self.stops.clone();
         }
         match self.runs.as_ref().map(|runs| runs.marks.clone()) {
             Some(marks) => self.with(marks),
@@ -1609,7 +1620,7 @@ impl Cache {
             let place = (level, at);
             if let Some(mut inner) = self.lock_for(exit.0) {
                 inner.know(to, since);
-                inner.link(place, to, &self.moments);
+                inner.link(place, to, true, &self.moments);
             }
             return Some((pc, Some(to)));
         }
@@ -1725,7 +1736,7 @@ impl Cache {
         let Some(mut inner) = self.lock_for(exit.0) else {
             return false;
         };
-        let linked = inner.link(place, to, &self.moments);
+        let linked = inner.link(place, to, true, &self.moments);
         if linked {
             inner.know(to, regret::now());
         }
@@ -2647,7 +2658,13 @@ impl Inner {
     }
 
     /// Links the exit at a place in a level's area.
-    fn link(&mut self, (level, exit): (usize, u32), to: Found, moments: &Moments) -> bool {
+    fn link(
+        &mut self,
+        (level, exit): (usize, u32),
+        to: Found,
+        came: bool,
+        moments: &Moments,
+    ) -> bool {
         const LINKED: usize = 0;
         const GONE: usize = 1;
         const ASLEEP: usize = 2;
@@ -2696,7 +2713,7 @@ impl Inner {
             self.linking[FULL] += 1;
             return false;
         };
-        self.add_link(level, exit, to.unit.slot);
+        self.add_link(level, exit, to.unit.slot, came);
         self.code[level].area.store(at, distance);
         if !straight && from_run == target_run {
             // For [`Inner::straighten`]. Most pages that come to a run have none of these.
@@ -2744,7 +2761,7 @@ impl Inner {
                 self.awake(key.ctx, pc, |its| its == run)
             };
             if let Some(to) = to {
-                self.link((level, exit), to, moments);
+                self.link((level, exit), to, false, moments);
             }
         }
     }
@@ -3324,6 +3341,7 @@ impl Inner {
             let Some(unit) = self.placed.take(slot) else {
                 continue;
             };
+            self.stops.forget(slot);
             let level = level(unit.key.ctx);
             self.unfreed[level] -= guesses;
             let gates: Vec<u32> = self.blocks(level, slot).collect();

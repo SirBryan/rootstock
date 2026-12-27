@@ -513,6 +513,17 @@ impl Left {
         self.0.origin(slot, unit, &notes, notes.row(inside)?)
     }
 
+    /// The unit that a host address is in: its slot, the level, where in the area it begins, and how far into it that is.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Left::origin`].
+    pub(crate) unsafe fn place(&self, host: u64) -> Option<(u32, usize, u32, u32)> {
+        // SAFETY: the caller's word.
+        let (slot, unit, inside) = unsafe { self.0.at(host) }?;
+        Some((slot, level(unit.key.ctx), unit.at, inside))
+    }
+
     /// The page now of a word of a unit that [`Left::origin`] once named, and its address. `None`: the unit is another by now, or
     /// may be.
     ///

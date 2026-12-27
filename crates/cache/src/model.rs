@@ -5,17 +5,18 @@ extern crate std;
 
 use core::ptr::NonNull;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::vec;
 
-use unit::{CALL, Exit, JMP, Reloc, SpaceId, Unit};
+use unit::{CALL, Exit, FlagsAt, JMP, MapId, Reloc, SpaceId, Unit};
 
 use super::*;
 use crate::area::load_16;
 use crate::chunks::CHUNK;
 use crate::queue::BLOCK;
 use crate::tests::{At, MARKED, area, marks};
+use crate::x86::INT3;
 
 const VCPUS: usize = 4;
 /// Turns of all vCPUs together. The test ends by them and by nothing that is chance, so it is as long wherever it runs.
@@ -115,6 +116,10 @@ fn loses_its_cpu(turns: u64) {
 /// 8 bytes ARM address, 8 bytes frame, 4 bytes of the frame's version, 4 bytes for how far the exit goes from the page's
 /// start, `nop`s, `jmp`.
 const STAMP: u32 = 27;
+/// Where the unit's word begins, for whoever asks: one of the `nop`s.
+const NOPS: u32 = STAMP - 3;
+/// What a word is said to be when somebody asks which ways are taken: `cbz x0` to itself.
+const BRANCH: u32 = 0xb400_0000;
 
 fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
     let mut code = vec![0; 8];
@@ -127,6 +132,15 @@ fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
         code,
         used: core::iter::once(word..word + 1).collect(),
         entries: vec![EntryPoint { word, host: 0 }],
+        side: vec![Row {
+            host: NOPS,
+            word,
+            len: 1,
+            flags: FlagsAt::Saved,
+            map: MapId::PLAN,
+            commit: 0,
+            enter: false,
+        }],
         exits: vec![Exit {
             host: STAMP,
             target,
@@ -271,6 +285,13 @@ impl Vcpu<'_> {
             let turn = self.random.below(64) as usize;
             assert_eq!(self.cache.look_over_table(Ctx(0), turn), None);
         }
+        let nop = host + u64::from(NOPS);
+        // SAFETY: an instruction's first byte, which the cache writes with atomic stores.
+        let byte = unsafe { &*(nop as *const AtomicU8) }.load(Ordering::Acquire);
+        assert!(matches!(byte, 0x90 | INT3), "{byte:#x} is neither");
+        // SAFETY: this vCPU is in the unit.
+        let goes_on = byte != INT3 || unsafe { self.cache.pass(nop) };
+        assert!(goes_on, "nobody put an int3 there");
         // SAFETY: the jump's displacement, which the cache writes with atomic stores.
         let distance = unsafe { &*((host + u64::from(STAMP) + 1) as *const AtomicU32) };
         let distance = distance.load(Ordering::Acquire).cast_signed();
@@ -531,11 +552,12 @@ fn no_vcpu_runs_what_was_dropped_where_each_has_marks() {
 /// take turns in long pieces, and less of one's work falls into another's.
 fn run(is_marking: bool) {
     const ROUNDS: u64 = 10;
-    let (mut did, mut taken_over) = ([0; 4], 0);
+    let (mut did, mut taken_over, mut passed) = ([0; 4], 0, 0);
     for number in 0..ROUNDS {
-        let (more, taken) = round(is_marking, number);
+        let (more, [taken, stops]) = round(is_marking, number);
         did = core::array::from_fn(|what| did[what] + more[what]);
         taken_over += taken;
+        passed += stops;
         let [linked, followed, looked_up, kept] = did;
         // Each is a third of what it usually is, or less. Without marks a page is taken over only in the short time that it is
         // asleep, which is chance.
@@ -543,16 +565,20 @@ fn run(is_marking: bool) {
             && followed > 4_000
             && looked_up > 30
             && kept > 100
+            && passed > 200
             && (!is_marking || taken_over > 200)
         {
             return;
         }
     }
-    panic!("too little happened in {ROUNDS} rounds: {did:?}, {taken_over} pages were taken over");
+    panic!(
+        "too little happened in {ROUNDS} rounds: {did:?}, {taken_over} pages were taken over, {passed} stops passed"
+    );
 }
 
-/// How often the vCPUs linked, followed an exit, looked up, and kept what a comparison found the same, and the pages taken over.
-fn round(is_marking: bool, number: u64) -> ([u64; 4], u64) {
+/// How often the vCPUs linked, followed an exit, looked up, and kept what a comparison found the same, the pages taken over
+/// and the stops that they came to.
+fn round(is_marking: bool, number: u64) -> ([u64; 4], [u64; 2]) {
     let seeds = number << 16;
     let level = || Level {
         code: area(CODE),
@@ -638,9 +664,26 @@ fn round(is_marking: bool, number: u64) -> ([u64; 4], u64) {
                 }
             });
         }
+        // And one looks which ways are taken.
+        let (looks, seen) = (&cache, &guest);
+        scope.spawn(move || {
+            let (mut last, mut turns) = (None, 0);
+            while !seen.is_over() {
+                last = looks.next_page(last.as_ref());
+                if let Some(key) = &last {
+                    looks.go_by(key, &mut || ());
+                    let words = [BRANCH; WORDS as usize];
+                    looks.stop_at_ways(key, &words, [&Words::NONE; 2], &mut || ());
+                }
+                turns += 1;
+                if turns > seen.turns.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            }
+        });
         change(&cache, &guest);
         let did = vcpus.map(|vcpu| vcpu.join().unwrap().unwrap());
         let all = core::array::from_fn(|what| did.iter().map(|did| did[what]).sum());
-        (all, cache.tally().taken_over)
+        (all, [cache.tally().taken_over, cache.stops_passed() as u64])
     })
 }

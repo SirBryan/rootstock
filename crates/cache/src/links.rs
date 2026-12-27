@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use regret::Bound;
 
 use crate::chunks::Chunks;
-use crate::x86::{EXIT_BACK, EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD};
+use crate::x86::{CAME, EXIT_BACK, EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, LINKED, NO_LINK};
 use crate::{Area, Inner, Key, NONE, Placed, level};
 
 /// Of an exit that jumps to another unit, or to its own. One that is free has only `after`: the next free one.
@@ -74,12 +74,16 @@ pub(crate) fn word_of(area: &Area, exit: u32) -> i32 {
 impl Inner {
     /// The exits of a unit, those of its [guesses](crate::guesses) included.
     pub(crate) fn exits_of(&self, slot: u32) -> impl Iterator<Item = u32> + use<> {
+        self.own_exits(slot).chain(self.guessed_exits(slot))
+    }
+
+    /// Those that the translator made, in the order of its list.
+    pub(crate) fn own_exits(&self, slot: u32) -> impl Iterator<Item = u32> + Clone + use<> {
         let unit = self.placed.of(slot);
         let first = unit.at + unit.code_len;
         (first..first + self.slots[slot].exits)
             .step_by(EXIT_LEN as usize)
             .map(|stub| stub + EXIT_CALL)
-            .chain(self.guessed_exits(slot))
     }
 
     /// The slot of an exit's unit, that unit, and the address that the exit goes to. `None` if there is no exit.
@@ -98,12 +102,22 @@ impl Inner {
 
     /// Its link, if it has one.
     pub(crate) fn link_of(&self, level: usize, exit: u32) -> Option<&Link> {
-        let link = self.code[level].area.load(exit + EXIT_LINK);
-        (link != NONE).then(|| self.links.get(link))
+        self.link_at(level, exit).map(|link| self.links.get(link))
     }
 
-    /// Notes that an exit is linked to a unit now.
-    pub(crate) fn add_link(&mut self, level: usize, exit: u32, to: u32) {
+    fn link_at(&self, level: usize, exit: u32) -> Option<u32> {
+        let link = self.code[level].area.load(exit + EXIT_LINK) & NO_LINK;
+        (link != NO_LINK).then_some(link)
+    }
+
+    /// Whether a vCPU has come to it. `None`: that is not known.
+    pub(crate) fn has_come(&self, level: usize, exit: u32) -> Option<bool> {
+        let data = self.code[level].area.load(exit + EXIT_LINK);
+        (data & (CAME | LINKED) != LINKED).then_some(data & CAME != 0)
+    }
+
+    /// Notes that an exit is linked to a unit now, and whether as a vCPU came to it.
+    pub(crate) fn add_link(&mut self, level: usize, exit: u32, to: u32, came: bool) {
         self.unlink(level, exit);
         let after = self.slots[to].linked_here;
         let link = self.links.add(Link {
@@ -116,22 +130,22 @@ impl Inner {
         if after != NONE {
             self.links.all[after].before = link;
         }
-        self.name_link(level, exit, link);
+        self.name_link(level, exit, link, if came { CAME } else { LINKED });
     }
 
-    /// Only who has the lock reads that.
-    fn name_link(&mut self, level: usize, exit: u32, link: u32) {
+    /// Only who has the lock reads that. `who` is added to what is known of who came.
+    fn name_link(&mut self, level: usize, exit: u32, link: u32, who: u32) {
         let area = &mut self.code[level].area;
-        area.copy(exit + EXIT_LINK, &link.to_le_bytes());
+        let data = link | who | area.load(exit + EXIT_LINK) & !NO_LINK;
+        area.copy(exit + EXIT_LINK, &data.to_le_bytes());
     }
 
     /// Forgets where an exit is linked to. The jump itself stays.
     pub(crate) fn unlink(&mut self, level: usize, exit: u32) {
-        let link = self.code[level].area.load(exit + EXIT_LINK);
-        if link == NONE {
+        let Some(link) = self.link_at(level, exit) else {
             return;
-        }
-        self.name_link(level, exit, NONE);
+        };
+        self.name_link(level, exit, NO_LINK, 0);
         let its = &mut self.links.all[link];
         let (to, before) = (its.to, its.before);
         let after = core::mem::replace(&mut its.after, self.links.free);

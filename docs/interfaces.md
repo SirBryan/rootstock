@@ -485,6 +485,14 @@ impl Cache {
     pub fn is_new(&self, k: &Key) -> bool;
     pub fn place_more(&self, k: Key, since: Moment, units: &[Image], at: &dyn Addresses) -> bool;
     pub fn link_page(&self, k: &Key);
+    /// Which ways the page's conditional branches take, asked for while they run. From `stop_at_ways` on an `int3` stands in the units that are there where each way begins that isn't known, and the first vCPU
+    /// that comes to one takes it out by `pass` and goes on: false if the `int3` was no such. `ways` adds those that were taken since, true if any is new, and `go_by` takes the other `int3`s out.
+    /// All but `pass` take the lock for one unit or some at a time, and call `breathe` between.
+    pub fn stop_at_ways(&self, k: &Key, words: &[u32], known: [&Words; 2], breathe: &mut impl FnMut());
+    pub unsafe fn pass(&self, host: u64) -> bool;
+    pub fn ways(&self, k: &Key, words: &[u32], to: &mut Notes, breathe: &mut impl FnMut()) -> bool;
+    pub fn go_by(&self, k: &Key, breathe: &mut impl FnMut());
+    pub fn next_page(&self, after: Option<&Key>) -> Option<Key>;             // for whoever goes over all pages with units, one at a time
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     /// Where an exit goes, and the code there if this vCPU may enter its page: linked, without a walk. And the same for an address that was not in its table, entered there.
     /// They find it without the lock, and only link or enter it if they can have the lock at once, or once some have come there without. `link` and `enter` as well.
@@ -681,7 +689,7 @@ lie in batches with an identity of their own, as they say something of the ARM c
 
 | | How it comes to be known | What it is for |
 |---|---|---|
-| Which ways have run: two bits for each conditional branch of the page, by the order of their words, "has gone on" and "has jumped" | In a quick unit each side first leads through a piece at the unit's end that notes it and has the branch go straight from then on, as links are made. A unit made with the notes at hand has none for what they know | What never ran lies behind the rest |
+| Which ways have run: two bits for each conditional branch of the page, by the order of their words, "has gone on" and "has jumped"; neither is "not known" | An `int3` stands for a while where each way begins that isn't known, in the quick units of a page that has run already (`Cache::stop_at_ways`). The first vCPU that comes there puts the byte back and goes on, which costs it an exception, once. Some seconds later `Cache::ways` looks which ones are left. Of a way that leaves the unit its exit says it, which is linked when a vCPU first comes to it. The monitor asks page after page while a vCPU has nothing to do, and has some 1 M of them at a time. A way known not to be taken gets its `int3` again in a later round, so it becomes known if it is | What never ran lies behind the rest |
 | Which pieces of 32 words are hot: a number of samples each | [Samples](#samples) | Which page is next |
 | How often each side was taken, how often a loop went round, and up to four targets of an indirect branch with their numbers | A copy of a hot unit that counts at the same places, for a limited number of entries | The one way that the optimized version is made for |
 

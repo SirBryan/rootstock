@@ -8,6 +8,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use unit::notes::{Notes, Ways};
 use unit::{
     CALL, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Stub, Unit,
 };
@@ -2912,6 +2913,179 @@ fn an_exit_is_linked_without_a_walk_to_code_that_somebody_walked_to_and_nobody_d
     assert_eq!(b.asked(start), exit);
     assert_eq!(b.follow(exit), Some((B + 4, None)), "it is asleep");
     assert_eq!(b.follow_in(table, B + 4), None);
+}
+
+/// A unit with a row of 8 bytes for each word, which is entered at the first.
+fn rows_of_8(words: u32, exits: Vec<Exit>) -> Unit {
+    let row = |word| Row {
+        host: 8 * word,
+        word,
+        len: 1,
+        flags: FlagsAt::Saved,
+        map: MapId::PLAN,
+        commit: 0,
+        enter: false,
+    };
+    Unit {
+        code: [0x90, 0x90, 0x90, JMP, 0, 0, 0, 0].repeat(words as usize),
+        used: core::iter::once(0..words).collect(),
+        entries: vec![EntryPoint { word: 0, host: 0 }],
+        side: (0..words).map(row).collect(),
+        exits,
+        ..Unit::default()
+    }
+}
+
+/// Two branches: words 2 and 5 are where one leads, 4 is where the other goes on, whose jump is an exit.
+struct TwoBranches {
+    b: Bench,
+    words: Vec<u32>,
+    unit: Unit,
+}
+
+impl TwoBranches {
+    fn new() -> TwoBranches {
+        let mut words = vec![0xd503_201f; 4096];
+        words[..6].copy_from_slice(&[
+            0xeb01_001f, // cmp x0, x1
+            0x5400_0080, // b.eq to 5
+            0x9100_0442, // add x2, x2, #1
+            0xb402_0000, // cbz x0, to another page
+            0xd65f_03c0, // ret
+            0xd65f_03c0, // ret
+        ]);
+        let exit = Exit {
+            host: 8 * 3 + 3,
+            target: 4 * 0x1003,
+        };
+        let b = bench();
+        b.cache.quiet(0);
+        TwoBranches {
+            b,
+            words,
+            unit: rows_of_8(6, vec![exit]),
+        }
+    }
+
+    fn place(&self, key: Key) -> Found {
+        self.b.place(key, &self.unit).unwrap();
+        self.b.find(&key, 0).unwrap()
+    }
+
+    /// Of `known`, those that aren't get stops.
+    fn stop(&self, key: &Key, known: &Notes) {
+        let [on, jumped] = &known.all_ways(&self.words);
+        self.b
+            .cache
+            .stop_at_ways(key, &self.words, [on, jumped], &mut || ());
+    }
+
+    /// What is known by now of each branch, and whether that is more than before.
+    fn ways(&self, key: &Key, known: &mut Notes) -> (bool, [(bool, bool); 2]) {
+        let is_new = self.b.cache.ways(key, &self.words, known, &mut || ());
+        let ways = [0, 1].map(|n| known.ways(n).unwrap());
+        (is_new, ways.map(|ways| (ways.on, ways.jumped)))
+    }
+
+    fn come(&self, unit: Found, word: u64) -> bool {
+        // SAFETY: this thread alone uses the cache, and hasn't been quiet since it found the unit.
+        unsafe { self.b.cache.pass(unit.host + 8 * word) }
+    }
+
+    /// The words of a unit at which there is an `int3`. The others are what they were.
+    fn stops(&self, unit: Found) -> Vec<u64> {
+        let code = &self.b.cache.codes[0];
+        let byte = |word: u64| code.byte((unit.host + 8 * word - code.run(0)) as u32);
+        assert!((0..6).all(|word| matches!(byte(word), INT3 | 0x90)));
+        (0..6).filter(|&word| byte(word) == INT3).collect()
+    }
+}
+
+const INT3: u8 = x86::INT3;
+
+#[test]
+fn a_page_says_which_ways_its_branches_took() {
+    let two = TwoBranches::new();
+    let (b, page, mut known) = (&two.b, key(1, A), Notes::new(&two.words));
+    let none = (false, false);
+    let unit = two.place(page);
+    assert_eq!(two.ways(&page, &mut known), (false, [none; 2]));
+    two.stop(&page, &known);
+    assert_eq!((two.stops(unit), b.cache.stops()), (vec![2, 4, 5], 3));
+    assert_eq!(
+        two.ways(&page, &mut known),
+        (false, [none; 2]),
+        "it may never have run"
+    );
+    assert!(two.come(unit, 2));
+    assert!(two.come(unit, 2), "another vCPU had the old byte at hand");
+    assert_eq!(two.stops(unit), [4, 5]);
+    assert_eq!(two.ways(&page, &mut known), (true, [(true, false), none]));
+    // That it was linked beforehand says nothing.
+    b.place(key(2, A + 0x4000), &piece(3, 0)).unwrap();
+    b.cache.link_page(&page);
+    assert!(two.come(unit, 4));
+    assert_eq!(two.ways(&page, &mut known), (false, [(true, false), none]));
+    b.cache.drop_frame(2);
+    let to = b.place(key(3, A + 0x4000), &piece(3, 0)).unwrap();
+    let host = unit.host + 8 * 3;
+    assert!(b.cache.link(b.asked(Found { host, ..unit }), to));
+    assert!(two.come(unit, 5));
+    assert_eq!(two.ways(&page, &mut known), (true, [(true, true); 2]));
+
+    let next = |key: &Key| b.cache.next_page(Some(key));
+    let all: Vec<Key> = core::iter::successors(b.cache.next_page(None), next).collect();
+    let there = [key(1, A), key(2, A + 0x4000), key(3, A + 0x4000)];
+    assert_eq!(all, there);
+}
+
+#[test]
+fn ways_that_are_known_get_no_stop() {
+    let two = TwoBranches::new();
+    let (page, mut known) = (key(1, A), Notes::new(&two.words));
+    let unit = two.place(page);
+    let ways = Ways {
+        on: true,
+        jumped: false,
+    };
+    assert!(known.went(0, ways));
+    two.stop(&page, &known);
+    assert_eq!(two.stops(unit), [4, 5]);
+    assert_eq!(
+        two.ways(&page, &mut known),
+        (false, [(true, false), (false, false)])
+    );
+    assert!(two.come(unit, 5), "for the first time");
+    assert_eq!(
+        two.ways(&page, &mut known),
+        (true, [(true, true), (false, false)])
+    );
+}
+
+#[test]
+fn a_vcpu_goes_on_from_a_stop_that_is_none_any_more() {
+    let two = TwoBranches::new();
+    let (b, page, known) = (&two.b, key(1, A), Notes::new(&two.words));
+    let unit = two.place(page);
+    two.stop(&page, &known);
+    b.cache.go_by(&page, &mut || ());
+    assert_eq!((two.stops(unit), b.cache.stops()), (vec![], 0));
+    assert!(two.come(unit, 2));
+    // The page's words change, so its unit goes, and nobody finds it any more. But the vCPU is there.
+    two.stop(&page, &known);
+    b.cache.drop_changed(|_, _, to| {
+        to.fill(0);
+        true
+    });
+    b.cache.go_by(&page, &mut || ());
+    assert_eq!((two.stops(unit), b.cache.stops()), (vec![2, 4, 5], 3));
+    assert!(two.come(unit, 2));
+    assert_eq!(two.stops(unit), [4, 5]);
+    b.cache.quiet(0);
+    b.cache.free();
+    assert_eq!(b.cache.stops(), 0, "its memory is another's");
+    // SAFETY: no unit has the address, and nobody frees one here.
+    assert!(!unsafe { b.cache.pass(unit.host + 0x1000) });
 }
 
 #[test]

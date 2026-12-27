@@ -7,7 +7,9 @@ use unit::{Ctx, Reloc};
 use crate::links::{displacement_of, word_of};
 use crate::pages::Gate;
 use crate::runs::Runs;
-use crate::x86::{EXIT_CALL, FRONT, FRONT_GATE_LEN, SHUT_LEN, displacement, front_gate, gate_to};
+use crate::x86::{
+    EXIT_CALL, FRONT, FRONT_GATE_LEN, INT3, SHUT_LEN, displacement, front_gate, gate_to,
+};
 use crate::{Addresses, Cache, Image, Inner, Key, MARKS, UnitId, level};
 
 /// Some pages of a run whose mark a vCPU has, as the gates read it.
@@ -284,6 +286,12 @@ impl Inner {
             };
             if let Some(to) = to.and_then(|to| displacement(area.run(unit.at + at), to)) {
                 put(at, &to.to_le_bytes());
+            }
+        }
+        for stop in self.stops.of(slot).iter().flatten() {
+            let host = stop.host();
+            if is[host as usize] == INT3 {
+                put(host, &[INT3]);
             }
         }
         for way in view.exits() {

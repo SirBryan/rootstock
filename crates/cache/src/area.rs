@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use crate::extents::Extents;
 use crate::lock::{Lock, Waits};
@@ -320,6 +320,25 @@ impl Entries {
     /// The address that others have for an offset, as [`Area::run`] says it.
     pub(crate) fn run(&self, at: u32) -> u64 {
         self.run + u64::from(at)
+    }
+
+    /// A byte of code, which other CPUs may be running or writing.
+    pub(crate) fn byte(&self, at: u32) -> u8 {
+        self.shared(at).load(Ordering::Relaxed)
+    }
+
+    /// Writes one, while other CPUs may be running it.
+    pub(crate) fn store_byte(&self, at: u32, byte: u8) {
+        step();
+        self.shared(at).store(byte, Ordering::Release);
+    }
+
+    fn shared(&self, at: u32) -> &AtomicU8 {
+        assert!(at < self.len, "a byte outside of its area");
+        // SAFETY: inside the area, by the check above.
+        let to = unsafe { self.from.add(at as usize) };
+        // SAFETY: the area lives as long as the cache that has this, and an atomic may be shared.
+        unsafe { to.cast::<AtomicU8>().as_ref() }
     }
 
     /// Reads 4 bytes that nobody writes any more, as [`Area::load`] does.

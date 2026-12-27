@@ -6,7 +6,9 @@ use image::{GRAIN, REGION_PAGES};
 use unit::{CALL, JMP, Reloc};
 
 use crate::area::Room;
-use crate::{Addresses, Key, NONE};
+use crate::{Addresses, Key};
+
+pub(crate) const INT3: u8 = 0xcc;
 
 /// The stub of an exit, `call Link` and the exit's data. Nothing of it is aligned.
 pub(crate) const EXIT_LEN: u32 = EXIT_CALL + 12;
@@ -16,8 +18,13 @@ pub(crate) const EXIT_CALL: u32 = 5;
 pub(crate) const EXIT_WORD: u32 = 0;
 /// How many bytes in front of the data the displacement of the exit's jump is.
 pub(crate) const EXIT_BACK: u32 = 4;
-/// The index of its link, or [`NONE`].
+/// The index of its link, or [`NO_LINK`], and in the two bits above it who has come there.
 pub(crate) const EXIT_LINK: u32 = 8;
+pub(crate) const NO_LINK: u32 = LINKED - 1;
+/// It was linked before a vCPU came to it, so nobody knows whether one did since.
+pub(crate) const LINKED: u32 = 1 << 30;
+/// A vCPU has come to it.
+pub(crate) const CAME: u32 = 1 << 31;
 
 /// What [`gate_to`] makes.
 pub(crate) const GATE_LEN: u32 = 28;
@@ -96,7 +103,7 @@ pub(crate) fn exit_stub(at: u64, back: u32, word: i32, link: u64) -> [u8; EXIT_L
     put(1, link.wrapping_sub(at + u64::from(EXIT_CALL)) as u32);
     put(EXIT_CALL + EXIT_WORD, word.cast_unsigned());
     put(EXIT_CALL + EXIT_BACK, back);
-    put(EXIT_CALL + EXIT_LINK, NONE);
+    put(EXIT_CALL + EXIT_LINK, NO_LINK);
     code
 }
 

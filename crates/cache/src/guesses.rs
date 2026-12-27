@@ -18,7 +18,9 @@ use unit::{Ctx, Stub};
 
 use crate::chunks::Chunks;
 use crate::links::displacement_of;
-use crate::x86::{EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, Guesses, displacement, exit_stub};
+use crate::x86::{
+    EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, Guesses, NO_LINK, displacement, exit_stub,
+};
 use crate::{Addresses, Cache, ExitId, Inner, NONE, level};
 
 /// A branch of a placed unit that asked where it is to go: the address behind the call of its stub. Good as long as an [`ExitId`].
@@ -121,7 +123,7 @@ impl Inner {
         }
         let area = &mut self.code[level].area;
         let mut id = area.load(at + EXIT_LINK);
-        if id == NONE {
+        if id == NO_LINK {
             id = self.sites.add();
             // Only who has the lock reads that.
             area.copy(at + EXIT_LINK, &id.to_le_bytes());
@@ -230,7 +232,7 @@ impl Inner {
     fn asked(&self, slot: u32) -> impl Iterator<Item = u32> {
         let area = &self.code[level(self.placed.of(slot).key.ctx)].area;
         let numbers = self.sites_of(slot).map(|at| area.load(at + EXIT_LINK));
-        numbers.filter(|&id| id != NONE)
+        numbers.filter(|&id| id != NO_LINK)
     }
 
     /// The exits of a unit's guesses. It allocates only if there are some.
@@ -254,7 +256,7 @@ impl Inner {
                 (is == to).then_some(()).ok_or(area.run(is))
             };
             let id = area.load(at + EXIT_LINK);
-            let site = (id != NONE).then(|| &self.sites.all[id]);
+            let site = (id != NO_LINK).then(|| &self.sites.all[id]);
             for (block, n) in site.into_iter().flat_map(Site::guesses) {
                 let guess = block + Guesses::at(n);
                 goes(from, guess)?;

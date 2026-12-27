@@ -34,6 +34,7 @@ It works on two areas of memory for each exception level that its user maps, and
 - `src/x86.rs`: the few x86 bytes the cache writes itself. `src/guesses.rs`: what branches to an address in a register remember. A unit as
   bytes is in [`image`](../image).
 - `src/pages.rs`: pages of code without a space, by number, and `src/pages/`: the indexes that find them without a lock. docs/interfaces.md, section 12.8.
+- `src/ways.rs`: which ways the conditional branches of a page take, by where vCPUs stop (`src/stops.rs`) and by the units' exits.
 - `src/frames.rs`: what is known of a few frames, and an answer without the lock for all others.
 - `src/store.rs`: the form in which units are kept in a file. `src/store/kept.rs`: that file while a machine runs: what it
   had at the start, what is on its way there, and the units at hand of both. What the file is and who writes it, a host
