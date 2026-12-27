@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use cache::store::{File, Identity, Room, Sink};
-use cache::{Area, Asked, Gates, Level, MarkSet};
+use cache::{Area, Asked, Gates, Level, Mapping, MarkSet};
 use state::{Cpu, Features};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
 
@@ -692,7 +692,7 @@ impl Host for Machine<'_> {
     fn look(&mut self, pages: &mut [Asked]) {
         for page in pages {
             let is_there = (page.key.frame, page.key.va_page) == (FRAME, PAGE);
-            page.found = is_there.then_some(false);
+            page.found = is_there.then_some(Mapping::PAGE);
         }
     }
 

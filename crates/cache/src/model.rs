@@ -157,7 +157,7 @@ impl Vcpu<'_> {
         cache.find(self.number, key, word, since, |pages| {
             for page in pages {
                 let is_there = self.walk(page_of(page.key.va_page)) == page.key.frame;
-                page.found = is_there.then_some(false);
+                page.found = is_there.then_some(Mapping::PAGE);
             }
         })
     }

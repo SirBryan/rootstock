@@ -1,7 +1,7 @@
 //! Units written by hand, and a cache for them.
 use alloc::boxed::Box;
 
-use cache::{Asked, Cache, Found, Image, Key};
+use cache::{Asked, Cache, Found, Image, Key, Mapping};
 use unit::{Ctx, EntryPoint, FlagsAt, JMP, MapId, Reloc, Row, Stub, Unit};
 
 use crate::lock::Once;
@@ -68,7 +68,7 @@ pub(super) fn cache() -> &'static Cache {
 pub(super) fn find(el: El, frame: u64) -> Option<Found> {
     let all = |pages: &mut [Asked]| {
         for page in pages {
-            page.found = Some(false);
+            page.found = Some(Mapping::PAGE);
         }
     };
     let (cpu, since) = (me().number as usize, cache().now());

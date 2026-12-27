@@ -409,7 +409,8 @@ impl Image {
     pub fn new(u: &Unit, words: &[u32]) -> Result<Image, Malformed>;         // `words` are its page's
     pub fn is_of(&self, words: &[u32]) -> bool;                              // whether it was made from these
 }
-pub struct Asked { pub key: Key, pub found: Option<bool> }                // whether a vCPU's own tables lead to a page: not, or if so whether the mapping is global
+pub struct Asked { pub key: Key, pub found: Option<Mapping> }             // by which mapping a vCPU's own tables lead to a page, if they do
+pub struct Mapping { pub global: bool, pub bits: u32 }                    // its size is 1 << bits bytes
 impl Cache {
     pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
     pub fn marking(self, sets: Box<[&'static MarkSet]>) -> Cache;            // each vCPU finds pages by itself: these are the marks of each. For all of the monitor's; `run-user` has one program and no marks
@@ -735,7 +736,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 
     | A TLBI | What it takes, and from whom |
     |---|---|
-    | By address, of an ASID, for all | The marks of the runs that have a page there: of every vCPU for the ASID's spaces, and for EL1. And for every other space, if any walk has found the page's mapping global (`Asked::found`), as ARM has it that a TLBI of any ASID is for that |
+    | By address, of an ASID, for all | The marks of the runs that have a page there, or one that any walk has found by a larger mapping with that address in it since the page last slept (`Mapping::bits`): of every vCPU for the ASID's spaces, and for EL1. And for every other space, if any walk has found the page's mapping global (`Asked::found`), as ARM has it that a TLBI of any ASID is for that |
     | By address, of every ASID, for all | The same, of every space |
     | Of an ASID or of everything, for all | All that every vCPU has found in these spaces. For an ASID also what EL1 has found by the low half's tables, and in the high half only where a kernel has code there that is one ASID's |
     | The same three, for this vCPU alone | Its own, for these addresses or spaces. It empties its return stacks and leaves the unit |
@@ -862,7 +863,7 @@ Between 1 and 6 nobody waits, takes a lock or is interrupted.
 
 `Walk` and `Lookup` come here with an ARM address. The set in use is `s`. **This is the only place where a mark is set.** Every walk here, and every read of ARM's entries for a set in doubt or for a log (12.12), is one by hand in the sense of rule 7: announced before its first read and withdrawn after its last, and the `dsb` of a TLBI waits for those announced before it. So a table that a walk has come to is not another's before the walk is over.
 
-1. Walk this vCPU's own tables with the right to execute: frame, global or not. A fault is walked for twice (rule 6) and is ARM's. If the mapping is larger than a page, note that in `Blocks`, as now.
+1. Walk this vCPU's own tables with the right to execute: frame, global or not. A fault is walked for twice (rule 6) and is ARM's. If the mapping is larger than a page, note its size with the page, as now.
 2. Find the page for (frame, address, context). None: 12.6 or 12.7 gives one. Read `life`, then `place`: `life` odd, or `place` not what was looked for: this is not the page, look on. An index may have been read just before a move.
    **Nobody waits here for a page that goes**: a new one is made beside it. It goes only once this vCPU too has been quiet, and who asks again and again is not.
 3. If `changes[frame]` is not its `good_for`: compare first (12.5).
@@ -879,7 +880,7 @@ Between 1 and 6 nobody waits, takes a lock or is interrupted.
 ### 12.5 What happens when
 
 **A TLBI for all vCPUs, by address.** The guest has written its tables.
-1. As now for the x86 tables: the log. 2. **Full barrier.** 3. Find the pages of code at these addresses, widened to blocks as now. Mostly there are none, and that is all. 4. For each of them take marks (12.3): in each set of each vCPU, in use or not, that is of the TLBI's ASID, or any set if the TLBI has none, or where the mark is 2. 5. The `dsb` waits for their `left`.
+1. As now for the x86 tables: the log. 2. **Full barrier.** 3. Find the pages of code at these addresses, and those that were found by a larger mapping that has one of them, as now. Mostly there are none, and that is all. 4. For each of them take marks (12.3): in each set of each vCPU, in use or not, that is of the TLBI's ASID, or any set if the TLBI has none, or where the mark is 2. 5. The `dsb` waits for their `left`.
    EL1's set has the ASID that is in use, as code of one program alone may be in the high half too.
    A range with more pages than a set has marks goes over the marks instead.
 

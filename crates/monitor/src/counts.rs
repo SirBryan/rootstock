@@ -629,6 +629,10 @@ mod on {
             cache.taken_over,
             cache.slept
         );
+        let [linked, gone, asleep, full, busy] = cache.links;
+        log::log!(
+            "counts: exits linked {linked}; not linked: unit gone {gone}, page asleep {asleep}, no room {full}, lock taken {busy}"
+        );
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.
         for (word, (times, cycles)) in words.into_iter().take(TOLD) {
             log::log!(

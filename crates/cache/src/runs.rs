@@ -27,7 +27,7 @@ use unit::{Ctx, SpaceId};
 use crate::marks::{Marks, Numbers};
 use crate::moments::{Dropped, Moments};
 use crate::x86::displacement;
-use crate::{Block, Cache, Inner, Key, Moment, NONE, PAGE, Page, Retired, level, slots_of};
+use crate::{Block, Cache, Inner, Key, Moment, NONE, PAGE, Page, Places, Retired, level, slots_of};
 
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
 const LOG: usize = 32;
@@ -435,14 +435,14 @@ impl Cache {
         };
         let set = runs.set(cpu, key.ctx);
         // The walk that counts: a `TLBI` for it was before this, and then the walk sees what is there now, or takes the mark.
-        if !astray(&mut inner.pages, look, &[*key]).is_empty() {
+        if !astray((&mut inner.pages, &mut inner.places), look, &[*key]).is_empty() {
             return false;
         }
         let number = if let Some(number) = number {
             let (mut unread, why) = runs.unread(number, set);
             unread.retain(|other| other != key);
             runs.asked(why, unread.len() + 1);
-            let wrong = astray(&mut inner.pages, look, &unread);
+            let wrong = astray((&mut inner.pages, &mut inner.places), look, &unread);
             if !wrong.is_empty() {
                 self.split(inner, number, &wrong);
             }
@@ -547,7 +547,7 @@ impl Cache {
         let Some(runs) = &mut inner.runs else {
             return last;
         };
-        for key in inner.places.at(&va) {
+        for key in inner.places.at(&va).chain(inner.places.within_wide(&va)) {
             let Some(page) = inner.pages.get(&key) else {
                 continue;
             };
@@ -589,25 +589,44 @@ impl Cache {
         va: RangeInclusive<u64>,
     ) -> Moment {
         let mut inner = self.inner.lock();
-        let Some(runs) = &mut inner.runs else {
+        if inner.runs.is_none() {
             drop(inner);
             return self.drop_mapping(va);
-        };
-        let gone = runs.forget(cpu, &spaces, &va, || self.moments.next());
+        }
+        // Runs are looked at as a whole, which are as large as most of the larger mappings.
+        let va = inner.places.widened(va);
+        let runs = inner.runs.as_mut();
+        let gone = runs.and_then(|runs| runs.forget(cpu, &spaces, &va, || self.moments.next()));
         gone.unwrap_or(Moment::PAST)
     }
 }
 
-/// A page of code, and whether a vCPU's own tables lead there: not, or if so whether the mapping is global.
+/// A page of code, and by which mapping a vCPU's own tables lead there, if they do.
 #[derive(Clone, Copy, Debug)]
 pub struct Asked {
     pub key: Key,
-    pub found: Option<bool>,
+    pub found: Option<Mapping>,
+}
+
+/// What a `TLBI` may name to have a page of code found again: any address of the mapping, and any ASID if it is global.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub global: bool,
+    /// `1 << bits` bytes, at a multiple of that.
+    pub bits: u32,
+}
+
+impl Mapping {
+    /// A page of one ASID.
+    pub const PAGE: Mapping = Mapping {
+        global: false,
+        bits: PAGE.ilog2(),
+    };
 }
 
 /// Those of some pages that a vCPU's tables don't lead to.
 fn astray(
-    pages: &mut BTreeMap<Key, Page>,
+    (pages, places): (&mut BTreeMap<Key, Page>, &mut Places),
     look: &mut dyn FnMut(&mut [Asked]),
     keys: &[Key],
 ) -> Vec<Key> {
@@ -618,10 +637,10 @@ fn astray(
     }
     let mut wrong = Vec::new();
     for Asked { key, found } in asked {
-        if let Some(is_global) = found {
-            // Before anybody gets a mark for it: a `TLBI` of another ASID is for it too.
+        if let Some(mapping) = found {
+            // Before anybody gets a mark for it: a `TLBI` that names another address or another ASID may be for it too.
             if let Some(page) = pages.get_mut(&key) {
-                page.global |= is_global;
+                places.found_by(&key, page, mapping);
             }
         } else {
             wrong.push(key);
@@ -649,7 +668,7 @@ impl Inner {
             let (first, others) = unread.split_at(unread.len().min(1));
             let mut stands = |keys: &[Key]| {
                 runs.asks[why].1 += keys.len() as u64;
-                astray(&mut self.pages, look, keys).is_empty()
+                astray((&mut self.pages, &mut self.places), look, keys).is_empty()
             };
             if stands(first) && stands(others) {
                 runs.asks[why].0 += 1;

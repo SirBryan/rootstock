@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cache::{
-    Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, MARKS, MarkSet, Moment,
-    PAGE, PlaceError, Table, Waits,
+    Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, MARKS, Mapping,
+    MarkSet, Moment, PAGE, PlaceError, Table, Waits,
 };
 use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
@@ -128,9 +128,12 @@ fn look(space: usize) -> impl Fn(&mut [Asked]) {
             let n = page.key.va_page.wrapping_sub(PROGRAM) / PAGE;
             page.found = if n < SPACE_PAGES as u64 {
                 let own = frame(GLOBAL_PAGES + space * SPACE_PAGES + n as usize);
-                (page.key.frame == own).then_some(false)
+                (page.key.frame == own).then_some(Mapping::PAGE)
             } else {
-                Some(true)
+                Some(Mapping {
+                    global: true,
+                    ..Mapping::PAGE
+                })
             };
         }
     }

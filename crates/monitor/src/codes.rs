@@ -11,13 +11,12 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
-use cache::{Asked, Cache, Moment};
+use cache::{Asked, Cache, Mapping, Moment};
 use mmu::{Access, Fault, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::Ready;
 use unit::{Ctx, SpaceId};
 
-use crate::blocks::Blocks;
 use crate::lock::{Lock, step};
 use crate::spaces::{Program, Spaces};
 
@@ -35,7 +34,6 @@ const EVERY: RangeInclusive<SpaceId> = SpaceId::own(0, 0)..=SpaceId::GLOBAL;
 /// What all vCPUs share.
 pub(crate) struct Shared {
     pub(crate) cache: Cache,
-    pub(crate) blocks: Blocks,
     spaces: Lock<Spaces>,
     /// Whether EL1 has ever run code from a page of the high half that is one ASID's.
     kernels_own: AtomicBool,
@@ -97,7 +95,6 @@ impl Shared {
     pub(crate) fn new(cache: Cache) -> Shared {
         Shared {
             cache,
-            blocks: Blocks::new(),
             spaces: Lock::new(Spaces::new()),
             kernels_own: AtomicBool::new(false),
         }
@@ -136,20 +133,14 @@ impl Codes {
     /// The page of code at `at`, an address without a tag. `check` says whether it may be run.
     pub(crate) fn page(
         &mut self,
-        shared: &Shared,
         regime: &Regime,
         around: &mut impl Around,
         (at, el0): (u64, bool),
         check: impl Fn(&Leaf) -> Result<(), Fault>,
     ) -> Result<CodePage, Fault> {
         let leaf = around.by_hand(|tables| {
-            loop {
-                let leaf = Walker::new(tables, regime).walk(at, el0)?;
-                check(&leaf)?;
-                if leaf.bits <= KNOWN || shared.blocks.note(at, leaf.bits) {
-                    return Ok(leaf);
-                }
-            }
+            let leaf = Walker::new(tables, regime).walk(at, el0)?;
+            check(&leaf).map(|()| leaf)
         })?;
         if !el0 && is_low(at) {
             self.is_low = true;
@@ -173,20 +164,16 @@ impl Codes {
             let mut walker = Walker::new(tables, regime);
             for page in pages {
                 let (key, el0) = (page.key, !page.key.ctx.has(Ctx::EL1));
-                let leaf = loop {
-                    let leaf = walker.walk(key.va_page, el0).ok().filter(|leaf| {
-                        cache::frame(leaf.at(key.va_page), words(regime, leaf)) == key.frame
-                            && leaf.check(Access::Fetch, el0, false).is_ok()
-                    });
-                    // As in `page`: this vCPU may have it from a larger mapping than all before.
-                    let is_known = |bits| bits <= KNOWN || shared.blocks.note(key.va_page, bits);
-                    if leaf.is_none_or(|leaf| is_known(leaf.bits)) {
-                        break leaf;
-                    }
-                    walker = Walker::new(tables, regime);
-                };
-                page.found = leaf.map(|leaf| leaf.allows.global);
-                let is_kernels = !el0 && !is_low(key.va_page) && page.found == Some(false);
+                let leaf = walker.walk(key.va_page, el0).ok().filter(|leaf| {
+                    cache::frame(leaf.at(key.va_page), words(regime, leaf)) == key.frame
+                        && leaf.check(Access::Fetch, el0, false).is_ok()
+                });
+                page.found = leaf.map(|leaf| Mapping {
+                    global: leaf.allows.global,
+                    bits: leaf.bits,
+                });
+                let is_own = page.found.is_some_and(|mapping| !mapping.global);
+                let is_kernels = !el0 && !is_low(key.va_page) && is_own;
                 self.is_own |= is_kernels;
                 if is_kernels && !shared.kernels_own.load(SeqCst) {
                     step();
@@ -268,7 +255,7 @@ impl Codes {
     /// Mappings were dropped, `all` vCPUs' or this one's: whoever wants to run the code that was reached by them has to find
     /// it by a walk again.
     pub(crate) fn unmap(&mut self, shared: &Shared, (op, all): (Op, bool), ready: &mut Ready) {
-        let (cache, blocks) = (&shared.cache, &shared.blocks);
+        let cache = &shared.cache;
         // An ASID's goes in all of its spaces: the kernel says nothing of tables. EL1 uses them all, one after the other.
         // Asked after the cache's lock was held for the drop. Who notes such code later has the lock after that, and then sees
         // ARM's tables as they are now.
@@ -291,8 +278,7 @@ impl Codes {
                 }
                 Op::Range { va, len, .. } => {
                     // Which pages are global there, is not known of so many at once.
-                    let (first, last) = blocks.around(va, va.saturating_add(len - 1));
-                    self.forget(shared, EVERY, first..=last);
+                    self.forget(shared, EVERY, va..=va.saturating_add(len - 1));
                 }
             }
             return;
@@ -311,8 +297,8 @@ impl Codes {
                 its.max(cache.forget(None, KERNEL, kernels()))
             }),
             Op::Range { asid, va, len } => {
-                let (first, last) = blocks.around(va, va.saturating_add(len - 1));
-                cache.unmark(asid.map(SpaceId::all_of).as_ref(), first..=last)
+                let va = va..=va.saturating_add(len - 1);
+                cache.unmark(asid.map(SpaceId::all_of).as_ref(), va)
             }
         };
         self.queue(dropped);

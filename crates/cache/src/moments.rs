@@ -138,11 +138,12 @@ pub(crate) enum Dropped {
 }
 
 impl Dropped {
-    /// Whether the drop is for what `key` was translated from.
-    pub(crate) fn hits(&self, key: &Key) -> bool {
+    /// Whether the drop is for what `key` was translated from, or for the larger mapping of so many address bits that it was found by.
+    pub(crate) fn hits(&self, key: &Key, wide: Option<u8>) -> bool {
         match self {
             Dropped::Frames(frames) => frames.contains(&key.frame),
             Dropped::Mapping(va) => {
+                let va = wide.map_or_else(|| va.clone(), |bits| crate::around(va, bits));
                 key.va_page <= *va.end() && key.va_page | (crate::PAGE - 1) >= *va.start()
             }
             Dropped::Everything => true,
@@ -183,7 +184,8 @@ impl Recent {
             if *at <= since {
                 return false;
             }
-            if dropped.hits(key) {
+            // The only mappings here are those of a cache without marks, where nobody says by which one he has found a page.
+            if dropped.hits(key, None) {
                 return true;
             }
         }

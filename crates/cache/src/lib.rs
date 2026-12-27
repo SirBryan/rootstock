@@ -70,8 +70,8 @@ pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
 use queue::Queue;
-pub use runs::Asked;
 use runs::Runs;
+pub use runs::{Asked, Mapping};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
 use x86::{
@@ -240,6 +240,8 @@ pub struct Cache {
     left: Left,
     /// How often lookup tables may have been taken from the vCPUs that have them.
     tables_dropped: Line<AtomicU64>,
+    /// The last of [`Tally::links`].
+    busy: AtomicU64,
     marks: Option<Marks>,
     inner: Lock<Inner>,
 }
@@ -288,6 +290,8 @@ struct Inner {
     gone: [u64; 5],
     slept: u64,
     taken_over: u64,
+    /// The first of [`Tally::links`].
+    links: [u64; 4],
     /// The keys of `pages`, for those awake and those asleep, of EL0 and EL1, in the order they came, woke or
     /// fell asleep.
     by_age: [[BTreeMap<u64, Key>; 2]; 2],
@@ -368,6 +372,9 @@ pub struct Tally {
     pub asks: [(u64, u64); 4],
     /// How often some pages left a run for one of their own.
     pub split: u64,
+    /// How often an exit was linked, and how often not, so that its next jump comes here again: a unit was gone, the page that it
+    /// leaves was asleep, there was no memory for a gate, somebody else had the lock.
+    pub links: [u64; 5],
     /// Units that went to make room for what is kept about others, or for the code of others.
     pub gone_for_notes: u64,
     pub gone_for_code: u64,
@@ -380,21 +387,84 @@ pub struct Tally {
 
 /// The keys of the pages that are awake, by their address.
 #[derive(Default)]
-struct Places(BTreeSet<(u64, u64, Ctx)>);
+struct Places {
+    all: BTreeSet<(u64, u64, Ctx)>,
+    /// Those that somebody has found by a larger mapping than a page, behind the address bits that it has. There are few, and few
+    /// sizes.
+    wide: BTreeSet<(u8, u64, u64, Ctx)>,
+}
 
 impl Places {
-    fn list(&mut self, key: &Key) {
-        self.0.insert((key.va_page, key.frame, key.ctx));
+    fn list(&mut self, key: &Key, wide: Option<u8>) {
+        self.all.insert((key.va_page, key.frame, key.ctx));
+        if let Some(bits) = wide {
+            self.wide.insert((bits, key.va_page, key.frame, key.ctx));
+        }
     }
 
-    fn unlist(&mut self, key: &Key) {
-        self.0.remove(&(key.va_page, key.frame, key.ctx));
+    fn unlist(&mut self, key: &Key, wide: Option<u8>) {
+        self.all.remove(&(key.va_page, key.frame, key.ctx));
+        if let Some(bits) = wide {
+            self.wide.remove(&(bits, key.va_page, key.frame, key.ctx));
+        }
+    }
+
+    /// The sizes of the larger mappings, in address bits, and with each the addresses of all those that have one of `va`.
+    fn sizes(&self, va: &RangeInclusive<u64>) -> impl Iterator<Item = (u8, RangeInclusive<u64>)> {
+        let mut from = Some(0);
+        core::iter::from_fn(move || {
+            let first = (from?, 0, 0, Ctx(0));
+            let bits = self.wide.range(first..).next()?.0;
+            from = bits.checked_add(1);
+            Some((bits, around(va, bits)))
+        })
+    }
+
+    /// These addresses, and those between them and all of the larger mappings that a page was found by.
+    fn widened(&self, va: RangeInclusive<u64>) -> RangeInclusive<u64> {
+        let found = |(bits, va): &(u8, RangeInclusive<u64>)| {
+            self.of_size(*bits, va.clone()).next().is_some()
+        };
+        let sizes = self.sizes(&va).filter(found);
+        sizes.fold(va.clone(), |all, (_, its)| {
+            *all.start().min(its.start())..=*all.end().max(its.end())
+        })
+    }
+
+    /// Notes by which mapping somebody has found a page, who is about to get a mark for it.
+    fn found_by(&mut self, key: &Key, page: &mut Page, by: Mapping) {
+        page.global |= by.global;
+        if by.bits > PAGE.ilog2() && page.wide.is_none_or(|bits| u32::from(bits) < by.bits) {
+            let before = page.wide.replace(by.bits as u8);
+            if !page.asleep {
+                self.unlist(key, before);
+                self.list(key, page.wide);
+            }
+        }
+    }
+
+    /// The pages that were found by a larger mapping than a page, if it has one of these addresses.
+    fn within_wide(&self, va: &RangeInclusive<u64>) -> impl Iterator<Item = Key> {
+        self.sizes(va).flat_map(|(bits, va)| self.of_size(bits, va))
+    }
+
+    /// Those at these addresses that were found by a mapping of `1 << bits` bytes.
+    fn of_size(&self, bits: u8, va: RangeInclusive<u64>) -> impl Iterator<Item = Key> {
+        let first = (bits, *va.start(), 0, Ctx(0));
+        let last = (bits, *va.end(), u64::MAX, Ctx(u32::MAX));
+        self.wide
+            .range(first..=last)
+            .map(|&(_, va_page, frame, ctx)| Key {
+                frame,
+                va_page,
+                ctx,
+            })
     }
 
     /// The pages of a context that an address is in, the last to begin first.
     fn with(&self, ctx: Ctx, pc: u64) -> impl Iterator<Item = Key> {
         let (first, last) = ((pc & !(PAGE - 1), 0, Ctx(0)), (pc, u64::MAX, Ctx(u32::MAX)));
-        let pages = self.0.range(first..=last).rev();
+        let pages = self.all.range(first..=last).rev();
         let pages = pages.filter(move |its| its.2 == ctx);
         pages.map(|&(va_page, frame, ctx)| Key {
             frame,
@@ -407,7 +477,7 @@ impl Places {
     fn at(&self, va: &RangeInclusive<u64>) -> impl Iterator<Item = Key> {
         let first = (va.start() & !(PAGE - 1), 0, Ctx(0));
         let last = (*va.end(), u64::MAX, Ctx(u32::MAX));
-        let pages = (first <= last).then(|| self.0.range(first..=last));
+        let pages = (first <= last).then(|| self.all.range(first..=last));
         let pages = pages.into_iter().flatten();
         pages.map(|&(va_page, frame, ctx)| Key {
             frame,
@@ -426,7 +496,7 @@ impl Places {
             return None;
         }
         let last = Bound::Included((last, u64::MAX, Ctx(u32::MAX)));
-        let &(va_page, frame, ctx) = self.0.range((from, last)).next()?;
+        let &(va_page, frame, ctx) = self.all.range((from, last)).next()?;
         Some(Key {
             frame,
             va_page,
@@ -455,6 +525,8 @@ struct Page {
     number: Option<u32>,
     /// Some space has it by a global mapping, or had.
     global: bool,
+    /// The address bits of the largest mapping that anybody has found it by since it slept, if they are more than a page's.
+    wide: Option<u8>,
     /// When it last came to its run. Before all were quiet since, somebody may be in the run who has not found it.
     came: Moment,
 }
@@ -548,8 +620,8 @@ pub fn in_gate(host: u64, byte: impl Fn(u64) -> u8) -> Option<u32> {
 
 /// Dropped, with memory that a vCPU may still be using.
 enum Retired {
-    /// Of one key, and the slot of the first. [`NONE`], if its page only fell asleep, or lost its marks.
-    Units(Key, u32),
+    /// Of one key, and the slot of the first. [`NONE`], if its page only fell asleep, or lost its marks. And [`Page::wide`].
+    Units(Key, u32, Option<u8>),
     /// Nothing: from then on a page's run may go to it without its gates.
     Came(Key),
     /// Of a run that went.
@@ -617,6 +689,7 @@ impl Cache {
             entries: [user.tables.entries(), kernel.tables.entries()],
             left: placed.left(),
             tables_dropped: Line(AtomicU64::new(0)),
+            busy: AtomicU64::new(0),
             marks: None,
             inner: Lock::new(Inner {
                 code: [Pool::new(user.code), Pool::new(kernel.code)],
@@ -633,6 +706,7 @@ impl Cache {
                 gone: [0; 5],
                 slept: 0,
                 taken_over: 0,
+                links: [0; 4],
                 by_age: Default::default(),
                 ages: 0,
                 made_room: BTreeMap::new(),
@@ -959,6 +1033,8 @@ impl Cache {
         if let Some(to) = unsafe { self.left.known(ctx, pc, self.may(cpu)) } {
             if let Some(mut inner) = self.inner.try_lock() {
                 inner.link(exit, to, &self.moments);
+            } else {
+                self.busy.fetch_add(1, Ordering::Relaxed);
             }
             return Some((pc, Some(to)));
         }
@@ -1249,7 +1325,7 @@ impl Cache {
 
     /// Cuts off a page that is awake, for whoever does not find it again by a walk.
     fn put_to_sleep(&self, inner: &mut Inner, key: Key) {
-        let number = inner.number(&key);
+        let (number, wide) = (inner.number(&key), inner.wide(&key));
         if inner.sleep(&key) {
             // When all is written, as for a cut. There is nothing to free then.
             let moment = self.moments.next();
@@ -1262,7 +1338,7 @@ impl Cache {
                 page.slept = moment;
             }
             inner.slept += 1;
-            let slept = Retired::Units(key, NONE);
+            let slept = Retired::Units(key, NONE, wide);
             inner.retired.push_back((moment, slept));
         } else {
             self.cut(inner, key, None, Why::Dropped);
@@ -1271,13 +1347,14 @@ impl Cache {
 
     /// Cuts off the units of a key, or one of them.
     fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>, why: Why) {
+        let wide = inner.wide(&key);
         let (first, units, number) = inner.cut(&key, only);
         inner.gone[why as usize] += units as u64;
         // When every cut is written.
         let moment = self.moments.next();
         inner
             .retired
-            .push_back((moment, Retired::Units(key, first)));
+            .push_back((moment, Retired::Units(key, first, wide)));
         if let Some(number) = number {
             inner.retired.push_back((moment, Retired::Number(number)));
         }
@@ -1290,7 +1367,7 @@ impl Cache {
             && self.moments.passed(*moment)
         {
             let frees = matches!(first, Retired::Table { .. })
-                || matches!(first, Retired::Units(_, slot) if *slot != NONE);
+                || matches!(first, Retired::Units(_, slot, _) if *slot != NONE);
             if let Retired::Came(key) = first {
                 let key = *key;
                 inner.straighten(&key, &self.moments);
@@ -1326,6 +1403,13 @@ impl Cache {
             marked: inner.runs.as_ref().map_or(0, |runs| runs.marked),
             unmarked: inner.runs.as_ref().map_or(0, |runs| runs.unmarked),
             taken_over: inner.taken_over,
+            links: [
+                inner.links[0],
+                inner.links[1],
+                inner.links[2],
+                inner.links[3],
+                self.busy.load(Ordering::Relaxed),
+            ],
             gone_for_notes: gone(Why::Notes),
             gone_for_code: gone(Why::Code),
             changed: gone(Why::Changed),
@@ -1485,6 +1569,11 @@ impl Inner {
         self.pages.get(key)?.number
     }
 
+    /// See [`Page::wide`].
+    fn wide(&self, key: &Key) -> Option<u8> {
+        self.pages.get(key)?.wide
+    }
+
     /// Whether a page has the number that it needs, or can have one.
     fn has_number(&self, key: &Key) -> bool {
         let runs = self.runs.as_ref();
@@ -1513,7 +1602,7 @@ impl Inner {
             asleep[level(key.ctx)].remove(&from);
             awake[level(key.ctx)].insert(self.ages, *key);
             self.ages += 1;
-            self.places.list(key);
+            self.places.list(key, page.wide);
         }
     }
 
@@ -1646,7 +1735,7 @@ impl Inner {
             self.by_age[usize::from(page.asleep)][level].insert(page.age, key);
             self.notes += PAGE_NOTES;
             if !page.asleep {
-                self.places.list(&key);
+                self.places.list(&key, page.wide);
             }
         }
         let starts = &mut page.starts;
@@ -1691,21 +1780,28 @@ impl Inner {
     }
 
     fn link(&mut self, exit: ExitId, to: Found, moments: &Moments) -> bool {
+        const LINKED: usize = 0;
+        const GONE: usize = 1;
+        const ASLEEP: usize = 2;
+        const FULL: usize = 3;
         let Some((slot, from, pc)) = self.placed.exit(exit.0) else {
             return false;
         };
         let Some(target) = self.live(to.unit) else {
+            self.links[GONE] += 1;
             return false;
         };
         let (target_run, straight) = (target.run(), self.may_go_straight(from, target, moments));
         let (from, target) = (from.key, target.key);
         // One context is one level, so both are in one area.
         if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx {
+            self.links[GONE] += 1;
             return false;
         }
         // The page that a vCPU leaves may wake in another run than it is in.
         let sleeps = self.pages.get(&from).is_none_or(|page| page.asleep);
         if sleeps && target_run.is_some() {
+            self.links[ASLEEP] += 1;
             return false;
         }
         let (level, at) = (level(from.ctx), self.exits[exit.0].displacement);
@@ -1716,6 +1812,7 @@ impl Inner {
         };
         let run = self.code[level].area.run(at);
         let Some(distance) = to_host.and_then(|to| displacement(run, to)) else {
+            self.links[FULL] += 1;
             return false;
         };
         self.unlink(exit.0);
@@ -1726,6 +1823,7 @@ impl Inner {
         let record = &mut self.exits[exit.0];
         (record.to, record.before, record.after) = (to.unit.slot, NONE, after);
         self.code[level].area.store(at, distance);
+        self.links[LINKED] += 1;
         true
     }
 
@@ -2060,8 +2158,8 @@ impl Inner {
                 gone = runs.part(number, key).then_some(number);
             }
             self.notes -= PAGE_NOTES;
+            self.places.unlist(key, page.wide);
             self.pages.remove(key);
-            self.places.unlist(key);
             if self.changed.contains_key(&key.frame) && !self.has_page(key.frame) {
                 self.changed.remove(&key.frame);
             }
@@ -2128,7 +2226,8 @@ impl Inner {
             awake[level(key.ctx)].remove(&from);
             asleep[level(key.ctx)].insert(self.ages, *key);
             self.ages += 1;
-            self.places.unlist(key);
+            // By no mapping has anybody found it from now on.
+            self.places.unlist(key, page.wide.take());
         }
         can
     }
@@ -2195,7 +2294,7 @@ impl Inner {
     /// memory.
     fn last_retired(&self, dropped: &Dropped) -> Moment {
         let hit = |retired: &Retired| match retired {
-            Retired::Units(key, _) => dropped.hits(key),
+            Retired::Units(key, _, wide) => dropped.hits(key, *wide),
             Retired::Table { .. } | Retired::Number(_) | Retired::Came(_) => false,
         };
         let last = self.retired.iter().rfind(|(_, retired)| hit(retired));
@@ -2216,7 +2315,7 @@ impl Inner {
                 return;
             }
             Some((_, Retired::Came(_))) => return,
-            Some((_, Retired::Units(_, first))) => first,
+            Some((_, Retired::Units(_, first, _))) => first,
         };
         while dropped != NONE {
             let slot = dropped;
@@ -2290,6 +2389,12 @@ fn slots_of(starts: &[Start]) -> Vec<u32> {
     slots.sort_unstable();
     slots.dedup();
     slots
+}
+
+/// The addresses of the mappings of `1 << bits` bytes that have one of `va`.
+fn around(va: &RangeInclusive<u64>, bits: u8) -> RangeInclusive<u64> {
+    let within = u64::MAX >> (u64::BITS - u32::from(bits));
+    va.start() & !within..=va.end() | within
 }
 
 /// The first key there can be of a frame.

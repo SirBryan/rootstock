@@ -853,7 +853,7 @@ impl Host for Monitor {
         let may_run = |leaf: &Leaf| check(leaf, regime, vcpu, Access::Fetch, el0);
         let codes = &mut self.codes;
         let page = counts::part(What::CodePage, || {
-            codes.page(shared(), regime, &mut around, (at, el0), may_run)
+            codes.page(regime, &mut around, (at, el0), may_run)
         });
         page.map_err(|fault| Fault(fault.status().into()))
     }

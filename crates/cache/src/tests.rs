@@ -174,7 +174,9 @@ const fn key(frame: u64, va_page: u64) -> Key {
 
 /// For a vCPU whose tables lead to every page that it is asked about.
 fn all(pages: &mut [Asked]) {
-    pages.iter_mut().for_each(|page| page.found = Some(false));
+    pages
+        .iter_mut()
+        .for_each(|page| page.found = Some(Mapping::PAGE));
 }
 
 const EVERYWHERE: RangeInclusive<u64> = 0..=u64::MAX;
@@ -422,7 +424,7 @@ fn a_page_whose_address_was_dropped_is_reached_only_by_a_new_walk() {
         let between = b.cache.now();
         let same = act(&b.cache) == moment;
         assert!(same, "case {case}: nothing new to wait for");
-        let of_it = |inner: &Inner| inner.places.0.iter().filter(|page| page.1 == 2).count();
+        let of_it = |inner: &Inner| inner.places.all.iter().filter(|page| page.1 == 2).count();
         assert_eq!(
             of_it(&b.cache.inner.lock()),
             0,
@@ -584,7 +586,10 @@ fn a_tlbi_for_an_asid_is_for_all_its_spaces_and_for_what_is_global() {
             for (key, to) in [one, global].into_iter().zip(to) {
                 let look = |pages: &mut [Asked]| {
                     for page in pages {
-                        page.found = Some(page.key == global);
+                        page.found = Some(Mapping {
+                            global: page.key == global,
+                            ..Mapping::PAGE
+                        });
                     }
                 };
                 let found = b.cache.find(0, &key, 0, b.cache.now(), look);
@@ -607,6 +612,74 @@ fn a_tlbi_for_an_asid_is_for_all_its_spaces_and_for_what_is_global() {
 }
 
 #[test]
+fn a_tlbi_is_for_the_pages_whose_mapping_has_the_address_and_for_no_others() {
+    // By how large a mapping the page was found, how far from it the address is that is named, and whether it is for the page.
+    let of_page = |bits| Mapping {
+        bits,
+        ..Mapping::PAGE
+    };
+    let cases = [
+        (14, PAGE - 1, true),
+        (14, PAGE, false),
+        (12, PAGE, false),
+        (21, (1 << 21) - 1, true),
+        (21, 1 << 21, false),
+        (25, 1 << 24, true),
+        (30, 1 << 29, true),
+        (30, 1 << 30, false),
+    ];
+    // A is where each of them begins.
+    let a = 4 << 30;
+    for (bits, offset, is_for_it) in cases {
+        for one_vcpu in [false, true] {
+            let (b, marks) = marking();
+            // Another that was found by the largest of all, elsewhere.
+            for (key, bits) in [(key(2, 1 << 40), 30), (key(1, a), bits)] {
+                b.place(key, &piece(0, 0)).unwrap();
+                let look = |pages: &mut [Asked]| {
+                    for page in pages {
+                        page.found = Some(of_page(bits));
+                    }
+                };
+                assert!(b.cache.find(1, &key, 0, b.cache.now(), look).is_some());
+            }
+            let has = |run: usize| marks[1][run].load(Ordering::SeqCst) != 0;
+            assert_eq!([0, 1].map(has), [true; 2]);
+            let at = a + offset..=a + offset;
+            if one_vcpu {
+                b.cache.forget(Some(1), only(5), at);
+                // It asks again for what one table of the last level leads to.
+                let near = offset < 1 << 25;
+                assert_eq!([0, 1].map(has), [true, !(is_for_it || near)], "{bits} bits");
+            } else {
+                b.cache.unmark(Some(&only(5)), at);
+                assert_eq!([0, 1].map(has), [true, !is_for_it], "{bits} bits");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tlbi_for_a_block_waits_for_who_may_still_be_in_a_page_of_it_that_fell_asleep() {
+    let (b, _) = marking();
+    let one = key(1, 4 << 30);
+    b.place(one, &piece(0, 0)).unwrap();
+    let by_block = |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = Some(Mapping {
+                global: false,
+                bits: 25,
+            });
+        }
+    };
+    assert!(b.cache.find(1, &one, 0, b.cache.now(), by_block).is_some());
+    let slept = b.cache.drop_frame(1);
+    let (within, behind) = (one.va_page + (1 << 24), one.va_page + (1 << 25));
+    assert_eq!(b.cache.unmark(None, within..=within), slept);
+    assert_eq!(b.cache.unmark(None, behind..=behind), Moment::PAST);
+}
+
+#[test]
 fn a_page_beside_that_another_vcpu_does_not_find_gets_a_run_of_its_own() {
     let (b, _) = marking();
     let far = piece(0, A.wrapping_sub(B).cast_signed());
@@ -617,7 +690,7 @@ fn a_page_beside_that_another_vcpu_does_not_find_gets_a_run_of_its_own() {
     assert_eq!(jump(beside.host + 3), to.host, "one run");
     let only_one = |pages: &mut [Asked]| {
         for page in pages {
-            page.found = (page.key.frame == 2).then_some(false);
+            page.found = (page.key.frame == 2).then_some(Mapping::PAGE);
         }
     };
     let found = b.cache.find(1, &key(2, B), 0, b.cache.now(), only_one);
@@ -681,7 +754,7 @@ fn a_page_that_is_dropped_again_and_again_is_looked_at_once_and_no_other_page_is
     b.cache.unmark(None, A..=A);
     let elsewhere = |pages: &mut [Asked]| {
         for page in pages {
-            page.found = (page.key != key(1, A)).then_some(false);
+            page.found = (page.key != key(1, A)).then_some(Mapping::PAGE);
         }
     };
     let found = b.cache.find(0, &pages[1], 0, b.cache.now(), elsewhere);

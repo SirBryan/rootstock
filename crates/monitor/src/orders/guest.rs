@@ -544,7 +544,7 @@ impl Host for Own<'_> {
         let may_run = |leaf: &mmu::Leaf| leaf.check(Access::Fetch, el0, false);
         let page = self
             .codes
-            .page(self.shared, &self.regime, &mut around, (va, el0), may_run);
+            .page(&self.regime, &mut around, (va, el0), may_run);
         page.map_err(|fault| Fault(fault.status().into()))
     }
 
