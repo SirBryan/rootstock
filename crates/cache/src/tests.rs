@@ -620,6 +620,59 @@ fn a_page_is_for_each_vcpu_that_has_walked_to_it_since_the_last_tlbi() {
     assert_eq!((tally.slept, tally.marked, tally.unmarked), (0, 5, 1));
 }
 
+/// Two pages whose first words have the place of [`A`]'s in the first table, and one place in the second.
+const OTHERS: [u64; 2] = [A + (1 << 21), A + (1 << 35) + (1 << 21)];
+
+#[test]
+fn the_second_table_has_units_before_anybody_comes_and_what_others_push_out_of_the_first() {
+    let mut b = bench();
+    b.cache = b.cache.backed(16);
+    let (b, _) = marking_in(b);
+    let table = b.table();
+    let both = |pc| {
+        [
+            b.cache.look_up(table, pc),
+            b.cache.look_up_second(table, pc),
+        ]
+    };
+    let gate_of = |pc| b.cache.look_up_second(table, pc).map(|host| gate(host).0);
+
+    // The first unit of a page comes before its run, and has its gate from whoever goes there first.
+    let first = b.place(key(1, A), &piece(0, 0)).unwrap();
+    assert_eq!(both(A), [None; 2]);
+    assert!(b.cache.enter(table, first));
+    let [way, second] = both(A);
+    assert_eq!((way, gate_of(A)), (second, Some(first.host)));
+
+    // The next ones have theirs from the start, and are found by it, but nobody has gone there.
+    let next = b.place(key(1, A), &piece(1, 0)).unwrap();
+    assert_eq!(both(A + 4)[0], None);
+    assert_eq!(gate_of(A + 4), Some(next.host));
+
+    // One pushes the other out of the first table alone.
+    let far = b.place(key(2, OTHERS[0]), &piece(0, 0)).unwrap();
+    assert!(b.cache.enter(table, far));
+    assert_eq!(both(A), [None, way]);
+    assert_eq!(gate_of(OTHERS[0]), Some(far.host));
+
+    // Who wants a place that is taken gets it by coming, and not before.
+    b.place(key(3, OTHERS[1]), &piece(1, 0)).unwrap();
+    let late = b.place(key(3, OTHERS[1]), &piece(0, 0)).unwrap();
+    assert_eq!(gate_of(OTHERS[1]), None);
+    assert_eq!(gate_of(OTHERS[0]), Some(far.host));
+    assert!(b.cache.enter(table, late));
+    assert_eq!(gate_of(OTHERS[1]), Some(late.host));
+    assert_eq!(gate_of(OTHERS[0]), None);
+
+    // What goes, or sleeps, is in neither.
+    b.cache.drop_frame(1);
+    assert_eq!([both(A), both(A + 4)], [[None; 2]; 2]);
+    assert_eq!(gate_of(OTHERS[1]), Some(late.host));
+    // EL1 has none: the first entry of its own stands for it.
+    let kernel = b.cache.table(EL1).unwrap();
+    assert_eq!((kernel.second, kernel.second_mask), (kernel.at, 0));
+}
+
 /// A vCPU walks without a lock, so others do what they want meanwhile.
 #[test]
 fn a_vcpu_that_a_tlbi_overtakes_on_its_walk_walks_again() {

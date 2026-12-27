@@ -118,9 +118,11 @@ impl Target {
 mod off {
     use super::{Exit, Them, What};
     use runtime::Left;
+    use state::Vcpu;
 
     pub(crate) fn enter() {}
     pub(crate) fn left(_: bool, _: &Left) {}
+    pub(crate) fn looked_up(_: &Vcpu, _: &Left) {}
     pub(crate) fn short(_: bool, _: What) {}
     pub(crate) fn about(_: What) {}
     pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
@@ -574,6 +576,26 @@ mod on {
         all
     }
 
+    /// Jumps of EL0 that the first lookup table had nothing for: those that went by the second one, one of which in so many left to
+    /// have the first one written, and those that neither had.
+    static LOOKED_UP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Before the runtime begins to count anew.
+    pub(crate) fn looked_up(vcpu: &Vcpu, left: &Left) {
+        if !matches!(left, Left::Stub(Stub::Lookup)) {
+            return;
+        }
+        let ([second, written, neither], seconds) = (&LOOKED_UP, vcpu.cpu.seconds);
+        let is_for_first = seconds > runtime::SECONDS;
+        let by_second = if is_for_first { 0 } else { seconds };
+        second.fetch_add((runtime::SECONDS - by_second).into(), Relaxed);
+        if is_for_first {
+            written.fetch_add(1, Relaxed);
+        } else if !vcpu.private.ctx.has(Ctx::EL1) {
+            neither.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Writes all counts to the log.
     pub(crate) fn tell() {
         let _telling = TELLING.lock();
@@ -612,6 +634,10 @@ mod on {
                 name(number)
             );
         }
+        let [second, written, neither] = LOOKED_UP.each_ref().map(|count| count.load(Relaxed));
+        log::log!(
+            "counts: EL0's jumps past the first lookup table: {second} by the second, {written} to have the first one written, {neither} in neither"
+        );
         late::tell();
         exits::tell();
         samples::tell();

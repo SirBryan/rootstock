@@ -27,7 +27,7 @@ use crate::codes::{Around, Codes, Shared};
 use crate::counts::{Target, What};
 use crate::guest::Piece;
 use crate::lock::Once;
-use crate::shares::Shares;
+use crate::shares::{self, Shares};
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
@@ -97,9 +97,11 @@ pub(crate) fn make() {
     assert!(plan.map.x[31] == way::SP_HOME, "SP is not in r11");
     log::log!("monitor: register plan {}", plan.id);
     let shares = Shares::of(heap::left() * PAGE);
+    let second = shares::second_entries(user.tables.len().into());
     MACHINE.set(Machine {
         codes: Shared::new(
             Cache::new(user, kernel, cpus, LOOKUP_ENTRIES)
+                .backed(second)
                 .taking(shares.notes as usize)
                 .marking((0..cpus as u32).map(vcpus::marks).collect())
                 .waiting_by(patience::WAITS),
@@ -996,6 +998,7 @@ impl Host for Monitor {
         self.shadow.sleep(&self.here);
         cache().come_out(self.here.number);
         counts::left(El::of(vcpu.private.ctx) == El::El1, &left);
+        counts::looked_up(vcpu, &left);
         self.catch_up(vcpu);
         left
     }

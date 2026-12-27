@@ -187,6 +187,10 @@ pub struct ExitId(pub u64);
 pub struct Table {
     pub at: u64,
     pub mask: u64,
+    /// The same of the second table ([`Cache::backed`]), whose entries are at [`second_offset`]. Without one, the first entry of the
+    /// first table stands for it.
+    pub second: u64,
+    pub second_mask: u64,
     ctx: Ctx,
 }
 
@@ -196,6 +200,13 @@ impl Table {
     pub const fn ctx(&self) -> Ctx {
         self.ctx
     }
+}
+
+/// Where the entry of an ARM address is in the second table of a context ([`Cache::backed`]), in bytes. Higher bits of the address
+/// count as well: what has one place in the first table is apart here.
+#[must_use]
+pub const fn second_offset(pc: u64, mask: u64) -> u64 {
+    (pc ^ pc >> 18) << 2 & mask
 }
 
 /// The lookup table of a context. There are so few that each drop clears them all.
@@ -320,6 +331,8 @@ struct Inner {
     tables: [Pool; 2],
     /// Bytes of a lookup table, a power of two.
     table_len: u32,
+    /// Bytes of the second table right behind each of EL0's, a power of two, or 0 if there is none.
+    second_len: u32,
     /// The units, and what changes about them, at the same places.
     placed: Units,
     slots: Chunks<Slot>,
@@ -755,6 +768,7 @@ impl Cache {
                 code,
                 tables: [user.tables, kernel.tables].map(|area| Pool::new(area, Waits::SPINNING)),
                 table_len,
+                second_len: 0,
                 placed,
                 slots: Chunks::new(),
                 gates: [None; 2],
@@ -789,6 +803,17 @@ impl Cache {
                 recent: Recent::new(),
             }),
         }
+    }
+
+    /// The same cache with a second table of `entries`, a power of two, right behind each lookup table of EL0's, for hosts whose code
+    /// looks there ([`second_offset`]) before it leaves for an address that the first table doesn't have. It has what the first one
+    /// got, and units that nobody has gone to yet, as long as no other wants the place. So a first visit needs no way out.
+    /// No table has been asked for yet.
+    #[must_use]
+    pub fn backed(self, entries: u32) -> Cache {
+        assert!(entries.is_power_of_two() && entries <= 1 << 24, "{entries}");
+        self.inner.lock().second_len = entries * size_of::<Entry>() as u32;
+        self
     }
 
     /// The same cache, but what it keeps about units takes no more than about `bytes` from the allocator: past
@@ -1380,6 +1405,21 @@ impl Cache {
         self.look_up_at(table.ctx, table.at, table.mask, pc)
     }
 
+    /// The same in the second table.
+    #[must_use]
+    pub fn look_up_second(&self, table: Table, pc: u64) -> Option<u64> {
+        self.look_up_second_at(table.second, table.second_mask, pc)
+    }
+
+    /// The same by `second` and `second_mask`. Only EL0 has a second table.
+    #[must_use]
+    pub fn look_up_second_at(&self, at: u64, mask: u64, pc: u64) -> Option<u64> {
+        let at = at.wrapping_add(second_offset(pc, mask));
+        // SAFETY: as in `look_up_at`.
+        let entry = unsafe { self.entries[0].load(at) }?;
+        (entry.pc == pc).then_some(entry.host)
+    }
+
     /// The same by `lookup` and `lookup_mask`, for whoever has no [`Table`] at hand.
     #[must_use]
     pub fn look_up_at(&self, ctx: Ctx, at: u64, mask: u64, pc: u64) -> Option<u64> {
@@ -1580,7 +1620,7 @@ impl Cache {
         self.tables_dropped.0.fetch_add(1, Ordering::SeqCst);
         let moment = self.moments.next();
         if let Some(Lookup { at, .. }) = table {
-            let len = inner.table_len;
+            let len = inner.table_len + inner.second_of(level);
             let table = Retired::Table { level, at, len };
             inner.retired.push_back((moment, table));
         }
@@ -2117,6 +2157,11 @@ impl Inner {
             }
             start
         }));
+        if let Some(word) = first {
+            let (pc, gate) = (key.pc(word.into()), at - FRONT_GATE_LEN);
+            let host = self.code[level].area.run(gate);
+            self.offer(key.ctx, Entry { pc, host });
+        }
         Some((id, at))
     }
 
@@ -2295,16 +2340,49 @@ impl Inner {
             lookup.asked = asked;
             lookup.at
         } else {
-            let at = self.tables[level].space.take(len)?.keep();
+            let second = self.second_of(level);
+            let at = self.tables[level].space.take(len + second)?.keep();
             self.tables[level].area.empty_entries(at, len);
+            self.tables[level].area.empty_entries(at + len, second);
             self.lookups.push(Lookup { ctx, at, asked });
             at
         };
+        let area = &self.tables[level].area;
+        let mask = |len: u32| u64::from(len.saturating_sub(size_of::<Entry>() as u32));
+        let second_len = self.second_of(level);
+        let second = if second_len == 0 { at } else { at + len };
         Some(Table {
-            at: self.tables[level].area.run(at),
-            mask: u64::from(len - size_of::<Entry>() as u32),
+            at: area.run(at),
+            mask: mask(len),
+            second: area.run(second),
+            second_mask: mask(second_len),
             ctx,
         })
+    }
+
+    /// Bytes of the second table behind each lookup table of a level.
+    const fn second_of(&self, level: usize) -> u32 {
+        if level == 0 { self.second_len } else { 0 }
+    }
+
+    /// Where the entry of `pc` is in the second table of a context whose first is at `at`, in the area.
+    fn second_place(&self, (level, at): (usize, u32), pc: u64) -> Option<u32> {
+        let mask = self
+            .second_of(level)
+            .checked_sub(size_of::<Entry>() as u32)?;
+        Some(at + self.table_len + second_offset(pc, mask.into()) as u32)
+    }
+
+    /// Has code find a new unit by the gate in front of it, if there is room for that in the second table.
+    fn offer(&mut self, ctx: Ctx, entry: Entry) {
+        let level = level(ctx);
+        let mut lookups = self.lookups.iter();
+        let of_ctx = lookups.find(|lookup| lookup.ctx == ctx);
+        let at = of_ctx.and_then(|lookup| self.second_place((level, lookup.at), entry.pc));
+        let area = &mut self.tables[level].area;
+        if let Some(at) = at.filter(|&at| area.entry(at).host == 0) {
+            area.store_entry(at, entry);
+        }
     }
 
     /// Takes the lookup table of a level out of use that was asked for longest ago.
@@ -2516,8 +2594,12 @@ impl Inner {
             return false;
         };
         let entry = Entry { pc: to.pc, host };
+        let second = self.second_place((level, at), to.pc);
         let area = &mut self.tables[level].area;
         area.store_entry(at + entry_offset(to.pc, table.mask), entry);
+        if let Some(second) = second {
+            area.store_entry(second, entry);
+        }
         true
     }
 
@@ -2641,14 +2723,21 @@ impl Inner {
         let host = |start: &Start| start.way().unwrap_or_else(|Gate(gate)| gate);
         let mask = u64::from(self.table_len - size_of::<Entry>() as u32);
         let mut lookups = self.lookups.iter();
-        let Some(lookup) = lookups.find(|lookup| lookup.ctx == key.ctx) else {
+        let Some(table) = lookups.find(|lookup| lookup.ctx == key.ctx) else {
             return;
         };
-        let area = &mut self.tables[level].area;
+        let table = table.at;
         for start in ways {
-            let offset = entry_offset(key.pc(start.word), mask);
+            let pc = key.pc(start.word);
+            let offset = entry_offset(pc, mask);
             let host = self.code[level].area.run(host(start));
-            area.clear_entry(lookup.at + offset, host, Entry::empty(offset));
+            let second = self.second_place((level, table), pc);
+            let area = &mut self.tables[level].area;
+            area.clear_entry(table + offset, host, Entry::empty(offset));
+            if let Some(second) = second {
+                let offset = second - table - self.table_len;
+                area.clear_entry(second, host, Entry::empty(offset));
+            }
         }
     }
 

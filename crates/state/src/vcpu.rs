@@ -49,6 +49,9 @@ pub struct Cpu {
     pub excl_val: [u64; 2],
     /// PSTATE.DIT at EL0, as `MRS` has it: units write it, and at EL1 another place has it.
     pub dit: u64,
+    /// How many more jumps to addresses that EL0's first lookup table doesn't have go by the second one alone, until one leaves so that
+    /// the first gets the address. It counts down through 0.
+    pub seconds: u32,
 }
 
 /// Ring 3 can only read it.
@@ -58,6 +61,9 @@ pub struct Shown {
     /// The address of EL0's current lookup table, for ring 3; those for ring 0 are in [`Private`].
     pub lookup: u64,
     pub lookup_mask: u64,
+    /// The same of the table behind it, `cache::Table::second`.
+    pub second: u64,
+    pub second_mask: u64,
     pub tpidrro_el0: u64,
     /// The virtual counter is the time stamp counter times `cntvct_mul`, shifted down by 32, plus this.
     pub cntvct_offset: u64,
@@ -125,6 +131,8 @@ impl Vcpu {
         shown: Shown {
             lookup: 0,
             lookup_mask: 0,
+            second: 0,
+            second_mask: 0,
             tpidrro_el0: 0,
             cntvct_offset: 0,
             cntvct_mul: 0,
@@ -163,6 +171,7 @@ impl Cpu {
         excl_addr: u64::MAX,
         excl_val: [0; 2],
         dit: 0,
+        seconds: 0,
     };
 
     /// FPSR.QC: something saturated.

@@ -82,6 +82,9 @@ pub struct Runtime<'a> {
 /// it. For a unit an eighth of the cache goes from the fourth time on, so by then everything has gone several times.
 /// Fewer would do for a single vCPU; others may fill the room first.
 const TRIES: u32 = 32;
+/// So many jumps go by the second lookup table until one comes here, for the first one to get its address: a hundredth of the
+/// time that this takes is not much, and what is jumped to again and again is there soon.
+pub const SECONDS: u32 = 128;
 
 /// Who has the vCPU come for the code of an address.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,6 +243,7 @@ impl<'a> Runtime<'a> {
         } else {
             let to = &mut vcpu.shown;
             (to.lookup, to.lookup_mask) = (table.at, table.mask);
+            (to.second, to.second_mask) = (table.second, table.second_mask);
         }
         registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, start);
         // Before the vCPU runs anything: `jump` goes by `ready` alone, and may be asked before the runtime has settled
@@ -511,6 +515,7 @@ impl<'a> Runtime<'a> {
                     let pc = self.frame.gpr[0];
                     let shut = left == Left::Stub(Stub::Walk);
                     let known = (!shut).then(|| self.jump(vcpu, host, pc));
+                    vcpu.cpu.seconds = SECONDS;
                     if let Some(found) = known.flatten() {
                         self.go_straight(found);
                         None

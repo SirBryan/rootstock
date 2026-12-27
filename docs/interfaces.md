@@ -80,12 +80,14 @@ pub struct Cpu {
     pub fpcr: u32, pub fpsr: u32,
     pub excl_addr: u64, pub excl_val: [u64; 2],   // LDXR's address and what it read; u64::MAX: the monitor is open
     pub dit: u64,                         // PSTATE.DIT at EL0, as MRS has it; at EL1 it is with the rest in `Private`
+    pub seconds: u32,                     // so many more jumps by the second lookup table until one leaves for the first to be written
 }
 /// Ring 3 can only read it.
 #[repr(C, align(4096))]
 pub struct Shown {
     pub lookup: u64,                      // the address of the program's own table, for ring 3; ring 0's are in `Private`
     pub lookup_mask: u64,
+    pub second: u64, pub second_mask: u64,   // the same of the second one (section 7)
     pub tpidrro_el0: u64,
     pub cntvct_offset: u64, pub cntvct_mul: u64,
 }
@@ -266,7 +268,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 
 | Stub | Meaning |
 |---|---|
-| `Lookup` | `rax` = ARM address: find or make code, jump there. The host looks into the level's lookup table first, for all units, which changes `rcx`, `xmm0` and the flags. A BR does the same in its unit, so that each has a jump of its own for the CPU to guess |
+| `Lookup` | `rax` = ARM address: find or make code, jump there. The host looks into the level's lookup table first, for all units, which changes `rcx`, `xmm0` and the flags; the monitor then into EL0's second one. A BR does the same in its unit, so that each has a jump of its own for the CPU to guess |
 | `Walk` | The same behind a gate that was shut (section 7): the runtime does not ask the lookup table, which led there or has nothing better. No unit names it. In the monitor a shut gate comes here by code that asks the table first (`way::shut`), and goes on by itself if the entry's gate is open |
 | `Link` | A direct branch not yet linked: the address behind the call is its `ExitId` |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |
@@ -454,6 +456,7 @@ impl Cache {
     /// All that was found in these spaces at these addresses is forgotten, by every vCPU or by one: a TLBI of an ASID or of everything, one of a vCPU for itself alone, or other tables for the space.
     pub fn forget(&self, cpu: Option<usize>, spaces: RangeInclusive<SpaceId>, va: RangeInclusive<u64>) -> Moment;
     pub fn go_to(&self, cpu: usize, space: SpaceId);                         // the vCPU goes by what it has found in that space, from now on. It is in no code, and EL0's return stack is empty
+    pub fn backed(self, entries: u32) -> Cache;                              // with a second lookup table for each context of EL0's; `Table::second` and `second_offset` say where
     pub fn drop_table(&self, ctx: Ctx) -> Moment;                            // the lookup table of that level that was asked for longest ago, when there is no room for one more
     pub fn tally(&self) -> Tally;                                            // how full it is, and why units have gone
     /// No room, in the code area or in the bytes that the cache may take from the allocator for what it keeps about units (`Cache::taking`): drops a
@@ -508,6 +511,10 @@ So links inside a run are straight, and a program's jumps from one of its pages 
 There are so few contexts that all their tables are always right: a drop takes the unit out of its table at once, as a gate only knows the run and not whether its own unit is still there. With the MMU off, an address is found as itself, in the same tables.
 **A page of 4 KiB and one of 16 KiB that begin at the same place are two frames.** Kernels with 4 KiB pages say of 16 of them or of a block that they are one mapping, and later split it. What was made of the large page goes on behind the small one's end,
 where another page may be then. So a host names a frame by its address and its size (`cache::frame`), and after an `ic` it drops both.
+
+**In the monitor each context of EL0 has a second table behind it**, of up to 262,144 entries, where the code of `Lookup` looks when the first has nothing. It is for two kinds of addresses. One is what others have pushed out of the first table, as its place there goes by the 16 lowest bits of the address in words, and by more of them in the second (`second_offset`).
+The other is units that nobody has gone to yet: each unit that is placed in a page that is awake is written there by the gate in front of it, if the place is free. Otherwise the first call through a register to each one costs a way out, though the unit may be there since its page came from the file. Whoever gets to an address by the runtime writes both tables. A drop takes an entry out of both.
+Ring 3 can only read them. So a jump that finds its address in the second goes there and leaves the first as it is, but each 128th one leaves for the runtime (`Cpu::seconds`), which writes the first. What is jumped to often is there soon, and what isn't pushes nothing out. EL1 has no second one: it leaves for want of an entry 25 times less often on macOS, and has 16 contexts.
 
 **An `ic` drops no unit, it puts the frame's pages to sleep**: the links from and to other pages, the table entries and every `Found` of them are cut, and the vCPUs let go of them, as if they were dropped. A page that is asleep has no run and no gates. The first to come there compares the words that each unit was made from with a new copy of the page, for all
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `unmark` and `forget` are for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.

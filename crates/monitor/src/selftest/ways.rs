@@ -92,6 +92,7 @@ impl Bench {
     fn show(&mut self, mask: u64) {
         let (shown, private) = (&mut self.vcpu.shown, &mut self.vcpu.private);
         (shown.lookup, shown.lookup_mask) = (self.table, mask);
+        (shown.second, shown.second_mask) = (self.table, 0);
         (private.lookup, private.lookup_mask) = (self.table, mask);
     }
 
@@ -181,6 +182,7 @@ pub(super) fn run(number: u32) -> ! {
         for (name, test) in [
             ("registers", registers as fn(&mut Bench)),
             ("end of the return stack", unreturned),
+            ("second lookup table", second_table),
             ("jump by register", jump_by_register),
             ("gates", |b| in_turn(b, gates)),
             ("shut gates", |b| in_turn(b, shut_gates)),
@@ -278,6 +280,37 @@ fn unreturned(b: &mut Bench) {
     }
     // One instruction at a time.
     assert!(b.steps_to(&mut frame, unit) < 12, "a stub is not that long");
+    b.no_table();
+}
+
+/// EL0's goes on where only the second table has the address, but now and then it leaves, for the first one to be written.
+fn second_table(b: &mut Bench) {
+    if b.el == El::El1 {
+        return;
+    }
+    let unit = two_entries(b);
+    assert_eq!(cache::second_offset(PC, 16), 16);
+    // Its first entry stands for the whole first table.
+    b.write_table([[0; 2], [PC, unit]]);
+    (b.vcpu.shown.lookup_mask, b.vcpu.shown.second_mask) = (0, 16);
+    b.vcpu.cpu.seconds = 2;
+    let mut frame = b.frame(Bytes::of(&[NOP]));
+    frame.rip = code::look_up(b.el);
+    let neither = [(PC + 8, Stub::Lookup, 2), (PC + 4, Stub::Lookup, 2)];
+    let it = [(Stub::Brk, 1), (Stub::Brk, 0), (Stub::Lookup, u32::MAX)];
+    let it = it.map(|(left, seconds)| (PC, left, seconds));
+    for (pc, left, seconds) in neither.into_iter().chain(it) {
+        frame.gpr[0] = pc;
+        let mut after = frame.clone();
+        assert_eq!(b.enter(&mut after), Left::Stub(left), "{pc:#x}");
+        assert_eq!(b.vcpu.cpu.seconds, seconds);
+        after.rip = frame.rip;
+        (after.gpr[1], after.v[0], after.eflags) = (frame.gpr[1], frame.v[0], frame.eflags);
+        same(&after, &frame);
+    }
+    frame.gpr[0] = PC;
+    assert!(b.steps_to(&mut frame, unit) < 24, "a stub is not that long");
+    b.vcpu.cpu.seconds = 0;
     b.no_table();
 }
 

@@ -332,7 +332,10 @@ impl<'a> Own<'a> {
         } else {
             (shown.lookup, shown.lookup_mask)
         };
-        self.shared.cache.look_up_at(ctx, at, mask, pc)
+        let cache = &self.shared.cache;
+        let first = cache.look_up_at(ctx, at, mask, pc);
+        let second = || cache.look_up_second_at(shown.second, shown.second_mask, pc);
+        first.or_else(|| (!ctx.has(Ctx::EL1)).then(second).flatten())
     }
 
     /// The unit that a jump to `at` gets to, which is that or the gate in front of it. An error is the ARM address behind
@@ -830,7 +833,8 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
     let [code, lookup, kernel, kernel_lookup] = memory;
     let user = Level {
         code: area(code, units * UNIT),
-        tables: area(lookup, table),
+        // Each has a second one behind it.
+        tables: area(lookup, 2 * table),
     };
     let link = user.code.start();
     let kernel = Level {
@@ -838,7 +842,7 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
         tables: area(kernel_lookup, table),
     };
     let sets = marks.iter().map(|marks| marks.0).collect();
-    let cache = Cache::new(user, kernel, marks.len(), ENTRIES);
+    let cache = Cache::new(user, kernel, marks.len(), ENTRIES).backed(ENTRIES);
     let cache = cache.marking(sets).waiting_by(cache::Waits {
         name: || 1,
         pause: |_| wait(),

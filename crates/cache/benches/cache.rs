@@ -48,6 +48,8 @@ const BESIDE: [usize; 3] = [1, 3, 7];
 /// One more than the threads: it stays in translated code when it is told to.
 const VCPUS: usize = 9;
 const TABLE_ENTRIES: u32 = 4096;
+/// Of the second table behind each of EL0's.
+const SECOND_ENTRIES: u32 = 1 << 18;
 
 /// Counts what is allocated while it is told to.
 struct Counting;
@@ -439,10 +441,15 @@ fn main() {
     COUNT.store(true, Ordering::Relaxed);
     let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
     let b = Bench {
-        cache: Cache::new(user, kernel, VCPUS, TABLE_ENTRIES).marking(marks(VCPUS)),
+        cache: Cache::new(user, kernel, VCPUS, TABLE_ENTRIES)
+            .marking(marks(VCPUS))
+            .backed(SECOND_ENTRIES),
         at: At(link),
     };
     b.quiet();
+    let start = Instant::now();
+    b.table(Ctx(0));
+    println!("a program's lookup tables made in {:?}", start.elapsed());
     fill(&b);
     println!(
         "{:<44} {:>16} {:>16} {:>16}",

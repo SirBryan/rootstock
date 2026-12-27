@@ -3,8 +3,9 @@
 //! [`divide`] gives five eighths of all to the heap and three to translated code. A desktop of macOS 26 with a few apps ran 613,000
 //! units with 990 bytes of code each, and 2,040 of what is kept about one, so the heap ran full while over
 //! half of the memory for code was empty. Of that for code the kernel's has a sixth, some three times what
-//! its code took. Up to 64 MiB, half of all is for code, and a quarter of that the kernel's. In each part 16 MiB are for
-//! lookup tables, or a quarter if that is less. Each context has one of 1 MiB, and a system uses a handful of contexts.
+//! its code took. Up to 64 MiB, half of all is for code, and a quarter of that the kernel's. In EL0's part 32 MiB are for
+//! lookup tables and in the kernel's 16, or a quarter if that is less. Each context has one of 1 MiB, and one of EL0's another behind it,
+//! of up to 4 MiB. macOS uses four contexts at EL0 and 16 at EL1.
 //!
 //! The x86 page tables come first, once: half of the heap, or 32 MiB for each vCPU if that is less
 //! ([`tables::make`](crate::tables::make)). They reuse their own frames and ask for no more. [`Shares`] divides the rest:
@@ -55,6 +56,17 @@ pub(crate) fn lookups(part: u64) -> u64 {
     (part / 4).min(16 * MIB)
 }
 
+/// How much EL0's part has for them, which has two for each context.
+pub(crate) fn lookups_of_programs(part: u64) -> u64 {
+    (part / 4).min(32 * MIB)
+}
+
+/// How many entries the second table of a context has, if there are so many bytes for tables: up to 2^18, with room for
+/// six contexts.
+pub(crate) fn second_entries(tables: u64) -> u32 {
+    ((tables / 8).max(16) as usize / size_of::<cache::Entry>()).next_power_of_two() as u32
+}
+
 const MIB: u64 = 1 << 20;
 /// `xlate::MOST_BYTES`, or more.
 const UNIT: u64 = 5 << 19;
@@ -81,9 +93,14 @@ mod tests {
     fn three_eighths_of_heap_and_cache_are_for_code() {
         assert_eq!(divide(7 * MIB, 4096 * MIB), 2564 * MIB);
         assert_eq!(
-            [kernel(1536 * MIB), lookups(1280 * MIB)],
-            [256, 16].map(|mib| mib * MIB)
+            [
+                kernel(1536 * MIB),
+                lookups(256 * MIB),
+                lookups_of_programs(1280 * MIB)
+            ],
+            [256, 16, 32].map(|mib| mib * MIB)
         );
+        assert_eq!(second_entries(32 * MIB), 1 << 18);
     }
 
     #[test]
@@ -94,7 +111,11 @@ mod tests {
         let kernel = kernel(code);
         let parts = [code - kernel, kernel];
         assert_eq!([start, code], [72 * MIB, 64 * MIB]);
-        assert_eq!(parts.map(lookups), [12 * MIB, 4 * MIB]);
+        let [user, kernel] = parts;
+        let tables = [lookups_of_programs(user), lookups(kernel)];
+        assert_eq!(tables, [12 * MIB, 4 * MIB]);
+        let each = MIB + u64::from(second_entries(tables[0])) * 16;
+        assert_eq!(tables[0] / each, 4, "macOS has so many contexts");
     }
 
     #[test]

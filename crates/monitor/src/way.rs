@@ -260,12 +260,16 @@ fn table_of(el: El) -> [u32; 2] {
 }
 
 /// The bytes of [`look_up_code`].
-pub(crate) const LOOK_UP_LEN: usize = 64;
+pub(crate) const LOOK_UP_LEN: usize = 128;
 
 /// What all code of a level does with an ARM address in `rax` that it has no link for: goes to the unit that the lookup table
 /// has for it, or `leave` bytes on from the start of this. A BR has the same in its unit, and the end of the return stack
 /// leads here. An entry is read as one, as another vCPU may be writing it. `rcx`, `xmm0` and the flags are nobody's here
 /// (docs/interfaces.md, section 3).
+///
+/// EL0's looks into the second table too (`cache::second_offset`), which has units that nobody has gone to, and those that others have
+/// pushed out of the first. Ring 3 can't write either, so now and then such an address leaves as well, and the runtime writes it to the
+/// first.
 pub(crate) fn look_up_code(el: El, leave: i32) -> [u8; LOOK_UP_LEN] {
     let [at, mask] = table_of(el);
     let mut code = Bytes::new();
@@ -278,6 +282,26 @@ pub(crate) fn look_up_code(el: El, leave: i32) -> [u8; LOOK_UP_LEN] {
     code.put(&[0x75, 8]); // jne behind this
     code.put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
     code.put(&[0xff, 0xe1]); // jmp rcx
+    if let El::El0 = el {
+        let field = |field: usize| (offset_of!(Vcpu, shown) + field - BIAS) as u32;
+        let left = (offset_of!(Vcpu, cpu) + offset_of!(Cpu, seconds) - BIAS) as u32;
+        code.put(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        code.put(&[0x48, 0xc1, 0xe9, 18]); // shr rcx, 18
+        code.put(&[0x48, 0x31, 0xc1]); // xor rcx, rax
+        code.put(&[0x48, 0xc1, 0xe1, 2]); // shl rcx, 2
+        code.put(&[0x48, 0x23, 0x8d]); // and rcx, [rbp + mask]
+        code.word(field(offset_of!(Shown, second_mask)));
+        code.put(&[0x48, 0x03, 0x8d]); // add rcx, [rbp + at]
+        code.word(field(offset_of!(Shown, second)));
+        code.put(&[0xc5, 0xf9, 0x6f, 0x01]); // vmovdqa xmm0, [rcx]
+        code.put(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc1]); // vmovq rcx, xmm0
+        code.put(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
+        code.put(&[0x75, 17]); // jne behind this
+        code.put(&[0x83, 0xad]).word(left).put(&[1]); // sub dword [rbp + left], 1
+        code.put(&[0x72, 8]); // jb behind this
+        code.put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
+        code.put(&[0xff, 0xe1]); // jmp rcx
+    }
     let next = code.len as i32 + 5;
     code.put(&[0xe9]).word((leave - next) as u32); // jmp leave
     code.bytes

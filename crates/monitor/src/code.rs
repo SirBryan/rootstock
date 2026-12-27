@@ -110,8 +110,12 @@ pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error
         return Err(Error::Memory);
     }
     let part = |el: El, at: u64, len: u64| {
+        let tables = match el {
+            El::El0 => shares::lookups_of_programs(len),
+            El::El1 => shares::lookups(len),
+        };
         // Whole large pages for both.
-        let tables = shares::lookups(len).next_multiple_of(LARGE);
+        let tables = tables.next_multiple_of(LARGE);
         Part {
             run: l.code[el as usize],
             at,

@@ -71,7 +71,10 @@ impl Area {
         }
     }
 
-    pub(crate) fn len(&self) -> u32 {
+    /// Its bytes, of which there are always some.
+    #[must_use]
+    #[expect(clippy::len_without_is_empty, reason = "it never is")]
+    pub const fn len(&self) -> u32 {
         self.len
     }
 
