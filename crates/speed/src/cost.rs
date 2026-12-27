@@ -5,6 +5,7 @@
 //! main way. So all that lies between two of them has run as often as the first one says.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,9 +114,7 @@ pub(crate) fn of(file: &str, arguments: &[&str], environment: &[&str]) -> Result
             };
             let from = start + first.host as usize;
             let to = unit.rows.get(end).map(|row| start + row.host as usize);
-            // Up to the end of the last one, as flags may be saved before the instruction, in a row of their own.
-            let end = rows.last().map_or(1, |row| row.word + u32::from(row.len));
-            let words = counter.word as usize..end as usize;
+            let words = words(counter.word, rows);
             let length = words.len();
             let done = ran as f64 * instructions(&listing, from, to) as f64;
             let cost = kinds.entry(kind(unit.words.get(words))).or_default();
@@ -132,6 +131,16 @@ pub(crate) fn of(file: &str, arguments: &[&str], environment: &[&str]) -> Result
         println!("{}\t{}\t{kind}", runs / all, done / all);
     }
     Ok(())
+}
+
+/// Which words a counter stands for that is in front of these rows and is of this word: those done as one.
+///
+/// The flags may be saved before the instruction in a row of their own, and behind it the registers may go where the next
+/// one has them, in a row of that one.
+fn words(word: u32, rows: &[Row]) -> Range<usize> {
+    let its = rows.iter().filter(|row| row.word == word);
+    let len = its.map(|row| usize::from(row.len)).max().unwrap_or(1);
+    word as usize..word as usize + len
 }
 
 /// How often what follows a counter ran, and whether that is an ARM instruction's code from its start.
@@ -228,7 +237,24 @@ fn shape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shape;
+    use unit::{FlagsAt, MapId, Row};
+
+    use super::{shape, words};
+
+    #[test]
+    fn what_goes_to_the_next_instructions_place_is_no_instruction_of_its_own() {
+        let row = |word, len| Row {
+            host: 0,
+            word,
+            len,
+            flags: FlagsAt::Saved,
+            map: MapId::PLAN,
+            commit: 0,
+            enter: false,
+        };
+        assert_eq!(words(3, &[row(3, 1), row(3, 2), row(5, 1)]), 3..5);
+        assert_eq!(words(3, &[row(3, 1), row(4, 1)]), 3..4);
+    }
 
     #[test]
     fn a_kind_has_neither_numbers_of_registers_nor_constants() {
