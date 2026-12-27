@@ -592,8 +592,9 @@ multiple of 4096:
   1 MiB. It leaves once half of `Room::waiting` is on its way, with the pages that got nothing for longest, so that a page is not strewn over the file and a start reads it in few pieces. The rest leaves
   with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
-- **What several runs made of a page is placed all at once**, when the first of it is asked for in a space (`Kept::all`, `Cache::place_more`): each unit by itself would cost its first jump a walk, a copy of the page and a search in the file's records. Of units that
-  have a newer one at each of their entries none is placed. What never runs takes memory, so this ends where a quarter of the room for code or for notes is left.
+- **A unit of the file is placed when it is asked for.** It has all that was made of its page at about the same time, so what ran together comes together. The page's other units in the file are mostly for other programs, or for later: to
+  place and link them with the first took the cache's lock for so long that four vCPUs waited for each other. **What this run made of a page is placed all at once** when the page comes to another address, or back (`Kept::all`, `Cache::place_more`), as those are single
+  units: each by itself would cost its first jump a walk, a copy of the page and a search. Of units that have a newer one at each of their entries none is placed. What never runs takes memory, so this ends where a quarter of the room for code or for notes is left.
 - **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
   not kept, nor is anything while `Sink::room` says that memory is short. The runtime asks before it makes a unit (`Kept::has_room`), as no request for one can be refused: `xlate::MOST_BYTES` are what it takes at
   most. If memory is short, the units at hand go, and then up to an eighth of what the cache notes, a 64th at a time (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.

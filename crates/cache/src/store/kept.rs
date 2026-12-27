@@ -487,7 +487,9 @@ impl<'a> Kept<'a> {
         }
     }
 
-    /// The units of a page but `one`, and but for those that have a newer one at each of their entries. The newest come first.
+    /// The units of a page that this run has made, but `one`, and but for those that have a newer one at each of their entries. The
+    /// newest come first. Those of the file aren't among them: there, what was made at about the same time is one unit already, and
+    /// another of the page is often for a program that nobody starts today.
     pub fn all(&self, page: PageDigest, ctx: Ctx, one: Option<&Image>) -> All {
         let key = (page, ctx);
         let mut gone = self.going.gone();
@@ -500,9 +502,13 @@ impl<'a> Kept<'a> {
             let places = new
                 .places(&key, &mut gone.lists)
                 .map_or(&[][..], |places| places);
+            // Mostly the file has them all.
+            let is_some = places.iter().any(|place| place.age >= NEW);
+            let places = if is_some { places } else { &[] };
             let words = places.chunk_by(|a, b| a.made.0 == b.made.0);
             if firsts.try_reserve_exact(words.clone().count()).is_ok() {
-                firsts.extend(words.filter_map(|word| word.first()).cloned());
+                let first = words.filter_map(|word| word.first());
+                firsts.extend(first.filter(|place| place.age >= NEW).cloned());
             }
         }
         firsts.sort_unstable_by_key(|place| Reverse(place.age));
@@ -984,9 +990,8 @@ mod tests {
         }
     }
 
-    /// Whether the units come from this run or from the file.
     #[test]
-    fn all_of_a_page_are_the_newest_for_each_word_that_fit() {
+    fn all_that_a_run_made_of_a_page_are_the_newest_for_each_word_that_fit() {
         /// With an entry at each of its words.
         fn unit(words: Range<u32>, code: u8) -> Unit {
             let entry = |word| EntryPoint { word, host: 0 };
@@ -1055,14 +1060,14 @@ mod tests {
         drop(kept);
         let disk = disk.restarted();
         let kept = Kept::open(&disk, IDENTITY, ROOM);
-        let all = kept.all(PAGE, Ctx(0), None).some(&words);
-        assert!(all.len() == 1 && all[0].entries().eq(0..80));
-        assert!(
-            kept.all(PAGE, Ctx(0), Some(&all[0]))
-                .some(&words)
-                .is_empty()
-        );
-        assert!(kept.all(PAGE, Ctx(0), None).some(&other).is_empty());
+        let one = kept.unit(PAGE, Ctx(0), 0, &words).unwrap();
+        assert!(one.entries().eq(0..80));
+        assert!(kept.unit(PAGE, Ctx(0), 0, &other).is_none());
+        // Those come by themselves when they are asked for, and with them only what is new.
+        assert!(kept.all(PAGE, Ctx(0), None).some(&words).is_empty());
+        kept.put(PAGE, Ctx(0), 90, &single(90), &words);
+        let all = kept.all(PAGE, Ctx(0), Some(&one)).some(&words);
+        assert!(all.iter().map(Image::unit).eq([single(90)]));
     }
 
     /// As it is where a page was written to and its digest is from before.

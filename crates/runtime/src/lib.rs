@@ -562,7 +562,7 @@ impl<'a> Runtime<'a> {
         registers::has_flags(cpu, row.row.flags).then_some(row)
     }
 
-    /// Has all the units of a page at once that an earlier start made, or this one before the page's had to go. One by one,
+    /// Has all the units of a page at once that this start made for it elsewhere, or before the page's had to go. One by one,
     /// each would cost its first jump a walk, a copy of the page and a search. They are linked to one another as well.
     fn place_all(
         &self,
@@ -573,17 +573,22 @@ impl<'a> Runtime<'a> {
         placed: Option<&Image>,
     ) {
         let mut all = host.part(Part::Find, || kept.all(digest, key.ctx, placed));
+        let mut are_there = false;
         loop {
             let units = host.part(Part::Find, || all.some(words));
             if units.is_empty() {
                 break;
             }
+            are_there = true;
             let place = || self.cache.place_more(key, since, &units, self.addresses);
             if !host.part(Part::Place, place) {
                 return;
             }
         }
-        host.part(Part::Place, || self.cache.link_page(&key));
+        // It takes the cache's lock for long.
+        if are_there {
+            host.part(Part::Place, || self.cache.link_page(&key));
+        }
     }
 
     /// Waits until the memory of what was dropped at `moment` can be used again.

@@ -175,7 +175,7 @@ mod bench {
                 units.flatten().count()
             });
         }
-        // As a start does it when a page's code first runs.
+        // As a start does it when a page's code first runs. The file has made one unit of the page's.
         let (_, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
         let cache = Cache::new(user, kernel, 1, 4096);
         let mut at_once = Vec::new();
@@ -193,9 +193,6 @@ mod bench {
                 cache
                     .place(key, cache.now(), Some(digest), &first, &code)
                     .ok()?;
-                let units = kept.all(digest, Ctx(0), Some(&first)).some(words);
-                cache.place_more(key, cache.now(), &units, &code);
-                cache.link_page(&key);
                 Some(())
             })
             .ok_or("a page's units are not placed")?;
