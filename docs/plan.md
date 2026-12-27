@@ -61,7 +61,7 @@ Two were built, measured and left out:
 - **BMI, LZCNT and POPCNT for the monitor's own code.** The translator executes 3.0 % fewer instructions in 1 to 2 % fewer cycles (Core Ultra 9), and page faults, `fork`, `exec` and `mmap` take as long as before (Zen 4, `dist`,
   26 December 2026). It would take a check before any Rust runs, as an old CPU would stop at such an instruction without a word.
 
-**A second round for hot code**, not begun. What could it gain? C: user cycles, measured on a quiet Core Ultra 9 with the change made in the ARM programs, or in a trial. I: x86 instructions executed, by exact counts or a
+**A second round for hot code** is not worth it by what was tried. What could it gain? C: user cycles, measured on a quiet Core Ultra 9 with the change made in the ARM programs, or in a trial. I: x86 instructions executed, by exact counts or a
 model, which are upper bounds (2026-12-26).
 
 | | awk | lua | sqlite | tcc | python | |
@@ -73,15 +73,9 @@ model, which are upper bounds (2026-12-26).
 | Only code that has run, by counts from an earlier run | +6.9 % | +1.5 % | -1.5 % | -4.5 % | -5.7 % | C |
 | All hot code laid side by side | | | +2.1 % | | -0.1 % | C |
 
-So joined calls come first, and the rest is not worth its rules by itself: what Python and the C compiler gain in the fifth line is the runtime's work for fewer units, not better code (section 4). The C compiler and Python gain nothing from them, as 90 % of what they run is spread over 84 and 281 units, against 11 and 45 in awk and Lua. For
+None of them is worth its rules by itself. **Joined calls are closed**: 6 to 8 % on two programs and nothing on two others, as an upper bound, with 3 % of macOS's time in calls and returns to win from, for units with words of two pages. What Python and the C compiler gain in the fifth line is the runtime's work for fewer units, not better code (section 4). For
 comparison, a native compiler with a profile makes Lua 10 % faster and the C compiler not at all. Vectors of 256 bits made of pairs of 128 help only programs like SHA-256, and a table for each hot indirect branch would bring
 Lua and Python 3 % at most.
-
-- *Which code is hot* tells the host's timer interrupt, which stops each vCPU anyway: every 4 ms the unit at RIP is counted, for 3.6 µs, and the top of the return stack says where it was called from.
-- *Who pays*: a vCPU that is about to halt makes one such unit first, for 100 µs at most. All hot code of awk or Lua is 30,000 words, some 5 ms.
-- *What is new* is a unit with words of two pages: its rows name a page, it has a digest of each, and it goes when any of them does. The small units stay for whoever else comes to them.
-- *First step*: in `run-user` alone, where no page changes, callees of up to 40 words that a list names, in Lua. With less than 3 % of its cycles gained the idea ends there.
-- *Weak spots*: the cycles are those of ARM programs with the callee copied in, without a second page to check. Nothing of this is measured for macOS, where calls and returns are 3 % of the time.
 
 The register plan is data. A second plan for CPUs with 32 general registers is a new table and a few new encodings, not a new translator.
 
