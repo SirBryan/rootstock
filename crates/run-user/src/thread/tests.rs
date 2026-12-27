@@ -197,15 +197,13 @@ fn every_register_and_flag_goes_in_and_comes_out_of_a_call() {
 #[test]
 fn every_register_and_flag_comes_out_of_a_jump() {
     let mut b = Bench::new();
-    for stub in [Stub::Lookup, Stub::Link] {
-        let mut frame = b.frame(Bytes::default().jump(stub));
-        for set in 0..1 << FLAGS.len() {
-            frame.eflags = flags(set);
-            let mut after = frame.clone();
-            assert_eq!(b.enter(&mut after), Left::Stub(stub));
-            after.rip = frame.rip;
-            same(&after, &frame);
-        }
+    let mut frame = b.frame(Bytes::default().jump(Stub::Lookup));
+    for set in 0..1 << FLAGS.len() {
+        frame.eflags = flags(set);
+        let mut after = frame.clone();
+        assert_eq!(b.enter(&mut after), Left::Stub(Stub::Lookup));
+        after.rip = frame.rip;
+        same(&after, &frame);
     }
 }
 
@@ -652,7 +650,7 @@ fn code_that_is_written_over_or_linked_runs_as_it_is_now() {
         let mut frame = b.frame(Bytes::default().exit(1));
         let (page, start) = (b.next - cache::PAGE, frame.rip);
         assert_eq!(b.enter(&mut frame), Left::Stub(Stub::Link));
-        let exit = ExitId(frame.gpr[0] as u32);
+        let exit = ExitId(frame.rip);
         let to = b.place(Bytes::default().call(Stub::Op(number)));
         assert!(b.cache.link(exit, to));
         frame.rip = start;

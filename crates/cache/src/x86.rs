@@ -1,13 +1,21 @@
 //! What the cache knows of x86-64's encoding: displacements, relocations, and the stub of an exit.
 
-use unit::{JMP, Reloc};
+use unit::{CALL, JMP, Reloc};
 
 use crate::area::Room;
 use crate::extents::GRAIN;
-use crate::{Addresses, Area, ExitId, Key};
+use crate::{Addresses, Key, NONE};
 
-/// `mov eax, exit; jmp Link`.
-pub(crate) const EXIT_STUB_LEN: u32 = 10;
+/// The stub of an exit, `call Link` and the exit's data. Nothing of it is aligned.
+pub(crate) const EXIT_LEN: u32 = EXIT_CALL + 12;
+/// The call, whose return address is that of the data.
+pub(crate) const EXIT_CALL: u32 = 5;
+/// Where in the data is to which word the exit goes, from its unit's page on, an `i32`: no branch reaches a quarter as far.
+pub(crate) const EXIT_WORD: u32 = 0;
+/// How many bytes in front of the data the displacement of the exit's jump is.
+pub(crate) const EXIT_BACK: u32 = 4;
+/// The index of its link, or [`NONE`].
+pub(crate) const EXIT_LINK: u32 = 8;
 
 /// What [`gate_to`] makes.
 pub(crate) const GATE_LEN: u32 = 28;
@@ -61,21 +69,22 @@ pub(crate) fn relocate(
     Some(())
 }
 
-/// Points the exit with this displacement at a stub of its own, which asks for the link once it is [named](name_exit). Both are
-/// places in the room, and `link` is in reach.
-pub(crate) fn write_exit(room: &mut Room<'_>, exit: u32, stub: u32, link: u64) {
-    room.copy(exit, &stub.wrapping_sub(exit + 4).to_le_bytes());
-    let mut code = [0; EXIT_STUB_LEN as usize];
-    code[0] = 0xb8; // mov eax, imm32
-    code[5] = JMP;
-    let end = room.run(stub) + u64::from(EXIT_STUB_LEN);
-    put(&mut code, 6, &(link.wrapping_sub(end) as u32).to_le_bytes());
+/// Points the exit with this displacement at a stub of its own, which asks for the link: a call, and behind it the exit's data.
+/// It goes to `word` of its page. Both are places in the room, and `link` is in reach.
+pub(crate) fn write_exit(room: &mut Room<'_>, displacement: u32, stub: u32, word: i32, link: u64) {
+    room.copy(
+        displacement,
+        &stub.wrapping_sub(displacement + 4).to_le_bytes(),
+    );
+    let mut code = [0; EXIT_LEN as usize];
+    code[0] = CALL;
+    let data = stub + EXIT_CALL;
+    let mut put = |at: u32, value: u32| put(&mut code, at, &value.to_le_bytes());
+    put(1, link.wrapping_sub(room.run(data)) as u32);
+    put(EXIT_CALL + EXIT_WORD, word.cast_unsigned());
+    put(EXIT_CALL + EXIT_BACK, data - displacement);
+    put(EXIT_CALL + EXIT_LINK, NONE);
     room.copy(stub, &code);
-}
-
-/// Says which exit a stub in the area is for. Nobody runs it yet.
-pub(crate) fn name_exit(area: &mut Area, stub: u32, id: ExitId) {
-    area.copy(stub + 1, &id.0.to_le_bytes());
 }
 
 /// A way into a unit for code from elsewhere, to be at the address `at`: to `entry` if the byte is not 0 that is so

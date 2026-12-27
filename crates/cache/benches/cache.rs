@@ -41,7 +41,7 @@ const WORDS: usize = 40;
 const CODE: usize = 240;
 /// A page's words. The cache does not look into them.
 static COPY: [u32; 4096] = [0; 4096];
-const EXIT_STUB: usize = 10;
+const EXIT_STUB: usize = 17;
 const THREADS: [usize; 3] = [1, 4, 8];
 /// The same, where one more thread does something else.
 const BESIDE: [usize; 3] = [1, 3, 7];
@@ -298,11 +298,9 @@ fn marks(cpus: usize) -> Box<[&'static MarkSet]> {
     (0..cpus).map(set).collect()
 }
 
-/// The exit's number, out of its stub behind the unit's code.
+/// The exit whose stub is there behind the unit's code.
 fn exit(found: Found, index: usize) -> ExitId {
-    let stub = found.host + (CODE + index * EXIT_STUB) as u64;
-    // SAFETY: the stub of a placed unit: nobody writes it, and it stays while the unit does.
-    ExitId(unsafe { ((stub + 1) as *const u32).read_unaligned() })
+    ExitId(found.host + (CODE + index * EXIT_STUB) as u64 + 5)
 }
 
 struct Bench {
@@ -983,10 +981,7 @@ fn full_store() {
                             (unit, host) = (to, Some(next));
                             continue;
                         }
-                        // SAFETY: as in `exit`.
-                        left_by = Some(ExitId(unsafe {
-                            ((its_stub + 1) as *const u32).read_unaligned()
-                        }));
+                        left_by = Some(ExitId(its_stub + 5));
                     }
                     if begin.elapsed() > FOR {
                         b.cache.away(cpu);

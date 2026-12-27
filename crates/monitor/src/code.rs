@@ -179,7 +179,7 @@ pub(crate) fn unreturned(el: El) -> u64 {
 
 /// Whether the stub is called, and not jumped to.
 fn called(stub: Stub) -> bool {
-    !matches!(stub, Stub::Lookup | Stub::Walk | Stub::Link)
+    !matches!(stub, Stub::Lookup | Stub::Walk)
 }
 
 /// Where code of `el` runs, its stubs included.

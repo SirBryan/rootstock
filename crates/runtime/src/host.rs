@@ -45,7 +45,7 @@ impl Frame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Left {
     /// It called a stub: [`Frame::rip`] is the address after the call, which is off the stack
-    /// again. It jumps to [`Stub::Lookup`] and [`Stub::Link`]; then `rip` means nothing.
+    /// again. It jumps to [`Stub::Lookup`] and [`Stub::Walk`]; then `rip` means nothing.
     Stub(Stub),
     /// The CPU refused the memory access of the instruction at [`Frame::rip`], which did nothing.
     ///

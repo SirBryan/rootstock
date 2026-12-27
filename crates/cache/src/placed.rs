@@ -22,7 +22,7 @@ use crate::chunks::CHUNK;
 use crate::extents::GRAIN;
 use crate::image::Notes;
 use crate::orders::step;
-use crate::x86::EXIT_STUB_LEN;
+use crate::x86::{EXIT_CALL, EXIT_LEN};
 use crate::{Area, Found, Key, NONE, Origin, UnitId, level};
 
 pub(crate) struct Placed {
@@ -42,6 +42,12 @@ impl Placed {
         Notes::of(&self.notes)
     }
 
+    /// The address of a word, counted from its page on.
+    pub(crate) fn address(&self, word: i32) -> u64 {
+        let page = self.key.va_page;
+        page.wrapping_add_signed(i64::from(word) * 4)
+    }
+
     /// The number of its page's run.
     pub(crate) fn run(&self) -> Option<u32> {
         let number = self.number.load(Ordering::Acquire);
@@ -53,13 +59,6 @@ struct Slot {
     /// How many units the slot has had before, and how often they fell asleep.
     generation: AtomicU32,
     unit: UnsafeCell<Option<Placed>>,
-}
-
-/// An exit of a unit: where it goes from.
-struct Exit {
-    slot: AtomicU32,
-    /// Words from its unit's page on, an `i32`. No branch reaches a quarter as far.
-    target: AtomicU32,
 }
 
 const EMPTY: Entry = Entry { pc: 0, host: 0 };
@@ -173,7 +172,6 @@ impl<T> Drop for Chunked<T> {
 
 struct Shared {
     slots: Chunked<Slot>,
-    exits: Chunked<Exit>,
     known: Known,
     /// The code areas of EL0 and EL1.
     areas: [Grains; 2],
@@ -218,29 +216,36 @@ impl Shared {
             if offset >= area.len {
                 return None;
             }
-            let slot = area.slots.get(offset / GRAIN)?.load(Ordering::Acquire);
-            let unit = self.slot(slot)?.unit.get();
-            // SAFETY: by the caller's word nobody writes it before the reference is gone.
-            let unit = unsafe { &*unit }.as_ref()?;
+            // SAFETY: the caller's word.
+            let (slot, unit) = unsafe { self.of_grain(area, offset) }?;
             let inside = offset.checked_sub(unit.at)?;
             (inside < unit.code_len).then_some((slot, unit, inside))
         })
     }
 
-    /// The slot of an exit's unit, that unit, and the address that the exit goes to.
+    /// The slot that a place in an area belongs to, and its unit.
     ///
     /// # Safety
     ///
     /// Nobody takes the unit out while the reference is there.
-    unsafe fn exit(&self, exit: u32) -> Option<(u32, &Placed, u64)> {
-        let exit = self.exits.get(exit)?;
-        let slot = exit.slot.load(Ordering::Relaxed);
+    unsafe fn of_grain(&self, area: &Grains, at: u32) -> Option<(u32, &Placed)> {
+        let slot = area.slots.get(at / GRAIN)?.load(Ordering::Acquire);
         let unit = self.slot(slot)?.unit.get();
         // SAFETY: by the caller's word nobody writes it before the reference is gone.
-        let unit = unsafe { &*unit }.as_ref()?;
-        let words = exit.target.load(Ordering::Relaxed).cast_signed();
-        let to = unit.key.va_page.wrapping_add_signed(i64::from(words) * 4);
-        Some((slot, unit, to))
+        Some((slot, unsafe { &*unit }.as_ref()?))
+    }
+
+    /// The slot of the exit whose data is at a place in a level's area, and its unit. `None` if none can be there.
+    ///
+    /// # Safety
+    ///
+    /// As for `of_grain`.
+    unsafe fn whose_exit(&self, level: usize, at: u32) -> Option<(u32, &Placed)> {
+        // SAFETY: the caller's word.
+        let (slot, unit) = unsafe { self.of_grain(&self.areas[level], at) }?;
+        let first = unit.at + unit.code_len + EXIT_CALL;
+        let behind = at.checked_sub(first)?;
+        behind.is_multiple_of(EXIT_LEN).then_some((slot, unit))
     }
 
     fn origin(&self, slot: u32, unit: &Placed, notes: &Notes<'_>, row: Row) -> Option<Origin> {
@@ -278,16 +283,11 @@ impl Units {
             generation: AtomicU32::new(0),
             unit: UnsafeCell::new(None),
         };
-        let exit = || Exit {
-            slot: AtomicU32::new(NONE),
-            target: AtomicU32::new(0),
-        };
         let known = Known::new(code);
         Units {
             bytes: size_of_val(&*known.0),
             shared: Arc::new(Shared {
                 slots: Chunked::new(most, empty),
-                exits: Chunked::new(code / EXIT_STUB_LEN as usize, exit),
                 known,
                 areas: areas.map(Grains::new),
             }),
@@ -391,21 +391,10 @@ impl Units {
         next.is_some()
     }
 
-    /// Notes where an exit goes from, and how many words from its unit's page on it leads.
-    pub(crate) fn put_exit(&mut self, exit: u32, slot: u32, target: i32) {
-        self.bytes += self.shared.exits.make(exit);
-        if let Some(record) = self.shared.exits.get(exit) {
-            record.slot.store(slot, Ordering::Relaxed);
-            record
-                .target
-                .store(target.cast_unsigned(), Ordering::Relaxed);
-        }
-    }
-
-    /// The slot of an exit's unit, that unit, and the address that the exit goes to.
-    pub(crate) fn exit(&self, exit: u32) -> Option<(u32, &Placed, u64)> {
+    /// The slot of the exit whose data is at a place in a level's area, and its unit. `None` if none can be there.
+    pub(crate) fn whose_exit(&self, level: usize, at: u32) -> Option<(u32, &Placed)> {
         // SAFETY: only this `Units` takes units out, and it is borrowed.
-        unsafe { self.shared.exit(exit) }
+        unsafe { self.shared.whose_exit(level, at) }
     }
 
     /// Has a vCPU that goes to an address find its code, which is in a page that is awake.
@@ -492,15 +481,14 @@ impl Left {
             .origin(slot, unit, &notes, notes.side.behind(inside)?)
     }
 
-    /// Whose unit an exit is of, and the address it goes to.
+    /// The unit of an exit whose data is at a place in a level's area.
     ///
     /// # Safety
     ///
-    /// The unit's memory is not freed before this returns.
-    pub(crate) unsafe fn exit(&self, exit: u32) -> Option<(Key, u64)> {
+    /// The unit's memory is not freed as long as the reference is there.
+    pub(crate) unsafe fn whose_exit(&self, level: usize, at: u32) -> Option<&Placed> {
         // SAFETY: the caller's word.
-        let (_, unit, to) = unsafe { self.0.exit(exit) }?;
-        Some((unit.key, to))
+        Some(unsafe { self.0.whose_exit(level, at) }?.1)
     }
 
     /// The code of an address, if a vCPU went there lately and its page is awake. `may` says of its page's number whether

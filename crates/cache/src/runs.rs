@@ -35,6 +35,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use unit::{Ctx, SpaceId};
 
+use crate::links::displacement_of;
 use crate::lock::{Guard, Lock, Waits};
 use crate::marks::{MARKS, Marks, Numbers};
 use crate::moments::{Dropped, Moments};
@@ -1301,25 +1302,19 @@ impl Inner {
         let its = self.placed.of(slot);
         let (key, number) = (its.key, its.run());
         let mut cut = Vec::new();
-        let mut linked = self.slots[slot].linked_here;
-        while linked != NONE {
-            if let Some((_, other, pc)) = self.placed.exit(linked) {
-                let is_straight = self.is_straight(level, linked, slot, pc);
+        for exit in self.linked_to(slot) {
+            if let Some((_, other, pc)) = self.exit(level, exit) {
+                let is_straight = self.is_straight(level, exit, slot, pc);
                 let stays = other.key == key || is_straight && other.run() == number;
                 if !stays {
-                    cut.push(linked);
+                    cut.push(exit);
                 }
             }
-            linked = self.exits[linked].after;
         }
-        let mut own = self.slots[slot].exits;
-        while own != NONE {
-            let to = self.exits[own].to;
-            if to != NONE && self.placed.of(to).run() == Some(from) {
-                cut.push(own);
-            }
-            own = self.exits[own].next;
-        }
+        cut.extend(self.exits_of(slot).filter(|&exit| {
+            let link = self.link_of(level, exit);
+            link.is_some_and(|link| self.placed.of(link.to).run() == Some(from))
+        }));
         for exit in cut {
             self.ask_again(level, exit);
         }
@@ -1327,20 +1322,11 @@ impl Inner {
 
     /// Whether an exit goes to the code of a unit at `pc`, and not to its gate.
     fn is_straight(&self, level: usize, exit: u32, slot: u32, pc: u64) -> bool {
-        let at = self.exits[exit].displacement;
         let area = &self.code[level].area;
+        let at = displacement_of(area, exit);
         let start = self.start_of(slot, pc);
         let to = start.and_then(|start| displacement(area.run(at), self.host_of(level, start)));
         to == Some(area.load(at))
-    }
-
-    /// Cuts one link.
-    pub(crate) fn ask_again(&mut self, level: usize, exit: u32) {
-        let record = &self.exits[exit];
-        let (at, stub) = (record.displacement, record.stub);
-        self.unlink(exit);
-        // Both are in one area, less than 2 GiB long.
-        self.code[level].area.store(at, stub.wrapping_sub(at + 4));
     }
 
     /// Gives back a unit's gates, that nobody can be at.

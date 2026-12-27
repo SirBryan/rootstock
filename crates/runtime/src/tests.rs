@@ -183,7 +183,6 @@ const JNZ: u8 = 5;
 const CALL: u8 = 0xe8;
 const JMP: u8 = unit::JMP;
 const NOP: u8 = 0x90;
-const MOV_EAX: u8 = 0xb8;
 /// `mov rax`, with 8 bytes behind it.
 const MOV_RAX: [u8; 2] = [0x48, 0xb8];
 /// What raises a floating-point exception.
@@ -556,10 +555,6 @@ impl Machine<'_> {
                     frame.rip += 2;
                 }
                 JNZ => frame.rip += 2 + if frame.eflags & ZF == 0 { a as u64 } else { 0 },
-                MOV_EAX => {
-                    gpr[0] = u32::from_le_bytes(bytes(frame.rip + 1)).into();
-                    frame.rip += 5;
-                }
                 0x48 => {
                     gpr[0] = u64::from_le_bytes(bytes(frame.rip + 2));
                     frame.rip += 10;
@@ -596,7 +591,7 @@ impl Machine<'_> {
                     }
                     assert_eq!(op, JMP);
                     // Not to the exit's own stub.
-                    if bytes(to) != [MOV_EAX] {
+                    if bytes(to) != [CALL] {
                         self.leave_unit();
                     }
                     frame.rip = to;

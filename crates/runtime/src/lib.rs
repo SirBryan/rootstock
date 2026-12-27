@@ -527,7 +527,7 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 Left::Stub(Stub::Link) => {
-                    let exit = ExitId(self.frame.gpr[0] as u32);
+                    let exit = ExitId(rip);
                     // SAFETY: the vCPU left by it just now.
                     let Some((pc, found)) = (unsafe { self.cache.follow(self.number, exit) })
                     else {

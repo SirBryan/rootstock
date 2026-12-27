@@ -142,7 +142,7 @@ impl Code {
         let first = self.word(at);
         if first.load(Ordering::Acquire) == 0 {
             let way = match stub {
-                Stub::Lookup | Stub::Link => WAYS + 8,
+                Stub::Lookup => WAYS + 8,
                 _ => WAYS,
             };
             let mut bytes = [0; STUB];

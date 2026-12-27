@@ -22,7 +22,7 @@ use runtime::{
 };
 use state::host::RETURNS;
 use state::{Cpu, Features, Plan, Ready, Vcpu};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
+use unit::{CALL, Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
 
 use super::tlb::{self, Cpus, Drop, KERNEL, KERNEL_ROOT, PAGE, PART, Program};
 use super::turns::{self, Choice, Ran, step, wait};
@@ -95,7 +95,7 @@ const JUMP_LEN: u32 = 5;
 /// Where the unit has its own ARM address, behind the jumps.
 const ITS_PC: u32 = 24;
 /// A jump that is not linked goes to its stub, which is so near to the unit's start. No other unit is.
-const STUBS: u64 = 62;
+const STUBS: u64 = 83;
 
 /// `rsp` of an empty return stack, and the bytes of a pair.
 const EMPTY: u64 = 1 << 16;
@@ -491,14 +491,13 @@ impl<'a> Own<'a> {
             }
             if !el1 && let Some(jump) = JUMPS.iter().find(|jump| to == pc + jump.1) {
                 let start = frame.rip;
-                // The next one's code, its gate or, if the jump is not linked, a stub that has the exit's number.
+                // The next one's code, its gate or, if the jump is not linked, a stub that asks for the link.
                 let next = Own::jump(start + u64::from(jump.0));
                 if (start..start + STUBS).contains(&next) {
                     // SAFETY: a stub's bytes, which were there before the unit.
-                    let stub = unsafe { (next as *const [u8; 5]).read_volatile() };
-                    assert_eq!(stub[0], 0xb8, "a stub: mov eax");
-                    let exit = [stub[1], stub[2], stub[3], stub[4]];
-                    frame.gpr[0] = u32::from_le_bytes(exit).into();
+                    let stub = unsafe { (next as *const u8).read_volatile() };
+                    assert_eq!(stub, CALL, "a stub");
+                    frame.rip = next + 5;
                     return Left::Stub(Stub::Link);
                 }
                 frame.rip = next;

@@ -26,6 +26,7 @@ mod chunks;
 mod extents;
 mod frames;
 mod image;
+mod links;
 mod lock;
 mod maps;
 mod marks;
@@ -67,6 +68,7 @@ use extents::GRAIN;
 use frames::{Absent, Frames};
 pub use image::Image;
 use image::{View, block};
+use links::{Links, displacement_of};
 pub use lock::Waits;
 use lock::{Guard, Line, Lock};
 use marks::Marks;
@@ -82,8 +84,8 @@ use runs::{Asking, Names, Runs};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
 use x86::{
-    EXIT_STUB_LEN, FRONT, FRONT_GATE_LEN, GATE_LEN, GATE_OPCODE, SHUT_JMP, SHUT_LEN, SHUT_OPCODE,
-    behind_gate, displacement, front_gate, gate_to, name_exit, relocate, write_exit,
+    EXIT_CALL, EXIT_LEN, EXIT_WORD, FRONT, FRONT_GATE_LEN, GATE_LEN, GATE_OPCODE, SHUT_JMP,
+    SHUT_LEN, SHUT_OPCODE, behind_gate, displacement, front_gate, gate_to, relocate, write_exit,
 };
 
 /// The largest ARM page.
@@ -170,10 +172,10 @@ impl Origin {
     }
 }
 
-/// An exit of a placed unit, as its stub gets it in `rax`.
+/// An exit of a placed unit: the address behind the call of its stub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct ExitId(pub u32);
+pub struct ExitId(pub u64);
 
 /// A lookup table, for `lookup` and `lookup_mask`. The entry of an ARM address `pc` is `pc << 2 &
 /// mask` bytes from `at`.
@@ -323,9 +325,8 @@ struct Inner {
     runs: Option<Names>,
     /// The first of the slots that are free, or [`NONE`].
     free_slots: u32,
-    exits: Chunks<ExitRecord>,
-    /// The first of the exits that are free, or [`NONE`].
-    free_exits: u32,
+    /// Of the exits that are linked.
+    links: Links,
     /// The pages with live units.
     pages: BTreeMap<Key, Page>,
     /// What others read of them.
@@ -341,7 +342,7 @@ struct Inner {
     slept: u64,
     taken_over: u64,
     /// The first of [`Tally::links`].
-    links: [u64; 4],
+    linking: [u64; 4],
     /// As [`Tally::copies`].
     copies: [u64; 3],
     /// The keys of `pages`, for those awake and those asleep, of EL0 and EL1, in the order they came, woke or
@@ -579,9 +580,9 @@ struct Slot {
     page: Number,
     /// Its bytes, with the stubs of its exits.
     len: u32,
-    /// Its first exit, or [`NONE`].
+    /// The bytes of the latter.
     exits: u32,
-    /// The first of the exits linked to it, or [`NONE`].
+    /// The first of the [links](links::Link) to it, or [`NONE`].
     linked_here: u32,
     /// Of a dropped unit the next one that was dropped with it, of a free slot the next free one, or [`NONE`].
     next: u32,
@@ -680,21 +681,6 @@ enum Old {
     Page(Number),
 }
 
-/// An exit of a placed unit, or a free one, of which only `next` counts.
-struct ExitRecord {
-    /// The next exit of the same unit, or the next free one, or [`NONE`].
-    next: u32,
-    /// Offset of the displacement in the area.
-    displacement: u32,
-    /// Offset of the stub that asks for the link.
-    stub: u32,
-    /// The slot it is linked to, or [`NONE`]. The exits linked to one slot are a list, as thousands
-    /// may be linked to one function: this one's neighbours in it, or [`NONE`].
-    to: u32,
-    before: u32,
-    after: u32,
-}
-
 /// The bytes that a unit takes besides its own allocations: in the trees of free ranges.
 const UNIT_NOTES: usize = 64;
 
@@ -759,8 +745,7 @@ impl Cache {
                 slots: Chunks::new(),
                 gates: [None; 2],
                 free_slots: NONE,
-                exits: Chunks::new(),
-                free_exits: NONE,
+                links: Links::new(),
                 pages: BTreeMap::new(),
                 places,
                 records,
@@ -770,7 +755,7 @@ impl Cache {
                 gone: [0; 5],
                 slept: 0,
                 taken_over: 0,
-                links: [0; 4],
+                linking: [0; 4],
                 copies: [0; 3],
                 by_age: Default::default(),
                 ages: 0,
@@ -994,7 +979,7 @@ impl Cache {
         Ok((placed, inner.code[level].area.run(at)))
     }
 
-    /// Writes a unit into a room, but for what its exits are called. `None` if something it needs is out of reach. A hot path, so
+    /// Writes a unit into a room, ready to run. `None` if something it needs is out of reach. A hot path, so
     /// without the lock.
     fn write<'a>(
         &self,
@@ -1036,8 +1021,8 @@ impl Cache {
         }
         room.copy(0, view.code);
         relocate(&mut room, view.relocs().flatten(), key, addresses)?;
-        for (displacement, stub, _) in ready.exits() {
-            write_exit(&mut room, displacement, stub, link);
+        for (displacement, stub, word) in ready.exits() {
+            write_exit(&mut room, displacement, stub, word, link);
         }
         Some(Written { room, gates, front })
     }
@@ -1220,19 +1205,32 @@ impl Cache {
     /// This vCPU has just left a unit by that exit, and has not been [`Cache::quiet`] or away since.
     #[must_use]
     pub unsafe fn follow(&self, cpu: usize, exit: ExitId) -> Option<(u64, Option<Found>)> {
+        let (level, at) = self.place_of(exit)?;
         // SAFETY: whoever frees the unit waits for this vCPU.
-        let (Key { ctx, .. }, pc) = unsafe { self.left.exit(exit.0) }?;
+        let unit = unsafe { self.left.whose_exit(level, at) }?;
+        // SAFETY: the area lives as long as the cache, and the stub was written before anybody knew of the unit.
+        let word = unsafe { self.codes[level].word(at + EXIT_WORD) };
+        let (ctx, pc) = (unit.key.ctx, unit.address(word.cast_signed()));
         // SAFETY: it is in a unit.
         if let Some(to) = unsafe { self.left.known(ctx, pc, self.may(cpu)) }
             .or_else(|| self.at_address(cpu, ctx, pc))
         {
-            if let Some(mut inner) = self.lock_for(exit.0.into()) {
+            let place = (level, at);
+            if let Some(mut inner) = self.lock_for(exit.0) {
                 inner.know(to);
-                inner.link(exit, to, &self.moments);
+                inner.link(place, to, &self.moments);
             }
             return Some((pc, Some(to)));
         }
         Some((pc, None))
+    }
+
+    /// The level of an exit, and where its data is in that level's area.
+    fn place_of(&self, exit: ExitId) -> Option<(usize, u32)> {
+        (0..).zip(&self.codes).find_map(|(level, area)| {
+            let at = u32::try_from(exit.0.checked_sub(area.run(0))?).ok()?;
+            (at <= area.len() - (EXIT_LEN - EXIT_CALL)).then_some((level, at))
+        })
     }
 
     /// The code of an address, if the vCPU may enter the page: it has found it by a walk since it was last dropped. A hot path, so
@@ -1323,10 +1321,13 @@ impl Cache {
     /// Makes an exit jump to `to`, by a gate unless whoever may be in the one may be in the other. False, and nothing changes, if
     /// either unit is gone, `to` is not where the exit goes, or somebody else has the lock and few have come before.
     pub fn link(&self, exit: ExitId, to: Found) -> bool {
-        let Some(mut inner) = self.lock_for(exit.0.into()) else {
+        let Some(place) = self.place_of(exit) else {
             return false;
         };
-        let linked = inner.link(exit, to, &self.moments);
+        let Some(mut inner) = self.lock_for(exit.0) else {
+            return false;
+        };
+        let linked = inner.link(place, to, &self.moments);
         if linked {
             inner.know(to);
         }
@@ -1698,10 +1699,10 @@ impl Cache {
             taken_over: inner.taken_over,
             copies: inner.copies,
             links: [
-                inner.links[0],
-                inner.links[1],
-                inner.links[2],
-                inner.links[3],
+                inner.linking[0],
+                inner.linking[1],
+                inner.linking[2],
+                inner.linking[3],
                 self.busy.load(Ordering::Relaxed),
             ],
             gone_for_notes: gone(Why::Notes),
@@ -1974,7 +1975,6 @@ impl Inner {
         Written { room, gates, front }: Written<'_>,
         starts: &mut Vec<Start>,
     ) -> Option<(UnitId, u32)> {
-        let all_exits = ready.exits();
         let Ready {
             view,
             len,
@@ -1982,6 +1982,7 @@ impl Inner {
             kept,
         } = ready;
         let code_len = view.code.len() as u32;
+        let exits = view.exits().len() as u32 * EXIT_LEN;
         let level = level(key.ctx);
         let slot = match self.free_slots {
             NONE => self.slots.len() as u32,
@@ -2000,21 +2001,6 @@ impl Inner {
         self.gates[level] = gates;
         let first = front.filter(|&(run, _)| number == Some(run));
         let first = first.map(|(_, word)| word);
-        let mut exits = NONE;
-        for (displacement, stub, word) in all_exits {
-            let (displacement, stub) = (at + displacement, at + stub);
-            exits = self.add_exit(ExitRecord {
-                next: exits,
-                displacement,
-                stub,
-                to: NONE,
-                before: NONE,
-                after: NONE,
-            });
-            self.placed.put_exit(exits, slot, word);
-            name_exit(&mut self.code[level].area, stub, ExitId(exits));
-        }
-
         let id = UnitId {
             slot,
             generation: self.placed.generation(slot),
@@ -2098,16 +2084,6 @@ impl Inner {
         }
     }
 
-    fn add_exit(&mut self, exit: ExitRecord) -> u32 {
-        let id = self.free_exits;
-        if id == NONE {
-            return self.exits.push(exit);
-        }
-        self.free_exits = self.exits[id].next;
-        self.exits[id] = exit;
-        id
-    }
-
     /// Notes where a vCPU goes. What is only linked beforehand is not noted: it would take the place of what runs.
     fn know(&mut self, to: Found) {
         if let Some(key) = self.live(to.unit).map(|unit| unit.key) {
@@ -2115,16 +2091,17 @@ impl Inner {
         }
     }
 
-    fn link(&mut self, exit: ExitId, to: Found, moments: &Moments) -> bool {
+    /// Links the exit at a place in a level's area.
+    fn link(&mut self, (level, exit): (usize, u32), to: Found, moments: &Moments) -> bool {
         const LINKED: usize = 0;
         const GONE: usize = 1;
         const ASLEEP: usize = 2;
         const FULL: usize = 3;
-        let Some((slot, from, pc)) = self.placed.exit(exit.0) else {
+        let Some((slot, from, pc)) = self.exit(level, exit) else {
             return false;
         };
         let Some(target) = self.live(to.unit) else {
-            self.links[GONE] += 1;
+            self.linking[GONE] += 1;
             return false;
         };
         let straight = self.may_go_straight((slot, from), (to.unit.slot, target), moments);
@@ -2132,7 +2109,7 @@ impl Inner {
         let (from, target) = (from.key, target.key);
         // One context is one level, so both are in one area.
         if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx {
-            self.links[GONE] += 1;
+            self.linking[GONE] += 1;
             return false;
         }
         // The page that a vCPU leaves may wake in another run than it is in.
@@ -2140,29 +2117,24 @@ impl Inner {
             .record_of(slot)
             .is_none_or(|code| code.run() == Code::ASLEEP);
         if sleeps && target_run.is_some() {
-            self.links[ASLEEP] += 1;
+            self.linking[ASLEEP] += 1;
             return false;
         }
-        let (level, at) = (level(from.ctx), self.exits[exit.0].displacement);
         let to_host = if straight {
             Some(to.host)
         } else {
             self.way_to(&target, to)
         };
-        let run = self.code[level].area.run(at);
+        let area = &self.code[level].area;
+        let at = displacement_of(area, exit);
+        let run = area.run(at);
         let Some(distance) = to_host.and_then(|to| displacement(run, to)) else {
-            self.links[FULL] += 1;
+            self.linking[FULL] += 1;
             return false;
         };
-        self.unlink(exit.0);
-        let after = core::mem::replace(&mut self.slots[to.unit.slot].linked_here, exit.0);
-        if after != NONE {
-            self.exits[after].before = exit.0;
-        }
-        let record = &mut self.exits[exit.0];
-        (record.to, record.before, record.after) = (to.unit.slot, NONE, after);
+        self.add_link(level, exit, to.unit.slot);
         self.code[level].area.store(at, distance);
-        self.links[LINKED] += 1;
+        self.linking[LINKED] += 1;
         true
     }
 
@@ -2180,15 +2152,12 @@ impl Inner {
         if !self.slots[slot].live {
             return;
         }
-        let mut next = self.slots[slot].exits;
-        while next != NONE {
-            let exit = next;
-            let record = &self.exits[exit];
-            next = record.next;
-            if record.to != NONE {
+        let level = level(key.ctx);
+        for exit in self.exits_of(slot) {
+            if self.link_of(level, exit).is_some() {
                 continue;
             }
-            let Some((_, _, pc)) = self.placed.exit(exit) else {
+            let Some((_, _, pc)) = self.exit(level, exit) else {
                 continue;
             };
             let inside = pc.wrapping_sub(key.va_page);
@@ -2198,7 +2167,7 @@ impl Inner {
                 self.awake(key.ctx, pc, |its| its == run)
             };
             if let Some(to) = to {
-                self.link(ExitId(exit), to, moments);
+                self.link((level, exit), to, moments);
             }
         }
     }
@@ -2228,32 +2197,25 @@ impl Inner {
         let level = level(key.ctx);
         let mut links = Vec::new();
         for slot in slots_of(&page.starts) {
-            let mut linked = self.slots[slot].linked_here;
-            while linked != NONE {
-                links.push(linked);
-                linked = self.exits[linked].after;
-            }
-            let mut own = self.slots[slot].exits;
-            while own != NONE {
-                links.push(own);
-                own = self.exits[own].next;
-            }
+            links.append(&mut self.linked_to(slot));
+            links.extend(self.exits_of(slot));
         }
         for exit in links {
-            let slot = self.exits[exit].to;
-            let Some((from_slot, from, pc)) = self.placed.exit(exit).filter(|_| slot != NONE)
-            else {
+            let Some(slot) = self.link_of(level, exit).map(|link| link.to) else {
+                continue;
+            };
+            let Some((from_slot, from, pc)) = self.exit(level, exit) else {
                 continue;
             };
             let to = self.placed.of(slot);
             if !self.may_go_straight((from_slot, from), (slot, to), moments) {
                 continue;
             }
-            let at = self.exits[exit].displacement;
             let host = self
                 .start_of(slot, pc)
                 .map(|start| self.host_of(level, start));
             let area = &mut self.code[level].area;
+            let at = displacement_of(area, exit);
             if let Some(distance) = host.and_then(|host| displacement(area.run(at), host)) {
                 area.store(at, distance);
             }
@@ -2267,24 +2229,6 @@ impl Inner {
         let starts = &self.pages.get(&key)?.starts;
         let mut of_word = starts.entries().of(word);
         of_word.find(|start| start.slot == slot)
-    }
-
-    /// Forgets where an exit is linked to. The jump itself stays.
-    fn unlink(&mut self, exit: u32) {
-        let record = &mut self.exits[exit];
-        let to = core::mem::replace(&mut record.to, NONE);
-        let (before, after) = (record.before, record.after);
-        if to == NONE {
-            return;
-        }
-        if after != NONE {
-            self.exits[after].before = before;
-        }
-        if before == NONE {
-            self.slots[to].linked_here = after;
-        } else {
-            self.exits[before].after = after;
-        }
     }
 
     fn table(&mut self, ctx: Ctx) -> Option<Table> {
@@ -2318,7 +2262,7 @@ impl Inner {
     /// The bytes that everything kept about units takes from the allocator.
     fn noted(&self) -> usize {
         let runs = self.runs.as_ref().map_or(0, Names::bytes);
-        let records = self.slots.bytes() + self.exits.bytes() + self.placed.bytes() + runs;
+        let records = self.slots.bytes() + self.links.bytes() + self.placed.bytes() + runs;
         let old = self.old.bytes() + self.old_bytes + self.records.bytes();
         self.notes + self.retired.bytes() + old + records
     }
@@ -2536,18 +2480,17 @@ impl Inner {
         let slots = slots_of(&cut);
         let mut first = NONE;
         for &slot in slots.iter().rev() {
-            self.cut_links(slot, None);
+            self.cut_links(level, slot, None);
             let unit = &mut self.slots[slot];
             assert!(unit.live, "a unit was dropped twice");
             unit.live = false;
             unit.next = core::mem::replace(&mut first, slot);
-            let (len, notes, mut own) = (unit.len, unit.notes, unit.exits);
+            let (len, notes) = (unit.len, unit.notes);
             let gates = self.blocks(level, slot).count() as u32 * Block::LEN;
             self.unfreed[level] += len.next_multiple_of(GRAIN) + gates;
             self.unfreed_notes += notes as usize;
-            while own != NONE {
-                self.unlink(own);
-                own = self.exits[own].next;
+            for exit in self.exits_of(slot) {
+                self.unlink(level, exit);
             }
         }
         self.clear_entries(key, &cut);
@@ -2572,7 +2515,7 @@ impl Inner {
             }
             self.clear_entries(key, &starts);
             for slot in slots {
-                self.cut_links(slot, Some(key));
+                self.cut_links(level(key.ctx), slot, Some(key));
                 if self.runs.is_some() {
                     // It may wake in another run than what it leads to.
                     self.cut_own(slot, key);
@@ -2600,38 +2543,6 @@ impl Inner {
             self.places.unlist(key, page.wide.take());
         }
         can
-    }
-
-    /// Has the exits of a unit ask again that are linked to other pages than its own.
-    fn cut_own(&mut self, slot: u32, key: &Key) {
-        let mut own = self.slots[slot].exits;
-        while own != NONE {
-            let to = self.exits[own].to;
-            if to != NONE && self.placed.of(to).key != *key {
-                self.ask_again(level(key.ctx), own);
-            }
-            own = self.exits[own].next;
-        }
-    }
-
-    /// Has the exits that are linked to a unit ask again, but for those of the page `but`.
-    fn cut_links(&mut self, slot: u32, but: Option<&Key>) {
-        let mut linked = self.slots[slot].linked_here;
-        while linked != NONE {
-            let record = &self.exits[linked];
-            let next = record.after;
-            let (at, stub) = (record.displacement, record.stub);
-            let from = self.placed.exit(linked).map(|(_, from, _)| from.key);
-            if let Some(from) = from
-                && Some(&from) != but
-            {
-                self.unlink(linked);
-                // Both are in one area, less than 2 GiB long.
-                let distance = stub.wrapping_sub(at + 4);
-                self.code[level(from.ctx)].area.store(at, distance);
-            }
-            linked = next;
-        }
     }
 
     /// Takes a page's units out of what vCPUs know, and out of the lookup table of its context.
@@ -2698,11 +2609,7 @@ impl Inner {
         while dropped != NONE {
             let slot = dropped;
             let Slot {
-                len,
-                exits,
-                notes,
-                next,
-                ..
+                len, notes, next, ..
             } = self.slots[slot];
             dropped = next;
             let Some(unit) = self.placed.take(slot) else {
@@ -2719,12 +2626,6 @@ impl Inner {
             self.units -= 1;
             self.notes -= notes as usize;
             self.unfreed_notes -= notes as usize;
-            let mut exit = exits;
-            while exit != NONE {
-                let next = core::mem::replace(&mut self.exits[exit].next, self.free_exits);
-                self.free_exits = exit;
-                exit = next;
-            }
             // A generation that has gone round could name an old unit: leave the slot out.
             if self.placed.renew(slot) {
                 self.slots[slot].next = core::mem::replace(&mut self.free_slots, slot);
@@ -2756,7 +2657,7 @@ struct Written<'a> {
 impl<'a> Ready<'a> {
     /// Of each exit: where its displacement is in the unit, where its stub is, and the word it goes to.
     fn exits(&self) -> impl Iterator<Item = (u32, u32, i32)> + use<'a> {
-        let stubs = (self.view.code.len() as u32..).step_by(EXIT_STUB_LEN as usize);
+        let stubs = (self.view.code.len() as u32..).step_by(EXIT_LEN as usize);
         let exits = self.view.exits().zip(stubs);
         exits.map(|(exit, stub)| (exit.host + 1, stub, exit.word))
     }
@@ -2771,7 +2672,7 @@ impl<'a> Ready<'a> {
         Some(Ready {
             len: gate
                 .checked_add(code)?
-                .checked_add(stubs.checked_mul(EXIT_STUB_LEN)?)?,
+                .checked_add(stubs.checked_mul(EXIT_LEN)?)?,
             // The block that a page's vector is in may be twice as large as what it needs.
             kept: UNIT_NOTES + block(&*notes) + 2 * view.entries().len() * size_of::<Start>(),
             view,

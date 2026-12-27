@@ -211,7 +211,7 @@ pub(super) fn run(number: u32) -> ! {
 /// Every register and flag goes in and comes out, by a stub that is called and one that is jumped to.
 fn registers(b: &mut Bench) {
     let mut call = b.frame(Bytes::default().call(Stub::Svc));
-    let mut jump = b.frame(Bytes::default().jump(Stub::Link));
+    let mut jump = b.frame(Bytes::default().jump(Stub::Lookup));
     for set in 0..1 << FLAGS.len() {
         for control in [0x1f80, 0x3f80, 0x5fbf, 0xffff] {
             (call.eflags, call.mxcsr) = (flags(set), control);
@@ -222,7 +222,7 @@ fn registers(b: &mut Bench) {
             after.rip = call.rip;
             same(&after, &call);
             after = jump.clone();
-            assert_eq!(b.enter(&mut after), Left::Stub(Stub::Link));
+            assert_eq!(b.enter(&mut after), Left::Stub(Stub::Lookup));
             after.rip = jump.rip;
             same(&after, &jump);
         }

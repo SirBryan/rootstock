@@ -7,7 +7,7 @@ use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
-use unit::{Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Unit};
+use unit::{CALL, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, SpaceId, Unit};
 
 use super::*;
 use crate::area::load_16;
@@ -266,9 +266,11 @@ impl Bench {
     /// The exit whose stub the unit's jump goes to.
     fn asked(&self, found: Found) -> ExitId {
         let stub = jump(found.host + 3);
-        assert_eq!(read::<1>(stub), [0xb8]);
-        assert_eq!(jump(stub + 5), self.at.0);
-        ExitId(u32::from_le_bytes(read(stub + 1)))
+        assert_eq!(read::<1>(stub), [CALL]);
+        let distance = i32::from_le_bytes(read(stub + 1));
+        let behind = stub + 5;
+        assert_eq!(behind.wrapping_add_signed(distance.into()), self.at.0);
+        ExitId(behind)
     }
 }
 
@@ -2557,7 +2559,36 @@ fn slots_and_exits_are_used_again() {
     // Nobody is waited for, so each page is freed before the next is cut, but for the last.
     let inner = b.cache.inner.lock();
     assert!(inner.slots.len() <= 4, "{}", inner.slots.len());
-    assert!(inner.exits.len() <= 8, "{}", inner.exits.len());
+    assert!(inner.links.len() <= 8, "{}", inner.links.len());
+}
+
+/// It may be from before other code came to the place.
+#[test]
+fn no_place_but_that_of_an_exit_is_linked() {
+    let b = bench();
+    let from = b.place(key(1, A), &piece(0, PAGE as i64)).unwrap();
+    let to = b.place(key(2, A + PAGE), &piece(0, 0)).unwrap();
+    let exit = b.asked(from);
+    let code = from.host..from.host + 64;
+    let others = [0, u64::MAX].into_iter().chain(code);
+    for other in others.filter(|&other| other != exit.0) {
+        assert!(!b.cache.link(ExitId(other), to), "{other:x}");
+    }
+    assert!(b.cache.link(exit, to));
+}
+
+/// Most units have some that nobody ever takes.
+#[test]
+fn only_a_linked_exit_has_a_record() {
+    let b = bench();
+    let from = b.place(key(1, A), &piece(0, PAGE as i64)).unwrap();
+    let to = b.place(key(2, A + PAGE), &piece(0, 0)).unwrap();
+    assert_eq!(b.cache.inner.lock().links.len(), 0);
+    let exit = b.asked(from);
+    for _ in 0..3 {
+        assert!(b.cache.link(exit, to));
+    }
+    assert_eq!(b.cache.inner.lock().links.len(), 1);
 }
 
 #[test]

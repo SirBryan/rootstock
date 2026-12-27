@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::vec;
 
-use unit::{Exit, JMP, Reloc, SpaceId, Unit};
+use unit::{CALL, Exit, JMP, Reloc, SpaceId, Unit};
 
 use super::*;
 use crate::area::load_16;
@@ -357,13 +357,13 @@ impl Vcpu<'_> {
                 }
                 let next = self.run(host, pc);
                 // SAFETY: a stub's bytes, written before the unit could be found, or a unit's.
-                let stub = unsafe { (next as *const [u8; 5]).read_volatile() };
+                let stub = unsafe { (next as *const u8).read_volatile() };
                 // No unit begins with such an address.
-                if stub[0] == 0xb8 {
+                if stub == CALL {
                     self.come_out();
                     inside = false;
                     assert!(next - host < 64, "another unit's stub");
-                    let exit = ExitId(u32::from_le_bytes(stub[1..].try_into().unwrap()));
+                    let exit = ExitId(next + 5);
                     // SAFETY: it read the exit from the unit it is in.
                     let (to, awake) = unsafe { self.cache.follow(self.number, exit) }.unwrap();
                     pc = to;

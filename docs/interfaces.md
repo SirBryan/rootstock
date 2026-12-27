@@ -252,6 +252,8 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   Under QEMU, macOS 26 starts to its desktop and runs Safari with plain signatures; PACGA was Arm's own there.
 - **A direct branch out of a unit goes through a `jmp` of its own**, and only that is linked. Linking the `call` or `jcc` itself takes up to 4 % fewer instructions and no fewer cycles, as these CPUs
   follow a jump they know at next to no cost.
+- **An exit is known by the place of its stub**, which the cache writes behind the unit's code: `call Link` and 12 bytes of data, which are the word it goes to, how far in front the `jmp`'s displacement is, and the
+  number of its link. Only an exit that is linked has a record elsewhere, of 16 bytes, for the list of those that lead to one unit.
 - **A unit changes no guest-visible state it did not get from the ARM code**, and calls nothing but stubs.
 
 ```rust
@@ -266,7 +268,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 |---|---|
 | `Lookup` | `rax` = ARM address: find or make code, jump there. The host may look into tables first, which may change `rcx`, `xmm0` and the flags |
 | `Walk` | The same behind a gate that was shut (section 7): the runtime does not ask the lookup table, which led there or has nothing better. No unit names it. In the monitor a shut gate comes here by code that asks the table first (`way::shut`), and goes on by itself if the entry's gate is open |
-| `Link(exit)` | A direct branch not yet linked |
+| `Link` | A direct branch not yet linked: the address behind the call is its `ExitId` |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |
 | `Hvc` in EL1 | Only for what the unit does not answer itself: `hvc #0` with one of `el1::psci::OFTEN` in W0, by which macOS sets keys at each switch between programs, is X0 = 0 and nothing else, as nothing here has a key |
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
