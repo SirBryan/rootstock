@@ -319,6 +319,18 @@ The first run is made of more and smaller units, with registers stored and loade
 For python the second line is not from denser code: in profiles, translated code took as long in all three. The runtime took less, as it read, checked and placed 18 MiB of units and not 28: about 12 % of the run instead of 16. So the
 thing to make cheaper is a unit that comes from the file.
 
+**The tables of `goto *table[n]`**, which hold whole addresses, were read as a switch's are, so that an interpreter's main loop is one unit in which registers stay and each jump goes straight to its code. It is not in. Many labels lie in
+other pages of 16 KiB than the jump: Python's loop is longer than one, so it was done where at least half are in the page. User cycles against the same code without it, the middle of pairs that each have another layout of the units, with their number
+(2026-12-26, `dist`):
+
+| | python | lua | sqlite |
+|---|--:|--:|--:|
+| 13th-generation Core | -0.15 % (37) | -0.55 % (16) | -0.10 % (48) |
+| Zen 4, with much other work | -3.1 % (15), -2.2 % (8) | +0.9 % (51) | 0.0 % (26) |
+
+The form without that rule took 5 % longer in python and 2.4 % less in lua on Zen 4, in one layout each. What is less than 5 % needs many layouts. Nor do these jumps go wrong often: 0.04 to 0.11 in 1,000 instructions in these programs on Zen 4, about 1 % of their cycles.
+A small interpreter whose every jump Zen 4 guesses wrong in place (11 million of them, in each of 24 layouts) is guessed right if the lookup is reached by one more jump, but that one costs python 1.4 % and lua 1.3 % on the Core.
+
 **Units end where others of their page begin** ([interfaces.md](interfaces.md), section 5). What that saves in a first start of macOS 26 without a file, up to 60 s after ssh answers (2026-12-26, one start each, `counts`):
 
 | | before | since |
