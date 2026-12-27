@@ -166,7 +166,11 @@ impl Inner {
 
     /// Tells that a link is there, which took from `since` on, by [`regret::now`]. Whether it went before, for each of the reasons.
     pub(crate) fn tell_made(&self, level: usize, exit: u32, since: u64) -> [bool; 3] {
-        let name = if regret::ON { self.name_of(level, exit) } else { None };
+        let name = if regret::ON {
+            self.name_of(level, exit)
+        } else {
+            None
+        };
         [Bound::LinkGone, Bound::LinkAsleep, Bound::LinkRun].map(|why| {
             name.is_some_and(|name| {
                 let again = regret::needed(why, name);

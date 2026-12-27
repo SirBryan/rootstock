@@ -30,6 +30,11 @@ bounds! {
     AtHand "units at hand" [],
     /// There were more units that this run has added to the file than are noted.
     Added "units that the file got" [],
+    /// Where an address leads by the last lookup table that translated code looks at. Another address took its place. The cost is from
+    /// where the runtime looks for the code on, without the way out of the code and back.
+    Jumps "jumps in the lookup tables" [],
+    /// Where an address leads that a vCPU left the code for. The cost is the same.
+    Known "code that a way out leads to" [],
     /// A jump from one unit to another, of which one went.
     LinkGone "links as a unit went" [],
     /// The same, and the page of one fell asleep or moved.

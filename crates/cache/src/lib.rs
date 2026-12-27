@@ -1411,6 +1411,7 @@ impl Cache {
         let unit = unsafe { self.left.whose_exit(level, at) }?;
         // SAFETY: the area lives as long as the cache, and the stub was written before anybody knew of the unit.
         let word = unsafe { self.codes[level].word(at + EXIT_WORD) };
+        let since = regret::now();
         let (ctx, pc) = (unit.key.ctx, unit.address(word.cast_signed()));
         // SAFETY: it is in a unit.
         if let Some(to) = unsafe { self.left.known(ctx, pc, self.may(cpu)) }
@@ -1418,7 +1419,7 @@ impl Cache {
         {
             let place = (level, at);
             if let Some(mut inner) = self.lock_for(exit.0) {
-                inner.know(to);
+                inner.know(to, since);
                 inner.link(place, to, &self.moments);
             }
             return Some((pc, Some(to)));
@@ -1537,7 +1538,7 @@ impl Cache {
         };
         let linked = inner.link(place, to, &self.moments);
         if linked {
-            inner.know(to);
+            inner.know(to, regret::now());
         }
         linked
     }
@@ -1598,7 +1599,7 @@ impl Cache {
     /// or the unit is of another context, or if somebody else has the lock and few have come before: the vCPU can go there without.
     pub fn enter(&self, table: Table, to: Found) -> bool {
         let inner = self.lock_for(to.pc);
-        inner.is_some_and(|mut inner| inner.enter(table, to))
+        inner.is_some_and(|mut inner| inner.enter(table, to, regret::now()))
     }
 
     /// The code of an address that a vCPU goes to, as [`Cache::follow`] finds it. Its `table` leads there from then on, unless
@@ -1609,6 +1610,7 @@ impl Cache {
     /// This vCPU is not away, and what is returned is of no use to it after its next [`Cache::quiet`].
     #[must_use]
     pub unsafe fn follow_in(&self, cpu: usize, table: Table, pc: u64) -> Option<Found> {
+        let since = regret::now();
         // SAFETY: the caller's word.
         if let Some(to) = unsafe { self.left.known(table.ctx, pc, self.may(cpu)) }
             .or_else(|| self.at_address(cpu, table.ctx, pc))
@@ -1618,7 +1620,7 @@ impl Cache {
             if !self.look_up(table, pc).is_some_and(is_there)
                 && let Some(mut inner) = self.lock_for(pc)
             {
-                inner.enter(table, to);
+                inner.enter(table, to, since);
             }
             return Some(to);
         }
@@ -2388,9 +2390,9 @@ impl Inner {
     }
 
     /// Notes where a vCPU goes. What is only linked beforehand is not noted: it would take the place of what runs.
-    fn know(&mut self, to: Found) {
+    fn know(&mut self, to: Found, since: u64) {
         if let Some(key) = self.live(to.unit).map(|unit| unit.key) {
-            self.placed.know(&key, to);
+            self.placed.know(&key, to, since);
         }
     }
 
@@ -2777,7 +2779,8 @@ impl Inner {
         core::iter::successors(last, move |&block| some(Block::read(area, block).0))
     }
 
-    fn enter(&mut self, table: Table, to: Found) -> bool {
+    /// Writes a jump into a table. It was asked for at `since`, by [`regret::now`].
+    fn enter(&mut self, table: Table, to: Found, since: u64) -> bool {
         let Some(key) = self.live(to.unit).map(|unit| unit.key) else {
             return false;
         };
@@ -2793,16 +2796,25 @@ impl Inner {
         if self.tables[level].area.run(at) != table.at {
             return false;
         }
-        self.placed.know(&key, to);
+        self.placed.know(&key, to, since);
         let Some(host) = self.way_to(&key, to) else {
             return false;
         };
         let entry = Entry { pc: to.pc, host };
         let second = self.second_place((level, at), to.pc);
         let area = &mut self.tables[level].area;
-        area.store_entry(at + entry_offset(to.pc, table.mask), entry);
+        let first = at + entry_offset(to.pc, table.mask);
+        let last = area.entry(second.unwrap_or(first));
+        area.store_entry(first, entry);
         if let Some(second) = second {
             area.store_entry(second, entry);
+        }
+        if regret::ON {
+            let name = |pc| regret::hash(&[table.ctx.0.into(), pc]);
+            if last.host != 0 && last.pc != to.pc {
+                regret::thrown(regret::Bound::Jumps, name(last.pc));
+            }
+            regret::needed(regret::Bound::Jumps, name(to.pc)).took(since);
         }
         true
     }

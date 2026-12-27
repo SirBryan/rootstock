@@ -15,6 +15,7 @@ use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use regret::Bound;
 use unit::{Ctx, Row};
 
 use crate::area::{Entry, load_16, store_16};
@@ -88,6 +89,11 @@ impl Known {
         let mixed = (pc >> 2 ^ of).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let place = mixed >> (u64::BITS - self.0.len().ilog2());
         NonNull::from(&self.0[place as usize]).cast()
+    }
+
+    /// Stands for `other` at the place that `pc` has too: an entry doesn't say its context, but with another one it has another place.
+    fn name_there(&self, ctx: Ctx, pc: u64, other: u64) -> u64 {
+        regret::hash(&[self.at(ctx, pc).addr().get() as u64, other])
     }
 
     fn get(&self, ctx: Ctx, pc: u64) -> Entry {
@@ -413,14 +419,22 @@ impl Units {
     }
 
     /// Has a vCPU that goes to an address find its code, which is in a page that is awake.
-    pub(crate) fn know(&mut self, key: &Key, to: Found) {
+    pub(crate) fn know(&mut self, key: &Key, to: Found, since: u64) {
         let entry = Entry {
             pc: to.pc,
             host: to.host,
         };
         let known = &self.shared.known;
-        if known.get(key.ctx, to.pc) != entry {
-            known.set(key.ctx, to.pc, entry);
+        let before = known.get(key.ctx, to.pc);
+        if before == entry {
+            return;
+        }
+        known.set(key.ctx, to.pc, entry);
+        if regret::ON {
+            if before != EMPTY && before.pc != to.pc {
+                regret::thrown(Bound::Known, known.name_there(key.ctx, to.pc, before.pc));
+            }
+            regret::needed(Bound::Known, known.name_there(key.ctx, to.pc, to.pc)).took(since);
         }
     }
 
