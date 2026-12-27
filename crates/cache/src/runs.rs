@@ -1738,6 +1738,7 @@ impl Names {
         drop(run);
         self.at.entry(whose).or_default().push(number);
         self.count += 1;
+        regret::filled(regret::Bound::Marked, self.count as u64, MARKS as u64);
         if whose.2 || whose.0.has(Ctx::EL1) {
             self.note_for_all(whose, number);
         }

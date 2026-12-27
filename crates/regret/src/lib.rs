@@ -29,7 +29,7 @@ bounds! {
     /// There were more units at hand than may be.
     AtHand "units at hand" [],
     /// There were more units that this run has added to the file than are noted.
-    Added "units that the file got" [],
+    Added "units that the file got" ["cache/store/table.rs ROWS"],
     /// Where an address leads by the last lookup table that translated code looks at. Another address took its place. The cost is from
     /// where the runtime looks for the code on, without the way out of the code and back.
     Jumps "jumps in the lookup tables" [],
@@ -49,9 +49,9 @@ bounds! {
     /// again, from the walk of ARM's tables on.
     Spaces "pages of programs beyond those with tables" ["mmu/shadow.rs SETS"],
     /// The same, and it went as the vCPU had no frames left for tables.
-    Frames "pages for want of frames for tables" [],
+    Frames "pages for want of frames for tables" ["monitor/shares.rs MOST"],
     /// The same, and it went as its program had missed too many `TLBI`s to follow them all.
-    Missed "pages of programs that missed too many TLBIs" ["mmu/shadow.rs RECENT"],
+    Missed "pages of programs that missed too many TLBIs" ["mmu/shadow.rs RECENT", "monitor/tables.rs LOG"],
     /// The walk to a device's page, which another one's took the place of. The cost is that of the next walk there.
     Devices "walks to pages of devices" ["mmu/shadow.rs DEVICES"],
     /// 32 MiB with global pages that got no place. From then on a `TLBI` for one program is for all, so what this costs is with the pages.
@@ -71,6 +71,12 @@ bounds! {
     Parts "parts of the kernel's half" ["mmu/shadow/places.rs MOST"],
     /// The digest of a page whose units went. All go at once. The cost is that of reading the page again.
     Digests "digests of pages that made room" ["cache/lib.rs REMEMBERED"],
+    /// A page of code has a number. If none is left, the pages used longest ago go.
+    Numbered "pages of code with a number" ["cache/pages.rs MOST"],
+    /// The same for the runs that pages are in, each of which has a mark.
+    Marked "runs of pages with a mark" ["cache/marks.rs MARKS"],
+    /// A translation took so long that it isn't known any more whether a drop was for it: it begins again.
+    Overtaken "translations that took too long to check" ["cache/moments.rs KEPT"],
     /// The words of a page that need help for a tag in an address, which its units are made without. All go at once. What it costs isn't
     /// known: they are met once more, each with a unit that goes and is made again.
     Tagged "pages with words that met tags" [],

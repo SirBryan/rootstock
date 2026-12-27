@@ -4,6 +4,8 @@ use alloc::boxed::Box;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
+use regret::Bound;
+
 use crate::Key;
 use crate::lock::Line;
 use crate::orders::step;
@@ -255,6 +257,7 @@ impl Recent {
                 return true;
             }
         }
+        regret::thrown(Bound::Overtaken, regret::hash(&[key.frame, key.va_page]));
         true
     }
 }

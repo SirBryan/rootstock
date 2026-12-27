@@ -32,14 +32,10 @@ const LOOK: [&str; 11] = [
 
 /// Bounds that throw something away and don't say so yet.
 const NOT_YET: &[&str] = &[
-    // When a translation has taken so long that these many drops came meanwhile, it starts again.
-    "cache/moments.rs KEPT",
     // What is put off is counted by the cache's own tally.
     "cache/lib.rs PLACES",
     "cache/lib.rs MOST",
     "cache/lib.rs MOST",
-    "cache/marks.rs MARKS",
-    "cache/pages.rs MOST",
     "cache/runs.rs LOG",
     "cache/runs.rs MANY",
     // Without its table's word a run is walked to, page by page, and the asks count those.
@@ -49,7 +45,6 @@ const NOT_YET: &[&str] = &[
     "cache/store/kept.rs FOR_A_WORD",
     "cache/store/kept.rs OUTDATED",
     "cache/store/kept.rs REFUSED",
-    "cache/store/table.rs ROWS",
     "mmu/shadow/watch.rs OPEN",
     "mmu/shadow/watch.rs WANTED",
     // The same for all words of tables under registers that weren't seen for so long.
@@ -58,9 +53,7 @@ const NOT_YET: &[&str] = &[
     "monitor/follow.rs MOST",
     "monitor/hot.rs PAGES",
     "monitor/hot.rs ROOM",
-    "monitor/shares.rs MOST",
     "monitor/spaces.rs MOST",
-    "monitor/tables.rs LOG",
 ];
 
 /// Constants that something is as long as, but nothing is thrown away for want of more, with the reason.

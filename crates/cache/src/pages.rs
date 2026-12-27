@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use index::Index;
 pub(crate) use record::Code;
+use regret::Bound;
 pub(crate) use starts::{Entries, Gate, Start, Starts};
 use unit::Ctx;
 
@@ -101,6 +102,8 @@ impl Pages {
             return Some((number, false));
         }
         let number = Number(numbers.take()?);
+        // The lowest goes first, so about as many are in use.
+        regret::filled(Bound::Numbered, number.0.into(), Number::MOST.into());
         self.records.make(number.0);
         step();
         self.end.fetch_max(number.0 + 1, Ordering::SeqCst);
