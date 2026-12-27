@@ -5,7 +5,7 @@ fail-fast = false
 
 # Up to four vCPUs that wait for each other at each step.
 [[profile.default.overrides]]
-filter = "binary(litmus)"
+filter = "binary(litmus) or (package(cache) and test(model::))"
 threads-required = 4
 
 # For runs over everything there is, which take minutes: `--profile long`.
