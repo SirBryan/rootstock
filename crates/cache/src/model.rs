@@ -19,7 +19,7 @@ use crate::tests::{At, MARKED, area, marks};
 
 const VCPUS: usize = 4;
 /// Turns of all vCPUs together. The test ends by them and by nothing that is chance, so it is as long wherever it runs.
-const TURNS: u64 = 16_000;
+const TURNS: u64 = 40_000;
 /// Turns of the vCPUs between two drops of a thread that drops for no reason.
 const PACE: u64 = 8;
 /// Two of them have one ASID, with other tables.
@@ -245,13 +245,15 @@ impl Vcpu<'_> {
         // SAFETY: a unit's stamp. If the cache is right nobody writes it while this vCPU is here.
         let (at, frame, version) = unsafe { (host as *const (u64, u64, u32)).read_volatile() };
         assert_eq!(at, pc, "another unit's code");
-        let frames = self.guest.frames[self.space][page].lock().unwrap();
-        let now = &frames[floor as usize..];
-        assert!(now.contains(&frame), "an old mapping's code");
+        // Without the lock where it fails, or all others would fail at that.
+        let is_now = {
+            let frames = self.guest.frames[self.space][page].lock().unwrap();
+            frames[floor as usize..].contains(&frame)
+        };
+        assert!(is_now, "an old mapping's code");
         let has_found = self.found[self.space][page] >> frame & 1 != 0;
         assert!(has_found || !self.is_marking, "what others have found");
         assert!(version >= versions[frame as usize], "old bytes' code");
-        drop(frames);
         #[cfg(feature = "checks")]
         if self.random.below(4) == 0 {
             let words = [version; WORDS as usize];
@@ -304,8 +306,12 @@ impl Vcpu<'_> {
 
     /// Returns how often it linked, followed an exit, looked up, and kept what a comparison found the same.
     fn go(&mut self) -> [u64; 4] {
+        let mut last = va(0);
         while !self.guest.is_over() {
-            if self.is_marking {
+            // Every other turn goes on where the last one began, as what a vCPU has found is mostly gone by the time that it comes
+            // to the same place by chance.
+            let goes_on = self.random.below(2) == 0;
+            if self.is_marking && !goes_on {
                 self.space = self.random.below(SPACES as u64) as usize;
             }
             self.cache.go_to(self.number, id(self.space));
@@ -315,7 +321,10 @@ impl Vcpu<'_> {
                 let all = SpaceId::own(0, 0)..=SpaceId::GLOBAL;
                 let its = id(self.space);
                 let spaces = [its..=its, all][self.random.below(2) as usize].clone();
-                self.cache.forget(Some(self.number), spaces, 0..=u64::MAX);
+                // What one for a range takes may all come back at the next gate.
+                let ranges = [0..=u64::MAX, 0..=va(PAGES)];
+                let range = ranges[self.random.below(2) as usize].clone();
+                self.cache.forget(Some(self.number), spaces, range);
             }
             if self.random.below(64) == 0 {
                 self.cache.drop_table(Ctx(0));
@@ -333,7 +342,8 @@ impl Vcpu<'_> {
                 // The host takes the CPU away for a while, with a table that is not to become another space's.
                 loses_its_cpu(self.random.below(32));
             }
-            let mut pc = self.random_pc();
+            let mut pc = if goes_on { last } else { self.random_pc() };
+            last = pc;
             // As translated code does, or as the runtime does for it.
             let by_itself = self.random.below(2) == 0;
             let known = if by_itself {
