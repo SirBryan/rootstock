@@ -214,12 +214,21 @@ impl Vcpu<'_> {
             Rest => {
                 rest(self, &self.own().word, || {
                     let look = self.attend();
+                    // A vCPU has interrupts off here, but nothing goes by that.
+                    self.takes();
                     if self.found(look) {
+                        self.takes();
                         Ok(())
                     } else {
+                        self.takes();
                         Err(self.deadline.get())
                     }
                 });
+                assert!(
+                    !self.noted.get() || self.marks.get() != 0,
+                    "vCPU {} is to attend to nothing",
+                    self.number
+                );
             }
             Run(steps) => {
                 for _ in 0..steps {

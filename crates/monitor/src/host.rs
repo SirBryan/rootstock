@@ -148,7 +148,7 @@ pub(crate) fn boot(number: u32) -> ! {
         (start::boot().arm_entry, start::boot().arm_x0)
     } else {
         // Nothing is made yet, so this is not `Monitor::sleep`.
-        patience::rest(|| {
+        let orders = patience::rest(|| {
             if let Some(orders) = system::power()[number as usize].orders() {
                 return Ok(orders);
             }
@@ -156,7 +156,10 @@ pub(crate) fn boot(number: u32) -> ! {
                 park(number, None);
             }
             Err(0)
-        })
+        });
+        // It has attended to nothing, and the VMM may have wished that it parks as the orders came.
+        percpu::me().way.note();
+        orders
     };
     // SAFETY: this vCPU's own, and the only reference to it.
     let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
@@ -570,7 +573,7 @@ impl Monitor {
         }
     }
 
-    /// Sleeps until `found` has something: it is asked now, and after every interrupt.
+    /// Sleeps until `found` has something: it is asked now, and after every interrupt. An ARM interrupt may be due then.
     fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
         // Whoever wants a dropped unit's memory need not wait for a sleeper.
         cache().away(self.here.number);
@@ -591,6 +594,9 @@ impl Monitor {
             Err(self.system.deadline())
         });
         cache().quiet(self.here.number);
+        if system::parks() {
+            percpu::me().way.note();
+        }
         found
     }
 
@@ -853,12 +859,15 @@ impl Monitor {
     }
 
     fn hvc(&mut self, vcpu: &mut Vcpu, immediate: u16) -> Next {
-        let power = system::power();
+        let (power, behind) = (system::power(), vcpu.cpu.pc.wrapping_add(4));
         match psci::hvc(vcpu, immediate, power) {
             Call::Done => {}
             Call::Goto(pc) => return Next::Goto(pc),
             Call::Wake(cpu) => system::wake(cpu),
-            Call::Suspend => self.sleep_until_interrupted(vcpu),
+            Call::Suspend => {
+                self.sleep_until_interrupted(vcpu);
+                return self.system.go_on(vcpu, behind, Next::Resume);
+            }
             Call::Off => {
                 let own = &power[self.here.number];
                 own.set_off();
@@ -872,6 +881,7 @@ impl Monitor {
             Call::AwaitKick => {
                 counts::about(What::AwaitKick);
                 self.await_kick(vcpu);
+                return self.system.go_on(vcpu, behind, Next::Resume);
             }
             Call::Kick(cpu) => {
                 if KICKS[cpu].swap(KICKED, SeqCst) == SLEEPS {

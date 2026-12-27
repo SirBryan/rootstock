@@ -100,9 +100,15 @@ pub(crate) fn call<'a>(cpus: u64, words: impl Iterator<Item = &'a Word>) -> u64 
 
 /// Waits until `look` has found something. It is asked now, and after every interrupt and call; it attends to the marks
 /// first. If it finds nothing, it says when the timer is to come, or 0.
+///
+/// With what has been found the vCPU need not attend to its marks again. Whether there is an ARM interrupt to take is for
+/// the caller to ask.
 pub(crate) fn rest<T>(cpu: &impl Cpu, own: &Word, mut look: impl FnMut() -> Result<T, u64>) -> T {
     let mut watch = Watch::new(cpu, own);
     loop {
+        // The look is for all that has come so far. So whoever finds something goes on without another one for the same,
+        // but for what comes meanwhile.
+        cpu.take_noted();
         match look() {
             Ok(found) => {
                 watch.end();
