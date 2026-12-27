@@ -197,6 +197,8 @@ impl Vcpu<'_> {
     /// Does a piece of what can wait, if there is any.
     fn spares(&self) -> bool {
         let Some(left) = self.spare.get().checked_sub(1) else {
+            // To see that there is none may take a wait for a lock.
+            self.takes();
             return false;
         };
         // Whoever told it before it began has an interrupt on its way, which waits for this piece and no other.

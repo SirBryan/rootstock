@@ -105,7 +105,7 @@ pub(crate) fn call<'a>(cpus: u64, words: impl Iterator<Item = &'a Word>) -> u64 
 /// the caller to ask.
 ///
 /// Before it sleeps the vCPU has `spare` do a little of what can wait and let interrupts in, as long as there is any: that
-/// says whether there was. Whoever has something for it waits for one such piece at most.
+/// says whether there was. Interrupts may have come in either case. Whoever has something for it waits for one such piece at most.
 pub(crate) fn rest<T>(
     cpu: &impl Cpu,
     own: &Word,
@@ -129,7 +129,8 @@ pub(crate) fn rest<T>(
                         cpu.set_timer(timer);
                     }
                     // Not before: a short wait is not to pay for it.
-                    if !spare() {
+                    // On the way to its `false` it may have waited for a lock, and let interrupts in: nobody sends these again.
+                    if !spare() && !cpu.take_noted() {
                         cpu.sleep();
                     }
                 }
