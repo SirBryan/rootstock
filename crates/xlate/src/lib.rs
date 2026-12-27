@@ -44,6 +44,9 @@ mod vector;
 )]
 mod vop;
 
+use alloc::vec::Vec;
+use core::mem::take;
+
 use a64::Inst;
 use runtime::Peek;
 use state::Plan;
@@ -77,17 +80,66 @@ pub struct Request<'a> {
 ///
 /// `peek` reads the tables of the code's switches. The unit is right whatever it gives.
 pub fn translate(request: &Request<'_>, peek: &mut dyn Peek, out: &mut Unit) {
+    translate_with(&mut Buffers::default(), request, peek, out);
+}
+
+/// What the translator works with, kept from one unit to the next. All are empty in between.
+#[derive(Clone, Debug, Default)]
+struct Buffers {
+    region: region::Buffers,
+    emit: emit::Buffers,
+}
+
+/// A vector's memory for the next unit.
+fn emptied<T>(mut buffer: Vec<T>) -> Vec<T> {
+    empty(&mut buffer);
+    buffer
+}
+
+/// Empties a vector, and gives its memory back if it is so much that few units need it: [`MOST_BYTES`] has room for what is
+/// used, not for what is kept beside.
+fn empty<T>(buffer: &mut Vec<T>) {
+    const MOST: usize = 16 << 10;
+    if buffer.capacity() * size_of::<T>() > MOST {
+        drop(take(buffer));
+    } else {
+        buffer.clear();
+    }
+}
+
+fn translate_with(
+    buffers: &mut Buffers,
+    request: &Request<'_>,
+    peek: &mut dyn Peek,
+    out: &mut Unit,
+) {
     let limit = request.limit.max(1);
     let (words, entry, ctx) = (request.words, request.entry, request.ctx);
-    let mut region = region::region(words, entry, limit, ctx, request.ends, peek);
+    let mut region = region::region(
+        words,
+        entry,
+        limit,
+        ctx,
+        request.ends,
+        peek,
+        &mut buffers.region,
+    );
     if request.ctx.has(Ctx::EL1) {
         region.open_for_users();
     }
-    let mut emitter = Emitter::new(request.plan, request.ctx, &region, request.entry, out);
+    let mut emitter = Emitter::new(
+        request.plan,
+        request.ctx,
+        &region,
+        request.entry,
+        out,
+        &mut buffers.emit,
+    );
     if request.ctx.has(Ctx::TBI) {
         emitter.take_tags_out(request.tagged);
     }
     emitter.run(emit);
+    buffers.region.take_back(region);
 }
 
 fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
@@ -201,7 +253,7 @@ mod tests {
             // The displacement of a call that is the first thing in its row.
             let rows = |at| unit.side.iter().find(|row| row.host + 1 == at);
             let rows = calls.map(|at| rows(at).map(|row| row.word));
-            rows.collect::<alloc::vec::Vec<_>>()
+            rows.collect::<Vec<_>>()
         };
         assert_eq!(trapped(Ctx::FP_TRAPPED), [Some(1), Some(2), Some(3)]);
         assert_eq!(trapped(Ctx(0)), []);

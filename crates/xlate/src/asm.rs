@@ -8,9 +8,11 @@
 //! Hot path: a byte vector and arithmetic, nothing else.
 
 use alloc::vec::Vec;
-use core::mem::offset_of;
+use core::mem::{offset_of, take};
 
 use state::{BIAS, Cpu, host};
+
+use crate::emptied;
 
 /// A general register, by its number in the encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +294,13 @@ pub(crate) struct Asm {
     started: u32,
 }
 
+/// What an [`Asm`] works with, kept from one unit to the next.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Buffers {
+    constants: Vec<u128>,
+    to_constants: Vec<(u32, u16, u8)>,
+}
+
 /// A place to go back to.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mark {
@@ -379,15 +388,50 @@ struct Form {
     byte_rm: bool,
 }
 
+/// Up to eight bytes of code, the first one lowest.
+#[derive(Clone, Copy, Debug, Default)]
+struct Bytes {
+    bits: u64,
+    len: u32,
+}
+
+impl Bytes {
+    fn add(&mut self, byte: u8) {
+        self.append(Bytes {
+            bits: byte.into(),
+            len: 1,
+        });
+    }
+
+    fn append(&mut self, more: Bytes) {
+        debug_assert!(self.len + more.len <= 8, "{self:x?} and {more:x?}");
+        self.bits |= more.bits << (8 * self.len);
+        self.len += more.len;
+    }
+}
+
+impl<const N: usize> From<&[u8; N]> for Bytes {
+    fn from(bytes: &[u8; N]) -> Bytes {
+        let bits = bytes
+            .iter()
+            .rev()
+            .fold(0, |all, &byte| all << 8 | u64::from(byte));
+        Bytes {
+            bits,
+            len: N as u32,
+        }
+    }
+}
+
 impl Asm {
     /// `code` is empty, and where the code goes.
-    pub(crate) fn new(vector_scratch: [u8; 3], code: Vec<u8>) -> Asm {
+    pub(crate) fn new(vector_scratch: [u8; 3], code: Vec<u8>, buffers: &mut Buffers) -> Asm {
         Asm {
             code,
-            constants: Vec::new(),
+            constants: take(&mut buffers.constants),
             pairs: Vec::new(),
             tables: Vec::new(),
-            to_constants: Vec::new(),
+            to_constants: take(&mut buffers.to_constants),
             scratch: SCRATCH,
             vector_scratch: vector_scratch.iter().fold(0, |set, v| set | 1 << v),
             kept: [Xmm(vector_scratch[1]), Xmm(vector_scratch[2])],
@@ -554,8 +598,16 @@ impl Asm {
         self.code.extend_from_slice(bytes);
     }
 
+    /// The first of these bytes, as many as they are said to be. Their number differs from one instruction to the
+    /// next, and to copy all and take some back is quicker than to copy so many.
+    fn put(&mut self, bytes: Bytes) {
+        let end = self.code.len() + bytes.len as usize;
+        self.code.extend_from_slice(&bytes.bits.to_le_bytes());
+        self.code.truncate(end);
+    }
+
     /// ModRM, SIB and displacement. `short`: whether a displacement may take one byte.
-    fn operand(&mut self, reg: u8, memory: Mem, short: bool) {
+    fn operand(reg: u8, memory: Mem, short: bool) -> Bytes {
         let reg = (reg & 7) << 3;
         let base = memory.base.0 & 7;
         let small = i8::try_from(memory.disp).ok().filter(|_| short);
@@ -565,26 +617,35 @@ impl Asm {
             Some(_) => 0x40,
             None => 0x80,
         };
+        let mut bytes = Bytes::default();
         match memory.index {
             Some((index, scale)) => {
                 debug_assert!(index != RSP && scale < 4, "no such index: {memory:?}");
-                self.byte(form | reg | 4);
-                self.byte(scale << 6 | (index.0 & 7) << 3 | base);
+                bytes.add(form | reg | 4);
+                bytes.add(scale << 6 | (index.0 & 7) << 3 | base);
             }
-            None if base == 4 => self.bytes(&[form | reg | 4, 0x24]),
-            None => self.byte(form | reg | base),
+            None => {
+                bytes.add(form | reg | base);
+                if base == 4 {
+                    bytes.add(0x24);
+                }
+            }
         }
-        match (form, small) {
-            (0x00, _) => {}
-            (0x40, Some(disp)) => self.byte(disp as u8),
-            _ => self.bytes(&memory.disp.to_le_bytes()),
-        }
+        // `form` says how many of its bytes are there.
+        bytes.bits |= u64::from(memory.disp as u32) << (8 * bytes.len);
+        bytes.len += [0, 1, 4][usize::from(form >> 6)];
+        bytes
     }
 
     /// An instruction in the encoding from before VEX.
-    fn legacy(&mut self, form: Form, opcode: &[u8], reg: u8, rm: Rm) {
+    fn legacy(&mut self, form: Form, opcode: impl Into<Bytes>, reg: u8, rm: Rm) {
+        self.legacy_of(form, opcode.into(), reg, rm);
+    }
+
+    fn legacy_of(&mut self, form: Form, opcode: Bytes, reg: u8, rm: Rm) {
+        let mut bytes = Bytes::default();
         if let Some(prefix) = form.prefix {
-            self.byte(prefix);
+            bytes.add(prefix);
         }
         let (x, b) = match rm {
             Rm::Reg(register) => (0, register.0 >> 3),
@@ -599,21 +660,35 @@ impl Asm {
         let needed = named(form.byte_reg, reg)
             || matches!(rm, Rm::Reg(register) if named(form.byte_rm, register.0));
         if rex != 0 || needed {
-            self.byte(0x40 | rex);
+            bytes.add(0x40 | rex);
         }
-        self.bytes(opcode);
+        bytes.append(opcode);
         match rm {
-            Rm::Reg(register) => self.byte(0xc0 | (reg & 7) << 3 | register.0 & 7),
-            Rm::Mem(memory) => self.operand(reg, memory, true),
+            Rm::Reg(register) => {
+                bytes.add(0xc0 | (reg & 7) << 3 | register.0 & 7);
+                self.put(bytes);
+            }
+            Rm::Mem(memory) => {
+                self.put(bytes);
+                self.put(Self::operand(reg, memory, true));
+            }
         }
     }
 
     /// An instruction that exists in all four widths, its byte form one opcode lower. `reg` is a
     /// register, or an opcode's extension.
-    fn sized(&mut self, width: Width, opcode: &[u8], reg: Result<Gpr, u8>, rm: Rm, lock: bool) {
+    fn sized(
+        &mut self,
+        width: Width,
+        opcode: impl Into<Bytes>,
+        reg: Result<Gpr, u8>,
+        rm: Rm,
+        lock: bool,
+    ) {
         if lock {
             self.byte(LOCK);
         }
+        let mut opcode = opcode.into();
         let byte = width == Width::B8;
         let form = Form {
             prefix: (width == Width::B16).then_some(0x66),
@@ -621,41 +696,32 @@ impl Asm {
             byte_reg: byte && reg.is_ok(),
             byte_rm: byte,
         };
-        let mut bytes = [0; 2];
-        let bytes = &mut bytes[..opcode.len()];
-        bytes.copy_from_slice(opcode);
-        if byte && let Some(last) = bytes.last_mut() {
-            *last &= !1;
+        if byte {
+            opcode.bits &= !(1 << (8 * (opcode.len - 1)));
         }
-        self.legacy(
-            form,
-            bytes,
-            reg.map_or_else(|extension| extension, |r| r.0),
-            rm,
-        );
+        let reg = reg.map_or_else(|extension| extension, |r| r.0);
+        self.legacy_of(form, opcode, reg, rm);
     }
 
     /// An instruction of 32 or 64 bits.
-    fn plain(&mut self, width: Width, opcode: &[u8], reg: u8, rm: Rm) {
-        debug_assert!(
-            matches!(width, Width::B32 | Width::B64),
-            "{opcode:x?} in {width:?}"
-        );
+    fn plain(&mut self, width: Width, opcode: impl Into<Bytes>, reg: u8, rm: Rm) {
+        debug_assert!(matches!(width, Width::B32 | Width::B64), "{width:?}");
         let form = Form {
             w: width == Width::B64,
             ..Form::default()
         };
-        self.legacy(form, opcode, reg, rm);
+        self.legacy_of(form, opcode.into(), reg, rm);
     }
 
     /// An immediate as wide as the operand, but for 64 bits, which take 32 and extend the sign.
     fn immediate(&mut self, width: Width, value: i32) {
-        let bytes = value.to_le_bytes();
-        self.bytes(match width {
-            Width::B8 => &bytes[..1],
-            Width::B16 => &bytes[..2],
-            Width::B32 | Width::B64 => &bytes,
-        });
+        let bits = u64::from(value as u32);
+        let len = match width {
+            Width::B8 => 1,
+            Width::B16 => 2,
+            Width::B32 | Width::B64 => 4,
+        };
+        self.put(Bytes { bits, len });
     }
 
     // ------------------------------------------------------------------ moves
@@ -739,10 +805,10 @@ impl Asm {
         to: Gpr,
         from: impl Into<Rm>,
     ) {
-        let opcode: &[u8] = match (from_width, width) {
-            (Width::B8, _) => &[ESCAPE, 0xbe],
-            (Width::B16, _) => &[ESCAPE, 0xbf],
-            (Width::B32, Width::B64) => &[0x63],
+        let opcode = match (from_width, width) {
+            (Width::B8, _) => Bytes::from(&[ESCAPE, 0xbe]),
+            (Width::B16, _) => Bytes::from(&[ESCAPE, 0xbf]),
+            (Width::B32, Width::B64) => Bytes::from(&[0x63]),
             _ => return self.mov(width, to, from),
         };
         let form = Form {
@@ -1524,7 +1590,7 @@ impl Asm {
     fn vector_operand(&mut self, reg: u8, rm: Vm, immediate: u8, short: bool) {
         match rm {
             Vm::Reg(register) => self.byte(0xc0 | (reg & 7) << 3 | register.0 & 7),
-            Vm::Mem(memory) => self.operand(reg, memory, short),
+            Vm::Mem(memory) => self.put(Self::operand(reg, memory, short)),
             Vm::Constant(index) => {
                 self.byte((reg & 7) << 3 | 5);
                 self.to_constants.push((self.position(), index, immediate));
@@ -1537,7 +1603,7 @@ impl Asm {
 
     /// The finished code, with its constants behind it, at a multiple of 16. Units are placed at
     /// multiples of 64, so that holds in memory too.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self, buffers: &mut Buffers) -> Vec<u8> {
         if !self.to_constants.is_empty() {
             self.code.resize(self.code.len().next_multiple_of(16), 0xcc);
             let start = self.code.len();
@@ -1551,7 +1617,7 @@ impl Asm {
                 self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
             }
         }
-        for (from, places) in core::mem::take(&mut self.tables) {
+        for (from, places) in take(&mut self.tables) {
             self.code.resize(self.code.len().next_multiple_of(4), 0xcc);
             let start = self.position();
             self.aim(from, start);
@@ -1560,6 +1626,8 @@ impl Asm {
                 self.code.extend_from_slice(&distance.to_le_bytes());
             }
         }
+        buffers.constants = emptied(self.constants);
+        buffers.to_constants = emptied(self.to_constants);
         self.code
     }
 }

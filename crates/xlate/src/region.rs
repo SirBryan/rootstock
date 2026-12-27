@@ -1,12 +1,14 @@
 //! Which ARM instructions a unit is made of, and which of the flags each one's successors read.
 
 use alloc::vec::Vec;
+use core::mem::take;
 use core::ops::Range;
 
 use a64::{Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use runtime::Peek;
 use unit::{Ctx, Words};
 
+use crate::emptied;
 use crate::maps::members;
 use crate::switch::{pointer, targets};
 use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
@@ -385,17 +387,49 @@ struct Reached {
     pointers: Vec<(u32, Pointer)>,
 }
 
-/// All that is reached from `entry`, `limit` words at most, but for the words in `ends` and what is reached from
+/// What [`region`] works with, kept from one unit to the next so that it takes no memory for each.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Buffers {
+    steps: Vec<Step>,
+    /// Words to go on from.
+    open: Vec<u32>,
+    /// The branches backwards, from and to.
+    back: Vec<(u32, u32)>,
+}
+
+impl Buffers {
+    /// The region is done with.
+    pub(crate) fn take_back(&mut self, region: Region) {
+        self.steps = emptied(region.steps);
+    }
+}
+
+/// Where a region begins, and what says what its words are.
+#[derive(Clone, Copy)]
+struct Start<'a> {
+    words: &'a [u32],
+    entry: u32,
+    ctx: Ctx,
+    /// See [`ways`].
+    sure: bool,
+}
+
+/// All that is reached from the entry, `limit` words at most, but for the words in `ends` and what is reached from
 /// those alone.
 fn reached(
-    words: &[u32],
-    entry: u32,
+    from: Start<'_>,
     limit: u32,
-    ctx: Ctx,
     ends: &Words,
-    sure: bool,
     peek: &mut dyn Peek,
+    buffers: &mut Buffers,
 ) -> Reached {
+    let Start {
+        words,
+        entry,
+        ctx,
+        sure,
+    } = from;
+    let Buffers { open, back, .. } = buffers;
     let inside = |word: i64| {
         u32::try_from(word)
             .ok()
@@ -405,9 +439,9 @@ fn reached(
     leaders.add(entry);
     let mut switches = Vec::new();
     let mut pointers = Vec::new();
-    let mut open = Vec::from([entry]);
-    // The branches backwards, from and to.
-    let mut back = Vec::new();
+    open.clear();
+    open.push(entry);
+    back.clear();
     let mut count = 0;
     while let Some(start) = open.pop() {
         let mut word = start;
@@ -459,13 +493,13 @@ fn reached(
         remove(&mut stops, entry..entry + 1);
         // A word in the middle of a loop ends nothing, or the loop would be in two units, unless the entry is in the
         // middle of it too: then this is only the way back to it.
-        for (from, to) in back {
+        for &mut (from, to) in back {
             if seen.has(to) && !(to < entry && entry <= from) {
                 remove(&mut stops, to + 1..from + 1);
             }
         }
         if stops != Words::NONE {
-            (seen, leaders) = cut(words, entry, ctx, &seen, &stops, &switches, sure);
+            (seen, leaders) = cut(from, &seen, &stops, &switches, open);
         }
     }
     Reached {
@@ -478,17 +512,22 @@ fn reached(
 
 /// The words of `all` and the leaders among them that are left if none of `stops` is gone through.
 fn cut(
-    words: &[u32],
-    entry: u32,
-    ctx: Ctx,
+    from: Start<'_>,
     all: &Words,
     stops: &Words,
     switches: &[(u32, Vec<u32>)],
-    sure: bool,
+    open: &mut Vec<u32>,
 ) -> (Words, Words) {
+    let Start {
+        words,
+        entry,
+        ctx,
+        sure,
+    } = from;
     let (mut seen, mut leaders) = (Words::NONE, Words::NONE);
     leaders.add(entry);
-    let mut open = Vec::from([entry]);
+    open.clear();
+    open.push(entry);
     while let Some(mut word) = open.pop() {
         while all.has(word)
             && !seen.has(word)
@@ -526,14 +565,20 @@ pub(crate) fn region(
     ctx: Ctx,
     ends: &Words,
     peek: &mut dyn Peek,
+    buffers: &mut Buffers,
 ) -> Region {
-    let mut sure = false;
+    let mut from = Start {
+        words,
+        entry,
+        ctx,
+        sure: false,
+    };
     loop {
-        let reached = reached(words, entry, limit, ctx, ends, sure, peek);
-        if let Some(region) = steps(words, ctx, reached, sure) {
+        let reached = reached(from, limit, ends, peek, buffers);
+        if let Some(region) = steps(from, reached, buffers) {
             return region;
         }
-        sure = true;
+        from.sure = true;
     }
 }
 
@@ -550,7 +595,10 @@ fn remove(from: &mut Words, words: Range<u32>) {
 }
 
 /// The region of these words. `None`: one of them is no instruction, which was not known on the way through it.
-fn steps(words: &[u32], ctx: Ctx, reached: Reached, sure: bool) -> Option<Region> {
+fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Region> {
+    let Start {
+        words, ctx, sure, ..
+    } = from;
     let Reached {
         seen,
         leaders,
@@ -578,7 +626,9 @@ fn steps(words: &[u32], ctx: Ctx, reached: Reached, sure: bool) -> Option<Region
     };
     let mut pointers: Vec<Pointer> = pointers.iter().filter_map(straight).collect();
     pointers.sort_unstable_by_key(|pointer| pointer.load);
-    let mut steps = Vec::with_capacity(places.count());
+    let mut steps = take(&mut buffers.steps);
+    steps.clear();
+    steps.reserve(places.count());
     let all = places.words.0.iter().zip((0..).step_by(64));
     let all = all.flat_map(|(&all, first)| members(all).map(move |at| first + at as u32));
     for word in all {
@@ -592,6 +642,7 @@ fn steps(words: &[u32], ctx: Ctx, reached: Reached, sure: bool) -> Option<Region
             };
             (next, Kind::Next)
         } else if is_plain(raw) && !sure {
+            buffers.steps = steps;
             return None;
         } else {
             let flow = inst.flow();
@@ -690,7 +741,16 @@ mod tests {
     use super::*;
 
     fn reach(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
-        region(words, entry, limit, Ctx::EL1, &Words::NONE, &mut NoPeek).steps
+        region(
+            words,
+            entry,
+            limit,
+            Ctx::EL1,
+            &Words::NONE,
+            &mut NoPeek,
+            &mut Buffers::default(),
+        )
+        .steps
     }
 
     const RET: u32 = 0xd65f_03c0;
@@ -765,7 +825,15 @@ mod tests {
         let mut ends = Words::NONE;
         let mut reach = |entry, end| {
             ends.add(end);
-            let region = region(&code, entry, 100, Ctx::EL1, &ends, &mut NoPeek);
+            let region = region(
+                &code,
+                entry,
+                100,
+                Ctx::EL1,
+                &ends,
+                &mut NoPeek,
+                &mut Buffers::default(),
+            );
             let jumps = region.steps.iter().map(|step| step.jump);
             (words(&region.steps), jumps.collect::<Vec<_>>())
         };
@@ -787,7 +855,16 @@ mod tests {
         let reach = |entry, ends: &[u32]| {
             let mut words = Words::NONE;
             ends.iter().for_each(|&end| words.add(end));
-            let steps = region(&code, entry, 100, Ctx::EL1, &words, &mut NoPeek).steps;
+            let steps = region(
+                &code,
+                entry,
+                100,
+                Ctx::EL1,
+                &words,
+                &mut NoPeek,
+                &mut Buffers::default(),
+            )
+            .steps;
             let words: Vec<u32> = steps.iter().map(|step| step.word).collect();
             (words, leaders(&steps))
         };
@@ -855,7 +932,15 @@ mod tests {
 
     /// Which instructions start with the pages of programs open.
     fn open(code: &[u32]) -> Vec<bool> {
-        let mut region = region(code, 0, 100, Ctx::EL1, &Words::NONE, &mut NoPeek);
+        let mut region = region(
+            code,
+            0,
+            100,
+            Ctx::EL1,
+            &Words::NONE,
+            &mut NoPeek,
+            &mut Buffers::default(),
+        );
         region.open_for_users();
         region.steps.iter().map(|step| step.open).collect()
     }

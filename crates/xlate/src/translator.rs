@@ -7,7 +7,7 @@ use unit::{Ctx, Unit};
 
 use crate::region::goes_on;
 use crate::system::cleans_address;
-use crate::{Request, by_hand, soft, translate};
+use crate::{Buffers, Request, by_hand, soft, translate_with};
 
 /// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
 pub(crate) const LIMIT: u32 = 512;
@@ -20,12 +20,16 @@ pub const MOST_BYTES: usize = 5 << 19;
 #[derive(Clone, Debug)]
 pub struct Translator {
     plan: Plan,
+    buffers: Buffers,
 }
 
 impl Translator {
     #[must_use]
     pub fn new(plan: Plan) -> Translator {
-        Translator { plan }
+        Translator {
+            plan,
+            buffers: Buffers::default(),
+        }
     }
 }
 
@@ -48,7 +52,7 @@ impl Translate for Translator {
             plan: &self.plan,
             limit: LIMIT,
         };
-        translate(&request, peek, out);
+        translate_with(&mut self.buffers, &request, peek, out);
         true
     }
 

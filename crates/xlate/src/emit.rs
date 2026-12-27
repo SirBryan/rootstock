@@ -13,7 +13,7 @@ mod search;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::mem::offset_of;
+use core::mem::{offset_of, take};
 use core::ops::Range;
 use core::sync::atomic::AtomicU64;
 
@@ -21,8 +21,9 @@ use a64::{Cond, Inst, Reg, Shift, V};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
-use crate::asm::{Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
-use crate::maps::{Held, Maps, Set, choose, is_border, is_system, members};
+use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
+use crate::emptied;
+use crate::maps::{self, Held, Maps, Set, choose, is_border, is_system, members};
 use crate::memory::Tested;
 use crate::region::{Kind, Region, Step, is_users};
 use crate::translator;
@@ -194,6 +195,17 @@ pub(crate) enum Away {
     Flags(u8, u32),
 }
 
+/// What an [`Emitter`] works with, kept from one unit to the next so that it takes no memory for each.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Buffers {
+    asm: asm::Buffers,
+    maps: maps::Buffers,
+    places: Vec<Option<u32>>,
+    doors: Vec<(usize, u32)>,
+    jumps: Vec<(Near, usize)>,
+    cold: Vec<Cold>,
+}
+
 pub(crate) struct Emitter<'a> {
     pub(crate) asm: Asm,
     pub(crate) plan: &'a Plan,
@@ -256,6 +268,7 @@ pub(crate) struct Emitter<'a> {
     cold: Vec<Cold>,
     /// What becomes of all this. The code comes last.
     out: &'a mut Unit,
+    buffers: &'a mut Buffers,
 }
 
 /// The saved form of NZCV.
@@ -271,13 +284,17 @@ impl<'a> Emitter<'a> {
         region: &'a Region,
         entry: u32,
         out: &'a mut Unit,
+        buffers: &'a mut Buffers,
     ) -> Emitter<'a> {
         let steps = &region.steps[..];
         let entry = region.find(entry.into()).unwrap_or_default();
-        let maps = choose(region, entry, &plan.map);
+        let maps = choose(region, entry, &plan.map, &mut buffers.maps);
         let now = maps.plan();
+        let mut places = take(&mut buffers.places);
+        places.resize(steps.len(), None);
+        let code = take(&mut out.code);
         Emitter {
-            asm: Asm::new(plan.vector_scratch(), core::mem::take(&mut out.code)),
+            asm: Asm::new(plan.vector_scratch(), code, &mut buffers.asm),
             plan,
             ctx,
             region,
@@ -305,13 +322,14 @@ impl<'a> Emitter<'a> {
             row_map: now,
             row_named: None,
             displaced: None,
-            places: alloc::vec![None; steps.len()],
-            doors: Vec::new(),
-            jumps: Vec::new(),
+            places,
+            doors: take(&mut buffers.doors),
+            jumps: take(&mut buffers.jumps),
             targets: &region.switches,
             switches: Vec::new(),
-            cold: Vec::new(),
+            cold: take(&mut buffers.cold),
             out,
+            buffers,
         }
     }
 
@@ -872,10 +890,10 @@ impl<'a> Emitter<'a> {
             }
             self.asm.aim(cold.from, start);
         }
-        for switch in core::mem::take(&mut self.switches) {
+        for switch in take(&mut self.switches) {
             self.finish_switch(&switch);
         }
-        for (jump, step) in core::mem::take(&mut self.jumps) {
+        for (jump, step) in self.jumps.drain(..) {
             let place = self.places[step];
             debug_assert!(place.is_some(), "a jump into a fused group");
             self.asm.aim(jump, place.unwrap_or_default());
@@ -896,8 +914,13 @@ impl<'a> Emitter<'a> {
                 _ => self.out.used.push(step.word..step.word + 1),
             }
         }
-        self.out.code = self.asm.finish();
-        self.maps.finish(&mut self.out.maps);
+        let buffers = self.buffers;
+        self.out.code = self.asm.finish(&mut buffers.asm);
+        self.maps.finish(&mut self.out.maps, &mut buffers.maps);
+        buffers.places = emptied(self.places);
+        buffers.doors = emptied(self.doors);
+        buffers.jumps = emptied(self.jumps);
+        buffers.cold = emptied(self.cold);
     }
 
     // ------------------------------------------------------------------ fusing

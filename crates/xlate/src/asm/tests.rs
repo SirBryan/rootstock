@@ -528,7 +528,7 @@ fn a_disassembler_gives_every_opcode_its_name() {
     if !OBJDUMP {
         return;
     }
-    let mut asm = Asm::new(SCRATCH, Vec::new());
+    let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
     let mut expected = Vec::new();
     for &(name, op) in [MAP_0F, MAP_0F38, MAP_0F3A, WIDE, EVEX]
         .into_iter()
@@ -585,7 +585,7 @@ fn a_disassembler_gives_every_opcode_its_name() {
             }
         }
     }
-    let read = disassembled("opcodes", asm.finish());
+    let read = disassembled("opcodes", asm.finish(&mut Buffers::default()));
     assert_eq!(read.len(), expected.len());
     for ((at, text), (meant_at, high, name)) in read.into_iter().zip(expected) {
         let mut read = text.split(' ').next().unwrap_or_default();
@@ -618,7 +618,7 @@ fn a_disassembler_reads_the_rarer_forms() {
     if !OBJDUMP {
         return;
     }
-    let mut asm = Asm::new(SCRATCH, Vec::new());
+    let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
     let mut expected = Vec::new();
     let mut add = |asm: &mut Asm, emit: &dyn Fn(&mut Asm), text: String| {
         expected.push((asm.position(), text));
@@ -668,7 +668,10 @@ fn a_disassembler_reads_the_rarer_forms() {
             add(&mut asm, &|asm| asm.sha(0x3a, 0xcc, d, n, Some(2)), text);
         }
     }
-    assert_eq!(disassembled("rarer", asm.finish()), expected);
+    assert_eq!(
+        disassembled("rarer", asm.finish(&mut Buffers::default())),
+        expected
+    );
 }
 
 /// For every register and every shape of an address.
@@ -684,11 +687,11 @@ fn a_disassembler_reads_what_was_meant() {
         ("vectors", vectors),
     ] {
         let mut listing = Listing {
-            asm: Asm::new(SCRATCH, Vec::new()),
+            asm: Asm::new(SCRATCH, Vec::new(), &mut Buffers::default()),
             expected: Vec::new(),
         };
         emit(&mut listing);
-        let mut read = disassembled(part, listing.asm.finish()).into_iter();
+        let mut read = disassembled(part, listing.asm.finish(&mut Buffers::default())).into_iter();
         for (at, meant) in &listing.expected {
             assert_eq!(read.next(), Some((*at, meant.clone())), "{part}");
         }
@@ -699,7 +702,7 @@ fn a_disassembler_reads_what_was_meant() {
 
 /// What begins one ARM instruction, and says where it changed the ARM state.
 fn commit(emit: impl FnOnce(&mut Asm)) -> Option<u32> {
-    let mut asm = Asm::new(SCRATCH, Vec::new());
+    let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
     asm.pad(5);
     asm.begin();
     emit(&mut asm);
@@ -756,7 +759,7 @@ fn the_first_change_counts_and_is_behind_its_instruction() {
 #[test]
 fn what_overwrites_the_flags_is_known() {
     let lost = |emit: fn(&mut Asm)| {
-        let mut asm = Asm::new(SCRATCH, Vec::new());
+        let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
         asm.begin();
         emit(&mut asm);
         asm.flags_lost().is_some()
@@ -776,7 +779,7 @@ fn what_overwrites_the_flags_is_known() {
 
 #[test]
 fn flags_from_ax_are_lost_at_the_addition_before_sahf() {
-    let mut asm = Asm::new(SCRATCH, Vec::new());
+    let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
     asm.begin();
     asm.ax_to_flags();
     // `add al, 0x7f` has two bytes.
@@ -786,7 +789,7 @@ fn flags_from_ax_are_lost_at_the_addition_before_sahf() {
 #[test]
 fn an_exits_displacement_is_aligned_wherever_it_starts() {
     for before in 0..8 {
-        let mut asm = Asm::new(SCRATCH, Vec::new());
+        let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
         asm.pad(before);
         for near in [asm.exit(), asm.exit_if(Cc::Ne)] {
             assert_eq!(Asm::displacement(near) % 4, 0);
@@ -796,7 +799,7 @@ fn an_exits_displacement_is_aligned_wherever_it_starts() {
 
 #[test]
 fn a_rewind_forgets_all_since_the_mark() {
-    let mut asm = Asm::new(SCRATCH, Vec::new());
+    let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
     asm.mov_imm(RSI, 1);
     let mark = asm.begin();
     asm.alu(Width::B64, Alu::Add, RSI, RAX);
@@ -808,13 +811,13 @@ fn a_rewind_forgets_all_since_the_mark() {
 #[test]
 fn a_constant_is_read_from_behind_the_code() {
     const PALIGNR: Vop = Vop::new(1, 3, 0x0f, false, Some(false));
-    let mut asm = Asm::new(SCRATCH, Vec::new());
+    let mut asm = Asm::new(SCRATCH, Vec::new(), &mut Buffers::default());
     let first = asm.constant(1);
     let second = asm.constant(2);
     assert_eq!(asm.constant(1), first);
     asm.vector_imm(PALIGNR, Xmm(0), Xmm(0), second, 7);
     let end = asm.position() as usize;
-    let code = asm.finish();
+    let code = asm.finish(&mut Buffers::default());
     let distance = u32::from_le_bytes(code[end - 5..end - 1].try_into().unwrap());
     let at = end + distance as usize;
     assert_eq!(at % 16, 0);

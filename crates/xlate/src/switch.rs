@@ -385,7 +385,15 @@ mod tests {
                 });
                 from.inspect(|from| to.copy_from_slice(from)).is_some()
             };
-            let taken = region(page, 0, LIMIT, unit::Ctx::TBI, &Words::NONE, &mut peek);
+            let taken = region(
+                page,
+                0,
+                LIMIT,
+                unit::Ctx::TBI,
+                &Words::NONE,
+                &mut peek,
+                &mut crate::region::Buffers::default(),
+            );
             steps[usize::from(taken.steps.len() == LIMIT as usize)] += 1;
             let code = Code { words: page };
             for step in &taken.steps {
