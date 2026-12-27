@@ -15,6 +15,7 @@ orders = []
 checks = []
 
 [dependencies]
+regret.workspace = true
 unit.workspace = true
 
 [[bench]]

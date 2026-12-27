@@ -37,7 +37,8 @@ feature `counts`. It names everything that translated code is left for, how ofte
 program can ask for the same between two of its own instructions: see [`counts.rs`](src/counts.rs). Lines with
 `counts: late:` tell what halted vCPUs saw over a millisecond late, and for how much of that the host had no CPU: see
 [`late.rs`](src/late.rs). Lines with `quiet:` tell what stood when no vCPU had had work for three seconds, and again
-when that was over: see [`quiet.rs`](src/quiet.rs). Lines with `counts: exits:` tell what the monitor leaves the machine for by itself, how
+when that was over: see [`quiet.rs`](src/quiet.rs). Lines with `counts: regret` tell
+what had to go for want of room and was needed again: see [`regret`](../regret/README.md). Lines with `counts: exits:` tell what the monitor leaves the machine for by itself, how
 often and how long: see [`exits.rs`](src/exits.rs). Such a monitor also keeps what each vCPU did when, who woke whom and who waited for whom,
 in memory that the host can read: see [`timeline.rs`](src/timeline.rs). `cargo xtask case --counts` writes it to files if ROOTSTOCK_TIMELINE names one. Lines with `samples:` tell which instructions the vCPUs were at, the
 monitor's own and those of translated code by their ARM address, by the CPU's counters of cycles, instructions, stalls

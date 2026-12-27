@@ -9,6 +9,7 @@ use core::cmp::Reverse;
 use core::mem::{replace, take};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use regret::{Again, Bound};
 use unit::{Ctx, Words};
 
 use super::{Batch, File, Identity, PageDigest, Store};
@@ -93,8 +94,9 @@ pub struct Tally {
     pub found: u64,
     /// Those that were not, and were made.
     pub made: u64,
-    /// Of the latter, those that this run had before: they had to go, or another vCPU made them just then.
-    pub again: u64,
+    /// Of the latter, those that this run had before: they had to go, or another vCPU made them just then. `None` if there is no
+    /// file: then nobody notes what this run has made. A monitor that counts says it by `regret`.
+    pub again: Option<u64>,
     /// Of `made`, those that did not go to the file: too many waited, there was no memory for them, or there
     /// were enough for the word, or the file has more of the page than may be at hand.
     pub lost: u64,
@@ -148,19 +150,59 @@ struct Halves<T> {
     most: usize,
     /// The pages that have gone as there was too much.
     gone: u64,
+    bound: Bound,
+}
+
+/// Something in a list of a page, for an entry of a unit.
+trait OfEntry {
+    fn made(&self) -> Made;
+}
+
+impl OfEntry for Place {
+    fn made(&self) -> Made {
+        self.made
+    }
+}
+
+impl OfEntry for Made {
+    fn made(&self) -> Made {
+        *self
+    }
+}
+
+/// A hash of an entry of a unit of a page.
+fn named((page, ctx): &Page, (word, made): Made) -> u64 {
+    let entry = u64::from(word) << 32 | u64::from(made);
+    regret::hash(&[page.0, ctx.0.into(), entry])
 }
 
 /// What a page takes in a tree, whose nodes may be half empty.
 const NODE: usize = 128;
 
-impl<T> Halves<T> {
-    const fn new(most: usize) -> Halves<T> {
+impl<T: OfEntry> Halves<T> {
+    const fn new(bound: Bound, most: usize) -> Halves<T> {
         Halves {
             of: [BTreeMap::new(), BTreeMap::new()],
             bytes: 0,
             before: 0,
             most,
             gone: 0,
+            bound,
+        }
+    }
+
+    /// Tells what goes, if that is counted.
+    fn tell<'a>(&self, pages: impl IntoIterator<Item = (&'a Page, &'a Vec<T>)>)
+    where
+        T: 'a,
+    {
+        if !regret::ON {
+            return;
+        }
+        for (page, list) in pages {
+            for its in list {
+                regret::thrown(self.bound, named(page, its.made()));
+            }
         }
     }
 
@@ -177,6 +219,7 @@ impl<T> Halves<T> {
             let size = size(&list)?;
             if size > self.most / 2 {
                 self.gone += 1;
+                self.tell([(&page, &list)]);
                 gone.push(BTreeMap::from([(page, list)]));
                 return None;
             }
@@ -189,7 +232,13 @@ impl<T> Halves<T> {
     /// Makes room for that many bytes more in the first half.
     fn grow(&mut self, bytes: usize, gone: &mut Vec<Half<T>>) {
         self.bytes += bytes;
+        regret::filled(
+            self.bound,
+            (self.bytes + self.before) as u64,
+            self.most as u64,
+        );
         if self.bytes > self.most / 2 {
+            self.tell(&self.of[1]);
             self.before = self.bytes - bytes;
             self.bytes = bytes;
             let [lately, before] = &mut self.of;
@@ -200,6 +249,7 @@ impl<T> Halves<T> {
 
     /// Has all go.
     fn clear(&mut self, gone: &mut Vec<Half<T>>) {
+        self.tell(self.of.iter().flatten());
         (self.bytes, self.before) = (0, 0);
         gone.extend(self.of.each_mut().map(take));
     }
@@ -297,17 +347,20 @@ impl<'a> Kept<'a> {
             next_rest: AtomicU64::new(0),
             new: Lock::new(New {
                 batch: Batch::default(),
-                added: Halves::new(room.added),
+                added: Halves::new(Bound::Added, room.added),
                 age: NEW,
                 old: 0,
                 mark: (0, 0),
                 leaving: false,
                 begins: renews,
                 again: BTreeSet::new(),
-                at_hand: Halves::new(room.at_hand),
+                at_hand: Halves::new(Bound::AtHand, room.at_hand),
                 partly: BTreeSet::new(),
                 most_waiting: room.waiting,
-                tally: Tally::default(),
+                tally: Tally {
+                    again: (room.waiting != 0).then_some(0),
+                    ..Tally::default()
+                },
             }),
         }
     }
@@ -459,10 +512,11 @@ impl<'a> Kept<'a> {
     }
 
     /// Keeps a unit that was asked for at `word` of a page: at hand, and for the file if that has none
-    /// for it yet.
-    pub fn add(&self, page: PageDigest, ctx: Ctx, word: u32, unit: &Image) {
+    /// for it yet. Says whether it was at hand before and had to go.
+    pub fn add(&self, page: PageDigest, ctx: Ctx, word: u32, unit: &Image) -> Again {
+        let since = regret::now();
         let Ok(word) = u16::try_from(word) else {
-            return;
+            return Again::NONE;
         };
         // The asked for one first: where there are too many, it is the one that counts.
         let places = places_of(unit, 0);
@@ -472,6 +526,7 @@ impl<'a> Kept<'a> {
         entries.extend(places.map(|place| place.made).filter(|made| *made != first));
         let room = self.file.room();
         let key = (page, ctx);
+        let was_at_hand = regret::needed(Bound::AtHand, named(&key, first));
         let (mut gone, mut forgotten) = (Vec::new(), Vec::new());
         {
             let mut new = self.new.lock();
@@ -480,7 +535,7 @@ impl<'a> Kept<'a> {
             if !room {
                 new.at_hand.clear(&mut gone);
                 new.tally.lost += 1;
-                return;
+                return was_at_hand;
             }
             // What is at hand is what the file had, and what this run has added since, but for what was lost.
             let (mut known, mut enough) = (false, false);
@@ -501,14 +556,15 @@ impl<'a> Kept<'a> {
                     .grow(block(unit.bytes()) + 2 * places, &mut gone);
             }
             if new.most_waiting == 0 {
-                return;
+                return was_at_hand;
             }
             let mut added = new.added.get(&key, noted_size, &mut forgotten);
             let is_there = |added: &mut Vec<Made>| added.binary_search(&first).is_ok();
             if known || added.as_mut().is_some_and(|added| is_there(added)) {
-                new.tally.again += 1;
-                return;
+                new.tally.again = new.tally.again.map(|times| times + 1);
+                return was_at_hand;
             }
+            regret::needed(Bound::Added, named(&key, first)).took(since);
             let has_room =
                 !enough && !new.partly.contains(&key) && new.batch.size() < new.most_waiting;
             let kept = has_room
@@ -529,13 +585,14 @@ impl<'a> Kept<'a> {
             }
             if !kept {
                 new.tally.lost += 1;
-                return;
+                return was_at_hand;
             }
             if new.leaving || new.batch.size() < self.held {
-                return;
+                return was_at_hand;
             }
         }
         self.hand_over(self.held, u64::MAX, BATCH);
+        was_at_hand
     }
 
     /// Forgets the units made from this word of a page, among others: others are to be made, which the file
@@ -1082,7 +1139,7 @@ mod tests {
         }
         let tally = kept.tally();
         assert_eq!((tally.found, tally.made), (0, 8));
-        assert_eq!((tally.again, tally.lost), (3, 1));
+        assert_eq!((tally.again, tally.lost), (Some(3), 1));
     }
 
     #[test]
@@ -1248,14 +1305,15 @@ mod tests {
         };
         (0..20).for_each(make);
         make(0);
-        assert_eq!((kept.tally().again, kept.tally().forgotten), (1, 0));
+        assert_eq!((kept.tally().again, kept.tally().forgotten), (Some(1), 0));
         (20..PAGES).for_each(make);
         assert!(kept.save());
         make(0);
         let tally = kept.tally();
         assert!(tally.forgotten > 0);
         assert_eq!(
-            tally.again, 1,
+            tally.again,
+            Some(1),
             "it was forgotten that page 0 had been added"
         );
         assert!(kept.save() && kept.save());
@@ -1269,6 +1327,27 @@ mod tests {
             2,
             "its two entries, once"
         );
+    }
+
+    /// Without a file nobody notes what this run has made, and a monitor that counts still says what it had to make again.
+    #[test]
+    fn a_unit_that_had_to_go_is_known_as_such_without_a_file() {
+        let disk = Disk::default();
+        let room = Room {
+            at_hand: ALIGN,
+            waiting: 0,
+            ..ROOM
+        };
+        let kept = Kept::open(&disk, IDENTITY, room);
+        let make = |page: u64| {
+            assert!(kept.unit(PageDigest(page), Ctx(0), 3, &WORDS).is_none());
+            let unit = Image::new(&full(0), &WORDS).unwrap();
+            kept.add(PageDigest(page), Ctx(0), 3, &unit).is_known()
+        };
+        assert!(!(1000..1100).any(make), "none of them was there");
+        assert_eq!(make(1000), regret::ON);
+        assert!(kept.unit(PageDigest(1000), Ctx(0), 3, &WORDS).is_some());
+        assert_eq!(kept.tally().again, None);
     }
 
     /// A page's list of what was added stays one list when it moves from one half to the other.
@@ -1291,7 +1370,7 @@ mod tests {
         }
         let tally = kept.tally();
         assert!(tally.forgotten > 0);
-        assert_eq!((tally.made, tally.again), (4 * 99, 4 * 99 - 100));
+        assert_eq!((tally.made, tally.again), (4 * 99, Some(4 * 99 - 100)));
     }
 
     #[test]

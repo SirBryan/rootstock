@@ -1,0 +1,16 @@
+[package]
+name = "regret"
+description = "Counts what was thrown away and was needed again"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+# Without it nothing here has a size, and every call is empty.
+counts = []
+
+[lints]
+workspace = true

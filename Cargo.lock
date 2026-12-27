@@ -40,6 +40,7 @@ dependencies = [
 name = "cache"
 version = "0.1.0"
 dependencies = [
+ "regret",
  "unit",
 ]
 
@@ -140,6 +141,7 @@ dependencies = [
  "el1",
  "gic",
  "mmu",
+ "regret",
  "runtime",
  "state",
  "unit",
@@ -163,6 +165,10 @@ dependencies = [
  "unit",
  "xlate",
 ]
+
+[[package]]
+name = "regret"
+version = "0.1.0"
 
 [[package]]
 name = "run-hv"
@@ -203,6 +209,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "cache",
+ "regret",
  "state",
  "unit",
 ]

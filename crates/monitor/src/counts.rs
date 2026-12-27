@@ -681,6 +681,7 @@ mod on {
                 slot.2.store(0, Relaxed);
             }
         }
+        regret::clear();
         true
     }
 
@@ -764,6 +765,7 @@ mod on {
         late::tell();
         exits::tell();
         samples::tell();
+        regret::told(|name, told| log::log!("counts: regret {name} {told}"));
         log::log!("counts: units {:?}", host::kept().tally());
         log::log!(
             "counts: EL1 has run code of one ASID in the high half: {}",

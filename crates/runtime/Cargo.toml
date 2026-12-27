@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 cache.workspace = true
+regret.workspace = true
 state.workspace = true
 unit.workspace = true
 

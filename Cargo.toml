@@ -25,6 +25,7 @@ inplace = { path = "crates/inplace" }
 linux-user = { path = "crates/linux-user" }
 litmus = { path = "crates/litmus" }
 mmu = { path = "crates/mmu" }
+regret = { path = "crates/regret" }
 run-user = { path = "crates/run-user" }
 run-vm = { path = "crates/run-vm" }
 runtime = { path = "crates/runtime" }

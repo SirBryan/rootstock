@@ -466,6 +466,7 @@ impl<'a> Runtime<'a> {
             let placed = match placed {
                 // What the file has wrong is translated again.
                 None | Some(Err(PlaceError::OutOfReach)) => {
+                    let since = regret::now();
                     clear(&mut self.unit);
                     let mut peek = Peeks {
                         host,
@@ -495,6 +496,7 @@ impl<'a> Runtime<'a> {
                     }
                     let made = host.part(Part::Place, || Image::new(&self.unit, words));
                     let made = made.map_err(Stopped::Malformed)?;
+                    let took = regret::now().wrapping_sub(since);
                     let placed = host.part(Part::Place, || place(&made));
                     // Where it had no room, or came too late, it is wanted again.
                     if placed != Err(PlaceError::OutOfReach)
@@ -502,7 +504,8 @@ impl<'a> Runtime<'a> {
                         && let Some((kept, digest)) = served
                     {
                         host.part(Part::Keep, || {
-                            kept.add(digest, key.ctx, word, &made);
+                            let was_at_hand = kept.add(digest, key.ctx, word, &made);
+                            was_at_hand.cost(took);
                         });
                     }
                     placed
