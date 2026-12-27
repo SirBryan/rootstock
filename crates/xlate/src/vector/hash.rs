@@ -32,6 +32,36 @@ const SECOND: u8 = 0b00_01_00_01;
 const BACKWARDS: u8 = 0b00_01_10_11;
 /// `a ^ b ^ c`, for `VPTERNLOGQ`.
 const XOR3: u8 = 0b1001_0110;
+/// `b ? a : c`, `b ? c : a`, and what most of them have.
+const CHOOSE: u8 = 0b1110_0010;
+const CHOOSE_FIRST: u8 = 0b1011_1000;
+const MOST: u8 = 0b1110_1000;
+/// The lower half twice, and the halves in the other order, for `VPSHUFD`.
+const TWICE_LOWER: u8 = 0b01_00_01_00;
+const SWAPPED: u8 = 0b01_00_11_10;
+
+/// SHA512H and SHA512H2 for the same rounds.
+struct Pair {
+    /// Both rounds' words and what is added with them, which gives way to the result of SHA512H2; F and G; D and E; C; A and B.
+    from: [V; 5],
+    /// Where the result of SHA512H goes, and what is added to it there.
+    sum: (V, Option<V>),
+    /// What else stands between them, to be emitted behind both.
+    others: [Option<Inst>; 4],
+    /// The homes of two other registers, which these are to have again in the end.
+    borrowed: [Xmm; 2],
+}
+
+/// All registers that one of [`Pair::others`] names, the one that it writes first.
+fn touched(inst: &Inst) -> [Option<V>; 3] {
+    match *inst {
+        Inst::Crypto2 { vd, vn, .. } => [Some(vd), Some(vn), None],
+        Inst::Crypto3 { vd, vn, vm, .. } | Inst::VExt { vd, vn, vm, .. } => {
+            [Some(vd), Some(vn), Some(vm)]
+        }
+        _ => [None; 3],
+    }
+}
 
 impl Emitter<'_> {
     /// The instructions of this module.
@@ -228,20 +258,8 @@ impl Emitter<'_> {
                 self.vector1(VSHA512MSG1, t0, t0);
                 self.vector_write(d, t0);
             }
-            Sha256su0 | Sha512su0 => {
-                let (esz, add, by) = if op == Sha256su0 {
-                    (Size::S, VPADDD, [7, 18, 3])
-                } else {
-                    (Size::D, VPADDQ, [1, 8, 7])
-                };
-                let (high, low) = (self.vector_read(n, t0), self.vector_operand(d));
-                self.asm
-                    .vector_imm(VPALIGNR, t0, high, low, esz.bytes() as u8);
-                self.sigma(esz, by);
-                let old = self.vector_operand(d);
-                self.asm.vector(add, to, t1, old);
-                self.vector_write(d, to);
-            }
+            Sha256su0 => self.first_schedule(Size::S, d, n),
+            Sha512su0 => self.first_schedule(Size::D, d, n),
             Sm4e => return Err(Uncovered),
         }
         Ok(())
@@ -258,11 +276,48 @@ impl Emitter<'_> {
             return self.asm.vector_imm(VPTERNLOGQ, t1, t2, t0, XOR3);
         }
         for by in [a, b] {
+            if esz == Size::D && by == 8 {
+                // Whole bytes.
+                let bytes = self.asm.constant(0x080f_0e0d_0c0b_0a09_0007_0605_0403_0201);
+                self.asm.vector(VPSHUFB, t2, t0, bytes);
+                self.asm.vector(VPXOR, t1, t1, t2);
+                continue;
+            }
             self.vector_shift(of(PSRL, esz), t2, t0, by);
             self.asm.vector(VPXOR, t1, t1, t2);
             self.vector_shift(of(PSLL, esz), t2, t0, esz.bits() as u8 - by);
             self.asm.vector(VPXOR, t1, t1, t2);
         }
+    }
+
+    /// SHA256SU0 or SHA512SU0.
+    fn first_schedule(&mut self, esz: Size, d: V, n: V) {
+        let [t0, t1, _] = self.vector_scratch();
+        let (add, by) = if esz == Size::S {
+            (VPADDD, [7, 18, 3])
+        } else {
+            (VPADDQ, [1, 8, 7])
+        };
+        let (high, low) = (self.vector_read(n, t0), self.vector_operand(d));
+        self.asm
+            .vector_imm(VPALIGNR, t0, high, low, esz.bytes() as u8);
+        self.sigma(esz, by);
+        let (old, to) = (self.vector_operand(d), self.vector_dest(d, t0));
+        self.asm.vector(add, to, t1, old);
+        self.vector_write(d, to);
+    }
+
+    /// SHA512SU1.
+    fn sha512_second_schedule(&mut self, [d, n, m]: [V; 3]) {
+        let [t0, t1, _] = self.vector_scratch();
+        let from = self.vector_read(n, t0);
+        self.asm.vector_copy(t0, from);
+        self.sigma(Size::D, [19, 61, 6]);
+        let words = self.vector_operand(m);
+        self.asm.vector(VPADDQ, t1, t1, words);
+        let (old, to) = (self.vector_operand(d), self.vector_dest(d, t0));
+        self.asm.vector(VPADDQ, to, t1, old);
+        self.vector_write(d, to);
     }
 
     // ------------------------------------------------------------------ three operands
@@ -362,20 +417,38 @@ impl Emitter<'_> {
                 return Ok(());
             }
             Sha512su1 => {
-                let from = self.vector_read(n, t0);
-                self.asm.vector_copy(t0, from);
-                self.sigma(Size::D, [19, 61, 6]);
-                let words = self.vector_operand(m);
-                self.asm.vector(VPADDQ, t1, t1, words);
-                let old = self.vector_operand(d);
-                self.asm.vector(VPADDQ, to, t1, old);
+                self.sha512_second_schedule([d, n, m]);
+                return Ok(());
+            }
+            Sha512h if let Some(pair) = self.both_halves([d, n, m]) => {
+                if self.plan.features.has(state::Features::SHA512) {
+                    self.sha512_pair_at_once(&pair);
+                } else {
+                    self.sha512_pair(&pair);
+                }
+                for inst in pair.others.iter().flatten() {
+                    match *inst {
+                        // Without what x86 has for them: it needs upper halves of `ymm`, and registers have changed by now (rule 2 of
+                        // docs/interfaces.md, section 9).
+                        Inst::Crypto2 { vd, vn, .. } => self.first_schedule(Size::D, vd, vn),
+                        Inst::Crypto3 { vd, vn, vm, .. } => {
+                            self.sha512_second_schedule([vd, vn, vm]);
+                        }
+                        _ => self.vector_lanes(inst)?,
+                    }
+                }
+                return Ok(());
             }
             Sha512h | Sha512h2 if self.plan.features.has(state::Features::SHA512) => {
                 self.sha512_at_once(op == Sha512h, [d, n, m]);
                 return Ok(());
             }
             Sha512h | Sha512h2 => {
-                self.sha512(op == Sha512h, [d, n, m]);
+                match self.vector_home(m).filter(|_| self.avx512()) {
+                    Some(state) if op == Sha512h => self.sha512_e(d, n, state),
+                    Some(state) => self.sha512_a(d, n, state),
+                    None => self.sha512(op == Sha512h, [d, n, m]),
+                }
                 return Ok(());
             }
             Sha1c | Sha1p | Sha1m | Sha256h | Sha256h2 => {
@@ -478,6 +551,290 @@ impl Emitter<'_> {
             self.vector1_imm(VPSHUFD, to, t1, swapped);
         }
         self.vector_write(d, to);
+    }
+
+    /// The same for both of ARM's instructions, whose state is all that x86's wants. `d` has G with the word of the second round, where
+    /// x86 adds it as that round's H. No other register changes before the last use of an upper half of `ymm`: a step after an
+    /// interrupt would lose that (rule 2 of docs/interfaces.md, section 9).
+    fn sha512_pair_at_once(&mut self, pair: &Pair) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let ([d, n, m, ..], (to, more)) = (pair.from, pair.sum);
+        let [words, fg, de, c, ab] = pair.from.map(|v| self.vector_operand(v));
+        self.vector_set(t2, 0);
+        self.asm.vector_imm(VPBLENDD, t2, t2, fg, 0b1100);
+        let old = self.vector_read(m, t1);
+        self.asm.vector(VPUNPCKLQDQ, t1, old, c);
+        self.asm.vector_imm(VINSERTI128, t2, t2, t1, 1);
+        let old = self.vector_read(n, t1);
+        self.asm.vector_imm(VPBLENDD, t1, old, de, 0b1100);
+        self.vector1_imm(VPSHUFD, t0, ab, SWAPPED);
+        self.asm.vector_imm(VINSERTI128, t1, t1, t0, 1);
+        self.vector1_imm(VPSHUFD, t0, words, SWAPPED);
+        self.asm.vector(VPSUBQ, t0, t0, t2);
+        self.asm.vector(VSHA512RNDS2, t2, t1, t0);
+        self.asm.vector_into(VEXTRACTI128, t1, t2, Some(1));
+        // The new E and F without the old C and D are what SHA512H gives.
+        let old = self.vector_read(m, t0);
+        self.asm.vector(VPUNPCKLQDQ, t0, old, c);
+        self.asm.vector(VPSUBQ, t0, t2, t0);
+        let out = self.vector_dest(d, t1);
+        self.vector1_imm(VPSHUFD, out, t1, SWAPPED);
+        self.vector_write(d, out);
+        let out = self.vector_dest(to, t0);
+        self.vector1_imm(VPSHUFD, out, t0, SWAPPED);
+        if let Some(more) = more {
+            let more = self.vector_operand(more);
+            self.asm.vector(VPADDQ, out, out, more);
+        }
+        self.vector_write(to, out);
+    }
+
+    /// SHA512H of these is about to be emitted. If SHA512H2 for the same rounds follows, and the sum that this one leaves in `d` goes
+    /// elsewhere before that, all of it is one here.
+    fn both_halves(&mut self, [d, n, m]: [V; 3]) -> Option<Pair> {
+        /// What code has between the two at most: the words of later rounds, and that sum.
+        const BETWEEN: u8 = 4;
+        if self.avx512() {
+            return None;
+        }
+        let (mut others, mut sum) = ([None; BETWEEN as usize], None);
+        for at in 0..=BETWEEN {
+            let (inst, _) = self.ahead(at)?;
+            let (writes, reads) = match inst {
+                Inst::Crypto3 {
+                    op: Crypto3Op::Sha512h2,
+                    vd,
+                    vn,
+                    vm,
+                } if vd == d => {
+                    let (to, more) = sum?;
+                    // The others come behind both.
+                    let stays = |v: V| {
+                        !others
+                            .iter()
+                            .flatten()
+                            .any(|inst| touched(inst)[0] == Some(v))
+                    };
+                    let touches_sum = others
+                        .iter()
+                        .flatten()
+                        .any(|inst| touched(inst).contains(&Some(to)));
+                    let is_apart =
+                        !touches_sum && ![d, n, vn, vm].contains(&to) && ![vn, vm].contains(&d);
+                    let mut used = [vn, vm].into_iter().chain(more);
+                    if !is_apart || !used.all(stays) {
+                        return None;
+                    }
+                    let from = [d, n, m, vn, vm];
+                    let named = |v: V| from.contains(&v) || v == to || more == Some(v);
+                    let others_homes = (0..32).map(V).filter(|&v| !named(v));
+                    let mut homes = others_homes.filter_map(|v| self.vector_home(v));
+                    let borrowed = [homes.next()?, homes.next()?];
+                    (0..=at).for_each(|_| self.fuse());
+                    return Some(Pair {
+                        from,
+                        sum: (to, more),
+                        others,
+                        borrowed,
+                    });
+                }
+                Inst::V3 {
+                    op: V3Op::Orr,
+                    lanes: Lanes::Full,
+                    vd,
+                    vn,
+                    vm,
+                    ..
+                } if vn == d && vm == d && sum.is_none() => {
+                    sum = Some((vd, None));
+                    continue;
+                }
+                Inst::V3 {
+                    op: V3Op::Add,
+                    esz: Size::D,
+                    lanes: Lanes::Full,
+                    vd,
+                    vn,
+                    vm,
+                } if (vn == d) != (vm == d) && sum.is_none() => {
+                    let more = if vn == d { vm } else { vn };
+                    if more == vd {
+                        return None;
+                    }
+                    sum = Some((vd, Some(more)));
+                    continue;
+                }
+                Inst::Crypto2 {
+                    op: Crypto2Op::Sha512su0,
+                    vd,
+                    vn,
+                } => (vd, [vn, vn]),
+                Inst::Crypto3 {
+                    op: Crypto3Op::Sha512su1,
+                    vd,
+                    vn,
+                    vm,
+                }
+                | Inst::VExt {
+                    q: true,
+                    vd,
+                    vn,
+                    vm,
+                    ..
+                } => (vd, [vn, vm]),
+                _ => return None,
+            };
+            let touches = |v: V| writes == v || reads.contains(&v);
+            if touches(d) {
+                return None;
+            }
+            *others.get_mut(usize::from(at))? = Some(inst);
+        }
+        None
+    }
+
+    /// Two rounds of SHA-512, all of them: A and E go through them side by side, as the lower and the upper half of a register. Two
+    /// more registers of the host than an instruction has for itself hold what would wait in memory otherwise.
+    ///
+    /// On a 13th-generation Core that takes 30 cycles, and 37 one after the other. With AVX-512 it is the other way round: 24 cycles
+    /// on a Zen 4, and 22 one after the other.
+    fn sha512_pair(&mut self, pair: &Pair) {
+        let [x, sum, t] = self.vector_scratch();
+        let ([d, .., a], (to, more), [u, y]) = (pair.from, pair.sum, pair.borrowed);
+        self.asm.vector_store_all(Self::waiting(0), u);
+        self.asm.vector_store_all(Self::waiting(1), y);
+        let [words, fg, de, c, ab] = pair.from.map(|v| self.vector_operand(v));
+
+        let old = self.vector_read(a, x);
+        self.asm.vector_imm(VPBLENDD, x, old, de, 0b1100);
+        self.both_sigmas(sum, x, [t, x]);
+        self.vector1_imm(VPSHUFD, u, fg, TWICE_LOWER);
+        self.asm.vector_store_all(Self::waiting(2), u);
+        for (op, by) in [(VPXOR, fg), (VPAND, de), (VPXOR, fg), (VPADDQ, words)] {
+            self.asm.vector(op, u, u, by);
+        }
+        // Most of A, B and C: A, changed where both others differ from it.
+        self.vector1_imm(VPSHUFD, y, ab, SWAPPED);
+        self.asm.vector(VPXOR, y, y, ab);
+        self.asm.vector_store_all(Self::waiting(3), y);
+        let old = self.vector_read(a, t);
+        self.asm.vector(VPXOR, t, old, c);
+        self.asm.vector(VPAND, y, y, t);
+        self.asm.vector(VPXOR, y, y, ab);
+        self.asm.vector_imm(VPBLENDD, u, y, u, 0b1100);
+        self.asm.vector(VPADDQ, sum, sum, u);
+        // What the round adds to D stays in the upper half of `y`.
+        self.asm.vector(VPUNPCKHQDQ, y, sum, sum);
+        self.vector1_imm(VPSHUFD, t, de, SWAPPED);
+        self.asm.vector_imm(VPBLENDD, t, sum, t, 0b1100);
+        self.asm.vector(VPADDQ, x, t, y);
+
+        self.both_sigmas(sum, x, [t, u]);
+        self.asm.vector_load_all(t, Self::waiting(2));
+        self.asm.vector(VPXOR, u, t, de);
+        self.asm.vector(VPAND, u, u, x);
+        self.asm.vector(VPXOR, u, u, t);
+        self.vector1_imm(VPSHUFD, t, words, SWAPPED);
+        self.asm.vector(VPADDQ, u, u, t);
+        self.asm.vector(VPUNPCKHQDQ, y, u, y);
+        self.asm.vector(VPXOR, u, x, ab);
+        self.asm.vector(VPAND, u, u, Self::waiting(3));
+        self.asm.vector(VPXOR, u, u, ab);
+        self.asm.vector(VPUNPCKLQDQ, u, u, y);
+        self.asm.vector(VPADDQ, sum, sum, u);
+        self.asm.vector(VPUNPCKHQDQ, y, sum, y);
+        self.asm.vector(VPADDQ, sum, sum, y);
+
+        let out = self.vector_dest(d, sum);
+        self.asm.vector(VPUNPCKLQDQ, out, sum, x);
+        self.vector_write(d, out);
+        if let Some(more) = more {
+            let (more, out) = (self.vector_operand(more), self.vector_dest(to, y));
+            self.asm.vector(VPADDQ, out, y, more);
+            self.vector_write(to, out);
+        } else {
+            self.vector_write(to, y);
+        }
+        self.asm.vector_load_all(u, Self::waiting(0));
+        self.asm.vector_load_all(y, Self::waiting(1));
+    }
+
+    /// `to` = SHA-512's sums of three rotations: that for A of the lower half of `from`, that for E of the upper one. The last of
+    /// `free` may be `from`.
+    ///
+    /// A product without carries is the number shifted left by each of the other's bits, with exclusive or: so its two halves
+    /// together, with exclusive or again, are the number rotated by each. Shifts would take 11 instructions, this takes 5.
+    fn both_sigmas(&mut self, to: Xmm, from: Xmm, free: [Xmm; 2]) {
+        let bits = |turns: [u32; 3]| turns.iter().fold(0, |all, by| all | 1u128 << (64 - by));
+        let turns = bits([14, 18, 41]) << 64 | bits([28, 34, 39]);
+        let turns = self.asm.constant(turns);
+        let [of_e, crossed] = free;
+        self.asm.vector_imm(VPCLMULQDQ, to, from, turns, 0x00);
+        self.asm.vector_imm(VPCLMULQDQ, of_e, from, turns, 0x11);
+        self.asm.vector_imm(VPALIGNR, crossed, of_e, to, 8);
+        self.asm.vector_imm(VPBLENDD, to, to, of_e, 0b1100);
+        self.asm.vector(VPXOR, to, to, crossed);
+    }
+
+    /// SHA512H with AVX-512: two rounds in the upper halves, with nothing in memory. `state` has D and E, the latter above it, and
+    /// `n` F and G. What waits for the round before is `state` alone: 10 instructions, one after the other.
+    fn sha512_e(&mut self, d: V, n: V, state: Xmm) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let (words, others) = (self.vector_operand(d), self.vector_operand(n));
+        for (to, by) in [(t1, 14), (t2, 18), (t0, 41)] {
+            self.vector_shift(RORQ, to, state, by);
+        }
+        self.asm.vector_imm(VPTERNLOGQ, t1, t2, t0, XOR3);
+        self.vector1_imm(VPSHUFD, t2, others, TWICE_LOWER);
+        self.asm.vector_imm(VPTERNLOGQ, t2, state, others, CHOOSE);
+        self.asm.vector(VPADDQ, t1, t1, t2);
+        self.vector1_imm(VPSHUFD, t0, state, SWAPPED);
+        self.asm.vector(VPADDQ, t0, t0, words);
+        // The new E. The sum without its word stays below it, as the words are added to both halves in the end.
+        self.asm.vector(VPADDQ, t0, t0, t1);
+        self.asm.vector(VPUNPCKHQDQ, t1, t1, t0);
+        self.sigma_of_top(t2, t0, t1, [4, 27, 14]);
+        self.vector1_imm(VPSHUFD, t0, others, TWICE_LOWER);
+        self.asm.vector_imm(VPTERNLOGQ, t0, t1, state, CHOOSE_FIRST);
+        self.asm.vector(VPADDQ, t2, t2, t0);
+        self.asm.vector_imm(VPALIGNR, t2, t1, t2, 8);
+        let to = self.vector_dest(d, t0);
+        self.asm.vector(VPADDQ, to, t2, words);
+        self.vector_write(d, to);
+    }
+
+    /// SHA512H2 with AVX-512: two rounds in the lower halves. `state` has A and B, the latter above it, and `n` C.
+    fn sha512_a(&mut self, d: V, n: V, state: Xmm) {
+        let [t0, t1, t2] = self.vector_scratch();
+        let (words, others) = (self.vector_operand(d), self.vector_operand(n));
+        for (to, by) in [(t1, 28), (t2, 34), (t0, 39)] {
+            self.vector_shift(RORQ, to, state, by);
+        }
+        self.asm.vector_imm(VPTERNLOGQ, t1, t2, t0, XOR3);
+        self.vector1_imm(VPSHUFD, t2, state, SWAPPED);
+        self.asm.vector_imm(VPTERNLOGQ, t2, state, others, MOST);
+        self.asm.vector(VPADDQ, t1, t1, t2);
+        self.vector1_imm(VPSHUFD, t0, words, SWAPPED);
+        self.asm.vector(VPADDQ, t1, t1, t0);
+        // The new A, twice.
+        self.asm.vector(VPUNPCKLQDQ, t0, t1, t1);
+        self.sigma_of_top(t2, t1, t0, [6, 11, 28]);
+        self.vector1_imm(VPSHUFD, t1, state, SWAPPED);
+        self.asm.vector_imm(VPTERNLOGQ, t1, state, t0, MOST);
+        self.asm.vector(VPADDQ, t2, t2, t1);
+        self.asm.vector(VPADDQ, t2, t2, words);
+        let to = self.vector_dest(d, t0);
+        self.asm.vector(VPUNPCKLQDQ, to, t2, t0);
+        self.vector_write(d, to);
+    }
+
+    /// `to` = `from`, it rotated by the first of these and by the second, with exclusive or, and all rotated by the third: with one
+    /// register less than three rotations take. `from` is of no use afterwards, and `copy` is the same in the half that counts.
+    fn sigma_of_top(&mut self, to: Xmm, from: Xmm, copy: Xmm, [first, second, all]: [u8; 3]) {
+        self.vector_shift(RORQ, to, from, first);
+        self.vector_shift(RORQ, from, from, second);
+        self.asm.vector_imm(VPTERNLOGQ, to, from, copy, XOR3);
+        self.vector_shift(RORQ, to, to, all);
     }
 
     /// SHA512H (`first`) or SHA512H2: two rounds, of which the second starts with what the first gives.

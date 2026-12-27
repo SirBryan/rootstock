@@ -4,6 +4,7 @@ lua lua src/load.lua 6
 python python src/load.py 8
 sha256 busybox sha256sum text text text text text text text text
 sha256-cpu digest sha256 text text text text text text text text text text text text text text text text
+sha512-cpu digest sha512 text text text text text text text text
 sha3 busybox sha3sum text text text text
 sort busybox sort text
 sqlite speedtest1 --memdb --size 60
