@@ -298,6 +298,15 @@ The first run is made of more and smaller units, with registers stored and loade
 For python the second line is not from denser code: in profiles, translated code took as long in all three. The runtime took less, as it read, checked and placed 18 MiB of units and not 28: about 12 % of the run instead of 16. So the
 thing to make cheaper is a unit that comes from the file.
 
+**Units end where others of their page begin** ([interfaces.md](interfaces.md), section 5). What that saves in a first start of macOS 26 without a file, up to 60 s after ssh answers (2026-12-26, one start each, `counts`):
+
+| | before | since |
+|---|--:|--:|
+| Units made | 306,019 | 325,425 |
+| ARM words in them, in millions | 26.4 | 21.3 |
+| Of the code, what an earlier unit of the page has too | 40.5 % | 22.5 % |
+| Code and notes, in MB | 238 and 452 | 192 and 377 |
+
 ### Where macOS's programs wait, for M7
 
 What the CPU's slots go to in translated code of EL0, six for each cycle: macOS 26 on 4 vCPUs from its first instruction over the login and some tools, middle of four starts, and two programs under
