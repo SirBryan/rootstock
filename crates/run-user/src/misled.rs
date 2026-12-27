@@ -157,6 +157,7 @@ impl<T: Translate> Translate for Misled<T> {
             let hints = Hints {
                 tagged: &tagged,
                 ends: &ends,
+                splits: hints.splits,
                 ways: (random.below(4) != 0).then_some([&ways[0], &ways[1]]),
             };
             // The first time to see which words it lists by these hints. Then all others change.

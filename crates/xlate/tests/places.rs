@@ -64,6 +64,7 @@ fn every_unit_of_a_file_has_its_registers_where_it_says() {
                                 ctx,
                                 tagged: &[],
                                 ends: &unit::Words::NONE,
+                                splits: &unit::Words::NONE,
                                 ways: None,
                                 plan,
                                 limit: 512,

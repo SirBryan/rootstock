@@ -89,6 +89,7 @@ impl Quick<'_> {
             ctx: self.asked.ctx,
             tagged: &[],
             ends: &Words::NONE,
+            splits: &Words::NONE,
             ways: None,
             plan: self.asked.plan,
             limit: LIMIT,

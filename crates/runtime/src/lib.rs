@@ -88,6 +88,8 @@ pub struct Runtime<'a> {
     tagged: Vec<u16>,
     /// And those that end the unit.
     ends: Words,
+    /// And of these, those that end it in the middle of a loop too.
+    splits: Words,
 }
 
 /// How often a unit or a table finds the cache full, though room was just made, before there is none for
@@ -192,6 +194,7 @@ impl<'a> Runtime<'a> {
             places: (0..PLACES).map(|_| None).collect(),
             tagged: Vec::new(),
             ends: Words::NONE,
+            splits: Words::NONE,
         }
     }
 
@@ -513,12 +516,15 @@ impl<'a> Runtime<'a> {
                         Some((kept, digest)) => kept.known(digest, key.ctx, &mut self.ends),
                         None => self.cache.known(&key, &mut self.ends),
                     }
+                    self.splits = Words::NONE;
+                    self.cache.splits(frame, &mut self.splits);
                     let is_copy = returns
                         && self.ends != Words::NONE
                         && before.is_some_and(|before| translator.goes_on(before, key.ctx));
                     let hints = Hints {
                         tagged: &self.tagged,
                         ends: &self.ends,
+                        splits: &self.splits,
                         ways: None,
                     };
                     let unit = &mut self.unit;

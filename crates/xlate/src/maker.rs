@@ -94,6 +94,7 @@ impl Maker {
             ctx,
             tagged: hints.tagged,
             ends: hints.ends,
+            splits: hints.splits,
             ways: hints.ways,
             plan: &self.plan,
             limit: LIMIT,

@@ -389,7 +389,7 @@ mod tests {
                 0,
                 LIMIT,
                 unit::Ctx::TBI,
-                &Words::NONE,
+                [&Words::NONE; 2],
                 &mut peek,
                 &mut crate::region::Buffers::default(),
             );

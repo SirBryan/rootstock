@@ -220,6 +220,7 @@ pub struct Request<'a> {
     pub ctx: Ctx,
     pub tagged: &'a [u16],    // words that have met addresses with a tag
     pub ends: &'a Words,      // words of the page, a bit each, that its units are entered at already
+    pub splits: &'a Words,    // words that end a unit wherever they are: a second version is entered there
     pub ways: Option<[&'a Words; 2]>, // the conditional branches that were seen to go on, and those that were seen to jump
     pub plan: &'a Plan,
     pub limit: u32,           // ARM instructions at most
@@ -519,6 +520,9 @@ impl Cache {
     pub fn met_unknown(&self, o: &Origin) -> bool;                           // the same for a branch by a pointer that couldn't be read when the unit was made: true at the first time
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn known(&self, k: &Key, to: &mut Words);                            // adds the words that the page's units can be entered at: for `translate`
+    pub fn split_at(&self, k: &Key, word: u16) -> bool;                         // the page's units end in front of the word from now on, and those that go on through it go; false: it is so already
+    pub fn is_split(&self, frame: u64, word: u16) -> bool;                   // whether that was so: no unit of the frame goes past the word
+    pub fn splits(&self, frame: u64, to: &mut Words);                        // adds these words of a frame, and those where a region was placed, until its bytes change: for `translate`
     pub fn look_up(&self, t: Table, pc: u64) -> Option<u64>;                 // the host address that translated code would find in the table; takes no lock
     pub fn enter(&self, t: Table, to: Found) -> bool;               // writes an `Entry`; checked in the same way, as a drop can come between `find` and here
     pub fn drop_frame(&self, frame: u64) -> Moment;                          // the bytes may have changed: IC
@@ -770,6 +774,9 @@ and over an indirect branch to its usual target, behind a comparison of the addr
 **What it gives is used as follows.**
 - **Its words are compared as it is placed**, some seconds after the copies, in the order that rule 6 wants: take `Cache::now`; find every one of its pages at its distance, by the pages themselves; read their words and compare the SHA-256 digest; then `place_region`, which refuses if a frame of any of these pages was dropped since that `now`, or one of them sleeps. If anything differs, the region is thrown away. A `PageDigest` is no proof: it only says where to look.
 - **Placing it takes no vCPU's mark.** The one that works is idle, may be in another program or in none, and hasn't walked to these pages. The region belongs to the pages, by their number and life; the frames are marked as holding code, as for any unit; and each vCPU comes to it by its own marks, at the gate.
+- **It is entered where vCPUs come by a link or a lookup**, and that is where a quick unit begins. A vCPU that comes back from a call, or goes round a loop inside of a unit, jumps to the middle of one. So a sample says where the vCPU came into the unit, and that word is the one that better code
+  is made for; and if it is better to enter in the middle, at the word behind a call or a loop's head, the page's units are to end there first (`Cache::split_at`, `Hints::splits`): a unit then leaves by an exit in front of that word, in a loop too, and one that begins there leaves by an exit where it would come to its own first word again.
+  The units that went through the word go, from the file too, and vCPUs make others as they come. This is done only once the optimizer has said that a region from there pays.
 - **The quick unit stays.** The optimized one is only for the usual way: at every way out of it, after a guard that fails, a fault or an interrupt, the vCPU goes on in the quick one. Links and table entries of its entry lead to it. If a word of any of its pages changes, it goes as every unit does.
 - In the file its record is of a kind of its own, belongs to the page where it is entered and names the digests of the others. At an entry that both have it comes first, whatever the order in the file, and a quick one made later does not outdate it. `join` joins only units of one kind.
 

@@ -606,11 +606,11 @@ struct Start<'a> {
 }
 
 /// All that is reached from the entry, `limit` words at most, but for the words in `ends` and what is reached from
-/// those alone.
+/// those alone. Those of the second set end a loop as well.
 fn reached(
     from: Start<'_>,
     limit: u32,
-    ends: &Words,
+    ends: [&Words; 2],
     peek: &mut dyn Peek,
     buffers: &mut Buffers,
 ) -> Reached {
@@ -676,7 +676,9 @@ fn reached(
             }
         }
     }
-    if members(seen.pieces).any(|piece| seen.all.0[piece] & ends.0[piece] != 0) {
+    let [ends, splits] = ends;
+    let is_end = |piece: usize| seen.all.0[piece] & (ends.0[piece] | splits.0[piece]) != 0;
+    if members(seen.pieces).any(is_end) {
         let mut stops = seen.both(ends);
         stops.remove(entry..entry + 1);
         // A word in the middle of a loop ends nothing, or the loop would be in two units, unless the entry is in the
@@ -684,6 +686,14 @@ fn reached(
         for &mut (from, to) in back {
             if seen.has(to) && !(to < entry && entry <= from) {
                 stops.remove(to + 1..from + 1);
+            }
+        }
+        // What is in front of an entry that is left when somebody comes back to it would go on into it.
+        let is_left = splits.has(entry);
+        let again = seen.iter().take_while(|&word| is_left && word < entry);
+        for word in again.chain(seen.both(splits).iter()) {
+            if word != entry {
+                stops.add(word);
             }
         }
         if stops.pieces != 0 {
@@ -753,7 +763,7 @@ pub(crate) fn region(
     entry: u32,
     limit: u32,
     ctx: Ctx,
-    ends: &Words,
+    ends: [&Words; 2],
     peek: &mut dyn Peek,
     buffers: &mut Buffers,
 ) -> Region {
@@ -765,15 +775,16 @@ pub(crate) fn region(
     };
     loop {
         let reached = reached(from, limit, ends, peek, buffers);
-        if let Some(region) = steps(from, reached, buffers) {
+        if let Some(region) = steps(from, reached, ends[1].has(entry), buffers) {
             return region;
         }
         from.sure = true;
     }
 }
 
-/// The region of these words. `None`: one of them is no instruction, which was not known on the way through it.
-fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Region> {
+/// The region of these words, which a branch to the entry leaves if `leaves`. `None`: one of them is no instruction, which was not known on
+/// the way through it.
+fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers) -> Option<Region> {
     let Start {
         words,
         entry,
@@ -848,6 +859,7 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
             next: after.next,
             kind,
             jump: match after.jump {
+                Some(to) if leaves && to == i64::from(entry) => Jump::Out,
                 Some(to) => places
                     .of(to)
                     .map_or(Jump::Out, |place| Jump::To(place as u32)),
@@ -937,7 +949,7 @@ mod tests {
             entry,
             limit,
             Ctx::EL1,
-            &Words::NONE,
+            [&Words::NONE; 2],
             &mut NoPeek,
             &mut Buffers::default(),
         )
@@ -1070,7 +1082,7 @@ mod tests {
                 0,
                 100,
                 ctx,
-                &Words::NONE,
+                [&Words::NONE; 2],
                 &mut NoPeek,
                 &mut Buffers::default(),
             );
@@ -1092,7 +1104,7 @@ mod tests {
                 entry,
                 100,
                 Ctx::EL1,
-                &ends,
+                [&ends, &Words::NONE],
                 &mut NoPeek,
                 &mut Buffers::default(),
             );
@@ -1114,21 +1126,29 @@ mod tests {
     fn a_loop_stays_whole() {
         //          0    1    2    3         4
         let code = [NOP, CMP, NOP, b_eq(-2), RET];
-        let reach = |entry, ends: &[u32]| {
+        let some = |ends: &[u32]| {
             let mut words = Words::NONE;
             ends.iter().for_each(|&end| words.add(end));
+            words
+        };
+        let of = |entry, ends: &[u32], splits: &[u32]| {
             let steps = region(
                 &code,
                 entry,
                 100,
                 Ctx::EL1,
-                &words,
+                [&some(ends), &some(splits)],
                 &mut NoPeek,
                 &mut Buffers::default(),
             )
             .steps;
             let words: Vec<u32> = steps.iter().map(|step| step.word).collect();
-            (words, leaders(&steps))
+            let out = steps.iter().filter(|step| step.jump == Jump::Out).count();
+            (words, leaders(&steps), out)
+        };
+        let reach = |entry, ends| {
+            let (words, leaders, _) = of(entry, ends, &[]);
+            (words, leaders)
         };
         // Others go to the middle of it.
         assert_eq!(reach(0, &[2]), (vec![0, 1, 2, 3, 4], vec![0, 1]));
@@ -1138,6 +1158,10 @@ mod tests {
         // The way back to it, from its middle.
         assert_eq!(reach(2, &[1]), (vec![2, 3, 4], vec![2]));
         assert_eq!(reach(2, &[1, 3, 4]), (vec![2], vec![2]));
+        // But not where a second version begins.
+        assert_eq!(of(0, &[], &[2]), (vec![0, 1], vec![0], 0));
+        assert_eq!(of(1, &[1], &[1]), (vec![1, 2, 3, 4], vec![1], 1));
+        assert_eq!(of(2, &[], &[2]), (vec![2, 3, 4], vec![2], 1));
     }
 
     #[test]
@@ -1199,7 +1223,7 @@ mod tests {
             0,
             100,
             Ctx::EL1,
-            &Words::NONE,
+            [&Words::NONE; 2],
             &mut NoPeek,
             &mut Buffers::default(),
         );

@@ -47,6 +47,7 @@ pub(crate) enum Came {
 struct Known {
     tagged: Vec<u16>,
     ends: Vec<u16>,
+    splits: Vec<u16>,
     ways: Option<[Vec<u16>; 2]>,
 }
 
@@ -59,6 +60,7 @@ impl Known {
         Known {
             tagged: hints.tagged.to_vec(),
             ends: list(hints.ends),
+            splits: list(hints.splits),
             ways: hints.ways.map(|ways| ways.map(list)),
         }
     }
@@ -145,12 +147,13 @@ pub(crate) fn make(
         let known = MADE.lock().get(&(digest, ctx, word)).cloned();
         let mut came = Came::Elsewhere;
         for known in known.iter().flatten() {
-            let ends = words(&known.ends);
+            let (ends, splits) = (words(&known.ends), words(&known.splits));
             let ways = known.ways.as_ref();
             let ways = ways.map(|ways| [words(&ways[0]), words(&ways[1])]);
             let hints = Hints {
                 tagged: &known.tagged,
                 ends: &ends,
+                splits: &splits,
                 ways: ways.as_ref().map(|[on, to]| [on, to]),
             };
             match again(&hints) {
@@ -175,6 +178,7 @@ pub(crate) fn make(
             let hints = Hints {
                 tagged,
                 ends,
+                splits: &Words::NONE,
                 ways: None,
             };
             match again(&hints) {

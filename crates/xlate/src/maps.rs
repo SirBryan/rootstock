@@ -1283,7 +1283,7 @@ mod tests {
             0,
             100,
             Ctx(0),
-            &unit::Words::NONE,
+            [&unit::Words::NONE; 2],
             &mut NoPeek,
             buffers,
         )

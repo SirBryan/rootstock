@@ -59,6 +59,14 @@ impl<V> Frames<V> {
         }
     }
 
+    /// Another map that has its counts together with this one, as they take 32 KiB: whoever finds a frame [`Absent`] finds it in neither.
+    pub(crate) fn beside<W>(&self) -> Frames<W> {
+        Frames {
+            of: BTreeMap::new(),
+            counts: self.counts.clone(),
+        }
+    }
+
     pub(crate) fn absent(&self) -> Absent {
         Absent(self.counts.clone())
     }
@@ -122,5 +130,18 @@ mod tests {
         assert!(all().any(|frame| absent.has(frame)));
         frames.clear();
         assert!(all().all(|frame| absent.has(frame)));
+    }
+
+    #[test]
+    fn a_frame_is_absent_once_no_map_beside_the_other_has_it() {
+        let mut one = Frames::new();
+        let mut other = one.beside();
+        let absent = other.absent();
+        one.get_or_insert_with(PAGE, || 0);
+        other.get_or_insert_with(PAGE, || ());
+        one.clear();
+        assert!(!absent.has(PAGE));
+        other.remove(PAGE);
+        assert!(absent.has(PAGE));
     }
 }

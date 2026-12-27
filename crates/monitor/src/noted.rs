@@ -186,11 +186,14 @@ impl Own {
         }
         idle::breathe();
         cache.tagged(key.frame, &mut self.tagged);
+        let mut splits = Words::NONE;
+        cache.splits(key.frame, &mut splits);
         let page = Page {
             words,
             va_page: key.va_page,
             ctx: key.ctx,
             tagged: &self.tagged,
+            splits: &splits,
             ways: &ways,
         };
         let translator = self.translator.get_or_insert_with(host::translator);

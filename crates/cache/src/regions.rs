@@ -18,12 +18,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
 
 use image::GRAIN;
+use unit::Words;
 
 use crate::area::Entry;
 use crate::x86::{EXIT_LEN, REGION_FRONT, region_gate};
 use crate::{
     Addresses, Cache, Front, Image, Inner, Key, Moment, NONE, PAGE, PlaceError, Placed, Ready,
-    Retired, Slot, UnitId, Written, entry_offset, level, slots_of,
+    Retired, Slot, UnitId, Why, Written, entry_offset, level, slots_of,
 };
 
 /// What a unit has that is a region.
@@ -122,7 +123,11 @@ impl Cache {
                 return Err(PlaceError::Full);
             }
         }
+        let word = image.entries().next().map(|word| word as u16);
         let placed = inner.place_region(pages, ready, written);
+        if let (Ok(_), Some(word)) = (&placed, word) {
+            inner.end_at(key.frame, word, false);
+        }
         self.retire_regions(&mut inner);
         placed
     }
@@ -138,6 +143,47 @@ impl Cache {
     #[must_use]
     pub fn is_start(&self, key: &Key, word: u32) -> bool {
         self.inner.lock().start(key, word).is_some()
+    }
+
+    /// Has the units of a page end in front of a word from now on, in the middle of a loop too, so that whoever comes there comes by a link: a
+    /// region is to be entered there. Those that go on through it go, and others are made as vCPUs come. False: it is so already.
+    pub fn split_at(&self, key: &Key, word: u16) -> bool {
+        let mut inner = self.inner.lock();
+        if !inner.pages.contains_key(key) {
+            return false;
+        }
+        if !inner.end_at(key.frame, word, true) {
+            return false;
+        }
+        let starts = inner.pages.get(key).map(|page| slots_of(&page.starts));
+        for slot in starts.unwrap_or_default() {
+            if inner.placed.of(slot).notes().source.uses(word.into()) {
+                inner.remember(key);
+                self.cut(&mut inner, *key, Some(slot), Why::Split);
+            }
+        }
+        true
+    }
+
+    /// Adds to `to` the words of a frame that its units are to [end in front of](Cache::split_at): those as well where a region was placed. So
+    /// a unit made since then, for the file too, doesn't go past the region or round a loop beside it.
+    pub fn splits(&self, frame: u64, to: &mut Words) {
+        if self.not_split.has(frame) {
+            return;
+        }
+        if let Some(words) = self.inner.lock().splits.get(&frame) {
+            words.iter().for_each(|its| to.add(its.0.into()));
+        }
+    }
+
+    /// Whether the units of a frame were [split](Cache::split_at) in front of a word: none goes past it, or round a loop from there to there.
+    #[must_use]
+    pub fn is_split(&self, frame: u64, word: u16) -> bool {
+        !self.not_split.has(frame) && {
+            let inner = self.inner.lock();
+            let words = inner.splits.get(&frame);
+            words.is_some_and(|words| words.binary_search(&(word, true)).is_ok())
+        }
     }
 
     /// Has the memory of regions that were cut wait until no vCPU is in them, and has whoever drops one of their pages
@@ -359,6 +405,45 @@ impl Inner {
             .and_then(|page| page.regions.last().copied())
         {
             self.cut_region(slot);
+        }
+    }
+
+    /// Has the units that are made of a frame from now on end in front of a word. `is_all`: the older ones that don't go now. False: all is so
+    /// already.
+    fn end_at(&mut self, frame: u64, word: u16, is_all: bool) -> bool {
+        if self.splits.len() >= self.most_remembered() {
+            self.splits.clear();
+        }
+        let words = self.splits.get_or_insert_with(frame, Vec::new);
+        match words.binary_search_by_key(&word, |its| its.0) {
+            Ok(at) => {
+                !words[at].1 && {
+                    words[at].1 = is_all;
+                    is_all
+                }
+            }
+            Err(at) => {
+                words.insert(at, (word, is_all));
+                true
+            }
+        }
+    }
+
+    /// Whether a page has units but this one.
+    pub(crate) fn has_others(&self, key: &Key, slot: u32) -> bool {
+        let page = self.pages.get(key);
+        page.is_some_and(|page| page.starts.iter().any(|start| start.slot != slot))
+    }
+
+    /// The same for those regions alone that are entered where one of the page's units is.
+    pub(crate) fn cut_regions_at(&mut self, key: &Key, unit: u32) {
+        let regions = self.pages.get(key).map(|page| page.regions.clone());
+        for region in regions.unwrap_or_default() {
+            let its = self.placed.of(region);
+            let pc = its.region.as_ref().map(|region| region.pc);
+            if its.key == *key && pc.is_some_and(|pc| self.start_of(unit, pc).is_some()) {
+                self.cut_region(region);
+            }
         }
     }
 

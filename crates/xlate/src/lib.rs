@@ -68,6 +68,8 @@ pub struct Request<'a> {
     pub tagged: &'a [u16],
     /// The words that end the unit: see [`unit::Hints::ends`].
     pub ends: &'a Words,
+    /// Those that end it everywhere: see [`unit::Hints::splits`].
+    pub splits: &'a Words,
     /// The ways that conditional branches were seen to take: see [`unit::Hints::ways`].
     pub ways: Option<[&'a Words; 2]>,
     pub plan: &'a Plan,
@@ -123,7 +125,7 @@ fn translate_with(
         entry,
         limit,
         ctx,
-        request.ends,
+        [request.ends, request.splits],
         peek,
         &mut buffers.region,
     );
@@ -197,6 +199,7 @@ mod tests {
                     ctx,
                     tagged: &[],
                     ends: &Words::NONE,
+                    splits: &Words::NONE,
                     ways: None,
                     plan: &plan,
                     limit: 1,
@@ -239,6 +242,7 @@ mod tests {
                 ctx,
                 tagged: &[],
                 ends: &Words::NONE,
+                splits: &Words::NONE,
                 ways: None,
                 plan: &plan,
                 limit: 5,
@@ -275,6 +279,7 @@ mod tests {
             ctx: Ctx::EL1,
             tagged: &[],
             ends: &Words::NONE,
+            splits: &Words::NONE,
             ways: None,
             plan: &Plan::new(Features::default()),
             limit: 3,
@@ -320,6 +325,7 @@ mod tests {
                 ctx: Ctx(0),
                 tagged: &[],
                 ends: &Words::NONE,
+                splits: &Words::NONE,
                 ways: ways.as_ref().map(|[on, to]| [on, to]),
                 plan: &Plan::new(Features::default()),
                 limit: 100,

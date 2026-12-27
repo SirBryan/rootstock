@@ -4133,7 +4133,7 @@ fn pages_that_sleep_make_room_before_all_others() {
         b.cache
             .inner
             .lock()
-            .cut(&pages[gone], None, &b.cache.moments);
+            .cut(&pages[gone], None, false, &b.cache.moments);
         let now: Vec<u64> = left();
         assert_eq!(now, rest);
     }

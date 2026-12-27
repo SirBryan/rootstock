@@ -347,10 +347,11 @@ pub struct Cache {
     parts: Parts,
     /// By [`Cache::lock_for`].
     put_off: PutOff,
-    /// Frames that `inner` knows no tags of, and no change.
-    not_tagged: Absent,
     /// Something is to do for [`Cache::make_room_ahead`].
     is_short: AtomicBool,
+    /// Frames that `inner` knows no tags of, and no change.
+    not_tagged: Absent,
+    not_split: Absent,
     none_made_room: Absent,
     not_changed: Absent,
     /// The pages, for whoever has no lock.
@@ -448,7 +449,7 @@ struct Inner {
     cut_regions: Vec<Cut>,
     places: Places,
     /// Units that have gone, by [`Why`].
-    gone: [u64; 5],
+    gone: [u64; 6],
     slept: u64,
     taken_over: u64,
     /// The first of [`Tally::links`].
@@ -466,6 +467,9 @@ struct Inner {
     made_room: Frames<Gone>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: Frames<Vec<u16>>,
+    /// The words of a frame that its units are to end in front of, in order: with true those of [`Cache::split_at`], that no unit goes past
+    /// any more, and with false those where a region was placed, which older units may.
+    splits: Frames<Vec<(u16, bool)>>,
     /// The frames with units whose bytes may be others since then. The units are right only for whoever finds
     /// that they are not, and all of their pages are asleep until then.
     changed: Frames<Changed>,
@@ -517,6 +521,7 @@ enum Why {
     Changed,
     Tagged,
     Dropped,
+    Split,
 }
 
 /// What [`Cache::tally`] says.
@@ -902,6 +907,8 @@ impl Cache {
         let placed = Units::new([&user.code, &kernel.code]);
         let places = Places::default();
         let (tagged, changed, made_room) = (Frames::new(), Frames::new(), Frames::new());
+        // Few frames are in either.
+        let splits = changed.beside();
         let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
         let codes = [user.code.entries(), kernel.code.entries()];
         let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
@@ -920,6 +927,7 @@ impl Cache {
             put_off: PutOff::new(),
             is_short: AtomicBool::new(false),
             not_tagged: tagged.absent(),
+            not_split: splits.absent(),
             none_made_room: made_room.absent(),
             not_changed: changed.absent(),
             returns: [const { AtomicU64::new(0) }; 3],
@@ -944,7 +952,7 @@ impl Cache {
                 old: Queue::new(),
                 old_bytes: 0,
                 cut_regions: Vec::new(),
-                gone: [0; 5],
+                gone: [0; 6],
                 slept: 0,
                 taken_over: 0,
                 linking: [0; 4],
@@ -955,6 +963,7 @@ impl Cache {
                 made_room,
                 runs: None,
                 tagged,
+                splits,
                 changed,
                 compared: Vec::new(),
                 met: alloc::vec![0; MET].into(),
@@ -1304,6 +1313,7 @@ impl Cache {
                     continue;
                 }
                 inner.tagged.remove(frame);
+                inner.splits.remove(frame);
                 self.cut(&mut inner, key, Some(slot), Why::Changed);
             }
         }
@@ -1936,6 +1946,7 @@ impl Cache {
         inner.recent.note(self.moments.next(), Dropped::Everything);
         inner.made_room.clear();
         inner.tagged.clear();
+        inner.splits.clear();
         let mut from = 0;
         loop {
             self.reclaim(&mut inner);
@@ -2222,7 +2233,8 @@ impl Cache {
         let wide = inner.wide(&key);
         // Before the page itself goes: it may still be run.
         inner.places.parts.add(key.va_page);
-        let (first, units, number) = inner.cut(&key, only, &self.moments);
+        let is_split = matches!(why, Why::Split);
+        let (first, units, number) = inner.cut(&key, only, is_split, &self.moments);
         self.retire_regions(inner);
         self.keep(inner);
         inner.gone[why as usize] += units as u64;
@@ -3194,6 +3206,12 @@ impl Inner {
                 self.tagged.remove(frame);
             }
         }
+        let split: Vec<u64> = self.splits.range(frames.clone()).map(|(&f, _)| f).collect();
+        for frame in split {
+            if !self.has_page(frame) {
+                self.splits.remove(frame);
+            }
+        }
     }
 
     /// Where the code is for who comes from elsewhere: the gate of a region that is entered there, or as [`Inner::way_to`] says.
@@ -3319,13 +3337,19 @@ impl Inner {
     /// Makes the units of a key, or one of them, impossible to reach: the links to them, then their
     /// table entries, then themselves. Their memory stays as it is. Returns the slot of the first, or
     /// [`NONE`], and how many there are.
+    ///
+    /// All regions of the page go too, or if the words are as they were and other units stay, those that are entered where one of these is.
     fn cut(
         &mut self,
         key: &Key,
         only: Option<u32>,
+        is_split: bool,
         moments: &Moments,
     ) -> (u32, usize, Option<u32>) {
-        self.cut_regions(key);
+        match only.filter(|&slot| is_split && self.has_others(key, slot)) {
+            Some(slot) => self.cut_regions_at(key, slot),
+            None => self.cut_regions(key),
+        }
         let level = level(key.ctx);
         let Some(page) = self.pages.get_mut(key) else {
             return (NONE, 0, None);

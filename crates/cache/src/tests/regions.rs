@@ -390,6 +390,40 @@ fn two_rows_of_a_region_may_have_the_same_map_twice() {
     assert_eq!(again.side.len(), unit.side.len());
 }
 
+#[test]
+fn units_end_where_a_region_is_to_be_entered_and_the_other_regions_stay() {
+    let two = two();
+    let b = &two.b;
+    two.place_region(b.cache.now()).unwrap();
+    // One unit of the page has 0 and 1, and the other one 8 and 9.
+    assert!(b.cache.split_at(&FIRST, 9));
+    assert_eq!(b.find(&FIRST, 8), None);
+    assert!(b.find(&FIRST, 0).is_some() && b.cache.has_region(&FIRST, 0));
+    let splits = || {
+        let mut words = Words::NONE;
+        b.cache.splits(FIRST.frame, &mut words);
+        (0..4096)
+            .filter(|&word| words.has(word))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(splits(), [0, 9], "the region is entered at 0");
+    assert!(!b.cache.split_at(&FIRST, 9), "it is so already");
+    let is_split = |word| b.cache.is_split(FIRST.frame, word);
+    assert!(is_split(9) && !is_split(0) && !is_split(1));
+    // The region is entered where the unit goes that has this one.
+    b.place(FIRST, &piece(8, 0)).unwrap();
+    assert!(b.cache.split_at(&FIRST, 1));
+    assert!(!b.cache.has_region(&FIRST, 0));
+    assert!(b.find(&FIRST, 0).is_none() && b.find(&FIRST, 8).is_some());
+    assert_eq!(splits(), [0, 1, 9]);
+    // Other code there has none.
+    b.cache.drop_frame(FIRST.frame);
+    assert_eq!(splits(), [0, 1, 9]);
+    let other = vec![8; PAGE as usize / 4];
+    b.cache.compare(FIRST.frame, b.cache.now(), &other);
+    assert_eq!(splits(), []);
+}
+
 /// The word that changes is in the second page, and no other unit has it.
 #[test]
 fn a_region_goes_alone_as_one_of_its_words_changes() {

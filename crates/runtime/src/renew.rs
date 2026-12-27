@@ -16,6 +16,8 @@ pub struct Page<'a> {
     /// As in [`Hints`].
     pub tagged: &'a [u16],
     /// As in [`Hints`].
+    pub splits: &'a Words,
+    /// As in [`Hints`].
     pub ways: &'a [Words; 2],
 }
 
@@ -75,6 +77,7 @@ pub fn renew(
             let hints = Hints {
                 tagged: page.tagged,
                 ends: &ends,
+                splits: page.splits,
                 ways: Some([on, jumped]),
             };
             let is_made =
