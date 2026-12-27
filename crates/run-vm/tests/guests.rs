@@ -413,12 +413,15 @@ mod tests {
     /// While a program has nothing to do, somebody asks which ways its branches take. The case runs its code again after a rest, and rests
     /// once more. At its next start it is known already, and only what goes another way then adds to it. By what is new the units are made anew.
     /// Somebody looks some 4 and 12 seconds after the first time that there was time for it, so once before the code runs again and once behind it.
+    /// How much it gets done meanwhile hangs on the host: one start will do where there is a CPU for the vCPU, and on a full host (125 of 923
+    /// pages in the first start) the next ones go on where it stopped. What counts is that they come to an end, and learn nothing twice.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn the_ways_that_branches_take_are_known_at_the_next_start() {
         let path = new_path("ways");
         let number = CASES.iter().position(|of| of.name == "sides").unwrap();
-        for start in 0..2 {
+        let (mut learned, mut remade, mut starts) = (0, 0, 0);
+        loop {
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
             machine.ram = Span {
                 at: RAM,
@@ -446,9 +449,18 @@ mod tests {
                 told.sum::<u64>()
             });
             println!("more is known of {new} pages, units of {anew} are made anew");
-            assert_eq!(new >= 512, start == 0, "{new}: {}", outcome.log);
-            assert_eq!(anew >= 512, start == 0, "{anew}: {}", outcome.log);
+            starts += 1;
+            learned += new;
+            remade += anew;
+            // Most of the code is known, and this start had next to nothing to add.
+            if learned >= 512 && new < 64 {
+                assert!(anew < 64, "{anew} are made anew: {}", outcome.log);
+                break;
+            }
+            assert!(starts < 8, "{learned} in {starts} starts: {}", outcome.log);
         }
+        assert!(remade >= 512, "{remade} of {learned}");
+        assert!(learned < 1536, "{learned} in {starts} starts: twice?");
         std::fs::remove_file(path).unwrap();
     }
 
