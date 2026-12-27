@@ -102,6 +102,7 @@ macro_rules! cases {
 pub const CASES: &[Case] = cases! {
     "all" 1
     "calls" 1
+    "exits" 1
     "far" 1
     "kernel-calls" 1
     "kicks" 4

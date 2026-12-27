@@ -9,6 +9,7 @@ mod all;
 mod calls;
 mod click;
 pub(crate) mod common;
+mod exits;
 mod far;
 mod kernel_calls;
 mod kicks;
@@ -28,6 +29,7 @@ pub(crate) fn run(number: usize, name: &str) {
     match name {
         "all" => all::run(),
         "calls" => calls::run(),
+        "exits" => exits::run(),
         "far" => far::run(),
         "kernel-calls" => kernel_calls::run(),
         "kicks" => kicks::run(),
