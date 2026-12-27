@@ -2116,6 +2116,104 @@ fn a_tlbi_for_an_address_waits_for_who_was_made_to_leave_by_one_for_the_asid() {
     }
 }
 
+/// Two vCPUs have a `TLBI` for the same page, each in a way of its own: by its address, with many others as when a program ends, by the
+/// ASID or of all. The first takes the marks, and its `dsb` is late. The second finds no mark, and its `dsb` waits all the same, both for who
+/// is still in the page and for who went on along the run. In between, the page falls asleep, another page comes to the run, or the
+/// vCPU was in another program.
+#[test]
+fn each_dsb_waits_for_who_is_in_a_page_by_a_mark_that_an_earlier_tlbi_took() {
+    let runs = [Run(0), Run(PAGE)];
+    let write = [Write(last(0) + 8, page(frame(9), false)), Dsb];
+    let page_of = |count| Drop::Pages {
+        va: PAGE,
+        count,
+        asid: Some(1),
+    };
+    let ways = [page_of(1), page_of(3), Drop::Asid(1), Drop::All];
+    let pairs = ways.iter().flat_map(|one| ways.map(|other| (*one, other)));
+    for (first, second) in pairs {
+        hold(&History {
+            words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+            cpus: vec![
+                (A, [&runs[..], &[Tell], &runs, &runs].concat()),
+                (B, vec![Await(1), Tlbi(first, EVERYWHERE), Tell]),
+                (
+                    C,
+                    [&[Await(2)], &write[..], &[Tlbi(second, EVERYWHERE), Dsb]].concat(),
+                ),
+            ],
+            units: 32,
+        });
+    }
+    // Between the two, for the two ways that go through the vCPUs and not the runs.
+    let ic = [Tlbi(Drop::Code(frame(1)), EVERYWHERE)];
+    let comes = [Run(2 * PAGE)];
+    for between in [&ic[..], &comes, &[Tlbi(page_of(1), EVERYWHERE), Run(0)]] {
+        for (first, second) in [(ways[0], ways[2]), (ways[2], ways[1]), (ways[2], ways[2])] {
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+                cpus: vec![
+                    (A, [&runs[..], &[Tell], &runs, &runs].concat()),
+                    (
+                        A,
+                        [
+                            &[Await(1), Tlbi(first, EVERYWHERE)],
+                            between,
+                            &[Do::Program(B), Tell],
+                        ]
+                        .concat(),
+                    ),
+                    (
+                        C,
+                        [&[Await(2)], &write[..], &[Tlbi(second, EVERYWHERE), Dsb]].concat(),
+                    ),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// A vCPU is in a page as a program, goes to another one and back, and the `TLBI`s come in any of the three: what counts for a `dsb` is
+/// whether it is in the page now, and not which program it was in as its mark went.
+#[test]
+fn a_dsb_waits_for_who_came_back_to_its_program_since_the_tlbi() {
+    let runs = [Run(0), Run(PAGE)];
+    let write = [Write(last(0) + 8, page(frame(9), false)), Dsb];
+    let many = Drop::Pages {
+        va: PAGE,
+        count: 3,
+        asid: Some(1),
+    };
+    for (first, second) in [(many, Drop::Asid(1)), (Drop::Asid(1), many)] {
+        for there in [&[][..], &runs] {
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[Tell, Do::Program(B)],
+                            there,
+                            &[Do::Program(A)],
+                            &runs,
+                            &runs,
+                        ]
+                        .concat(),
+                    ),
+                    (B, vec![Await(1), Tlbi(first, EVERYWHERE), Tell]),
+                    (
+                        C,
+                        [&[Await(1)], &write[..], &[Tlbi(second, EVERYWHERE), Dsb]].concat(),
+                    ),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
 /// The same, and in between another program comes to the page: with each some that come, a run leaves out who has forgotten it, and one
 /// who is still there is not to be forgotten with that.
 #[test]
