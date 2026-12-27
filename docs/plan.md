@@ -28,12 +28,11 @@ Open, and measured first: code quality on real programs, and the price of page-t
 
 ### 2.1 Translator (`a64`, `state`, `xlate`, `cache`)
 
-Two compilers over one decoder, one side table and one file form:
-1. **Fast**: one pass over a page's reachable code, fixed registers, flags joined with their use, fused pairs (address pairs, compare and branch). It is the prototype's translator, cut into units with
-   side tables.
-2. **Careful** (M7): an intermediate form over a whole function, calls to known functions joined, fed with counts from the first. On spare CPUs while the VM runs, or ahead of time.
+One compiler, with one side table and one file form: one pass over a page's reachable code, flags joined with their use, fused pairs (address pairs, compare and branch). It is the prototype's translator, cut into
+units with side tables. **A second, careful one is not worth building** (below): what is left to gain inside a function is small, and the one pass can take it. For M7 the hottest functions go through the same pass a second
+time, together with the small ones that they call.
 
-**Registers per function belong to the first**, as they need no intermediate form: 8 registers are in place wherever units meet, and 3 are each unit's own ([interfaces.md](interfaces.md), section 3). Before, a loop
+**Each unit has registers of its own**: 8 registers are in place wherever units meet, and 3 are each unit's own ([interfaces.md](interfaces.md), section 3). Before, a loop
 alone could choose, and 11 registers were the same everywhere. Of all x86 instructions that a program executes, by exact count on 2026-12-26, these load or store an ARM register:
 
 | | lua | awk | tcc | python | sort | sqlite | gzip | sha256 | sha3 |
@@ -44,17 +43,39 @@ alone could choose, and 11 registers were the same everywhere. Of all x86 instru
 
 The hashes and `gzip` lose, as their loops want more registers than there are and the choice doesn't look at each step. Choosing costs time: translating takes 30 % longer. Not worth their rules, by an earlier count: a callee
 that says which registers it leaves alone (0.3 to 0.6 % of the instructions), and taking temporaries for dead that the ABI calls so (0.5 to 1.2 %). What is left is mostly ARM code that saves registers for its caller, so the
-careful compiler gains there only where it joins the call.
+unit gains there only where it has the call's other side too.
 
-Two more were tried on paper, over the same units and exact counts, and are left out of the fast compiler:
+Two more were tried on paper, over the same units and exact counts, and are not in:
 - **Giving registers out anew at each instruction, by which is used next**, and not once for each loop. By a model of it with the same 3 registers, SQLite would execute 3.8 % fewer x86 instructions than with the maps, and awk 1.5 %,
   Python 1.4 %, the C compiler 0.8 %, sort 0.4 % and Lua none. Moves between registers, which it needs where ways meet, are not in that. Not worth a second allocator.
 - **Joining a small function with its caller when both are on one page.** Of all calls, 5 % in Lua and at most 0.5 % in awk, the C compiler, Python, sort and SQLite go to a function that is on the caller's page, calls nothing and runs
-  10 instructions or fewer. On whatever page, it is 21, 27, 11, 19, 19 and 6 %. So this belongs to the careful compiler, whose units may span pages.
+  10 instructions or fewer. On whatever page, it is 21, 27, 11, 19, 19 and 6 %. So it needs units that span pages.
 
 One was built, measured and left out:
 - **Moving a pair of registers with one move of 16 bytes**, through a vector register, for LDP and STP of two X registers. The programs execute 1.0 to 3.3 % fewer x86 instructions, and take no fewer cycles: the C compiler +0.2 %,
   Python 0.0, Lua +5.6 %, awk −0.7 %, sort −0.6 % (Intel, `dist`, 26 December 2026). A pair is mostly saved with its higher register first, which needs a shuffle: 3 instructions and 16 bytes instead of 4 and 18.
+
+**A second round for hot code**, not begun. What could it gain? C: user cycles, measured on a quiet Core Ultra 9 with the change made in the ARM programs, or in a trial. I: x86 instructions executed, by exact counts or a
+model, which are upper bounds (2026-12-26).
+
+| | awk | lua | sqlite | tcc | python | |
+|---|--:|--:|--:|--:|--:|---|
+| Callees of up to 40 words joined with their callers | -7.6 % | -6.1 % | -3.2 % | +1.4 % | -0.4 % | C |
+| Callees of up to 200 words | -5.5 % | -8.0 % | -1.3 % | +11.7 % | -0.6 % | C |
+| Flags that stay in EFLAGS through every return | -2.2 % | -2.0 % | -4.3 % | -4.2 % | -3.5 % | I |
+| Registers by next use, without the moves that takes | -1.5 % | 0.0 % | -3.8 % | -0.8 % | -1.4 % | I |
+| Only code that has run, by counts from an earlier run | +6.9 % | +1.5 % | -1.5 % | -4.5 % | -5.7 % | C |
+| All hot code laid side by side | | | +2.1 % | | -0.1 % | C |
+
+So joined calls come first, and the rest is not worth its rules by itself: what Python and the C compiler gain in the fifth line is the runtime's work for fewer units, not better code (section 4). The C compiler and Python gain nothing from them, as 90 % of what they run is spread over 84 and 281 units, against 11 and 45 in awk and Lua. For
+comparison, a native compiler with a profile makes Lua 10 % faster and the C compiler not at all. Vectors of 256 bits made of pairs of 128 help only programs like SHA-256, and a table for each hot indirect branch would bring
+Lua and Python 3 % at most.
+
+- *Which code is hot* tells the host's timer interrupt, which stops each vCPU anyway: every 4 ms the unit at RIP is counted, for 3.6 µs, and the top of the return stack says where it was called from.
+- *Who pays*: a vCPU that is about to halt makes one such unit first, for 100 µs at most. All hot code of awk or Lua is 30,000 words, some 5 ms.
+- *What is new* is a unit with words of two pages: its rows name a page, it has a digest of each, and it goes when any of them does. The small units stay for whoever else comes to them.
+- *First step*: in `run-user` alone, where no page changes, callees of up to 40 words that a list names, in Lua. With less than 3 % of its cycles gained the idea ends there.
+- *Weak spots*: the cycles are those of ARM programs with the callee copied in, without a second page to check. Nothing of this is measured for macOS, where calls and returns are 3 % of the time.
 
 The register plan is data. A second plan for CPUs with 32 general registers is a new table and a few new encodings, not a new translator.
 
@@ -120,7 +141,7 @@ block's outcome names the instruction. This tool is built in M3, before macOS ne
 | **M4 macOS 26 to SSH** | One vCPU, then again with 2. No unknown register or word in the log | Passed, on macOS 26.6.2: SSH answers with 1, 2 and 4 vCPUs. On 2 and 4 a replay of 41,986 instruction cases inside macOS, six times over, has no wrong answer. It says that System Integrity Protection is on, and is shut down from inside. The log has no unknown register or word |
 | **M5 Desktop with our GPU** | Finder, Safari, Terminal, a video. Shut down and start again. An hour without a crash | Passed, on macOS 26.6.2 with 4 vCPUs and an AMD integrated GPU: 61 minutes in one piece at 10fbacc3, no new crash report, shut down from inside. Thirteen rounds of Safari with pages, a film and moving canvases, QuickTime with H.264, Finder, Settings, Notes, Preview, Calculator, TextEdit and Terminal, a window resized and moved; 594 rounds of checked work in Terminal (a script compiled, ruby, gzip and libcompression against a reference) without a wrong answer. Two starts before it, of 38 and 23 minutes, were shut down the same way. Open: it is slow under load. In 22 minutes ordinary programs waited 0.1 s or more for a turn 422 times, 139 s in all, mostly because others wanted the vCPUs. Of that, at most 1.8 s at once is known to be ours, by later counts: the cache's lock, held while room is made for units |
 | **M6 All vCPUs, 3 times TCG** | 4 and 8 vCPUs. SSH after a third of TCG's time or less, on the same PC. The litmus tests clean on Intel and AMD. macOS 27 as well | Passed: SSH answers after 19 % of TCG's time, with 4 and with 8 vCPUs (table below). The litmus tests are clean on a 13th-generation Core and a Zen 4, with 4 vCPUs and with two sets of 4 side by side. macOS 27.3 starts and answers over SSH with 1, 2, 4 and 8 vCPUs. By the owner's rule it isn't run under TCG, so there is nothing to compare. It is slow when vCPUs have no CPU of their own: with 8 on 4 busy CPUs SSH took 87 to 118 s |
-| **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 80 % in the middle for ten real programs on Linux with a translation file, 74 % with nothing translated, from 58 % (Python) to 108 % (SHA-256), on a Zen 4. A build of 65 short compiles: 48 % on one vCPU and 26 % on four. The careful compiler is not begun |
+| **M7 Native speed** | Real programs in the VM as fast as their x86-64 builds on the host, in the middle, by `cargo xtask speed`. Kernel and libraries translated on the user's computer. First start of an app within a fifth of its second | 80 % in the middle for ten real programs on Linux with a translation file, 74 % with nothing translated, from 58 % (Python) to 108 % (SHA-256), on a Zen 4. A build of 65 short compiles: 48 % on one vCPU and 26 % on four. The second round for hot code is not begun |
 
 ### How fast macOS starts, for M6
 
@@ -492,7 +513,7 @@ a line there.
 | Risk | Why | Cheapest test | It would mean |
 |---|---|---|---|
 | **1. Page-table upkeep eats the gain** | macOS maps and drops pages all the time. Our x86 tables follow by faults | The prototype's page churn (M1), times counts of faults, drops and switches a second taken from a TCG start. No macOS needed | Below 25 %: fill ahead in batches, or patch macOS's table changes to tell us. Below TCG: stop |
-| **2. Generated code is too slow** | 31 registers in 11, calls and returns, flags | The prototype's 13 programs (M1), with the spill counts | Bring the careful compiler forward. Below 30 % in the middle after that: the target falls to about TCG's best cases and the plan is not worth its price |
+| **2. Generated code is too slow** | 31 registers in 11, calls and returns, flags | The prototype's 13 programs (M1), with the spill counts | Bring the second round for hot code forward. Below 30 % in the middle after that: the target falls to about TCG's best cases and the plan is not worth its price |
 | **3. Rare wrong state** | A fault, interrupt or page drop at one unlucky byte breaks macOS hours later | Force it: every memory access faults once, an interrupt at every host byte of a unit, drops from another vCPU in a loop. All in a process, before the first Linux start | Not a stop, but the reason M2 and the block comparison come before macOS |
 | **4. The VM layer under us** | We use KVM in a way few do: own page tables churned, much time in ring 0, interrupts at high rates. Hyper-V may be slower still | The monitor under QEMU: time of a device exit, an interrupt, a sleep and wake, a CR3 load, on Intel, Zen 4 and the Windows PC | Move that piece into the monitor (most already are), or batch it |
 | **5. macOS asks for something undocumented** | A register, a timing, a check that TCG happens to answer | Read which registers and instructions macOS 27's kernel uses (being counted), and log each one a TCG start meets. macOS 26 and 27 start under TCG with standard ARM only, so a list exists | Each is small. A real unknown blocks one release, not the plan |
