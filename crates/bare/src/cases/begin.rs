@@ -604,7 +604,7 @@ impl Space {
     }
 
     /// All that the program had is forgotten, its own pages and the libraries' addresses, by a `TLBI` for each range that it had
-    /// asked for, in the order of their addresses, as its last thread does it. Then the vCPU leaves the space.
+    /// asked for, in the order of their addresses, as its last thread does it. Then the vCPU leaves the space, and one names its ASID alone.
     fn end(&self) {
         let range = |va, scale, count| self.forget(va, scale, count);
         for n in 0..DATA_PARTS as u64 {
@@ -620,6 +620,8 @@ impl Space {
         (46..60).for_each(|n| range(library(n), 1, 16));
         (60..64).for_each(|n| range(library(n) + 3 * n * PAGE, 0, 24));
         set!("ttbr0_el1", MEMORY_AT.nothing.load(SeqCst));
+        // The ASID is for the next program.
+        maintain!("tlbi aside1is", self.asid << 48);
     }
     /// A `TLBI` for so many times 2, 64, 2,048 or 65,536 pages from an address on, by a `scale` of 0 to 3.
     fn forget(&self, va: u64, scale: u64, count: u64) {
