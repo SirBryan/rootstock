@@ -37,8 +37,8 @@ use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
-    aes, apic, code, codes, counts, guest, heap, idle, log, patience, percpu, start, store, way,
-    x86,
+    aes, apic, code, codes, counts, guest, heap, idle, log, noted, patience, percpu, start, store,
+    way, x86,
 };
 
 /// What all vCPUs share.
@@ -1208,6 +1208,7 @@ impl Monitor {
     fn end(&mut self, call: abi::Call) -> ! {
         cache().away(self.here.number);
         store::finish(&MACHINE.get().kept);
+        noted::tell();
         #[cfg(feature = "selftest")]
         percpu::stacks();
         x86::call_vmm(call);

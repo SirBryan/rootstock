@@ -74,29 +74,59 @@ pub(crate) fn is_due() -> bool {
 pub(crate) fn go_over() {
     // SAFETY: one vCPU at a time does the work, goes on with it only where it was, and calls this nowhere in it.
     let own = unsafe { &mut *OWN.0.get() };
-    let (from, second, before) = (x86::rdtsc(), start::boot().tsc_hz, own.stopped.len());
-    let (mut new, mut anew, mut full) = (0, 0, 0);
+    SINCE.from.store(x86::rdtsc(), Relaxed);
     for key in core::mem::take(&mut own.stopped) {
         idle::breathe();
         let came = own.look_at(&key);
-        new += u64::from(came.is_some());
-        anew += u64::from(matches!(came, Some(Renewed::Units(_))));
-        full += u64::from(came == Some(Renewed::Full));
+        let add = |to: &AtomicU64, is: bool| to.fetch_add(is.into(), Relaxed);
+        add(&SINCE.looked, true);
+        add(&SINCE.new, came.is_some());
+        add(&SINCE.anew, matches!(came, Some(Renewed::Units(_))));
+        add(&SINCE.full, came == Some(Renewed::Full));
         host::cache().go_by(&key, &mut idle::breathe);
     }
-    if new != 0 {
-        log::log!(
-            "monitor: more is known of how {new} of {before} pages run, units of {anew} made anew, no room for {full}, in {} ms; vCPUs have come to {} stops",
-            (x86::rdtsc() - from) * 1000 / second,
-            host::cache().stops_passed()
-        );
-    }
+    tell();
     let mut pause = FIRST;
     if own.stop_at_others() {
         own.pause = (2 * own.pause).min(MOST);
         pause = own.pause;
     }
-    DUE.store(x86::rdtsc() + pause * second, Relaxed);
+    DUE.store(x86::rdtsc() + pause * start::boot().tsc_hz, Relaxed);
+}
+
+/// What came of the pages that were looked at since it was told last.
+struct Since {
+    from: AtomicU64,
+    looked: AtomicU64,
+    new: AtomicU64,
+    anew: AtomicU64,
+    full: AtomicU64,
+}
+static SINCE: Since = Since {
+    from: AtomicU64::new(0),
+    looked: AtomicU64::new(0),
+    new: AtomicU64::new(0),
+    anew: AtomicU64::new(0),
+    full: AtomicU64::new(0),
+};
+
+/// Tells it: once all have been looked at, and when the machine ends, as that may come earlier and what is known by then is in the file.
+pub(crate) fn tell() {
+    let Since {
+        looked,
+        new,
+        anew,
+        full,
+        ..
+    } = &SINCE;
+    let [looked, new, anew, full] = [looked, new, anew, full].map(|of| of.swap(0, Relaxed));
+    if new != 0 {
+        log::log!(
+            "monitor: more is known of how {new} of {looked} pages run, units of {anew} made anew, no room for {full}, in {} ms; vCPUs have come to {} stops",
+            (x86::rdtsc() - SINCE.from.load(Relaxed)) * 1000 / start::boot().tsc_hz,
+            host::cache().stops_passed()
+        );
+    }
 }
 
 impl Own {
