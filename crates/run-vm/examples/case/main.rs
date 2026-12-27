@@ -1,7 +1,8 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --x86 KERNEL]
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL]
 //! MONITOR... -- [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`. With `--rest` each monitor starts with an empty translation
-//! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file.
+//! file, once with some seconds of rest in the case and behind it and once with none, and then once more with what is in that file. With `--own`
+//! each has a vCPU of its own for work that can wait, and then none.
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 mod whose;
@@ -107,7 +108,7 @@ mod on_kvm {
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --x86 KERNEL] MONITOR... -- [NAME...]"
+                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --forgotten | --rest | --own | --x86 KERNEL] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
@@ -149,6 +150,7 @@ mod on_kvm {
                             small_pages: false,
                             is_x86: false,
                             store: None,
+                            has_own: false,
                             forgotten: false,
                         };
                         let told = run(place, &programs, number, case, Look::Whose, rings)?;
@@ -184,6 +186,7 @@ mod on_kvm {
                                     small_pages,
                                     is_x86: false,
                                     store: None,
+                                    has_own: false,
                                     forgotten: false,
                                 };
                                 (format!("{file}{pages}"), place)
@@ -193,6 +196,19 @@ mod on_kvm {
                     if rests || forgotten {
                         (names, places) = (Vec::new(), Vec::new());
                     }
+                    if how == "--own" {
+                        let with: Vec<_> = (places.iter())
+                            .map(|place| Place {
+                                has_own: true,
+                                ..*place
+                            })
+                            .collect();
+                        let its = names
+                            .iter()
+                            .map(|name| format!("{name}, with a vCPU of its own"));
+                        names = its.chain(names.iter().cloned()).collect();
+                        places = with.into_iter().chain(places).collect();
+                    }
                     let (own, _) = stores.as_chunks::<2>();
                     for ((file, monitor), [store, other]) in monitors.iter().zip(&loaded).zip(own) {
                         let place = Place {
@@ -200,6 +216,7 @@ mod on_kvm {
                             small_pages: false,
                             is_x86: false,
                             store: Some((store, None)),
+                            has_own: false,
                             forgotten: false,
                         };
                         for (store, rest) in
@@ -236,6 +253,7 @@ mod on_kvm {
                             small_pages: false,
                             is_x86: true,
                             store: None,
+                            has_own: false,
                             forgotten: false,
                         });
                     }
@@ -308,6 +326,8 @@ mod on_kvm {
         is_x86: bool,
         /// The translation file, and for a new one the seconds of rest in the case and behind it.
         store: Option<(&'a Path, Option<u64>)>,
+        /// It has a vCPU of its own for work that can wait.
+        has_own: bool,
         /// The host gives up what it has of that all the time.
         forgotten: bool,
     }
@@ -428,6 +448,7 @@ mod on_kvm {
             machine.count = numbers(turn, rings);
         }
         machine.cpus = case.cpus;
+        machine.own_cpu = place.has_own;
         machine.small_pages = place.small_pages;
         machine.store = place.store.map(|(store, _)| store.to_owned());
         machine.forgets = place.forgotten.then_some(Duration::from_millis(50));
@@ -464,6 +485,21 @@ mod on_kvm {
             if line.contains("more is known of how") {
                 println!("  {line}");
             }
+        }
+        // The last one has all.
+        if let Some(line) = (outcome.log.lines()).rfind(|line| line.contains("regions: at ")) {
+            // There is none where the job has no thread for it.
+            let has_own = outcome.log.contains("has a vCPU of its own");
+            let which = if has_own { "own vCPU" } else { "without" };
+            println!("  {which}: {line}");
+        }
+        let fates = outcome
+            .log
+            .lines()
+            .rev()
+            .filter(|line| line.contains("fates: at "));
+        for line in fates.take(2) {
+            println!("  {line}");
         }
         if place.forgotten {
             let (times, long) = outcome.waits;

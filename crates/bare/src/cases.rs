@@ -13,6 +13,7 @@ mod atomics;
 mod back;
 mod begin;
 mod branches;
+mod busy;
 mod calls;
 mod click;
 pub(crate) mod common;
@@ -60,6 +61,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "atomics" => atomics::run(),
         "back" => back::run(),
         "branches" => branches::run(),
+        "busy" => busy::run(false),
+        "starved" => busy::run(true),
         "calls" => calls::run(),
         "day" => apps::day(),
         "device" => device::run(),
@@ -103,6 +106,7 @@ pub(crate) fn run(number: usize, name: &str) {
 pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
         "back" => back::other(number),
+        "busy" | "starved" => busy::other(number),
         "click" | "opening" => click::other(number),
         "day" => apps::other(),
         "disk" => disk::other(),
