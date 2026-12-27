@@ -1853,6 +1853,78 @@ fn a_tlbi_for_one_program_and_then_for_the_other_is_heard_by_both() {
     }
 }
 
+/// A frame that programs have at many addresses, and one of another's between them. Whoever comes to it at an address that is
+/// new takes over what was made for another that nobody has any more. The first program has it at both its parts.
+fn at_many_addresses(global: bool, beside: bool) -> BTreeMap<u64, u64> {
+    let mut words = tables(
+        &[
+            &[Some(0), Some(1)],
+            &[Some(2), Some(1)],
+            &[Some(0), Some(2)],
+        ],
+        false,
+    );
+    for (table, frames, global) in [
+        (0, [0, 0, 5, 0], global),
+        (1, [0, 6, 0, 0], beside),
+        (2, [6, 0, 0, 0], false),
+    ] {
+        for (n, its) in (0..).zip(frames) {
+            words.insert(last(table) + n * 8, page(frame(its), global));
+        }
+    }
+    words
+}
+
+/// The addresses of a frame come and go, each with a `TLBI`, for one of them or for all. Another vCPU has a page in between
+/// that goes on to one of those that nobody has just then, and comes back to it, or is about to find it.
+#[test]
+fn code_that_nobody_has_goes_to_the_next_address_of_its_frame() {
+    const NEXT: u64 = 2 * PAGE;
+    // Between the two parts there is a gate, and between the two pages none.
+    let around = [Run(PAGE), Run(PAGE + PART), Run(PAGE), Run(0), Run(PART)];
+    let comes = [Run(3 * PAGE), Run(PART + NEXT), Run(PART + 3 * PAGE)];
+    for (global, beside) in [(false, false), (GLOBAL, false), (GLOBAL, GLOBAL)] {
+        let words = at_many_addresses(global, beside);
+        for drop in [all_at(PART, EVERYWHERE), Tlbi(Drop::All, EVERYWHERE)] {
+            let change = [Await(1), drop, Dsb];
+            hold_some(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&around[..], &[Tell], &around, &around].concat()),
+                    (B, [&change[..], &comes, &around].concat()),
+                    (C, [&comes[..], &change, &[Run(NEXT)], &around].concat()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// Two vCPUs come to one frame at once, each at an address that is new, and a third has just lost the one that was there.
+#[test]
+fn two_that_come_to_a_frame_at_new_addresses_take_nothing_from_each_other() {
+    for global in [false, GLOBAL] {
+        let words = at_many_addresses(global, global);
+        for (first, next) in [(0, 3 * PAGE), (PART, 3 * PAGE), (PART, PART + 2 * PAGE)] {
+            let one = [Run(next), Run(next + 4), Run(next)];
+            let other = [Run(PAGE), Run(PAGE + 4), Run(PAGE)];
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&[Await(1)], &one[..]].concat()),
+                    (B, [&[Await(1)], &other[..]].concat()),
+                    (
+                        A,
+                        vec![Run(first), all_at(first, EVERYWHERE), Dsb, Tell, Run(first)],
+                    ),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
 /// Some have a page by an entry of its own, and others the same one by a [`block`]. The `TLBI` for the block names another page
 /// of it: who had it by that finds what is there now, and the others may keep it. Any of them is the first to come, and with
 /// or without the page beside it.
