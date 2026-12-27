@@ -1151,6 +1151,30 @@ fn a_program_that_starts_and_ends_at_ever_other_addresses_has_few_copies() {
 }
 
 #[test]
+fn a_run_has_no_more_pages_than_a_vcpu_looks_at_in_one_go() {
+    let (b, _) = marking_in(bench_of(1 << 18));
+    let program = 1 << 32;
+    for n in 0..2100 {
+        let key = key(n, program + n * PAGE / 4);
+        let unit = image(&piece(0, 0));
+        b.cache
+            .place(key, b.cache.now(), None, &unit, &b.at)
+            .unwrap();
+        let mut most = 0;
+        let found = b.cache.find(0, &key, 0, b.cache.now(), |pages| {
+            most = most.max(pages.len());
+            (pages.iter_mut()).for_each(|page| page.found = Some(Mapping::PAGE));
+        });
+        assert!(found.is_some() && most <= 1024, "{most}");
+    }
+    let number = |n| b.cache.inner.lock().number(&key(n, program + n * PAGE / 4));
+    assert_eq!(
+        [0, 1023, 1024, 2047, 2048].map(number),
+        [Some(0), Some(0), Some(1), Some(1), Some(2)]
+    );
+}
+
+#[test]
 fn a_page_that_was_taken_over_for_nothing_makes_room() {
     let b = bench();
     b.place(key(2, B), &piece(0, 0)).unwrap();

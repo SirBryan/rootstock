@@ -44,6 +44,10 @@ use crate::{Block, Cache, Inner, Key, Moment, NONE, PAGE, Retired, around, level
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
 const LOG: usize = 32;
 
+/// A run has no more pages, as each may have to be looked at in one go, in a list that is one piece of memory: 40 KiB for so
+/// many. Pages of 4 KiB would come to 8,192.
+const MOST_PAGES: usize = 1024;
+
 /// How many runs are looked at for one that a page can come to.
 const LOOKED_AT: usize = 8;
 
@@ -936,7 +940,9 @@ impl Inner {
         look: &mut dyn FnMut(&mut [Asked]),
     ) -> Option<u32> {
         let names = self.runs.as_mut()?;
-        let numbers = names.at.get(&whose).cloned().unwrap_or_default();
+        let mut numbers = names.at.get(&whose).cloned().unwrap_or_default();
+        numbers
+            .retain(|&number| (runs.run(number)).is_some_and(|run| run.pages.0.len() < MOST_PAGES));
         let has = {
             let vcpu = runs.vcpu(cpu);
             let space = vcpu.space(whose);
