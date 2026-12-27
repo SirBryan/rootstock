@@ -1,25 +1,25 @@
 another page in the high half: 0 calls gave another number, 0 faulted
-# 2797 ns each time
+# 1336 ns each time
 other code in the high half: 0 calls gave another number, 0 faulted
-# 308 ns each time
+# 331 ns each time
 another page in the low half: 0 calls gave another number, 0 faulted
-# 1113 ns each time
+# 764 ns each time
 other code in the low half: 0 calls gave another number, 0 faulted
-# 625 ns each time
+# 558 ns each time
 other tables with the same ASID: 0 calls gave another number, 0 faulted
-# 725 ns each time
+# 953 ns each time
 other tables with another ASID: 0 calls gave another number, 0 faulted
-# 41 ns each time
+# 32 ns each time
 other tables, global pages: 0 calls gave another number, 0 faulted
-# 991 ns each time
+# 702 ns each time
 a return into other tables: 0 calls gave another number, 0 faulted
-# 183 ns each time
-a global page becomes another by any ASID: 0 times the old one
+# 126 ns each time
+a global page becomes another by any ASID, named alone or in a range: 0 times the old one
 a loop without end, and its line is dropped: 0 ended in another way
-# 635 ns each time
+# 912 ns each time
 a loop without end, and all code is dropped: 0 ended in another way
-# 2041 ns each time
+# 1013 ns each time
 a loop without end, and its page goes: 0 ended in another way
-# 3918 ns each time
+# 1777 ns each time
 a loop without end, and its page becomes another: 0 ended in another way
-# 15737 ns each time
+# 1625 ns each time

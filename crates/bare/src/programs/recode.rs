@@ -239,7 +239,7 @@ extern "C" fn main() {
 }
 
 /// A page that two programs share, as each has it as global in tables of its own, becomes another one. A `TLBI` for its
-/// address drops it for both, whatever ASID it names.
+/// address, or for a range with it, drops it for both, whatever ASID it names.
 fn change_global_page(lows: &[Tables; 2], frames: [u64; 2]) {
     let looks_like = |number: u64| {
         // SAFETY: the page of the code, which is mapped.
@@ -268,7 +268,13 @@ fn change_global_page(lows: &[Tables; 2], frames: [u64; 2]) {
         }
         // The ASID of the one, of the other, and of neither.
         let page = GLOBAL >> 12 | (1 + n % 3) << 48;
-        maintain!("tlbi vae1is", page);
+        if n / 3 % 2 == 0 {
+            maintain!("tlbi vae1is", page);
+        } else {
+            // macOS has this for all its libraries again and again: here 2 MiB with the page.
+            let pages = (1 + n % 3) << 48 | 2 << 46 | 1 << 44 | 1 << 39 | GLOBAL >> 14;
+            maintain!(".arch_extension tlb-rmi\ntlbi rvae1is", pages);
+        }
         map(frames[n as usize % 2]);
         for which in [1 - n % 2, n % 2] {
             enter_tables(which as usize, 1 + which);
@@ -277,7 +283,9 @@ fn change_global_page(lows: &[Tables; 2], frames: [u64; 2]) {
     }
     enter_tables(0, 0);
     maintain!("tlbi vmalle1is");
-    say!("a global page becomes another by any ASID: {old} times the old one");
+    say!(
+        "a global page becomes another by any ASID, named alone or in a range: {old} times the old one"
+    );
 }
 
 /// Has the others go into a loop, and ends it for them: its last word becomes another, or its page.
