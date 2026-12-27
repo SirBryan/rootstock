@@ -264,6 +264,14 @@ pub(crate) fn lets_interrupts_in() -> bool {
     flags & IF != 0
 }
 
+/// `rsp`.
+pub(crate) fn stack() -> u64 {
+    let here: u64;
+    // SAFETY: reads a register.
+    unsafe { asm!("mov {}, rsp", out(reg) here, options(nomem, nostack, preserves_flags)) };
+    here
+}
+
 /// Runs this with interrupts off. Behind it they are as they were.
 pub(crate) fn without_interrupts(run: impl FnOnce()) {
     let were_on = lets_interrupts_in();

@@ -158,6 +158,12 @@ mod off {
         false
     }
     pub(crate) fn tell() {}
+    #[cfg(feature = "selftest")]
+    pub(crate) fn make_due() {}
+    #[cfg(feature = "selftest")]
+    pub(crate) fn told() -> u64 {
+        0
+    }
 }
 
 #[cfg(feature = "counts")]
@@ -211,9 +217,11 @@ mod on {
         sent: [Cell<Them>; abi::MAX_CPUS as usize],
         /// The same as `now` for whoever asks when it was.
         line: UnsafeCell<timeline::Line>,
+        #[cfg(feature = "selftest")]
+        told: Cell<u64>,
     }
 
-    // SAFETY: `now`, `waited`, `sent` and `line` are its own vCPU's alone.
+    // SAFETY: `now`, `waited`, `sent`, `line` and `told` are its own vCPU's alone.
     unsafe impl Sync for Table {}
 
     #[derive(Clone, Copy)]
@@ -242,6 +250,8 @@ mod on {
             waited: Cell::new((0, What::Locked)),
             sent: [const { Cell::new(Them::Runs) }; abi::MAX_CPUS as usize],
             line: UnsafeCell::new(timeline::Line::NEW),
+            #[cfg(feature = "selftest")]
+            told: Cell::new(0),
         };
     }
 
@@ -505,6 +515,8 @@ mod on {
         if now >= due && !ASKED.load(Relaxed) {
             let next = now + SECONDS * start::boot().tsc_hz;
             if NEXT.compare_exchange(due, next, Relaxed, Relaxed).is_ok() && due != 0 {
+                #[cfg(feature = "selftest")]
+                mine().told.update(|told| told + 1);
                 tell();
             }
         }
@@ -512,9 +524,11 @@ mod on {
 
     pub(crate) fn enter() {
         // `left` says which level's.
-        tell_if_due(mine().turn(What::Units(false)));
+        mine().turn(What::Units(false));
     }
 
+    /// Only this tells the sum. That takes locks and milliseconds, and the others of these are also called from vectors, where nobody
+    /// [may wait](patience::may_wait).
     pub(crate) fn left(el1: bool, left: &Left) {
         about(What::Units(el1));
         tell_if_due(mine().turn(match left {
@@ -532,7 +546,19 @@ mod on {
     /// The same where code goes on without an end of [`Host::enter`].
     pub(crate) fn short(el1: bool, what: What) {
         about(What::Units(el1));
-        tell_if_due(mine().turn(what));
+        mine().turn(what);
+    }
+
+    /// Has the next sum be due.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn make_due() {
+        NEXT.store(1, Relaxed);
+    }
+
+    /// How many sums this vCPU has told.
+    #[cfg(feature = "selftest")]
+    pub(crate) fn told() -> u64 {
+        mine().told.get()
     }
 
     /// What is going on is this.

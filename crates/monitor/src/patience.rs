@@ -117,9 +117,9 @@ fn own() -> &'static Seen {
 /// of an interrupt, whose frame the next one would write over. The host seldom takes its CPU from a vCPU that is waited for, so tests
 /// ask at each lock and not at each nap, and wherever a lock may be needed.
 pub(crate) fn may_wait() {
-    #[cfg(feature = "selftest")]
+    #[cfg(any(feature = "selftest", feature = "checks"))]
     assert!(
-        !me().in_interrupt.get(),
+        !me().handles_interrupt(x86::stack()),
         "an interrupt's handler may have to wait"
     );
 }
@@ -233,8 +233,12 @@ pub(crate) fn is_waited_for() -> bool {
 }
 
 /// [`rest::nap`], also for the [work](idle) that lets interrupts in. The timer's own could come between setting it and the sleep,
-/// if the host has no CPU for this one there, and nothing would end that sleep.
+/// if the host has no CPU for this one there, and nothing would end that sleep. Where [no interrupt may come in](may_wait) it does
+/// nothing, and the wait spins.
 pub(crate) fn nap() {
+    if me().handles_interrupt(x86::stack()) {
+        return;
+    }
     x86::without_interrupts(|| rest::nap(&Own));
 }
 

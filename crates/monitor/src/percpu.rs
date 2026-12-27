@@ -93,9 +93,6 @@ pub(crate) struct PerCpu {
     shown: Cell<u64>,
     /// The interrupts this vCPU has taken, by vector from 0xe0 on.
     pub(crate) taken: [AtomicU64; 32],
-    /// An interrupt is being handled, on the stack that the next one would start at the top of again.
-    #[cfg(feature = "selftest")]
-    pub(crate) in_interrupt: Cell<bool>,
     /// Who gets exceptions in place of the crash that they are otherwise.
     #[cfg(feature = "selftest")]
     pub(crate) hook: Cell<Option<Hook>>,
@@ -106,6 +103,13 @@ impl PerCpu {
     pub(crate) fn mark(&self, vector: u8) {
         self.marks.set(self.marks.get() | 1 << (vector - 0xe0));
     }
+
+    /// Whether an interrupt is being handled where the stack is at `rsp`. The next one would start at the top of the same stack, and
+    /// write over the registers that this one's vector goes back with: so its handler lets none in.
+    pub(crate) fn handles_interrupt(&self, rsp: u64) -> bool {
+        let area = self.me as u64 - DATA_AT.0;
+        rsp.wrapping_sub(area + INTERRUPT.0) < INTERRUPT.1
+    }
 }
 
 /// Offsets from `gs` for the vectors' code.
@@ -113,6 +117,12 @@ pub(crate) const GS_IST_MAIN: usize = offset_of!(PerCpu, task) + offset_of!(Task
 pub(crate) const GS_WAY: usize = offset_of!(PerCpu, way);
 pub(crate) const GS_CRASH_TOP: usize = offset_of!(PerCpu, crash_top);
 const _: () = assert!(size_of::<PerCpu>() as u64 <= DATA_AT.1 && size_of::<Task>() == 104);
+
+/// Where this vCPU's stack for interrupts begins.
+#[cfg(feature = "selftest")]
+pub(crate) fn interrupts_top() -> u64 {
+    me().me as u64 - DATA_AT.0 + INTERRUPT.0 + INTERRUPT.1
+}
 
 /// This vCPU's.
 pub(crate) fn me() -> &'static PerCpu {
@@ -226,9 +236,7 @@ pub(crate) fn stacks() {
 /// ask the translator, which needs much, and never comes from a vector.
 #[cfg(feature = "checks")]
 pub(crate) fn check_room() {
-    let here: u64;
-    // SAFETY: reads a register.
-    unsafe { asm!("mov {}, rsp", out(reg) here, options(nomem, nostack, preserves_flags)) };
+    let here = stack();
     let top = layout::get().percpu + u64::from(me().number) * STRIDE + RUN_TOP;
     let taken = top.wrapping_sub(here);
     assert!(

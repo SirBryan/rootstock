@@ -15,7 +15,7 @@ use unit::Ctx;
 use super::arm::*;
 use super::{meet, rounds};
 use crate::vcpus::{self, El};
-use crate::{apic, guest, host, log, percpu, start, traps, way, x86};
+use crate::{apic, counts, guest, host, log, percpu, start, traps, way, x86};
 
 /// How a program says that all was well, and that it was not.
 pub(super) const WELL: u32 = 7;
@@ -648,6 +648,9 @@ fn asked_again(b: &mut Bench) {
             let of = first + (now.pc - b.base - at) as u32 / 4 - 1;
             let again = stopped_everywhere(b, &mut vcpu, before, (now.start, next.start));
             all += u32::from(again);
+            if again && all == 1 {
+                leaves_the_sum(b, &mut vcpu, now.start);
+            }
             for (_, found) in must
                 .iter()
                 .zip(&mut found)
@@ -664,6 +667,23 @@ fn asked_again(b: &mut Bench) {
     assert!(
         found == [true; 3] && all > 40,
         "{found:?}, and {all} in all"
+    );
+}
+
+/// An interrupt that comes at the start of a row leaves the sum of the counts to others, though it is due: that takes locks, and a
+/// wait for one could let the next interrupt in, which would write over the registers of this one.
+fn leaves_the_sum(b: &mut Bench, vcpu: &mut Vcpu, from: u64) {
+    vcpu.private.pending = 0;
+    b.host.alone = false;
+    let told = counts::told();
+    counts::make_due();
+    let on = way::interrupt_goes_on(vcpu, &mut b.host, from);
+    b.host.alone = true;
+    assert_eq!(on, Some(from));
+    assert_eq!(
+        counts::told(),
+        told,
+        "an interrupt's handler has told a sum"
     );
 }
 

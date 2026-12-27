@@ -205,10 +205,12 @@ extern "C" fn trap(f: &mut Frame) -> Back {
     if f.exceptions == me.crash_top && f.vector < 32 {
         broken(f, "while handling another");
     }
+    // The frame of the first is gone. If its handler went on, the ARM CPU would get the monitor's registers for its own.
+    if f.vector >= 32 && me.handles_interrupt(f.rsp) {
+        broken(f, "in the handler of an interrupt");
+    }
     match f.vector as u8 {
         vector @ (abi::VECTOR | apic::REQUEST | apic::TIMER | apic::LOOK) => {
-            #[cfg(feature = "selftest")]
-            assert!(!me.in_interrupt.replace(true), "an interrupt in another");
             me.mark(vector);
             me.taken[usize::from(vector - 0xe0)].fetch_add(1, Relaxed);
             #[cfg(feature = "counts")]
@@ -217,14 +219,11 @@ extern "C" fn trap(f: &mut Frame) -> Back {
                 me.timer.set(0);
             }
             apic::end();
-            let back = if waits::interrupted(f) {
+            if waits::interrupted(f) {
                 Back::Any
             } else {
                 way::interrupted(f)
-            };
-            #[cfg(feature = "selftest")]
-            me.in_interrupt.set(false);
-            back
+            }
         }
         apic::SPURIOUS => Back::Any,
         _ => {

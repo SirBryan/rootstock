@@ -41,6 +41,7 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
         12 => cases::wake(number),
         13 => cases::events(number),
         14 => cases::hash(number),
+        15 => both(number),
         _ => log::crash(format_args!("no self-test {test}")),
     }
 }
@@ -354,6 +355,24 @@ fn nested(number: u32) -> ! {
         }));
         // SAFETY: raises the exception the hook is there for.
         unsafe { asm!("ud2") };
+    }
+    x86::halt()
+}
+
+/// An interrupt that comes in the handler of another ends in a crash that says so.
+fn both(number: u32) -> ! {
+    if number == 0 {
+        // SAFETY: nobody else is on that stack, as interrupts are off, and nothing comes back from the one that is made here.
+        unsafe {
+            asm!(
+                "mov rsp, {}",
+                "int {}",
+                "ud2",
+                in(reg) percpu::interrupts_top() - 256,
+                const apic::LOOK,
+                options(noreturn),
+            )
+        };
     }
     x86::halt()
 }

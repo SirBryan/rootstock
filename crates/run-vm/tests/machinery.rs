@@ -104,6 +104,20 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn an_interrupt_in_the_handler_of_another_ends_the_machine_with_a_message() {
+        let outcome = selftest(15, 1).run().unwrap();
+        ends(&outcome, &End::Crash);
+        assert!(
+            outcome
+                .log
+                .contains("exception 227 in the handler of an interrupt"),
+            "{}",
+            outcome.log
+        );
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn the_first_crash_is_told_whole_when_all_vcpus_crash_at_once() {
         for _ in 0..20 {
             let outcome = selftest(5, 4).run().unwrap();
