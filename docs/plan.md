@@ -220,6 +220,27 @@ To read it while the VMM still starts, a starter makes the memory and hands it o
 | E. The graphics device | Its way for interrupts after a load, with our accelerator | D |
 | F. `reims-ctl` | arm64 allowed; where the file is, that it is used once, and a plain start when a state is refused | D |
 
+### 2.6 When the host sleeps
+
+Open: nothing of ours knows of it, and no host was put to sleep to see. By the documents the guest's counter jumps by the whole time that a laptop's lid was closed, at least in one of the two ways to sleep:
+
+- **Suspend to idle**, which Linux can always do: the CPUs stay in their deepest idle states ([sleep states](https://docs.kernel.org/admin-guide/pm/sleep-states.html)), and a time-stamp counter that the CPU calls invariant runs on in those. A vCPU's counter is the host's plus an offset
+  ([KVM_VCPU_TSC_OFFSET](https://docs.kernel.org/virt/kvm/devices/vcpu.html)), so it runs on as well.
+- **Suspend to RAM**: the CPUs lose their power and the counter may begin anew. What KVM gives a vCPU then its documentation doesn't say. What follows doesn't depend on it.
+
+macOS bears a jump, but Safari's pictures don't (2.5, *The clock*). A Mac's own counter stands still while it sleeps. So the VMM has to make the sleep not exist for the counter, as a suspend does, and it can without the monitor:
+
+1. It holds one of systemd-logind's [delay locks](https://systemd.io/INHIBITOR_LOCKS/) for `sleep`, and is told by `PrepareForSleep(true)` before the host sleeps. It has 5 s unless the host is set up otherwise.
+2. It takes every vCPU out of `KVM_RUN`, as for any stop of the machine. None has to be parked, as the monitor's memory stays. Then it notes the host's counter and every vCPU's offset, and lets go of the lock.
+3. At `PrepareForSleep(false)` it reads the host's counter again and sets every vCPU's `KVM_VCPU_TSC_OFFSET` to what it was in step 2 plus the first reading less the second, one difference for all, so that the vCPUs still agree. That is right whether the counter ran on or began anew. It writes each vCPU's
+   deadline (IA32_TSC_DEADLINE) again, as KVM's own timer for it may be set by the old offset. Then the vCPUs run, and it takes a new lock.
+4. The guest's time of day is behind by the sleep. The network's cable is taken out for 0.2 s, as after a resume, and macOS asks its time server.
+
+Where there is no logind, a VMM sees only afterwards that the host slept: CLOCK_BOOTTIME has gone on and CLOCK_MONOTONIC has not. vCPUs may have run by then and seen the jump, so nothing is moved back, and the log says that it happened.
+
+**The work**: in QEMU alone, some 150 lines, with no change to the contract or the monitor. It is tested without any sleep in `run-vm`: the vCPUs are taken out for 3 s, the offset is moved, and a program that reads the counter all the time must see neither a jump nor a step back, and its timer must come when it is due.
+Leaving out step 3, or the deadline alone, must fail there. One sleep of a real laptop, 3 minutes with a WebGL page open in Safari, is the proof.
+
 ## 3. How it is tested
 
 | Level | Test | Runs on |
