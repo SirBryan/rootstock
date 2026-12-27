@@ -58,8 +58,8 @@ const WIDEST: u8 = 48;
 /// the runs that its programs have found.
 const FEW_PAGES: usize = 64;
 
-/// How many sets a run has at least before those are left out that have forgotten its mark.
-const MANY: usize = 64;
+/// How many sets a run has at least before those are left out that have forgotten its mark. The order model's guests are few.
+const MANY: usize = if cfg!(feature = "orders") { 1 } else { 64 };
 
 /// How often a vCPU walks to a run's pages without a lock, before it keeps others from changing it meanwhile.
 const TRIES: usize = 3;

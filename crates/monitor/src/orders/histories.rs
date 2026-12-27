@@ -1953,6 +1953,49 @@ fn a_tlbi_for_an_address_waits_for_who_was_made_to_leave_by_one_for_the_asid() {
     }
 }
 
+/// The same, and in between another program comes to the page: with each some that come, a run leaves out who has forgotten it, and one
+/// who is still there is not to be forgotten with that.
+#[test]
+fn who_was_made_to_leave_is_waited_for_whoever_comes_in_between() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[Some(2)]], false);
+    for table in [1, 2] {
+        words.insert(last(table), page(frame(0), false));
+        words.insert(last(table) + 8, page(frame(1), false));
+    }
+    let its = Drop::Page {
+        va: PAGE,
+        asid: Some(1),
+        last: true,
+    };
+    let runs = [Run(0), Run(PAGE)];
+    let comes = [
+        Do::Program(B),
+        Tell,
+        Await(2),
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+        Run(0),
+        Tell,
+    ];
+    hold(&History {
+        words,
+        cpus: vec![
+            (A, [&[Await(1)], &runs[..], &[Tell, Run(PAGE)]].concat()),
+            (C, [&runs[..], &comes].concat()),
+            (
+                C,
+                vec![
+                    Await(3),
+                    Write(last(0) + 8, page(frame(9), false)),
+                    Dsb,
+                    Tlbi(its, EVERYWHERE),
+                    Dsb,
+                ],
+            ),
+        ],
+        units: 32,
+    });
+}
+
 /// The same for a page that is global, where both name an ASID that nobody runs.
 #[test]
 fn a_tlbi_for_a_global_page_waits_for_who_was_made_to_leave_by_the_one_before() {
