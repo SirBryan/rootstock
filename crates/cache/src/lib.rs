@@ -486,8 +486,8 @@ pub struct Tally {
     pub unmarked: u64,
     /// How often the vCPU of a `TLBI` for few pages had their run's mark: it lost it, as its tables don't lead there any more, or it kept it.
     pub looked: [u64; 2],
-    /// How often a `TLBI` for few pages took the cache's lock, and how often there was no code at its addresses then, but some
-    /// in the same 32 MiB.
+    /// How often a `TLBI` for few pages took the cache's lock, and how often there was no code at its addresses then: some page in the
+    /// same 32 MiB was found by a larger mapping, or another page's count is at the same place.
     pub named: [u64; 2],
     /// How often a vCPU had to wait for the cache's lock, for that of a run and for that of a vCPU.
     pub waited: [u64; 3],
@@ -2725,7 +2725,8 @@ impl Inner {
         let runs = self.runs.as_ref().map_or(0, Names::bytes) + self.notes_of_gone();
         let records = self.slots.bytes() + self.links.bytes() + self.placed.bytes() + runs;
         let old = self.old.bytes() + self.old_bytes + self.records.bytes();
-        self.notes + self.retired.bytes() + old + records + self.free_notes()
+        let parts = self.places.parts.bytes();
+        self.notes + self.retired.bytes() + old + records + parts + self.free_notes()
     }
 
     /// Those of them that say which pages made room, and which came back.

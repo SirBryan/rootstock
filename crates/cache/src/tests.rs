@@ -1696,6 +1696,8 @@ fn a_tlbi_for_addresses_without_code_takes_no_lock() {
     assert!(data(A) >= dropped);
     let locked = b.cache.inner.lock();
     assert_eq!(data(elsewhere), Moment::PAST);
+    // Nor in the page beside it, which has never had any.
+    assert_eq!(data(A + PAGE), Moment::PAST);
     drop(locked);
     (0..3).for_each(|cpu| b.cache.quiet(cpu));
     // The next that takes the lock clears it away.
@@ -1705,18 +1707,48 @@ fn a_tlbi_for_addresses_without_code_takes_no_lock() {
 }
 
 #[test]
-fn a_tlbi_for_data_beside_code_is_told_apart() {
+fn a_tlbi_for_data_beside_code_takes_no_lock() {
     let (b, _) = marking();
-    b.place(key(1, A), &piece(0, 0)).unwrap();
-    for (va, named) in [
-        (A + (1 << 40), [0, 0]),
-        (B, [1, 1]),
-        (A, [2, 1]),
-        (B, [3, 2]),
-    ] {
-        b.cache.unmark(None, va..=va);
-        assert_eq!(b.cache.tally().named, named, "{va:#x}");
+    let one = key(1, A);
+    b.place(one, &piece(0, 0)).unwrap();
+    let data = |va: u64| b.cache.unmark(None, va..=va);
+    let find = |bits| {
+        let look = |pages: &mut [Asked]| {
+            for page in pages {
+                page.found = Some(Mapping {
+                    bits,
+                    ..Mapping::PAGE
+                });
+            }
+        };
+        assert!(b.cache.find(1, &one, 0, b.cache.now(), look).is_some());
+    };
+    find(PAGE.ilog2());
+    for (va, locked) in [(A + (1 << 40), 0), (B, 0), (A, 1), (B, 1)] {
+        data(va);
+        assert_eq!(b.cache.tally().named, [locked, 0], "{va:#x}");
     }
+    // Then B is one of the addresses by which it was found.
+    find(21);
+    data(B);
+    assert_eq!(b.cache.tally().named, [2, 0]);
+    // It is another table's.
+    data(A + (1 << 25));
+    assert_eq!(b.cache.tally().named, [2, 0]);
+}
+
+#[test]
+fn a_tlbi_beside_code_waits_for_who_may_still_be_in_what_was_there() {
+    let (b, _) = marking();
+    let (one, two) = (key(1, A), key(2, A + PAGE));
+    for key in [one, two] {
+        b.place(key, &piece(0, 0)).unwrap();
+    }
+    let data = || b.cache.unmark(None, two.va_page..=two.va_page);
+    let dropped = b.cache.drop_frames(two.frame..=two.frame);
+    assert!(data() >= dropped);
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    assert!(b.cache.let_go(data()));
 }
 
 #[test]
@@ -1737,40 +1769,45 @@ fn the_digest_of_a_page_with_units_takes_no_lock() {
 }
 
 #[test]
-fn the_first_mapping_wider_than_a_part_is_walked_to_twice() {
-    let (b, marks) = marking();
-    let keys = [key(1, A), key(2, A + (1 << 26))];
-    for key in keys {
-        let unit = image(&piece(0, 0));
-        b.cache
-            .place(key, b.cache.now(), None, &unit, &b.at)
-            .unwrap();
-    }
-    let wide = Mapping {
-        bits: 30,
-        ..Mapping::PAGE
-    };
-    // A `TLBI` for the mapping, at an address without code, comes in the middle of the first walk, and another vCPU finds a page
-    // by a mapping as wide just behind it.
-    let mut walks = 0;
-    let data = A + (1 << 29);
-    let found = b.cache.find(0, &keys[0], 0, b.cache.now(), |pages| {
-        walks += 1;
-        if walks == 1 {
-            assert_eq!(b.cache.unmark(None, data..=data), Moment::PAST);
+fn the_first_mapping_larger_than_a_page_or_a_part_is_walked_to_twice() {
+    // How large, where the other vCPU's page is, and an address without code.
+    for (bits, beside, data) in [
+        (21, A + 4 * PAGE, A + (1 << 20)),
+        (30, A + (1 << 26), A + (1 << 29)),
+    ] {
+        let (b, marks) = marking();
+        let keys = [key(1, A), key(2, beside)];
+        for key in keys {
+            let unit = image(&piece(0, 0));
             b.cache
-                .parts
-                .walk(&mut [Asked::new(keys[1])], |other: &mut [Asked]| {
-                    other[0].found = Some(wide)
-                });
+                .place(key, b.cache.now(), None, &unit, &b.at)
+                .unwrap();
         }
-        // What was there before the `TLBI`, and nothing after it.
-        pages
-            .iter_mut()
-            .for_each(|page| page.found = (walks == 1).then_some(wide));
-    });
-    assert_eq!((found, walks), (None, 2));
-    assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
+        let wide = Mapping {
+            bits,
+            ..Mapping::PAGE
+        };
+        // A `TLBI` for the mapping comes in the middle of the first walk, and another vCPU finds a page by a mapping as wide
+        // just behind it.
+        let mut walks = 0;
+        let found = b.cache.find(0, &keys[0], 0, b.cache.now(), |pages| {
+            walks += 1;
+            if walks == 1 {
+                assert_eq!(b.cache.unmark(None, data..=data), Moment::PAST);
+                b.cache
+                    .parts
+                    .walk(&mut [Asked::new(keys[1])], |other: &mut [Asked]| {
+                        other[0].found = Some(wide)
+                    });
+            }
+            // What was there before the `TLBI`, and nothing after it.
+            pages
+                .iter_mut()
+                .for_each(|page| page.found = (walks == 1).then_some(wide));
+        });
+        assert_eq!((found, walks), (None, 2), "{bits} bits");
+        assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]

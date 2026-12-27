@@ -160,6 +160,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/frames.rs PLACES",
             "cache/maps.rs RUN",
             "cache/pages/index.rs WORDS",
+            "cache/parts.rs PAGES",
             "cache/parts.rs PLACES",
             "mmu/shadow.rs GROUPS",
             "mmu/shadow.rs PIECES",

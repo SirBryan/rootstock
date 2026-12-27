@@ -661,6 +661,17 @@ fn nothing_to_drop(b: &Bench) {
         drop_data_page(b, n);
     };
     b.time("unmark, nothing there", (THREADS, 40, 1000), || {}, run);
+    // The data of a program begins where its code ends.
+    b.time(
+        "unmark, code in the pages beside it",
+        (THREADS, 40, 1000),
+        || {},
+        |_, n| {
+            let va = PROGRAM + (SPACE_PAGES + mix(n) % 1000) as u64 * PAGE;
+            let space = Some(only((n % SPACES) as u32));
+            b.cache.unmark(space.as_ref(), va..=va + PAGE - 1);
+        },
+    );
     // All the addresses of programs, in a space that has no code there.
     b.time(
         "unmark, only others have code there",

@@ -844,7 +844,7 @@ mod on {
         }
         let [locked, nothing] = cache.named;
         log::log!(
-            "counts: TLBIs for few pages that took the cache's lock: {locked}, with code beside these alone {nothing}"
+            "counts: TLBIs for few pages that took the cache's lock: {locked}, with no code there {nothing}"
         );
         let [whole, runs, vcpus] = cache.waited;
         log::log!(
