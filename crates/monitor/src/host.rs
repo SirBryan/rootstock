@@ -1315,14 +1315,13 @@ impl Host for Monitor {
         #[cfg(feature = "checks")]
         self.check(vcpu, frame);
         self.go_in();
-        let seen = counts::before(vcpu);
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
         let left = unsafe { way::enter(vcpu, frame, open) };
         // All loads and stores of ARM's are done.
         self.shadow.sleep(&self.here);
         cache().come_out(self.here.number);
         counts::left(El::of(vcpu.private.ctx) == El::El1, &left);
-        counts::looked_up(vcpu, frame, &left, seen);
+        counts::looked_up(vcpu, &left);
         self.catch_up(vcpu);
         left
     }

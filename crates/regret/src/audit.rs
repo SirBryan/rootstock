@@ -16,12 +16,11 @@ use crate::CONSTANTS;
 const CRATES: [&str; 4] = ["cache", "mmu", "monitor", "runtime"];
 
 /// Files that only look at the rest, by how their paths begin.
-const LOOK: [&str; 12] = [
+const LOOK: [&str; 11] = [
     "cache/checks",
     "cache/model",
     "cache/orders",
     "cache/tests",
-    "monitor/callers",
     "monitor/checks",
     "monitor/counts",
     "monitor/orders",
