@@ -80,7 +80,7 @@ use core::sync::atomic::Ordering::SeqCst;
 use atomic::{AtomicU32, AtomicU64};
 use interface::{Active, Control, PRIORITY_BITS, PRIORITY_MASK};
 use registers::Kind;
-use state::{ACTIVE, EDGE, ENABLED, GROUP1, LATCH, State};
+use state::{ACTIVE, EDGE, ENABLED, GROUP1, LATCH, LINE, State};
 
 /// vCPUs at most.
 pub const MAX_CPUS: usize = 64;
@@ -189,6 +189,39 @@ impl fmt::Display for Refused {
 }
 
 impl core::error::Error for Refused {}
+
+/// An interrupt that something has asked for, for a log: [`Gic::standing`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    pub intid: u32,
+    /// The vCPU that it is for. `None`: no vCPU takes part.
+    pub target: Option<usize>,
+    /// Its vCPU is to be given it, if that lets it in.
+    pub wanted: bool,
+    state: State,
+}
+
+impl fmt::Display for Standing {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} for ", self.intid)?;
+        match self.target {
+            Some(cpu) => write!(f, "vCPU {cpu}:")?,
+            None => write!(f, "none:")?,
+        }
+        for (flag, name) in [
+            (ENABLED, " on"),
+            (LINE, " line"),
+            (LATCH, " pending"),
+            (ACTIVE, " active"),
+            (EDGE, " edge"),
+        ] {
+            if self.state.has(flag) {
+                f.write_str(name)?;
+            }
+        }
+        write!(f, " priority {:#x}", self.state.priority())
+    }
+}
 
 /// More vCPUs or SPIs than a controller can have, or no vCPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +385,31 @@ impl<'a> Gic<'a> {
     #[must_use]
     pub fn waits(&self, cpu: usize) -> bool {
         self.signalled(cpu).is_some()
+    }
+
+    /// The interrupts whose line is high, that are pending or that are active, whether or not they are on: the SPIs, or
+    /// one vCPU's own. For a log: others may change them meanwhile.
+    pub fn standing(&self, cpu: Option<usize>) -> impl Iterator<Item = Standing> {
+        let all = match cpu {
+            Some(_) => 0..SPIS_FROM,
+            None => SPIS_FROM..SPIS_FROM + self.spis.len() as u32,
+        };
+        all.filter_map(move |intid| {
+            let id = self.id(cpu, intid)?;
+            let state = self.state(id);
+            (state.has(LINE) || state.has(LATCH) || state.has(ACTIVE)).then(|| Standing {
+                intid,
+                target: self.target(id, state),
+                wanted: state.wanted(),
+                state,
+            })
+        })
+    }
+
+    /// The priority mask of `cpu`, for a log.
+    #[must_use]
+    pub fn mask(&self, cpu: usize) -> u8 {
+        self.cpus[cpu].control().mask()
     }
 
     /// The line of a PPI, for example a timer's. Only one caller at a time for each PPI: its vCPU.

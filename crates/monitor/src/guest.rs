@@ -80,6 +80,7 @@ impl Piece {
             // SAFETY: the RAM is mapped for good.
             Piece::Ram(at) => unsafe { x86::load(at, bytes) }.into(),
             Piece::Device(pa) => {
+                counts::device(pa, None);
                 // SAFETY: the window has the page, and what a device does is the ARM system's affair.
                 counts::exit(Exit::Device, || unsafe { x86::load(window(pa), bytes) }).into()
             }
@@ -98,10 +99,13 @@ impl Piece {
             Piece::Ram(at) if bytes == 16 => unsafe { x86::store_16(at, value) },
             // SAFETY: likewise.
             Piece::Ram(at) => unsafe { x86::store(at, bytes, low) },
-            // SAFETY: as in `load`.
-            Piece::Device(pa) => counts::exit(Exit::Device, || unsafe {
-                x86::store(window(pa), bytes, low)
-            }),
+            Piece::Device(pa) => {
+                counts::device(pa, Some(low));
+                // SAFETY: as in `load`.
+                counts::exit(Exit::Device, || unsafe {
+                    x86::store(window(pa), bytes, low)
+                });
+            }
         }
     }
 }

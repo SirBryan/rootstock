@@ -19,7 +19,8 @@
 //!   `waits`: how the CPU does that without running.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `late`:
-//!   what a halted vCPU saw late. `exits`: what leaving the virtual machine costs.
+//!   what a halted vCPU saw late. `quiet`: what stands when no vCPU has had work for seconds. `exits`: what leaving the
+//!   virtual machine costs.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
 //! `frames`, `slabs`, `sizes`, `blocks`, `copies`, `spaces` and `regions` are tested there.
@@ -91,6 +92,8 @@ mod patience {
 }
 #[cfg(target_os = "none")]
 mod percpu;
+#[cfg(all(target_os = "none", feature = "counts"))]
+mod quiet;
 #[cfg(all(target_os = "none", feature = "counts"))]
 mod samples;
 #[cfg(all(target_os = "none", feature = "selftest"))]

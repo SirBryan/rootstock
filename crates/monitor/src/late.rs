@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::percpu::me;
 use crate::x86::{MSR_TSC_DEADLINE, rdmsr, rdtsc};
-use crate::{apic, log, patience, start};
+use crate::{apic, log, patience, quiet, start};
 
 /// What a vCPU is woken for.
 #[derive(Clone, Copy)]
@@ -111,8 +111,10 @@ pub(crate) fn halted(deadline: u64, halt: impl FnOnce()) {
     }
     let waits = WAITS[me().number as usize].swap(false, Relaxed);
     let (from, stolen) = (rdtsc(), patience::stolen());
+    quiet::halts(from);
     halt();
     let (to, stolen) = (rdtsc(), patience::stolen() - stolen);
+    quiet::halted(from, to);
     HALTS.fetch_add(1, Relaxed);
     let marked = |vector: u8| me().marks.get() >> (vector - 0xe0) & 1 != 0;
     let note = |what: What, since: u64| {

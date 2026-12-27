@@ -16,7 +16,7 @@ pub(crate) const GROUP1: u64 = 1 << 49;
 /// Edge-triggered; without it, level-sensitive.
 pub(crate) const EDGE: u64 = 1 << 50;
 /// The line is high.
-const LINE: u64 = 1 << 51;
+pub(crate) const LINE: u64 = 1 << 51;
 /// Pending whatever the line does: an edge, an SGI, or a write to a set-pending register.
 pub(crate) const LATCH: u64 = 1 << 52;
 pub(crate) const ACTIVE: u64 = 1 << 53;

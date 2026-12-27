@@ -30,7 +30,8 @@ To see where the time goes, `cargo xtask vm --counts --no-capture linux_runs` st
 feature `counts`. It names everything that translated code is left for, how often that was and how long it took. A
 program can ask for the same between two of its own instructions: see [`counts.rs`](src/counts.rs). Lines with
 `counts: late:` tell what halted vCPUs saw over a millisecond late, and for how much of that the host had no CPU: see
-[`late.rs`](src/late.rs). Lines with `counts: exits:` tell what the monitor leaves the machine for by itself, how
+[`late.rs`](src/late.rs). Lines with `quiet:` tell what stood when no vCPU had had work for three seconds, and again
+when that was over: see [`quiet.rs`](src/quiet.rs). Lines with `counts: exits:` tell what the monitor leaves the machine for by itself, how
 often and how long: see [`exits.rs`](src/exits.rs). Lines with `samples:` tell which instructions the vCPUs were at, the
 monitor's own and those of translated code by their ARM address, by the CPU's counters of cycles, instructions, stalls
 and misses: see [`samples.rs`](src/samples.rs). The host has to give the machine such counters.

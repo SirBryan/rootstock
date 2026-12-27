@@ -128,6 +128,7 @@ mod off {
     pub(crate) fn exit<T>(_: Exit, run: impl FnOnce() -> T) -> T {
         run()
     }
+    pub(crate) fn device(_: u64, _: Option<u64>) {}
     pub(crate) fn waits(turn: impl FnOnce()) {
         turn();
     }
@@ -158,6 +159,7 @@ mod on {
     use super::{Them, What};
     pub(crate) use crate::exits::timed as exit;
     use crate::lock::Lock;
+    pub(crate) use crate::quiet::device;
     use crate::{exits, heap, host, late, log, patience, percpu, samples, start, x86};
 
     /// Places for different things, more than there are.

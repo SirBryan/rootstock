@@ -19,10 +19,10 @@ use gic::{Frame, Gic, Kicks, MAX_CPUS, MAX_SPIS, REDISTRIBUTOR_SIZE, Spi};
 use runtime::Next;
 use state::Vcpu;
 
-#[cfg(feature = "counts")]
-use crate::late;
 use crate::lock::{Lock, Once};
 use crate::{apic, log, patience, percpu, rest, start, x86};
+#[cfg(feature = "counts")]
+use crate::{late, quiet};
 
 /// What all vCPUs share.
 struct Shared {
@@ -65,6 +65,12 @@ pub(crate) fn make() {
         },
         counter: (rate, timer::count(&shown, x86::rdtsc()).wrapping_neg()),
     });
+}
+
+/// The interrupt controller, for [`quiet`] to look at.
+#[cfg(feature = "counts")]
+pub(crate) fn gic() -> &'static Gic<'static> {
+    &SHARED.get().gic
 }
 
 /// The registers that say how addresses are translated.
@@ -150,6 +156,8 @@ impl System {
                 .take(start::boot().spis.div_ceil(64) as usize)
                 .enumerate()
                 .fold(Kicks::NONE, |kicks, (word, (level, raised))| {
+                    #[cfg(feature = "counts")]
+                    quiet::lines(word, raised.load(Relaxed));
                     kicks | SHARED.get().gic.move_lines(word, level, raised)
                 });
             self.kick(vcpu, kicks);
@@ -241,6 +249,7 @@ impl System {
         let waits = SHARED.get().gic.waits(self.number);
         let next = timer::update(vcpu, &self.machine(vcpu));
         late::check(waits, tsc(vcpu, next), self.deadline);
+        quiet::check(vcpu, self.deadline);
     }
 
     fn kick(&self, vcpu: &mut Vcpu, kicks: Kicks) {
