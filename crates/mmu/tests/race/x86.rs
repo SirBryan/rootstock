@@ -474,6 +474,8 @@ impl World {
                 }
                 return true;
             }
+            // The CPU notes that it has gone this way.
+            self.words[at as usize] |= (self.words[at as usize] & 1) << 5;
             level -= 1;
             table = to;
             let new = Pointer {

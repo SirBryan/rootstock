@@ -114,6 +114,9 @@ pub const SETS: usize = 64;
 const GROUPS: usize = 64;
 /// A set that missed more `TLBI`s that may concern any set starts empty.
 const RECENT: usize = 64;
+/// The first and the last address of each half.
+const LOW: (u64, u64) = (0, (1 << HALF_BITS) - 1);
+const HIGH: (u64, u64) = (!0 << HALF_BITS, !0);
 /// The low half is told apart by pieces of 32 MiB, and those 128 GiB from each other count as one.
 const PIECES: usize = 4096;
 const PIECE_BITS: u32 = 25;
@@ -227,8 +230,11 @@ impl From<Fault> for Failed {
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
-/// Accessed and dirty, set from the start: nobody reads them, and the CPU need not write them.
-const USED: u64 = 1 << 5 | 1 << 6;
+/// The CPU has found its way by this entry.
+const ACCESSED: u64 = 1 << 5;
+/// Accessed and dirty, set from the start: the CPU need not write them, and nobody reads them, but the first of an
+/// entry that leads to pages of the high half: [`Shadow::compare`].
+const USED: u64 = ACCESSED | 1 << 6;
 const LARGE: u64 = 1 << 7;
 const GLOBAL: u64 = 1 << 8;
 /// Ours: ARM calls the mapping global.
@@ -786,8 +792,6 @@ impl Shadow {
     /// what they still say stays. macOS does one over gigabytes at most switches between programs, as a rule
     /// for nothing that has changed.
     pub fn invalidate_here<H: Hardware>(&mut self, h: &H, regime: &Regime, op: Op) {
-        const LOW: (u64, u64) = (0, (1 << HALF_BITS) - 1);
-        const HIGH: (u64, u64) = (!0 << HALF_BITS, !0);
         let (low, high) = match op {
             Op::All | Op::Space(_) => (Some(LOW), Some(HIGH)),
             Op::Range { va, len, .. } => match within_half(va, len) {
@@ -820,6 +824,11 @@ impl Shadow {
     /// Drops the mappings between two addresses that ARM's tables no longer have like that. What was doubtful
     /// before now is not any more: a later change comes with a `TLBI` of its own. `loaded`: the CPU is using
     /// these tables. Whether anything went.
+    ///
+    /// Of all of the high half only those tables of the last level are compared that the CPU has gone by since the
+    /// last time. The entries that lead to the others lose [`PRESENT`] and keep the rest, and [`Shadow::table`]
+    /// compares such a table when something there is touched. A kernel has thousands of them, and touches some
+    /// hundred from one time to the next.
     fn compare<H: Hardware>(
         &self,
         h: &H,
@@ -829,10 +838,20 @@ impl Shadow {
         loaded: bool,
     ) -> bool {
         let (view, mut walker, mut gone) = (self.view(h), Walker::new(h, regime), false);
+        let puts_off = part == HIGH;
+        // Then the TLB forgets everything at the end, and until then nothing uses it.
+        let one_by_one = loaded && !puts_off;
         // By what the last level's tables and 2 MiB pages are for.
         view.visit(h, (root, TOP), 2, part, &mut |word, entry, at| {
             let here = (at.max(part.0), (at | ((1 << LARGE_BITS) - 1)).min(part.1));
             let table = if entry & LARGE == 0 {
+                if puts_off {
+                    if entry & ACCESSED == 0 {
+                        h.store(word, entry & !PRESENT);
+                        return;
+                    }
+                    h.store(word, entry & !ACCESSED);
+                }
                 let table = view.next(entry);
                 if view.is_same(h, &mut walker, table, here) {
                     return;
@@ -847,8 +866,11 @@ impl Shadow {
                 }
                 ((word - view.pool) / WORDS, 2)
             };
-            gone |= view.drop_where(h, table, here, loaded, differs(h, &mut walker));
+            gone |= view.drop_where(h, table, here, one_by_one, differs(h, &mut walker));
         });
+        if puts_off {
+            h.forget_all();
+        }
         gone
     }
 
@@ -1156,7 +1178,7 @@ impl Shadow {
                 .and_then(|leaf| self.kind(h, regime, va, leaf));
             if let Ok(Found::Page(leaf)) = found {
                 let part = largest_part(leaf, va);
-                self.map(h, &part)?;
+                self.map(h, regime, &part)?;
                 h.fence();
                 if tables.is_same() {
                     return Ok(Filled::Mapped);
@@ -1220,7 +1242,7 @@ impl Shadow {
 
     /// Writes the entries of one ARM mapping, or of the part of it that one x86 page covers where
     /// it is a run of entries.
-    fn map<H: Hardware>(&mut self, h: &H, leaf: &Leaf) -> Result<(), Failed> {
+    fn map<H: Hardware>(&mut self, h: &H, regime: &Regime, leaf: &Leaf) -> Result<(), Failed> {
         let high = is_high(leaf.va);
         let own = if leaf.bits >= LARGE_BITS {
             LARGE_BITS
@@ -1229,7 +1251,7 @@ impl Shadow {
         };
         let level = if own == LARGE_BITS { 2 } else { 1 };
         let table = loop {
-            match self.table(h, leaf.va, level) {
+            match self.table(h, regime, leaf.va, level) {
                 Ok(table) => break table,
                 Err(NoFrame) => self.make_room(h)?,
             }
@@ -1277,7 +1299,13 @@ impl Shadow {
     }
 
     /// The table of `level` that covers `va` in the tables in use, made with those above it.
-    fn table<H: Hardware>(&mut self, h: &H, va: u64, level: u32) -> Result<usize, NoFrame> {
+    fn table<H: Hardware>(
+        &mut self,
+        h: &H,
+        regime: &Regime,
+        va: u64,
+        level: u32,
+    ) -> Result<usize, NoFrame> {
         let high = is_high(va);
         let mut table = self.root_of(va);
         for at in (level + 1..=TOP).rev() {
@@ -1286,6 +1314,18 @@ impl Shadow {
             let entry = h.load(word);
             if entry & PRESENT != 0 && entry & LARGE == 0 {
                 table = (((entry & ADDRESS) - self.physical(h, 0)) >> PAGE_BITS) as usize;
+                continue;
+            }
+            if entry != 0 && entry & (PRESENT | LARGE) == 0 {
+                // First it is there again, and then it is compared: whoever takes one of its mappings away meanwhile
+                // finds it, or has written before this reads. From here on the CPU may load what is out of date by
+                // itself, so what differs goes from the TLB too.
+                h.store(word, entry | PRESENT | ACCESSED);
+                h.fence();
+                let first = va & !((1 << LARGE_BITS) - 1);
+                let part = (first, first | ((1 << LARGE_BITS) - 1));
+                self.compare(h, regime, self.root_of(va), part, true);
+                table = self.view(h).next(entry);
                 continue;
             }
             if entry & PRESENT != 0 {

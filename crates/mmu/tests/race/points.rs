@@ -83,6 +83,8 @@ struct Vcpu<'a> {
     shadow: Shadow,
     /// The page has been unmapped and the `dsb` was over without a wait.
     gone: &'a Cell<bool>,
+    /// The CPU looks nothing up by itself.
+    rests: &'a Cell<bool>,
 }
 
 impl Vcpu<'_> {
@@ -150,8 +152,11 @@ fn at_every_point(
             };
             let other = RefCell::new(Shadow::new(&unmaps, shape, 0, Some(RESERVED)));
             let (left, gone, fired) = (Cell::new(None), Cell::new(false), Cell::new(false));
+            let rests = Cell::new(false);
             let watch = |_| {
-                machine.world().load_translation(1, va);
+                if !rests.get() {
+                    machine.world().load_translation(1, va);
+                }
                 match left.get() {
                     Some(0) => left.set(None),
                     Some(n) => return left.set(Some(n - 1)),
@@ -187,6 +192,7 @@ fn at_every_point(
                 shadow: Shadow::new(&h, shape, 1, Some(RESERVED)),
                 h,
                 gone: &gone,
+                rests: &rests,
             };
             before(&mut v);
             left.set(Some(point));
@@ -266,6 +272,31 @@ fn while_it_is_filled() {
         );
         assert!(counts.0 > 0 && counts.1 > 0, "{va:#x}: {counts:?}");
     }
+}
+
+#[test]
+fn while_the_table_that_has_it_is_looked_at_again() {
+    let counts = at_every_point(
+        (0, KERNEL),
+        24,
+        |v| {
+            v.enter(0);
+            hold(v, 0, KERNEL);
+            map(v.h.on.machine, 0, KERNEL + PAGE, (MEMORY + PAGE) | OPEN);
+            let regime = v.h.on.machine.world().guest.spaces[0].regime;
+            // The second time the CPU has not gone by it since the first.
+            v.rests.set(true);
+            for _ in 0..2 {
+                v.shadow.invalidate_here(&v.h, &regime, Op::All);
+            }
+            v.rests.set(false);
+            assert_eq!(v.reach(KERNEL), None);
+        },
+        |v| {
+            v.fill(0, KERNEL + PAGE);
+        },
+    );
+    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
 }
 
 #[test]
@@ -405,6 +436,7 @@ fn an_entry_of_the_log_is_not_read_while_it_is_written_over() {
                 shadow: Shadow::new(&h, shape, 1, Some(RESERVED)),
                 h,
                 gone: &gone,
+                rests: &Cell::new(false),
             };
             v.enter(0);
             hold(&mut v, 0, NEAR);

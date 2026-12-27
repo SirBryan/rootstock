@@ -596,6 +596,87 @@ fn a_tlbi_for_one_cpu_reaches_the_kernels_half() {
 }
 
 #[test]
+fn a_tlbi_of_all_puts_off_the_kernels_tables_that_the_cpu_has_not_gone_by() {
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    let there = KERNEL + (1 << 21);
+    let [used, same, goes] = [KERNEL, there, there + PAGE];
+    let [moves, told] = [9, 17].map(|n| there + n * PAGE);
+    for (n, va) in (0..).zip([used, same, goes, moves, told]) {
+        one.set(va, (MEMORY + n * PAGE) | OPEN);
+        one.touch(va);
+    }
+    one.invalidate_here(Op::All);
+    assert!(one.reach(used).is_some());
+    one.set(goes, 0);
+    one.set(moves, (MEMORY + 7 * PAGE) | OPEN);
+    one.invalidate_here(Op::All);
+    assert_eq!(one.reach(used), Some(MEMORY));
+    for va in [same, goes, moves, told] {
+        assert_eq!(one.reach(va), None);
+    }
+    // Another vCPU's finds nothing to drop there now.
+    one.set(told, 0);
+    one.invalidate(None, told, PAGE);
+    one.touch(same);
+    assert_eq!(one.reach(same), Some(MEMORY + PAGE));
+    for va in [goes, moves, told] {
+        assert_eq!(one.reach(va), None);
+    }
+    one.touch(moves);
+    assert_eq!(one.reach(moves), Some(MEMORY + 7 * PAGE));
+}
+
+#[test]
+fn a_table_that_is_put_off_outlives_what_happens_meanwhile() {
+    let there = KERNEL + (1 << 21);
+    // Another vCPU's `TLBI`s, twice, a further one of this vCPU, other address spaces, more of them than there is room
+    // for, and all tables given up.
+    let meanwhile: [fn(&mut One<'_>, u64); 5] = [
+        |one, va| {
+            one.set(va, (MEMORY + 5 * PAGE) | OPEN);
+            one.invalidate(None, va, PAGE);
+            one.set(va, (MEMORY + 6 * PAGE) | OPEN);
+            one.invalidate(None, va, PAGE);
+        },
+        |one, _| one.invalidate_here(Op::All),
+        |one, _| [1, 0].into_iter().for_each(|space| one.enter(space)),
+        |one, _| {
+            for space in [1, 3, 0] {
+                one.enter(space);
+                for va in [NEAR, NEAR + (1 << 21), NEAR + (2 << 21), FAR] {
+                    one.set(va, (MEMORY + 7 * PAGE) | OPEN | NOT_GLOBAL);
+                    one.touch(va);
+                }
+            }
+        },
+        |one, _| {
+            one.shadow.drop_all(&one.on);
+            one.touch_kernel();
+        },
+    ];
+    for (n, happens) in meanwhile.into_iter().enumerate() {
+        let (machine, shape) = machine(true, 16);
+        let mut one = One::new(&machine, shape);
+        for page in [0, 9] {
+            one.set(there + page * PAGE, (MEMORY + page * PAGE) | OPEN);
+            one.touch(there + page * PAGE);
+        }
+        one.invalidate_here(Op::All);
+        one.invalidate_here(Op::All);
+        assert_eq!(one.reach(there), None);
+        happens(&mut one, there);
+        assert_eq!(one.reach(there), None, "{n}");
+        // By another page of it, and then itself.
+        one.touch(there + 9 * PAGE);
+        let now = if n == 0 { MEMORY + 6 * PAGE } else { MEMORY };
+        assert!([None, Some(now)].contains(&one.reach(there)), "{n}");
+        one.touch(there);
+        assert_eq!(one.reach(there), Some(now), "{n}");
+    }
+}
+
+#[test]
 fn a_block_that_became_pages_goes_as_a_whole() {
     let (machine, shape) = machine(false, 40);
     let mut one = One::new(&machine, shape);

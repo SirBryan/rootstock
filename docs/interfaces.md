@@ -590,6 +590,10 @@ Each vCPU has x86 tables of its own, a set for each address space (`Key`: the AS
 - What a set misses of the `TLBI`s while it is not in use it reads from their log when it is used again. If the log has moved on too far, it starts empty.
 - **A `TLBI` for one vCPU** drops what ARM's tables no longer say, and leaves the rest: an ARM CPU may walk them again right behind it. The set in use is compared at once, the others when they are used
   again. macOS does one over the whole shared region at most switches between programs, and as a rule nothing has changed.
+- **A `TLBI` of all for one vCPU compares only those last tables of the high half that the CPU has gone by since the last one**, which it notes in the entry that leads there. The entries to the others lose their
+  present bit and keep the rest, so whatever touches something there faults, and the fault compares that table. A CPU may go on by an entry that it has cached without noting it (Intel SDM volume 3, "Accessed and
+  Dirty Flags"), and use one that is not present any more. So the TLB forgets everything then, global pages and upper entries too: INVPCID of kind 2 does that
+  by both makers' manuals, and where the CPU has none a change of CR4.PGE. The CPU may also load by itself, at any time, what an entry leads to that is present again: what the compare then takes away goes from the TLB too.
 
 ```rust
 pub trait Tables { fn read(&self, pa: u64) -> Option<u64>; }                     // ARM page-table words
