@@ -61,6 +61,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "back" => back::run(),
         "branches" => branches::run(),
         "calls" => calls::run(),
+        "day" => apps::day(),
         "device" => device::run(),
         "engine" => engine::run(),
         "disk" => disk::run(),
@@ -103,6 +104,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
         "back" => back::other(number),
         "click" | "opening" => click::other(number),
+        "day" => apps::other(),
         "disk" => disk::other(),
         "engine" => engine::other(),
         "events" => events::other(),

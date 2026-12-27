@@ -81,7 +81,7 @@ fn over() -> u64 {
 }
 
 /// Interrupts are masked all the time, so the one that ends it is taken here.
-fn sleep(ms: u64) {
+pub(crate) fn sleep(ms: u64) {
     set!("cntv_tval_el0", read!("cntfrq_el0") * ms / 1000);
     set!("cntv_ctl_el0", 1);
     loop {

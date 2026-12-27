@@ -90,6 +90,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `wake` | A vCPU sleeps for 20 us to 5 ms until another one sends it an interrupt |
 | `events` | One of each: a call, faults, interrupts, faults with cold caches, a device's register, another program's tables, and the `tlbi` of a page that 0, 1 or 3 other vCPUs read |
 | `apps` | A user goes from app to app, two, fourteen, then twenty-four in turn, and in the end one of them alone, each with 12,800 functions of its own in 200 pages of code: more translated code than there is room for. Each function counts in a sum that has to be right |
+| `day` | The same for a long time with thirty apps, in turn and by chance, and what the slowest hundredth of the pages and of the visits took |
 | `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
 | `device` | EL1 reads and writes registers of a device that the VMM answers for, by one instruction each |
 | `engine` | Commands for the AES engine of QEMU's `vmapple` board, as macOS gives them. It needs that board: [`aes`](../aes) says how it is started |

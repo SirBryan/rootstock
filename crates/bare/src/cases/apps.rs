@@ -7,11 +7,29 @@
 //!
 //! On a real chip it makes no difference. A machine that keeps translated code makes room once there is too much, and what went is
 //! made again at the next visit. Each function changes the sum by a number of its own, so code that is not the right one shows too.
-use crate::cases::common::{DATA, END, PAGE, Program, RET, RUN, TEXT, frame_of, run_el0};
+//!
+//! [`day`] goes on among thirty for as long as it takes to make all the code that there is room for some three times, and tells what the
+//! slowest hundredth of the pages and of the visits took: that is what a user feels. Another vCPU is busy with something else
+//! meanwhile, but for the last part, in which both rest now and then.
+use core::hint::spin_loop;
+
+use crate::cases::common::{
+    DATA, END, Line, PAGE, Program, RET, RUN, TEXT, frame_of, run_el0, together,
+};
+use crate::cases::slept::sleep;
 use crate::cases::{Samples, now};
+use crate::gic::{self, VIRTUAL};
 use crate::mmu::{Granule, climb, fresh};
 
 const MOST: usize = 24;
+const A_DAY: usize = 30;
+/// In each part of the day.
+const VISITS: usize = 3 * A_DAY;
+/// Between two of them, in milliseconds, where there is any.
+const REST: u64 = 20;
+const CPUS: u64 = 2;
+/// The other vCPU rests too.
+static RESTS: Line = Line::new();
 /// Of an app.
 const PAGES: u64 = 200;
 /// Words of a function, and functions of a page.
@@ -69,7 +87,8 @@ pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
 }
 
-extern "C" fn main() {
+/// Installs so many apps, and has the vCPU go to the first.
+fn install<const N: usize>() -> [Program; N] {
     let calls = frame_of(0, &CALLS);
     let data = fresh(1);
     let app = |number: usize| {
@@ -86,8 +105,13 @@ extern "C" fn main() {
         }
         program
     };
-    let apps: [Program; MOST] = core::array::from_fn(app);
+    let apps: [Program; N] = core::array::from_fn(app);
     apps[0].go_first();
+    apps
+}
+
+extern "C" fn main() {
+    let apps = install::<MOST>();
     for (name, few) in [
         ("two apps in turn", 2),
         ("fourteen apps in turn", 14),
@@ -122,11 +146,140 @@ extern "C" fn main() {
 /// Calls each function of an app once.
 fn visit((number, app): (usize, &Program)) {
     app.go();
-    let sum = run_el0(TEXT, code_at(number), code_at(number) + PAGES * PAGE);
-    let first = number as u64 * FUNCTIONS;
-    let right = (first..first + FUNCTIONS).fold(0u64, |sum, number| number ^ sum.rotate_right(7));
+    call(number, 0, PAGES);
+}
+
+/// Calls the functions of some of the pages of the app that the vCPU is in, and says how long that took.
+fn call(number: usize, first: u64, pages: u64) -> u64 {
+    let at = code_at(number) + first * PAGE;
+    let since = now();
+    let sum = run_el0(TEXT, at, at + pages * PAGE);
+    let took = now() - since;
+    let first = number as u64 * FUNCTIONS + first * EACH as u64;
+    let its = first..first + pages * EACH as u64;
+    let right = its.fold(0u64, |sum, number| number ^ sum.rotate_right(7));
     if sum != right {
         say!("app {number} came to {sum:#x} and not to {right:#x}");
         crate::psci::off();
+    }
+    took
+}
+
+pub(crate) fn day() -> ! {
+    climb(Granule::K16, a_day)
+}
+
+/// The timer's interrupt can wake this vCPU from now on.
+fn can_sleep() {
+    gic::join();
+    gic::mark(gic::ENABLE, VIRTUAL);
+}
+
+pub(crate) fn other() -> ! {
+    can_sleep();
+    loop {
+        if RESTS.get() == 0 {
+            spin_loop();
+        } else {
+            sleep(1);
+        }
+    }
+}
+
+extern "C" fn a_day() {
+    gic::start();
+    can_sleep();
+    together(CPUS);
+    let apps = install::<A_DAY>();
+    apps.iter().enumerate().for_each(visit);
+    let mut last = 0;
+    let mut in_turn = || {
+        last = (last + 1) % A_DAY;
+        last
+    };
+    // Half of the times it is one of four that are liked best.
+    let mut chance = 1u64;
+    let mut by_chance = move || {
+        chance = (chance.wrapping_mul(0x5851_f42d_4c95_7f2d)).wrapping_add(0x1405_7b7e_f767_814f);
+        let one = (chance >> 40) as usize;
+        one / 2 % if one.is_multiple_of(2) { 4 } else { A_DAY }
+    };
+    let ways: [(_, &mut dyn FnMut() -> usize, _); 3] = [
+        ("thirty apps in turn", &mut in_turn, false),
+        ("thirty apps by chance", &mut by_chance.clone(), false),
+        ("thirty apps, with rests", &mut by_chance, true),
+    ];
+    for (name, next, rests) in ways {
+        RESTS.set(rests.into());
+        let (mut by_page, mut by_visit) = (Spread::new(), Spread::new());
+        let mut samples = Samples::begin(name);
+        for _ in 0..VISITS {
+            let number = next();
+            if rests {
+                sleep(REST);
+            }
+            apps[number].go();
+            let mut visit = 0;
+            for page in 0..PAGES {
+                let took = call(number, page, 1);
+                by_page.add(took);
+                visit += took;
+            }
+            by_visit.add(visit);
+            samples.add(visit, FUNCTIONS);
+        }
+        samples.tell();
+        by_page.tell(name, "a page");
+        by_visit.tell(name, "a visit");
+    }
+}
+
+/// How long many things took, in steps of a 32nd.
+struct Spread {
+    counts: [u32; STEPS * 48],
+    all: u32,
+}
+
+const STEPS: usize = 32;
+
+impl Spread {
+    const fn new() -> Spread {
+        Spread {
+            counts: [0; STEPS * 48],
+            all: 0,
+        }
+    }
+
+    /// Ticks of the counter.
+    fn add(&mut self, ticks: u64) {
+        let ns = u128::from(ticks) * 1_000_000_000 / u128::from(read!("cntfrq_el0"));
+        // Between one power of two and the next there are so many steps.
+        let ns = (ns as u64).max(STEPS as u64);
+        let power = ns.ilog2() - STEPS.ilog2();
+        let at = power as usize * STEPS + (ns >> power) as usize - STEPS;
+        self.counts[at.min(STEPS * 48 - 1)] += 1;
+        self.all += 1;
+    }
+
+    /// What all but so many of a thousand took at most.
+    fn but(&self, slower: u32) -> u64 {
+        let enough = self.all - self.all * slower / 1000;
+        let mut seen = 0;
+        let at = self.counts.iter().position(|count| {
+            seen += count;
+            seen >= enough
+        });
+        let at = at.unwrap_or(0);
+        ((at % STEPS + STEPS + 1) as u64) << (at / STEPS)
+    }
+
+    fn tell(&self, name: &str, what: &str) {
+        for (which, slower) in [
+            ("the middle one", 500),
+            ("all but a hundredth", 10),
+            ("the slowest", 0),
+        ] {
+            say!("{name}: {what}, {which}: {} ns", self.but(slower));
+        }
     }
 }

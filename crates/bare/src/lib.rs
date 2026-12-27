@@ -152,6 +152,7 @@ pub const CASES: &[Case] = cases! {
     "back" 8 room 3840
     "branches" 1
     "calls" 1
+    "day" 2
     "device" 1
     "engine" 2
     "disk" 1
