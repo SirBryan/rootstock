@@ -16,6 +16,7 @@ mod remap;
 mod signed;
 mod straddle;
 mod timers;
+mod wakes;
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
@@ -59,6 +60,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "timers" => timers::run(),
         "interrupts" => interrupts::one(),
         "interrupts-smp" => interrupts::several(),
+        "wakes" => wakes::run(),
         "floating" => floating::run(),
         "signed" => signed::run(),
         "paging-16k" => paging::run(Granule::K16),
@@ -84,6 +86,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "endings" => endings::other(number),
         "straddle-16k" | "straddle-4k" => straddle::other(number),
         "interrupts-smp" => interrupts::other(number),
+        "wakes" => wakes::other(),
         name => {
             say!("{name} has nothing to do for vCPU {number}");
             crate::psci::off()

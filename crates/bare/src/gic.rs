@@ -14,7 +14,7 @@ pub(crate) const ACTIVATE: u64 = 0x300;
 pub(crate) const PRIORITY: u64 = 0x400;
 pub(crate) const CONFIGURE: u64 = 0xc00;
 const ROUTE: u64 = 0x6000;
-const REDISTRIBUTOR: u64 = 0x2_0000;
+pub(crate) const REDISTRIBUTOR: u64 = 0x2_0000;
 /// What the acknowledge registers give where there is nothing.
 pub(crate) const NONE: u64 = 1023;
 /// The timers' interrupts, virtual and physical.

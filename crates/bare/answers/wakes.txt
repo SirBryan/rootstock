@@ -1,0 +1,26 @@
+# 4 vCPUs
+# the serial port's interrupt: 0
+in pairs: every one came
+#   28859 ns each time; 0 more from the serial port
+#   vCPU 0: the longest took 684500 ns
+#   vCPU 1: the longest took 555000 ns
+#   vCPU 2: the longest took 697500 ns
+#   vCPU 3: the longest took 703083 ns
+one for all: every one came
+#   77057 ns each time; 0 more from the serial port
+#   vCPU 0: the longest took 894958 ns
+#   vCPU 1: the longest took 303958 ns
+#   vCPU 2: the longest took 471875 ns
+#   vCPU 3: the longest took 821500 ns
+one for two: every one came
+#   41959 ns each time; 0 more from the serial port
+#   vCPU 0: the longest took 798083 ns
+#   vCPU 1: the longest took 796083 ns
+#   vCPU 2: the longest took 658291 ns
+#   vCPU 3: the longest took 783041 ns
+one for each: every one came
+#   39570 ns each time; 0 more from the serial port
+#   vCPU 0: the longest took 698750 ns
+#   vCPU 1: the longest took 716791 ns
+#   vCPU 2: the longest took 719833 ns
+#   vCPU 3: the longest took 769958 ns

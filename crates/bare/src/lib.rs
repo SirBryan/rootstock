@@ -84,6 +84,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "signed" 1
     "again" 1
     "endings" RACERS
+    "wakes" RACERS
 };
 
 /// A program that measures, for `cargo xtask case`. Nobody compares what it writes.
