@@ -337,6 +337,14 @@ pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMu
 #[cfg(feature = "selftest")]
 pub(crate) static GAP: AtomicU64 = AtomicU64::new(0);
 
+/// Does a little of the work of those that rest, for one that does not: while all have something to do nobody else would, and it makes
+/// what they do faster. With interrupts off, as they are again behind it.
+pub(crate) fn lend() {
+    without_work(|| _ = idle::go_on_for(boot().tsc_hz / LENT));
+}
+/// The part of a second that is lent at one time: 200 us, which no program notices in a tick of the kernel's.
+const LENT: u64 = 5000;
+
 /// This vCPU's CPU.
 pub(crate) struct Own;
 

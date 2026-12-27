@@ -39,16 +39,19 @@ const HOT: u32 = if better::IS_FORCED { 1 } else { 8 };
 struct Samples {
     /// When the next one is due.
     due: Cell<u64>,
+    /// How many there were when it last [asked](lends) whether it is to do some of the work.
+    lent: Cell<u64>,
     /// [Samples](Sample) by number modulo the room, how many were ever written, and counted.
     ring: [[AtomicU64; 5]; ROOM as usize],
     written: AtomicU64,
     counted: AtomicU64,
 }
-// SAFETY: `due` is its vCPU's alone.
+// SAFETY: `due` and `lent` are their vCPU's alone.
 unsafe impl Sync for Samples {}
 static ALL: [Samples; abi::MAX_CPUS as usize] = [const {
     Samples {
         due: Cell::new(0),
+        lent: Cell::new(0),
         ring: [const { [const { AtomicU64::new(0) }; 5] }; ROOM as usize],
         written: AtomicU64::new(0),
         counted: AtomicU64::new(0),
@@ -444,6 +447,20 @@ pub(crate) unsafe fn interrupted(rip: Option<u64>, rsp: u64) {
         better::tell(now, second);
     }
     rest::deadline_by(&patience::Own, mine.due.get());
+}
+
+/// Whether a vCPU that has just been met, and so has something to do, is to do some of the [`work`] itself: once in so many samples.
+/// With 200 us at a time that is 2 % of the time in which vCPUs run ARM code, and none if some vCPU rests now and then, as there is
+/// no work left then.
+pub(crate) fn lends() -> bool {
+    const ONCE_IN: u64 = 4;
+    let mine = &ALL[percpu::me().number as usize];
+    let is_new = mine.lent.get() != mine.written.load(Relaxed);
+    if !is_new || !has_work() || !better::has_room() {
+        return false;
+    }
+    mine.lent.set(mine.written.load(Relaxed));
+    mine.lent.get().is_multiple_of(ONCE_IN)
 }
 
 /// Whether this vCPU's next sample is.

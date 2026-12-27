@@ -1681,6 +1681,17 @@ impl Host for Monitor {
             self.make_way();
         }
         self.system.attend(vcpu);
+        if hot::lends() && !el1::due(vcpu) {
+            // As for one that sleeps: nobody has to wait for it. What comes meanwhile is attended to behind it.
+            cache().away(self.here.number);
+            percpu::me().way.take_noted();
+            patience::lend();
+            cache().quiet(self.here.number);
+            if percpu::me().marks.get() >> (apic::REQUEST - 0xe0) & 1 != 0 {
+                self.make_way();
+            }
+            self.system.attend(vcpu);
+        }
         self.follow_devices();
         self.park_if_asked(vcpu);
         self.system.go_on(vcpu, vcpu.cpu.pc, Next::Resume)

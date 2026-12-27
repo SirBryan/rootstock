@@ -41,6 +41,8 @@ struct Idle {
     /// Where the stack ends of the work while no vCPU does it, and of the vCPU that does; 0 before the first time.
     work: Cell<u64>,
     vcpu: Cell<u64>,
+    /// When that vCPU goes on with its own.
+    until: Cell<u64>,
     /// Some vCPU does it.
     taken: AtomicBool,
 }
@@ -50,6 +52,7 @@ static IDLE: Idle = Idle {
     stack: UnsafeCell::new(Stack([0; WORDS])),
     work: Cell::new(0),
     vcpu: Cell::new(0),
+    until: Cell::new(0),
     taken: AtomicBool::new(false),
 };
 
@@ -115,6 +118,11 @@ fn is_time() -> bool {
 /// Does what can wait until an interrupt has come, others need the CPU or nothing is left. Whether the vCPU has something to look at.
 /// For one without work, with interrupts off, as they are again behind it.
 pub(crate) fn go_on() -> bool {
+    go_on_for(u64::MAX)
+}
+
+/// The same for so many cycles, if there is any left that long.
+pub(crate) fn go_on_for(cycles: u64) -> bool {
     let has_work = hot::has_work() || noted::is_due() || beside::has_work();
     if !has_work || !is_time() || IDLE.taken.load(Relaxed) || IDLE.taken.swap(true, Acquire) {
         return false;
@@ -127,6 +135,7 @@ pub(crate) fn go_on() -> bool {
         IDLE.work.set((&raw const words[WORDS - 1 - LEFT]) as u64);
     }
     let since = x86::rdtsc();
+    IDLE.until.set(since.saturating_add(cycles));
     // SAFETY: interrupts are off, and this vCPU alone has the stack, which is as `switch` left it or as if.
     unsafe { switch(IDLE.vcpu.as_ptr(), IDLE.work.get()) };
     let took = x86::rdtsc().wrapping_sub(since);
@@ -151,7 +160,7 @@ extern "C" fn work() -> ! {
 /// For the work: whether something else is to be done first is asked here, so at the head of whatever takes long, and with no lock held.
 /// It may be another vCPU that goes on.
 pub(crate) fn breathe() {
-    if percpu::me().way.is_noted() || !is_time() {
+    if percpu::me().way.is_noted() || !is_time() || x86::rdtsc() >= IDLE.until.get() {
         leave();
         x86::interrupts_on();
     }
