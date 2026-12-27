@@ -853,4 +853,38 @@ mod tests {
         );
         assert!(path.unwrap().entries.len() < LEVELS);
     }
+
+    /// It goes on from the tables that it used last, if they are for the next address as well.
+    #[test]
+    fn one_walker_finds_at_each_address_what_a_new_one_does() {
+        let mut state = 2_u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) % n
+        };
+        let mut found = 0;
+        for _ in 0..5_000 {
+            let memory = Memory::default();
+            for at in (0..PAGES).flat_map(|page| (0..3).map(move |n| AT + page * PAGE + n * 8)) {
+                let rights = [0, 0, 0, 1 << 59, 1 << 60, 1 << 61, 1 << 62][below(7) as usize];
+                let entry = (AT + below(PAGES) * PAGE) | 0x443 | rights;
+                memory.words.borrow_mut().insert(at, entry);
+            }
+            let regime = regime(AT, 48, false);
+            let mut walker = Walker::new(&memory, &regime);
+            for _ in 0..8 {
+                let va = [14, 25, 36].map(|shift| below(3) << shift);
+                let (va, user) = (va.iter().sum::<u64>() + 0x123, below(2) == 0);
+                let mut new = Walker::new(&memory, &regime);
+                if below(2) == 0 {
+                    assert_eq!(walker.walk(va, user), new.walk(va, user), "{va:#x}");
+                    continue;
+                }
+                let table = new.last_table(va, user);
+                assert_eq!(walker.last_table(va, user), table, "{va:#x}");
+                found += u64::from(table.is_some());
+            }
+        }
+        assert!(found > 10_000, "{found}");
+    }
 }
