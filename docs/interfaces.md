@@ -604,6 +604,71 @@ multiple of 4096:
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
 
+### An optimized second version of hot code
+
+macOS spends 80 % of its time in 250 pages of 16 KiB, in 145,000 of their ARM words, and they are the same for all apps: by 473,000 cycle samples of five apps that were opened twice, menus and rest. So a start's
+quick translation stays what it is, and those few pages get a second version, made while a vCPU has nothing to do. This is what the parts have agreed on; none of it is on `development` yet.
+
+**What is known of a page's code** is its notes: up to 512 bytes for a page and a context, kept in the file beside the units (`Kept::profile`, `Kept::profiled`; the last one counts), by the page's digest. To the store they are bytes. They begin with a version of their own and
+lie in batches with an identity of their own, as they say something of the ARM code and nothing of our translator: another build reads them too. They may be lost at any time. Nothing but speed ever depends on them: a wrong note is no wrong answer.
+
+| | How it comes to be known | What it is for |
+|---|---|---|
+| Which ways have run: two bits for each conditional branch of the page, by the order of their words, "has gone on" and "has jumped" | In a quick unit each side first leads through a piece at the unit's end that notes it and has the branch go straight from then on, as links are made. A unit made with the notes at hand has none for what they know | What never ran lies behind the rest |
+| Which pieces of 32 words are hot: a number of samples each | [Samples](#samples) | Which page is next |
+| How often each side was taken, how often a loop went round, and up to four targets of an indirect branch with their numbers | A copy of a hot unit that counts at the same places, for a limited number of entries | The one way that the optimized version is made for |
+
+<a id="samples"></a>**Samples.** A vCPU in translated code has its timer interrupt it 1.25 to 3.75 ms after the last time, at random. The word that it is at then is a sample. No other interrupt is one: what runs in step with a timer, or behind an interrupt, would be met too often. That takes 0.1 % of the time in which ARM code runs, and nothing at rest.
+100,000 samples find the 80 %, and a desktop's first start has 86,000.
+
+**Who makes it, and when.** A vCPU that the ARM system has asleep, once it has watched its word, does it on a stack of its own (the monitor's `idle`). One vCPU at a time, the hottest page first, and only while no vCPU lacks a CPU or makes a unit that it waits for.
+- `breathe` is called at the head of whatever takes long, at most 300 ns apart and with no lock held. There the vCPU goes back to its own stack if an interrupt has come, and whichever has nothing to do next goes on with the work. So whoever wakes it waits for that and not for a CPU that wakes up: 4 to 6 µs and not 15 to 35.
+- A vCPU does it only once it has said that it no longer watches its word (`AWAY`). From then on whoever has something for it sends an interrupt, as to one that sleeps, so an interrupt is all that `breathe` has to look for.
+- **So the work's stack goes from one vCPU to another at every `breathe`.** Nothing on it may keep what is one vCPU's: a reference from `percpu::me()`, the vCPU's number, its `Codes`. The switch keeps the registers that a function keeps for its caller; the monitor uses no vector registers.
+- A vCPU that the VMM stops comes to that by an interrupt, so the one that works has breathed by then, and touches neither the guest's memory nor the cache until it goes on. At a reset and at the machine's end the monitor ends too, and what is half made with it.
+
+```rust
+pub fn improve(asked: &Request, page: &mut impl FnMut(Target) -> Option<PageView>, breathe: &mut impl FnMut()) -> Option<Image>;
+
+pub struct Request<'a> { pub ctx: Ctx, pub entry: u32, pub page: PageView<'a>, pub plan: &'a Plan }
+/// A copy of a page's words with what is known of them.
+pub struct PageView<'a> { pub digest: PageDigest, pub words: &'a [u32], pub notes: &'a [u8] }
+/// Where a branch has led: a page counted from the first one, at the distance that it had when the notes were made, and a word of it.
+pub struct Target { pub page: i32, pub digest: PageDigest, pub word: u32 }
+```
+
+It takes copies of the words and the notes and gives a unit in the file's form. It knows no address, no lock and nothing of the monitor, so it runs the same in a test. `None`: nothing is to be gained, or it met an instruction that it leaves to the quick version.
+`page` gives `None` if there is no such page at that distance now, or it has another digest: then the region ends there.
+
+**What it gives is a region: one way through the code, the one that is taken most.** It is entered at one word like any unit, in the plan with the flags saved. From there it follows the usual side of each branch, goes into the functions that are called and out of them again,
+and over an indirect branch to its usual target, behind a comparison of the address (a guard). At a loop's head it closes. What is taken less often has a second way in the region, up to where it meets the first one again, or leaves it. So a region has:
+- **Words of up to 8 pages.** `Unit.used`, `entries`, `Row.word` and `Exit.target` count words from the first page on, as they do now, and may lie outside of it. The image names each further page: its distance and its `PageDigest`, by which it is looked for. It is good only where all of them are at these distances
+  and have the words it was made from, by one SHA-256 digest of these words of all its pages, as each unit has one of its own.
+- **It is entered through its gate only**, which tests the marks of all runs that its pages belong to. No link goes straight to it, not from its own page or run either, unless all its pages are in that one run. None is looked at inside: whatever takes a mark for all has its `dsb` wait until no vCPU is in translated code that it has not asked, and one that is
+  asked leaves its unit at the next row (section 9, rules 5 and 7).
+- **These marks also say that its pages are the right ones in this space.** From the moment it is placed it is tied to the pages as the cache knows them, by number and life, and so to their frames, and never to "the page at that distance". Another program may have the first page's frame and another page behind it: its vCPUs have walked to
+  that one, so they can't have the mark of the run that holds the region's second page, nor the one of a run that holds both.
+- **Its shut gate leads to the quick unit's gate**, which asks for the first page alone, and not to the runtime: a program for which it never opens must not leave translated code each time. The runtime takes it (`follow`, `find`, `look_up`) only for a vCPU that has all its marks, and else the quick unit, and walks to no page for its sake. What a
+  vCPU has lost by a TLBI it gets back from the quick unit, whose links to the other pages ask for them.
+- **It is dropped, never put to sleep**, as soon as one of its pages is dropped, put to sleep, moved to another address or given another run, and comes again from the file. The cache lists it with each of its pages.
+- **No stub is inside a region**, only at its ways out. So nothing that may call `quiet`, change the space or a system register, or do an access by hand, comes between two of its instructions; TLBI, ERET, SVC, MSR and ISB are not in it.
+- **Rows as every unit has them, so exact state needs nothing new in the monitor.** A row belongs to one ARM instruction, and the rows are in the order in which the ARM CPU would do them on this way. At each place that can fault, or where an interrupt can end an instruction, the map says where every ARM register is. The optimizer writes registers and flags to the vCPU
+  only where it runs out of registers or at a way out, so the map gets homes that say how to work a value out: `Sum { reg, add }`, `Value(i64)` and `Pc(i32)`, an address so many bytes from the first page; and NZCV gets `Of { how, a, b }`, the comparison that it would come from, by its operands' homes. Whoever takes the registers from a stop
+  works these out, as `Smallest` now.
+- **No row of it is `enter`.** After a fault that is mended, an interrupt, or an instruction done by hand, the vCPU goes on in the quick version, at the word where it was, with the registers in the plan.
+- **A way out is one like any unit's**: all registers where the plan has them, NZCV saved, and then an exit that is linked, or a lookup for a guard that failed. Where it leaves in the middle of a function that it has gone into, it pushes nothing: that function's return finds no pair that matches, leaves the stack as it is
+  and looks the address up. So no address of another unit is in a region's code but in its links. For a guard's way out the image needs no more than that: links lead to the quick version, as no region is entered there.
+- **All of rule 9.** Each load and store of the ARM code is done, in its order and size, and none twice. What a load gives may be known before it is done, from a store of the same region to the same address or from a comparison: then the region goes on with that at once, does the load all the same and compares, and leaves behind it with what was loaded
+  if they differ. So nothing waits for such a load, and a wrong guess costs time alone, whatever another CPU has stored or a second mapping of the page leads to.
+- **It is held to the same tests**: the recordings, random programs against the quick version and against the reference, an interrupt at each host byte and a fault at each access, with the state compared there.
+
+**What it gives is used as follows.**
+- **Its words are compared as it is placed**, some seconds after the copies, in the order that rule 6 wants: take `Cache::now`; find every one of its pages at its distance, by the pages themselves; read their words and compare the SHA-256 digest; then `place`, which refuses if a frame or a mapping of any of these pages was dropped since that `now`. So `place` takes
+  the list of pages and not one key. If anything differs, the region is thrown away. A `PageDigest` is no proof: it only says where to look.
+- **Placing it takes no vCPU's mark.** The one that works is idle, may be in another program or in none, and hasn't walked to these pages. The region belongs to the pages, by their number and life; the frames are marked as holding code, as for any unit; and each vCPU comes to it by its own marks, at the gate.
+- **The quick unit stays.** The optimized one is only for the usual way: at every way out of it, after a guard that fails, a fault or an interrupt, the vCPU goes on in the quick one. Links and table entries of its entry lead to it. If a word of any of its pages changes, it goes as every unit does.
+- In the file its record is of a kind of its own, belongs to the page where it is entered and names the digests of the others. At an entry that both have it comes first, whatever the order in the file, and a quick one made later does not outdate it. `join` joins only units of one kind.
+
 ## 8. Monitor, VM and QEMU (`mmu`, `gic`, `abi`)
 
 **Rings and permissions.** EL0 is ring 3, EL1 is ring 0, in one set of x86 tables per address space, both halves in it. ARM's four access forms are x86's U and W bits exactly.
