@@ -2,6 +2,8 @@
 use core::arch::asm;
 
 pub(crate) const MSR_APIC_BASE: u32 = 0x1b;
+/// What an Intel CPU says of its own faults.
+const MSR_ARCH_CAPABILITIES: u32 = 0x10a;
 pub(crate) const MSR_TSC_DEADLINE: u32 = 0x6e0;
 pub(crate) const MSR_EFER: u32 = 0xc000_0080;
 pub(crate) const MSR_STAR: u32 = 0xc000_0081;
@@ -207,6 +209,14 @@ pub(crate) unsafe fn write_xcr0(mask: u64) {
 
 pub(crate) fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult {
     core::arch::x86_64::__cpuid_count(leaf, sub)
+}
+
+/// Whether the CPU keeps programs from reading ahead what only the kernel may.
+pub(crate) fn keeps_kernel_apart() -> bool {
+    let (maker, more) = (cpuid(0, 0), cpuid(7, 0));
+    // SAFETY: the CPU has this register if that bit is set.
+    let capabilities = (more.edx & 1 << 29 != 0).then(|| unsafe { rdmsr(MSR_ARCH_CAPABILITIES) });
+    crate::meltdown::is_ruled_out([maker.ebx, maker.edx, maker.ecx], capabilities)
 }
 
 /// What KVM has for its guests, by the bits of its documentation; 0 under any other hypervisor.

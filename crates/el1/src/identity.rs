@@ -18,7 +18,7 @@
 //! | FEAT_SB | SB: no load behind it is done speculatively |
 //! | FEAT_DIT | PSTATE.DIT is kept. That no instruction's time depends on its data is not promised: x86 has no such mode in most CPUs, and translated code uses plain arithmetic either way |
 //! | FEAT_SSBS2 | PSTATE.SSBS is kept. Nothing else happens: the host's rules hold |
-//! | FEAT_CSV3 | A program cannot read the kernel's memory speculatively. Both are in one set of x86 tables, so it is true only on CPUs that don't have that fault. The claim keeps kernels from splitting their page tables, which would be slow here |
+//! | FEAT_CSV3 | A program cannot read the kernel's memory speculatively. Both are in one set of x86 tables, so it is true only on CPUs that don't have that fault (Meltdown): on any other the monitor says in its log that it is not. The claim keeps kernels from splitting their page tables, which would be slow here |
 //! | FEAT_PAN2 | PSTATE.PAN as docs/interfaces.md says in section 8, and AT S1E1RP and S1E1WP |
 //! | FEAT_HPDS | TCR_EL1.HPD0 and HPD1, in `mmu` |
 //! | FEAT_UAO | While PSTATE.UAO is 1, LDTR and STTR access as EL1. No kernel sets it: [`unmet`](crate::unmet) tells of one that does |

@@ -14,6 +14,7 @@
 //!   ARM code does.
 //! - `store`: the translation file, as the VMM reads and writes it. `suspend`: a machine that stops here and goes on in another monitor.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
+//! - `meltdown`: whether the CPU has the fault that lets a program read its kernel. It is tested on any other machine too.
 //! - `patience`: how a vCPU waits for another, which the host may not be running. `rest`: how it waits for work.
 //!   `waits`: how the CPU does that without running.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
@@ -49,6 +50,8 @@ mod frames;
 #[cfg(any(target_os = "none", test))]
 #[cfg_attr(test, expect(dead_code, reason = "its users are not in the tests"))]
 mod lock;
+#[cfg(any(target_os = "none", test))]
+mod meltdown;
 #[cfg(any(target_os = "none", test))]
 mod rest;
 #[cfg(any(all(target_os = "none", feature = "checks"), test))]

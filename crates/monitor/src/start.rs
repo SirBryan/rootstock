@@ -410,6 +410,11 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
             heap::left() >> 8,
             waits::name().0
         );
+        if !x86::keeps_kernel_apart() {
+            log::log!(
+                "monitor: this CPU does not say that it is free of Meltdown: a program in the guest may be able to read its kernel's memory"
+            );
+        }
         if !is_selftest() {
             host::make();
         }
