@@ -3,6 +3,7 @@ extern crate std;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -1329,6 +1330,56 @@ fn a_program_that_starts_and_ends_at_ever_other_addresses_has_few_copies() {
         }
         let pages = b.cache.tally().pages;
         assert!((many..=many + 2).contains(&pages), "{pages} for {many}");
+    }
+}
+
+std::thread_local! {
+    /// How often a run, or what a vCPU has found, was looked at.
+    pub(crate) static LOCKED: Cell<u64> = const { Cell::new(0) };
+}
+
+#[test]
+fn a_program_costs_the_same_however_many_have_ended() {
+    // All run the same page of code, or each has one of its own at the same address.
+    for (programs, own) in [(10_000, false), (1000, true)] {
+        let (b, _) = marking_in(bench_of(1 << 24));
+        let costs = |run: &mut dyn FnMut()| {
+            let before = LOCKED.get();
+            run();
+            LOCKED.get() - before
+        };
+        let mut starts = Vec::new();
+        for n in 0..programs {
+            let (cpu, space) = (n as usize % 2, SpaceId::own(n as u16, 0));
+            let key = key(if own { 1 + n } else { 1 }, A);
+            starts.push(costs(&mut || {
+                b.cache.go_to(cpu, space);
+                let look = |pages: &mut [Asked]| {
+                    for page in pages {
+                        page.found = (page.key == key).then_some(Mapping::PAGE);
+                    }
+                };
+                let find = || b.cache.find(cpu, &key, 0, b.cache.now(), look);
+                if find().is_none() {
+                    b.cache
+                        .place(key, b.cache.now(), None, &image(&piece(0, 0)), &b.at)
+                        .unwrap();
+                    assert!(find().is_some());
+                }
+                b.cache.go_to(cpu, SpaceId(5));
+                let _: Moment = b.cache.forget(None, space..=space, EVERYWHERE);
+                (0..3).for_each(|cpu| b.cache.quiet(cpu));
+            }));
+        }
+        let most = starts.iter().max();
+        assert!(most < Some(&500), "{most:?} for a program, own: {own}");
+        let last: u64 = starts[starts.len() - 500..].iter().sum();
+        assert!(last < 500 * 100, "{last} for the last 500, own: {own}");
+        // The mark that all have had is taken.
+        let taken = costs(&mut || {
+            let _: Moment = b.cache.unmark(None, A..=A);
+        });
+        assert!(own || taken < 500, "{taken} for a TLBI");
     }
 }
 
