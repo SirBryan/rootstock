@@ -728,8 +728,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **The return stack holds host addresses**, so a vCPU empties both of its own before each `quiet`: it points them at a sentinel pair that matches no
    ARM address, and a return there goes to `Lookup`. When the space changes, it empties EL0's, and of EL1's the entries for the low half.
    EL0 and EL1 have a stack each, not two addresses of one: ring 0 never returns through an address that ring 3 could write.
-   Each has an unmapped page at both ends. A push that runs into one is no ARM fault: the monitor empties the stack and repeats the push. So BL and BLR push before they change any ARM
-   register, or can be started again.
+   Each has an unmapped page at both ends. A push that runs into one is no ARM fault: the monitor empties the stack and repeats the push. It is the push alone that is done
+   again, so BL and BLR may have written X30 by then.
    **A vCPU that waits for another must not keep a CPU from it.** The host may have put that one off its CPU, as it does whenever it has less CPUs than threads to run, and then a
    waiter that spins does so for milliseconds. KVM tells the monitor who does not run (steal time). The waiter then sleeps for some microseconds at a time, and so does a vCPU that
    has just answered one that does not run. While all run, a waiter spins.

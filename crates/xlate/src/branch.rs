@@ -11,7 +11,7 @@ use el1::psci;
 use state::{Cpu, Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
-use crate::asm::{Alu, Cc, Mem, Near, RAX, RCX, RDX, RSP, Rm, Shift, Width};
+use crate::asm::{Alu, Asm, Cc, Mem, Near, RAX, RCX, RDX, RSP, Rm, Shift, Width};
 use crate::emit::{Away, Done, Emitter, Test, Uncovered};
 use crate::region::is_call;
 use crate::system::DC_ZVA;
@@ -26,9 +26,7 @@ impl Emitter<'_> {
             }
             Inst::Bl { off } => {
                 let to = self.target(off);
-                // Before all of it: the address, the push, the move to X30's register and the opcode.
-                self.asm.align_displacement(10 + 1 + 3 + 1);
-                let call = self.call();
+                let call = self.call(Asm::exit_call);
                 self.exit_from(call, to);
                 self.come_back();
             }
@@ -71,7 +69,7 @@ impl Emitter<'_> {
                 BranchOp::Br => self.branch_to(rn),
                 BranchOp::Blr => {
                     self.copy(Width::B64, RAX, rn);
-                    let call = self.call();
+                    let call = self.call(Asm::call);
                     self.looks_up(call);
                     self.come_back();
                 }
@@ -178,12 +176,13 @@ impl Emitter<'_> {
     }
 
     /// A call, whose target is still to be said, and [`Emitter::come_back`] after it.
-    fn call(&mut self) -> Near {
-        self.guest_address(RDX, (i64::from(self.word()) + 1) * 4);
-        // First, as it may find the stack full, and then all of this starts again.
-        self.asm.push(RDX);
-        self.write(Reg::LR, RDX);
-        self.asm.call()
+    fn call(&mut self, call: impl FnOnce(&mut Asm) -> Near) -> Near {
+        let link = self.dest(Reg::LR, RDX);
+        self.guest_address(link, (i64::from(self.word()) + 1) * 4);
+        self.write(Reg::LR, link);
+        // Where the stack is full, this alone is done again (docs/interfaces.md, section 9, rule 5).
+        self.asm.push(link);
+        call(&mut self.asm)
     }
 
     fn read_system(&mut self, rt: Reg, register: SysReg) -> Done {

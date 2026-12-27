@@ -1205,9 +1205,9 @@ impl Asm {
     }
 
     /// Has what comes `behind` bytes from here 4-aligned, as the displacement of an exit must be. An instruction
-    /// begins here, which reads no memory: in front of it these prefixes do nothing. NOPs would be operations of
+    /// begins here, which has no operand in memory: in front of it these prefixes do nothing. NOPs would be operations of
     /// their own, and one between a comparison and its jump would make two of them.
-    pub(crate) fn align_displacement(&mut self, behind: usize) {
+    fn align_displacement(&mut self, behind: usize) {
         const CS: u8 = 0x2e;
         for _ in 0..(self.code.len() + behind).wrapping_neg() % 4 {
             self.byte(CS);
@@ -1224,6 +1224,12 @@ impl Asm {
     pub(crate) fn exit_if(&mut self, on: Cc) -> Near {
         self.align_displacement(2);
         self.jump_if(on)
+    }
+
+    /// A call whose displacement the cache writes.
+    pub(crate) fn exit_call(&mut self) -> Near {
+        self.align_displacement(1);
+        self.call()
     }
 
     /// Where the displacement of a jump or a call is, for a relocation.

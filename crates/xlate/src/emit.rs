@@ -1824,7 +1824,8 @@ impl<'a> Emitter<'a> {
         let word = self.word();
         self.end(word);
         let start = self.asm.position();
-        self.asm.lea(Width::B64, RSP, Mem::at(RSP, 8));
+        // EFLAGS mean nothing here: a unit is entered with the flags saved.
+        self.asm.alu_imm(Width::B64, Alu::Add, RSP, 8);
         self.push_row(start, word, FlagsAt::Saved, 0);
         self.begin();
     }
