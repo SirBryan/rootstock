@@ -248,7 +248,7 @@ impl Codes {
             };
             // No vCPU is in it, so nobody is to let go of anything before the number is given again.
             let _: Moment = shared.cache.drop_spaces(space.in_any());
-            spaces.lock().left(None, ticket);
+            spaces.lock().left(Some(space.asid()), ticket);
         };
         self.own = Some((to, own));
         own

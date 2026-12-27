@@ -8,7 +8,7 @@
 //! the ASID has, or a drop of the space that has waited for longest, to make room. Either is announced before the
 //! code cache drops anything, by [`Spaces::leave`], and done after that, by [`Spaces::left`]. A space that a
 //! vCPU has come to in between stays.
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::RangeInclusive;
 
 use unit::SpaceId;
@@ -21,6 +21,9 @@ pub(crate) type Program = (u16, u64);
 
 pub(crate) struct Spaces {
     of: BTreeMap<Program, Space>,
+    /// Those without a vCPU, the one used longest ago first, by [`Space::used`]. Linux gives nearly every program an ASID of its own,
+    /// so once there have been [`MOST`], each new one takes the place of another.
+    idle: BTreeSet<(u64, Program)>,
     /// How often a vCPU came to a space.
     times: u64,
     /// How often spaces were to be left.
@@ -46,6 +49,7 @@ impl Spaces {
     pub(crate) const fn new() -> Spaces {
         Spaces {
             of: BTreeMap::new(),
+            idle: BTreeSet::new(),
             times: 0,
             tickets: 0,
         }
@@ -63,11 +67,17 @@ impl Spaces {
             };
             self.of.insert(to, space);
         }
-        if let Some(space) = from.and_then(|from| self.of.get_mut(&from)) {
+        if let Some(from) = from
+            && let Some(space) = self.of.get_mut(&from)
+        {
             space.vcpus -= 1;
+            if space.vcpus == 0 {
+                self.idle.insert((space.used, from));
+            }
         }
         self.times += 1;
         let space = self.of.get_mut(&to)?;
+        self.idle.remove(&(space.used, to));
         space.vcpus += 1;
         (space.used, space.leaving) = (self.times, None);
         Some(SpaceId::own(to.0, space.number))
@@ -98,25 +108,27 @@ impl Spaces {
 
     /// The cache has dropped it.
     pub(crate) fn left(&mut self, asid: Option<u16>, Ticket(ticket): Ticket) {
-        for _ in self
-            .of
-            .extract_if(programs(asid), |_, space| space.leaving == Some(ticket))
-        {}
+        let gone = |_: &Program, space: &mut Space| space.leaving == Some(ticket);
+        for (program, space) in self.of.extract_if(programs(asid), gone) {
+            self.idle.remove(&(space.used, program));
+        }
     }
 
     /// To make room for a space of this ASID, the cache is to drop the one that this gives: without a
     /// vCPU, and used last before all others. `None` if there is a vCPU in every one.
     pub(crate) fn oldest(&mut self, asid: u16) -> Option<(SpaceId, Ticket)> {
-        // Either there are too many, or this one's numbers are all taken.
-        let of = (self.of.len() < MOST).then_some(asid);
         self.tickets += 1;
-        let waiting = self
-            .of
-            .range_mut(programs(of))
-            .filter(|(_, space)| space.vcpus == 0);
-        let (&(asid, _), space) = waiting.min_by_key(|(_, space)| space.used)?;
+        // Either there are too many, or this one's numbers are all taken.
+        let program = if self.of.len() < MOST {
+            let its = self.of.range(programs(Some(asid)));
+            let waiting = its.filter(|(_, space)| space.vcpus == 0);
+            *waiting.min_by_key(|(_, space)| space.used)?.0
+        } else {
+            self.idle.first()?.1
+        };
+        let space = self.of.get_mut(&program)?;
         space.leaving = Some(self.tickets);
-        Some((SpaceId::own(asid, space.number), Ticket(self.tickets)))
+        Some((SpaceId::own(program.0, space.number), Ticket(self.tickets)))
     }
 }
 
@@ -221,10 +233,11 @@ mod tests {
             while spaces.go(here, to).is_none() {
                 let (space, ticket) = spaces.oldest(to.0).unwrap();
                 assert_eq!(space, SpaceId::own((n - MOST) as u16, 0));
-                spaces.left(None, ticket);
+                spaces.left(Some(space.asid()), ticket);
             }
             here = Some(to);
             assert!(spaces.of.len() <= MOST);
+            assert_eq!(spaces.idle.len(), spaces.of.len() - 1);
         }
     }
 }
