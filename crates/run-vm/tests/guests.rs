@@ -7,7 +7,7 @@ mod tests {
     use run_vm::{Control, End, Linux, Machine, Outcome, Saved, flat};
     use std::fmt::Write;
     use std::iter::repeat;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -151,15 +151,18 @@ mod tests {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Where the translation file has its first batch.
-    const FIRST: usize = 2 * 4096;
+    /// Where a translation file of 32 MiB has its first batch: behind two heads, and 5 and 128 blocks for the table.
+    const FIRST: usize = 135 * 4096;
 
     /// The batches in a translation file.
     fn batches(path: &Path) -> Vec<u8> {
         let mut bytes = std::fs::read(path).unwrap();
         let end = bytes.iter().rposition(|byte| *byte != 0).unwrap_or(0) + 1;
         bytes.truncate(end.next_multiple_of(4096));
-        bytes.split_off(FIRST.min(bytes.len()))
+        let first = bytes
+            .chunks(4096)
+            .position(|block| block.starts_with(b"rootstk"));
+        bytes.split_off(first.map_or(bytes.len(), |first| first * 4096))
     }
 
     /// Has a translation file with other bytes in place of its first batches.
@@ -335,6 +338,28 @@ mod tests {
             assert!(there.len() as u64 > len / 2, "{} of {len}", there.len());
             assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
         }
+        std::fs::remove_file(path).unwrap();
+        // One as long as the monitor can use, which takes little of the disk as long as there is little in it.
+        let path = new_path("long");
+        let written = || {
+            let program = PROGRAMS
+                .iter()
+                .position(|program| program.name == "exceptions");
+            let number = program.unwrap();
+            let set = |machine: &mut Machine<'_>| {
+                machine.store = Some(path.clone());
+                machine.store_len = 64 << 30;
+            };
+            let programs = file("ROOTSTOCK_BARE");
+            assert_eq!(
+                run(&monitor, &programs, number, &PROGRAMS[number], set),
+                None
+            );
+            std::fs::metadata(&path).unwrap().blocks() * 512
+        };
+        let [once, again] = [written(), written()];
+        assert!((first.len() as u64..1 << 20).contains(&once), "{once}");
+        assert!(again - once < once / 4, "{again} after {once}");
         std::fs::remove_file(path).unwrap();
     }
 

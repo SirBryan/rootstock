@@ -1,0 +1,537 @@
+//! What a translation file costs that is full, or long. `cargo bench -p cache --bench table --profile dist` runs one of these:
+//!
+//! - As it is: a file of `TABLE_GIB` (1) GiB that was filled long ago. What a page costs that goes there, one that the file doesn't have,
+//!   and one that it has; and what the next start costs, before the first unit. The file is one in memory that keeps only a part of
+//!   the code: a record takes 7 KiB.
+//! - `TABLE_CASE=full`: what goes from a file of 1 GiB when far more is made than it has room for, and how long a vCPU is away for it.
+//! - `TABLE_FILE=PATH`: the same as the first with a real file, which is made there and removed again, and what a start and a page cost
+//!   when the host has nothing of it in memory. It is written at 50 MB a second.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use cache::Image;
+use cache::store::{ALIGN, Act, File, Identity, Kept, MAGIC, PageDigest, Profile, Room, Sink};
+use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
+
+const ROOM: Room = Room::of(256 << 20);
+const IDENTITY: Identity = Identity {
+    translator: 1,
+    plan: 1,
+    host_features: 0,
+    guest_features: 0,
+};
+const CODE: usize = 6_000;
+const WORDS: u32 = 300;
+/// What a page takes in the file, or a little less.
+const RECORD: usize = 6_500;
+static PAGE: [u32; 4096] = [0; 4096];
+
+/// Blocks that hold one byte alone take no memory: the code is all the same.
+#[derive(Default)]
+struct Sparse {
+    size: usize,
+    /// It has the code of one batch in so many.
+    has: usize,
+    /// It takes so many bytes a microsecond, or any number.
+    speed: u64,
+    /// Until then it is not done with what it was given last.
+    busy: Mutex<Option<Instant>>,
+    blocks: Mutex<HashMap<usize, Box<[u8; ALIGN]>>>,
+    reads: AtomicU64,
+    written: AtomicU64,
+}
+
+const NOP: u8 = 0x90;
+
+impl File for Sparse {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn read(&self, at: usize, to: &mut [u8]) -> bool {
+        self.reads.fetch_add(1, Relaxed);
+        let blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut at, mut to) = (at, to);
+        while !to.is_empty() {
+            let from = at % ALIGN;
+            let (now, rest) = to.split_at_mut((ALIGN - from).min(to.len()));
+            match blocks.get(&(at / ALIGN)) {
+                Some(block) => now.copy_from_slice(&block[from..from + now.len()]),
+                None => now.fill(0),
+            }
+            at += now.len();
+            to = rest;
+        }
+        true
+    }
+}
+
+impl Sink for Sparse {
+    fn ready(&self) -> bool {
+        let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.is_none_or(|until| Instant::now() >= until)
+    }
+
+    fn hand(&self, acts: Vec<Act>) {
+        let bytes = |act: &Act| match act {
+            Act::Write { bytes, .. } => bytes.len() as u64,
+            _ => 0,
+        };
+        let took = acts.iter().map(bytes).sum::<u64>().checked_div(self.speed);
+        *self.busy.lock().unwrap_or_else(PoisonError::into_inner) =
+            took.map(|took| Instant::now() + Duration::from_micros(took));
+        let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        for act in acts {
+            let Act::Write { to, bytes } = act else {
+                continue;
+            };
+            self.written.fetch_add(bytes.len() as u64, Relaxed);
+            // Of most batches the index is enough, which is what a full file reads when they leave.
+            let is_batch = bytes.starts_with(&MAGIC);
+            let keep = if is_batch && !(to / ALIGN).is_multiple_of(self.has) {
+                1
+            } else {
+                usize::MAX
+            };
+            for (n, block) in bytes.as_chunks().0.iter().enumerate() {
+                let its = to / ALIGN + n;
+                if n < keep {
+                    blocks.insert(its, Box::new(*block));
+                } else {
+                    blocks.remove(&its);
+                }
+            }
+        }
+    }
+}
+
+fn unit() -> Option<Image> {
+    let row = |n: u32| Row {
+        host: n * 12,
+        word: n,
+        len: 1,
+        flags: FlagsAt::Saved,
+        map: MapId::PLAN,
+        commit: 1,
+        enter: true,
+    };
+    let unit = Unit {
+        code: vec![NOP; CODE],
+        used: core::iter::once(0..WORDS).collect(),
+        entries: vec![EntryPoint { word: 0, host: 0 }],
+        side: (0..WORDS).map(row).collect(),
+        ..Unit::default()
+    };
+    Image::new(&unit, &PAGE).ok()
+}
+
+fn page(number: u64) -> PageDigest {
+    PageDigest::of(&[number as u32, (number >> 32) as u32])
+}
+
+/// A file that counts.
+trait Disk: Sink {
+    fn reads(&self) -> u64;
+    fn written(&self) -> u64;
+}
+
+impl Disk for Sparse {
+    fn reads(&self) -> u64 {
+        self.reads.load(Relaxed)
+    }
+
+    fn written(&self) -> u64 {
+        self.written.load(Relaxed)
+    }
+}
+
+/// Microseconds each, and reads.
+fn each(disk: &dyn Disk, what: &str, count: u64, mut act: impl FnMut(u64)) {
+    let (since, reads) = (Instant::now(), disk.reads());
+    (0..count).for_each(&mut act);
+    let took = since.elapsed().as_secs_f64() * 1e6 / count as f64;
+    let reads = (disk.reads() - reads) as f64 / count as f64;
+    println!("{what:44} {took:7.2} us, {reads:5.2} reads");
+}
+
+/// Microseconds, of all calls of a kind.
+fn spread(what: &str, mut took: Vec<f64>) {
+    took.sort_unstable_by(f64::total_cmp);
+    let at = |part: f64| took[((took.len() - 1) as f64 * part) as usize];
+    let long = took.iter().filter(|took| **took > 1000.0).count();
+    println!(
+        "{what:44} {:7.2} us half, {:7.1} 99 %, {:7.1} 99.9 %, {:8.1} longest, {long} of {} over 1 ms",
+        at(0.5),
+        at(0.99),
+        at(0.999),
+        at(1.0),
+        took.len()
+    );
+}
+
+fn timed<T>(took: &mut Vec<f64>, act: impl FnOnce() -> T) -> T {
+    let since = Instant::now();
+    let done = act();
+    took.push(since.elapsed().as_secs_f64() * 1e6);
+    done
+}
+
+/// Seconds that this thread has used a CPU, where the host has something else to do as well.
+#[cfg(target_os = "linux")]
+fn used() -> f64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: it writes the time there.
+    let done = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
+    assert_eq!(done, 0);
+    time.tv_sec as f64 + time.tv_nsec as f64 / 1e9
+}
+
+#[cfg(not(target_os = "linux"))]
+fn used() -> f64 {
+    0.0
+}
+
+/// The same, and what of it the thread had a CPU.
+fn timed_twice<T>([took, cpu]: &mut [Vec<f64>; 2], act: impl FnOnce() -> T) -> T {
+    let before = used();
+    let done = timed(took, act);
+    cpu.push((used() - before) * 1e6);
+    done
+}
+
+fn filled(disk: &dyn Disk, pages: u64, unit: &Image) {
+    let kept = Kept::open(disk, IDENTITY, ROOM);
+    each(
+        disk,
+        "a page is made and goes to the file",
+        pages,
+        |number| {
+            assert!(kept.unit(page(number), Ctx(0), 0, &PAGE).is_none());
+            kept.add(page(number), Ctx(0), 0, unit);
+            kept.rest(number, 1_000);
+            kept.rest(number, 1_000);
+        },
+    );
+    while !kept.save() {}
+    let lost = kept.tally().lost;
+    let written = disk.written() as f64 / pages as f64;
+    let gib = disk.size() as f64 / (1_u64 << 30) as f64;
+    println!("{gib} GiB, {pages} pages, {written:.0} bytes written for each, {lost} had no room");
+}
+
+fn long(gib: usize) -> Result<(), &'static str> {
+    let disk = Sparse {
+        size: gib << 30,
+        has: 8,
+        ..Sparse::default()
+    };
+    // Until it has gone round.
+    let pages = (disk.size / RECORD) as u64 * 5 / 4;
+    filled(&disk, pages, &unit().ok_or("a unit has a form")?);
+    each(&disk, "the next start", 10, |_| {
+        drop(Kept::open(&disk, IDENTITY, ROOM));
+    });
+    let kept = Kept::open(&disk, IDENTITY, ROOM);
+    each(
+        &disk,
+        "a page that the file doesn't have",
+        100_000,
+        |number| {
+            assert!(kept.unit(page(pages + number), Ctx(0), 0, &PAGE).is_none());
+        },
+    );
+    let mut found = 0;
+    each(&disk, "a page that it has, or had", 100_000, |number| {
+        let its = page(pages - 1 - number * (pages * 3 / 4 / 100_000));
+        found += u32::from(kept.unit(its, Ctx(0), 0, &PAGE).is_some());
+    });
+    println!("{found} of 100000 found: the code of one batch in eight is there");
+    Ok(())
+}
+
+/// Twelve starts with a file of 1 GiB. Each uses the same pages, of 130 MB, and four vCPUs make 200 MB of others without a pause, for a
+/// disk that takes 1 GB a second. The first start makes some units with more care, and what is known of their pages, which no later one
+/// asks for.
+fn full() -> Result<(), &'static str> {
+    const USED: u64 = 20_000;
+    const DEAR: std::ops::Range<u64> = 1 << 32..(1 << 32) + 5_000;
+    const OTHERS: u64 = 30_000;
+    const STARTS: u64 = 12;
+    let first = |start: u64| 1 << 33 | start << 20;
+    let disk = Sparse {
+        size: 1 << 30,
+        has: 1,
+        speed: 1000,
+        ..Sparse::default()
+    };
+    let unit = unit().ok_or("a unit has a form")?;
+    let has = |kept: &Kept<'_>, number: u64| kept.unit(page(number), Ctx(0), 0, &PAGE).is_some();
+    let mut all = [const { [const { Vec::new() }; 2] }; 3];
+    for start in 0..STARTS {
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let there = (0..USED).filter(|number| has(&kept, *number)).count();
+        if start == 0 {
+            for number in 0..USED {
+                kept.add(page(number), Ctx(0), 0, &unit);
+                while !kept.rest(number, 1_000) && !disk.ready() {}
+            }
+            let profile = Profile::new(&[1; 500]).ok_or("a profile has room")?;
+            for number in DEAR {
+                kept.add_optimized(page(number), Ctx(0), &unit);
+                kept.profiled(page(number), Ctx(0), &profile);
+                while !kept.rest(number, 1_000) && !disk.ready() {}
+            }
+        } else {
+            assert_eq!(there as u64, USED, "in start {start}");
+        }
+        // Every other start has a vCPU that rests now and then. In the others those with work do it all.
+        let ends = AtomicBool::new(start % 2 == 0);
+        let took = std::thread::scope(|scope| {
+            let vcpus: Vec<_> = (0..4)
+                .map(|cpu| {
+                    let (kept, unit) = (&kept, self::unit);
+                    scope.spawn(move || {
+                        let [mut looks, mut adds] = [const { [const { Vec::new() }; 2] }; 2];
+                        for number in (first(start)..)
+                            .skip(cpu)
+                            .step_by(4)
+                            .take(OTHERS as usize / 4)
+                        {
+                            assert!(!timed_twice(&mut looks, || has(kept, number)));
+                            // To make a page's units takes a vCPU as long as this.
+                            let since = Instant::now();
+                            let Some(unit) = unit() else { continue };
+                            while since.elapsed() < Duration::from_micros(140) {
+                                std::hint::spin_loop();
+                            }
+                            timed_twice(&mut adds, || kept.add(page(number), Ctx(0), 0, &unit));
+                        }
+                        [looks, adds]
+                    })
+                })
+                .collect();
+            let rests = scope.spawn(|| {
+                let mut rests = [const { Vec::new() }; 2];
+                let since = Instant::now();
+                while !ends.load(Relaxed) {
+                    let now = since.elapsed().as_micros() as u64;
+                    if !timed_twice(&mut rests, || kept.rest(now, 200_000)) {
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                }
+                rests
+            });
+            let took: Vec<_> = vcpus.into_iter().map(|vcpu| vcpu.join()).collect();
+            ends.store(true, Relaxed);
+            (took, rests.join())
+        });
+        let rests = took.1.into_iter().map(|rests| (2, rests));
+        let vcpus = took.0.into_iter().flatten();
+        for (which, its) in vcpus.flat_map(|its| (0..).zip(its)).chain(rests) {
+            for (all, its) in all[which].iter_mut().zip(its) {
+                all.extend(its);
+            }
+        }
+        while !kept.save() {}
+        let tally = kept.tally();
+        println!(
+            "start {start:2}: {there} of {USED} used pages were there; {} units made, {} had no room; {} MB written so far",
+            tally.made,
+            tally.lost,
+            disk.written() >> 20
+        );
+    }
+    let what = [
+        "a vCPU looks for a page",
+        "a vCPU gives a unit away",
+        "a vCPU that rests writes, or sees no need",
+    ];
+    for (what, [took, cpu]) in what.into_iter().zip(all) {
+        spread(what, took);
+        spread("  of it on a CPU", cpu);
+    }
+    let kept = Kept::open(&disk, IDENTITY, ROOM);
+    let dear = DEAR.filter(|number| has(&kept, *number)).count();
+    let known = DEAR.filter(|number| kept.profile(page(*number), Ctx(0)).is_some());
+    println!(
+        "of {} units made with care in the first start, and what is known of their pages: {dear} and {}",
+        DEAR.end - DEAR.start,
+        known.count()
+    );
+    for start in 0..STARTS {
+        let its = first(start)..first(start) + OTHERS;
+        let there = its.filter(|number| has(&kept, *number)).count();
+        println!("of {OTHERS} pages that start {start:2} alone used: {there}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod real {
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+
+    use super::*;
+
+    struct Real {
+        file: std::fs::File,
+        size: usize,
+        /// When the first byte was written, for how much there may be by now.
+        since: Instant,
+        reads: AtomicU64,
+        written: AtomicU64,
+    }
+
+    impl Real {
+        fn advise(&self, at: usize, len: usize, what: i32) {
+            // SAFETY: it touches no memory.
+            let done =
+                unsafe { libc::posix_fadvise(self.file.as_raw_fd(), at as i64, len as i64, what) };
+            assert_eq!(done, 0);
+        }
+
+        /// The host has nothing of it in memory from now on.
+        fn forget(&self) -> io::Result<()> {
+            self.file.sync_all()?;
+            self.advise(0, 0, libc::POSIX_FADV_DONTNEED);
+            Ok(())
+        }
+    }
+
+    impl File for Real {
+        fn size(&self) -> usize {
+            self.size
+        }
+
+        fn read(&self, at: usize, to: &mut [u8]) -> bool {
+            self.reads.fetch_add(1, Relaxed);
+            self.file.read_exact_at(to, at as u64).is_ok()
+        }
+    }
+
+    impl Sink for Real {
+        fn ready(&self) -> bool {
+            true
+        }
+
+        fn hand(&self, acts: Vec<Act>) {
+            const EACH: u64 = 64 << 20;
+            for act in acts {
+                match act {
+                    Act::Write { to, bytes } => {
+                        assert!(self.file.write_all_at(&bytes, to as u64).is_ok());
+                        let before = self.written.fetch_add(bytes.len() as u64, Relaxed);
+                        let now = before + bytes.len() as u64;
+                        if before / EACH != now / EACH {
+                            assert!(self.file.sync_data().is_ok());
+                            let least = Duration::from_micros(now / 50);
+                            std::thread::sleep(least.saturating_sub(self.since.elapsed()));
+                        }
+                    }
+                    Act::ReadAhead(range) => {
+                        self.advise(range.start, range.len(), libc::POSIX_FADV_WILLNEED);
+                    }
+                    Act::GiveBack(_) => (),
+                }
+            }
+        }
+    }
+
+    impl Disk for Real {
+        fn reads(&self) -> u64 {
+            self.reads.load(Relaxed)
+        }
+
+        fn written(&self) -> u64 {
+            self.written.load(Relaxed)
+        }
+    }
+
+    pub(super) fn long(path: &Path, gib: usize) -> io::Result<()> {
+        let mut options = OpenOptions::new();
+        let file = options.read(true).write(true).create_new(true).open(path)?;
+        // It goes as soon as this ends, however that is.
+        std::fs::remove_file(path)?;
+        file.set_len((gib as u64) << 30)?;
+        let disk = Real {
+            file,
+            size: gib << 30,
+            since: Instant::now(),
+            reads: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+        };
+        // Nearly full: what one run wrote alone would go there once more if it went round.
+        let pages = (disk.size / RECORD) as u64 * 5 / 8;
+        let unit = unit().ok_or_else(|| io::Error::other("a unit has a form"))?;
+        filled(&disk, pages, &unit);
+        let open = || Kept::open(&disk, IDENTITY, ROOM);
+        disk.forget()?;
+        let len = 32 << 20;
+        let filter = Instant::now();
+        disk.advise(0, len, libc::POSIX_FADV_WILLNEED);
+        let mut block = [0; ALIGN];
+        assert!((0..len).step_by(ALIGN).all(|at| disk.read(at, &mut block)));
+        println!(
+            "as much as the filter of 64 GiB is read in {:?}",
+            filter.elapsed()
+        );
+        for (memory, is_cold) in [("nothing", true), ("all", false)] {
+            println!("the host has {memory} of it in memory:");
+            let (mut starts, mut firsts) = (Vec::new(), Vec::new());
+            let reads = disk.reads();
+            for start in 0..10 {
+                if is_cold {
+                    disk.forget()?;
+                }
+                let kept = timed(&mut starts, open);
+                let its = page(pages - 1 - pages * start / 20);
+                assert!(timed(&mut firsts, || kept.unit(its, Ctx(0), 0, &PAGE)).is_some());
+            }
+            println!(
+                "a start, and its first page: {} reads",
+                (disk.reads() - reads) / 10
+            );
+            spread("the next start", starts);
+            spread("its first page", firsts);
+            if is_cold {
+                disk.forget()?;
+            }
+            let kept = open();
+            let (mut others, mut its, mut there) = (Vec::new(), Vec::new(), 0);
+            for number in 0..5_000 {
+                let other = page(pages + number);
+                assert!(timed(&mut others, || kept.unit(other, Ctx(0), 0, &PAGE)).is_none());
+                let one = page(pages - 1 - number * (pages / 2 / 5_000));
+                there += u32::from(timed(&mut its, || kept.unit(one, Ctx(0), 0, &PAGE)).is_some());
+            }
+            spread("a page that the file doesn't have", others);
+            spread("a page that it has", its);
+            println!("{there} of 5000 were there");
+        }
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let gib = std::env::var("TABLE_GIB");
+    let gib: usize = gib.ok().and_then(|gib| gib.parse().ok()).unwrap_or(1);
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("TABLE_FILE") {
+        return Ok(real::long(path.as_ref(), gib)?);
+    }
+    if std::env::var("TABLE_CASE").is_ok_and(|case| case == "full") {
+        full()?;
+    } else {
+        long(gib)?;
+    }
+    Ok(())
+}

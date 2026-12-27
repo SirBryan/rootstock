@@ -28,6 +28,15 @@ impl InMemory {
         core::mem::take(&mut *self.bytes.lock())
     }
 
+    /// Another one with the same in it.
+    #[cfg(test)]
+    pub(super) fn copy(&self) -> InMemory {
+        InMemory {
+            size: self.size,
+            bytes: Lock::new(self.bytes.lock().clone()),
+        }
+    }
+
     /// The bytes up to the last that was written.
     #[must_use]
     pub fn written(&self) -> usize {

@@ -33,5 +33,9 @@ harness = false
 name = "pages"
 harness = false
 
+[[bench]]
+name = "table"
+harness = false
+
 [lints]
 workspace = true

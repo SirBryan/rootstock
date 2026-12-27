@@ -5,20 +5,22 @@
 //! ring's length. A batch says at which place it is, so one that was there a round before is not taken for one that is there now.
 //!
 //! The first two blocks of the file have a head each, written in turns. The one with the higher number says between which places
-//! there may be batches. It says a little more than there are, so not every batch needs another head.
+//! there may be batches. It says a little more than there are, so not every batch needs another head. Between them and the ring is
+//! the [`table`](super::table).
 
 use alloc::vec;
 use core::ops::Range;
 
 use super::sums::sum;
+use super::table::{Has, Shape};
 use super::{ALIGN, File};
 use crate::reader::{Reader, Short};
 
 /// A head starts with this. Its last byte is the version of the form.
-const MAGIC: [u8; 8] = *b"rootrng\x01";
+const MAGIC: [u8; 8] = *b"rootrng\x02";
 const HEADS: u64 = 2;
-/// Magic, number, first place, last place, blocks, and a sum of these.
-const HEAD: usize = 8 + 8 + 8 + 8 + 8 + 8;
+/// Magic, nine numbers, and a sum of these.
+const HEAD: usize = 8 + 8 * 9 + 8;
 /// So many blocks behind the last batch the head says that there may be more: 2 MiB. A start looks at each for one.
 const AHEAD: u64 = 512;
 /// A file with fewer blocks is not used.
@@ -35,26 +37,33 @@ pub(super) struct Ring {
     told: u64,
     /// That of the head that counts.
     number: u64,
+    /// The table has the rows of all batches before this.
+    merged: u64,
+    has: Has,
+    /// The number of this start: one more than that of any that has written a head. This one has written none yet.
+    start: u32,
+    is_new: bool,
+    shape: Shape,
 }
 
-/// How many blocks a ring has. 0: nothing is written.
+/// Which blocks of the file a ring has: from where on, and how many. 0: nothing is written.
 #[derive(Clone, Copy)]
-pub(super) struct Blocks(u64);
+pub(super) struct Blocks(u64, u64);
 
 impl Blocks {
     /// Where a place lies in the file.
     pub(super) const fn at(self, place: u64) -> usize {
         // Without blocks nobody has a place.
-        let blocks = if self.0 == 0 { 1 } else { self.0 };
-        (HEADS + place % blocks) as usize * ALIGN
+        let blocks = if self.1 == 0 { 1 } else { self.1 };
+        (self.0 + place % blocks) as usize * ALIGN
     }
 
     /// How many blocks follow a place before the ring begins again.
     pub(super) const fn behind(self, place: u64) -> u64 {
-        if self.0 == 0 {
+        if self.1 == 0 {
             0
         } else {
-            self.0 - place % self.0
+            self.1 - place % self.1
         }
     }
 
@@ -83,28 +92,41 @@ pub(super) struct Placed {
 impl Ring {
     /// Reads the heads of a file. False: there is nothing in it that counts, and all of it may be given back.
     pub(super) fn open(file: &dyn File) -> (Ring, bool) {
-        let blocks = (file.size() / ALIGN) as u64;
+        let all = (file.size() / ALIGN) as u64;
         let heads = (0..HEADS).filter_map(|slot| Ring::read(file, slot as usize * ALIGN).ok());
-        let has_room = |ring: &Ring| ring.blocks.0 >= FEWEST && ring.blocks.0 + HEADS <= blocks;
         let is_sound = |ring: &Ring| {
+            let Blocks(from, blocks) = ring.blocks;
             let used = ring.told.checked_sub(ring.first);
-            used.is_some_and(|used| used <= ring.blocks.0) && ring.told < LAST - ring.blocks.0
+            blocks >= FEWEST
+                && blocks <= all
+                && from + blocks <= all
+                && used.is_some_and(|used| used <= blocks)
+                && ring.told < LAST - blocks
+                // The file may have grown, but not so much that the table is too small by far.
+                && Shape::new(HEADS, all).blocks() <= 2 * ring.shape.blocks()
         };
-        let last = heads.filter(|ring| has_room(ring) && is_sound(ring));
-        if let Some(mut ring) = last.max_by_key(|ring| ring.number) {
+        if let Some(mut ring) = heads.filter(is_sound).max_by_key(|ring| ring.number) {
             // It grows with the file as long as it has not gone round.
-            if ring.told <= ring.blocks.0 {
-                ring.blocks = Blocks(blocks - HEADS);
+            let Blocks(from, blocks) = &mut ring.blocks;
+            if ring.told <= *blocks {
+                *blocks = all - *from;
             }
+            ring.start = ring.start.saturating_add(1);
             return (ring, true);
         }
-        let blocks = blocks.saturating_sub(HEADS);
+        let shape = Shape::new(HEADS, all);
+        let blocks = all.saturating_sub(shape.end());
         let new = Ring {
-            blocks: Blocks(if blocks < FEWEST { 0 } else { blocks }),
+            blocks: Blocks(shape.end(), if blocks < FEWEST { 0 } else { blocks }),
             first: 0,
             end: 0,
             told: 0,
             number: 0,
+            merged: 0,
+            has: Has::default(),
+            start: 1,
+            is_new: true,
+            shape,
         };
         (new, false)
     }
@@ -115,21 +137,67 @@ impl Ring {
             return Err(Short);
         }
         let mut read = Reader(&head);
+        if read.array()? != MAGIC
+            || sum(at as u64, &head[..HEAD - 8]).to_le_bytes() != head[HEAD - 8..]
+        {
+            return Err(Short);
+        }
         let mut number = || read.array().map(u64::from_le_bytes);
-        let (magic, number, first, told, blocks) =
-            (number()?, number()?, number()?, number()?, number()?);
-        let written = read.array()?;
-        let sound = sum(at as u64, &head[..HEAD - 8]).to_le_bytes() == written;
-        if magic.to_le_bytes() != MAGIC || !sound {
+        let mut numbers = [0; 9];
+        for its in &mut numbers {
+            *its = number()?;
+        }
+        let [
+            number,
+            first,
+            told,
+            blocks,
+            table,
+            wide,
+            rows,
+            merged,
+            start,
+        ] = numbers;
+        let shape = Shape::with(HEADS, table).ok_or(Short)?;
+        let is_wide = wide == 0 || wide.is_power_of_two() && wide <= table;
+        if !is_wide || blocks >> 48 != 0 {
             return Err(Short);
         }
         Ok(Ring {
-            blocks: Blocks(blocks),
+            blocks: Blocks(shape.end(), blocks),
             first,
             end: first,
             told,
             number,
+            merged,
+            has: Has { wide, rows },
+            start: u32::try_from(start).map_err(|_| Short)?,
+            is_new: true,
+            shape,
         })
+    }
+
+    pub(super) const fn start(&self) -> u32 {
+        self.start
+    }
+
+    pub(super) const fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    /// So many blocks of the table are in use. 0: it has nothing.
+    pub(super) const fn wide(&self) -> u64 {
+        self.has.wide
+    }
+
+    pub(super) const fn has(&self) -> Has {
+        self.has
+    }
+
+    /// The table has this now, and with it the rows of all batches before a place. The head that says so.
+    pub(super) fn merged(&mut self, to: u64, has: Has) -> (usize, [u8; HEAD]) {
+        (self.merged, self.has) = (self.merged.max(to), has);
+        self.head()
     }
 
     pub(super) const fn blocks(&self) -> Blocks {
@@ -140,9 +208,14 @@ impl Ring {
         self.first
     }
 
-    /// The places where there may be a batch.
+    /// The places where there may be a batch at the start.
     pub(super) const fn places(&self) -> Range<u64> {
         self.first..self.told
+    }
+
+    /// Those where there may be one whose rows aren't in the table.
+    pub(super) fn unmerged(&self) -> Range<u64> {
+        self.merged.clamp(self.first, self.told)..self.told
     }
 
     /// The place behind the newest batch.
@@ -151,13 +224,13 @@ impl Ring {
     }
 
     /// There is a batch up to this place.
-    pub(super) fn has(&mut self, end: u64) {
+    pub(super) fn reaches(&mut self, end: u64) {
         self.end = self.end.max(end);
     }
 
     /// How many blocks are free.
     pub(super) const fn free(&self) -> u64 {
-        self.blocks.0 - (self.end - self.first)
+        self.blocks.1 - (self.end - self.first)
     }
 
     /// The batches before this place go.
@@ -167,33 +240,44 @@ impl Ring {
 
     /// Whether so much is free, or an eighth of the whole.
     pub(super) fn has_free(&self, blocks: u64) -> bool {
-        self.free() >= blocks.min(self.blocks.0 / 8)
+        self.free() >= blocks.min(self.blocks.1 / 8)
     }
 
     /// Has a batch of so many blocks go behind the newest. `None`: there isn't as much free.
     pub(super) fn place(&mut self, blocks: u64) -> Option<Placed> {
-        if blocks == 0 || blocks > self.blocks.0 {
+        if blocks == 0 || blocks > self.blocks.1 {
             return None;
         }
         let behind = self.blocks.behind(self.end);
         // It lies in one piece.
         let place = self.end + if behind < blocks { behind } else { 0 };
         let end = place + blocks;
-        if end - self.first > self.blocks.0 || end > LAST {
+        if end - self.first > self.blocks.1 || end > LAST {
             return None;
         }
         self.end = end;
-        let head = (end > self.told).then(|| self.head());
+        let head = (self.is_new || end > self.told).then(|| self.head());
         Some(Placed { place, head })
     }
 
     /// The next head, for what is there now and a little more.
     fn head(&mut self) -> (usize, [u8; HEAD]) {
         self.number += 1;
-        self.told = (self.end + AHEAD).min(self.first + self.blocks.0);
+        self.is_new = false;
+        self.told = (self.end + AHEAD).min(self.first + self.blocks.1);
         let at = (self.number % HEADS) as usize * ALIGN;
         let mut head = [0; HEAD];
-        let numbers = [self.number, self.first, self.told, self.blocks.0];
+        let numbers = [
+            self.number,
+            self.first,
+            self.told,
+            self.blocks.1,
+            self.shape.blocks(),
+            self.has.wide,
+            self.has.rows,
+            self.merged,
+            self.start.into(),
+        ];
         let numbers = numbers.iter().flat_map(|number| number.to_le_bytes());
         for (to, byte) in head.iter_mut().zip(MAGIC.into_iter().chain(numbers)) {
             *to = byte;
@@ -213,8 +297,11 @@ mod tests {
 
     const BLOCKS: u64 = 5000;
 
+    /// One whose ring has so many blocks.
     fn empty(blocks: u64) -> Vec<u8> {
-        vec![0; (HEADS + blocks) as usize * ALIGN]
+        let has = |all: &u64| *all == Shape::new(HEADS, *all).end() + blocks;
+        let all = (blocks..).find(has).unwrap();
+        vec![0; all as usize * ALIGN]
     }
 
     fn write(file: &mut [u8], placed: &Placed) {
@@ -270,8 +357,9 @@ mod tests {
         // Four blocks are left over at the end.
         assert_eq!(ring.place(8).unwrap().place, 20);
         assert_eq!(ring.free(), 0);
+        // Behind the two heads, a block of the filter and one of the table.
         let piece = |from: usize, to: usize| from * ALIGN..to * ALIGN;
-        assert_eq!(ring.blocks().pieces(8..28), [piece(10, 22), piece(2, 10)]);
+        assert_eq!(ring.blocks().pieces(8..28), [piece(12, 24), piece(4, 12)]);
         ring.leave(24);
         assert_eq!(ring.free(), 16);
     }
@@ -299,16 +387,17 @@ mod tests {
         let mut file = empty(100);
         let (mut ring, _) = Ring::open(&Bytes(&file));
         write(&mut file, &ring.place(10).unwrap());
-        file.resize(empty(200).len(), 0);
+        file.resize(file.len() + 100 * ALIGN, 0);
         let (mut ring, _) = Ring::open(&Bytes(&file));
-        ring.has(10);
+        ring.reaches(10);
         assert_eq!(ring.free(), 190);
-        assert_eq!(ring.blocks().at(9), 11 * ALIGN);
+        // Behind two heads, a block of the filter and two of the table.
+        assert_eq!((ring.blocks().at(9), ring.start()), (14 * ALIGN, 2));
         // Shorter than what it says: it can't be right.
         file.truncate(empty(50).len());
         assert!(!Ring::open(&Bytes(&file)).1);
         assert_eq!(
-            Ring::open(&Bytes(&file[..5 * ALIGN]))
+            Ring::open(&Bytes(&file[..9 * ALIGN]))
                 .0
                 .place(1)
                 .map(|_| ()),

@@ -359,8 +359,8 @@ fn a_second_run_takes_its_code_from_the_translation_file() {
     }
 }
 
-/// Where a translation file has its first batch.
-const FIRST: u64 = 2 * ALIGN as u64;
+/// Where a translation file of 1 GiB has its first batch: behind two heads, and 133 and 4096 blocks for the table.
+const FIRST: u64 = 4231 * ALIGN as u64;
 
 /// The batches in a translation file. They are few. No file has none.
 fn batches(path: &Path) -> Vec<u8> {

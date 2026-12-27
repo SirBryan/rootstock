@@ -9,8 +9,8 @@
 //! | Index | For each record: the [`PageDigest`] of its ARM page, a sum of itself, its context, its length, the number of the start that wrote it, its `Kind` |
 //! | Records | One after the other: units made from a page in a context, each as [`Image`] has it, or what is known of the page |
 //!
-//! So a start reads the indexes alone, and a record is read and checked when its page first runs. What a batch has of a
-//! page's quick units is one unit, if it is made from the same words and not too large.
+//! A start reads the indexes of the newest alone, as the `table` has the rows of the others, and a record is read and checked when
+//! its page first runs. What a batch has of a page's quick units is one unit, if it is made from the same words and not too large.
 //! A batch of another identity, one that is torn or damaged, and a damaged record are passed over:
 //! their pages are translated again. A file of zeros is a store with nothing in it.
 //!
@@ -31,7 +31,9 @@ mod kept;
 mod memory;
 mod ring;
 mod sums;
+mod table;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -50,6 +52,7 @@ pub use memory::InMemory;
 use ring::{Blocks, Ring};
 pub use sums::PageDigest;
 use sums::sum;
+use table::{Filter, Shape};
 
 /// A batch starts with this. Its last byte is the version of the form.
 pub const MAGIC: [u8; 8] = *b"rootstk\x10";
@@ -373,17 +376,13 @@ fn push(units: &mut Vec<Image>, unit: &Image) -> bool {
     has_room
 }
 
-/// What the file had at the start.
+/// What is known of the file's records, but for where the newest are.
 struct Store {
-    /// In the order of [`Record::order`]. One list, as a start of macOS to its desktop leaves over 100,000: a tree with a list for
-    /// each page took several times as much.
-    records: Vec<Record>,
-    /// A bit for each: this run has asked for it.
-    used: Vec<AtomicU64>,
+    shape: Shape,
     /// Where the records of a batch count from for their sums: units, and profiles.
     places: [u64; 2],
-    /// The number of this start: one more than that of any that has written to the file.
-    start: u32,
+    /// A bit for the pages that this run has asked for, by their digests. Two may have the same.
+    used: Box<[AtomicU64]>,
 }
 
 /// Where a record is.
@@ -410,14 +409,43 @@ impl Record {
         Kind::of((self.len >> LONGEST.ilog2()) as u8)
     }
 
+    /// With the page that it is [found by](salted).
+    const fn salted(mut self, place: u64) -> Record {
+        self.page = salted(self.page, place);
+        self
+    }
+
     fn is_profile(&self) -> bool {
         self.kind() == Some(Kind::Profile)
     }
 
-    /// Those of a page are together, the last in the file behind the others, and behind the units what is known of it.
-    fn order(&self) -> (PageDigest, Ctx, bool, u32, u32) {
-        let (page, ctx) = self.key();
-        (page, ctx, self.is_profile(), self.batch, self.start)
+    /// In which order they came to the file.
+    fn order(&self) -> (u32, u32) {
+        (self.batch, self.start)
+    }
+
+    fn bytes(&self) -> [u8; size_of::<Record>()] {
+        let mut bytes = [0; size_of::<Record>()];
+        bytes[..8].copy_from_slice(&self.page.0.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.sum);
+        let numbers = [self.batch, self.start, self.len, self.ctx.0];
+        for (to, number) in bytes[16..].chunks_mut(4).zip(numbers) {
+            to.copy_from_slice(&number.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn of(bytes: [u8; size_of::<Record>()]) -> Record {
+        let (eight, four) = (bytes.as_chunks::<8>().0, bytes.as_chunks::<4>().0);
+        let number = |at: usize| u32::from_le_bytes(four[at]);
+        Record {
+            page: PageDigest(u64::from_le_bytes(eight[0])),
+            sum: eight[1],
+            batch: number(4),
+            start: number(5),
+            len: number(6),
+            ctx: Ctx(number(7)),
+        }
     }
 
     /// Where it is in its batch.
@@ -439,85 +467,81 @@ impl Record {
     }
 }
 
+/// So many bits [`Store::used`] has.
+const USED: usize = 1 << 20;
+
+/// A page as the table knows it, for units that count from `place`: those of another identity are never found by this one. The bits
+/// are turned round for the [`table`]'s order.
+const fn salted(page: PageDigest, place: u64) -> PageDigest {
+    PageDigest((page.0 ^ place).reverse_bits())
+}
+
+/// What a start finds.
+struct Opened {
+    store: Store,
+    ring: Ring,
+    filter: Filter,
+    /// Where the records of the newest batches are, by the pages that they are found by.
+    newest: Vec<Record>,
+    /// From this place on they are left out.
+    unnoted: Option<u64>,
+}
+
 impl Store {
-    /// Reads the indexes of the batches with this identity, as far as they fit in some `most` bytes. If they don't, the oldest batches
-    /// go. Returns the ring as well, for whoever adds to it.
-    fn open(file: &dyn File, identity: &Identity, most: usize) -> (Store, Ring) {
+    /// Reads what a start needs. `most`: so many rows of the newest batches there is room for.
+    fn open(file: &dyn File, identity: &Identity, most: usize) -> Opened {
         let (mut ring, _) = Ring::open(file);
-        let wanted = wanted(identity);
-        let mut store = Store {
-            records: Vec::new(),
-            used: Vec::new(),
-            places: wanted.map(|wanted| place(&wanted)),
-            start: 1,
+        let filter = Filter::open(file, ring.shape(), ring.wide());
+        let store = Store {
+            shape: ring.shape(),
+            places: wanted(identity).map(|wanted| place(&wanted)),
+            used: (0..USED / 64).map(|_| AtomicU64::new(0)).collect(),
         };
-        let most = most / size_of::<Record>();
-        let places = ring.places();
+        let (mut newest, mut unnoted) = (Vec::new(), None);
+        let places = ring.unmerged();
+        ring.reaches(places.start);
         let mut at = places.start;
         while at < places.end {
             let Ok(index) = Index::read(file, ring.blocks(), at) else {
                 at += 1;
                 continue;
             };
-            if wanted.contains(&index.identity) {
-                for (record, start) in index.records(at) {
-                    store.start = store.start.max(start.saturating_add(1));
-                    if store.records.len() < most && store.records.try_reserve(1).is_ok() {
-                        store.records.push(record);
-                    }
-                }
-                if store.records.len() >= most {
-                    // A quarter at once, and all of the last batch that has some of them. That is no place where more than one is.
-                    let last = store.records.get(most / 4).map_or(0, |its| its.batch);
-                    store.records.retain(|its| its.batch > last);
-                    ring.leave(u64::from(last) + 1);
+            // Whoever made it: the table is for all.
+            let its = place(&index.identity);
+            for (record, _) in index.records(at) {
+                if newest.len() < most && newest.try_reserve(1).is_ok() {
+                    newest.push(record.salted(its));
+                } else {
+                    unnoted.get_or_insert(at);
                 }
             }
             at += (index.len / ALIGN) as u64;
-            ring.has(at);
+            ring.reaches(at);
         }
-        store.records.sort_unstable_by_key(Record::order);
-        // Of what is known of a page the last counts.
-        store.records.dedup_by(|last, before| {
-            let is_later = last.is_profile() && before.is_profile() && last.key() == before.key();
-            if is_later {
-                core::mem::swap(last, before);
-            }
-            is_later
-        });
-        let bits = store.records.len().div_ceil(64);
-        store.used.resize_with(bits, AtomicU64::default);
-        (store, ring)
+        Opened {
+            store,
+            ring,
+            filter,
+            newest,
+            unnoted,
+        }
     }
 
-    /// The number of this start.
-    const fn start(&self) -> u32 {
-        self.start
-    }
-
-    /// The records of a page, the last in the file behind the others, and what is known of it behind the units.
-    fn of_page(&self, (page, ctx): (PageDigest, Ctx)) -> &[Record] {
-        let key = (page, ctx);
-        let from = self.records.partition_point(|record| record.key() < key);
-        let its = &self.records[from..];
-        &its[..its.partition_point(|record| record.key() == key)]
+    /// The pages that a page's units are found by, and what is known of it.
+    fn salted(&self, (page, ctx): (PageDigest, Ctx)) -> [(PageDigest, Ctx); 2] {
+        self.places.map(|place| (salted(page, place), ctx))
     }
 
     /// Notes that this run has asked for a page.
-    fn use_page(&self, page: (PageDigest, Ctx)) {
-        let its = self.of_page(page);
-        let first = its.as_ptr().addr() - self.records.as_ptr().addr();
-        let first = first / size_of::<Record>();
-        for at in first..first + its.len() {
-            self.used[at / 64].fetch_or(1 << (at % 64), Ordering::Relaxed);
-        }
+    fn use_page(&self, page: PageDigest) {
+        let bit = page.0 as usize % USED;
+        self.used[bit / 64].fetch_or(1 << (bit % 64), Ordering::Relaxed);
     }
 
-    /// Whether this run has asked for this record's page.
-    fn is_used(&self, record: &Record) -> bool {
-        let order = |its: &Record| its.order().cmp(&record.order());
-        let at = self.records.binary_search_by(order);
-        at.is_ok_and(|at| self.used[at / 64].load(Ordering::Relaxed) >> (at % 64) & 1 != 0)
+    /// Whether this run has asked for a page.
+    fn is_used(&self, page: PageDigest) -> bool {
+        let bit = page.0 as usize % USED;
+        self.used[bit / 64].load(Ordering::Relaxed) >> (bit % 64) & 1 != 0
     }
 
     /// The bytes of a record. `None` if it isn't as it was written, there is another now, or there is no memory for it. `batch`: where
@@ -764,12 +788,12 @@ mod tests {
         ring: Ring,
     }
 
-    /// Where the first of them is.
-    const FIRST: usize = 2 * ALIGN;
+    /// Where the first of them is: behind two heads, and a block each of the filter and the table.
+    const FIRST: usize = 4 * ALIGN;
 
     impl Batches {
         fn new() -> Batches {
-            let bytes = vec![0; 20 * ALIGN];
+            let bytes = vec![0; 22 * ALIGN];
             let (ring, _) = Ring::open(&Bytes(&bytes));
             Batches { bytes, ring }
         }
@@ -801,14 +825,27 @@ mod tests {
         file.bytes
     }
 
+    /// Where the file says that records are, by the order in it, whether they are in its table or not.
+    pub(super) fn records(file: &dyn File) -> Vec<Record> {
+        let Opened { ring, newest, .. } = Store::open(file, &IDENTITY, usize::MAX);
+        let slots = 0..ring.wide();
+        let table = slots.flat_map(|slot| ring.shape().read(file, slot));
+        let mut all: Vec<Record> = table.chain(newest).collect();
+        all.retain(|record| u64::from(record.batch) >= ring.first());
+        all.sort_by_key(Record::order);
+        all.dedup_by_key(|record| record.order());
+        all
+    }
+
     /// The records of a page's units.
     pub(super) fn units(file: &dyn File, page: PageDigest, ctx: Ctx) -> Vec<Vec<u8>> {
-        let (store, ring) = Store::open(file, &IDENTITY, usize::MAX);
-        let its = store.of_page((page, ctx)).iter();
-        let units = its.filter(|record| !record.is_profile());
+        let Opened { store, ring, .. } = Store::open(file, &IDENTITY, usize::MAX);
+        let [its, _] = store.salted((page, ctx));
+        let mut records = records(file);
+        records.retain(|record| record.key() == its);
         let read =
             |record: &Record| store.read(file, ring.blocks().at(record.batch.into()), record);
-        units.filter_map(read).collect()
+        records.iter().filter_map(read).collect()
     }
 
     fn get(bytes: &[u8], page: PageDigest, ctx: Ctx) -> Vec<Unit> {
@@ -867,23 +904,15 @@ mod tests {
                 file.add(&IDENTITY, &[(ONE, Ctx(0), unit)]);
             }
             assert_eq!(get(&file.bytes, ONE, Ctx(0)), [a.clone(), b.clone()]);
-            let (store, _) = Store::open(&Bytes(&file.bytes), &other, usize::MAX);
-            assert_eq!(store.records.len(), 1);
+            // They are for the monitor that made them.
+            let store = Store::open(&Bytes(&file.bytes), &other, usize::MAX).store;
+            let [its, _] = store.salted((ONE, Ctx(0)));
+            let records = records(&Bytes(&file.bytes));
+            assert_eq!(
+                records.iter().filter(|record| record.key() == its).count(),
+                1
+            );
         }
-    }
-
-    #[test]
-    fn the_oldest_batches_go_if_the_index_has_no_room_for_all() {
-        let units = [full(0), full(4), full(8), full(12)];
-        let batches = units.each_ref().map(|unit| [(ONE, Ctx(0), unit)]);
-        let bytes = file(&batches.each_ref().map(|batch| &batch[..]));
-        let (store, ring) = Store::open(&Bytes(&bytes), &IDENTITY, 3 * size_of::<Record>());
-        let batches: Vec<u32> = store.records.iter().map(|record| record.batch).collect();
-        assert!(
-            batches.len() < 4 && batches.last() == Some(&3),
-            "{batches:?}"
-        );
-        assert_eq!((ring.first(), ring.end()), (batches[0].into(), 4));
     }
 
     /// As a host that crashed while it wrote leaves it, and another went on behind it.

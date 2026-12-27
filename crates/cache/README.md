@@ -59,3 +59,6 @@ With `-- kept` it only times what each new unit costs on its way to the translat
 
 `--bench again` counts instead: how many units a start has to make anew after one that was ended without a word, for a
 start of macOS's size.
+
+`--bench table` fills a translation file, of `TABLE_GIB` GiB, and times what a page costs that goes there, one that the file
+has or doesn't have, and the next start. `TABLE_CASE=full` shows what goes from a full one, and `TABLE_FILE=PATH` does it with a file on a disk.

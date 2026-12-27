@@ -605,7 +605,7 @@ code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No
 
 **The translation file** (`cache::store`) keeps translated code across starts. There is one for each VM, beside macOS's disk, and macOS never sees it: it is no device of the ARM
 machine. It fills by itself with what is translated while the VM runs, and what a second round makes of hot code comes into the same file later. It has a fixed length and is sparse. Its first two
-blocks of 4096 bytes have a head each, written in turns, and the rest is a ring of batches (`cache::store::ring`), each written whole at a multiple of 4096:
+blocks of 4096 bytes have a head each, written in turns. Then come a table that says where each page's records are, with a filter in front of it (`cache::store::table`), and a ring of batches (`cache::store::ring`), each written whole at a multiple of 4096:
 
 | Part | Contents |
 |---|---|
@@ -613,7 +613,7 @@ blocks of 4096 bytes have a head each, written in turns, and the rest is a ring 
 | Index | For each record, in 32 bytes: a 64-bit hash of the 16 KiB ARM page, a sum of the record, its place in the batch and the identity, its context, its length, the number of the start that wrote it, its kind |
 | Records | One after the other: units made from a page in a context, each as an `Image` without its words, or what is known of the page |
 
-- **A start reads the indexes alone.** A page is looked up by its hash (`PageDigest`) when it is first run, and only then are its records read and their sums checked, once in a run. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
+- **A page is looked up by its hash** (`PageDigest`) when it is first run, and only then are its records read and their sums checked, once in a run. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
 - **A unit has one form, the `Image`, in the file, at hand and on its way into the cache**: a run of bytes with what the cache keeps about it (the digest of its words, its rows in some 1.5 bytes each, their register maps, the places of its page's address), its entries,
   its ways out, its relocations and its code. It is little-endian, has no pointers, and nothing in it depends on a space or an address. So a unit is packed once, when it is made, and placing it copies its code and its notes, and goes once through its ways out and its relocations.
 - **A record is of one of three kinds**, and a kind that the monitor doesn't know is passed over. *Quick*: the units that were made when somebody needed them. *Optimized*: one unit made with more care (`Kept::add_optimized`). At each of its entries it is found before any quick one, whichever is newer, until
@@ -624,9 +624,17 @@ blocks of 4096 bytes have a head each, written in turns, and the rest is a ring 
 - **What was read, and what is translated in this run, stays at hand**, what was asked for longest ago going first, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
 - **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, by their SHA-256 digest. So two pages with the same hash, and a hash taken a little too early, cost time and no more.
 - **A batch's place** is a number of blocks that only ever goes up; what is left of it by the ring's length says where it lies. The batch has it in its header, so one that was there a round before is not taken for one that is there now. A head says between which places there may be batches, and
-  a little more than there are, so not every batch needs another one. A start looks at the header of each, one behind the other, and at each block where there is none.
+  a little more than there are, so not every batch needs another one. A start looks at the header of each whose rows aren't in the table yet, one behind the other, and at each block where there is none.
+- **The table is on the disk, and a start doesn't read it.** It has a block of 4096 bytes for some 32 to 64 of the file's, and takes disk only where something was written. A page's hash, mixed with the identity, says in which block its rows are: 32 bytes for each of its records. A block has 127, and when it is full the oldest go. It has a sum of its own, and one
+  that is torn or damaged counts as empty. Rows only say where to look: the record's own sum decides.
+  - **The rows of the newest batches are in memory alone**, as each batch has an index of its own. When there are some ten thousand, a vCPU that has nothing to do takes them to the table, 16 blocks at a time, and only then does the next head say up to which place the table has them. So a start reads the indexes of the batches behind that, and none before.
+    A crash at any moment costs no more than doing it again. If the disk doesn't take one of these writes, the run tries no more, and the next start has the rows from the batches.
+  - **Only as many blocks are in use as the rows need**, a power of two, with some 43 to 85 rows in each. When that is too few, each gets a second one, for the pages whose hash has one bit more. So the table of a file with little in it is small, and lies in few places.
+  - **The filter is in memory**: 1,024 bits for each block that is in use, 16 MiB for a full file of 64 GiB, or 32 if its records are small. It tells for nearly every page that the file doesn't have that this is so, without a read.
 - **When there is no room left the oldest batch goes**, some at a time and before the room is needed. What this run has asked for of it goes behind the newest once more, once in a run, and so do optimized units and profiles that one of the last 100 starts has asked for. So a full file keeps what is used, never has to begin anew, and
-  isn't written all the time. An index that has no room in memory has the oldest batches go in the same way.
+  isn't written all the time.
+- **What may wait for the disk is left to vCPUs that rest**: they make room in a full file, 64 MiB ahead of need, and take rows to the table, some 100 microseconds at a time. A vCPU with work only hands batches over, which reads nothing of the file, and if there is no room it leaves its units waiting. It does the rest as well only if
+  nobody has rested since it did so last, or three quarters of the room for waiting units are full. If that is used up, new quick units aren't kept, and are offered once more when a vCPU rests; what was made with more care, and what is used and has to move, still has room then.
 - **What this run has written it can read again**, as soon as the host says that it is there. So the cache and the units at hand may have a page go at any time: it comes back in some tens of microseconds, and nothing is made twice for want of memory. What is still on its way is found there. If the disk took a batch only in part, it counts as never written.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
 - **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
@@ -641,10 +649,10 @@ blocks of 4096 bytes have a head each, written in turns, and the rest is a ring 
 - **A unit of the file is placed when it is asked for.** It has all that was made of its page at about the same time, so what ran together comes together. The page's other units in the file are mostly for other programs, or for later: to
   place and link them with the first took the cache's lock for so long that four vCPUs waited for each other. **What this run made of a page is placed all at once** when the page comes to another address, or back (`Kept::all`, `Cache::place_more`), as those are single
   units: each by itself would cost its first jump a walk, a copy of the page and a search. Of units that have a newer one at each of their entries none is placed. What never runs takes memory, so this ends where a quarter of the room for code or for notes is left.
-- **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, where those are that this run has added, and the file's index. What comes past that is
+- **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, and the rows that the file's table doesn't have yet. What comes past that is
   not kept, nor is anything while `Sink::room` says that memory is short. The runtime asks before it makes a unit (`Kept::has_room`), as no request for one can be refused: `xlate::MOST_BYTES` are what it takes at
   most. If memory is short, the units at hand go, and then up to an eighth of what the cache notes, a 64th at a time (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
-- **A unit may be in the file more than once.** Where this run's are is forgotten for the pages asked for longest ago, once that is too much. One of them that is needed again is made again, and added. A start takes one of those that are the same.
+- **A unit may be in the file more than once**, as one that was still used when its batch left went there again. One of those that are the same is taken.
 - **Without a file the units at hand are all there is.** The monitor has them always: a program that starts again, mostly at another address, takes its code from there.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
@@ -831,7 +839,7 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
     host puts off may fail later, unseen, and after a power cut any part of what was written last may be missing, whichever was first: that is for the sums as well. A clean exit finishes the list in hand and flushes the file. So does a reset, after which the file is as it was left.
   - **The file's length** is its limit, or what it is already, if that is more: a VMM never cuts it. If the user names no limit, it is 64 GiB, or a tenth of what the host's disk has free if that is less. It ends where the guest-physical addresses do: with 39 bits it has 252 GiB, with 37 it has 60 GiB. A disk whose file system has no
     sparse files (the file takes room as soon as it has its length) gets none. The VMM locks the file, and a second machine goes without.
-  - The monitor uses the first 4 GiB for now, as a start looks at every batch's header.
+  - The monitor uses 64 GiB of it at most.
   - A file that isn't in the host's memory is read page by page as the monitor asks, which once cost a start 47 s. **So the monitor's first list asks for what it will read at the start, before it looks for a unit.**
 - **The registers for a debugger**, version 3: ARM's own view of them, `Registers`, is in the monitor's memory at `Shared.registers_at`, one after the other. The monitor's `Vcpu` is no part of the
   contract. To look, once `registers_at` is there, the VMM sets `Shared.park` to a number, each time one more than the last, and sends every vCPU the interrupt. Each stops between two ARM instructions, writes its `Registers` with that number in `parked`, and calls parked, which returns once
