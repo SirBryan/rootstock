@@ -91,6 +91,8 @@ enum Kind {
     Optimized,
     /// A [`Profile`]. It is good for any monitor, so it is in a batch of its own, whose identity is always [`PROFILES`].
     Profile,
+    /// As [`Kind::Quick`], and in place of all the page's quick ones before it.
+    Anew,
 }
 
 impl Kind {
@@ -99,6 +101,7 @@ impl Kind {
             0 => Some(Kind::Quick),
             1 => Some(Kind::Optimized),
             2 => Some(Kind::Profile),
+            3 => Some(Kind::Anew),
             _ => None,
         }
     }
@@ -167,6 +170,8 @@ struct OfPage {
     /// When it last got something.
     age: u64,
     quick: Vec<Image>,
+    /// They stand for all quick ones that were written before.
+    anew: bool,
     optimized: Vec<Image>,
     profile: Option<Profile>,
 }
@@ -195,6 +200,11 @@ impl Batch {
     /// The same for one that was made with more care.
     fn add_optimized(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
         self.put((page, ctx), |its| push(&mut its.optimized, unit))
+    }
+
+    /// From now on these are the quick units of a page, and those that were written before are not.
+    fn renew(&mut self, page: PageDigest, ctx: Ctx, units: Vec<Image>) {
+        self.put((page, ctx), |its| (its.quick, its.anew) = (units, true));
     }
 
     /// Adds what is known of a page, in place of what was to be written of it.
@@ -286,7 +296,8 @@ impl Batch {
             if !its.quick.is_empty() {
                 let from = bytes.len();
                 join(&its.quick, &mut bytes);
-                record(&bytes, from, Kind::Quick);
+                let kind = [Kind::Quick, Kind::Anew][usize::from(its.anew)];
+                record(&bytes, from, kind);
             }
             for unit in &its.optimized {
                 let from = bytes.len();
@@ -325,6 +336,11 @@ impl Batch {
     fn units(&self, page: &(PageDigest, Ctx)) -> [&[Image]; 2] {
         let its = self.pages_with.get(page);
         its.map_or([&[], &[]], |its| [&its.quick[..], &its.optimized])
+    }
+
+    /// Whether the page's quick units before those here count no more.
+    fn is_anew(&self, page: &(PageDigest, Ctx)) -> bool {
+        self.pages_with.get(page).is_some_and(|its| its.anew)
     }
 
     /// Notes that a page's units were used last in an earlier start.

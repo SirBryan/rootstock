@@ -326,6 +326,8 @@ struct Sources {
     /// The units that are on their way, the newest last, and whether they were made with more care. The first has this age.
     waiting: Vec<(Image, bool)>,
     age: u32,
+    /// The quick ones in the file count no more.
+    anew: bool,
     /// What is known of it, if that is on its way.
     profile: Option<Profile>,
     outdated: Vec<(u32, u64)>,
@@ -501,6 +503,14 @@ impl All {
     }
 }
 
+/// The quick units of a page: [`Kept::units`].
+pub struct Units {
+    /// The newest first.
+    pub list: Vec<Image>,
+    /// What was made later has this age, or more.
+    end: u32,
+}
+
 /// Those for one word.
 type Found = [Option<Place>; FOR_A_WORD + 1];
 
@@ -598,7 +608,8 @@ impl New {
 
     /// Where to look for a page's units. `found_by`: see [`Store::salted`]. The table is left to the caller, as it takes a read.
     fn sources(&mut self, page: &Page, found_by: &[Page; 2]) -> Sources {
-        let mut waiting = Vec::new();
+        let mut waiting: Vec<(Image, bool)> = Vec::new();
+        let mut anew = false;
         let outdated = self.outdated.get(page).cloned().unwrap_or_default();
         let leaving = self.leaving.as_ref().map(|its| &*its.batch);
         for (batch, is_leaving) in leaving
@@ -613,6 +624,10 @@ impl New {
                         .iter()
                         .any(|&(word, before)| before == u64::MAX && unit.uses(word))
             };
+            if batch.is_anew(page) {
+                anew = true;
+                waiting.retain(|(_, optimized)| *optimized);
+            }
             let [quick, optimized] = batch.units(page);
             let quick = quick.iter().map(|unit| (unit, false));
             let units = quick.chain(optimized.iter().map(|unit| (unit, true)));
@@ -636,6 +651,7 @@ impl New {
             first: self.ring.first(),
             waiting,
             age,
+            anew,
             profile,
             outdated,
         }
@@ -986,19 +1002,22 @@ impl<'a> Kept<'a> {
         }
         found.reverse();
         let mut count = 0;
-        let (mut bytes, mut all) = (0, true);
+        let (mut bytes, mut all, mut anew) = (0, true, from.anew);
         // The last in the file is the newest, and in a record.
         let [records, _] = &from.records;
         for record in records.iter().rev() {
             let place = u64::from(record.batch);
-            let optimized = match record.kind() {
-                Some(Kind::Quick) => false,
-                Some(Kind::Optimized) => true,
-                Some(Kind::Profile) | None => continue,
+            let Some(kind) = record.kind().filter(|kind| *kind != Kind::Profile) else {
+                continue;
             };
+            let optimized = kind == Kind::Optimized;
+            if anew && !optimized {
+                continue;
+            }
             let Some(record) = self.read_record(record, from.first) else {
                 continue;
             };
+            anew |= kind == Kind::Anew;
             // Half of what a page may take, as there are lists too, and this run has units of its own.
             bytes += block(record.as_slice());
             if count > 0 && bytes > self.at_hand / 4 {
@@ -1150,6 +1169,96 @@ impl<'a> Kept<'a> {
             }
         }
         self.hand_over(UNITS, self.held, u64::MAX, PIECE, Who::Works);
+    }
+
+    /// The quick units of a page, of this run and of those before. None: it has none, or there is no memory for all of them.
+    pub fn units(&self, page: PageDigest, ctx: Ctx) -> Units {
+        let key = (page, ctx);
+        let mut gone = self.going.gone();
+        if self.has_room() && self.new.lock().places(&key, &mut gone.lists).is_none() {
+            self.read(key);
+        }
+        let mut new = self.new.lock();
+        let end = new.age;
+        let is_all = !new.partly.contains(&key);
+        let mut places: Vec<Place> = Vec::new();
+        if let Some(its) = new
+            .places(&key, &mut gone.lists)
+            .filter(|its| is_all && places.try_reserve_exact(its.len()).is_ok())
+        {
+            places.extend(its.iter().filter(|place| !place.optimized).cloned());
+        }
+        drop(new);
+        places.sort_unstable_by_key(|place| Reverse(place.age));
+        places.dedup_by_key(|place| place.age);
+        let list = places.into_iter().map(|place| place.unit).collect();
+        Units { list, end }
+    }
+
+    /// Has these be the quick units of a page from now on, at hand and in the file, in place of all that there were, which `before` says.
+    /// The first counts where two have an entry from the same words. What another vCPU made since `before` stays if none of these has its
+    /// entry, and so do what was made with more care and what is known of the page. False: there is no room for them now, and
+    /// nothing has changed.
+    pub fn renew(&self, page: PageDigest, ctx: Ctx, before: &Units, units: &[Image]) -> bool {
+        let key = (page, ctx);
+        let mut gone = self.going.gone();
+        if !self.has_room() {
+            return false;
+        }
+        if self.new.lock().places(&key, &mut gone.lists).is_none() {
+            self.read(key);
+        }
+        let mut entries: Vec<Made> = Vec::new();
+        for unit in units {
+            entries.extend(places_of(unit, 0, false).map(|place| place.made));
+        }
+        entries.sort_unstable();
+        let old = {
+            let mut new = self.new.lock();
+            let new = &mut *new;
+            let has_file = new.most_waiting != 0;
+            if new.partly.contains(&key) || has_file && new.batch.size() >= new.most_waiting {
+                return false;
+            }
+            let mut age = new.age;
+            let Some(places) = new.places(&key, &mut gone.lists) else {
+                return false;
+            };
+            let is_later = |place: &Place| {
+                place.age >= before.end && entries.binary_search(&place.made).is_err()
+            };
+            let (stay, old): (Vec<Place>, Vec<Place>) = take(places)
+                .into_iter()
+                .partition(|place| place.optimized || is_later(place));
+            // One of them may have several entries.
+            let mut later: Vec<&Place> = stay.iter().filter(|place| !place.optimized).collect();
+            later.sort_unstable_by_key(|place| place.age);
+            later.dedup_by_key(|place| place.age);
+            // The newest last, as if they had been added one by one.
+            let all: Vec<Image> = (units.iter().rev().cloned())
+                .chain(later.into_iter().map(|place| place.unit.clone()))
+                .collect();
+            *places = stay;
+            let mut bytes = 0;
+            for unit in units.iter().rev() {
+                let its = places_of(unit, age, false);
+                bytes += block(unit.bytes()) + 2 * its.len() * size_of::<Place>();
+                its.for_each(|place| put_first(places, place));
+                age = age.saturating_add(1);
+            }
+            new.age = age;
+            new.at_hand.grow(bytes, &mut gone.lists);
+            if has_file {
+                new.batch.renew(page, ctx, all);
+                new.refused.remove(&key);
+            }
+            old
+        };
+        drop(old);
+        if !self.new.lock().busy {
+            self.hand_over(UNITS, self.held, u64::MAX, PIECE, Who::Works);
+        }
+        true
     }
 
     /// Forgets the units made from this word of a page, among others: others are to be made, which the file
@@ -2119,6 +2228,83 @@ mod tests {
             drop(kept);
             assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 0));
             disk = disk.restarted();
+        }
+    }
+
+    #[test]
+    fn units_that_a_page_has_from_now_on_stand_for_all_quick_ones_before() {
+        let mut disk = Disk::default();
+        let made = |words: &[u32], target| {
+            let mut unit = full(target);
+            let entry = |&word| EntryPoint { word, host: 0 };
+            unit.entries = words.iter().map(entry).collect();
+            Image::new(&unit, &WORDS).unwrap()
+        };
+        let targets = |kept: &Kept<'_>, word| {
+            let unit = kept.get(PAGE, Ctx(0), word, &WORDS)?;
+            Some(
+                unit.exits
+                    .iter()
+                    .map(|exit| exit.target)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // What a program left there, and with more care than it.
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        for word in [3, 4, 5] {
+            kept.add(PAGE, Ctx(0), word, &made(&[word], 0));
+        }
+        kept.add_optimized(PAGE, Ctx(0), &made(&[6], 40));
+        assert!(kept.save() && kept.save());
+        drop(kept);
+        disk = disk.restarted();
+        for run in 1..4 {
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            if run == 1 {
+                kept.add(PAGE, Ctx(0), 7, &made(&[7], 0));
+                let before = kept.units(PAGE, Ctx(0));
+                let entries = before.list.iter().flat_map(|unit| unit.unit().entries);
+                let mut words: Vec<u32> = entries.map(|entry| entry.word).collect();
+                words.sort_unstable();
+                assert_eq!(words, [3, 4, 5, 7]);
+                // Another vCPU needs one more, and one that is there already.
+                kept.add(PAGE, Ctx(0), 8, &made(&[8], 4));
+                kept.add(PAGE, Ctx(0), 3, &made(&[3], 0));
+                assert!(kept.renew(PAGE, Ctx(0), &before, &[made(&[3, 4], 8)]));
+            }
+            // At hand, on their way, and in the file.
+            for stage in 0..3 {
+                for word in [3, 4] {
+                    let targets = targets(&kept, word).unwrap();
+                    assert!(targets.contains(&8) && !targets.contains(&0));
+                }
+                for word in [5, 7] {
+                    assert_eq!(targets(&kept, word), None, "{word} in run {run}, {stage}");
+                }
+                assert!(targets(&kept, 8).unwrap().contains(&4));
+                assert_eq!(targets(&kept, 6), Some(vec![40]));
+                if stage == 1 {
+                    assert!(kept.save() && kept.save());
+                }
+                disk.no_room.store(true, Ordering::Relaxed);
+                assert!(!kept.has_room());
+                disk.no_room.store(false, Ordering::Relaxed);
+            }
+            drop(kept);
+            assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 1));
+            disk = disk.restarted();
+        }
+        // No room for them: nothing changes.
+        let room = Room {
+            waiting: ALIGN,
+            ..ROOM
+        };
+        let kept = Kept::open(&disk, IDENTITY, room);
+        kept.add(PAGE, Ctx(0), 9, &made(&[9], 0));
+        let before = kept.units(PAGE, Ctx(0));
+        assert!(!kept.renew(PAGE, Ctx(0), &before, &[]));
+        for word in [3, 4, 8, 9] {
+            assert!(targets(&kept, word).is_some());
         }
     }
 
