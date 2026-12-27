@@ -35,7 +35,8 @@ architected timer, PSCI, an initramfs, and 47 bits of address with 16 KiB pages 
 line on the console is to be `guest: all is well`, and then the machine is switched off. With `guest.shell` on the
 kernel's command line it is to say `guest: shell`, give the console to a shell, and switch off when that ends.
 `ROOTSTOCK_LINUX_STARTS=100 cargo xtask vm to_a_shell --no-capture` starts each kernel so often, types a command every
-time, and tells how long the answer took and what a start that failed had said. nextest ends a test after 2 minutes.
+time, and tells how long the answer took and what a start that failed had said. Each machine has a limit, which leaves out the
+time that the host had no CPU for its vCPUs. nextest ends a test after 10 minutes.
 
 With `Machine::store`, or `ROOTSTOCK_STORE=DIRECTORY` for the tests of a kernel, translated code is kept in a file, and
 the next start with it takes its code from there.
