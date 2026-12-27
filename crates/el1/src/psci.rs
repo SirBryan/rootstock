@@ -121,6 +121,18 @@ pub struct Power {
     context: AtomicU64,
 }
 
+/// What a [`Power`] says while nobody is at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    Off,
+    On,
+    /// It is to start there, with this in X0, and hasn't yet.
+    Ordered {
+        entry: u64,
+        context: u64,
+    },
+}
+
 const OFF: u32 = 0;
 /// Somebody is writing the orders.
 const CLAIMED: u32 = 1;
@@ -158,6 +170,33 @@ impl Power {
     /// The vCPU itself is off, and can be switched on again.
     pub fn set_off(&self) {
         self.state.store(OFF, SeqCst);
+    }
+
+    /// For a machine all of whose vCPUs stand still between two instructions, where no order is half given.
+    #[must_use]
+    pub fn get(&self) -> Switch {
+        match self.state.load(SeqCst) {
+            ON => Switch::On,
+            ORDERED => Switch::Ordered {
+                entry: self.entry.load(SeqCst),
+                context: self.context.load(SeqCst),
+            },
+            _ => Switch::Off,
+        }
+    }
+
+    /// The other way round, for one that nobody uses yet but its vCPU, which may wait for it.
+    pub fn set(&self, switch: Switch) {
+        let state = match switch {
+            Switch::Off => OFF,
+            Switch::On => ON,
+            Switch::Ordered { entry, context } => {
+                self.entry.store(entry, SeqCst);
+                self.context.store(context, SeqCst);
+                ORDERED
+            }
+        };
+        self.state.store(state, SeqCst);
     }
 
     fn order(&self, entry: u64, context: u64) -> Result<(), u64> {

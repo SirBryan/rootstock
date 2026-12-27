@@ -165,6 +165,32 @@ pub fn pstate(vcpu: &Vcpu) -> u64 {
     place::pstate(vcpu) | level | nzcv | pan
 }
 
+/// Gives a vCPU that is as [`reset`] leaves it, but for its control registers, PSTATE as [`pstate`] tells it of another, and SP_EL0 and SP_EL1.
+/// `None`: no vCPU can have it between two instructions, so far as is known here. Then nothing has changed.
+pub fn set_state(vcpu: &mut Vcpu, state: u64, [sp_el0, sp_el1]: [u64; 2]) -> Option<()> {
+    // Where IL is set, its exception comes before the next instruction.
+    const KEPT: u64 = psr::RETURNED & !psr::IL;
+    let (el1, own) = match state & psr::MODE {
+        0b0_0000 => (false, false),
+        0b0_0100 => (true, false),
+        0b0_0101 => (true, true),
+        _ => return None,
+    };
+    let absent = Absent::of(vcpu);
+    let lacks = absent.pan && state & psr::PAN != 0 || absent.uao && state & psr::UAO != 0;
+    if lacks || state & !(psr::MODE | psr::NZCV | psr::PAN | KEPT) != 0 {
+        return None;
+    }
+    go(vcpu, el1, own);
+    Place::SpEl0.set(vcpu, sp_el0);
+    Place::SpEl1.set(vcpu, sp_el1);
+    vcpu.cpu.sp = if el1 && own { sp_el1 } else { sp_el0 };
+    set_pstate(vcpu, state & (KEPT | psr::SP));
+    vcpu.private.pan = u64::from(state & psr::PAN != 0);
+    vcpu.cpu.flags = Flags::from_arm((state & psr::NZCV) as u32);
+    Some(())
+}
+
 /// Whether an `ERET` here goes to a state that this CPU has, so that [`eret`] doesn't ask for the fetch.
 #[must_use]
 pub fn returns(vcpu: &Vcpu) -> bool {

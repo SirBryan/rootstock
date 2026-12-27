@@ -630,10 +630,10 @@ fn made_value(vcpu: &mut Vcpu, machine: &Machine<'_>, register: SysReg) -> Optio
         // OSLM: the lock is there.
         SysReg::OSLSR_EL1 => 1 << 3 | Place::OsLock.get(vcpu) << 1,
         SysReg::CCSIDR_EL1 => identity::cache(Place::Csselr.get(vcpu)).unwrap_or(0),
-        // Blocks of 16 words, and whether zeroing them is forbidden here.
+        // The size, and whether zeroing them is forbidden here.
         SysReg::DCZID_EL0 => {
             let forbidden = !at_el1(vcpu) && Place::Sctlr.get(vcpu) & sctlr::DZE == 0;
-            4 | u64::from(forbidden) << 4
+            identity::ZEROED | u64::from(forbidden) << 4
         }
         SysReg::ISR_EL1 => match machine.gic.signal(machine.number) {
             None => 0,

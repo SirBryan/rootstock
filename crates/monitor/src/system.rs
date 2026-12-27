@@ -62,6 +62,7 @@ pub(crate) fn make() {
             midr: identity::MIDR,
             code_line: 64,
             absent: identity::Absent::default(),
+        before: None,
         },
         counter: (rate, timer::count(&shown, x86::rdtsc()).wrapping_neg()),
     });

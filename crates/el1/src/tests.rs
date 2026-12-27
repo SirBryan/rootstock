@@ -28,6 +28,7 @@ const IDENTITY: Identity = Identity {
         lse2: false,
         cryptography: false,
     },
+    before: None,
 };
 const VECTORS: u64 = 0xffff_8000_0010_0000;
 /// What SCTLR_EL1 has at a reset, as the manual has it for a CPU without these features.

@@ -144,6 +144,24 @@ pub enum Why {
     Place,
 }
 
+/// An engine that stands still, for a machine that is saved, with no job left. The keys are the machine's, and not in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    /// It is QEMU's, and all else here is 0.
+    pub passes: bool,
+    pub status: u32,
+    pub mask: u32,
+    pub flag: u32,
+    /// The word of the queue that chose the key.
+    pub key: Option<u32>,
+    /// The key itself, if it came with that word, and else zeros.
+    pub given: [u32; 4],
+    pub chain: Option<[u32; 4]>,
+    /// The first words of a command, and how many.
+    pub words: [u32; WORDS],
+    pub held: usize,
+}
+
 /// Writes to QEMU's engine that bring it to where this one was, and the interrupt's line, which this one has let go, with it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Handed {
@@ -179,6 +197,80 @@ impl Engine {
             held: 0,
             refused: None,
         }
+    }
+
+    /// `None`: there is a job, which has to be done first.
+    pub fn state(&self) -> Option<State> {
+        let mut words = self.words;
+        words[self.held..].fill(0);
+        match (&self.job, self.passes) {
+            (Some(_), _) => None,
+            (None, true) => Some(State {
+                passes: true,
+                ..State::default()
+            }),
+            (None, false) => Some(State {
+                passes: false,
+                status: self.status,
+                mask: self.mask,
+                flag: self.flag,
+                key: self.key.map(|(word, _)| word),
+                given: match (&self.given, self.key) {
+                    (Some((words, _)), Some((_, KEYS))) => *words,
+                    _ => [0; 4],
+                },
+                chain: self.chain,
+                words,
+                held: self.held,
+            }),
+        }
+    }
+
+    /// Goes on from there, as a new engine. `false`: no engine with these keys can have come there, and this one hasn't changed.
+    pub fn set_state(&mut self, state: &State) -> bool {
+        if state.passes {
+            let is_all = *state
+                == State {
+                    passes: true,
+                    ..State::default()
+                };
+            self.passes |= is_all;
+            return is_all;
+        }
+        let rest = state.words.get(state.held..);
+        let held = rest.is_some_and(|rest| rest.iter().all(|&word| word == 0))
+            && (state.held == 0 || state.held < length(state.words[0]));
+        let is_named = |word: u32| length(word) == 1 && word >> 28 == KEY >> 28;
+        let key = match state.key {
+            Some(word) if is_given(word) => Some((word, KEYS)),
+            _ if state.given != [0; 4] => return false,
+            None => None,
+            Some(word) => match self.named(word).filter(|_| is_named(word)) {
+                Some(place) => Some((word, place)),
+                None => return false,
+            },
+        };
+        let flag = state.flag == 0 || length(state.flag) == 1 && state.flag >> 28 == FLAG >> 28;
+        if self.passes || !held || !flag || state.status & !DONE != 0 {
+            return false;
+        }
+        *self = Engine {
+            keys: core::mem::take(&mut self.keys),
+            passes: false,
+            status: state.status,
+            mask: state.mask,
+            flag: state.flag,
+            key,
+            given: key
+                .filter(|&(_, place)| place == KEYS)
+                .map(|(word, _)| (state.given, given(word, state.given))),
+            chain: state.chain,
+            job: None,
+            words: state.words,
+            held: state.held,
+            refused: None,
+        };
+        true
     }
 
     /// Whether it is QEMU's. It is so for good.

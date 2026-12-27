@@ -33,6 +33,8 @@
 //! - **After each of these**, and when an interrupt came: if [`due`], then `cpu.pc` is set to where the
 //!   vCPU would go on, and [`interrupt()`] says whether it goes elsewhere.
 //! - **For a debugger**: [`pstate`], [`stack_pointers`] and [`Place::get`].
+//! - **For a machine that was saved** and goes on: [`reset`], then each register that was read by its [`Place`] is written, then
+//!   [`set_state`], [`timer::set_lines`] and [`psci::Power::set`]. SPSR_EL1 and ELR_EL1 are written before `set_state`, as a program can't.
 //! - **When the deadline** of [`timer::update`] or [`Effect::Deadline`] is over: `timer::update` again.
 //!
 //! An `MSR`, for example:
@@ -71,15 +73,18 @@ mod interrupt;
 mod place;
 pub mod psci;
 mod registers;
+mod shown;
 #[cfg(test)]
 mod tests;
 pub mod timer;
 
-pub use exception::{Trap, allows, at, eret, pstate, raise, reset, returns, set_par};
+pub use exception::{Trap, allows, at, eret, pstate, raise, reset, returns, set_par, set_state};
 pub use identity::{Absent, Identity};
 pub use interrupt::{LOOK, due, interrupt, wakes};
 pub use place::{Place, stack_pointers};
 pub use registers::{Effect, Plain, Refused, Why, paging, plain, read, unmet, write};
+
+pub use shown::{Lacks, SHOWN, Shown};
 
 use gic::Gic;
 

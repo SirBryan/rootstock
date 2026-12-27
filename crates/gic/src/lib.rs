@@ -69,6 +69,7 @@ mod model;
 #[cfg(test)]
 mod races;
 mod registers;
+mod saved;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,7 @@ use core::sync::atomic::Ordering::SeqCst;
 use atomic::{AtomicU32, AtomicU64};
 use interface::{Active, Control, PRIORITY_BITS, PRIORITY_MASK};
 use registers::Kind;
+pub use saved::{Illegal, Own};
 use state::{ACTIVE, EDGE, ENABLED, GROUP1, LATCH, LINE, State};
 
 /// vCPUs at most.

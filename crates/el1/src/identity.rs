@@ -62,6 +62,7 @@ use a64::{Need, SysReg};
 use state::Vcpu;
 
 use crate::place::Place;
+use crate::shown::Shown;
 
 /// The parts of the identity that the machine decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,8 @@ pub struct Identity {
     /// trap that drops a whole page, one with few of them is quicker, and whoever goes by 64 is right too.
     pub code_line: u32,
     pub absent: Absent,
+    /// What the guest was shown before its machine was saved, if it goes on from there. It reads the same again, whatever there is here.
+    pub before: Option<&'static Shown>,
 }
 
 /// The features among the claims that the host cannot keep. A guest there neither sees them nor gets
@@ -136,6 +139,9 @@ impl Absent {
         need == Need::Base || CLAIMS.iter().any(kept)
     }
 }
+
+/// What `DC ZVA` zeroes, as DCZID_EL0 has it: 16 words.
+pub const ZEROED: u64 = 4;
 
 /// Implementer 0, part 0, and 15 for "the features are in the registers for them".
 pub const MIDR: u64 = 0xf << 16;
@@ -232,8 +238,10 @@ impl Identity {
 
     /// A register whose encoding is in the range that Arm keeps for identification; those of it that
     /// have no meaning read as zero. `None`: it is not one of them. `number` is the vCPU's.
-    pub(crate) fn read(&self, register: SysReg, number: usize) -> Option<u64> {
-        if let Some(value) = self.particular(register, number) {
+    #[must_use]
+    pub fn read(&self, register: SysReg, number: usize) -> Option<u64> {
+        let known = self.known(register);
+        if let Some(value) = known.or_else(|| self.particular(register, number)) {
             return Some(value);
         }
         // The range is op1 0, CRm 1 to 7. Its first half is about AArch32, which there is none of.
@@ -289,7 +297,8 @@ impl Identity {
 
 /// CCSIDR_EL1 for what CSSELR_EL1 selects. Sizes that are common, as programs only fit their work to
 /// them: 32 KiB each at level 1, 1 MiB at level 2, 8 ways.
-pub(crate) fn cache(selected: u64) -> Option<u64> {
+#[must_use]
+pub fn cache(selected: u64) -> Option<u64> {
     let of = |sets: u64| (sets - 1) << 13 | (8 - 1) << 3 | 2;
     match selected {
         0 | 1 => Some(of(64)),
@@ -315,6 +324,7 @@ mod tests {
             lse2: false,
             cryptography: false,
         },
+        before: None,
     };
 
     #[test]

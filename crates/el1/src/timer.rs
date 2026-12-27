@@ -74,6 +74,11 @@ pub fn update(vcpu: &mut Vcpu, machine: &Machine<'_>) -> Option<u64> {
     next(vcpu)
 }
 
+/// What the interrupt controller was last told of the lines: it is another now, which has them like this. An [`update`] has to follow.
+pub fn set_lines(vcpu: &mut Vcpu, [virt, physical]: [bool; 2]) {
+    Place::TimerLines.set(vcpu, u64::from(virt) | u64::from(physical) << 1);
+}
+
 /// When to [`update`] by the registers as they are, which a unit may have written: that may be before now.
 #[must_use]
 pub fn next(vcpu: &Vcpu) -> Option<u64> {

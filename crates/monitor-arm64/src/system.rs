@@ -131,6 +131,7 @@ pub(crate) fn make() {
                 lse2: true,
                 cryptography: true,
             },
+            before: None,
         },
     });
     // All shared interrupts to the first vCPU, and all of them on.
