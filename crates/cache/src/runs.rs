@@ -36,6 +36,7 @@ use unit::{Ctx, SpaceId};
 use crate::lock::{Guard, Lock, Waits};
 use crate::marks::{MARKS, Marks, Numbers};
 use crate::moments::{Dropped, Moments};
+use crate::parts::PART;
 use crate::placed::Chunked;
 use crate::x86::displacement;
 use crate::{Block, Cache, Inner, Key, Moment, NONE, PAGE, Retired, around, level, slots_of};
@@ -53,7 +54,7 @@ const WIDEST: u8 = 48;
 const TRIES: usize = 3;
 
 /// The bits of an address that one table of the last level is for: 32 MiB, as it is with pages of 16 KiB.
-const TABLE: u32 = 25;
+const TABLE: u32 = PART;
 
 /// The addresses of one last-level table, by their number.
 const fn part(va: u64) -> u64 {
@@ -812,6 +813,9 @@ impl Cache {
         let Some(runs) = &self.runs else {
             return self.drop_mapping(va);
         };
+        if self.parts.have_none(&va) {
+            return Moment::PAST;
+        }
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
         // Or this list grows: nothing else asks for it while code only comes.

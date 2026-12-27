@@ -37,6 +37,7 @@ mod moments;
 pub mod orders;
 #[cfg(not(feature = "orders"))]
 mod orders;
+mod parts;
 mod placed;
 mod queue;
 mod reader;
@@ -71,6 +72,7 @@ use marks::Marks;
 pub use marks::{MARKS, MarkSet};
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
+use parts::Parts;
 use placed::{Left, Placed, Units};
 use queue::Queue;
 pub use runs::{Asked, Mapping};
@@ -247,6 +249,8 @@ pub struct Cache {
     busy: AtomicU64,
     /// What `inner` has names for, for those that don't take its lock.
     runs: Option<Arc<Runs>>,
+    /// Where there is code, for a `TLBI`.
+    parts: Parts,
     inner: Lock<Inner>,
 }
 
@@ -396,6 +400,8 @@ struct Places {
     /// Those that somebody has found by a larger mapping than a page, behind the address bits that it has. There are few, and few
     /// sizes.
     wide: BTreeSet<(u8, u64, u64, Ctx)>,
+    /// How many [`Inner::pages`] there are, and of [`Inner::retired`] those with a page: those that are asleep as well.
+    parts: Parts,
 }
 
 impl Places {
@@ -685,6 +691,7 @@ impl Cache {
     pub fn new(user: Level, kernel: Level, cpus: usize, entries: u32) -> Cache {
         let table_len = entries.clamp(4, 1 << 24).next_power_of_two() * size_of::<Entry>() as u32;
         let placed = Units::new([&user.code, &kernel.code]);
+        let places = Places::default();
         Cache {
             moments: Moments::new(cpus),
             entries: [user.tables.entries(), kernel.tables.entries()],
@@ -692,6 +699,7 @@ impl Cache {
             tables_dropped: Line(AtomicU64::new(0)),
             busy: AtomicU64::new(0),
             runs: None,
+            parts: places.parts.clone(),
             inner: Lock::new(Inner {
                 code: [Pool::new(user.code), Pool::new(kernel.code)],
                 tables: [Pool::new(user.tables), Pool::new(kernel.tables)],
@@ -703,7 +711,7 @@ impl Cache {
                 exits: Chunks::new(),
                 free_exits: NONE,
                 pages: BTreeMap::new(),
-                places: Places::default(),
+                places,
                 gone: [0; 5],
                 slept: 0,
                 taken_over: 0,
@@ -793,6 +801,7 @@ impl Cache {
         since: Moment,
         mut look: impl FnMut(&mut [Asked]),
     ) -> Option<Found> {
+        let mut look = |pages: &mut [Asked]| self.parts.walk(pages, &mut look);
         let mut inner = self.inner.lock();
         // Nearly always there is a page, and this is asked very often.
         if !inner.pages.contains_key(key)
@@ -1362,6 +1371,7 @@ impl Cache {
     fn put_to_sleep(&self, inner: &mut Inner, key: Key) {
         let (number, wide) = (inner.number(&key), inner.wide(&key));
         if inner.sleep(&key) {
+            inner.places.parts.add(key.va_page);
             // When all is written, as for a cut. There is nothing to free then.
             let moment = self.moments.next();
             if let (Some(runs), Some(number)) = (&mut inner.runs, number)
@@ -1383,6 +1393,8 @@ impl Cache {
     /// Cuts off the units of a key, or one of them.
     fn cut(&self, inner: &mut Inner, key: Key, only: Option<u32>, why: Why) {
         let wide = inner.wide(&key);
+        // Before the page itself goes: it may still be run.
+        inner.places.parts.add(key.va_page);
         let (first, units, number) = inner.cut(&key, only);
         inner.gone[why as usize] += units as u64;
         // When every cut is written.
@@ -1583,6 +1595,8 @@ impl Inner {
             self.cut_own(slot, key);
         }
         self.by_age[1][level(key.ctx)].insert(page.age, *key);
+        self.places.parts.add(key.va_page);
+        self.places.parts.take(from.va_page);
         self.pages.insert(*key, page);
         self.taken_over += 1;
         true
@@ -1769,6 +1783,7 @@ impl Inner {
         self.placed.put(slot, len, placed);
         let page = self.pages.entry(key).or_default();
         if is_new {
+            self.places.parts.add(key.va_page);
             // One that needs marks is for nobody yet: `find` lets the first in.
             page.asleep = self.runs.is_some();
             page.age = self.ages;
@@ -2201,6 +2216,7 @@ impl Inner {
             self.notes -= PAGE_NOTES;
             self.places.unlist(key, page.wide);
             self.pages.remove(key);
+            self.places.parts.take(key.va_page);
             if self.changed.contains_key(&key.frame) && !self.has_page(key.frame) {
                 self.changed.remove(&key.frame);
             }
@@ -2356,7 +2372,10 @@ impl Inner {
                 return;
             }
             Some((_, Retired::Came(_))) => return,
-            Some((_, Retired::Units(_, first, _))) => first,
+            Some((_, Retired::Units(key, first, _))) => {
+                self.places.parts.take(key.va_page);
+                first
+            }
         };
         while dropped != NONE {
             let slot = dropped;

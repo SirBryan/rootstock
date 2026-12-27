@@ -756,6 +756,68 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
 }
 
 #[test]
+fn a_tlbi_for_addresses_without_code_takes_no_lock() {
+    let (b, _) = marking();
+    let data = |va: u64| b.cache.unmark(None, va..=va);
+    let elsewhere = A + (1 << 40);
+    let locked = b.cache.inner.lock();
+    assert_eq!([A, elsewhere].map(data), [Moment::PAST; 2]);
+    drop(locked);
+    // Somebody may be in the page after it was dropped, so a `dsb` waits for that.
+    b.place(key(1, A), &piece(0, 0)).unwrap();
+    let dropped = b.cache.make_room(EL0);
+    assert_eq!(b.cache.tally().pages, 0);
+    assert!(data(A) >= dropped);
+    let locked = b.cache.inner.lock();
+    assert_eq!(data(elsewhere), Moment::PAST);
+    drop(locked);
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    // The next that takes the lock clears it away.
+    assert!(b.cache.let_go(data(A)));
+    let _locked = b.cache.inner.lock();
+    assert_eq!(data(A), Moment::PAST);
+}
+
+#[test]
+fn the_first_mapping_wider_than_a_part_is_walked_to_twice() {
+    let (b, marks) = marking();
+    let keys = [key(1, A), key(2, A + (1 << 26))];
+    for key in keys {
+        let unit = image(&piece(0, 0));
+        b.cache
+            .place(key, b.cache.now(), None, &unit, &b.at)
+            .unwrap();
+    }
+    let wide = Mapping {
+        bits: 30,
+        ..Mapping::PAGE
+    };
+    // A `TLBI` for the mapping, at an address without code, comes in the middle of the first walk, and another vCPU finds a page
+    // by a mapping as wide just behind it.
+    let mut walks = 0;
+    let data = A + (1 << 29);
+    let found = b.cache.find(0, &keys[0], 0, b.cache.now(), |pages| {
+        walks += 1;
+        if walks == 1 {
+            assert_eq!(b.cache.unmark(None, data..=data), Moment::PAST);
+            b.cache.parts.walk(
+                &mut [Asked {
+                    key: keys[1],
+                    found: None,
+                }],
+                &mut |other| other[0].found = Some(wide),
+            );
+        }
+        // What was there before the `TLBI`, and nothing after it.
+        pages
+            .iter_mut()
+            .for_each(|page| page.found = (walks == 1).then_some(wide));
+    });
+    assert_eq!((found, walks), (None, 2));
+    assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn a_tlbi_is_for_the_pages_whose_mapping_has_the_address_and_for_no_others() {
     // By how large a mapping the page was found, how far from it the address is that is named, and whether it is for the page.
     let of_page = |bits| Mapping {
