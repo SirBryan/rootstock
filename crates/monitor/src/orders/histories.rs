@@ -4470,7 +4470,7 @@ fn who_finds_a_run_gone_keeps_the_next_one_of_its_number() {
     let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
     let drop = Drop::Pages {
         va: 0,
-        count: PAGES,
+        count: PART / PAGE + PAGES,
         asid: None,
     };
     let tlbi = [Tlbi(drop, All::Here), Dsb];
@@ -4481,7 +4481,9 @@ fn who_finds_a_run_gone_keeps_the_next_one_of_its_number() {
         &[Await(1), Run(0)][..],
         &runs,
         &tlbi,
-        &[Run(0), Start],
+        &[Run(0)],
+        &runs,
+        &[Start],
         &tlbi,
         &[Code(frame(0)), Dsb, ic, Dsb],
         &runs,
@@ -4499,7 +4501,7 @@ fn who_finds_a_run_gone_keeps_the_next_one_of_its_number() {
         units: 32,
     };
     hold(&history);
-    hold_stops(&history, &[(0, 1, 250)], &[1, 0]);
+    hold_stops(&history, &[(0, 1, 500)], &[1, 0]);
 }
 
 /// Two programs have other code at one address, and a vCPU remembers one place for both. Or the second is the first with other
@@ -5239,6 +5241,107 @@ fn who_is_in_a_page_that_moves_to_another_run_is_waited_for() {
             };
             hold_some(&history);
             hold_stops(&history, &[(0, 1, 100)], &[1, 2, 0]);
+        }
+    }
+}
+
+/// A program ends, and the kernel names all addresses of a table at once, so that every vCPU loses the marks of what programs have in
+/// common there. Mostly no entry has changed, and what the tables said is known. Now a vCPU is about to get its marks back by that,
+/// while another entry comes and the next program ends, the entry comes back as it was, the table above leads elsewhere, or
+/// the code goes, so that the next run has the old one's number.
+#[test]
+fn what_the_end_of_a_program_took_comes_back_only_where_it_still_is() {
+    let ends = Drop::Pages {
+        va: 0,
+        count: 2 * PART / PAGE,
+        asid: Some(3),
+    };
+    let ends = [Tlbi(ends, EVERYWHERE), Dsb];
+    let ic = Tlbi(Drop::Code(frame(PAGES + 1)), EVERYWHERE);
+    let one = [Dsb, all_at(PART + PAGE, EVERYWHERE), Dsb];
+    let comes = Write(last(1) + 8, page(frame(20), GLOBAL));
+    let was = Write(last(1) + 8, page(frame(PAGES + 1), GLOBAL));
+    let elsewhere = Write(root(0) + 8, to(Some(3)));
+    let there = Write(root(0) + 8, to(Some(1)));
+    for change in [
+        [&[comes, Dsb], &ends[..]].concat(),
+        [&[comes], &one[..]].concat(),
+        [&[comes, Dsb], &ends[..], &[was, Dsb], &ends].concat(),
+        [&[comes], &one[..], &[was], &one, &ends].concat(),
+        [&[elsewhere], &one[..], &ends].concat(),
+        [&[elsewhere], &one[..], &ends, &[there], &one, &ends].concat(),
+        [
+            &[Code(frame(PAGES + 1)), Dsb, ic, Dsb, Tell, comes],
+            &one[..],
+        ]
+        .concat(),
+    ] {
+        let is_code = matches!(change[0], Code(_));
+        // The gate that is shut asks for its own run, and the vCPU has the other one back with it. With this code that one is gone, and
+        // the third vCPU makes the next.
+        let runs = [Run(0), Run(PART + PAGE), Run(PART)];
+        let runs = &runs[..if is_code { 2 } else { 3 }];
+        // The second time it looks at pages that others have found, and knows what the table says from then on.
+        let mut words = tables(&[&[Some(0), Some(1)], &[Some(2), Some(1)], &[None]], GLOBAL);
+        words.extend((0..PAGES).map(|n| (last(3) + n * 8, page(frame(12 + n), GLOBAL))));
+        let first = [runs, &[Tell, Await(2)], runs, &[Tell, Await(4)]].concat();
+        let begins = [&[Await(1)], &ends[..], &[Tell, Await(3)], &ends, &[Start]].concat();
+        for behind in [
+            &[][..],
+            &[Do::Program(B), Run(0), Run(PART), Do::Program(A)],
+        ] {
+            let history = History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&first[..], behind, runs, &[Dsb], runs].concat()),
+                    (C, [&begins[..], &change].concat()),
+                    (A, [&[Await(if is_code { 5 } else { 4 })], runs].concat()),
+                ],
+                units: 48,
+            };
+            hold_some(&history);
+            // The third vCPU looks for these pages behind the one that is to have them again, or before.
+            hold_stops(&history, &[(0, 1, 400)], &[1, 0, 2]);
+            hold_stops(&history, &[(0, 1, 400)], &[1, 2, 0]);
+            hold_stops(&history, &[(0, 5, 150), (1, 5, 200)], &[2, 0, 1]);
+        }
+    }
+}
+
+/// The same where the pages were found by blocks. The addresses that the kernel names are all of one block's and one page's of the
+/// next, or not all of either, and the whole of each block is meant.
+#[test]
+fn what_the_end_of_a_program_took_stays_away_where_a_block_says_something_else() {
+    let runs = [Run(0), Run(PART), Run(PART + PAGE)];
+    let large = |n| block(LARGE + n * PART, GLOBAL);
+    for (va, count) in [(0, PART / PAGE + 1), (PAGE, PART / PAGE)] {
+        let ends = Drop::Pages {
+            va,
+            count,
+            asid: Some(3),
+        };
+        let ends = [Tlbi(ends, EVERYWHERE), Dsb];
+        for change in [
+            &[Write(root(0) + 8, large(0))][..],
+            &[Write(root(0) + 8, to(Some(1)))],
+            &[Write(root(0), to(Some(0))), Write(root(0) + 8, 0)],
+        ] {
+            let mut words = tables(&[&[Some(0), Some(1)], &[None], &[None]], GLOBAL);
+            words.insert(root(0), large(0));
+            words.insert(root(0) + 8, large(1));
+            let first = [&runs[..], &[Tell, Await(2)], &runs, &[Tell, Await(4)]].concat();
+            let begins = [&[Await(1)], &ends[..], &[Tell, Await(3)], &ends, &[Start]].concat();
+            let history = History {
+                words,
+                cpus: vec![
+                    (A, [&first[..], &runs, &[Dsb], &runs].concat()),
+                    (C, [&begins[..], change, &[Dsb], &ends].concat()),
+                    (A, [&[Await(4)], &runs[..]].concat()),
+                ],
+                units: 48,
+            };
+            hold_some(&history);
+            hold_stops(&history, &[(0, 1, 200)], &[1, 2, 0]);
         }
     }
 }
