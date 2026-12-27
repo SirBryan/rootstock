@@ -265,7 +265,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | Stub | Meaning |
 |---|---|
 | `Lookup` | `rax` = ARM address: find or make code, jump there. The host may look into tables first, which may change `rcx`, `xmm0` and the flags |
-| `Walk` | The same behind a gate that was shut (section 7): the tables are not asked, as what they have is not for this vCPU. No unit names it |
+| `Walk` | The same behind a gate that was shut (section 7): the runtime does not ask the lookup table, which led there or has nothing better. No unit names it. In the monitor a shut gate comes here by code that asks the table first (`way::shut`), and goes on by itself if the entry's gate is open |
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |
 | `Hvc` in EL1 | Only for what the unit does not answer itself: `hvc #0` with one of `el1::psci::OFTEN` in W0, by which macOS sets keys at each switch between programs, is X0 = 0 and nothing else, as nothing here has a key |
@@ -494,7 +494,7 @@ So links inside a run are straight, and a program's jumps from one of its pages 
   A mapping of more than 32 MiB would be missed so. The first to find one notes that there is any and walks again, and from then on each such TLBI takes the lock.
 - A number is given to another run only once every vCPU has been quiet since the last page went. In the monitor the marks lie behind the vCPU's return stack, and ring 3 can only read them.
 
-**Each context has one lookup table** (`Entry`) of 65,536 entries, for all vCPUs and all programs. What is in it leads to gates, so a switch or a TLBI changes nothing there, and one program's entry is shut for another that has something else at the address. That one walks, and writes its own over it.
+**Each context has one lookup table** (`Entry`) of 65,536 entries, for all vCPUs and all programs. What is in it leads to gates, so a switch or a TLBI changes nothing there, and one program's entry is shut for another that has something else at the address. That one walks, and writes its own over it. A link is not written over: one that a program has made leads each other one to a gate that is shut, and by the lookup table on to its own page.
 There are so few contexts that all their tables are always right: a drop takes the unit out of its table at once, as a gate only knows the run and not whether its own unit is still there. With the MMU off, an address is found as itself, in the same tables.
 **A page of 4 KiB and one of 16 KiB that begin at the same place are two frames.** Kernels with 4 KiB pages say of 16 of them or of a block that they are one mapping, and later split it. What was made of the large page goes on behind the small one's end,
 where another page may be then. So a host names a frame by its address and its size (`cache::frame`), and after an `ic` it drops both.

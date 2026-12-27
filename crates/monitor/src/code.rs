@@ -52,7 +52,9 @@ const MEM: u32 = OP + RARE;
 const LAND: u32 = OP - 1;
 /// In both ranges, [`way::unreturned`] has the place of these.
 const UNRETURNED: u32 = LAND - (way::UNRETURNED_LEN / STUB) as u32;
-const _: () = assert!(NAMED.len() <= UNRETURNED as usize);
+/// And [`way::shut`] that of these.
+const SHUT: u32 = UNRETURNED - (way::SHUT_LEN / STUB) as u32;
+const _: () = assert!(NAMED.len() <= SHUT as usize);
 
 /// Bytes of one stub, and of all.
 const STUB: usize = 32;
@@ -150,6 +152,13 @@ pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error
             to.cast::<[u8; way::UNRETURNED_LEN]>()
                 .write(way::unreturned(el, first))
         };
+        let to = reach(part.at + u64::from(SHUT) * STUB as u64);
+        let walk = number(Stub::Walk).map_or(0, i64::from) - i64::from(SHUT);
+        let walk = (walk * STUB as i64) as i32;
+        // SAFETY: as above.
+        unsafe {
+            to.cast::<[u8; way::SHUT_LEN]>().write(way::shut(el, walk));
+        };
     }
     let land = reach(code.0[El::El0 as usize].at + u64::from(LAND) * STUB as u64);
     // SAFETY: as above.
@@ -215,7 +224,7 @@ impl Addresses for Code {
     fn gates(&self, ctx: Ctx) -> Option<Gates> {
         Some(Gates {
             marks: (vcpus::MARKS - vcpus::VCPU) as u32 - state::BIAS as u32,
-            walk: self.stub(Stub::Walk, ctx)?,
+            walk: self.0[El::of(ctx) as usize].run + u64::from(SHUT) * STUB as u64,
         })
     }
 

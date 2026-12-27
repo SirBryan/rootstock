@@ -245,14 +245,9 @@ pub(crate) fn stub_el1(number: u32, called: bool) -> [u8; 32] {
     code.bytes
 }
 
-/// The bytes of [`unreturned`].
-pub(crate) const UNRETURNED_LEN: usize = 64;
-
-/// What code of a level does that has come to the end of the return stack with the ARM address in `rax`: goes to the unit that
-/// the lookup table has for it, or `leave` bytes on from the start of this. An entry is read as one, as another vCPU may be
-/// writing it. `rcx`, `xmm0` and the flags are nobody's here (docs/interfaces.md, section 3).
-pub(crate) fn unreturned(el: El, leave: i32) -> [u8; UNRETURNED_LEN] {
-    let [at, mask] = match el {
+/// Where a level has its lookup table and the mask for it, from `rbp`.
+fn table_of(el: El) -> [u32; 2] {
+    match el {
         El::El0 => [offset_of!(Shown, lookup), offset_of!(Shown, lookup_mask)]
             .map(|field| offset_of!(Vcpu, shown) + field),
         El::El1 => [
@@ -261,7 +256,17 @@ pub(crate) fn unreturned(el: El, leave: i32) -> [u8; UNRETURNED_LEN] {
         ]
         .map(|field| offset_of!(Vcpu, private) + field),
     }
-    .map(|at| (at - BIAS) as u32);
+    .map(|at| (at - BIAS) as u32)
+}
+
+/// The bytes of [`unreturned`].
+pub(crate) const UNRETURNED_LEN: usize = 64;
+
+/// What code of a level does that has come to the end of the return stack with the ARM address in `rax`: goes to the unit that
+/// the lookup table has for it, or `leave` bytes on from the start of this. An entry is read as one, as another vCPU may be
+/// writing it. `rcx`, `xmm0` and the flags are nobody's here (docs/interfaces.md, section 3).
+pub(crate) fn unreturned(el: El, leave: i32) -> [u8; UNRETURNED_LEN] {
+    let [at, mask] = table_of(el);
     let mut code = Bytes::new();
     code.put(&[0x48, 0x8d, 0x0c, 0x85]).word(0); // lea rcx, [rax * 4]
     code.put(&[0x48, 0x23, 0x8d]).word(mask); // and rcx, [rbp + mask]
@@ -271,6 +276,38 @@ pub(crate) fn unreturned(el: El, leave: i32) -> [u8; UNRETURNED_LEN] {
     code.put(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
     code.put(&[0x75, 8]); // jne behind this
     code.put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
+    code.put(&[0xff, 0xe1]); // jmp rcx
+    let next = code.len as i32 + 5;
+    code.put(&[0xe9]).word((leave - next) as u32); // jmp leave
+    code.bytes
+}
+
+/// The bytes of [`shut`].
+pub(crate) const SHUT_LEN: usize = 96;
+
+/// Where the gate of a unit leads that this vCPU has not walked to, with the unit's ARM address in `rax`. The vCPU's program may have
+/// another page at that address: a link has led here that was made for another program, or before the kernel moved the page to another
+/// frame. The runtime leaves the lookup table with what it finds, so if the entry there is of a unit whose gate is open, this goes to
+/// that; and otherwise `leave` bytes on from the start of this. As in [`unreturned`], `rcx`, `xmm0` and the flags are nobody's.
+pub(crate) fn shut(el: El, leave: i32) -> [u8; SHUT_LEN] {
+    let [at, mask] = table_of(el);
+    let mut code = Bytes::new();
+    code.put(&[0x48, 0x8d, 0x0c, 0x85]).word(0); // lea rcx, [rax * 4]
+    code.put(&[0x48, 0x23, 0x8d]).word(mask); // and rcx, [rbp + mask]
+    code.put(&[0x48, 0x03, 0x8d]).word(at); // add rcx, [rbp + at]
+    code.put(&[0xc5, 0xf9, 0x6f, 0x01]); // vmovdqa xmm0, [rcx]
+    code.put(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc1]); // vmovq rcx, xmm0
+    code.put(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
+    code.put(&[0x75, 31]); // jne to the end
+    code.put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
+    // A gate begins with `cmp byte ptr [rbp + its mark], 0`. Whatever else begins so reads a byte beside the state too, and
+    // may be gone to as well.
+    code.put(&[0x66, 0x81, 0x39, 0x80, 0xbd]); // cmp word ptr [rcx], 0xbd80
+    code.put(&[0x75, 18]); // jne to the end
+    code.put(&[0x48, 0x63, 0x41, 2]); // movsxd rax, dword ptr [rcx + 2]
+    code.put(&[0x80, 0x7c, 0x05, 0, 0]); // cmp byte ptr [rbp + rax], 0
+    code.put(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc0]); // vmovq rax, xmm0
+    code.put(&[0x74, 2]); // je to the end
     code.put(&[0xff, 0xe1]); // jmp rcx
     let next = code.len as i32 + 5;
     code.put(&[0xe9]).word((leave - next) as u32); // jmp leave

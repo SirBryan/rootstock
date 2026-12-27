@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
-use cache::PAGE as ARM_PAGE;
+use cache::{Found, PAGE as ARM_PAGE};
 use runtime::{Access, Frame, Hints, Left, Translate};
 use state::{BIAS, Features, Plan, Vcpu};
 use unit::{Ctx, Home, SpaceId, Stub};
@@ -183,6 +183,7 @@ pub(super) fn run(number: u32) -> ! {
             ("end of the return stack", unreturned),
             ("jump by register", jump_by_register),
             ("gates", gates),
+            ("shut gates", shut_gates),
             ("stubs", stubs),
             ("faults", faults),
             ("floating point", float),
@@ -305,13 +306,8 @@ fn jump_by_register(b: &mut Bench) {
     b.no_table();
 }
 
-/// The gate of a unit lets the vCPU in that has walked to its page, and has it walk otherwise.
-fn gates(b: &mut Bench) {
-    let cpu = b.number();
-    // In a page of its own, as all vCPUs have one table.
-    let at = b.next + u64::from(cpu) * ARM_PAGE;
-    let found = place(b.el, at, Bytes::default().call(Stub::Brk));
-    b.next = at + ARM_PAGE;
+/// The way into a unit from elsewhere.
+fn gate_of(b: &Bench, found: Found) -> u64 {
     let gate = cache()
         .table(b.vcpu.private.ctx)
         .filter(|&table| cache().enter(table, found))
@@ -320,18 +316,33 @@ fn gates(b: &mut Bench) {
         log::crash(format_args!("a unit has no gate"))
     };
     assert_ne!(gate, found.host);
+    gate
+}
+
+/// The vCPU has walked to nothing any more. It is in no program, so it has found all where all have the same.
+fn forget(b: &Bench) {
+    cache().forget(
+        Some(b.number() as usize),
+        SpaceId::GLOBAL..=SpaceId::GLOBAL,
+        0..=u64::MAX,
+    );
+}
+
+/// The gate of a unit lets the vCPU in that has walked to its page, and has it walk otherwise.
+fn gates(b: &mut Bench) {
+    let cpu = b.number();
+    // In a page of its own, as all vCPUs have one table.
+    let at = b.next + u64::from(cpu) * ARM_PAGE;
+    let found = place(b.el, at, Bytes::default().call(Stub::Brk));
+    b.next = at + ARM_PAGE;
+    let gate = gate_of(b, found);
     let mut frame = b.frame(Bytes::of(&[NOP]));
     frame.rip = gate;
     for has in [true, false, true] {
         if has {
             assert_eq!(find(b.el, at), Some(found));
         } else {
-            // It is in no program, so it has found this where all have the same.
-            cache().forget(
-                Some(cpu as usize),
-                SpaceId::GLOBAL..=SpaceId::GLOBAL,
-                0..=u64::MAX,
-            );
+            forget(b);
         }
         let mut after = frame.clone();
         let left = if has { Stub::Brk } else { Stub::Walk };
@@ -341,9 +352,54 @@ fn gates(b: &mut Bench) {
         }
         after.rip = frame.rip;
         (after.gpr[0], after.eflags) = (frame.gpr[0], frame.eflags);
+        (after.gpr[1], after.v[0]) = (frame.gpr[1], frame.v[0]);
         same(&after, &frame);
     }
     assert_eq!(b.steps_to(&mut frame, found.host), 2);
+}
+
+/// A shut gate leads to the unit that the lookup table has for the address, if the gate there is open: the vCPU's program has
+/// another page there than the one that a link was made for.
+fn shut_gates(b: &mut Bench) {
+    let cpu = u64::from(b.number());
+    let at = b.next + cpu * ARM_PAGE;
+    // So far away that no mark is for both.
+    let other = at + (1 << 30);
+    let not_ours = place(b.el, at, Bytes::default().call(Stub::Brk));
+    let ours = place(b.el, other, Bytes::default().call(Stub::Yield));
+    b.next = at + ARM_PAGE;
+    let [gate, open] = [not_ours, ours].map(|found| gate_of(b, found));
+    let mut frame = b.frame(Bytes::of(&[NOP]));
+    frame.rip = gate;
+    for (table, has, left) in [
+        ([at, open], true, Stub::Yield),
+        ([at, open], false, Stub::Walk),
+        ([at, gate], false, Stub::Walk),
+        // What is no gate is for the runtime.
+        ([at, ours.host], true, Stub::Walk),
+        ([at + 32, open], true, Stub::Walk),
+    ] {
+        b.write_table([table; 2]);
+        b.show(16);
+        forget(b);
+        if has {
+            assert_eq!(find(b.el, other), Some(ours));
+        }
+        let mut after = frame.clone();
+        assert_eq!(b.enter(&mut after), Left::Stub(left));
+        if left == Stub::Walk {
+            assert_eq!(after.gpr[0], at);
+        }
+        after.rip = frame.rip;
+        (after.gpr[0], after.eflags) = (frame.gpr[0], frame.eflags);
+        (after.gpr[1], after.v[0]) = (frame.gpr[1], frame.v[0]);
+        same(&after, &frame);
+    }
+    b.write_table([[at, open]; 2]);
+    assert_eq!(find(b.el, other), Some(ours));
+    let steps = b.steps_to(&mut frame, ours.host);
+    assert!(steps < 24, "{steps} steps");
+    b.no_table();
 }
 
 fn stubs(b: &mut Bench) {
