@@ -1,0 +1,2 @@
+compiler busybox sh src/compile.sh
+compiler:4 busybox sh src/compile.sh 4
