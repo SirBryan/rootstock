@@ -13,6 +13,8 @@
 //!    [`Table`] only if [`Cache::tables_dropped`] says that none was dropped.
 //!    Before it runs translated code again, it runs a serializing instruction, as `iret` is.
 //!
+//! [`Cache::find`] gives the cache's one lock back before it has the vCPU walk to code that it has no mark for (`runs`).
+//!
 //! The locks inside are held with interrupts off in the monitor: its caller sees to that.
 //! Hot paths are [`Cache::look_up`], [`Cache::origin`] and [`Cache::behind`], which take no lock, and
 //! [`Cache::find`], [`Cache::link`], [`Cache::enter`], and a drop that finds nothing, as nearly every one
@@ -49,6 +51,7 @@ mod x86;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
@@ -70,8 +73,8 @@ pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
 use queue::Queue;
-use runs::Runs;
 pub use runs::{Asked, Mapping};
+use runs::{Asking, Names, Runs};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
 use x86::{
@@ -242,7 +245,8 @@ pub struct Cache {
     tables_dropped: Line<AtomicU64>,
     /// The last of [`Tally::links`].
     busy: AtomicU64,
-    marks: Option<Marks>,
+    /// What `inner` has names for, for those that don't take its lock.
+    runs: Option<Arc<Runs>>,
     inner: Lock<Inner>,
 }
 
@@ -277,7 +281,7 @@ struct Inner {
     /// Of EL0 and EL1, known once there was a unit that needs one.
     gates: [Option<Gates>; 2],
     /// Of the pages that vCPUs have marks for, with [`Cache::marking`].
-    runs: Option<Runs>,
+    runs: Option<Names>,
     /// The first of the slots that are free, or [`NONE`].
     free_slots: u32,
     exits: Chunks<ExitRecord>,
@@ -433,7 +437,6 @@ impl Places {
 
     /// Notes by which mapping somebody has found a page, who is about to get a mark for it.
     fn found_by(&mut self, key: &Key, page: &mut Page, by: Mapping) {
-        page.global |= by.global;
         if by.bits > PAGE.ilog2() && page.wide.is_none_or(|bits| u32::from(bits) < by.bits) {
             let before = page.wide.replace(by.bits as u8);
             if !page.asleep {
@@ -523,8 +526,6 @@ struct Page {
     slept: Moment,
     /// That of its run, whose mark a vCPU needs to come here. `None`: it is asleep, or any vCPU may.
     number: Option<u32>,
-    /// Some space has it by a global mapping, or had.
-    global: bool,
     /// The address bits of the largest mapping that anybody has found it by since it slept, if they are more than a page's.
     wide: Option<u8>,
     /// When it last came to its run. Before all were quiet since, somebody may be in the run who has not found it.
@@ -690,7 +691,7 @@ impl Cache {
             left: placed.left(),
             tables_dropped: Line(AtomicU64::new(0)),
             busy: AtomicU64::new(0),
-            marks: None,
+            runs: None,
             inner: Lock::new(Inner {
                 code: [Pool::new(user.code), Pool::new(kernel.code)],
                 tables: [Pool::new(user.tables), Pool::new(kernel.tables)],
@@ -738,20 +739,31 @@ impl Cache {
     /// The same cache, where each vCPU has to find a program's own code by a walk of its own before it runs that, and
     /// again after each `TLBI` for it, but keeps the links that lead there. Their marks are at [`Gates::marks`] from
     /// the state register of each vCPU, and here is one set for each. All of them are 0.
+    ///
+    /// Without marks there is one space for all: whoever goes to an address finds what any other has found there.
     #[must_use]
-    pub fn marking(mut self, sets: Box<[&'static MarkSet]>) -> Cache {
-        let marks = Marks::new(sets);
-        self.marks = Some(marks.clone());
-        self.inner.lock().runs = Some(Runs::new(marks));
+    pub fn marking(self, sets: Box<[&'static MarkSet]>) -> Cache {
+        self.with(Marks::new(sets))
+    }
+
+    fn with(mut self, marks: Marks) -> Cache {
+        let names = Names::new(marks, self.inner.waits());
+        self.runs = Some(names.runs.clone());
+        self.inner.lock().runs = Some(names);
         self
     }
 
     /// The same cache, for vCPUs that the host may put off their CPUs: one that waits for others may leave its CPU to them.
     #[must_use]
     pub fn waiting_by(self, waits: Waits) -> Cache {
-        Cache {
+        let marks = self.runs.as_ref().map(|runs| runs.marks.clone());
+        let cache = Cache {
             inner: self.inner.waiting_by(waits),
             ..self
+        };
+        match marks {
+            Some(marks) => cache.with(marks),
+            None => cache,
         }
     }
 
@@ -770,7 +782,8 @@ impl Cache {
     /// `key` comes from a walk of its own, and from its frame's bytes as they were at `since` or later.
     ///
     /// `look` says of some pages whether the vCPU's tables lead to them now: of this one, and of others that go together
-    /// with it. It is asked under the cache's lock, and only where pages have [marks](Cache::marking).
+    /// with it. It is asked only where pages have [marks](Cache::marking), and mostly while no lock is held, but not always:
+    /// it asks nothing of the cache.
     #[must_use]
     pub fn find(
         &self,
@@ -788,6 +801,28 @@ impl Cache {
         {
             // For the next that needs it at another address.
             self.put_to_sleep(&mut inner, unused);
+        }
+        if let Some(runs) = &self.runs
+            && let Some(number) = inner.number(key)
+        {
+            let to = inner.start(key, word)?;
+            if runs.has(cpu, number) {
+                return Some(to);
+            }
+            inner.is_used(key);
+            drop(inner);
+            // What goes meanwhile stands until this vCPU is quiet, as if it had gone right after this.
+            match runs.ask(cpu, number, Some(key), &mut look) {
+                Asking::In => return Some(to),
+                Asking::Astray => return None,
+                asking => {
+                    inner = self.inner.lock();
+                    if matches!(asking, Asking::Own) && inner.number(key) == Some(number) {
+                        // As in `let_in`.
+                        self.put_to_sleep(&mut inner, *key);
+                    }
+                }
+            }
         }
         self.let_in(&mut inner, cpu, key, since, &mut look)
             .then(|| inner.start(key, word))?
@@ -1049,8 +1084,8 @@ impl Cache {
 
     /// Whether vCPU `cpu` may go to the code of a page without a walk: the mark says it for one that has a number.
     fn may(&self, cpu: usize) -> impl Fn(Option<u32>) -> bool {
-        move |number| match (&self.marks, number) {
-            (Some(marks), Some(number)) => marks.has(cpu, number),
+        move |number| match (&self.runs, number) {
+            (Some(runs), Some(number)) => runs.has(cpu, number),
             _ => true,
         }
     }
@@ -1382,6 +1417,8 @@ impl Cache {
 
     /// How full it is, and why units have gone since the start.
     pub fn tally(&self) -> Tally {
+        let runs = self.runs.as_ref();
+        let (marked, asks) = runs.map_or_else(Default::default, |runs| runs.tally());
         let inner = self.inner.lock();
         let gone = |why: Why| inner.gone[why as usize];
         Tally {
@@ -1396,11 +1433,8 @@ impl Cache {
             most_tables: inner.tables.each_ref().map(|pool| pool.area.len().into()),
             slept: inner.slept,
             split: inner.runs.as_ref().map_or(0, |runs| runs.split),
-            asks: inner
-                .runs
-                .as_ref()
-                .map_or_else(Default::default, |runs| runs.asks),
-            marked: inner.runs.as_ref().map_or(0, |runs| runs.marked),
+            asks,
+            marked,
             unmarked: inner.runs.as_ref().map_or(0, |runs| runs.unmarked),
             taken_over: inner.taken_over,
             links: [
@@ -1556,17 +1590,24 @@ impl Inner {
 
     /// A page of the same frame as `key`, at another address, that nobody has a mark for, nor can be in.
     fn unused(&self, key: &Key, moments: &Moments) -> Option<Key> {
-        let runs = self.runs.as_ref()?;
+        let names = self.runs.as_ref()?;
         let its = |other: &&Key| other.frame == key.frame && other.ctx == key.ctx;
         let pages = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
         let mut pages = pages.filter_map(|(key, page)| Some((key, page.number?)));
         pages
-            .find(|(other, number)| its(other) && runs.is_unused(*number, moments))
+            .find(|(other, number)| its(other) && names.runs.is_unused(*number, moments))
             .map(|(other, _)| *other)
     }
 
     fn number(&self, key: &Key) -> Option<u32> {
         self.pages.get(key)?.number
+    }
+
+    /// Notes by which mapping somebody has found a page, who is about to get a mark for it.
+    fn found_by(&mut self, key: &Key, by: Mapping) {
+        if let Some(page) = self.pages.get_mut(key) {
+            self.places.found_by(key, page, by);
+        }
     }
 
     /// See [`Page::wide`].
@@ -1973,7 +2014,7 @@ impl Inner {
 
     /// The bytes that everything kept about units takes from the allocator.
     fn noted(&self) -> usize {
-        let runs = self.runs.as_ref().map_or(0, Runs::bytes);
+        let runs = self.runs.as_ref().map_or(0, Names::bytes);
         let records = self.slots.bytes() + self.exits.bytes() + self.placed.bytes() + runs;
         self.notes + self.retired.bytes() + records
     }

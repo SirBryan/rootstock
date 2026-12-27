@@ -55,7 +55,8 @@ impl Moments {
         Moment(self.now.0.load(Ordering::SeqCst))
     }
 
-    /// The moment of a drop, whose cuts are all written. The caller holds the cache's lock.
+    /// The moment of a drop, whose cuts are all written. What is retired by it takes it under the cache's lock, so that one
+    /// comes after the other.
     pub(crate) fn next(&self) -> Moment {
         step();
         fence(Ordering::SeqCst);

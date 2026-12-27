@@ -154,7 +154,7 @@ impl Codes {
         })
     }
 
-    /// Looks whether the vCPU's tables lead to some pages of code now, and let it run them. Under the cache's lock.
+    /// Looks whether the vCPU's tables lead to some pages of code now, and let it run them. The cache may hold any of its locks.
     pub(crate) fn look(
         &mut self,
         shared: &Shared,
@@ -268,8 +268,8 @@ impl Codes {
     pub(crate) fn unmap(&mut self, shared: &Shared, (op, all): (Op, bool), ready: &mut Ready) {
         let cache = &shared.cache;
         // An ASID's goes in all of its spaces: the kernel says nothing of tables. EL1 uses them all, one after the other.
-        // Asked after the cache's lock was held for the drop. Who notes such code later has the lock after that, and then sees
-        // ARM's tables as they are now.
+        // Asked after each vCPU was made to forget the ASID's. One that has walked to such code before that, and noted it only
+        // since, finds that it has to walk again, and then sees ARM's tables as they are now.
         let kernels = || {
             step();
             if shared.kernels_own.load(SeqCst) {

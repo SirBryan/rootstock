@@ -131,7 +131,7 @@ fn look(space: usize) -> impl Fn(&mut [Asked]) {
                 (page.key.frame == own).then_some(Mapping::PAGE)
             } else {
                 Some(Mapping {
-                    global: true,
+                    global: page.key.ctx.has(Ctx::EL1),
                     ..Mapping::PAGE
                 })
             };
@@ -524,6 +524,20 @@ fn find_and_link(b: &Bench, found: &[Found]) {
             };
             let space = space_of(page).unwrap_or(0);
             assert!(b.walk(thread, &key, space, word + 1).is_none());
+        },
+    );
+    // As in a program that starts, or one that a `TLBI` for all its space was for.
+    b.time(
+        "find, a library all of whose 3,500 pages are new",
+        (THREADS, 25, 20),
+        || {},
+        |thread, n| {
+            let space = SpaceId(thread as u32);
+            b.cache.go_to(thread, space);
+            b.cache.forget(Some(thread), space..=space, 0..=u64::MAX);
+            for page in [KERNEL_PAGES + n % 2_000, GLOBAL_PAGES - 1 - n % 1_000] {
+                assert!(b.walk(thread, &key(page), thread, 0).is_some());
+            }
         },
     );
     let tables = [Ctx(0), Ctx::EL1].map(|ctx| b.table(ctx));

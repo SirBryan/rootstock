@@ -253,8 +253,8 @@ pub trait Host: Memory {
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;
 
     /// Says of some pages of code whether this vCPU's tables lead to them now, and let it run them: the one that
-    /// [`Host::code_page`] has just found, and others near it. Asked under the cache's lock, and only where pages have
-    /// [marks](cache::Cache::marking).
+    /// [`Host::code_page`] has just found, and others near it. The cache may hold any of its locks meanwhile. Asked only
+    /// where pages have [marks](cache::Cache::marking).
     fn look(&mut self, pages: &mut [Asked]) {
         let _ = pages;
     }

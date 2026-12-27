@@ -543,6 +543,92 @@ fn a_page_is_for_each_vcpu_that_has_walked_to_it_since_the_last_tlbi() {
     assert_eq!((tally.slept, tally.marked, tally.unmarked), (0, 5, 1));
 }
 
+/// A vCPU walks without a lock, so others do what they want meanwhile.
+#[test]
+fn a_vcpu_that_a_tlbi_overtakes_on_its_walk_walks_again() {
+    type Act = fn(&Bench) -> Moment;
+    let of_the_page: Act = |b| b.cache.unmark(Some(&only(5)), B..=B);
+    let of_the_space: Act = |b| b.cache.forget(None, only(5), EVERYWHERE);
+    let of_its_own: Act = |b| b.cache.forget(Some(1), only(5), B..=B);
+    let begin = || {
+        let (b, marks) = marking();
+        let to = [key(2, B), key(3, A)].map(|key| b.place(key, &piece(0, 0)).unwrap());
+        (b, marks[1], to)
+    };
+    for act in [of_the_page, of_the_space, of_its_own] {
+        // Its tables lead elsewhere from then on.
+        let (b, marks, [to, _]) = begin();
+        let mut walks = 0;
+        let found = b.cache.find(1, &key(2, B), 0, b.cache.now(), |pages| {
+            let is_first = pages[0].key.va_page == B;
+            walks += usize::from(is_first);
+            if walks == 1 {
+                all(pages);
+                if is_first {
+                    act(&b);
+                }
+            }
+        });
+        assert_eq!((found, walks), (None, 2));
+        assert_eq!(marks[0].load(Ordering::SeqCst), 0);
+
+        // They don't, but it happens again and again. In the end nobody gets in between.
+        let mut walks = 0;
+        let found = b.cache.find(1, &key(2, B), 0, b.cache.now(), |pages| {
+            if pages[0].key.va_page == B {
+                walks += 1;
+                if walks < 4 {
+                    act(&b);
+                }
+            }
+            all(pages);
+        });
+        assert_eq!((found, walks), (Some(to), 4));
+        assert_eq!(marks[0].load(Ordering::SeqCst), 1);
+    }
+
+    // The page beside it goes, and another comes.
+    let (b, _, [to, _]) = begin();
+    let mut asked = vec![];
+    let found = b.cache.find(1, &key(2, B), 0, b.cache.now(), |pages| {
+        let is_there = asked.len() < 2;
+        asked.extend(pages.iter().map(|page| page.key.va_page));
+        all(pages);
+        if asked.len() == 2 {
+            b.cache.unmark(Some(&only(5)), A..=A);
+            b.place(key(4, A + PAGE), &piece(0, 0)).unwrap();
+        }
+        if !is_there {
+            let gone = pages.iter_mut().filter(|page| page.key.va_page == A);
+            gone.for_each(|page| page.found = None);
+        }
+    });
+    // Once more with the lock, and then without the page that is not its own.
+    let news = [B, A, A + PAGE];
+    assert_eq!(asked, [&[B, A], &news[..], &news, &[B, A + PAGE]].concat());
+    assert_eq!((found, b.cache.tally().split), (Some(to), 1));
+}
+
+#[test]
+fn a_tlbi_waits_for_who_had_to_forget_a_mark_before_it_and_may_be_there_still() {
+    let (b, _) = marking();
+    b.cache.quiet(2);
+    b.place(key(2, B), &piece(0, 0)).unwrap();
+    assert!(b.cache.find(1, &key(2, B), 0, b.cache.now(), all).is_some());
+    (0..2).for_each(|cpu| _ = b.cache.forget(Some(cpu), only(5), EVERYWHERE));
+    b.cache.quiet(0);
+    b.cache.quiet(2);
+    b.cache.unmark(Some(&only(5)), B..=B);
+    let moment = b.cache.unmark(Some(&only(5)), B..=B);
+    (0..3)
+        .filter(|&cpu| cpu != 1)
+        .for_each(|cpu| b.cache.quiet(cpu));
+    assert!(!b.cache.passed(moment), "vCPU 1 may be there");
+    assert_eq!(b.cache.tally().unmarked, 0);
+    b.cache.quiet(1);
+    assert!(b.cache.passed(moment));
+}
+
 #[test]
 fn a_tlbi_for_an_asid_is_for_all_its_spaces_and_for_what_is_global() {
     let own = SpaceId::own;

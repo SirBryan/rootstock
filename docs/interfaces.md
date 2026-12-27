@@ -305,7 +305,7 @@ pub trait Host: Memory {
     /// Walks with execute permission for the current context.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;
     /// Which of some pages this vCPU's tables lead to now, and let it run: the one that `code_page` has just found, and others of its run (section 7).
-    /// Asked under the cache's lock, so it takes no lock that anybody holds who calls the cache, and only where pages have marks. Without them it is left as it is.
+    /// Asked while the cache may hold any of its locks, so it takes none that anybody holds who calls the cache, and only where pages have marks. Without them it is left as it is.
     fn look(&mut self, pages: &mut [Asked]);
     /// Copies the words of the page that `code_page` has just found with volatile reads, by its frame: other vCPUs may be writing it, and all that is
     /// made of it, or compared with it, comes from the one copy. Asked only when the cache has no unit there: in a start of Linux, after a third of the walks.
@@ -486,7 +486,9 @@ So links inside a run are straight, and a program's jumps from one of its pages 
 - **What was found is kept for each space**, and `go_to` puts the marks of another where gates read them. Those of `GLOBAL`, for EL1's contexts, are always there.
 - **What EL0 finds by global mappings it has found for all programs** until a TLBI, as the TLB of an ARM CPU has it, and macOS maps its libraries so. Runs of such pages are apart from the others, and a vCPU has one mark for each, in the space `COMMON`, which is always there too.
   So a switch, or a TLBI of an ASID, takes nothing of them. One by address does, and one of everything, as does another TCR, SCTLR.M or TTBR1. A page of such a run that a walk finds for one ASID alone goes to a run of the other kind, and stays there until it sleeps again.
-- A vCPU that is in a run as its mark goes lets go of it at its next `quiet`, which the `dsb` waits for, and then goes on by an ARM address, so through a gate or by `find`. The marks are written under the cache's lock, and gates, `follow` and `follow_in` read them without it.
+- A vCPU that is in a run as its mark goes lets go of it at its next `quiet`, which the `dsb` waits for, and then goes on by an ARM address, so through a gate or by `find`. Gates, `follow` and `follow_in` read the marks without a lock.
+- **Asking takes no lock that all share.** Each run has one, for its pages, its log and which sets have its mark, and each vCPU one for what it has found. `find` looks the page up under the cache's lock and gives that back. It reads what is new in the run, walks with no lock, and then looks a second time, with both: is the page still of the run, has nothing come to the log, and was the vCPU not made to forget anything? Then it has the mark. Else it goes on with what is new, and after some rounds keeps both locks during the walk.
+  A TLBI by address takes the run's lock and then, one after the other, those of the vCPUs that have its mark; `forget` only the vCPUs'. The order is the cache's, a run's, a vCPU's. Which run a page is of changes under the cache's lock.
 - A number is given to another run only once every vCPU has been quiet since the last page went. In the monitor the marks lie behind the vCPU's return stack, and ring 3 can only read them.
 
 **Each context has one lookup table** (`Entry`) of 65,536 entries, for all vCPUs and all programs. What is in it leads to gates, so a switch or a TLBI changes nothing there, and one program's entry is shut for another that has something else at the address. That one walks, and writes its own over it.
@@ -746,7 +748,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     **No TLBI touches a unit, a link or a table entry**, and none looks at what has changed: whoever wants to run the code again walks. By address that is one walk for each vCPU that still uses the run, to the one page. After one of a whole space it is one for each page of a run, when the vCPU comes to that run again.
     ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So nothing that was found before a TLBI is good after it because the entry still says the same, and here nothing is.
     A `dsb` waits for a TLBI for all as for a drop, until every vCPU that may be in the code by a mark that was taken has been quiet. If no vCPU that is in one of the spaces has had a mark there since the last such wait, there is nobody to wait for.
-    A vCPU that never had a page doesn't get it after the entry has changed, even if others still may run it, as each asks its own tables under the cache's lock.
+    A vCPU that has not walked to a page before its entry changed doesn't get it afterwards, even if others still may run it, as each asks its own tables. One that had walked, and has not got the mark yet, looks a second time (section 7): if the TLBI has come meanwhile, it walks again, and else the TLBI takes the mark.
 
     **A drop may be overtaken by another.** The cache gives its lock up between two pages, so a second drop of the same may begin, or somebody come back, before the first is done. What the first wrote down at its
     start is then not its own any more. So each mark that is read after the lock was given up says whose it is:
@@ -758,7 +760,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | When the last unit that a drop is for was cut or put to sleep, which its `dsb` waits for | Nobody's. It is looked up at the end, over all that has not been freed, whoever dropped it |
     | How much still waits to be freed, when units make room | Nobody's. It is counted for all, so two that make room at once make it once |
     | A space is to be left, and its number free again | A ticket. The last drop that was announced has it, and a vCPU that comes to the space takes it away |
-    | Which of a run's pages a vCPU has still to look at | None is needed: marks, runs and what each vCPU has read are under the cache's lock, and so are the walks for them |
+    | Which of a run's pages a vCPU has still to look at | How far the run's log went, and how often the vCPU was made to forget, both read before the walk and again before the mark |
 
 11. **PAN forbids ring 0 the pages of ring 3**, the `Cpu` and the lookup tables among them. So those have two addresses, one for each ring, and `rbp` and
     `lookup` change with the level. Translated code does not notice.
@@ -792,14 +794,14 @@ Rust 2024, the toolchain in `rust-toolchain.toml`, `#![forbid(unsafe_op_in_unsaf
 
 ## 12. Pages of code without a space: what is built, and what is to come
 
-**Built: pages have no space, each vCPU finds them by itself, and a run of pages has one mark** (section 7, rules 3, 4 and 10; steps 1 to 4 of 12.10). It has a simpler form than the text below, as all of it is under the cache's one lock. The rest is to come, and needs what is said here:
+**Built: pages have no space, each vCPU finds them by itself, and a run of pages has one mark** (section 7, rules 3, 4 and 10; steps 1 to 4 of 12.10). It has a simpler form than the text below, as all but the asking is under the cache's one lock. The rest is to come, and needs what is said here:
 
 | | Built | To come |
 |---|---|---|
 | Marks (12.1, 12.2) | One byte for each run and vCPU, for the space that it is in: a switch takes those of one program out and puts those of the other in. That a page is global is noted with the page | Sets behind tables of their own (branch `sets`), if a switch turns out to cost too much |
-| Taking them (12.3), asking (12.4) | Under the lock, with the walks: so there is no second look, and nothing can come between | Without the lock, once each page has its own (step 7) |
+| Taking them (12.3), asking (12.4) | Under two short locks, the run's and the vCPU's, with the walks outside of them and a second look. The page is found, and one that sleeps wakes, under the cache's lock | Without that one, once each page has its own (step 7) |
 | Doubt (12.5) | A set in doubt loses all it has found, at once and by whoever does the TLBI. It looks at a run's pages when it next comes there | The same |
-| Runs (12.12) | Several for the addresses of one last-level table. Pages that don't stand for who asks leave together, for one new run, and whoever has the mark of the old one gets that of the new | The log without the lock |
+| Runs (12.12) | Several for the addresses of one last-level table. Pages that don't stand for who asks leave together, for one new run, and whoever has the mark of the old one gets that of the new. The log is under the run's lock | |
 | Sleep, `Recent` (12.9) | Kept for three: a page that nobody has been let into yet, one whose frame an `ic` named, and one that may move | Gone |
 | Moving (12.7) | As taking over: a page that sleeps, or whose run nobody has a mark for, once all were quiet. Links in and out are cut | Links that are cut are remembered |
 | Lookup tables | One for each context | One for each vCPU and context |

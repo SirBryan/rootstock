@@ -2,7 +2,7 @@
 //! It is not 0 once that vCPU has found the page by a walk of its own tables, until a `TLBI` or a drop takes it back.
 //! The gate in front of every entry that is reached from elsewhere asks for it.
 //!
-//! Bytes are written by whoever holds the cache's lock, and read by all others without it. So a mark is set before
+//! Bytes are written with the lock of what their vCPU has found, and read by all others without it. So a mark is set before
 //! its vCPU goes to the page, and whoever takes one waits, as after every drop, until all were quiet.
 
 use alloc::boxed::Box;

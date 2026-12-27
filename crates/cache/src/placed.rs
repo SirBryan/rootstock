@@ -102,7 +102,7 @@ impl Known {
 }
 
 /// Values in chunks that are made as they are needed, and never move.
-struct Chunked<T> {
+pub(crate) struct Chunked<T> {
     chunks: Box<[AtomicPtr<T>]>,
     value: fn() -> T,
     its: PhantomData<Box<[T]>>,
@@ -112,7 +112,7 @@ impl<T> Chunked<T> {
     const EACH: usize = CHUNK / size_of::<T>();
 
     /// Of up to `most` values, each `value()` at first.
-    fn new(most: usize, value: fn() -> T) -> Chunked<T> {
+    pub(crate) fn new(most: usize, value: fn() -> T) -> Chunked<T> {
         let chunks = (0..most.div_ceil(Self::EACH)).map(|_| AtomicPtr::new(ptr::null_mut()));
         Chunked {
             chunks: chunks.collect(),
@@ -121,7 +121,7 @@ impl<T> Chunked<T> {
         }
     }
 
-    fn get(&self, index: u32) -> Option<&T> {
+    pub(crate) fn get(&self, index: u32) -> Option<&T> {
         let chunk = self.chunks.get(index as usize / Self::EACH)?;
         let chunk = chunk.load(Ordering::Acquire);
         if chunk.is_null() {
@@ -135,7 +135,7 @@ impl<T> Chunked<T> {
 
     /// Makes the chunk with `index`, if there is none and there may be one. Returns the bytes that took. One
     /// caller at a time.
-    fn make(&self, index: u32) -> usize {
+    pub(crate) fn make(&self, index: u32) -> usize {
         let Some(chunk) = self.chunks.get(index as usize / Self::EACH) else {
             return 0;
         };
