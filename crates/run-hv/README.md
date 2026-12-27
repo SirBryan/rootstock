@@ -8,6 +8,8 @@ does:
 cargo xtask referee [--record] [PROGRAM...]
 ```
 
+A case of `bare` that is named runs as well, and its times are those of the chip without us: `cargo xtask referee begin`.
+
 The framework gives memory, the interrupt controller and the timers. The serial port and PSCI are this program's own. A
 register or instruction that the framework hands over instead of running it is answered as undefined.
 

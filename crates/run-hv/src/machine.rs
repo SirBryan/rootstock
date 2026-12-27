@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Barrier, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bare::{GICD, GICR, LOAD, PROGRAMS, Program, RAM, RAM_LEN, SERIAL};
+use bare::{CASES, GICD, GICR, LOAD, PROGRAMS, Program, RAM, RAM_LEN, SERIAL};
 
 use crate::hv::{self, CANCELED, CPSR, EXCEPTION, Error, Exit, PC, Vcpu, Vm};
 
@@ -14,7 +14,8 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// PSTATE at a start: EL1 on its own stack, all masked.
 const START: u64 = 0x3c5;
 
-/// Runs the programs, all if none is named. True if every one answered as recorded, or was recorded.
+/// Runs the programs, all if none is named. True if every one answered as recorded, or was recorded. Of a case that is named it
+/// writes what that says of this chip.
 pub(crate) fn referee(
     image: &Path,
     answers: &Path,
@@ -24,16 +25,21 @@ pub(crate) fn referee(
     let image = std::fs::read(image).map_err(|e| format!("{}: {e}", image.display()))?;
     if let Some(name) = names
         .iter()
-        .find(|name| PROGRAMS.iter().all(|p| p.name != **name))
+        .find(|name| PROGRAMS.iter().all(|p| p.name != **name) && cases(name).next().is_none())
     {
         return Err(format!("there is no program {name}").into());
     }
     let mut good = true;
+    for (number, cpus) in names.iter().flat_map(|name| cases(name)) {
+        let (text, end) = run(&image, number, cpus)?;
+        good &= end == End::Off;
+        println!("{text}ended by {end:?}");
+    }
     for (number, program) in PROGRAMS.iter().enumerate() {
         if !names.is_empty() && names.iter().all(|name| name != program.name) {
             continue;
         }
-        let (text, end) = run(&image, number, program)?;
+        let (text, end) = run(&image, number, program.cpus)?;
         let Program { name, answer, .. } = program;
         if end != End::Off {
             good = false;
@@ -50,6 +56,13 @@ pub(crate) fn referee(
         }
     }
     Ok(good)
+}
+
+/// The number of the case with a name, and its vCPUs.
+fn cases(name: &str) -> impl Iterator<Item = (usize, u32)> {
+    let all = CASES.iter().enumerate();
+    all.filter(move |(_, case)| case.name == name)
+        .map(|(n, case)| (PROGRAMS.len() + n, case.cpus))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,8 +97,8 @@ struct Machine {
     changed: Condvar,
 }
 
-fn run(image: &[u8], number: usize, program: &Program) -> Result<(String, End), Error> {
-    let cpus = program.cpus as usize;
+fn run(image: &[u8], number: usize, cpus: u32) -> Result<(String, End), Error> {
+    let cpus = cpus as usize;
     let vm = Vm::new(RAM, RAM_LEN as usize, (LOAD - RAM) as usize, image)?;
     vm.interrupts(GICD, GICR)?;
     let mut power = vec![Power::Off; cpus];
