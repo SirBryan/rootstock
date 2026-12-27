@@ -87,33 +87,46 @@ const MOST_PAGES: usize = 900;
 /// Units on their way to the store.
 #[derive(Default)]
 pub struct Batch {
-    records: BTreeMap<(PageDigest, Ctx), Vec<Image>>,
+    /// Of each page the units, and its place in `by_age`.
+    records: BTreeMap<(PageDigest, Ctx), (u64, Vec<Image>)>,
+    /// The pages in the order in which they last got a unit.
+    by_age: BTreeMap<u64, (PageDigest, Ctx)>,
+    ages: u64,
+    /// The bytes of the units.
     len: usize,
 }
 
 impl Batch {
     /// Adds a unit made from the page with this digest. False, and nothing changes, if there is no memory for it.
     pub fn add(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
-        let record = self.records.entry((page, ctx)).or_default();
-        let added = record.try_reserve(1).is_ok();
+        self.ages += 1;
+        let page = (page, ctx);
+        let (age, units) = self.records.entry(page).or_default();
+        self.by_age.remove(age);
+        self.by_age.insert(self.ages, page);
+        *age = self.ages;
+        let added = units.try_reserve(1).is_ok();
         if added {
-            record.push(unit.clone());
+            units.push(unit.clone());
             self.len += unit.bytes().len();
         }
         added
     }
 
-    /// Takes records out until there are as many bytes as that, or as many pages as a batch has, or all.
+    /// Takes records out until there are as many bytes as that, or as many pages as a batch has, or all. The pages that
+    /// got nothing for longest come first, as more of the others is on its way.
     fn split(&mut self, bytes: usize) -> Batch {
         let mut part = Batch::default();
         while part.size() < bytes
             && part.records.len() < MOST_PAGES
-            && let Some((page, record)) = self.records.pop_first()
+            && let Some((age, page)) = self.by_age.pop_first()
         {
-            let len = record.iter().map(|unit| unit.bytes().len()).sum::<usize>();
+            let units = self.records.remove(&page).map_or(Vec::new(), |its| its.1);
+            let len = units.iter().map(|unit| unit.bytes().len()).sum::<usize>();
             self.len -= len;
             part.len += len;
-            part.records.insert(page, record);
+            part.by_age.insert(age, page);
+            part.records.insert(page, (age, units));
         }
         part
     }
@@ -141,7 +154,7 @@ impl Batch {
         put_identity(&mut head, identity);
         let place = place(&head[8..]);
         let mut rows = Vec::with_capacity(self.records.len() * INDEX_ROW);
-        for ((page, ctx), units) in &self.records {
+        for ((page, ctx), (_, units)) in &self.records {
             let start = bytes.len();
             join(units, &mut bytes);
             let record = &bytes[start..];

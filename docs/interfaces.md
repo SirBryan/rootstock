@@ -515,7 +515,8 @@ multiple of 4096:
   macOS update nor another CPU needs the file cleared. Whoever appends goes to the next multiple of 4096 first, so that what follows a torn batch is found.
 - **Code runs from the cache's memory, never from the file.**
 - `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it for a unit that can be entered at a word before it translates, and hand it each new one. The file
-  gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
+  gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy) and `Sink` (`ready`: the batch before is done with; `append`). A batch has
+  1 MiB. It leaves once half of `Room::waiting` is on its way, with the pages that got nothing for longest, so that a page is not strewn over the file and a start reads it in few pieces. The rest leaves
   with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
 - **What several runs made of a page is placed all at once**, when the first of it is asked for in a space (`Kept::all`, `Cache::place_more`): each unit by itself would cost its first jump a walk, a copy of the page and a search in the file's records. Of units that

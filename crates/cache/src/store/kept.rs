@@ -29,8 +29,8 @@ pub trait Sink: File {
     }
 }
 
-/// A batch is handed over once it has this many bytes. It is what a crash can cost. With what one more record
-/// adds it stays below a power of two, as the monitor's heap has only such blocks.
+/// The bytes of a batch. With what one more record adds it stays below a power of two, as the monitor's heap has only such
+/// blocks.
 const BATCH: usize = 7 << 17;
 /// Units for one word of a page, each made from other words. The digest does not tell them apart if the ARM
 /// system had written to the page and code of it ran before the `IC`.
@@ -41,8 +41,9 @@ const FOR_A_WORD: usize = 4;
 pub struct Room {
     /// Units at hand. The page that was asked for longest ago goes first. One page takes half of it at most.
     pub at_hand: usize,
-    /// Units that wait for the batch before them to be written. What comes then is not kept. 0 if nothing is ever to go to
-    /// the file.
+    /// Units on their way to the file, 0 if none is ever to go there. Half of it is held back, so that what a run makes of a
+    /// page is not strewn over the file: that half is what a crash can cost. The other is for what comes while a batch is
+    /// written, and what comes then without room is not kept.
     pub waiting: usize,
     /// Which units this run has added to the file. One that is forgotten, and made again after it is no longer at hand, is
     /// added again.
@@ -72,6 +73,8 @@ pub struct Kept<'a> {
     store: Store,
     /// [`Room::at_hand`].
     at_hand: usize,
+    /// So many bytes on their way to the file stay here: [`Room::waiting`].
+    held: usize,
     new: Lock<New>,
 }
 
@@ -281,6 +284,7 @@ impl<'a> Kept<'a> {
             store,
             identity,
             at_hand: room.at_hand,
+            held: BATCH.max(room.waiting / 2),
             new: Lock::new(New {
                 batch: Batch::default(),
                 added: Halves::new(room.added),
@@ -496,7 +500,7 @@ impl<'a> Kept<'a> {
                 return;
             }
         }
-        self.hand_over(BATCH);
+        self.hand_over(self.held);
     }
 
     /// Forgets the units made from this word of a page, among others: others are to be made, which the file
@@ -1015,6 +1019,35 @@ mod tests {
             assert!(part.len() < 2 * BATCH && part.len().is_multiple_of(ALIGN));
         }
         assert_eq!(units_of(&disk.restarted()), WAITING / (BATCH / 2));
+    }
+
+    #[test]
+    fn a_page_that_gets_units_all_the_time_is_in_the_file_as_few_records() {
+        const ROUNDS: u64 = 200;
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let words: Vec<u32> = (0..ROUNDS as u32).collect();
+        for round in 0..ROUNDS as u32 {
+            let unit = Unit {
+                code: vec![0x90],
+                entries: vec![EntryPoint {
+                    word: round,
+                    host: 0,
+                }],
+                used: once(round..round + 1).collect(),
+                ..Unit::default()
+            };
+            kept.put(PageDigest(0), Ctx(0), round, &unit, &words);
+            let mut other = full(0);
+            other.code.resize(BATCH / 10, 0x90);
+            let page = PageDigest(1 + u64::from(round));
+            kept.put(page, Ctx(0), 3, &other, &WORDS);
+        }
+        while !kept.save() {}
+        let disk = disk.restarted();
+        assert!(disk.start.len() > 15 * BATCH);
+        let store = Store::open(&disk, &IDENTITY, usize::MAX);
+        assert_eq!(store.records(&disk, PageDigest(0), Ctx(0)).count(), 1);
     }
 
     /// The page does not go back to the old unit whenever it is read again, and the new one is in the file once.
