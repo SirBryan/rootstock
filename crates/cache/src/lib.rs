@@ -1274,6 +1274,9 @@ impl Cache {
         why: Why,
         lacks: impl Fn(&Inner) -> bool,
     ) -> Moment {
+        if lacks(&inner) {
+            inner = self.sleep_unused(inner);
+        }
         while lacks(&inner)
             && let Some(key) = inner.oldest(levels.clone())
         {

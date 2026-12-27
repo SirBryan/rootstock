@@ -1849,6 +1849,39 @@ fn pages_that_sleep_make_room_before_all_others() {
 }
 
 #[test]
+fn pages_that_nobody_has_found_make_room_before_older_ones_that_are_run() {
+    let (b, _) = marking();
+    let units = CODE as u64 / 64;
+    // Two programs, one after the other. The second has ended.
+    let page = |n| key(n, A + n * PAGE);
+    for n in 0..units {
+        let program = n / (units / 2);
+        b.cache.go_to(0, SpaceId::own(program as u16, 0));
+        let key = page(n);
+        let unit = image(&piece(0, 0));
+        b.cache
+            .place(key, b.cache.now(), None, &unit, &b.at)
+            .unwrap();
+        let found = b.cache.find(0, &key, 0, b.cache.now(), |pages| {
+            for page in pages {
+                let is_own = page.key.frame / (units / 2) == program;
+                page.found = is_own.then_some(Mapping::PAGE);
+            }
+        });
+        assert!(found.is_some());
+    }
+    b.cache.go_to(0, SpaceId::own(0, 0));
+    b.cache.forget(None, SpaceId::all_of(1), EVERYWHERE);
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    b.cache.make_room(EL0);
+    let share = units / u64::from(ROOM);
+    let inner = b.cache.inner.lock();
+    let is_there = |n| inner.pages.contains_key(&page(n));
+    let gone: Vec<u64> = (0..units).filter(|&n| !is_there(n)).collect();
+    assert_eq!(gone, (units / 2..units / 2 + share).collect::<Vec<_>>());
+}
+
+#[test]
 fn making_room_again_and_again_drops_everything() {
     let b = bench();
     for frame in 0..CODE as u64 / 64 {

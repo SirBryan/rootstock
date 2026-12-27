@@ -29,7 +29,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::RangeInclusive;
+use core::ops::{Bound, RangeInclusive};
 
 use unit::{Ctx, SpaceId};
 
@@ -879,6 +879,30 @@ impl Cache {
             names.unmarked += unmarked;
         }
         last
+    }
+
+    /// Has all pages sleep that nobody has a mark for, so that they make room before those that are run. When a page was asked for
+    /// last doesn't tell: one that is run all the time is asked for once.
+    pub(crate) fn sleep_unused<'a>(&self, mut inner: Guard<'a, Inner>) -> Guard<'a, Inner> {
+        let mut last = Bound::Unbounded;
+        while let Some(runs) = &self.runs
+            && let Some(names) = &inner.runs
+            && let Some((&whose, numbers)) = names.at.range((last, Bound::Unbounded)).next()
+        {
+            let unused = |number: &&u32| runs.is_unused(**number, &self.moments);
+            let unused: Vec<u32> = numbers.iter().filter(unused).copied().collect();
+            for number in unused {
+                let run = runs.run(number);
+                let pages = run.map(|run| run.pages.0.iter().map(|&(key, _)| key).collect());
+                let pages: Vec<Key> = pages.unwrap_or_default();
+                for key in pages {
+                    self.put_to_sleep(&mut inner, key);
+                }
+            }
+            last = Bound::Excluded(whose);
+            inner = inner.give_way();
+        }
+        inner
     }
 
     /// Without marks nobody knows who has found what: the pages are for whoever finds them again.
