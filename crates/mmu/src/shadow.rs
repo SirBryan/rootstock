@@ -1332,38 +1332,42 @@ impl View {
         let Some(of) = walker.last_table(va, false) else {
             return false;
         };
-        // The entries for one page of ARM's lie side by side: a fill makes them all, and they go together.
-        let step = of.page_bits() - PAGE_BITS;
+        // The entries for one page of ARM's lie side by side: a fill makes them all, and they go together. So the first
+        // says it for all.
+        let step = 1 << (of.page_bits() - PAGE_BITS);
         let index = |va: u64| (va >> PAGE_BITS) as usize % PAGES;
-        let (first, end) = (index(va) >> step << step, index(last) + 1);
+        let lines = !0 << (index(va) / LINE) & !0 >> (63 - index(last) / LINE);
         let start = va & !((1 << LARGE_BITS) - 1);
         // What is not the address in an entry and in ARM's, in the last pair that was looked at closely. The next ones
         // are most often of the same kind.
-        let mut kinds = None;
+        let mut kinds = (0, 0);
         let mut differs = differs(h, walker);
-        let filled = h.load(self.filled + table);
-        for index in (first..end).step_by(1 << step) {
-            if filled >> (index / LINE) & 1 == 0 {
-                continue;
-            }
-            let entry = h.load(self.pool + table * WORDS + index);
-            if entry & PRESENT == 0 {
-                continue;
-            }
-            let at = start | (index as u64) << PAGE_BITS;
-            let Some(arm) = of.entry(h, of.index(at)) else {
-                return false;
-            };
-            let kind = Some((entry & !ADDRESS, arm & !ARM_ADDRESS));
-            // How large one of a run counts as is not said by its kind.
-            let runs = arm >> 52 & 1 != 0;
-            if runs || kind != kinds {
+        for line in ones(h.load(self.filled + table) & lines) {
+            let end = (line + 1) * LINE;
+            let mut next = (line * LINE + step - 1) & !(step - 1);
+            // Which of them are there is as good as by chance, so the CPU isn't made to guess it.
+            while next < end {
+                let index = next;
+                next += step;
+                let entry = h.load(self.pool + table * WORDS + index);
+                let at = start | (index as u64) << PAGE_BITS;
+                let Some(arm) = of.entry(h, of.index(at)) else {
+                    return false;
+                };
+                let kind = (entry & !ADDRESS, arm & !ARM_ADDRESS);
+                let other = (kind.0 ^ kinds.0)
+                    | (kind.1 ^ kinds.1)
+                    | (entry & ADDRESS ^ h.guest_physical(arm & ARM_ADDRESS));
+                if other & (entry & PRESENT).wrapping_neg() == 0 {
+                    continue;
+                }
                 if differs(entry, at) {
                     return false;
                 }
-                kinds = kind.filter(|_| !runs);
-            } else if entry & ADDRESS != h.guest_physical(arm & ARM_ADDRESS) {
-                return false;
+                // How large one of a run counts as is not said by its kind.
+                if arm >> 52 & 1 == 0 {
+                    kinds = kind;
+                }
             }
         }
         true
