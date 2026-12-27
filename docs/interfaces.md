@@ -188,7 +188,7 @@ a number, so the file holds answers alone: a change to how they are made needs a
 4 to about 45 instructions that share some registers, with loops, calls and accesses to the window. `block::trace` runs its instructions one at a time, and the recording has a hash of each trace as the chip
 made it, over the registers after every instruction. So a machine whose trace has that hash knows every state in between, and `compare_blocks` holds the block as a whole to it. A block that comes out otherwise
 is told without the instructions that the mistake does not need. `compare_disturbed` also interrupts it after each host instruction in turn, and again and again in one run, or has each access fault once, and once for each page of 4 KiB:
-what is found then must be the state between two instructions. What a unit must not count on afterwards is overwritten: the upper halves of `ymm`, and `k0` to `k7`; and, by the runtime of every build with debug assertions, the places in `Vcpu` of registers that the unit has in the host's. `compare_program` does all of
+what is found then must be the state between two instructions. What a unit must not count on afterwards is overwritten: the upper halves of `ymm`, which the way in then has to clear (section 9, rule 2), and `k0` to `k7`; and, by the runtime of every build with debug assertions, the places in `Vcpu` of registers that the unit has in the host's. `compare_program` does all of
 this with any `Case`. A `Machine` takes part in that as `Disturbed`:
 
 ```rust
@@ -650,7 +650,10 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 2. **Interrupts** may arrive at any host byte. `Row.commit` is the first host byte after which the instruction must not be started again: behind its first store, atomic or register
    change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
    A row whose `commit` is 0 has no such byte at all: its first one is already past the start, so an interrupt is never taken there, and the steps go on to the next row.
-   A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them.
+   A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them, unless it is zero.
+   **The upper halves of the vector registers are zero after every way into a unit that loads the registers from `Frame`**, as every such load has a VEX or EVEX prefix, which clears them: the monitor's `go` and `run-user`'s `enter`.
+   A way back that loads none leaves them as they were: an interrupt that the monitor answers in its vector, and a signal after which the kernel goes on. A single step comes back by one or the other. So a register of 32 zero bytes that a store of
+   the same ARM instruction read is good for the next one, wherever control was in between.
    After a fault that the runtime had mended, the row starts again from its first byte unless `commit` is past, for the same reason.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
    walk of that space's tables, with execute permission, under rule 6. One such walk is good for the whole page until a drop puts it to sleep, for every vCPU in that space or, if the page belongs to a region or to
