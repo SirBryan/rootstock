@@ -3778,6 +3778,32 @@ fn who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went() {
     }
 }
 
+/// The kernel puts another page in its place, and tells this vCPU alone of all addresses around it. The way back to the middle of a
+/// unit then goes by what the tables say, though the vCPU gets other runs back at once that it lost the same way.
+#[test]
+fn who_comes_back_to_the_middle_of_a_unit_that_it_dropped_for_itself_walks_again() {
+    for global in [false, GLOBAL] {
+        for asid in [None, Some(1)] {
+            let drop = Drop::Pages {
+                va: 0,
+                count: PAGES,
+                asid,
+            };
+            let goes = [Run(0), Back(0), Run(PAGE), Back(PAGE), Back(0), Back(0)];
+            let change = [Write(last(0), page(frame(9), global)), Dsb];
+            let tlbi = [Tlbi(drop, All::Here), Dsb];
+            for again in [&[Back(0), Back(PAGE), Back(0)][..], &[Back(PAGE), Back(0)]] {
+                let first = [&goes[..], &tlbi, again, &change, &tlbi, again, again].concat();
+                hold(&History {
+                    words: tables(&[&[Some(0)]], global),
+                    cpus: vec![(A, first), (A, goes.to_vec())],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
 /// Two programs have other code at one address, and a vCPU remembers one place for both. Or the second is the first with other
 /// tables, and has its number.
 #[test]
