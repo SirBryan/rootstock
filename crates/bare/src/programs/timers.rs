@@ -307,6 +307,21 @@ fn interrupted() {
 
     COUNT.store(0, SeqCst);
     AGAIN.store(1000, SeqCst);
+    next();
+    // The call is one by which macOS sets a key. Whether there is one is up to the firmware, but not that it
+    // comes back, nor that it lets the interrupts in.
+    // SAFETY: the handler keeps all other registers and ends the endless loop.
+    unsafe {
+        asm!("adr x30, 3f", "msr daifclr, #3", "2: mov w0, #3", "movk w0, #0xc100, lsl #16", "hvc #0", "b 2b",
+            "3: msr daifset, #3", out("x30") _, clobber_abi("C"))
+    };
+    say!(
+        "an endless loop of calls at el1: {} interrupts",
+        COUNT.load(SeqCst)
+    );
+
+    COUNT.store(0, SeqCst);
+    AGAIN.store(1000, SeqCst);
     hook(Some(tick));
     next();
     let (mut a, mut b, mut c, mut rounds) = (0_u64, 1_u64, 0_u64, 0_u64);

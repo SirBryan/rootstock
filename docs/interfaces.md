@@ -274,6 +274,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `Walk` | The same behind a gate that was shut (section 7): the tables are not asked, as what they have is not for this vCPU. No unit names it |
 | `Link(exit)` | A direct branch not yet linked |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |
+| `Hvc` in EL1 | Only for what the unit does not answer itself: `hvc #0` with one of `el1::psci::OFTEN` in W0, by which macOS sets keys at each switch between programs, is X0 = 0 and nothing else, as nothing here has a key |
 | `FloatTrapped` | The same, for every instruction with a V register and MRS and MSR of FPCR and FPSR, in a unit whose `Ctx` has `fp_trapped`: CPACR_EL1.FPEN |
 | `SysRead`, `SysWrite` | A system register that is more than a word of `Vcpu`; also FPSR, a write of FPCR, and `MSR` of an immediate |
 | `Tlbi`, `Ic`, `Dc`, `At` | Maintenance |
@@ -575,7 +576,7 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
   a CR3. With PAN set, EL1 reaches no page of the low half that programs may reach too. So while the tables in use have no other there, no mapping of the high half is for one ASID
   alone, and EL1 runs only code that all spaces share, the host sets `Private.may_switch`. Such a unit then stores the register and `Private.switched`, and goes on with the CPU's tables of before.
   **Whatever could reach the low half asks the host first**: `low_end` is 0 from the write on, so the next `LDTR` or `STTR` asks before it goes by hand, and so does `MSR PAN, #0`: if `switched` is set they call `Tables` and begin again. The short ways of `ERET` and of a fault have the host change the tables first;
-  everything else is a fault or a stub. The host changes the tables as soon as `enter` is over, before it does anything else. In the high half nothing has to wait for that: what is mapped there stays until
+  everything else is a fault or a stub. An `hvc` that a unit answers (section 5) asks nobody, no more than an `ISB` does: it reaches no memory. The host changes the tables as soon as `enter` is over, before it does anything else. In the high half nothing has to wait for that: what is mapped there stays until
   a TLBI anyway, and what is not is a fault. The unit writes the register first and `switched` right behind it, so that the host never sees to half of a write that an interrupt stopped.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
 - CR0.AM stays 0, as AC in ring 3 would otherwise mean alignment faults.

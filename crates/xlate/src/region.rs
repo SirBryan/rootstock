@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::mem::take;
 use core::ops::Range;
 
-use a64::{Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
+use a64::{ExcOp, Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use runtime::Peek;
 use unit::{Ctx, Words};
 
@@ -117,8 +117,8 @@ pub(crate) enum Kind {
     Exception,
 }
 
-impl From<Flow> for Kind {
-    fn from(flow: Flow) -> Kind {
+impl Kind {
+    fn of(inst: &Inst, flow: Flow, ctx: Ctx) -> Kind {
         match flow {
             Flow::Next => Kind::Next,
             Flow::Jump(_) => Kind::Jump,
@@ -126,6 +126,7 @@ impl From<Flow> for Kind {
             Flow::Call(_) | Flow::CallReg => Kind::Call,
             Flow::JumpReg => Kind::JumpReg,
             Flow::Ret => Kind::Ret,
+            Flow::Exception if is_call(inst, ctx) => Kind::Next,
             Flow::Exception => Kind::Exception,
         }
     }
@@ -281,9 +282,22 @@ pub(crate) fn after(word: u32, inst: &Inst, flow: Flow, ctx: Ctx) -> After {
         Flow::Cond(offset) => (true, to(offset)),
         // The function called is another unit's. It comes back to the next instruction.
         Flow::Call(_) | Flow::CallReg => (true, None),
-        Flow::JumpReg | Flow::Ret | Flow::Exception => (false, None),
+        Flow::Exception => (is_call(inst, ctx), None),
+        Flow::JumpReg | Flow::Ret => (false, None),
     };
     After { next, jump }
+}
+
+/// Whether this is a call of EL1 to the machine's firmware. Units answer some of them, and most come back.
+pub(crate) fn is_call(inst: &Inst, ctx: Ctx) -> bool {
+    let is_hvc = matches!(
+        inst,
+        Inst::Exc {
+            op: ExcOp::Hvc,
+            imm: 0
+        }
+    );
+    is_hvc && ctx.has(Ctx::EL1)
 }
 
 /// Whether an instruction that branches nowhere is one the runtime goes on after by itself.
@@ -317,7 +331,7 @@ pub(crate) fn waits(op: HintOp) -> bool {
 pub(crate) fn goes_on(word: u32, ctx: Ctx) -> bool {
     let inst = decode(word);
     let flow = inst.flow();
-    after(0, &inst, flow, ctx).next && Kind::from(flow) != Kind::Call
+    after(0, &inst, flow, ctx).next && Kind::of(&inst, flow, ctx) != Kind::Call
 }
 
 /// Whether functions begin like this. Behind a call, it means that the call does not come back, and what
@@ -372,7 +386,7 @@ fn ways(raw: u32, word: u32, ctx: Ctx, sure: bool) -> (After, Kind) {
     } else {
         let inst = decode(raw);
         let flow = inst.flow();
-        return (after(word, &inst, flow, ctx), Kind::from(flow));
+        return (after(word, &inst, flow, ctx), Kind::of(&inst, flow, ctx));
     };
     (After { next, jump }, kind)
 }
@@ -646,7 +660,7 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
             return None;
         } else {
             let flow = inst.flow();
-            (after(word, &inst, flow, ctx), Kind::from(flow))
+            (after(word, &inst, flow, ctx), Kind::of(&inst, flow, ctx))
         };
         let switch = if kind == Kind::JumpReg {
             let own = branches.iter().position(|&(at, _)| at == word);
@@ -655,14 +669,19 @@ fn steps(from: Start<'_>, reached: Reached, buffers: &mut Buffers) -> Option<Reg
         } else {
             None
         };
+        // A call has its function's number in X0, and its answer.
+        let own = Mask {
+            x: is_call(&inst, ctx).into(),
+            ..Mask::default()
+        };
         steps.push(Step {
             word,
             inst,
             leader: leaders.has(word),
             live: ALL,
             needs: 0,
-            uses: inst.uses(),
-            defs: inst.defs(),
+            uses: inst.uses() | own,
+            defs: inst.defs() | own,
             next: after.next,
             kind,
             jump: match after.jump {
@@ -773,7 +792,10 @@ mod tests {
         let told = |raw: u32| {
             let inst = decode(raw);
             let flow = inst.flow();
-            (after(100, &inst, flow, Ctx::EL1), Kind::from(flow))
+            (
+                after(100, &inst, flow, Ctx::EL1),
+                Kind::of(&inst, flow, Ctx::EL1),
+            )
         };
         let mut raw = 1u32;
         for at in 0..4_000_000u32 {
@@ -816,6 +838,33 @@ mod tests {
         assert_eq!(leaders(&steps), [1, 4]);
         let steps = reach(&code, 5, 100);
         assert_eq!(words(&steps), [5, 6]);
+    }
+
+    #[test]
+    fn a_region_goes_on_behind_a_call_of_the_kernels_to_the_firmware() {
+        const HVC: u32 = 0xd400_0002;
+        const HVC_1: u32 = 0xd400_0022;
+        const SMC: u32 = 0xd400_0003;
+        for (word, ctx, all) in [
+            (HVC, Ctx::EL1, true),
+            (HVC, Ctx(0), false),
+            (HVC_1, Ctx::EL1, false),
+            (SMC, Ctx::EL1, false),
+        ] {
+            let code = [word, NOP, RET];
+            let region = region(
+                &code,
+                0,
+                100,
+                ctx,
+                &Words::NONE,
+                &mut NoPeek,
+                &mut Buffers::default(),
+            );
+            let expected: &[u32] = if all { &[0, 1, 2] } else { &[0] };
+            assert_eq!(words(&region.steps), expected, "{word:#x} {ctx:?}");
+            assert_eq!(goes_on(word, ctx), all);
+        }
     }
 
     #[test]

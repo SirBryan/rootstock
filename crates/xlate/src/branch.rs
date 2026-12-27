@@ -7,11 +7,13 @@
 use core::mem::offset_of;
 
 use a64::{Auth, BarrierOp, BranchOp, ExcOp, HintOp, Inst, Reg, SysOp, SysReg};
+use el1::psci;
 use state::{Cpu, Private, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
 use crate::asm::{Alu, Cc, Mem, Near, RAX, RCX, RDX, RSP, Rm, Shift, Width};
 use crate::emit::{Away, Done, Emitter, Test, Uncovered};
+use crate::region::is_call;
 use crate::system::DC_ZVA;
 
 impl Emitter<'_> {
@@ -89,6 +91,7 @@ impl Emitter<'_> {
                 self.asm.mov_imm(RDX, imm.into());
                 self.stub(Stub::Svc);
             }
+            Inst::Exc { .. } if is_call(inst, self.ctx) => self.call_firmware(),
             Inst::Exc { op, .. } => self.stub(match op {
                 ExcOp::Hvc => Stub::Hvc,
                 ExcOp::Brk => Stub::Brk,
@@ -145,6 +148,30 @@ impl Emitter<'_> {
         let jump = self.asm.jump();
         self.leave(jump, Away::For(Stub::DsbIsh), false);
         self.asm.land(none);
+    }
+
+    /// `HVC #0` at EL1. Setting keys of signatures is all that a kernel calls often, at each switch between
+    /// programs, and nothing here has any. The host does the other functions.
+    fn call_firmware(&mut self) {
+        // The comparison overwrites EFLAGS, and every flag outlives the call.
+        if !self.have_saved() {
+            return;
+        }
+        let (first, last) = psci::OFTEN.into_inner();
+        self.copy(Width::B32, RAX, Reg(0));
+        self.asm
+            .alu_imm(Width::B32, Alu::Sub, RAX, first.cast_signed());
+        self.asm
+            .alu_imm(Width::B32, Alu::Cmp, RAX, (last - first).cast_signed());
+        let other = self.asm.jump_if(Cc::A);
+        self.leave(other, Away::For(Stub::Hvc), false);
+        // As the way through the hypervisor would have it, like an ISB.
+        if self.orders_the_counter(self.here()) {
+            self.asm.wait_for_all();
+        }
+        let to = self.dest(Reg(0), RAX);
+        self.asm.mov_imm(to, 0);
+        self.write(Reg(0), to);
     }
 
     /// The word that a branch by `off` bytes goes to.

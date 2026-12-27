@@ -520,7 +520,8 @@ fn cleaning(t: &Test, b: &mut Bench) {
 }
 
 /// EL1 goes from tables to tables by TTBR0_EL1 or by the ASID in TTBR1_EL1 as well, through empty ones. Units
-/// only note that, and whatever reaches the low half next finds the last ones there.
+/// only note that, and whatever reaches the low half next finds the last ones there. Setting a key in between, as macOS
+/// does at each switch, is no reason to change the tables: that reaches nothing.
 fn switches(t: &Test, b: &mut Bench) {
     const ASID_IN_TTBR1: u64 = 1 << 22;
     if b.el == El::El0 {
@@ -582,6 +583,11 @@ fn switches(t: &Test, b: &mut Bench) {
                 msr(SysReg::TTBR1_EL1, 11 + 2 * n),
                 ISB,
                 msr(SysReg::TTBR0_EL1, 10 + 2 * n),
+                add(15, 0, 0),
+                movz(0, 0xc100, 16),
+                add(0, 0, 3),
+                HVC,
+                add(0, 15, 0),
                 ISB,
             ]
         };

@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use a64::SysReg;
 use cache::PAGE as ARM_PAGE;
-use el1::Absent;
+use el1::{Absent, psci};
 use runtime::{Memory, Stopped};
 use state::Vcpu;
 use unit::Ctx;
@@ -121,6 +121,7 @@ pub(super) fn run(number: u32) -> ! {
         all(&mut b);
     }
     kernel_state(&mut b);
+    firmware(&mut b);
     kernel_registers(&mut b);
     let_in(&mut b);
     timer_control(&mut b);
@@ -473,6 +474,38 @@ fn barriers(b: &mut Bench) {
             svc(WELL),
         ];
         assert_eq!(waits(&compares), (1, 1, 0));
+    }
+}
+
+/// Calls to the firmware leave all registers and flags as [`psci::hvc`] does, whether the unit answers them or
+/// the host, and wherever an interrupt comes in between.
+fn firmware(b: &mut Bench) {
+    let at = own(b.number);
+    load(at, &[CMP_X0_X1, HVC, CSET_X3_EQ, svc(WELL)]);
+    let keys = (0xc100_0000..=0xc100_0007).chain([0xc100_00f0]);
+    // The function's number is in W0.
+    let wide = [0xc100_0003 | 1 << 63, 0xc100_0001 | 1 << 32];
+    let others = [0, 0x4100_0003, 0x8000_0000, 0x8400_0000, 0x8300_ff01];
+    for function in keys.chain(wide).chain(others) {
+        for equal in [true, false] {
+            for round in 0..rounds(20) {
+                let mut registers = [(0, 0); 31];
+                for (n, (at, value)) in registers.iter_mut().enumerate() {
+                    (*at, *value) = (n, !(n as u64) << 7 | round);
+                }
+                registers[0].1 = function;
+                if equal {
+                    registers[1].1 = function;
+                }
+                apic::deadline(x86::rdtsc() + round * 200);
+                b.run(at, &registers);
+                let mut long = Box::new(b.vcpu.clone());
+                long.cpu.x = registers.map(|(_, value)| value);
+                let _ = psci::hvc(&mut long, 0, &[]);
+                long.cpu.x[3] = equal.into();
+                assert_eq!(b.vcpu.cpu.x, long.cpu.x, "{function:#x}");
+            }
+        }
     }
 }
 

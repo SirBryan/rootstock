@@ -8,6 +8,7 @@
 //! them are here: a vCPU that has waited for a lock for a while sleeps, and who gives the lock to it wakes it
 //! ([`Call::AwaitKick`], [`Call::Kick`]).
 
+use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use state::Vcpu;
@@ -87,6 +88,17 @@ const KEYS: [u32; 7] = [
     0xc100_0006,
     0xc100_00f0,
 ];
+/// Those of them that a kernel calls at each switch between programs, and their neighbours: one start of macOS made 297,819
+/// calls, all but 16 with the numbers 0xc100_0003 to 5. All there is to do is X0 = 0, so that a unit does it.
+pub const OFTEN: RangeInclusive<u32> = 0xc100_0002..=0xc100_0006;
+const _: () = {
+    let mut at = 0;
+    while at < 5 {
+        assert!(KEYS[at + 1] == *OFTEN.start() + at as u32);
+        at += 1;
+    }
+    assert!(KEYS[at] == *OFTEN.end());
+};
 /// Asks which keys there are at the start: in X1 to X3 that of the A pair, of the B pair, and of EL0. The
 /// kernel gives them to its own first task and to programs that have no keys of their own.
 const DEFAULT_KEYS: u32 = 0xc100_0001;
