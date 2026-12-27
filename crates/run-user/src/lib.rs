@@ -35,6 +35,8 @@ mod limit;
 ))]
 mod memory;
 #[cfg(target_arch = "x86_64")]
+mod misled;
+#[cfg(target_arch = "x86_64")]
 mod program;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod small;
@@ -63,6 +65,8 @@ pub use features::features;
     all(target_arch = "aarch64", target_os = "linux")
 ))]
 pub use memory::Error;
+#[cfg(target_arch = "x86_64")]
+pub use misled::Misled;
 #[cfg(target_arch = "x86_64")]
 pub use program::{HWCAP, RunError, run, run_then};
 #[cfg(target_arch = "x86_64")]

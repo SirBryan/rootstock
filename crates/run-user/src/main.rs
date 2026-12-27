@@ -1,8 +1,9 @@
-//! `run-user [--store FILE] PROGRAM [ARGS...]`: runs a static arm64 Linux program, with the environment
+//! `run-user [--store FILE] [--misled SEED] PROGRAM [ARGS...]`: runs a static arm64 Linux program, with the environment
 //! this one has.
 //!
 //! On an x86-64 host it is translated. With a store, what is translated is kept in that file, and the
-//! next run takes it from there. On an arm64 one it runs in place, and there is nothing to keep.
+//! next run takes it from there. `--misled` is a test of the translator: see `src/misled.rs`. On an arm64
+//! host the program runs in place, and there is nothing to keep or to mislead.
 //!
 //! It ends as the program did: with its status, or with 128 and the number of the signal that ended
 //! it. 125 says that it was not the program's doing.
@@ -39,13 +40,17 @@ fn start() -> Result<u8, String> {
     use run_user::End;
 
     let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let mut store = None;
-    if arguments.first().is_some_and(|first| first == "--store") {
+    let mut option = |name: &str| {
+        if arguments.first().is_none_or(|first| first != name) {
+            return Ok(None);
+        }
         if arguments.len() < 2 {
             return Err(host::USAGE.to_owned());
         }
-        store = arguments.drain(..2).next_back();
-    }
+        Ok(arguments.drain(..2).next_back())
+    };
+    let store = option("--store")?;
+    let misled = option("--misled")?;
     let name = arguments.first().ok_or(host::USAGE)?;
     let named = |error| format!("{}: {error}", name.display());
     let path = std::fs::canonicalize(name).map_err(named)?;
@@ -68,7 +73,7 @@ fn start() -> Result<u8, String> {
     };
 
     let mut os = StdOs::new().map_err(|error| format!("the standard streams: {error}"))?;
-    let end = host::run(&program, store.as_deref(), &mut os)
+    let end = host::run(&program, store.as_deref(), misled.as_deref(), &mut os)
         .map_err(|error| format!("{}: {error}", name.display()))?;
     match end {
         End::Status(status) => Ok(status),
@@ -88,14 +93,16 @@ mod host {
     use by_hand::Translator;
     use cache::store::{Kept, Room};
     use linux_user::{Program, StdOs};
-    use run_user::{End, HWCAP, StoreFile, features, identity};
+    use run_user::{End, HWCAP, Misled, StoreFile, features, identity};
     use state::Plan;
 
-    pub(crate) const USAGE: &str = "usage: run-user [--store FILE] PROGRAM [ARGS...]";
+    pub(crate) const USAGE: &str =
+        "usage: run-user [--store FILE] [--misled SEED] PROGRAM [ARGS...]";
 
     pub(crate) fn run(
         program: &Program<'_>,
         store: Option<&OsStr>,
+        misled: Option<&OsStr>,
         os: &mut StdOs,
     ) -> Result<End, Box<dyn Error>> {
         /// Bytes for the units that stay in memory, and what is known of others.
@@ -108,14 +115,15 @@ mod host {
         let mut translator = Translator::new(plan.clone());
         let by = identity(&translator, HWCAP);
         let kept = store.as_ref().map(|file| Kept::open(file, by, ROOM));
-        Ok(run_user::run(
-            program,
-            HWCAP,
-            os,
-            &mut translator,
-            &plan,
-            kept.as_ref(),
-        )?)
+        let kept = kept.as_ref();
+        let Some(seed) = misled else {
+            let ran = run_user::run(program, HWCAP, os, &mut translator, &plan, kept);
+            return Ok(ran?);
+        };
+        let seed = seed.to_str().and_then(|seed| seed.parse().ok());
+        let mut translator = Misled::new(translator, seed.ok_or("--misled wants a number")?);
+        let ran = run_user::run(program, HWCAP, os, &mut translator, &plan, kept);
+        Ok(ran?)
     }
 }
 
@@ -136,10 +144,11 @@ mod host {
     pub(crate) fn run(
         program: &Program<'_>,
         store: Option<&OsStr>,
+        misled: Option<&OsStr>,
         os: &mut StdOs,
     ) -> Result<End, Box<dyn Error>> {
-        if store.is_some() {
-            return Err("nothing is translated here, so there is nothing to keep".into());
+        if store.is_some() || misled.is_some() {
+            return Err("nothing is translated here, to keep or to mislead".into());
         }
         Ok(run_user::run(program, [HWCAP, 0], os)?)
     }

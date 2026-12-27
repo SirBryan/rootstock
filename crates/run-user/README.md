@@ -8,7 +8,7 @@ Runs ARM code in an ordinary process: translated on x86-64, on Linux or macOS, a
 - `run-user` runs a whole static arm64 Linux program, with [`linux-user`](../linux-user) for its system calls:
 
 ```sh
-cargo run --release -p run-user -- [--store FILE] PROGRAM [ARGS...]
+cargo run --release -p run-user -- [--store FILE] [--misled SEED] PROGRAM [ARGS...]
 ```
 
 With a store, what is translated is kept in that file, and the next run takes it from there. It holds the program's code
@@ -23,7 +23,8 @@ says which word it was. `Tester` takes any translator: xlate's own tests give it
 one, in `src/small.rs`, whose units they know byte by byte.
 
 Real programs, busybox, Lua, SQLite's own tests, a C compiler and Python among them, are built in a container on an ARM
-host with Docker, where each also shows what is right. Any x86-64 host then compares, without a store and with one:
+host with Docker, where each also shows what is right. Any x86-64 host then compares, without a store, with one, and
+with units made by false words (`--misled`):
 
 ```sh
 cargo xtask programs make DIR
@@ -51,6 +52,7 @@ cargo timed -p run-user --bench store
 - `src/thread.rs` and `src/thread/`: into translated code and out of it, by stubs and by signals.
 - `src/tester.rs`: one instruction case. `src/program.rs`, `src/main.rs`: one program.
 - `src/store.rs`: the translation file as an ordinary file.
+- `src/misled.rs`: a translator that is told false words, tables, pointers and hints wherever a unit doesn't list them.
 - `src/features.rs`: what the host's CPU has beyond the least. `run-user` translates for all of it.
 
 It takes over SIGSEGV, SIGBUS, SIGTRAP, SIGFPE and SIGURG of its process, and passes on what does not come from

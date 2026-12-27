@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::vm::succeeded;
 
 const IMAGE: &str = "alpine:3.20";
+const MISLED: &str = "-misled";
 /// Far more than any takes, even beside other work.
 const LIMIT: Duration = Duration::from_secs(300);
 /// All that a program finds in its environment.
@@ -256,7 +257,8 @@ fn make(root: &Path, directory: &Path) -> io::Result<bool> {
     Ok(right)
 }
 
-/// Runs the programs as they are, then twice with a store: once to fill it, once to take from it.
+/// Runs the programs as they are, then twice with a store: once to fill it, once to take from it. And once with units that
+/// were made with false words around theirs, which must not matter (`crates/run-user/src/misled.rs`).
 fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
     let target = root.join("target");
     let build = Command::new("cargo")
@@ -296,11 +298,15 @@ fn compare(root: &Path, directory: &Path, wanted: &[&str]) -> io::Result<bool> {
             ("", None),
             ("-filling", Some(&store)),
             ("-stored", Some(&store)),
+            (MISLED, None),
         ] {
             let mut command = Command::new(target.join("release/run-user"));
             command.current_dir(directory).env_clear().envs(ENVIRONMENT);
             if let Some(store) = store {
                 command.arg("--store").arg(store);
+            }
+            if how == MISLED {
+                command.args(["--misled", "1"]);
             }
             command.arg(Path::new("aarch64").join(arguments[0]));
             command.args(&arguments[1..]);
