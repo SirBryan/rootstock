@@ -345,7 +345,8 @@ fn gates(b: &mut Bench) {
         Bytes::default().call(Stub::Brk),
     );
     b.next += ARM_PAGE;
-    let program = SpaceId::own(1, 0).within(1);
+    // Its own program, as the vCPUs of one share its table, and all would write the same entry.
+    let program = SpaceId::own(1 + b.number() as u16, 0).within(1);
     let gate = cache()
         .table(b.number() as usize, program, Ctx(0))
         .filter(|&table| cache().enter(table, found))
