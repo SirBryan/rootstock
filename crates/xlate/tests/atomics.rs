@@ -201,6 +201,19 @@ const ALL: &[u32] = &[
     0x4822_7c24, // casp x2, x3, x4, x5, [x1]
 ];
 
+/// The same inside 16 aligned bytes but not aligned themselves, with the flags of an instruction before.
+const INSIDE_16: &[u32] = &[
+    0x9100_1009, // add x9, x0, #4
+    0xb100_04a6, // adds x6, x5, #1
+    0xf822_0123, // ldadd x2, x3, [x9]
+    0xf825_113f, // stclr x5, [x9]
+    0xc8a5_7d22, // cas x5, x2, [x9]
+    0x9a85_04c6, // csinc x6, x6, x5, eq
+    0xc85f_7d22, // ldxr x2, [x9]
+    0xc803_7d25, // stxr w3, x5, [x9]
+    0xc803_7d25, // stxr w3, x5, [x9]
+];
+
 /// Counts with exclusives: 8 bytes at X0, a byte at X0 + 16, and a pair at X0 + 32 whose halves must
 /// never differ.
 const EXCLUSIVE_COUNTERS: &[u32] = &[
@@ -446,6 +459,11 @@ fn interrupt_everywhere(words: &'static [u32]) {
 #[test]
 fn an_interrupt_finds_an_atomic_done_or_not_begun() {
     interrupt_everywhere(ALL);
+}
+
+#[test]
+fn an_interrupt_finds_one_that_is_not_aligned_done_or_not_begun() {
+    interrupt_everywhere(INSIDE_16);
 }
 
 #[test]
