@@ -15,6 +15,7 @@ use unit::{
 
 use super::*;
 use crate::area::load_16;
+use crate::runs::Parting;
 
 #[cfg(target_os = "linux")]
 mod growth;
@@ -2830,6 +2831,93 @@ fn nobody_waits_for_a_vcpu_that_walks_to_a_run_and_what_changes_meanwhile_counts
             assert_eq!(inner.runs.as_ref().unwrap().how_many(), runs.len());
         }
     }
+}
+
+/// Eight pages of one run, which vCPUs 0 and 1 have found. The first of the last three has left it, and the run that it is in now.
+fn parting(b: &Bench) -> (Vec<Key>, [u32; 2], Parting) {
+    let keys: Vec<Key> = (0..8).map(|n| key(1 + n, A + n * PAGE)).collect();
+    for key in &keys {
+        b.place(*key, &piece(0, 0)).unwrap();
+    }
+    for cpu in [0, 1] {
+        assert!(b.cache.find(cpu, &keys[0], 0, b.cache.now(), all).is_some());
+    }
+    let mut inner = b.cache.inner.lock();
+    let from = inner.number(&keys[0]).unwrap();
+    assert!(keys.iter().all(|key| inner.number(key) == Some(from)));
+    let parting = b.cache.split(&mut inner, from, keys[5..].to_vec());
+    let to = inner.number(&keys[7]).unwrap();
+    assert!(to != from && inner.number(&keys[6]) == Some(from));
+    (keys, [from, to], parting.unwrap())
+}
+
+/// As [`Cache::find`] has the others leave, or only the next one.
+fn part_on(b: &Bench, parting: Parting, all: bool) {
+    let mut inner = b.cache.inner.lock();
+    let mut parting = b.cache.part_on(&mut inner, parting);
+    while let Some(others) = parting.filter(|_| all) {
+        parting = b.cache.part_on(&mut inner, others);
+    }
+}
+
+#[test]
+fn whoever_had_the_mark_has_that_of_pages_that_left_one_by_one() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let (keys, [from, to], others) = parting(&b);
+    part_on(&b, others, true);
+    let numbers = |keys: &[Key]| {
+        let inner = b.cache.inner.lock();
+        let numbers = keys.iter().filter_map(|key| inner.number(key));
+        numbers.collect::<BTreeSet<_>>()
+    };
+    assert_eq!(numbers(&keys[..5]), [from].into());
+    assert_eq!(numbers(&keys[5..]), [to].into());
+    for cpu in [0, 1] {
+        assert!([from, to].iter().all(|&run| b.cache.may(cpu)(Some(run))));
+    }
+    assert_eq!(b.cache.tally().split, [1, 3]);
+}
+
+#[test]
+fn a_page_that_follows_others_takes_the_mark_from_whoever_lost_that_of_its_run_meanwhile() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let (keys, [from, to], others) = parting(&b);
+    b.cache.unmark(None, keys[6].va_page..=keys[6].va_page);
+    assert!([0, 1].iter().all(|&cpu| b.cache.may(cpu)(Some(to))));
+    // One has the run again as it is now, so all but the page that has left.
+    assert!(b.cache.find(0, &keys[0], 0, b.cache.now(), all).is_some());
+    part_on(&b, others, false);
+    assert_eq!(b.cache.inner.lock().number(&keys[6]), Some(to));
+    let may = |run| [0, 1].map(|cpu| b.cache.may(cpu)(Some(run)));
+    assert_eq!([may(from), may(to)], [[true, false]; 2]);
+    let not_there = |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = (page.key != keys[6]).then_some(Mapping::PAGE);
+        }
+    };
+    let found = b.cache.find(1, &keys[6], 0, b.cache.now(), not_there);
+    assert_eq!(found, None, "it has not found this page");
+}
+
+/// Whoever has the old run alone may be in a page as that leaves, and has no mark by which a `TLBI` could tell.
+#[test]
+fn a_page_that_follows_others_is_left_only_once_whoever_has_the_old_run_alone_was_quiet() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let (keys, [from, to], others) = parting(&b);
+    b.cache.unmark(None, keys[7].va_page..=keys[7].va_page);
+    for cpu in [0, 1] {
+        b.cache.quiet(cpu);
+    }
+    let may = |run| [0, 1].map(|cpu| b.cache.may(cpu)(Some(run)));
+    assert_eq!([may(from), may(to)], [[true; 2], [false; 2]]);
+    part_on(&b, others, false);
+    let left = b.cache.unmark(None, keys[6].va_page..=keys[6].va_page);
+    b.cache.quiet(0);
+    (0..3).for_each(|cpu| b.cache.go_in(cpu));
+    let behind = b.cache.who_is_behind(left).0;
+    assert_eq!(behind, 1 << 1, "vCPU 1 may be there still");
+    b.cache.quiet(1);
+    assert!(b.cache.let_go(left));
 }
 
 #[test]

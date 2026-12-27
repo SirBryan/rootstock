@@ -3,6 +3,9 @@
 //!
 //! A machine that joins its translations has joined these to others in both directions, and may have a name for all pages of a table
 //! together. Then it matters what it undoes for a page that nobody runs meanwhile, and what the others pay that never left.
+//!
+//! At last half of a library loses the flag, while the others write code of their own, each to its page, and run it: they have nothing to
+//! do with the library, but may have to wait for whoever parts its pages.
 use crate::cases::common::{
     DATA, END, Line, PAGE, Program, RET, RUN, TEXT, branch, together, write,
 };
@@ -26,14 +29,20 @@ const PIECES: usize = 32;
 const COUNT: usize = PAGES * PIECES;
 /// One for each way to go through one, as a page that has left the others doesn't come back to them.
 const LIBRARIES: usize = 6;
+/// Behind them those of which half loses the flag, each once.
+const HALVED: usize = 8;
 
 const DRIVER: u64 = DATA + RUN;
 /// For each time the first piece of each page that keeps its flag, then the very first alone, and then those of the pages that never
-/// lose it.
+/// lose it, and every second page.
 const LISTS: u64 = DATA;
-const KINDS: usize = TIMES + 2;
+const KINDS: usize = TIMES + 3;
 const FIRST: usize = TIMES;
 const NEVER: usize = TIMES + 1;
+const ODD: usize = TIMES + 2;
+/// A page that a vCPU writes code to, and a list with that alone.
+const OWN: u64 = DATA + 2 * RUN;
+const OWN_LIST: u64 = OWN + RUN;
 
 /// Calls what is on the list at `x0`, up to a zero.
 const CALLS: [u32; 5] = [
@@ -45,9 +54,15 @@ const CALLS: [u32; 5] = [
 ];
 
 static PROGRAMS: [Line; CPUS] = [const { Line::new() }; CPUS];
+/// Where each has the memory of its [`OWN`] page.
+static OWNS: [Line; CPUS] = [const { Line::new() }; CPUS];
 static READY: Line = Line::new();
 static STOP: Line = Line::new();
 static DONE: Line = Line::new();
+/// The others have written a page and run it so many times, which took so many ticks in all, and one of them at most.
+static WRITTEN: Line = Line::new();
+static TOOK: Line = Line::new();
+static LONGEST: Line = Line::new();
 
 const fn library(which: usize) -> u64 {
     TEXT + which as u64 * RUN
@@ -121,13 +136,13 @@ fn kept(program: &Program, which: usize, time: usize) {
 }
 
 /// The pages that lose their flag the `time`th time.
-fn those(which: usize, time: usize) -> impl Iterator<Item = u64> {
+fn those(which: usize, time: usize) -> impl Iterator<Item = u64> + Clone {
     let pages = (time..PAGES).step_by(TIMES + 1);
     pages.map(move |page| piece(which, page * PIECES))
 }
 
-fn age(program: &Program, which: usize, time: usize) {
-    for page in those(which, time) {
+fn age(program: &Program, those: impl Iterator<Item = u64> + Clone) {
+    for page in those.clone() {
         let entry = program.entry(page);
         // SAFETY: the entry of a page of the case's own.
         let value = unsafe { entry.read_volatile() };
@@ -135,7 +150,7 @@ fn age(program: &Program, which: usize, time: usize) {
         unsafe { entry.write_volatile(value & !ACCESSED) };
     }
     settle();
-    for page in those(which, time) {
+    for page in those {
         let named = page >> 12 & ((1 << 44) - 1);
         // SAFETY: drops what the CPUs remember of tables, which changes no contents.
         unsafe { core::arch::asm!("tlbi vaale1is, {}", in(reg) named) };
@@ -154,7 +169,7 @@ fn part(name: &'static str, times: usize, step: usize, program: &Program, which:
         }
         let mut at = [0; 4];
         at[0] = now();
-        age(program, which, time);
+        age(program, those(which, time));
         at[1] = now();
         kept(program, which, time);
         at[2] = now();
@@ -197,6 +212,60 @@ fn all(program: &Program, first: usize, names: [&'static str; 5]) {
     part(come, 1, 2, program, first + 2);
 }
 
+/// What the others pay for each page while this goes on, and at most for one, which they were at then or began. And what it takes itself.
+fn beside(act: impl FnOnce()) -> [(u64, u64); 3] {
+    for line in [&WRITTEN, &TOOK, &LONGEST] {
+        line.set(0);
+    }
+    let since = now();
+    act();
+    let took = now() - since;
+    let written = WRITTEN.get();
+    WRITTEN.wait_for(|now| now >= written + 2 * (CPUS as u64 - 1));
+    [(took, 1), (TOOK.get(), WRITTEN.get()), (LONGEST.get(), 1)]
+}
+
+/// Half of a library loses the flag, and the program goes to the other half.
+fn halve(program: &Program) {
+    let mut alone = [
+        Samples::begin("3 write code, and the program does nothing for 5 ms"),
+        Samples::beside("- a page that one of the 3 writes and runs"),
+        Samples::beside("- the longest that one of the 3 took for one"),
+    ];
+    let hz = read!("cntfrq_el0");
+    for _ in 0..HALVED {
+        let took = beside(|| {
+            let since = now();
+            while now() - since < hz / 200 {
+                core::hint::spin_loop();
+            }
+        });
+        alone
+            .iter_mut()
+            .zip(took)
+            .for_each(|(samples, (took, times))| samples.add(took, times));
+    }
+    alone.into_iter().for_each(Samples::tell);
+    let mut samples = [
+        Samples::begin("beside 3 that write code: a program calls into the other 168 of 336 pages"),
+        Samples::beside("- a page that one of the 3 writes and runs meanwhile"),
+        Samples::beside("- the longest that one of them took for it"),
+    ];
+    for which in LIBRARIES..LIBRARIES + HALVED {
+        whole(program, which, 0);
+        whole(program, which, 0);
+        whole(program, which, 0);
+        let half = (0..PAGES).step_by(2);
+        age(program, half.map(|page| piece(which, page * PIECES)));
+        let took = beside(|| kept(program, which, ODD));
+        samples
+            .iter_mut()
+            .zip(took)
+            .for_each(|(samples, (took, times))| samples.add(took, times));
+    }
+    samples.into_iter().for_each(Samples::tell);
+}
+
 pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
 }
@@ -206,7 +275,7 @@ fn get_ready() -> Program {
     let first = Program::new(1);
     let driver = fresh(1);
     write(driver, &CALLS);
-    let mut lists = [[0; KINDS]; LIBRARIES];
+    let mut lists = [[0; KINDS]; LIBRARIES + HALVED];
     for (which, lists) in lists.iter_mut().enumerate() {
         for page in 0..PAGES {
             let frame = fresh(1);
@@ -225,6 +294,7 @@ fn get_ready() -> Program {
             let is_in = |page: &usize| match time {
                 FIRST => *page == 0,
                 NEVER => page % (TIMES + 1) == TIMES,
+                ODD => page % 2 == 1,
                 _ => page % (TIMES + 1) != time,
             };
             for (n, page) in (0..PAGES).filter(is_in).enumerate() {
@@ -245,6 +315,12 @@ fn get_ready() -> Program {
                 program.data(list(which, time), frame);
             }
         }
+        let own = fresh(2);
+        program.both(OWN, own);
+        program.data(OWN_LIST, own + PAGE);
+        // SAFETY: a frame of the case's own. The word behind stays zero.
+        unsafe { reach::<u64>(own + PAGE).write_volatile(OWN) };
+        OWNS[cpu].set(own);
         line.set(program.root());
     }
     maintain!("ic ialluis");
@@ -280,26 +356,44 @@ extern "C" fn main() {
         ],
     );
     STOP.set(1);
+    READY.wait_for(|ready| ready == 2 * (CPUS as u64 - 1));
+    halve(&program);
+    STOP.set(2);
     DONE.wait_for(|done| done == CPUS as u64 - 1);
 }
 
-/// Calls into pages of the libraries that never lose the flag, all the time.
+/// Calls into pages of the libraries that never lose the flag, all the time, and then writes code.
 pub(crate) fn other(cpu: usize) -> ! {
     use_low(PROGRAMS[cpu].get());
-    let run = || {
-        for which in LIBRARIES / 2..LIBRARIES {
-            let mut frame = user(DRIVER, list(which, NEVER), 0);
-            enter(&mut frame);
-            assert!(
-                frame.class() == SVC && frame.esr & 0xffff == ENDS,
-                "a page went that was to stay"
-            );
-        }
+    let go = |list| {
+        let mut frame = user(DRIVER, list, 0);
+        enter(&mut frame);
+        assert!(
+            frame.class() == SVC && frame.esr & 0xffff == ENDS,
+            "a page went that was to stay"
+        );
     };
+    let run = || (LIBRARIES / 2..LIBRARIES).for_each(|which| go(list(which, NEVER)));
     run();
     READY.add(1);
     while STOP.get() == 0 {
         run();
+    }
+    let own = OWNS[cpu].get();
+    READY.add(1);
+    let mut number = 0;
+    while STOP.get() == 1 {
+        let since = now();
+        number = (number + 1) % (1 << 16);
+        write(own, &[0xd280_0009 | number << 5, RET]); // mov x9, #number
+        maintain!("dc cvau", reach::<u8>(own) as u64);
+        maintain!("ic ivau", reach::<u8>(own) as u64);
+        settle();
+        go(OWN_LIST);
+        let took = now() - since;
+        TOOK.add(took);
+        LONGEST.most(took);
+        WRITTEN.add(1);
     }
     DONE.add(1);
     cpu_off()

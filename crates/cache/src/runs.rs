@@ -192,6 +192,8 @@ pub(crate) struct Names {
     bytes: usize,
     /// How often pages left a run for another.
     pub(crate) split: [u64; 2],
+    /// How many of them came to a run that had some already.
+    followed: u64,
 }
 
 struct Run {
@@ -215,6 +217,10 @@ struct Run {
     /// What the last [tables](TABLES) of the last level said when somebody's walks led to all pages by one, and the end of the log then.
     /// As long as the log ends there, a vCPU whose tables say the same has the mark without a look at each page.
     says: Vec<(u64, Arc<Says>)>,
+    /// A page that is on its way to another run, which has it as well: a `TLBI` for it is for both.
+    leaves: Option<Key>,
+    /// How many have come from another run since this one was made.
+    followed: u64,
 }
 
 /// By address and frame, so in the order of the entries in ARM's table. In small pieces of memory.
@@ -532,8 +538,17 @@ pub(crate) enum Turn {
     Again,
     /// First to ask for these runs, one of which the page may come to.
     Look(Vec<u32>),
+    /// First to have the others of these pages [leave](Cache::part_on) as well.
+    Part(Parting),
     /// The page is none of the vCPU's.
     Never,
+}
+
+/// Pages that leave a run together for another, and are not there yet.
+pub(crate) struct Parting {
+    from: u32,
+    to: u32,
+    pages: Vec<Key>,
 }
 
 /// The run that a page comes to.
@@ -617,6 +632,8 @@ impl Run {
             many: MANY,
             left: Moment::PAST,
             says: Vec::new(),
+            leaves: None,
+            followed: 0,
         }
     }
 
@@ -1007,6 +1024,14 @@ impl Runs {
                 self.wider.leave(cpu, moments);
             }
         }
+    }
+
+    /// The sets that have the mark of a run.
+    fn having(&self, number: u32, run: &Run) -> BTreeSet<Set> {
+        let its = (run.whose.1, number);
+        let held = run.held.iter().copied();
+        held.filter(|&(cpu, space)| self.vcpu(cpu).has(space, its))
+            .collect()
     }
 
     /// It had not before.
@@ -1633,6 +1658,7 @@ impl Names {
             count: 0,
             bytes: 0,
             split: [0; 2],
+            followed: 0,
         }
     }
 
@@ -1758,14 +1784,21 @@ impl Cache {
                     }
                     return true;
                 }
-                Asking::Apart(pages) => self.split(inner, number, pages),
+                Asking::Apart(pages) => {
+                    let mut parting = self.split(inner, number, pages);
+                    while let Some(others) = parting {
+                        parting = self.part_on(inner, others);
+                    }
+                }
                 // A kernel has taken the entries of the run away, and they come back one by one. Those that have come are together in
                 // another run, or this is the first of them.
                 Asking::Alone if runs.is_forgotten(number) => {
                     self.put_to_sleep(inner, *key);
                     return self.let_in(inner, cpu, key, since, walks);
                 }
-                Asking::Alone => self.split(inner, number, Vec::from([*key])),
+                Asking::Alone => {
+                    self.split(inner, number, Vec::from([*key]));
+                }
                 Asking::Own => {
                     // It comes to another run, and stays there, whoever finds it, until it sleeps again.
                     self.put_to_sleep(inner, *key);
@@ -1800,7 +1833,11 @@ impl Cache {
                 return Turn::Again;
             };
             match said {
-                Asking::Apart(pages) => self.split(inner, number, pages),
+                Asking::Apart(pages) => {
+                    if let Some(parting) = self.split(inner, number, pages) {
+                        return Turn::Part(parting);
+                    }
+                }
                 Asking::Alone if !runs.is_forgotten(number) => {
                     self.split(inner, number, Vec::from([*key]));
                 }
@@ -1939,15 +1976,19 @@ impl Cache {
 
     /// Some pages of a run leave it together, for one of their own: those that somebody has not found beside the others, or the
     /// others. Whoever has the mark has found all, so it has both from now on, and nobody has to let go.
-    fn split(&self, inner: &mut Inner, number: u32, mut pages: Vec<Key>) {
-        let Some(names) = &mut inner.runs else {
-            return;
-        };
+    ///
+    /// Each takes as long as its links are many, and there may be hundreds. So only the first leaves here, and what is returned is for
+    /// [`Cache::part_on`], between whose calls others may have the cache's lock. All is as it has to be after each.
+    pub(crate) fn split(
+        &self,
+        inner: &mut Inner,
+        number: u32,
+        mut pages: Vec<Key>,
+    ) -> Option<Parting> {
+        let names = inner.runs.as_mut()?;
         let runs = names.runs.clone();
         let whose = {
-            let Some(run) = runs.run(number) else {
-                return;
-            };
+            let run = runs.run(number)?;
             // Somebody else may have parted it since these were found not to be the vCPU's.
             pages.retain(|key| run.pages.get(key).is_some());
             // The others leave if they are fewer.
@@ -1960,36 +2001,25 @@ impl Cache {
             }
             run.whose
         };
-        if pages.is_empty() {
-            return;
-        }
+        let key = pages.pop()?;
         let Some(new) = names.make(whose) else {
             // Then they are for whoever finds them anew.
-            for key in pages {
+            for key in pages.into_iter().chain([key]) {
                 self.put_to_sleep(inner, key);
             }
-            return;
+            return None;
         };
         names.split[0] += 1;
-        names.split[1] += pages.len() as u64;
-        // As long as a gate asks for the old mark, that one is for these pages too. Until the cache's lock is free nobody
+        // As long as a gate asks for the old mark, that one is for this page too. Until the cache's lock is free nobody
         // asks for the new one, and nobody else has two of these locks.
-        for key in &pages {
-            inner.renumber(key, number, new);
-        }
+        names.split[1] += 1;
+        inner.renumber(&key, number, new);
         self.retire_regions(inner);
-        for key in &pages {
-            inner.check_leaves(number, key, &[]);
-        }
-        let (Some(mut run), Some(mut to)) = (runs.run(number), runs.run(new)) else {
-            return;
-        };
-        for key in &pages {
-            if let Some(by) = run.pages.take(key) {
-                to.pages.put(key, by);
-            }
-        }
-        if to.pages.all.values().any(|by| by.global)
+        inner.check_leaves(number, &key, &[]);
+        let (mut run, mut to) = (runs.run(number)?, runs.run(new)?);
+        let by = run.pages.take(&key)?;
+        to.pages.put(&key, by);
+        if by.global
             && let Some(names) = &mut inner.runs
         {
             names.note_for_all(whose, new);
@@ -2004,6 +2034,90 @@ impl Cache {
                 runs.mark(new, &mut to, (cpu, vcpu), space, (None, is_wide));
             }
         }
+        let (from, to) = (number, new);
+        (!pages.is_empty()).then_some(Parting { from, to, pages })
+    }
+
+    /// The next of some pages goes where the first of them went. What is returned is as of [`Cache::split`].
+    ///
+    /// Others may have had the cache's lock, so either run may be marked for somebody who has not the other one's. Who has found the
+    /// rest of the run that the page comes to, but not the page, loses that mark first. Who has found the page, but not the rest, may be in
+    /// the page: until all were quiet nobody goes there straight from the rest, nor back.
+    ///
+    /// The page is of both runs while its number changes, so that nobody gets either mark without a look at it, and the old one
+    /// [says so](Run::leaves).
+    ///
+    /// Neither number is another run's by now: the vCPU that has them part was not quiet since.
+    pub(crate) fn part_on(&self, inner: &mut Inner, mut parting: Parting) -> Option<Parting> {
+        let Parting { from, to: into, .. } = parting;
+        let names = inner.runs.as_mut()?;
+        let runs = names.runs.clone();
+        let (key, by, whose, has_lost) = {
+            let (mut run, mut to) = (runs.run(from)?, runs.run(into)?);
+            // The last one may as well stay, and a run without pages is gone.
+            if run.pages.all.len() == 1 || to.pages.all.is_empty() {
+                return None;
+            }
+            // A page may have gone meanwhile, or come to another run.
+            let (key, by) = loop {
+                let key = parting.pages.pop()?;
+                if let Some(&by) = run.pages.get(&key) {
+                    break (key, by);
+                }
+            };
+            run.leaves = Some(key);
+            to.followed += 1;
+            let have = runs.having(from, &run);
+            let has_lost = runs.take(into, &mut to, &self.moments, |set| !have.contains(&set));
+            // The mapping may be of the page.
+            for &(cpu, space) in &have {
+                let vcpu = &mut *runs.vcpu(cpu);
+                let is_wide = |seen: &Seen| seen.is_wide;
+                if vcpu.seen(space, (run.whose.1, from)).is_some_and(is_wide)
+                    && let Some(seen) = vcpu.seen_mut(space, (run.whose.1, into))
+                {
+                    seen.is_wide = true;
+                    vcpu.wide.insert((space, (run.whose.1, into)));
+                }
+            }
+            to.note(&key, false);
+            to.pages.put(&key, by);
+            (key, by, run.whose, has_lost)
+        };
+        if by.global {
+            names.note_for_all(whose, into);
+        }
+        names.split[1] += 1;
+        names.followed += 1;
+        inner.renumber(&key, from, into);
+        self.retire_regions(inner);
+        inner.check_leaves(from, &key, &[]);
+        let left = {
+            let (mut run, mut to) = (runs.run(from)?, runs.run(into)?);
+            run.pages.take(&key);
+            run.leaves = None;
+            to.left = to.left.max(run.left);
+            for &(cpu, _) in &run.held {
+                to.left = to.left.max(runs.vcpu(cpu).lost(from));
+            }
+            let have = runs.having(into, &to);
+            let had = runs.having(from, &run);
+            let mut late = had.difference(&have).peekable();
+            if has_lost || late.peek().is_some() {
+                to.left = self.moments.next();
+            }
+            // They keep the mark that they came to the page by, and none tells a `TLBI` for it that they may be there.
+            for &(cpu, _) in late {
+                self.moments.lose(cpu, to.left);
+            }
+            to.left
+        };
+        if !self.moments.passed(left)
+            && let Some(code) = inner.code_at(&key)
+        {
+            code.set_came(code.came().max(left));
+        }
+        (!parting.pages.is_empty()).then_some(parting)
     }
 
     /// Addresses mean something else now (`tlbi`), for all vCPUs, in these spaces and for all that is global, or in every
@@ -2085,7 +2199,10 @@ impl Cache {
                 };
                 let in_run = |&(_, key): &(u32, Key)| Some((key, run.pages.get(&key)?.global));
                 let its: Vec<(Key, bool)> = pages.iter().filter_map(in_run).collect();
-                has_moved |= its.len() < pages.len();
+                has_moved |= its.len() < pages.len()
+                    || run
+                        .leaves
+                        .is_some_and(|key| its.iter().any(|its| its.0 == key));
                 if its.is_empty() {
                     continue;
                 }
@@ -2130,12 +2247,20 @@ impl Cache {
         mut forgotten: Option<RangeInclusive<u64>>,
     ) -> Moment {
         let mut last = Moment::PAST;
-        let mut done = BTreeSet::new();
+        // How many pages had followed others to each.
+        let mut done: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut followed = 0;
         loop {
             let wide = inner.places.widened(va.clone());
             let Some(names) = &mut inner.runs else {
                 return last;
             };
+            // A page may have come from one of the others to one that was gone through before, with the marks that both had.
+            if core::mem::replace(&mut followed, names.followed) != names.followed {
+                done.retain(|&number, had| {
+                    runs.run(number).is_some_and(|run| run.followed == *had)
+                });
+            }
             let parts = part(*wide.start())..=part(*wide.end());
             let halves = halves(&parts).map(|half| half..=half);
             let mixed = halves.chain([parts.clone()]);
@@ -2150,7 +2275,7 @@ impl Cache {
             let common = beside.into_iter().filter(|at| at.start < at.end);
             let common = common.flat_map(|at| names.common.range(at));
             let its = mixed.chain(common).map(|&(_, number)| number);
-            let new: Vec<u32> = its.filter(|number| !done.contains(number)).collect();
+            let new: Vec<u32> = its.filter(|number| !done.contains_key(number)).collect();
             if new.is_empty() && forgotten.as_ref() == Some(&wide) {
                 // A page that fell asleep meanwhile is in no run, and somebody may be on the way into it.
                 return last.max(inner.last_retired(&Dropped::Mapping(va.clone()), &self.moments));
@@ -2166,13 +2291,13 @@ impl Cache {
                 let Some(mut run) = runs.run(number) else {
                     continue;
                 };
+                done.insert(number, run.followed);
                 let (pages, is_global) = run.pages.named(va, &wide);
                 if !pages.is_empty() {
                     let pages = (&pages[..], is_global);
                     runs.unmark(number, &mut run, pages, spaces, None, &self.moments);
                 }
             }
-            done.extend(new);
             inner = self.inner.lock();
         }
     }

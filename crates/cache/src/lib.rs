@@ -1225,6 +1225,13 @@ impl Cache {
             match self.turn(&mut inner, runs, who, said, &tried, &mut walks) {
                 Turn::Again => {}
                 Turn::Never => return None,
+                Turn::Part(parting) => {
+                    let mut parting = Some(parting);
+                    while let Some(others) = parting {
+                        inner = inner.give_way();
+                        parting = self.part_on(&mut inner, others);
+                    }
+                }
                 Turn::Look(numbers) => {
                     drop(inner);
                     self.ask_for_one(runs, cpu, numbers, &mut tried, &mut walks);
