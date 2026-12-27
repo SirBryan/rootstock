@@ -19,7 +19,7 @@ use core::ops::Range;
 use core::sync::atomic::AtomicU64;
 
 use a64::{Cond, Inst, Reg, Shift, V};
-use state::{Cpu, Plan, Vcpu};
+use state::{Cpu, Plan, Vcpu, Work};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
 use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, Rm, Width, Xmm};
@@ -603,6 +603,7 @@ impl<'a> Emitter<'a> {
 
     fn instruction(&mut self, step: &Step, emit: Emit) {
         self.places[self.at] = Some(self.asm.position());
+        self.tally(step.word);
         self.count(step.word, [RAX, RCX]);
         if self.ctx.has(Ctx::EL1) && is_users(&step.inst) {
             self.open_users(true, step.word, NEVER);
@@ -681,6 +682,45 @@ impl<'a> Emitter<'a> {
         let fused = core::mem::replace(&mut self.fused, 0);
         self.push_row(start, word, self.flags.at(), NEVER);
         self.fused = fused;
+    }
+
+    /// With the feature `work`, where a stretch of ARM instructions begins that run one after the other: adds
+    /// them to [`Work`], in a row of its own.
+    fn tally(&mut self, word: u32) {
+        if !cfg!(feature = "work") || !self.begins(self.at) {
+            return;
+        }
+        let after = self.at + 1..self.steps.len();
+        let words = 1 + after.take_while(|&at| !self.begins(at)).count();
+        let start = self.asm.position();
+        let work = offset_of!(Cpu, work) + usize::from(self.ctx.has(Ctx::EL1)) * size_of::<Work>();
+        let numbers = [
+            (offset_of!(Work, words), words as i32),
+            (offset_of!(Work, stretches), 1),
+        ];
+        for (number, more) in numbers {
+            let number = Mem::state(work + number);
+            // ADD would change EFLAGS.
+            self.asm.mov(Width::B64, RCX, number);
+            self.asm.lea(Width::B64, RCX, Mem::at(RCX, more));
+            self.asm.store(Width::B64, number, RCX);
+        }
+        self.push_row(start, word, self.flags.at(), NEVER);
+    }
+
+    /// Whether this step may run without the one before it having run, or the other way round.
+    fn begins(&self, at: usize) -> bool {
+        let step = &self.steps[at];
+        let Some(before) = at.checked_sub(1).map(|at| &self.steps[at]) else {
+            return true;
+        };
+        step.leader
+            || step.follows
+            || at == self.entry
+            || before.word + 1 != step.word
+            || before.aside != step.aside
+            || before.kind != Kind::Next
+            || is_system(&before.inst)
     }
 
     /// Before a branch: the flags and the registers go where its target expects them.

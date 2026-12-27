@@ -135,6 +135,11 @@ impl<T: Translate> Tester<T> {
         self.thread.interrupt_after(instructions);
     }
 
+    /// What the last run's units have counted, in builds in which they do.
+    pub fn work(&self) -> state::Work {
+        self.vcpu.cpu.work[0]
+    }
+
     /// Whether the last run was interrupted.
     #[must_use]
     pub fn was_interrupted(&self) -> bool {

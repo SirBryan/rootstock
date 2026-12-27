@@ -107,6 +107,12 @@ pub(crate) fn make(root: u64, l: &Layout, cpus: u32) -> Result<(), Error> {
             unsafe { map(root, va, pa, len, flags)? };
         }
     }
+    #[cfg(feature = "work")]
+    log::log!(
+        "work: of {cpus} vCPUs at {:#x}, every {:#x}",
+        memory.vcpus + core::mem::offset_of!(Cpu, work) as u64,
+        size_of::<Vcpu>()
+    );
     MEMORY.set(memory);
     Ok(())
 }

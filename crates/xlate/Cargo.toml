@@ -32,6 +32,8 @@ litmus = { workspace = true }
 [features]
 # Units count how often each of their ARM instructions runs, for `cargo xtask speed --cost`.
 count = []
+# Units count how many ARM instructions run, for each vCPU, in `state::Work`.
+work = []
 
 [lints]
 workspace = true

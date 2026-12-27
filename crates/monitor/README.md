@@ -54,6 +54,11 @@ the time awake, and says what of it is counting. Two turns of the same differ by
 share, and by up to 5 on 4 vCPUs, on a machine with other work: a smaller difference between two monitors takes
 several turns of both, side by side.
 
+With the feature `work`, units count the ARM instructions they do, in stretches from one branch to the next, and a line with
+`work:` says where the host finds each vCPU's [`Work`](../state/src/vcpu.rs). Each stretch takes `Work::COSTS` x86-64
+instructions to count, so the CPU's own count of ring 3's instructions without these, for each ARM one, compares the code of two
+builds whatever else their starts did. It takes time: such a start is no measure of any other.
+
 ## Large pages of the host
 
 Translated code and the page tables lie in the monitor's own memory, which QEMU takes from the host. The monitor maps it by 2 MiB, and that helps only where the host has given 2 MiB in one piece too. Then the CPU hardly ever

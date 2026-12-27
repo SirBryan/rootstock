@@ -206,7 +206,7 @@ const STEPS: &[Step] = &[
             "--locked",
             "--target=x86_64-unknown-none",
             "--package=monitor",
-            "--features=selftest,counts,better",
+            "--features=selftest,counts,better,work",
         ],
         packages: Packages::Named,
         rest: DENY_WARNINGS,
@@ -236,7 +236,7 @@ const STEPS: &[Step] = &[
             "--target=x86_64-unknown-linux-gnu",
             "--package=speed",
             "--package=xlate",
-            "--features=speed/count,xlate/count",
+            "--features=speed/count,xlate/count,xlate/work",
         ],
         packages: Packages::Named,
         rest: DENY_WARNINGS,
@@ -305,7 +305,8 @@ const STEPS: &[Step] = &[
             "--locked",
             "--package=xlate",
             "--test=count",
-            "--features=xlate/count",
+            "--test=work",
+            "--features=xlate/count,xlate/work",
             // They run translated code, so on an ARM Mac there are none, which nextest takes for a mistake.
             if cfg!(target_arch = "x86_64") {
                 "--no-tests=fail"
