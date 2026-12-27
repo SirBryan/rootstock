@@ -1,0 +1,10 @@
+el1: by a table with a bound: 7000
+el1: by a table without one: 8000
+el1: by another table than the words before say: 5000
+el1: through the pointer of a stub: 3003
+el1: on behind a call: 1000
+el0: by a table with a bound: 7000
+el0: by a table without one: 8000
+el0: by another table than the words before say: 5000
+el0: through the pointer of a stub: 3015
+el0: on behind a call: 1000

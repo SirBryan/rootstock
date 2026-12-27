@@ -16,6 +16,7 @@ mod registers;
 mod remap;
 mod signed;
 mod straddle;
+mod tables;
 mod timers;
 mod wakes;
 
@@ -66,6 +67,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "wakes" => wakes::run(),
         "floating" => floating::run(),
         "signed" => signed::run(),
+        "tables" => tables::run(),
         "paging-16k" => paging::run(Granule::K16),
         "paging-4k" => paging::run(Granule::K4),
         _ => say!("{name} is listed and not there"),
