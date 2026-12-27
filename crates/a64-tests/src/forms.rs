@@ -4,6 +4,8 @@
 //! [`crate::answers`] has some 30 cases of each encoding with all that the chip did. This has hundreds to
 //! thousands of each, for what is wrong for one shift or one bit pattern alone, and of the chip's answer
 //! only a byte. A wrong case passes with a chance of 1 in 255, and what is wrong is seldom wrong once.
+//!
+//! Floating-point operations have some more, all with numbers that FPCR.FZ flushes or nearly does, as these are rare elsewhere.
 
 use std::fmt::Write as _;
 use std::io;
@@ -28,9 +30,19 @@ fn immediates(leaf: &Leaf) -> u32 {
     })
 }
 
+/// Each floating-point encoding has this many forms more, all about denormal numbers with FPCR.FZ set.
+const FLUSHED: u32 = 512;
+
 /// How many forms of an encoding are tried.
 #[must_use]
 pub fn forms(leaf: &Leaf) -> u32 {
+    let usual = usual(leaf);
+    let is_float = (usual..usual + 64).any(|number| form(leaf, number).is_some());
+    if is_float { usual + FLUSHED } else { usual }
+}
+
+/// How many forms has an encoding that is about no floating-point numbers.
+fn usual(leaf: &Leaf) -> u32 {
     // Of a vector operation each case has several values.
     let least = match Group::of(leaf) {
         Group::Float => 2048,
@@ -76,7 +88,11 @@ pub fn form(leaf: &Leaf, number: u32) -> Option<Case> {
         };
         word |= (n as u32) << low;
     }
-    let case = Case::of(leaf, word, random)?;
+    let mut numbers = Random(!random.0);
+    let mut case = Case::of(leaf, word, random)?;
+    if number >= usual(leaf) {
+        case = case.flushed(&mut numbers)?;
+    }
     let inst = decode(*case.words.last()?);
     if !on_chip(inst.need()) {
         return None;
@@ -136,7 +152,10 @@ pub fn encodings(table: &Table, group: Group) -> impl Iterator<Item = &Leaf> {
 /// Tells whether an encoding's forms are still made as they were.
 fn mark(leaf: &Leaf) -> u32 {
     let mut hash = Hash::default();
-    for case in (0..16).filter_map(|number| form(leaf, number)) {
+    let first = [0, usual(leaf)]
+        .into_iter()
+        .flat_map(|first| first..first + 16);
+    for case in first.filter_map(|number| form(leaf, number)) {
         hash.add(case.hash());
     }
     hash.0 as u32
@@ -309,6 +328,25 @@ mod tests {
             // Some of the forms have registers that ARM says nothing about.
             assert!(seen.len() * 10 > 9 * defined.count(), "{name}");
         }
+    }
+
+    /// The chip that they are recorded from says what is right, so this asks only that there is enough to say.
+    #[test]
+    fn conversions_and_fused_sums_have_forms_with_denormal_numbers() {
+        let table = Table::new();
+        let float = encodings(&table, Group::Float).chain(encodings(&table, Group::Vector));
+        let names = ["FCVT_", "FCVTL_", "FCVTN_", "FMADD_", "FNMSUB_", "FMLA_"];
+        let mut seen = [0; 6];
+        for leaf in float {
+            let Some(at) = names.iter().position(|name| leaf.name.starts_with(name)) else {
+                continue;
+            };
+            let cases = (usual(leaf)..forms(leaf)).filter_map(|number| form(leaf, number));
+            let count = cases.filter(|case| case.state.fpcr >> 24 & 1 == 1).count();
+            assert!(count > 200, "{}: {count}", leaf.name);
+            seen[at] += 1;
+        }
+        assert!(!seen.contains(&0), "{seen:?}");
     }
 
     #[test]

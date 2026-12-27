@@ -14,7 +14,7 @@ first that differs, in words. [`xlate`'s test](../xlate/tests/chip.rs) does this
 
 Two more kinds of recording have a hash of each answer, and no more:
 
-- **Forms** (`forms-*.bin`): every immediate and operation of each encoding that can be counted out, 1.42 million
+- **Forms** (`forms-*.bin`): every immediate and operation of each encoding that can be counted out, 1.63 million
   instructions in all, with a byte for each. For what is wrong for one shift or one bit pattern alone.
 - **Blocks** (`blocks.bin`): 36,000 short random programs, for what goes wrong between instructions.
 

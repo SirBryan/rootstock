@@ -295,6 +295,33 @@ impl Case {
         Some(case)
     }
 
+    /// Makes the case of a floating-point operation one with FPCR.FZ set and numbers that are denormal, or whose result is or nearly is.
+    /// `None` for any other.
+    pub(crate) fn flushed(mut self, random: &mut Random) -> Option<Case> {
+        const FZ: u32 = 1 << 24;
+        let inst = decode(*self.words.last()?);
+        if !is_float(&inst) {
+            return None;
+        }
+        let state = &mut self.state;
+        let others = if random.below(4) == 0 { !0 } else { 3 << 22 };
+        state.fpcr = FZ | fpcr(random) & others;
+        state.fpsr = 0;
+        if let Class::Fp(size) = class(&inst)
+            && size != Size::B
+        {
+            for v in &mut state.v {
+                *v = (0..128 / size.bits()).fold(0, |value, lane| {
+                    value | u128::from(values::tiny(random, size)) << (lane * size.bits())
+                });
+            }
+            if random.below(2) == 0 {
+                relate(&inst, state, random);
+            }
+        }
+        Some(self)
+    }
+
     /// A case for one word of an encoding, or `None` as for [`Case::new`].
     pub(crate) fn of(leaf: &Leaf, mut word: u32, mut random: Random) -> Option<Case> {
         // Of all the registers and operations these can name, a user process has few.

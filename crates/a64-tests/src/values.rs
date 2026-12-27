@@ -127,6 +127,40 @@ pub fn product(random: &mut Random, size: Size, n: u64, m: u64) -> u64 {
     format.near(random, exponent, fraction)
 }
 
+/// A number that is denormal, or next to the least normal one, of its own format or of a narrower one, or an ordinary number that takes
+/// another one there.
+pub fn tiny(random: &mut Random, size: Size) -> u64 {
+    let format = Format::of(size);
+    let (fraction, bias) = (format.fraction, format.bias);
+    let any = random.bits() & format.ones();
+    let magnitude = match random.below(16) {
+        0 => 0,
+        1 => 1,
+        2 => format.ones(),
+        3 | 4 => any,
+        5 => any >> random.below(fraction.into()),
+        // The least normal number and those beside it, and some that are not far away.
+        6..=8 => return format.near(random, 1, 0),
+        9 | 10 => (1 + random.below(3)) << fraction | any,
+        11..=13 => {
+            let narrower = match (size, random.below(2)) {
+                (Size::D, 0) => Size::S,
+                _ => Size::H,
+            };
+            let narrower = Format::of(narrower);
+            // From below half of its least denormal number to its least normal one.
+            let below = random.below(u64::from(narrower.fraction) + 4) as i64;
+            let exponent = (bias + 2 - narrower.bias - below).max(1);
+            let few = any & !0 << (fraction - narrower.fraction).saturating_sub(2);
+            let digits = [any, few, 0][random.below(3) as usize];
+            return format.near(random, exponent, digits);
+        }
+        // From 0.25 to 4.
+        _ => ((bias - 2) as u64 + random.below(4)) << fraction | any,
+    };
+    format.sign(random) | magnitude
+}
+
 /// An integer of `bits` bits, often at an edge.
 pub fn integer(random: &mut Random, bits: u32) -> u64 {
     let mask = u64::MAX >> (64 - bits);
