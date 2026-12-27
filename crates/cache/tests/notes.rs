@@ -164,40 +164,46 @@ mod tests {
         }
     }
 
-    /// Not when all units are dropped at once either: a heap that is nearly full has no large blocks.
-    #[test]
-    fn it_never_asks_for_more_than_a_chunk() {
+    /// Fills a cache twice and drops all at once. The largest block that was asked for.
+    fn largest_block(units_in_page: u64) -> usize {
         const UNITS: u64 = 40_000;
         let _alone = ALONE.lock();
-        for units_in_page in [300, 1] {
-            let ([user, kernel], at) = levels();
-            let at = At(at);
-            let cache = Cache::new(user, kernel, 1, 1024).taking(64 * MIB);
-            LARGEST.store(0, Relaxed);
-            for _ in 0..2 {
-                for n in 0..UNITS {
-                    let page = n / units_in_page;
-                    let key = Key {
-                        frame: page << 14,
-                        va_page: page << 14,
-                        ctx: if page % 2 == 0 { Ctx::EL1 } else { Ctx(0) },
-                    };
-                    let unit = unit((n % units_in_page) as u32 * WORDS);
-                    cache.place(key, cache.now(), None, &unit, &at).unwrap();
-                }
-                cache.drop_changed(|_, _, _| false);
-                cache.quiet(0);
-                // Each drop frees one page of those dropped before.
-                while cache.tally().units > 0 {
-                    cache.drop_frame(UNITS << 14);
-                }
+        let ([user, kernel], at) = levels();
+        let at = At(at);
+        let cache = Cache::new(user, kernel, 1, 1024).taking(64 * MIB);
+        LARGEST.store(0, Relaxed);
+        for _ in 0..2 {
+            for n in 0..UNITS {
+                let page = n / units_in_page;
+                let key = Key {
+                    frame: page << 14,
+                    va_page: page << 14,
+                    ctx: if page % 2 == 0 { Ctx::EL1 } else { Ctx(0) },
+                };
+                let unit = unit((n % units_in_page) as u32 * WORDS);
+                cache.place(key, cache.now(), None, &unit, &at).unwrap();
             }
-            let largest = LARGEST.load(Relaxed);
-            assert!(
-                largest <= 1 << 16,
-                "{units_in_page} units in a page: a block of {largest} bytes"
-            );
+            cache.drop_changed(|_, _, _| false);
+            cache.quiet(0);
+            // Each drop frees one page of those dropped before.
+            while cache.tally().units > 0 {
+                cache.drop_frame(UNITS << 14);
+            }
         }
+        LARGEST.load(Relaxed)
+    }
+
+    /// Not when all units are dropped at once either: a heap that is nearly full has no large blocks.
+    #[test]
+    fn it_never_asks_for_more_than_a_chunk_with_many_units_in_a_page() {
+        let largest = largest_block(300);
+        assert!(largest <= 1 << 16, "a block of {largest} bytes");
+    }
+
+    #[test]
+    fn it_never_asks_for_more_than_a_chunk_with_one_unit_in_each_page() {
+        let largest = largest_block(1);
+        assert!(largest <= 1 << 16, "a block of {largest} bytes");
     }
 
     #[test]
