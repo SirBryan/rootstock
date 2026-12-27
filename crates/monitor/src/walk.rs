@@ -259,8 +259,13 @@ impl<'a> Walk<'a> {
         let callers = if let Some(callers) = self.callers.get(&from) {
             *callers
         } else {
-            let its =
-                |word: u32| words[first..].contains(&((from.0 * PAGE_WORDS) as u16 + word as u16));
+            let mut its = Words::NONE;
+            for word in words[first..].iter().map(|word| usize::from(*word)) {
+                if word / PAGE_WORDS == from.0 {
+                    its.add((word % PAGE_WORDS) as u32);
+                }
+            }
+            let its = |word: u32| its.has(word);
             let callers = self.land.callers(&self.grounds[from.0].key, &its);
             self.callers.insert(from, callers);
             callers

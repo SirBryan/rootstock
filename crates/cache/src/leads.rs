@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use unit::Ctx;
+
 use crate::links::displacement_of;
 use crate::{Cache, Inner, Key, level};
 
@@ -26,6 +28,23 @@ impl Cache {
         leads.sort_by_key(|lead| lead.from);
         leads.dedup();
         leads
+    }
+
+    /// The page that a context has at an address, if the lower half of its [digest](Cache::digest) is this one: it has units now, or
+    /// they sleep.
+    #[must_use]
+    pub fn page_at(&self, ctx: Ctx, va_page: u64, digest: u32) -> Option<Key> {
+        let mut found = None;
+        self.records.with_address(ctx, va_page, |code, life, key| {
+            if key.va_page == va_page
+                && code
+                    .digest_in(life)
+                    .is_some_and(|its| its.0 as u32 == digest)
+            {
+                found = Some(*key);
+            }
+        });
+        found
     }
 
     /// The page and the word of the call that put this pair on a return stack: the host address to return to, and the ARM one.
@@ -77,7 +96,7 @@ impl Inner {
             else {
                 continue;
             };
-            let its = self.placed.of(link.to).key;
+            let its = self.placed.of(link.to()).key;
             // Of instructions that are one row, the last is the branch.
             let from = row.word + u32::from(row.len) - 1;
             to.push(Lead {

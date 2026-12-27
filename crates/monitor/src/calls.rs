@@ -8,6 +8,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use a64::{Flow, decode};
 use cache::Key;
@@ -33,12 +34,16 @@ pub(crate) struct Usual {
     pub(crate) all: u32,
 }
 
+/// Those with the most samples first. What has as many is given in one order, however it came.
+fn sorted(mut sites: Vec<(Site, u32)>) -> Vec<(Site, u32)> {
+    sites.sort_by(|(a, more), (b, less)| less.cmp(more).then(a.cmp(b)));
+    sites
+}
+
 impl Usual {
-    fn of(mut sites: Vec<(Site, u32)>) -> Usual {
+    pub(crate) fn of(sites: Vec<(Site, u32)>) -> Usual {
         let all = sites.iter().map(|(_, count)| count).sum();
-        // What has as many is given in one order, however it came.
-        sites.sort_by(|(a, more), (b, less)| less.cmp(more).then(a.cmp(b)));
-        let mut sites = sites.into_iter();
+        let mut sites = sorted(sites).into_iter();
         Usual {
             sites: core::array::from_fn(|_| sites.next()),
             all,
@@ -47,12 +52,15 @@ impl Usual {
 }
 
 /// Adds a place's samples to those that it has.
-fn add(to: &mut Vec<(Site, u32)>, site: Site, count: u32) {
+pub(crate) fn add(to: &mut Vec<(Site, u32)>, site: Site, count: u32) {
     match to.iter_mut().find(|(known, _)| *known == site) {
         Some((_, all)) => *all += count,
         None => to.push((site, count)),
     }
 }
+
+/// A word, and the places that go with it.
+pub(crate) type Listed = (u16, Vec<(Site, u32)>);
 
 /// Samples: the word of a page that they were at, the call that led there, and how many.
 type Came = (u16, Site, u32);
@@ -120,19 +128,35 @@ impl Calls {
         self.starts.clear();
     }
 
-    /// The calls that led to some words of a page: BL and BLR. A return from there goes on behind one of them. The call's page
-    /// [may not be awake](Site).
-    pub(crate) fn callers(&self, key: &Key, has: impl Fn(u16) -> bool) -> Usual {
-        let Some(came) = self.into.get(key) else {
-            return Usual::default();
-        };
+    /// The calls that led to the functions of a page that these words are of: BL and BLR. A return from there goes on behind one of them.
+    /// `words` gives a page's. The call's page [may not be awake](Site).
+    pub(crate) fn callers(
+        &mut self,
+        key: &Key,
+        has: impl Fn(u16) -> bool,
+        words: &mut impl FnMut(&Key) -> Vec<u32>,
+    ) -> Vec<(Site, u32)> {
         let mut calls = Vec::new();
-        for &(word, call, count) in came {
-            if has(word) {
+        // The function that the last one was in, and whether it is one of them. In front of the first one the page has the end of another.
+        let (mut its, mut is_one) = (0..0, false);
+        for (word, call, count) in self.into.get(key).cloned().unwrap_or_default() {
+            if !its.contains(&word) {
+                let first = self.function(Site { key: *key, word }, words);
+                let first = first.map_or(0, |its| its.word);
+                its = self.words_of(
+                    Site {
+                        key: *key,
+                        word: first,
+                    },
+                    words,
+                );
+                is_one = its.clone().any(&has);
+            }
+            if is_one {
                 add(&mut calls, call, count);
             }
         }
-        Usual::of(calls)
+        calls
     }
 
     /// The functions that a call led to, by their first words, whatever lies between. `words` gives a page's. Their pages
@@ -141,17 +165,60 @@ impl Calls {
         &mut self,
         call: &Site,
         words: &mut impl FnMut(&Key) -> Vec<u32>,
-    ) -> Usual {
-        let Some(to) = self.from.get(call).cloned() else {
-            return Usual::default();
-        };
+    ) -> Vec<(Site, u32)> {
         let mut functions = Vec::new();
+        let Some(to) = self.from.get(call).cloned() else {
+            return functions;
+        };
         for (Site { key, word }, count) in to {
             if let Some(function) = self.function(Site { key, word }, words) {
                 add(&mut functions, function, count);
             }
         }
-        Usual::of(functions)
+        functions
+    }
+
+    /// What the notes of a page are to keep: where its calls led, and who called its functions, by their first words. Each list has the
+    /// most usual ones first.
+    pub(crate) fn of_page(
+        &mut self,
+        key: &Key,
+        words: &mut impl FnMut(&Key) -> Vec<u32>,
+    ) -> [Vec<Listed>; 2] {
+        let key = *key;
+        let its = Site { key, word: 0 }..=Site {
+            key,
+            word: u16::MAX,
+        };
+        let calls: Vec<Site> = self.from.range(its).map(|(call, _)| *call).collect();
+        let led = calls
+            .into_iter()
+            .map(|call| (call.word, sorted(self.targets(&call, words))));
+        let led = led.collect();
+        let mut functions: BTreeMap<u16, Vec<(Site, u32)>> = BTreeMap::new();
+        for (word, call, count) in self.into.get(&key).cloned().unwrap_or_default() {
+            if let Some(function) = self.function(Site { key, word }, words) {
+                add(functions.entry(function.word).or_default(), call, count);
+            }
+        }
+        let called = functions
+            .into_iter()
+            .map(|(word, calls)| (word, sorted(calls)));
+        [led, called.collect()]
+    }
+
+    /// The words of the function that begins at a word of a page, up to the next one.
+    pub(crate) fn words_of(
+        &mut self,
+        first: Site,
+        words: &mut impl FnMut(&Key) -> Vec<u32>,
+    ) -> Range<u16> {
+        // Its page is among those with starts from here on.
+        self.function(first, words);
+        let starts = self.starts.get(&first.key);
+        let mut behind = first.word + 1..Words::MOST as u16;
+        let next = behind.find(|&word| starts.is_some_and(|starts| starts.has(word.into())));
+        first.word..next.unwrap_or(Words::MOST as u16)
     }
 
     /// The function that a word is in, by its first one, if that is in the page.
@@ -193,15 +260,19 @@ impl Calls {
                 let function = self.function(Site { key, word }, words);
                 add(functions.entry(function).or_default(), call, count);
             }
-            for calls in functions.into_values().map(Usual::of) {
+            for (function, calls) in functions {
+                let calls = Usual::of(calls);
                 told.hot[0] += usual(&calls);
                 told.hot[1] += calls.all;
+                let words = function.map_or(usize::MAX, |its| self.words_of(its, words).len());
+                let size = LENGTHS.iter().position(|&most| words <= most);
+                told.sizes[size.unwrap_or(LENGTHS.len())] += usual(&calls);
             }
         }
         let calls: Vec<Site> = self.from.keys().copied().collect();
         for call in calls {
             breathe();
-            let to = self.targets(&call, words);
+            let to = Usual::of(self.targets(&call, words));
             if to.all < 4 {
                 continue;
             }
@@ -212,6 +283,8 @@ impl Calls {
     }
 }
 
+const LENGTHS: [usize; 3] = [64, 256, 1024];
+
 /// Of each pair of numbers the first is a part of the second.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Told {
@@ -221,6 +294,8 @@ pub(crate) struct Told {
     pub(crate) samples: u32,
     /// Those in pages with 16 or more: led there by one of the two most usual calls of their function.
     pub(crate) hot: [u32; 2],
+    /// The first of these, by how many words their function has: up to each of [`LENGTHS`], and more or nobody knows.
+    pub(crate) sizes: [u32; 4],
     /// Those of calls with four or more: in one of the two most usual functions of their call.
     pub(crate) calls: [u32; 2],
     /// Of all that ever named a call: there was one.
@@ -394,12 +469,12 @@ mod tests {
             reads += 1;
             words.to_vec()
         };
-        let to = calls.targets(&call, &mut read);
+        let to = Usual::of(calls.targets(&call, &mut read));
         assert_eq!(to.sites, [Some((at(2, 1), 5)), Some((at(2, 4), 4))]);
         assert_eq!(to.all, 10);
-        assert_eq!(calls.targets(&at(1, 9), &mut read), Usual::default());
+        assert_eq!(calls.targets(&at(1, 9), &mut read), []);
         assert_eq!(
-            calls.targets(&at(1, 8), &mut read).sites,
+            Usual::of(calls.targets(&at(1, 8), &mut read)).sites,
             [Some((at(2, 4), 1)), None]
         );
         assert_eq!(reads, 2);
@@ -407,19 +482,46 @@ mod tests {
 
     #[test]
     fn a_function_is_called_from_where_its_samples_came() {
-        let calls = known(&[
-            (at(2, 1), at(1, 7), 2),
-            (at(2, 2), at(1, 7), 1),
-            (at(2, 2), at(4, 7), 5),
-            (at(2, 3), at(5, 7), 1),
-            (at(2, 9), at(6, 7), 8),
+        let words = [ADD, RET, ADD, ADD, ADD, RET, ADD, ADD, ADD, RET];
+        let mut read = |_: &Key| words.to_vec();
+        let mut calls = known(&[
+            (at(2, 0), at(3, 7), 7),
+            (at(2, 2), at(1, 7), 2),
+            (at(2, 3), at(1, 7), 1),
+            (at(2, 3), at(4, 7), 5),
+            (at(2, 4), at(5, 7), 1),
+            (at(2, 8), at(6, 7), 8),
         ]);
-        let of =
-            |words: core::ops::Range<u16>| calls.callers(&page(2), |word| words.contains(&word));
-        assert_eq!(of(1..4).sites, [Some((at(4, 7), 5)), Some((at(1, 7), 3))]);
-        assert_eq!(of(1..4).all, 9);
-        assert_eq!(of(4..9), Usual::default());
-        assert_eq!(calls.callers(&page(3), |_| true), Usual::default());
+        let mut of = |number: u64, words: Range<u16>| {
+            Usual::of(calls.callers(&page(number), |word| words.contains(&word), &mut read))
+        };
+        // One of its words is enough, whether a sample was there or not.
+        for words in [2..6, 5..6] {
+            let its = of(2, words);
+            assert_eq!(its.sites, [Some((at(4, 7), 5)), Some((at(1, 7), 3))]);
+            assert_eq!(its.all, 9);
+        }
+        assert_eq!(of(2, 0..1).sites, [Some((at(3, 7), 7)), None]);
+        assert_eq!(of(2, 0..9).all, 24);
+        assert_eq!(of(3, 0..20), Usual::default());
+    }
+
+    #[test]
+    fn of_a_page_its_calls_and_the_callers_of_its_functions_are_listed() {
+        let words = [RET, ADD, bl(3), ADD, RET, ADD, ADD, RET];
+        let mut read = |_: &Key| words.to_vec();
+        let mut calls = known(&[
+            (at(1, 6), at(1, 2), 3),
+            (at(1, 5), at(2, 2), 4),
+            (at(1, 1), at(3, 2), 1),
+            (at(2, 6), at(1, 2), 5),
+        ]);
+        let [led, called] = calls.of_page(&page(1), &mut read);
+        assert_eq!(led, [(2, vec![(at(2, 5), 5), (at(1, 5), 3)])]);
+        let first = (1, vec![(at(3, 2), 1)]);
+        assert_eq!(called, [first, (5, vec![(at(2, 2), 4), (at(1, 2), 3)])]);
+        assert_eq!(calls.words_of(at(1, 1), &mut read), 1..5);
+        assert_eq!(calls.words_of(at(1, 5), &mut read), 5..4096);
     }
 
     #[test]
@@ -434,7 +536,10 @@ mod tests {
             );
         }
         assert_eq!(calls.known, 2);
-        assert_eq!(calls.callers(&page(2), |_| true).all, 2);
+        assert_eq!(
+            calls.of_page(&page(2), &mut |_| vec![RET, ADD])[1],
+            [(1, vec![(at(1, 7), 2)])]
+        );
         assert_eq!((calls.into.len(), calls.from.len()), (2, 2));
     }
 
@@ -454,6 +559,7 @@ mod tests {
             pairs: 4,
             samples: 19,
             hot: [14, 16],
+            sizes: [0, 0, 0, 14],
             calls: [15, 15],
             right: [19, 20],
         };

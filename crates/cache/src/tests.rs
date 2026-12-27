@@ -2190,6 +2190,24 @@ fn the_digest_of_a_page_with_units_takes_no_lock() {
 }
 
 #[test]
+fn a_page_is_found_by_its_address_and_half_its_digest() {
+    let b = bench();
+    let since = b.cache.now();
+    let unit = image(&piece(0, 0));
+    for frame in [1, 2] {
+        let digest = Some(PageDigest(3 << 32 | frame));
+        let placed = b.cache.place(key(frame, A), since, digest, &unit, &b.at);
+        assert!(placed.is_ok());
+    }
+    let at = |va: u64, digest: u32| b.cache.page_at(EL0, va, digest);
+    assert_eq!([at(A, 1), at(A, 2)], [Some(key(1, A)), Some(key(2, A))]);
+    assert_eq!([at(A, 3), at(B, 1), at(A + 4, 1)], [None; 3]);
+    assert_eq!(b.cache.page_at(Ctx::EL1, A, 1), None);
+    b.change(1);
+    assert_eq!(at(A, 1), None);
+}
+
+#[test]
 fn the_first_mapping_larger_than_a_page_or_a_part_is_walked_to_twice() {
     // How large, where the other vCPU's page is, and an address without code.
     for (bits, beside, data) in [

@@ -13,7 +13,7 @@ pub const PIECE: usize = 32;
 /// Pieces in a page.
 pub const PIECES: usize = 4096 / PIECE;
 /// What the first byte says. Counted up by any change of the form.
-const FORM: u8 = 1;
+const FORM: u8 = 2;
 
 /// Of a page in one context.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,8 +24,10 @@ pub struct Notes {
     samples: [u8; PIECES],
     /// Of the branches in hot code, how often they took which. That which closes a loop says how often it goes round.
     pub counted: Vec<Counted>,
-    /// Where the indirect branches in hot code led.
+    /// Where calls of hot code led, by BL or BLR: to the first words of functions, whatever lay between.
     pub jumps: Vec<Jump>,
+    /// The other way round: by the first words of functions, the calls that led there.
+    pub callers: Vec<Jump>,
 }
 
 /// The ways of a conditional branch that were taken.
@@ -44,32 +46,63 @@ pub struct Counted {
     pub jumped: u16,
 }
 
+/// A word of the page and those that it goes with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Jump {
-    /// Which of the page's words the branch is.
     pub word: u16,
-    /// Up to [`Jump::TARGETS`] and how often it went there, the most usual one first.
+    /// Up to [`Jump::TARGETS`] and how often each was met, the most usual one first.
     pub to: Vec<(Target, u16)>,
-    /// How often it went to any other.
-    pub others: u16,
 }
 
 impl Jump {
     pub const TARGETS: usize = 4;
 
     fn times(&self) -> u32 {
-        let to = self.to.iter().map(|&(_, times)| u32::from(times));
-        to.sum::<u32>() + u32::from(self.others)
+        self.to.iter().map(|&(_, times)| u32::from(times)).sum()
+    }
+
+    /// Notes in a list how often these were met with a word in this start, up to now: to say it again with more changes only that. What
+    /// was known and is not among them counts half.
+    pub fn met(list: &mut Vec<Jump>, word: u16, now: &[(Target, u16)]) {
+        let its = list.iter().position(|jump| jump.word == word);
+        let its = its.unwrap_or_else(|| {
+            let to = Vec::new();
+            list.push(Jump { word, to });
+            list.len() - 1
+        });
+        let to = &mut list[its].to;
+        for (known, times) in &mut *to {
+            let is_same = |(target, _): &&(Target, u16)| target.is_at(known);
+            match now.iter().find(is_same) {
+                Some(&(target, more)) => (*known, *times) = (target, more.max(*times)),
+                None => *times /= 2,
+            }
+        }
+        for &(target, times) in now {
+            if !to.iter().any(|(known, _)| known.is_at(&target)) {
+                to.push((target, times));
+            }
+        }
+        to.retain(|&(_, times)| times != 0);
+        to.sort_by_key(|&(_, times)| Reverse(times));
+        to.truncate(Jump::TARGETS);
     }
 }
 
 /// A word of a page that lies so many pages from the one that the notes are of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
-    pub page: i8,
-    /// The page's hash, by which the translation file finds it.
-    pub digest: u64,
+    /// All libraries slide together, and so does a kernel with all of its parts.
+    pub page: i32,
+    /// The lower half of the page's hash: whether it is that page.
+    pub digest: u32,
     pub word: u16,
+}
+
+impl Target {
+    fn is_at(&self, other: &Target) -> bool {
+        (self.page, self.word) == (other.page, other.word)
+    }
 }
 
 /// Whether the instruction is B.cond, BC.cond, CBZ, CBNZ, TBZ or TBNZ.
@@ -88,6 +121,7 @@ impl Notes {
             samples: [0; PIECES],
             counted: Vec::new(),
             jumps: Vec::new(),
+            callers: Vec::new(),
         }
     }
 
@@ -145,24 +179,34 @@ impl Notes {
     /// The bytes to keep. If they are too many, what was seen least goes first, and the ways last.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let (mut counted, mut jumps) = (self.counted.clone(), self.jumps.clone());
+        let mut counted = self.counted.clone();
         counted.sort_by_key(|one| Reverse(u32::from(one.on) + u32::from(one.jumped)));
-        jumps.sort_by_key(|one| Reverse(one.times()));
         // More have no place anyway, and their numbers are to fit in a byte.
         counted.truncate(MOST_BYTES / 6);
-        jumps.truncate(MOST_BYTES / 5);
+        let mut lists = [self.jumps.clone(), self.callers.clone()];
+        for list in &mut lists {
+            list.sort_by_key(|one| Reverse(one.times()));
+            list.truncate(MOST_BYTES / 15);
+        }
         loop {
-            let bytes = self.bytes(&self.ways, &counted, &jumps);
+            let bytes = self.bytes(&self.ways, &counted, &lists);
             if bytes.len() <= MOST_BYTES {
                 return bytes;
             }
-            if counted.pop().is_none() && jumps.pop().is_none() {
-                return self.bytes(&[], &[], &[]);
+            let least = |list: &Vec<Jump>| list.last().map_or(u32::MAX, Jump::times);
+            let [jumps, callers] = &mut lists;
+            let list = if least(jumps) < least(callers) {
+                jumps
+            } else {
+                callers
+            };
+            if counted.pop().is_none() && list.pop().is_none() {
+                return self.bytes(&[], &[], &[const { Vec::new() }; 2]);
             }
         }
     }
 
-    fn bytes(&self, ways: &[Ways], counted: &[Counted], jumps: &[Jump]) -> Vec<u8> {
+    fn bytes(&self, ways: &[Ways], counted: &[Counted], lists: &[Vec<Jump>; 2]) -> Vec<u8> {
         let mut to = Vec::with_capacity(2 * MOST_BYTES);
         to.push(FORM);
         to.extend((ways.len() as u16).to_le_bytes());
@@ -184,23 +228,18 @@ impl Notes {
                     .flat_map(|half| half.to_le_bytes()),
             );
         }
-        to.push(jumps.len() as u8);
-        for jump in jumps {
-            to.extend(
-                [jump.word, jump.others]
-                    .iter()
-                    .flat_map(|half| half.to_le_bytes()),
-            );
-            let targets = &jump.to[..jump.to.len().min(Jump::TARGETS)];
-            to.push(targets.len() as u8);
-            for (target, times) in targets {
-                to.extend(target.page.to_le_bytes());
-                to.extend(target.digest.to_le_bytes());
-                to.extend(
-                    [target.word, *times]
-                        .iter()
-                        .flat_map(|half| half.to_le_bytes()),
-                );
+        for list in lists {
+            to.push(list.len() as u8);
+            for jump in list {
+                to.extend(jump.word.to_le_bytes());
+                let targets = &jump.to[..jump.to.len().min(Jump::TARGETS)];
+                to.push(targets.len() as u8);
+                for (target, times) in targets {
+                    to.extend(target.page.to_le_bytes());
+                    to.extend(target.digest.to_le_bytes());
+                    to.extend(target.word.to_le_bytes());
+                    to.extend(times.to_le_bytes());
+                }
             }
         }
         to
@@ -237,18 +276,20 @@ impl Notes {
             let [word, on, jumped] = [from.half()?, from.half()?, from.half()?];
             notes.counted.push(Counted { word, on, jumped });
         }
-        for _ in 0..from.byte()? {
-            let [word, others] = [from.half()?, from.half()?];
-            let mut to = Vec::with_capacity(Jump::TARGETS);
+        for list in [&mut notes.jumps, &mut notes.callers] {
             for _ in 0..from.byte()? {
-                let target = Target {
-                    page: from.byte()?.cast_signed(),
-                    digest: from.take().map(u64::from_le_bytes)?,
-                    word: from.half()?,
-                };
-                to.push((target, from.half()?));
+                let word = from.half()?;
+                let mut to = Vec::with_capacity(Jump::TARGETS);
+                for _ in 0..from.byte()? {
+                    let target = Target {
+                        page: from.take().map(i32::from_le_bytes)?,
+                        digest: from.take().map(u32::from_le_bytes)?,
+                        word: from.half()?,
+                    };
+                    to.push((target, from.half()?));
+                }
+                list.push(Jump { word, to });
             }
-            notes.jumps.push(Jump { word, to, others });
         }
         Some(notes)
     }
@@ -295,6 +336,14 @@ mod tests {
         (0..4096).map(word).collect()
     }
 
+    fn target(page: i32, word: u16) -> Target {
+        Target {
+            page,
+            digest: 1 << 31 | u32::from(word),
+            word,
+        }
+    }
+
     fn full(words: &[u32]) -> Notes {
         let mut notes = Notes::new(words);
         for n in 0..notes.ways.len() {
@@ -312,15 +361,14 @@ mod tests {
             jumped: 7,
         };
         notes.counted = (0..10).map(counted).collect();
-        let target = |n: u16| Target {
-            page: -3,
-            digest: 1 << 63 | u64::from(n),
-            word: 4 * n,
-        };
+        let to = |n: u16| (target(-300_000, 4 * n), 100 - n);
         notes.jumps = vec![Jump {
             word: 99,
-            to: (0..4).map(|n| (target(n), 100 - n)).collect(),
-            others: 3,
+            to: (0..4).map(to).collect(),
+        }];
+        notes.callers = vec![Jump {
+            word: 4095,
+            to: vec![(target(7, 4094), 1)],
         }];
         notes
     }
@@ -376,7 +424,7 @@ mod tests {
         let back = Notes::decode(&notes.encode(), &words).unwrap();
         assert_eq!(back.samples, notes.samples);
         assert_eq!(back.ways(0), Some(Ways::default()));
-        assert!(back.counted.is_empty() && back.jumps.is_empty());
+        assert!(back.counted.is_empty() && back.jumps.is_empty() && back.callers.is_empty());
 
         let words = page();
         let mut notes = full(&words);
@@ -392,6 +440,54 @@ mod tests {
         assert_eq!((&back.ways, &back.jumps), (&notes.ways, &notes.jumps));
         assert_eq!(back.counted.first().map(|one| one.word), Some(1999));
         assert!(back.counted.is_sorted_by(|a, b| a.on > b.on));
+    }
+
+    #[test]
+    fn of_calls_and_callers_those_met_least_go_first() {
+        let words = page();
+        let mut notes = full(&words);
+        let one = |word: u16| Jump {
+            word,
+            to: vec![(target(1, word), word)],
+        };
+        notes.jumps = (1..50).map(|n| one(2 * n)).collect();
+        notes.callers = (0..50).map(|n| one(2 * n + 1)).collect();
+        let bytes = notes.encode();
+        assert!((MOST_BYTES - 15..=MOST_BYTES).contains(&bytes.len()));
+        let back = Notes::decode(&bytes, &words).unwrap();
+        assert!(back.counted.is_empty());
+        let mut left: Vec<u16> = back
+            .jumps
+            .iter()
+            .chain(&back.callers)
+            .map(|its| its.word)
+            .collect();
+        left.sort_unstable();
+        let least = 100 - left.len() as u16;
+        assert!(left.len() > 10 && left.into_iter().eq(least..100));
+    }
+
+    #[test]
+    fn what_is_met_no_more_gives_way() {
+        let mut list = Vec::new();
+        let [a, b] = [target(1, 2), target(-1, 2)];
+        Jump::met(&mut list, 5, &[(a, 6), (b, 2)]);
+        // The same start says it again, with more.
+        Jump::met(&mut list, 5, &[(a, 8), (b, 9)]);
+        assert_eq!(list[0].to, [(b, 9), (a, 8)]);
+        // A page has got other code.
+        let other = Target { digest: 3, ..a };
+        Jump::met(&mut list, 5, &[(other, 1)]);
+        assert_eq!(list[0].to, [(other, 8), (b, 4)]);
+        (0..3).for_each(|_| Jump::met(&mut list, 5, &[(other, 1)]));
+        assert_eq!(list[0].to, [(other, 8)]);
+        let many: Vec<_> = (0..9).map(|n| (target(n, 0), n as u16 + 1)).collect();
+        Jump::met(&mut list, 6, &many);
+        assert_eq!(
+            list[1].to.iter().map(|its| its.1).collect::<Vec<_>>(),
+            [9, 8, 7, 6]
+        );
+        assert_eq!((list.len(), list[0].word), (2, 5));
     }
 
     #[test]

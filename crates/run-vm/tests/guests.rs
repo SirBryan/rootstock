@@ -510,6 +510,10 @@ mod tests {
             };
             // The first one may come to a page of this kind again too, with another address.
             assert!(pages > 0 || start == 0, "{told}");
+            let only = lines().rfind(|line| line.contains(" times only an earlier start knew"));
+            println!("start {start}: {only:?}");
+            let (times, _) = only.unwrap().split_once(" times only").unwrap();
+            assert!(start == 0 || !times.ends_with("walks: 0"), "{times}");
             // By the counts these loops are seldom worth a region. Those checks have all made that can be.
             assert!(
                 regions > 0 || start == 0 || !outcome.log.contains("checks: "),

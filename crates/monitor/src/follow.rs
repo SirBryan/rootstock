@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use cache::Key;
 use cache::store::Profile;
 use unit::Words;
-use unit::notes::{PIECE, PIECES};
+use unit::notes::{Jump, PIECE, PIECES, Target};
 
 use crate::better::{self, BREAK, Way};
 use crate::calls::{self, Site};
@@ -33,6 +33,8 @@ const LONG: u64 = if better::IS_FORCED { 100 } else { 4 };
 const WAITS: u8 = 3;
 /// Words of a page from which on better code is made at one time, those with the most samples first.
 const DOORS: usize = 24;
+/// Bytes of a page.
+const PAGE: i64 = 4 * PAGE_WORDS as i64;
 /// Pages whose ways are at hand, of 1 KiB each. There are never so many that are hot, and whoever wants one that went asks the page again.
 const MOST: usize = 4096;
 
@@ -201,9 +203,46 @@ pub(crate) fn keep(key: &Key, samples: &[u16; PIECES]) {
         return;
     };
     notes.met(samples);
+    let [led, called] = hot::calls().of_page(key, &mut words_of);
+    for (list, met) in [(&mut notes.jumps, led), (&mut notes.callers, called)] {
+        for (word, sites) in met {
+            let targets: Vec<(Target, u16)> = (sites.iter().take(Jump::TARGETS))
+                .filter_map(|(site, times)| {
+                    Some((
+                        target_of(key, site)?,
+                        u16::try_from(*times).unwrap_or(u16::MAX),
+                    ))
+                })
+                .collect();
+            if !targets.is_empty() {
+                Jump::met(list, word, &targets);
+            }
+        }
+    }
     if let Some(profile) = Profile::new(&notes.encode()) {
         host::kept().profiled(digest, key.ctx, &profile);
     }
+}
+
+/// How the notes of a page name a place, if they can: one in the same context whose digest is known.
+fn target_of(from: &Key, Site { key, word }: &Site) -> Option<Target> {
+    let bytes = key.va_page.wrapping_sub(from.va_page).cast_signed();
+    let page = i32::try_from(bytes / PAGE).ok()?;
+    let is_right = key.ctx == from.ctx && bytes % PAGE == 0;
+    let digest = is_right.then(|| host::cache().digest(key))??;
+    Some(Target {
+        page,
+        digest: digest.0 as u32,
+        word: *word,
+    })
+}
+
+/// The place that the notes of a page name, if that page has units now.
+fn site_of(from: &Key, target: &Target) -> Option<Site> {
+    let va_page = (from.va_page).wrapping_add_signed(i64::from(target.page) * PAGE);
+    let key = host::cache().page_at(from.ctx, va_page, target.digest)?;
+    let word = target.word;
+    (usize::from(word) < PAGE_WORDS).then_some(Site { key, word })
 }
 
 /// Words that samples were at and those where their vCPUs had come into its units, in order, and how many: those of this start and of
@@ -285,25 +324,86 @@ fn ground(key: &Key) -> Option<Ground> {
 }
 
 /// What the walks for one page have asked for. Of so many pages it is at hand.
-struct Known(BTreeMap<Key, Option<Rc<Ground>>>);
+#[derive(Default)]
+struct Known {
+    grounds: BTreeMap<Key, Option<Rc<Ground>>>,
+    /// The calls of a page, and the callers of its functions, as [earlier starts](unit::notes::Notes) had them.
+    before: BTreeMap<Key, [Vec<Jump>; 2]>,
+}
+
 const AT_HAND: usize = 64;
+
+impl Known {
+    fn before(&mut self, key: &Key) -> &[Vec<Jump>; 2] {
+        if self.before.len() >= AT_HAND && !self.before.contains_key(key) {
+            self.before.clear();
+        }
+        self.before.entry(*key).or_insert_with(|| {
+            let Some((_, notes)) = noted::known(key, &words_of(key)) else {
+                return Default::default();
+            };
+            // They come from a file, which may have anything.
+            let is_there = |jump: &Jump| usize::from(jump.word) < PAGE_WORDS;
+            [notes.jumps, notes.callers].map(|mut list| {
+                list.retain(is_there);
+                list
+            })
+        })
+    }
+}
+
+/// Adds the places of a page's notes to those that this start has met.
+fn with(mut met: Vec<(Site, u32)>, key: &Key, jump: &Jump) -> Vec<(Site, u32)> {
+    for (target, times) in &jump.to {
+        if let Some(site) = site_of(key, target) {
+            calls::add(&mut met, site, (*times).into());
+        }
+    }
+    met
+}
+
+/// How often only an earlier start knew who calls, or where a call leads.
+static ONLY_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+fn answer(is_met: bool, all: Vec<(Site, u32)>) -> Usual {
+    ONLY_BEFORE.fetch_add(u64::from(!is_met && !all.is_empty()), Relaxed);
+    usual(&calls::Usual::of(all))
+}
 
 impl Land for Known {
     fn ground(&mut self, key: &Key) -> Option<Rc<Ground>> {
-        if self.0.len() >= AT_HAND && !self.0.contains_key(key) {
-            self.0.clear();
+        if self.grounds.len() >= AT_HAND && !self.grounds.contains_key(key) {
+            self.grounds.clear();
         }
-        let known = self.0.entry(*key);
+        let known = self.grounds.entry(*key);
         known.or_insert_with(|| ground(key).map(Rc::new)).clone()
     }
 
     fn callers(&mut self, key: &Key, has: &dyn Fn(u32) -> bool) -> Usual {
-        usual(&hot::calls().callers(key, |word| has(word.into())))
+        let mut met = hot::calls().callers(key, |word| has(word.into()), &mut words_of);
+        let is_met = !met.is_empty();
+        for jump in &self.before(key)[1] {
+            let first = Site {
+                key: *key,
+                word: jump.word,
+            };
+            let mut its = hot::calls().words_of(first, &mut words_of);
+            if its.any(|word| has(word.into())) {
+                met = with(met, key, jump);
+            }
+        }
+        answer(is_met, met)
     }
 
     fn called(&mut self, key: &Key, word: u16) -> Usual {
         let call = Site { key: *key, word };
-        usual(&hot::calls().targets(&call, &mut words_of))
+        let mut met = hot::calls().targets(&call, &mut words_of);
+        let is_met = !met.is_empty();
+        let mut before = self.before(key)[0].iter();
+        if let Some(jump) = before.find(|jump| jump.word == word) {
+            met = with(met, key, jump);
+        }
+        answer(is_met, met)
     }
 }
 
@@ -343,6 +443,10 @@ fn note_end(walk: &Walk<'_>, samples: u16) {
 
 /// The same for the log.
 pub(crate) fn tell() {
+    log::log!(
+        "walks: {} times only an earlier start knew who calls, or where a call leads",
+        ONLY_BEFORE.load(Relaxed)
+    );
     let [long, ret, register, link, page, other] =
         ENDED.each_ref().map(|count| count.load(Relaxed));
     log::log!(
@@ -370,7 +474,7 @@ fn make(key: &Key, asked: &Asked) {
     let Some(first) = ground(key).map(Rc::new) else {
         return;
     };
-    let mut land = Known(BTreeMap::new());
+    let mut land = Known::default();
     let mut doors = met(key)[1].clone();
     doors.sort_by_key(|&(_, count)| Reverse(count));
     let mut unknown: Vec<Key> = Vec::new();
