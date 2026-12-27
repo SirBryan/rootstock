@@ -1,6 +1,7 @@
 //! Small ARM programs, through the runtime and the translator, on every vCPU at once and at both
 //! exception levels.
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use a64::SysReg;
@@ -131,6 +132,7 @@ fn tests(number: u32, b: &mut Bench) -> ! {
     firmware(b);
     kernel_registers(b);
     let_in(b);
+    asked_again(b);
     timer_control(b);
     timer_put_off(b);
     control(b);
@@ -598,6 +600,91 @@ fn noted(b: &mut Bench) {
     assert!(!way::eret_leaves(&mut vcpu, &mut b.host, false));
     assert_eq!(vcpu.private.switched, 0);
     assert_eq!(El::of(vcpu.private.ctx), El::El0);
+}
+
+/// An interrupt that comes in the middle of an instruction and is not taken has that instruction start again: it may have asked
+/// whether one waits, or when the timer comes, and be about to go by the answer. All there are for a system register or a field of
+/// PSTATE are tried, stopped at each byte of their code.
+fn asked_again(b: &mut Bench) {
+    /// A read and a write of each register, and then a write of 2 and of 15 to each field.
+    const WORDS: u32 = 2 << 14 | 2 << 6;
+    let word = |n: u32| match n.checked_sub(2 << 14) {
+        None => 0xd518_0001 | n >> 1 << 5 | (n & 1) << 21,
+        Some(n) => 0xd500_401f | (n >> 1 & 7) << 5 | n >> 4 << 16 | [2, 15][n as usize & 1] << 8,
+    };
+    /// So many are in one unit at most.
+    const MOST: u32 = 40;
+    let (at, pstate) = (own(b.number), el1::Place::Pstate as usize);
+    let must = [
+        msr_daifclr(2),
+        msr(SysReg::DAIF, 1),
+        msr(SysReg::CNTV_TVAL_EL0, 1),
+    ];
+    let (mut found, mut all) = ([false; 3], 0);
+    let hook = &percpu::me().hook;
+    let mut vcpu = copy(b.vcpu);
+    vcpu.private.ctx = Ctx::EL1;
+    let before = vcpu.private.regs[pstate];
+    let mut first = 0;
+    while first < WORDS {
+        let its = first..WORDS.min(first + MOST);
+        let program = [ldr(2, 3, 0)].into_iter().chain(its.map(word));
+        load(at, &program.chain([svc(WRONG)]).collect::<Vec<u32>>());
+        hook.set(Some(note_fault));
+        // More bits than an address has.
+        assert_eq!(b.start(b.base + at, &[(3, 1 << 54)]), Stopped::Left);
+        hook.set(None);
+        // None of them is ever done.
+        // SAFETY: this vCPU has just left that unit.
+        let mut row = unsafe { host::cache().origin(FAULT[b.number as usize].load(Relaxed)) };
+        // One that ends the unit is not looked at.
+        let mut last = first;
+        // SAFETY: the same.
+        while let Some(now) = row.and_then(|row| unsafe { host::cache().behind(&row) }) {
+            // SAFETY: the same.
+            let Some(next) = (unsafe { host::cache().behind(&now) }) else {
+                break;
+            };
+            let of = first + (now.pc - b.base - at) as u32 / 4 - 1;
+            let again = stopped_everywhere(b, &mut vcpu, before, (now.start, next.start));
+            all += u32::from(again);
+            for (_, found) in must
+                .iter()
+                .zip(&mut found)
+                .filter(|(it, _)| **it == word(of))
+            {
+                *found |= again;
+            }
+            last = last.max(of);
+            row = Some(now);
+        }
+        first = last + 1;
+    }
+    vcpu.private.regs[pstate] = before;
+    assert!(
+        found == [true; 3] && all > 40,
+        "{found:?}, and {all} in all"
+    );
+}
+
+/// Has an interrupt that is kept out come at each byte of a row's code, and the vCPU go on at its start or not in the unit. Whether
+/// it went there from its middle.
+fn stopped_everywhere(b: &mut Bench, vcpu: &mut Vcpu, pstate: u64, (from, to): (u64, u64)) -> bool {
+    let mut again = false;
+    b.host.alone = false;
+    for rip in from..to {
+        vcpu.private.regs[el1::Place::Pstate as usize] = pstate | 0xf << 6;
+        vcpu.private.pending = 0;
+        let on = way::interrupt_goes_on(vcpu, &mut b.host, rip);
+        assert_eq!(vcpu.private.pending, el1::LOOK);
+        assert!(
+            on.is_none_or(|on| on == from),
+            "an instruction goes on in its middle"
+        );
+        again |= on.is_some() && rip != from;
+    }
+    b.host.alone = true;
+    again
 }
 
 /// Where each vCPU's last exception was.

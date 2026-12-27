@@ -22,7 +22,7 @@ use runtime::{
     PAGE_WORDS, Part, Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Private, Vcpu};
-use unit::SpaceId;
+use unit::{Ctx, SpaceId};
 use xlate::{Plain, Translator};
 
 use crate::aes::Quick;
@@ -214,6 +214,7 @@ pub(crate) struct Monitor {
     /// Those that faulted last, each at a place that its address gives it.
     known: Box<[Option<Known>]>,
     reached: Box<[Option<Reached>]>,
+    stops: Box<[Option<Stop>]>,
     system: System,
     /// The last of [`abi::Shared::plain_changes`] that this vCPU knows of.
     plain_changes: u64,
@@ -259,11 +260,26 @@ pub(crate) struct Known {
     /// The unit, and the instruction's word as the unit counts them.
     unit: UnitId,
     word: u32,
+    /// The way back to it.
+    pub(crate) place: Option<cache::Middle>,
     pub(crate) homes: Homes,
     pub(crate) inst: Inst,
 }
 
-/// How many are kept, in a line and a half each.
+/// Where an exception stopped the vCPU in the middle of a unit, and what it takes to go on there. The `ERET` comes soon, mostly.
+#[derive(Clone, Copy)]
+struct Stop {
+    pc: u64,
+    ctx: Ctx,
+    place: cache::Middle,
+    homes: Homes,
+}
+
+/// How many are kept, each at a place that its address gives it: of a program and a kernel at least, and of some programs
+/// that sleep in the kernel.
+const STOPS: usize = 32;
+
+/// How many are kept, in two lines each.
 const KNOWN: usize = 256;
 /// So many have one place.
 const WAYS: usize = 2;
@@ -398,6 +414,7 @@ impl Monitor {
             aborted: None,
             known: vec![None; KNOWN].into(),
             reached: vec![None; REACHED].into(),
+            stops: vec![None; STOPS].into(),
             system: System::new(number as usize),
             plain_changes: log::shared().plain_changes.load(Acquire),
             events: EVENTS.load(Relaxed),
@@ -415,6 +432,8 @@ impl Monitor {
 
     /// The registers that say how addresses are translated are others now.
     pub(crate) fn translate(&mut self, vcpu: &mut Vcpu, registers: &Registers) {
+        // Seldom does it: for tables of an address space that has none.
+        patience::may_wait();
         let regime = Regime::new(registers).unwrap_or_else(refused);
         let before = replace(&mut self.regime, regime);
         if common(&before) != common(&regime) {
@@ -509,6 +528,8 @@ impl Monitor {
                 mended: origin.mended(rip),
                 unit: origin.unit,
                 word: origin.row.word,
+                // SAFETY: the caller's word: the vCPU was there just now.
+                place: unsafe { cache().left_at(&origin) },
                 homes: Homes::of(&origin, homes())?,
                 inst: a64::decode(origin.instruction?),
             });
@@ -570,6 +591,68 @@ impl Monitor {
         });
         self.shadow.wake(&self.here);
         done
+    }
+
+    /// Where the ARM CPU's registers are at the start of that row. `None`: some are elsewhere than any unit has them that meets another.
+    pub(crate) fn homes_at(origin: &Origin) -> Option<Homes> {
+        Homes::of(origin, homes())
+    }
+
+    /// Remembers where an exception that is about to be taken stops the vCPU, whose state is that at the row's start.
+    pub(crate) fn stops_at(&mut self, vcpu: &Vcpu, place: Option<cache::Middle>, homes: Homes) {
+        let pc = vcpu.cpu.pc;
+        self.stops[stop_of(pc)] = place.map(|place| Stop {
+            pc,
+            ctx: ctx(vcpu),
+            place,
+            homes,
+        });
+    }
+
+    /// Whether an `ERET` to `pc` leads to such a place, and the vCPU can go there as it is.
+    pub(crate) fn stopped_at(&self, vcpu: &Vcpu, pc: u64) -> bool {
+        self.stop(vcpu, pc).is_some_and(|stop| {
+            // SAFETY: the vCPU is between two units, and goes there now or not at all.
+            stop.homes.have_flags(&vcpu.cpu)
+                && unsafe { cache().again(self.here.number, &stop.place) }
+        })
+    }
+
+    fn stop(&self, vcpu: &Vcpu, pc: u64) -> Option<&Stop> {
+        let stop = self.stops[stop_of(pc)].as_ref();
+        stop.filter(|stop| (stop.pc, stop.ctx) == (pc, ctx(vcpu)))
+    }
+
+    /// Has `gpr` say what the code there expects. The host address, and EFLAGS. `None`: [`Monitor::stopped_at`] would say no.
+    pub(crate) fn to_stop(&self, vcpu: &mut Vcpu, gpr: &mut [u64; 16]) -> Option<(u64, u64)> {
+        let stop = self.stop(vcpu, vcpu.cpu.pc)?;
+        Some((stop.place.start, stop.homes.give(&mut vcpu.cpu, gpr)))
+    }
+
+    /// What an interrupt that came in translated code is about, but for what needs the vCPU out of it. `None`: that is it. Otherwise
+    /// whether the ARM system may have an interrupt to take now.
+    pub(crate) fn attend(&mut self, vcpu: &mut Vcpu) -> Option<bool> {
+        let asked = percpu::me().marks.get() >> (apic::REQUEST - 0xe0) & 1 != 0;
+        if asked || system::parks() || self.is_alone() {
+            return None;
+        }
+        // What a unit has asked in an earlier row and still goes by, as where the address in a base register lies.
+        #[cfg(feature = "checks")]
+        let relied_on = |vcpu: &Vcpu| (vcpu.private.low_end, vcpu.private.ctx, vcpu.private.pan);
+        #[cfg(feature = "checks")]
+        let before = relied_on(vcpu);
+        self.system.attend(vcpu);
+        #[cfg(feature = "checks")]
+        assert_eq!(relied_on(vcpu), before, "attended under a unit");
+        Some(el1::due(vcpu))
+    }
+
+    /// Has the vCPU take that interrupt, at the state that it has. The address where it goes on. `None`: there is none after all.
+    pub(crate) fn interrupt(&self, vcpu: &mut Vcpu) -> Option<u64> {
+        match self.system.go_on(vcpu, vcpu.cpu.pc, Next::Resume) {
+            Next::Goto(pc) => Some(pc),
+            Next::Resume | Next::Leave => None,
+        }
     }
 
     /// [`Host::data_fault`] of an instruction, for whoever may have it at hand, and maybe what [`Monitor::fill`] has just
@@ -688,10 +771,15 @@ impl Monitor {
         Ok(mapped)
     }
 
+    /// Whether there is something to catch up with.
+    pub(crate) fn is_behind(&self, vcpu: &Vcpu) -> bool {
+        vcpu.private.switched != 0
+    }
+
     /// Comes first when a unit has been left, before anybody asks for anything: all that follows is for the page tables
     /// that the registers name, which a unit may have written.
     pub(crate) fn catch_up(&mut self, vcpu: &mut Vcpu) {
-        if vcpu.private.switched != 0 {
+        if self.is_behind(vcpu) {
             vcpu.private.switched = 0;
             counts::part(What::Switch, || self.follow(vcpu));
             self.tell_units(vcpu);
@@ -1526,6 +1614,16 @@ fn check(
     user: bool,
 ) -> Result<(), mmu::Fault> {
     leaf.check(access, user, pan(regime, vcpu))
+}
+
+/// What the code that the vCPU may run depends on.
+pub(crate) fn ctx(vcpu: &Vcpu) -> Ctx {
+    vcpu.private.ctx.with(vcpu.cpu.float_ctx())
+}
+
+/// Where an address is in [`Monitor::stops`].
+const fn stop_of(pc: u64) -> usize {
+    (pc >> 2) as usize % STOPS
 }
 
 /// Whether PAN keeps EL1 from what EL0 may touch. Without the MMU nothing is EL0's.

@@ -21,6 +21,8 @@ const DATA: u64 = 0x10_0000_0000;
 /// What is mapped all the time.
 const STAYS: u64 = 0x18_0000_0000;
 const ROUNDS: usize = 32;
+/// `movz x2, #77`
+const MOVZ: u32 = 0xd280_09a2;
 /// The same for what is timed.
 const TIMES: u64 = 20_000;
 /// An SGI.
@@ -62,6 +64,46 @@ global_asm!(
     "add x5, x5, #1",
     "stxr w6, x5, [x1]",
     "svc #0xfff",
+    "piece again_run",
+    "1:",
+    ".rept 64",
+    "adds x2, x2, x3",
+    "adc x3, x3, x2",
+    "eor x2, x2, x3, ror #7",
+    "subs x3, x3, x2, lsl #1",
+    "cinc x2, x2, hi",
+    ".endr",
+    "sub x9, x9, #1",
+    "cbnz x9, 1b",
+    "svc #0xfff",
+    // The same with what is in vector registers, some of it for a moment only, and the bits that floating point leaves.
+    ".arch_extension fp",
+    ".arch_extension simd",
+    "piece again_floats",
+    "1:",
+    ".rept 32",
+    "fadd v0.2d, v0.2d, v1.2d",
+    "fmul v2.2d, v2.2d, v3.2d",
+    "add v4.4s, v4.4s, v5.4s",
+    "eor v6.16b, v6.16b, v4.16b",
+    "zip1 v7.2d, v0.2d, v2.2d",
+    "umov x10, v7.d[1]",
+    "eor x2, x2, x10, ror #5",
+    "cmeq v20.16b, v6.16b, v4.16b",
+    "uminv b21, v20.16b",
+    "umov w10, v21.b[0]",
+    "add x3, x3, x10",
+    "fcmp d0, d2",
+    "cinc x3, x3, gt",
+    "ext v8.16b, v8.16b, v6.16b, #3",
+    "fcvtzs x10, d0",
+    "add x2, x2, x10",
+    ".endr",
+    "sub x9, x9, #1",
+    "cbnz x9, 1b",
+    "svc #0xfff",
+    ".arch_extension nosimd",
+    ".arch_extension nofp",
     "again_end:",
 );
 // Vectors for a fault of EL1's: they load from the program's page in x1 first of all, and go on at x4. x5 counts the
@@ -90,6 +132,8 @@ unsafe extern "C" {
     static again_adds: u32;
     static again_ands: u32;
     static again_pair: u32;
+    static again_run: u32;
+    static again_floats: u32;
 }
 
 /// Where a piece is for EL0.
@@ -108,6 +152,8 @@ struct Bench {
     tables: [Tables; 2],
     /// What is mapped at `DATA`, by turns, with 0x1000 and 0x2000 in the first words and one more in each that follows.
     frames: [u64; 2],
+    /// The first space's page of code, and the other's.
+    codes: [u64; 2],
 }
 
 const BITS: u64 = MEMORY | USER | NOT_GLOBAL;
@@ -125,9 +171,9 @@ extern "C" fn main() {
             unsafe { reach::<u32>(page).wrapping_add(word).write_volatile(bits) };
         }
     }
-    // In the second space the first piece is `movz x2, #77`.
+    // In the second space the first piece is this.
     // SAFETY: as above.
-    unsafe { reach::<u32>(other_code).write_volatile(0xd280_09a2) };
+    unsafe { reach::<u32>(other_code).write_volatile(MOVZ) };
     for (frame, value) in frames.into_iter().zip([0x1000, 0x2000]) {
         for word in 0..2048 {
             // SAFETY: a page of ours of 16 KiB.
@@ -153,9 +199,13 @@ extern "C" fn main() {
     let bench = Bench {
         tables: spaces,
         frames,
+        codes: [code, other_code],
     };
     bench.mended();
     bench.interrupted();
+    bench.anywhere();
+    bench.floats();
+    bench.code_by_then();
     bench.states();
     bench.flags();
     bench.exclusive();
@@ -190,6 +240,38 @@ fn rounds<const N: usize>(what: impl Display, mut case: impl FnMut(usize) -> [u6
     if let Some((came, times)) = last {
         say!("{what}: {came:x?} {times} times");
     }
+}
+
+type Vectors = [[u64; 2]; 32];
+
+global_asm!(
+    ".arch_extension fp",
+    ".arch_extension simd",
+    ".irp op, ldr, str",
+    ".global again_vectors_\\op",
+    "again_vectors_\\op:",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+    "\\op q\\n, [x0, #(\\n * 16)]",
+    ".endr",
+    "ret",
+    ".endr",
+    ".arch_extension nosimd",
+    ".arch_extension nofp",
+);
+unsafe extern "C" {
+    /// Loads this vCPU's vector registers, which no compiled code has anything in.
+    fn again_vectors_ldr(from: *const Vectors);
+    fn again_vectors_str(to: *mut Vectors);
+}
+
+fn load(from: &Vectors) {
+    // SAFETY: it is as long as all of them.
+    unsafe { again_vectors_ldr(from) };
+}
+
+fn store(to: &mut Vectors) {
+    // SAFETY: as above.
+    unsafe { again_vectors_str(to) };
 }
 
 /// Takes the timer's interrupt, and notes that.
@@ -373,6 +455,249 @@ impl Bench {
             enter(&mut frame);
             [first[0], first[1], interrupt, self.value(round, &frame)]
         });
+    }
+
+    /// The timer comes somewhere in a long run, at another place each time, and the program goes on there: at once, or after
+    /// the same place in another program, or with registers that EL1 has changed.
+    fn anywhere(&self) {
+        const RUN: u64 = 200;
+        let [first, second] = &self.tables;
+        let run = |x: [u64; 2]| {
+            let mut frame = at(piece!(again_run));
+            [frame.x[2], frame.x[3]] = x;
+            frame.x[9] = RUN;
+            frame
+        };
+        // The vector of a call from EL0.
+        let ends = |frame: &mut Frame| {
+            enter(frame);
+            [frame.x[2], frame.x[3]]
+        };
+        let calls = {
+            let mut frame = run([1, 2]);
+            enter(&mut frame);
+            frame.vector
+        };
+        let mut came = 0;
+        for (what, elsewhere, other) in [
+            ("the timer in a program", false, false),
+            ("and another at the same place", true, false),
+            ("and other registers", false, true),
+        ] {
+            rounds(what, |round| {
+                let mut frame = run([1, 2]);
+                set!("cntv_tval_el0", 1 + round as u64 * 37 % 200);
+                set!("cntv_ctl_el0", 1);
+                enter(&mut frame);
+                while waiting() == (0, 0) && frame.vector != calls {
+                    spin_loop();
+                }
+                set!("cntv_ctl_el0", 2);
+                if frame.vector == calls {
+                    // It was late. Then there is nothing to go back to.
+                    if waiting() != (0, 0) {
+                        end(acknowledge());
+                    }
+                    return [frame.x[2], frame.x[3], 1];
+                }
+                came += 1;
+                end(acknowledge());
+                let mut same = true;
+                if elsewhere || other {
+                    let mut there = frame;
+                    [there.x[2], there.x[3]] = [3, 4 + round as u64];
+                    there.spsr ^= NZCV;
+                    let mut twice = there;
+                    if elsewhere {
+                        go(second, 2);
+                    }
+                    let one = ends(&mut there);
+                    go(first, 1);
+                    // All registers are others here, and so is the way there.
+                    same = one == ends(&mut twice);
+                }
+                let [a, b] = ends(&mut frame);
+                [a, b, same.into()]
+            });
+        }
+        say!("the timer came in the middle: {}", came > ROUNDS);
+        hook(Some(timed));
+        rounds("the timer in a run of el1's", |round| {
+            SEEN.store(0, SeqCst);
+            set!("cntv_tval_el0", 1 + round as u64 * 37 % 200);
+            set!("cntv_ctl_el0", 1);
+            let [mut a, mut b] = [1_u64, 2];
+            // SAFETY: the handler keeps all registers, and the code changes these alone.
+            unsafe {
+                asm!("msr daifclr, #3", "1:", ".rept 64", "adds {a}, {a}, {b}", "adc {b}, {b}, {a}", "eor {a}, {a}, {b}, ror #7",
+                    "subs {b}, {b}, {a}, lsl #1", "cinc {a}, {a}, hi", ".endr", "sub {n}, {n}, #1", "cbnz {n}, 1b",
+                    a = inout(reg) a, b = inout(reg) b, n = inout(reg) RUN => _)
+            };
+            while SEEN.load(SeqCst) == 0 {
+                spin_loop();
+            }
+            // SAFETY: as it was before.
+            unsafe { asm!("msr daifset, #3") };
+            [a, b]
+        });
+        hook(None);
+    }
+
+    /// What the program goes back to is other code by then: the words have changed, or the address leads to another page, or to
+    /// none for a while.
+    fn code_by_then(&self) {
+        let [code, other] = self.codes;
+        let [first, _] = &self.tables;
+        let load = reach::<u32>(code);
+        // SAFETY: the first piece's.
+        let before = unsafe { load.read_volatile() };
+        let write = |word: u32| {
+            // SAFETY: a page of ours, that no program runs in now.
+            unsafe { load.write_volatile(word) };
+            // SAFETY: the line of that word, by either address.
+            unsafe { asm!("dc cvau, {}", "dsb ish", "ic ialluis", "dsb ish", "isb", in(reg) load) };
+        };
+        rounds("other words by then", |round| {
+            let mut frame = self.faults(piece!(again_load));
+            self.put(round, 0);
+            write(MOVZ);
+            enter(&mut frame);
+            let changed = [frame.esr, frame.x[2]];
+            write(before);
+            let mut frame = self.faults(piece!(again_load));
+            self.put(round, 0);
+            // There and back is no change.
+            write(MOVZ);
+            write(before);
+            enter(&mut frame);
+            [changed[0], changed[1], frame.esr, self.value(round, &frame)]
+        });
+        let map = |frame: u64| {
+            first.set(CODE, 3, 0);
+            maintain!("tlbi vaae1is", CODE >> 12);
+            first.map(CODE, 3, frame, BITS | READ_ONLY);
+        };
+        rounds("another page by then", |round| {
+            let mut frame = self.faults(piece!(again_load));
+            self.put(round, 0);
+            map(other);
+            enter(&mut frame);
+            let changed = [frame.esr, frame.x[2]];
+            map(code);
+            let mut frame = self.faults(piece!(again_load));
+            self.put(round, 0);
+            map(other);
+            map(code);
+            enter(&mut frame);
+            [changed[0], changed[1], frame.esr, self.value(round, &frame)]
+        });
+        rounds("no page by then", |round| {
+            let mut frame = self.faults(piece!(again_load));
+            self.put(round, 0);
+            first.set(CODE, 3, 0);
+            maintain!("tlbi vaae1is", CODE >> 12);
+            enter(&mut frame);
+            let missed = [frame.esr, frame.far - CODE, frame.x[2]];
+            first.map(CODE, 3, code, BITS | READ_ONLY);
+            enter(&mut frame);
+            [
+                missed[0],
+                missed[1],
+                missed[2],
+                frame.esr,
+                self.value(round, &frame),
+            ]
+        });
+    }
+
+    /// The same for vector registers, each of which has something that nobody else has: a handler uses them all, or another
+    /// program does at the same place, and they are what they were when the program goes on.
+    fn floats(&self) {
+        const RUN: u64 = 400;
+        const TIMES: usize = 256;
+        let [first, second] = &self.tables;
+        // FPSR has a name only where the assembler knows floating point.
+        set!("cpacr_el1", 3 << 20);
+        let start = |seed: u64| {
+            let mut vectors: Vectors = core::array::from_fn(|n| {
+                [0, 1].map(|half| (n as u64 * 2 + half + seed) * 0x0123_4567_89ab_cdef)
+            });
+            let numbers = [1.5, 2.25, 3.0, 1.000_000_1].map(|number: f64| number.to_bits());
+            for (vector, number) in vectors.iter_mut().zip(numbers) {
+                *vector = [number + seed, number + (seed << 3)];
+            }
+            let mut frame = at(piece!(again_floats));
+            [frame.x[2], frame.x[3], frame.x[9]] = [seed, 0, RUN];
+            (frame, vectors)
+        };
+        // All that a program has at its end, or where an interrupt stops it.
+        let runs = |frame: &mut Frame, vectors: &mut Vectors| {
+            load(vectors);
+            enter(frame);
+            store(vectors);
+        };
+        let digest = |frame: &Frame, vectors: &Vectors| {
+            let all = vectors.as_flattened().iter().chain(&frame.x[2..4]);
+            all.fold(0_u64, |sum, value| {
+                (sum.rotate_left(7) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            })
+        };
+        let (mut frame, mut vectors) = start(0);
+        set!("s3_3_c4_c4_1", 0);
+        runs(&mut frame, &mut vectors);
+        let (calls, alone) = (frame.vector, digest(&frame, &vectors));
+        say!(
+            "vector registers, a run alone: {alone:#x}, fpsr {:#x}",
+            read!("s3_3_c4_c4_1")
+        );
+        let (mut came, mut right) = (0, [0; 2]);
+        for round in 0..TIMES {
+            let (mut frame, mut vectors) = start(0);
+            set!("s3_3_c4_c4_1", 0);
+            set!("cntv_tval_el0", 1 + round as u64 * 37 % 200);
+            set!("cntv_ctl_el0", 1);
+            runs(&mut frame, &mut vectors);
+            let fpsr = read!("s3_3_c4_c4_1");
+            while waiting() == (0, 0) && frame.vector != calls {
+                spin_loop();
+            }
+            set!("cntv_ctl_el0", 2);
+            if waiting() != (0, 0) {
+                end(acknowledge());
+            }
+            if frame.vector != calls {
+                came += 1;
+                let other = round % 2;
+                let (_, mut others) = start(5);
+                let mut there = Frame {
+                    x: core::array::from_fn(|n| n as u64),
+                    ..frame
+                };
+                [there.x[2], there.x[3], there.x[9]] = [77, 78, 1 + frame.x[9] / 2];
+                if other == 1 {
+                    let (mut twice, mut again) = (there, others);
+                    go(second, 2);
+                    runs(&mut there, &mut others);
+                    go(first, 1);
+                    runs(&mut twice, &mut again);
+                    assert!(
+                        digest(&there, &others) == digest(&twice, &again),
+                        "two programs differ"
+                    );
+                }
+                // Nothing of the program's is in the CPU now.
+                load(&others);
+                set!("s3_3_c4_c4_1", fpsr);
+                runs(&mut frame, &mut vectors);
+            }
+            right[round % 2] +=
+                u32::from(digest(&frame, &vectors) == alone && read!("s3_3_c4_c4_1") == 0x10);
+        }
+        say!(
+            "and interrupted: {right:?} times the same, in the middle: {}",
+            came > TIMES / 2
+        );
+        set!("cpacr_el1", 0);
     }
 
     /// PSTATE goes into SPSR_EL1 and comes back from it, also when EL1 has changed it there.

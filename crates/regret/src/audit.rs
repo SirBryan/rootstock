@@ -55,6 +55,8 @@ const NOT_YET: &[&str] = &[
     "mmu/shadow/watch.rs WANTED",
     "monitor/host.rs KNOWN",
     "monitor/host.rs REACHED",
+    // Without its place a vCPU goes back to a program by a lookup.
+    "monitor/host.rs STOPS",
     "monitor/spaces.rs MOST",
     "monitor/tables.rs LOG",
     "monitor/tables.rs MOST",

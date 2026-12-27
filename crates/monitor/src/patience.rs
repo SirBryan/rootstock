@@ -113,9 +113,21 @@ fn own() -> &'static Seen {
     &ALL[me().number as usize]
 }
 
+/// Whoever takes a lock or waits for a vCPU says so here: a wait may [nap](nap_for) with interrupts let in, so it is not for the handler
+/// of an interrupt, whose frame the next one would write over. The host seldom takes its CPU from a vCPU that is waited for, so tests
+/// ask at each lock and not at each nap, and wherever a lock may be needed.
+pub(crate) fn may_wait() {
+    #[cfg(feature = "selftest")]
+    assert!(
+        !me().in_interrupt.get(),
+        "an interrupt's handler may have to wait"
+    );
+}
+
 /// The vCPU's number and 1, or what is no vCPU's before all have an area to read it from.
 pub(crate) fn name() -> u32 {
     if ALL_THERE.load(Relaxed) {
+        may_wait();
         me().number + 1
     } else {
         u32::MAX
@@ -198,6 +210,7 @@ pub(crate) fn nap_for_unknown() {
 
 /// Whether it is time to see who runs.
 fn turn() -> bool {
+    may_wait();
     core::hint::spin_loop();
     let turns = me().turns.get().wrapping_add(1);
     me().turns.set(turns);

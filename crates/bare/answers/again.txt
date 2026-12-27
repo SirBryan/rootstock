@@ -7,6 +7,16 @@ an interrupt waits: [480, 0, 7, 1] 32 times
 an interrupt waits, and is kept out: [400, 1, 5] 32 times
 an interrupt waits that is not urgent: [400, 1, 5] 32 times
 the timer comes meanwhile: [480, 0, 1b, 1] 32 times
+the timer in a program: [2cb5a094e852ca23, b2aa327ffc5a75af, 1] 32 times
+and another at the same place: [2cb5a094e852ca23, b2aa327ffc5a75af, 1] 32 times
+and other registers: [2cb5a094e852ca23, b2aa327ffc5a75af, 1] 32 times
+the timer came in the middle: true
+the timer in a run of el1's: [2cb5a094e852ca23, b2aa327ffc5a75af] 32 times
+vector registers, a run alone: 0x3682c19e29171106, fpsr 0x10
+and interrupted: [128, 128] times the same, in the middle: true
+other words by then: [56000fff, 4d, 56000fff, 1] 32 times
+another page by then: [56000fff, 4d, 56000fff, 1] 32 times
+no page by then: [82000007, 0, 7, 56000fff, 1] 32 times
 00000000, then f0000000: [00000000, f0000000, 00000001] 32 times
 f0000000, then 00000000: [f0000000, 00000000, 00000001] 32 times
 50000000, then a0000000: [50000000, a0000000, 00000001] 32 times
@@ -112,4 +122,4 @@ str without pan, a page el1's since before the switch: [abc, abc, 0] 32 times
 str without pan, a page el1's since behind the switch: [abc, abc, 0] 32 times
 str without pan, a page el1's to read since before the switch: [abc, 1, 9600004f] 32 times
 str without pan, a page el1's to read since behind the switch: [abc, 1, 9600004f] 32 times
-# to EL0 and back: 47 ns by svc, 78 by a fault; 1392 for a page taken away, missed and mapped
+# to EL0 and back: 46 ns by svc, 79 by a fault; 605 for a page taken away, missed and mapped

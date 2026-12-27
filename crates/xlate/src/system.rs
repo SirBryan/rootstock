@@ -426,7 +426,7 @@ impl Emitter<'_> {
 
     /// Before a change of PSTATE.DAIF, behind a test of what it lets in and [`PENDING`]: the host makes it if
     /// one may be waiting that is let in. Only an interrupt of the host's makes one wait, and that leaves the
-    /// unit.
+    /// unit, or has this instruction start again.
     fn unless_let_in(&mut self) {
         let waits = self.asm.jump_if(Cc::Ne);
         self.leave(waits, Away::Through(Stub::SysWrite, 0), false);
