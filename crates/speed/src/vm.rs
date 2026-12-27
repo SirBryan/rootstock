@@ -376,7 +376,7 @@ pub(crate) fn one_file(file: &str, small: &str, lines: &str, data: &str) -> Resu
 }
 
 /// How many CPUs a whole program is to have: `NAME:4` has four.
-fn cpus_in(name: &str) -> u32 {
+pub(crate) fn cpus_in(name: &str) -> u32 {
     let cpus = name.split_once(':').and_then(|(_, cpus)| cpus.parse().ok());
     cpus.unwrap_or(1)
 }
@@ -628,7 +628,10 @@ impl<'a> Whole<'a> {
                 heard(small.args(arguments), |line, _| hear(line)).map(Some)
             }
             (1, None) => Ok(None),
-            (1, Some(other)) => other.run(&named, 1, |line, _| hear(line)).map(Some),
+            (1, Some(other)) => {
+                let hear = |line: &str, _| hear(line);
+                other.run(&named, cpus_in(name), hear).map(Some)
+            }
             _ => Ok(Some(self.ours.start(&named, None, hear)?.console)),
         }
     }

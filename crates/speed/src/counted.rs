@@ -10,7 +10,7 @@ use std::fs;
 use crate::count::Counters;
 use crate::quiet::{Middle, go_to_quiet_cores};
 use crate::turns::{ended, some};
-use crate::vm::{Whole, load};
+use crate::vm::{Whole, cpus_in, load};
 
 /// What to count.
 pub(crate) struct Question {
@@ -229,7 +229,7 @@ pub(crate) fn whole(
     for name in &whole.names {
         let mut numbers = PLACES.map(|_| vec![Vec::new(); shown(passes).count()]);
         for _ in 0..question.turns {
-            let _ = go_to_quiet_cores(1);
+            let _ = go_to_quiet_cores(cpus_in(name) as usize);
             for &place in question.places {
                 let mut to = numbers[place].iter_mut();
                 let mut instructions = 1.0;
