@@ -8,7 +8,7 @@ use std::string::String;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use super::guest::{All, Do, History, KERNEL_FRAME, KERNEL_TABLE, run};
+use super::guest::{All, Do, History, KERNEL_FRAME, KERNEL_TABLE, gone_on_in_regions, run};
 use super::tlb::{
     Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, ROW, block, page, page_of_row, table,
     unused,
@@ -6184,5 +6184,256 @@ fn what_the_end_of_a_program_took_stays_away_where_a_block_says_something_else()
             hold_some(&history);
             hold_stops(&history, &[(0, 1, 200)], &[1, 2, 0]);
         }
+    }
+}
+
+/// Two pages of program A, the second one's address and frame, and the entry that leads to it. B has the first one too, and another second one.
+fn two_pages(is_far: bool, global: bool) -> (BTreeMap<u64, u64>, u64, u64, u64) {
+    let mut words = tables(
+        &[
+            &[Some(0), Some(1)],
+            &[Some(2), Some(3)],
+            &[Some(0), Some(1)],
+        ],
+        global,
+    );
+    words.insert(last(2), page(frame(0), global));
+    if is_far {
+        (words, PART, frame(PAGES), last(1))
+    } else {
+        (words, PAGE, frame(1), last(0) + 8)
+    }
+}
+
+/// Each history with a region, for a second page in the first one's table and in the next. In some order a vCPU has to be in it.
+///
+/// One of the cache's own tests holds what these can't, as all words of the model's pages change together: that each page has the region on
+/// record until all were quiet, also if none of its own units goes (`a_region_goes_alone_as_one_of_its_words_changes`). No test holds that
+/// the record says by how large a mapping a page was found: the marks of the page's run have a `TLBI` wait already.
+fn hold_regions(
+    order: &[(usize, usize, usize)],
+    last: &[usize],
+    history: impl Fn(bool, bool) -> History,
+) {
+    // Not all four, as each takes seconds, and nothing asks for both.
+    for (is_far, global) in [(false, false), (true, GLOBAL)] {
+        let history = history(is_far, global);
+        gone_on_in_regions();
+        hold(&history);
+        hold_stops(&history, order, last);
+        assert!(gone_on_in_regions() > 0, "nobody was in the region");
+    }
+}
+
+/// A region has code of a program's two pages, and another program has the first of them with another second one. Its vCPUs come to
+/// the region's gate, before and after the two pages are of two runs.
+#[test]
+fn a_region_is_run_by_nobody_whose_second_page_is_another() {
+    for b_was_there in [false, true] {
+        hold_regions(&[(0, 3, 60), (1, 6, 90)], &[2, 0, 1], |is_far, global| {
+            let (words, second, its, _) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let to = |program| [&[Do::Program(program)], &runs[..]].concat();
+            let first = if b_was_there { &runs[..] } else { &[] };
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [&runs[..], &[Await(2), Start, region], &runs, &to(B), &to(A)].concat(),
+                    ),
+                    (B, [first, &[Tell, Await(3)], &runs, &runs, &to(A)].concat()),
+                    (
+                        A,
+                        [&runs[..], &[Tell, Await(3)], &runs, &to(B), &to(C)].concat(),
+                    ),
+                ],
+                units: 64,
+            }
+        });
+    }
+}
+
+/// The entry of a region's second page changes, and the `TLBI` is for that page alone, while a vCPU is in its code or at the gate.
+#[test]
+fn a_tlbi_for_the_second_page_of_a_region_waits_for_who_is_in_it() {
+    for asid in [Some(1), None] {
+        hold_regions(&[(0, 3, 60), (1, 5, 80)], &[2, 0, 1], |is_far, global| {
+            let (words, second, its, entry) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let tlbi = Tlbi(page_of(second, asid, false), EVERYWHERE);
+            let change = [Write(entry, page(frame(21), global)), Dsb, tlbi, Dsb];
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[region, Await(2), Start],
+                            &runs,
+                            &[Loop(second)],
+                        ]
+                        .concat(),
+                    ),
+                    (A, [&runs[..], &[Tell, Await(3)], &change, &runs].concat()),
+                    (A, [&runs[..], &[Tell, Await(3)], &runs, &runs].concat()),
+                ],
+                units: 64,
+            }
+        });
+    }
+}
+
+/// The code of one of the pages changes while a region of both is placed: before that reads the first page, between the two, or behind.
+#[test]
+fn a_region_of_words_that_change_meanwhile_is_not_placed() {
+    for is_first in [false, true] {
+        hold_regions(&[(0, 2, 40), (1, 25, 400)], &[2, 0, 1], |is_far, global| {
+            let (words, second, its, _) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let changes = if is_first { frame(0) } else { its };
+            let ic = Tlbi(Drop::Code(changes), EVERYWHERE);
+            let change = [Code(changes), Dsb, ic, Dsb];
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [&runs[..], &[Await(2), Start, region], &runs, &runs].concat(),
+                    ),
+                    (A, [&runs[..], &[Tell, Await(3)], &change, &runs].concat()),
+                    (A, [&runs[..], &[Tell, Await(3)], &runs, &runs].concat()),
+                ],
+                units: 64,
+            }
+        });
+    }
+}
+
+/// A vCPU is in a region as one of its pages falls asleep, by a drop of its code that nobody has waited for yet. Another vCPU finds
+/// the page again, or doesn't, and then changes the entry of one of them. That has to wait for the first one.
+#[test]
+fn a_tlbi_for_a_page_that_left_a_region_waits_for_who_is_still_in_that() {
+    for [sleeps, changes, finds] in [
+        [true, false, false],
+        [true, false, true],
+        [false, true, true],
+    ] {
+        hold_regions(&[(0, 3, 60), (1, 4, 40)], &[2, 0, 1], |is_far, global| {
+            let (words, second, its, entry) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let ic = |is_first| {
+                Tlbi(
+                    Drop::Code(if is_first { frame(0) } else { its }),
+                    EVERYWHERE,
+                )
+            };
+            let (at, entry) = if changes {
+                (0, last(0))
+            } else {
+                (second, entry)
+            };
+            let found = if finds { &runs[..] } else { &[] };
+            let tlbi = Tlbi(page_of(at, None, true), EVERYWHERE);
+            let change = [Write(entry, page(frame(21), global)), Dsb, tlbi, Dsb];
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[region, Await(2), Start],
+                            &runs,
+                            &[Loop(second)],
+                        ]
+                        .concat(),
+                    ),
+                    (
+                        A,
+                        [&runs[..], &[Tell, Await(3), ic(sleeps), Tell, Dsb]].concat(),
+                    ),
+                    (A, [&[Tell, Await(4)], found, &change, &runs].concat()),
+                ],
+                units: 64,
+            }
+        });
+    }
+}
+
+/// The two pages leave each other's run while a vCPU is in a region that asked for the mark of that one alone, and then one of them changes.
+#[test]
+fn a_region_of_one_run_goes_when_its_pages_come_apart() {
+    for is_first in [false, true] {
+        hold_regions(&[(1, 5, 80), (0, 4, 60)], &[2, 0, 1], |is_far, global| {
+            let (words, second, its, entry) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let (at, entry) = if is_first {
+                (0, last(0))
+            } else {
+                (second, entry)
+            };
+            let tlbi = Tlbi(page_of(at, None, true), EVERYWHERE);
+            let change = [Write(entry, page(frame(21), global)), Dsb, tlbi, Dsb];
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[region, Tell, Await(3)],
+                            &runs,
+                            &runs,
+                            &[Loop(second)],
+                        ]
+                        .concat(),
+                    ),
+                    // The first that has one of them and not the other.
+                    (B, [&[Await(2), Start][..], &runs, &runs].concat()),
+                    (A, [&runs[..], &[Tell, Await(3)], &change, &runs].concat()),
+                ],
+                units: 64,
+            }
+        });
+    }
+}
+
+/// A region led straight to another page, and its memory is another unit's by the time that this page changes.
+#[test]
+fn the_way_out_of_a_region_goes_with_it() {
+    for units in [12, 64] {
+        hold_regions(&[(0, 5, 60)], &[1, 0], |is_far, global| {
+            let (words, second, its, _) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second), Run(second + PAGE)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let changes = |frame| [Code(frame), Dsb, Tlbi(Drop::Code(frame), EVERYWHERE), Dsb];
+            let others = [Run(2 * PAGE), Run(3 * PAGE), Run(PART + 2 * PAGE)];
+            let parts = [
+                &runs[..],
+                &[Await(1), Start, region],
+                &runs,
+                &changes(frame(0)),
+                &runs,
+                &others,
+                &changes(its + PAGE),
+                &runs,
+                &others,
+            ];
+            History {
+                words,
+                cpus: vec![
+                    (A, parts.concat()),
+                    (A, [&[Tell][..], &runs, &others, &runs].concat()),
+                ],
+                units,
+            }
+        });
     }
 }
