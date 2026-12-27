@@ -2071,6 +2071,12 @@ fn a_vcpu_waits_for_the_lock_once_it_was_put_off_often_enough() {
     let to = b.place(key(2, B), &piece(0, 0)).unwrap();
     let table = b.table();
     assert_eq!(b.follow_in(table, B), Some(to));
+    let held = b.cache.inner.lock();
+    (0..=PutOff::MOST).for_each(|_| assert_eq!(b.follow_in(table, B), Some(to)));
+    drop(held);
+    // Another takes its place in the table, or there was nothing to write.
+    let other = b.place(key(3, B + (1 << 21)), &piece(0, 0)).unwrap();
+    assert!(b.cache.enter(table, other));
     let exit = b.asked(one);
     let ways: [&(dyn Fn() + Sync); 4] = [
         &|| assert_eq!(b.follow(exit), Some((B, Some(to)))),

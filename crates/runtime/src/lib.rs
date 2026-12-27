@@ -241,15 +241,16 @@ impl<'a> Runtime<'a> {
         let returns = exit.is_none() && asks == Asks::Host;
         let mut tries = 0;
         let (to, table) = loop {
-            // Translated code would go there without asking, so the way back from a system call or an
-            // exception takes no walk and no copy either. An exit is to be linked, which needs the unit. And behind a
-            // gate that was shut there is another.
+            // Translated code would go there without asking, so the way back from a system call or an exception takes no walk and
+            // no copy either. An exit is to be linked, which needs the unit. And behind a gate that was shut there is another.
+            // What the table has may be another program's, which had the address last: then the vCPU goes past its gate to its own.
             if exit.is_none()
                 && asks != Asks::Gate
                 && let Some(table) = self.table(ctx)
-                && let Some(start) = self.cache.look_up(table, pc)
+                // SAFETY: the vCPU is not away, and goes there before it is quiet again.
+                && let Some(found) = unsafe { self.cache.follow_in(self.number, table, pc) }
             {
-                break (To::Entry(start), table);
+                break (To::Entry(found.host), table);
             }
             if returns
                 && let Some(table) = self.table(ctx)
@@ -322,12 +323,19 @@ impl<'a> Runtime<'a> {
         self.inside(vcpu, host, translator)
     }
 
-    /// Lets go of everything dropped, if anything was since the last time or the space changed. True
+    /// Lets go of everything dropped, if anything was since the last time, and of the last program's code if the space changed. True
     /// if so: nothing taken from the cache before means anything now.
     fn settle(&mut self, space: SpaceId) -> bool {
         let now = (self.cache.now(), space);
         if self.seen == Some(now) {
             return false;
+        }
+        if self.seen.is_some_and(|(moment, _)| moment == now.0) {
+            // Nothing was dropped, so there is nothing to let go of. EL1's return stack is as good as before, and EL0's is of a
+            // program that this vCPU has left.
+            self.stale[0] = true;
+            self.seen = Some(now);
+            return true;
         }
         self.stale = [true; 2];
         self.cache.quiet(self.number);
@@ -731,21 +739,29 @@ impl<'a> Runtime<'a> {
 
     /// The code of an address that a unit jumped to and that was not in the lookup table, if the vCPU can go there
     /// with its registers where they are: it is still where the runtime last was, and nobody has to walk.
-    fn jump(&mut self, vcpu: &Vcpu, host: &mut impl Host, pc: u64) -> Option<Found> {
+    fn jump(&mut self, vcpu: &mut Vcpu, host: &mut impl Host, pc: u64) -> Option<Found> {
         let (pc, ctx, space) = (host.target(vcpu, pc), ctx(vcpu), host.space(vcpu));
-        let level = usize::from(ctx.has(Ctx::EL1));
-        // The host may have gone to another level by itself, or to another space, with a return stack or a table that
-        // is not set up yet.
-        let ready = vcpu.private.ready[level];
-        let there = ready.ctx == ctx && ready.returns != 0;
-        let same = self.seen.is_some_and(|(_, seen)| seen == space);
-        if self.interrupted || !there || !same || !pc.is_multiple_of(4) {
+        let el1 = ctx.has(Ctx::EL1);
+        let level = usize::from(el1);
+        if self.interrupted || !pc.is_multiple_of(4) {
             return None;
         }
         let table = self.tables[level]?;
         let at = [vcpu.shown.lookup, vcpu.private.lookup][level];
         if table.ctx() != ctx || table.at != at {
             return None;
+        }
+        let (_, seen) = self.seen.as_mut()?;
+        if core::mem::replace(seen, space) != space {
+            vcpu.private.ready[0] = Ready::NOT;
+        }
+        // The host has gone to another program by itself, as at most changes of program, or to a level that is not set up yet. The
+        // table is the same for all, and with an empty return stack nothing leads to code that the vCPU has not found there.
+        let ready = &mut vcpu.private.ready[level];
+        if ready.ctx != ctx || ready.returns == 0 {
+            let returns = host.empty_returns(el1);
+            *ready = Ready { ctx, returns };
+            self.frame.gpr[usize::from(RETURNS)] = returns;
         }
         // SAFETY: the vCPU has been quiet last in `settle`, and goes there now.
         unsafe { self.cache.follow_in(self.number, table, pc) }

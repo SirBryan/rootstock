@@ -1418,7 +1418,10 @@ impl Cache {
         let mut found = None;
         self.records.with_address(ctx, pc, |code, life, key| {
             let word = ((pc - key.va_page) / 4) as u32;
+            // Many programs may have a page of their own there, and this one has the mark of one alone: that is quicker to see.
+            let run = Some(code.run()).filter(|&run| run != Code::OPEN);
             if found.is_none()
+                && self.may(cpu)(run.filter(|&run| run != Code::ASLEEP))
                 && let Some((run, to)) = self.entries((code, life), |entries| {
                     Some(self.found(key, entries.of(word).next()?))
                 })
@@ -1576,7 +1579,7 @@ impl Cache {
         inner.is_some_and(|mut inner| inner.enter(table, to))
     }
 
-    /// The code of an address that is not in a vCPU's `table`, as [`Cache::follow`] finds it. It is in it from then on, unless
+    /// The code of an address that a vCPU goes to, as [`Cache::follow`] finds it. Its `table` leads there from then on, unless
     /// somebody else has the lock and few have come before.
     ///
     /// # Safety
@@ -1588,12 +1591,27 @@ impl Cache {
         if let Some(to) = unsafe { self.left.known(table.ctx, pc, self.may(cpu)) }
             .or_else(|| self.at_address(cpu, table.ctx, pc))
         {
-            if let Some(mut inner) = self.lock_for(pc) {
+            // A vCPU that comes from elsewhere asks for what most often is there.
+            let is_there = |host| self.past_gate(table.ctx, host) == to.host;
+            if !self.look_up(table, pc).is_some_and(is_there)
+                && let Some(mut inner) = self.lock_for(pc)
+            {
                 inner.enter(table, to);
             }
             return Some(to);
         }
         None
+    }
+
+    /// Where the way leads that a lookup table has: to a unit, or through the gate in front of it.
+    fn past_gate(&self, ctx: Ctx, way: u64) -> u64 {
+        if self.runs.is_none() {
+            return way;
+        }
+        let area = &self.codes[level(ctx)];
+        let gate = way.wrapping_sub(area.run(0)) as u32;
+        // SAFETY: the area lives as long as the cache, and the gate until every vCPU has been quiet since it left the table.
+        area.run(behind_gate(gate, |at| unsafe { area.word(at) }))
     }
 
     /// The lock, to note where something leads that a vCPU was asked for, or `None` if somebody has it. The vCPU can go on without

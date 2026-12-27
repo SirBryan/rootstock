@@ -447,6 +447,10 @@ struct Machine<'a> {
     tries: u32,
     /// The next unit ends with an `ERET` to this address and level, which the host does.
     eret: Option<(u64, Ctx)>,
+    /// And in this space, whose tables the kernel has written before.
+    other: Option<SpaceId>,
+    /// It has just done that, so EL1's return stack is as good as before.
+    went: bool,
     /// The memory is a device's: the CPU never reads it, but [`Memory::read`] does.
     device: bool,
     /// How often the CPU was refused it.
@@ -689,12 +693,20 @@ impl Host for Machine<'_> {
         assert_eq!(*mine, Ready { ctx, returns }, "the level entered");
         let let_go = core::mem::take(&mut self.let_go);
         assert!(!let_go || other.returns == 0, "the other level");
+        let went = core::mem::take(&mut self.went);
+        assert!(!went || other.returns != 0, "EL1's return stack is gone");
         self.both_ready |= other.returns != 0;
         // As if this stay had been at the other level as well.
         *other = Ready { ctx, returns: 8 };
         if let Some((to, level)) = self.eret.take() {
             vcpu.private.ctx = level;
             frame.gpr[0] = to;
+            if let Some(space) = self.other.take() {
+                (self.space, self.went) = (space, true);
+                // As the host does it. There is no return stack then.
+                vcpu.private.ready[0] = Ready::NOT;
+                frame.gpr[usize::from(RETURNS)] = 0;
+            }
             return Left::Back;
         }
         let left = self.execute(frame, &mut vcpu.cpu);
@@ -1011,6 +1023,8 @@ fn ready<T>(
         faults: 0,
         tries: 1,
         eret: None,
+        other: None,
+        went: false,
         device,
         by_hand: 0,
         failed: false,
@@ -1084,12 +1098,12 @@ fn no_table_is_walked_where_translated_code_would_not_ask_either() {
             // The first time it enters here, and links what is left.
             run(machine, &last);
             assert_eq!(run(machine, &last), 0, "{limit} in a unit");
-            // Units are there that no table leads to: that takes a walk, but none of the words.
+            // Units are there that no table leads to: the vCPU has found their pages before.
             for ctx in [Ctx(0), Ctx::EL1].repeat(16) {
                 machine.cache.drop_table(ctx);
             }
             machine.copies = 0;
-            assert!(run(machine, &last) > 0, "{limit} in a unit, no table");
+            assert_eq!(run(machine, &last), 0, "{limit} in a unit, no table");
             assert_eq!(machine.copies, 0, "{limit} in a unit, no table");
             machine.cache.drop_frame(FRAME);
             assert!(run(machine, &last) > 0, "{limit} in a unit, dropped");
@@ -1639,6 +1653,35 @@ fn what_an_eret_within_el1_goes_on_in_the_middle_of_gets_no_unit() {
             made = translator.made;
         }
     });
+}
+
+#[test]
+fn a_change_of_program_costs_no_walk_and_leaves_the_kernels_return_stack() {
+    let setup = Setup {
+        device: false,
+        ..DEVICE
+    };
+    for table_is_there in [true, false] {
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            let mut states = machine.expected.iter().copied();
+            let (pc, x) = states.find(|(pc, _)| *pc == PAGE + 9 * 4).unwrap();
+            let programs = [1, 2, 1, 2, 1, 2].map(SpaceId);
+            for (turn, space) in programs.into_iter().enumerate() {
+                *vcpu = Vcpu::RESET;
+                (vcpu.cpu.pc, vcpu.private.ctx) = (pc, Ctx::EL1);
+                vcpu.cpu.x[..20].copy_from_slice(&x);
+                (machine.eret, machine.other) = (Some((pc, Ctx(0))), Some(space));
+                (machine.written, machine.walks) = (None, 0);
+                if !table_is_there {
+                    machine.cache.drop_table(Ctx(0));
+                }
+                assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                // Each has found all by then.
+                assert!(turn < 4 || machine.walks == 0, "{} walks", machine.walks);
+            }
+        });
+    }
 }
 
 #[test]

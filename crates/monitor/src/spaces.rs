@@ -22,8 +22,9 @@ pub(crate) type Program = (u16, u64);
 pub(crate) struct Spaces {
     of: BTreeMap<Program, Space>,
     /// Those without a vCPU, the one used longest ago first, by [`Space::used`]. Linux gives nearly every program an ASID of its own,
-    /// so once there have been [`MOST`], each new one takes the place of another.
-    idle: BTreeSet<(u64, Program)>,
+    /// so once there have been [`MOST`], each new one takes the place of another. Only from then on: until then this is not asked for, and
+    /// would be most of the work at a change of program.
+    idle: Option<BTreeSet<(u64, Program)>>,
     /// How often a vCPU came to a space.
     times: u64,
     /// How often spaces were to be left.
@@ -49,7 +50,7 @@ impl Spaces {
     pub(crate) const fn new() -> Spaces {
         Spaces {
             of: BTreeMap::new(),
-            idle: BTreeSet::new(),
+            idle: None,
             times: 0,
             tickets: 0,
         }
@@ -57,30 +58,47 @@ impl Spaces {
 
     /// A vCPU goes from one space to another. `None`, and it stays where it is, if there is no room.
     pub(crate) fn go(&mut self, from: Option<Program>, to: Program) -> Option<SpaceId> {
-        if !self.of.contains_key(&to) {
-            let number = self.free(to.0)?;
-            let space = Space {
-                number,
-                vcpus: 0,
-                used: 0,
-                leaving: None,
-            };
-            self.of.insert(to, space);
-        }
+        self.times += 1;
+        let used = self.times;
+        let number = match self.of.get_mut(&to) {
+            Some(space) => {
+                if let Some(idle) = &mut self.idle {
+                    idle.remove(&(space.used, to));
+                }
+                space.vcpus += 1;
+                (space.used, space.leaving) = (used, None);
+                space.number
+            }
+            None => {
+                let number = self.free(to.0)?;
+                let space = Space {
+                    number,
+                    vcpus: 1,
+                    used,
+                    leaving: None,
+                };
+                self.of.insert(to, space);
+                number
+            }
+        };
         if let Some(from) = from
             && let Some(space) = self.of.get_mut(&from)
         {
             space.vcpus -= 1;
-            if space.vcpus == 0 {
-                self.idle.insert((space.used, from));
+            if let Some(idle) = &mut self.idle
+                && space.vcpus == 0
+            {
+                idle.insert((space.used, from));
             }
         }
-        self.times += 1;
-        let space = self.of.get_mut(&to)?;
-        self.idle.remove(&(space.used, to));
-        space.vcpus += 1;
-        (space.used, space.leaving) = (self.times, None);
-        Some(SpaceId::own(to.0, space.number))
+        if self.idle.is_none() && self.of.len() >= MOST {
+            let idle = self.of.iter().filter(|(_, space)| space.vcpus == 0);
+            self.idle = Some(
+                idle.map(|(&program, space)| (space.used, program))
+                    .collect(),
+            );
+        }
+        Some(SpaceId::own(to.0, number))
     }
 
     /// The lowest number that an ASID has not given to any tables.
@@ -110,7 +128,9 @@ impl Spaces {
     pub(crate) fn left(&mut self, asid: Option<u16>, Ticket(ticket): Ticket) {
         let gone = |_: &Program, space: &mut Space| space.leaving == Some(ticket);
         for (program, space) in self.of.extract_if(programs(asid), gone) {
-            self.idle.remove(&(space.used, program));
+            if let Some(idle) = &mut self.idle {
+                idle.remove(&(space.used, program));
+            }
         }
     }
 
@@ -124,7 +144,7 @@ impl Spaces {
             let waiting = its.filter(|(_, space)| space.vcpus == 0);
             *waiting.min_by_key(|(_, space)| space.used)?.0
         } else {
-            self.idle.first()?.1
+            self.idle.as_ref()?.first()?.1
         };
         let space = self.of.get_mut(&program)?;
         space.leaving = Some(self.tickets);
@@ -237,7 +257,53 @@ mod tests {
             }
             here = Some(to);
             assert!(spaces.of.len() <= MOST);
-            assert_eq!(spaces.idle.len(), spaces.of.len() - 1);
+            let idle = spaces.idle.as_ref().map(BTreeSet::len);
+            assert_eq!(idle, (n + 1 >= MOST).then_some(spaces.of.len() - 1));
         }
+    }
+
+    /// The order of the spaces without a vCPU begins as there are [`MOST`], whoever is where then, and holds from then on: also once
+    /// there are fewer again.
+    #[test]
+    fn the_spaces_without_a_vcpu_are_known_from_the_first_time_that_there_is_no_room() {
+        let mut spaces = Spaces::new();
+        let program = |n: usize| (n as u16, 0x1000);
+        let idle = |spaces: &Spaces| {
+            let its = spaces.of.iter().filter(|(_, space)| space.vcpus == 0);
+            its.map(|(&program, space)| (space.used, program)).collect()
+        };
+        // Three vCPUs, two of which are in the same one.
+        let mut here = [None; 3];
+        let mut go = |spaces: &mut Spaces, cpu: usize, n| {
+            let gone = spaces.go(here[cpu], program(n)).is_some();
+            if gone {
+                here[cpu] = Some(program(n));
+            }
+            gone
+        };
+        assert!(go(&mut spaces, 1, 7) && go(&mut spaces, 2, 7));
+        for n in 0..MOST - 1 {
+            assert!(go(&mut spaces, 0, n));
+        }
+        // Back and forth with one fewer than there may be, and then the last.
+        assert!(go(&mut spaces, 0, 3) && spaces.idle.is_none());
+        assert!(go(&mut spaces, 0, MOST - 1));
+        assert_eq!(spaces.idle, Some(idle(&spaces)));
+        assert!(!go(&mut spaces, 0, MOST));
+        for (cpu, n) in [(0, 5), (1, 9), (0, 7), (2, 5), (0, 9), (1, 7)] {
+            assert!(go(&mut spaces, cpu, n));
+            assert_eq!(spaces.idle, Some(idle(&spaces)), "vCPU {cpu} in {n}");
+        }
+        let (space, ticket) = spaces.oldest(MOST as u16).unwrap();
+        assert_eq!(space, SpaceId::own(0, 0), "nobody has come back to it");
+        spaces.left(Some(0), ticket);
+        assert!(go(&mut spaces, 0, MOST));
+        assert_eq!(spaces.idle, Some(idle(&spaces)));
+        // All that no vCPU is in go at once.
+        let ticket = spaces.leave(None);
+        spaces.left(None, ticket);
+        assert_eq!((spaces.of.len(), &spaces.idle), (3, &Some(BTreeSet::new())));
+        assert!(go(&mut spaces, 0, 2));
+        assert_eq!(spaces.idle, Some(idle(&spaces)));
     }
 }
