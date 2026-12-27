@@ -425,7 +425,7 @@ impl Cache {
     pub fn link_page(&self, k: &Key);
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     /// Where an exit goes, and the code there if this vCPU may enter its page: linked, without a walk. And the same for an address that was not in its table, entered there.
-    /// They find it without the lock, and only link or enter it if they can have the lock at once.
+    /// They find it without the lock, and only link or enter it if they can have the lock at once, or once some have come there without. `link` and `enter` as well.
     pub unsafe fn follow(&self, cpu: usize, exit: ExitId) -> Option<(u64, Option<Found>)>;
     pub unsafe fn follow_in(&self, cpu: usize, t: Table, pc: u64) -> Option<Found>;
     pub fn table(&self, ctx: Ctx) -> Option<Table>;                          // address and mask for `lookup`: one table for a context, for all vCPUs and programs, made when first asked for. Every drop clears it

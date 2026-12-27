@@ -95,6 +95,12 @@ impl<T> Lock<T> {
         Guard(self)
     }
 
+    /// How many wait for it now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> u32 {
+        self.waiting.0.load(Ordering::Relaxed)
+    }
+
     fn wait(&self, waits: Waits) {
         self.waiting.0.fetch_add(1, Ordering::Relaxed);
         loop {

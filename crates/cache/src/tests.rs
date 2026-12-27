@@ -1587,6 +1587,36 @@ fn a_vcpu_finds_what_others_found_while_somebody_has_the_lock() {
 }
 
 #[test]
+fn a_vcpu_waits_for_the_lock_once_it_was_put_off_often_enough() {
+    let b = bench();
+    b.cache.quiet(0);
+    let one = b.place(key(1, A), &piece(0, (B - A) as i64)).unwrap();
+    let to = b.place(key(2, B), &piece(0, 0)).unwrap();
+    let table = b.table();
+    assert_eq!(b.follow_in(table, B), Some(to));
+    let exit = b.asked(one);
+    let ways: [&(dyn Fn() + Sync); 4] = [
+        &|| assert_eq!(b.follow(exit), Some((B, Some(to)))),
+        &|| assert_eq!(b.follow_in(table, B), Some(to)),
+        &|| _ = b.cache.link(exit, to),
+        &|| _ = b.cache.enter(table, to),
+    ];
+    for way in ways {
+        let held = b.cache.inner.lock();
+        (0..PutOff::MOST).for_each(|_| way());
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(way);
+            while b.cache.inner.waiting() == 0 {
+                assert!(!waits.is_finished(), "it went on without the lock");
+                std::thread::yield_now();
+            }
+            drop(held);
+        });
+    }
+    assert_eq!(jump(one.host + 3), to.host);
+}
+
+#[test]
 fn a_unit_linked_to_itself_can_be_dropped() {
     let b = bench();
     let unit = b.place(key(1, A), &piece(0, 0)).unwrap();

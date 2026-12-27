@@ -55,7 +55,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use unit::{Ctx, EntryPoint, RegisterMap, Row, Stub, Words};
 
@@ -248,11 +248,39 @@ pub struct Cache {
     runs: Option<Arc<Runs>>,
     /// Where there is code, for a `TLBI`.
     parts: Parts,
+    /// By [`Cache::lock_for`].
+    put_off: PutOff,
     /// The pages, for whoever has no lock.
     records: Arc<Pages>,
     /// The memory of the code of EL0 and EL1, as `entries`.
     codes: [Entries; 2],
     inner: Lock<Inner>,
+}
+
+/// How often something was put off because the lock was taken, at a place by a hash of what it was for. Those with one place count
+/// together.
+struct PutOff(Box<[AtomicU8]>);
+
+impl PutOff {
+    /// To wait for the lock takes as long as so many ways without it, or less.
+    const MOST: u8 = 4;
+    const PLACES: usize = 1 << 12;
+
+    fn new() -> PutOff {
+        PutOff((0..PutOff::PLACES).map(|_| AtomicU8::new(0)).collect())
+    }
+
+    /// Counts one more. Whether it was as often as it may be: then it begins again.
+    fn is_enough(&self, what: u64) -> bool {
+        let place =
+            what.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - PutOff::PLACES.ilog2());
+        let times = &self.0[place as usize];
+        let before = times.load(Ordering::Relaxed);
+        // If two count at once, one of them is not counted.
+        let is_enough = before >= PutOff::MOST;
+        times.store(if is_enough { 0 } else { before + 1 }, Ordering::Relaxed);
+        is_enough
+    }
 }
 
 struct Pool {
@@ -684,6 +712,7 @@ impl Cache {
             left: placed.left(),
             tables_dropped: Line(AtomicU64::new(0)),
             busy: AtomicU64::new(0),
+            put_off: PutOff::new(),
             runs: None,
             parts: places.parts.clone(),
             inner: Lock::new(Inner {
@@ -1067,7 +1096,8 @@ impl Cache {
     /// And the code there, if vCPU `cpu` may enter its page: then it has walked to it since it was last dropped, so it may go
     /// there without another walk, as by a link. The exit is linked to it, if it can be.
     ///
-    /// It takes the lock only to link the exit, which is no reason to wait for it: a vCPU that comes again finds it as quickly.
+    /// It takes the lock only to link the exit, and waits for it only once some have come there without: a vCPU that comes
+    /// again finds it as quickly, but one that comes for ever is to jump.
     ///
     /// # Safety
     ///
@@ -1080,11 +1110,9 @@ impl Cache {
         if let Some(to) = unsafe { self.left.known(ctx, pc, self.may(cpu)) }
             .or_else(|| self.at_address(cpu, ctx, pc))
         {
-            if let Some(mut inner) = self.inner.try_lock() {
+            if let Some(mut inner) = self.lock_for(exit.0.into()) {
                 inner.know(to);
                 inner.link(exit, to, &self.moments);
-            } else {
-                self.busy.fetch_add(1, Ordering::Relaxed);
             }
             return Some((pc, Some(to)));
         }
@@ -1177,9 +1205,11 @@ impl Cache {
     }
 
     /// Makes an exit jump to `to`, by a gate unless whoever may be in the one may be in the other. False, and nothing changes, if
-    /// either unit is gone, or `to` is not where the exit goes.
+    /// either unit is gone, `to` is not where the exit goes, or somebody else has the lock and few have come before.
     pub fn link(&self, exit: ExitId, to: Found) -> bool {
-        let mut inner = self.inner.lock();
+        let Some(mut inner) = self.lock_for(exit.0.into()) else {
+            return false;
+        };
         let linked = inner.link(exit, to, &self.moments);
         if linked {
             inner.know(to);
@@ -1225,13 +1255,14 @@ impl Cache {
     }
 
     /// Writes `to` into a lookup table. False, and nothing changes, if the unit or the table is gone
-    /// or the unit is of another context.
+    /// or the unit is of another context, or if somebody else has the lock and few have come before: the vCPU can go there without.
     pub fn enter(&self, table: Table, to: Found) -> bool {
-        self.inner.lock().enter(table, to)
+        let inner = self.lock_for(to.pc);
+        inner.is_some_and(|mut inner| inner.enter(table, to))
     }
 
-    /// The code of an address that is not in a vCPU's `table`, as [`Cache::follow`] finds it. It is in it from then on, if
-    /// nobody has the lock.
+    /// The code of an address that is not in a vCPU's `table`, as [`Cache::follow`] finds it. It is in it from then on, unless
+    /// somebody else has the lock and few have come before.
     ///
     /// # Safety
     ///
@@ -1242,12 +1273,23 @@ impl Cache {
         if let Some(to) = unsafe { self.left.known(table.ctx, pc, self.may(cpu)) }
             .or_else(|| self.at_address(cpu, table.ctx, pc))
         {
-            if let Some(mut inner) = self.inner.try_lock() {
+            if let Some(mut inner) = self.lock_for(pc) {
                 inner.enter(table, to);
             }
             return Some(to);
         }
         None
+    }
+
+    /// The lock, to note where something leads that a vCPU was asked for, or `None` if somebody has it. The vCPU can go on without
+    /// that, but then it is asked again, and with many who are there is always somebody who has the lock: so it waits if it was
+    /// put off some times for the same.
+    fn lock_for(&self, what: u64) -> Option<Guard<'_, Inner>> {
+        let inner = self.inner.try_lock();
+        inner.or_else(|| {
+            self.busy.fetch_add(1, Ordering::Relaxed);
+            self.put_off.is_enough(what).then(|| self.inner.lock())
+        })
     }
 
     /// The bytes of a frame may have changed (`ic ivau`): what was made from it is not found any more

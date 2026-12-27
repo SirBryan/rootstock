@@ -309,13 +309,12 @@ fn jump_by_register(b: &mut Bench) {
 /// The way into a unit from elsewhere.
 fn gate_of(b: &Bench, found: Found) -> u64 {
     let gate = cache().table(b.vcpu.private.ctx).and_then(|table| {
-        // The vCPUs have one table, where the first word of each page has the same place: another one's may be there by now.
-        while cache().enter(table, found) {
-            if let Some(gate) = cache().look_up(table, found.pc) {
-                return Some(gate);
-            }
-        }
-        None
+        // The vCPUs have one table, where the first word of each page has the same place: another one's may be there by now. And
+        // the cache puts it off while another has the lock.
+        (0..1_000_000).find_map(|_| {
+            let entered = cache().enter(table, found);
+            entered.then(|| cache().look_up(table, found.pc))?
+        })
     });
     let Some(gate) = gate else {
         log::crash(format_args!("a unit has no gate"))
