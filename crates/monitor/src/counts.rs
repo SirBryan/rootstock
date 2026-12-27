@@ -642,6 +642,10 @@ mod on {
         exits::tell();
         samples::tell();
         log::log!("counts: units {:?}", host::kept().tally());
+        log::log!(
+            "counts: EL1 has run code of one ASID in the high half: {}",
+            host::has_kernels_own()
+        );
         let cache = host::cache_tally();
         log::log!("counts: cache {cache:?}");
         // How often and for how many pages: runs that are new to a vCPU, after a TLBI of a whole space, after one by

@@ -116,6 +116,12 @@ fn shared() -> &'static Shared {
     &MACHINE.get().codes
 }
 
+/// See [`Shared::has_kernels_own`].
+#[cfg(feature = "counts")]
+pub(crate) fn has_kernels_own() -> bool {
+    shared().has_kernels_own()
+}
+
 pub(crate) fn cache() -> &'static Cache {
     &shared().cache
 }

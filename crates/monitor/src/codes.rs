@@ -101,6 +101,12 @@ impl Shared {
             kernels_own: AtomicBool::new(false),
         }
     }
+
+    /// Whether each `TLBI` of an ASID is one for the kernel's code in the high half too.
+    #[cfg(all(target_os = "none", feature = "counts"))]
+    pub(crate) fn has_kernels_own(&self) -> bool {
+        self.kernels_own.load(SeqCst)
+    }
 }
 
 impl Codes {
