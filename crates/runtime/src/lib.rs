@@ -824,7 +824,9 @@ impl<'a> Runtime<'a> {
             // SAFETY: as in `origin`, which found this one since the vCPU left.
             unsafe { self.cache.behind(origin) }
         });
-        // What is left of this instruction, or the next one. Other code may lie behind the last of a unit's part.
+        // What is left of this instruction, or the next one. Other code may lie behind the last of a unit's part. The next one's
+        // row is not there either where it needed no code: `Way::To` then costs the look for its unit. Of macOS's 35 instructions
+        // that access a device often, that is so behind 2.
         let follows =
             |behind: &Origin| behind.pc == pc || behind.pc == origin.pc && behind.row.commit == 0;
         let behind = behind.flatten().filter(follows);
