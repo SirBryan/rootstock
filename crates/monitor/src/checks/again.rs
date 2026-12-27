@@ -2,29 +2,67 @@
 //!
 //! A new one is, at once: [`Twice`]. One that is there may be of the translation file, where all that one run has made of a page is one
 //! unit. Its parts lie one behind the other as they were made, and each ended where one before it began. So each part is
-//! made again from the words that the page has now, and [compared](compare). Which units an earlier start knew of, nobody knows
-//! any more, nor what it read of memory. Where the instructions lie elsewhere for that, nothing is said; the rest has to be
-//! the same to the byte.
+//! made again from the words that the page has now, and [compared](compare). What was known of the page as this start made one is
+//! [written down](MADE), and with the same hints it has to be the same to the byte. What an earlier start knew, nobody knows any more, nor
+//! what it read of memory: such a part is made with what it may have known, and nothing is said if it is another one then.
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use cache::store::PageDigest;
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Vcpu};
 use unit::{Ctx, Reloc, Row, Unit, Words};
 
 use super::LINES;
 use crate::host;
+use crate::lock::Lock;
 use crate::log::log;
 
 /// What comes of a part that is made again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Came {
     Same,
-    /// Its instructions lie elsewhere, or memory has said something else.
+    /// Its instructions lie elsewhere, or memory has said something else, or nobody knows how it was made.
     Elsewhere,
     /// It is another one from this byte of the unit on.
     Other(u32),
 }
+
+/// What was known of a page as a unit of it was made: [`Hints`], as lists.
+#[derive(Clone, PartialEq, Eq)]
+struct Known {
+    tagged: Vec<u16>,
+    ends: Vec<u16>,
+    ways: Option<[Vec<u16>; 2]>,
+}
+
+impl Known {
+    fn of(hints: &Hints<'_>) -> Known {
+        let list = |words: &Words| {
+            let all = (0..Words::MOST as u32).filter(|&word| words.has(word));
+            all.map(|word| word as u16).collect::<Vec<_>>()
+        };
+        Known {
+            tagged: hints.tagged.to_vec(),
+            ends: list(hints.ends),
+            ways: hints.ways.map(|ways| ways.map(list)),
+        }
+    }
+}
+
+fn words(list: &[u16]) -> Words {
+    let mut words = Words::NONE;
+    list.iter().for_each(|&word| words.add(word.into()));
+    words
+}
+
+/// By the page's words, the context and the word that a unit was asked for: each way that it was made.
+type Made = BTreeMap<(PageDigest, Ctx, u32), Vec<Known>>;
+
+/// The units that this start has made. When there are [`MOST`] all go.
+static MADE: Lock<Made> = Lock::new(BTreeMap::new());
+const MOST: usize = 1 << 14;
 
 /// Parts begin at multiples of this, with `int3` in between.
 const GRAIN: u32 = 64;
@@ -41,48 +79,67 @@ fn parts(all: &Unit) -> Vec<(u32, u32)> {
     parts
 }
 
-/// Makes the parts of a unit again. `known` are the words of its page that somebody has asked for, `tagged` those that have met tags.
+/// Makes the parts of a unit again. `now` are the words of its page that somebody has asked for, `tagged` those that have met tags.
 pub(crate) fn make(
     all: &Unit,
-    (words, ctx): (&[u32], Ctx),
-    (known, tagged): (&Words, &[u16]),
+    (page, ctx): (&[u32], Ctx),
+    (now, tagged): (&Words, &[u16]),
     peek: &mut dyn Peek,
 ) -> Vec<Came> {
     let parts = parts(all);
+    let digest = PageDigest::of(page);
     let mut before = Words::NONE;
     let made = parts.iter().map(|&(word, host)| {
-        // Those of a page without units before, and of one with some.
-        let mut others = known.clone();
-        for &(later, _) in parts.iter().filter(|part| part.1 >= host) {
-            others.0[later as usize / 64] &= !(1 << (later % 64));
-        }
-        let tries = [
-            (before.clone(), tagged),
-            (others.clone(), tagged),
-            (before.clone(), &[]),
-            (others, &[]),
-        ];
-        before.add(word);
-        let mut came = Came::Elsewhere;
-        for (ends, tagged) in tries {
-            let hints = Hints {
-                tagged,
-                ends: &ends,
-                ways: None,
-            };
+        let mut again = |hints: &Hints<'_>| {
             let mut notes = Notes {
                 peek: &mut *peek,
                 all: Vec::new(),
             };
             let mut part = Unit::default();
-            host::translator().translate(words, word, ctx, &hints, &mut notes, &mut part);
+            host::translator().translate(page, word, ctx, hints, &mut notes, &mut part);
             match compare(&part, all, host) {
+                Came::Other(_) if !notes.all.is_empty() => Came::Elsewhere,
+                came => came,
+            }
+        };
+        let known = MADE.lock().get(&(digest, ctx, word)).cloned();
+        let mut came = Came::Elsewhere;
+        for known in known.iter().flatten() {
+            let ends = words(&known.ends);
+            let ways = known.ways.as_ref();
+            let ways = ways.map(|ways| [words(&ways[0]), words(&ways[1])]);
+            let hints = Hints {
+                tagged: &known.tagged,
+                ends: &ends,
+                ways: ways.as_ref().map(|[on, to]| [on, to]),
+            };
+            match again(&hints) {
                 Came::Same => return Came::Same,
-                Came::Other(at) if notes.all.is_empty() => came = Came::Other(at),
-                Came::Other(_) | Came::Elsewhere => {}
+                Came::Other(at) => came = Came::Other(at),
+                Came::Elsewhere => {}
             }
         }
-        came
+        // It may be an earlier start's: those of a page without units before, and of one with some.
+        let mut others = now.clone();
+        for &(later, _) in parts.iter().filter(|part| part.1 >= host) {
+            others.0[later as usize / 64] &= !(1 << (later % 64));
+        }
+        let tries = [
+            (&before, tagged),
+            (&others, tagged),
+            (&before, &[]),
+            (&others, &[]),
+        ];
+        let is_same = tries.iter().any(|(ends, tagged)| {
+            let hints = Hints {
+                tagged,
+                ends,
+                ways: None,
+            };
+            again(&hints) == Came::Same
+        });
+        before.add(word);
+        if is_same { Came::Same } else { came }
     });
     made.collect()
 }
@@ -214,6 +271,16 @@ impl<T: Translate> Translate for Twice<'_, T> {
         if !self.0.translate(words, entry, ctx, hints, &mut notes, out) {
             return false;
         }
+        let mut made = MADE.lock();
+        if made.len() == MOST {
+            made.clear();
+        }
+        let ways = made.entry((PageDigest::of(words), ctx, entry)).or_default();
+        let known = Known::of(hints);
+        if !ways.contains(&known) {
+            ways.push(known);
+        }
+        drop(made);
         let mut again = Again(notes.all.into_iter());
         let mut unit = Unit::default();
         host::translator().translate(words, entry, ctx, hints, &mut again, &mut unit);
