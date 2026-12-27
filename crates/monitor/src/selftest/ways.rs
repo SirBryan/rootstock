@@ -308,10 +308,15 @@ fn jump_by_register(b: &mut Bench) {
 
 /// The way into a unit from elsewhere.
 fn gate_of(b: &Bench, found: Found) -> u64 {
-    let gate = cache()
-        .table(b.vcpu.private.ctx)
-        .filter(|&table| cache().enter(table, found))
-        .and_then(|table| cache().look_up(table, found.pc));
+    let gate = cache().table(b.vcpu.private.ctx).and_then(|table| {
+        // The vCPUs have one table, where the first word of each page has the same place: another one's may be there by now.
+        while cache().enter(table, found) {
+            if let Some(gate) = cache().look_up(table, found.pc) {
+                return Some(gate);
+            }
+        }
+        None
+    });
     let Some(gate) = gate else {
         log::crash(format_args!("a unit has no gate"))
     };
@@ -330,9 +335,7 @@ fn forget(b: &Bench) {
 
 /// The gate of a unit lets the vCPU in that has walked to its page, and has it walk otherwise.
 fn gates(b: &mut Bench) {
-    let cpu = b.number();
-    // In a page of its own, as all vCPUs have one table.
-    let at = b.next + u64::from(cpu) * ARM_PAGE;
+    let at = b.next;
     let found = place(b.el, at, Bytes::default().call(Stub::Brk));
     b.next = at + ARM_PAGE;
     let gate = gate_of(b, found);
@@ -361,8 +364,7 @@ fn gates(b: &mut Bench) {
 /// A shut gate leads to the unit that the lookup table has for the address, if the gate there is open: the vCPU's program has
 /// another page there than the one that a link was made for.
 fn shut_gates(b: &mut Bench) {
-    let cpu = u64::from(b.number());
-    let at = b.next + cpu * ARM_PAGE;
+    let at = b.next;
     // So far away that no mark is for both.
     let other = at + (1 << 30);
     let not_ours = place(b.el, at, Bytes::default().call(Stub::Brk));
