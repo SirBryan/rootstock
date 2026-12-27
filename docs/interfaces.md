@@ -325,6 +325,9 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
   other level may be entered if `Private::ready` has its `Ctx` as it is now, with the fields for floating point, and `returns` is not 0: then the level's lookup table is current and nothing in it or on that return
   stack was dropped before the vCPU was last let go. The host keeps the `rsp` of the level it leaves in that one's `returns`. Where there is no code yet, `enter` ends at the new level with
   `Left::Stub(Lookup)`, the ARM address in `rax`, and that level's `rsp`, or 0 if it is not ready. An interrupt that comes meanwhile must still end `enter` before a unit runs on.
+- **The same holds for an access that faults.** `runtime::take` brings the ARM CPU's registers home from the row where the CPU stopped, `data_fault` answers as it does the runtime, and then the vCPU goes on: in the unit, where the
+  runtime would, for `Next::Resume`; or at the address of `Next::Goto`, with the registers of `runtime::give`. The vector registers stay in the CPU, so a row that has them elsewhere than the plan is the runtime's. So is every other answer:
+  then `enter` ends with the `Left::Fault` that it is, and the runtime begins anew, as nothing has been done.
 - **FPCR and FPSR are the units' and the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. xlate's units read both and write FPSR; a write that changes FPCR is the runtime's. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
 - **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 once units do `LDTR` there (section 8). Neither is in the CPU's tables then, so both
@@ -532,7 +535,7 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
 - **A write of TTBR0_EL1 or TTBR1_EL1 may be noted and done later.** Linux writes three for one switch between programs, with an empty table in the middle, and each would cost a way out and
   a CR3. With PAN set, EL1 reaches no page of the low half that programs may reach too. So while the tables in use have no other there, no mapping of the high half is for one ASID
   alone, and EL1 runs only code that all spaces share, the host sets `Private.may_switch`. Such a unit then stores the register and `Private.switched`, and goes on with the CPU's tables of before.
-  **Whatever could reach the low half asks the host first**: `low_end` is 0 from the write on, so each `LDTR` and `STTR` goes by hand; `MSR PAN, #0` and the short way of `ERET` leave if `switched` is set;
+  **Whatever could reach the low half asks the host first**: `low_end` is 0 from the write on, so each `LDTR` and `STTR` goes by hand; `MSR PAN, #0` leaves if `switched` is set, and the short ways of `ERET` and of a fault have the host change the tables first;
   everything else is a fault or a stub. The host changes the tables as soon as `enter` is over, before it does anything else. In the high half nothing has to wait for that: what is mapped there stays until
   a TLBI anyway, and what is not is a fault. The unit writes the register first and `switched` right behind it, so that the host never sees to half of a write that an interrupt stopped.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
