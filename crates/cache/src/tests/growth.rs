@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::{Error, Read};
 use std::os::fd::FromRawFd;
-use std::{eprintln, format};
+use std::{env, eprintln, format};
 
 use super::*;
 
@@ -250,6 +250,11 @@ const ACTS: [Act; 9] = [
 
 #[test]
 fn nothing_takes_more_steps_for_each_thing_the_more_there_are() {
+    // GitHub's machines let nobody count. Each landing runs this on one that does.
+    if env::var_os("GITHUB_ACTIONS").is_some() {
+        eprintln!("not counted");
+        return;
+    }
     let steps = Steps::new();
     let mut grown = Vec::new();
     for (what, act) in ACTS {

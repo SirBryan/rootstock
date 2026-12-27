@@ -1,17 +1,20 @@
 # `cargo xtask check` on Linux and macOS.
 name: CI
 
+# Not for each push to development: these are minutes apart, and each landing has passed the whole check on Linux. A run takes
+# an hour of machines, those of macOS counted tenfold. Once a day is for what the landing hasn't got: macOS, and
+# machines that nobody has prepared.
 on:
+  schedule:
+    - cron: "17 9 * * *"
   push:
-    branches: [master, development]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A run on development goes to its end, or none would where pushes are minutes apart. Of those that wait, GitHub keeps
-# the newest.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -21,15 +24,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        # Side by side, as each takes ten minutes and more. Optimized code has other races and other timing.
-        run:
-          - cargo xtask check --part 1/3
-          - cargo xtask check --part 2/3
-          - cargo xtask check --part 3/3
-          - cargo nextest run --workspace --release --locked
+        include:
+          - os: ubuntu-latest
+            run: cargo xtask check
+          # Optimized code has other races and other timing.
+          - os: ubuntu-latest
+            run: cargo nextest run --workspace --release --locked
+          - os: macos-latest
+            run: cargo xtask check
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
