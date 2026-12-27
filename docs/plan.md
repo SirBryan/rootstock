@@ -393,6 +393,16 @@ macOS 26 on 4 vCPUs of a Zen 4, without a translation file, from its start to a 
 
 KVM left the virtual machine 43 000 times a second with the apps and 3 000 times when idle. The apps spend 12 of their 48 points waiting for the monitor's lock, which is the first thing to go.
 
+What the translation file does for a start of macOS 26, on 1 vCPU of a Zen 4 that has a load of 11 to 23 from other programs, 4 GiB in the VM, and 6 GiB on the host for it and the file, 2026-12-26. Both forms have what a run made of a page as
+one unit. Starts in turns, each build with its own file; the sums are from other runs, up to 60 s after ssh answers:
+
+| | First start, to ssh | Second start, to ssh | Reading the file, of the time awake | Reads | Records a page | The file |
+|---|--:|--:|--:|--:|--:|--:|
+| Each MiB leaves for the file at once | 97 s | 146 and 148 s | 16.8 % | 368,528 of 51 us | 6.2 | 485 MB |
+| 16 MiB stay back, and a page leaves when it has got nothing for longest | 121 s | 91 and 65 s | 1.2 % | 135,065 of 13 us | 2.7 | 380 MB |
+
+Of the units that were placed only because their page was, 67 % ran by the end.
+
 ### What macOS's kernel asks of the CPU, for M4
 
 From Apple's published kernel source and a count of the registers in macOS 27's kernel for virtual machines (`kernel.release.vmapple`), beside what Linux already uses. **Not in that kernel at all**, though
