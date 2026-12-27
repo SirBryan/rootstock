@@ -664,6 +664,10 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    TLBIs, and compares the latest moment that a `dsb` has waited for with the one at which it was last quiet. If it was not quiet since, it ends at once with `Left::Interrupted`, and the runtime looks the unit up again. Every way out clears both words by plain
    stores, which come behind all of the unit's own loads and stores, as x86 keeps their order. A `dsb` says which moment it waits for, and has a full barrier before it reads the words. So either the `dsb` sees the
    vCPU there, and interrupts it and waits, or the vCPU sees the drop. One interrupt goes to all that are to be asked, for page tables and for code together.
+   **Nor does it wait for one that the host keeps off its CPU, once that has the interrupt.** KVM marks a vCPU when it has left the guest (steal time), takes the mark away before it looks for interrupts, and hands
+   those over before the guest's next instruction. The `dsb` sends, has a full barrier, and reads the mark. So whoever is marked then runs nothing of a unit before the interrupt: translated code runs with interrupts on,
+   and every way into it with them off reaches a unit by `iretq`, `sysret` or a jump behind `sti`, where one that waits comes before the unit's first instruction. The marked vCPU's loads and stores are done, as a
+   switch between threads is a full barrier. One case is left out: a store to an address where the VM has no memory, by code that has it mapped as normal memory, which KVM may still be handing to the VMM.
    A vCPU that came out in the middle of an instruction does the rest of it, step by step, in the unit where it began, even if a `dsb` has returned meanwhile: ARM too may end an instruction that was fetched before. What it still
    loads and stores goes through the x86 tables as they are now.
    **It waits for what was dropped earlier for another reason as well.** A unit or a page-table entry thrown away to make room is gone from the tables, but a vCPU that has not been asked

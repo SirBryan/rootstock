@@ -713,8 +713,12 @@ impl Around for Waits<'_> {
         self.shadow.by_hand(self.here, read)
     }
 
-    fn pause_for(&mut self, behind: impl Fn(usize) -> bool) {
-        patience::pause_for(|cpu| behind(cpu as usize));
+    fn pause_for(&mut self, cpu: usize) {
+        patience::pause_for(|other| other as usize == cpu);
+    }
+
+    fn is_held(&self, cpu: usize) -> bool {
+        patience::is_held(cpu)
     }
 }
 
@@ -944,7 +948,7 @@ impl Host for Monitor {
             shadow: &mut self.shadow,
             here: &self.here,
         };
-        self.codes.finish(shared(), &mut around);
+        self.codes.finish(shared(), &mut around, others);
         vcpu.private.unfinished = 0;
         vcpu.private.recalled = Private::NO_PAGE;
         Next::Resume

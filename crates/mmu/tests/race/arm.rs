@@ -177,6 +177,8 @@ pub(crate) struct Counts {
     pub(crate) joined: u64,
     /// A `TLBI` was finished with no `dsb`, as nobody had to be waited for.
     pub(crate) alone: u64,
+    /// A `dsb` did not wait for a CPU that was asked and stood still.
+    pub(crate) held: u64,
     pub(crate) reused_tables: u64,
 }
 
@@ -190,6 +192,7 @@ impl Counts {
         self.changes += other.changes;
         self.joined += other.joined;
         self.alone += other.alone;
+        self.held += other.held;
         self.reused_tables += other.reused_tables;
     }
 }

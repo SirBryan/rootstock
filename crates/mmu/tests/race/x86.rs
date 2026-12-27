@@ -63,6 +63,8 @@ pub(crate) enum Broken {
     StoreOrder,
     /// Units do `LDTR` and `STTR` whatever `Shadow::low_end` says.
     LowEnd,
+    /// Who was asked counts as off its CPU wherever it is.
+    Held,
 }
 
 /// How often things happen: one in so many steps.
@@ -119,6 +121,10 @@ pub(crate) struct Cpu {
     root: Option<u64>,
     tag: u16,
     pub(crate) interrupt: bool,
+    /// It is off its CPU, between two ARM instructions.
+    held: bool,
+    /// Somebody relies on that, so the interrupt comes before the next instruction.
+    known: bool,
     done: bool,
     stalled_until: u64,
     /// How often it has let go of all but tables, as of translated code, and whether it holds none of
@@ -189,6 +195,8 @@ impl Machine {
             root: None,
             tag: 0,
             interrupt: false,
+            held: false,
+            known: false,
             done: false,
             stalled_until: 0,
             quiet: 0,
@@ -558,9 +566,12 @@ impl<'a> On<'a> {
 
     /// Whether an interrupt arrives now, between two ARM instructions.
     pub(crate) fn interrupted(&self) -> bool {
+        self.machine.world().cpus[self.cpu].held = true;
         let mut w = self.step();
+        w.cpus[self.cpu].held = false;
+        let known = core::mem::take(&mut w.cpus[self.cpu].known);
         let rate = w.rates.interrupt;
-        let now = w.cpus[self.cpu].interrupt && w.random.one_in(rate);
+        let now = w.cpus[self.cpu].interrupt && (known || w.random.one_in(rate));
         if now {
             w.cpus[self.cpu].interrupt = false;
             w.cpus[self.cpu].quiet += 1;
@@ -694,6 +705,21 @@ impl Hardware for On<'_> {
     fn pause(&self) {
         let line = std::panic::Location::caller().line();
         self.moment(true).cpus[self.cpu].waits_at = line;
+    }
+
+    fn is_held(&self, cpu: usize) -> bool {
+        let mut w = self.step();
+        if w.broken == Broken::Held {
+            return true;
+        }
+        let held = w.cpus[cpu].held && w.cpus[cpu].interrupt;
+        if held {
+            // The host's switch to another program is a barrier.
+            w.barrier(cpu);
+            w.cpus[cpu].known = true;
+            w.guest.counts.held += 1;
+        }
+        held
     }
 
     fn guest_physical(&self, pa: u64) -> u64 {

@@ -22,6 +22,8 @@
 //!    A vCPU that says it uses none, between [`Shadow::sleep`] and [`Shadow::wake`], is neither asked
 //!    nor waited for. **Whatever else the monitor waits for another vCPU for**, it does so then, or
 //!    calls [`Shadow::answer`] on each turn, or that one may be waiting for this.
+//!    Nor is one waited for that was asked and that the host keeps off its CPU ([`Hardware::is_held`]): the request
+//!    comes to it before it goes on.
 //! 4. **A vCPU says which tables it uses** before it looks at the log for them, with a full barrier
 //!    between, so a `dsb` that finds others in use knows that the log will be read.
 //! 5. **An access that the monitor does by hand** walks ARM's tables and then uses the physical
@@ -81,6 +83,11 @@ pub trait Hardware: Tables {
     #[track_caller]
     fn pause_for(&self, _cpu: usize) {
         self.pause();
+    }
+
+    /// Whether vCPU `cpu`, which was requested by now, is known to do nothing more in ARM code before it answers.
+    fn is_held(&self, _cpu: usize) -> bool {
+        false
     }
 
     /// Where the machine has an ARM physical address.
@@ -912,6 +919,7 @@ impl Shadow {
             while asked >> cpu & 1 != 0
                 && h.load(self.shape.cpu(cpu, FOLLOWED)) < self.waiting_for
                 && h.load(self.shape.cpu(cpu, IN_USE)) != 0
+                && !h.is_held(cpu)
             {
                 h.pause_for(cpu);
                 self.answer(h);

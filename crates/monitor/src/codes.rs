@@ -32,8 +32,11 @@ pub(crate) trait Around {
     type Tables: Tables;
     /// Has `read` read ARM's tables. No `dsb` of another vCPU returns before it is done.
     fn by_hand<T>(&mut self, read: impl FnOnce(&Self::Tables) -> T) -> T;
-    /// One turn of a wait for those vCPUs that are `behind`.
-    fn pause_for(&mut self, behind: impl Fn(usize) -> bool);
+    /// One turn of a wait for that vCPU.
+    fn pause_for(&mut self, cpu: usize);
+    /// Whether that vCPU, which was interrupted by now, is known to run no more translated code before it has looked at
+    /// what was dropped.
+    fn is_held(&self, cpu: usize) -> bool;
 }
 
 /// Drops what the vCPU's tables no longer lead to of the code of some spaces.
@@ -398,14 +401,18 @@ impl Codes {
         behind.fold(0, |all, cpu| all | 1 << cpu)
     }
 
-    /// At a `dsb`: waits until every vCPU has let go of what this one has dropped. This one is out of translated code, so
-    /// nobody waits for it.
-    pub(crate) fn finish(&mut self, shared: &Shared, around: &mut impl Around) {
-        let cache = &shared.cache;
-        if let Some(moment) = self.queued.take() {
-            while !cache.let_go(moment) {
-                around.pause_for(|cpu| cache.is_behind(cpu, moment));
+    /// At a `dsb`: waits until every vCPU has let go of what this one has dropped. Those that were [`Codes::behind`] have
+    /// been interrupted. This one is out of translated code, so nobody waits for it.
+    pub(crate) fn finish(&mut self, shared: &Shared, around: &mut impl Around, mut behind: u64) {
+        let Some(moment) = self.queued.take() else {
+            return;
+        };
+        while behind != 0 {
+            let cpu = behind.trailing_zeros() as usize;
+            while shared.cache.is_behind(cpu, moment) && !around.is_held(cpu) {
+                around.pause_for(cpu);
             }
+            behind &= behind - 1;
         }
     }
 }

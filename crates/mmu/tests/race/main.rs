@@ -573,6 +573,7 @@ mod tests {
             Broken::OtherWait,
             Broken::StoreOrder,
             Broken::LowEnd,
+            Broken::Held,
         ] {
             let (failures, ..) = search(0, 20_000, broken, false);
             println!("{broken:?}: {failures:?}");

@@ -111,6 +111,9 @@ struct Each {
     by_hand: AtomicU64,
     /// It is to leave translated code.
     asked: AtomicBool,
+    /// It may be off its CPU: from when it leaves translated code until right before it looks whether it is to, and at
+    /// each such look.
+    held: AtomicBool,
     /// It is through with its list, or does nothing but wait for the others to be.
     idle: AtomicBool,
 }
@@ -175,8 +178,13 @@ impl Around for Waits<'_> {
         read
     }
 
-    fn pause_for(&mut self, _: impl Fn(usize) -> bool) {
+    fn pause_for(&mut self, _: usize) {
         wait();
+    }
+
+    fn is_held(&self, cpu: usize) -> bool {
+        step();
+        self.guest.each[cpu].held.load(SeqCst)
     }
 }
 
@@ -375,7 +383,9 @@ impl<'a> Own<'a> {
         };
         let idle = &self.guest.each[self.number].idle;
         loop {
+            self.guest.each[self.number].held.store(true, SeqCst);
             step();
+            self.guest.each[self.number].held.store(false, SeqCst);
             if self.guest.each[self.number].asked.swap(false, SeqCst) {
                 return Left::Interrupted;
             }
@@ -513,6 +523,8 @@ impl Host for Own<'_> {
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         self.go_in();
         let left = self.execute(vcpu, frame);
+        // The host may put it off its CPU anywhere in the monitor.
+        self.guest.each[self.number].held.store(true, SeqCst);
         self.shared.cache.come_out(self.number);
         left
     }
@@ -640,9 +652,10 @@ impl Host for Own<'_> {
                 wait();
             }
         }
-        self.call(self.codes.behind(self.shared, self.guest.each.len()));
+        let behind = self.codes.behind(self.shared, self.guest.each.len());
+        self.call(behind);
         let mut around = self.around();
-        self.codes.finish(self.shared, &mut around);
+        self.codes.finish(self.shared, &mut around, behind);
         self.guest.cpus().done(self.number);
         Next::Resume
     }

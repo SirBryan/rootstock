@@ -10,7 +10,11 @@
 //! While each vCPU has a CPU, all this is a look at the marks at every 16th turn of a wait. Where KVM does not mark,
 //! waiters spin.
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8,
+    Ordering::{Relaxed, SeqCst},
+    fence,
+};
 
 use crate::apic;
 use crate::counts;
@@ -110,6 +114,15 @@ pub(crate) fn pause_for(wanted: impl Fn(u32) -> bool) {
             nap_for(|cpu, _| wanted(cpu));
         }
     });
+}
+
+/// Whether vCPU `cpu`, which this one has sent an interrupt, is off its CPU. Then it runs nothing before that interrupt
+/// if it takes interrupts: KVM marks it only once it is out of the guest, takes the mark away before it looks for
+/// interrupts, and delivers those as it lets it in. `sti` and `iretq` with one waiting run no instruction of a unit either.
+pub(crate) fn is_held(cpu: usize) -> bool {
+    // The interrupt is there for KVM to see before the mark is read.
+    fence(SeqCst);
+    ALL[cpu].kvm.preempted.load(SeqCst) != 0
 }
 
 /// Whatever this vCPU waited for, it goes on.

@@ -181,6 +181,10 @@ impl Hardware for Here {
         patience::pause_for(|other| other as usize == cpu);
     }
 
+    fn is_held(&self, cpu: usize) -> bool {
+        patience::is_held(cpu)
+    }
+
     fn guest_physical(&self, pa: u64) -> u64 {
         start::boot().guest_physical(pa)
     }
