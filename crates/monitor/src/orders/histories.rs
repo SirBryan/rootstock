@@ -117,6 +117,16 @@ fn hold(history: &History) {
     }
 }
 
+/// For a test with many histories: all that [`hold`] tries, if the environment gives time for it, and else what
+/// [`hold_some`] does.
+fn hold_many(history: &History) {
+    if number("ORDERS_SECONDS").is_some() {
+        hold(history);
+    } else {
+        hold_some(history);
+    }
+}
+
 /// Some random orders, for what takes so many steps that one switch at each is too much; or as many as there is time for.
 fn hold_some(history: &History) {
     let end = Instant::now() + Duration::from_secs(number("ORDERS_SECONDS").unwrap_or(0));
@@ -244,7 +254,7 @@ fn a_global_page_goes_with_a_tlbi_that_names_another_asid() {
             } else {
                 vec![Run(0), Run(PAGE)]
             };
-            hold(&History {
+            hold_many(&History {
                 words: tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL),
                 cpus: vec![
                     (A, [&[Run(0)][..], &change, &[Run(0)]].concat()),
@@ -318,7 +328,7 @@ fn a_page_goes_on_for_who_comes_until_a_tlbi_for_it() {
                 continue;
             }
             let next = if global { B } else { A };
-            hold(&History {
+            hold_many(&History {
                 words: tables(&[&[Some(0)], &[Some(0)], &[None]], global),
                 cpus: vec![
                     (
