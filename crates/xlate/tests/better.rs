@@ -4,6 +4,8 @@
 //! `BETTER=5000 BETTER_FIRST=3` takes the fourth 5000 of them.
 #![cfg(target_arch = "x86_64")]
 
+#[path = "better/given.rs"]
+mod given;
 #[path = "better/loops.rs"]
 mod loops;
 mod several;
