@@ -123,7 +123,7 @@ monitor and debugger.
 
 ### 2.5 Suspend and resume
 
-Not built. A session of macOS costs a whole start and login today. A machine whose state has been saved could go on where it was: the same disk and the same
+The monitor and `run-vm` do it, for the programs of `bare` and for Linux; QEMU's side is open. A session of macOS costs a whole start and login today. A machine whose state has been saved could go on where it was: the same disk and the same
 programs. The contract for it is in [interfaces.md](interfaces.md), section 8.
 
 **The rule: only what ARM's architecture knows goes out, in a form of its own, never the monitor's memory.** So a state outlives the monitor that wrote it. What the monitor keeps besides is a cache of that and of the

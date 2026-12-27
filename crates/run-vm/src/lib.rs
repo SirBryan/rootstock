@@ -30,7 +30,7 @@ mod tree;
 pub use image::flat;
 pub use linux::{Linux, Placed};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use machine::{Control, End, Machine, Outcome};
+pub use machine::{Control, End, Machine, Outcome, Saved};
 
 /// The device tree that a kernel gets in this machine, without first programs or random bytes.
 #[must_use]

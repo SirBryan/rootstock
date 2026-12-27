@@ -4,7 +4,7 @@
 mod tests {
     use abi::Span;
     use bare::{CASES, COMPARED, ENGINE, LOAD, PROGRAMS, Program, RAM, RAM_LEN, differences};
-    use run_vm::{Control, End, Linux, Machine, Outcome, flat};
+    use run_vm::{Control, End, Linux, Machine, Outcome, Saved, flat};
     use std::fmt::Write;
     use std::iter::repeat;
     use std::os::unix::fs::PermissionsExt;
@@ -95,7 +95,21 @@ mod tests {
         set: impl FnOnce(&mut Machine<'_>),
         listen: impl FnMut(&str, &Control) + Send,
     ) -> Option<String> {
-        let mut machine = Machine::new(monitor.to_vec()).listen(listen);
+        let mut machine = of_program(monitor, programs, number, program).listen(listen);
+        set(&mut machine);
+        let outcome = machine.run().unwrap();
+        println!("{}: {:?}", program.name, outcome.took);
+        judge(program, &outcome)
+    }
+
+    /// A machine that runs one of the ARM programs.
+    fn of_program(
+        monitor: &[u8],
+        programs: &[u8],
+        number: usize,
+        program: &Program,
+    ) -> Machine<'static> {
+        let mut machine = Machine::new(monitor.to_vec());
         machine.cpus = program.cpus;
         machine.ram = Span {
             at: RAM,
@@ -105,8 +119,10 @@ mod tests {
         machine.arm_entry = LOAD;
         machine.arm_x0 = number as u64;
         machine.limit = Duration::from_secs(60);
-        set(&mut machine);
-        let outcome = machine.run().unwrap();
+        machine
+    }
+
+    fn judge(program: &Program, outcome: &Outcome) -> Option<String> {
         let mut text = String::new();
         let given = compared(&outcome.console);
         let expected = excused(&compared(program.answer), &given);
@@ -129,7 +145,6 @@ mod tests {
             )
             .unwrap();
         }
-        println!("{}: {:?}", program.name, outcome.took);
         // Which variants went wrong, and how long some things took.
         let remarks = outcome.console.lines().filter(|line| line.starts_with('#'));
         remarks.for_each(|line| println!("  {line}"));
@@ -356,6 +371,251 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
+    /// xorshift64.
+    fn random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Runs what `machine` makes to its end, but suspends it `HOPS` times on the way, and has it go on in another monitor each time. `ran` is how
+    /// long it ran without that: the moments are spread over it, at random. Gives how often it was, which may be more or less. `look` sees each state.
+    fn hop(
+        machine: impl Fn() -> Machine<'static>,
+        ran: Duration,
+        state: &mut u64,
+        look: impl Fn(&Saved),
+    ) -> (Outcome, u32) {
+        let most = number("HOPS", 6);
+        let twice = 2 * ran.as_nanos() as u64 / u64::from(most.max(1));
+        let mut from: Option<Saved> = None;
+        for hops in 0.. {
+            let mut machine = machine();
+            machine.from = from.take();
+            let after = random(state) % twice.max(1);
+            // It ends some day: a new monitor translates all code again, and may do little else in so short a time.
+            machine.suspend = (hops < 2 * most).then_some(Duration::from_nanos(after));
+            let mut outcome = machine.run().unwrap();
+            if outcome.end != End::Suspended {
+                return (outcome, hops);
+            }
+            from = outcome.saved.take();
+            from.iter().for_each(&look);
+        }
+        unreachable!()
+    }
+
+    /// `HOPS_SEED` is at which moments.
+    fn seed() -> u64 {
+        u64::from(number("HOPS_SEED", 1)) << 32 | 0x9e37_79b9
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_program_that_is_suspended_goes_on_in_another_monitor_as_if_nothing_had_been() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let mut state = seed();
+        let only = std::env::var("BARE_ONLY").ok();
+        let mut failed = Vec::new();
+        for (number, program) in PROGRAMS.iter().enumerate() {
+            let name = program.name;
+            if only.as_ref().is_some_and(|only| only != name) || NOT_YET.contains(&name) {
+                continue;
+            }
+            let machine = || of_program(&monitor, &programs, number, program);
+            let ran = machine().run().unwrap().ran;
+            let begun = Instant::now();
+            let (outcome, hops) = hop(machine, ran, &mut state, |_| ());
+            println!(
+                "{name} ran {ran:?}; suspended {hops} times it took {:?}",
+                begun.elapsed()
+            );
+            if let Some(why) = judge(program, &outcome) {
+                println!("{name} FAILED:\n{why}");
+                failed.push(name);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_suspended_machine_goes_on_from_its_state_twice_and_no_other_machine_does() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let (number, program) = (0..)
+            .zip(PROGRAMS)
+            .find(|(_, program)| program.name == "exclusives")
+            .unwrap();
+        let machine = || of_program(&monitor, &programs, number, program);
+        let mut first = machine();
+        first.suspend = Some(Duration::ZERO);
+        let saved = first.run().unwrap().saved.expect("it was over at once");
+        for _ in 0..2 {
+            let mut machine = machine();
+            machine.from = Some(saved.copy().unwrap());
+            let outcome = machine.run().unwrap();
+            assert_eq!(judge(program, &outcome), None);
+        }
+        let refused = |saved: Saved, cpus: u32| {
+            let mut machine = machine();
+            machine.cpus = cpus;
+            machine.from = Some(saved);
+            let outcome = machine.run().unwrap();
+            assert_eq!(outcome.end, End::NoState, "{}", outcome.log);
+            outcome.log
+        };
+        let log = refused(saved.copy().unwrap(), program.cpus + 1);
+        assert!(log.contains("the number of vCPUs was"), "{log}");
+        let mut wrong = saved.copy().unwrap();
+        let middle = wrong.state.len() / 2;
+        wrong.state[middle] ^= 4;
+        let log = refused(wrong, program.cpus);
+        assert!(log.contains("not as it was written"), "{log}");
+        let mut short = saved;
+        short.state.truncate(middle);
+        let log = refused(short, program.cpus);
+        assert!(log.contains("no state of a machine"), "{log}");
+    }
+
+    /// Runs a program given by its words as in [`runs_to_its_end`], which is suspended after 50 ms and has to switch the machine off once it goes on.
+    fn goes_on_to_its_end(parts: &[(u64, &[u32])]) {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let machine = || {
+            let mut machine = Machine::new(monitor.clone());
+            machine.limit = Duration::from_secs(10);
+            machine.arm_entry = machine.ram.at + 0x8000;
+            for &(at, words) in parts {
+                let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                machine.load.push((machine.arm_entry + at, bytes));
+            }
+            machine
+        };
+        let mut first = machine();
+        first.suspend = Some(Duration::from_millis(50));
+        let first = first.run().unwrap();
+        assert_eq!(first.end, End::Suspended, "{}\n{}", first.log, first.cpus);
+        let mut second = machine();
+        second.from = first.saved;
+        let second = second.run().unwrap();
+        assert_eq!(second.end, End::Off, "{}\n{}", second.log, second.cpus);
+    }
+
+    /// Nothing wakes this one. In the machine that goes on it starts anew, as PSCI lets it at any time, and not behind its call.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_suspended_machine_that_slept_by_system_suspend_starts_at_its_orders() {
+        let program = [
+            0xd2b8_8000_u32, // mov x0, #0xc4000000
+            0x9100_3800,     // add x0, x0, #14: SYSTEM_SUSPEND
+            0x1000_00c1,     // adr x1, 2f
+            0xd282_4682,     // mov x2, #0x1234
+            0xd400_0002,     // hvc #0
+            0xd2b0_8000,     // 1: mov x0, #0x84000000
+            0x9100_2400,     // add x0, x0, #9: SYSTEM_RESET
+            0xd400_0002,     // hvc #0
+            0xd282_4681,     // 2: mov x1, #0x1234
+            0xeb01_001f,     // cmp x0, x1
+            0x54ff_ff61,     // b.ne 1b
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
+            0xd400_0002,     // hvc #0
+        ];
+        goes_on_to_its_end(&[(0, &program)]);
+    }
+
+    /// A vCPU that is kicked before it waits doesn't wait. With the kick lost it would sleep for good.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_kick_from_before_the_machine_was_suspended_ends_a_wait_behind_that() {
+        let program = [
+            0xd2b8_6000_u32, // mov x0, #0xc3000000
+            0x9100_1800,     // add x0, x0, #6: a kick
+            0xd280_0001,     // mov x1, #0: for itself
+            0xd400_0002,     // hvc #0
+            0xd53b_e042,     // mrs x2, cntvct_el0
+            0xd2a0_0483,     // mov x3, #0x240000: 98 ms
+            0x8b03_0042,     // add x2, x2, x3
+            0xd53b_e043,     // 1: mrs x3, cntvct_el0
+            0xeb02_007f,     // cmp x3, x2
+            0x54ff_ffc3,     // b.lo 1b
+            0xd2b8_6000,     // mov x0, #0xc3000000
+            0x9100_1400,     // add x0, x0, #5: waits for a kick
+            0xd400_0002,     // hvc #0
+            0xd2b0_8000,     // mov x0, #0x84000000
+            0x9100_2000,     // add x0, x0, #8: SYSTEM_OFF
+            0xd400_0002,     // hvc #0
+        ];
+        goes_on_to_its_end(&[(0, &program)]);
+    }
+
+    /// The vCPU remembers where an interrupt stopped it in the middle of a unit, with where the registers were there. The machine that goes on
+    /// has only what ARM knows of that, and nothing of this: the handler, in which it was suspended, goes back by the registers all the same.
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_machine_suspended_in_an_interrupt_goes_back_to_the_middle_of_what_that_stopped() {
+        let program = [
+            0x1000_4001_u32, // adr x1, #0x800
+            0xd518_c001,     // msr vbar_el1, x1
+            0xd2a1_0002,     // mov x2, #0x8000000: the distributor
+            0x5280_0243,     // mov w3, #0x12
+            0xb900_0043,     // str w3, [x2]: GICD_CTLR
+            0x9142_8042,     // add x2, x2, #0xa0000: the redistributor
+            0xb900_145f,     // str wzr, [x2, #0x14]: GICR_WAKER
+            0x9140_4042,     // add x2, x2, #0x10000
+            0x1280_0003,     // mov w3, #-1
+            0xb900_8043,     // str w3, [x2, #0x80]: GICR_IGROUPR0
+            0x52a1_0003,     // mov w3, #0x8000000: the virtual timer
+            0xb901_0043,     // str w3, [x2, #0x100]: GICR_ISENABLER0
+            0xd280_1fe3,     // mov x3, #0xff
+            0xd518_4603,     // msr icc_pmr_el1, x3
+            0xd280_0026,     // mov x6, #0x1
+            0xd518_cce6,     // msr icc_igrpen1_el1, x6
+            0xd280_0004,     // mov x4, #0x0
+            0xd280_0005,     // mov x5, #0x0
+            0xd280_0007,     // mov x7, #0x0
+            0xd288_0003,     // mov x3, #0x4000: 0.7 ms
+            0xd51b_e303,     // msr cntv_tval_el0, x3
+            0xd51b_e326,     // msr cntv_ctl_el0, x6
+            0xd503_42ff,     // msr daifclr, #0x2
+            0x9100_0484,     // 1: add x4, x4, #0x1
+            0x9100_0484,     // add x4, x4, #0x1
+            0xca05_0088,     // eor x8, x4, x5
+            0x9100_0484,     // add x4, x4, #0x1
+            0x9100_0484,     // add x4, x4, #0x1
+            0x9100_0484,     // add x4, x4, #0x1
+            0xca04_0108,     // eor x8, x8, x4
+            0x9100_0484,     // add x4, x4, #0x1
+            0x9100_0484,     // add x4, x4, #0x1
+            0x9100_0484,     // add x4, x4, #0x1
+            0x9100_04a5,     // add x5, x5, #0x1
+            0xeb05_0c9f,     // cmp x4, x5, lsl #3
+            0x5400_0041,     // b.ne 2f
+            0xb4ff_fe67,     // cbz x7, 1b
+            0xd2b0_8000,     // 2: mov x0, #0x84000000
+            0x9a9f_07e1,     // cset x1, ne: SYSTEM_RESET for a wrong sum
+            0x9100_2000,     // add x0, x0, #0x8
+            0x8b01_0000,     // add x0, x0, x1
+            0xd400_0002,     // hvc #0
+        ];
+        let interrupt = [
+            0xd538_cc09_u32, // mrs x9, icc_iar1_el1
+            0xd51b_e33f,     // msr cntv_ctl_el0, xzr
+            0xd53b_e04a,     // mrs x10, cntvct_el0
+            0xd2a0_048b,     // mov x11, #0x240000: 98 ms
+            0x8b0b_014a,     // add x10, x10, x11
+            0xd53b_e04b,     // 1: mrs x11, cntvct_el0
+            0xeb0a_017f,     // cmp x11, x10
+            0x54ff_ffc3,     // b.lo 1b
+            0xd280_0027,     // mov x7, #0x1
+            0xd518_cc29,     // msr icc_eoir1_el1, x9
+            0xd69f_03e0,     // eret
+        ];
+        goes_on_to_its_end(&[(0, &program), (0xa80, &interrupt)]);
+    }
+
     /// Runs a program given by its words, each part at its place behind the first instruction.
     fn runs_to_its_end(parts: &[(u64, &[u32])]) {
         let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
@@ -540,7 +800,7 @@ mod tests {
     }
 
     /// The machine has the AES engine that macOS's has, with other keys. The program is a case, as no chip has its answer.
-    fn with_engine(which: u64) -> Outcome {
+    fn with_engine(which: u64) -> Machine<'static> {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut machine = Machine::new(monitor);
         let place = CASES.iter().position(|case| case.name == ENGINE).unwrap();
@@ -563,13 +823,13 @@ mod tests {
             bits: 256,
             key: std::array::from_fn(|n| n as u8),
         };
-        machine.run().unwrap()
+        machine
     }
 
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn the_monitor_is_the_aes_engine_and_another_vcpu_sees_the_data_at_the_interrupt() {
-        let outcome = with_engine(0);
+        let outcome = with_engine(0).run().unwrap();
         assert_eq!(outcome.end, End::Off, "{}{}", outcome.log, outcome.cpus);
         println!("{}", outcome.console);
         let of = |what: &str| {
@@ -588,10 +848,37 @@ mod tests {
         assert!(of("another vCPU").contains("500 of 500"));
     }
 
+    /// Most of its time the program is between two words of a command. The state has all that the engine was told, but not the machine's key.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_machine_that_is_suspended_in_a_command_of_the_aes_engine_ends_it_in_another_monitor() {
+        // 11 has keys that come with the command, too.
+        for which in [0, 11] {
+            // One that the program doesn't write anywhere, as it does with 0 to 31.
+            let key: [u8; 32] = std::array::from_fn(|n| (n as u8).wrapping_mul(37) ^ 0xc9);
+            let machine = || {
+                let mut machine = with_engine(which);
+                machine.engine.key[0].key = key;
+                machine
+            };
+            let whole = machine().run().unwrap();
+            assert_eq!(whole.end, End::Off, "{}{}", whole.log, whole.cpus);
+            let (outcome, hops) = hop(machine, whole.ran, &mut seed(), |saved| {
+                for word in key.as_chunks::<4>().0 {
+                    let has = saved.state.windows(4).any(|bytes| bytes == word);
+                    assert!(!has, "a key of the machine's is in its state");
+                }
+            });
+            println!("{which} ran {:?}; suspended {hops} times", whole.ran);
+            assert_eq!(outcome.end, End::Off, "{}{}", outcome.log, outcome.cpus);
+            assert_eq!(outcome.console, whole.console);
+        }
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn a_command_that_the_monitor_does_not_know_goes_to_the_vmm_behind_the_key() {
-        let outcome = with_engine(2);
+        let outcome = with_engine(2).run().unwrap();
         let End::Broken(why) = outcome.end else {
             panic!("ended by {:?}\n{}", outcome.end, outcome.log)
         };
@@ -740,6 +1027,83 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    fn linux_that_is_suspended_again_and_again_runs_its_tests_to_the_end() {
+        let Some((kernels, initramfs)) = linux() else {
+            return;
+        };
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let mut state = seed();
+        let mut failed = Vec::new();
+        let path = new_path("suspended");
+        for guest in each(&kernels, &cpus("1,4")) {
+            let machine = || {
+                let mut machine = start(&monitor, &guest, &initramfs, "");
+                machine.store = Some(path.clone());
+                machine.store_len = 256 << 20;
+                machine
+            };
+            let ran = machine().run().unwrap().ran;
+            let first = batches(&path).len();
+            let (outcome, hops) = hop(machine, ran, &mut state, |_| ());
+            // Each monitor that goes on takes its code from there. What it had translated again would be added.
+            let added = batches(&path).len() - first;
+            println!(
+                "{guest:?} ran {ran:?}; suspended {hops} times, {:?}, {added} bytes of translations added to {first}",
+                outcome.end
+            );
+            assert!(added < first / 2, "{guest:?}: {added} added to {first}");
+            if outcome.end != End::Off || !outcome.console.contains("guest: all is well") {
+                println!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
+                failed.push(guest);
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The devices come to rest after the vCPUs, so a line may still move when nobody takes that any more. The machine that goes on begins with it.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    fn linux_answers_what_was_typed_while_the_machine_stood_still() {
+        let Some((kernels, initramfs)) = linux() else {
+            return;
+        };
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        for guest in each(&kernels[..1], &cpus("1,4")) {
+            let machine = || start(&monitor, &guest, &initramfs, " guest.shell");
+            let mut shell = None;
+            let began = Instant::now();
+            let listening = machine().listen(|line, control| {
+                if line == "guest: shell" {
+                    shell = Some(began.elapsed());
+                    control.send(b"exit\r").unwrap();
+                }
+            });
+            let whole = listening.run().unwrap();
+            assert_eq!(whole.end, End::Off, "{}\n{}", whole.log, whole.cpus);
+            // Long after that it waits for a line.
+            let mut first = machine();
+            first.suspend = shell.map(|after| 2 * after + Duration::from_millis(500));
+            let mut saved = first.run().unwrap().saved.expect("nobody ended the shell");
+            saved.send(b"echo $((6 * 7))\rexit\r");
+            let mut second = machine();
+            second.limit = Duration::from_secs(20);
+            second.from = Some(saved);
+            let second = second.run().unwrap();
+            println!("{guest:?}: {:?} after {:?}", second.end, second.ran);
+            let has_answered = second.console.lines().any(|line| line.trim() == "42");
+            assert!(
+                second.end == End::Off && has_answered,
+                "{}\n{}\n{}",
+                second.console,
+                second.log,
+                second.cpus
+            );
+        }
     }
 
     /// The monitor has much less memory here than it is given elsewhere, and keeps translations too.

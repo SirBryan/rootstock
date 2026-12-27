@@ -124,6 +124,9 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
     if machine.look.is_some() {
         return Err(Error::new("in QEMU, its own debugger looks at registers"));
     }
+    if machine.from.is_some() || machine.suspend.is_some() {
+        return Err(Error::new("a machine in QEMU is QEMU's to suspend"));
+    }
     let directory = Directory::new()?;
     let bind = |name: &str| {
         let path = directory.0.join(name);
@@ -208,6 +211,8 @@ pub(crate) fn run(machine: Machine, program: &Path) -> Result<Outcome, Error> {
             _ => text.own,
         },
         end,
+        saved: None,
+        ran: Duration::ZERO,
         log: text.log,
         console: String::from_utf8_lossy(&console).into_owned(),
         took,

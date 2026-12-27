@@ -17,7 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
@@ -35,6 +35,55 @@ pub(crate) type Watcher<'a> = Box<dyn FnMut(&str, &Control) + Send + 'a>;
 type Look<'a> = Box<dyn FnMut(&[Registers]) + 'a>;
 /// All vCPUs have stopped for a look by then, or never will.
 const PARKING: Duration = Duration::from_secs(2);
+
+/// A machine that was suspended: all of it but its translation file. With [`Machine::from`] it goes on in a new monitor.
+pub struct Saved {
+    /// The monitor's bytes.
+    pub state: Vec<u8>,
+    ram: Memory,
+    firmware: Memory,
+    /// The lines of the SPIs, as [`Shared`] has them.
+    level: [u64; 16],
+    raised: [u64; 16],
+    serial: Serial,
+    /// What the ARM system has written to its serial port so far.
+    console: Vec<u8>,
+}
+
+impl Saved {
+    /// The same once more. Only a machine without a disk may go on twice from one state.
+    ///
+    /// # Errors
+    /// The host has no memory for it.
+    pub fn copy(&self) -> Result<Saved, Error> {
+        Ok(Saved {
+            state: self.state.clone(),
+            ram: self.ram.copied()?,
+            firmware: self.firmware.copied()?,
+            level: self.level,
+            raised: self.raised,
+            serial: self.serial.clone(),
+            console: self.console.clone(),
+        })
+    }
+
+    /// Types something into the serial port, whose line moves as it would in a machine that runs: nobody takes that before it goes on.
+    pub fn send(&mut self, bytes: &[u8]) {
+        let was_up = self.serial.line();
+        self.serial.typed(bytes);
+        if self.serial.line() && !was_up {
+            let (word, bit) = (SERIAL_SPI as usize / 64, 1 << (SERIAL_SPI % 64));
+            self.level[word] |= bit;
+            self.raised[word] |= bit;
+        }
+    }
+}
+
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a machine with {} bytes of state", self.state.len())
+    }
+}
 
 /// What to run. [`Machine::new`] has a default for all but the monitor.
 pub struct Machine<'a> {
@@ -69,6 +118,10 @@ pub struct Machine<'a> {
     /// The machine is stopped after this long, however it is doing. While a vCPU wants to run and the host has no CPU for
     /// it the time doesn't count, but after ten times this it ends all the same.
     pub limit: Duration,
+    /// The machine goes on from there. All that says what is in memory at the start is not used then.
+    pub from: Option<Saved>,
+    /// It is suspended when it has been ready for so long, if it runs so long. That ends it here, by [`End::Suspended`].
+    pub suspend: Option<Duration>,
     pub(crate) linux: Option<Linux>,
     pub(crate) monitor: Vec<u8>,
     pub(crate) watcher: Watcher<'a>,
@@ -85,6 +138,10 @@ pub enum End {
     Crash,
     /// The limit passed first.
     Late,
+    /// As [`Machine::suspend`] says. [`Outcome::saved`] has it.
+    Suspended,
+    /// The monitor can't go on from [`Machine::from`]; the log says why.
+    NoState,
     /// Something no monitor should do, or KVM's own error.
     Broken(String),
 }
@@ -101,6 +158,9 @@ pub struct Outcome {
     /// errors, and the registers of the vCPU that stopped the machine.
     pub cpus: String,
     pub took: Duration,
+    /// How much of that was behind the monitor's own start. 0 in QEMU, which doesn't tell.
+    pub ran: Duration,
+    pub saved: Option<Saved>,
     /// What each vCPU did when, if the monitor counts and this machine is no QEMU's: `timeline.rs` in the monitor has its form.
     pub timeline: Vec<u8>,
 }
@@ -362,6 +422,28 @@ impl Memory {
     }
 }
 
+impl Memory {
+    /// All bytes, as they are now, elsewhere.
+    fn copied(&self) -> Result<Memory, Error> {
+        let copy = Memory::new(self.len as u64)?;
+        const CHUNK: usize = PAGE as usize;
+        for at in (0..self.len).step_by(CHUNK) {
+            // SAFETY: inside the mapping.
+            let from = unsafe { self.host.add(at) };
+            // SAFETY: a whole page of the mapping, whose length is a multiple of that, and it is aligned.
+            let page = unsafe { from.cast::<[u64; CHUNK / 8]>().read_volatile() };
+            // So most of it stays as the kernel gives it.
+            if page.iter().any(|&word| word != 0) {
+                // SAFETY: the copy is as long.
+                let to = unsafe { copy.host.add(at) };
+                // SAFETY: as above.
+                unsafe { to.cast().write(page) };
+            }
+        }
+        Ok(copy)
+    }
+}
+
 impl Drop for Memory {
     fn drop(&mut self) {
         // SAFETY: the mapping is ours, and nothing refers to it any more.
@@ -460,7 +542,10 @@ struct Common<'a> {
     store: Option<(File, u64)>,
     end: Mutex<Option<End>>,
     ended: Condvar,
-    parked: AtomicU32,
+    /// Since when the monitor is, for the first ARM instruction.
+    ready: OnceLock<Instant>,
+    /// The number of the last park, and how many vCPUs have stopped for it.
+    parked: Mutex<(u32, u32)>,
     /// Of each vCPU that KVM tells of.
     exits: Vec<Counts>,
     /// How many of its own each vCPU has, if KVM gave them.
@@ -496,50 +581,75 @@ impl Common<'_> {
         waited.unwrap_or_else(PoisonError::into_inner).0.clone()
     }
 
-    /// Has all vCPUs stop, and shows their registers. Gives the panic of `look`, if there was one.
-    fn look(&self, cpus: u32, look: &mut Look) -> Option<Box<dyn Any + Send>> {
+    /// Has all vCPUs stop, and gives their registers. They go on when `park` is 0 again. `None`: the machine has ended, or the monitor is not
+    /// that far yet.
+    fn park(&self, cpus: u32) -> Option<Vec<Registers>> {
         let shared = self.low.shared();
         if shared.registers_at.load(SeqCst) == 0 {
-            // The monitor is not that far yet.
             return None;
         }
-        shared.park.store(1, SeqCst);
+        let number = {
+            let mut parked = lock(&self.parked);
+            *parked = (parked.0 + 1, 0);
+            parked.0
+        };
+        shared.park.store(number, SeqCst);
         for cpu in 0..cpus {
             if let Err(e) = self.vm.interrupt(cpu, abi::VECTOR) {
                 self.end(End::Broken(e.to_string()));
                 return None;
             }
         }
-        let parked = |all: u32| move || self.parked.load(SeqCst) == all;
-        if self.wait(PARKING, parked(cpus)).is_some() {
+        let parked = || lock(&self.parked).1;
+        if self.wait(PARKING, || parked() == cpus).is_some() {
             return None;
         }
-        let (at, size) = (
-            shared.registers_at.load(SeqCst),
-            shared.registers_size.load(SeqCst),
-        );
-        let all: Option<Vec<_>> = (0..u64::from(cpus))
-            .map(|cpu| self.low.registers(at + cpu * size))
-            .collect();
-        match all {
-            Some(all) if parked(cpus)() => {
-                let looked = catch_unwind(AssertUnwindSafe(|| look(&all)));
-                if let Err(panic) = looked {
-                    // The other threads end first, or nobody ever hears of it.
-                    self.end(End::Broken("a look at the registers panicked".to_owned()));
-                    return Some(panic);
-                }
-            }
-            _ => {
-                let parked = self.parked.load(SeqCst);
-                self.end(End::Broken(format!(
-                    "{parked} of {cpus} vCPUs stopped for a look at registers at {at:#x}"
-                )));
-            }
+        let all: Option<Vec<_>> = (0..cpus).map(|cpu| self.registers(cpu)).collect();
+        let whole = all.filter(|all| {
+            parked() == cpus && all.iter().all(|registers| registers.parked == number)
+        });
+        if whole.is_none() {
+            let parked = parked();
+            self.end(End::Broken(format!(
+                "{parked} of {cpus} vCPUs stopped for park {number}"
+            )));
         }
-        shared.park.store(0, SeqCst);
-        self.wait(PARKING, parked(0));
+        whole
+    }
+
+    /// What the monitor shows of a vCPU.
+    fn registers(&self, cpu: u32) -> Option<Registers> {
+        let shared = self.low.shared();
+        let at = shared.registers_at.load(SeqCst);
+        let size = shared.registers_size.load(SeqCst);
+        self.low.registers(at + u64::from(cpu) * size)
+    }
+
+    /// Shows `look` all vCPUs' registers. Gives its panic, if there was one.
+    fn look(&self, cpus: u32, look: &mut Look) -> Option<Box<dyn Any + Send>> {
+        let all = self.park(cpus)?;
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| look(&all))) {
+            // The other threads end first, or nobody ever hears of it.
+            self.end(End::Broken("a look at the registers panicked".to_owned()));
+            return Some(panic);
+        }
+        // Nobody waits until they have gone on: the next park has another number.
+        self.low.shared().park.store(0, SeqCst);
         None
+    }
+
+    /// Stops the machine for good, whole, or finds out why it ended before.
+    fn suspend(&self, cpus: u32) {
+        if self.park(cpus).is_some() {
+            self.end(End::Suspended);
+        }
+    }
+
+    /// The monitor's part of a machine that is suspended.
+    fn state(&self) -> Option<Vec<u8>> {
+        let shared = self.low.shared();
+        let (at, len) = (shared.state_at.load(SeqCst), shared.state_len.load(SeqCst));
+        (at != 0 && len <= abi::STATE_LEN).then(|| self.low.copy(at, len))?
     }
 
     /// Something that [`Common::wait`] may wait for.
@@ -670,6 +780,8 @@ impl<'a> Machine<'a> {
             watcher: Box::new(|_, _| ()),
             listener: Box::new(|_, _| ()),
             look: None,
+            from: None,
+            suspend: None,
         }
     }
 
@@ -713,7 +825,8 @@ impl<'a> Machine<'a> {
         if let Some(program) = std::env::var_os("ROOTSTOCK_QEMU") {
             return qemu::run(self, program.as_ref());
         }
-        if let Some(linux) = self.linux.take() {
+        let from = self.from.take();
+        if let Some(linux) = self.linux.take_if(|_| from.is_none()) {
             let placed = linux.place(self.cpus, self.ram)?;
             self.load.extend(placed.load);
             self.arm_entry = placed.entry;
@@ -750,9 +863,21 @@ impl<'a> Machine<'a> {
 
         let store = self.store.as_deref();
         let store = store.map(|path| open(path, self.store_len)).transpose()?;
-        let (low, ram) = self.memory(tsc_hz, store.as_ref().map(|(_, len)| *len))?;
-        let firmware = Memory::new(self.firmware().len.max(PAGE))?;
-        firmware.put(0, &self.firmware.1)?;
+        let stored = store.as_ref().map(|(_, len)| *len);
+        let low = self.monitors(tsc_hz, stored, from.as_ref())?;
+        let (serial, mut console) = (Serial::new(), Vec::new());
+        let (ram, firmware, serial) = match from {
+            None => (self.memory()?, self.firmwares()?, serial),
+            Some(saved) => {
+                console = saved.console;
+                (saved.ram, saved.firmware, saved.serial)
+            }
+        };
+        if (ram.len as u64, firmware.len as u64) != (self.ram.len, self.firmware().len.max(PAGE)) {
+            return Err(Error::new(
+                "the machine that was suspended had other memory",
+            ));
+        }
         let low_len = low.len as u64;
         let mut regions = vec![low.region(0, 0, 0, low_len)];
         // ARM physical addresses below 4 GiB lie apart from those above.
@@ -801,8 +926,8 @@ impl<'a> Machine<'a> {
             log: Vec::new(),
             taken: 0,
             seen: 0,
-            console: Vec::new(),
-            heard: 0,
+            heard: console.len(),
+            console,
             cpus: BTreeMap::new(),
             watcher: self.watcher,
             listener: self.listener,
@@ -812,25 +937,48 @@ impl<'a> Machine<'a> {
             low,
             run_size,
             stop: AtomicBool::new(false),
-            serial: Mutex::new(Serial::new()),
+            serial: Mutex::new(serial),
             text: Mutex::new(text),
             store,
             end: Mutex::new(None),
             ended: Condvar::new(),
-            parked: AtomicU32::new(0),
+            ready: OnceLock::new(),
+            parked: Mutex::default(),
             exits: vcpus.iter().filter_map(Fd::counts).collect(),
             counters: counted.then_some(self.count.len()),
             turns: Turns::new(self.cpus),
         };
         let started = Instant::now();
-        let how = run_all(&common, &vcpus, self.limit, self.look);
+        let how = run_all(&common, &vcpus, self.limit, self.look, self.suspend);
         let took = started.elapsed();
+        let ran = common.ready.get().map_or(Duration::ZERO, Instant::elapsed);
         common.take_log();
-        drop((ram, firmware, shown));
+        drop(shown);
+        let state = (how == End::Suspended).then(|| common.state());
+        let shared = common.low.shared();
+        let [level, raised] = [&shared.level, &shared.raised]
+            .map(|words| std::array::from_fn(|word| words[word].load(SeqCst)));
         let text = common
             .text
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
+        let serial = common
+            .serial
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let saved = match state {
+            None => None,
+            Some(None) => return Err(Error::new("the monitor shows no state of the machine")),
+            Some(Some(state)) => Some(Saved {
+                state,
+                ram,
+                firmware,
+                level,
+                raised,
+                serial,
+                console: text.console.clone(),
+            }),
+        };
         let string = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
         let log = string(text.log);
         Ok(Outcome {
@@ -838,13 +986,15 @@ impl<'a> Machine<'a> {
                 .and_then(|(at, len)| common.low.copy(at, len))
                 .unwrap_or_default(),
             cpus: match how {
-                End::Off | End::Reset => String::new(),
+                End::Off | End::Reset | End::Suspended => String::new(),
                 _ => text.cpus.into_values().collect(),
             },
             end: how,
             log,
             console: string(text.console),
             took,
+            ran,
+            saved,
         })
     }
 
@@ -855,9 +1005,20 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// The monitor's memory and the ARM system's, filled for the start.
+    fn firmwares(&self) -> Result<Memory, Error> {
+        let firmware = Memory::new(self.firmware().len.max(PAGE))?;
+        firmware.put(0, &self.firmware.1)?;
+        Ok(firmware)
+    }
+
+    /// The monitor's memory, filled for the start.
     /// `stored` is the length of the translation file, if there is one.
-    fn memory(&self, tsc_hz: u64, stored: Option<u64>) -> Result<(Memory, Memory), Error> {
+    fn monitors(
+        &self,
+        tsc_hz: u64,
+        stored: Option<u64>,
+        from: Option<&Saved>,
+    ) -> Result<Memory, Error> {
         let at = |field: usize| self.monitor.get(field..field + 8)?.try_into().ok();
         let magic = at(8).map(u64::from_le_bytes);
         let (Some(abi::MAGIC), Some(size)) = (magic, at(24).map(u64::from_le_bytes)) else {
@@ -873,7 +1034,13 @@ impl<'a> Machine<'a> {
         }
         let heap = IMAGE + size.next_multiple_of(2 * MIB);
         let cache = heap + self.heap;
-        let end = cache + self.cache;
+        let state = Span {
+            at: cache + self.cache,
+            len: from
+                .map_or(0, |saved| saved.state.len() as u64)
+                .next_multiple_of(PAGE),
+        };
+        let end = state.at + state.len;
         if end > abi::LOW_END || self.monitor.len() as u64 > size {
             return Err(Error::new("the monitor, its heap and the cache don't fit"));
         }
@@ -910,7 +1077,7 @@ impl<'a> Machine<'a> {
             store: stored.map_or(Span::default(), |len| Span { at: STORE, len }),
             firmware: self.firmware(),
             engine: self.engine,
-            state: Span::default(),
+            state,
         };
         let low = Memory::new(end)?;
         // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.
@@ -927,6 +1094,20 @@ impl<'a> Machine<'a> {
             let entry = (n * 2 * MIB) | 0x83;
             low.put(TABLES + 2 * PAGE + n * 8, &entry.to_le_bytes())?;
         }
+        if let Some(saved) = from {
+            low.put(state.at, &saved.state)?;
+            let shared = low.shared();
+            for (to, saved) in [(&shared.level, saved.level), (&shared.raised, saved.raised)] {
+                for (word, value) in to.iter().zip(saved) {
+                    word.store(value, SeqCst);
+                }
+            }
+        }
+        Ok(low)
+    }
+
+    /// The ARM system's memory, filled for the start.
+    fn memory(&self) -> Result<Memory, Error> {
         let pages = if self.small_pages {
             libc::MADV_NOHUGEPAGE
         } else {
@@ -940,7 +1121,7 @@ impl<'a> Machine<'a> {
                 bytes,
             )?;
         }
-        Ok((low, ram))
+        Ok(ram)
     }
 }
 
@@ -1034,6 +1215,7 @@ fn run_all(
     vcpus: &[Fd],
     limit: Duration,
     mut look: Option<(Duration, Look)>,
+    suspend: Option<Duration>,
 ) -> End {
     extern "C" fn nothing(_: libc::c_int) {}
     let signal = libc::SIGRTMIN();
@@ -1067,8 +1249,23 @@ fn run_all(
             let put_off = tasks.iter().map(|task| put_off(task.load(SeqCst))).sum();
             let left = left(limit, started.elapsed(), put_off);
             let wait = look.as_ref().map_or(left, |(every, _)| left.min(*every));
-            if let Some(end) = common.wait(wait, || false) {
+            let is_ready = common.ready.get();
+            let suspends = suspend.zip(is_ready);
+            let suspends = suspends.map(|(after, since)| after.saturating_sub(since.elapsed()));
+            let is_first = suspends.is_some_and(|after| after < wait);
+            let wait = suspends.map_or(wait, |after| wait.min(after));
+            // Until it is ready there is nothing to wait for but that.
+            let becomes =
+                || suspend.is_some() && is_ready.is_none() && common.ready.get().is_some();
+            if let Some(end) = common.wait(wait, becomes) {
                 break end;
+            }
+            if becomes() {
+                continue;
+            }
+            if is_first {
+                common.suspend(vcpus.len() as u32);
+                continue;
             }
             match &mut look {
                 Some((_, look)) if wait < left => {
@@ -1168,7 +1365,7 @@ fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<()
                 // read only then.
                 let value = (io.size == 4).then(|| unsafe { value.cast::<u32>().read_unaligned() });
                 match (io.out && io.port == abi::PORT, value) {
-                    (true, Some(value)) => call(common, value),
+                    (true, Some(value)) => call(common, number, value),
                     _ => common.end(End::Broken(format!("port {:#x} touched", io.port))),
                 }
             }
@@ -1192,18 +1389,28 @@ fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<()
     Ok(())
 }
 
-fn call(common: &Common, value: u32) {
+fn call(common: &Common, number: u32, value: u32) {
     match value {
         v if v == Call::Log as u32 => common.take_log(),
-        v if v == Call::Ready as u32 => (),
+        v if v == Call::Ready as u32 => {
+            common.ready.get_or_init(Instant::now);
+            common.changed();
+        }
         v if v == Call::Parked as u32 => {
-            common.parked.fetch_add(1, SeqCst);
-            common.changed();
-            while common.low.shared().park.load(SeqCst) != 0 && !common.stop.load(SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
+            let Some(of) = common.registers(number).map(|registers| registers.parked) else {
+                let what = format!("vCPU {number} is parked and shows no registers");
+                return common.end(End::Broken(what));
+            };
+            // One that is late for the last park calls again for this one.
+            let mut parked = lock(&common.parked);
+            if parked.0 == of {
+                parked.1 += 1;
             }
-            common.parked.fetch_sub(1, SeqCst);
+            drop(parked);
             common.changed();
+            while common.low.shared().park.load(SeqCst) == of && !common.stop.load(SeqCst) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
         }
         v if v == Call::Save as u32 => {
             common.save();
@@ -1213,6 +1420,7 @@ fn call(common: &Common, value: u32) {
         v if v == Call::Off as u32 => common.end(End::Off),
         v if v == Call::Reset as u32 => common.end(End::Reset),
         v if v == Call::Crash as u32 => common.end(End::Crash),
+        v if v == Call::NoState as u32 => common.end(End::NoState),
         _ => common.end(End::Broken(format!("the monitor called {value}"))),
     }
 }
@@ -1261,7 +1469,7 @@ mod tests {
             file[8..16].copy_from_slice(&abi::MAGIC.to_le_bytes());
             file[16..20].copy_from_slice(&version.to_le_bytes());
             file[24..32].copy_from_slice(&4096_u64.to_le_bytes());
-            let memory = Machine::new(file).memory(1, None);
+            let memory = Machine::new(file).monitors(1, None, None);
             memory.err().map(|error| error.to_string())
         };
         let (own, other) = (abi::VERSION, abi::VERSION - 1);

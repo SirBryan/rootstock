@@ -27,7 +27,7 @@ const FIFO: usize = 16;
 /// The peripheral's and the cell's identity, a byte to a register, as revision 1.5 has them.
 const IDENTITY: [u8; 8] = [0x11, 0x10, 0x34, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Serial {
     typed: VecDeque<u8>,
     raw: u32,
