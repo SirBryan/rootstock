@@ -10,7 +10,7 @@ mod ways;
 use crate::layout::PAGE;
 use crate::paging::{self, DATA, map};
 use crate::patience::Own;
-use crate::percpu::{me, taken};
+use crate::percpu::{self, me, taken};
 use crate::rest::{self, Cpu};
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
@@ -59,6 +59,7 @@ fn rounds(n: u64) -> u64 {
 fn end(number: u32) -> ! {
     meet();
     if number == 0 {
+        percpu::stacks();
         log::log!("all well");
         x86::call_vmm(abi::Call::Off);
     }

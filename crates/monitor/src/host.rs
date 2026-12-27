@@ -192,6 +192,9 @@ pub(crate) struct Monitor {
     pub(crate) alone: bool,
 }
 
+/// It is made on the stack that a vCPU starts on, and handed on by value.
+const _: () = assert!(size_of::<Monitor>() <= 2048);
+
 /// The `wfe`s that came one right after the other: the loop of somebody who waits.
 #[derive(Clone, Copy, Default)]
 struct Row {
@@ -638,6 +641,8 @@ impl Monitor {
     fn end(&mut self, call: abi::Call) -> ! {
         cache().away(self.here.number);
         store::finish(&MACHINE.get().kept);
+        #[cfg(feature = "selftest")]
+        percpu::stacks();
         x86::call_vmm(call);
         x86::halt()
     }

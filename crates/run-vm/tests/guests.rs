@@ -543,10 +543,11 @@ mod tests {
         machine.boot(linux)
     }
 
-    /// What a monitor with its feature `counts` tells.
+    /// What a monitor with its feature `counts` tells, and how deep the stacks of one with self-tests were used.
     fn show_counts(log: &str) {
-        let counts = log.lines().filter(|line| line.contains("counts: "));
-        counts.for_each(|line| println!("{line}"));
+        let is_shown = |line: &&str| line.contains("counts: ") || line.contains("stacks: ");
+        let shown = log.lines().filter(is_shown);
+        shown.for_each(|line| println!("{line}"));
     }
 
     /// Waits for the line that the first programs of the initramfs end with.

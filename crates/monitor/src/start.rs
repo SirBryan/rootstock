@@ -113,10 +113,18 @@ unsafe extern "C" {
 
 const STACK_SIZE: usize = 0x4000;
 #[repr(C, align(16))]
-struct Stack(core::cell::UnsafeCell<[u8; STACK_SIZE]>);
+struct Stack(core::cell::UnsafeCell<[u64; STACK_SIZE / 8]>);
 // SAFETY: the first vCPU's alone, until it has a stack of its own.
 unsafe impl Sync for Stack {}
-static STACK: Stack = Stack(core::cell::UnsafeCell::new([0; STACK_SIZE]));
+static STACK: Stack = Stack(core::cell::UnsafeCell::new(
+    [percpu::UNUSED; STACK_SIZE / 8],
+));
+
+/// Where the first vCPU's work before the crossing had its stack, and how large that is.
+#[cfg(feature = "selftest")]
+pub(crate) fn first_stack() -> (u64, u64) {
+    (&raw const STACK as u64, STACK_SIZE as u64)
+}
 
 /// What the first vCPU leaves for all: the tables to cross over on, set last by the
 /// code above, then the areas and the address of `main`.

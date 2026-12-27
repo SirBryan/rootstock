@@ -30,6 +30,13 @@ const DOUBLE: (u64, u64) = (0x39000, 0x2000);
 const MACHINE: (u64, u64) = (0x3c000, 0x2000);
 const PARTS: [(u64, u64); 8] = [DATA_AT, RUN, MAIN, INTERRUPT, CRASH, NMI, DOUBLE, MACHINE];
 
+/// What the stacks are full of at the start in a build with the self-tests, so that [`stacks`] sees how much was used.
+pub(crate) const UNUSED: u64 = if cfg!(feature = "selftest") {
+    0x5a17_ed57_ac4b_07e5
+} else {
+    0
+};
+
 /// One page that shows whatever the vCPU last asked [`window`] for.
 const WINDOW: u64 = 0x3f000;
 
@@ -132,6 +139,11 @@ pub(crate) fn make(root: u64, area: u64, number: u32) -> Result<(), paging::Erro
             let frame = heap::zeroed(0).ok_or(paging::Error::Memory)?;
             // SAFETY: a fresh frame at an address of its own.
             unsafe { paging::map(root, area + at + page, frame, PAGE, DATA)? };
+            if cfg!(feature = "selftest") && at != DATA_AT.0 {
+                // SAFETY: the frame is ours, zeroed, and as large as that.
+                let words = unsafe { &mut *heap::reach(frame).cast::<[u64; 512]>() };
+                words.fill(UNUSED);
+            }
             if (at, page) == (DATA_AT.0, 0) {
                 let data = heap::reach(frame).cast::<PerCpu>();
                 // SAFETY: the frame is ours, zeroed, and large enough for the fields written here,
@@ -159,6 +171,44 @@ pub(crate) fn window(at: u64) -> *mut u8 {
     unsafe { paging::entry(table, page, 1).write(at & paging::ADDRESS | DATA | paging::UNCACHED) };
     invlpg(page);
     (page + at % PAGE) as *mut u8
+}
+
+/// Logs how much of each stack was used since the start, by the vCPU that used the most, and crashes where that leaves
+/// less than a quarter.
+#[cfg(feature = "selftest")]
+pub(crate) fn stacks() {
+    const NAMES: [&str; 7] = [
+        "run",
+        "main",
+        "interrupt",
+        "crash",
+        "nmi",
+        "double fault",
+        "machine check",
+    ];
+    let used = |at: u64, len: u64| {
+        // SAFETY: a stack, mapped for good. Its owner may write to it meanwhile, a word at a time.
+        let words =
+            unsafe { core::slice::from_raw_parts(at as *const AtomicU64, len as usize / 8) };
+        let untouched = words.iter().take_while(|word| word.load(Relaxed) == UNUSED);
+        len - untouched.count() as u64 * 8
+    };
+    let tell = |name: &str, used: u64, len: u64| {
+        crate::log::log!("stacks: {used} of {len} bytes: {name}");
+        if used > len / 4 * 3 {
+            crate::log::crash(format_args!(
+                "less than a quarter of a stack is left: {name}"
+            ));
+        }
+    };
+    let (at, len) = start::first_stack();
+    tell("the first vCPU's start", used(at, len), len);
+    for (name, (from, len)) in NAMES.into_iter().zip(PARTS.into_iter().skip(1)) {
+        let areas =
+            (0..start::boot().cpus).map(|cpu| layout::get().percpu + u64::from(cpu) * STRIDE);
+        let most = areas.map(|area| used(area + from, len)).max();
+        tell(name, most.unwrap_or(0), len);
+    }
 }
 
 /// Up to `most` words from `at` on, if that is on a stack of this vCPU.
