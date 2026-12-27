@@ -4,10 +4,10 @@ use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::Ordering::SeqCst;
 
-use bare::PROGRAMS;
+use bare::{CASES, PROGRAMS};
 
 use crate::cpu::{Frame, raised};
-use crate::{mmu, programs, psci};
+use crate::{cases, mmu, programs, psci};
 
 const STACK: usize = 0x8000;
 pub(crate) const CPUS: usize = 8;
@@ -84,9 +84,11 @@ unsafe extern "C" {
 extern "C" fn first(asked: u64) -> ! {
     let program = asked as u32 as usize;
     programs::EFFORT.store((asked >> 32).max(1), SeqCst);
-    match PROGRAMS.get(program) {
-        Some(of) => programs::run(program, of.name),
-        None => say!("there is no program {program}"),
+    let case = program.wrapping_sub(PROGRAMS.len());
+    match (PROGRAMS.get(program), CASES.get(case)) {
+        (Some(of), _) => programs::run(program, of.name),
+        (_, Some(of)) => cases::run(program, of.name),
+        _ => say!("there is no program {program}"),
     }
     psci::off()
 }

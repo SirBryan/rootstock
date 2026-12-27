@@ -2,6 +2,7 @@
 
 mod arm64;
 mod budget;
+mod case;
 mod check;
 mod manifests;
 mod programs;
@@ -19,6 +20,8 @@ usage: cargo xtask <command>
 commands:
   arm64    build the tests that need an arm64 Linux machine; [HOST [NAME...]] runs them there, by ssh
   budget   what a run's time went to, from the log of a monitor that counts: LOG [FROM TO]
+  case     how long the slow cases of real systems take, each as a small ARM program without a system: [NAME...],
+           --before MONITOR to take turns with another monitor's file, --counts for what the time went to
   check    format, lints, docs and every test, side by side: what a commit must pass
   programs real programs through run-user: `make DIR` on an ARM host, then `run DIR` or `speed DIR`
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
@@ -40,6 +43,7 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["arm64", args @ ..] => arm64::run(root, args),
         ["budget", args @ ..] => budget::run(args),
+        ["case", args @ ..] => case::run(root, args),
         ["check"] => check::run(root),
         ["programs", args @ ..] => programs::run(root, args),
         ["referee", args @ ..] => referee::run(root, args),

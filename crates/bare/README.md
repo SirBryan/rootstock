@@ -32,6 +32,28 @@ bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` g
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables.
 
+## Cases
+
+Some of the programs measure. Each repeats the shape of something that is slow in a real system: how many pages, tables
+and vCPUs, in which order, but nothing of that system itself. Nobody compares what they write with a chip's.
+
+```sh
+cargo xtask case                              # all, on this tree's monitor
+cargo xtask case calls --before MONITOR       # one, by turns with another monitor: a file of `cargo build`, or a flat one
+cargo xtask case calls --counts               # what the monitor's time went to
+```
+
+That needs Linux on x86-64 with `/dev/kvm`, and takes seconds. Each case is started 5 times on each monitor, by turns.
+The table has the middle time of the 5, and the least and the most.
+
+| Case | Shape |
+|---|---|
+| `calls` | A program calls its kernel by `svc`, again and again |
+
+A new case is a file in `src/cases/`, two lines in `src/cases.rs`, a line in `CASES` and one here. It does what it
+measures some times before, as it is translated then, writes `begin NAME` where a measured part begins and a line with the
+times at its end, both by `Samples`, and takes some seconds at most.
+
 ## Recordings
 
 `answers/NAME.txt` is what an M3 wrote under Apple's hypervisor. On an ARM Mac:
@@ -51,6 +73,7 @@ each program, and left out of what it writes.
 ## Where things are
 
 - `src/programs/`: the programs. `src/programs.rs`: which name is which.
+- `src/cases/`: those that measure, in the same way. What starts them is `examples/case.rs` in [`run-vm`](../run-vm).
 - `src/mmu.rs`: page tables, and the move to the high half that most programs begin with.
 - `src/cpu.rs`: exceptions as values, `tried!` and `tried_el0!` among them. `src/start.rs`: the first instructions and the
   exception vectors.

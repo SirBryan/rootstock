@@ -18,13 +18,13 @@ mod timers;
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 
-use bare::PROGRAMS;
+use bare::{CASES, PROGRAMS};
 
 use crate::mmu::Granule;
 use crate::start::Started;
 
 /// The program that runs.
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static RUNNING: AtomicUsize = AtomicUsize::new(0);
 /// How many times as much as usual the programs do that look for races.
 pub(crate) static EFFORT: AtomicU64 = AtomicU64::new(1);
 
@@ -67,7 +67,11 @@ pub(crate) fn run(number: usize, name: &str) {
 
 /// What the other vCPUs do once started.
 pub(crate) fn other(number: usize, started: &Started) -> ! {
-    match PROGRAMS[RUNNING.load(SeqCst)].name {
+    let program = RUNNING.load(SeqCst);
+    if let Some(case) = program.checked_sub(PROGRAMS.len()) {
+        crate::cases::other(number, CASES[case].name);
+    }
+    match PROGRAMS[program].name {
         "psci" => psci::other(number, started),
         "exclusives" => exclusives::other(number),
         "code" => code::other(number),

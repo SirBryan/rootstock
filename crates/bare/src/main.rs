@@ -6,6 +6,7 @@
 //! - `gic`: the interrupt controller.
 //! - `serial`, `psci`: the way out for text, and for the machine's end.
 //! - `programs`: the programs.
+//! - `cases`: those that measure.
 //!
 //! Compiled code uses no floating-point register, as the target has none for it. So the programs
 //! decide when the first such instruction runs.
@@ -24,6 +25,8 @@ mod gic;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 #[macro_use]
 mod mmu;
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+mod cases;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 mod programs;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]

@@ -82,6 +82,23 @@ pub const PROGRAMS: &[Program] = programs! {
     "again" 1
 };
 
+/// A program that measures, for `cargo xtask case`. Nobody compares what it writes.
+pub struct Case {
+    pub name: &'static str,
+    pub cpus: u32,
+}
+
+macro_rules! cases {
+    ($($name:literal $cpus:literal)*) => {
+        &[$(Case { name: $name, cpus: $cpus }),*]
+    };
+}
+
+/// All cases. Their places for `x0` are behind those of [`PROGRAMS`].
+pub const CASES: &[Case] = cases! {
+    "calls" 1
+};
+
 /// The first line in which two answers differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Difference<'a> {

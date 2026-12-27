@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-const TARGET: &str = "x86_64-unknown-none";
+pub(crate) const TARGET: &str = "x86_64-unknown-none";
 /// Of the ARM programs in `bare`.
 pub(crate) const GUEST_TARGET: &str = "aarch64-unknown-none-softfloat";
 
