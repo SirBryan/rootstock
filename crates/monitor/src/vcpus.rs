@@ -198,12 +198,16 @@ pub(crate) fn tell() {
     shared.registers_at.store(MEMORY.get().shown, Release);
 }
 
-/// Puts vCPU `number`'s registers where the VMM reads them; `None` is a vCPU that is switched off.
+/// Puts vCPU `number`'s registers where the VMM reads them, with the address where it goes on, for the park with this number; `None` is a
+/// vCPU that is switched off.
 ///
 /// # Safety
 /// This is that vCPU, and it is not in the call [`Parked`](abi::Call::Parked).
-pub(crate) unsafe fn show(number: u32, vcpu: Option<&Vcpu>) {
-    let shown = vcpu.map_or_else(Registers::default, registers);
+pub(crate) unsafe fn show(number: u32, parked: u32, vcpu: Option<(&Vcpu, u64)>) {
+    let shown = Registers {
+        parked,
+        ..vcpu.map_or_else(Registers::default, |(vcpu, pc)| registers(vcpu, pc))
+    };
     let to = reach(MEMORY.get().shown).cast::<Registers>();
     // SAFETY: `make` made room for each vCPU.
     let to = unsafe { to.add(number as usize) };
@@ -211,14 +215,14 @@ pub(crate) unsafe fn show(number: u32, vcpu: Option<&Vcpu>) {
     unsafe { to.write(shown) };
 }
 
-fn registers(vcpu: &Vcpu) -> Registers {
+fn registers(vcpu: &Vcpu, pc: u64) -> Registers {
     let (cpu, place) = (&vcpu.cpu, |place: Place| place.get(vcpu));
     let [sp_el0, sp_el1] = el1::stack_pointers(vcpu);
     Registers {
         x: cpu.x,
         sp_el0,
         sp_el1,
-        pc: cpu.pc,
+        pc,
         pstate: el1::pstate(vcpu),
         fpcr: cpu.fpcr,
         fpsr: cpu.fpsr(),

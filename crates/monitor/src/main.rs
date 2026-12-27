@@ -12,7 +12,7 @@
 //!   sees of its CPU, by the crate `el1`: system registers, interrupts, timers.
 //! - `guest`: the ARM system's memory, as the monitor reaches it. `tables`: each vCPU's shadow page tables, by which
 //!   ARM code does.
-//! - `store`: the translation file, as the VMM shows and keeps it.
+//! - `store`: the translation file, as the VMM shows and keeps it. `suspend`: a machine that stops here and goes on in another monitor.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
 //! - `patience`: how a vCPU waits for another, which the host may not be running. `rest`: how it waits for work.
 //!   `waits`: how the CPU does that without running.
@@ -104,6 +104,8 @@ mod selftest;
 mod start;
 #[cfg(target_os = "none")]
 mod store;
+#[cfg(target_os = "none")]
+mod suspend;
 #[cfg(target_os = "none")]
 mod system;
 #[cfg(target_os = "none")]

@@ -464,7 +464,7 @@ fn windows(number: u32) -> ! {
     // SAFETY: this vCPU's own registers, which nobody else uses.
     let own = unsafe { &*vcpus::vcpu(number, El::El1) };
     // SAFETY: this vCPU, which is not in a call.
-    unsafe { vcpus::show(number, Some(own)) };
+    unsafe { vcpus::show(number, 1, Some((own, own.cpu.pc))) };
     // The window shows the page asked for last, whatever it showed before.
     let frames = [1, 2].map(|mark| (heap::zeroed(0).unwrap_or(0), mark));
     assert!(frames.iter().all(|&(frame, _)| frame != 0), "no frames");

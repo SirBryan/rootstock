@@ -32,6 +32,7 @@ run-user = { path = "crates/run-user" }
 run-vm = { path = "crates/run-vm" }
 runtime = { path = "crates/runtime" }
 state = { path = "crates/state" }
+suspend = { path = "crates/suspend" }
 unit = { path = "crates/unit" }
 xlate = { path = "crates/xlate" }
 # KVM's calls, mappings and signals, for run-vm, run-hv, run-user and the recorder of a64-tests.

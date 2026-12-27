@@ -14,7 +14,7 @@ use core::sync::atomic::{
 
 use a64::SysReg;
 use el1::psci::Power;
-use el1::{Effect, Identity, Place, Why, identity, timer};
+use el1::{Effect, Identity, Place, Shown, Why, identity, timer};
 use gic::{Frame, Gic, Kicks, MAX_CPUS, MAX_SPIS, REDISTRIBUTOR_SIZE, Spi};
 use runtime::Next;
 use state::Vcpu;
@@ -28,26 +28,44 @@ use crate::{late, quiet};
 struct Shared {
     gic: Gic<'static>,
     identity: Identity,
-    /// `Shown::cntvct_mul` and `cntvct_offset`: the counter starts at 0 with the machine.
+    /// `Shown::cntvct_mul` and `cntvct_offset`: the counter starts at 0 with the machine, or goes on from where it was saved.
     counter: (u64, u64),
 }
 
 static SHARED: Once<Shared> = Once::new();
 static CPUS: [gic::Cpu; MAX_CPUS] = [const { gic::Cpu::new() }; MAX_CPUS];
 static SPIS: [Spi; MAX_SPIS] = [const { Spi::new() }; MAX_SPIS];
-/// Only the first vCPU is on at the start.
-static POWER: [Power; MAX_CPUS] = {
-    let mut power = [const { Power::new(false) }; MAX_CPUS];
-    power[0] = Power::new(true);
-    power
-};
+/// Each waits for its orders at the start, the first one too.
+static POWER: [Power; MAX_CPUS] = [const { Power::new(false) }; MAX_CPUS];
 const _: () = assert!(abi::MAX_CPUS as usize == MAX_CPUS);
 
-/// Makes the shared part. The first vCPU calls it once.
-pub(crate) fn make() {
+/// How many SPIs there are.
+pub(crate) fn spis() -> usize {
+    (start::boot().spis as usize).min(MAX_SPIS)
+}
+
+/// What the CPUs say about themselves, in a machine that starts anew.
+pub(crate) fn own_identity() -> Identity {
     let boot = start::boot();
-    let spis = (boot.spis as usize).min(MAX_SPIS);
-    let gic = Gic::new(&CPUS[..boot.cpus as usize], &SPIS[..spis])
+    Identity {
+        pa_bits: boot.pa_bits,
+        counter_hz: boot.counter_hz,
+        midr: identity::MIDR,
+        code_line: 64,
+        absent: identity::Absent::default(),
+        before: None,
+    }
+}
+
+/// What the ARM system sees of them.
+pub(crate) fn identity() -> &'static Identity {
+    &SHARED.get().identity
+}
+
+/// Makes the shared part, with a counter that goes on from this, and CPUs that go on as those that have shown these registers. The first vCPU calls it once.
+pub(crate) fn make(counter: u64, before: Option<&'static Shown>) {
+    let boot = start::boot();
+    let gic = Gic::new(&CPUS[..boot.cpus as usize], &SPIS[..spis()])
         .unwrap_or_else(|bad| log::crash(format_args!("{bad}")));
     let rate = timer::scale(boot.counter_hz, boot.tsc_hz);
     let shown = state::Shown {
@@ -57,19 +75,28 @@ pub(crate) fn make() {
     SHARED.set(Shared {
         gic,
         identity: Identity {
-            pa_bits: boot.pa_bits,
-            counter_hz: boot.counter_hz,
-            midr: identity::MIDR,
-            code_line: 64,
-            absent: identity::Absent::default(),
-        before: None,
+            before,
+            ..own_identity()
         },
-        counter: (rate, timer::count(&shown, x86::rdtsc()).wrapping_neg()),
+        counter: (
+            rate,
+            counter.wrapping_sub(timer::count(&shown, x86::rdtsc())),
+        ),
     });
 }
 
-/// The interrupt controller, for [`quiet`] to look at.
-#[cfg(feature = "counts")]
+/// The virtual counter when the time-stamp counter is `tsc`.
+pub(crate) fn counter(tsc: u64) -> u64 {
+    let (cntvct_mul, cntvct_offset) = SHARED.get().counter;
+    let shown = state::Shown {
+        cntvct_mul,
+        cntvct_offset,
+        ..state::Shown::default()
+    };
+    timer::count(&shown, tsc)
+}
+
+/// The interrupt controller, for whoever looks at all of it.
 pub(crate) fn gic() -> &'static Gic<'static> {
     &SHARED.get().gic
 }
@@ -84,10 +111,16 @@ pub(crate) fn power() -> &'static [Power] {
     &POWER[..start::boot().cpus as usize]
 }
 
-/// Whether the VMM wants all vCPUs to stop. It sends each an interrupt after it has said so, and that ends
+/// What is around the vCPU with this number, whose registers these are, for whoever has them in its place. It has the counter from now on.
+pub(crate) fn machine_of(number: usize, vcpu: &mut Vcpu) -> el1::Machine<'static> {
+    (vcpu.shown.cntvct_mul, vcpu.shown.cntvct_offset) = SHARED.get().counter;
+    System::new(number).machine(vcpu)
+}
+
+/// Whether the VMM wants all vCPUs to stop, and by which number. It sends each an interrupt after it has said so, and that ends
 /// ARM code and sleep.
-pub(crate) fn parks() -> bool {
-    log::shared().park.load(Acquire) != 0
+pub(crate) fn park() -> Option<u32> {
+    Some(log::shared().park.load(Acquire)).filter(|&number| number != 0)
 }
 
 /// Has vCPU `cpu` look at what waits for it: at its orders, or at the interrupt controller.
@@ -138,6 +171,14 @@ impl System {
         let kicks = el1::reset(vcpu, &machine, pc, x0);
         self.kick(vcpu, kicks);
         self.arm(vcpu, None);
+    }
+
+    /// Everything that may be asked for is to be looked at: what has changed before the vCPU could hear of it.
+    pub(crate) fn attend_to_all(&mut self, vcpu: &mut Vcpu) {
+        for vector in [abi::VECTOR, apic::TIMER, apic::LOOK] {
+            percpu::me().mark(vector);
+        }
+        self.attend(vcpu);
     }
 
     /// Does what the marks ask for.

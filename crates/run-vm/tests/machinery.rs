@@ -247,7 +247,11 @@ mod tests {
         let outcome = machine
             .look(Duration::from_millis(2), |vcpus| {
                 let [runs, sleeps, off] = vcpus else { panic!() };
-                assert_eq!(off, &abi::Registers::default());
+                let nothing = abi::Registers {
+                    parked: off.parked,
+                    ..abi::Registers::default()
+                };
+                assert_eq!(off, &nothing);
                 // The first looks may come before they are where they stay.
                 if runs.x[6] == 0 || sleeps.x[5] == 0 {
                     return;

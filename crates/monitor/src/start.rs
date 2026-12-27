@@ -237,7 +237,7 @@ fn check(b: &Boot) {
         ));
     }
     let end = |s: abi::Span| s.at + s.len;
-    for low in [b.image, b.heap, b.cache, b.shared] {
+    for low in [b.image, b.heap, b.cache, b.shared, b.state] {
         if end(low) > abi::LOW_END || low.at % PAGE != 0 || low.len % PAGE != 0 {
             log::crash(format_args!("a span of ours is {low:x?}"));
         }
@@ -302,6 +302,7 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
         (b.heap.at, b.heap.len),
         (b.cache.at, b.cache.len),
         (b.shared.at, b.shared.len),
+        (b.state.at, b.state.len),
     ];
     for (at, len) in own {
         // SAFETY: the tables are new, and the window is the monitor's alone.
@@ -342,6 +343,14 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
     Ok(cross)
 }
 
+/// The tests of the monitor's own machinery run in place of an ARM system, and make what they need.
+fn is_selftest() -> bool {
+    #[cfg(feature = "selftest")]
+    return boot().arm_entry == crate::selftest::ENTRY;
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
 /// Every vCPU, at the image's address for good, on its own stack.
 unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     if number == 0 {
@@ -368,7 +377,6 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     patience::all_there();
     patience::done();
     if number == 0 {
-        vcpus::tell();
         #[cfg(feature = "counts")]
         crate::timeline::init();
         let b = boot();
@@ -378,10 +386,14 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
             heap::left() >> 8,
             waits::name().0
         );
+        if !is_selftest() {
+            host::make();
+        }
+        vcpus::tell();
         x86::call_vmm(abi::Call::Ready);
     }
     #[cfg(feature = "selftest")]
-    if boot().arm_entry == crate::selftest::ENTRY {
+    if is_selftest() {
         crate::selftest::run(number as u32, boot().arm_x0)
     }
     #[cfg(feature = "counts")]

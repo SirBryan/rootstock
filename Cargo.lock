@@ -155,6 +155,7 @@ dependencies = [
  "regret",
  "runtime",
  "state",
+ "suspend",
  "unit",
  "xlate",
 ]

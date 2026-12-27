@@ -30,6 +30,7 @@ mmu.workspace = true
 regret.workspace = true
 runtime.workspace = true
 state.workspace = true
+suspend.workspace = true
 unit.workspace = true
 xlate.workspace = true
 

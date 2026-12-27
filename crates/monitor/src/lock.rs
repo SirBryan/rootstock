@@ -124,13 +124,23 @@ impl<T> Once<T> {
     }
 
     pub(crate) fn get(&self) -> &T {
+        let value = self.try_get();
         assert!(
-            self.state.load(Acquire) == SET,
+            value.is_some(),
             "a value of the start is asked for too early"
         );
+        // SAFETY: checked above.
+        unsafe { value.unwrap_unchecked() }
+    }
+
+    /// `None`: nobody has set it yet.
+    pub(crate) fn try_get(&self) -> Option<&T> {
+        if self.state.load(Acquire) != SET {
+            return None;
+        }
         // SAFETY: nobody writes it again.
         let value = unsafe { &*self.value.get() };
         // SAFETY: it is written.
-        unsafe { value.assume_init_ref() }
+        Some(unsafe { value.assume_init_ref() })
     }
 }

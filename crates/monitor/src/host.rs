@@ -7,14 +7,15 @@ use alloc::vec;
 use core::hint::cold_path;
 use core::mem::replace;
 use core::sync::atomic::{
-    AtomicU8, AtomicU32,
+    AtomicBool, AtomicU8, AtomicU32,
     Ordering::{Acquire, Relaxed, SeqCst},
 };
 
+use ::suspend::Parked;
 use a64::{Inst, Reg, SysOp};
 use cache::store::Kept;
 use cache::{Asked, Cache, Look, Moment, Origin, UnitId};
-use el1::psci::{self, Call};
+use el1::psci::{self, Call, Switch};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
@@ -31,6 +32,7 @@ use crate::counts::{Target, What};
 use crate::guest::Piece;
 use crate::lock::Once;
 use crate::shares::{self, Shares};
+use crate::suspend;
 use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
@@ -84,7 +86,10 @@ const NOTHING: u8 = 0;
 const KICKED: u8 = 1;
 const SLEEPS: u8 = 2;
 
-/// Makes the shared part. The first vCPU calls it once, on the monitor's own tables.
+/// The vCPUs may look at their switches.
+static MADE: AtomicBool = AtomicBool::new(false);
+
+/// Makes the shared part, and lets the vCPUs go on. The first one calls it once, on the monitor's own tables.
 pub(crate) fn make() {
     // SAFETY: the machine's one cache.
     let Some([user, kernel]) = (unsafe { code::levels() }) else {
@@ -92,7 +97,9 @@ pub(crate) fn make() {
     };
     let cpus = start::boot().cpus as usize;
     tables::make(cpus);
-    system::make();
+    let saved = suspend::state();
+    let counter = saved.map_or(0, |saved| saved.counter());
+    system::make(counter, saved.map(|saved| saved.shown()));
     let firmware = start::boot().firmware;
     let plan = if firmware.len != 0 && firmware.at == APPLES_FIRMWARE {
         Plan::for_macos(percpu::features())
@@ -115,6 +122,17 @@ pub(crate) fn make() {
         homes: cache::Homes::of(&plan.map),
         plan,
     });
+    suspend::make();
+    match saved {
+        Some(saved) => suspend::resume(&saved),
+        None => system::power()[0].set(Switch::Ordered {
+            entry: start::boot().arm_entry,
+            context: start::boot().arm_x0,
+        }),
+    }
+    // All at once: nobody runs ARM code while another's switch isn't what it is to be.
+    MADE.store(true, SeqCst);
+    (0..cpus).for_each(system::wake);
 }
 
 /// What the vCPUs share of the code they may run.
@@ -162,43 +180,69 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     runtime.run(vcpu, host, translator)
 }
 
-/// The ARM system from its first instruction, on the first vCPU. The others wait to be switched on.
+/// Whether vCPU `number` has a kick that it hasn't had, for [`Monitor::await_kick`].
+pub(crate) fn is_kicked(number: usize) -> bool {
+    KICKS[number].load(SeqCst) == KICKED
+}
+
+/// The same for a vCPU that hasn't begun.
+pub(crate) fn set_kicked(number: usize, is_kicked: bool) {
+    KICKS[number].store(if is_kicked { KICKED } else { NOTHING }, SeqCst);
+}
+
+/// Runs the ARM system on this vCPU, once its switch says so: from where the orders say, or from where it was when the machine was saved.
+/// [`make`] has set the first one's.
 pub(crate) fn boot(number: u32) -> ! {
-    let (pc, x0) = if number == 0 {
-        make();
-        (start::boot().arm_entry, start::boot().arm_x0)
-    } else {
-        // Nothing is made yet, so this is not `Monitor::sleep`.
-        let orders = patience::rest(
-            || {
-                if let Some(orders) = system::power()[number as usize].orders() {
-                    return Ok(orders);
-                }
-                if system::parks() {
-                    park(number, None);
-                }
-                Err(0)
-            },
-            || false,
-        );
-        // It has attended to nothing, and the VMM may have wished that it parks as the orders came.
-        percpu::me().way.note();
-        orders
-    };
-    // SAFETY: this vCPU's own, and the only reference to it.
+    let power = &system::power()[number as usize];
+    // This is not `Monitor::sleep`, as it began before anything was made.
+    let orders = patience::rest(
+        || {
+            match power.get() {
+                _ if !MADE.load(SeqCst) => {}
+                Switch::Off => {}
+                Switch::On => return Ok(None),
+                Switch::Ordered { .. } => return Ok(power.orders()),
+            }
+            park(number, Parked::Off);
+            Err(0)
+        },
+        || false,
+    );
+    // It has attended to nothing, and the VMM may have wished that it parks as the orders came.
+    percpu::me().way.note();
+    // SAFETY: this vCPU's own, and the only reference to it: the first one has let go of it before it set the switch.
     let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
     let mut host = Monitor::new();
-    host.system.start(vcpu, pc, x0);
+    if let Some((pc, x0)) = orders {
+        host.system.start(vcpu, pc, x0);
+    } else {
+        host.follow(vcpu);
+        // It may have been set, and a `wfe` more is no matter.
+        host.events = EVENTS.load(Relaxed).wrapping_sub(1);
+    }
+    host.system.attend_to_all(vcpu);
+    let pc = vcpu.cpu.pc;
+    if let Next::Goto(pc) = host.system.go_on(vcpu, pc, Next::Resume) {
+        vcpu.cpu.pc = pc;
+    }
     let stopped = run(&mut host, vcpu, &mut translator());
     log::crash(format_args!("the ARM system stopped: {stopped:x?}"))
 }
 
-/// Shows the VMM this vCPU's registers, none if it is switched off, and stops until it has seen them.
+/// Shows the VMM this vCPU's registers and stops, if the VMM asks for that, until it has seen them.
 /// Nobody waits for this vCPU meanwhile: the caller has let go of the page tables and the code cache.
-fn park(number: u32, vcpu: Option<&Vcpu>) {
-    // SAFETY: this vCPU's own, before the call.
-    unsafe { vcpus::show(number, vcpu) };
-    x86::call_vmm(abi::Call::Parked);
+fn park(number: u32, how: Parked<'_>) {
+    // Once more if the VMM has asked again meanwhile. Its interrupt for that may have come before the call was over.
+    while let Some(park) = system::park() {
+        let vcpu = match how {
+            Parked::At(vcpu, pc) => Some((vcpu, pc)),
+            Parked::Off | Parked::Anew { .. } => None,
+        };
+        // SAFETY: this vCPU's own, before the call.
+        unsafe { vcpus::show(number, park, vcpu) };
+        suspend::stopped(number, park, how);
+        x86::call_vmm(abi::Call::Parked);
+    }
 }
 
 /// One vCPU's side of [`Host`].
@@ -232,6 +276,15 @@ pub(crate) struct Monitor {
 
 /// It is made on the stack that a vCPU starts on, and handed on by value.
 const _: () = assert!(size_of::<Monitor>() <= 2048);
+
+/// What a vCPU does that sleeps in an instruction, once it is awake.
+#[derive(Clone, Copy)]
+enum After {
+    /// It goes on behind the instruction.
+    Next,
+    /// It starts anew.
+    Start { entry: u64, context: u64 },
+}
 
 /// The `wfe`s that came one right after the other: the loop of somebody who waits.
 #[derive(Clone, Copy, Default)]
@@ -633,7 +686,7 @@ impl Monitor {
     /// whether the ARM system may have an interrupt to take now.
     pub(crate) fn attend(&mut self, vcpu: &mut Vcpu) -> Option<bool> {
         let asked = percpu::me().marks.get() >> (apic::REQUEST - 0xe0) & 1 != 0;
-        if asked || system::parks() || self.is_alone() {
+        if asked || system::park().is_some() || self.is_alone() {
             return None;
         }
         // What a unit has asked in an earlier row and still goes by, as where the address in a base register lies.
@@ -894,9 +947,9 @@ impl Monitor {
 
     /// Stops for the VMM, if it asks for that.
     fn park_if_asked(&mut self, vcpu: &Vcpu) {
-        if system::parks() {
+        if system::park().is_some() {
             cache().away(self.here.number);
-            park(self.here.number as u32, Some(vcpu));
+            park(self.here.number as u32, Parked::At(vcpu, vcpu.cpu.pc));
             cache().quiet(self.here.number);
         }
     }
@@ -911,7 +964,13 @@ impl Monitor {
     }
 
     /// Sleeps until `found` has something: it is asked now, and after every interrupt. An ARM interrupt may be due then.
-    fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
+    /// `after` is what the vCPU does behind it, in a machine that is saved meanwhile and goes on in another monitor, which begins with the end of the sleep.
+    fn sleep<T>(
+        &mut self,
+        vcpu: &mut Vcpu,
+        after: After,
+        found: impl Fn(&System, &mut Vcpu) -> Option<T>,
+    ) -> T {
         // Whoever wants a dropped unit's memory need not wait for a sleeper.
         cache().away(self.here.number);
         let look = || {
@@ -921,9 +980,14 @@ impl Monitor {
             }
             let number = self.here.number;
             let is_on = !self.is_alone() && system::power()[number].is_on();
-            if system::parks() {
-                park(number as u32, is_on.then_some(vcpu));
-            }
+            park(
+                number as u32,
+                match after {
+                    After::Next if is_on => Parked::At(vcpu, vcpu.cpu.pc.wrapping_add(4)),
+                    After::Start { entry, context } if is_on => Parked::Anew { entry, context },
+                    _ => Parked::Off,
+                },
+            );
             #[cfg(feature = "counts")]
             if is_on {
                 self.system.check(vcpu);
@@ -934,7 +998,7 @@ impl Monitor {
         // To sleep it may have put the timer off.
         self.system.tell_units(vcpu);
         cache().quiet(self.here.number);
-        if system::parks() {
+        if system::park().is_some() {
             percpu::me().way.note();
         }
         self.follow_devices();
@@ -989,12 +1053,14 @@ impl Monitor {
         }
     }
 
-    fn sleep_until_interrupted(&mut self, vcpu: &mut Vcpu) {
+    fn sleep_until_interrupted(&mut self, vcpu: &mut Vcpu, after: After) {
         if self.is_alone() {
             let before = percpu::taken_all();
-            self.sleep(vcpu, |_, _| (percpu::taken_all() != before).then_some(()));
+            self.sleep(vcpu, after, |_, _| {
+                (percpu::taken_all() != before).then_some(())
+            });
         } else {
-            self.sleep(vcpu, |system, vcpu| system.wakes(vcpu).then_some(()));
+            self.sleep(vcpu, after, |system, vcpu| system.wakes(vcpu).then_some(()));
         }
     }
 
@@ -1006,7 +1072,7 @@ impl Monitor {
             .compare_exchange(NOTHING, SLEEPS, SeqCst, SeqCst)
             .is_ok()
         {
-            self.sleep(vcpu, |system, vcpu| {
+            self.sleep(vcpu, After::Next, |system, vcpu| {
                 (kick.load(SeqCst) == KICKED || system.wakes(vcpu)).then_some(())
             });
         }
@@ -1210,17 +1276,17 @@ impl Monitor {
             Call::Goto(pc) => return Next::Goto(pc),
             Call::Wake(cpu) => system::wake(cpu),
             Call::Suspend => {
-                self.sleep_until_interrupted(vcpu);
+                self.sleep_until_interrupted(vcpu, After::Next);
                 return self.system.go_on(vcpu, behind, Next::Resume);
             }
             Call::Off => {
                 let own = &power[self.here.number];
                 own.set_off();
-                let (pc, x0) = self.sleep(vcpu, |_, _| own.orders());
+                let (pc, x0) = self.sleep(vcpu, After::Next, |_, _| own.orders());
                 return self.start(vcpu, pc, x0);
             }
             Call::SystemSuspend { entry, context } => {
-                self.sleep_until_interrupted(vcpu);
+                self.sleep_until_interrupted(vcpu, After::Start { entry, context });
                 return self.start(vcpu, entry, context);
             }
             Call::AwaitKick => {
@@ -1510,7 +1576,7 @@ impl Host for Monitor {
                 counts::about(What::Wfi);
                 self.codes.work_off(shared(), copy);
                 let behind = vcpu.cpu.pc.wrapping_add(4);
-                self.sleep_until_interrupted(vcpu);
+                self.sleep_until_interrupted(vcpu, After::Next);
                 return self.system.go_on(vcpu, behind, Next::Resume);
             }
             WFE => {

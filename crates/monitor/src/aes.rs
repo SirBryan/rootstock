@@ -40,6 +40,22 @@ pub(crate) fn take(engine: &mut abi::Engine) {
     unsafe { core::ptr::write_volatile(engine, abi::Engine::default()) };
 }
 
+/// The engine as it is, for a machine that is saved. `None`: a command has left something to do.
+pub(crate) fn state() -> Option<aes::State> {
+    match OWN.get() {
+        Some(own) => own.engine.lock().state(),
+        None => Some(aes::State::default()),
+    }
+}
+
+/// Makes it another one. `false`: this one can't be like that.
+pub(crate) fn set_state(state: &aes::State) -> bool {
+    match OWN.get() {
+        Some(own) => own.engine.lock().set_state(state),
+        None => *state == aes::State::default(),
+    }
+}
+
 /// Whether the engine is at `pa`.
 pub(crate) fn has(pa: u64) -> bool {
     find(pa).is_some()
