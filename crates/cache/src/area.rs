@@ -201,24 +201,25 @@ impl Entries {
 /// Management", of `movdqa` among others, and AMD in its manual's volume 2, 7.3.2 "Access Atomicity", of any such
 /// load or store. A `lock cmpxchg16b` would do too, but it takes the line from the other CPUs, also to read.
 ///
-/// The monitor is built without vector registers, so the compiler can't be asked for one: this one keeps what it had.
+/// The monitor is built without vector registers, so the compiler can't be asked for one: this one keeps all 256 bits that it
+/// had, and the instructions have the form of those in units (docs/interfaces.md, section 3).
 ///
 /// # Safety
 ///
 /// `from` is aligned and good for reads.
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
-    let mut kept = 0_u128;
+    let mut kept = [0_u128; 2];
     let (pc, host);
     // SAFETY: the caller's word, and a place here. The register is as it was. x86 orders the entry before the
     // code's bytes.
     unsafe {
         core::arch::asm!(
-            "movups [{kept}], xmm0",
-            "movdqa xmm0, [{from}]",
-            "movq {pc}, xmm0",
-            "pextrq {host}, xmm0, 1",
-            "movups xmm0, [{kept}]",
+            "vmovups [{kept}], ymm0",
+            "vmovdqa xmm0, [{from}]",
+            "vmovq {pc}, xmm0",
+            "vpextrq {host}, xmm0, 1",
+            "vmovups ymm0, [{kept}]",
             kept = in(reg) &raw mut kept, from = in(reg) from.as_ptr(),
             pc = out(reg) pc, host = out(reg) host,
             options(nostack, preserves_flags),
@@ -234,16 +235,16 @@ pub(crate) unsafe fn load_16(from: NonNull<Entry>) -> Entry {
 /// `to` is aligned and good for writes.
 #[cfg(target_arch = "x86_64")]
 unsafe fn store_16(to: NonNull<Entry>, entry: Entry) {
-    let mut kept = 0_u128;
+    let mut kept = [0_u128; 2];
     // SAFETY: the caller's word, and a place here. The register is as it was. x86 orders the code's bytes before
     // the entry.
     unsafe {
         core::arch::asm!(
-            "movups [{kept}], xmm0",
-            "movq xmm0, {pc}",
-            "pinsrq xmm0, {host}, 1",
-            "movdqa [{to}], xmm0",
-            "movups xmm0, [{kept}]",
+            "vmovups [{kept}], ymm0",
+            "vmovq xmm0, {pc}",
+            "vpinsrq xmm0, xmm0, {host}, 1",
+            "vmovdqa [{to}], xmm0",
+            "vmovups ymm0, [{kept}]",
             kept = in(reg) &raw mut kept, to = in(reg) to.as_ptr(),
             pc = in(reg) entry.pc, host = in(reg) entry.host,
             options(nostack, preserves_flags),

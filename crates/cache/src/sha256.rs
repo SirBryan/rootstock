@@ -227,12 +227,14 @@ fn one(state: &mut [u32; 8], block: &[u8; BLOCK]) {
 /// `count` blocks from `from` on.
 ///
 /// # Safety
-/// The CPU has the instructions, and the caller's caller needs no `xmm0` to `xmm10`: the monitor's target has
+/// The CPU has the instructions, and AVX, and the caller's caller needs no `xmm0` to `xmm10`: the monitor's target has
 /// none for Rust to know of, and to all others they are the callee's to change.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "sysv64" fn by_cpu(state: &mut [u32; 8], from: *const u8, count: usize) {
     naked_asm!(
+        // These have no VEX form: docs/interfaces.md, section 3.
+        "vzeroupper",
         "lea rax, [rip + {K}]",
         "movdqa xmm8, [rip + {SWAP}]",
         // The instructions want a, b, e and f in one register, c, d, g and h in the other.

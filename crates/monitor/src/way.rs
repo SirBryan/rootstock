@@ -371,7 +371,7 @@ unsafe extern "sysv64" fn go(frame: *mut Frame, interrupted: &[u64; 5], vcpu: *m
         "push qword ptr [rsi]",
         "ldmxcsr [rdi + {MXCSR}]",
         ".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
-        "movaps xmm\\n, [rdi + {V} + \\n * 16]",
+        "vmovaps xmm\\n, [rdi + {V} + \\n * 16]",
         ".endr",
         "cmp qword ptr gs:[{WIDE}], 0",
         "je 2f",
@@ -707,7 +707,7 @@ unsafe extern "sysv64" fn way_out() {
         "mov rax, gs:[{FRAME}]",
         "stmxcsr [rax + {MXCSR}]",
         ".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
-        "movaps [rax + {V} + \\n * 16], xmm\\n",
+        "vmovaps [rax + {V} + \\n * 16], xmm\\n",
         ".endr",
         "cmp qword ptr gs:[{WIDE}], 0",
         "je 2f",
@@ -818,4 +818,4 @@ fn leave(way: &Way, f: &mut traps::Frame, left: Left) {
 /// As [`Pushed`] and [`land`] have it.
 pub(crate) const SP_HOME: Home = Home::Reg(11);
 const _: () = assert!(STATE == 5 && RETURNS == 4, "the assembly says rbp and rsp");
-const _: () = assert!(offset_of!(Frame, v) == 0, "movaps needs it aligned");
+const _: () = assert!(offset_of!(Frame, v) == 0, "vmovaps needs it aligned");

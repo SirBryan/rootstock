@@ -120,10 +120,10 @@ pub(crate) unsafe fn store(at: *mut u8, bytes: usize, value: u64) {
 /// # Safety
 /// They can be read, `at` is a multiple of 16, and the CPU has AVX.
 pub(crate) unsafe fn load_16(at: *const u8) -> u128 {
-    let (mut kept, mut value) = (0_u128, 0_u128);
+    let (mut kept, mut value) = ([0_u128; 2], 0_u128);
     // SAFETY: the caller's, and two places here. The register is as it was.
     unsafe {
-        asm!("movups [{kept}], xmm0", "movdqa xmm0, [{at}]", "movups [{value}], xmm0", "movups xmm0, [{kept}]",
+        asm!("vmovups [{kept}], ymm0", "vmovdqa xmm0, [{at}]", "vmovups [{value}], xmm0", "vmovups ymm0, [{kept}]",
             kept = in(reg) &raw mut kept, value = in(reg) &raw mut value, at = in(reg) at,
             options(nostack, preserves_flags))
     };
@@ -135,10 +135,10 @@ pub(crate) unsafe fn load_16(at: *const u8) -> u128 {
 /// # Safety
 /// They can be written, `at` is a multiple of 16, they are no reference's, and the CPU has AVX.
 pub(crate) unsafe fn store_16(at: *mut u8, value: u128) {
-    let mut kept = 0_u128;
+    let mut kept = [0_u128; 2];
     // SAFETY: as in `load_16`.
     unsafe {
-        asm!("movups [{kept}], xmm0", "movups xmm0, [{value}]", "movdqa [{at}], xmm0", "movups xmm0, [{kept}]",
+        asm!("vmovups [{kept}], ymm0", "vmovups xmm0, [{value}]", "vmovdqa [{at}], xmm0", "vmovups ymm0, [{kept}]",
             kept = in(reg) &raw mut kept, value = in(reg) &raw const value, at = in(reg) at,
             options(nostack, preserves_flags))
     };

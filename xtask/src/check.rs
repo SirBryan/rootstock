@@ -1,5 +1,6 @@
 //! `cargo xtask check`: every check a commit must pass, run side by side.
 
+use std::io;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
@@ -7,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::manifests::{self, Library};
+use crate::vectors;
 
 /// One Cargo command. Cargo locks its target directory while it builds, so each step that builds
 /// has a directory of its own and none waits for another.
@@ -270,7 +272,15 @@ pub(crate) fn run(root: &Path) -> ExitCode {
             let sender = sender.clone();
             scope.spawn(move || sender.send(run_step(root, step, &packages)));
         }
-        scope.spawn(move || sender.send(check_manifests(root)));
+        let own = [
+            ("manifests", manifests::problems as Problems),
+            ("vectors", vectors::problems),
+        ];
+        for (name, problems) in own {
+            let sender = sender.clone();
+            scope.spawn(move || sender.send(look(root, name, problems)));
+        }
+        drop(sender);
         for outcome in outcomes {
             let seconds = outcome.took.as_secs_f64();
             match outcome.failure {
@@ -354,15 +364,18 @@ fn missing(step: &Step, error: &str) -> Option<String> {
     })
 }
 
-fn check_manifests(root: &Path) -> Outcome {
+/// What is wrong in the files under a directory, a line each.
+type Problems = fn(&Path) -> io::Result<Vec<String>>;
+
+fn look(root: &Path, name: &'static str, problems: Problems) -> Outcome {
     let start = Instant::now();
-    let failure = match manifests::problems(root) {
+    let failure = match problems(root) {
         Ok(problems) if problems.is_empty() => None,
         Ok(problems) => Some(problems.join("\n")),
-        Err(error) => Some(format!("reading the manifests: {error}")),
+        Err(error) => Some(format!("reading the files: {error}")),
     };
     Outcome {
-        name: "manifests",
+        name,
         failure,
         took: start.elapsed(),
     }

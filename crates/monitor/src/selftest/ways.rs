@@ -484,7 +484,7 @@ fn scratch(b: &mut Bench) {
     let spoil = || {
         // SAFETY: the monitor's own code uses no vector registers, and says here that it loses the others.
         unsafe {
-            asm!("pcmpeqd xmm0, xmm0", "pcmpeqd xmm14, xmm14", "pcmpeqd xmm15, xmm15",
+            asm!("vpcmpeqd xmm0, xmm0, xmm0", "vpcmpeqd xmm14, xmm14, xmm14", "vpcmpeqd xmm15, xmm15, xmm15",
                 out("rax") _, out("rcx") _, out("rdx") _, options(nomem, nostack));
         }
     };

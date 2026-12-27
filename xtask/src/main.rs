@@ -7,6 +7,7 @@ mod manifests;
 mod programs;
 mod referee;
 mod speed;
+mod vectors;
 mod vm;
 
 use std::path::Path;
