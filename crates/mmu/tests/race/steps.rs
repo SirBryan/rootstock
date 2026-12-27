@@ -1658,6 +1658,84 @@ fn a_tlbi_for_one_asid_takes_nothing_from_others_where_nobody_wrote() {
     }
 }
 
+/// A `TLBI` for one ASID takes global pages from every space, also where only what leads to their table has changed.
+#[test]
+fn a_library_that_leaves_every_program_goes_from_all_by_a_tlbi_for_one_asid() {
+    // Nothing is there then, a block, another table with the same entries, or the same one, which takes the right to run from its pages.
+    for to in [
+        0,
+        MEMORY | GLOBAL & !2,
+        (TABLES_AT + 41 * PAGE) | 3,
+        (TABLES_AT + 40 * PAGE) | 3 | 1 << 60,
+    ] {
+        for len in [1 << 25, 4 << 25, PAGE] {
+            // Before the others are back, one of them may find what is there now.
+            for finds in [false, true] {
+                let (machine, shape) = machine(true, 80);
+                let library = TABLES_AT + 40 * PAGE;
+                for table in [library, library + PAGE] {
+                    machine.world().tables.insert(table, MEMORY | GLOBAL);
+                }
+                let mut one = One::new(&machine, shape);
+                let spaces = [0, 1, 3];
+                for space in spaces {
+                    let link = link_of(&machine, space);
+                    machine.world().tables.insert(link, library | 3);
+                }
+                for round in 0..9 {
+                    one.enter(spaces[round % 3]);
+                    one.touch(COMMON);
+                    one.invalidate(Some(ENDED), COMMON, 1 << 25);
+                    one.settle();
+                }
+                for space in spaces {
+                    one.enter(space);
+                    one.touch(COMMON);
+                }
+                for space in spaces {
+                    let link = link_of(&machine, space);
+                    machine.world().tables.insert(link, to);
+                }
+                one.invalidate(Some(ENDED), COMMON, len);
+                let case = format!("{to:#x}, {len:#x}, {finds}");
+                assert_eq!(one.reach(COMMON), None, "{case}");
+                if finds && to != 0 {
+                    one.touch(COMMON);
+                }
+                for space in [0, 1] {
+                    one.enter(space);
+                    assert_eq!(one.reach(COMMON), None, "{case}: {space}");
+                }
+            }
+        }
+    }
+}
+
+/// One program may do less with a library than another by its own entry above the table, and then the other no more than that either.
+#[test]
+fn a_library_goes_where_it_loses_a_right_that_another_program_never_had() {
+    const NEVER_RUN: u64 = 1 << 60;
+    let (machine, shape) = machine(true, 80);
+    let library = TABLES_AT + 40 * PAGE;
+    machine.world().tables.insert(library, MEMORY | GLOBAL);
+    let mut one = One::new(&machine, shape);
+    for (space, rights) in [(0, 0), (1, NEVER_RUN)] {
+        let link = link_of(&machine, space);
+        machine.world().tables.insert(link, library | 3 | rights);
+    }
+    for round in 1..9 {
+        one.enter(round % 2);
+        one.touch(COMMON);
+        one.settle();
+    }
+    one.enter(0);
+    one.touch(COMMON);
+    let link = link_of(&machine, 0);
+    machine.world().tables.insert(link, library | 3 | NEVER_RUN);
+    one.invalidate(Some(ENDED), COMMON, 1 << 25);
+    assert_eq!(one.reach(COMMON), None);
+}
+
 /// Of two pages that were written together, one is named by a `TLBI` first and then the other: neither stays.
 #[test]
 fn what_a_tlbi_for_one_asid_did_not_name_goes_with_the_next_one() {
@@ -1809,7 +1887,8 @@ fn libraries_come_to_stay_as_programs_change() {
         }
         let before = machine.world().reads;
         one.invalidate(Some(ENDED), COMMON, 1 << 25);
-        looks += usize::from(machine.world().reads != before);
+        // The walk to the table reads one word of each above it.
+        looks += usize::from(machine.world().reads > before + 2);
     }
     assert_eq!(gone, 2, "once for each space");
     // While everyone keeps it, and nobody has written to it, the entries are not looked at.

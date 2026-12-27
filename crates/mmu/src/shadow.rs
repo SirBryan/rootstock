@@ -394,7 +394,7 @@ fn is_high(va: u64) -> bool {
 
 /// ARM's table of the last level that a page of 16 KiB comes from, if `of` [says so](LastTable::packed).
 fn last_table(leaf: &Leaf, of: u64) -> Option<u64> {
-    (leaf.bits == 14 && of != 0).then_some(of & ADDRESS)
+    (leaf.bits == 14 && of != 0).then_some(of)
 }
 
 /// The first and last address of a range within the half it begins in. Beyond the half's end there is
@@ -438,6 +438,8 @@ struct Set {
     doubtful: Option<(u64, u64)>,
     /// As [`Watch::looks`] was when it was last looked through.
     looks: u64,
+    /// As [`Origins::times`] was when it was last seen that its libraries still come from the same tables.
+    named: u64,
 }
 
 /// One vCPU's tables, for that vCPU alone. It is handed on by value on a stack of the monitor, once for each function on the
@@ -472,7 +474,9 @@ pub struct Shadow {
     /// Where the low half has had pages that ARM calls global since [`Shadow::drop_all`]: a bit for each of its
     /// [`pieces`]. A `TLBI` for any ASID drops them, and macOS has them in a few parts of every program.
     globals: Box<[u64; PIECES / 64]>,
-    origins: Origins,
+    origins: Box<Origins>,
+    /// How the set in use reads ARM's tables.
+    regime: Box<Option<Regime>>,
     /// The sets of each group of ASIDs, one bit each.
     holders: Box<[u64; GROUPS]>,
     /// The `TLBI`s of this vCPU that no `dsb` has finished: the first few, and the log's number
@@ -552,6 +556,7 @@ impl Shadow {
             kernels: false,
             doubtful: None,
             looks: 0,
+            named: 0,
         };
         let mut s = Shadow {
             shape,
@@ -571,7 +576,8 @@ impl Shadow {
             for_all: many(Op::All),
             for_all_count: 0,
             globals: many(0),
-            origins: Origins::new(),
+            origins: Box::new(Origins::new()),
+            regime: Box::new(None),
             holders: many(0),
             waiting: [Op::All; 8],
             waiting_count: 0,
@@ -801,6 +807,7 @@ impl Shadow {
     pub fn enter<H: Hardware>(&mut self, h: &H, regime: &Regime, key: Key) -> Result<(), Failed> {
         let old = self.now;
         self.places.follow(regime);
+        *self.regime = Some(*regime);
         if self.sets[old].key == Some(key) {
             return Ok(());
         }
@@ -845,6 +852,7 @@ impl Shadow {
             (new.closed, new.kernels) = (false, false);
             new.followed = self.for_all_count;
             new.looks = self.watch.looks;
+            new.named = self.origins.times;
             self.holders[usize::from(key.asid) % GROUPS] |= 1 << place;
             place
         };
@@ -864,6 +872,7 @@ impl Shadow {
                 keep &= !self.apply_low(h, set, &op, false);
             }
         }
+        keep &= !self.look_at_libraries(h, regime, set, false);
         if let Some((va, last)) = self.sets[set].doubtful.take() {
             let what = (false, What::All);
             keep &= !self.compare(h, regime, self.sets[set].root, (va, last), what);
@@ -1292,6 +1301,35 @@ impl Shadow {
             self.apply_low(h, now, &op, true);
             self.miss(op);
         }
+        if let Some(regime) = *self.regime {
+            self.look_at_libraries(h, &regime, now, true);
+        }
+    }
+
+    /// Whether what leads a set to its libraries has changed, wherever a `TLBI` for one ASID [was about them](origins) since it was asked
+    /// last: they go then, as such a `TLBI` takes global pages from every space. `regime` is the set's, `loaded` is as for
+    /// [`Shadow::apply_low`]. Whether anything went.
+    fn look_at_libraries<H: Hardware>(
+        &mut self,
+        h: &H,
+        regime: &Regime,
+        set: usize,
+        loaded: bool,
+    ) -> bool {
+        let since = core::mem::replace(&mut self.sets[set].named, self.origins.times);
+        if since == self.origins.times {
+            return false;
+        }
+        let (view, root) = (self.view(h), self.sets[set].root);
+        let (mut walker, mut gone) = (Walker::new(h, regime), false);
+        for (va, table) in self.origins.named(since) {
+            let now = walker.last_table(va, false).map(|table| table.packed());
+            if table.is_none() || now != table {
+                let part = (va, va + (origins::LAST_LEVEL - 1));
+                gone |= view.drop_where(h, (root, TOP), part, loaded, |_, _| true);
+            }
+        }
+        gone
     }
 
     /// The other sets follow this as they are put to use.
@@ -1409,7 +1447,7 @@ impl Shadow {
                         && part.allows.global
                         && let Some(table) = last_table(&part, walker.packed_last())
                     {
-                        let all = tables.within(table, 1 << part.bits);
+                        let all = tables.within(table & ADDRESS, 1 << part.bits);
                         all.for_each(|entry| self.origins.give(va, table, entry));
                     }
                     return Ok(Filled::Mapped);

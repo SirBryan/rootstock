@@ -4,10 +4,11 @@
 //! at least once for each program that ends, and nothing of the libraries has changed then. To go through all that dozens of
 //! spaces have of them, drop it, and fill it again is dear, so a vCPU asks first whether it can matter to the others: **a `TLBI`
 //! for one ASID means nothing to other spaces where nobody has written to ARM's tables since all that they have there was read.**
-//! From the tables above the last level it takes nothing of another ASID's.
+//! What leads to that table may have changed for others too. So each space that has pages of it walks there again, once for each
+//! 32 MiB that such `TLBI`s named: the one in use at once, any other before it is used again.
 //!
 //! 1. For each 32 MiB, what one ARM table of the last level is for, this vCPU knows that table, and for each 4 KiB of it the
-//!    [word](super::watch) that says when it was written. The word was read before any global entry that some space has from
+//!    [word](super::watch) that says when it was written. Rights that the tables above take away are part of which table it is. The word was read before any global entry that some space has from
 //!    there, and is of use only if all vCPUs kept the page then.
 //! 2. An entry is read, or read again behind a barrier, after its 32 MiB have come to be known. If they are not, for one of
 //!    these reasons, each `TLBI` is for all: a second ARM table is for the same addresses, or a table is not in pages of 16 KiB.
@@ -23,10 +24,10 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::{Hardware, PIECE_BITS, PIECES, many, ones, watch::Watch};
+use super::{ADDRESS, Hardware, PIECE_BITS, PIECES, many, ones, watch::Watch};
 
 /// What one ARM table of the last level is for, in pages of 16 KiB.
-const LAST_LEVEL: u64 = 1 << PIECE_BITS;
+pub(super) const LAST_LEVEL: u64 = 1 << PIECE_BITS;
 
 /// So many times 32 MiB with global pages are known, of any place. macOS's libraries have some 160. Beyond that, each `TLBI`
 /// that touches a global page is for all.
@@ -50,7 +51,7 @@ pub(super) const PARTS: usize = 32;
 enum Table {
     /// All that there was from here goes.
     None,
-    /// Where it is in ARM's physical memory.
+    /// [`LastTable::packed`](crate::walk::LastTable::packed): where it is in ARM's physical memory, and what those above it take away.
     One(u64),
     Several,
 }
@@ -116,6 +117,10 @@ pub(super) struct Origins {
     /// For each of the places that there have been. A page is mapped far more often than one of these comes.
     given: Vec<Given>,
     count: usize,
+    /// For each place the number of the last `TLBI` for one ASID that was about it while its table was known, and how many there have been. They lie close
+    /// together, as all are looked at when a space is used again.
+    named: Box<[u64; PLACES]>,
+    pub(super) times: u64,
     /// By [`super::pieces`]: one more than the number of the place.
     numbers: Box<[u16; PIECES]>,
     /// Some global page is of no place.
@@ -180,6 +185,8 @@ impl Origins {
             }),
             given: Vec::new(),
             count: 0,
+            named: many(0),
+            times: 0,
             numbers: many(0),
             is_beyond: false,
             is_open: false,
@@ -195,7 +202,7 @@ impl Origins {
         self.is_beyond = false;
     }
 
-    /// A global page at `va` comes into the tables in use, from ARM's table of the last level at `table`, or from anything else.
+    /// A global page at `va` comes into the tables in use, from ARM's table of the last level that [`Table::One`] says, or from anything else.
     /// Before the page's entry is read for the last time.
     pub(super) fn add<H: Hardware>(&mut self, h: &H, watch: &Watch, va: u64, table: Option<u64>) {
         let va = va & !(LAST_LEVEL - 1);
@@ -230,21 +237,21 @@ impl Origins {
             (Table::One(known), Some(table)) if known == table => (),
             (Table::None, Some(table)) => {
                 place.table = Table::One(table);
-                place.words = words(h, watch, table);
+                place.words = words(h, watch, table & ADDRESS);
                 self.given[at].lines = [0; QUARTERS];
             }
             _ => place.table = Table::Several,
         }
     }
 
-    /// The tables in use have got a page at `va` by the entry at `at` of ARM's `table`, and were told so [before](Origins::add).
+    /// The tables in use have got a page at `va` by the entry at `at` of this `table` of ARM's, and were told so [before](Origins::add).
     pub(super) fn give(&mut self, va: u64, table: u64, (at, entry): (u64, u64)) {
         let number = usize::from(self.numbers[(va / LAST_LEVEL) as usize % PIECES]);
         if let Some(number) = number.checked_sub(1)
             && self.places[number].va == va & !(LAST_LEVEL - 1)
             && self.places[number].table == Table::One(table)
         {
-            self.given[number].add((at - table) as usize / 8, entry);
+            self.given[number].add((at - (table & ADDRESS)) as usize / 8, entry);
         }
     }
 
@@ -257,6 +264,7 @@ impl Origins {
             parts.add(part);
             return parts;
         }
+        self.times += 1;
         let few = (part.1 / LAST_LEVEL - part.0 / LAST_LEVEL) < self.count as u64;
         if few {
             for number in part.0 / LAST_LEVEL..=part.1 / LAST_LEVEL {
@@ -264,20 +272,48 @@ impl Origins {
                 if let Some(at) = at.checked_sub(1)
                     && self.places[at].va == number * LAST_LEVEL
                 {
+                    if self.places[at].is_known() {
+                        self.named[at] = self.times;
+                    }
                     let given = &mut self.given[at];
                     *is_open |= self.places[at].ask(h, watch, part, (given, &mut parts));
                 }
             }
         } else {
-            for (place, given) in self.places[..self.count].iter_mut().zip(&mut self.given) {
-                *is_open |= place.ask(h, watch, part, (given, &mut parts));
+            let places = self.places[..self.count].iter_mut().zip(&mut self.given);
+            for ((place, given), named) in places.zip(self.named.iter_mut()) {
+                if common((place.va, place.va + (LAST_LEVEL - 1)), part).is_some() {
+                    if place.is_known() {
+                        *named = self.times;
+                    }
+                    *is_open |= place.ask(h, watch, part, (given, &mut parts));
+                }
             }
         }
         parts
     }
+
+    /// The 32 MiB that a `TLBI` for one ASID was about since there had been so many, and which table a space that has pages there has
+    /// them from. `None`: there are two by now.
+    pub(super) fn named(&self, since: u64) -> impl Iterator<Item = (u64, Option<u64>)> {
+        let places = self.places[..self.count].iter().zip(self.named.iter());
+        let named = places.filter(move |&(_, &named)| named > since);
+        named.map(|(place, _)| {
+            let table = match place.table {
+                Table::One(table) => Some(table),
+                Table::None | Table::Several => None,
+            };
+            (place.va, table)
+        })
+    }
 }
 
 impl Place {
+    /// Or a `TLBI` for one ASID is for all here.
+    fn is_known(&self) -> bool {
+        matches!(self.table, Table::One(_))
+    }
+
     /// Whether some page of its table isn't kept by all.
     fn ask<H: Hardware>(
         &mut self,
@@ -300,6 +336,7 @@ impl Place {
             return false;
         };
         let mut is_open = false;
+        let table = table & ADDRESS;
         let now = words(h, watch, table);
         for (n, (known, now)) in self.words.iter_mut().zip(now).enumerate() {
             let first = self.va + n as u64 * QUARTER;
