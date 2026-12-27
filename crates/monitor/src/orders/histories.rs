@@ -209,6 +209,53 @@ fn a_page_that_is_taken_away_is_left() {
     }
 }
 
+/// A vCPU has lost its mark, and finds that its table says of all pages what it said before. While it looks, one of them changes, and
+/// what tells of that takes no mark from it, as it has none.
+#[test]
+fn who_finds_its_table_as_it_was_hears_of_a_change_meanwhile() {
+    let its = Drop::Page {
+        va: 0,
+        asid: Some(1),
+        last: true,
+    };
+    let many = Drop::Pages {
+        va: 0,
+        count: PAGES,
+        asid: Some(1),
+    };
+    let runs = [Run(0), Run(PAGE)];
+    // The second time it looks at each page, and knows what the table says from then on.
+    let begins = [&runs[..], &[Tell, Await(2)], &runs, &[Tell, Await(4)]].concat();
+    let all = [Tlbi(Drop::All, EVERYWHERE), Dsb];
+    for global in [false, GLOBAL] {
+        for drop in [Drop::Asid(1), Drop::All, many, its] {
+            if global && matches!(drop, Drop::Asid(_)) {
+                continue;
+            }
+            let changes = [
+                Start,
+                Write(last(0), page(frame(9), global)),
+                Dsb,
+                Tlbi(drop, EVERYWHERE),
+                Dsb,
+            ];
+            let history = History {
+                words: tables(&[&[Some(0)], &[None], &[None]], global),
+                cpus: vec![
+                    (A, [&begins[..], &runs, &[Dsb], &runs].concat()),
+                    (
+                        C,
+                        [&[Await(1)], &all[..], &[Tell, Await(3)], &all, &changes].concat(),
+                    ),
+                ],
+                units: 32,
+            };
+            hold(&history);
+            hold_stops(&history, &[(0, 1, 120)], &[1, 0]);
+        }
+    }
+}
+
 /// No `dsb` waits for a vCPU that is out of translated code: on its way to a unit that it has found, asleep, or at EL1
 /// for something else that the monitor does. From there it goes back to EL0 by itself.
 #[test]
