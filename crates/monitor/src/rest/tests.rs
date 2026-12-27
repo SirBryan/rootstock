@@ -13,7 +13,7 @@ use std::boxed::Box;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::vec::Vec;
 
-use super::{Cpu, Word, call, deadline_by, nap, next, rest};
+use super::{Cpu, Word, call, deadline_by, nap, next, rest, without_need};
 use crate::orders::turns::{Choice, Ran, every, run, step, wait};
 
 const LOOK: u32 = 1;
@@ -57,6 +57,8 @@ struct Seen {
     told: AtomicU64,
     /// Until when it waits if no interrupt comes, or 0 if it doesn't wait.
     waits: AtomicU64,
+    /// It needs no CPU.
+    asleep: AtomicBool,
     /// Its list is.
     done: AtomicBool,
 }
@@ -198,7 +200,7 @@ impl Vcpu<'_> {
     fn spares(&self) -> bool {
         let Some(left) = self.spare.get().checked_sub(1) else {
             // To see that there is none may take a wait for a lock.
-            self.takes();
+            self.naps();
             return false;
         };
         // Whoever told it before it began has an interrupt on its way, which waits for this piece and no other.
@@ -209,9 +211,24 @@ impl Vcpu<'_> {
             self.may_go_on("does what can wait");
         }
         self.spare.set(left);
-        (1..PIECE).for_each(|_| _ = self.now());
+        for at in 1..PIECE {
+            self.now();
+            // For a lock.
+            if at == PIECE / 2 && left % 2 == 0 {
+                self.naps();
+            }
+        }
         self.takes();
         true
+    }
+
+    fn naps(&self) {
+        let was = self.own().asleep.load(SeqCst);
+        self.naps.set(true);
+        nap(self);
+        self.naps.set(false);
+        let is = self.own().asleep.load(SeqCst);
+        assert_eq!(is, was, "vCPU {} is another behind a nap", self.number);
     }
 
     fn does(&self, what: Do) {
@@ -257,7 +274,11 @@ impl Vcpu<'_> {
                         Err(self.arm.get())
                     }
                 };
-                rest(self, &self.own().word, look, || self.spares());
+                rest(self, &self.own().word, look, || {
+                    let mut worked = false;
+                    without_need(&self.own().asleep, || worked = self.spares());
+                    worked
+                });
                 self.tell_units();
                 assert!(
                     !self.noted.get() || self.marks.get() != 0,
@@ -279,11 +300,7 @@ impl Vcpu<'_> {
                 }
             }
             Spare(pieces) => self.spare.set(pieces),
-            Nap => {
-                self.naps.set(true);
-                nap(self);
-                self.naps.set(false);
-            }
+            Nap => self.naps(),
         }
     }
 }
@@ -326,15 +343,17 @@ impl Cpu for Vcpu<'_> {
         self.noted.replace(false)
     }
     fn wait(&self, word: &AtomicU32, value: u32, end: u64) {
-        self.waits(end, || word.load(SeqCst) == value);
+        let waits = || self.waits(end, || word.load(SeqCst) == value);
+        without_need(&self.own().asleep, waits);
     }
     fn halt(&self) {
-        self.waits(FAR, || {
+        let halts = || {
             if !self.naps.get() {
                 self.may_go_on("halts");
             }
             true
-        });
+        };
+        without_need(&self.own().asleep, || self.waits(FAR, halts));
     }
     fn is_wanted(&self) -> bool {
         self.looks.set(self.looks.get() + 1);
@@ -360,6 +379,7 @@ fn went(does: &[&[Do]], crowded: u64, choice: Choice) -> Ran {
         given: AtomicU64::new(0),
         told: AtomicU64::new(0),
         waits: AtomicU64::new(0),
+        asleep: AtomicBool::new(false),
         done: AtomicBool::new(false),
     };
     let all = &All {

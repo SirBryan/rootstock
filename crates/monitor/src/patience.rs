@@ -391,10 +391,6 @@ impl Cpu for Own {
     }
 }
 
-/// Runs what lets this vCPU wait for work. It needs no CPU meanwhile, though it may have one.
 fn without_work(wait: impl FnOnce()) {
-    let asleep = &own().asleep;
-    asleep.store(true, Relaxed);
-    wait();
-    asleep.store(false, Relaxed);
+    rest::without_need(&own().asleep, wait);
 }

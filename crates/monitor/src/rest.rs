@@ -9,7 +9,7 @@
 //! A step missed here is a vCPU that sleeps on though it has something to do, until whatever comes next: nothing breaks,
 //! and everything is late. So all of it asks its CPU through [`Cpu`], and `tests` has one that takes turns with others.
 use core::sync::atomic::{
-    AtomicU32, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
     fence,
 };
@@ -52,6 +52,15 @@ pub(crate) trait Cpu {
     fn watches(&self) -> (u64, u64);
     /// A moment for which it doesn't matter who has the CPU: some switches from one thread to another.
     fn moment(&self) -> u64;
+}
+
+/// Runs what a vCPU needs no CPU for, though it may have one: a wait for work, or work that can wait. `asleep` tells the others so. Such work
+/// may have to nap for a lock, and is what it was behind that.
+pub(crate) fn without_need(asleep: &AtomicBool, wait: impl FnOnce()) {
+    let was = asleep.load(Relaxed);
+    asleep.store(true, Relaxed);
+    wait();
+    asleep.store(was, Relaxed);
 }
 
 /// The vCPU doesn't look at its word: it takes an interrupt to have it look for work.
