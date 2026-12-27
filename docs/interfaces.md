@@ -158,8 +158,10 @@ So nothing about a unit's own registers is known to another unit, and links, dro
 every ARM register whether its value is in the host register or in the vCPU, at each host instruction, so faults, interrupts and `Row` need nothing new. **No register is taken for dead by the ABI**: a
 temporary that a function leaves behind is stored at its border, since a debugger, a signal handler or code that is not a compiler's may read it.
 
-**The virtual counter** is `(tsc * cntvct_mul >> 32) + cntvct_offset`. **Open:** that is right only where the host's time stamp counter is stable. Where the host's Linux calls it unstable, KVM
-moves each vCPU's as it is scheduled, the vCPUs drift apart by microseconds, and XNU panics on time that runs backwards. There the monitor needs a clock that never does, between vCPUs too.
+**The virtual counter** is `(tsc * cntvct_mul >> 32) + cntvct_offset`. That is right only where the host's time stamp counter is stable. Where the host's Linux calls it unstable, KVM
+moves each vCPU's as it is scheduled, the vCPUs drift apart by microseconds, and XNU panics on time that runs backwards. **So such a host is refused before the first instruction**, by the VMM, with a sentence that says what the user can look at: if the kernel's current clock source
+(`/sys/devices/system/clocksource/clocksource0/current_clocksource`) is neither `tsc` nor a hypervisor's (`kvm-clock`, `hyperv_clocksource...`), or if `KVM_GET_TSC_KHZ` fails. The monitor refuses a CPU that doesn't say that its counter keeps its rate (CPUID 0x80000007, EDX bit 8), for a VMM that didn't look, so the VMM passes that bit on as KVM gives it. The bit is the CPU's word alone: it says nothing of a BIOS that has set the counters apart.
+**Open:** a kernel that finds the counter wrong only while the machine runs. To run on such hosts at all the monitor would need a clock that never runs backwards, between vCPUs too.
 
 ### 3.1 Flags
 
