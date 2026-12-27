@@ -3,8 +3,6 @@
 //! All that vCPUs share for it is in [`Shared`], and what is one vCPU's in [`Codes`]. The machine around them, with
 //! the ARM tables to read and the other vCPUs to wait for, is [`Around`]: the monitor's own, or a test's that decides
 //! in which order the vCPUs take their steps.
-use alloc::vec;
-use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
 use cache::{Cache, Moment};
@@ -15,14 +13,11 @@ use unit::{Ctx, SpaceId};
 
 use crate::blocks::{Alone, Blocks};
 use crate::lock::Lock;
-use crate::regions::{self, Code, Member, REGIONS, Regions};
+use crate::regions::{Code, Member, REGIONS, Regions};
 use crate::spaces::{Program, Spaces};
 
 /// What the code cache itself sees as one page, in address bits.
 const KNOWN: u32 = cache::PAGE.ilog2();
-
-/// So many counts tell ASIDs apart.
-const ASIDS: usize = 256;
 
 /// What all vCPUs share.
 pub(crate) struct Shared {
@@ -44,43 +39,7 @@ pub(crate) trait Around {
     fn pause_for(&mut self, behind: impl Fn(usize) -> bool);
 }
 
-/// Which of the spaces a vCPU has looked over since its last `TLBI` for itself alone.
-struct Looks {
-    /// How many it has done for all ASIDs, and for those with these last bits. Not in place, as this lies on a
-    /// stack of 16 KiB when it is made.
-    all: u64,
-    of: Vec<u64>,
-    /// The spaces it has looked over last, and how many there had been then.
-    done: Vec<Option<(SpaceId, u64)>>,
-}
-
-impl Looks {
-    fn new() -> Looks {
-        Looks {
-            all: 0,
-            of: vec![0; ASIDS],
-            done: vec![None; regions::KNOWN],
-        }
-    }
-
-    /// It has done one.
-    fn want(&mut self, asid: Option<u16>) {
-        match asid {
-            Some(asid) => self.of[usize::from(asid) % ASIDS] += 1,
-            None => self.all += 1,
-        }
-    }
-
-    /// Whether it has to look before it runs code of a space. It does so now.
-    fn is_due(&mut self, own: SpaceId) -> bool {
-        let count = self.all + self.of[usize::from(own.asid()) % ASIDS];
-        let done = Some((own, count));
-        let place = &mut self.done[regions::slot(own)];
-        core::mem::replace(place, done) != done
-    }
-}
-
-/// Has the vCPU, after a `TLBI` of its own, drop what its tables no longer lead to of the code of some spaces.
+/// Drops what the vCPU's tables no longer lead to of the code of some spaces.
 fn look_over(
     shared: &Shared,
     regime: &Regime,
@@ -110,7 +69,9 @@ pub(crate) struct Codes {
     own: Option<(Program, SpaceId)>,
     /// Which code of other programs its programs run.
     member: Member,
-    looks: Looks,
+    /// The space that it has looked over since it came to these tables and since its last `TLBI` for itself alone. All that
+    /// it can reach there is what its tables have led to at some time since, and ARM lets it keep that.
+    looked: Option<SpaceId>,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
 }
@@ -160,7 +121,7 @@ impl Codes {
             number,
             own: None,
             member: Member::new(number, parts),
-            looks: Looks::new(),
+            looked: None,
             queued: None,
         }
     }
@@ -261,12 +222,14 @@ impl Codes {
         Ok(page)
     }
 
-    /// Goes to the space of the tables that are used now, if it is not there, and looks over the code there if this
-    /// vCPU has done a `TLBI` for itself alone since it last did.
+    /// Goes to the space of the tables that are used now, if it is not there. If this vCPU has just come to them, or has
+    /// done a `TLBI` for itself alone, it looks over the code there: some may be awake for others that keep a page which
+    /// has changed, and nobody waits for this one when they let go of it.
     fn enter_own(&mut self, shared: &Shared, regime: &Regime, around: &mut impl Around) -> SpaceId {
         let own = self.go_to_own(shared, regime);
-        if self.looks.is_due(own) {
+        if self.looked != Some(own) {
             look_over(shared, regime, around, &own.in_any());
+            self.looked = Some(own);
         }
         own
     }
@@ -313,6 +276,7 @@ impl Codes {
         };
         if low(before) != low(now) {
             shared.regions.leave(&mut self.member);
+            self.looked = None;
             // EL0's return stack and lookup table are another program's now, and an ERET may go on with them
             // without asking for the space. This has it ask.
             *ready = Ready::NOT;
@@ -359,7 +323,7 @@ impl Codes {
         asid: Option<u16>,
         ready: &mut Ready,
     ) {
-        self.looks.want(asid);
+        self.looked = None;
         // Of the code that programs share, what this one's tables lead to.
         self.unshare(shared, around, (&(0..=u64::MAX), asid, false), ready);
         if asid.is_none() && regime.on {

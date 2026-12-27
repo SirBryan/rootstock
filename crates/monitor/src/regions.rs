@@ -48,7 +48,7 @@ use crate::lock::{Held, Lock, step};
 /// macOS 26 has the libraries' region and that of its drivers' programs.
 pub(crate) const REGIONS: usize = 8;
 /// Of so many programs a vCPU remembers the region.
-pub(crate) const KNOWN: usize = 1024;
+const KNOWN: usize = 1024;
 /// A program that has other tables than a region in so many parts, and none in common, is none of its kind. macOS
 /// replaces up to three for many of its programs.
 const FOREIGN: usize = 4;
@@ -404,8 +404,7 @@ impl Regions {
     }
 }
 
-/// The place of a program among [`KNOWN`].
-pub(crate) fn slot(space: SpaceId) -> usize {
+fn slot(space: SpaceId) -> usize {
     // The numbers of an ASID's spaces are above the bits for a region, and mostly 0.
     (usize::from(space.asid()) ^ ((space.0 >> 6) as usize * 41)) % KNOWN
 }

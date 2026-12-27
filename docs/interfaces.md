@@ -676,6 +676,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     **A vCPU's TLBI for itself alone, of an ASID or of all, drops no code either.** Only that vCPU is not to go on with what it had, and macOS 27 does one of all at each switch between programs with other libraries,
     where nothing has changed. So the vCPU looks over the code that can be reached (`Cache::look_over`): for each page, whether its own tables lead to the same frame now, and may run it. It looks at the kernel's code
     during the TLBI, at a program's before it next runs that program, and at a region's as above. What has moved goes to sleep, for all vCPUs, and who is just finding a page by an older walk walks again.
+    A vCPU that comes to a program, from another or from other tables, looks it over too, before it runs it. Otherwise it could be given a page that others may keep after a change and it can't have, and nobody would wait for it.
     The other vCPUs are not waited for, as ARM promises nothing of them there. Before, one such TLBI put all code to sleep for all.
 
     **What is kept over a TLBI needs somebody to vouch for it.** ARM lets a kernel take a table out, do the TLBI, and only then clear the table and use its memory for others. So an entry that still says the same at the
@@ -688,7 +689,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
     | Any part, at a TLBI for one vCPU | Nobody. The addresses are noted in the same way, and that vCPU sets its flags again before it next runs a program. Another that comes earlier compares the entries for it |
     | Any part, at a TLBI by ASID | It is not for global pages, but for what the ASID's tables lead to: the flags are looked at as above, and no entry is compared |
     | A space with no vCPU in it, at a TLBI for all, by address or by ASID | Nobody, and none is needed: its units go to sleep whether anything has changed or not, and only a new walk wakes them |
-    | A program's own space, and the kernel's code, at a TLBI for one vCPU of all or of the ASID | That vCPU: its own tables lead there when it looks. A TLBI of an ASID is not for the kernel's |
+    | A program's own space, and the kernel's code, at a TLBI for one vCPU of all or of the ASID | That vCPU, and for a program's each one that comes there later: its own tables lead there when it looks. A TLBI of an ASID is not for the kernel's |
     | A region that is emptied, to be used for other tables | It has no vCPU in it, and all its code is dropped under its lock. Who comes back is let in by the tables that it has then |
     | The x86 tables of a program that the vCPU does not run, at a TLBI for that vCPU | Nobody. They are compared before they are used again (`mmu`) |
 

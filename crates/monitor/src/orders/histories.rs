@@ -343,29 +343,39 @@ fn a_page_goes_on_for_who_comes_until_a_tlbi_for_it() {
 }
 
 /// A vCPU has run a program that has ended, with a `TLBI` for all. The next one with its ASID and its first table has only
-/// run on another vCPU, whose own `TLBI` is for a page that has changed. Then it comes here.
+/// run on another vCPU, whose own `TLBI`, of any kind, is for a page that has changed. Then it comes here.
 #[test]
 fn who_knew_an_older_program_finds_the_next_one_as_its_only_vcpu_has_left_it() {
     let runs = [Run(0), Run(PAGE)];
     for global in [false, GLOBAL] {
-        let first = [Await(1), Write(root(0), to(Some(1))), Dsb];
-        let begins = [Tlbi(Drop::All, EVERYWHERE), Dsb, Do::Program(A)];
-        let change = [
-            Write(last(1), page(frame(9), global)),
-            Dsb,
+        for drop in [
             all_at(0, All::Here),
-            Dsb,
-            Tell,
-        ];
-        let goes = [Do::Program(C), Tell, Await(2), Do::Program(A)];
-        hold_some(&History {
-            words: tables(&[&[Some(0)], &[Some(1)], &[None]], global),
-            cpus: vec![
-                (C, [&first[..], &begins, &runs, &change].concat()),
-                (A, [&runs[..], &goes, &runs].concat()),
-            ],
-            room: (32, 6),
-        });
+            Tlbi(Drop::All, All::Here),
+            Tlbi(Drop::Asid(1), All::Here),
+        ] {
+            // What is global stays then.
+            if global && matches!(drop, Tlbi(Drop::Asid(_), _)) {
+                continue;
+            }
+            let first = [Await(1), Write(root(0), to(Some(1))), Dsb];
+            let begins = [Tlbi(Drop::All, EVERYWHERE), Dsb, Do::Program(A)];
+            let change = [Write(last(1), page(frame(9), global)), Dsb];
+            let goes = [Do::Program(C), Tell, Await(2), Do::Program(A)];
+            // It comes behind the `TLBI`, or before that and stays.
+            for (drops, stays) in [
+                ([drop, Dsb, Tell], &runs[..]),
+                ([Tell, drop, Dsb], &[Loop(0)]),
+            ] {
+                hold_some(&History {
+                    words: tables(&[&[Some(0)], &[Some(1)], &[None]], global),
+                    cpus: vec![
+                        (C, [&first[..], &begins, &runs, &change, &drops].concat()),
+                        (A, [&runs[..], &goes, stays].concat()),
+                    ],
+                    room: (32, 6),
+                });
+            }
+        }
     }
 }
 
