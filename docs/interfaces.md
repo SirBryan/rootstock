@@ -251,8 +251,9 @@ pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Know
   part of `used`. False for what would fault, for devices, and where there is no memory behind the words, as ahead of time.
 - **A stub between libraries goes straight to where its pointer led.** Behind ADRP, perhaps ADD, and LDR, the unit compares the pointer with the one that was there when the unit was made, and leaves by a branch
   out like any other if it is the same. The unit holds how far the pointer leads from its own place, so it is good where both have moved together.
-  Many a pointer leads to a function that puts another in its place at the first call, which is when the unit is made. So with another pointer the unit asks the runtime (`Moved`), which has it made again with
-  the pointer as it is then. The BR's word is in `tagged` from then on, and a unit made with it there never asks: another pointer costs it a lookup, so programs that differ can't have it made in turns.
+  Many a pointer leads to a function that puts another in its place at the first call, which is when the unit is made. And often it can't be read then, as its page comes in with this very load. So with another
+  pointer, or with any if the unit knows none, the unit asks the runtime (`Moved`). At the second time that has it made again with the pointer as it is then. The BR's word is in `tagged` from then on, in any
+  context, and a unit made with it there never asks: another pointer costs it a lookup, so programs that differ can't have it made in turns.
 - **At EL1 the cache remembers where BLR and BR go**, as ring 0 may not go by the CPU's guess: where the host has automatic IBRS, a jump to an address in a register waits for it, some 25 cycles, however often it
   went there before. A comparison and a direct jump do go by the CPU's prediction. So the jump to `Lookup` of such a branch is behind a `jmp` or `call` of its own with an aligned displacement (`Reloc::Site`), with the address in `rax`, `rcx`
   free, and all else as at an exit. The cache may lead that to a comparison with an address and a jump to its code first (section 7). In ring 3 nothing is held back, and a unit of EL0 has no such place.
