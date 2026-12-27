@@ -492,6 +492,13 @@ impl Cache {
     pub unsafe fn pass(&self, host: u64) -> bool;
     pub fn ways(&self, k: &Key, words: &[u32], to: &mut Notes, breathe: &mut impl FnMut()) -> bool;
     pub fn go_by(&self, k: &Key, breathe: &mut impl FnMut());
+    /// For ways through code: whether a unit begins at a word, whether a region does, and which words are linked to which ones of other units (`Lead`). The page and the word of the
+    /// call that a pair of a return stack is from, and where the vCPU that is at a host address came into the unit there. `None`: there is no such unit any more.
+    pub fn is_start(&self, k: &Key, word: u32) -> bool;
+    pub fn has_region(&self, k: &Key, word: u32) -> bool;
+    pub fn leads(&self, k: &Key, breathe: &mut impl FnMut()) -> Vec<Lead>;
+    pub fn call(&self, pair: [u64; 2]) -> Option<(Key, u16)>;
+    pub fn entered(&self, host: u64) -> Option<(Key, u16)>;
     pub fn next_page(&self, after: Option<&Key>) -> Option<Key>;             // for whoever goes over all pages with units, one at a time
     pub fn next_in_turn(&self, turn: &mut Round, number: u64) -> Option<Key>; // the same for whoever seldom has the time for all of them: each turn begins at another page
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
@@ -687,7 +694,7 @@ blocks of 4096 bytes have a head each, written in turns. Then come a table that 
 ### An optimized second version of hot code
 
 macOS spends 80 % of its time in 250 pages of 16 KiB, in 145,000 of their ARM words, and they are the same for all apps: by 473,000 cycle samples of five apps that were opened twice, menus and rest. So a start's
-quick translation stays what it is, and those few pages get a second version, made while a vCPU has nothing to do. This is what the parts have agreed on; none of it is on `development` yet.
+quick translation stays what it is, and those few pages get a second version, made while a vCPU has nothing to do. A const of the monitor, `better::IS_ON`, turns all of it on or off, and is off until macOS is measured to gain by it. Monitors with the feature `checks` have it always, with every page hot from its first sample on.
 
 **What is known of a page's code** is its notes: up to 512 bytes for a page and a context, kept in the file beside the units (`Kept::profile`, `Kept::profiled`; the last one counts), by the page's digest. To the store they are bytes. They begin with a version of their own and
 lie in batches with an identity of their own, as they say something of the ARM code and nothing of our translator: another build reads them too. They may be lost at any time. Nothing but speed ever depends on them: a wrong note is no wrong answer.
@@ -696,12 +703,16 @@ lie in batches with an identity of their own, as they say something of the ARM c
 |---|---|---|
 | Which ways have run: two bits for each conditional branch of the page, by the order of their words, "has gone on" and "has jumped"; neither is "not known" | An `int3` stands for a while where each way begins that isn't known, in the quick units of a page that has run already (`Cache::stop_at_ways`). The first vCPU that comes there puts the byte back and goes on, which costs it an exception, once. Some seconds later `Cache::ways` looks which ones are left. So a way that isn't said was not taken, and one that is said may have been come to otherwise, as what is behind a body that a branch leads over. Of a way that leaves the unit its exit says it, which is linked when a vCPU first comes to it. The monitor asks page after page while a vCPU has nothing to do, and has some 1 M of them at a time. A way known not to be taken gets its `int3` again in a later round, so it becomes known if it is | What never ran lies behind the rest: while a vCPU has nothing to do, the quick units of a page that something new is known of are made once more and take the places of the old ones in the file (`runtime::renew`), for the next start |
 | Which pieces of 32 words are hot: a number of samples each | [Samples](#samples) | Which page is next |
-| How often each side was taken, how often a loop went round, and up to four targets of an indirect branch with their numbers | A copy of a hot unit that counts at the same places, for a limited number of entries | The one way that the optimized version is made for |
+| Who calls a function, and what a call comes to: up to two of each | The innermost pair of the return stack of each vCPU that a sample met | Ways go into calls and out again |
 
 <a id="samples"></a>**Samples.** A vCPU in translated code has its timer interrupt it 1.25 to 3.75 ms after the last time, at random. The word that it is at then is a sample. No other interrupt is one: what runs in step with a timer, or behind an interrupt, would be met too often. That takes 0.1 % of the time in which ARM code runs, and nothing at rest.
 100,000 samples find the 80 %, and a desktop's first start has 86,000.
 
-**Who makes it, and when.** A vCPU that the ARM system has asleep, once it has watched its word, does it on a stack of its own (the monitor's `idle`). One vCPU at a time, the hottest page first, and only while no vCPU lacks a CPU or makes a unit that it waits for.
+**Which way.** Nobody records ways: the monitor's `walk` tells them from what is known. It begins where vCPUs that samples met had come into quick units, those with the most first. At a branch of which one side has run it goes there. If both have, the samples behind each say how often it goes which way. A branch by a register goes where it is linked to,
+a call to what it mostly comes to, and a return without a call to who mostly calls. If it comes to a page of which nothing is known, that page is asked and this one has its turn behind it. Such a way may be wrong, which costs time alone. A page that an earlier start was often met in has its turn as soon as it has units, by the notes and samples of that start.
+
+**Who makes it, and when.** A vCPU that the ARM system has asleep, once it has watched its word, does it on a stack of its own (the monitor's `idle`). One vCPU at a time, the hottest page first, and only while no vCPU makes a unit that it waits for and the host hasn't kept vCPUs waiting for a CPU for more than an eighth of the time.
+- It is done only while the heap has 8 MiB more free than has to stay so, and what is known of hot code is given back when it has not. A monitor with less than 32 MiB behind its page tables makes none at all.
 - `breathe` is called at the head of whatever takes long, at most 300 ns apart and with no lock held. There the vCPU goes back to its own stack if an interrupt has come, and whichever has nothing to do next goes on with the work. So whoever wakes it waits for that and not for a CPU that wakes up: 4 to 6 µs and not 15 to 35.
 - A vCPU does it only once it has said that it no longer watches its word (`AWAY`). From then on whoever has something for it sends an interrupt, as to one that sleeps, so an interrupt is all that `breathe` has to look for.
 - **So the work's stack goes from one vCPU to another at every `breathe`.** Nothing on it may keep what is one vCPU's: a reference from `percpu::me()`, the vCPU's number, its `Codes`. The switch keeps the registers that a function keeps for its caller; the monitor uses no vector registers.
