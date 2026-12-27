@@ -3735,6 +3735,17 @@ fn an_entry_of_one_level_is_not_the_other_levels() {
     }
 }
 
+/// Has the next way to EL0 go by the host, which may go on in the middle of a unit: by itself EL1 finds no unit there in the table, and
+/// has one made that starts there.
+const AWAY: Do = Tlbi(
+    Drop::Page {
+        va: PART + 5 * PAGE,
+        asid: None,
+        last: false,
+    },
+    All::Here,
+);
+
 /// An interrupt stopped the vCPU in the middle of a unit, where it has come back to before. Meanwhile the code is another, or the
 /// page is, or the whole part, and others have the memory of what was dropped, or the same unit made again.
 #[test]
@@ -3762,17 +3773,43 @@ fn who_comes_back_to_the_middle_of_a_unit_finds_no_code_that_went() {
     let others = [Run(PART), Run(PART + PAGE), Run(2 * PAGE), Run(3 * PAGE)];
     for change in changes {
         let own = [
-            &[Run(0), Back(0), Back(0)],
+            &[Run(0), AWAY, Back(0), AWAY, Back(0)],
             &change[..],
             &others,
-            &[Back(0)],
+            &[AWAY, Back(0)],
         ]
         .concat();
-        let made = [&[Run(0), Back(0)], &change[..], &[Run(0), Back(0)]].concat();
+        let made = [
+            &[Run(0), AWAY, Back(0)],
+            &change[..],
+            &[Run(0), AWAY, Back(0)],
+        ]
+        .concat();
         let its = [&[Await(1)], &change[..], &[Run(0)], &others].concat();
-        let waits = vec![Run(0), Back(0), Tell, Back(0), Loop(0), Back(0)];
-        let goes = vec![Run(0), Back(0), Tell, Back(0), Back(0), Back(0)];
-        let runs = vec![Run(0), Back(0), Run(PAGE)];
+        let waits = vec![
+            Run(0),
+            AWAY,
+            Back(0),
+            Tell,
+            AWAY,
+            Back(0),
+            Loop(0),
+            AWAY,
+            Back(0),
+        ];
+        let goes = vec![
+            Run(0),
+            AWAY,
+            Back(0),
+            Tell,
+            AWAY,
+            Back(0),
+            AWAY,
+            Back(0),
+            AWAY,
+            Back(0),
+        ];
+        let runs = vec![Run(0), AWAY, Back(0), Run(PAGE)];
         for (first, second) in [
             (waits, its.clone()),
             (goes, its),
@@ -3801,10 +3838,24 @@ fn who_comes_back_to_the_middle_of_a_unit_that_it_dropped_for_itself_walks_again
                 count: PAGES,
                 asid,
             };
-            let goes = [Run(0), Back(0), Run(PAGE), Back(PAGE), Back(0), Back(0)];
+            let goes = [
+                Run(0),
+                AWAY,
+                Back(0),
+                Run(PAGE),
+                AWAY,
+                Back(PAGE),
+                AWAY,
+                Back(0),
+                AWAY,
+                Back(0),
+            ];
             let change = [Write(last(0), page(frame(9), global)), Dsb];
             let tlbi = [Tlbi(drop, All::Here), Dsb];
-            for again in [&[Back(0), Back(PAGE), Back(0)][..], &[Back(PAGE), Back(0)]] {
+            for again in [
+                &[AWAY, Back(0), AWAY, Back(PAGE), AWAY, Back(0)][..],
+                &[AWAY, Back(PAGE), AWAY, Back(0)],
+            ] {
                 let first = [&goes[..], &tlbi, again, &change, &tlbi, again, again].concat();
                 hold(&History {
                     words: tables(&[&[Some(0)]], global),
@@ -3869,16 +3920,101 @@ fn who_gets_back_what_it_dropped_gets_no_run_that_is_gone() {
     }
 }
 
+/// Another vCPU brings a page to a run that this one knows by its table. From its next look on it knows that page's entry too, and
+/// so finds that it is another one when it has dropped them all for itself.
+#[test]
+fn who_knows_a_run_by_its_table_knows_a_page_that_came_later() {
+    for global in [false, GLOBAL] {
+        for asid in [None, Some(1)] {
+            let drop = Drop::Pages {
+                va: 0,
+                count: PAGES,
+                asid,
+            };
+            let tlbi = [Tlbi(drop, All::Here), Dsb];
+            let runs = [Run(0), Run(PAGE), Back(PAGE), Back(0)];
+            let change = [Write(last(0) + 8, page(frame(9), global)), Dsb];
+            let parts = [
+                &[Run(0)][..],
+                &tlbi,
+                &[Run(0), Tell, Await(2)],
+                &runs,
+                &change,
+                &tlbi,
+                &[Back(0), Back(PAGE)],
+                &runs,
+            ];
+            hold(&History {
+                words: tables(&[&[Some(0)]], global),
+                cpus: vec![(A, parts.concat()), (A, vec![Await(1), Run(PAGE), Tell])],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// A vCPU looks for a run that it dropped for itself, and that is gone since. Meanwhile another one finds a page beside others than
+/// this vCPU has there, so that some get a run of their own, and that has the free number: this vCPU has it from then on.
+#[test]
+fn who_finds_a_run_gone_keeps_the_next_one_of_its_number() {
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let drop = Drop::Pages {
+        va: 0,
+        count: PAGES,
+        asid: None,
+    };
+    let tlbi = [Tlbi(drop, All::Here), Dsb];
+    let runs = [Run(PART), Run(PART + PAGE)];
+    let mut words = tables(&[&[Some(0), Some(1)], &[None], &[Some(2), Some(3)]], GLOBAL);
+    words.insert(last(3), page(frame(PAGES), GLOBAL));
+    let parts = [
+        &[Await(1), Run(0)][..],
+        &runs,
+        &tlbi,
+        &[Run(0), Start],
+        &tlbi,
+        &[Code(frame(0)), Dsb, ic, Dsb],
+        &runs,
+        &[Write(last(1) + 8, page(frame(9), GLOBAL)), Dsb],
+        &[all_at(PART + PAGE, EVERYWHERE), Dsb],
+        &runs,
+    ];
+    let history = History {
+        words,
+        cpus: vec![
+            (A, parts.concat()),
+            // The first unit makes that free which waits for all to be quiet, and is of a run that is there.
+            (C, [&[Run(0), Tell, Await(2), Run(4)][..], &runs].concat()),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    hold_stops(&history, &[(0, 1, 250)], &[1, 0]);
+}
+
 /// Two programs have other code at one address, and a vCPU remembers one place for both. Or the second is the first with other
 /// tables, and has its number.
 #[test]
 fn who_comes_back_to_the_middle_of_a_unit_finds_its_own_programs_code() {
     const AGAIN: Program = (1, root(1));
     for (global, other) in [(false, B), (GLOBAL, B), (false, AGAIN)] {
-        let there = [Do::Program(other), Back(0), Run(0), Back(0), Do::Program(A)];
-        let first = [&[Run(0), Back(0)], &there[..], &[Back(0), Back(0)]].concat();
+        let there = [
+            Do::Program(other),
+            AWAY,
+            Back(0),
+            Run(0),
+            AWAY,
+            Back(0),
+            Do::Program(A),
+        ];
+        let first = [
+            &[Run(0), AWAY, Back(0)],
+            &there[..],
+            &[AWAY, Back(0), AWAY, Back(0)],
+        ]
+        .concat();
         let drops = [Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
-        let runs = [Back(0), Run(0), Back(0)];
+        let runs = [AWAY, Back(0), Run(0), AWAY, Back(0)];
         let mut words = tables(&[&[Some(0)], &[Some(1)]], global);
         if global {
             // Both have the one page.
