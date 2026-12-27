@@ -82,6 +82,8 @@ pub struct Plan {
     /// Part of every key and file: two plans that differ have different numbers.
     pub id: u32,
     pub map: RegisterMap,
+    /// The general registers of `map` that are in a host register, and which that is.
+    pub general: [(u8, u8); 8],
     pub features: Features,
 }
 
@@ -90,8 +92,8 @@ pub struct Plan {
 ///
 /// What they are depends on the compiler: LLVM takes X8 and X9 first for what lives between two calls. So
 /// these are for Linux's programs, most of which GCC makes, and [`MACOS`] is for those that Apple's makes.
-const LINUX: [usize; 8] = [0, 1, 2, 19, 20, 21, 30, 31];
-const MACOS: [usize; 8] = [0, 1, 8, 9, 19, 20, 30, 31];
+const LINUX: [u8; 8] = [0, 1, 2, 19, 20, 21, 30, 31];
+const MACOS: [u8; 8] = [0, 1, 8, 9, 19, 20, 30, 31];
 /// The host registers for them: the ones with shorter encodings first.
 const HOST: [u8; 8] = [7, 6, 3, 12, 13, 14, 15, 11];
 /// The vector registers in the order they get a host register: those that calls don't keep first.
@@ -117,7 +119,7 @@ impl Plan {
     }
 
     /// `id` is that of the plan without AVX-512, and the next one is with it.
-    fn of(x: [usize; 8], id: u32, features: Features) -> Plan {
+    fn of(x: [u8; 8], id: u32, features: Features) -> Plan {
         let (id, vectors) = if features.has(Features::AVX512) {
             (id + 1, 32)
         } else {
@@ -127,14 +129,20 @@ impl Plan {
             x: [Home::Slot; 32],
             v: [Home::Slot; 32],
         };
-        for (arm, host) in x.into_iter().zip(HOST) {
-            map.x[arm] = Home::Reg(host);
+        let general = core::array::from_fn(|n| (x[n], HOST[n]));
+        for (arm, host) in general {
+            map.x[usize::from(arm)] = Home::Reg(host);
         }
         let hosts = (0..vectors).filter(|host| !V_SCRATCH.contains(host));
         for (arm, host) in V.into_iter().zip(hosts) {
             map.v[usize::from(arm)] = Home::Reg(host);
         }
-        Plan { id, map, features }
+        Plan {
+            id,
+            map,
+            general,
+            features,
+        }
     }
 
     /// The vector registers this plan leaves to the inside of one ARM instruction.

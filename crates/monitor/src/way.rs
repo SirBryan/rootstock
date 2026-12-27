@@ -20,7 +20,7 @@ use core::mem::{offset_of, size_of};
 
 use cache::Addresses;
 use el1::Trap;
-use runtime::{Access, AfterFault, Frame, Host, Left, Next};
+use runtime::{Access, AfterFault, Frame, Left, Next};
 use state::{BIAS, Cpu, Private, Shown, Vcpu, host::RETURNS, host::STATE};
 use unit::{Ctx, Home, Stub};
 
@@ -1035,7 +1035,8 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
     // SAFETY: the fault came from translated code, and what comes next is a unit or the end of `enter`.
     let (vcpu, host) = unsafe { way.short() }?;
     counts::short(el == El::El1, What::Filled);
-    if host.fill(vcpu, access.va, access.write) {
+    let first = host.fill(vcpu, access.va, access.write);
+    if first == Ok(true) {
         // To the same instruction: no register has been touched.
         counts::enter();
         return Some(resume(way, f, el));
@@ -1044,20 +1045,25 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
         return None;
     }
     // SAFETY: the vCPU was in the unit, and has let go of nothing since.
-    let origin = unsafe { host::cache().origin(f.rip) }?;
-    let word = origin.instruction?;
-    let (plan, mut gpr) = (host::plan(), registers(f));
-    if !runtime::take(&mut vcpu.cpu, &gpr, f.flags, plan, &origin) {
-        return None;
-    }
+    let (known, pc) = unsafe { host.known(f.rip) }?;
+    let mut gpr = registers(f);
+    known.homes.take(&mut vcpu.cpu, &gpr, f.flags);
+    vcpu.cpu.pc = pc;
+    let (inst, mended) = (known.inst, known.mended);
     vcpu.private.ready[el as usize].returns = f.rsp;
-    let Access { va, write } = runtime::as_arm_has_it(access, xlate::reach(vcpu, word));
-    let after = host.data_fault(vcpu, word, va, write);
+    let Access { va, write } = runtime::as_arm_has_it(access, xlate::reach(vcpu, &inst));
+    let after = host.refused(
+        vcpu,
+        || inst,
+        va,
+        write,
+        first.err().map(|failed| (access, failed)),
+    );
     host.tell_units(vcpu);
     let pc = match after {
         AfterFault::Next(Next::Resume) => {
             counts::enter();
-            f.rip = origin.mended(f.rip);
+            f.rip = mended;
             return Some(resume(way, f, el));
         }
         AfterFault::Next(Next::Goto(pc)) => pc,
@@ -1066,7 +1072,7 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
     };
     let To { el, unit, returns } = look_up(vcpu, pc);
     counts::enter();
-    runtime::give(&mut gpr, &mut vcpu.cpu, plan);
+    runtime::give(&mut gpr, &mut vcpu.cpu, host::plan());
     gpr[usize::from(RETURNS)] = returns;
     let Some(unit) = unit else {
         gpr[0] = pc;

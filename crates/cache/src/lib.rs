@@ -1757,6 +1757,18 @@ impl Cache {
         unsafe { self.left.origin(host) }
     }
 
+    /// The ARM address now of a word that [`Cache::origin`] once named for a host address, which is quicker than to ask that
+    /// again. The unit may have gone to another place with its page. `None`: the address may be another unit's by now.
+    ///
+    /// # Safety
+    ///
+    /// What is asked for in [`Cache::origin`] holds now, for the same address.
+    #[must_use]
+    pub unsafe fn still(&self, unit: UnitId, word: u32) -> Option<u64> {
+        // SAFETY: as in `origin`.
+        unsafe { self.left.still(unit, word) }
+    }
+
     /// The row behind one, where the code of an instruction ends that does not go elsewhere.
     ///
     /// # Safety

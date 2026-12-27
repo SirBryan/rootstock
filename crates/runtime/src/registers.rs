@@ -45,40 +45,62 @@ fn store_flags(cpu: &mut Cpu, flags: FlagsAt, eflags: u64) {
     }
 }
 
-fn load_general(gpr: &mut [u64; 16], cpu: &mut Cpu, map: &RegisterMap) {
-    for (at, home) in map.x.iter().enumerate() {
-        if let Home::Reg(register) = *home {
-            gpr[usize::from(register)] = *general(cpu, at);
+/// Where the general registers and NZCV are at the start of a unit's row, short, for a host that takes an exception by itself
+/// with the vector registers still in the CPU.
+#[derive(Clone, Copy, Debug)]
+pub struct Homes {
+    /// The ARM register that each of the host's has, or [`Homes::NONE`].
+    general: [u8; 16],
+    flags: FlagsAt,
+}
+
+impl Homes {
+    const NONE: u8 = u8::MAX;
+
+    /// `None`: the vector registers are not where units meet.
+    #[must_use]
+    pub fn of(origin: &Origin, plan: &Plan) -> Option<Homes> {
+        let map = origin.map.as_ref().unwrap_or(&plan.map);
+        let mut general = [Homes::NONE; 16];
+        for (arm, home) in (0..).zip(&map.x) {
+            match *home {
+                Home::Reg(host) => general[usize::from(host)] = arm,
+                Home::Slot => {}
+                Home::Smallest(_) => return None,
+            }
         }
+        (map.v == plan.map.v).then_some(Homes {
+            general,
+            flags: origin.row.flags,
+        })
+    }
+
+    /// The ARM CPU's state there, by the general registers and EFLAGS, but for PC and what floating point has noted in MXCSR.
+    /// It can be done again, here or by the runtime, from the same registers.
+    pub fn take(&self, cpu: &mut Cpu, gpr: &[u64; 16], eflags: u64) {
+        for (&arm, value) in self.general.iter().zip(gpr) {
+            if arm != Homes::NONE {
+                *general(cpu, arm.into()) = *value;
+            }
+        }
+        store_flags(cpu, self.flags, eflags);
     }
 }
 
-/// For a host that takes an exception by itself, with the vector registers still in the CPU: the ARM CPU's state at
-/// the start of the instruction `origin`, but for what floating point has noted in MXCSR, by the general registers and
-/// EFLAGS there. False, and nothing is done, if the vector registers are not where units meet.
-///
-/// It can be done again, here or by the runtime, from the same registers.
-#[must_use]
-pub fn take(cpu: &mut Cpu, gpr: &[u64; 16], eflags: u64, plan: &Plan, origin: &Origin) -> bool {
-    let map = origin.map.as_ref().unwrap_or(&plan.map);
-    let in_vector = |home: &Home| matches!(home, Home::Smallest(_));
-    if origin.map.is_some() && (map.v != plan.map.v || map.x.iter().any(in_vector)) {
-        return false;
-    }
-    store_general(cpu, gpr, map);
-    store_flags(cpu, origin.row.flags, eflags);
-    cpu.pc = origin.pc;
-    true
-}
-
-/// The other half of [`take`]: the general registers to go to a unit with.
+/// The other half of [`Homes::take`]: the general registers to go to a unit with.
 pub fn give(gpr: &mut [u64; 16], cpu: &mut Cpu, plan: &Plan) {
-    load_general(gpr, cpu, &plan.map);
+    for (arm, host) in plan.general {
+        gpr[usize::from(host)] = *general(cpu, arm.into());
+    }
 }
 
 /// The host registers from the ARM CPU's, where `map` says. The others and EFLAGS stay.
 pub(crate) fn load(frame: &mut Frame, cpu: &mut Cpu, map: &RegisterMap) {
-    load_general(&mut frame.gpr, cpu, map);
+    for (at, home) in map.x.iter().enumerate() {
+        if let Home::Reg(register) = *home {
+            frame.gpr[usize::from(register)] = *general(cpu, at);
+        }
+    }
     for (value, home) in cpu.v.iter().zip(&map.v) {
         if let Home::Reg(register) = *home {
             frame.v[usize::from(register)] = *value;

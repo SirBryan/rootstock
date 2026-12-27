@@ -256,6 +256,12 @@ impl Bench {
         self.cache.table(EL0).unwrap()
     }
 
+    /// Where an answer of [`Bench::origin`] is right now, if it still is.
+    fn still(&self, known: &Origin) -> Option<u64> {
+        // SAFETY: as there.
+        unsafe { self.cache.still(known.unit, known.row.word) }
+    }
+
     /// The exit whose stub the unit's jump goes to.
     fn asked(&self, found: Found) -> ExitId {
         let stub = jump(found.host + 3);
@@ -1310,6 +1316,8 @@ fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them(
 
         let new = key(2, A);
         assert_eq!(b.find(&new, 0), None, "in use");
+        let known = b.origin(first.host + 3).unwrap();
+        assert_eq!(b.still(&known), Some(known.pc));
         let before = b.cache.now();
         let moment = if ended {
             b.cache.forget(None, only(5), EVERYWHERE)
@@ -1318,6 +1326,9 @@ fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them(
         };
         assert!(b.find(&elsewhere, 6).is_some());
         assert_eq!(b.find(&new, 0), None, "vCPU 0 may be in it");
+        assert_eq!(b.still(&known), None);
+        let known = b.origin(first.host + 3).unwrap();
+        assert_eq!(b.still(&known), Some(known.pc));
         b.cache.quiet(0);
         assert!(b.cache.passed(moment));
         // What it is not for.
@@ -1333,6 +1344,7 @@ fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them(
         assert_eq!(pc_of(found), A + 4, "its own address");
         assert_eq!(jump(found.host + 3), second.host, "of one page");
         assert_eq!(b.origin(found.host).unwrap().key, new);
+        assert_eq!(b.still(&known), Some(known.pc - B + A));
         // From another address the same distance leads elsewhere.
         let exit = b.asked(b.find(&new, 4).unwrap());
         assert_eq!(b.follow(exit), Some((2 * A, None)));
@@ -1362,6 +1374,7 @@ fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them(
         }
         assert_eq!(b.cache.tally().pages, 0);
         assert_eq!(b.find(&new, 0), None);
+        assert_eq!(b.still(&known), None, "it is gone");
     }
 }
 

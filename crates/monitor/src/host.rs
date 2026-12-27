@@ -2,6 +2,8 @@
 //!
 //! Memory, through the ARM page tables, is here. What a kernel sees of its CPU is
 //! [`system`](crate::system)'s.
+use alloc::boxed::Box;
+use alloc::vec;
 use core::sync::atomic::{
     AtomicU8, AtomicU32,
     Ordering::{Relaxed, SeqCst},
@@ -9,13 +11,13 @@ use core::sync::atomic::{
 
 use a64::{Inst, SysOp};
 use cache::store::Kept;
-use cache::{Asked, Cache, Moment};
+use cache::{Asked, Cache, Moment, UnitId};
 use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Part,
-    Runtime, Stopped, SysReg, Translate, Undone,
+    AfterFault, CodePage, Exception, Fault, Frame, Homes, Host, Left, Memory, Next, PAGE_WORDS,
+    Part, Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Private, Vcpu};
 use unit::SpaceId;
@@ -182,6 +184,8 @@ pub(crate) struct Monitor {
     codes: Codes,
     /// The last access that the ARM system was told it may not do, until that comes again.
     aborted: Option<Aborted>,
+    /// Those that faulted last, each at a place that its address gives it.
+    known: Box<[Option<Known>]>,
     system: System,
     /// How many of [`EVENTS`] this vCPU knows of. Another number: its event register is set.
     events: u32,
@@ -212,6 +216,25 @@ struct Aborted {
     access: Access,
     user: bool,
 }
+
+/// What there is to know of an instruction that faulted.
+#[derive(Clone, Copy)]
+pub(crate) struct Known {
+    /// The host address where a vCPU left its code.
+    rip: u64,
+    /// Where it goes on once the fault is mended.
+    pub(crate) mended: u64,
+    /// The unit, and the instruction's word in its page.
+    unit: UnitId,
+    word: u32,
+    pub(crate) homes: Homes,
+    pub(crate) inst: Inst,
+}
+
+/// How many are kept, in a line and a half each.
+const KNOWN: usize = 256;
+/// So many have one place.
+const WAYS: usize = 2;
 
 /// The registers that say how addresses are translated, as an ARM CPU starts: the MMU is off.
 pub(crate) fn reset() -> Registers {
@@ -253,6 +276,7 @@ impl Monitor {
             regime,
             codes: Codes::new(number as usize),
             aborted: None,
+            known: vec![None; KNOWN].into(),
             system: System::new(number as usize),
             events: EVENTS.load(Relaxed),
             row: Row::default(),
@@ -329,6 +353,116 @@ impl Monitor {
         Next::Goto(el1::raise(vcpu, trap))
     }
 
+    /// What the code at `rip` was made from, where a vCPU has left it for a fault, and the ARM address: most faults come from
+    /// few places. `None`: no unit's code is there, or one that accesses nothing, or that has registers where no unit meets another.
+    ///
+    /// # Safety
+    /// That of [`Cache::origin`].
+    pub(crate) unsafe fn known(&mut self, rip: u64) -> Option<(&Known, u64)> {
+        let set = (rip ^ rip >> 7 ^ rip >> 14) as usize % (KNOWN / WAYS) * WAYS;
+        let set = &mut self.known[set..set + WAYS];
+        let at = set
+            .iter()
+            .position(|known| known.as_ref().is_some_and(|known| known.rip == rip));
+        if let Some(at) = at {
+            // The one used last is the first.
+            set[..=at].rotate_right(1);
+        } else {
+            set.rotate_right(1);
+            set[0] = None;
+        }
+        // SAFETY: the caller's word.
+        let still = |known: &Known| unsafe { cache().still(known.unit, known.word) };
+        let pc = if let Some(pc) = set[0].as_ref().and_then(still) {
+            pc
+        } else {
+            // SAFETY: as above.
+            let origin = unsafe { cache().origin(rip) }?;
+            set[0] = Some(Known {
+                rip,
+                mended: origin.mended(rip),
+                unit: origin.unit,
+                word: origin.row.word,
+                homes: Homes::of(&origin, plan())?,
+                inst: a64::decode(origin.instruction?),
+            });
+            origin.pc
+        };
+        Some((set[0].as_ref()?, pc))
+    }
+
+    /// [`Host::data_fault`] of an instruction, for whoever may have it at hand, and maybe what [`Monitor::fill`] has just
+    /// said of the access.
+    pub(crate) fn refused(
+        &mut self,
+        vcpu: &mut Vcpu,
+        inst: impl Fn() -> Inst,
+        va: u64,
+        write: bool,
+        first: Option<(runtime::Access, Failed)>,
+    ) -> AfterFault {
+        let at = self.regime.untag(va, false);
+        let done = || inst().access();
+        let access = if write { Access::Write } else { Access::Read };
+        // As a program's access, or as one of EL1's such as LDTR.
+        let el0 = El::of(vcpu.private.ctx) == El::El0;
+        let user = el0 || done().is_some_and(|access| access.user);
+        let pan = pan(&self.regime, vcpu);
+        let same =
+            |(first, _): &(runtime::Access, _)| (first.va, first.write, user) == (at, write, el0);
+        let filled = match first.filter(same) {
+            Some((_, failed)) => Err(failed),
+            None => self
+                .shadow
+                .fill(&self.here, &self.regime, at, access, user, pan),
+        };
+        match filled {
+            // Also for an address with a tag, which a unit may have taken out. If it has not, the runtime
+            // does the access by hand.
+            Ok(Filled::Mapped) => Next::Resume.into(),
+            Ok(Filled::ByHand(leaf)) => {
+                counts::about(What::ByHand(Target::new(leaf.at(at), leaf.allows.memory)));
+                AfterFault::ByHand
+            }
+            Err(Failed::Arm(fault)) => {
+                let done = done();
+                if done.is_some_and(|access| access.bytes == 0) {
+                    // A DC, which asks for less than a load and has a syndrome of its own.
+                    return match self.maintained(vcpu, va) {
+                        Ok(_) => AfterFault::ByHand,
+                        Err(next) => next.into(),
+                    };
+                }
+                // An atomic that could not even read fails as a load.
+                let (write, fault) = match done {
+                    Some(access) if write && access.load => {
+                        let regime = &self.regime;
+                        let read = self.shadow.by_hand(&self.here, |here| {
+                            walk(*here, regime, vcpu, at, Access::Read, user)
+                        });
+                        read.map_or_else(|fault| (false, fault), |_| (true, fault))
+                    }
+                    _ => (write, fault),
+                };
+                counts::about(What::DataAbort);
+                if at == va {
+                    let pc = vcpu.cpu.pc;
+                    self.aborted = Some(Aborted {
+                        pc,
+                        va,
+                        access,
+                        user,
+                    });
+                }
+                self.raise(vcpu, Trap::Data { va, write, fault }).into()
+            }
+            Err(failed) => log::crash(format_args!(
+                "no page for an access to {va:#x} at {:#x}: {failed:?}",
+                vcpu.cpu.pc
+            )),
+        }
+    }
+
     /// The ARM system goes on at `pc`. If that is where an access was refused, it has most likely mapped
     /// the page meanwhile: this maps it here too, which spares the access a second fault.
     fn try_again(&mut self, vcpu: &mut Vcpu, pc: u64) {
@@ -359,18 +493,18 @@ impl Monitor {
     /// Maps the page at `va` that an access of translated code found missing, if the level it runs at may do that there.
     /// Finding out which instruction it was takes longer than this, and only what is refused needs it. `LDTR` and its like
     /// count as EL1's own here: where units do those, a page that EL0 may not touch is not mapped.
-    pub(crate) fn fill(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> bool {
+    pub(crate) fn fill(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> Result<bool, Failed> {
         let access = if write { Access::Write } else { Access::Read };
         let user = El::of(vcpu.private.ctx) == El::El0;
         let pan = pan(&self.regime, vcpu);
         let filled = self
             .shadow
             .fill(&self.here, &self.regime, va, access, user, pan);
-        let mapped = filled == Ok(Filled::Mapped);
+        let mapped = filled? == Filled::Mapped;
         if mapped {
             self.tell_units(vcpu);
         }
-        mapped
+        Ok(mapped)
     }
 
     /// Comes first when a unit has been left, before anybody asks for anything: all that follows is for the page tables
@@ -945,61 +1079,7 @@ impl Host for Monitor {
     }
 
     fn data_fault(&mut self, vcpu: &mut Vcpu, word: u32, va: u64, write: bool) -> AfterFault {
-        let at = self.regime.untag(va, false);
-        let done = || a64::decode(word).access();
-        let access = if write { Access::Write } else { Access::Read };
-        // As a program's access, or as one of EL1's such as LDTR.
-        let el0 = El::of(vcpu.private.ctx) == El::El0;
-        let user = el0 || done().is_some_and(|access| access.user);
-        let pan = pan(&self.regime, vcpu);
-        let filled = self
-            .shadow
-            .fill(&self.here, &self.regime, at, access, user, pan);
-        match filled {
-            // Also for an address with a tag, which a unit may have taken out. If it has not, the runtime
-            // does the access by hand.
-            Ok(Filled::Mapped) => Next::Resume.into(),
-            Ok(Filled::ByHand(leaf)) => {
-                counts::about(What::ByHand(Target::new(leaf.at(at), leaf.allows.memory)));
-                AfterFault::ByHand
-            }
-            Err(Failed::Arm(fault)) => {
-                let done = done();
-                if done.is_some_and(|access| access.bytes == 0) {
-                    // A DC, which asks for less than a load and has a syndrome of its own.
-                    return match self.maintained(vcpu, va) {
-                        Ok(_) => AfterFault::ByHand,
-                        Err(next) => next.into(),
-                    };
-                }
-                // An atomic that could not even read fails as a load.
-                let (write, fault) = match done {
-                    Some(access) if write && access.load => {
-                        let regime = &self.regime;
-                        let read = self.shadow.by_hand(&self.here, |here| {
-                            walk(*here, regime, vcpu, at, Access::Read, user)
-                        });
-                        read.map_or_else(|fault| (false, fault), |_| (true, fault))
-                    }
-                    _ => (write, fault),
-                };
-                counts::about(What::DataAbort);
-                if at == va {
-                    let pc = vcpu.cpu.pc;
-                    self.aborted = Some(Aborted {
-                        pc,
-                        va,
-                        access,
-                        user,
-                    });
-                }
-                self.raise(vcpu, Trap::Data { va, write, fault }).into()
-            }
-            Err(failed) => log::crash(format_args!(
-                "no page for an access to {va:#x} at {:#x}: {failed:?}",
-                vcpu.cpu.pc
-            )),
-        }
+        self.refused(vcpu, || a64::decode(word), va, write, None)
     }
 
     fn sys_read(&mut self, vcpu: &mut Vcpu, register: SysReg) -> Option<u64> {

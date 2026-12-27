@@ -83,15 +83,14 @@ impl Translate for Translator {
     }
 
     fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
-        reach(vcpu, word)
+        reach(vcpu, &decode(word))
     }
 }
 
-/// [`Translate::reach`], for whoever has no translator at hand.
+/// [`Translate::reach`], for whoever has the instruction and no translator at hand.
 #[must_use]
-pub fn reach(vcpu: &Vcpu, word: u32) -> Option<Reach> {
-    let inst = decode(word);
-    if let Inst::Sys { op, rt } = inst
+pub fn reach(vcpu: &Vcpu, inst: &Inst) -> Option<Reach> {
+    if let Inst::Sys { op, rt } = *inst
         && cleans_address(op)
     {
         // Its code reads a byte there.
@@ -105,7 +104,7 @@ pub fn reach(vcpu: &Vcpu, word: u32) -> Option<Reach> {
     }
     let access = inst.access()?;
     Some(Reach {
-        va: address(&vcpu.cpu, &inst)?,
+        va: address(&vcpu.cpu, inst)?,
         bytes: access.bytes.into(),
         read: access.load,
         write: access.store,
