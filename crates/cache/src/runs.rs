@@ -29,6 +29,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Bound, Range, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -250,15 +251,29 @@ struct Vcpu {
     given_back: [u64; 3],
 }
 
-/// What the table of the last level said that some pages of a run are in, when a walk led to them all.
+/// What the tables said by which some pages of a run are found, when a walk led to them all.
 #[derive(Clone)]
 pub struct Says {
+    /// What the registers say of tables of the last level, by a number that is the same for all vCPUs. `None` if there are none.
+    pub means: Option<u64>,
+    /// The pages are EL0's.
+    pub user: bool,
+    /// Some page was found for one ASID alone.
+    pub is_own: bool,
+    /// Each table, in the order of the addresses. A run of EL0 has one, the kernel's some.
+    pub tables: Vec<Arc<OfTable>>,
+    /// The kernel's larger mappings, which are in no such table: how one page of each was found, in the order of the addresses.
+    /// Where that one is found so, all others of it are, as they have the same place in the memory as in the mapping.
+    pub blocks: Vec<(Key, Mapping)>,
+}
+
+/// What one of them said.
+#[derive(Clone)]
+pub struct OfTable {
     /// An address that the table is for.
     pub va: u64,
     /// Which table it is, and what those above it take away.
     pub table: u64,
-    /// What the registers say of tables, by a number that is the same for all vCPUs.
-    pub means: u64,
     /// The place of each page's entry, in order, and what a CPU looks at of it.
     pub entries: Vec<(u16, u64)>,
 }
@@ -276,33 +291,103 @@ pub struct Said {
     pub says: u64,
 }
 
+/// The bits of an address inside of a mapping.
+const fn mask(by: Mapping) -> u64 {
+    (1 << by.bits) - 1
+}
+
 impl Says {
-    /// Of these pages, if one table said it all.
-    fn of<'a>(mut pages: impl Iterator<Item = &'a Asked> + Clone) -> Option<Says> {
-        let first = pages.clone().next()?;
-        let Said { table, means, .. } = first.entry?;
-        let its = |page: &Asked| {
-            page.entry
-                .filter(|its| (its.table, its.means) == (table, means))
+    /// Of these pages, if one table of the last level said all that are at its addresses, and one larger mapping all that are at its.
+    fn of<'a>(pages: impl Iterator<Item = &'a Asked>) -> Option<Says> {
+        let mut pages = pages.peekable();
+        let user = !pages.peek()?.key.ctx.has(Ctx::EL1);
+        let mut tables: BTreeMap<u64, OfTable> = BTreeMap::new();
+        let mut says = Says {
+            means: None,
+            user,
+            is_own: false,
+            tables: Vec::new(),
+            blocks: Vec::new(),
         };
-        let mut entries = pages.try_fold(
-            Vec::with_capacity(pages.clone().count()),
-            |mut all, page| {
-                let entry = its(page)?;
-                all.push((entry.at, entry.says));
-                Some(all)
-            },
-        )?;
-        entries.sort_unstable();
-        Some(Says {
-            va: first.key.va_page,
-            table,
-            means,
-            entries,
-        })
+        for page in pages {
+            let va = page.key.va_page;
+            says.is_own |= page.is_own();
+            let Some(Said {
+                table,
+                means,
+                at,
+                says: entry,
+            }) = page.entry
+            else {
+                if let Err(at) = says.block_of(page)? {
+                    says.blocks.insert(at, (page.key, page.found?));
+                }
+                continue;
+            };
+            let its = tables.entry(part(va)).or_insert_with(|| OfTable {
+                va,
+                table,
+                entries: Vec::new(),
+            });
+            if *says.means.get_or_insert(means) != means || its.table != table {
+                return None;
+            }
+            its.entries.push((at, entry));
+        }
+        let tables = tables.into_values().map(|mut table| {
+            table.entries.sort_unstable();
+            Arc::new(table)
+        });
+        says.tables = tables.collect();
+        Some(says)
     }
 
-    /// The same with what was said since of these pages of `run`, if it is by this table.
+    /// Whether a larger mapping of a page that no table of the last level has is among these, or else its place there. `None`: it is no
+    /// page of the kernel's, or there is another mapping at its addresses.
+    fn block_of(&self, page: &Asked) -> Option<Result<(), usize>> {
+        let (key, by) = (page.key, page.found.filter(|_| !self.user)?);
+        let end = |&(key, by): &(Key, Mapping)| key.va_page >> by.bits << by.bits | mask(by);
+        let at = self
+            .blocks
+            .partition_point(|block| end(block) < key.va_page);
+        let Some(&(other, its)) = self.blocks.get(at) else {
+            return Some(Err(at));
+        };
+        if (other.va_page ^ key.va_page) & !mask(its) != 0 {
+            return Some(Err(at));
+        }
+        let place = |key: Key| key.frame.wrapping_sub(key.va_page);
+        (its == by && place(other) == place(key)).then_some(Ok(()))
+    }
+
+    /// Whether some page was found by a mapping of more than a table's addresses.
+    pub(crate) fn is_wide(&self) -> bool {
+        self.blocks.iter().any(|(_, by)| is_wide(by.bits))
+    }
+
+    /// The table for an address, or where it would be among the others.
+    fn table_of(&self, va: u64) -> Result<usize, usize> {
+        self.tables
+            .binary_search_by_key(&part(va), |table| part(table.va))
+    }
+
+    /// Whether this may be [said on](Says::with) of a page, which may be the first one of its table.
+    fn goes_with(&self, page: &Asked) -> bool {
+        let Some(entry) = page.entry else {
+            return self.block_of(page).is_some();
+        };
+        let table = self.table_of(page.key.va_page);
+        let is_its = |at: usize| self.tables[at].table == entry.table;
+        self.means.is_none_or(|means| means == entry.means) && table.map_or(true, is_its)
+    }
+
+    /// Whether the next one takes its place: of the same tables, as far as the first one tells.
+    fn is_before(&self, next: &Says) -> bool {
+        let first = |says: &Says| says.tables.first().map(|table| table.table);
+        (first(self), self.means) == (first(next), next.means)
+    }
+
+    /// The same with what was said since of these pages of `run`, if it is by these tables.
     ///
     /// Until a `TLBI` says that an entry leads elsewhere, the run may have the old page and the new one, at one address. No word of
     /// that entry is for both then, and the pages are to be looked at.
@@ -313,16 +398,52 @@ impl Says {
     ) -> Option<Arc<Says>> {
         let mut says = self;
         for page in pages {
-            let its = |entry: &Said| (entry.table, entry.means) == (says.table, says.means);
-            let entry = page.entry.filter(its)?;
-            match says.entries.binary_search_by_key(&entry.at, |its| its.0) {
-                Ok(at) if says.entries[at].1 == entry.says => {}
-                Ok(_) if !run.has_one_at(page.key.va_page) => return None,
-                Ok(at) => Arc::make_mut(&mut says).entries[at].1 = entry.says,
-                Err(at) => {
-                    let new = (entry.at, entry.says);
-                    Arc::make_mut(&mut says).entries.insert(at, new);
+            let va = page.key.va_page;
+            if page.is_own() && !says.is_own {
+                Arc::make_mut(&mut says).is_own = true;
+            }
+            let Some(entry) = page.entry else {
+                if let Err(at) = says.block_of(page)? {
+                    let block = (page.key, page.found?);
+                    Arc::make_mut(&mut says).blocks.insert(at, block);
                 }
+                continue;
+            };
+            let its = (entry.at, entry.says);
+            if says.means.is_none() {
+                Arc::make_mut(&mut says).means = Some(entry.means);
+            }
+            if says.means != Some(entry.means) {
+                return None;
+            }
+            let at = match says.table_of(va) {
+                Ok(at) => at,
+                Err(at) => {
+                    let new = OfTable {
+                        va,
+                        table: entry.table,
+                        entries: vec![its],
+                    };
+                    Arc::make_mut(&mut says).tables.insert(at, Arc::new(new));
+                    continue;
+                }
+            };
+            let table = &says.tables[at];
+            if table.table != entry.table {
+                return None;
+            }
+            let place = table.entries.binary_search_by_key(&its.0, |its| its.0);
+            if place.is_ok_and(|place| table.entries[place] == its) {
+                continue;
+            }
+            if place.is_ok() && !run.has_one_at(va) {
+                return None;
+            }
+            // Only this table is copied, if somebody else has it.
+            let entries = &mut Arc::make_mut(&mut Arc::make_mut(&mut says).tables[at]).entries;
+            match place {
+                Ok(place) => entries[place] = its,
+                Err(place) => entries.insert(place, its),
             }
         }
         Some(says)
@@ -512,8 +633,7 @@ impl Run {
 
     /// A table says that now.
     fn note_says(&mut self, says: Arc<Says>) {
-        self.says
-            .retain(|(_, before)| (before.table, before.means) != (says.table, says.means));
+        self.says.retain(|(_, before)| !before.is_before(&says));
         if self.says.len() == TABLES {
             self.says.remove(0);
         }
@@ -526,10 +646,8 @@ impl Run {
         to: u64,
         pages: impl Iterator<Item = &'a Asked> + Clone,
     ) -> Option<Arc<Says>> {
-        let of = pages.clone().next()?.entry?;
-        let is_its = |(end, says): &(u64, Arc<Says>)| {
-            *end == to && (says.table, says.means) == (of.table, of.means)
-        };
+        let first = pages.clone().next()?;
+        let is_its = |(end, says): &(u64, Arc<Says>)| *end == to && says.goes_with(first);
         let at = self.says.iter().position(is_its)?;
         self.says.remove(at).1.with(&self.pages, pages)
     }
@@ -1034,7 +1152,7 @@ impl Runs {
             }
             let mut vcpu = self.vcpu(cpu);
             let space = vcpu.space(run.whose);
-            let (is_common, is_kernels) = (run.whose.2, run.whose.0.has(Ctx::EL1));
+            let is_common = run.whose.2;
             let its = (run.whose.1, number);
             let seen = vcpu.seen(space, its);
             if seen.is_some_and(|seen| seen.has) {
@@ -1146,11 +1264,10 @@ impl Runs {
                 || vcpu.seen(space, its).is_some_and(|seen| seen.is_wide) && is_left();
             if run.end() == end {
                 let looked = pages.iter().flatten();
-                // The kernel's runs are of many tables.
-                let known = match (is_kernels, why < 2, known) {
-                    (false, true, _) => Says::of(looked).map(Arc::new),
+                let known = match (why < 2, known) {
+                    (true, _) => Says::of(looked).map(Arc::new),
                     // It goes on in the same list, which is as long as the run.
-                    (false, false, Some(to)) if to < end => {
+                    (false, Some(to)) if to < end => {
                         vcpu.let_go(space, its);
                         run.says_with(to, looked)
                     }
@@ -1337,13 +1454,15 @@ impl Runs {
             let known = seen.known.as_ref();
             !seen.has && known.is_some_and(|known| known.0 == end && Arc::ptr_eq(&known.1, says))
         };
-        if let Some(seen) = vcpu.seen_mut(space, its).filter(is_its) {
+        let is_wide = says.is_wide();
+        if let Some(seen) = vcpu.seen_mut(space, its).filter(is_its)
+            && !is_wide
+        {
             (seen.has, seen.to) = (true, Some(end));
             run.read = end;
             self.has_now(number, &mut run, (cpu, vcpu), space);
         } else {
-            // What a table of the last level has is no wide mapping.
-            let known = (Some(says.clone()), false);
+            let known = (Some(says.clone()), is_wide);
             self.mark(number, &mut run, (cpu, vcpu), space, known);
         }
         true
@@ -1436,8 +1555,11 @@ impl Runs {
                     }
                 }
                 if may_come_back && seen.known.is_some() {
-                    *is_taken |= seen.has;
-                    *named = with_part(*named, part);
+                    // The kernel's are asked for as it goes on.
+                    if space != SpaceId::GLOBAL {
+                        *is_taken |= seen.has;
+                        *named = with_part(*named, part);
+                    }
                     (seen.has, seen.to) = (false, None);
                     return false;
                 }
@@ -1769,9 +1891,7 @@ impl Cache {
         let before = run.end();
         run.note(key, false);
         run.pages.put(key, by);
-        let says = if key.ctx.has(Ctx::EL1) {
-            None
-        } else if is_first {
+        let says = if is_first {
             Says::of(found.iter()).map(Arc::new)
         } else {
             run.says_with(before, found.iter())
@@ -2117,6 +2237,11 @@ pub struct Asked {
 }
 
 impl Asked {
+    /// It was found, for one ASID alone.
+    fn is_own(&self) -> bool {
+        self.found.is_some_and(|by| !by.global)
+    }
+
     /// Nobody has looked yet.
     #[must_use]
     pub const fn new(key: Key) -> Asked {

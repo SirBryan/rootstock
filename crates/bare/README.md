@@ -83,7 +83,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 
 | Case | Shape |
 |---|---|
-| `all` | A vCPU goes from one of two programs to the other with a `TLBI` of everything. The kernel has pages below 76 tables and 160 blocks; before each `TLBI` nothing is written to the tables, or 3 pieces of 4 KiB of the kernel's, or 7 of the program's as well |
+| `all` | A vCPU goes from one of two programs to the other with a `TLBI` of everything. The kernel has pages below 76 tables and 160 blocks; before each `TLBI` nothing is written to the tables, or 3 pieces of 4 KiB of the kernel's, or 7 of the program's as well. Then what comes behind one: a way through 300 pages of the kernel's code, in pages or in a block, and 60 of a program's, and another TTBR0 right after it, as a kernel does that gives an ASID to another program |
 | `atomics` | EL1 does one kind of atomic or ordered access in a loop, on a line that nobody else has: LDADD, LDSET, CAS, exclusives, STLR and others |
 | `branches` | A conditional branch whose target wants a register that only the other way has used, taken and not taken |
 | `calls` | A program calls its kernel by `svc`, again and again |

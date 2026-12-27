@@ -266,8 +266,16 @@ impl Walks for Counted<'_> {
     }
 
     fn compare(&mut self, looks: &mut [Look]) {
-        // They say something of pages that were looked at before, and what they were found by is noted since then.
+        // They say something of pages that were looked at before, and what they were found by is noted since then, for all vCPUs or, if it
+        // is more than a part, for each. If this one goes by it in the end, it does so by a walk after its note, as others do.
         step();
+        if let Some(its) = self.wider
+            && looks.iter().any(|look| look.says.is_wide())
+            && its.load(Ordering::SeqCst) != STILL
+        {
+            its.store(STILL, Ordering::SeqCst);
+            step();
+        }
         self.walks.compare(looks);
     }
 }

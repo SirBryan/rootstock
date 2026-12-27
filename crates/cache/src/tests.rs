@@ -1366,6 +1366,8 @@ struct Own {
     means: u64,
     /// Whether the pages are this program's alone.
     alone: bool,
+    /// Pages that no table of the last level has, but larger mappings of so many bits.
+    larger: BTreeMap<u64, u32>,
     looks: usize,
     same: usize,
 }
@@ -1376,11 +1378,12 @@ impl Walks for Own {
         for page in pages {
             let va = page.key.va_page;
             let there = self.pages.get(&va).filter(|its| its.0 == page.key.frame);
+            let larger = self.larger.get(&va);
             page.found = there.map(|_| Mapping {
                 global: !self.alone,
-                ..Mapping::PAGE
+                bits: larger.map_or(Mapping::PAGE.bits, |bits| *bits),
             });
-            page.entry = there.map(|&(_, says)| Said {
+            page.entry = there.filter(|_| larger.is_none()).map(|&(_, says)| Said {
                 table: self.table,
                 means: self.means,
                 at: ((va % (1 << 25)) >> 12) as u16,
@@ -1392,12 +1395,159 @@ impl Walks for Own {
     fn compare(&mut self, looks: &mut [Look]) {
         self.same += looks.len();
         for Look { says, is_same } in looks {
-            let first = says.va >> 25 << 25;
-            let entry = |at: u16| self.pages.get(&(first + (u64::from(at) << 12)));
-            let is_its = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
-            let is_it = (says.table, says.means) == (self.table, self.means);
-            *is_same = is_it.then(|| says.entries.iter().all(is_its));
+            let is_same_in = |its: &Arc<OfTable>| {
+                let first = its.va >> 25 << 25;
+                let entry = |at: u16| self.pages.get(&(first + (u64::from(at) << 12)));
+                let is_its = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
+                its.entries.iter().all(is_its)
+            };
+            let mut tables = says.tables.iter();
+            let is_it = says.means.is_none_or(|means| means == self.means)
+                && tables.clone().all(|its| its.table == self.table);
+            let is_block_same = |&(key, by): &(Key, Mapping)| {
+                self.larger.get(&key.va_page) == Some(&by.bits)
+                    && by.global != self.alone
+                    && self
+                        .pages
+                        .get(&key.va_page)
+                        .is_some_and(|its| its.0 == key.frame)
+            };
+            *is_same =
+                is_it.then(|| tables.all(is_same_in) && says.blocks.iter().all(is_block_same));
         }
+    }
+}
+
+/// The kernel's pages are one run, however many tables they are in.
+#[test]
+fn a_vcpu_has_the_kernels_code_again_by_its_tables_entries() {
+    let (b, marks) = marking_in(bench_of(1 << 16));
+    let at = |n: u64| !0 << 40 | (n / 3) << 25 | (n % 3 * PAGE);
+    let keys = [0, 3, 6, 1, 4, 7, 2, 5].map(|n| Key {
+        ctx: EL1,
+        ..key(1 + n, at(n))
+    });
+    let place = |key| {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(key, now, None, image, &b.at).unwrap();
+    };
+    let mut own = Own {
+        pages: keys.map(|key| (key.va_page, (key.frame, key.frame))).into(),
+        ..Own::default()
+    };
+    let has = || {
+        let its = marks[1].iter();
+        its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count()
+    };
+    let find = |own: &mut Own, key: &Key| {
+        (own.looks, own.same) = (0, 0);
+        let there = b.cache.find_by(1, key, 0, b.cache.now(), own).is_some();
+        (there, has(), own.looks, own.same)
+    };
+    let forget = || {
+        let _: Moment = (b.cache).forget(Some(1), SpaceId(0)..=SpaceId::GLOBAL, EVERYWHERE);
+        assert_eq!(has(), 0);
+    };
+    for key in &keys {
+        place(*key);
+        assert!(find(&mut own, key).0);
+    }
+    assert_eq!(has(), 1);
+    for key in &keys {
+        forget();
+        assert_eq!(find(&mut own, key), (true, 1, 0, 1));
+    }
+    // One more, which is in a table that has some.
+    let last = Key {
+        ctx: EL1,
+        ..key(9, at(8))
+    };
+    own.pages.insert(last.va_page, (last.frame, last.frame));
+    place(last);
+    assert!(find(&mut own, &last).0);
+    forget();
+    assert_eq!(find(&mut own, &keys[0]), (true, 1, 0, 1));
+    // An entry of the last table that leads elsewhere, and then one that is as good.
+    let was = own.pages.insert(last.va_page, (100, 100)).unwrap();
+    forget();
+    assert!(!find(&mut own, &last).0);
+    own.pages.insert(last.va_page, (was.0, was.1 + 1));
+    forget();
+    let (there, marked, looks, _) = find(&mut own, &keys[0]);
+    assert!(there && looks >= 9, "{looks} looks");
+    assert_eq!(marked, 1);
+    forget();
+    assert_eq!(find(&mut own, &last), (true, 1, 0, 1));
+}
+
+/// Some of a kernel's code is in blocks. One look at one page of each tells of the others, as a table's entries do of theirs.
+#[test]
+fn a_vcpu_has_the_kernels_code_again_by_a_page_of_each_larger_mapping() {
+    // The last ones are for more than what one count is for, so each vCPU has to note them for itself.
+    for bits in [21, 25, 30] {
+        let (b, marks) = marking_in(bench_of(1 << 16));
+        let kernels = |frame: u64, va| Key {
+            ctx: EL1,
+            ..key(frame, va)
+        };
+        // Four pages of one block, at the same places in the memory, one of the next block, and two of a table.
+        let block = |n: u64| kernels((0x4000 + n) * PAGE, (!0 << 40) + n * PAGE);
+        let behind = (1 << bits) / PAGE;
+        let in_table = |n: u64| kernels(n, (!0 << 41) + n * PAGE);
+        let blocks = [3, 0, 7, 1, behind].map(block);
+        let keys = [blocks.as_slice(), &[1, 2].map(in_table)].concat();
+        let mut own = Own {
+            pages: keys
+                .iter()
+                .map(|key| (key.va_page, (key.frame, key.frame)))
+                .collect(),
+            larger: blocks.map(|key| (key.va_page, bits)).into(),
+            ..Own::default()
+        };
+        let has = |cpu: usize| {
+            let its = marks[cpu].iter();
+            its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count()
+        };
+        let find = |cpu, own: &mut Own, key: &Key| {
+            (own.looks, own.same) = (0, 0);
+            let there = b.cache.find_by(cpu, key, 0, b.cache.now(), own).is_some();
+            (there, has(cpu), own.looks, own.same)
+        };
+        let all = SpaceId(0)..=SpaceId::GLOBAL;
+        let forget = |cpu| {
+            let _: Moment = b.cache.forget(Some(cpu), all.clone(), EVERYWHERE);
+            assert_eq!(has(cpu), 0);
+        };
+        for key in &keys {
+            let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+            b.cache.place(*key, now, None, image, &b.at).unwrap();
+            assert!(find(1, &mut own, key).0);
+        }
+        for key in &keys {
+            forget(1);
+            assert_eq!(find(1, &mut own, key), (true, 1, 0, 1), "{bits} bits");
+        }
+        // Another vCPU, that never looked at a page. What it goes by is found by a TLBI for any address of the block.
+        assert_eq!(find(2, &mut own, &keys[0]), (true, 1, 0, 1), "{bits} bits");
+        let beside = block(5).va_page;
+        let _: Moment = b.cache.forget(None, all.clone(), beside..=beside);
+        assert_eq!([1, 2].map(has), [0; 2], "{bits} bits");
+        assert_eq!(find(2, &mut own, &keys[0]), (true, 1, 0, 1), "{bits} bits");
+        // The block leads elsewhere, or is a table now.
+        for key in &blocks[..4] {
+            own.pages.insert(key.va_page, (key.frame + 1, 0));
+        }
+        forget(1);
+        assert!(!find(1, &mut own, &blocks[0]).0);
+        for key in &blocks[..4] {
+            own.pages.insert(key.va_page, (key.frame, 0));
+            own.larger.remove(&key.va_page);
+        }
+        forget(1);
+        let (there, _, looks, _) = find(1, &mut own, &blocks[0]);
+        assert!(there && looks >= keys.len(), "{looks} looks");
+        forget(1);
+        assert_eq!(find(1, &mut own, &blocks[1]), (true, 1, 0, 1));
     }
 }
 

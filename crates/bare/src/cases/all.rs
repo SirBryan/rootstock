@@ -5,11 +5,14 @@
 //!
 //! It is timed by itself, and once more with nothing of what it looks at in the CPU's caches, as after milliseconds of
 //! other work. What was in the TLB has to be found again afterwards, which is in no time here.
+//!
+//! And what comes behind it: the kernel goes on through hundreds of pages of its code, and a program through some of its own, with
+//! such a `TLBI` before it and without.
 use core::hint::black_box;
 
-use crate::cases::common::PAGE;
+use crate::cases::common::{END, PAGE, RET, branch, frame_of, run_el0, write};
 use crate::cases::{Samples, now};
-use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, Tables, climb, reach};
+use crate::mmu::{Granule, HIGH, MEMORY, NOT_GLOBAL, READ_ONLY, Tables, USER, UXN, climb, reach};
 
 /// What an ARM table of the last level is for, an x86 one, and an entry of the first.
 const PART: u64 = 1 << 25;
@@ -33,6 +36,10 @@ const PROGRAM: u64 = FIRST;
 /// Memory that is only read, more than fits a CPU's caches.
 const OTHER: u64 = bare::RAM + bare::RAM_LEN - OTHER_LEN;
 const OTHER_LEN: u64 = 48 << 20;
+
+/// Pages of the kernel's code, behind its blocks, and of each program's, behind its last tables.
+const KERNEL_CODE: u64 = 300;
+const OWN_CODE: u64 = 60;
 
 pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
@@ -67,6 +74,15 @@ fn fill(chance: &mut Chance, of: Tables, va: u64, tables: u64, bits: u64) {
                 touch(page);
             }
         }
+    }
+}
+
+/// Maps pages of code from `va` on: each goes to the next, and the last does `end`.
+fn code(of: Tables, va: u64, pages: u64, end: u32, bits: u64) {
+    let on = branch(false, PAGE as i64);
+    for n in 0..pages {
+        let word = if n + 1 == pages { end } else { on };
+        of.map(va + n * PAGE, 3, frame_of(0, &[word]), bits | READ_ONLY);
     }
 }
 
@@ -149,5 +165,106 @@ extern "C" fn main() {
             }
             samples.tell();
         }
+    }
+    // The kernel has its code by pages, or by a block.
+    let by_pages = KERNEL + (KERNELS + BLOCKS) * PART;
+    code(kernel, by_pages, KERNEL_CODE, RET, MEMORY | UXN);
+    let by_block = by_pages + PART;
+    let block = (OTHER + OTHER_LEN) / PART * PART - PART;
+    for n in 0..KERNEL_CODE {
+        let word = if n + 1 == KERNEL_CODE {
+            RET
+        } else {
+            branch(false, PAGE as i64)
+        };
+        write(block + n * PAGE, &[word]);
+    }
+    kernel.map(by_block, 2, block, MEMORY | UXN | READ_ONLY);
+    let owns = PROGRAM + PROGRAMS * PART;
+    for of in programs {
+        let bits = MEMORY | USER | NOT_GLOBAL;
+        code(of, owns, OWN_CODE, END, bits);
+    }
+    back_to_code(
+        by_pages,
+        owns,
+        [
+            "300 pages of the kernel's code",
+            "60 of a program's behind it",
+            "300 pages of the kernel's code, after a TLBI",
+            "60 of a program's behind it, after a TLBI",
+        ],
+    );
+    back_to_code(
+        by_block,
+        owns,
+        [
+            "300 pages of the kernel's code by a block",
+            "60 of a program's behind the block",
+            "300 pages of the kernel's code by a block, after a TLBI",
+            "60 of a program's behind the block, after a TLBI",
+        ],
+    );
+    before_a_switch(&mut chance);
+}
+
+/// Three programs take turns, and before each comes a `TLBI` of everything: a kernel gives a program an ASID that another one had,
+/// and right behind that it writes TTBR0. PAN is set, as with macOS.
+fn before_a_switch(chance: &mut Chance) {
+    let programs = [(); 3].map(|()| Tables::new(Granule::K16));
+    let root = |n: usize| programs[n].root | (n as u64 + 0x100) << 48;
+    let bits = MEMORY | USER | NOT_GLOBAL;
+    let owns = PROGRAM + PROGRAMS * PART;
+    for (n, of) in programs.into_iter().enumerate() {
+        code(of, owns, OWN_CODE, END, bits);
+        set!("ttbr0_el1", root(n));
+        fill(chance, of, PROGRAM, PROGRAMS, bits);
+    }
+    // SAFETY: from here on the kernel reads nothing that programs may.
+    unsafe { core::arch::asm!(".arch_extension pan", "msr pan, #1") };
+    let round = |samples: &mut [Samples; 2]| {
+        for n in 0..programs.len() {
+            let since = now();
+            maintain!("tlbi vmalle1");
+            set!("ttbr0_el1", root(n));
+            let between = now();
+            run_el0(owns, 0, 0);
+            samples[0].add(between - since, 1);
+            samples[1].add(now() - between, 1);
+        }
+    };
+    let names = [
+        "a TLBI of everything and another TTBR0",
+        "a program behind it",
+    ];
+    round(&mut names.map(Samples::beside));
+    let mut samples = [Samples::begin(names[0]), Samples::beside(names[1])];
+    (0..60).for_each(|_| round(&mut samples));
+    samples.into_iter().for_each(Samples::tell);
+}
+
+/// Goes through the kernel's code and then the program's, without a `TLBI` before it and with one.
+fn back_to_code(kernels: u64, owns: u64, names: [&'static str; 4]) {
+    // SAFETY: code of ours, which changes no register and returns.
+    let go: extern "C" fn() = unsafe { core::mem::transmute(kernels) };
+    for (is_after, first) in [(false, 0), (true, 2)] {
+        let mut kernels = Samples::begin(names[first]);
+        let mut own = Samples::beside(names[first + 1]);
+        for n in 0..200 {
+            if is_after {
+                maintain!("tlbi vmalle1");
+            }
+            let since = now();
+            go();
+            let between = now();
+            run_el0(owns, 0, 0);
+            let end = now();
+            if n >= 100 {
+                kernels.add(between - since, 1);
+                own.add(end - between, 1);
+            }
+        }
+        kernels.tell();
+        own.tell();
     }
 }

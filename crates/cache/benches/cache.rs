@@ -1219,11 +1219,16 @@ impl Walks for Entries {
     fn compare(&mut self, looks: &mut [Look]) {
         self.calls += 1;
         for look in looks {
-            let table = look.says.va >> 25 << 25;
-            let is_as_before =
-                |&(at, says): &(u16, u64)| self.says(table + u64::from(at) * PAGE).1 == says;
-            look.is_same = Some(look.says.entries.iter().all(is_as_before));
-            self.words += look.says.entries.len();
+            look.is_same = Some(true);
+            for its in &look.says.tables {
+                let table = its.va >> 25 << 25;
+                let is_as_before =
+                    |&(at, says): &(u16, u64)| self.says(table + u64::from(at) * PAGE).1 == says;
+                if !its.entries.iter().all(is_as_before) {
+                    look.is_same = Some(false);
+                }
+                self.words += its.entries.len();
+            }
         }
     }
 }

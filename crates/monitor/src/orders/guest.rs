@@ -16,7 +16,7 @@ use std::vec::Vec;
 
 use cache::{
     Addresses, Area, Asked, Cache, Entry, Found, Gates, Image, Key, Level, Look, MARKS, MarkSet,
-    Moment, Says, SiteId, Walks,
+    Moment, OfTable, Says, SiteId, Walks,
 };
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
@@ -1482,10 +1482,15 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
     let [first, other] = entries_of;
     assert_eq!((first.table, first.at, other.at), (other.table, 0, 1));
     let says = Arc::new(Says {
-        va: 0,
-        table: first.table,
-        means: first.means,
-        entries: entries_of.map(|entry| (entry.at, entry.says)).into(),
+        means: Some(first.means),
+        user: true,
+        is_own: false,
+        tables: vec![Arc::new(OfTable {
+            va: 0,
+            table: first.table,
+            entries: entries_of.map(|entry| (entry.at, entry.says)).into(),
+        })],
+        blocks: Vec::new(),
     });
     let mut now = |at, entry| {
         guest.cpus().write(0, at, entry);
@@ -1501,4 +1506,50 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
     assert_eq!(now(ROOT, to_last | NO_EL0), None);
     assert_eq!(now(ROOT, 0), None);
     assert_eq!(now(ROOT, to_last), Some(true));
+    // Of code that the kernel has for one ASID alone the vCPU knows as if it had looked at the pages, and loses it with the ASID.
+    let mut has_own = |entry, is_own| {
+        guest.cpus().write(0, LAST + 8, entry);
+        let kernels = Says {
+            user: false,
+            is_own,
+            ..(*says).clone()
+        };
+        let mut look = [Look::new(&Arc::new(kernels))];
+        codes.compare(&shared, &regime, &mut around, &mut look);
+        codes.has_own()
+    };
+    assert!(!has_own(entries[1], false));
+    assert!(!has_own(0, true));
+    assert!(has_own(entries[1], true));
+    // A page of a larger mapping of the kernel's, which no table of the last level has.
+    const BLOCK: u64 = 0x400_0000;
+    guest.cpus().write(0, ROOT + 8, tlb::block(BLOCK, true));
+    let its = Key {
+        frame: cache::frame(BLOCK + PAGE, PAGE_WORDS),
+        va_page: (1 << 25) + PAGE,
+        ctx: Ctx::EL1,
+    };
+    let mut page = [Asked::new(its)];
+    codes.look(&shared, &regime, &mut around, &mut page);
+    let [page] = page;
+    assert!(page.entry.is_none());
+    let by = page.found.unwrap();
+    let kernels = Arc::new(Says {
+        user: false,
+        blocks: vec![(its, by)],
+        ..(*says).clone()
+    });
+    let mut now = |at, entry| {
+        guest.cpus().write(0, at, entry);
+        let mut look = [Look::new(&kernels)];
+        codes.compare(&shared, &regime, &mut around, &mut look);
+        look[0].is_same
+    };
+    assert_eq!(now(ROOT + 8, tlb::block(BLOCK, true)), Some(true));
+    assert_eq!(now(ROOT + 8, tlb::block(BLOCK, false)), Some(false));
+    assert_eq!(now(ROOT + 8, tlb::block(2 * BLOCK, true)), Some(false));
+    assert_eq!(now(ROOT + 8, 0), Some(false));
+    assert_eq!(now(ROOT + 8, tlb::block(BLOCK, true)), Some(true));
+    // Its table is another one, so the block isn't asked for.
+    assert_eq!(now(ROOT, 0), None);
 }

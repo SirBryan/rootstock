@@ -88,7 +88,7 @@ use parts::{Counted, Parts};
 use placed::{Left, Placed, Units};
 use queue::Queue;
 use regions::{Cut, Region};
-pub use runs::{Asked, Look, Mapping, Said, Says, Sender, Walks};
+pub use runs::{Asked, Look, Mapping, OfTable, Said, Says, Sender, Walks};
 use runs::{Asking, Looks, Names, Runs, Turn};
 use stops::Stops;
 use store::PageDigest;

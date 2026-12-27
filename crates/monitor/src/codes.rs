@@ -12,8 +12,8 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
-use cache::{Asked, Cache, Key, Lines, Look, Mapping, Moment, Said, Sender};
-use mmu::{Access, Fault, Half, LastTable, Leaf, Op, Regime, Tables, Walker};
+use cache::{Asked, Cache, Key, Lines, Look, Mapping, Moment, OfTable, Said, Sender};
+use mmu::{Access, Fault, Half, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::Ready;
 use unit::{Ctx, SpaceId};
@@ -192,6 +192,12 @@ impl Codes {
         self.is_low || self.is_own
     }
 
+    /// Whether it has found code in the high half that is for one ASID alone.
+    #[cfg(test)]
+    pub(crate) const fn has_own(&self) -> bool {
+        self.is_own
+    }
+
     /// The page of code at `at`, an address without a tag. `check` says whether it may be run.
     pub(crate) fn page(
         &mut self,
@@ -279,14 +285,33 @@ impl Codes {
         around.by_hand(|tables| {
             let mut walker = Walker::new(tables, regime);
             for Look { says, is_same } in looks {
-                let table = walker.last_table(says.va, true);
-                let table =
-                    table.filter(|table| (table.packed(), means) == (says.table, says.means));
-                let is_its = |table: &LastTable, &(at, entry): &(u16, u64)| {
-                    table.entry(tables, at) == Some(entry)
+                // `None`: there is another table.
+                let mut of = |its: &OfTable| {
+                    let table = walker.last_table(its.va, says.user)?;
+                    (table.packed() == its.table).then(|| {
+                        let mut entries = its.entries.iter();
+                        entries.all(|&(at, entry)| table.entry(tables, at) == Some(entry))
+                    })
                 };
-                *is_same =
-                    table.map(|table| says.entries.iter().all(|entry| is_its(&table, entry)));
+                let is_so = says.means.is_none_or(|its| its == means);
+                let mut all = is_so
+                    .then(|| {
+                        says.tables
+                            .iter()
+                            .try_fold(true, |all, its| Some(all & of(its)?))
+                    })
+                    .flatten();
+                for (key, by) in &says.blocks {
+                    if all == Some(true) {
+                        let walked = walker.walk_in_last(key.va_page, says.user).ok();
+                        all = Some(
+                            walked.and_then(|(leaf, _)| found(&leaf, key, regime)) == Some(*by),
+                        );
+                    }
+                }
+                *is_same = all;
+                // As a look at each page would have it. Whoever looked first has told all others.
+                self.is_own |= !says.user && says.is_own && *is_same == Some(true);
             }
         });
     }
