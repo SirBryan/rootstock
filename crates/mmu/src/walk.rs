@@ -67,8 +67,11 @@ impl<'a, T: Tables> Noted<'a, T> {
     pub(crate) fn beside(&self, leaf: &Leaf, pa_bits: u32) -> Beside {
         let mut beside = [None; TOGETHER - 1];
         let (at, word) = match self.words[self.count.get().saturating_sub(1)].get() {
-            // Not one of a run: its address is that of the whole, and so is `leaf`.
-            (at, Some(word)) if leaf.level == 3 && word & RUN == 0 => (at, word),
+            // Not one of a run: its address is that of the whole, and so is `leaf`. Nor a device's: what lies beside it may be no plain
+            // memory, where this is.
+            (at, Some(word)) if leaf.level == 3 && word & RUN == 0 && !leaf.allows.device => {
+                (at, word)
+            }
             _ => return beside,
         };
         let address = ones(leaf.bits, 48);
@@ -774,6 +777,8 @@ mod tests {
             sctlr: 1,
             tcr: 17 | 2 << 14 | 1 << 23 | 5 << 32 | u64::from(flat) << 41,
             ttbr0: table,
+            // Plain memory, and what bit 2 of an entry makes a device's.
+            mair: 0xff,
             pa_bits,
             ..Registers::default()
         };
@@ -800,7 +805,8 @@ mod tests {
                     // A few entries of a few tables: to other tables and pages, with rights above them, or to nothing.
                     let at = AT + below(PAGES) * PAGE + below(3) * 8;
                     let rights = [0, 0, 1 << 59, 1 << 60, 1 << 61, 1 << 62][below(6) as usize];
-                    let entry = (AT + below(PAGES) * PAGE) | 0x443 | rights;
+                    let device = [0, 0, 0, 4][below(4) as usize];
+                    let entry = (AT + below(PAGES) * PAGE) | 0x443 | rights | device;
                     let entry = if below(6) == 0 { 0 } else { entry };
                     memory.words.borrow_mut().insert(at, entry);
                 }
@@ -831,6 +837,7 @@ mod tests {
             }
             if let Ok(leaf) = expected {
                 for (va, pa) in tables.beside(&leaf, pa_bits).into_iter().flatten() {
+                    assert!(!leaf.allows.device);
                     assert_eq!(
                         walk(&memory, &regime, va, user),
                         Ok(Leaf { va, pa, ..leaf })

@@ -914,6 +914,25 @@ fn a_devices_page_is_mapped_where_it_is_plain_memory() {
     }
 }
 
+/// A card has its registers beside its memory, and both are a device's to ARM.
+#[test]
+fn a_devices_plain_memory_does_not_bring_what_lies_beside_it() {
+    const DEVICE: u64 = 4;
+    let (machine, shape) = machine(false, 16);
+    let mut one = One::new(&machine, shape);
+    let page = |plain| {
+        let mut all = (0..64).map(|page| MEMORY + page * PAGE);
+        all.find(|&pa| is_plain(pa, PAGE) == plain).unwrap()
+    };
+    let (memory, registers) = (page(true), page(false));
+    one.set(NEAR, memory | OPEN | DEVICE);
+    one.set(NEAR + PAGE, registers | OPEN | DEVICE);
+    one.touch(NEAR);
+    assert_eq!(one.reach(NEAR + PAGE), None);
+    let filled = one.fill(NEAR + PAGE);
+    assert!(matches!(filled, Ok(Filled::ByHand(leaf)) if leaf.pa == registers));
+}
+
 #[test]
 fn with_translation_off_memory_is_mapped_at_its_own_address() {
     let (machine, shape) = machine(false, 16);
