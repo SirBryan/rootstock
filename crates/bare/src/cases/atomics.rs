@@ -1,0 +1,70 @@
+//! What each kind of atomic and ordered access takes where nobody else has its line, as nearly all have it in an operating system's
+//! kernel: locks and counters. A loop does one and nothing else; the first part is the loop alone.
+use core::arch::asm;
+
+use crate::cases::{Samples, now};
+use crate::mmu::{Granule, climb, fresh, reach};
+
+const TIMES: u64 = 4096;
+
+pub(crate) fn run() -> ! {
+    climb(Granule::K16, main)
+}
+
+macro_rules! part {
+    ($name:literal, $at:expr, $($code:literal),+) => {{
+        let round = || {
+            // SAFETY: the code reads and writes the 16 bytes at `$at` and changes these registers.
+            unsafe {
+                asm!(".arch_extension lse", "2:", $($code,)+ "subs {n}, {n}, #1", "b.ne 2b",
+                    n = inout(reg) TIMES => _, in("x9") $at, inout("x1") 1_u64 => _, out("x2") _, inout("x3") 0_u64 => _,
+                    out("x4") _, out("x5") _, options(nostack))
+            }
+        };
+        (0..64).for_each(|_| round());
+        let mut samples = Samples::begin($name);
+        while !samples.is_full() {
+            let since = now();
+            (0..4).for_each(|_| round());
+            samples.add(now() - since, 4 * TIMES);
+        }
+        samples.tell();
+    }};
+}
+
+extern "C" fn main() {
+    let at: *mut u64 = reach(fresh(1));
+    part!("the loop alone", at, "nop");
+    part!("LDADD", at, "ldadd x1, x2, [x9]");
+    part!("LDADDAL of 4 bytes", at, "ldaddal w1, w2, [x9]");
+    part!("STADD", at, "stadd x1, [x9]");
+    part!("LDSET", at, "ldset x1, x2, [x9]");
+    part!("STCLR", at, "stclr x1, [x9]");
+    part!("SWP", at, "swp x1, x2, [x9]");
+    part!("LDR and CASAL", at, "ldr x2, [x9]", "casal x2, x1, [x9]");
+    part!(
+        "a lock taken by CASA and given back by STLR",
+        at,
+        "mov w2, wzr",
+        "casa w2, w1, [x9]",
+        "stlr wzr, [x9]"
+    );
+    part!(
+        "LDXR and STXR",
+        at,
+        "ldxr x2, [x9]",
+        "add x2, x2, #1",
+        "stxr w4, x2, [x9]"
+    );
+    part!(
+        "CASPAL",
+        at,
+        "ldp x2, x3, [x9]",
+        "mov x4, x2",
+        "mov x5, x3",
+        "caspal x2, x3, x4, x5, [x9]"
+    );
+    part!("LDAR", at, "ldar x2, [x9]");
+    part!("STLR", at, "stlr x1, [x9]");
+    part!("DMB ISH", at, "dmb ish");
+}

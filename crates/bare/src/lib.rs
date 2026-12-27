@@ -142,6 +142,7 @@ pub const COUNTED: u64 = 2;
 pub const CASES: &[Case] = cases! {
     "all" 1
     "apps" 1
+    "atomics" 1
     "branches" 1
     "calls" 1
     "device" 1
@@ -154,6 +155,7 @@ pub const CASES: &[Case] = cases! {
     "hash" 1 x86 14
     "far" 1
     "kernel-calls" 1
+    "kernel-code" 1
     "kicks" 4
     "lookup" 1
     "own-page" 4

@@ -8,6 +8,7 @@
 //! in no sample, as it is translated then.
 mod all;
 mod apps;
+mod atomics;
 mod begin;
 mod branches;
 mod calls;
@@ -22,6 +23,7 @@ mod far;
 mod fill;
 mod hash;
 mod kernel_calls;
+mod kernel_code;
 mod kicks;
 mod lookup;
 mod own_page;
@@ -46,6 +48,7 @@ pub(crate) fn run(number: usize, name: &str) {
     match name {
         "all" => all::run(),
         "apps" => apps::run(),
+        "atomics" => atomics::run(),
         "branches" => branches::run(),
         "calls" => calls::run(),
         "device" => device::run(),
@@ -58,6 +61,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "far" => far::run(),
         "hash" => hash::run(),
         "kernel-calls" => kernel_calls::run(),
+        "kernel-code" => kernel_code::run(),
         "kicks" => kicks::run(),
         "lookup" => lookup::run(),
         "send" => send::run(),

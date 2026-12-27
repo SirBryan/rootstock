@@ -81,6 +81,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | Case | Shape |
 |---|---|
 | `all` | A vCPU goes from one of two programs to the other with a `TLBI` of everything. The kernel has pages below 76 tables and 160 blocks; before each `TLBI` nothing is written to the tables, or 3 pieces of 4 KiB of the kernel's, or 7 of the program's as well |
+| `atomics` | EL1 does one kind of atomic or ordered access in a loop, on a line that nobody else has: LDADD, LDSET, CAS, exclusives, STLR and others |
 | `branches` | A conditional branch whose target wants a register that only the other way has used, taken and not taken |
 | `calls` | A program calls its kernel by `svc`, again and again |
 | `exits` | EL1 reads a register that the machine answers, and calls the firmware, each again and again from one place: ways out of the code and back |
@@ -95,6 +96,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `kernel-calls` | EL1 calls functions of 20 instructions through a register, within 1 MiB of code: from 1, 64 or 1024 places, each to one of its own, to two in turn or to one of four, and from one place to any of 16 or 4096. Beside them the same by name |
 | `begin` | A small program from its begin to its end, on one vCPU and on four at once: a new space, 384 functions of libraries that all programs share, 256 pages by a fault, a quarter of them copied when they are written to, 192 calls of the kernel, and a `TLBI` for each range at the end. Each part for itself, and then all as it goes, with code of the kernel and the program between, which nobody ran for a while |
 | `hash` | SHA-256 of 16 KiB by the CPU's own instructions, as a kernel does it for each page of code and libraries that it brings in |
+| `kernel-code` | EL1 goes through 1024, 4096 or 16,384 functions of some 32 instructions, each called once by name in a round: in the order in which they first ran, in another one, and that with what is rare having run between them |
 | `kicks` | A vCPU does a `TLBI` by address and a `DSB` for a page, of code or not, while three others run code that has nothing to do with it, is in the same program, or in the page's run. It also says what that costs them |
 | `lookup` | Calls through a register to 64 up to 32,000 places all over 64 MiB of code, some of them much more often than others, and to libraries that begin at like addresses |
 | `own-page` | A kernel does a `TLBI` for a page of the program that it goes back to, on the same vCPU: one that stays, and one that goes and comes back. Alone, and while three others run another program |
