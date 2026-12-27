@@ -1637,10 +1637,10 @@ fn kept() {
     }
     const EACH: usize = PAGES * 25;
     let identity = Identity {
-        translator: 1,
-        plan: 1,
-        host_features: 0,
-        guest_features: 0,
+        units: 1,
+        settings: 1,
+        cpu: 0,
+        guest: 0,
     };
     for threads in THREADS {
         let kept = Kept::open(&Nowhere, identity, Room::of(1 << 30));

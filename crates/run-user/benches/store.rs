@@ -105,7 +105,7 @@ mod bench {
         let mut state = 0x9e37_79b9_7f4a_7c15;
         let pages: Vec<Vec<u32>> = (0..PAGES).map(|_| page(&mut state)).collect();
         let plan = Plan::new(Features::default());
-        let mut translator = Translator::new(plan.clone());
+        let mut translator = Translator::new(plan);
         let (code, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
         let cache = Cache::new(user, kernel, 1, 4096);
         let place = |page: usize, unit: &Image| {
@@ -121,7 +121,7 @@ mod bench {
 
         let path = std::env::temp_dir().join(format!("rootstock-bench-{}", std::process::id()));
         let file = StoreFile::open(&path)?;
-        let by = identity(&plan, [0; 2])?;
+        let by = identity(&translator, [0; 2]);
         // Next to nothing stays at hand, so what this run has made it reads again.
         let room = Room {
             at_hand: 1 << 20,

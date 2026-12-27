@@ -1,5 +1,7 @@
-use alloc::format;
-use alloc::string::ToString;
+extern crate std;
+
+use std::format;
+use std::string::ToString;
 
 use a64::decode;
 

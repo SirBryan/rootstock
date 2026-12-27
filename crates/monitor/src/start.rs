@@ -150,6 +150,7 @@ pub(crate) fn physical<T>(of: *const T) -> u64 {
 }
 
 /// The image's code and constants, which nothing writes and in which no address is.
+#[cfg(feature = "counts")]
 pub(crate) fn text() -> &'static [u8] {
     let len = &raw const DATA_START as u64 - image();
     // SAFETY: the linker put them there, and they are mapped read-only for good.

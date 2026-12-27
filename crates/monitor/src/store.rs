@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 use abi::{Do, Item};
 use cache::store::{Act, File, Identity, Kept, Room, Sink};
 use state::Plan;
+use xlate::{MadeBy, Maker};
 
 use crate::counts::{self, What};
 use crate::layout::{self, Layout, PAGE, STORE_MAX};
@@ -42,16 +43,26 @@ pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
     if !file {
         (room.at_hand, room.waiting) = (shares.kept as usize - room.profiles, 0);
     }
-    Kept::open(
+    let MadeBy {
+        sources,
+        settings,
+        cpu,
+    } = Maker::new(plan.clone()).made_by();
+    let kept = Kept::open(
         &Disk,
         Identity {
-            translator: if file { build() } else { 0 },
-            plan: plan.id,
-            host_features: plan.features.0,
-            guest_features: 0,
+            units: sources,
+            settings,
+            cpu,
+            guest: 0,
         },
         room,
-    )
+    );
+    log::log!(
+        "monitor: units are made by {sources:016x}; the translation file: {}",
+        kept.found()
+    );
+    kept
 }
 
 /// Gives the VMM a little of what is not in the file yet, if its page got nothing more for a while. For a vCPU before it sleeps.
@@ -74,13 +85,6 @@ pub(crate) fn finish(kept: &Kept<'_>) {
             break;
         }
     }
-}
-
-/// A number for this build of the monitor, and so of its translator: a digest of its code and constants, in
-/// which its place in memory changes nothing.
-fn build() -> u32 {
-    let [a, b, c, d, ..] = image::sha256::digest(start::text());
-    u32::from_le_bytes([a, b, c, d])
 }
 
 impl File for Disk {

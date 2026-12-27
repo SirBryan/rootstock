@@ -1527,10 +1527,10 @@ struct Did {
 }
 
 const IDENTITY: Identity = Identity {
-    translator: 0,
-    plan: 0,
-    host_features: 0,
-    guest_features: 0,
+    units: 0,
+    settings: 0,
+    cpu: 0,
+    guest: 0,
 };
 
 fn runs_in_a_row(limit: usize, code: usize, short: bool) -> [Did; 3] {

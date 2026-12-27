@@ -15,5 +15,8 @@ checks = []
 [dependencies]
 unit = { workspace = true }
 
+[build-dependencies]
+made-of = { workspace = true }
+
 [lints]
 workspace = true

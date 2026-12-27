@@ -441,12 +441,13 @@ fn the_translation_file_has_the_pointer_that_a_library_chose_at_its_first_call()
     // How many units had to be made again.
     let run = || {
         let store = StoreFile::open(&path).unwrap();
-        let kept = Kept::open(&store, identity(&plan, HWCAP).unwrap(), Room::of(8 << 20));
+        let mut translator = Translator::new(plan.clone());
+        let kept = Kept::open(&store, identity(&translator, HWCAP), Room::of(8 << 20));
         let end = run_user::run_then(
             &program,
             HWCAP,
             &mut StdOs::new().unwrap(),
-            &mut Translator::new(plan.clone()),
+            &mut translator,
             &plan,
             Some(&kept),
             |cache| cache.tally().tagged,
@@ -482,8 +483,8 @@ fn units_made_for_another_plan_are_not_taken_from_the_translation_file() {
     let run = |plan: &Plan| {
         let store = StoreFile::open(&path).unwrap();
         let before = batches(&path).len();
-        let kept = Kept::open(&store, identity(plan, HWCAP).unwrap(), Room::of(8 << 20));
         let mut translator = Translator::new(plan.clone());
+        let kept = Kept::open(&store, identity(&translator, HWCAP), Room::of(8 << 20));
         let mut os = StdOs::new().unwrap();
         let end = run_user::run(&program, HWCAP, &mut os, &mut translator, plan, Some(&kept));
         assert!(matches!(end, Ok(End::Status(7))), "{end:?}");

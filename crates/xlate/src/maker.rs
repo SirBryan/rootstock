@@ -1,5 +1,7 @@
 //! The translator with the settings of a machine.
 
+use core::hash::{Hash, Hasher};
+
 use a64::{Addr, Inst, Reg};
 use state::Plan;
 use unit::{Ctx, Hints, Peek, Unit};
@@ -12,6 +14,32 @@ pub(crate) const LIMIT: u32 = 512;
 /// two. Most of these requests can't be refused, so whoever has less makes room before it translates.
 /// `tests/memory.rs` holds it.
 pub const MOST_BYTES: usize = 5 << 19;
+
+/// What a unit is made by: [`Maker::made_by`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MadeBy {
+    /// Of this crate and all that it depends on.
+    pub sources: u64,
+    /// Of the machine that it is for.
+    pub settings: u64,
+    /// The features of the host's CPU that it uses.
+    pub cpu: u64,
+}
+
+/// FNV-1a, which is the same everywhere. There are few settings to be told apart.
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 /// Makes units for one machine's plan.
 #[derive(Clone, Debug)]
@@ -26,6 +54,27 @@ impl Maker {
         Maker {
             plan,
             buffers: Buffers::default(),
+        }
+    }
+
+    /// What a unit of this one depends on beside its words and context. Two that say the same make the same units, or such as are
+    /// right for each other.
+    #[must_use]
+    pub fn made_by(&self) -> MadeBy {
+        // Whoever adds something here has to say which part of it that is.
+        let Maker { plan, buffers: _ } = self;
+        let Plan {
+            id,
+            map,
+            general,
+            features,
+        } = plan;
+        let mut settings = Fnv(0xcbf2_9ce4_8422_2325);
+        (id, map, general).hash(&mut settings);
+        MadeBy {
+            sources: crate::MADE_OF,
+            settings: settings.0,
+            cpu: features.0,
         }
     }
 

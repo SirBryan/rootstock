@@ -16,7 +16,6 @@ cache.workspace = true
 libc.workspace = true
 linux-user.workspace = true
 runtime.workspace = true
-sha2.workspace = true
 state.workspace = true
 unit.workspace = true
 

@@ -83,7 +83,6 @@ fn start() -> Result<u8, String> {
 mod host {
     use std::error::Error;
     use std::ffi::OsStr;
-    use std::io;
     use std::path::Path;
 
     use by_hand::Translator;
@@ -103,11 +102,12 @@ mod host {
         const ROOM: Room = Room::of(128 << 20);
         let plan = Plan::new(features());
         let store = store
-            .map(|path| Ok((StoreFile::open(Path::new(path))?, identity(&plan, HWCAP)?)))
+            .map(|path| StoreFile::open(Path::new(path)))
             .transpose()
-            .map_err(|error: io::Error| format!("the translation file: {error}"))?;
-        let kept = store.as_ref().map(|(file, by)| Kept::open(file, *by, ROOM));
+            .map_err(|error| format!("the translation file: {error}"))?;
         let mut translator = Translator::new(plan.clone());
+        let by = identity(&translator, HWCAP);
+        let kept = store.as_ref().map(|file| Kept::open(file, by, ROOM));
         Ok(run_user::run(
             program,
             HWCAP,

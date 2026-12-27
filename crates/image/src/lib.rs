@@ -16,6 +16,8 @@ pub mod source;
 pub use image::*;
 pub use join::join;
 
+include!(concat!(env!("OUT_DIR"), "/made_of.rs"));
+
 /// The largest ARM page.
 pub const PAGE: u64 = 16384;
 /// How many pages a region may have words of, and so of how many runs.

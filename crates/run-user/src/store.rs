@@ -7,9 +7,8 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use by_hand::{MadeBy, Translator};
 use cache::store::{Act, Identity, Sink};
-use sha2::{Digest, Sha256};
-use state::Plan;
 
 /// A translation file: a sparse one that always has this length, unless it was longer.
 pub struct StoreFile {
@@ -112,19 +111,20 @@ impl Sink for StoreFile {
     }
 }
 
-/// What this program's units are made by and for. Another build of it is another translator.
-///
-/// # Errors
-/// What the system says of this program's own file.
-pub fn identity(plan: &Plan, hwcap: [u64; 2]) -> io::Result<Identity> {
-    let program = std::fs::read(std::env::current_exe()?)?;
-    let [a, b, c, d, ..] = <[u8; 32]>::from(Sha256::digest(program));
-    Ok(Identity {
-        translator: u32::from_le_bytes([a, b, c, d]),
-        plan: plan.id,
-        host_features: plan.features.0,
-        guest_features: hwcap[0] ^ hwcap[1].rotate_left(32),
-    })
+/// What the units of a translator are made by and for, for a guest that is told of these features.
+#[must_use]
+pub fn identity(translator: &Translator, hwcap: [u64; 2]) -> Identity {
+    let MadeBy {
+        sources,
+        settings,
+        cpu,
+    } = translator.made_by();
+    Identity {
+        units: sources,
+        settings,
+        cpu,
+        guest: hwcap[0] ^ hwcap[1].rotate_left(32),
+    }
 }
 
 #[cfg(test)]

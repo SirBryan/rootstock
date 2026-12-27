@@ -4,7 +4,7 @@ use a64::{Addr, Extend, Inst, Reg, Wb, decode};
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
-use xlate::{Maker, base, cleans_address, goes_on};
+use xlate::{MadeBy, Maker, base, cleans_address, goes_on};
 
 use crate::{memory, soft};
 
@@ -16,6 +16,12 @@ impl Translator {
     #[must_use]
     pub fn new(plan: Plan) -> Translator {
         Translator(Maker::new(plan))
+    }
+
+    /// What its units depend on.
+    #[must_use]
+    pub fn made_by(&self) -> MadeBy {
+        self.0.made_by()
     }
 }
 

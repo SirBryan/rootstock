@@ -13,14 +13,14 @@ use core::ops::Range;
 
 use super::sums::sum;
 use super::table::{Has, Shape};
-use super::{ALIGN, File};
+use super::{ALIGN, Differs, File, IDENTITY};
 use image::reader::{Reader, Short};
 
 /// A head starts with this. Its last byte is the version of the form.
-const MAGIC: [u8; 8] = *b"rootrng\x02";
+const MAGIC: [u8; 8] = *b"rootrng\x03";
 const HEADS: u64 = 2;
-/// Magic, nine numbers, and a sum of these.
-const HEAD: usize = 8 + 8 * 9 + 8;
+/// Magic, nine numbers, the identity of the units that were written last, and a sum of these.
+const HEAD: usize = 8 + 8 * 9 + IDENTITY + 8;
 /// So many blocks behind the last batch the head says that there may be more: 2 MiB. A start looks at each for one.
 const AHEAD: u64 = 512;
 /// A file with fewer blocks is not used.
@@ -43,6 +43,8 @@ pub(super) struct Ring {
     /// The number of this start: one more than that of any that has written a head. This one has written none yet.
     start: u32,
     is_new: bool,
+    /// For which identity units go there, or went.
+    by: [u8; IDENTITY],
     shape: Shape,
 }
 
@@ -126,6 +128,7 @@ impl Ring {
             has: Has::default(),
             start: 1,
             is_new: true,
+            by: [0; IDENTITY],
             shape,
         };
         (new, false)
@@ -173,12 +176,20 @@ impl Ring {
             has: Has { wide, rows },
             start: u32::try_from(start).map_err(|_| Short)?,
             is_new: true,
+            by: read.array()?,
             shape,
         })
     }
 
     pub(super) const fn start(&self) -> u32 {
         self.start
+    }
+
+    /// From now on units of this identity go there. In what it differs from that before.
+    pub(super) fn taken_by(&mut self, identity: &[u8; IDENTITY]) -> Option<Differs> {
+        let differs = Differs::of(&self.by, identity);
+        self.by = *identity;
+        differs
     }
 
     pub(super) const fn shape(&self) -> Shape {
@@ -279,7 +290,8 @@ impl Ring {
             self.start.into(),
         ];
         let numbers = numbers.iter().flat_map(|number| number.to_le_bytes());
-        for (to, byte) in head.iter_mut().zip(MAGIC.into_iter().chain(numbers)) {
+        let all = MAGIC.into_iter().chain(numbers).chain(self.by);
+        for (to, byte) in head.iter_mut().zip(all) {
             *to = byte;
         }
         let written = sum(at as u64, &head[..HEAD - 8]);

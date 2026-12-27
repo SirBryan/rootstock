@@ -119,7 +119,7 @@ pub enum FlagsAt {
 }
 
 /// Where an ARM register is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Home {
     /// In the host register with this number.
     Reg(u8),
@@ -132,7 +132,7 @@ pub enum Home {
 }
 
 /// Where every ARM register is at some point of a unit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RegisterMap {
     /// X0 to X30, then SP.
     pub x: [Home; 32],

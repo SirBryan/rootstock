@@ -26,10 +26,10 @@ const CODE: usize = 420;
 /// The part of the machine's memory that the monitor gives to what is kept.
 const ROOM: Room = Room::of(256 << 20);
 const IDENTITY: Identity = Identity {
-    translator: 1,
-    plan: 1,
-    host_features: 0,
-    guest_features: 0,
+    units: 1,
+    settings: 1,
+    cpu: 0,
+    guest: 0,
 };
 static PAGE: [u32; 4096] = [0; 4096];
 

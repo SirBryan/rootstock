@@ -48,9 +48,11 @@ use state::Plan;
 use unit::{Ctx, Peek, Stub, Unit, Words};
 
 use emit::{Done, Emitter, Uncovered};
-pub use maker::{MOST_BYTES, Maker, base};
+pub use maker::{MOST_BYTES, MadeBy, Maker, base};
 pub use region::goes_on;
 pub use system::{DC_ZVA, cleans_address};
+
+include!(concat!(env!("OUT_DIR"), "/made_of.rs"));
 
 /// What to translate.
 #[derive(Clone, Copy, Debug)]

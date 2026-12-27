@@ -15,3 +15,4 @@ mod translator;
 pub use memory::{Plain, access};
 pub use soft::{TAGS, operate};
 pub use translator::{Translator, reach};
+pub use xlate::MadeBy;

@@ -38,6 +38,8 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::array::from_fn;
+use core::fmt;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,8 +57,9 @@ pub use sums::PageDigest;
 use sums::sum;
 use table::{Filter, Shape};
 
-/// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x10";
+/// A batch starts with this. Its last byte is the version of the form. Raise it too with the mend of any fault by which a wrong unit may
+/// have got into a file, wherever that was: a monitor with the same translator goes on with the file, and no digest can know of it.
+pub const MAGIC: [u8; 8] = *b"rootstk\x11";
 
 /// Batches start at multiples of this.
 pub const ALIGN: usize = 4096;
@@ -70,17 +73,79 @@ pub trait File: Sync {
     fn read(&self, at: usize, to: &mut [u8]) -> bool;
 }
 
-/// What units were made by and for. Units of another identity are of no use.
+/// What units were made by and for. Units of another identity are of no use. What their bytes mean is a part of it that nobody has to
+/// give: [`image::MADE_OF`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
-    /// The translator's version.
-    pub translator: u32,
-    /// The register plan's number.
-    pub plan: u32,
-    /// The features of the host's CPU the code uses.
-    pub host_features: u64,
-    /// The features the guest's ID registers tell of.
-    pub guest_features: u64,
+    /// Of the sources of all that makes units.
+    pub units: u64,
+    /// Of the translator's settings.
+    pub settings: u64,
+    /// The features of the host's CPU that the code uses.
+    pub cpu: u64,
+    /// The features that the guest's ID registers tell of.
+    pub guest: u64,
+}
+
+/// In what an identity is another than that of whoever wrote to the file last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Differs([bool; PARTS.len()]);
+
+/// What a start found in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// There is no file.
+    Nothing,
+    Empty,
+    /// It is of an earlier version, or damaged where it begins.
+    AnotherForm,
+    /// It was written last for the same identity.
+    Its,
+    /// For another. What it has for that stays, but this start has no use for it.
+    Others(Differs),
+}
+
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Found::Nothing => f.write_str("there is none"),
+            Found::Empty => f.write_str("it is empty"),
+            Found::AnotherForm => f.write_str("it has another form, and begins anew"),
+            Found::Its => f.write_str("it was written by the same translator"),
+            Found::Others(differs) => write!(
+                f,
+                "it was written last by another translator, whose units are of no use here: other are {differs}"
+            ),
+        }
+    }
+}
+
+/// The parts of an identity, as it is written.
+const PARTS: [&str; 5] = [
+    "the sources of what makes units",
+    "the form of units",
+    "the translator's settings",
+    "the CPU's features",
+    "the guest's features",
+];
+
+impl Differs {
+    fn of(one: &[u8; IDENTITY], other: &[u8; IDENTITY]) -> Option<Differs> {
+        let mut parts = one.chunks(8).zip(other.chunks(8));
+        let differs = from_fn(|_| parts.next().is_some_and(|(one, other)| one != other));
+        (one != other).then_some(Differs(differs))
+    }
+}
+
+impl fmt::Display for Differs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let parts = PARTS.iter().zip(self.0).filter(|(_, differs)| *differs);
+        for (n, (part, _)) in parts.enumerate() {
+            f.write_str(if n == 0 { "" } else { ", " })?;
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
 }
 
 /// What a record is. One that this monitor doesn't know is passed over.
@@ -112,12 +177,7 @@ impl Kind {
 }
 
 /// The identity of the batches with profiles.
-const PROFILES: Identity = Identity {
-    translator: u32::MAX,
-    plan: 0,
-    host_features: 0,
-    guest_features: 0,
-};
+const PROFILES: [u8; IDENTITY] = [0xff; IDENTITY];
 
 /// What earlier runs of a page have shown, for whoever makes units of it. The store doesn't look into it: whoever writes it says
 /// in it by which rules.
@@ -142,7 +202,7 @@ impl Profile {
 
 /// Magic, identity, place, length, count, 4 bytes to spare.
 const FIXED: usize = 8 + IDENTITY + 8 + 8 + 4 + 4;
-const IDENTITY: usize = 24;
+const IDENTITY: usize = 8 * PARTS.len();
 const HEADER: usize = FIXED + 8;
 const INDEX_ROW: usize = 8 + 8 + 4 + 4 + 4 + 4;
 /// The most records a batch has. So nobody makes room for more because of a damaged count.
@@ -283,15 +343,15 @@ impl Batch {
     }
 
     /// What the start with this number writes. None: there is no memory for it.
-    fn written(&self, identity: &Identity, start: u32) -> Option<Written> {
+    fn written(&self, identity: &[u8; IDENTITY], start: u32) -> Option<Written> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(self.size()).ok()?;
         let first = HEADER + self.records * INDEX_ROW;
         bytes.resize(first, 0);
         let mut head = Vec::with_capacity(FIXED);
         head.extend(MAGIC);
-        put_identity(&mut head, identity);
-        let place = place(&head[8..]);
+        head.extend(identity);
+        let place = place(identity);
         let mut rows = Vec::with_capacity(self.records * INDEX_ROW);
         let mut records = Vec::with_capacity(self.records);
         for (&(page, ctx), its) in &self.pages_with {
@@ -525,16 +585,27 @@ struct Opened {
     newest: Vec<Record>,
     /// From this place on they are left out.
     unnoted: Option<u64>,
+    /// Whether there was a file, and what in it.
+    found: Found,
 }
 
 impl Store {
     /// Reads what a start needs. `most`: so many rows of the newest batches there is room for.
-    fn open(file: &dyn File, identity: &Identity, most: usize) -> Opened {
-        let (mut ring, _) = Ring::open(file);
+    fn open(file: &dyn File, wanted: &[[u8; IDENTITY]; 2], most: usize) -> Opened {
+        let (mut ring, is_known) = Ring::open(file);
+        let mut first = [0; 8];
+        let is_empty = !file.read(0, &mut first) || first == [0; 8];
+        let found = match (is_known, ring.taken_by(&wanted[0])) {
+            (true, None) => Found::Its,
+            (true, Some(differs)) => Found::Others(differs),
+            (false, _) if file.size() == 0 => Found::Nothing,
+            (false, _) if is_empty => Found::Empty,
+            (false, _) => Found::AnotherForm,
+        };
         let filter = Filter::open(file, ring.shape(), ring.wide());
         let store = Store {
             shape: ring.shape(),
-            places: wanted(identity).map(|wanted| place(&wanted)),
+            places: wanted.each_ref().map(|wanted| place(wanted)),
             used: (0..USED / 64).map(|_| AtomicU64::new(0)).collect(),
         };
         let (mut newest, mut unnoted) = (Vec::new(), None);
@@ -564,6 +635,7 @@ impl Store {
             filter,
             newest,
             unnoted,
+            found,
         }
     }
 
@@ -605,13 +677,18 @@ impl Store {
 
 /// The identities of the batches that count: those with units, and with profiles.
 fn wanted(identity: &Identity) -> [[u8; IDENTITY]; 2] {
-    [identity, &PROFILES].map(|identity| {
-        let mut wanted = Vec::with_capacity(IDENTITY);
-        put_identity(&mut wanted, identity);
-        let mut its = [0; IDENTITY];
-        its.copy_from_slice(&wanted);
-        its
-    })
+    let Identity {
+        units,
+        settings,
+        cpu,
+        guest,
+    } = *identity;
+    let mut its = [0; IDENTITY];
+    let parts = [units, image::MADE_OF, settings, cpu, guest];
+    for (to, part) in its.chunks_mut(8).zip(parts) {
+        to.copy_from_slice(&part.to_le_bytes());
+    }
+    [its, PROFILES]
 }
 
 /// A whole batch's index.
@@ -699,13 +776,6 @@ fn place(identity: &[u8]) -> u64 {
     sum(0, identity)
 }
 
-fn put_identity(out: &mut Vec<u8>, identity: &Identity) {
-    out.extend(identity.translator.to_le_bytes());
-    out.extend(identity.plan.to_le_bytes());
-    out.extend(identity.host_features.to_le_bytes());
-    out.extend(identity.guest_features.to_le_bytes());
-}
-
 /// A file that is here already.
 #[cfg(test)]
 pub(crate) struct Bytes<'a>(pub(crate) &'a [u8]);
@@ -727,10 +797,10 @@ mod tests {
     use super::*;
 
     pub(super) const IDENTITY: Identity = Identity {
-        translator: 1,
-        plan: 2,
-        host_features: 3,
-        guest_features: 4,
+        units: 1,
+        settings: 2,
+        cpu: 3,
+        guest: 4,
     };
 
     /// The page that units are made from.
@@ -843,7 +913,7 @@ mod tests {
             for (page, ctx, unit) in units {
                 assert!(batch.add(*page, *ctx, &image(unit)));
             }
-            let written = batch.written(identity, 1).unwrap();
+            let written = batch.written(&wanted(identity)[0], 1).unwrap();
             assert!(
                 written.bytes.len() <= batch.size() && written.bytes.len().is_multiple_of(ALIGN)
             );
@@ -867,7 +937,7 @@ mod tests {
 
     /// Where the file says that records are, by the order in it, whether they are in its table or not.
     pub(super) fn records(file: &dyn File) -> Vec<Record> {
-        let Opened { ring, newest, .. } = Store::open(file, &IDENTITY, usize::MAX);
+        let Opened { ring, newest, .. } = Store::open(file, &wanted(&IDENTITY), usize::MAX);
         let slots = 0..ring.wide();
         let table = slots.flat_map(|slot| ring.shape().read(file, slot));
         let mut all: Vec<Record> = table.chain(newest).collect();
@@ -879,7 +949,7 @@ mod tests {
 
     /// The records of a page's units.
     pub(super) fn units(file: &dyn File, page: PageDigest, ctx: Ctx) -> Vec<Vec<u8>> {
-        let Opened { store, ring, .. } = Store::open(file, &IDENTITY, usize::MAX);
+        let Opened { store, ring, .. } = Store::open(file, &wanted(&IDENTITY), usize::MAX);
         let [its, _] = store.salted((page, ctx));
         let mut records = records(file);
         records.retain(|record| record.key() == its);
@@ -921,19 +991,16 @@ mod tests {
         let (a, b) = (full(0), full(4));
         let others = [
             Identity {
-                translator: 9,
+                units: 9,
                 ..IDENTITY
             },
             Identity {
-                plan: 9,
+                settings: 9,
                 ..IDENTITY
             },
+            Identity { cpu: 9, ..IDENTITY },
             Identity {
-                host_features: 9,
-                ..IDENTITY
-            },
-            Identity {
-                guest_features: 9,
+                guest: 9,
                 ..IDENTITY
             },
         ];
@@ -945,7 +1012,7 @@ mod tests {
             }
             assert_eq!(get(&file.bytes, ONE, Ctx(0)), [a.clone(), b.clone()]);
             // They are for the monitor that made them.
-            let store = Store::open(&Bytes(&file.bytes), &other, usize::MAX).store;
+            let store = Store::open(&Bytes(&file.bytes), &wanted(&other), usize::MAX).store;
             let [its, _] = store.salted((ONE, Ctx(0)));
             let records = records(&Bytes(&file.bytes));
             assert_eq!(
@@ -998,9 +1065,15 @@ mod tests {
         let units = [(ONE, Ctx(0), &a), (TWO, Ctx(0), &b)];
         let bytes = file(&[&units]);
         let earlier = {
-            let plan = IDENTITY.plan + 1;
+            let settings = IDENTITY.settings + 1;
             let mut file = Batches::new();
-            file.add(&Identity { plan, ..IDENTITY }, &units);
+            file.add(
+                &Identity {
+                    settings,
+                    ..IDENTITY
+                },
+                &units,
+            );
             file.bytes
         };
         let len = |unit| {

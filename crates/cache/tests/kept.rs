@@ -35,10 +35,10 @@ mod tests {
     use super::*;
 
     const IDENTITY: Identity = Identity {
-        translator: 1,
-        plan: 2,
-        host_features: 3,
-        guest_features: 4,
+        units: 1,
+        settings: 2,
+        cpu: 3,
+        guest: 4,
     };
     const PAGE: PageDigest = PageDigest(1);
     const MIB: usize = 1 << 20;

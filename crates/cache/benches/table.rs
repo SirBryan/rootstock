@@ -18,10 +18,10 @@ use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
 const ROOM: Room = Room::of(256 << 20);
 const IDENTITY: Identity = Identity {
-    translator: 1,
-    plan: 1,
-    host_features: 0,
-    guest_features: 0,
+    units: 1,
+    settings: 1,
+    cpu: 0,
+    guest: 0,
 };
 const CODE: usize = 6_000;
 const WORDS: u32 = 300;

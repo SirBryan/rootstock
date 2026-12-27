@@ -18,8 +18,8 @@ use unit::{Ctx, Words};
 use super::ring::{Blocks, Placed, Ring};
 use super::table::{Filter, Has, Merge, Shape, Step};
 use super::{
-    ALIGN, Batch, File, Identity, Index, Kind, MOST_RECORDS, Opened, PROFILES, PageDigest, Profile,
-    Record, Region, Store, Written, regions, wanted,
+    ALIGN, Batch, File, Found, IDENTITY, Identity, Index, Kind, MOST_RECORDS, Opened, PageDigest,
+    Profile, Record, Region, Store, Written, regions, wanted,
 };
 use crate::lock::Lock;
 use crate::{Image, REGION_PAGES};
@@ -124,7 +124,9 @@ impl Room {
 /// Units of an earlier start, and the new ones for the next. All vCPUs share one.
 pub struct Kept<'a> {
     file: &'a dyn Sink,
-    identity: Identity,
+    /// Of its batches, with units and with what is known of pages.
+    identities: [[u8; IDENTITY]; 2],
+    found: Found,
     store: Store,
     blocks: Blocks,
     /// [`Room::at_hand`].
@@ -527,7 +529,7 @@ pub struct Units {
 }
 
 /// Those for one word.
-type Found = [Option<Place>; FOR_A_WORD + 1];
+type OfWord = [Option<Place>; FOR_A_WORD + 1];
 
 impl New {
     /// The places of a page. None: the file is to be read for it first.
@@ -535,7 +537,7 @@ impl New {
         self.at_hand.get(page, taken, gone)
     }
 
-    fn find(&mut self, page: &Page, word: u16, gone: &mut Vec<Half<Place>>) -> Option<Found> {
+    fn find(&mut self, page: &Page, word: u16, gone: &mut Vec<Half<Place>>) -> Option<OfWord> {
         let places = self.places(page, gone)?;
         let mut places = places[places.partition_point(|place| place.made.0 < word)..].iter();
         Some(from_fn(|_| {
@@ -739,6 +741,7 @@ impl<'a> Kept<'a> {
     /// Reads the file's indexes.
     #[must_use]
     pub fn open(file: &'a dyn Sink, identity: Identity, room: Room) -> Kept<'a> {
+        let identities = wanted(&identity);
         let (ring, is_known) = Ring::open(file);
         if is_known {
             // It may be on no more than a disk, and the index lies all over it.
@@ -763,12 +766,14 @@ impl<'a> Kept<'a> {
             filter,
             newest,
             unnoted,
-        } = Store::open(file, &identity, most_rows);
+            found,
+        } = Store::open(file, &identities, most_rows);
         let kept = Kept {
             file,
             store,
             blocks: ring.blocks(),
-            identity,
+            identities,
+            found,
             at_hand: room.at_hand,
             held: BATCH.max(room.waiting / 2),
             since: ring.end(),
@@ -819,6 +824,12 @@ impl<'a> Kept<'a> {
         };
         kept.new.lock().note(&newest, usize::MAX);
         kept
+    }
+
+    /// What was in the file at the start.
+    #[must_use]
+    pub const fn found(&self) -> Found {
+        self.found
     }
 
     /// What came of it so far.
@@ -1622,10 +1633,10 @@ impl<'a> Kept<'a> {
         });
         drop(new);
         drop(settled);
-        let identity = [self.identity, PROFILES][which];
+        let identity = &self.identities[which];
         // To make one unit of a page's and the sums take long, so others have the lock meanwhile. It takes memory that can't
         // be refused, too.
-        let written = (self.file.room()).then(|| batch.written(&identity, self.start));
+        let written = (self.file.room()).then(|| batch.written(identity, self.start));
         let handed = written.flatten().and_then(|written| {
             let placed = self.place(written.blocks())?;
             let place = placed.place;
@@ -1713,7 +1724,8 @@ impl<'a> Kept<'a> {
     /// The batch at `first`, if there is a whole one.
     fn oldest(&self, first: u64, end: u64) -> Option<Oldest> {
         let index = Index::read(self.file, self.blocks, first).ok()?;
-        let its = wanted(&self.identity)
+        let its = self
+            .identities
             .iter()
             .position(|its| *its == index.identity);
         Some(Oldest {
@@ -1980,7 +1992,9 @@ mod tests {
     }
 
     fn units_of(disk: &Disk) -> usize {
-        let place = Store::open(disk, &IDENTITY, usize::MAX).store.places[UNITS];
+        let place = Store::open(disk, &wanted(&IDENTITY), usize::MAX)
+            .store
+            .places[UNITS];
         let its = records(disk);
         let its = its.iter().filter(|record| !record.is_profile());
         let page = |record: &Record| {
@@ -2530,10 +2544,10 @@ mod tests {
         assert_eq!(Profile::new(&[0; Profile::MOST + 1]), None);
         let mut disk = Disk::default();
         let mut size = 0;
-        for run in 0..4 {
+        for run in 0..4_u64 {
             // Units of another translator are of no use.
             let identity = Identity {
-                translator: run,
+                units: run,
                 ..IDENTITY
             };
             let kept = Kept::open(&disk, identity, ROOM);
@@ -2549,7 +2563,7 @@ mod tests {
                 kept.profiled(PAGE, Ctx(0), &new);
                 assert_eq!(known(PAGE, Ctx(0)), Some(new));
                 if byte == 100 {
-                    let now = u64::from(run) + 1;
+                    let now = run + 1;
                     let wrote = (0..4)
                         .filter(|n| kept.rest(now * 1000 + n * 10, 10))
                         .count();
@@ -2564,7 +2578,7 @@ mod tests {
             disk = disk.restarted();
             size = disk.file.written();
         }
-        let Opened { store, ring, .. } = Store::open(&disk, &IDENTITY, usize::MAX);
+        let Opened { store, ring, .. } = Store::open(&disk, &wanted(&IDENTITY), usize::MAX);
         let its = store.salted((PAGE, Ctx(0)));
         let records = records(&disk);
         let counts = its.map(|page| records.iter().filter(|its| its.key() == page).count());
@@ -3037,7 +3051,7 @@ mod tests {
             disk = disk.restarted();
         }
         assert_eq!(units_of(&disk), 4 * PAGES as usize);
-        let Opened { ring, newest, .. } = Store::open(&disk, &IDENTITY, usize::MAX);
+        let Opened { ring, newest, .. } = Store::open(&disk, &wanted(&IDENTITY), usize::MAX);
         let rows = ring.has().rows as usize + newest.len();
         assert_eq!(rows, records(&disk).len());
     }

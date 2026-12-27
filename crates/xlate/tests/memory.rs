@@ -116,10 +116,10 @@ mod tests {
         };
         let cache = Cache::new(level(0), level(2), 1, 16);
         let identity = Identity {
-            translator: 0,
-            plan: 0,
-            host_features: 0,
-            guest_features: 0,
+            units: 0,
+            settings: 0,
+            cpu: 0,
+            guest: 0,
         };
         let kept = Kept::open(&Nothing, identity, Room::of(1 << 28));
         let tagged: Vec<u16> = (0..words.len() as u16).collect();

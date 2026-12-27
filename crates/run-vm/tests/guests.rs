@@ -95,11 +95,23 @@ mod tests {
         set: impl FnOnce(&mut Machine<'_>),
         listen: impl FnMut(&str, &Control) + Send,
     ) -> Option<String> {
+        run_told(monitor, programs, number, program, set, listen).0
+    }
+
+    /// The same, and what the monitor told.
+    fn run_told(
+        monitor: &[u8],
+        programs: &[u8],
+        number: usize,
+        program: &Program,
+        set: impl FnOnce(&mut Machine<'_>),
+        listen: impl FnMut(&str, &Control) + Send,
+    ) -> (Option<String>, String) {
         let mut machine = of_program(monitor, programs, number, program).listen(listen);
         set(&mut machine);
         let outcome = machine.run().unwrap();
         println!("{}: {:?}", program.name, outcome.took);
-        judge(program, &outcome)
+        (judge(program, &outcome), outcome.log)
     }
 
     /// A machine that runs one of the ARM programs.
@@ -174,6 +186,15 @@ mod tests {
 
     /// Runs one of the ARM programs with a translation file and returns what batches are there then.
     fn kept(monitor: &[u8], path: &Path, set: impl FnOnce(&mut Machine<'_>)) -> Vec<u8> {
+        kept_told(monitor, path, set).0
+    }
+
+    /// The same, and what the monitor told.
+    fn kept_told(
+        monitor: &[u8],
+        path: &Path,
+        set: impl FnOnce(&mut Machine<'_>),
+    ) -> (Vec<u8>, String) {
         let programs = file("ROOTSTOCK_BARE");
         let (number, program) = (0..)
             .zip(PROGRAMS)
@@ -184,8 +205,9 @@ mod tests {
             machine.store_len = 32 << 20;
             set(machine);
         };
-        assert_eq!(run(monitor, &programs, number, program, set), None);
-        batches(path)
+        let (wrong, log) = run_told(monitor, &programs, number, program, set, |_, _| ());
+        assert_eq!(wrong, None);
+        (batches(path), log)
     }
 
     /// Cycles, instructions and mispredicted branches of a program, from one of its lines to the next. Where the host's
@@ -282,40 +304,63 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Code that another build made, for a CPU with other instructions, or for macOS's machine and its register plan
-    /// is not taken, and is still there for those.
+    /// A file goes by what makes its units, and by nothing else of the monitor: its text and its addresses are others here, and
+    /// what it has is good for both. What another translator made, or this one for a CPU with other instructions or for macOS's
+    /// machine and its register plan, is not taken, and is still there for those.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn a_translation_file_serves_each_build_cpu_and_machine_with_its_own_code_alone() {
+    fn a_translation_file_serves_each_translator_cpu_and_machine_with_its_own_code_alone() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
-        // One byte of a message is another.
-        let message = b"MiB of heap left";
-        let at = monitor.windows(message.len()).position(|w| w == message);
-        let mut other = monitor.clone();
-        other[at.unwrap()] = b'm';
+        let with = |from: &[u8], to: &[u8]| {
+            let mut other = monitor.clone();
+            let places = 0..=other.len() - from.len();
+            let places: Vec<_> = places.filter(|&at| other[at..].starts_with(from)).collect();
+            assert!(!places.is_empty());
+            for at in places {
+                other[at..][..from.len()].copy_from_slice(to);
+            }
+            other
+        };
         let path = new_path("others");
-        let first = kept(&monitor, &path, |_| ()).len();
+        let (first, log) = kept_told(&monitor, &path, |_| ());
+        let first = first.len();
+        assert!(log.contains("the translation file: it is empty"), "{log}");
+        let (_, sources) = log.split_once("units are made by ").unwrap();
+        let sources = u64::from_str_radix(&sources[..16], 16).unwrap();
+        // One that says something else, and one whose translator has other sources.
+        let another_text = with(b"MiB of heap left", b"MiB of heap LEFT");
+        let another = with(&sources.to_le_bytes(), &(sources ^ 1).to_le_bytes());
         let mut len = first;
-        let mut added = |monitor: &[u8], set: fn(&mut Machine<'_>)| {
-            let now = kept(monitor, &path, set).len();
-            now - std::mem::replace(&mut len, now)
+        let mut added = |monitor: &[u8], set: fn(&mut Machine<'_>), told: &str| {
+            let (now, log) = kept_told(monitor, &path, set);
+            assert!(log.contains(told), "{told}: {log}");
+            now.len() - std::mem::replace(&mut len, now.len())
         };
         let without_sha = |machine: &mut Machine<'_>| machine.without_sha = true;
         let of_macos = |machine: &mut Machine<'_>| machine.firmware = (1 << 20, vec![0; 1 << 16]);
         let with_uefi = |machine: &mut Machine<'_>| machine.firmware = (0, vec![0; 1 << 16]);
         let [all, few] = [first * 9 / 10, first / 10];
-        assert!(added(&other, |_| ()) > all, "another build");
-        assert!(added(&monitor, without_sha) > all, "another CPU");
+        let same = "it was written by the same translator";
+        assert!(added(&another_text, |_| (), same) < few, "another text");
+        let cpu = "the CPU's features\n";
+        assert!(added(&monitor, without_sha, cpu) > all);
+        let sources = "other are the sources of what makes units";
+        assert!(added(&another, |_| (), sources) > all);
         // Its code has another size, so what it would write by itself is the measure.
         let alone = new_path("macos");
         let whole = kept(&monitor, &alone, of_macos).len();
         std::fs::remove_file(alone).unwrap();
-        assert!(added(&monitor, of_macos) > whole * 9 / 10, "another plan");
-        assert!(added(&monitor, |_| ()) < few);
-        assert!(added(&other, |_| ()) < few);
-        assert!(added(&monitor, without_sha) < few);
-        assert!(added(&monitor, of_macos) < few);
-        assert!(added(&monitor, with_uefi) < few, "Linux behind firmware");
+        let settings = "the translator's settings";
+        assert!(added(&monitor, of_macos, settings) > whole * 9 / 10);
+        // Each finds its own again, whoever wrote last.
+        assert!(added(&monitor, |_| (), settings) < few);
+        assert!(added(&another, |_| (), "") < few);
+        assert!(added(&monitor, without_sha, "") < few);
+        assert!(added(&another_text, of_macos, "") < few);
+        assert!(
+            added(&monitor, with_uefi, "") < few,
+            "Linux behind firmware"
+        );
         std::fs::remove_file(path).unwrap();
     }
 
