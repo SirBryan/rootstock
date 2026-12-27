@@ -805,6 +805,8 @@ Each vCPU has x86 tables of its own, a set for each address space (`Key`: the AS
   `TLBI` over gigabytes names them all, and nothing of them has changed. So a vCPU knows for each 32 MiB of the low half where it has global pages which one table they come from, and the words of its 4 KiB pages as they were before the
   first entry was read (see "Only what was written"). While all vCPUs keep a page and its word is still that one, the others don't hear of the `TLBI`. It is for all as before where two tables have been for the same 32 MiB, where a table is
   not in 16 KiB pages, or beyond 512 times 32 MiB. The words are read behind the `TLBI`, and anew before the others are told.
+  **What leads to such a table may have changed for all by one `TLBI`**, and no word of it says so. So behind it each set walks again to each of these tables that it named, the one in use at once and any other before it is used
+  again. If a walk ends elsewhere, or the tables above take other rights away than before, the set's pages there go.
   macOS writes to these tables all the time, mostly to entries that nobody has yet. So a vCPU also keeps each entry that it has given to some set, and where a word has changed the others hear only of pages whose entry is another one
   now: what ARM's tables still say, an ARM CPU may walk to again right behind the `TLBI`.
 - **A `TLBI` for one vCPU** drops what ARM's tables no longer say, and leaves the rest: an ARM CPU may walk them again right behind it. The set in use is compared at once, the others when they are used
