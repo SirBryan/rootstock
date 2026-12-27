@@ -131,15 +131,30 @@ impl<T> Chunked<T> {
     }
 
     pub(crate) fn get(&self, index: u32) -> Option<&T> {
+        self.chunk(index)?.get(index as usize % Self::EACH)
+    }
+
+    /// The chunk with `index`.
+    fn chunk(&self, index: u32) -> Option<&[T]> {
         let chunk = self.chunks.get(index as usize / Self::EACH)?;
         let chunk = chunk.load(Ordering::Acquire);
-        if chunk.is_null() {
-            return None;
+        // SAFETY: `make` made it of a box of as many values, which stays for as long as `self`, and lends it to nobody mutably.
+        (!chunk.is_null()).then(|| unsafe { core::slice::from_raw_parts(chunk, Self::EACH) })
+    }
+
+    /// Makes those that there aren't of these values, and gives all to `act`. Returns the bytes that took.
+    fn each(&self, mut these: Range<u32>, mut act: impl FnMut(&T)) -> usize {
+        let mut bytes = 0;
+        while !these.is_empty() {
+            bytes += self.make(these.start);
+            let inside = these.start as usize % Self::EACH;
+            let count = these.len().min(Self::EACH - inside);
+            if let Some(chunk) = self.chunk(these.start) {
+                chunk[inside..][..count].iter().for_each(&mut act);
+            }
+            these.start += count as u32;
         }
-        // SAFETY: a chunk has `EACH` values.
-        let value = unsafe { chunk.add(index as usize % Self::EACH) };
-        // SAFETY: `make` made it of a box, which stays for as long as `self`, and lends it to nobody mutably.
-        Some(unsafe { &*value })
+        bytes
     }
 
     /// Makes the chunk with `index`, if there is none and there may be one. Returns the bytes that took.
@@ -343,12 +358,9 @@ impl Units {
             // reads it.
             unsafe { *slot.unit.get() = Some(unit) };
         }
-        for grain in grains {
-            self.bytes += area.slots.make(grain);
-            if let Some(its) = area.slots.get(grain) {
-                its.store(slot, Ordering::Release);
-            }
-        }
+        self.bytes += area
+            .slots
+            .each(grains, |its| its.store(slot, Ordering::Release));
     }
 
     /// Notes that a grain outside of a slot's unit goes with it: whoever asks for an address there finds no other's unit,

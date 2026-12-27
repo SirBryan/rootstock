@@ -29,6 +29,8 @@ pub(crate) struct Code {
     used: AtomicBool,
     /// See [`Code::came`].
     came: AtomicU64,
+    /// Links between it and others of its run go by gates, as somebody may be there who has not found both. Under the cache's lock.
+    bent: AtomicBool,
     /// Of its words, or 0 if it is not known.
     digest: AtomicU64,
 }
@@ -53,6 +55,7 @@ impl Code {
             starts: AtomicPtr::new(ptr::null_mut()),
             used: AtomicBool::new(false),
             came: AtomicU64::new(Moment::PAST.0),
+            bent: AtomicBool::new(false),
             digest: AtomicU64::new(0),
         }
     }
@@ -117,6 +120,7 @@ impl Code {
         self.starts.store(ptr::null_mut(), Ordering::Release);
         self.used.store(false, Ordering::Relaxed);
         self.set_came(Moment::PAST);
+        self.set_bent(false);
         self.set_digest(None);
     }
 
@@ -153,6 +157,11 @@ impl Code {
     /// for whoever has the cache's lock.
     pub(crate) fn came(&self) -> Moment {
         Moment(self.came.load(Ordering::Relaxed))
+    }
+
+    /// Notes whether it is so. Whether it was.
+    pub(crate) fn set_bent(&self, bent: bool) -> bool {
+        self.bent.swap(bent, Ordering::Relaxed)
     }
 
     pub(crate) fn set_came(&self, moment: Moment) {

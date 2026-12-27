@@ -305,6 +305,7 @@ pub struct Cache {
     put_off: PutOff,
     /// Frames that `inner` knows no tags of, and no change.
     not_tagged: Absent,
+    none_made_room: Absent,
     not_changed: Absent,
     /// The pages, for whoever has no lock.
     records: Arc<Pages>,
@@ -402,7 +403,7 @@ struct Inner {
     /// How often a page has.
     ages: u64,
     /// The digests of pages that `make_room` or `met` dropped, until their frames change.
-    made_room: BTreeMap<Key, PageDigest>,
+    made_room: Frames<PageDigest>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: Frames<Vec<u16>>,
     /// The frames with units whose bytes may be others since then. The units are right only for whoever finds
@@ -638,6 +639,13 @@ struct Page {
     wide: Option<u8>,
 }
 
+impl Page {
+    /// Those of its record and of its run.
+    const fn numbers(&self) -> (Number, Option<u32>) {
+        (self.code, self.number)
+    }
+}
+
 /// What changes about a unit, and what is asked for when it does. Without a unit only `next` counts.
 struct Slot {
     /// It can still be found. A dropped unit stays until no vCPU can be in it.
@@ -728,7 +736,7 @@ pub fn in_gate(host: u64, byte: impl Fn(u64) -> u8) -> Option<u32> {
 enum Retired {
     /// Of one key, and the slot of the first. [`NONE`], if its page only fell asleep, or lost its marks. And [`Page::wide`].
     Units(Key, u32, Option<u8>),
-    /// Nothing: from then on a page's run may go to it without its gates.
+    /// Nothing: from then on the links between a page and others of its run may go without gates.
     Came(Key),
     /// Of a run that went.
     Number(u32),
@@ -790,7 +798,7 @@ impl Cache {
         let table_len = entries.clamp(4, 1 << 24).next_power_of_two() * size_of::<Entry>() as u32;
         let placed = Units::new([&user.code, &kernel.code]);
         let places = Places::default();
-        let (tagged, changed) = (Frames::new(), Frames::new());
+        let (tagged, changed, made_room) = (Frames::new(), Frames::new(), Frames::new());
         let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
         let codes = [user.code.entries(), kernel.code.entries()];
         let code = [user.code, kernel.code].map(|area| Pool::new(area, Waits::SPINNING));
@@ -806,6 +814,7 @@ impl Cache {
             busy: AtomicU64::new(0),
             put_off: PutOff::new(),
             not_tagged: tagged.absent(),
+            none_made_room: made_room.absent(),
             not_changed: changed.absent(),
             returns: [const { AtomicU64::new(0) }; 3],
             runs: None,
@@ -833,7 +842,7 @@ impl Cache {
                 copies: [0; 3],
                 by_age: Default::default(),
                 ages: 0,
-                made_room: BTreeMap::new(),
+                made_room,
                 runs: None,
                 tagged,
                 changed,
@@ -1060,6 +1069,10 @@ impl Cache {
                 }
             }
         }
+        // A page of the file mostly is the first of its frame, and then there is nothing to take over either.
+        if !self.records.has_frame(key.frame) {
+            return None;
+        }
         let mut inner = self.inner.lock();
         if !inner.pages.contains_key(key) {
             inner.take_over(key, &self.moments);
@@ -1147,29 +1160,31 @@ impl Cache {
             return Err(PlaceError::Overtaken);
         }
         self.reclaim(&mut inner);
+        // Looked up once, as this has the lock. Nothing here takes a page away.
+        let page = inner.pages.get(&key).map(Page::numbers);
         // Before it is there, as it may be the only one awake.
-        if !inner.pages.contains_key(&key) {
+        if page.is_none() {
             self.tire(&mut inner, level);
         }
         // One alone may take more than there is for all.
         let is_much = |inner: &Inner| {
             inner.units > 0 && inner.noted() + ready.kept + PAGE_NOTES > inner.most_notes
         };
-        while is_much(&inner) || !inner.has_number(&key) {
+        while is_much(&inner) || !inner.has_number(page) {
             if !self.reclaim(&mut inner) {
                 return Err(PlaceError::Full);
             }
         }
         let mut starts = Vec::new();
-        let placed = inner.place(key, ready, written, &mut starts);
+        let placed = inner.place((key, page), ready, written, &mut starts);
         inner.lead_to(&key, starts);
         self.keep(&mut inner);
-        let (placed, at) = placed.ok_or(PlaceError::OutOfReach)?;
+        let (placed, at, number) = placed.ok_or(PlaceError::OutOfReach)?;
         if inner.runs.is_none() {
             inner.wake(&key);
         }
         if digest.is_some()
-            && let Some(code) = inner.code_at(&key)
+            && let Some(code) = self.records.code(number)
         {
             code.set_digest(digest);
         }
@@ -1262,7 +1277,9 @@ impl Cache {
         let mut starts: Vec<Start> = Vec::new();
         for (ready, written) in all {
             // `place` may have made room for others meanwhile.
-            let stays = inner.pages.get(&key).is_some_and(|page| !page.asleep)
+            let page = inner.pages.get(&key).filter(|page| !page.asleep);
+            let page = page.map(Page::numbers);
+            let stays = page.is_some()
                 && !inner.changed.contains_key(&key.frame)
                 && !inner.recent.overtook(&key, since);
             let notes = inner.noted() - inner.waiting();
@@ -1277,7 +1294,7 @@ impl Cache {
             if ready.view.entries().all(is_there) {
                 continue;
             }
-            inner.place(key, ready, written, &mut starts);
+            inner.place((key, page), ready, written, &mut starts);
         }
         // All at once, as each time the page gets a new list.
         inner.lead_to(&key, starts);
@@ -1315,16 +1332,18 @@ impl Cache {
         if digest.is_some() {
             return digest;
         }
+        if self.none_made_room.has(key.frame) && !self.records.has_frame(key.frame) {
+            return None;
+        }
         let inner = self.inner.lock();
         let digest = |page: &Page| self.records.code(page.code)?.digest();
         let first = first_of(key.frame);
         let same = |its_key: &Key| its_key.frame == key.frame;
         let pages = inner.pages.range(first..);
         let mut pages = pages.take_while(|(its_key, _)| same(its_key));
-        pages.find_map(|(_, page)| digest(page)).or_else(|| {
-            let (its_key, digest) = inner.made_room.range(first..).next()?;
-            same(its_key).then_some(*digest)
-        })
+        pages
+            .find_map(|(_, page)| digest(page))
+            .or_else(|| inner.made_room.get(&key.frame).copied())
     }
 
     /// The runtime had to help the instruction `origin` for nothing but its address: an access with a tag in it, or a
@@ -2228,11 +2247,11 @@ impl Inner {
         self.pages.get(key)?.wide
     }
 
-    /// Whether a page has the number that it needs, or can have one.
-    fn has_number(&self, key: &Key) -> bool {
-        let runs = self.runs.as_ref();
-        let has_run = runs.is_none_or(|runs| self.number(key).is_some() || runs.has_left());
-        has_run && (self.pages.contains_key(key) || self.records.has_left())
+    /// Whether a page, or a new one, has the numbers that it needs, or can have them.
+    fn has_number(&self, page: Option<(Number, Option<u32>)>) -> bool {
+        let has_run = page.is_some_and(|(_, run)| run.is_some());
+        (has_run || self.runs.as_ref().is_none_or(Names::has_left))
+            && (page.is_some() || self.records.has_left())
     }
 
     /// Lets addresses lead to a page's units again, if it is asleep.
@@ -2286,15 +2305,16 @@ impl Inner {
         found
     }
 
-    /// Notes a unit that is written, and adds its entries to `starts`, for [`Inner::lead_to`]. Returns it, and where it is in the
-    /// area. `None`, and nothing changes, if it can't have a place in the lists.
+    /// Notes a unit that is written, and adds its entries to `starts`, for [`Inner::lead_to`]. `page` is what its page has, if it is
+    /// there. Returns the unit, where it is in the area, and the number of its page. `None`, and nothing changes, if it can't have a
+    /// place in the lists.
     fn place(
         &mut self,
-        key: Key,
+        (key, page): (Key, Option<(Number, Option<u32>)>),
         ready: Ready<'_>,
         Written { room, gates, front }: Written<'_>,
         starts: &mut Vec<Start>,
-    ) -> Option<(UnitId, u32)> {
+    ) -> Option<(UnitId, u32, Number)> {
         let Ready {
             view,
             len,
@@ -2313,7 +2333,6 @@ impl Inner {
         if !self.placed.make(slot) {
             return None;
         }
-        let page = self.pages.get(&key).map(|page| (page.code, page.number));
         let (is_new, number) = (page.is_none(), page.and_then(|(_, number)| number));
         let record = match page {
             Some((record, _)) => record,
@@ -2397,7 +2416,7 @@ impl Inner {
             let host = self.code[level].area.run(gate);
             self.offer(key.ctx, Entry { pc, host });
         }
-        Some((id, at))
+        Some((id, at, record))
     }
 
     /// Lets the entries of new units be found, behind what the page has for the same word, which stays the one that is found.
@@ -2445,7 +2464,7 @@ impl Inner {
             return false;
         };
         let straight = self.may_go_straight((slot, from), (to.unit.slot, target), moments);
-        let target_run = target.run();
+        let (from_run, target_run) = (from.run(), target.run());
         let (from, target) = (from.key, target.key);
         // One context is one level, so both are in one area.
         if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx {
@@ -2474,6 +2493,18 @@ impl Inner {
         };
         self.add_link(level, exit, to.unit.slot);
         self.code[level].area.store(at, distance);
+        if !straight && from_run == target_run {
+            // For [`Inner::straighten`]. Most pages that come to a run have none of these.
+            for (slot, key) in [(slot, from), (to.unit.slot, target)] {
+                if let Some(code) = self.record_of(slot)
+                    && let came = code.came()
+                    && !moments.passed(came)
+                    && !code.set_bent(true)
+                {
+                    self.retired.push_back((came, Retired::Came(key)));
+                }
+            }
+        }
         self.linking[LINKED] += 1;
         self.tell_made(level, exit, since);
         true
@@ -2535,6 +2566,13 @@ impl Inner {
         let Some(page) = self.pages.get(key).filter(|page| !page.asleep) else {
             return;
         };
+        if let Some(code) = self.records.code(page.code) {
+            // It has slept since. Then it is noted once more, if there is anything to do.
+            if !moments.passed(code.came()) {
+                return;
+            }
+            code.set_bent(false);
+        }
         let level = level(key.ctx);
         let mut links = Vec::new();
         for slot in slots_of(&page.starts) {
@@ -2721,7 +2759,7 @@ impl Inner {
             if self.made_room.len() >= self.most_remembered() {
                 self.made_room.clear();
             }
-            self.made_room.insert(*key, digest);
+            *self.made_room.get_or_insert_with(key.frame, || digest) = digest;
         }
     }
 
@@ -2731,14 +2769,11 @@ impl Inner {
         page.is_some_and(|(key, _)| key.frame == frame)
     }
 
-    /// Forgets the digests that the frames' pages left behind: a few for each, one for each place it is
-    /// mapped at. And which of its words met tags, if no unit is there whose words will be compared.
+    /// Forgets the digests that the frames' pages left behind, and which of their words met tags, if no unit is there whose words
+    /// will be compared.
     fn forget(&mut self, frames: &RangeInclusive<u64>) {
-        let first = first_of(*frames.start());
-        while let Some((&key, _)) = self.made_room.range(first..).next()
-            && key.frame <= *frames.end()
-        {
-            self.made_room.remove(&key);
+        while let Some((&frame, _)) = self.made_room.range(frames.clone()).next() {
+            self.made_room.remove(frame);
         }
         let met: Vec<u64> = self.tagged.range(frames.clone()).map(|(&f, _)| f).collect();
         for frame in met {
@@ -2932,6 +2967,8 @@ impl Inner {
             // First, as whoever finds a unit takes the generation it has as long as it is there.
             if let Some(code) = self.records.code(page.code) {
                 code.set_run(Code::ASLEEP);
+                // No link from or to another page stays.
+                code.set_bent(false);
             }
             self.clear_entries(key, &starts);
             for slot in slots {

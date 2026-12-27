@@ -83,6 +83,13 @@ impl Pages {
         found
     }
 
+    /// Whether there may be a page that is made from a frame, at any address. No: there was none, as whoever looks for one would find.
+    pub(crate) fn has_frame(&self, frame: u64) -> bool {
+        let mut has = false;
+        self.frames.each(of_page(frame), |_| has = true);
+        has
+    }
+
     /// The page at a place, or a new one without units. `None`: no number is free. The second is whether it is new.
     pub(crate) fn enter(&self, place: &Key) -> Option<(Number, bool)> {
         if let Some((number, _)) = self.at_place(place) {

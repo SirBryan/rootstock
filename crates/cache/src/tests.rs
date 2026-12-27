@@ -1848,6 +1848,57 @@ fn a_page_that_wakes_leads_to_its_run_straight_once_nobody_is_in_it_from_before(
     assert_eq!(jump(from.host + 3), to.host);
 }
 
+/// As the first link was made, somebody might still come to the page who had not found it. Then it slept, and went on at another place.
+#[test]
+fn a_page_that_slept_before_its_links_were_straight_gets_straight_ones_as_it_wakes_elsewhere() {
+    const MOVED: Key = key(2, B + PAGE);
+    let (b, _) = marking();
+    let leads_to_a = piece(0, A.wrapping_sub(B).cast_signed());
+    let first = b.place(key(2, B), &leads_to_a).unwrap();
+    let its = b.cache.find(1, &key(2, B), 0, b.cache.now(), all);
+    assert_eq!(its, Some(first));
+    let to = b.place(key(1, A), &piece(0, 0)).unwrap();
+    assert!(b.cache.link(b.asked(first), to));
+    assert_ne!(jump(first.host + 3), to.host, "vCPU 1 may be in it");
+    b.cache.drop_frame(2);
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    b.place(key(4, FAR), &piece(0, 0)).unwrap();
+    b.cache.compare(2, b.cache.now(), &WORDS);
+    // It is this very one, and only its address is another. Its exit is as far from there as it was.
+    let moved = b.find(&MOVED, 0).unwrap();
+    assert_eq!(moved.host, first.host);
+    assert_eq!(b.cache.find(1, &MOVED, 0, b.cache.now(), all), Some(moved));
+    let next = b.place(key(1, A + PAGE), &piece(0, 0)).unwrap();
+    assert!(b.cache.link(b.asked(moved), next));
+    assert_ne!(jump(moved.host + 3), next.host, "somebody may be there");
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    b.place(key(5, FAR), &piece(0, 0)).unwrap();
+    assert_eq!(jump(moved.host + 3), next.host);
+}
+
+/// Four vCPUs that bring in pages of the file ask for each of them first, and would wait for each other.
+#[test]
+fn a_page_of_a_frame_that_has_none_is_told_without_the_lock() {
+    let (b, _) = marking();
+    b.place(key(1, A), &piece(0, 0)).unwrap();
+    let held = b.cache.inner.lock();
+    let new = key(PAGE, B);
+    std::thread::scope(|scope| {
+        let asks = scope.spawn(|| {
+            let found = b.cache.find(0, &new, 0, b.cache.now(), all).is_some();
+            (found, b.cache.digest(&new).is_some())
+        });
+        let end = Instant::now() + Duration::from_secs(10);
+        while !asks.is_finished() && Instant::now() < end {
+            std::thread::yield_now();
+        }
+        let is_done = asks.is_finished();
+        drop(held);
+        assert!(is_done, "it waits for the lock");
+        assert_eq!(asks.join().unwrap(), (false, false));
+    });
+}
+
 /// A unit has the gate of its first entry from the start, if its page has a run: nobody knows of the unit until the gate is right.
 #[test]
 fn a_unit_whose_page_comes_to_another_run_as_it_is_written_gets_a_gate_of_that_one() {
@@ -3812,8 +3863,8 @@ fn each_flaw_of_a_unit_and_of_a_way_to_it_is_seen() {
     assert_eq!([from, to].map(|it| looks(it.host, &WORDS)), [None; 2]);
 }
 
-/// A page that slept wakes, and somebody may still be in it from before. That is noted with its earlier moment behind what went since. A
-/// `TLBI` waits for who is in the page that went, though all were quiet since the first one slept.
+/// A page that slept wakes, and somebody may still be in it from before. Once a link leads there that is noted with its earlier moment
+/// behind what went since. A `TLBI` waits for who is in the page that went, though all were quiet since the first one slept.
 #[test]
 fn a_tlbi_waits_for_who_is_in_a_page_that_slept_before_an_older_one_woke() {
     let (b, _) = marking();
@@ -3821,6 +3872,9 @@ fn a_tlbi_waits_for_who_is_in_a_page_that_slept_before_an_older_one_woke() {
     for page in [first, second] {
         b.place(page, &piece(0, 0)).unwrap();
     }
+    let third = B + PAGE;
+    let leads_there = piece(0, A.wrapping_sub(third).cast_signed());
+    let from = b.place(key(4, third), &leads_there).unwrap();
     let sleep = |page| {
         let mut inner = b.cache.inner.lock();
         b.cache.put_to_sleep(&mut inner, page);
@@ -3832,7 +3886,8 @@ fn a_tlbi_waits_for_who_is_in_a_page_that_slept_before_an_older_one_woke() {
     let early = sleep(first);
     b.cache.quiet(1);
     let late = sleep(second);
-    assert!(b.find(&first, 0).is_some());
+    let to = b.find(&first, 0).unwrap();
+    assert!(b.cache.link(b.asked(from), to));
     let last = b
         .cache
         .inner
@@ -3841,7 +3896,7 @@ fn a_tlbi_waits_for_who_is_in_a_page_that_slept_before_an_older_one_woke() {
         .iter()
         .next_back()
         .map(|&(at, _)| at);
-    assert_eq!(last, Some(early), "it is noted as it wakes");
+    assert_eq!(last, Some(early), "it is noted behind the other");
     for cpu in [0, 2] {
         b.cache.quiet(cpu);
     }

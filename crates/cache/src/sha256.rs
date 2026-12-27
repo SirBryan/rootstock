@@ -135,6 +135,23 @@ impl Hash {
     }
 
     pub(crate) fn add(&mut self, words: &[u32]) {
+        const WORDS: usize = BLOCK / 4;
+        let fill = self.bytes.wrapping_neg() % BLOCK / 4;
+        let (first, rest) = words.split_at(fill.min(words.len()));
+        self.add_few(first);
+        let (whole, last) = rest.as_chunks::<WORDS>();
+        for words in whole {
+            for (to, word) in self.block.as_chunks_mut().0.iter_mut().zip(words) {
+                *to = word.to_le_bytes();
+            }
+            blocks(&mut self.state, &self.block, self.native);
+        }
+        self.bytes += size_of_val(whole);
+        self.add_few(last);
+    }
+
+    /// Not beyond the end of a block.
+    fn add_few(&mut self, words: &[u32]) {
         for word in words {
             let at = self.bytes % BLOCK;
             self.block[at..at + 4].copy_from_slice(&word.to_le_bytes());

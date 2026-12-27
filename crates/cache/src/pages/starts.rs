@@ -205,7 +205,11 @@ impl Starts {
         // SAFETY: the head is there as long as the list, and this is written only in `new`.
         let most = unsafe { (*self.0.as_ptr()).most };
         if most - count < others.len() as u32 {
-            let all = self.iter().cloned().chain(others).collect();
+            let all = if self.is_empty() {
+                others
+            } else {
+                self.iter().cloned().chain(others).collect()
+            };
             return Some(core::mem::replace(self, Starts::new(all)));
         }
         let mut end = count;

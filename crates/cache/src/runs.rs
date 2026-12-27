@@ -44,8 +44,7 @@ use crate::parts::PART;
 use crate::placed::Chunked;
 use crate::x86::displacement;
 use crate::{
-    Block, Cache, Front, Inner, Key, Moment, NONE, PAGE, Retired, around, level, slots_of,
-    without_gates,
+    Block, Cache, Front, Inner, Key, Moment, NONE, PAGE, around, level, slots_of, without_gates,
 };
 
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
@@ -1510,9 +1509,6 @@ impl Cache {
         let came = run.left.max(page.slept);
         if let Some(code) = inner.code_at(key) {
             code.set_came(came);
-        }
-        if !self.moments.passed(came) {
-            inner.retired.push_back((came, Retired::Came(*key)));
         }
         drop(run);
         for slot in slots {
