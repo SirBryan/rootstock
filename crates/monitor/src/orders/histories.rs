@@ -5897,7 +5897,7 @@ fn random(number: u64) -> History {
         let mut list = Vec::new();
         for _ in 0..3 + random.below(6) {
             let va = random.below(PARTS) * PART + random.below(2) * PAGE;
-            match random.below(18) {
+            match random.below(19) {
                 0..5 => list.push(Run(va)),
                 5 => {
                     let by = [PAGE, PART][random.below(2) as usize];
@@ -5912,6 +5912,7 @@ fn random(number: u64) -> History {
                 12 => list.push(Sleep(0)),
                 13 => list.push(Back(va)),
                 14 | 15 => list.extend([Run(va), Back(va)]),
+                16 => list.push(Stops),
                 _ => kernel_step(random, global, &mut list),
             }
         }
