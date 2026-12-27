@@ -1,5 +1,5 @@
-//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --x86 KERNEL] MONITOR... --
-//! [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
+//! Runs the measuring programs of [`bare`] on one or more monitors, by turns: `case PROGRAMS [--counts | --small-pages | --code | --file | --x86 KERNEL]
+//! MONITOR... -- [NAME...]`. `cargo xtask case` builds the files and starts this. With `--counts`, ROOTSTOCK_TIMELINE=FILE leaves what each vCPU did when in
 //! FILE-NAME, one for each case: the form is in the monitor's `timeline.rs`.
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
@@ -8,7 +8,7 @@ mod whose;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod on_kvm {
     use std::collections::BTreeMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use abi::Span;
@@ -85,7 +85,7 @@ mod on_kvm {
             [programs, monitors @ ..] => (programs, "", monitors),
             [] => {
                 return Err(
-                    "usage: case PROGRAMS [--counts | --small-pages | --code | --x86 KERNEL] MONITOR... -- [NAME...]"
+                    "usage: case PROGRAMS [--counts | --small-pages | --code | --file | --x86 KERNEL] MONITOR... -- [NAME...]"
                         .into(),
                 );
             }
@@ -126,6 +126,7 @@ mod on_kvm {
                             monitor,
                             small_pages: false,
                             is_x86: false,
+                            store: None,
                         };
                         let told = run(place, &programs, number, case, Look::Whose, rings)?;
                         if let Some(file) = std::env::var_os("ROOTSTOCK_TIMELINE") {
@@ -135,7 +136,8 @@ mod on_kvm {
                         println!("{file}");
                         tell_parts(&told);
                         let gone = thrown_out(&told.log);
-                        if gone != 0 {
+                        // This one is about it.
+                        if gone != 0 && case.name != "apps" {
                             return Err(format!(
                                 "the cache was full and threw out {gone} units: the numbers are of that, not of {}",
                                 case.name
@@ -145,6 +147,8 @@ mod on_kvm {
                     }
                 } else {
                     let sizes: &[bool] = if small { &[true, false] } else { &[false] };
+                    let stores: Vec<_> = (0..monitors.len()).map(store).collect();
+                    let has_file = how == "--file";
                     let (mut names, mut places): (Vec<_>, Vec<_>) = monitors
                         .iter()
                         .zip(&loaded)
@@ -155,23 +159,45 @@ mod on_kvm {
                                     monitor,
                                     small_pages,
                                     is_x86: false,
+                                    store: None,
                                 };
                                 (format!("{file}{pages}"), place)
                             })
                         })
                         .unzip();
+                    for ((file, monitor), store) in monitors.iter().zip(&loaded).zip(&stores) {
+                        if has_file {
+                            let place = Place {
+                                monitor,
+                                small_pages: false,
+                                is_x86: false,
+                                store: Some(store),
+                            };
+                            // What the others find there.
+                            run(place, &programs, number, case, Look::Times, rings)?;
+                            names.push(format!(
+                                "{file}, with what an earlier start has put into the file"
+                            ));
+                            places.push(place);
+                        }
+                    }
                     if let Some(kernel) = kernel.as_ref().filter(|_| !case.x86.is_empty()) {
                         names.push("an x86-64 kernel in place of all that".to_owned());
                         places.push(Place {
                             monitor: kernel,
                             small_pages: false,
                             is_x86: true,
+                            store: None,
                         });
                     }
                     let look = |turn| kernel.as_ref().map_or(Look::Cpu(turn), |_| Look::Times);
-                    compare(&names, &places, kernel.is_none(), |place, turn| {
+                    let told = compare(&names, &places, kernel.is_none(), |place, turn| {
                         run(place, &programs, number, case, look(turn), rings)
-                    })?;
+                    });
+                    for store in stores.iter().filter(|_| has_file) {
+                        std::fs::remove_file(store)?;
+                    }
+                    told?;
                 }
             }
         }
@@ -231,6 +257,13 @@ mod on_kvm {
         small_pages: bool,
         /// Its self-tests do as an x86-64 kernel what the ARM programs do.
         is_x86: bool,
+        /// The translation file.
+        store: Option<&'a Path>,
+    }
+
+    /// Where the translation file of a monitor is meanwhile.
+    fn store(which: usize) -> PathBuf {
+        std::env::temp_dir().join(format!("case-{}-{which}.store", std::process::id()))
     }
 
     /// What a start is to tell.
@@ -345,6 +378,7 @@ mod on_kvm {
         }
         machine.cpus = case.cpus;
         machine.small_pages = place.small_pages;
+        machine.store = place.store.map(Path::to_path_buf);
         machine.ram = Span {
             at: RAM,
             len: FAR + FAR_LEN - RAM,

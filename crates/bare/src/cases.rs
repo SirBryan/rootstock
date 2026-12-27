@@ -7,6 +7,7 @@
 //! only got ready. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod all;
+mod apps;
 mod begin;
 mod branches;
 mod calls;
@@ -43,6 +44,7 @@ pub(crate) fn run(number: usize, name: &str) {
     RUNNING.store(number, SeqCst);
     match name {
         "all" => all::run(),
+        "apps" => apps::run(),
         "branches" => branches::run(),
         "calls" => calls::run(),
         "device" => device::run(),
@@ -191,7 +193,7 @@ impl Samples {
         let name = self.name;
         let all = &mut self.all[..self.count];
         all.sort_unstable();
-        if let [least, .., most] = *all {
+        if let (Some(&least), Some(&most)) = (all.first(), all.last()) {
             let ns = |ps: u64| (ps / 1000, ps % 1000 / 100);
             let [middle, least, most] = [all[all.len() / 2], least, most].map(ns);
             say!(

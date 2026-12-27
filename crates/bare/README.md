@@ -49,6 +49,7 @@ cargo xtask case calls --before MONITOR       # one, by turns with another monit
 cargo xtask case calls --counts               # what each vCPU and the monitor did with the time
 cargo xtask case opening --code               # what the CPU counted in ARM's code, without the monitor
 cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory
+cargo xtask case apps --file                  # by turns with a translation file that an earlier start has filled
 cargo xtask case wake --x86                   # beside what an x86-64 kernel pays for the same in an ordinary virtual machine
 ```
 
@@ -86,6 +87,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `timer` | The deadline of the virtual timer put off, set earlier, and let come |
 | `wake` | A vCPU sleeps for 20 us to 5 ms until another one sends it an interrupt |
 | `events` | One of each: a call, faults, interrupts, faults with cold caches, a device's register, another program's tables, and the `tlbi` of a page that 0, 1 or 3 other vCPUs read |
+| `apps` | A user goes from app to app, two, fourteen, then twenty-four in turn, and in the end one of them alone, each with 12,800 functions of its own in 100 pages of code: more translated code than there is room for. Each function counts in a sum that has to be right |
 | `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
 | `device` | EL1 reads and writes registers of a device that the VMM answers for, by one instruction each |
 | `engine` | Commands for the AES engine of QEMU's `vmapple` board, as macOS gives them. It needs that board: [`aes`](../aes) says how it is started |

@@ -6,11 +6,12 @@ use std::process::{Command, ExitCode};
 use crate::vm::{GUEST_TARGET, TARGET, succeeded};
 
 /// `arguments`: `--counts` for a monitor that counts, and shows that in place of a comparison; `--small-pages` for turns in
-/// which the host has only small pages for the ARM memory; `--code` to have the CPU count in ARM's code alone; `--x86` for an x86-64
-/// kernel that does the same beside them; `--before FILE` for another monitor to take turns with this tree's, as often as wanted; and the
+/// which the host has only small pages for the ARM memory; `--code` to have the CPU count in ARM's code alone; `--file` for turns
+/// with a translation file that an earlier start has filled; `--x86` for an x86-64 kernel that does the same beside them; `--before FILE` for another monitor to take turns with this tree's, as often as wanted; and the
 /// names of cases, or none for all.
 pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
     let (mut counts, mut small, mut code, mut x86) = (false, false, false, false);
+    let mut stored = false;
     let (mut others, mut names) = (Vec::new(), Vec::new());
     let mut arguments = arguments.iter();
     while let Some(&argument) = arguments.next() {
@@ -18,6 +19,7 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
             "--counts" => counts = true,
             "--small-pages" => small = true,
             "--code" => code = true,
+            "--file" => stored = true,
             "--x86" => x86 = true,
             "--before" => others.extend(arguments.next().copied()),
             name => names.push(name),
@@ -81,6 +83,8 @@ pub(crate) fn run(root: &Path, arguments: &[&str]) -> ExitCode {
         cases.arg("--small-pages");
     } else if code {
         cases.arg("--code");
+    } else if stored {
+        cases.arg("--file");
     } else if x86 {
         let kernel: PathBuf = [TARGET, "dist", "monitor"].iter().collect();
         cases.arg("--x86").arg(target_x86.join(kernel));
