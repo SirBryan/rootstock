@@ -229,10 +229,7 @@ impl System {
     }
 
     fn kick_others(&self, kicks: Kicks) {
-        kicks
-            .cpus()
-            .filter(|&cpu| cpu != self.number)
-            .for_each(wake);
+        apic::send_set(kicks.0 & !(1 << self.number), apic::LOOK);
     }
 }
 

@@ -83,6 +83,8 @@ fn machinery(number: u32) -> ! {
     meet();
     requests(number);
     meet();
+    sets(number);
+    meet();
     timer();
     naps();
     meet();
@@ -168,6 +170,31 @@ fn requests(number: u32) {
         meet();
     }
     same!(taken(apic::REQUEST) - before, 1000);
+}
+
+/// The first and the last vCPU interrupt sets of them with one call, and each member gets one, nobody else.
+fn sets(number: u32) {
+    let cpus = start::boot().cpus;
+    let all = !0u64 >> (64 - cpus);
+    for from in [0, cpus - 1] {
+        for set in [
+            all,
+            all & 0x5555_5555_5555_5555,
+            all & !(1 << from),
+            1 << from,
+            0,
+        ] {
+            let before = taken(apic::LOOK);
+            meet();
+            if from == number {
+                apic::send_set(set, apic::LOOK);
+            }
+            meet();
+            // What was sent waits at its vCPU by now.
+            x86::interrupts_for_a_moment();
+            same!(taken(apic::LOOK) - before, set >> number & 1);
+        }
+    }
 }
 
 /// The timer comes, and not early.

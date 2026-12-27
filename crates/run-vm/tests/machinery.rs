@@ -28,7 +28,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn vcpus_say_hello_take_faults_and_interrupts_and_end() {
-        for cpus in [1, 2, 4, 16] {
+        for cpus in [1, 2, 4, 16, 20] {
             let mut lines = vec![];
             let outcome = selftest(1, cpus)
                 .watch(|line, control| {

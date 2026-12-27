@@ -92,6 +92,27 @@ pub(crate) fn send(cpu: u32, vector: u8) {
     );
 }
 
+/// The same for each of `cpus`, a bit each by number, with one exit for up to 16 of them: x2APIC mode
+/// gives a vCPU the logical address of its number's group of 16, in the high half, and a bit below.
+pub(crate) fn send_set(cpus: u64, vector: u8) {
+    const LOGICAL: u64 = 1 << 11;
+    if cpus == 0 {
+        return;
+    }
+    order();
+    let send = || {
+        for group in 0..4 {
+            let members = cpus >> (16 * group) & 0xffff;
+            if members != 0 {
+                let to = group << 16 | members;
+                // SAFETY: as in `send`.
+                unsafe { wrmsr(COMMAND, to << 32 | LOGICAL | 1 << 14 | u64::from(vector)) };
+            }
+        }
+    };
+    counts::sends(kind(vector), |other| cpus >> other & 1 != 0, send);
+}
+
 /// The same for every other vCPU.
 pub(crate) fn send_others(vector: u8) {
     const ALL_BUT_SELF: u64 = 3 << 18;
