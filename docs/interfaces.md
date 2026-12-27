@@ -507,7 +507,7 @@ Dropping spaces takes no table away. The entries of its units go with them, and 
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
 
 **The translation file** (`cache::store`) keeps translated code across starts. There is one for each VM, beside macOS's disk, and macOS never sees it: it is no device of the ARM
-machine. It fills by itself with what is translated while the VM runs, and the careful compiler writes into the same file later. It only grows, by batches, each written whole at a
+machine. It fills by itself with what is translated while the VM runs, and what a second round makes of hot code comes into the same file later. It only grows, by batches, each written whole at a
 multiple of 4096:
 
 | Part | Contents |
