@@ -30,6 +30,7 @@ unsafe impl GlobalAlloc for Bounded {
 mod tests {
     use std::sync::Mutex;
 
+    use cache::Image;
     use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
     use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
@@ -102,7 +103,7 @@ mod tests {
         let disk = Disk::default();
         let kept = open(&disk);
         for words in &versions {
-            kept.add(PAGE, Ctx(0), 0, &unit(), words);
+            kept.add(PAGE, Ctx(0), 0, &Image::new(&unit(), words).unwrap());
         }
         assert!(kept.save());
         drop(kept);
@@ -115,10 +116,11 @@ mod tests {
         let mut found = Vec::new();
         for largest in (disk.start.len()..MIB).step_by(16 << 10) {
             let kept = open(&disk);
+            let another = Image::new(&unit(), &versions[1]).unwrap();
             LARGEST.store(largest, Relaxed);
             found.push(ask(&kept));
             // Another unit of that page finds as little.
-            kept.add(PAGE, Ctx(0), 9, &unit(), &versions[1]);
+            kept.add(PAGE, Ctx(0), 9, &another);
             LARGEST.store(usize::MAX, Relaxed);
         }
         println!("{} bytes in the file: {found:?}", disk.start.len());

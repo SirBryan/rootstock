@@ -22,7 +22,7 @@ mod bench {
     use std::time::Instant;
 
     use cache::store::{Kept, PageDigest, Room, Store};
-    use cache::{Cache, Key};
+    use cache::{Cache, Image, Key};
     use run_user::{Code, StoreFile, identity};
     use runtime::{Hints, Translate};
     use state::{Features, Plan};
@@ -103,7 +103,7 @@ mod bench {
         let mut translator = Translator::new(plan.clone());
         let (code, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
         let cache = Cache::new(user, kernel, 1, [4096; 2]);
-        let place = |page: usize, unit: &Unit| {
+        let place = |page: usize, unit: &Image| {
             let at = page as u64 * cache::PAGE;
             let (ctx, space) = (Ctx(0), SpaceId(0));
             let key = Key {
@@ -112,14 +112,14 @@ mod bench {
                 ctx,
                 space,
             };
-            cache.place(key, cache.now(), &pages[page], None, unit, &code)
+            cache.place(key, cache.now(), None, unit, &code)
         };
 
         let path = std::env::temp_dir().join(format!("rootstock-bench-{}", std::process::id()));
         let file = StoreFile::open(&path)?;
         let by = identity(&plan, [0; 2])?;
         let kept = Kept::open(&file, by, Room::of(8 << 30));
-        let [mut translate, mut placing, mut adding] = [(); 3].map(|()| Vec::new());
+        let [mut translate, mut packing, mut placing, mut adding] = [(); 4].map(|()| Vec::new());
         for (number, words) in pages.iter().enumerate() {
             let units: Vec<Unit> = timed(&mut translate, || {
                 let one = |at: usize| {
@@ -136,6 +136,11 @@ mod bench {
                 };
                 (0..UNITS).map(one).collect()
             });
+            let made: Result<Vec<Image>, _> = timed(&mut packing, || {
+                let made = units.iter().map(|unit| Image::new(unit, words));
+                made.collect()
+            });
+            let units = made.map_err(|error| format!("{error:?}"))?;
             timed(&mut placing, || {
                 units
                     .iter()
@@ -145,7 +150,7 @@ mod bench {
             let digest = PageDigest::of(words);
             timed(&mut adding, || {
                 for (at, unit) in units.iter().enumerate() {
-                    kept.add(digest, Ctx(0), (at * APART) as u32, unit, words);
+                    kept.add(digest, Ctx(0), (at * APART) as u32, unit);
                 }
             });
         }
@@ -153,6 +158,7 @@ mod bench {
         drop(kept);
         drop(file);
         print("translate", translate);
+        print("pack", packing);
         print("place", placing);
         print("add to the file", adding);
 
@@ -170,9 +176,36 @@ mod bench {
                 units.flatten().count()
             });
         }
+        // As a start does it when a page's code first runs.
+        let (_, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
+        let cache = Cache::new(user, kernel, 1, [4096; 2]);
+        let mut at_once = Vec::new();
+        for (page, words) in pages.iter().enumerate() {
+            let at = page as u64 * cache::PAGE;
+            let (ctx, space) = (Ctx(0), SpaceId(0));
+            let key = Key {
+                frame: at,
+                va_page: at,
+                ctx,
+                space,
+            };
+            timed(&mut at_once, || {
+                let digest = PageDigest::of(words);
+                let first = kept.unit(digest, Ctx(0), 0, words)?;
+                cache
+                    .place(key, cache.now(), Some(digest), &first, &code)
+                    .ok()?;
+                let units = kept.all(digest, Ctx(0), Some(&first)).some(words);
+                cache.place_more(key, cache.now(), &units, &code);
+                cache.link_page(&key);
+                Some(())
+            })
+            .ok_or("a page's units are not placed")?;
+        }
         std::fs::remove_file(&path)?;
         print("the page's digest", digests);
         print("read, check and compare", reading);
+        print("a page at once, with its digest", at_once);
         let size = cache::store::File::size(&file);
         println!(
             "\n{found} of {} units found; {} bytes each; opened in {:.0} us",

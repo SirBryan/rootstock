@@ -1,8 +1,6 @@
 //! What the cache knows of x86-64's encoding: displacements, relocations, and the stub of an exit.
 
-use alloc::vec::Vec;
-
-use unit::{Exit, JMP, Reloc, Stub};
+use unit::{JMP, Reloc, Stub};
 
 use crate::{Addresses, Area, ExitId, Gates, Key};
 
@@ -20,60 +18,52 @@ pub(crate) fn displacement(at: u64, to: u64) -> Option<u32> {
     i32::try_from(distance).ok().map(i32::cast_unsigned)
 }
 
-/// Makes the code what it is at `base`. `None` if something is out of reach.
+/// Makes the unit at `start` of the area what it is there. `None` if something is out of reach.
 pub(crate) fn relocate(
-    code: &mut [u8],
-    relocs: &[Reloc],
+    area: &mut Area,
+    start: u32,
+    relocs: impl Iterator<Item = Reloc>,
     key: &Key,
-    base: u64,
     addresses: &dyn Addresses,
     gates: Option<Gates>,
 ) -> Option<()> {
-    let near = |at: u32, to: Option<u64>| displacement(base + u64::from(at), to?);
     for reloc in relocs {
-        match *reloc {
+        let (at, to) = match reloc {
             Reloc::GuestPc { at, add } => {
-                put(
-                    code,
-                    at,
-                    &key.va_page.wrapping_add_signed(add).to_le_bytes(),
-                );
-            }
-            Reloc::Stub { at, id } => {
-                let stub = match (id, gates) {
-                    (Stub::Lookup, Some(gates)) => Some(gates.lookup),
-                    _ => addresses.stub(id, key.ctx),
-                };
-                let to = near(at, stub)?;
-                put(code, at, &to.to_le_bytes());
-            }
-            Reloc::Known { at, id } => {
-                let to = near(at, addresses.known(id, key.ctx))?;
-                put(code, at, &to.to_le_bytes());
+                let pc = key.va_page.wrapping_add_signed(add);
+                area.copy(start + at, &pc.to_le_bytes());
+                continue;
             }
             Reloc::Region { at, add } => {
                 if gates.is_some() {
-                    let mut now = [0; 4];
-                    now.copy_from_slice(&code[at as usize..][..4]);
-                    let to = u32::from_le_bytes(now).wrapping_add(add);
-                    put(code, at, &to.to_le_bytes());
+                    let to = area.load(start + at).wrapping_add(add);
+                    area.copy(start + at, &to.to_le_bytes());
                 }
+                continue;
             }
-        }
+            Reloc::Stub { at, id } => match (id, gates) {
+                (Stub::Lookup, Some(gates)) => (at, Some(gates.lookup)),
+                _ => (at, addresses.stub(id, key.ctx)),
+            },
+            Reloc::Known { at, id } => (at, addresses.known(id, key.ctx)),
+        };
+        let to = displacement(area.run(start + at), to?)?;
+        area.copy(start + at, &to.to_le_bytes());
     }
     Some(())
 }
 
-/// Points an exit at a stub of its own, added behind the code, which asks for the link. `link` is in
-/// reach.
-pub(crate) fn write_exit(code: &mut Vec<u8>, exit: &Exit, id: ExitId, base: u64, link: u64) {
-    let stub = code.len() as u32;
-    put(code, exit.host + 1, &(stub - (exit.host + 5)).to_le_bytes());
-    code.push(0xb8); // mov eax, imm32
-    code.extend(id.0.to_le_bytes());
-    code.push(JMP);
-    let at = base + code.len() as u64;
-    code.extend((link.wrapping_sub(at + 4) as u32).to_le_bytes());
+/// Points the exit with this displacement at a stub of its own, which asks for the link. All are places in the area, and
+/// `link` is in reach.
+pub(crate) fn write_exit(area: &mut Area, exit: u32, stub: u32, id: ExitId, link: u64) {
+    area.copy(exit, &stub.wrapping_sub(exit + 4).to_le_bytes());
+    let mut code = [0; EXIT_STUB_LEN as usize];
+    code[0] = 0xb8; // mov eax, imm32
+    put(&mut code, 1, &id.0.to_le_bytes());
+    code[5] = JMP;
+    let end = area.run(stub) + u64::from(EXIT_STUB_LEN);
+    put(&mut code, 6, &(link.wrapping_sub(end) as u32).to_le_bytes());
+    area.copy(stub, &code);
 }
 
 /// A way into a region's unit for code from elsewhere, to be at the address `at`: to `entry` if the flag is set that is so

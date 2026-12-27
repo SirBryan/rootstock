@@ -24,6 +24,7 @@ extern crate alloc;
 mod area;
 mod chunks;
 mod extents;
+mod image;
 mod lock;
 mod lookups;
 mod maps;
@@ -36,6 +37,7 @@ pub mod orders;
 mod orders;
 mod placed;
 mod queue;
+mod reader;
 pub mod sha256;
 mod side;
 mod source;
@@ -51,23 +53,25 @@ use alloc::vec::Vec;
 use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use unit::{Ctx, Malformed, RegisterMap, Reloc, Row, SpaceId, Stub, Unit, Words};
+use unit::{Ctx, EntryPoint, RegisterMap, Row, SpaceId, Stub, Words};
 
 use area::Entries;
 pub use area::{Area, Entry};
 use chunks::Chunks;
 use extents::{Extents, GRAIN};
+pub use image::Image;
+use image::{View, block};
 use lock::{Guard, Line, Lock};
 use lookups::{Lookup, Lookups, Whose};
-use maps::Maps;
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
 use queue::Queue;
-use side::{Side, block};
-use source::Source;
 use store::PageDigest;
 use x86::{EXIT_STUB_LEN, GATE_LEN, behind_gate, displacement, gate_to, relocate, write_exit};
+
+/// So many entries of a unit are put at their places among the page's one by one.
+const FEW: usize = 8;
 
 /// The largest ARM page.
 pub const PAGE: u64 = 16384;
@@ -199,8 +203,6 @@ impl Table {
 /// Why a unit was not placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaceError {
-    /// The unit breaks its own rules, or uses words past the page's.
-    Malformed(Malformed),
     /// The page was dropped after `since`: copy it again and translate it again.
     Overtaken,
     /// There is no room, though everything that could be used again was.
@@ -767,7 +769,7 @@ impl Cache {
         {
             last = Bound::Excluded(key);
             for slot in slots_of(&page.starts) {
-                if inner.placed.of(slot).source.is_of(words) {
+                if inner.placed.of(slot).notes().source.is_of(words) {
                     continue;
                 }
                 inner.tagged.remove(&frame);
@@ -777,32 +779,20 @@ impl Cache {
         true
     }
 
-    /// Copies a unit into memory. `words` is the copy of the page it was made from, taken after
-    /// the walk's `since`, and `digest` is theirs, if anybody will ask for it. Returns the unit and the address of its first
-    /// byte, which is where a vCPU that has found nothing may go.
+    /// Copies a unit into memory. It is made from the words that the page had after
+    /// the walk's `since`, and `digest` is theirs, if
+    /// anybody will ask for it. Returns the unit and the address of its first byte, which is where a vCPU that has found
+    /// nothing may go.
     pub fn place(
         &self,
         key: Key,
         walk: impl Into<Walk>,
-        words: &[u32],
         digest: Option<PageDigest>,
-        unit: &Unit,
+        image: &Image,
         addresses: &dyn Addresses,
     ) -> Result<(UnitId, u64), PlaceError> {
         let walk = walk.into();
-        unit.check().map_err(PlaceError::Malformed)?;
-        if unit
-            .used
-            .last()
-            .is_some_and(|last| last.end as usize > words.len())
-        {
-            return Err(PlaceError::Malformed(Malformed::Used));
-        }
-        let fits = |target: i64| target % 4 == 0 && i32::try_from(target / 4).is_ok();
-        if !unit.exits.iter().all(|exit| fits(exit.target)) {
-            return Err(PlaceError::Malformed(Malformed::Exits));
-        }
-        let ready = Ready::new(unit, words).ok_or(PlaceError::Full)?;
+        let ready = Ready::new(image).ok_or(PlaceError::Full)?;
         let mut inner = self.inner.lock();
         // Units of a frame that nobody has compared since are asleep, all of them.
         if inner.changed.contains_key(&key.frame) || inner.recent.overtook(&key, walk) {
@@ -815,7 +805,7 @@ impl Cache {
             let at = extents.take(ready.len);
             // One alone may take more than there is for all.
             let much =
-                inner.units > 0 && inner.noted() + ready.notes + PAGE_NOTES > inner.most_notes;
+                inner.units > 0 && inner.noted() + ready.kept + PAGE_NOTES > inner.most_notes;
             if let (Some(at), true) = (at, much) {
                 inner.code[level].extents.give(at, ready.len);
             }
@@ -826,7 +816,7 @@ impl Cache {
             }
         };
         let len = ready.len;
-        let placed = inner.place(key, at, ready, unit, addresses);
+        let placed = inner.place(key, at, ready, addresses);
         let Some(placed) = placed else {
             inner.code[level].extents.give(at, len);
             return Err(PlaceError::OutOfReach);
@@ -836,6 +826,71 @@ impl Cache {
             page.digest = digest.or(page.digest);
         }
         Ok((placed, inner.code[level].area.run(at)))
+    }
+
+    /// Whether there are no units of a page yet: neither awake nor asleep.
+    #[must_use]
+    pub fn is_new(&self, key: &Key) -> bool {
+        !self.inner.lock().pages.contains_key(key)
+    }
+
+    /// Puts more units in place of a page that has some. Nobody has asked for these, so nothing goes to make room for them.
+    /// One is left out if there is another at each of its entries. False: the page is to get no more, as it changed or
+    /// went after the walk, or as there is little room.
+    pub fn place_more(
+        &self,
+        key: Key,
+        walk: impl Into<Walk>,
+        images: &[Image],
+        addresses: &dyn Addresses,
+    ) -> bool {
+        let walk = walk.into();
+        let ready: Vec<_> = images.iter().filter_map(Ready::new).collect();
+        let level = level(key.ctx);
+        let mut inner = self.inner.lock();
+        self.reclaim(&mut inner);
+        for ready in ready {
+            // `place` may have made room for others meanwhile.
+            let stays = inner.pages.get(&key).is_some_and(|page| !page.asleep)
+                && !inner.changed.contains_key(&key.frame)
+                && !inner.recent.overtook(&key, walk);
+            // So nothing has to go for them soon either.
+            let spare = |what| inner.stays(what, level) < inner.most(what, level) / 4 * 3;
+            if !stays || !spare(Why::Notes) || !spare(Why::Code) {
+                return false;
+            }
+            let is_there = |entry: EntryPoint| inner.start(&key, entry.word).is_some();
+            if ready.view.entries().all(is_there) {
+                continue;
+            }
+            let len = ready.len;
+            let Some(at) = inner.code[level].extents.take(len) else {
+                return false;
+            };
+            if inner.place(key, at, ready, addresses).is_none() {
+                inner.code[level].extents.give(at, len);
+            }
+        }
+        true
+    }
+
+    /// Links the units of a page to one another and to what is there of others, as their first jumps would.
+    pub fn link_page(&self, key: &Key) {
+        /// So many units at one hold of the lock.
+        const AT_ONCE: usize = 32;
+        let mut inner = self.inner.lock();
+        let Some(page) = inner.pages.get(key) else {
+            return;
+        };
+        for slots in slots_of(&page.starts).chunks(AT_ONCE) {
+            if inner.pages.get(key).is_none_or(|page| page.asleep) {
+                return;
+            }
+            for &slot in slots {
+                inner.link_own(key, slot);
+            }
+            inner = inner.give_way();
+        }
     }
 
     /// The digest of a page's words that came with its units, here or in another space, as long as it has some,
@@ -940,6 +995,7 @@ impl Cache {
         let mut inner = self.inner.lock();
         let to = inner.awake(space, ctx, pc, may);
         if let Some(to) = to {
+            inner.know(to);
             inner.link(exit, to);
         }
         Some((pc, to))
@@ -948,7 +1004,12 @@ impl Cache {
     /// Makes an exit jump straight to `to`. False, and nothing changes, if either unit is gone, `to`
     /// is not where the exit goes, or rule 4 forbids the link.
     pub fn link(&self, exit: ExitId, to: Found) -> bool {
-        self.inner.lock().link(exit, to)
+        let mut inner = self.inner.lock();
+        let linked = inner.link(exit, to);
+        if linked {
+            inner.know(to);
+        }
+        linked
     }
 
     /// The lookup table for a space and a context, made when first asked for. That of
@@ -1100,11 +1161,12 @@ impl Cache {
                 let live = inner.slots[slot].live;
                 let changed = inner.placed.get(slot).filter(|_| live);
                 let changed = changed.and_then(|unit| {
-                    let read = unit.source.ranges().all(|(start, end)| {
+                    let source = unit.notes().source;
+                    let read = source.ranges().all(|(start, end)| {
                         let words = page.get_mut(start as usize..end as usize);
                         words.is_some_and(|words| read(&unit.key, start, words))
                     });
-                    (!read || !unit.source.is_of(&page)).then_some(unit.key)
+                    (!read || !source.is_of(&page)).then_some(unit.key)
                 });
                 if let Some(key) = changed {
                     self.cut(&mut inner, key, Some(slot), Why::Changed);
@@ -1523,13 +1585,9 @@ impl Inner {
         };
         let mut there = self.pages.range(there..).take(LOOKED_AT);
         let mut anywhere = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
-        let moves = |(from, page): &(&Key, &Page)| {
-            let mut starts = page.starts.iter();
-            from.frame == key.frame && starts.all(|start| self.placed.of(start.slot).pcs.is_some())
-        };
         let from = there
             .find(|it| it.0.frame == key.frame && it.0.va_page == key.va_page && idle(it))
-            .or_else(|| anywhere.find(|it| idle(it) && moves(it)));
+            .or_else(|| anywhere.find(|it| it.0.frame == key.frame && idle(it)));
         let Some(from) = from.map(|(from, _)| *from) else {
             return false;
         };
@@ -1540,10 +1598,9 @@ impl Inner {
         for slot in slots_of(&page.starts) {
             if further != 0 {
                 let unit = self.placed.of(slot);
-                for &at in unit.pcs.iter().flatten() {
-                    self.code[level(key.ctx)]
-                        .area
-                        .add(unit.at + u32::from(at), further);
+                for at in unit.notes().pcs {
+                    let at = unit.at + u32::from_le_bytes(*at);
+                    self.code[level(key.ctx)].area.add(at, further);
                 }
             }
             self.placed.give(slot, *key);
@@ -1643,20 +1700,16 @@ impl Inner {
         &mut self,
         key: Key,
         at: u32,
-        ready: Ready,
-        unit: &Unit,
+        ready: Ready<'_>,
         addresses: &dyn Addresses,
     ) -> Option<UnitId> {
         let Ready {
-            mut code,
+            view,
             len,
             notes,
-            side,
-            maps,
-            source,
-            pcs,
+            kept,
         } = ready;
-        let code_len = code.len() as u32;
+        let code_len = view.code.len() as u32;
         let level = level(key.ctx);
         let base = self.code[level].area.run(at);
         let gates = if key.is_gated() {
@@ -1667,11 +1720,13 @@ impl Inner {
         } else {
             None
         };
-        relocate(&mut code, &unit.relocs, &key, base, addresses, gates)?;
         let link = addresses.stub(Stub::Link, key.ctx)?;
         // Every displacement in the unit lies between these two.
         displacement(base, link)?;
         displacement(base + u64::from(len) - 4, link)?;
+        let area = &mut self.code[level].area;
+        area.copy(at, view.code);
+        relocate(area, at, view.relocs().flatten(), &key, addresses, gates)?;
 
         let slot = match self.free_slots {
             NONE => self.slots.len() as u32,
@@ -1681,35 +1736,39 @@ impl Inner {
             return None;
         }
         let mut exits = NONE;
-        for (index, exit) in (0..).zip(&unit.exits) {
-            let stub = code_len + index * EXIT_STUB_LEN;
+        for (index, exit) in (0..).zip(view.exits()) {
+            let (displacement, stub) = (at + exit.host + 1, at + code_len + index * EXIT_STUB_LEN);
             exits = self.add_exit(ExitRecord {
                 next: exits,
-                displacement: at + exit.host + 1,
-                stub: at + stub,
+                displacement,
+                stub,
                 to: NONE,
                 before: NONE,
                 after: NONE,
             });
-            // That it fits is known since the unit was checked.
-            self.placed.put_exit(exits, slot, (exit.target / 4) as i32);
-            write_exit(&mut code, exit, ExitId(exits), base, link);
+            self.placed.put_exit(exits, slot, exit.word);
+            write_exit(
+                &mut self.code[level].area,
+                displacement,
+                stub,
+                ExitId(exits),
+                link,
+            );
         }
-        self.code[level].area.copy(at, &code);
 
         let id = UnitId {
             slot,
             generation: self.placed.generation(slot),
         };
         self.units += 1;
-        self.notes += notes;
+        self.notes += kept;
         let state = Slot {
             live: true,
             len,
             exits,
             linked_here: NONE,
             next: NONE,
-            notes: notes as u32,
+            notes: kept as u32,
             gates: NONE,
         };
         if slot as usize == self.slots.len() {
@@ -1721,10 +1780,7 @@ impl Inner {
             key,
             at,
             code_len,
-            side,
-            maps,
-            source,
-            pcs,
+            notes,
         };
         self.placed.put(slot, len, placed);
         let page = self.pages.entry(key).or_default();
@@ -1736,21 +1792,25 @@ impl Inner {
             self.notes += PAGE_NOTES;
             self.places.list(&key);
         }
-        if starts.capacity() - starts.len() < unit.entries.len() {
+        let entries = view.entries();
+        if starts.capacity() - starts.len() < entries.len() {
             // In small steps: a page has some hundred in the end, and is kept for long.
-            starts.reserve_exact(unit.entries.len().max(starts.len() / 8));
+            starts.reserve_exact(entries.len().max(starts.len() / 8));
         }
-        for entry in &unit.entries {
-            let start = Start {
-                word: entry.word,
-                host: at + entry.host,
-                slot,
-            };
-            // Behind what is there for the same word, which stays the one that is found.
-            starts.insert(
-                starts.partition_point(|other| other.word <= entry.word),
-                start,
-            );
+        let new = entries.map(|entry| Start {
+            word: entry.word,
+            host: at + entry.host,
+            slot,
+        });
+        // Behind what is there for the same word, which stays the one that is found.
+        if new.len() > FEW {
+            starts.extend(new);
+            starts.sort_by_key(|start| start.word);
+        } else {
+            for new in new {
+                let behind = starts.partition_point(|other| other.word <= new.word);
+                starts.insert(behind, new);
+            }
         }
         Some(id)
     }
@@ -1763,6 +1823,13 @@ impl Inner {
         self.free_exits = self.exits[id].next;
         self.exits[id] = exit;
         id
+    }
+
+    /// Notes where a vCPU goes. What is only linked beforehand is not noted: it would take the place of what runs.
+    fn know(&mut self, to: Found) {
+        if let Some(key) = self.live(to.unit).map(|unit| unit.key) {
+            self.placed.know(&key, to);
+        }
     }
 
     fn link(&mut self, exit: ExitId, to: Found) -> bool {
@@ -1781,7 +1848,6 @@ impl Inner {
         if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx || !reachable {
             return false;
         }
-        self.placed.know(&target, to);
         let (level, at) = (level(from.ctx), self.exits[exit.0].displacement);
         let to_host = if straight {
             Some(to.host)
@@ -1801,6 +1867,36 @@ impl Inner {
         (record.to, record.before, record.after) = (to.unit.slot, NONE, after);
         self.code[level].area.store(at, distance);
         true
+    }
+
+    /// Links the exits of a page's unit to what they lead to, if that is there and awake: a walk would find it.
+    fn link_own(&mut self, key: &Key, slot: u32) {
+        let is_its = self.placed.get(slot).is_some_and(|unit| unit.key == *key);
+        if !is_its || !self.slots[slot].live {
+            return;
+        }
+        let mut next = self.slots[slot].exits;
+        while next != NONE {
+            let exit = next;
+            let record = &self.exits[exit];
+            next = record.next;
+            if record.to != NONE {
+                continue;
+            }
+            let Some((_, _, pc)) = self.placed.exit(exit) else {
+                continue;
+            };
+            let inside = pc.wrapping_sub(key.va_page);
+            let to = if inside < PAGE {
+                self.start(key, inside as u32 / 4)
+            } else {
+                // What programs share is behind a gate, which looks whether this one has it there.
+                self.awake(key.space, key.ctx, pc, |_| true)
+            };
+            if let Some(to) = to {
+                self.link(ExitId(exit), to);
+            }
+        }
     }
 
     /// Forgets where an exit is linked to. The jump itself stays.
@@ -1960,6 +2056,22 @@ impl Inner {
     /// Those of them that come free once every vCPU has been quiet.
     fn waiting(&self) -> usize {
         self.unfreed_notes + self.retired.bytes()
+    }
+
+    /// How many bytes there may be, of notes or of a level's code.
+    fn most(&self, what: Why, level: usize) -> usize {
+        match what {
+            Why::Code => self.code[level].area.len() as usize,
+            _ => self.most_notes,
+        }
+    }
+
+    /// The bytes of notes, or of a level's code, that no drop has let go of.
+    fn stays(&self, what: Why, level: usize) -> usize {
+        match what {
+            Why::Code => self.code[level].taken() as usize - self.unfreed[level] as usize,
+            _ => self.noted() - self.waiting(),
+        }
     }
 
     /// How many bytes of notes are made free at once.
@@ -2329,76 +2441,32 @@ impl Inner {
     }
 }
 
-/// A unit as far as it can be made before the lock is taken.
-struct Ready {
-    /// Its code, with room for the stubs of its exits.
-    code: Vec<u8>,
-    /// The length with them.
+/// What placing a unit takes, as far as it is known before the lock is taken.
+struct Ready<'a> {
+    view: View<'a>,
+    /// The bytes of its code with the stubs of its exits.
     len: u32,
+    /// What is kept about it.
+    notes: Box<[u8]>,
     /// The bytes of the allocations that stay.
-    notes: usize,
-    side: Side,
-    maps: Maps,
-    source: Source,
-    pcs: Option<Box<[u16]>>,
+    kept: usize,
 }
 
-impl Ready {
+impl Ready<'_> {
     /// `None` if it is too long.
-    fn new(unit: &Unit, words: &[u32]) -> Option<Ready> {
-        let stubs = u32::try_from(unit.exits.len()).ok()?;
-        let len = (unit.code.len() as u32).checked_add(stubs.checked_mul(EXIT_STUB_LEN)?)?;
-        let mut code = Vec::with_capacity(len as usize);
-        code.extend(&unit.code);
-        let side = Side::new(&unit.side);
-        let maps = Maps::new(&unit.maps);
-        let source = Source::new(unit, words);
-        let pcs = unit.relocs.iter().filter_map(|reloc| match reloc {
-            Reloc::GuestPc { at, .. } => Some(u16::try_from(*at)),
-            _ => None,
-        });
-        let pcs: Option<Box<[u16]>> = pcs.collect::<Result<_, _>>().ok();
-        debug_assert!(
-            is_exact(unit, words, (&side, &maps, &source)),
-            "a unit's rows are others than it came with"
-        );
-        // The block that a page's vector is in may be twice as large as what it needs.
-        let starts = 2 * unit.entries.len() * size_of::<Start>();
+    fn new(image: &Image) -> Option<Ready<'_>> {
+        let view = image.view();
+        let stubs = u32::try_from(view.exits().len()).ok()?;
+        let code = u32::try_from(view.code.len()).ok()?;
+        let notes: Box<[u8]> = view.notes.into();
         Some(Ready {
-            code,
-            len,
-            notes: UNIT_NOTES
-                + side.bytes()
-                + block(maps.data())
-                + block(source.data())
-                + pcs.as_deref().map_or(0, block)
-                + starts,
-            side,
-            maps,
-            source,
-            pcs,
+            len: code.checked_add(stubs.checked_mul(EXIT_STUB_LEN)?)?,
+            // The block that a page's vector is in may be twice as large as what it needs.
+            kept: UNIT_NOTES + block(&*notes) + 2 * view.entries().len() * size_of::<Start>(),
+            view,
+            notes,
         })
     }
-}
-
-/// Whether what is kept about a unit's rows says what the translator did: a wrong answer would only show as
-/// wrong registers after a rare fault.
-fn is_exact(unit: &Unit, words: &[u32], (side, maps, source): (&Side, &Maps, &Source)) -> bool {
-    let rows = &unit.side;
-    let word = |row: &Row| {
-        let kept = source.word(row.word);
-        kept.is_none_or(|kept| words.get(row.word as usize) == Some(&kept))
-    };
-    let ends = rows.iter().skip(1).map(|row| row.host - 1);
-    side.rows().eq(rows.iter().copied())
-        && rows.iter().zip(rows.iter().skip(1)).all(|(row, next)| {
-            side.behind(row.host) == Some(*next) && side.locate(row.host) == Some(*row)
-        })
-        && ends
-            .zip(rows)
-            .all(|(end, row)| side.locate(end) == Some(*row))
-        && rows.iter().all(word)
-        && (0..=unit.maps.len()).all(|n| maps.get(n).as_ref() == unit.maps.get(n))
 }
 
 /// The slots of the units that are entered there.

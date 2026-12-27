@@ -391,11 +391,21 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId, pub 
 ```rust
 pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: SpaceId }   // SpaceId::GLOBAL for the kernel, SpaceId::region(n) for what programs share
 pub const fn frame(at: u64, words: usize) -> u64;       // `Key::frame`: which page of ARM memory, and of which size. All that takes a frame takes this
+/// A unit as bytes, as the cache and the file have it, checked.
+impl Image {
+    pub fn new(u: &Unit, words: &[u32]) -> Result<Image, Malformed>;         // `words` are its page's
+    pub fn is_of(&self, words: &[u32]) -> bool;                              // whether it was made from these
+}
 impl Cache {
     pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
     pub fn find(&self, k: &Key, word: u32, walk: impl Into<Walk>) -> Option<Found>;  // the unit and the host address; `None` if the page was put to sleep after the walk began, or waits for `compare`. Walk { since: Moment, for_all: bool }
     pub fn compare(&self, frame: u64, since: Moment, words: &[u32]) -> bool; // false: there was no reason to. After an `ic`, with a copy taken since then: `find` finds again what was made from the same words
-    pub fn place(&self, k: Key, walk: impl Into<Walk>, words: &[u32], digest: Option<PageDigest>, u: &Unit, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
+    pub fn place(&self, k: Key, walk: impl Into<Walk>, digest: Option<PageDigest>, u: &Image, at: &dyn Addresses) -> Result<(UnitId, u64), PlaceError>;   // the unit, and the address of its first byte
+    /// The rest of a page's units that the translation file has, some at a time, once the first of them that is asked for is there: `is_new` says beforehand that the page has none.
+    /// They take no room that others will need, and `link_page` links them to one another. `place_more` is false if the page changed, went or fell asleep since: it gets no more then.
+    pub fn is_new(&self, k: &Key) -> bool;
+    pub fn place_more(&self, k: Key, walk: impl Into<Walk>, units: &[Image], at: &dyn Addresses) -> bool;
+    pub fn link_page(&self, k: &Key);
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     /// Where an exit goes, and the code there if its page is awake: linked, without a walk. And the same for an address that was in neither table, entered there. `may` is `Parts::has`.
     /// Where vCPUs went lately they find without the lock, and only link or enter it if they can have the lock at once.
@@ -407,7 +417,7 @@ impl Cache {
     /// The row at a host address, and all of the ARM state's places there; the next row, where an instruction's code ends. They take no lock: a vCPU asks
     /// at every stub and fault, about the unit it left, whose memory rule 5 keeps until it is quiet. Whoever asks for another address must know as much.
     pub unsafe fn origin(&self, host: u64) -> Option<Origin>;
-    pub unsafe fn behind(&self, o: &Origin) -> Option<Origin>;
+    pub unsafe fn behind(&self, o: &Origin) -> Option<Origin>;              // behind a unit's last instruction there may be other code: compare `pc`
     pub fn met_tag(&self, o: &Origin) -> bool;                               // an access was done by hand for its tag; true: its unit is dropped, and others are to take the tag out
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
     pub fn known(&self, k: &Key, to: &mut Words);                            // adds the words that the page's units can be entered at: for `translate`
@@ -490,12 +500,15 @@ multiple of 4096:
 |---|---|
 | Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, a 64-bit sum of these and the index |
 | Index | For each record: a 64-bit hash of the 16 KiB ARM page, its context, its length, a sum of itself, its place in the batch and the identity |
-| Records | One after the other: the units made from a page in a context, each behind its length and the words it was made from, unpatched, little-endian, no pointers |
+| Records | One after the other: the units made from a page in a context, each as an `Image` without its words |
 
 - **A start reads the indexes alone.** A page is looked up by its hash (`PageDigest`) when it is first run, and only then are its records read and their sums checked, once in a run. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
-- **A unit is unpacked and placed when code goes there**, in each address space by itself, unless one is asleep that can be taken over. A new process wants a few of a page's units: to place all cost as much time as to translate those few.
+- **A unit has one form, the `Image`, in the file, at hand and on its way into the cache**: a run of bytes with what the cache keeps about it (the digest of its words, its rows, their register maps, the places of its page's address), its entries,
+  its ways out, its relocations and its code. It is little-endian, has no pointers, and nothing in it depends on a space or an address. So a unit is packed once, when it is made, and placing it copies its code and its notes, and goes once through its ways out and its relocations.
+- **What one run made of a page is one unit in the file** (`cache::store::join`), but for units that were made from other words and what is more than 64 KiB of code: with the entries of all, the newest unit's where two have one, and with the branches from one to
+  the other going straight there. So a start finds, checks and places it at once. It is dropped as one, too, if one of its words changes.
 - **What was read, and what is translated in this run, stays at hand**, what was asked for longest ago going first, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
-- **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, compared one by one. So two pages with the same hash, and a hash taken a little too early, cost time and no more.
+- **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, by their SHA-256 digest. So two pages with the same hash, and a hash taken a little too early, cost time and no more.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
 - **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
 - **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, an empty file is a good one, and neither a
@@ -505,6 +518,8 @@ multiple of 4096:
   gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy) and `Sink` (`ready`: the batch before is done with; `append`). A batch leaves at 1 MiB, and
   with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
+- **What several runs made of a page is placed all at once**, when the first of it is asked for in a space (`Kept::all`, `Cache::place_more`): each unit by itself would cost its first jump a walk, a copy of the page and a search in the file's records. Of units that
+  have a newer one at each of their entries none is placed. What never runs takes memory, so this ends where a quarter of the room for code or for notes is left.
 - **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
   not kept, nor is anything while `Sink::room` says that memory is short. The runtime asks before it makes a unit (`Kept::has_room`), as no request for one can be refused: `xlate::MOST_BYTES` are what it takes at
   most. If memory is short, the units at hand go, and then an eighth of what the cache notes (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.

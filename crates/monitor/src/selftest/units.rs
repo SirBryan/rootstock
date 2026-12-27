@@ -1,7 +1,7 @@
 //! Units written by hand, and a cache for them.
 use alloc::boxed::Box;
 
-use cache::{Cache, Found, Key};
+use cache::{Cache, Found, Image, Key};
 use unit::{Ctx, EntryPoint, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
 
 use crate::lock::Once;
@@ -86,7 +86,10 @@ pub(super) fn place(space: SpaceId, el: El, frame: u64, bytes: Bytes) -> Found {
         space,
     };
     let since = cache().now();
-    let placed = cache().place(key, since, &[0], None, &unit, code::get());
+    let Ok(unit) = Image::new(&unit, &[0]) else {
+        log::crash(format_args!("the test's unit is none"));
+    };
+    let placed = cache().place(key, since, None, &unit, code::get());
     match (placed, cache().find(&key, 0, since)) {
         (Ok(_), Some(found)) => found,
         (error, _) => log::crash(format_args!("a unit was not placed: {error:?}")),

@@ -19,10 +19,8 @@ use unit::{Ctx, Row, SpaceId};
 use crate::area::{Entry, load_16, store_16};
 use crate::chunks::CHUNK;
 use crate::extents::GRAIN;
-use crate::maps::Maps;
+use crate::image::Notes;
 use crate::orders::step;
-use crate::side::Side;
-use crate::source::Source;
 use crate::x86::EXIT_STUB_LEN;
 use crate::{Area, Found, Key, NONE, Origin, UnitId, level};
 
@@ -32,11 +30,14 @@ pub(crate) struct Placed {
     pub(crate) at: u32,
     /// The bytes of the unit's own code.
     pub(crate) code_len: u32,
-    pub(crate) side: Side,
-    pub(crate) maps: Maps,
-    pub(crate) source: Source,
-    /// Where its code has an ARM address, in 8 bytes that go with its page's. `None`: it can't be told.
-    pub(crate) pcs: Option<Box<[u16]>>,
+    /// [`Notes`].
+    pub(crate) notes: Box<[u8]>,
+}
+
+impl Placed {
+    pub(crate) fn notes(&self) -> Notes<'_> {
+        Notes::of(&self.notes)
+    }
 }
 
 struct Slot {
@@ -225,8 +226,8 @@ impl Shared {
         Some((slot, unit, to))
     }
 
-    fn origin(&self, slot: u32, unit: &Placed, row: Row) -> Option<Origin> {
-        let map = row.map.index().and_then(|index| unit.maps.get(index));
+    fn origin(&self, slot: u32, unit: &Placed, notes: &Notes<'_>, row: Row) -> Option<Origin> {
+        let map = row.map.index().and_then(|index| notes.maps.get(index));
         Some(Origin {
             unit: UnitId {
                 slot,
@@ -237,7 +238,7 @@ impl Shared {
             start: self.areas[level(unit.key.ctx)].run + u64::from(unit.at + row.host),
             map,
             pc: unit.key.pc(row.word),
-            instruction: unit.source.word(row.word),
+            instruction: notes.source.word(row.word),
         })
     }
 }
@@ -410,7 +411,7 @@ impl Units {
             slot,
             generation: self.generation(slot),
         };
-        Some((id, unit.side.locate(inside)?))
+        Some((id, unit.notes().side.locate(inside)?))
     }
 }
 
@@ -426,7 +427,9 @@ impl Left {
     pub(crate) unsafe fn origin(&self, host: u64) -> Option<Origin> {
         // SAFETY: the caller's word.
         let (slot, unit, inside) = unsafe { self.0.at(host) }?;
-        self.0.origin(slot, unit, unit.side.locate(inside)?)
+        let notes = unit.notes();
+        self.0
+            .origin(slot, unit, &notes, notes.side.locate(inside)?)
     }
 
     /// The row behind that of `origin`.
@@ -437,7 +440,9 @@ impl Left {
     pub(crate) unsafe fn behind(&self, origin: &Origin) -> Option<Origin> {
         // SAFETY: the caller's word.
         let (slot, unit, inside) = unsafe { self.0.at(origin.start) }?;
-        self.0.origin(slot, unit, unit.side.behind(inside)?)
+        let notes = unit.notes();
+        self.0
+            .origin(slot, unit, &notes, notes.side.behind(inside)?)
     }
 
     /// Whose unit an exit is of, and the address it goes to.

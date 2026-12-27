@@ -3,7 +3,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use cache::{Addresses, Area, Cache, Key, Level, PlaceError};
+use cache::{Addresses, Area, Cache, Image, Key, Level, PlaceError};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Row, SpaceId, Stub, Unit};
 
 struct Counting;
@@ -83,7 +83,7 @@ mod tests {
         (Level { code, tables }, at)
     }
 
-    fn unit(word: u32) -> Unit {
+    fn unit(word: u32) -> Image {
         let row = |n: u32| Row {
             host: n * 10,
             word: word + n,
@@ -95,14 +95,15 @@ mod tests {
         let mut code = vec![0x90; 136];
         let exits = [123, 131];
         exits.into_iter().for_each(|at| code[at as usize] = JMP);
-        Unit {
+        let unit = Unit {
             used: std::iter::once(word..word + WORDS).collect(),
             entries: vec![EntryPoint { word, host: 0 }],
             side: (0..WORDS).map(row).collect(),
             exits: exits.map(|host| Exit { host, target: 0 }).into(),
             code,
             ..Unit::default()
-        }
+        };
+        Image::new(&unit, &[7; 4096]).unwrap()
     }
 
     /// The code area has room for all, and pages go to sleep and wake meanwhile.
@@ -113,7 +114,6 @@ mod tests {
             // A stub in reach of both.
             let ((user, at), (kernel, _)) = (level(), level());
             let at = At(at);
-            let words = vec![7; 4096];
             let before = BYTES.load(Relaxed);
             let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(most);
             let mut rooms = 0;
@@ -131,7 +131,7 @@ mod tests {
                     cache.drop_spaces(key.space..=key.space);
                 }
                 loop {
-                    match cache.place(key, cache.now(), &words, None, &unit(word), &at) {
+                    match cache.place(key, cache.now(), None, &unit(word), &at) {
                         Ok(_) => break,
                         Err(PlaceError::Full) => {
                             rooms += 1;
@@ -160,7 +160,6 @@ mod tests {
         for units_in_page in [300, 1] {
             let ((user, at), (kernel, _)) = (level(), level());
             let at = At(at);
-            let words = vec![7; 4096];
             let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(64 * MIB);
             LARGEST.store(0, Relaxed);
             for _ in 0..2 {
@@ -173,9 +172,7 @@ mod tests {
                         space: SpaceId(1),
                     };
                     let unit = unit((n % units_in_page) as u32 * WORDS);
-                    cache
-                        .place(key, cache.now(), &words, None, &unit, &at)
-                        .unwrap();
+                    cache.place(key, cache.now(), None, &unit, &at).unwrap();
                 }
                 cache.drop_changed(|_, _, _| false);
                 cache.quiet(0);

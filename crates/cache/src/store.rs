@@ -7,10 +7,10 @@
 //! |---|---|
 //! | Header | [`MAGIC`], the [`Identity`], the batch's length and number of records, a sum of these and the index |
 //! | Index | For each record: the [`PageDigest`] of its ARM page, its context, its length, a sum of itself |
-//! | Records | One after the other: the units made from a page in a context, each with its length and its words |
+//! | Records | One after the other: the units made from a page in a context, each as [`Image`] has it |
 //!
-//! So a start reads the indexes alone, and a record is read and checked when its page first runs. A unit
-//! of it is unpacked when it is asked for.
+//! So a start reads the indexes alone, and a record is read and checked when its page first runs. What a batch has of a
+//! page is one unit, if it is made from the same words and not too large.
 //! A batch of another identity, one that is torn or damaged, and a damaged record are passed over:
 //! their pages are translated again. An empty file is a store with nothing in it.
 //!
@@ -26,6 +26,7 @@
 //!
 //! Numbers are little-endian, and nothing is padded but a batch's end.
 
+mod join;
 mod kept;
 mod sums;
 
@@ -34,16 +35,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit};
+use unit::Ctx;
 
-use crate::maps::{code_of, home_of};
-
-pub use kept::{Kept, Room, Sink, Tally};
+use crate::Image;
+use crate::reader::{Reader, Short};
+use join::join;
+pub use kept::{All, Kept, Room, Sink, Tally};
 pub use sums::PageDigest;
 use sums::sum;
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x07";
+pub const MAGIC: [u8; 8] = *b"rootstk\x08";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -85,32 +87,20 @@ const MOST_PAGES: usize = 900;
 /// Units on their way to the store.
 #[derive(Default)]
 pub struct Batch {
-    records: BTreeMap<(PageDigest, Ctx), Vec<u8>>,
+    records: BTreeMap<(PageDigest, Ctx), Vec<Image>>,
     len: usize,
 }
 
 impl Batch {
-    /// Adds a unit made from the page with this digest and these words. False, and nothing changes, if
-    /// it uses words the page does not have, or is larger than the form allows.
-    pub fn add(&mut self, page: PageDigest, ctx: Ctx, unit: &Unit, words: &[u32]) -> bool {
-        pack(unit, words).is_some_and(|bytes| self.add_packed(page, ctx, &bytes))
-    }
-
-    /// The same with what [`pack`] made.
-    pub(crate) fn add_packed(&mut self, page: PageDigest, ctx: Ctx, bytes: &[u8]) -> bool {
-        let record = self.records.get(&(page, ctx)).map(Vec::len);
-        let rows = self.records.len() + usize::from(record.is_none());
-        let len = record.unwrap_or(0) + bytes.len();
-        if rows > MOST_ROWS || u32::try_from(len).is_err() {
-            return false;
-        }
+    /// Adds a unit made from the page with this digest. False, and nothing changes, if there is no memory for it.
+    pub fn add(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
         let record = self.records.entry((page, ctx)).or_default();
-        if record.try_reserve(bytes.len()).is_err() {
-            return false;
+        let added = record.try_reserve(1).is_ok();
+        if added {
+            record.push(unit.clone());
+            self.len += unit.bytes().len();
         }
-        record.extend(bytes);
-        self.len += bytes.len();
-        true
+        added
     }
 
     /// Takes records out until there are as many bytes as that, or as many pages as a batch has, or all.
@@ -120,8 +110,9 @@ impl Batch {
             && part.records.len() < MOST_PAGES
             && let Some((page, record)) = self.records.pop_first()
         {
-            self.len -= record.len();
-            part.len += record.len();
+            let len = record.iter().map(|unit| unit.bytes().len()).sum::<usize>();
+            self.len -= len;
+            part.len += len;
             part.records.insert(page, record);
         }
         part
@@ -131,7 +122,8 @@ impl Batch {
         self.records.is_empty()
     }
 
-    /// The bytes it takes in the file.
+    /// The bytes it takes in memory, or about as many as it takes in the file at most: there, the units of a page are
+    /// one.
     #[must_use]
     pub fn size(&self) -> usize {
         (HEADER + self.records.len() * INDEX_ROW + self.len).next_multiple_of(ALIGN)
@@ -140,105 +132,33 @@ impl Batch {
     /// The bytes to append. None: there is no memory for them.
     #[must_use]
     pub fn bytes(&self, identity: &Identity) -> Option<Vec<u8>> {
-        let size = self.size();
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).ok()?;
-        let mut head = Vec::with_capacity(FIXED + self.records.len() * INDEX_ROW);
+        bytes.try_reserve_exact(self.size()).ok()?;
+        let first = HEADER + self.records.len() * INDEX_ROW;
+        bytes.resize(first, 0);
+        let mut head = Vec::with_capacity(first);
         head.extend(MAGIC);
         put_identity(&mut head, identity);
-        head.extend((size as u64).to_le_bytes());
-        head.extend((self.records.len() as u32).to_le_bytes());
-        let mut place = place(&head[8..][..IDENTITY]);
-        place = place.wrapping_add((HEADER + self.records.len() * INDEX_ROW) as u64);
-        for ((page, ctx), record) in &self.records {
-            head.extend(page.0.to_le_bytes());
-            head.extend(ctx.0.to_le_bytes());
-            head.extend((record.len() as u32).to_le_bytes());
-            head.extend(sum(place, record).to_le_bytes());
-            place = place.wrapping_add(record.len() as u64);
+        let place = place(&head[8..]);
+        let mut rows = Vec::with_capacity(self.records.len() * INDEX_ROW);
+        for ((page, ctx), units) in &self.records {
+            let start = bytes.len();
+            join(units, &mut bytes);
+            let record = &bytes[start..];
+            rows.extend(page.0.to_le_bytes());
+            rows.extend(ctx.0.to_le_bytes());
+            rows.extend((record.len() as u32).to_le_bytes());
+            rows.extend(sum(place.wrapping_add(start as u64), record).to_le_bytes());
         }
-        bytes.extend(&head[..FIXED]);
-        bytes.extend(sum(0, &head).to_le_bytes());
-        bytes.extend(&head[FIXED..]);
-        self.records
-            .values()
-            .for_each(|record| bytes.extend(record));
-        bytes.resize(size, 0);
+        bytes.resize(bytes.len().next_multiple_of(ALIGN), 0);
+        head.extend((bytes.len() as u64).to_le_bytes());
+        head.extend((self.records.len() as u32).to_le_bytes());
+        bytes[..FIXED].copy_from_slice(&head);
+        head.extend(&rows);
+        bytes[FIXED..HEADER].copy_from_slice(&sum(0, &head).to_le_bytes());
+        bytes[HEADER..first].copy_from_slice(&rows);
         Some(bytes)
     }
-}
-
-/// A unit as a record holds it: the length of what follows, its words, then itself.
-pub(crate) fn pack(unit: &Unit, words: &[u32]) -> Option<Vec<u8>> {
-    let mut bytes = vec![0; LEN];
-    let mut used = Vec::new();
-    for range in &unit.used {
-        used.extend(words.get(range.start as usize..range.end as usize)?);
-    }
-    put_list(&mut bytes, &used, |out, word: &u32| {
-        out.extend(word.to_le_bytes())
-    })?;
-    put_unit(&mut bytes, unit)?;
-    let len = u32::try_from(bytes.len() - LEN).ok()?;
-    bytes[..LEN].copy_from_slice(&len.to_le_bytes());
-    Some(bytes)
-}
-
-const LEN: usize = 4;
-
-/// A unit in a record, unread but for this.
-pub(crate) struct Packed {
-    /// Where it starts.
-    pub(crate) at: usize,
-    /// The words it can be entered at.
-    pub(crate) entries: Vec<u32>,
-    /// A number for the words it was made from. Others have another, nearly always.
-    pub(crate) made_from: u32,
-}
-
-/// The units of a record. It ends at what is none.
-pub(crate) fn units(record: &[u8]) -> impl Iterator<Item = Packed> {
-    let mut rest = Reader(record);
-    core::iter::from_fn(move || {
-        let at = record.len() - rest.0.len();
-        let mut unit = Reader(rest.unit().ok()?);
-        let words = unit.items(4).ok()?;
-        let _code = unit.items(1).ok()?;
-        let which = unit.items(8).ok()?;
-        let word = |read: &mut Reader<'_>| {
-            let word = read.u32()?;
-            read.u32().map(|_| word)
-        };
-        let bytes = words.iter().chain(which);
-        Some(Packed {
-            at,
-            entries: unit.list(8, word).ok()?,
-            made_from: bytes.fold(0x811c_9dc5, |sum, &byte| {
-                (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-            }),
-        })
-    })
-}
-
-/// Whether the unit at `at` of a record was made from this word of its page, among others.
-pub(crate) fn uses(record: &[u8], at: usize, word: u32) -> bool {
-    let ranges = || {
-        let mut read = Reader(Reader(record.get(at..)?).unit().ok()?);
-        let (_words, _code) = (read.items(4).ok()?, read.items(1).ok()?);
-        read.items(8).ok()
-    };
-    let ranges = ranges().unwrap_or_default().as_chunks::<4>().0;
-    let ends = |pair: &[[u8; 4]; 2]| pair.map(u32::from_le_bytes);
-    let mut ranges = ranges.as_chunks::<2>().0.iter().map(ends);
-    ranges.any(|[start, end]| (start..end).contains(&word))
-}
-
-/// The unit at `at` of a record, if it is sound and made from these words.
-pub(crate) fn unpack(record: &[u8], at: usize, words: &[u32]) -> Option<Unit> {
-    let mut read = Reader(Reader(record.get(at..)?).unit().ok()?);
-    let made_from = read.list(4, Reader::u32).ok()?;
-    let unit = get_unit(&mut read).ok()?;
-    (read.0.is_empty() && is_from(&unit, &made_from, words)).then_some(unit)
 }
 
 /// What the file had at the start.
@@ -342,16 +262,6 @@ impl Store {
     }
 }
 
-/// Whether a unit is sound, and `made_from`, the words it uses, are what `words` has there.
-fn is_from(unit: &Unit, made_from: &[u32], words: &[u32]) -> bool {
-    let mut made_from = made_from.iter();
-    let used = |range: &Range<u32>| {
-        let these = words.get(range.start as usize..range.end as usize);
-        these.is_some_and(|these| these.iter().all(|word| made_from.next() == Some(word)))
-    };
-    unit.check().is_ok() && unit.used.iter().all(used) && made_from.next().is_none()
-}
-
 /// A whole batch's index.
 struct Index {
     identity: [u8; IDENTITY],
@@ -411,315 +321,6 @@ fn put_identity(out: &mut Vec<u8>, identity: &Identity) {
     out.extend(identity.guest_features.to_le_bytes());
 }
 
-/// A list is its length and then its items.
-fn put_list<T>(out: &mut Vec<u8>, items: &[T], put: impl Fn(&mut Vec<u8>, &T)) -> Option<()> {
-    out.extend(u32::try_from(items.len()).ok()?.to_le_bytes());
-    items.iter().for_each(|item| put(out, item));
-    Some(())
-}
-
-fn put_unit(out: &mut Vec<u8>, unit: &Unit) -> Option<()> {
-    let two = |out: &mut Vec<u8>, a: u32, b: u32| {
-        out.extend(a.to_le_bytes());
-        out.extend(b.to_le_bytes());
-    };
-    put_list(out, &unit.code, |out, &byte| out.push(byte))?;
-    put_list(out, &unit.used, |out, range| {
-        two(out, range.start, range.end)
-    })?;
-    put_list(out, &unit.entries, |out, entry| {
-        two(out, entry.word, entry.host)
-    })?;
-    put_rows(out, unit)?;
-    put_list(out, &unit.maps, |out, map| {
-        out.extend(map.x.iter().chain(&map.v).map(|&home| code_of(home)));
-    })?;
-    put_list(out, &unit.exits, |out, exit| {
-        out.extend(exit.host.to_le_bytes());
-        out.extend(exit.target.to_le_bytes());
-    })?;
-    put_list(out, &unit.relocs, |out, reloc| {
-        let (tag, at, value) = reloc_code(*reloc);
-        out.push(tag);
-        out.extend(at.to_le_bytes());
-        out.extend(value.to_le_bytes());
-    })
-}
-
-fn get_unit(read: &mut Reader) -> Result<Unit, Short> {
-    let code = read.u32()? as usize;
-    let code = read.bytes(code)?.to_vec();
-    let used = read.list(8, |read| Ok(read.u32()?..read.u32()?))?;
-    let entries = read.list(8, |read| {
-        Ok(EntryPoint {
-            word: read.u32()?,
-            host: read.u32()?,
-        })
-    })?;
-    let side = get_rows(read, &used)?;
-    Ok(Unit {
-        code,
-        used,
-        entries,
-        side,
-        maps: read.list(64, |read| {
-            let (x, v): ([u8; 32], [u8; 32]) = (read.array()?, read.array()?);
-            Ok(RegisterMap {
-                x: x.map(home_of),
-                v: v.map(home_of),
-            })
-        })?,
-        exits: read.list(12, |read| {
-            Ok(Exit {
-                host: read.u32()?,
-                target: i64::from_le_bytes(read.array()?),
-            })
-        })?,
-        relocs: read.list(13, |read| {
-            let [tag] = read.array()?;
-            reloc_of(tag, read.u32()?, i64::from_le_bytes(read.array()?)).ok_or(Short)
-        })?,
-    })
-}
-
-/// Rows make up most of a unit. One that follows the row before it, in the plan, takes three bytes:
-/// host bytes since that row, its flags with its length, its commit. Any other is [`WHOLE`] and then
-/// every field.
-fn put_rows(out: &mut Vec<u8>, unit: &Unit) -> Option<()> {
-    let mut next = (0, first_word(&unit.used));
-    out.extend(u32::try_from(unit.side.len()).ok()?.to_le_bytes());
-    for row in &unit.side {
-        let (tag, value) = flags_code(row.flags);
-        let step = row.host.checked_sub(next.0).filter(|&n| n < WHOLE.into());
-        let follows = row.word == next.1 && row.map == MapId::PLAN && value == 0;
-        let short = follows && row.len < 1 << (8 - TAG_BITS);
-        match (step, u8::try_from(row.commit)) {
-            (Some(step), Ok(commit)) if short => {
-                out.extend([step as u8, row.len << TAG_BITS | tag, commit]);
-            }
-            _ => {
-                out.push(WHOLE);
-                out.extend(row.host.to_le_bytes());
-                out.extend(row.word.to_le_bytes());
-                out.extend([row.len, tag, value]);
-                out.extend(row.map.0.to_le_bytes());
-                out.extend(row.commit.to_le_bytes());
-            }
-        }
-        next = (row.host, row.word.wrapping_add(row.len.into()));
-    }
-    Some(())
-}
-
-fn get_rows(read: &mut Reader, used: &[Range<u32>]) -> Result<Vec<Row>, Short> {
-    let mut next = (0_u32, first_word(used));
-    let count = read.u32()? as usize;
-    if count > read.0.len() / 3 {
-        return Err(Short);
-    }
-    let mut rows = Vec::with_capacity(count);
-    for _ in 0..count {
-        let [step] = read.array()?;
-        let row = if step == WHOLE {
-            let (host, word) = (read.u32()?, read.u32()?);
-            let [len, tag, value] = read.array()?;
-            Row {
-                host,
-                word,
-                len,
-                flags: flags_of(tag, value).ok_or(Short)?,
-                map: MapId(u16::from_le_bytes(read.array()?)),
-                commit: u16::from_le_bytes(read.array()?),
-            }
-        } else {
-            let [kind, commit] = read.array()?;
-            Row {
-                host: next.0.checked_add(step.into()).ok_or(Short)?,
-                word: next.1,
-                len: kind >> TAG_BITS,
-                flags: flags_of(kind & ((1 << TAG_BITS) - 1), 0).ok_or(Short)?,
-                map: MapId::PLAN,
-                commit: commit.into(),
-            }
-        };
-        next = (row.host, row.word.wrapping_add(row.len.into()));
-        rows.push(row);
-    }
-    Ok(rows)
-}
-
-const WHOLE: u8 = u8::MAX;
-const TAG_BITS: u32 = 3;
-
-fn first_word(used: &[Range<u32>]) -> u32 {
-    used.first().map_or(0, |range| range.start)
-}
-
-fn flags_code(flags: FlagsAt) -> (u8, u8) {
-    match flags {
-        FlagsAt::Saved => (0, 0),
-        FlagsAt::Borrow => (1, 0),
-        FlagsAt::Carry => (2, 0),
-        FlagsAt::Logic => (3, 0),
-        FlagsAt::FpCompare { swapped } => (4, swapped.into()),
-        FlagsAt::SavedAnd(HostFlags(flags)) => (5, flags),
-    }
-}
-
-fn flags_of(tag: u8, value: u8) -> Option<FlagsAt> {
-    Some(match (tag, value) {
-        (0, 0) => FlagsAt::Saved,
-        (1, 0) => FlagsAt::Borrow,
-        (2, 0) => FlagsAt::Carry,
-        (3, 0) => FlagsAt::Logic,
-        (4, 0 | 1) => FlagsAt::FpCompare {
-            swapped: value == 1,
-        },
-        (5, flags) => FlagsAt::SavedAnd(HostFlags(flags)),
-        _ => return None,
-    })
-}
-
-fn reloc_code(reloc: Reloc) -> (u8, u32, i64) {
-    match reloc {
-        Reloc::GuestPc { at, add } => (0, at, add),
-        Reloc::Known { at, id } => (1, at, id.into()),
-        Reloc::Stub { at, id } => (2, at, stub_code(id).into()),
-        Reloc::Region { at, add } => (3, at, add.into()),
-    }
-}
-
-fn reloc_of(tag: u8, at: u32, value: i64) -> Option<Reloc> {
-    Some(match tag {
-        0 => Reloc::GuestPc { at, add: value },
-        1 => Reloc::Known {
-            at,
-            id: value.try_into().ok()?,
-        },
-        2 => Reloc::Stub {
-            at,
-            id: stub_of(value.try_into().ok()?)?,
-        },
-        3 => Reloc::Region {
-            at,
-            add: value.try_into().ok()?,
-        },
-        _ => return None,
-    })
-}
-
-/// The stubs without a number, by their code. A new one goes to the end.
-const STUBS: [Stub; 20] = [
-    Stub::Lookup,
-    Stub::Link,
-    Stub::Svc,
-    Stub::Hvc,
-    Stub::Brk,
-    Stub::Undefined,
-    Stub::Eret,
-    Stub::SysRead,
-    Stub::SysWrite,
-    Stub::Tlbi,
-    Stub::Ic,
-    Stub::Dc,
-    Stub::At,
-    Stub::DsbIsh,
-    Stub::Wfi,
-    Stub::Wfe,
-    Stub::Sev,
-    Stub::Yield,
-    Stub::FloatTrapped,
-    Stub::Walk,
-];
-const OP: u32 = 1 << 16;
-const MEM: u32 = 2 << 16;
-
-fn stub_code(stub: Stub) -> u32 {
-    match stub {
-        Stub::Lookup => 0,
-        Stub::Link => 1,
-        Stub::Svc => 2,
-        Stub::Hvc => 3,
-        Stub::Brk => 4,
-        Stub::Undefined => 5,
-        Stub::Eret => 6,
-        Stub::SysRead => 7,
-        Stub::SysWrite => 8,
-        Stub::Tlbi => 9,
-        Stub::Ic => 10,
-        Stub::Dc => 11,
-        Stub::At => 12,
-        Stub::DsbIsh => 13,
-        Stub::Wfi => 14,
-        Stub::Wfe => 15,
-        Stub::Sev => 16,
-        Stub::Yield => 17,
-        Stub::FloatTrapped => 18,
-        Stub::Walk => 19,
-        Stub::Op(number) => OP | u32::from(number),
-        Stub::Mem(number) => MEM | u32::from(number),
-    }
-}
-
-fn stub_of(code: u32) -> Option<Stub> {
-    let number = code as u16;
-    match code & !0xffff {
-        0 => STUBS.get(code as usize).copied(),
-        OP => Some(Stub::Op(number)),
-        MEM => Some(Stub::Mem(number)),
-        _ => None,
-    }
-}
-
-/// The bytes end too early, or hold a value that means nothing.
-struct Short;
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn bytes(&mut self, len: usize) -> Result<&'a [u8], Short> {
-        let (bytes, rest) = self.0.split_at_checked(len).ok_or(Short)?;
-        self.0 = rest;
-        Ok(bytes)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Short> {
-        let (bytes, rest) = self.0.split_first_chunk().ok_or(Short)?;
-        self.0 = rest;
-        Ok(*bytes)
-    }
-
-    fn u32(&mut self) -> Result<u32, Short> {
-        self.array().map(u32::from_le_bytes)
-    }
-
-    /// What [`pack`] made, without its length.
-    fn unit(&mut self) -> Result<&'a [u8], Short> {
-        let len = self.u32()? as usize;
-        self.bytes(len)
-    }
-
-    /// A list of items of `size` bytes. It takes no memory for more than the bytes can hold.
-    fn list<T>(
-        &mut self,
-        size: usize,
-        get: impl Fn(&mut Reader<'a>) -> Result<T, Short>,
-    ) -> Result<Vec<T>, Short> {
-        let mut items = Reader(self.items(size)?);
-        let mut list = Vec::with_capacity(items.0.len() / size);
-        while !items.0.is_empty() {
-            list.push(get(&mut items)?);
-        }
-        Ok(list)
-    }
-
-    /// The bytes of such a list's items.
-    fn items(&mut self, size: usize) -> Result<&'a [u8], Short> {
-        let count = self.u32()? as usize;
-        self.bytes(count.checked_mul(size).ok_or(Short)?)
-    }
-}
-
 /// A file that is here already.
 #[cfg(test)]
 pub(crate) struct Bytes<'a>(pub(crate) &'a [u8]);
@@ -728,7 +329,15 @@ pub(crate) struct Bytes<'a>(pub(crate) &'a [u8]);
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use unit::Home;
+    use alloc::sync::Arc;
+
+    use unit::{
+        EntryPoint, Exit, FlagsAt, Home, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit,
+    };
+
+    use crate::image::STUBS;
+    use crate::tests::{Bench, bench_of};
+    use crate::{Key, SpaceId};
 
     use super::*;
 
@@ -805,7 +414,7 @@ mod tests {
         x[1] = Home::Smallest(31);
         Unit {
             code: vec![0, 0, 0, unit::JMP, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            used: vec![3..9, 9..11],
+            used: core::iter::once(3..11).collect(),
             entries: vec![
                 EntryPoint { word: 3, host: 0 },
                 EntryPoint { word: 9, host: 7 },
@@ -823,16 +432,20 @@ mod tests {
     const ONE: PageDigest = PageDigest(1);
     const TWO: PageDigest = PageDigest(2);
 
+    fn image(unit: &Unit) -> Image {
+        Image::new(unit, &WORDS).unwrap()
+    }
+
     fn batch(units: &[(PageDigest, Ctx, &Unit)]) -> Vec<u8> {
         let mut batch = Batch::default();
         assert!(
             units
                 .iter()
-                .all(|&(page, ctx, unit)| batch.add(page, ctx, unit, &WORDS))
+                .all(|&(page, ctx, unit)| batch.add(page, ctx, &image(unit)))
         );
         let size = batch.size();
         let bytes = batch.bytes(&IDENTITY).unwrap();
-        assert_eq!((bytes.len(), bytes.len() % ALIGN), (size, 0));
+        assert!(bytes.len() <= size && bytes.len().is_multiple_of(ALIGN));
         bytes
     }
 
@@ -842,13 +455,9 @@ mod tests {
 
     fn found(file: &dyn File, page: PageDigest, ctx: Ctx, words: &[u32]) -> Vec<Unit> {
         let unpacked = |record: Vec<u8>| {
-            let units = units(&record).filter_map(|packed| {
-                let unit = unpack(&record, packed.at, words)?;
-                let entries = unit.entries.iter().map(|entry| entry.word);
-                assert!(entries.eq(packed.entries));
-                Some(unit)
-            });
-            units.collect::<Vec<_>>()
+            let record = Arc::new(record);
+            let units = Image::all_of(&record).filter(|unit| unit.is_of(words));
+            units.map(|unit| unit.unit()).collect::<Vec<_>>()
         };
         let store = Store::open(file, &IDENTITY, usize::MAX);
         let records = store.records(file, page, ctx);
@@ -857,105 +466,14 @@ mod tests {
 
     #[test]
     fn units_come_back_as_they_were_by_page_and_context() {
-        let (a, b, c) = (full(-16), full(i64::MAX), full(4));
-        let mut bytes = batch(&[(TWO, Ctx(1), &a), (ONE, Ctx(0), &b), (ONE, Ctx(0), &a)]);
+        let (a, b, c) = (full(-16), full(4 * i64::from(i32::MIN)), full(4));
+        let mut bytes = batch(&[(TWO, Ctx(1), &a), (ONE, Ctx(0), &b), (ONE, Ctx(1), &c)]);
         bytes.extend(batch(&[(TWO, Ctx(0), &c), (ONE, Ctx(0), &c)]));
-        assert_eq!(get(&bytes, ONE, Ctx(0)), [b, a.clone(), c.clone()]);
+        assert_eq!(get(&bytes, ONE, Ctx(0)), [b, c.clone()]);
         assert_eq!(get(&bytes, TWO, Ctx(0)), [c]);
         assert_eq!(get(&bytes, TWO, Ctx(1)), [a]);
-        assert_eq!(get(&bytes, ONE, Ctx(1)), []);
+        assert_eq!(get(&bytes, ONE, Ctx(2)), []);
         assert_eq!(get(&[], ONE, Ctx(0)), []);
-    }
-
-    #[test]
-    fn a_row_is_itself_again_in_the_short_form_and_the_long() {
-        let plain = Row {
-            host: 0,
-            word: 3,
-            len: 1,
-            flags: FlagsAt::Saved,
-            map: MapId::PLAN,
-            commit: 0,
-        };
-        let row = |host, word| Row {
-            host,
-            word,
-            ..plain
-        };
-        // Each with what it differs in from one that follows the row before.
-        let cases = [
-            (row(300, 5), true, "far off in host code"),
-            (row(4, 6), true, "not the next word"),
-            (row(4, 5), false, "nothing"),
-            (
-                Row {
-                    len: 31,
-                    ..row(4, 5)
-                },
-                false,
-                "long",
-            ),
-            (
-                Row {
-                    len: 32,
-                    ..row(4, 5)
-                },
-                true,
-                "too long",
-            ),
-            (
-                Row {
-                    commit: 255,
-                    ..row(257, 5)
-                },
-                false,
-                "the largest that fit",
-            ),
-            (
-                Row {
-                    commit: 256,
-                    ..row(4, 5)
-                },
-                true,
-                "commits late",
-            ),
-            (
-                Row {
-                    map: MapId(1),
-                    ..row(4, 5)
-                },
-                true,
-                "in another map",
-            ),
-        ];
-        let flags = [FlagsAt::Borrow, FlagsAt::Carry, FlagsAt::Logic]
-            .map(|flags| (Row { flags, ..row(4, 5) }, false, "flags"));
-        for (row, whole, what) in cases.into_iter().chain(flags) {
-            let side = vec![plain, after(plain), row];
-            let unit = Unit {
-                used: core::iter::once(3..99).collect(),
-                side,
-                ..Unit::default()
-            };
-            let mut bytes = Vec::new();
-            put_rows(&mut bytes, &unit).unwrap();
-            assert_eq!(bytes.len(), 4 + 6 + if whole { 16 } else { 3 }, "{what}");
-            let mut read = Reader(&bytes);
-            assert!(
-                get_rows(&mut read, &unit.used).is_ok_and(|rows| rows == unit.side),
-                "{what}"
-            );
-            assert!(read.0.is_empty());
-        }
-    }
-
-    /// The row behind one, 3 bytes on.
-    fn after(row: Row) -> Row {
-        Row {
-            host: row.host + 3,
-            word: row.word + 1,
-            ..row
-        }
     }
 
     #[test]
@@ -983,7 +501,7 @@ mod tests {
         ];
         for other in others {
             let mut batch = Batch::default();
-            batch.add(ONE, Ctx(0), &full(8), &WORDS);
+            batch.add(ONE, Ctx(0), &image(&full(8)));
             let mut mixed = batch.bytes(&other).unwrap();
             mixed.extend(&bytes);
             assert_eq!(get(&mixed, ONE, Ctx(0)), [a.clone(), b.clone()]);
@@ -1048,13 +566,18 @@ mod tests {
         let earlier = {
             let mut batch = Batch::default();
             for (page, ctx, unit) in units {
-                assert!(batch.add(page, ctx, unit, &WORDS));
+                assert!(batch.add(page, ctx, &image(unit)));
             }
             let plan = IDENTITY.plan + 1;
             batch.bytes(&Identity { plan, ..IDENTITY }).unwrap()
         };
-        let len = pack(&a, &WORDS).unwrap().len();
-        assert_eq!(pack(&b, &WORDS).unwrap().len(), len);
+        let len = |unit| {
+            let mut bytes = Vec::new();
+            join(&[image(unit)], &mut bytes);
+            bytes.len()
+        };
+        assert_eq!(len(&a), len(&b));
+        let len = len(&a);
         let first = HEADER + 2 * INDEX_ROW;
         let second = first + len;
         let left = |change: &dyn Fn(&mut [u8])| {
@@ -1096,7 +619,7 @@ mod tests {
         }
         assert_eq!(with(&WORDS[..11]).len(), 1);
         assert_eq!(with(&WORDS[..10]).len(), 0, "a shorter page");
-        assert!(!Batch::default().add(ONE, Ctx(0), &unit, &WORDS[..10]));
+        assert!(Image::new(&unit, &WORDS[..10]).is_err());
     }
 
     #[test]
@@ -1129,19 +652,46 @@ mod tests {
         its_sum.copy_from_slice(&sum(0, &head).to_le_bytes());
     }
 
+    /// Places what may be wrong but for its sums, and asks for all that is kept about it.
+    fn use_it(b: &Bench, unit: &Image) {
+        let key = Key {
+            frame: b.cache.tally().units,
+            va_page: 0,
+            ctx: Ctx(0),
+            space: SpaceId(0),
+        };
+        let since = b.cache.now();
+        let Ok((_, at)) = b.cache.place(key, since, None, unit, &b.at) else {
+            return;
+        };
+        for host in at..at + unit.view().code.len() as u64 {
+            // SAFETY: nobody else uses the cache.
+            if let Some(origin) = unsafe { b.cache.origin(host) } {
+                // SAFETY: the same.
+                let _ = unsafe { b.cache.behind(&origin) };
+            }
+        }
+        b.cache.compare(key.frame, since, &WORDS);
+    }
+
     #[test]
     fn no_contents_make_the_reader_fail_otherwise_than_by_finding_nothing() {
         let mut batch = Batch::default();
-        batch.add(ONE, Ctx(0), &full(0), &WORDS);
+        batch.add(ONE, Ctx(0), &image(&full(0)));
         let used = HEADER + INDEX_ROW + batch.len;
         let bytes = batch.bytes(&IDENTITY).unwrap();
+        let b = bench_of(1 << 22);
         for at in 0..used {
             for value in [0, 1, 0x7f, 0x80, 0xff] {
                 let mut changed = bytes.clone();
                 changed[at] = value;
                 seal(&mut changed);
-                for unit in found(&Bytes(&changed), ONE, Ctx(0), &WORDS) {
-                    assert_eq!(unit.check(), Ok(()));
+                let file = Bytes(&changed);
+                let store = Store::open(&file, &IDENTITY, usize::MAX);
+                for record in store.records(&file, ONE, Ctx(0)) {
+                    for unit in Image::all_of(&Arc::new(record)) {
+                        use_it(&b, &unit);
+                    }
                 }
             }
         }

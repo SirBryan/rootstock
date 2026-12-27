@@ -3,22 +3,35 @@
 //!
 //! One is read where the CPU left a unit in the middle, so it may take a moment to unpack.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use unit::{Home, RegisterMap};
 
-/// For each map, which registers are elsewhere than in the map before, a bit each in 8 bytes: X0 to X30, SP, V0 to V31.
-/// Then a byte for each of them that says where. Before the first, all are in their places in `Cpu`.
-pub(crate) struct Maps(Box<[u8]>);
+use crate::reader::{Reader, Short, list, number};
+
+/// Some maps in a row.
+#[derive(Clone, Copy)]
+pub(crate) struct Maps<'a> {
+    count: u32,
+    /// Where every [`RUN`]th begins, so that a search reads few: a unit may have some hundred.
+    runs: &'a [[u8; 4]],
+    /// For each map, which registers are elsewhere than in the map before, a bit each in 8 bytes: X0 to X30, SP, V0 to V31.
+    /// Then a byte for each of them that says where. Before the first of a run, all are in their places in `Cpu`.
+    bytes: &'a [u8],
+}
 
 const BEFORE: [Home; 64] = [Home::Slot; 64];
 
-impl Maps {
-    pub(crate) fn new(maps: &[RegisterMap]) -> Maps {
-        let mut bytes = Vec::new();
+const RUN: usize = 16;
+
+/// Adds maps to `to`, as [`Maps::read`] reads them.
+pub(crate) fn pack(to: &mut Vec<u8>, maps: &[RegisterMap]) {
+    let mut runs = Vec::with_capacity(maps.len().div_ceil(RUN));
+    let mut bytes = Vec::with_capacity(maps.len() * 32);
+    for run in maps.chunks(RUN) {
+        runs.push((bytes.len() as u32).to_le_bytes());
         let mut last = BEFORE;
-        for map in maps {
+        for map in run {
             let mut now = BEFORE;
             now[..32].copy_from_slice(&map.x);
             now[32..].copy_from_slice(&map.v);
@@ -28,13 +41,43 @@ impl Maps {
             bytes.extend(members(others).map(|at| code_of(now[at])));
             last = now;
         }
-        Maps(bytes.into())
+    }
+    to.extend((maps.len() as u32).to_le_bytes());
+    list(to, runs.into_iter());
+    to.extend((bytes.len() as u32).to_le_bytes());
+    to.extend(bytes);
+}
+
+impl<'a> Maps<'a> {
+    pub(crate) fn read(read: &mut Reader<'a>) -> Result<Maps<'a>, Short> {
+        let (count, runs) = (read.u32()?, read.list()?);
+        let len = read.u32()? as usize;
+        let bytes = read.bytes(len)?;
+        Ok(Maps { count, runs, bytes })
     }
 
-    pub(crate) fn get(&self, index: usize) -> Option<RegisterMap> {
-        let mut bytes = &*self.0;
+    pub(crate) fn count(self) -> usize {
+        self.count as usize
+    }
+
+    pub(crate) fn get(self, index: usize) -> Option<RegisterMap> {
+        self.run(index / RUN).nth(index % RUN)
+    }
+
+    pub(crate) fn all(self) -> impl Iterator<Item = RegisterMap> + use<'a> {
+        (0..self.runs.len()).flat_map(move |run| self.run(run))
+    }
+
+    /// Those of a run; none if there is no such run.
+    fn run(self, run: usize) -> impl Iterator<Item = RegisterMap> + use<'a> {
+        let at = |run: usize| self.runs.get(run).map(|at| number(at, 0) as usize);
+        let bytes = at(run).and_then(|start| {
+            let end = at(run + 1).unwrap_or(self.bytes.len());
+            self.bytes.get(start..end)
+        });
+        let mut bytes = bytes.unwrap_or_default();
         let mut homes = BEFORE;
-        for _ in 0..=index {
+        core::iter::from_fn(move || {
             let (others, rest) = bytes.split_first_chunk()?;
             let others = u64::from_le_bytes(*others);
             let (codes, rest) = rest.split_at_checked(others.count_ones() as usize)?;
@@ -42,18 +85,14 @@ impl Maps {
                 homes[at] = home_of(code);
             }
             bytes = rest;
-        }
-        let mut map = RegisterMap {
-            x: [Home::Slot; 32],
-            v: [Home::Slot; 32],
-        };
-        map.x.copy_from_slice(&homes[..32]);
-        map.v.copy_from_slice(&homes[32..]);
-        Some(map)
-    }
-
-    pub(crate) fn data(&self) -> &[u8] {
-        &self.0
+            let mut map = RegisterMap {
+                x: [Home::Slot; 32],
+                v: [Home::Slot; 32],
+            };
+            map.x.copy_from_slice(&homes[..32]);
+            map.v.copy_from_slice(&homes[32..]);
+            Some(map)
+        })
     }
 }
 
@@ -72,7 +111,7 @@ const SLOT: u8 = u8::MAX;
 const SMALLEST: u8 = 0x80;
 
 /// A home as one byte: the number of a host register stands for itself.
-pub(crate) const fn code_of(home: Home) -> u8 {
+const fn code_of(home: Home) -> u8 {
     match home {
         Home::Reg(number) => number,
         Home::Slot => SLOT,
@@ -80,7 +119,7 @@ pub(crate) const fn code_of(home: Home) -> u8 {
     }
 }
 
-pub(crate) const fn home_of(code: u8) -> Home {
+const fn home_of(code: u8) -> Home {
     match code {
         SLOT => Home::Slot,
         SMALLEST.. => Home::Smallest(code & 31),
@@ -120,12 +159,20 @@ mod tests {
             v: [Home::Slot; 32],
         };
         let all = vec![first, second.clone(), second, empty];
-        let maps = Maps::new(&all);
-        for (n, map) in all.iter().enumerate() {
-            assert_eq!(maps.get(n).as_ref(), Some(map));
+        let mut bytes = Vec::new();
+        pack(&mut bytes, &all);
+        let maps = Maps::read(&mut Reader(&bytes)).unwrap();
+        assert_eq!(maps.bytes.len(), 4 * 8 + 26 + 4 + 27);
+        assert_eq!((maps.count(), maps.get(4)), (4, None));
+        assert!(maps.all().eq(all.iter().cloned()));
+        for count in [0, 1, RUN, RUN + 1, 5 * RUN - 1] {
+            let many: Vec<_> = all.iter().cycle().take(count).cloned().collect();
+            let mut bytes = Vec::new();
+            pack(&mut bytes, &many);
+            let maps = Maps::read(&mut Reader(&bytes)).unwrap();
+            for n in 0..count + RUN {
+                assert_eq!(maps.get(n).as_ref(), many.get(n));
+            }
         }
-        assert_eq!(maps.get(4), None);
-        assert_eq!(maps.data().len(), 4 * 8 + 26 + 4 + 27);
-        assert_eq!(Maps::new(&[]).get(0), None);
     }
 }

@@ -1318,7 +1318,8 @@ fn a_vcpu_that_is_asked_between_two_units_lets_go_before_it_runs_the_next() {
                     ..Unit::default()
                 };
                 let (cache, at) = (machine.cache, &machine.stubs);
-                let placed = cache.place(key, cache.now(), &[0], None, &unit, at);
+                let unit = Image::new(&unit, &[0]).unwrap();
+                let placed = cache.place(key, cache.now(), None, &unit, at);
                 placed.unwrap();
                 *vcpu = Vcpu::RESET;
                 vcpu.cpu.pc = from.0;
@@ -1575,6 +1576,8 @@ fn a_second_run_translates_nothing_again() {
         assert!(first.made > 0 && first.added > 0);
         for run in rest {
             assert_eq!((run.made, run.added), (0, 0), "{limit} in a unit");
+            // For the first unit, and then for each time that the page has changed or got another address.
+            assert!(run.copies < first.copies, "{limit} in a unit");
         }
     }
 }
@@ -1596,7 +1599,8 @@ fn a_page_that_made_room_is_neither_translated_nor_read_again() {
     assert!(first.copies > once.copies, "there was room for all");
     assert_eq!((first.made, first.added), (once.made, once.added));
     for run in rest {
-        assert_eq!((run.made, run.added), (0, 0));
+        // There is no room for its units as one, which the file has, so they are made again.
+        assert!(run.made > 0 && run.added == 0);
         assert_eq!(run.reads, with_room.reads);
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU32;
 use std::thread;
 
-use cache::{Cache, ExitId, Found, Key};
+use cache::{Cache, ExitId, Found, Image, Key};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Unit};
 
 use runtime::Access;
@@ -117,7 +117,13 @@ impl Bench {
         self.next += cache::PAGE;
         let since = self.cache.now();
         self.cache
-            .place(key, since, &[0], None, &unit, &self.code)
+            .place(
+                key,
+                since,
+                None,
+                &Image::new(&unit, &[0]).unwrap(),
+                &self.code,
+            )
             .unwrap();
         self.cache.find(&key, 0, since).unwrap()
     }

@@ -16,9 +16,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
-use cache::{Addresses, Cache, ExitId, Found, Key, Moment, Origin, PlaceError, Table, Walk};
+use cache::{Addresses, Cache, ExitId, Found, Image, Key, Moment, Origin, PlaceError, Table, Walk};
 use state::{Plan, Ready, Vcpu, host::RETURNS};
-use unit::{Ctx, FlagsAt, RegisterMap, SpaceId, Stub, Unit, Words};
+use unit::{Ctx, FlagsAt, Malformed, RegisterMap, SpaceId, Stub, Unit, Words};
 
 use slots::Slots;
 
@@ -37,7 +37,9 @@ pub enum Stopped {
     Left,
     /// The code areas do not hold even one unit, or the tables' not one table.
     NoRoom,
-    /// The translator made a unit that cannot be placed, or that has no entry where it was asked to.
+    /// The translator made what is no unit.
+    Malformed(Malformed),
+    /// It made a unit that cannot be placed, or that has no entry where it was asked to.
     Unit(Option<PlaceError>),
     /// Translated code left at a host address that is in no unit.
     Lost(u64),
@@ -420,18 +422,20 @@ impl<'a> Runtime<'a> {
                 };
                 (kept, host.part(Part::Find, digest))
             });
-            let place = |unit: &Unit| {
+            let place = |unit: &Image| {
                 let (cache, addresses) = (self.cache, self.addresses);
                 let digest = kept.map(|(_, digest)| digest);
-                let (id, start) = cache.place(key, walk, words, digest, unit, addresses)?;
-                let entry = unit.entries.iter().find(|entry| entry.word == word);
-                Ok(entry.map(|entry| Found {
+                let (id, start) = cache.place(key, walk, digest, unit, addresses)?;
+                Ok(unit.entry(word).map(|entry| Found {
                     unit: id,
                     pc: vcpu.cpu.pc,
-                    host: start + u64::from(entry.host),
+                    host: start + u64::from(entry),
                 }))
             };
-            let unit = kept.and_then(|(kept, digest)| {
+            let is_new = kept.is_some() && self.cache.is_new(&key);
+            // Those of the file are larger than what is translated now, and there may be too little room for one.
+            let served = kept.filter(|_| tries < TRIES);
+            let unit = served.and_then(|(kept, digest)| {
                 host.part(Part::Find, || kept.unit(digest, key.ctx, word, words))
             });
             let placed = unit
@@ -439,7 +443,7 @@ impl<'a> Runtime<'a> {
                 .map(|unit| host.part(Part::Place, || place(unit)));
             let placed = match placed {
                 // What the file has wrong is translated again.
-                None | Some(Err(PlaceError::Malformed(_) | PlaceError::OutOfReach)) => {
+                None | Some(Err(PlaceError::OutOfReach)) => {
                     clear(&mut self.unit);
                     let mut peek = |offset: i64, to: &mut [u8]| {
                         host.peek(vcpu, va_page.wrapping_add_signed(offset), to)
@@ -465,18 +469,16 @@ impl<'a> Runtime<'a> {
                     if !self.unit.entries.iter().any(|entry| entry.word == word) {
                         return Err(Stopped::Unit(None));
                     }
-                    let placed = host.part(Part::Place, || place(&self.unit));
+                    let made = host.part(Part::Place, || Image::new(&self.unit, words));
+                    let made = made.map_err(Stopped::Malformed)?;
+                    let placed = host.part(Part::Place, || place(&made));
                     // Where it had no room, or came too late, it is wanted again.
-                    let sound = !matches!(
-                        placed,
-                        Err(PlaceError::Malformed(_) | PlaceError::OutOfReach)
-                    );
-                    if sound
+                    if placed != Err(PlaceError::OutOfReach)
                         && !is_copy
-                        && let Some((kept, digest)) = kept
+                        && let Some((kept, digest)) = served
                     {
                         host.part(Part::Keep, || {
-                            kept.add(digest, key.ctx, word, &self.unit, words);
+                            kept.add(digest, key.ctx, word, &made);
                         });
                     }
                     placed
@@ -486,10 +488,15 @@ impl<'a> Runtime<'a> {
             match placed {
                 // If another vCPU has dropped it already, it is not linked or entered, and this one leaves it when it
                 // is asked to.
-                Ok(Some(found)) => return Ok(Ok((found, space))),
+                Ok(Some(found)) => {
+                    if is_new && let Some((kept, digest)) = kept {
+                        self.place_all(host, (key, walk), kept, (digest, words), unit.as_ref());
+                    }
+                    return Ok(Ok((found, space)));
+                }
                 Ok(None) => return Err(Stopped::Unit(None)),
                 Err(PlaceError::Overtaken) => {}
-                Err(PlaceError::Full) if tries < TRIES => {
+                Err(PlaceError::Full) if tries < 2 * TRIES => {
                     tries += 1;
                     *exit = None;
                     let moment = self.cache.make_room(key.ctx);
@@ -499,6 +506,30 @@ impl<'a> Runtime<'a> {
                 Err(error) => return Err(Stopped::Unit(Some(error))),
             }
         }
+    }
+
+    /// Has all the units of a page at once that an earlier start made, or this one before the page's had to go. One by one,
+    /// each would cost its first jump a walk, a copy of the page and a search. They are linked to one another as well.
+    fn place_all(
+        &self,
+        host: &mut impl Host,
+        (key, walk): (Key, Walk),
+        kept: &Kept<'_>,
+        (digest, words): (PageDigest, &[u32]),
+        placed: Option<&Image>,
+    ) {
+        let mut all = host.part(Part::Find, || kept.all(digest, key.ctx, placed));
+        loop {
+            let units = host.part(Part::Find, || all.some(words));
+            if units.is_empty() {
+                break;
+            }
+            let place = || self.cache.place_more(key, walk, &units, self.addresses);
+            if !host.part(Part::Place, place) {
+                return;
+            }
+        }
+        host.part(Part::Place, || self.cache.link_page(&key));
     }
 
     /// Waits until the memory of what was dropped at `moment` can be used again.
@@ -721,7 +752,10 @@ impl<'a> Runtime<'a> {
             // SAFETY: as in `origin`, which found this one since the vCPU left.
             unsafe { self.cache.behind(origin) }
         });
-        let behind = behind.flatten();
+        // What is left of this instruction, or the next one. Other code may lie behind the last of a unit's part.
+        let follows =
+            |behind: &Origin| behind.pc == pc || behind.pc == origin.pc && behind.row.commit == 0;
+        let behind = behind.flatten().filter(follows);
         let behind =
             behind.filter(|to| registers::load_flags(&mut self.frame, &vcpu.cpu, to.row.flags));
         let Some(behind) = behind else {

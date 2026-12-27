@@ -1,0 +1,429 @@
+//! What one run made of a page, as one unit for the next: its code lies together, its branches go straight to its other
+//! parts, and it is found, checked and placed at once.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use unit::{EntryPoint, Exit, MapId, RegisterMap, Reloc, Row, Unit};
+
+use crate::PAGE;
+use crate::extents::GRAIN;
+use crate::image::{Image, View, write};
+
+/// The words of a page.
+const WORDS: usize = PAGE as usize / 4;
+
+/// So many bytes of code go into one, or the unit of a page that has more alone. It takes some eight times as much memory
+/// for a moment.
+const MOST: usize = 64 << 10;
+
+/// Adds to `bytes` the units of a page as few ones. Of `images` the last is the newest. One is left out if newer ones
+/// have all its entries.
+pub(super) fn join(images: &[Image], bytes: &mut Vec<u8>) {
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for image in images.iter().rev() {
+        let view = image.view();
+        let same = || groups.iter().filter(|group| group.is_of(&view));
+        if same().any(|group| group.has_all(&view)) {
+            continue;
+        }
+        let len = view.code.len().next_multiple_of(GRAIN as usize);
+        let joins = can_join(&view);
+        let fits = |group: &&mut Group<'_>| joins && group.code + len <= MOST && group.is_of(&view);
+        match groups.iter_mut().find(fits) {
+            Some(group) => group.add(image, view),
+            None => groups.push(Group::new(image, view)),
+        }
+    }
+    // The newest come last.
+    for group in groups.iter().rev() {
+        group.write(bytes);
+    }
+}
+
+/// Whether other code may lie in front of a unit's: what comes before its first row would be taken for the end of that.
+fn can_join(view: &View<'_>) -> bool {
+    let first = view.notes().side.rows().next();
+    view.has_words() && first.is_some_and(|row| row.host == 0)
+}
+
+/// Units made from the same page, the newest first.
+struct Group<'a> {
+    parts: Vec<(&'a Image, View<'a>)>,
+    /// For each word of the page, what it was if one of them was made from it.
+    words: Vec<Option<u32>>,
+    /// And whether one of them has an entry there.
+    entries: Vec<bool>,
+    code: usize,
+}
+
+impl<'a> Group<'a> {
+    fn new(image: &'a Image, view: View<'a>) -> Group<'a> {
+        let mut group = Group {
+            parts: Vec::new(),
+            words: vec![None; WORDS],
+            entries: vec![false; WORDS],
+            code: if can_join(&view) { 0 } else { MOST },
+        };
+        group.add(image, view);
+        group
+    }
+
+    fn add(&mut self, image: &'a Image, view: View<'a>) {
+        for (at, word) in view.words() {
+            self.words[at as usize] = Some(word);
+        }
+        for entry in view.entries() {
+            self.entries[entry.word as usize] = true;
+        }
+        self.code += view.code.len().next_multiple_of(GRAIN as usize);
+        self.parts.push((image, view));
+    }
+
+    /// Whether they are made from the same words as a unit, as far as they share some.
+    fn is_of(&self, view: &View<'_>) -> bool {
+        let mut words = view.words();
+        words.all(|(at, word)| self.words[at as usize].is_none_or(|its| its == word))
+    }
+
+    fn has_all(&self, view: &View<'_>) -> bool {
+        view.entries()
+            .all(|entry| self.entries[entry.word as usize])
+    }
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        let start = bytes.len();
+        let (joined, words) = self.joined();
+        let one_by_one = |bytes: &mut Vec<u8>| {
+            for (image, _) in self.parts.iter().rev() {
+                bytes.extend(image.bytes());
+            }
+        };
+        let whole = self.parts.iter().all(|(_, view)| view.has_words());
+        if !whole || write(bytes, &joined, &words, false).is_err() {
+            debug_assert!(!whole, "units don't make one");
+            bytes.truncate(start);
+            one_by_one(bytes);
+        }
+    }
+
+    /// The one unit, and the words it is made from at their places in the page.
+    fn joined(&self) -> (Unit, Vec<u32>) {
+        const NOWHERE: u32 = u32::MAX;
+        // As they were made, so that what ran together lies together.
+        let parts = || self.parts.iter().rev().map(|(_, view)| view);
+        let mut hosts = vec![NOWHERE; WORDS];
+        let mut base = 0;
+        for view in parts() {
+            for entry in view.entries() {
+                // Of two for a word, the one that comes later is newer.
+                hosts[entry.word as usize] = base + entry.host;
+            }
+            base += (view.code.len() as u32).next_multiple_of(GRAIN);
+        }
+
+        let mut unit = Unit {
+            code: Vec::with_capacity(base as usize),
+            ..Unit::default()
+        };
+        for view in parts() {
+            let grains = unit.code.len().next_multiple_of(GRAIN as usize);
+            // `int3`: nothing goes there.
+            unit.code.resize(grains, 0xcc);
+            let base = grains as u32;
+            unit.code.extend(view.code);
+            let notes = view.notes();
+            let maps: Vec<MapId> = notes
+                .maps
+                .all()
+                .map(|map| id_of(&mut unit.maps, map))
+                .collect();
+            unit.side.extend(notes.side.rows().map(|row| Row {
+                host: base + row.host,
+                map: row.map.index().map_or(MapId::PLAN, |index| maps[index]),
+                ..row
+            }));
+            for way in view.exits() {
+                let host = base + way.host;
+                let to = usize::try_from(way.word).ok();
+                match to.and_then(|to| hosts.get(to)) {
+                    None | Some(&NOWHERE) => unit.exits.push(Exit {
+                        host,
+                        target: i64::from(way.word) * 4,
+                    }),
+                    Some(to) => {
+                        let distance = to.wrapping_sub(host + 5);
+                        unit.code[host as usize + 1..][..4]
+                            .copy_from_slice(&distance.to_le_bytes());
+                    }
+                }
+            }
+            let moved = view.relocs().flatten().map(|mut reloc| {
+                let (Reloc::GuestPc { at, .. }
+                | Reloc::Stub { at, .. }
+                | Reloc::Known { at, .. }
+                | Reloc::Region { at, .. }) = &mut reloc;
+                *at += base;
+                reloc
+            });
+            unit.relocs.extend(moved);
+        }
+        let there = (0..).zip(&hosts).filter(|(_, host)| **host != NOWHERE);
+        let entries = there.map(|(word, &host)| EntryPoint { word, host });
+        unit.entries = entries.collect();
+        for (at, _) in (0..).zip(&self.words).filter(|(_, word)| word.is_some()) {
+            match unit.used.last_mut() {
+                Some(range) if range.end == at => range.end += 1,
+                _ => unit.used.push(at..at + 1),
+            }
+        }
+        let words = self.words.iter().map(|word| word.unwrap_or(0));
+        (unit, words.collect())
+    }
+}
+
+/// The number of a register map. Units made one after the other often have the same.
+fn id_of(maps: &mut Vec<RegisterMap>, map: RegisterMap) -> MapId {
+    /// So many are looked at.
+    const LAST: usize = 32;
+    let first = maps.len().saturating_sub(LAST);
+    let found = maps[first..].iter().rposition(|its| *its == map);
+    let index = found.map_or(maps.len(), |at| first + at);
+    if found.is_none() {
+        maps.push(map);
+    }
+    // 0 is the plan.
+    MapId(index as u16 + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::sync::Arc;
+
+    use unit::{CALL, FlagsAt, Home, JMP, Stub};
+
+    use super::*;
+
+    struct Random(u32);
+
+    impl Random {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            (self.0 >> 8) % n
+        }
+    }
+
+    const NEAR: u32 = 40;
+
+    /// A unit of the page's first words, with rows of 8 bytes: some are exits, and some have a relocation.
+    fn unit(random: &mut Random) -> Unit {
+        let first = random.below(NEAR);
+        let count = 1 + random.below(12);
+        let map = |n: u32| RegisterMap {
+            x: core::array::from_fn(|at| {
+                if at as u32 == n {
+                    Home::Reg(3)
+                } else {
+                    Home::Slot
+                }
+            }),
+            v: [Home::Slot; 32],
+        };
+        let maps = [random.below(4), random.below(4) + 4].map(map).to_vec();
+        let mut unit = Unit {
+            used: core::iter::once(first..first + count).collect(),
+            maps,
+            ..Unit::default()
+        };
+        for n in 0..count {
+            let host = n * 8;
+            let mut code = [random.below(256) as u8; 8];
+            match random.below(4) {
+                0 => {
+                    code[3] = [JMP, CALL][random.below(2) as usize];
+                    code[4..].fill(0);
+                    let word = i64::from(random.below(3 * NEAR)) - i64::from(NEAR);
+                    let (host, target) = (host + 3, word * 4);
+                    unit.exits.push(Exit { host, target });
+                }
+                1 => unit.relocs.push(Reloc::Stub {
+                    at: host + 2,
+                    id: Stub::Op(n as u16),
+                }),
+                2 => unit.relocs.push(Reloc::GuestPc {
+                    at: host,
+                    add: n.into(),
+                }),
+                _ => {}
+            }
+            unit.code.extend(code);
+            unit.side.push(Row {
+                host,
+                word: first + n,
+                len: 1,
+                flags: [FlagsAt::Saved, FlagsAt::Borrow][random.below(2) as usize],
+                map: [MapId::PLAN, MapId(1), MapId(2)][random.below(3) as usize],
+                commit: random.below(9) as u16,
+            });
+        }
+        // The first, and perhaps others.
+        unit.entries = (0..count)
+            .filter(|&n| n == 0 || random.below(4) == 0)
+            .map(|n| EntryPoint {
+                word: first + n,
+                host: n * 8,
+            })
+            .collect();
+        unit
+    }
+
+    fn joined(images: &[Image]) -> Vec<Image> {
+        let mut bytes = Vec::new();
+        join(images, &mut bytes);
+        Image::all_of(&Arc::new(bytes)).collect()
+    }
+
+    /// Whether the code of `part`, a unit, is at `base` of one it went into.
+    fn is_at(part: &Unit, base: u32, one: &Unit) -> bool {
+        let map = |unit: &Unit, row: &Row| row.map.index().map(|index| unit.maps[index].clone());
+        let rows = part.side.iter().all(|row| {
+            let there = one.side.iter().find(|its| its.host == base + row.host);
+            there.is_some_and(|there| {
+                let same = Row {
+                    host: row.host,
+                    map: row.map,
+                    ..*there
+                };
+                same == *row && map(one, there) == map(part, row)
+            })
+        });
+        let relocs = part.relocs.iter().all(|reloc| {
+            let there = match *reloc {
+                Reloc::Stub { at, id } => Reloc::Stub { at: base + at, id },
+                Reloc::GuestPc { at, add } => Reloc::GuestPc { at: base + at, add },
+                _ => return false,
+            };
+            one.relocs.contains(&there)
+        });
+        let mut code = one.code[base as usize..][..part.code.len()].to_vec();
+        let exits = part.exits.iter().all(|exit| {
+            let host = base + exit.host;
+            let entry = one
+                .entries
+                .iter()
+                .find(|entry| i64::from(entry.word) * 4 == exit.target);
+            let displacement = &mut code[exit.host as usize + 1..][..4];
+            let to = u32::from_le_bytes(displacement.try_into().unwrap());
+            displacement.fill(0);
+            let out = one.exits.iter().find(|out| out.host == host);
+            match entry {
+                Some(entry) => out.is_none() && (host + 5).wrapping_add(to) == entry.host,
+                None => out.is_some_and(|out| out.target == exit.target),
+            }
+        });
+        rows && relocs && exits && code == part.code
+    }
+
+    #[test]
+    fn units_of_a_page_are_one_with_the_newest_at_each_entry_and_straight_ways_between_them() {
+        let words: Vec<u32> = (0..2 * NEAR).map(|word| word * 77).collect();
+        let mut random = Random(0x9e37_79b9);
+        for _ in 0..400 {
+            let units: Vec<Unit> = (0..1 + random.below(20))
+                .map(|_| unit(&mut random))
+                .collect();
+            let images: Vec<_> = units
+                .iter()
+                .map(|unit| Image::new(unit, &words).unwrap())
+                .collect();
+            let all = joined(&images);
+            assert_eq!(all.len(), 1);
+            assert!(all[0].is_of(&words) && !all[0].view().has_words());
+            let one = all[0].unit();
+            let mut newest = BTreeMap::new();
+            for unit in &units {
+                newest.extend(
+                    unit.entries
+                        .iter()
+                        .map(|entry| (entry.word, (unit, entry.host))),
+                );
+            }
+            assert!(
+                one.entries
+                    .iter()
+                    .map(|entry| entry.word)
+                    .eq(newest.keys().copied())
+            );
+            for entry in &one.entries {
+                let (part, host) = newest[&entry.word];
+                assert!(is_at(part, entry.host - host, &one));
+            }
+            for word in 0..2 * NEAR {
+                let used = units.iter().any(|unit| unit.uses(word));
+                assert!(!one.uses(word) || used);
+                assert!(!newest.contains_key(&word) || one.uses(word));
+            }
+            // It takes no more than the units did, if they were not tiny.
+            let len = |images: &[Image]| {
+                images
+                    .iter()
+                    .map(|image| image.bytes().len())
+                    .sum::<usize>()
+            };
+            assert!(
+                len(&all) <= len(&images),
+                "{} of {}",
+                len(&all),
+                len(&images)
+            );
+        }
+    }
+
+    #[test]
+    fn what_can_not_be_one_stays_apart_with_the_newest_last() {
+        let words = [1; 64];
+        let mut other = words;
+        other[0] = 2;
+        let mut random = Random(1);
+        let mut at = |word: u32, len: usize| {
+            let mut unit = unit(&mut random);
+            unit.used = core::iter::once(word..word + 1).collect();
+            unit.side.truncate(1);
+            unit.side[0].word = word;
+            unit.entries = vec![EntryPoint { word, host: 0 }];
+            unit.code.resize(len.max(unit.code.len()), 0x90);
+            unit
+        };
+        let entries = |all: &[Image]| -> Vec<Vec<u32>> {
+            all.iter().map(|image| image.entries().collect()).collect()
+        };
+        let image = |unit: &Unit, words| Image::new(unit, words).unwrap();
+        // From other words of a page of the same digest.
+        let (a, b, c) = (at(0, 0), at(0, 0), at(1, 0));
+        let all = joined(&[image(&a, &words), image(&b, &other), image(&c, &words)]);
+        assert_eq!(entries(&all), [vec![0], vec![0, 1]]);
+        assert!(all[0].is_of(&words) && all[1].is_of(&other));
+        // One that is replaced is not there, but if others were made from the words of now.
+        let all = joined(&[image(&a, &words), image(&c, &words), image(&b, &words)]);
+        assert_eq!(entries(&all), [[0, 1]]);
+        // Too large.
+        let large = [2, 3, 4].map(|word| image(&at(word, MOST / 2), &words));
+        assert_eq!(entries(&joined(&large)), [vec![2], vec![3, 4]]);
+        // Code in front of the first row would be taken for the end of what comes before.
+        let mut odd = at(5, 64);
+        odd.side[0].host = 8;
+        let all = joined(&[image(&c, &words), image(&odd, &words), image(&a, &words)]);
+        assert_eq!(entries(&all), [vec![5], vec![0, 1]]);
+        // What has no words any more is as it was.
+        let again = joined(&all);
+        assert!(
+            again
+                .iter()
+                .map(Image::bytes)
+                .eq(all.iter().map(Image::bytes))
+        );
+    }
+}

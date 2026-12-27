@@ -39,7 +39,7 @@ mod tests {
     use a64_tests::random::Random;
     use a64_tests::table::Table;
     use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
-    use cache::{Addresses, Area, Cache, Key, Level};
+    use cache::{Addresses, Area, Cache, Image, Key, Level};
     use runtime::{Hints, Translate};
     use state::{Features, Plan};
     use unit::{Ctx, SpaceId, Stub, Unit};
@@ -142,10 +142,11 @@ mod tests {
         MOST.store(before, Relaxed);
         let mut unit = Unit::default();
         assert!(translator.translate(words, 0, ctx, &hints, &mut peek, &mut unit));
+        let made = Image::new(&unit, words).unwrap();
         cache
-            .place(key, cache.now(), words, None, &unit, &At(memory.at()))
+            .place(key, cache.now(), None, &made, &At(memory.at()))
             .unwrap();
-        kept.add(PageDigest(0), ctx, 0, &unit, words);
+        kept.add(PageDigest(0), ctx, 0, &made);
         MOST.load(Relaxed) - before
     }
 

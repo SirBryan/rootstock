@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::vec;
 
-use unit::{EntryPoint, Exit, JMP, Reloc};
+use unit::{Exit, JMP, Reloc, Unit};
 
 use super::*;
 use crate::area::load_16;
@@ -253,10 +253,8 @@ impl Vcpu<'_> {
             };
             let from = (owner as u64) << 8 | frame;
             let unit = translate(word, target, from, version);
-            match self
-                .cache
-                .place(key, walk, &[version; WORDS as usize], None, &unit, &self.at)
-            {
+            let unit = Image::new(&unit, &[version; WORDS as usize]).unwrap();
+            match self.cache.place(key, walk, None, &unit, &self.at) {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
                     self.cache.make_room(Ctx(0));

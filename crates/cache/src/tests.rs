@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use unit::{EntryPoint, Exit, FlagsAt, Home, JMP, MapId, RegisterMap, Reloc};
+use unit::{Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc, Unit};
 
 use super::*;
 use crate::area::load_16;
@@ -82,9 +82,9 @@ fn same(_: &Key, _: u32, to: &mut [u32]) -> bool {
     true
 }
 
-struct Bench {
-    cache: Cache,
-    at: At,
+pub(crate) struct Bench {
+    pub(crate) cache: Cache,
+    pub(crate) at: At,
 }
 
 fn bench() -> Bench {
@@ -92,7 +92,7 @@ fn bench() -> Bench {
 }
 
 /// With `code` bytes for EL0's units.
-fn bench_of(code: usize) -> Bench {
+pub(crate) fn bench_of(code: usize) -> Bench {
     let user = Level {
         code: area(code),
         tables: area(4096),
@@ -110,6 +110,14 @@ fn bench_of(code: usize) -> Bench {
 }
 
 /// Two words, `word` and the next, that jump `target` bytes from the page's start.
+fn image(unit: &Unit) -> Image {
+    Image::new(unit, &WORDS).unwrap()
+}
+
+fn images(units: &[Unit]) -> Vec<Image> {
+    units.iter().map(image).collect()
+}
+
 fn piece(word: u32, target: i64) -> Unit {
     let row = Row {
         host: 0,
@@ -164,7 +172,7 @@ impl Bench {
 
     fn place(&self, key: Key, unit: &Unit) -> Result<Found, PlaceError> {
         self.cache
-            .place(key, self.cache.now(), &WORDS, None, unit, &self.at)?;
+            .place(key, self.cache.now(), None, &image(unit), &self.at)?;
         Ok(self.find(&key, unit.entries[0].word).unwrap())
     }
 
@@ -241,9 +249,8 @@ fn relocations_get_the_address_the_unit_is_at() {
     let placed = b.cache.place(
         key(1, B, 5),
         b.cache.now(),
-        &WORDS,
         None,
-        &piece(0, 0),
+        &image(&piece(0, 0)),
         &far,
     );
     assert_eq!(placed, Err(PlaceError::OutOfReach));
@@ -261,6 +268,112 @@ fn a_link_is_cut_when_its_target_goes() {
     b.change(2);
     assert_eq!(b.asked(from), exit);
     assert!(!b.cache.link(exit, to));
+}
+
+#[test]
+fn units_that_nobody_asked_for_are_placed_with_the_first_and_linked_to_one_another() {
+    let b = bench();
+    let (page, elsewhere) = (key(1, A, 5), key(2, B, 5));
+    let more = |key, since, units: &[Unit]| b.cache.place_more(key, since, &images(units), &b.at);
+    let since = b.cache.now();
+    assert!(b.cache.is_new(&page));
+    let first = b.place(page, &piece(0, 16)).unwrap();
+    assert!(!b.cache.is_new(&page));
+    let mut both = piece(8, 0);
+    both.entries.push(EntryPoint { word: 9, host: 3 });
+    let units = [
+        piece(4, (B - A) as i64),
+        // There is one for its entry.
+        piece(0, 0),
+        both,
+        piece(9, 0),
+        // To a word that has no unit.
+        piece(6, 60),
+    ];
+    assert!(more(page, since, &units));
+    b.cache.link_page(&page);
+    let [second, third, last] = [4, 8, 6].map(|word| b.find(&page, word).unwrap());
+    assert_eq!(b.cache.tally().units, 4);
+    assert_eq!(jump(first.host + 3), second.host);
+    assert_eq!(jump(third.host + 3), first.host);
+    assert_eq!(b.follow(b.asked(second)).unwrap().0, B);
+    b.asked(last);
+
+    // It gets no more once it has changed, fell asleep or went, and one that is not there gets none.
+    assert!(!more(elsewhere, since, &units));
+    b.cache.drop_mapping(Some(only(5)), A..=A);
+    assert!(!more(page, b.cache.now(), &units));
+    b.cache.link_page(&page);
+    b.find(&page, 0).unwrap();
+    assert!(!more(page, since, &units), "a walk from before");
+    assert!(more(page, b.cache.now(), &units));
+    b.change(1);
+    assert!(!more(page, b.cache.now(), &units));
+}
+
+#[test]
+fn a_page_is_linked_to_what_a_walk_would_find_and_to_nothing_else() {
+    let shared = SpaceId::region(1);
+    let own = SpaceId::own(1, 1).within(1);
+    assert_eq!(own.shared(), shared);
+    let of = |frame, va_page, space| Key {
+        space,
+        ..key(frame, va_page, 0)
+    };
+    let to_b = |word: i64| (B - A) as i64 + word * 4;
+    // What is at B: of the space itself, of what it shares, of another, of another context, asleep, changed.
+    for case in 0..6 {
+        let b = bench();
+        let other = SpaceId::own(1, 2).within(1);
+        let space = [own, shared, other, own, own, own][case];
+        let mut target = of(2, B, space);
+        if case == 3 {
+            target.ctx = Ctx(target.ctx.0 | Ctx::TBI.0);
+        }
+        let to = b.place(target, &piece(4, 0)).unwrap();
+        match case {
+            4 => drop(b.cache.drop_mapping(None, B..=B)),
+            5 => drop(b.cache.drop_frame(2)),
+            _ => {}
+        }
+        let page = of(1, A, own);
+        let from = b.place(page, &piece(0, to_b(4))).unwrap();
+        let beside = b.place(page, &piece(2, to_b(5))).unwrap();
+        b.cache.link_page(&page);
+        b.asked(beside);
+        match case {
+            0 => {
+                assert_eq!(jump(from.host + 3), to.host);
+                b.cache.drop_mapping(Some(own..=own), B..=B);
+                b.asked(from);
+            }
+            // By a gate, which asks whether the space has the region's code there.
+            1 => assert_eq!(behind(&b, jump(from.host + 3)).0, to.host),
+            _ => drop(b.asked(from)),
+        }
+    }
+}
+
+#[test]
+fn units_that_nobody_asked_for_take_no_room_that_others_will_need() {
+    let b = bench();
+    let page = key(1, A, 5);
+    b.place(page, &piece(0, 0)).unwrap();
+    let units: Vec<Unit> = (1..100).map(|n| piece(n * 2, 0)).collect();
+    assert!(
+        !b.cache
+            .place_more(page, b.cache.now(), &images(&units), &b.at)
+    );
+    let Tally {
+        units,
+        code,
+        gone_for_code,
+        ..
+    } = b.cache.tally();
+    assert_eq!(
+        (code[0], units, gone_for_code),
+        (CODE as u64 / 4 * 3, 48, 0)
+    );
 }
 
 #[test]
@@ -475,9 +588,8 @@ fn what_programs_share_goes_to_no_space_by_itself() {
     }
 }
 
-/// Where a unit has its address is kept in 16 bits.
 #[test]
-fn a_unit_whose_address_is_far_inside_stays_at_it() {
+fn a_large_unit_with_its_address_far_inside_moves_too() {
     let b = bench_of(1 << 18);
     let mut unit = piece(0, 0);
     unit.code.resize((1 << 16) + 8, 0x90);
@@ -487,8 +599,10 @@ fn a_unit_whose_address_is_far_inside_stays_at_it() {
     }];
     b.place(key(2, B, 5), &unit).unwrap();
     b.cache.drop_spaces(only(5));
-    assert_eq!(b.find(&key(2, A, 6), 0), None);
-    assert!(b.find(&key(2, B, 6), 0).is_some());
+    let moved = b.find(&key(2, A, 6), 0).unwrap();
+    // SAFETY: it is in the unit.
+    let its = unsafe { ((moved.host + (1 << 16)) as *const u64).read_unaligned() };
+    assert_eq!(its, A);
 }
 
 #[test]
@@ -547,7 +661,7 @@ fn a_drop_for_another_program_is_for_what_a_walk_found_mapped_for_all() {
     let (unit, now) = (piece(0, 0), b.cache.now());
     let placed = b
         .cache
-        .place(all, walk(now, true), &WORDS, None, &unit, &b.at);
+        .place(all, walk(now, true), None, &image(&unit), &b.at);
     placed.unwrap();
     let moment = drop_for(6);
     assert_eq!(are_awake(), [false, true]);
@@ -1233,7 +1347,7 @@ fn a_translation_that_a_drop_overtook_is_refused() {
         act(&b.cache);
         let placed = b
             .cache
-            .place(key(1, A, 5), since, &WORDS, None, &piece(0, 0), &b.at);
+            .place(key(1, A, 5), since, None, &image(&piece(0, 0)), &b.at);
         assert_eq!(placed == Err(PlaceError::Overtaken), *refused, "case {at}");
         assert!(
             b.place(key(1, A, 5), &piece(8, 0)).is_ok(),
@@ -1247,7 +1361,7 @@ fn a_translation_that_a_drop_overtook_is_refused() {
     }
     let placed = b
         .cache
-        .place(key(1, A, 5), since, &WORDS, None, &piece(0, 0), &b.at);
+        .place(key(1, A, 5), since, None, &image(&piece(0, 0)), &b.at);
     assert_eq!(placed, Err(PlaceError::Overtaken), "too long ago to know");
 }
 
@@ -1320,7 +1434,7 @@ fn the_pages_that_came_first_make_room() {
         // Nothing the units are made from has changed, so what was copied before is still good.
         let placed = b
             .cache
-            .place(page(frame), since, &WORDS, None, &piece(0, 0), &b.at);
+            .place(page(frame), since, None, &image(&piece(0, 0)), &b.at);
         assert!(placed.is_ok(), "{frame}: {placed:?}");
     }
 
@@ -1401,9 +1515,8 @@ fn a_page_has_a_digest_as_long_as_it_has_units() {
         .place(
             key,
             b.cache.now(),
-            &WORDS,
             Some(PageDigest(1)),
-            &piece(2, 0),
+            &Image::new(&piece(2, 0), &WORDS).unwrap(),
             &b.at,
         )
         .unwrap();
@@ -1452,7 +1565,7 @@ fn units_of_the_same_bytes_stay_when_their_frame_is_said_to_change() {
     assert_eq!(found(b.cache.now()), [None; 4], "it was of another frame");
     let new = b
         .cache
-        .place(here, b.cache.now(), &WORDS, None, &piece(4, 0), &b.at);
+        .place(here, b.cache.now(), None, &image(&piece(4, 0)), &b.at);
     assert_eq!(
         new,
         Err(PlaceError::Overtaken),
@@ -1521,8 +1634,13 @@ fn code_that_changed_and_changed_back_is_only_what_was_made_of_the_last_words() 
     let mut others = WORDS;
     (others[0], others[1], others[8]) = (1, 2, 3);
     let place = |unit| {
-        b.cache
-            .place(key, b.cache.now(), &others, None, unit, &b.at)
+        b.cache.place(
+            key,
+            b.cache.now(),
+            None,
+            &Image::new(unit, &others).unwrap(),
+            &b.at,
+        )
     };
     place(&piece(8, 0)).unwrap();
     // It writes the first ones again, and only now says so.
@@ -1787,7 +1905,13 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
     words[7] = 0xd503_201f;
     let key = key(1, A, 5);
     b.cache
-        .place(key, b.cache.now(), &words, None, &unit, &b.at)
+        .place(
+            key,
+            b.cache.now(),
+            None,
+            &Image::new(&unit, &words).unwrap(),
+            &b.at,
+        )
         .unwrap();
     let host = b.find(&key, 6).unwrap().host;
     let first = b.origin(host + 2).unwrap();
@@ -1816,9 +1940,8 @@ fn a_vcpu_learns_where_it_left_a_unit_while_others_place_and_drop_units() {
                 match b.cache.place(
                     key(frame, A, 5),
                     b.cache.now(),
-                    &WORDS,
                     None,
-                    &piece(frame as u32, 0),
+                    &image(&piece(frame as u32, 0)),
                     &b.at,
                 ) {
                     Ok(_) => {}
@@ -1948,8 +2071,9 @@ fn a_drop_for_an_asid_is_for_all_tables_it_is_used_for() {
         let _: Moment = drop(&b.cache);
         let gone = |key: &Key| {
             // Neither is a unit placed that an older walk is for.
-            let words = &WORDS;
-            let late = b.cache.place(*key, since, words, None, &piece(1, 0), &b.at);
+            let late = b
+                .cache
+                .place(*key, since, None, &image(&piece(1, 0)), &b.at);
             let gone = b.cache.find(key, 0, since).is_none();
             assert_eq!(gone, late == Err(PlaceError::Overtaken), "{n}: {key:?}");
             gone
@@ -1983,7 +2107,6 @@ fn a_space_that_ends_gives_its_tables_back() {
 
 #[test]
 fn a_unit_with_words_past_its_page_is_refused() {
-    let b = bench();
-    let placed = b.place(key(1, A, 5), &piece(4095, 0));
-    assert_eq!(placed, Err(PlaceError::Malformed(Malformed::Used)));
+    let made = Image::new(&piece(4095, 0), &WORDS);
+    assert_eq!(made.err(), Some(Malformed::Used));
 }

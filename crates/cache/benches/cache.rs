@@ -14,7 +14,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cache::{Addresses, Area, Cache, ExitId, Found, Key, Level, Moment, PAGE, PlaceError, Table};
+use cache::{
+    Addresses, Area, Cache, ExitId, Found, Image, Key, Level, Moment, PAGE, PlaceError, Table,
+};
 use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
     Stub, Unit,
@@ -283,10 +285,13 @@ impl Bench {
     fn put(&self, template: &Unit, unit: usize) -> Duration {
         let key = key(unit / UNITS_IN_PAGE);
         let start = Instant::now();
+        let Ok(image) = Image::new(template, &COPY) else {
+            fail("the template is no unit");
+        };
         loop {
             match self
                 .cache
-                .place(key, self.cache.now(), &COPY, None, template, &self.at)
+                .place(key, self.cache.now(), None, &image, &self.at)
             {
                 Ok(_) => return start.elapsed(),
                 Err(PlaceError::Overtaken) => {}
@@ -1026,10 +1031,10 @@ impl Bench {
                 return found.host;
             }
             become_unit(template, unit);
-            match self
-                .cache
-                .place(key, since, &COPY, None, template, &self.at)
-            {
+            let Ok(image) = Image::new(template, &COPY) else {
+                fail("the template is no unit");
+            };
+            match self.cache.place(key, since, None, &image, &self.at) {
                 Ok(_) => stats.places += 1,
                 Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
