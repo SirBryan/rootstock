@@ -231,7 +231,7 @@ fn note<H: Hardware>(h: &H, watch: &Watch, (regime, va): (&Regime, u64), upper: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::regime::Registers;
+    use crate::Registers;
 
     #[test]
     fn with_more_parts_than_there_is_room_for_all_is_gone_through() {

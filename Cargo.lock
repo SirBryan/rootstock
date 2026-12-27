@@ -160,6 +160,9 @@ version = "0.1.0"
 [[package]]
 name = "mmu"
 version = "0.1.0"
+dependencies = [
+ "el1",
+]
 
 [[package]]
 name = "monitor"

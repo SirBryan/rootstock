@@ -1,17 +1,7 @@
 //! The registers that say how EL1 and EL0 addresses are translated, taken apart once when one of
 //! them is written.
 
-/// The registers as the ARM system wrote them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Registers {
-    pub sctlr: u64,
-    pub tcr: u64,
-    pub ttbr0: u64,
-    pub ttbr1: u64,
-    pub mair: u64,
-    /// The width of physical addresses that the CPU's ID register gives.
-    pub pa_bits: u32,
-}
+use el1::Registers;
 
 /// The size of a page and of a page table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

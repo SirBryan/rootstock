@@ -15,5 +15,6 @@ What the guest's CPU has and has not is said in one place, with what each claim 
 - `src/lib.rs`: what the monitor does around the crate, and what is not done.
 - `src/registers.rs`: the table of system registers, `read` and `write`. `src/place.rs`: where the vCPU keeps them.
 - `src/exception.rs`: exceptions with their syndromes, `ERET`, `AT`'s answer, the reset.
+- `src/access.rs`: what an access to memory may end in, as [`mmu`](../mmu) finds out.
 - `src/interrupt.rs`: whether an interrupt is taken now. `src/timer.rs`: the timers and the counter.
 - `src/psci.rs`: the calls by `hvc`.

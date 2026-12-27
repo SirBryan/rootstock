@@ -52,9 +52,8 @@ use alloc::vec;
 use core::ops::Range;
 
 use crate::regime::Regime;
-use crate::walk::{
-    Access, Beside, Fault, Known, LastTable, Leaf, Noted, Path, TOGETHER, Tables, Walker,
-};
+use crate::walk::{Beside, Known, LastTable, Noted, Path, TOGETHER, Tables, Walker};
+use crate::{Access, Fault, Leaf};
 
 mod origins;
 mod places;

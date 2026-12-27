@@ -9,6 +9,7 @@ use gic::Kicks;
 use state::{Flags, Private, Shown, Vcpu, to_arm};
 use unit::{Ctx, FlagsAt};
 
+use crate::access::Registers;
 use crate::identity::Absent;
 use crate::identity::{self, Identity};
 use crate::interrupt::{LOOK, acknowledge, kicked};
@@ -587,8 +588,8 @@ pub fn plain(register: SysReg) -> Option<Plain> {
 
 /// The registers that say how addresses are translated.
 #[must_use]
-pub fn paging(vcpu: &Vcpu, identity: &Identity) -> mmu::Registers {
-    mmu::Registers {
+pub fn paging(vcpu: &Vcpu, identity: &Identity) -> Registers {
+    Registers {
         sctlr: Place::Sctlr.get(vcpu),
         tcr: Place::Tcr.get(vcpu),
         ttbr0: Place::Ttbr0.get(vcpu),

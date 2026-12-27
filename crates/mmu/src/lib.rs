@@ -18,7 +18,8 @@ mod shadow;
 mod tlbi;
 mod walk;
 
-pub use regime::{Granule, Half, Refused, Regime, Registers};
+pub use el1::{Access, Attributes, Fault, Leaf, Level, Reason, Registers};
+pub use regime::{Granule, Half, Refused, Regime};
 pub use shadow::{Failed, Filled, Hardware, Key, Op, SETS, Shadow, Shape};
 pub use tlbi::tlbi;
-pub use walk::{Access, Attributes, Fault, LastTable, Leaf, Level, Reason, Tables, Walker, walk};
+pub use walk::{LastTable, Tables, Walker, walk};

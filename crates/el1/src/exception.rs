@@ -2,10 +2,10 @@
 
 use a64::{HintOp, Inst, SysOp, decode};
 use gic::Kicks;
-use mmu::{Access, Fault, Leaf};
 use state::{Cpu, Flags, Vcpu, to_arm};
 use unit::{Ctx, FlagsAt};
 
+use crate::access::{Access, Fault, Leaf};
 use crate::identity::Absent;
 use crate::interrupt::{LOOK, kicked};
 use crate::place::{self, Place, at_el1, go, psr, sctlr, set_pstate, tcr};

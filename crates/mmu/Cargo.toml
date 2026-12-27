@@ -8,6 +8,9 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+el1.workspace = true
+
 [[bench]]
 name = "all"
 harness = false

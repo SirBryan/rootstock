@@ -67,6 +67,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod access;
 mod exception;
 pub mod identity;
 mod interrupt;
@@ -78,6 +79,7 @@ mod shown;
 mod tests;
 pub mod timer;
 
+pub use access::{Access, Attributes, Fault, Leaf, Level, Reason, Registers};
 pub use exception::{Trap, allows, at, eret, pstate, raise, reset, returns, set_par, set_state};
 pub use identity::{Absent, Identity};
 pub use interrupt::{LOOK, due, interrupt, is_quick, masks_all, quick, wakes};

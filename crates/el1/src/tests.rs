@@ -8,7 +8,7 @@ use std::vec::Vec;
 
 use a64::{SysOp, SysReg};
 use gic::{Cpu as GicCpu, Frame, Gic, Kicks, Spi};
-use mmu::{Attributes, Fault, Leaf, Reason, Regime};
+use mmu::Regime;
 use state::Vcpu;
 use unit::Ctx;
 
@@ -649,7 +649,17 @@ fn paging_gives_the_mmu_what_the_kernel_wrote() {
     fixture.set(SysReg::TTBR1_EL1, 0x4002_0000);
     fixture.set(SysReg::MAIR_EL1, 0x44ff);
     fixture.set(SysReg::SCTLR_EL1, SCTLR_RESET | 1);
-    let regime = Regime::new(&paging(&fixture.vcpu, &IDENTITY)).unwrap();
+    // `mmu` has this crate as it is without its tests, whose types are others.
+    let its = paging(&fixture.vcpu, &IDENTITY);
+    let registers = mmu::Registers {
+        sctlr: its.sctlr,
+        tcr: its.tcr,
+        ttbr0: its.ttbr0,
+        ttbr1: its.ttbr1,
+        mair: its.mair,
+        pa_bits: its.pa_bits,
+    };
+    let regime = Regime::new(&registers).unwrap();
     assert!(regime.on);
     assert_eq!(
         (regime.asid, regime.mair, regime.pa_bits),
@@ -1343,7 +1353,7 @@ fn an_address_translation_answers_in_par() {
 
 #[test]
 fn an_address_translation_minds_pan_only_where_it_says_so() {
-    use mmu::Access::*;
+    use crate::Access::*;
     let mut fixture = Fixture::new();
     fixture.vcpu.private.pan = 1;
     for (crm, op2, asked) in [

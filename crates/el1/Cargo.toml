@@ -11,9 +11,11 @@ repository.workspace = true
 [dependencies]
 a64.workspace = true
 gic.workspace = true
-mmu.workspace = true
 state.workspace = true
 unit.workspace = true
+
+[dev-dependencies]
+mmu.workspace = true
 
 [lints]
 workspace = true
