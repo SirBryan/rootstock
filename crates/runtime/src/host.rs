@@ -1,7 +1,7 @@
 //! What a host gives the runtime: the monitor, or a test host such as `run-user`
 //! (docs/interfaces.md, section 6).
 
-use cache::{Asked, Says};
+use cache::{Asked, Look};
 use state::{Cpu, Vcpu};
 use unit::{Ctx, SpaceId, Stub, Unit, Words};
 
@@ -262,10 +262,10 @@ pub trait Host: Memory {
         let _ = pages;
     }
 
-    /// Whether the vCPU's tables say the same now as [`Host::look`] has told of pages, or `None` if it is another table.
-    fn is_same(&mut self, says: &Says) -> Option<bool> {
-        let _ = says;
-        None
+    /// Whether the vCPU's tables say the same now as [`Host::look`] has told of pages. It writes that to each, but where it is
+    /// another table.
+    fn compare(&mut self, looks: &mut [Look]) {
+        let _ = looks;
     }
 
     /// Copies the words of the page that [`Host::code_page`] has just found, with volatile reads. It is

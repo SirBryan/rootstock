@@ -11,8 +11,8 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
-use cache::{Asked, Cache, Key, Mapping, Moment, Said, Says, Sender};
-use mmu::{Access, Fault, Half, Leaf, Op, Regime, Tables, Walker};
+use cache::{Asked, Cache, Key, Look, Mapping, Moment, Said, Sender};
+use mmu::{Access, Fault, Half, LastTable, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::Ready;
 use unit::{Ctx, SpaceId};
@@ -208,18 +208,20 @@ impl Codes {
         });
     }
 
-    /// Whether the tables say the same now, if it is that table.
-    pub(crate) fn is_same(
-        &self,
-        regime: &Regime,
-        around: &mut impl Around,
-        says: &Says,
-    ) -> Option<bool> {
+    /// Whether the tables say the same now, of each where it is that table.
+    pub(crate) fn compare(&self, regime: &Regime, around: &mut impl Around, looks: &mut [Look]) {
         around.by_hand(|tables| {
-            let table = Walker::new(tables, regime).last_table(says.va, true)?;
-            let is_same = |&(at, entry): &(u16, u64)| table.entry(tables, at) == Some(entry);
-            (table.packed() == says.table).then(|| says.entries.iter().all(is_same))
-        })
+            let mut walker = Walker::new(tables, regime);
+            for Look { says, is_same } in looks {
+                let table = walker.last_table(says.va, true);
+                let table = table.filter(|table| table.packed() == says.table);
+                let is_its = |table: &LastTable, &(at, entry): &(u16, u64)| {
+                    table.entry(tables, at) == Some(entry)
+                };
+                *is_same =
+                    table.map(|table| says.entries.iter().all(|entry| is_its(&table, entry)));
+            }
+        });
     }
 
     /// Goes to the space of the tables that are used now, if it is not there.

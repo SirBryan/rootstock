@@ -10,11 +10,12 @@ use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 use std::boxed::Box;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
 use cache::{
-    Addresses, Area, Asked, Cache, Entry, Gates, Image, Key, Level, MARKS, MarkSet, Moment, Says,
+    Addresses, Area, Asked, Cache, Entry, Gates, Image, Key, Level, Look, MARKS, MarkSet, Moment,
+    Says,
 };
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
@@ -571,9 +572,9 @@ impl Host for Own<'_> {
             .look(self.shared, &self.regime, &mut around, pages);
     }
 
-    fn is_same(&mut self, says: &Says) -> Option<bool> {
+    fn compare(&mut self, looks: &mut [Look]) {
         let mut around = self.around();
-        self.codes.is_same(&self.regime, &mut around, says)
+        self.codes.compare(&self.regime, &mut around, looks);
     }
 
     fn copy_code(
@@ -1031,14 +1032,16 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
     let entries_of = pages.map(|page| page.entry.unwrap());
     let [first, other] = entries_of;
     assert_eq!((first.table, first.at, other.at), (other.table, 0, 1));
-    let says = Says {
+    let says = Arc::new(Says {
         va: 0,
         table: first.table,
         entries: entries_of.map(|entry| (entry.at, entry.says)).into(),
-    };
+    });
     let mut now = |at, entry| {
         guest.cpus().write(0, at, entry);
-        codes.is_same(&regime, &mut around, &says)
+        let mut look = [Look::new(&says)];
+        codes.compare(&regime, &mut around, &mut look);
+        look[0].is_same
     };
     // The kernel's own bits of an entry say nothing.
     assert_eq!(now(LAST + 8, entries[1] | 1 << 55), Some(true));

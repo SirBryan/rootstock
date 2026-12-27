@@ -215,6 +215,7 @@ impl<'a, 'b, T: Tables> Walker<'a, Noted<'b, T>> {
             tables,
             regime,
             last,
+            above: None,
         }
     }
 
@@ -375,6 +376,8 @@ pub struct Walker<'a, T> {
     regime: &'a Regime,
     /// The last level's table that was used last, and the upper bits of the addresses it is for.
     last: Option<(u64, Table)>,
+    /// The same of the level above.
+    above: Option<(u64, Table)>,
 }
 
 /// A table on the way to a mapping.
@@ -405,6 +408,7 @@ impl<'a, T: Tables> Walker<'a, T> {
             tables,
             regime,
             last: None,
+            above: None,
         }
     }
 
@@ -489,9 +493,10 @@ impl<'a, T: Tables> Walker<'a, T> {
 
     /// The table to begin with.
     fn first(&self, va: u64, user: bool) -> Result<Table, Fault> {
-        let table = match self.last {
-            Some((part, table)) if va >> table.width == part => table,
-            _ => first_table(self.regime, va)?,
+        let has = |(part, table): &(u64, Table)| va >> table.width == *part;
+        let table = match self.last.filter(has).or_else(|| self.above.filter(has)) {
+            Some((_, table)) => table,
+            None => first_table(self.regime, va)?,
         };
         if user && table.half.el1_only {
             return fault(Reason::Translation, 0);
@@ -536,8 +541,10 @@ impl<'a, T: Tables> Walker<'a, T> {
             no_run_user: table.no_run_user || takes(60),
             no_run_kernel: table.no_run_kernel || takes(59),
         };
-        if next.level == 3 {
-            self.last = Some((va >> next.width, next));
+        match next.level {
+            2 => self.above = Some((va >> next.width, next)),
+            3 => self.last = Some((va >> next.width, next)),
+            _ => {}
         }
         Ok(Step::Table(next))
     }

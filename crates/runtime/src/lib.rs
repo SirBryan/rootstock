@@ -18,7 +18,7 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
 use cache::{
-    Addresses, Asked, Cache, ExitId, Found, Image, Key, Middle, Moment, Origin, PlaceError, Says,
+    Addresses, Asked, Cache, ExitId, Found, Image, Key, Look, Middle, Moment, Origin, PlaceError,
     Table, Walks, WayBack,
 };
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
@@ -973,8 +973,8 @@ impl<H: Host> Walks for Tables<'_, H> {
         self.0.look(pages);
     }
 
-    fn is_same(&mut self, says: &Says) -> Option<bool> {
-        self.0.is_same(says)
+    fn compare(&mut self, looks: &mut [Look]) {
+        self.0.compare(looks);
     }
 }
 

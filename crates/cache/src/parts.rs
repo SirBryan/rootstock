@@ -15,7 +15,7 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 
 use crate::orders::step;
-use crate::{Asked, Says, Walks};
+use crate::{Asked, Look, Walks};
 
 /// The bits of an address inside of one part.
 pub(crate) const PART: u32 = 25;
@@ -99,10 +99,10 @@ impl Walks for Counted<'_> {
         self.0.walk(pages, |pages| self.1.look(pages));
     }
 
-    fn is_same(&mut self, says: &Says) -> Option<bool> {
+    fn compare(&mut self, looks: &mut [Look]) {
         // What was found before was no larger mapping.
         step();
-        self.1.is_same(says)
+        self.1.compare(looks);
     }
 }
 

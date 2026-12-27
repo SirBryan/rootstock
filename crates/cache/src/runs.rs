@@ -81,8 +81,8 @@ const FEW_PAGES: usize = 64;
 /// How many sets a run has at least before those are left out that have forgotten its mark. The order model's guests are few.
 const MANY: usize = if cfg!(feature = "orders") { 1 } else { 64 };
 
-/// So many runs a vCPU gets back in one go at most: a list of them is one piece of memory.
-const MOST_LOST: usize = 4096;
+/// So many runs a vCPU gets back by one look at its tables. A `dsb` of another vCPU may wait for that, so for some microseconds.
+const TOGETHER: usize = 64;
 
 /// How often a vCPU walks to a run's pages without a lock, before it keeps others from changing it meanwhile.
 const TRIES: usize = 3;
@@ -279,9 +279,26 @@ impl Says {
 pub trait Walks {
     /// Whether they lead to these pages now, and by which entry of a table of the last level, if it is one.
     fn look(&mut self, pages: &mut [Asked]);
-    /// Whether they say the same now, or `None` if it is another table that the vCPU has there. What its registers say of tables is
-    /// as it was, as it is made to forget all addresses at once if that changes.
-    fn is_same(&mut self, says: &Says) -> Option<bool>;
+    /// Whether they say the same now of each. What the vCPU's registers say of tables is as it was, as it is made to forget all
+    /// addresses at once if that changes.
+    fn compare(&mut self, looks: &mut [Look]);
+}
+
+/// A look whether tables still say what they said.
+pub struct Look {
+    pub says: Arc<Says>,
+    /// `None`: it is another table that the vCPU has there.
+    pub is_same: Option<bool>,
+}
+
+impl Look {
+    #[must_use]
+    pub fn new(says: &Arc<Says>) -> Look {
+        Look {
+            says: Arc::clone(says),
+            is_same: None,
+        }
+    }
 }
 
 /// Tables that nobody asks for more than their pages.
@@ -292,19 +309,7 @@ impl<F: FnMut(&mut [Asked])> Walks for Looks<F> {
         (self.0)(pages);
     }
 
-    fn is_same(&mut self, _: &Says) -> Option<bool> {
-        None
-    }
-}
-
-/// What a vCPU's tables say of a run that it had, from what they said when it got the mark.
-enum Known {
-    /// The same, so it has the mark again.
-    Same,
-    /// It has another table there, which may lead to these pages or not.
-    Other,
-    /// Nothing.
-    None,
+    fn compare(&mut self, _: &mut [Look]) {}
 }
 
 /// What a set has seen of a run.
@@ -820,7 +825,7 @@ impl Runs {
         walks: &mut dyn Walks,
     ) -> Asking {
         // The page asked for is of the run, or it asks for another next.
-        if let Known::Same = self.has_again(cpu, number, None, walks) {
+        if self.has_again(cpu, number, walks) {
             let run = self.run(number);
             let is_its = |run: Guard<'_, Run>| key.is_none_or(|key| run.pages.get(key).is_some());
             return if run.is_some_and(is_its) {
@@ -979,107 +984,138 @@ impl Runs {
     ///
     /// Those that they don't lead to are for the next time, as the kernel goes back and forth.
     pub(crate) fn give_back(&self, cpu: usize, walks: &mut dyn Walks) {
-        let sets: Vec<(SpaceId, u32)> = {
+        let sets = {
             let vcpu = &mut *self.vcpu(cpu);
             if !core::mem::take(&mut vcpu.is_taken) {
                 return;
             }
             vcpu.given_back[0] += 1;
             // What a program found for its ASID alone, no other one's walk says anything of.
-            let its = [SpaceId::COMMON, vcpu.now].into_iter();
-            let its = its.flat_map(|space| Some(space).zip(vcpu.sets.get(&space)));
-            let lost = its.flat_map(|(space, runs)| {
-                let lost = runs
-                    .iter()
-                    .filter(|(_, seen)| !seen.has && seen.to.is_none());
-                lost.map(move |(&number, _)| (space, number))
-            });
-            lost.take(MOST_LOST).collect()
+            [SpaceId::COMMON, vcpu.now]
         };
-        for (space, number) in sets {
-            let known = self.has_again(cpu, number, Some(space), walks);
-            let vcpu = &mut *self.vcpu(cpu);
-            match known {
-                Known::Same => vcpu.given_back[1] += 1,
-                // It stays for the way back.
-                Known::Other => vcpu.given_back[2] += 1,
-                // Whoever asks looks at the pages, and the next time they are known.
-                Known::None => {
-                    // By now it may be the number of another run, which came off one that the vCPU has.
-                    if let Some(runs) = vcpu.sets.get_mut(&space)
+        let (mut lost, mut looks) = (Vec::with_capacity(TOGETHER), Vec::with_capacity(TOGETHER));
+        for space in sets {
+            let mut from = 0;
+            loop {
+                lost.clear();
+                looks.clear();
+                let times = {
+                    let vcpu = self.vcpu(cpu);
+                    let runs = vcpu.sets.get(&space).into_iter();
+                    let runs = runs.flat_map(|runs| runs.range(from..));
+                    let all = runs.filter_map(|(&number, seen)| {
+                        let says = &seen.known.as_ref()?.1;
+                        (!seen.has && seen.to.is_none()).then_some((number, says))
+                    });
+                    for (number, says) in all.take(TOGETHER) {
+                        lost.push(number);
+                        looks.push(Look::new(says));
+                    }
+                    vcpu.times
+                };
+                let Some(&last) = lost.last() else {
+                    break;
+                };
+                step();
+                walks.compare(&mut looks);
+                step();
+                let (mut back, mut others) = (0, 0);
+                for (&number, look) in lost.iter().zip(&looks) {
+                    let Some(is_same) = look.is_same else {
+                        // It stays for the way back.
+                        others += 1;
+                        continue;
+                    };
+                    let run = self.run(number).filter(|_| is_same);
+                    if run.is_some_and(|run| self.has_as_before((cpu, times), (space, number), run))
+                    {
+                        back += 1;
+                    } else if let Some(runs) = self.vcpu(cpu).sets.get_mut(&space)
+                        // By now it may be the number of another run, which came off one that the vCPU has.
                         && runs.get(&number).is_some_and(|seen| !seen.has)
                     {
+                        // Whoever asks looks at the pages, and the next time they are known.
                         runs.remove(&number);
                     }
                 }
+                let vcpu = &mut *self.vcpu(cpu);
+                vcpu.given_back[1] += back;
+                vcpu.given_back[2] += others;
+                from = last + 1;
             }
         }
     }
 
     /// Gives the vCPU the mark if its last-level table says the same of the run as when it had looked at all the pages, and nothing came
-    /// to the run's log since then: one walk and a look at some words side by side. It must have been in this space then, if
-    /// that is given.
+    /// to the run's log since then: one walk and a look at some words side by side.
     ///
     /// A page is found by its entry, by the rights that the tables above leave, and by what the registers say of tables. The
     /// first two are compared, and the last is why a vCPU that is made to forget all addresses at once forgets this too.
-    fn has_again(
-        &self,
-        cpu: usize,
-        number: u32,
-        only: Option<SpaceId>,
-        walks: &mut dyn Walks,
-    ) -> Known {
+    fn has_again(&self, cpu: usize, number: u32, walks: &mut dyn Walks) -> bool {
         let (space, times, says) = {
             let Some(run) = self.run(number) else {
-                return Known::None;
+                return false;
             };
             let vcpu = self.vcpu(cpu);
             let space = vcpu.space(run.whose);
-            if only.is_some_and(|only| only != space) {
-                return Known::None;
-            }
             let Some(seen) = vcpu.seen(space, number) else {
-                return Known::None;
+                return false;
             };
             if seen.has {
-                return Known::Same;
+                return true;
             }
             let known = seen.known.as_ref().filter(|its| its.0 == run.end());
             let Some((_, says)) = known else {
-                return Known::None;
+                return false;
             };
             (space, vcpu.times, Arc::clone(says))
         };
+        let mut look = [Look::new(&says)];
         step();
-        match walks.is_same(&says) {
-            Some(true) => {}
-            Some(false) => return Known::None,
-            None => return Known::Other,
-        }
+        walks.compare(&mut look);
         step();
-        let Some(mut run) = self.run(number) else {
-            return Known::None;
+        let [
+            Look {
+                is_same: Some(true),
+                ..
+            },
+        ] = look
+        else {
+            return false;
         };
+        self.run(number)
+            .is_some_and(|run| self.has_as_before((cpu, times), (space, number), run))
+    }
+
+    /// Gives the vCPU the mark if it lost it, was made to forget nothing since the [time](Vcpu::times) that is given, and the
+    /// run's log ends where it did when the tables said last what they still say.
+    fn has_as_before(
+        &self,
+        (cpu, times): (usize, u64),
+        (space, number): (SpaceId, u32),
+        mut run: Guard<'_, Run>,
+    ) -> bool {
         if run.held.len() >= run.many {
             self.sweep(number, &mut run);
         }
         let end = run.end();
         let vcpu = &mut *self.vcpu(cpu);
-        // When the last page leaves, the log's end stays, and the number is free: a mark for it would be the next run's.
+        // Whoever made the vCPU forget since it looked may have left it this record. What it read before counts for nothing then.
+        // And when the last page leaves, the log's end stays, and the number is free: a mark for it would be the next run's.
         if vcpu.times != times || run.pages.all.is_empty() {
-            return Known::None;
+            return false;
         }
         let seen = vcpu.sets.get_mut(&space);
         let seen = seen.and_then(|runs| runs.get_mut(&number));
         // If the log goes on, it is another end, and with another run of this number, too.
         let is_as_before = |seen: &&mut Seen| seen.known.as_ref().is_some_and(|its| its.0 == end);
         let Some(seen) = seen.filter(is_as_before) else {
-            return Known::None;
+            return false;
         };
         (seen.has, seen.to) = (true, Some(end));
         run.read = end;
         self.has_now(number, &mut run, (cpu, vcpu), space);
-        Known::Same
+        true
     }
 
     /// These spaces have found nothing any more of what is at these addresses: that of one vCPU, or of all. The moment after

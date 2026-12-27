@@ -1354,12 +1354,14 @@ impl Walks for Own {
         }
     }
 
-    fn is_same(&mut self, says: &Says) -> Option<bool> {
-        self.same += 1;
-        let first = says.va >> 25 << 25;
-        let entry = |at: u16| self.pages.get(&(first + (u64::from(at) << 12)));
-        let is_same = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
-        (says.table == self.table).then(|| says.entries.iter().all(is_same))
+    fn compare(&mut self, looks: &mut [Look]) {
+        self.same += looks.len();
+        for Look { says, is_same } in looks {
+            let first = says.va >> 25 << 25;
+            let entry = |at: u16| self.pages.get(&(first + (u64::from(at) << 12)));
+            let is_its = |&(at, says): &(u16, u64)| entry(at).is_some_and(|its| its.1 == says);
+            *is_same = (says.table == self.table).then(|| says.entries.iter().all(is_its));
+        }
     }
 }
 
