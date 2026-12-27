@@ -433,6 +433,8 @@ impl Cache {
     /// The row at a host address, and all of the ARM state's places there; the next row, where an instruction's code ends. They take no lock: a vCPU asks
     /// at every stub and fault, about the unit it left, whose memory rule 5 keeps until it is quiet. Whoever asks for another address must know as much.
     pub unsafe fn origin(&self, host: u64) -> Option<Origin>;
+    /// The ARM address now of a word that `origin` once named for a host address, whose unit may have moved with its page; quicker than to ask again. `None`: the address may be another unit's by now.
+    pub unsafe fn still(&self, unit: UnitId, word: u32) -> Option<u64>;
     pub unsafe fn behind(&self, o: &Origin) -> Option<Origin>;              // behind a unit's last instruction there may be other code: compare `pc`
     pub fn met(&self, o: &Origin) -> bool;                                   // an access was done by hand for its tag, or a branch met another pointer; true: the unit is dropped, and others are to do without help
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>);                     // the words of a frame for which that is so, until its bytes change: for `translate`
