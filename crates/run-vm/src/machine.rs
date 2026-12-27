@@ -122,9 +122,24 @@ pub(crate) struct Own<'a> {
     low: &'a Memory,
     /// What the monitor's log says so far, for whoever hears the serial port.
     log: &'a [u8],
+    turns: &'a Turns,
 }
 
 impl Control<'_> {
+    /// Has all other vCPUs count other events from now on, as many as before, each from 0, and tells how much there was of the
+    /// last ones since then, in all of them together. `None`: this one has no counters, or one of them didn't answer in time,
+    /// as it waits for something that whoever calls this holds, and those that did count what is new.
+    #[must_use]
+    pub fn others(&self, events: &[u64]) -> Option<Vec<u64>> {
+        match &self.0 {
+            Devices::Own(own) => {
+                let many = own.writer.map(|(_, many)| many)?;
+                (many == events.len()).then(|| own.turns.ask(events))?
+            }
+            Devices::Qemu(_) => None,
+        }
+    }
+
     /// Sets the level of a shared peripheral interrupt, 0 being the ARM system's interrupt 32.
     ///
     /// # Errors
@@ -323,6 +338,84 @@ impl Drop for Memory {
     }
 }
 
+/// What one vCPU's thread asks of the counters of the others, which only their own threads can read while they run.
+struct Turns {
+    /// How often something was asked.
+    asked: AtomicU32,
+    asks: Mutex<Asks>,
+    /// Each vCPU's thread, by its own name. 0: it doesn't run.
+    threads: Vec<AtomicU64>,
+}
+
+#[derive(Default)]
+struct Asks {
+    events: Vec<u64>,
+    /// What each has answered; the last one's by [`Turns::asked`].
+    told: Vec<Option<Vec<u64>>>,
+}
+
+/// An answer takes the time of a signal, and much longer only if a thread has no CPU.
+const ANSWERING: Duration = Duration::from_millis(20);
+
+impl Turns {
+    fn new(cpus: u32) -> Turns {
+        Turns {
+            asked: AtomicU32::new(0),
+            asks: Mutex::default(),
+            threads: (0..cpus).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Ends each other thread's KVM_RUN until all have answered.
+    fn ask(&self, events: &[u64]) -> Option<Vec<u64>> {
+        // SAFETY: asks for this thread's own name.
+        let own = unsafe { libc::pthread_self() } as u64;
+        // Nothing is asked of this one, which counts as before.
+        let told = |thread: &AtomicU64| (thread.load(SeqCst) == own).then(Vec::new);
+        *lock(&self.asks) = Asks {
+            events: events.to_vec(),
+            told: self.threads.iter().map(told).collect(),
+        };
+        self.asked.fetch_add(1, SeqCst);
+        let begun = Instant::now();
+        loop {
+            let mut sums = vec![0; events.len()];
+            let mut all = true;
+            for (thread, told) in self.threads.iter().zip(&lock(&self.asks).told) {
+                let to = thread.load(SeqCst);
+                if let Some(told) = told {
+                    sums.iter_mut().zip(told).for_each(|(sum, n)| *sum += n);
+                } else if to != 0 {
+                    all = false;
+                    interrupt(to);
+                }
+            }
+            if all || begun.elapsed() > ANSWERING {
+                return all.then_some(sums);
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+
+    /// `heard`: what this thread has answered so far.
+    fn answer(&self, number: u32, vcpu: &Fd, heard: &mut u32) {
+        if self.asked.load(SeqCst) == *heard {
+            return;
+        }
+        let Asks { events, told } = &mut *lock(&self.asks);
+        *heard = self.asked.load(SeqCst);
+        if let Some(told @ None) = told.get_mut(number as usize) {
+            *told = vcpu.counted(events.len()).filter(|_| vcpu.count(events));
+        }
+    }
+}
+
+/// Ends a call of the kernel's in the thread of that name, which has not been joined.
+fn interrupt(thread: u64) {
+    // SAFETY: the name is good until the thread is joined, and the signal's handler does nothing.
+    unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGRTMIN()) };
+}
+
 /// What the vCPUs' threads share.
 struct Common<'a> {
     vm: Fd,
@@ -342,6 +435,7 @@ struct Common<'a> {
     exits: Vec<Counts>,
     /// How many of its own each vCPU has, if KVM gave them.
     counters: Option<usize>,
+    turns: Turns,
 }
 
 struct Text<'a> {
@@ -438,6 +532,7 @@ impl Common<'_> {
             writer: vcpu.zip(self.counters),
             low: &self.low,
             log: &[],
+            turns: &self.turns,
         }
     }
 
@@ -678,6 +773,7 @@ impl<'a> Machine<'a> {
             parked: AtomicU32::new(0),
             exits: vcpus.iter().filter_map(Fd::counts).collect(),
             counters: counted.then_some(self.count.len()),
+            turns: Turns::new(self.cpus),
         };
         let started = Instant::now();
         let how = run_all(&common, &vcpus, self.limit, self.look);
@@ -897,21 +993,20 @@ fn run_all(
     std::thread::scope(|scope| {
         let (mut threads, mut tasks) = (Vec::new(), Vec::new());
         for (n, vcpu) in (0..).zip(vcpus) {
-            let id = std::sync::Arc::new(AtomicU64::new(0));
-            let own = id.clone();
             let task = std::sync::Arc::new(AtomicU32::new(0));
             tasks.push(task.clone());
             let thread = scope.spawn(move || {
                 // SAFETY: asks for this thread's number.
                 task.store(unsafe { libc::gettid() } as u32, SeqCst);
                 // SAFETY: asks for this thread's own name.
-                own.store(unsafe { libc::pthread_self() } as u64, SeqCst);
+                common.turns.threads[n as usize]
+                    .store(unsafe { libc::pthread_self() } as u64, SeqCst);
                 if let Err(e) = run_one(common, n, vcpu) {
                     common.end(End::Broken(format!("vCPU {n}: {e}")));
                 }
-                own.store(0, SeqCst);
+                common.turns.threads[n as usize].store(0, SeqCst);
             });
-            threads.push((id, thread));
+            threads.push(thread);
         }
         let started = Instant::now();
         let mut panicked = None;
@@ -934,12 +1029,11 @@ fn run_all(
         common.stop.store(true, SeqCst);
         // A signal that arrives between a thread's look at `stop` and its next KVM_RUN is lost, so
         // it is sent until the thread has gone.
-        for (id, thread) in threads {
+        for (id, thread) in common.turns.threads.iter().zip(threads) {
             while !thread.is_finished() {
                 let to = id.load(SeqCst);
                 if to != 0 {
-                    // SAFETY: the thread is not joined yet, so its name is still good.
-                    unsafe { libc::pthread_kill(to as libc::pthread_t, signal) };
+                    interrupt(to);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -988,7 +1082,7 @@ fn run_one(common: &Common, number: u32, vcpu: &Fd) -> Result<(), Error> {
             io::Error::last_os_error()
         )));
     }
-    let result = run_loop(common, vcpu, page.cast());
+    let result = run_loop(common, number, vcpu, page.cast());
     // SAFETY: the mapping is the one made above, and `run_loop` is done with it.
     unsafe { libc::munmap(page, size) };
     let state = registers(number, vcpu)?;
@@ -996,9 +1090,11 @@ fn run_one(common: &Common, number: u32, vcpu: &Fd) -> Result<(), Error> {
     result
 }
 
-fn run_loop(common: &Common, vcpu: &Fd, page: *mut u8) -> Result<(), Error> {
+fn run_loop(common: &Common, number: u32, vcpu: &Fd, page: *mut u8) -> Result<(), Error> {
     let run = page.cast::<Run>();
+    let mut heard = 0;
     while !common.stop.load(SeqCst) {
+        common.turns.answer(number, vcpu, &mut heard);
         // SAFETY: a plain call on a vCPU that only this thread runs.
         let answer = unsafe { libc::ioctl(vcpu.raw(), kvm::RUN, 0) };
         if answer < 0 {

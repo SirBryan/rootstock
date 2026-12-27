@@ -13,7 +13,7 @@ mod on_kvm {
 
     use abi::Span;
     use bare::{CASES, COUNTED, Case, FAR, FAR_LEN, LOAD, PROGRAMS, RAM};
-    use run_vm::{End, Machine, flat};
+    use run_vm::{Control, End, Machine, flat};
 
     use crate::whose::Whose;
 
@@ -218,6 +218,8 @@ mod on_kvm {
         times: f64,
         turn: usize,
         of: Vec<u64>,
+        /// The same in all vCPUs together, if there are others.
+        all: Option<Vec<u64>>,
     }
 
     /// What is counted in a turn.
@@ -240,6 +242,11 @@ mod on_kvm {
     ) -> Result<Told, Error> {
         let (mut part, mut turn, mut counted) = (None, 0, Vec::new());
         let mut whose = Vec::new();
+        let mut begun = false;
+        let others = |control: &Control, turn| {
+            let several = case.cpus > 1;
+            several.then(|| control.others(&numbers(turn, rings)))?
+        };
         let mut machine = Machine::new(place.monitor.to_vec()).listen(|line, control| {
             let Some(first) = first else {
                 if let Some(name) = line.strip_prefix("begin ") {
@@ -253,17 +260,26 @@ mod on_kvm {
             };
             if let Some(name) = line.strip_prefix("begin ") {
                 turn = first;
+                begun = others(control, turn).is_some();
                 part = control
                     .count(&numbers(turn, rings))
                     .then(|| name.to_owned());
             } else if let Some((mark @ ("turn" | "end"), times)) = line.split_once(' ') {
                 let Some(name) = part.take() else { return };
-                if let (Some(of), Ok(times)) = (control.counts(), times.parse()) {
+                let of = control.counts();
+                let its = others(control, turn + 1);
+                // Those of vCPUs that weren't told to count when the turn began are of something else.
+                let answered = its.is_some();
+                let its = its.filter(|_| begun);
+                begun = answered;
+                if let (Some(of), Ok(times)) = (of, times.parse()) {
+                    let all = its.map(|its| its.iter().zip(&of).map(|(a, b)| a + b).collect());
                     counted.push(Counted {
                         part: name.clone(),
                         times,
                         turn,
                         of,
+                        all,
                     });
                 }
                 turn += 1;
@@ -322,15 +338,19 @@ mod on_kvm {
                     times,
                     turn,
                     of,
+                    all,
                 } in counted
                 {
-                    for ((event, _), count) in events(turn).zip(of) {
-                        let sum = sums.entry((part.clone(), event)).or_default();
-                        *sum = (sum.0 + count as f64, sum.1 + times);
+                    for (whose, of) in [(false, Some(of)), (true, all)] {
+                        for ((event, _), count) in events(turn).zip(of.unwrap_or_default()) {
+                            let sum = sums.entry((part.clone(), whose, event)).or_default();
+                            *sum = (sum.0 + count as f64, sum.1 + times);
+                        }
                     }
                 }
-                for ((part, event), (count, times)) in sums {
-                    let its: &mut BTreeMap<_, Vec<_>> = counts.entry((part, which)).or_default();
+                for ((part, whose, event), (count, times)) in sums {
+                    let its: &mut BTreeMap<_, Vec<_>> =
+                        counts.entry((part, which, whose)).or_default();
                     its.entry(event).or_default().push(count / times);
                 }
                 for line in console
@@ -385,8 +405,9 @@ mod on_kvm {
         Ok(())
     }
 
-    /// For each time that something was done, a number from each start, by the part, the monitor and the name of what was counted.
-    type Counts = BTreeMap<(String, usize), BTreeMap<&'static str, Vec<f64>>>;
+    /// For each time that something was done, a number from each start, by the part, the monitor, whether it is of all vCPUs
+    /// together or of the one that tells, and the name of what was counted.
+    type Counts = BTreeMap<(String, usize, bool), BTreeMap<&'static str, Vec<f64>>>;
 
     /// What the CPU counted, below the times.
     fn tell_counts(names: &[String], counts: &Counts) {
@@ -402,9 +423,17 @@ mod on_kvm {
         }
         println!();
         for name in names {
-            for ((_, which), its) in counts.iter().filter(|((part, _), _)| part == name) {
-                let name: String = name.chars().take(36).collect();
-                print!("  {:40}", format!("{}: {name}", which + 1));
+            for ((_, which, all), its) in counts.iter().filter(|((part, ..), _)| part == name) {
+                let whose = if *all {
+                    "     all vCPUs together".to_owned()
+                } else {
+                    format!("{}: {name}", which + 1)
+                };
+                if whose.len() > 40 {
+                    print!("  {whose}\n  {:40}", "");
+                } else {
+                    print!("  {whose:40}");
+                }
                 let mut spreads = format!("  {:40}", "     from the least to the most, in %");
                 for column in &columns {
                     let mut all = its.get(column).cloned().unwrap_or_default();

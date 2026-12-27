@@ -181,6 +181,40 @@ mod tests {
         }
     }
 
+    /// While four vCPUs work for the same words, one of them has the others' counts read, and what they are to count next set.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_vcpu_hears_at_a_line_what_the_others_have_counted_since_the_last() {
+        const EVENTS: [u64; 2] = [0x76, 0xc0];
+        let (number, program) = (0..)
+            .zip(PROGRAMS)
+            .find(|(_, program)| program.name == "exclusives")
+            .unwrap();
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let mut counted = Vec::new();
+        let set = |machine: &mut Machine<'_>| machine.count = EVENTS.to_vec();
+        let listen = |_: &str, control: &Control| {
+            counted.push((control.counts(), control.others(&EVENTS)));
+        };
+        let programs = file("ROOTSTOCK_BARE");
+        assert_eq!(
+            run_heard(&monitor, &programs, number, program, set, listen),
+            None
+        );
+        if counted.iter().all(|(own, _)| own.is_none()) {
+            println!("no counters here");
+            return;
+        }
+        // One may be waiting to say something too, and answers to nobody meanwhile.
+        let others: Vec<_> = counted.iter().filter_map(|(_, all)| all.as_ref()).collect();
+        assert!(others.len() * 2 > counted.len(), "{counted:?}");
+        let worked = |its: &&&Vec<u64>| its.iter().all(|&count| count > 1000);
+        assert!(
+            others.iter().filter(worked).count() * 2 > others.len(),
+            "{others:?}"
+        );
+    }
+
     fn new_path(name: &str) -> PathBuf {
         let name = format!("rootstock-{name}-{}", std::process::id());
         std::env::temp_dir().join(name)
