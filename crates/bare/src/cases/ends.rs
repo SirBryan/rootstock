@@ -50,6 +50,12 @@ static DATA: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
 static IS_OVER: AtomicBool = AtomicBool::new(false);
 static ENDS: AtomicU64 = AtomicU64::new(0);
+/// The libraries' tables, and whether some of them are written before a program ends: a kernel puts in pages that a program uses for
+/// the first time, and makes notes of what was used.
+static LIBRARIES: [AtomicU64; PARTS as usize] = [const { AtomicU64::new(0) }; PARTS as usize];
+static IS_WRITTEN: AtomicBool = AtomicBool::new(false);
+/// So many are written each time, of twice as many. In a login a tenth of what a `TLBI` names had been.
+const WRITTEN: u64 = 12;
 
 pub(crate) fn run() -> ! {
     climb(Granule::K16, main)
@@ -73,6 +79,7 @@ fn make() {
     let tables = [0; PARTS as usize].map(|_| fresh(1));
     for place in 0..PLACES {
         let table = tables[(place / PIECES) as usize];
+        LIBRARIES[(place / PIECES) as usize].store(table, SeqCst);
         for va in [page_at(place), page_at(place) + APART * PAGE] {
             // SAFETY: an entry of a table of ours, which nothing uses yet.
             unsafe { reach::<u64>(table + va % PART / PAGE * 8).write_volatile(library) };
@@ -96,6 +103,17 @@ fn read(at: u64) {
 
 /// A program ends: `TLBI`s for all its addresses, 4 GiB from the first library on and what it had for itself.
 fn end() {
+    if IS_WRITTEN.load(SeqCst) {
+        let since = ENDS.load(SeqCst);
+        for n in 0..WRITTEN {
+            let part = (since + n) % (2 * WRITTEN) * 5;
+            // An entry that is not in use, near one that is.
+            let page = (page_at(part * PIECES) % PART / PAGE + 1) * 8;
+            let at = LIBRARIES[part as usize].load(SeqCst) + page;
+            // SAFETY: a table of ours.
+            unsafe { reach::<u64>(at).write_volatile(0) };
+        }
+    }
     for (from, size) in [(LOW, 3 << 44 | 3 << 39), (OWN, 2 << 44)] {
         let range = ENDED << 48 | 2 << 46 | size | from >> 14;
         maintain!(".arch_extension tlb-rmi\ntlbi rvae1is", range);
@@ -187,44 +205,70 @@ extern "C" fn main() {
     for _ in 0..4 {
         vcpu.turn();
     }
-    let ends = ENDS.load(SeqCst);
-    let mut back = Samples::begin("a way back as others end");
-    let mut pages = Samples::beside("a page of a library behind it");
-    let mut end = Samples::beside("a program's end");
-    for _ in 0..TURNS {
-        let took = vcpu.turn();
-        back.add(took.back, PROGRAMS as u64);
-        pages.add(took.pages, PROGRAMS as u64 * READ);
-        if took.end != 0 {
-            end.add(took.end, 1);
+    for (is_written, names) in [
+        (
+            false,
+            [
+                "a way back as others end",
+                "a page of a library behind it",
+                "a program's end",
+            ],
+        ),
+        (
+            true,
+            [
+                "a way back as others end, some tables written",
+                "a page of a library behind it, some tables written",
+                "a program's end, some tables written",
+            ],
+        ),
+    ] {
+        IS_WRITTEN.store(is_written, SeqCst);
+        vcpu.turn();
+        let ends = ENDS.load(SeqCst);
+        let mut back = Samples::begin(names[0]);
+        let mut pages = Samples::beside(names[1]);
+        let mut end = Samples::beside(names[2]);
+        for _ in 0..TURNS {
+            let took = vcpu.turn();
+            back.add(took.back, PROGRAMS as u64);
+            pages.add(took.pages, PROGRAMS as u64 * READ);
+            if took.end != 0 {
+                end.add(took.end, 1);
+            }
         }
+        let ends = ENDS.load(SeqCst) - ends;
+        back.tell();
+        pages.tell();
+        end.tell();
+        let visits = TURNS * PROGRAMS;
+        say!("{ends} programs ended on all vCPUs while this one went to {visits}");
     }
-    let ends = ENDS.load(SeqCst) - ends;
-    back.tell();
-    pages.tell();
-    end.tell();
-    let visits = TURNS * PROGRAMS;
-    say!("{ends} programs ended on all vCPUs while this one went to {visits}");
     IS_OVER.store(true, SeqCst);
     while READY.load(SeqCst) != 1 {
         core::hint::spin_loop();
     }
     let mut back = Samples::begin("a way back to a program that has changed pages of its own");
+    let mut change = Samples::beside("a TLBI for one of them");
     for _ in 0..TURNS {
-        let mut ticks = 0;
+        let (mut ticks, mut changes) = (0, 0);
         for _ in 0..PROGRAMS {
             // One of its threads on another vCPU does it: below its libraries and above them, nothing between.
+            let begun = now();
             for va in [BELOW, OWN + 3 * PAGE] {
                 let asid = vcpu.next() as u64 + 1;
                 maintain!("tlbi vale1is", asid << 48 | va >> 12);
             }
             let since = now();
             vcpu.go();
+            changes += since - begun;
             ticks += now() - since;
         }
         back.add(ticks, PROGRAMS as u64);
+        change.add(changes, 2 * PROGRAMS as u64);
     }
     back.tell();
+    change.tell();
     off()
 }
 

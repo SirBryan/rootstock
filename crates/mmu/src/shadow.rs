@@ -392,6 +392,11 @@ fn is_high(va: u64) -> bool {
     va >> 63 != 0
 }
 
+/// ARM's table of the last level that a page of 16 KiB comes from, if `of` [says so](LastTable::packed).
+fn last_table(leaf: &Leaf, of: u64) -> Option<u64> {
+    (leaf.bits == 14 && of != 0).then_some(of & ADDRESS)
+}
+
 /// The first and last address of a range within the half it begins in. Beyond the half's end there is
 /// nothing, and the same bits of an address name an entry of the tables again.
 fn within_half(va: u64, len: u64) -> Option<(u64, u64)> {
@@ -1400,6 +1405,13 @@ impl Shadow {
                 h.fence();
                 // The page's entry and those of its neighbours: all of them stay, or none.
                 if tables.is_same() {
+                    if !is_high(va)
+                        && part.allows.global
+                        && let Some(table) = last_table(&part, walker.packed_last())
+                    {
+                        let all = tables.within(table, 1 << part.bits);
+                        all.for_each(|entry| self.origins.give(va, table, entry));
+                    }
                     return Ok(Filled::Mapped);
                 }
                 let len = if beside.iter().any(Option::is_some) {
@@ -1534,7 +1546,7 @@ impl Shadow {
                 self.globals[piece / 64] |= 1 << (piece % 64);
             }
             // A page of 16 KiB has an ARM table for each of the pieces. Anything larger may be in several of them.
-            let table = (leaf.bits == 14 && of != 0).then_some(of & ADDRESS);
+            let table = last_table(leaf, of);
             for va in (leaf.va..leaf.va + (1 << leaf.bits)).step_by(1 << PIECE_BITS) {
                 self.origins.add(h, &self.watch, va, table);
             }

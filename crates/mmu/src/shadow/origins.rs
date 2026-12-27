@@ -13,11 +13,17 @@
 //!    these reasons, each `TLBI` is for all: a second ARM table is for the same addresses, or a table is not in pages of 16 KiB.
 //! 3. A `TLBI` that is for all has the entries go from each space before that is used again. So the words are read anew just before
 //!    that is said.
+//! 4. macOS writes to some of these tables all the time, mostly to entries that nobody has yet. So this vCPU keeps **each entry that
+//!    it has given to some space**, and compares these with ARM's where a word has changed. What is still there is no matter, as an
+//!    ARM CPU may walk its tables again right behind the `TLBI`. The others hear of the rest alone. An entry is given only after ARM's
+//!    was read again behind a barrier, and one that comes while a space may have another one for the same page counts as changed.
 //!
-//! This is on the way of each `TLBI`: it reads some words for each 32 MiB of libraries that it touches.
+//! This is on the way of each `TLBI`: it reads some words for each 32 MiB of libraries that it touches, and the entries given of each
+//! 8 MiB that were written. The entries of 32 MiB take 16 KiB, which stay once there were any: 2.6 MiB for each vCPU with macOS.
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
-use super::{Hardware, PIECE_BITS, PIECES, many, watch::Watch};
+use super::{Hardware, PIECE_BITS, PIECES, many, ones, watch::Watch};
 
 /// What one ARM table of the last level is for, in pages of 16 KiB.
 const LAST_LEVEL: u64 = 1 << PIECE_BITS;
@@ -28,6 +34,13 @@ const PLACES: usize = 512;
 /// A table of the last level in pages of 4 KiB, and how much one of these is for.
 const QUARTERS: usize = 4;
 const QUARTER: u64 = LAST_LEVEL / QUARTERS as u64;
+/// What an entry of it is for.
+const PAGE_BITS: u32 = 14;
+/// The entries of a table of the last level, in lines of the CPU's caches.
+const ENTRIES: usize = 2048;
+const LINE: usize = 8;
+/// Spaces may have different ones.
+const DIFFERENT: u64 = !0;
 /// What was asked for may have been lost, or given up.
 const AGAIN: u8 = 63;
 /// A `TLBI` becomes at most so many that are for all.
@@ -52,9 +65,56 @@ struct Place {
     asked: [u8; QUARTERS],
 }
 
+/// The entries of one table that some space may have. A line that isn't in use holds anything.
+#[derive(Clone, Debug)]
+struct Given {
+    entries: Box<[u64; ENTRIES]>,
+    /// The lines in use, a bit each.
+    lines: [u64; QUARTERS],
+}
+
+impl Given {
+    fn add(&mut self, index: usize, entry: u64) {
+        let (line, start) = (index / LINE, index / LINE * LINE);
+        let (lines, bit) = (&mut self.lines[line / 64], 1 << (line % 64));
+        if *lines & bit == 0 {
+            *lines |= bit;
+            self.entries[start..start + LINE].fill(0);
+        }
+        let place = &mut self.entries[index];
+        *place = if *place == 0 || *place == entry {
+            entry
+        } else {
+            DIFFERENT
+        };
+    }
+
+    /// Calls `with` for each entry between two of a quarter that is not what `read` says now, and forgets it.
+    fn changed(
+        &mut self,
+        (first, last): (usize, usize),
+        read: impl Fn(usize) -> u64,
+        mut with: impl FnMut(usize),
+    ) {
+        let lines = self.lines[first / LINE / 64];
+        for line in ones(lines).map(|line| first / LINE / 64 * 64 + line) {
+            let all = (line * LINE).max(first)..(line * LINE + LINE).min(last + 1);
+            for index in all {
+                let entry = self.entries[index];
+                if entry != 0 && (entry == DIFFERENT || entry != read(index)) {
+                    self.entries[index] = 0;
+                    with(index);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Origins {
     places: Box<[Place; PLACES]>,
+    /// For each of the places that there have been. A page is mapped far more often than one of these comes.
+    given: Vec<Given>,
     count: usize,
     /// By [`super::pieces`]: one more than the number of the place.
     numbers: Box<[u16; PIECES]>,
@@ -67,7 +127,7 @@ pub(super) struct Origins {
 /// First and last addresses.
 type Part = (u64, u64);
 
-/// Parts of a range, in order: the last one has all that there is no room for.
+/// Parts of a range. Where there are too many, those that lie nearest to each other are one with what is between them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Parts {
     parts: [Part; PARTS],
@@ -85,16 +145,27 @@ impl Parts {
     }
 
     fn add(&mut self, part: Part) {
-        let last = self.count.checked_sub(1).map(|n| &mut self.parts[n]);
-        match last {
-            Some(last) if last.1.wrapping_add(1) == part.0 || self.count == PARTS => {
-                *last = (last.0.min(part.0), last.1.max(part.1));
-            }
-            _ => {
-                self.parts[self.count] = part;
-                self.count += 1;
-            }
+        if let Some(last) = self.count.checked_sub(1).map(|n| &mut self.parts[n])
+            && last.1.wrapping_add(1) == part.0
+        {
+            last.1 = part.1;
+            return;
         }
+        if self.count == PARTS {
+            // What more is named by having this one and the next as one.
+            let more = |n: usize| {
+                let (one, next) = (self.parts[n], self.parts[n + 1]);
+                (one.0.max(next.0)).saturating_sub(one.1.min(next.1))
+            };
+            let at = (0..PARTS - 1).min_by_key(|&n| more(n)).unwrap_or(0);
+            let next = self.parts[at + 1];
+            let one = &mut self.parts[at];
+            *one = (one.0.min(next.0), one.1.max(next.1));
+            self.parts.copy_within(at + 2.., at + 1);
+            self.count -= 1;
+        }
+        self.parts[self.count] = part;
+        self.count += 1;
     }
 }
 
@@ -107,6 +178,7 @@ impl Origins {
                 words: [0; QUARTERS],
                 asked: [0; QUARTERS],
             }),
+            given: Vec::new(),
             count: 0,
             numbers: many(0),
             is_beyond: false,
@@ -139,10 +211,17 @@ impl Origins {
                 words: [0; QUARTERS],
                 asked: [0; QUARTERS],
             };
+            if self.given.len() == self.count {
+                self.given.push(Given {
+                    entries: many(0),
+                    lines: [0; QUARTERS],
+                });
+            }
             self.count += 1;
             *number = self.count as u16;
         }
-        let place = &mut self.places[usize::from(*number) - 1];
+        let at = usize::from(*number) - 1;
+        let place = &mut self.places[at];
         if place.va != va {
             self.is_beyond = true;
             return;
@@ -152,8 +231,20 @@ impl Origins {
             (Table::None, Some(table)) => {
                 place.table = Table::One(table);
                 place.words = words(h, watch, table);
+                self.given[at].lines = [0; QUARTERS];
             }
             _ => place.table = Table::Several,
+        }
+    }
+
+    /// The tables in use have got a page at `va` by the entry at `at` of ARM's `table`, and were told so [before](Origins::add).
+    pub(super) fn give(&mut self, va: u64, table: u64, (at, entry): (u64, u64)) {
+        let number = usize::from(self.numbers[(va / LAST_LEVEL) as usize % PIECES]);
+        if let Some(number) = number.checked_sub(1)
+            && self.places[number].va == va & !(LAST_LEVEL - 1)
+            && self.places[number].table == Table::One(table)
+        {
+            self.given[number].add((at - table) as usize / 8, entry);
         }
     }
 
@@ -170,15 +261,16 @@ impl Origins {
         if few {
             for number in part.0 / LAST_LEVEL..=part.1 / LAST_LEVEL {
                 let at = usize::from(self.numbers[number as usize % PIECES]);
-                if let Some(place) = at.checked_sub(1).map(|at| &mut self.places[at])
-                    && place.va == number * LAST_LEVEL
+                if let Some(at) = at.checked_sub(1)
+                    && self.places[at].va == number * LAST_LEVEL
                 {
-                    *is_open |= place.ask(h, watch, part, &mut parts);
+                    let given = &mut self.given[at];
+                    *is_open |= self.places[at].ask(h, watch, part, (given, &mut parts));
                 }
             }
         } else {
-            for place in &mut self.places[..self.count] {
-                *is_open |= place.ask(h, watch, part, &mut parts);
+            for (place, given) in self.places[..self.count].iter_mut().zip(&mut self.given) {
+                *is_open |= place.ask(h, watch, part, (given, &mut parts));
             }
         }
         parts
@@ -187,7 +279,13 @@ impl Origins {
 
 impl Place {
     /// Whether some page of its table isn't kept by all.
-    fn ask<H: Hardware>(&mut self, h: &H, watch: &Watch, part: Part, parts: &mut Parts) -> bool {
+    fn ask<H: Hardware>(
+        &mut self,
+        h: &H,
+        watch: &Watch,
+        part: Part,
+        (given, parts): (&mut Given, &mut Parts),
+    ) -> bool {
         let all = (self.va, self.va + (LAST_LEVEL - 1));
         let Some(here) = common(all, part) else {
             return false;
@@ -212,7 +310,12 @@ impl Place {
             if watch.is_kept_by_all(*known) && *known == now {
                 continue;
             }
-            parts.add(here);
+            let index = |va: u64| ((va - self.va) >> PAGE_BITS) as usize;
+            let read = |index: usize| h.read(table + index as u64 * 8).unwrap_or(0);
+            given.changed((index(here.0), index(here.1)), read, |index| {
+                let page = self.va + ((index as u64) << PAGE_BITS);
+                parts.add((page, page + ((1 << PAGE_BITS) - 1)));
+            });
             if here == quarter {
                 *known = now;
             }
@@ -252,18 +355,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_last_part_has_all_that_there_is_no_room_for() {
+    fn parts_near_each_other_become_one_where_there_is_no_room() {
         let mut parts = Parts::NONE;
         for n in 0..10 {
             parts.add((n * 10, n * 10 + 9));
         }
         assert!(parts.iter().eq([(0, 99)]), "side by side they are one");
-        for n in 1..=PARTS as u64 + 4 {
-            parts.add((n * 1000, n * 1000 + 5));
+        // Two far apart, and between them more than there is room for.
+        parts.add((1 << 30, (1 << 30) + 9));
+        let near = |n: u64| (1 << 40) + n * 100;
+        for n in 0..PARTS as u64 + 4 {
+            parts.add((near(n), near(n) + 9));
         }
+        parts.add((1 << 45, (1 << 45) + 9));
         assert_eq!(parts.iter().count(), PARTS);
-        let last = PARTS as u64 - 1;
-        let expected = (last * 1000, (PARTS as u64 + 4) * 1000 + 5);
-        assert_eq!(parts.iter().last(), Some(expected));
+        let has = |va: u64| parts.iter().any(|(first, last)| first <= va && va <= last);
+        assert!((0..PARTS as u64 + 4).all(|n| has(near(n)) && has(near(n) + 9)));
+        for part in [(0, 99), (1 << 30, (1 << 30) + 9), (1 << 45, (1 << 45) + 9)] {
+            assert!(parts.iter().any(|one| one == part), "{part:?}");
+        }
+        let named: u64 = parts.iter().map(|(first, last)| last - first + 1).sum();
+        assert!(named < 5000, "{named}");
     }
 }

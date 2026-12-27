@@ -1039,6 +1039,8 @@ fn a_set_catches_up_on_the_tlbis_that_concern_it() {
                         one.touch(pages[n]);
                     }
                 }
+                // They have gone from ARM's tables: as long as one is still there, it may come back.
+                pages.iter().for_each(|&va| one.set(va, 0));
                 one.enter(1);
                 one.shadow.invalidate(&one.on, op);
                 one.shadow.finish(&one.on, 0);
@@ -1642,12 +1644,12 @@ fn a_tlbi_for_one_asid_takes_nothing_from_others_where_nobody_wrote() {
         assert_eq!(there(&one), [true; 3], "{space}");
     }
     for (n, way) in (0..).zip(ways()) {
-        // One goes, and with it what else may have changed unseen: what is in the same 4 KiB of the table.
+        // One goes, and nothing else, though its neighbour is in the same 4 KiB of the table.
         one.write_at(way, library + numbers[1] * 8, 0);
         end(&mut one);
-        assert_eq!(there(&one), [false, false, true], "{n}");
+        assert_eq!(there(&one), [true, false, true], "{n}");
         one.enter(1);
-        assert_eq!(there(&one), [false, false, true], "{n}");
+        assert_eq!(there(&one), [true, false, true], "{n}");
         one.write_at(way, library + numbers[1] * 8, entries[1]);
         one.enter(0);
         settle(&mut one);
@@ -1700,6 +1702,88 @@ fn what_a_tlbi_for_one_asid_did_not_name_goes_with_the_next_one() {
     }
 }
 
+/// Whichever parts of a table are written while a space is away, by one `TLBI` or by several: what went from there is gone as it is
+/// back, and nothing else is.
+#[test]
+fn a_space_looks_at_each_part_that_was_written_while_it_was_away() {
+    // One in each 4 KiB of the table.
+    let numbers = [3, 600, 1100, 1700];
+    let pages = numbers.map(|n| COMMON + n * PAGE);
+    for written in 1..16_u32 {
+        for at_once in [true, false] {
+            let (machine, shape) = machine(true, 80);
+            let library = TABLES_AT + 40 * PAGE;
+            for n in numbers {
+                let entry = (MEMORY + n * PAGE) | GLOBAL;
+                machine.world().tables.insert(library + n * 8, entry);
+            }
+            let mut one = One::new(&machine, shape);
+            for space in [0, 1] {
+                let link = link_of(&machine, space);
+                machine.world().tables.insert(link, library | 3);
+            }
+            for round in 0..6 {
+                one.enter(round % 2);
+                pages.iter().for_each(|&va| one.touch(va));
+                one.invalidate(Some(ENDED), COMMON, 1 << 25);
+                one.settle();
+            }
+            one.enter(1);
+            pages.iter().for_each(|&va| one.touch(va));
+            one.enter(0);
+            let is_written = |n: usize| written >> n & 1 != 0;
+            for n in (0..4).filter(|&n| is_written(n)) {
+                one.write_at(None, library + numbers[n] * 8, 0);
+                if !at_once {
+                    one.invalidate(Some(ENDED), COMMON, 1 << 25);
+                }
+            }
+            one.invalidate(Some(ENDED), COMMON, 1 << 25);
+            one.enter(1);
+            let left = pages.map(|va| one.reach(va).is_some());
+            let expected = [0, 1, 2, 3].map(|n| !is_written(n));
+            assert_eq!(left, expected, "{written:#b}, at once: {at_once}");
+        }
+    }
+}
+
+/// The kernel puts another page in a library's place, and one program finds it before the `TLBI`: another still has the old one.
+#[test]
+fn a_space_with_an_older_page_than_another_has_loses_it() {
+    for way in ways() {
+        for newer in [0, 1] {
+            let (machine, shape) = machine(true, 80);
+            let library = TABLES_AT + 40 * PAGE;
+            machine.world().tables.insert(library, MEMORY | GLOBAL);
+            let mut one = One::new(&machine, shape);
+            for space in [0, 1] {
+                let link = link_of(&machine, space);
+                machine.world().tables.insert(link, library | 3);
+            }
+            for round in 0..6 {
+                one.enter(round % 2);
+                one.touch(COMMON);
+                one.settle();
+            }
+            one.enter(newer);
+            let own = machine.world().guest.spaces[newer].key.asid;
+            one.invalidate(Some(own), COMMON, PAGE);
+            one.write_at(way, library, (MEMORY + PAGE) | GLOBAL);
+            one.touch(COMMON);
+            one.invalidate(Some(ENDED), COMMON, 1 << 25);
+            for space in [1 - newer, newer] {
+                one.enter(space);
+                let page = one.reach(COMMON);
+                let is_right = page.is_none_or(|pa| pa == MEMORY + PAGE);
+                assert!(
+                    is_right,
+                    "{way:?}, {newer} has the newer one, {space}: {page:x?}"
+                );
+            }
+        }
+    }
+}
+
 /// Nobody does a `TLBI` for this CPU alone, so it has to keep the tables that others would have use for as programs change.
 #[test]
 fn libraries_come_to_stay_as_programs_change() {
@@ -1711,21 +1795,25 @@ fn libraries_come_to_stay_as_programs_change() {
         let link = link_of(&machine, space);
         machine.world().tables.insert(link, library | 3);
     }
-    let mut gone = 0;
+    let (mut gone, mut looks) = (0, 0);
     for round in 0..300 {
         machine.world().steps = 0;
         one.enter(round % 2);
-        gone += usize::from(one.reach(COMMON).is_none());
         if one.reach(COMMON).is_none() {
+            gone += 1;
             one.touch(COMMON);
         }
         // It is written now and then, to what it was.
         if round % 100 == 99 {
             one.write_at(Some(WINDOWS[0]), library, MEMORY | GLOBAL);
         }
+        let before = machine.world().reads;
         one.invalidate(Some(ENDED), COMMON, 1 << 25);
+        looks += usize::from(machine.world().reads != before);
     }
-    assert!((60..120).contains(&gone), "{gone} times of 300");
+    assert_eq!(gone, 2, "once for each space");
+    // While everyone keeps it, and nobody has written to it, the entries are not looked at.
+    assert!((60..120).contains(&looks), "{looks} times of 300");
 }
 
 /// A block is for many times what a table is for, and a `TLBI` may name any address in it.

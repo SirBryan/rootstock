@@ -118,6 +118,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/x86.rs SHUT_LEN",
             "mmu/shadow.rs PAGES",
             "mmu/shadow.rs WORDS",
+            "mmu/shadow/origins.rs ENTRIES",
             "mmu/shadow/origins.rs QUARTERS",
             "mmu/shadow/watch.rs BITS",
             "mmu/shadow/watch.rs PAGES",

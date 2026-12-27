@@ -51,6 +51,12 @@ impl<'a, T: Tables> Noted<'a, T> {
         read.map(|word| word.get().0)
     }
 
+    /// What was read of so many bytes: each word that is there, and where it is.
+    pub(crate) fn within(&self, first: u64, bytes: u64) -> impl Iterator<Item = (u64, u64)> {
+        let read = self.words.iter().take(self.count.get()).map(Cell::get);
+        read.filter_map(move |(at, word)| (at.wrapping_sub(first) < bytes).then_some((at, word?)))
+    }
+
     /// Whether all that was read is still so.
     pub(crate) fn is_same(&self) -> bool {
         let mut read = self.words.iter().take(self.count.get()).map(Cell::get);
