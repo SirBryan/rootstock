@@ -233,6 +233,8 @@ pub(crate) struct Region {
     pub(crate) pointers: Vec<Pointer>,
     /// The place of the step it is entered at.
     pub(crate) entry: usize,
+    /// A branch to there leaves the unit.
+    leaves: bool,
     places: Box<Places>,
 }
 
@@ -268,6 +270,7 @@ impl Region {
         }
         Region {
             entry: 0,
+            leaves: false,
             steps,
             switches: Vec::new(),
             pointers: Vec::new(),
@@ -283,9 +286,10 @@ impl Region {
         at.ok().map(|at| self.pointers[at])
     }
 
-    /// The place of `word` among the steps.
+    /// The place of `word` among the steps, for a branch to it.
     pub(crate) fn find(&self, word: i64) -> Option<usize> {
-        self.places.of(word)
+        let place = self.places.of(word);
+        place.filter(|&place| !(self.leaves && place == self.entry))
     }
 
     /// Finds the steps that nothing leads to by the ways that conditional branches were seen to take, on to the next step and to
@@ -799,7 +803,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
     } = reached;
     for (_, targets) in &mut branches {
         // Some may have been too many for the limit.
-        targets.retain(|&to| places.of(to.into()).is_some());
+        targets.retain(|&to| places.of(to.into()).is_some() && !(leaves && to == entry));
         // They are sorted. A branch over more than that goes by a lookup, and so is no switch to anyone: what
         // comes before it has to leave the registers where a lookup's target has them.
         if let [first, .., last] = targets[..]
@@ -889,6 +893,7 @@ fn steps(from: Start<'_>, reached: Reached, leaves: bool, buffers: &mut Buffers)
         switches,
         pointers,
         entry: places.of(entry.into()).unwrap_or_default(),
+        leaves,
         places,
     })
 }

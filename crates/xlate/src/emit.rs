@@ -938,6 +938,7 @@ impl<'a> Emitter<'a> {
         self.out.exits.push(Exit {
             host: Asm::displacement(from) - 1,
             target,
+            stays: false,
         });
     }
 
@@ -987,6 +988,7 @@ impl<'a> Emitter<'a> {
         self.out.exits.push(Exit {
             host: Asm::displacement(exit) - 1,
             target,
+            stays: false,
         });
         if let Some(other) = other {
             self.asm.land(other);

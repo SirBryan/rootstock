@@ -75,6 +75,8 @@ pub struct Way {
     pub host: u32,
     /// Counted from the page's first word.
     pub word: i32,
+    /// See [`Exit::stays`].
+    pub stays: bool,
 }
 
 impl Image {
@@ -202,7 +204,12 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
     let exits = unit.exits.iter().map(|exit| {
         let word = (exit.target % 4 == 0).then_some(exit.target / 4);
         let word = word.and_then(|word| i32::try_from(word).ok());
-        Ok(way(exit.host, word.ok_or(Malformed::Exits)?))
+        let word = word.ok_or(Malformed::Exits)?;
+        Ok(way(Way {
+            host: exit.host,
+            word,
+            stays: exit.stays,
+        }))
     });
     let exits = exits.collect::<Result<Vec<_>, _>>()?;
 
@@ -305,14 +312,20 @@ fn fill(bytes: &mut [u8], at: usize) {
     bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
 }
 
-pub fn way(host: u32, word: i32) -> [u8; 8] {
-    pair(host, word.cast_unsigned())
+/// Of the place in the code, which has less than 2 GiB: the branch stays an exit.
+const STAYS: u32 = 1 << 31;
+
+pub fn way(way: Way) -> [u8; 8] {
+    let stays = if way.stays { STAYS } else { 0 };
+    pair(way.host | stays, way.word.cast_unsigned())
 }
 
 fn way_of(bytes: [u8; 8]) -> Way {
+    let host = number(&bytes, 0);
     Way {
-        host: number(&bytes, 0),
+        host: host & !STAYS,
         word: number(&bytes, 4).cast_signed(),
+        stays: host & STAYS != 0,
     }
 }
 
@@ -621,6 +634,7 @@ pub fn unpack(view: &View<'_>) -> Option<Unit> {
     let exits = view.exits().map(|way| Exit {
         host: way.host,
         target: i64::from(way.word) * 4,
+        stays: way.stays,
     });
     Some(Unit {
         code: listed(view.code.len(), view.code.iter().copied())?,

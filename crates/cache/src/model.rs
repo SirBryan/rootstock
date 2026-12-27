@@ -156,6 +156,7 @@ fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
         exits: vec![Exit {
             host: STAMP,
             target,
+            stays: false,
         }],
         relocs: vec![Reloc::GuestPc {
             at: 0,

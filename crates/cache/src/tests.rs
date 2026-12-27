@@ -203,7 +203,11 @@ pub(crate) fn piece(word: u32, target: i64) -> Unit {
                 ..row
             },
         ],
-        exits: vec![Exit { host: 3, target }],
+        exits: vec![Exit {
+            host: 3,
+            target,
+            stays: false,
+        }],
         ..Unit::default()
     }
 }
@@ -3372,6 +3376,7 @@ impl TwoBranches {
         let exit = Exit {
             host: 8 * 3 + 3,
             target: 4 * 0x1003,
+            stays: false,
         };
         let b = bench();
         b.cache.quiet(0);
@@ -4691,6 +4696,7 @@ fn slots_and_exits_are_used_again() {
     unit.exits.push(Exit {
         host: 11,
         target: 0,
+        stays: false,
     });
     for _ in 0..10 {
         for frame in 0..3 {

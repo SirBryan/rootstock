@@ -246,6 +246,7 @@ fn exit(out: &mut Unit, to: u32) {
     out.exits.push(Exit {
         host: out.code.len() as u32,
         target: i64::from(to) * 4,
+        stays: false,
     });
     out.code.extend([JMP, 0, 0, 0, 0]);
 }

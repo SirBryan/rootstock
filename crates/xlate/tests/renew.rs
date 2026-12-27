@@ -126,8 +126,11 @@ fn a_loop_made_again_is_left_where_a_region_is_entered() {
         keep(&kept, &words, 0, &[], &mut NoPeek).unwrap();
         let came = again_split(&kept, &words, [&[1], &[]], splits);
         assert_eq!(came, Renewed::Units(1));
-        let new = kept.unit(PageDigest::of(&words), Ctx(0), 0, &words);
-        let exits = &new.unwrap().unit().exits;
+        // The next start has it.
+        assert!(kept.save() && kept.save());
+        let next = open(&file);
+        let new = next.unit(PageDigest::of(&words), Ctx(0), 0, &words);
+        let exits = &new.unwrap().unit().unwrap().exits;
         let is_exit = exits.iter().any(|exit| exit.target == 0);
         assert_eq!(is_exit, is_left, "{exits:?}");
     }

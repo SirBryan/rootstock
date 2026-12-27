@@ -1144,6 +1144,7 @@ impl One {
                     out.exits.push(Exit {
                         host: piece + host,
                         target,
+                        stays: false,
                     });
                     0
                 };
@@ -1182,6 +1183,7 @@ impl One {
             out.exits.push(Exit {
                 host,
                 target: i64::from(entry) * 4 + by.cast_signed(),
+                stays: false,
             });
             out.code.extend([JMP, 0, 0, 0, 0]);
         }

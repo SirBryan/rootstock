@@ -896,7 +896,11 @@ mod tests {
                 v: [Home::Reg(31); 32],
                 made: Vec::new(),
             }],
-            exits: vec![Exit { host: 3, target }],
+            exits: vec![Exit {
+                host: 3,
+                target,
+                stays: false,
+            }],
             relocs,
             is_region: false,
         }

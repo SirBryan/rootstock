@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use unit::MapId;
 
-use crate::image::{Image, Parts, View, way};
+use crate::image::{Image, Parts, View, Way, way};
 use crate::maps::Homes;
 use crate::reader::pair;
 use crate::side::Packer;
@@ -141,8 +141,9 @@ impl<'a> Group<'a> {
             for way_out in view.exits() {
                 let host = base + way_out.host;
                 let to = usize::try_from(way_out.word).ok();
+                let to = to.filter(|_| !way_out.stays);
                 match to.and_then(|to| hosts.get(to)) {
-                    None | Some(&NOWHERE) => exits.push(way(host, way_out.word)),
+                    None | Some(&NOWHERE) => exits.push(way(Way { host, ..way_out })),
                     Some(to) => {
                         let distance = to.wrapping_sub(host + 5);
                         code[host as usize + 1..][..4].copy_from_slice(&distance.to_le_bytes());
@@ -235,7 +236,12 @@ mod tests {
                     code[4..].fill(0);
                     let word = i64::from(random.below(3 * NEAR)) - i64::from(NEAR);
                     let (host, target) = (host + 3, word * 4);
-                    unit.exits.push(Exit { host, target });
+                    let stays = random.below(3) == 0;
+                    unit.exits.push(Exit {
+                        host,
+                        target,
+                        stays,
+                    });
                 }
                 1 => unit.relocs.push(Reloc::Stub {
                     at: host + 2,
@@ -309,8 +315,10 @@ mod tests {
             displacement.fill(0);
             let out = one.exits.iter().find(|out| out.host == host);
             match entry {
-                Some(entry) => out.is_none() && (host + 5).wrapping_add(to) == entry.host,
-                None => out.is_some_and(|out| out.target == exit.target),
+                Some(entry) if !exit.stays => {
+                    out.is_none() && (host + 5).wrapping_add(to) == entry.host
+                }
+                _ => out.is_some_and(|out| *out == Exit { host, ..*exit }),
             }
         });
         rows && relocs && exits && code == part.code

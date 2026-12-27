@@ -271,6 +271,9 @@ pub struct Exit {
     pub host: u32,
     /// The ARM address it goes to, in bytes from the request's first word.
     pub target: i64,
+    /// A second version of the code is to be entered there ([`Hints::splits`]): where the units of a page are joined for the file, this
+    /// stays an exit, though the quick code for that address lies in the same unit then.
+    pub stays: bool,
 }
 
 /// Where translated code asks the runtime.
@@ -540,6 +543,7 @@ mod tests {
             exits: vec![Exit {
                 host: 3,
                 target: -8,
+                stays: false,
             }],
             ..Unit::default()
         }

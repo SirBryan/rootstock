@@ -240,7 +240,7 @@ pub struct Unit {
     pub entries: Vec<EntryPoint>,     // { word: u32, host: u32 }, each entered in the plan with flags Saved
     pub side: Vec<Row>,               // sorted by host offset
     pub maps: Vec<RegisterMap>,       // the register maps that rows name, beside the plan
-    pub exits: Vec<Exit>,             // { host: u32, target: Target }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
+    pub exits: Vec<Exit>,             // { host: u32, target: i64, stays: bool }: direct branches that leave, a `jmp`, `call` or conditional jump by 4 bytes each, patchable: host is the opcode's last byte, and host + 1 is 4-aligned
     pub relocs: Vec<Reloc>,
 }
 pub enum Reloc { GuestPc { at: u32, add: i64 }, Stub { at: u32, id: Stub }, Known { at: u32, id: u32 }, Site { at: u32 } }
@@ -779,7 +779,8 @@ and over an indirect branch to its usual target, behind a comparison of the addr
   is made for; and if it is better to enter in the middle, at the word behind a call or a loop's head, the page's units are to end there first (`Cache::split_at`, `Hints::splits`): a unit then leaves by an exit in front of that word, in a loop too, and one that begins there leaves by an exit where it would come to its own first word again.
   The units that went through the word go, from the file too, and vCPUs make others as they come. This is done only once the optimizer has said that a region from there pays.
 - **The quick unit stays.** The optimized one is only for the usual way: at every way out of it, after a guard that fails, a fault or an interrupt, the vCPU goes on in the quick one. Links and table entries of its entry lead to it. If a word of any of its pages changes, it goes as every unit does.
-- In the file its record is of a kind of its own, belongs to the page where it is entered and names the digests of the others. At an entry that both have it comes first, whatever the order in the file, and a quick one made later does not outdate it. `join` joins only units of one kind.
+- In the file its record is of a kind of its own, belongs to the page where it is entered and names the digests of the others. At an entry that both have it comes first, whatever the order in the file, and a quick one made later does not outdate it. `join` joins only units of one kind, and of their branches to one another
+  it leaves those exits that go to a word where a second version is to be entered (`Exit::stays`), or the next start would go past it.
 
 ## 8. Monitor, VM and QEMU (`mmu`, `gic`, `abi`)
 

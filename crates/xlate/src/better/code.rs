@@ -1855,6 +1855,7 @@ impl<'a> Code<'a> {
         self.exits.push(Exit {
             host: exit.end() - 5,
             target,
+            stays: false,
         });
         self.moving = None;
     }
