@@ -1,11 +1,13 @@
 //! Which ARM instructions a unit is made of, and which of the flags each one's successors read.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use a64::{Flow, HintOp, Inst, Mask, Order, Reg, Size, Wb, decode};
 use runtime::Peek;
 use unit::{Ctx, Words};
 
+use crate::maps::members;
 use crate::switch::targets;
 use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
 
@@ -38,6 +40,11 @@ impl Places {
         let own = 1 << (word % 64);
         let below = (all & (own - 1)).count_ones() as usize;
         (all & own != 0).then(|| usize::from(self.before[word / 64]) + below)
+    }
+
+    fn count(&self) -> usize {
+        let last = self.before.len() - 1;
+        usize::from(self.before[last]) + self.words.0[last].count_ones() as usize
     }
 }
 
@@ -314,69 +321,92 @@ fn begins_function(inst: &Inst) -> bool {
     )
 }
 
-/// Everything reached from `entry` without leaving `words`, up to `limit` instructions, but for the words in `ends`
-/// and what is reached from those alone.
-pub(crate) fn region(
+/// Whether a word is in one of the groups of arithmetic, accesses and vectors: all of those that are an
+/// instruction at all go on with the next word.
+const fn is_plain(raw: u32) -> bool {
+    let group = raw >> 25 & 15;
+    group >= 4 && group & 0b1110 != 0b1010
+}
+
+/// [`after`] and [`Kind`] of the word `raw`, at `word`. Most words say it in a few of their bits, and these are all
+/// that the way through a region needs. `sure`: a word that [`is_plain`] may be no instruction.
+fn ways(raw: u32, word: u32, ctx: Ctx, sure: bool) -> (After, Kind) {
+    let to = |words: i32| Some(i64::from(word) + i64::from(words));
+    let (next, jump, kind) = if is_plain(raw) && !sure {
+        (true, None, Kind::Next)
+    } else if raw >> 26 == 0b00_0101 {
+        (false, to((raw << 6) as i32 >> 6), Kind::Jump)
+    } else if raw >> 26 & 0b01_1111 == 0b01101 {
+        // TBZ and TBNZ have fewer bits for it than CBZ and CBNZ.
+        let words = if raw >> 25 & 1 != 0 {
+            (raw << 13) as i32 >> 18
+        } else {
+            (raw << 8) as i32 >> 13
+        };
+        (true, to(words), Kind::Cond)
+    } else if raw >> 24 == 0x54 && raw & 0x10 == 0 && raw & 14 != 14 {
+        (true, to((raw << 8) as i32 >> 13), Kind::Cond)
+    } else {
+        let inst = decode(raw);
+        let flow = inst.flow();
+        return (after(word, &inst, flow, ctx), Kind::from(flow));
+    };
+    (After { next, jump }, kind)
+}
+
+/// The words that a region is made of, and what the way through them found.
+struct Reached {
+    seen: Words,
+    leaders: Words,
+    /// Where the branches through a register with known targets are, and those.
+    switches: Vec<(u32, Vec<u32>)>,
+}
+
+/// All that is reached from `entry`, `limit` words at most, but for the words in `ends` and what is reached from
+/// those alone.
+fn reached(
     words: &[u32],
     entry: u32,
     limit: u32,
     ctx: Ctx,
     ends: &Words,
+    sure: bool,
     peek: &mut Peek<'_>,
-) -> Region {
+) -> Reached {
     let inside = |word: i64| {
         u32::try_from(word)
             .ok()
             .filter(|&w| (w as usize) < words.len())
     };
-    let mut seen = Words::NONE;
-    let mut leaders = seen.clone();
+    let (mut seen, mut leaders) = (Words::NONE, Words::NONE);
     leaders.add(entry);
-    let mut steps = Vec::new();
     let mut switches = Vec::new();
     let mut open = Vec::from([entry]);
-    // Where each stretch of words begins among the steps.
-    let mut stretches = Vec::new();
-    while let Some(start) = open.pop() {
-        let mut word = start;
-        stretches.push(steps.len());
-        while (word as usize) < words.len() && !seen.has(word) && (steps.len() as u32) < limit {
+    // The branches backwards, from and to.
+    let mut back = Vec::new();
+    let mut count = 0;
+    while let Some(mut word) = open.pop() {
+        while let Some(&raw) = words.get(word as usize)
+            && !seen.has(word)
+            && count < limit
+        {
             seen.add(word);
-            let inst = decode(words[word as usize]);
-            let flow = inst.flow();
-            let kind = Kind::from(flow);
-            let after = after(word, &inst, flow, ctx);
-            let mut switch = None;
+            count += 1;
+            let (after, kind) = ways(raw, word, ctx, sure);
             if kind == Kind::JumpReg {
                 let targets = targets(words, word, peek);
                 if !targets.is_empty() {
                     targets.iter().for_each(|&to| leaders.add(to));
                     open.extend(&targets);
-                    switch = Some(switches.len() as u16);
-                    switches.push(targets);
+                    switches.push((word, targets));
                 }
             }
-            steps.push(Step {
-                word,
-                inst,
-                leader: false,
-                live: ALL,
-                needs: 0,
-                uses: inst.uses(),
-                defs: inst.defs(),
-                next: after.next,
-                kind,
-                // Its word until all places are known.
-                jump: match after.jump {
-                    Some(target) => inside(target).map_or(Jump::Out, Jump::To),
-                    None => Jump::Never,
-                },
-                switch,
-                open: false,
-            });
             if let Some(target) = after.jump.and_then(inside) {
                 leaders.add(target);
                 open.push(target);
+                if target < word {
+                    back.push((word, target));
+                }
             }
             if !after.next {
                 break;
@@ -392,132 +422,190 @@ pub(crate) fn region(
             }
         }
     }
-    let mut steps = in_order(steps, &stretches);
-    let mut places = Places::new(seen);
-    if steps
-        .iter()
-        .any(|step| step.word != entry && ends.has(step.word))
-    {
-        (places, leaders) = cut(&mut steps, &places, &switches, entry, ends);
+    let mut stops = Words::NONE;
+    let mut any = 0;
+    for ((stop, seen), end) in stops.0.iter_mut().zip(&seen.0).zip(&ends.0) {
+        *stop = seen & end;
+        any |= *stop;
     }
-    for step in &mut steps {
-        if let Jump::To(word) = step.jump {
-            let place = places.of(word.into());
-            step.jump = place.map_or(Jump::Out, |place| Jump::To(place as u32));
+    if any != 0 {
+        remove(&mut stops, entry..entry + 1);
+        // A word in the middle of a loop ends nothing, or the loop would be in two units, unless the entry is in the
+        // middle of it too: then this is only the way back to it.
+        for (from, to) in back {
+            if seen.has(to) && !(to < entry && entry <= from) {
+                remove(&mut stops, to + 1..from + 1);
+            }
         }
-        step.leader = leaders.has(step.word);
-    }
-    for targets in &mut switches {
-        // Some may have been too many for the limit.
-        let found = targets.iter().filter_map(|&to| places.of(to.into()));
-        *targets = found.map(|place| place as u32).collect();
-        // They are sorted. A branch over more than that goes by a lookup, and so is no switch to anyone: what
-        // comes before it has to leave the registers where a lookup's target has them.
-        let word = |at: Option<&u32>| at.map_or(0, |&at| steps[at as usize].word);
-        if word(targets.last()) - word(targets.first()) >= MOST_PLACES {
-            targets.clear();
+        if stops != Words::NONE {
+            (seen, leaders) = cut(words, entry, ctx, &seen, &stops, &switches, sure);
         }
     }
-    for step in &mut steps {
-        let targets = step.switch.and_then(|at| switches.get(usize::from(at)));
-        if targets.is_none_or(Vec::is_empty) {
-            step.switch = None;
-        }
-    }
-    flags(&mut steps);
-    Region {
-        steps,
+    Reached {
+        seen,
+        leaders,
         switches,
-        places,
     }
 }
 
-/// Leaves out what is reached only through a word in `ends`, and gives the places and leaders of the rest. A word
-/// in the middle of a loop ends nothing, or the loop would be in two units, unless the entry is in the middle of it
-/// too: then this is only the way back to it.
+/// The words of `all` and the leaders among them that are left if none of `stops` is gone through.
 fn cut(
-    steps: &mut Vec<Step>,
-    places: &Places,
-    switches: &[Vec<u32>],
+    words: &[u32],
     entry: u32,
-    ends: &Words,
-) -> (Places, Words) {
-    let from = places.of(entry.into()).unwrap_or_default();
-    // How many more loops each step is in the middle of than the one before it.
-    let mut loops = alloc::vec![0i32; steps.len() + 1];
-    for (at, step) in steps.iter().enumerate() {
-        if let Jump::To(word) = step.jump
-            && let Some(to) = places.of(word.into())
-            && to < at
-            && !(to < from && from <= at)
-        {
-            loops[to + 1] += 1;
-            loops[at + 1] -= 1;
-        }
-    }
-    let mut depth = 0;
-    let mut is_end = Words::NONE;
-    for (step, change) in steps.iter().zip(loops) {
-        depth += change;
-        if depth == 0 && step.word != entry && ends.has(step.word) {
-            is_end.add(step.word);
-        }
-    }
+    ctx: Ctx,
+    all: &Words,
+    stops: &Words,
+    switches: &[(u32, Vec<u32>)],
+    sure: bool,
+) -> (Words, Words) {
     let (mut seen, mut leaders) = (Words::NONE, Words::NONE);
     leaders.add(entry);
     let mut open = Vec::from([entry]);
     while let Some(mut word) = open.pop() {
-        while !seen.has(word)
-            && !is_end.has(word)
-            && let Some(at) = places.of(word.into())
+        while all.has(word)
+            && !seen.has(word)
+            && !stops.has(word)
+            && let Some(&raw) = words.get(word as usize)
         {
             seen.add(word);
-            let step = &steps[at];
-            let targets = step.switch.and_then(|at| switches.get(usize::from(at)));
-            let targets = targets.map_or(&[][..], Vec::as_slice);
-            let jump = match step.jump {
-                Jump::To(word) => Some(word),
-                Jump::Never | Jump::Out => None,
-            };
+            let (after, kind) = ways(raw, word, ctx, sure);
+            let own = switches.iter().find(|_| kind == Kind::JumpReg);
+            let own = own.and_then(|_| switches.iter().find(|(at, _)| *at == word));
+            let targets = own.map_or(&[][..], |(_, targets)| targets);
+            let jump = after.jump.and_then(|to| u32::try_from(to).ok());
             for &to in targets.iter().chain(&jump) {
                 leaders.add(to);
                 open.push(to);
             }
-            if !step.next {
+            if !after.next {
                 break;
             }
             word += 1;
-            if step.kind == Kind::Call {
+            if kind == Kind::Call {
                 leaders.add(word);
             }
         }
     }
-    steps.retain(|step| seen.has(step.word));
-    (Places::new(seen), leaders)
+    (seen, leaders)
 }
 
-/// The steps by their words. Each stretch, of which `stretches` has the first places, is so already.
-fn in_order(steps: Vec<Step>, stretches: &[usize]) -> Vec<Step> {
-    if steps.is_sorted_by_key(|step| step.word) {
-        return steps;
+/// Everything reached from `entry` without leaving `words`, up to `limit` instructions, but for the words in `ends`
+/// and what is reached from those alone.
+pub(crate) fn region(
+    words: &[u32],
+    entry: u32,
+    limit: u32,
+    ctx: Ctx,
+    ends: &Words,
+    peek: &mut Peek<'_>,
+) -> Region {
+    let mut sure = false;
+    loop {
+        let reached = reached(words, entry, limit, ctx, ends, sure, peek);
+        if let Some(region) = steps(words, ctx, reached, sure) {
+            return region;
+        }
+        sure = true;
     }
-    let ends = stretches[1..].iter().copied().chain([steps.len()]);
-    let all = stretches
-        .iter()
-        .zip(ends)
-        .map(|(&start, end)| &steps[start..end]);
-    let mut all: Vec<&[Step]> = all.filter(|stretch| !stretch.is_empty()).collect();
-    all.sort_unstable_by_key(|stretch| stretch[0].word);
-    all.concat()
+}
+
+/// Takes some words out of a set.
+fn remove(from: &mut Words, words: Range<u32>) {
+    let (first, last) = (words.start as usize, words.end as usize);
+    for (at, all) in (0..).step_by(64).zip(&mut from.0) {
+        if first < at + 64 && at < last {
+            let start = !0 << first.saturating_sub(at);
+            let end = u64::MAX >> (at + 64).saturating_sub(last);
+            *all &= !(start & end);
+        }
+    }
+}
+
+/// The region of these words. `None`: one of them is no instruction, which was not known on the way through it.
+fn steps(words: &[u32], ctx: Ctx, reached: Reached, sure: bool) -> Option<Region> {
+    let Reached {
+        seen,
+        leaders,
+        switches: mut branches,
+    } = reached;
+    let places = Places::new(seen);
+    for (_, targets) in &mut branches {
+        // Some may have been too many for the limit.
+        targets.retain(|&to| places.of(to.into()).is_some());
+        // They are sorted. A branch over more than that goes by a lookup, and so is no switch to anyone: what
+        // comes before it has to leave the registers where a lookup's target has them.
+        if let [first, .., last] = targets[..]
+            && last - first >= MOST_PLACES
+        {
+            targets.clear();
+        }
+    }
+    let mut steps = Vec::with_capacity(places.count());
+    let all = places.words.0.iter().zip((0..).step_by(64));
+    let all = all.flat_map(|(&all, first)| members(all).map(move |at| first + at as u32));
+    for word in all {
+        let raw = words[word as usize];
+        let inst = decode(raw);
+        let is_none = matches!(inst, Inst::Undefined(_));
+        let (after, kind) = if is_plain(raw) && !is_none {
+            let next = After {
+                next: true,
+                jump: None,
+            };
+            (next, Kind::Next)
+        } else if is_plain(raw) && !sure {
+            return None;
+        } else {
+            let flow = inst.flow();
+            (after(word, &inst, flow, ctx), Kind::from(flow))
+        };
+        let switch = if kind == Kind::JumpReg {
+            let own = branches.iter().position(|&(at, _)| at == word);
+            own.filter(|&at| !branches[at].1.is_empty())
+                .map(|at| at as u16)
+        } else {
+            None
+        };
+        steps.push(Step {
+            word,
+            inst,
+            leader: leaders.has(word),
+            live: ALL,
+            needs: 0,
+            uses: inst.uses(),
+            defs: inst.defs(),
+            next: after.next,
+            kind,
+            jump: match after.jump {
+                Some(to) => places
+                    .of(to)
+                    .map_or(Jump::Out, |place| Jump::To(place as u32)),
+                None => Jump::Never,
+            },
+            switch,
+            open: false,
+        });
+    }
+    flags(&mut steps);
+    let place = |to: u32| places.of(to.into()).unwrap_or_default() as u32;
+    let switches = branches.into_iter().map(|(_, mut targets)| {
+        targets.iter_mut().for_each(|to| *to = place(*to));
+        targets
+    });
+    let switches = switches.collect();
+    Some(Region {
+        steps,
+        switches,
+        places,
+    })
 }
 
 /// Fills in [`Step::live`] and [`Step::needs`]. Whoever comes after the region may read every flag.
 fn flags(steps: &mut [Step]) {
-    // A loop's end is met before its start, so what it needs shows in the round after.
+    let mut end = steps.len();
     let mut loops = false;
-    loop {
-        let mut again = false;
-        for at in (0..steps.len()).rev() {
+    while end != 0 {
+        for at in (0..end).rev() {
             let step = &steps[at];
             let next = match step.kind {
                 // What a called function does with them is not known.
@@ -530,21 +618,28 @@ fn flags(steps: &mut [Step]) {
                 _ => 0,
             };
             let jump = match step.jump {
-                Jump::To(to) => steps[to as usize].needs,
+                Jump::To(to) => {
+                    loops |= to as usize <= at;
+                    steps[to as usize].needs
+                }
                 Jump::Out => ALL,
                 Jump::Never => 0,
             };
             let live = next | jump;
-            let needs = step.uses.nzcv | live & !step.defs.nzcv;
-            // Only where a branch goes backwards can have been looked at before its own turn.
-            loops |= step.to().is_some_and(|to| to <= at);
-            again |= loops && step.leader && needs != step.needs;
-            steps[at].needs = needs;
+            steps[at].needs = step.uses.nzcv | live & !step.defs.nzcv;
             steps[at].live = live;
         }
-        if !again {
-            return;
-        }
+        // The end of a loop came before its start, so once more from the last that needs more than was known then.
+        let behind = |step: &Step| {
+            step.to()
+                .is_some_and(|to| steps[to].needs & !step.live != 0)
+        };
+        let last = if loops {
+            steps.iter().rposition(behind)
+        } else {
+            None
+        };
+        end = last.map_or(0, |last| last + 1);
     }
 }
 
@@ -574,6 +669,37 @@ mod tests {
     }
     const fn bl(words: i32) -> u32 {
         0x9400_0000 | words as u32 & 0x03ff_ffff
+    }
+
+    #[test]
+    fn a_word_says_where_it_leads_as_its_instruction_does() {
+        let told = |raw: u32| {
+            let inst = decode(raw);
+            let flow = inst.flow();
+            (after(100, &inst, flow, Ctx::EL1), Kind::from(flow))
+        };
+        let mut raw = 1u32;
+        for at in 0..4_000_000u32 {
+            raw = raw.wrapping_mul(0x9e37_79b1).wrapping_add(0x7f4a_7c15);
+            // Half of them in the group of branches and what is left of the system's.
+            let raw = if at % 2 == 0 {
+                raw
+            } else {
+                raw & 0xe3ff_ffff | 0x1400_0000
+            };
+            assert_eq!(ways(raw, 100, Ctx::EL1, true), told(raw), "{raw:#010x}");
+            if !matches!(decode(raw), Inst::Undefined(_)) {
+                assert_eq!(ways(raw, 100, Ctx::EL1, false), told(raw), "{raw:#010x}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_comes_after_a_word_that_is_no_instruction() {
+        // `add w0, w1, w2, lsl #32`, which looks like one.
+        let code = [NOP, 0x0b02_8020, NOP, RET];
+        let steps = reach(&code, 0, 100);
+        assert_eq!(words(&steps), [0, 1]);
     }
 
     fn words(steps: &[Step]) -> Vec<u32> {
@@ -658,6 +784,21 @@ mod tests {
     #[test]
     fn the_limit_holds_however_long_the_code_is() {
         assert_eq!(words(&reach(&[NOP; 50], 3, 4)), [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_loop_around_another_knows_what_flags_that_one_reads() {
+        /// `cbnz x0` by so many words.
+        const fn cbnz(words: i32) -> u32 {
+            0xb500_0000 | (words as u32 & 0x7_ffff) << 5
+        }
+        // The inner loop, from 1 to 3, is entered at its end, so only the way back in it leads to who reads Z.
+        let code = [b(3), b_eq(4), CMP, cbnz(-2), cbnz(-4), CMP, RET];
+        let live = reach(&code, 0, 100)
+            .iter()
+            .map(|step| step.live)
+            .collect::<Vec<_>>();
+        assert_eq!(live, [Mask::Z, 0, Mask::Z, Mask::Z, Mask::Z, ALL, ALL]);
     }
 
     #[test]
