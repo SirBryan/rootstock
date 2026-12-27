@@ -26,13 +26,13 @@ mod bench {
     use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
 
+    use by_hand::Translator;
     use cache::store::{Kept, PageDigest, Room};
     use cache::{Cache, Image, Key};
     use run_user::{Code, StoreFile, identity};
     use runtime::{Hints, NoPeek, Translate};
     use state::{Features, Plan};
     use unit::{Ctx, Unit};
-    use xlate::Translator;
 
     const PAGES: usize = 200;
     const UNITS: usize = 50;

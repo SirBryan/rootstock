@@ -11,6 +11,7 @@ repository.workspace = true
 # On another host the crate is empty.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 a64-tests.workspace = true
+by-hand.workspace = true
 cache.workspace = true
 libc.workspace = true
 linux-user.workspace = true
@@ -18,18 +19,17 @@ runtime.workspace = true
 sha2.workspace = true
 state.workspace = true
 unit.workspace = true
-xlate.workspace = true
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.dependencies]
 a64.workspace = true
 a64-tests.workspace = true
+by-hand.workspace = true
 inplace.workspace = true
 libc.workspace = true
 linux-user.workspace = true
 runtime.workspace = true
 state.workspace = true
 unit.workspace = true
-xlate.workspace = true
 
 [[bench]]
 name = "store"

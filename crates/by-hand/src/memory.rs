@@ -8,7 +8,7 @@
 //!
 //! The order that LDAR, STLR and exclusives keep holds here as well, against accesses of units too.
 //!
-//! What is here is what `memory`, `vector::memory`, `atomics` and DC ZVA of `system` translate, with the
+//! What is here is what `memory`, `vector::memory`, `atomics` and DC ZVA of `system` in `xlate` translate, with the
 //! forms that have EL0's rights. Anything else is [`Undone::Unknown`].
 
 mod atomics;
@@ -19,8 +19,8 @@ use core::sync::atomic::fence;
 use a64::{Addr, Extend, Fill, Inst, Order, Post, Reg, Size, V, Wb, ZVA_BYTES, decode};
 use runtime::{Access, Memory, Undone};
 use state::Vcpu;
+use xlate::{DC_ZVA, cleans_address};
 
-use crate::system::{DC_ZVA, cleans_address};
 use crate::translator::{address, extended, register};
 
 type Done<T = ()> = Result<T, Undone>;

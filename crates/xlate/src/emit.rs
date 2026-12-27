@@ -24,11 +24,11 @@ use unit::{Ctx, EntryPoint, Exit, FlagsAt, MapId, Reloc, Row, Stub, Unit};
 
 use crate::asm::{self, Alu, Asm, Cc, Gpr, Mark, Mem, Near, RAX, RCX, RDX, RSP, Rm, Width, Xmm};
 use crate::emptied;
+use crate::maker::base;
 use crate::maps::{self, Held, Maps, Set, choose, is_border, is_system, members};
 use crate::memory::Tested;
 use crate::region::{Kind, Region, Step, is_users};
 use crate::system::SWITCHED;
-use crate::translator;
 use crate::vector::Zeros;
 
 /// [`Row::commit`] of an instruction that may always be started again.
@@ -364,7 +364,7 @@ impl<'a> Emitter<'a> {
         self.tagged = words;
         for step in self.steps {
             if self.is_tagged(step.word)
-                && let Some(base) = translator::base(&step.inst)
+                && let Some(base) = base(&step.inst)
             {
                 self.tagged_bases |= 1 << base.0;
             }

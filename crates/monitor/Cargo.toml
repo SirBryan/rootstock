@@ -22,6 +22,7 @@ checks = ["cache/checks"]
 [target.'cfg(target_os = "none")'.dependencies]
 a64.workspace = true
 abi.workspace = true
+by-hand.workspace = true
 cache.workspace = true
 el1.workspace = true
 aes.workspace = true
@@ -36,6 +37,7 @@ xlate.workspace = true
 
 # For `codes`, `spaces` and `shares`, whose tests run anywhere.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
+by-hand.workspace = true
 cache = { workspace = true, features = ["checks", "orders"] }
 mmu.workspace = true
 regret.workspace = true

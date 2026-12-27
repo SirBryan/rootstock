@@ -5,12 +5,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use a64::SysReg;
+use by_hand::Translator;
 use cache::PAGE as ARM_PAGE;
 use el1::{Absent, psci};
 use runtime::{Memory, Stopped};
 use state::Vcpu;
 use unit::Ctx;
-use xlate::Translator;
 
 use super::arm::*;
 use super::{meet, rounds};

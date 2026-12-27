@@ -19,6 +19,7 @@ a64-tests = { path = "crates/a64-tests" }
 abi = { path = "crates/abi" }
 aes = { path = "crates/aes" }
 bare = { path = "crates/bare" }
+by-hand = { path = "crates/by-hand" }
 cache = { path = "crates/cache" }
 disk = { path = "crates/disk" }
 el1 = { path = "crates/el1" }

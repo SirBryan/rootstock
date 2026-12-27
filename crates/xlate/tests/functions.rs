@@ -3,9 +3,9 @@
 #![cfg(target_arch = "x86_64")]
 
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::Tester;
 use state::{Features, Plan};
-use xlate::Translator;
 
 /// The functions of `native`, below, written in C and compiled for ARMv8.0 with -O2 and
 /// -mgeneral-regs-only, one after the other.

@@ -7,11 +7,11 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use by_hand::Translator;
 use cache::store::{ALIGN, Kept, Room};
 use linux_user::{Program, StdOs};
 use run_user::{End, HWCAP, StoreFile, identity};
 use state::{Features, Plan};
-use xlate::Translator;
 
 #[path = "../src/words.rs"]
 #[expect(dead_code, reason = "the tests inside the crate use the rest")]

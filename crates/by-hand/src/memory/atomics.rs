@@ -1,5 +1,5 @@
 //! Exclusives and atomics by hand. What stores is `Memory::exchange` alone, one step against other
-//! vCPUs, which no access before or after it passes. The exclusive monitor is the one that units use (`crate::atomics`).
+//! vCPUs, which no access before or after it passes. The exclusive monitor is the one that units use (`atomics` in `xlate`).
 
 use a64::{AtomicOp, Fill, Inst, Reg, Size};
 use runtime::Undone;

@@ -1,8 +1,8 @@
 //! For tests of numbers that FPCR.FZ flushes, by what an ARM chip did.
 
 use a64_tests::{Machine, Outcome, State, Window};
+use by_hand::Translator;
 use run_user::Tester;
-use xlate::Translator;
 
 /// A machine that runs each case with FPCR.FZ once more, with FPSR telling of denormal numbers from the start. x86's own modes for them
 /// are on then, which changes nothing else.

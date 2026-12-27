@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use by_hand::Translator;
 use cache::Cache;
 use linux_user::{Program, StdOs};
 use run_user::{End, HWCAP, features, run_then};
@@ -17,7 +18,6 @@ use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use speed::{PROGRAMS, ROOM, Room};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Row, Unit};
-use xlate::Translator;
 
 use crate::cost;
 use crate::count::{CYCLES, Counter, INSTRUCTIONS};

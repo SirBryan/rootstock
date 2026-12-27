@@ -13,6 +13,7 @@ use core::sync::atomic::{
 
 use ::suspend::Parked;
 use a64::{Inst, Reg, SysOp};
+use by_hand::{Plain, Translator};
 use cache::store::Kept;
 use cache::{Asked, Cache, Look, Moment, Origin, UnitId};
 use el1::psci::{self, Call, Switch};
@@ -24,7 +25,7 @@ use runtime::{
 };
 use state::{Plan, Private, Vcpu};
 use unit::{Ctx, SpaceId};
-use xlate::{Plain, Translator};
+use xlate::Plain;
 
 use crate::aes::Quick;
 use crate::codes::{Around, Codes, Shared};

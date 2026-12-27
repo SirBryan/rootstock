@@ -453,7 +453,8 @@ pub(crate) fn waits(op: HintOp) -> bool {
 
 /// Whether a unit that has the instruction `word` goes on with the next one, and only code that looks for it there
 /// would begin at that.
-pub(crate) fn goes_on(word: u32, ctx: Ctx) -> bool {
+#[must_use]
+pub fn goes_on(word: u32, ctx: Ctx) -> bool {
     let inst = decode(word);
     let flow = inst.flow();
     after(0, &inst, flow, ctx).next && Kind::of(&inst, flow, ctx) != Kind::Call

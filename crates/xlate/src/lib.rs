@@ -9,9 +9,7 @@
 //! - `fp`: the same for scalar floating point.
 //! - `vector`: the same for vector instructions.
 //! - `asm`: the host code's bytes; `vop`: the vector instructions it is given.
-//! - `soft`: instructions done in Rust, where host code would be long or its answer another one.
-//! - `by_hand`: loads and stores done in Rust, where the unit must not do them.
-//! - `translator`: all of it as `runtime` asks for it.
+//! - `maker`: all of it with the settings of a machine.
 //!
 //! An instruction that no emitter covers becomes a call of [`unit::Stub::Undefined`], which the host
 //! reports with its word: never a guess, and never nothing.
@@ -26,17 +24,15 @@ extern crate alloc;
 mod asm;
 mod atomics;
 mod branch;
-mod by_hand;
 mod emit;
 mod fp;
 mod integer;
+mod maker;
 mod maps;
 mod memory;
 mod region;
-mod soft;
 mod switch;
 mod system;
-mod translator;
 mod vector;
 #[cfg_attr(
     not(test),
@@ -51,10 +47,10 @@ use a64::Inst;
 use state::Plan;
 use unit::{Ctx, Peek, Stub, Unit, Words};
 
-pub use by_hand::{Plain, access};
 use emit::{Done, Emitter, Uncovered};
-pub use soft::{TAGS, operate};
-pub use translator::{MOST_BYTES, Translator, reach};
+pub use maker::{MOST_BYTES, Maker, base};
+pub use region::goes_on;
+pub use system::{DC_ZVA, cleans_address};
 
 /// What to translate.
 #[derive(Clone, Copy, Debug)]

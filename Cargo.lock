@@ -42,6 +42,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "by-hand"
+version = "0.1.0"
+dependencies = [
+ "a64",
+ "a64-tests",
+ "runtime",
+ "state",
+ "unit",
+ "xlate",
+]
+
+[[package]]
 name = "cache"
 version = "0.1.0"
 dependencies = [
@@ -118,9 +130,9 @@ version = "0.1.0"
 dependencies = [
  "a64",
  "a64-tests",
+ "by-hand",
  "state",
  "unit",
- "xlate",
 ]
 
 [[package]]
@@ -148,6 +160,7 @@ dependencies = [
  "a64",
  "abi",
  "aes",
+ "by-hand",
  "cache",
  "el1",
  "gic",
@@ -167,6 +180,7 @@ dependencies = [
  "a64",
  "abi",
  "bare",
+ "by-hand",
  "el1",
  "gic",
  "inplace",
@@ -175,7 +189,6 @@ dependencies = [
  "runtime",
  "state",
  "unit",
- "xlate",
 ]
 
 [[package]]
@@ -196,6 +209,7 @@ version = "0.1.0"
 dependencies = [
  "a64",
  "a64-tests",
+ "by-hand",
  "cache",
  "inplace",
  "libc",
@@ -204,7 +218,6 @@ dependencies = [
  "sha2",
  "state",
  "unit",
- "xlate",
 ]
 
 [[package]]
@@ -242,6 +255,7 @@ name = "speed"
 version = "0.1.0"
 dependencies = [
  "a64",
+ "by-hand",
  "cache",
  "libc",
  "linux-user",
@@ -288,6 +302,7 @@ version = "0.1.0"
 dependencies = [
  "a64",
  "a64-tests",
+ "by-hand",
  "cache",
  "el1",
  "litmus",

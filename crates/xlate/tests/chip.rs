@@ -8,9 +8,9 @@ use a64_tests::answers::{Group, recording};
 use a64_tests::compare::{ACCEPTED, Score, compare};
 use a64_tests::table::Table;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::{Error, Tester, features};
 use state::{Features, Plan};
-use xlate::Translator;
 
 mod told;
 

@@ -22,11 +22,11 @@ use a64_tests::compare::compare_program;
 use a64_tests::random::Random;
 use a64_tests::values::{self, Class};
 use a64_tests::{CODE_AT, State, WINDOW_AT, WINDOW_BYTES};
+use by_hand::Translator;
 use run_user::{Tester, features};
 use runtime::{Hints, Translate};
 use state::{Features, Plan};
 use unit::{Ctx, Unit};
-use xlate::Translator;
 
 const PAGE: usize = 16384;
 const BRK: u32 = 0xd420_0000;

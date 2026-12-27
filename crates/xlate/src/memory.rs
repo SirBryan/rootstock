@@ -14,7 +14,7 @@ use state::{Private, Vcpu};
 
 use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Width, Xmm};
 use crate::emit::{Away, Done, Emitter, Uncovered};
-use crate::translator::base;
+use crate::maker::base;
 
 pub(crate) fn width(size: Size) -> Result<Width, Uncovered> {
     match size {

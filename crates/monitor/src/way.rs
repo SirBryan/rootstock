@@ -1397,7 +1397,7 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
     let (place, homes) = (known.place, known.homes);
     host.stops_at(vcpu, place, homes);
     vcpu.private.ready[el as usize].returns = f.rsp;
-    let Access { va, write } = runtime::as_arm_has_it(access, xlate::reach(vcpu, &inst));
+    let Access { va, write } = runtime::as_arm_has_it(access, by_hand::reach(vcpu, &inst));
     let after = host.refused(
         vcpu,
         || inst,

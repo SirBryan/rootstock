@@ -4,9 +4,9 @@
 
 use a64_tests::random::Random;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::{Error, Tester, features};
 use state::{Features, Plan};
-use xlate::Translator;
 
 fn sha512h(d: u32, n: u32, m: u32) -> u32 {
     0xce60_8000 | m << 16 | n << 5 | d

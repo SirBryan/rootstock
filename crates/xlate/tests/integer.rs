@@ -5,9 +5,9 @@
 use a64::{BitfieldOp, Cond, Extend, Inst, LogicOp, MovOp, Reg, SelOp, Shift, UnaryOp, decode};
 use a64_tests::random::Random;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::{Error, Tester};
 use state::{Features, Plan};
-use xlate::Translator;
 
 /// The first four have homes in the plan, the next two have none; 31 is SP or ZR.
 const REGISTERS: [u32; 7] = [0, 1, 19, 20, 5, 17, 31];

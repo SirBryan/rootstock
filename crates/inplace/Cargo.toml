@@ -10,9 +10,9 @@ repository.workspace = true
 
 [dependencies]
 a64.workspace = true
+by-hand.workspace = true
 state.workspace = true
 unit.workspace = true
-xlate.workspace = true
 
 [dev-dependencies]
 a64-tests.workspace = true

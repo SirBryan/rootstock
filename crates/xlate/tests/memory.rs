@@ -38,12 +38,13 @@ mod tests {
     use a64::{Inst, decode};
     use a64_tests::random::Random;
     use a64_tests::table::Table;
+    use by_hand::Translator;
     use cache::store::{Act, File, Identity, Kept, PageDigest, Room, Sink};
     use cache::{Addresses, Area, Cache, Image, Key, Level};
     use runtime::{Hints, Translate};
     use state::{Features, Plan};
     use unit::{Ctx, Stub, Unit};
-    use xlate::{MOST_BYTES, Translator};
+    use xlate::MOST_BYTES;
 
     use super::*;
 

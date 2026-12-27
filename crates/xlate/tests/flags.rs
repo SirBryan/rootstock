@@ -2,9 +2,9 @@
 #![cfg(target_arch = "x86_64")]
 
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::Tester;
 use state::{Features, Plan};
-use xlate::Translator;
 
 #[test]
 fn the_carry_of_a_floating_point_comparison_is_added() {

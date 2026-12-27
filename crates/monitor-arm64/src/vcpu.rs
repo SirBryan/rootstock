@@ -632,7 +632,7 @@ impl Runner {
         let done = loop {
             // No other vCPU gets past a `TLBI` between a walk of this and its access.
             let done = tables::of(self.system.number, |_| {
-                xlate::access(&mut self.vcpu, word, &mut memory)
+                by_hand::access(&mut self.vcpu, word, &mut memory)
             });
             let Some((pa, len)) = memory.held_up.take() else {
                 break done;

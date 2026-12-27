@@ -15,9 +15,9 @@ use a64_tests::Machine;
 use a64_tests::answers::Group;
 use a64_tests::forms::compare;
 use a64_tests::table::Table;
+use by_hand::Translator;
 use run_user::{Tester, features};
 use state::{Features, Plan};
-use xlate::Translator;
 
 mod told;
 

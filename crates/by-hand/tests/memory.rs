@@ -78,7 +78,7 @@ fn all_done(words: &[u32], at: u64, found: &[u128]) -> (Vcpu, Vec<Seen>, Result<
     vcpu.cpu.pc = DEVICE;
     let done = words
         .iter()
-        .try_for_each(|&word| xlate::access(&mut vcpu, word, &mut device));
+        .try_for_each(|&word| by_hand::access(&mut vcpu, word, &mut device));
     (vcpu, device.seen, done)
 }
 

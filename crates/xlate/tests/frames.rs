@@ -13,11 +13,11 @@ use std::error::Error;
 use a64_tests::case::Case;
 use a64_tests::compare::compare_program;
 use a64_tests::{CODE_AT, State, WINDOW_AT, WINDOW_BYTES};
+use by_hand::Translator;
 use run_user::{Tester, features};
 use runtime::{Hints, NoPeek, Translate};
 use state::{Features, Plan};
 use unit::{Ctx, Unit};
-use xlate::Translator;
 
 struct Random(u64);
 

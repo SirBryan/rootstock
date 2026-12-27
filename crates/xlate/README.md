@@ -23,10 +23,8 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
   kind of instruction each.
 - `src/asm.rs`, `src/vop.rs`: x86's encodings.
-- `src/soft.rs` and `src/soft/`: instructions done in Rust, where x86 code would be long or give another answer.
-- `src/by_hand.rs`, `src/by_hand/`: loads, stores and atomics done in Rust, one call of the host each: for devices, and for pages that units must
-  not reach.
-- `src/translator.rs`: `Translator`, which is what [`runtime`](../runtime) uses.
+- `src/maker.rs`: `Maker`, all of it with the settings of a machine. [`by-hand`](../by-hand) has it as [`runtime`](../runtime) uses it,
+  with the instructions that are done in Rust.
 
 ## Tests
 
@@ -34,7 +32,6 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
   with every access done by hand. It names the few accepted differences, and holds how many cases are translated.
 - `tests/blocks.rs` runs recorded blocks of instructions, undisturbed and disturbed, some of them told at random which ways their
   branches go.
-- `tests/by_hand.rs` says what a device sees of an access done by hand, and what one that fails leaves behind.
 - `tests/integer.rs` runs the instructions of `src/integer.rs` against a plain model of them, with every combination of
   registers that have a home, that have none, and that are the same one, and interrupts them at every host instruction.
 - `tests/functions.rs` runs functions that a C compiler made against the same ones in Rust.
@@ -43,10 +40,10 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `tests/found.rs` translates code that was found on a machine from each of its words, and runs it as `tests/frames.rs` runs its
   own. The code stays out of the repository, so both tests are for whoever has some.
 - `src/fp/tests.rs` runs short random programs of floating point, scalar and on vectors, in every mode of FPCR, and
-  compares them with `src/soft/`, which `src/soft/lanes/tests.rs` compares with an ARM chip.
+  compares them with `soft` of [`by-hand`](../by-hand).
 - `tests/atomics.rs` runs several vCPUs on the same memory, and interrupts one at every host instruction.
 - `tests/tags.rs` runs the recorded accesses with a tag in their base register, against the same without, and programs
   that meet tags as they go.
 - `src/asm/tests.rs` has a disassembler read back what the assembler wrote. It needs GNU binutils, on Linux.
 
-All but the last and `tests/by_hand.rs` run translated code, so they need an x86-64 host.
+All but the last run translated code, so they need an x86-64 host.

@@ -57,7 +57,7 @@ impl Hand {
             excl_val: before.excl_val,
             ..load(guest)
         };
-        xlate::access(&mut self.0, word, memory)?;
+        by_hand::access(&mut self.0, word, memory)?;
         store(&self.0.cpu, guest);
         guest.pc += 4;
         Ok(())

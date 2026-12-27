@@ -8,11 +8,11 @@ use std::rc::Rc;
 use a64_tests::case::Case;
 use a64_tests::compare::compare_program;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::Tester;
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Reloc, Stub, Unit};
-use xlate::Translator;
 
 /// Where the pointer is, in the window.
 const POINTER: usize = 0x340;

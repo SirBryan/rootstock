@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{Ordering::SeqCst, fence};
 
+use by_hand::Translator;
 use cache::Cache;
 use run_user::{Code, Thread};
 use runtime::{
@@ -10,7 +11,6 @@ use runtime::{
 };
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::SpaceId;
-use xlate::Translator;
 
 pub(crate) const VCPUS: usize = 4;
 pub(crate) const CODE_AT: u64 = 0x100_0000_0000;

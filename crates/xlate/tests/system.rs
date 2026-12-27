@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::Tester;
 use state::{Features, Plan};
-use xlate::Translator;
 
 /// A process has room for one tester.
 static ALONE: Mutex<()> = Mutex::new(());

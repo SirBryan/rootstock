@@ -366,8 +366,8 @@ mod tests {
 
         use unit::Words;
 
+        use crate::maker::LIMIT;
         use crate::region::{MOST_PLACES, region};
-        use crate::translator::LIMIT;
 
         static TABLE: OnceLock<Table> = OnceLock::new();
         let maker = Maker::new(TABLE.get_or_init(Table::new));

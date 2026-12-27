@@ -2,9 +2,9 @@
 #![cfg(target_arch = "x86_64")]
 
 use a64_tests::{CODE_AT, Disturbance, Disturbed, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::Tester;
 use state::{Features, Plan};
-use xlate::Translator;
 
 /// Pairs that a return stack holds until a push finds no room.
 const PAIRS: u32 = 4095;

@@ -3,11 +3,11 @@ use alloc::boxed::Box;
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
+use by_hand::Translator;
 use cache::{Found, PAGE as ARM_PAGE, SiteId};
 use runtime::{Access, Frame, Hints, Left, Translate};
 use state::{BIAS, Features, Plan, Vcpu};
 use unit::{Ctx, Home, SpaceId, Stub};
-use xlate::Translator;
 
 use super::units::{Bytes, LOAD, MOV_EAX_7, NOP, STORE, cache, find, make_cache, place};
 use super::{end, meet};

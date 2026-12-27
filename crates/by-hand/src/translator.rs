@@ -4,32 +4,18 @@ use a64::{Addr, Extend, Inst, Reg, Wb, decode};
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Plan, Vcpu};
 use unit::{Ctx, Unit};
+use xlate::{Maker, base, cleans_address, goes_on};
 
-use crate::region::goes_on;
-use crate::system::cleans_address;
-use crate::{Buffers, Request, by_hand, soft, translate_with};
-
-/// ARM instructions in a unit at most. A longer region ends in an exit to its rest.
-pub(crate) const LIMIT: u32 = 512;
-/// The bytes that making a unit, placing it and keeping it ask of an allocator at most, which gives them in powers of
-/// two. Most of these requests can't be refused, so whoever has less makes room before it translates.
-/// `tests/memory.rs` holds it.
-pub const MOST_BYTES: usize = 5 << 19;
+use crate::{memory, soft};
 
 /// Translates for one machine's plan.
 #[derive(Clone, Debug)]
-pub struct Translator {
-    plan: Plan,
-    buffers: Buffers,
-}
+pub struct Translator(Maker);
 
 impl Translator {
     #[must_use]
     pub fn new(plan: Plan) -> Translator {
-        Translator {
-            plan,
-            buffers: Buffers::default(),
-        }
+        Translator(Maker::new(plan))
     }
 }
 
@@ -43,17 +29,7 @@ impl Translate for Translator {
         peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
-        let request = Request {
-            words,
-            entry,
-            ctx,
-            tagged: hints.tagged,
-            ends: hints.ends,
-            ways: hints.ways,
-            plan: &self.plan,
-            limit: LIMIT,
-        };
-        translate_with(&mut self.buffers, &request, peek, out);
+        self.0.make(words, entry, ctx, hints, peek, out);
         true
     }
 
@@ -77,7 +53,7 @@ impl Translate for Translator {
         host: &mut dyn Host,
     ) -> Result<(), Undone> {
         if number == 0 {
-            by_hand::access(vcpu, word, host)
+            memory::access(vcpu, word, host)
         } else {
             Err(Undone::Unknown)
         }
@@ -152,37 +128,5 @@ pub(crate) fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
         | Inst::VStorePair { rn, wb, off, .. }
         | Inst::LoadAuth { rn, wb, off, .. } => based(rn, wb, off),
         _ => register(cpu, base(inst)?),
-    })
-}
-
-/// The register that an instruction which accesses memory has its address from, or most of it.
-pub(crate) fn base(inst: &Inst) -> Option<Reg> {
-    Some(match *inst {
-        Inst::Load { addr, .. }
-        | Inst::Store { addr, .. }
-        | Inst::VLoad { addr, .. }
-        | Inst::VStore { addr, .. } => match addr {
-            Addr::Imm { rn, .. } | Addr::Reg { rn, .. } => rn,
-        },
-        Inst::LoadPair { rn, .. }
-        | Inst::StorePair { rn, .. }
-        | Inst::VLoadPair { rn, .. }
-        | Inst::VStorePair { rn, .. }
-        | Inst::LoadAuth { rn, .. }
-        | Inst::LoadEx { rn, .. }
-        | Inst::StoreEx { rn, .. }
-        | Inst::LoadExPair { rn, .. }
-        | Inst::StoreExPair { rn, .. }
-        | Inst::Cas { rn, .. }
-        | Inst::CasPair { rn, .. }
-        | Inst::Atomic { rn, .. }
-        | Inst::VMulti { rn, .. }
-        | Inst::VLane { rn, .. }
-        | Inst::VLoadDup { rn, .. }
-        | Inst::Load64 { rn, .. }
-        | Inst::Store64 { rn, .. }
-        | Inst::Store64Status { rn, .. } => rn,
-        Inst::Sys { rt, .. } => rt,
-        _ => return None,
     })
 }

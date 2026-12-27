@@ -10,11 +10,12 @@ use a64_tests::places::wrong;
 use a64_tests::{
     CODE_AT, Disturbance, Disturbed, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window,
 };
+use by_hand::Translator;
 use run_user::{Error, Tester};
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Home, Unit};
-use xlate::{Request, Translator, translate};
+use xlate::{Request, translate};
 
 /// Translates as [`Translator`], or one instruction at a time where the last word is [`MARK`], which no
 /// program reaches.

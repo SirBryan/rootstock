@@ -86,11 +86,11 @@ mod host {
     use std::io;
     use std::path::Path;
 
+    use by_hand::Translator;
     use cache::store::{Kept, Room};
     use linux_user::{Program, StdOs};
     use run_user::{End, HWCAP, StoreFile, features, identity};
     use state::Plan;
-    use xlate::Translator;
 
     pub(crate) const USAGE: &str = "usage: run-user [--store FILE] PROGRAM [ARGS...]";
 

@@ -1,5 +1,5 @@
 //! Instructions done in Rust on the registers in memory: what an ARMv8.0 CPU lacks, and is too long or
-//! too rare for a stub. Most of them are done by [`xlate::operate`], as on an x86-64 host. Here are
+//! too rare for a stub. Most of them are done by [`by_hand::operate`], as on an x86-64 host. Here are
 //! those that x86 has an instruction for.
 
 mod aes;
@@ -49,7 +49,7 @@ pub fn operate(cpu: &mut Cpu, tags: bool, word: u32) -> bool {
         Inst::Barrier {
             op: BarrierOp::Sb, ..
         } => {}
-        _ => return xlate::operate(cpu, if tags { xlate::TAGS } else { 0 }, word),
+        _ => return by_hand::operate(cpu, if tags { by_hand::TAGS } else { 0 }, word),
     }
     true
 }

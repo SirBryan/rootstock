@@ -16,7 +16,9 @@ use run_user::{Error, Tester};
 use state::{Cpu, Features, Flags, Plan, to_arm};
 use unit::{Ctx, FlagsAt, NoPeek, Unit};
 
-use crate::{Request, Translator, soft};
+use by_hand::{Translator, operate};
+
+use crate::Request;
 
 const FZ16: u32 = 1 << 19;
 const FZ: u32 = 1 << 24;
@@ -101,7 +103,7 @@ fn vector_forms() -> BTreeMap<String, Vec<u32>> {
             continue;
         };
         let register = fields.iter().fold(0, |all, field| all | field.with(31));
-        if word & register == 0 && soft::operate(&mut Cpu::RESET.clone(), 0, word) {
+        if word & register == 0 && operate(&mut Cpu::RESET.clone(), 0, word) {
             let name = inst.to_string();
             let name = name.split(' ').next().unwrap_or_default();
             let (size, lanes) = lanes_of(&inst);
@@ -215,7 +217,7 @@ fn step(cpu: &mut Cpu, word: u32) -> u32 {
             let from = if holds(cond, nzcv) { vn } else { vm };
             cpu.v[usize::from(vd.0)] = [low(cpu, from, size), 0];
         }
-        _ => assert!(soft::operate(cpu, 0, word), "{inst}"),
+        _ => assert!(operate(cpu, 0, word), "{inst}"),
     }
     let flushed = if cpu.fpcr & FZ != 0 {
         INEXACT | INPUT_DENORMAL

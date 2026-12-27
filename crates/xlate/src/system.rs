@@ -49,7 +49,8 @@ const AT_EL1: u64 = 1 << 2;
 
 /// Whether it is a DC of the line at an address that writes it back, drops it, or both. All of this machine
 /// sees one memory, so nothing is done about the line; but the address is translated, and may fault.
-pub(crate) fn cleans_address(op: SysOp) -> bool {
+#[must_use]
+pub fn cleans_address(op: SysOp) -> bool {
     matches!(
         (op.op1(), op.crn(), op.crm(), op.op2()),
         (0, 7, 6, 1) | (3, 7, 10..=14, 1)
@@ -68,7 +69,7 @@ pub(crate) fn cleans_set(op: SysOp) -> bool {
 pub(crate) const IC_IVAU: SysOp = SysOp::new(3, 7, 5, 1);
 
 /// The operation that zeroes a block, of 64 bytes here.
-pub(crate) const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
+pub const DC_ZVA: SysOp = SysOp::new(3, 7, 4, 1);
 
 impl Emitter<'_> {
     /// The instructions of this module.

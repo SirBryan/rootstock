@@ -22,11 +22,11 @@ use a64_tests::block::{EDGES, Kind, LARGE, Maker};
 use a64_tests::case::Case;
 use a64_tests::compare::{compare_blocks, compare_disturbed, compare_program};
 use a64_tests::table::Table;
+use by_hand::Translator;
 use run_user::{Tester, features};
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit, Words};
-use xlate::Translator;
 
 /// How the blocks are run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

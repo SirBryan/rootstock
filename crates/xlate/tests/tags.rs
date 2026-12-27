@@ -10,11 +10,11 @@ use a64_tests::answers::{Group, recording};
 use a64_tests::compare::compare;
 use a64_tests::table::Table;
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use by_hand::Translator;
 use run_user::Tester;
 use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
-use xlate::Translator;
 
 /// Its top bit and its lowest are set.
 const TAG: u64 = 0xa5 << 56;
