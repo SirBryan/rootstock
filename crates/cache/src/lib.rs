@@ -2143,7 +2143,9 @@ impl Cache {
             inner.places.parts.add(key.va_page);
             // When all is written, as for a cut. There is nothing to free then.
             let moment = self.moments.next();
-            if let Some(number) = number.and_then(|number| inner.leave(number, &key, &[])) {
+            if let Some(number) =
+                number.and_then(|number| inner.leave(number, &key, &[], &self.moments))
+            {
                 inner.retired.push_back((moment, Retired::Number(number)));
             }
             if let Some(page) = inner.pages.get_mut(&key) {
@@ -2162,7 +2164,7 @@ impl Cache {
         let wide = inner.wide(&key);
         // Before the page itself goes: it may still be run.
         inner.places.parts.add(key.va_page);
-        let (first, units, number) = inner.cut(&key, only);
+        let (first, units, number) = inner.cut(&key, only, &self.moments);
         self.retire_regions(inner);
         self.keep(inner);
         inner.gone[why as usize] += units as u64;
@@ -2285,8 +2287,14 @@ impl Cache {
     }
 
     /// Whether every vCPU has been quiet since `moment`, so that the memory of what was dropped then may be used again.
+    ///
+    /// Not for what a `TLBI` returns for marks: that is for [`Cache::let_go`].
     #[must_use]
     pub fn passed(&self, moment: Moment) -> bool {
+        assert!(
+            moment != Moment::MARKED,
+            "a moment that says nothing of others"
+        );
         self.moments.passed(moment)
     }
 
@@ -2314,10 +2322,17 @@ impl Cache {
     /// Whether nobody runs what was dropped at `moment`, nor will: what a `dsb` waits for.
     #[must_use]
     pub fn let_go(&self, moment: Moment) -> bool {
-        self.moments.let_go(moment)
+        self.moments.behind(moment).0 == 0
     }
 
-    /// Whether vCPU `cpu` is one that [`Cache::let_go`] still says no for.
+    /// The vCPUs that [`Cache::let_go`] says no for, a bit for each, and the moment that each of them [is behind](Cache::is_behind) until it
+    /// has let go. A `TLBI` for code takes marks, and only those that lost one are among them.
+    #[must_use]
+    pub fn who_is_behind(&self, moment: Moment) -> (u64, Moment) {
+        self.moments.behind(moment)
+    }
+
+    /// Whether vCPU `cpu` is in translated code and has not been quiet since `moment`.
     #[must_use]
     pub fn is_behind(&self, cpu: usize, moment: Moment) -> bool {
         self.moments.is_behind(cpu, moment)
@@ -3201,7 +3216,12 @@ impl Inner {
     /// Makes the units of a key, or one of them, impossible to reach: the links to them, then their
     /// table entries, then themselves. Their memory stays as it is. Returns the slot of the first, or
     /// [`NONE`], and how many there are.
-    fn cut(&mut self, key: &Key, only: Option<u32>) -> (u32, usize, Option<u32>) {
+    fn cut(
+        &mut self,
+        key: &Key,
+        only: Option<u32>,
+        moments: &Moments,
+    ) -> (u32, usize, Option<u32>) {
         self.cut_regions(key);
         let level = level(key.ctx);
         let Some(page) = self.pages.get_mut(key) else {
@@ -3254,7 +3274,7 @@ impl Inner {
             }
         }
         self.clear_entries(key, &cut);
-        let gone = number.and_then(|number| self.leave(number, key, &cut));
+        let gone = number.and_then(|number| self.leave(number, key, &cut, moments));
         (first, slots.len(), gone)
     }
 

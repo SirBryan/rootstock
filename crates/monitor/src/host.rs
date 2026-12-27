@@ -1567,7 +1567,7 @@ impl Host for Monitor {
     fn synchronize(&mut self, vcpu: &mut Vcpu, _: u32) -> Next {
         counts::about(What::Dsb);
         self.codes.work_off(shared(), copy);
-        let others = self.codes.behind(shared(), start::boot().cpus as usize);
+        let others = self.codes.behind(shared());
         self.shadow.finish(&self.here, others);
         let mut around = Waits {
             shadow: &mut self.shadow,

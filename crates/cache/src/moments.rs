@@ -15,15 +15,20 @@ pub struct Moment(pub u64);
 impl Moment {
     /// Before every drop: it has always passed.
     pub(crate) const PAST: Moment = Moment(0);
+
+    /// Past for every vCPU but those that [lost](Moments::lose) a mark: whoever that is has to be quiet since then, and nobody else.
+    pub(crate) const MARKED: Moment = Moment(1);
 }
 
 /// The clock of drops, and what each vCPU has seen of it.
 pub(crate) struct Moments {
     now: Line<AtomicU64>,
-    /// The latest moment that somebody has waited for in [`Moments::let_go`].
+    /// The latest moment that somebody has waited for in [`Moments::behind`].
     awaited: Line<AtomicU64>,
     /// Each vCPU writes its own.
     seen: Box<[Line<Seen>]>,
+    /// What each vCPU has to let go of alone. Others write that.
+    owed: Box<[Line<Owed>]>,
 }
 
 struct Seen {
@@ -31,6 +36,14 @@ struct Seen {
     quiet: AtomicU64,
     /// It is in translated code, or about to be.
     inside: AtomicBool,
+}
+
+struct Owed {
+    /// When a mark was last taken from the vCPU while gates read it: until it is quiet since then, it may be in code that it has
+    /// no mark for.
+    lost: AtomicU64,
+    /// The latest of these moments that somebody has waited for.
+    awaited: AtomicU64,
 }
 
 const AWAY: u64 = u64::MAX;
@@ -43,10 +56,16 @@ impl Moments {
             inside: AtomicBool::new(false),
         };
         let seen = (0..cpus).map(|_| Line(seen())).collect();
+        let owed = || Owed {
+            lost: AtomicU64::new(Moment::PAST.0),
+            awaited: AtomicU64::new(Moment::PAST.0),
+        };
         Moments {
-            now: Line(AtomicU64::new(1)),
+            // Not `MARKED`: somebody may wait for the present before the first drop.
+            now: Line(AtomicU64::new(Moment::MARKED.0 + 1)),
             awaited: Line(AtomicU64::new(Moment::PAST.0)),
             seen,
+            owed: (0..cpus).map(|_| Line(owed())).collect(),
         }
     }
 
@@ -93,6 +112,8 @@ impl Moments {
     pub(crate) fn missed(&self, cpu: usize) -> Option<Moment> {
         step();
         let awaited = self.awaited.0.load(Ordering::SeqCst);
+        step();
+        let awaited = awaited.max(self.owed[cpu].0.awaited.load(Ordering::SeqCst));
         (self.seen[cpu].0.quiet.load(Ordering::Relaxed) < awaited).then_some(Moment(awaited))
     }
 
@@ -107,15 +128,42 @@ impl Moments {
         self.seen[cpu].0.inside.store(false, Ordering::Release);
     }
 
-    /// Whether nobody is in translated code who has not been quiet since `moment`.
-    pub(crate) fn let_go(&self, moment: Moment) -> bool {
+    /// Marks were taken from vCPU `cpu` that gates read, before a moment that has come. Whoever has its lock says so, and gives
+    /// it back after that: so whoever finds later that the vCPU has no mark sees when it lost it, however long ago that was, and
+    /// whoever took it.
+    pub(crate) fn lose(&self, cpu: usize, at: Moment) {
+        step();
+        self.owed[cpu].0.lost.fetch_max(at.0, Ordering::SeqCst);
+    }
+
+    /// Who is in translated code and has not been quiet since `moment`, or since it lost a mark: a bit for each. The other
+    /// moment is one that has come, and once each of them is quiet since that, they have let go.
+    pub(crate) fn behind(&self, moment: Moment) -> (u64, Moment) {
+        if moment == Moment::PAST {
+            return (0, moment);
+        }
         step();
         if self.awaited.0.load(Ordering::Relaxed) < moment.0 {
             self.awaited.0.fetch_max(moment.0, Ordering::SeqCst);
         }
-        // Either a vCPU that goes in is seen here, or it sees `moment`.
+        for Line(owed) in &self.owed {
+            step();
+            let lost = owed.lost.load(Ordering::SeqCst);
+            if owed.awaited.load(Ordering::Relaxed) < lost {
+                owed.awaited.fetch_max(lost, Ordering::SeqCst);
+            }
+        }
+        // Either a vCPU that goes in is seen here, or it sees the moments.
         fence(Ordering::SeqCst);
-        moment == Moment::PAST || (0..self.seen.len()).all(|cpu| !self.is_behind(cpu, moment))
+        let (mut behind, mut last) = (0, moment);
+        for (cpu, Line(owed)) in self.owed.iter().enumerate() {
+            let its = moment.max(Moment(owed.awaited.load(Ordering::SeqCst)));
+            if self.is_behind(cpu, its) {
+                behind |= 1 << cpu;
+                last = last.max(its);
+            }
+        }
+        (behind, last)
     }
 
     /// Whether every vCPU has been quiet since `moment`.

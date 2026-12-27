@@ -225,6 +225,14 @@ fn all(pages: &mut [Asked]) {
 pub(crate) const EVERYWHERE: RangeInclusive<u64> = 0..=u64::MAX;
 
 impl Bench {
+    /// Whether a `dsb` waits for nobody, if all vCPUs are in code.
+    fn let_go(&self, moment: Moment) -> bool {
+        (0..3).for_each(|cpu| self.cache.go_in(cpu));
+        let has = self.cache.let_go(moment);
+        (0..3).for_each(|cpu| self.cache.come_out(cpu));
+        has
+    }
+
     /// What a walk begun now finds.
     pub(crate) fn find(&self, key: &Key, word: u32) -> Option<Found> {
         self.cache.find(0, key, word, self.cache.now(), all)
@@ -783,7 +791,7 @@ fn a_page_is_for_each_vcpu_that_has_walked_to_it_since_the_last_tlbi() {
     // And of all, for another space, and for theirs: whatever leads there stays, and is shut until each has walked again.
     (0..2).for_each(|cpu| b.cache.quiet(cpu));
     let others = b.cache.unmark(Some(&only(6)), B..=B);
-    assert!(b.cache.passed(others) && has(0, 1) && has(1, 1));
+    assert!(b.let_go(others) && has(0, 1) && has(1, 1));
     let moment = b.cache.unmark(Some(&only(5)), B..=B);
     assert_eq!([0, 1].map(|cpu| has(cpu, 1)), [false, false]);
     assert_eq!(
@@ -795,9 +803,9 @@ fn a_page_is_for_each_vcpu_that_has_walked_to_it_since_the_last_tlbi() {
     // Another, for the page beside it, finds no mark, and has the same vCPUs to wait for.
     b.cache.quiet(0);
     let again = b.cache.unmark(Some(&only(5)), A..=A);
-    assert!(!b.cache.passed(moment) && !b.cache.passed(again));
+    assert!(!b.let_go(moment) && !b.let_go(again));
     (0..2).for_each(|cpu| b.cache.quiet(cpu));
-    assert!(b.cache.passed(moment) && b.cache.passed(again));
+    assert!(b.let_go(moment) && b.let_go(again));
     assert_eq!(find(1), Some(to));
     assert_eq!([0, 1].map(|cpu| has(cpu, 1)), [false, true]);
     let tally = b.cache.tally();
@@ -1033,7 +1041,7 @@ fn who_names_a_page_that_stays_keeps_its_mark() {
         let looks = if cpu == 2 { vec![] } else { vec![key(2, B)] };
         assert_eq!(asked, looks);
         // The others are waited for as ever.
-        assert!(!b.cache.passed(moment));
+        assert!(!b.let_go(moment));
         let looked = [0, 1].map(|kept| u64::from(cpu != 2 && left.contains(&true) == (kept == 1)));
         assert_eq!(b.cache.tally().looked, looked);
     }
@@ -1047,14 +1055,14 @@ fn nobody_waits_for_who_alone_had_the_mark_and_keeps_it() {
     let look = &mut |pages: &mut [Asked]| all(pages);
     let sender = Some(Sender { cpu: 0, look });
     let moment = b.cache.unmark_by(sender, Some(&only(5)), B..=B);
-    assert!(b.cache.passed(moment));
+    assert!(b.let_go(moment));
     // Whoever comes later has to walk, and the next change takes it from both.
     let its = b.cache.find(1, &key(2, B), 0, b.cache.now(), |_| {});
     assert_eq!(its, None);
     let its = b.cache.find(1, &key(2, B), 0, b.cache.now(), all);
     assert!(its.is_some());
     let moment = b.cache.unmark(Some(&only(5)), B..=B);
-    assert!(!b.cache.passed(moment));
+    assert!(!b.let_go(moment));
     assert!((0..2).all(|cpu| marks[cpu][0].load(Ordering::SeqCst) == 0));
 }
 
@@ -1069,7 +1077,7 @@ fn a_tlbi_during_the_look_of_another_takes_the_mark() {
     let sender = Some(Sender { cpu: 0, look });
     let moment = b.cache.unmark_by(sender, Some(&only(5)), B..=B);
     assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
-    assert!(!b.cache.passed(moment));
+    assert!(!b.let_go(moment));
 }
 
 #[test]
@@ -1100,13 +1108,52 @@ fn a_tlbi_waits_for_who_had_to_forget_a_mark_before_it_and_may_be_there_still() 
     b.cache.quiet(2);
     b.cache.unmark(Some(&only(5)), B..=B);
     let moment = b.cache.unmark(Some(&only(5)), B..=B);
-    (0..3)
-        .filter(|&cpu| cpu != 1)
-        .for_each(|cpu| b.cache.quiet(cpu));
-    assert!(!b.cache.passed(moment), "vCPU 1 may be there");
+    (0..3).for_each(|cpu| b.cache.go_in(cpu));
+    assert_eq!(
+        b.cache.who_is_behind(moment).0,
+        1 << 1,
+        "vCPU 1 may be there"
+    );
     assert_eq!(b.cache.tally().unmarked, 0);
     b.cache.quiet(1);
-    assert!(b.cache.passed(moment));
+    assert!(b.cache.let_go(moment));
+}
+
+/// All are in code since before, and have been quiet at no moment that comes here. The second `TLBI` finds no mark, and one that is
+/// still on its way out.
+#[test]
+fn a_tlbi_waits_for_who_lost_a_mark_to_it_or_to_another_before_and_for_nobody_else() {
+    type Act = fn(&Cache) -> Moment;
+    let acts: [Act; 4] = [
+        |cache| cache.unmark(Some(&only(5)), B..=B),
+        |cache| cache.unmark(Some(&only(5)), EVERYWHERE),
+        |cache| cache.forget(None, only(5), EVERYWHERE),
+        |cache| cache.forget(None, SpaceId(0)..=SpaceId(u32::MAX), EVERYWHERE),
+    ];
+    for (first, second) in acts
+        .iter()
+        .flat_map(|first| acts.map(|second| (first, second)))
+    {
+        let (b, _) = marking();
+        b.cache.quiet(2);
+        b.cache.go_to(2, SpaceId(6));
+        b.place(key(2, B), &piece(0, 0)).unwrap();
+        (0..3).for_each(|cpu| b.cache.go_in(cpu));
+        assert!(b.cache.find(1, &key(2, B), 0, b.cache.now(), all).is_some());
+        let moment = first(&b.cache);
+        assert_eq!(b.cache.who_is_behind(moment).0, 0b11, "it took their marks");
+        b.cache.quiet(0);
+        let moment = second(&b.cache);
+        let (who, last) = b.cache.who_is_behind(moment);
+        assert_eq!(who, 1 << 1, "it may still be there");
+        // Whoever comes to go in now is kept out as well.
+        assert!(b.cache.missed(1).is_some());
+        assert_eq!([0, 2].map(|cpu| b.cache.missed(cpu)), [None; 2]);
+        b.cache.quiet(1);
+        assert!(!b.cache.is_behind(1, last));
+        assert!(b.cache.let_go(moment));
+        assert_eq!(b.cache.missed(1), None);
+    }
 }
 
 #[test]
@@ -1143,9 +1190,14 @@ fn a_tlbi_for_a_page_that_left_its_run_waits_for_who_may_be_there_since_before()
         assert_eq!(b.cache.tally().split, [u64::from(is_held); 2]);
         let moment = b.cache.unmark(Some(&only(5)), page..=page);
         others();
-        assert!(!b.cache.passed(moment), "vCPU 1 may be there");
+        (0..3).for_each(|cpu| b.cache.go_in(cpu));
+        assert_eq!(
+            b.cache.who_is_behind(moment).0,
+            1 << 1,
+            "vCPU 1 may be there"
+        );
         b.cache.quiet(1);
-        assert!(b.cache.passed(moment));
+        assert!(b.cache.let_go(moment));
     }
 }
 
@@ -1286,7 +1338,7 @@ fn a_tlbi_is_for_the_same_programs_where_many_others_have_code_at_these_addresse
         // The vCPU is in the last program.
         let waits = left.iter().any(|left| !left[3]);
         let moment = b.cache.unmark(asid.map(named).as_ref(), va);
-        assert_eq!(b.cache.passed(moment), !waits, "case {case}");
+        assert_eq!(b.let_go(moment), !waits, "case {case}");
         for (key, (run, left)) in four.iter().zip(runs.into_iter().zip(left)) {
             let has = spaces.map(|space| {
                 b.cache.go_to(0, space);
@@ -1796,9 +1848,9 @@ fn what_the_end_of_a_program_takes_from_all_vcpus_they_have_again_at_the_first_p
         let moment = ends();
         assert_eq!(has(), [0; 2]);
         // Both may still be in code by the marks that they had.
-        assert!(!b.cache.passed(moment));
+        assert!(!b.let_go(moment));
         (0..2).for_each(|cpu| b.cache.quiet(cpu));
-        assert!(b.cache.passed(moment));
+        assert!(b.let_go(moment));
     }
     for cpu in [0, 1] {
         (own.looks, own.same) = (0, 0);
@@ -2821,9 +2873,9 @@ fn a_tlbi_for_whole_tables_costs_the_same_however_many_runs_all_programs_have_th
         let moment = b.cache.unmark(Some(&SpaceId::all_of(9)), range.clone());
         costs.push(LOCKED.get() - before);
         assert_eq!([has(0), has(1)], [0, 0]);
-        assert!(!b.cache.passed(moment), "somebody may be there");
+        assert!(!b.let_go(moment), "somebody may be there");
         (0..3).for_each(|cpu| b.cache.quiet(cpu));
-        assert!(b.cache.passed(moment));
+        assert!(b.let_go(moment));
         find(1, tables / 2);
         assert_eq!([has(0), has(1)], [0, 1]);
         // Another TLBI has just taken that mark. Whoever does the next one waits for the vCPU as well.
@@ -2832,9 +2884,9 @@ fn a_tlbi_for_whole_tables_costs_the_same_however_many_runs_all_programs_have_th
         let second = b.cache.unmark(Some(&SpaceId::all_of(9)), range);
         assert_eq!(has(1), 0);
         [0, 2].into_iter().for_each(|cpu| b.cache.quiet(cpu));
-        assert!(!b.cache.passed(first) && !b.cache.passed(second));
+        assert!(!b.let_go(first) && !b.let_go(second));
         b.cache.quiet(1);
-        assert!(b.cache.passed(second));
+        assert!(b.let_go(second));
     }
     assert!(costs[0] == costs[1] && costs[0] < 30, "{costs:?}");
 }
@@ -3859,7 +3911,10 @@ fn pages_that_sleep_make_room_before_all_others() {
     ] {
         let oldest = b.cache.inner.lock().oldest(0..2, usize::MAX);
         assert_eq!(oldest, Some(pages[gone]));
-        b.cache.inner.lock().cut(&pages[gone], None);
+        b.cache
+            .inner
+            .lock()
+            .cut(&pages[gone], None, &b.cache.moments);
         let now: Vec<u64> = left();
         assert_eq!(now, rest);
     }
@@ -4054,10 +4109,10 @@ fn a_page_that_sleeps_ahead_of_need_is_waited_for_by_whatever_changes_it_later()
 
         let moment = change(&b.cache);
         b.cache.quiet(1);
-        assert!(!b.cache.passed(moment), "{what}: vCPU 0 is in it");
+        assert!(!b.let_go(moment), "{what}: vCPU 0 is in it");
         assert_eq!(b.find(&key(1, 5 * A), 0), None, "{what}: it moves");
         b.cache.quiet(0);
-        assert!(b.cache.passed(moment), "{what}");
+        assert!(b.let_go(moment), "{what}");
     }
 }
 

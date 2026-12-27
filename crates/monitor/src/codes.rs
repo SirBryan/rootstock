@@ -526,13 +526,14 @@ impl Codes {
 
     /// The vCPUs, a bit for each, that a `dsb` has to interrupt, as they are in translated code and may run what this one
     /// has dropped. Whoever goes in from now on finds out itself. All that was named is [worked off](Codes::work_off).
-    pub(crate) fn behind(&self, shared: &Shared, cpus: usize) -> u64 {
+    pub(crate) fn behind(&mut self, shared: &Shared) -> u64 {
         assert!(!self.has_named(), "a dsb would return before an ic is done");
-        let Some(moment) = self.queued.filter(|&moment| !shared.cache.let_go(moment)) else {
+        let Some(queued) = &mut self.queued else {
             return 0;
         };
-        let behind = (0..cpus).filter(|&cpu| shared.cache.is_behind(cpu, moment));
-        behind.fold(0, |all, cpu| all | 1 << cpu)
+        let (behind, last) = shared.cache.who_is_behind(*queued);
+        *queued = last;
+        behind
     }
 
     /// At a `dsb`: waits until every vCPU has let go of what this one has dropped. Those that were [`Codes::behind`] have

@@ -930,7 +930,13 @@ impl Runs {
 
     /// Takes the mark of a run from those sets that `which` names. Whether a vCPU may be in the run by it now. `left` has
     /// those that had forgotten it.
-    fn take(&self, number: u32, run: &mut Run, which: impl Fn(Set) -> bool) -> bool {
+    fn take(
+        &self,
+        number: u32,
+        run: &mut Run,
+        moments: &Moments,
+        which: impl Fn(Set) -> bool,
+    ) -> bool {
         let (end, its, mut any) = (run.end(), (run.whose.1, number), false);
         let Run {
             held, left, read, ..
@@ -948,6 +954,7 @@ impl Runs {
                 if is_in_use {
                     any = true;
                     self.marks.take(cpu, number);
+                    moments.lose(cpu, moments.next());
                 }
             }
             false
@@ -1026,7 +1033,7 @@ impl Runs {
         moments: &Moments,
     ) {
         let stays = stays.map(|cpu| (cpu, self.vcpu(cpu).space(run.whose)));
-        let any = self.take(number, run, |set| {
+        let any = self.take(number, run, moments, |set| {
             let is_named = spaces.is_none_or(|spaces| spaces.contains(&set.1));
             (is_named || is_global || set.1.is_always()) && Some(set) != stays
         });
@@ -1468,23 +1475,22 @@ impl Runs {
         true
     }
 
-    /// These spaces have found nothing any more of what is at these addresses: that of one vCPU, or of all. The moment after
-    /// which none is in code by a mark that was taken, here or by whoever else does the same at once. `None`: none is in one of the spaces.
+    /// These spaces have found nothing any more of what is at these addresses: that of one vCPU, or of all. Whether one is in them, and
+    /// may be in code by a mark that was taken, here or by somebody before.
     fn forget(
         &self,
         cpu: Option<usize>,
         spaces: &RangeInclusive<SpaceId>,
         va: &RangeInclusive<u64>,
         moments: &Moments,
-    ) -> Option<Moment> {
+    ) -> bool {
         let cpus = cpu.map_or(0..self.vcpus.len(), |cpu| cpu..cpu + 1);
         let mut any = false;
         for number in cpus {
             let vcpu = &mut *self.vcpu(number);
             any |= self.lose(number, vcpu, spaces, va, moments);
         }
-        // Now, and not the last of theirs: another may have made some vCPU forget first, but after that one.
-        any.then(|| moments.next())
+        any
     }
 
     /// The same for all vCPUs, by a `TLBI` for these addresses in `spaces` or in every one, and for what all programs have in
@@ -1495,19 +1501,17 @@ impl Runs {
         va: &RangeInclusive<u64>,
         parts: &Range<u64>,
         moments: &Moments,
-    ) -> Moment {
+    ) {
         let programs = SpaceId::own(0, 0)..=SpaceId::own(u16::MAX, u8::MAX);
         let common = SpaceId::COMMON..=SpaceId::COMMON;
         let its = parts.start << TABLE..=(parts.end << TABLE).wrapping_sub(1);
-        let mut any = false;
         for number in 0..self.vcpus.len() {
             let vcpu = &mut *self.vcpu(number);
-            any |= self.lose(number, vcpu, spaces.unwrap_or(&programs), va, moments);
+            self.lose(number, vcpu, spaces.unwrap_or(&programs), va, moments);
             if !parts.is_empty() {
-                any |= self.lose(number, vcpu, &common, &its, moments);
+                self.lose(number, vcpu, &common, &its, moments);
             }
         }
-        if any { moments.next() } else { Moment::PAST }
     }
 
     /// The same for one vCPU: whether it may be in code of one of the spaces.
@@ -1538,7 +1542,9 @@ impl Runs {
         // When all their marks are taken. Those of its program and of the kernel are two lists.
         let mut lose = |gone: &mut Vec<u32>| {
             gone.sort_unstable();
-            lost.push_back((moments.next(), core::mem::take(gone)));
+            let at = moments.next();
+            moments.lose(cpu, at);
+            lost.push_back((at, core::mem::take(gone)));
         };
         let mut gone = Vec::new();
         for (&space, runs) in sets.range_mut(spaces.clone()) {
@@ -1686,7 +1692,7 @@ impl Names {
     /// A page that is awake is gone, or asleep. True if the run is gone as well: its number is to be
     /// [given back](Names::give_back) once all were quiet.
     #[must_use]
-    pub(crate) fn part(&mut self, number: u32, key: &Key) -> bool {
+    pub(crate) fn part(&mut self, number: u32, key: &Key, moments: &Moments) -> bool {
         let Some(mut run) = self.runs.run(number) else {
             return false;
         };
@@ -1694,7 +1700,7 @@ impl Names {
         if !run.pages.all.is_empty() {
             return false;
         }
-        self.runs.take(number, &mut run, |_| true);
+        self.runs.take(number, &mut run, moments, |_| true);
         self.runs.leave(number, run.whose);
         self.common.remove(&(run.whose.1, number));
         self.mixed.remove(&(run.whose.1, number));
@@ -1885,7 +1891,7 @@ impl Cache {
             vcpu.let_go(space, (whose.1, number));
             (vcpu.times == times).then_some(space)
         };
-        let any = runs.take(number, &mut run, |other| {
+        let any = runs.take(number, &mut run, &self.moments, |other| {
             Some(other) != space.map(|space| (cpu, space))
         });
         let before = run.end();
@@ -2031,10 +2037,11 @@ impl Cache {
         let dropped = Dropped::Mapping(va.clone());
         if are_many(&va) {
             // Before the cache's lock, so that one time with it is enough, unless there is more to do.
-            let last = runs.forget_all(spaces, &va, &forgotten_parts(&va), &self.moments);
+            runs.forget_all(spaces, &va, &forgotten_parts(&va), &self.moments);
             let mut inner = self.inner.lock();
             self.reclaim(&mut inner);
-            return last.max(self.unmark_runs(inner, runs, spaces, &va, Some(va.clone())));
+            let last = self.unmark_runs(inner, runs, spaces, &va, Some(va.clone()));
+            return last.max(Moment::MARKED);
         }
         // The order model's `TLBI`s name few, and are to go both ways.
         let few = orders::few(FEW_PAGES);
@@ -2096,7 +2103,8 @@ impl Cache {
                 let stays = stays.map(|sender| sender.cpu);
                 let pages = (&keys[..], is_global);
                 runs.unmark(number, &mut run, pages, spaces, stays, &self.moments);
-                last = last.max(run.left);
+                // Not only of whom this took a mark: another `TLBI` may have done so a moment ago, with the vCPU still in the page.
+                last = last.max(Moment::MARKED);
             }
             if !has_moved {
                 return last;
@@ -2150,7 +2158,8 @@ impl Cache {
             drop(inner);
             if forgotten.as_ref() != Some(&wide) {
                 // First, so that a walk from before counts for nothing by the time that this has the cache's lock again.
-                last = last.max(runs.forget_all(spaces, &wide, &forgets, &self.moments));
+                last = last.max(Moment::MARKED);
+                runs.forget_all(spaces, &wide, &forgets, &self.moments);
                 forgotten = Some(wide.clone());
             }
             for &number in &new {
@@ -2161,7 +2170,6 @@ impl Cache {
                 if !pages.is_empty() {
                     let pages = (&pages[..], is_global);
                     runs.unmark(number, &mut run, pages, spaces, None, &self.moments);
-                    last = last.max(run.left);
                 }
             }
             done.extend(new);
@@ -2222,8 +2230,11 @@ impl Cache {
         } else {
             self.inner.lock().places.widened(va)
         };
-        let gone = runs.forget(cpu, &spaces, &va, &self.moments);
-        gone.unwrap_or(Moment::PAST)
+        if runs.forget(cpu, &spaces, &va, &self.moments) {
+            Moment::MARKED
+        } else {
+            Moment::PAST
+        }
     }
 }
 
@@ -2369,9 +2380,18 @@ impl Inner {
     /// A page is gone, or asleep, and leaves its run. The last step, when nothing leads to its units any more, `gone` or not. Whoever walks
     /// gets the run's mark without the cache's lock, and as soon as the page isn't in it, a vCPU that has another one there does too.
     /// The run's number if it is to be [given back](Names::give_back) once all were quiet.
-    pub(crate) fn leave(&mut self, number: u32, key: &Key, gone: &[Start]) -> Option<u32> {
+    pub(crate) fn leave(
+        &mut self,
+        number: u32,
+        key: &Key,
+        gone: &[Start],
+        moments: &Moments,
+    ) -> Option<u32> {
         self.check_leaves(number, key, gone);
-        self.runs.as_mut()?.part(number, key).then_some(number)
+        self.runs
+            .as_mut()?
+            .part(number, key, moments)
+            .then_some(number)
     }
 
     /// Nothing in a run leads to a page's units, which are about to be of no run, or of another. What goes wrong if something does shows

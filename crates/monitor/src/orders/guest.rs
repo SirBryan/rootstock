@@ -1058,7 +1058,7 @@ impl Host for Own<'_> {
                 wait_for(cpu);
             }
         }
-        let behind = self.codes.behind(self.shared, self.guest.each.len());
+        let behind = self.codes.behind(self.shared);
         if behind != 0 {
             self.guest.has(Event::Waits);
         }
