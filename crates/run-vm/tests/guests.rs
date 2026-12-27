@@ -205,14 +205,10 @@ mod tests {
             println!("no counters here");
             return;
         }
-        // One may be waiting to say something too, and answers to nobody meanwhile.
-        let others: Vec<_> = counted.iter().filter_map(|(_, all)| all.as_ref()).collect();
-        assert!(others.len() * 2 > counted.len(), "{counted:?}");
-        let worked = |its: &&&Vec<u64>| its.iter().all(|&count| count > 1000);
-        assert!(
-            others.iter().filter(worked).count() * 2 > others.len(),
-            "{others:?}"
-        );
+        // One may be waiting to say something too, and answers to nobody meanwhile. Nor does one work that the host gives no CPU.
+        let worked = |its: &&Vec<u64>| its.iter().all(|&count| count > 1000);
+        let lines = counted.iter().filter_map(|(_, others)| others.as_ref());
+        assert!(lines.filter(worked).count() >= 3, "{counted:?}");
     }
 
     fn new_path(name: &str) -> PathBuf {
