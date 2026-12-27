@@ -11,7 +11,7 @@ use regret::Bound;
 
 use crate::chunks::Chunks;
 use crate::x86::{CAME, EXIT_BACK, EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, LINKED, NO_LINK};
-use crate::{Area, Inner, Key, NONE, Placed, level};
+use crate::{Area, Inner, Key, NONE, Placed, level, slots_of};
 
 /// Of an exit that jumps to another unit, or to its own. One that is free has only `after`: the next free one.
 pub(crate) struct Link {
@@ -230,6 +230,30 @@ impl Inner {
                 self.ask_again(level, exit, Bound::LinkAsleep);
             }
         }
+    }
+
+    /// Cuts links from other pages to one, as when it falls asleep or leaves its run, but no more than so many. Whether there may be more.
+    pub(crate) fn thin(&mut self, key: &Key, most: usize, why: Bound) -> bool {
+        let Some(page) = self.pages.get(key) else {
+            return false;
+        };
+        let (level, slots, mut cut) = (level(key.ctx), slots_of(&page.starts), 0);
+        for slot in slots {
+            let mut linked = self.slots[slot].linked_here;
+            while linked != NONE {
+                let Link { exit, after, .. } = *self.links.get(linked);
+                let from = self.placed.whose_exit(level, exit);
+                if from.is_none_or(|(_, unit)| unit.key != *key) {
+                    if cut == most {
+                        return true;
+                    }
+                    self.ask_again(level, exit, why);
+                    cut += 1;
+                }
+                linked = after;
+            }
+        }
+        false
     }
 
     /// Has the exits that are linked to a unit ask again, but for those of the page `but`: that falls asleep, and without it the

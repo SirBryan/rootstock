@@ -870,6 +870,10 @@ const MET: usize = 1 << 10;
 /// At how many pages of one frame somebody looks who wants to take one over.
 const LOOKED_AT: usize = 32;
 
+/// So many links of a page that is about to sleep, or to leave its run, are cut before others may have the cache's lock: some 20 us.
+/// The order model has small pages.
+const LINKS_AT_ONCE: usize = if cfg!(feature = "orders") { 1 } else { 32 };
+
 /// How many units `drop_changed` compares at one taking of the lock.
 const COMPARED_AT_ONCE: usize = 64;
 
@@ -1214,7 +1218,13 @@ impl Cache {
                 // For the next that need it at other addresses, as nobody can take over one that is awake. So there are few more
                 // copies than programs that run.
                 for unused in inner.unused(key, &self.moments) {
-                    self.put_to_sleep(&mut inner, unused);
+                    // One that all programs call may have thousands of links, and to cut all takes milliseconds.
+                    while inner.thin(&unused, LINKS_AT_ONCE, regret::Bound::LinkAsleep) {
+                        inner = inner.give_way();
+                    }
+                    if inner.is_unused(&unused, &self.moments) {
+                        self.put_to_sleep(&mut inner, unused);
+                    }
                 }
             }
             let Some(runs) = self.runs.as_ref().filter(|_| turns < TURNS) else {
@@ -1226,10 +1236,18 @@ impl Cache {
                 Turn::Again => {}
                 Turn::Never => return None,
                 Turn::Part(parting) => {
-                    let mut parting = Some(parting);
-                    while let Some(others) = parting {
+                    let mut left = Some(parting);
+                    while let Some(mut parting) = left {
+                        // As above. What is cut goes in any case as the page leaves.
+                        let why = regret::Bound::LinkRun;
+                        let next = parting.next(runs);
+                        let has_more = next.is_some_and(|key| inner.thin(&key, LINKS_AT_ONCE, why));
+                        left = if has_more {
+                            Some(parting)
+                        } else {
+                            self.part_on(&mut inner, parting)
+                        };
                         inner = inner.give_way();
-                        parting = self.part_on(&mut inner, others);
                     }
                 }
                 Turn::Look(numbers) => {
@@ -2115,6 +2133,14 @@ impl Cache {
         loop {
             self.reclaim(&mut inner);
             let to = next(&inner, last);
+            // As in `find_by`. While the lock is given up the page may go, or fall asleep, and there is no second look at it below.
+            if let Some(key) = &to
+                && inner.pages.get(key).is_some_and(|page| !page.asleep)
+                && inner.thin(key, LINKS_AT_ONCE, regret::Bound::LinkAsleep)
+            {
+                inner = inner.give_way();
+                continue;
+            }
             if let (Dropped::Frames(_), Some(Key { frame, .. })) = (dropped, last)
                 && to.is_none_or(|key| key.frame != frame)
                 && let Some(changed) = inner.changed.get_mut(frame)
@@ -2503,6 +2529,14 @@ impl Inner {
         self.copies[1] += awake.len() as u64;
         self.copies[2] += unused.len() as u64;
         unused
+    }
+
+    /// Whether nobody has a mark for a page that is awake, nor can be in it.
+    fn is_unused(&self, key: &Key, moments: &Moments) -> bool {
+        let number = self.number(key);
+        let names = self.runs.as_ref();
+        number
+            .is_some_and(|number| names.is_some_and(|names| names.runs.is_unused(number, moments)))
     }
 
     /// What is known of a page without the lock.

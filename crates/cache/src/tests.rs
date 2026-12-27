@@ -15,7 +15,7 @@ use unit::{
 
 use super::*;
 use crate::area::load_16;
-use crate::runs::Parting;
+use crate::runs::{Parting, split};
 
 #[cfg(target_os = "linux")]
 mod growth;
@@ -2833,6 +2833,38 @@ fn nobody_waits_for_a_vcpu_that_walks_to_a_run_and_what_changes_meanwhile_counts
     }
 }
 
+#[test]
+fn the_links_between_a_page_and_others_are_cut_some_at_a_time_and_its_own_stay() {
+    let (b, _) = marking();
+    let to = b.place(key(1, A), &piece(0, 0)).unwrap();
+    let own = b.place(key(1, A), &piece(8, 0)).unwrap();
+    let mut exits = vec![b.asked(own)];
+    for n in 0..3 {
+        let at = B + n * PAGE;
+        let from = b.place(key(2 + n, at), &piece(0, A.wrapping_sub(at) as i64));
+        exits.push(b.asked(from.unwrap()));
+    }
+    for &exit in &exits {
+        assert!(b.cache.link(exit, to));
+    }
+    let linked = || {
+        let inner = b.cache.inner.lock();
+        inner.linked_to(to.unit.slot).len()
+    };
+    let thin = || {
+        b.cache
+            .inner
+            .lock()
+            .thin(&key(1, A), 2, regret::Bound::LinkRun)
+    };
+    assert_eq!(linked(), 4);
+    assert!(thin(), "there is one more");
+    assert_eq!(linked(), 2);
+    assert!(!thin());
+    assert_eq!(linked(), 1);
+    assert_eq!(b.follow(exits[0]), Some((A, Some(to))));
+}
+
 /// Eight pages of one run, which vCPUs 0 and 1 have found. The first of the last three has left it, and the run that it is in now.
 fn parting(b: &Bench) -> (Vec<Key>, [u32; 2], Parting) {
     let keys: Vec<Key> = (0..8).map(|n| key(1 + n, A + n * PAGE)).collect();
@@ -2845,7 +2877,9 @@ fn parting(b: &Bench) -> (Vec<Key>, [u32; 2], Parting) {
     let mut inner = b.cache.inner.lock();
     let from = inner.number(&keys[0]).unwrap();
     assert!(keys.iter().all(|key| inner.number(key) == Some(from)));
-    let parting = b.cache.split(&mut inner, from, keys[5..].to_vec());
+    let runs = b.cache.runs.as_ref().unwrap();
+    let parting = split(runs, from, keys[5..].to_vec()).unwrap();
+    let parting = b.cache.part_on(&mut inner, parting);
     let to = inner.number(&keys[7]).unwrap();
     assert!(to != from && inner.number(&keys[6]) == Some(from));
     (keys, [from, to], parting.unwrap())
@@ -2876,6 +2910,33 @@ fn whoever_had_the_mark_has_that_of_pages_that_left_one_by_one() {
         assert!([from, to].iter().all(|&run| b.cache.may(cpu)(Some(run))));
     }
     assert_eq!(b.cache.tally().split, [1, 3]);
+}
+
+/// The links to a page that is to leave are cut before, some at a time, and whoever has the lock in between may link there again.
+#[test]
+fn a_link_made_to_a_page_after_its_links_were_cut_goes_as_it_leaves() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let (keys, [_, to], mut others) = parting(&b);
+    let from = b.place(keys[0], &piece(8, 6 * PAGE as i64)).unwrap();
+    let there = b.find(&keys[6], 0).unwrap();
+    let linked = || {
+        let inner = b.cache.inner.lock();
+        inner.linked_to(there.unit.slot).len()
+    };
+    assert!(b.cache.link(b.asked(from), there));
+    assert_eq!(linked(), 1);
+    let next = others.next(b.cache.runs.as_ref().unwrap()).unwrap();
+    assert_eq!(next, keys[6]);
+    let thin = |most| {
+        let mut inner = b.cache.inner.lock();
+        inner.thin(&next, most, regret::Bound::LinkRun)
+    };
+    assert!(thin(0) && !thin(1));
+    assert_eq!(linked(), 0);
+    assert!(b.cache.link(b.asked(from), there));
+    part_on(&b, others, false);
+    assert_eq!(b.cache.inner.lock().number(&next), Some(to));
+    assert_eq!(linked(), 0, "it leads there without a gate");
 }
 
 #[test]

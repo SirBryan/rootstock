@@ -5,7 +5,8 @@
 //! together. Then it matters what it undoes for a page that nobody runs meanwhile, and what the others pay that never left.
 //!
 //! At last half of a library loses the flag, while the others write code of their own, each to its page, and run it: they have nothing to
-//! do with the library, but may have to wait for whoever parts its pages.
+//! do with the library, but may have to wait for whoever parts its pages. One of these is what thousands of places in the others go
+//! through, as a program's do through the function that sends messages.
 use crate::cases::common::{
     DATA, END, Line, PAGE, Program, RET, RUN, TEXT, branch, together, write,
 };
@@ -79,6 +80,32 @@ const fn list(which: usize, time: usize) -> u64 {
 /// All pieces come, one after the other, in no order that a CPU foretells.
 const fn next(n: usize) -> usize {
     (n * 85 + 205) % COUNT
+}
+
+/// Where the pieces of a halved library go through on their way to the next: it is in the first page, which loses the flag.
+const THROUGH: u64 = 0x100;
+
+/// As [`words`], by [`THROUGH`], where the next one's address is in `x9`.
+fn words_through(which: usize, n: usize) -> [u32; 9] {
+    let to = piece(which, next(n));
+    let half = |at: u32| ((to >> (16 * at)) as u32 & 0xffff) << 5 | at << 21 | 9;
+    let on = if next(n) == 0 {
+        RET
+    } else {
+        0xd280_0000 | half(0) // mov x9, #
+    };
+    let by = (library(which) + THROUGH).wrapping_sub(piece(which, n) + 7 * 4);
+    [
+        0x9100_0463, // add x3, x3, #1
+        0x8b03_0084, // add x4, x4, x3
+        0xca04_0063, // eor x3, x3, x4
+        0xb400_00a1, // cbz x1, to the last
+        on,
+        0xf280_0000 | half(1), // movk x9, #, lsl #16
+        0xf280_0000 | half(2), // movk x9, #, lsl #32
+        branch(false, by.cast_signed()),
+        RET,
+    ]
 }
 
 /// A piece returns, or goes on if `x1` isn't zero. The last one has nowhere to go.
@@ -281,7 +308,14 @@ fn get_ready() -> Program {
             let frame = fresh(1);
             for n in 0..PIECES {
                 let at = frame + n as u64 * (PAGE / PIECES as u64);
-                write(at, &words(page * PIECES + n));
+                if which < LIBRARIES {
+                    write(at, &words(page * PIECES + n));
+                } else {
+                    write(at, &words_through(which, page * PIECES + n));
+                }
+            }
+            if which >= LIBRARIES && page == 0 {
+                write(frame + THROUGH, &[0xd61f_0120]); // br x9
             }
             // For every ASID, so not of this program alone.
             let value = frame | MEMORY | USER | READ_ONLY | TABLE;

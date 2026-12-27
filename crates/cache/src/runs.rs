@@ -538,7 +538,7 @@ pub(crate) enum Turn {
     Again,
     /// First to ask for these runs, one of which the page may come to.
     Look(Vec<u32>),
-    /// First to have the others of these pages [leave](Cache::part_on) as well.
+    /// First to have these pages [leave](Cache::part_on) their run.
     Part(Parting),
     /// The page is none of the vCPU's.
     Never,
@@ -547,8 +547,40 @@ pub(crate) enum Turn {
 /// Pages that leave a run together for another, and are not there yet.
 pub(crate) struct Parting {
     from: u32,
-    to: u32,
+    /// `None`: none has left, and the first gets a number for all.
+    to: Option<u32>,
     pages: Vec<Key>,
+}
+
+impl Parting {
+    /// The one that leaves next, without those that have gone meanwhile or come to another run. The same one as long as the cache's lock is held.
+    pub(crate) fn next(&mut self, runs: &Runs) -> Option<Key> {
+        let run = runs.run(self.from)?;
+        while let Some(&key) = self.pages.last() {
+            if run.pages.get(&key).is_some() {
+                return Some(key);
+            }
+            self.pages.pop();
+        }
+        None
+    }
+}
+
+/// Those of these pages that are to leave a run, for one of their own, as somebody has not found them beside the others: they, or the
+/// others, if these are fewer.
+pub(crate) fn split(runs: &Runs, from: u32, mut pages: Vec<Key>) -> Option<Parting> {
+    let run = runs.run(from)?;
+    // Somebody else may have parted it since these were found not to be the vCPU's.
+    pages.retain(|key| run.pages.get(key).is_some());
+    if 2 * pages.len() > run.pages.all.len() {
+        pages.sort_unstable();
+        let others = run.pages.iter().map(|(key, _)| key);
+        pages = others
+            .filter(|key| pages.binary_search(key).is_err())
+            .collect();
+    }
+    let to = None;
+    (!pages.is_empty()).then_some(Parting { from, to, pages })
 }
 
 /// The run that a page comes to.
@@ -1785,7 +1817,7 @@ impl Cache {
                     return true;
                 }
                 Asking::Apart(pages) => {
-                    let mut parting = self.split(inner, number, pages);
+                    let mut parting = split(runs, number, pages);
                     while let Some(others) = parting {
                         parting = self.part_on(inner, others);
                     }
@@ -1797,7 +1829,9 @@ impl Cache {
                     return self.let_in(inner, cpu, key, since, walks);
                 }
                 Asking::Alone => {
-                    self.split(inner, number, Vec::from([*key]));
+                    if let Some(alone) = split(runs, number, Vec::from([*key])) {
+                        self.part_on(inner, alone);
+                    }
                 }
                 Asking::Own => {
                     // It comes to another run, and stays there, whoever finds it, until it sleeps again.
@@ -1834,12 +1868,14 @@ impl Cache {
             };
             match said {
                 Asking::Apart(pages) => {
-                    if let Some(parting) = self.split(inner, number, pages) {
+                    if let Some(parting) = split(runs, number, pages) {
                         return Turn::Part(parting);
                     }
                 }
                 Asking::Alone if !runs.is_forgotten(number) => {
-                    self.split(inner, number, Vec::from([*key]));
+                    if let Some(parting) = split(runs, number, Vec::from([*key])) {
+                        return Turn::Part(parting);
+                    }
                 }
                 Asking::Wider(pages) => inner.found_wider(runs, number, pages),
                 // It comes to another run at once, and stays there, whoever finds it, until it sleeps again. With the lock let go in
@@ -1974,38 +2010,26 @@ impl Cache {
         Turn::Again
     }
 
-    /// Some pages of a run leave it together, for one of their own: those that somebody has not found beside the others, or the
-    /// others. Whoever has the mark has found all, so it has both from now on, and nobody has to let go.
-    ///
-    /// Each takes as long as its links are many, and there may be hundreds. So only the first leaves here, and what is returned is for
-    /// [`Cache::part_on`], between whose calls others may have the cache's lock. All is as it has to be after each.
-    pub(crate) fn split(
-        &self,
-        inner: &mut Inner,
-        number: u32,
-        mut pages: Vec<Key>,
-    ) -> Option<Parting> {
+    /// The first of some pages that leave a run together gets a run of its own, where the others [follow](Cache::part_on). Whoever has the
+    /// mark has found all, so it has both from now on, and nobody has to let go.
+    fn part_first(&self, inner: &mut Inner, key: Key, mut parting: Parting) -> Option<Parting> {
+        let number = parting.from;
         let names = inner.runs.as_mut()?;
         let runs = names.runs.clone();
         let whose = {
             let run = runs.run(number)?;
-            // Somebody else may have parted it since these were found not to be the vCPU's.
-            pages.retain(|key| run.pages.get(key).is_some());
-            // The others leave if they are fewer.
-            if 2 * pages.len() > run.pages.all.len() {
-                pages.sort_unstable();
-                let others = run.pages.iter().map(|(key, _)| key);
-                pages = others
-                    .filter(|key| pages.binary_search(key).is_err())
-                    .collect();
+            // The last one may as well stay.
+            if run.pages.all.len() == 1 {
+                return None;
             }
             run.whose
         };
-        let key = pages.pop()?;
         let Some(new) = names.make(whose) else {
             // Then they are for whoever finds them anew.
-            for key in pages.into_iter().chain([key]) {
-                self.put_to_sleep(inner, key);
+            for key in parting.pages.into_iter().chain([key]) {
+                if inner.number(&key) == Some(number) {
+                    self.put_to_sleep(inner, key);
+                }
             }
             return None;
         };
@@ -2034,11 +2058,12 @@ impl Cache {
                 runs.mark(new, &mut to, (cpu, vcpu), space, (None, is_wide));
             }
         }
-        let (from, to) = (number, new);
-        (!pages.is_empty()).then_some(Parting { from, to, pages })
+        parting.to = Some(new);
+        (!parting.pages.is_empty()).then_some(parting)
     }
 
-    /// The next of some pages goes where the first of them went. What is returned is as of [`Cache::split`].
+    /// The next of some pages that [`split`] names leaves its run, for the one where the first of them went. What is returned are the
+    /// others. Between two calls others may have the cache's lock: all is as it has to be after each.
     ///
     /// Others may have had the cache's lock, so either run may be marked for somebody who has not the other one's. Who has found the
     /// rest of the run that the page comes to, but not the page, loses that mark first. Who has found the page, but not the rest, may be in
@@ -2049,22 +2074,21 @@ impl Cache {
     ///
     /// Neither number is another run's by now: the vCPU that has them part was not quiet since.
     pub(crate) fn part_on(&self, inner: &mut Inner, mut parting: Parting) -> Option<Parting> {
-        let Parting { from, to: into, .. } = parting;
+        let Parting { from, to, .. } = parting;
+        let runs = self.runs.as_ref()?;
+        let key = parting.next(runs)?;
+        parting.pages.pop();
+        let Some(into) = to else {
+            return self.part_first(inner, key, parting);
+        };
         let names = inner.runs.as_mut()?;
-        let runs = names.runs.clone();
-        let (key, by, whose, has_lost) = {
+        let (by, whose, has_lost) = {
             let (mut run, mut to) = (runs.run(from)?, runs.run(into)?);
             // The last one may as well stay, and a run without pages is gone.
             if run.pages.all.len() == 1 || to.pages.all.is_empty() {
                 return None;
             }
-            // A page may have gone meanwhile, or come to another run.
-            let (key, by) = loop {
-                let key = parting.pages.pop()?;
-                if let Some(&by) = run.pages.get(&key) {
-                    break (key, by);
-                }
-            };
+            let by = *run.pages.get(&key)?;
             run.leaves = Some(key);
             to.followed += 1;
             let have = runs.having(from, &run);
@@ -2082,7 +2106,7 @@ impl Cache {
             }
             to.note(&key, false);
             to.pages.put(&key, by);
-            (key, by, run.whose, has_lost)
+            (by, run.whose, has_lost)
         };
         if by.global {
             names.note_for_all(whose, into);
@@ -2589,6 +2613,7 @@ impl Inner {
         let its = self.placed.of(slot);
         let (key, number) = (its.key, its.run());
         let mut cut = Vec::new();
+        // Of other pages' links none is left if they were cut before, some at a time: this is for `let_in`, which has the lock for all.
         for exit in self.linked_to(slot) {
             if let Some((_, other, pc)) = self.exit(level, exit) {
                 let is_straight = self.is_straight(level, exit, slot, pc);
