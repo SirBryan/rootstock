@@ -110,6 +110,71 @@ pub(crate) fn deepest() -> usize {
     (WORDS - unused) * 8
 }
 
+/// Crashes if a step of the work takes more than a second, and says which: it would wait for something that never comes.
+/// Those look that would do the work, so it takes a second vCPU.
+#[cfg(feature = "checks")]
+mod watch {
+    use core::panic::Location;
+    use core::sync::atomic::{
+        AtomicPtr, AtomicU32, AtomicU64,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    };
+
+    use crate::{log, patience, percpu, start, x86};
+
+    /// How many steps have begun, where the last one did, and which vCPU is at it.
+    static STEPS: AtomicU64 = AtomicU64::new(0);
+    static AT: AtomicPtr<Location<'static>> = AtomicPtr::new(core::ptr::null_mut());
+    static WORKER: AtomicU32 = AtomicU32::new(0);
+    /// When the last look was, at which step, how long that one has been seen by then, and what its vCPU had been without a CPU before.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static LENGTH: AtomicU64 = AtomicU64::new(0);
+    static STOLEN: AtomicU64 = AtomicU64::new(0);
+
+    /// A step begins, or goes on.
+    #[track_caller]
+    pub(super) fn step() {
+        AT.store(core::ptr::from_ref(Location::caller()).cast_mut(), Relaxed);
+        goes_on();
+    }
+
+    pub(super) fn goes_on() {
+        WORKER.store(percpu::me().number, Relaxed);
+        STEPS.fetch_add(1, Release);
+    }
+
+    /// For one that finds another vCPU at the work.
+    pub(super) fn look() {
+        let (now, second) = (x86::rdtsc(), start::boot().tsc_hz);
+        let last = LAST.load(Relaxed);
+        // One at a time, and each millisecond is enough.
+        if now < last + second / 1000 || LAST.compare_exchange(last, now, AcqRel, Relaxed).is_err()
+        {
+            return;
+        }
+        let step = STEPS.load(Acquire);
+        let stolen = patience::stolen_from(WORKER.load(Relaxed));
+        if SEEN.swap(step, Relaxed) != step {
+            LENGTH.store(0, Relaxed);
+            STOLEN.store(stolen, Relaxed);
+            return;
+        }
+        // Between two looks the whole machine may have been stopped.
+        let length = LENGTH.load(Relaxed) + (now - last).min(second / 10);
+        LENGTH.store(length, Relaxed);
+        let without = stolen.saturating_sub(STOLEN.load(Relaxed)) / 1000 * (second / 1_000_000);
+        if length.saturating_sub(without) > second {
+            // SAFETY: it is null or what `step` has put there, which lives for good.
+            let at = unsafe { AT.load(Relaxed).as_ref() };
+            log::crash(format_args!(
+                "a step of the work that can wait takes more than a second on vCPU {}, since {at:?}",
+                WORKER.load(Relaxed)
+            ));
+        }
+    }
+}
+
 /// Whether nobody else has a better use for this CPU.
 fn is_time() -> bool {
     // The tests wait for this work, and are to run in second versions, on a full host as well.
@@ -126,9 +191,16 @@ pub(crate) fn go_on() -> bool {
 /// The same for so many cycles, if there is any left that long.
 pub(crate) fn go_on_for(cycles: u64) -> bool {
     let has_work = hot::has_work() || noted::is_due() || beside::has_work();
-    if !has_work || !is_time() || IDLE.taken.load(Relaxed) || IDLE.taken.swap(true, Acquire) {
+    if !has_work || !is_time() {
         return false;
     }
+    if IDLE.taken.load(Relaxed) || IDLE.taken.swap(true, Acquire) {
+        #[cfg(feature = "checks")]
+        watch::look();
+        return false;
+    }
+    #[cfg(feature = "checks")]
+    watch::goes_on();
     if IDLE.work.get() == 0 {
         // SAFETY: this vCPU has set `taken`, and nothing has run on the stack yet.
         let words = unsafe { &mut (*IDLE.stack.get()).0 };
@@ -161,7 +233,10 @@ extern "C" fn work() -> ! {
 
 /// For the work: whether something else is to be done first is asked here, so at the head of whatever takes long, and with no lock held.
 /// It may be another vCPU that goes on.
+#[cfg_attr(feature = "checks", track_caller)]
 pub(crate) fn breathe() {
+    #[cfg(feature = "checks")]
+    watch::step();
     if percpu::me().way.is_noted() || !is_time() || x86::rdtsc() >= IDLE.until.get() {
         leave();
         x86::interrupts_on();

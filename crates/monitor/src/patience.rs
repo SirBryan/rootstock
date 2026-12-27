@@ -44,6 +44,12 @@ pub(crate) fn stolen() -> u64 {
     own().kvm.stolen.load(Relaxed)
 }
 
+/// The same for any vCPU.
+#[cfg(feature = "checks")]
+pub(crate) fn stolen_from(cpu: u32) -> u64 {
+    ALL[cpu as usize].kvm.stolen.load(Relaxed)
+}
+
 // SAFETY: what is no atomic is KVM's alone, and nobody here reads it.
 unsafe impl Sync for StealTime {}
 
