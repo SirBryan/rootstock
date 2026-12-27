@@ -260,4 +260,18 @@ pub(super) const LOOPS: &[(&str, u16, &[u32])] = &[
             0x54ff_ff61, // b.ne word 25
         ],
     ),
+    (
+        "clear",
+        0,
+        &[
+            0xa900_7c1f, // stp xzr, xzr, [x0]
+            0xa901_7c1f, // stp xzr, xzr, [x0, #0x10]
+            0xa902_7c1f, // stp xzr, xzr, [x0, #0x20]
+            0xa903_7c1f, // stp xzr, xzr, [x0, #0x30]
+            0xa900_7fff, // stp xzr, xzr, [sp]
+            0xa901_7fff, // stp xzr, xzr, [sp, #0x10]
+            0xf100_0442, // subs x2, x2, #0x1
+            0x54ff_ff21, // b.ne _clear
+        ],
+    ),
 ];

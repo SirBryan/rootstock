@@ -15,6 +15,7 @@ use state::{Private, Vcpu};
 use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Width, Xmm};
 use crate::emit::{Away, Done, Emitter, Uncovered};
 use crate::maker::base;
+use crate::vop::VXORPS;
 
 pub(crate) fn width(size: Size) -> Result<Width, Uncovered> {
     match size {
@@ -476,11 +477,16 @@ impl Emitter<'_> {
     }
 
     fn store_pair(&mut self, stack: bool, rt: Reg, rt2: Reg, at: Mem) {
+        let [both, ..] = self.plan.vector_scratch().map(Xmm);
+        if [rt, rt2] == [Reg::ZR; 2] {
+            // The CPU has the first done as it names registers.
+            self.asm.vector(VXORPS, both, both, both);
+            return self.asm.vector_store_all(at, both);
+        }
         if stack {
             self.store(Width::B64, at, rt);
             return self.store(Width::B64, above(at, 8), rt2);
         }
-        let [both, ..] = self.plan.vector_scratch().map(Xmm);
         let first = self.operand(rt, RAX);
         self.asm.low_from(both, first);
         if rt2 != Reg::ZR {
