@@ -899,7 +899,8 @@ fn a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with() {
     ];
     let new = [Write(root(0), table(last(3))), Dsb];
     for begins in [&same[..], &new] {
-        for leaves in [&goes(OTHER)[..], &[Do::Program((0, root(4)))]] {
+        // Whoever was the last to run it is in the other one, in none, or still in its tables.
+        for leaves in [&goes(OTHER)[..], &[Do::Program((0, root(4)))], &[]] {
             // It comes back as the next one, or has it from the vCPU that began it.
             for back in [&goes(A)[..], &goes(OTHER)] {
                 hold(&History {
@@ -914,6 +915,47 @@ fn a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with() {
                     ],
                     units: 48,
                 });
+            }
+        }
+    }
+}
+
+/// A vCPU goes elsewhere and comes back with no `TLBI`, as the program was the last with this ASID there. Others ran another one under the
+/// ASID meanwhile. What they changed in either and named is not to be found any more, and the rest of the program is as it was.
+#[test]
+fn who_comes_back_to_an_asid_hears_of_what_was_named_for_any_program_under_it() {
+    const OTHER: Program = (1, root(1));
+    let runs = [Run(0), Run(PAGE)];
+    let named = Drop::Page {
+        va: 0,
+        asid: Some(1),
+        last: true,
+    };
+    let write = |of, n| Write(last(of), page(frame(n), false));
+    for change in [write(0, 9), write(1, 9)] {
+        for drop in [named, Drop::Asid(1)] {
+            let changes = [change, Dsb, Tlbi(drop, EVERYWHERE), Dsb];
+            for elsewhere in [C, (0, root(2))] {
+                for at_once in [false, true] {
+                    let waits = if at_once {
+                        &[Tell][..]
+                    } else {
+                        &[Tell, Await(2)]
+                    };
+                    let away = [&[Do::Program(elsewhere)], waits, &[Do::Program(A)]].concat();
+                    hold(&History {
+                        words: tables(&[&[Some(0)], &[Some(1)], &[None]], false),
+                        cpus: vec![
+                            (A, [&runs[..], &away, &runs].concat()),
+                            (
+                                OTHER,
+                                [&runs[..], &[Await(1)], &changes, &[Tell], &runs].concat(),
+                            ),
+                            (A, [runs, runs].concat()),
+                        ],
+                        units: 48,
+                    });
+                }
             }
         }
     }
