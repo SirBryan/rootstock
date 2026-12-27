@@ -62,6 +62,7 @@ fn measure(name: &str, times: u64, mut each: impl FnMut()) {
 
 global_asm!(
     // The state, as the CPU wants it, at rdi, and rsi to rdx blocks of 64 bytes.
+    ".globl case_hash",
     "case_hash:",
     "vzeroupper",
     // Four rounds, and unless it is one of the last four times, the words for the rounds 16 further on.
