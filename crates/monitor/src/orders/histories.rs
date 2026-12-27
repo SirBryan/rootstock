@@ -1636,6 +1636,58 @@ fn a_return_goes_to_no_code_that_its_vcpu_dropped_for_itself() {
     }
 }
 
+/// Whoever takes a mark stands still before it says when that was. Until then the vCPU may go on without the mark, calls and returns
+/// included. A third vCPU's drop makes it empty its return stack meanwhile, and then it calls again, or not. Once the first goes on, that is
+/// to count for nothing: it waits for the vCPU, whose stack leads into what it took.
+#[test]
+fn who_lost_a_mark_is_waited_for_though_it_was_quiet_before_the_moment_came() {
+    use Do::Start;
+    let its = Drop::Page {
+        va: 0,
+        asid: Some(1),
+        last: true,
+    };
+    let calls = [Run(0), Bl(PAGE)];
+    for drop in [its, Drop::Asid(1), Drop::All] {
+        for again in [&[][..], &[Run(PAGE)], &calls] {
+            let returns = [Ret(0), Run(0), Run(PAGE)];
+            let history = History {
+                words: tables(&[&[Some(0)], &[None], &[None]], false),
+                cpus: vec![
+                    (
+                        A,
+                        [&calls[..], &[Tell, Await(3), Dsb], again, &returns].concat(),
+                    ),
+                    (
+                        C,
+                        vec![
+                            Await(1),
+                            Write(last(0), page(frame(9), false)),
+                            Dsb,
+                            Tell,
+                            Start,
+                            Tlbi(drop, EVERYWHERE),
+                            Dsb,
+                        ],
+                    ),
+                    // Of code that nobody has: there is a moment for it all the same.
+                    (
+                        B,
+                        vec![Await(2), Tlbi(Drop::Code(frame(20)), EVERYWHERE), Dsb, Tell],
+                    ),
+                ],
+                units: 32,
+            };
+            hold(&history);
+            hold_stops(
+                &history,
+                &[(1, 1, 60), (2, 200, 201), (0, 3, 60)],
+                &[1, 0, 2],
+            );
+        }
+    }
+}
+
 /// It goes to another program and back, and EL0 runs nothing in between. Whoever drops the caller's page meanwhile waits
 /// for nobody.
 #[test]
