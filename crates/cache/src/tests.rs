@@ -1496,6 +1496,21 @@ fn a_tlbi_for_addresses_without_code_takes_no_lock() {
 }
 
 #[test]
+fn a_tlbi_for_data_beside_code_is_told_apart() {
+    let (b, _) = marking();
+    b.place(key(1, A), &piece(0, 0)).unwrap();
+    for (va, named) in [
+        (A + (1 << 40), [0, 0]),
+        (B, [1, 1]),
+        (A, [2, 1]),
+        (B, [3, 2]),
+    ] {
+        b.cache.unmark(None, va..=va);
+        assert_eq!(b.cache.tally().named, named, "{va:#x}");
+    }
+}
+
+#[test]
 fn the_digest_of_a_page_with_units_takes_no_lock() {
     let b = bench();
     let digest = PageDigest(7);

@@ -95,6 +95,11 @@ impl<T> Lock<T> {
         Guard(self)
     }
 
+    /// How often one that waited for it has had it.
+    pub(crate) fn waited(&self) -> u64 {
+        self.had.load(Ordering::Relaxed).into()
+    }
+
     /// How many wait for it now.
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> u32 {

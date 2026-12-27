@@ -132,7 +132,9 @@ pub(crate) struct Runs {
     /// How often a `TLBI` for a page took marks.
     pub(crate) unmarked: AtomicU64,
     /// How often the vCPU of such a `TLBI` had the mark and lost it as its tables led elsewhere, and how often it kept it.
-    looked: [AtomicU64; 2],
+    pub(crate) looked: [AtomicU64; 2],
+    /// As [`Tally::named`](crate::Tally::named).
+    pub(crate) named: [AtomicU64; 2],
     /// How vCPUs wait for one of these locks.
     waits: Waits,
 }
@@ -495,6 +497,7 @@ impl Runs {
             marks,
             unmarked: AtomicU64::new(0),
             looked: [const { AtomicU64::new(0) }; 2],
+            named: [const { AtomicU64::new(0) }; 2],
             waits,
         }
     }
@@ -1024,9 +1027,17 @@ impl Runs {
         any.then(|| moments.next())
     }
 
-    /// As [`Tally::looked`](crate::Tally::looked).
-    pub(crate) fn looked(&self) -> [u64; 2] {
-        [0, 1].map(|at| self.looked[at].load(Ordering::Relaxed))
+    /// How often one had to wait for the lock of a run, and for that of a vCPU.
+    pub(crate) fn waited(&self) -> [u64; 2] {
+        let runs = (0..MARKS).filter_map(|run| self.all.get(run as u32));
+        [
+            runs.map(Lock::waited).sum(),
+            self.vcpus.iter().map(Lock::waited).sum(),
+        ]
+    }
+
+    pub(crate) fn read(counts: &[AtomicU64; 2]) -> [u64; 2] {
+        [0, 1].map(|at| counts[at].load(Ordering::Relaxed))
     }
 
     pub(crate) fn given_back(&self) -> [u64; 3] {
@@ -1363,9 +1374,14 @@ impl Cache {
             if named().nth(few).is_some() {
                 return last.max(self.unmark_runs(inner, runs, spaces, &va));
             }
+            let has_code = named().next().is_some();
             pages.clear();
             pages.extend(named().filter_map(|key| Some((inner.number(&key)?, key))));
             drop(inner);
+            runs.named[0].fetch_add(1, Ordering::Relaxed);
+            if !has_code {
+                runs.named[1].fetch_add(1, Ordering::Relaxed);
+            }
             // Others have the cache's lock while this waits for the runs. A page may go to another run then, with the marks
             // that the old one has, or fall asleep, with somebody on the way into it. So it is looked for again.
             let mut has_moved = false;

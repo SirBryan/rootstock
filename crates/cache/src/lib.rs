@@ -471,6 +471,11 @@ pub struct Tally {
     pub unmarked: u64,
     /// How often the vCPU of a `TLBI` for few pages had their run's mark: it lost it, as its tables don't lead there any more, or it kept it.
     pub looked: [u64; 2],
+    /// How often a `TLBI` for few pages took the cache's lock, and how often there was no code at its addresses then, but some
+    /// in the same 32 MiB.
+    pub named: [u64; 2],
+    /// How often a vCPU had to wait for the cache's lock, for that of a run and for that of a vCPU.
+    pub waited: [u64; 3],
     /// How often a vCPU without the mark came to a page, and how many of the run's pages it looked at. In this order: it
     /// never had the run in this space; since a `TLBI` of all of the
     /// space; since one by address; since another page came to the run.
@@ -1939,6 +1944,7 @@ impl Cache {
     pub fn tally(&self) -> Tally {
         let runs = self.runs.as_ref();
         let (marked, asks) = runs.map_or_else(Default::default, |runs| runs.tally());
+        let [of_runs, of_vcpus] = runs.map_or_else(Default::default, |runs| runs.waited());
         let inner = self.inner.lock();
         let gone = |why: Why| inner.gone[why as usize];
         Tally {
@@ -1957,7 +1963,9 @@ impl Cache {
             given_back: runs.map_or_else(Default::default, |runs| runs.given_back()),
             marked,
             unmarked: runs.map_or(0, |runs| runs.unmarked.load(Ordering::Relaxed)),
-            looked: runs.map_or_else(Default::default, |runs| runs.looked()),
+            looked: runs.map_or_else(Default::default, |runs| Runs::read(&runs.looked)),
+            named: runs.map_or_else(Default::default, |runs| Runs::read(&runs.named)),
+            waited: [self.inner.waited(), of_runs, of_vcpus],
             taken_over: inner.taken_over,
             copies: inner.copies,
             returns: self

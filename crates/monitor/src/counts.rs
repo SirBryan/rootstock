@@ -779,6 +779,14 @@ mod on {
             cache.taken_over,
             cache.slept
         );
+        let [locked, nothing] = cache.named;
+        log::log!(
+            "counts: TLBIs for few pages that took the cache's lock: {locked}, with code beside these alone {nothing}"
+        );
+        let [whole, runs, vcpus] = cache.waited;
+        log::log!(
+            "counts: waits for the cache's lock {whole}, for a run's {runs}, for a vCPU's {vcpus}"
+        );
         let [lost, kept] = cache.looked;
         log::log!(
             "counts: whose TLBI named few pages of a run that it had the mark of: kept it {kept}, was led elsewhere {lost}"
