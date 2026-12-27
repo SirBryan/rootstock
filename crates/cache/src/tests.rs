@@ -1479,6 +1479,43 @@ fn a_vcpu_has_all_that_a_tlbi_for_a_range_took_again_at_the_first_page() {
 }
 
 #[test]
+fn what_an_entry_says_of_a_new_page_is_no_word_for_the_page_that_it_led_to_before() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let [old, beside, new] = [key(1, A), key(2, A + PAGE), key(3, A)];
+    for key in [old, beside, new] {
+        let (now, image) = (b.cache.now(), &image(&piece(0, 0)));
+        b.cache.place(key, now, None, image, &b.at).unwrap();
+    }
+    let its = |key: &Key| (key.va_page, (key.frame, key.frame));
+    let mut own = Own {
+        pages: [old, beside].iter().map(its).collect(),
+        ..Own::default()
+    };
+    let find = |own: &mut Own, cpu: usize, key: &Key| {
+        let there = b.cache.find_by(cpu, key, 0, b.cache.now(), own);
+        there.is_some()
+    };
+    let end = || (b.cache).unmark(Some(&SpaceId::all_of(9)), 0..=A + (1 << 25) - 1);
+    for cpu in [1, 0] {
+        b.cache.go_to(cpu, SpaceId::own(cpu as u16 + 1, 0));
+    }
+    // Both know the run by its table.
+    for _ in 0..2 {
+        end();
+        for cpu in [1, 0] {
+            assert!([old, beside].iter().all(|key| find(&mut own, cpu, key)));
+        }
+    }
+    // The kernel writes the entry, and a vCPU finds the new page before the TLBI. It comes to the run of the old one.
+    own.pages.extend([its(&new)]);
+    assert!(find(&mut own, 1, &new));
+    assert!(find(&mut own, 0, &beside));
+    end();
+    assert!(find(&mut own, 0, &beside));
+    assert!(!find(&mut own, 0, &old));
+}
+
+#[test]
 fn a_vcpu_has_the_runs_again_of_a_program_whose_libraries_lie_beside_the_last_ones() {
     let (b, marks) = marking_in(bench_of(1 << 16));
     let keys = [0, 1, 2, 3].map(|n| key(n + 1, A + (n << 25)));

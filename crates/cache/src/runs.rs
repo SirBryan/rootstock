@@ -284,13 +284,21 @@ impl Says {
         })
     }
 
-    /// The same with what was said of these pages since, if it is by this table.
-    fn with<'a>(self: Arc<Says>, pages: impl Iterator<Item = &'a Asked>) -> Option<Arc<Says>> {
+    /// The same with what was said since of these pages of `run`, if it is by this table.
+    ///
+    /// Until a `TLBI` says that an entry leads elsewhere, the run may have the old page and the new one, at one address. No word of
+    /// that entry is for both then, and the pages are to be looked at.
+    fn with<'a>(
+        self: Arc<Says>,
+        run: &Pages,
+        pages: impl Iterator<Item = &'a Asked>,
+    ) -> Option<Arc<Says>> {
         let mut says = self;
         for page in pages {
             let entry = page.entry.filter(|entry| entry.table == says.table)?;
             match says.entries.binary_search_by_key(&entry.at, |its| its.0) {
                 Ok(at) if says.entries[at].1 == entry.says => {}
+                Ok(_) if !run.has_one_at(page.key.va_page) => return None,
                 Ok(at) => Arc::make_mut(&mut says).entries[at].1 = entry.says,
                 Err(at) => {
                     let new = (entry.at, entry.says);
@@ -434,6 +442,11 @@ impl Pages {
 
     fn get(&self, key: &Key) -> Option<&Mapping> {
         self.all.get(&(key.va_page, key.frame))
+    }
+
+    /// Whether no more than one is at this address.
+    fn has_one_at(&self, va_page: u64) -> bool {
+        self.all.range((va_page, 0)..=(va_page, u64::MAX)).count() <= 1
     }
 
     fn get_mut(&mut self, key: &Key) -> Option<&mut Mapping> {
@@ -1063,7 +1076,7 @@ impl Runs {
                         let (meant, seen) = (vcpu.meant, vcpu.seen_mut(space, its));
                         let seen = seen.filter(|seen| seen.knows(to, meant));
                         let known = seen.and_then(|seen| seen.known.take());
-                        known.and_then(|known| known.says.with(looked))
+                        known.and_then(|known| known.says.with(&run.pages, looked))
                     }
                     _ => None,
                 };
