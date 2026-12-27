@@ -65,9 +65,14 @@ impl Program {
         set!("ttbr0_el1", self.root());
     }
 
-    /// The same for the first time: it forgets everything it knows of the low half.
+    /// The same for the first time: it forgets everything it knows of the low half. From then on EL1 has PAN, as every kernel has it
+    /// that runs programs: also after an exception, as without SPAN that sets it.
     pub(crate) fn go_first(&self) {
+        const SPAN: u64 = 1 << 23;
         use_low(self.root());
+        set!("sctlr_el1", read!("sctlr_el1") & !SPAN);
+        // SAFETY: no access of the case's EL1 is by the low half.
+        unsafe { core::arch::asm!(".inst 0xd500419f") }; // msr pan, #1
     }
 
     /// What `TTBR0_EL1` gets.
