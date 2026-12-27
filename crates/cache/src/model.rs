@@ -31,7 +31,7 @@ const FRAMES: u64 = 12;
 const WORDS: u32 = 4;
 /// Too little for every unit there can be, so memory is used again all the time.
 const CODE: usize = 64 * 60;
-/// Now this runs out first, now the code area.
+/// Now this runs out first, now the code area. Runs take one more [`CHUNK`].
 const NOTES: usize = 5 * CHUNK + BLOCK + 20 * 700;
 
 /// The address of a page.
@@ -472,7 +472,8 @@ fn run(is_marking: bool) {
     };
     let (user, kernel) = (level(), level());
     let link = user.code.run(0);
-    let mut cache = Cache::new(user, kernel, VCPUS, ENTRIES).taking(NOTES);
+    let notes = NOTES + if is_marking { CHUNK } else { 0 };
+    let mut cache = Cache::new(user, kernel, VCPUS, ENTRIES).taking(notes);
     let marks: [_; VCPUS] = core::array::from_fn(|_| marks());
     if is_marking {
         cache = cache.marking(marks.into());
