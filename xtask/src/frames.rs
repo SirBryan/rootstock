@@ -1,7 +1,7 @@
 //! How much of its stack each function of the monitor takes, as users get it: with all that was inlined into it, which no lint
 //! sees. The stacks are 64 KiB at most, and what `host::run` takes is gone for everything else that runs on its one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use crate::vm::{TARGET, succeeded};
@@ -9,34 +9,41 @@ use crate::vm::{TARGET, succeeded};
 /// A function that takes more is named below, or the check fails.
 const MOST: u64 = 8 << 10;
 /// Parts of their names as the linker has them, the most that each may take, and why.
-const LARGE: &[(&str, u64, &str)] = &[];
+const LARGE: &[(&str, u64, &str)] = &[(
+    "8selftest",
+    24 << 10,
+    "The tests' own, which only `vm` has in the monitor: their bench holds a host.",
+)];
 /// So many are told of.
 const TOLD: usize = 5;
 
 pub(crate) fn run(root: &Path) -> ExitCode {
-    if check(root) {
+    if built(root, &[]).is_some_and(|file| are_small(&file)) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-/// Builds the monitor and looks at its functions. False if one takes too much, or nothing is known of them.
-pub(crate) fn check(root: &Path) -> bool {
-    // Where `cargo xtask case` has what the monitor is made of.
+/// Builds the monitor as users get it, with what its functions take written into it, and says where it is.
+pub(crate) fn built(root: &Path, features: &[&str]) -> Option<PathBuf> {
+    // Where `cargo xtask case` has what the monitor is made of. A build waits for another one in the same directory.
     let target = root.join("target/case");
     let build = Command::new("cargo")
         .args(["rustc", "--quiet", "--locked", "--profile=dist"])
         .args(["--package=monitor", "--target", TARGET])
+        .args(features)
         .args(["--", "-Zemit-stack-sizes"])
         .env("CARGO_TARGET_DIR", &target)
         .current_dir(root)
         .status();
-    if !succeeded("building the monitor as users get it", build) {
-        return false;
-    }
-    let file = target.join(TARGET).join("dist/monitor");
-    let elf = match std::fs::read(&file) {
+    succeeded("building the monitor as users get it", build)
+        .then(|| target.join(TARGET).join("dist/monitor"))
+}
+
+/// Looks at the functions of a monitor from [`built`]. False if one takes too much, or nothing is known of them.
+pub(crate) fn are_small(file: &Path) -> bool {
+    let elf = match std::fs::read(file) {
         Ok(elf) => elf,
         Err(error) => {
             eprintln!("xtask: {}: {error}", file.display());

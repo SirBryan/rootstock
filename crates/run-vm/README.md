@@ -26,6 +26,9 @@ cargo xtask vm                  # all of them
 cargo xtask vm code_of_both     # those with this in their names
 ```
 
+All of them also run the machinery's tests and the ARM programs on a second monitor beside the first, built as users get it: each
+start ends with a look at how much of every stack was used, and the compiler inlines other functions there.
+
 `tests/guests.rs` runs the ARM programs of [`bare`](../bare) and compares with a real chip's answers. With
 `ROOTSTOCK_LINUX` naming a directory with `Image-*` kernels and an `initramfs.cpio`, it starts these too: once until
 their own tests have run, on 1 vCPU, and to a shell on 1 and on 4, or both on each number that `ROOTSTOCK_LINUX_CPUS`

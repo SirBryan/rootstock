@@ -121,10 +121,11 @@ mod tests {
             }
         }
         if outcome.end != End::Off {
+            // Behind the first line that differs may be what it found itself.
             writeln!(
                 text,
-                "ended by {:?}\n{}{}",
-                outcome.end, outcome.log, outcome.cpus
+                "ended by {:?}\n{}\n{}{}",
+                outcome.end, outcome.console, outcome.log, outcome.cpus
             )
             .unwrap();
         }
