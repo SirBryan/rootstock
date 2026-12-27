@@ -24,6 +24,7 @@ use cache::{
 };
 use regret::Bound;
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
+use unit::notes::Notes;
 use unit::{Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
 
 use exits::{Behind, Exit, Exits, RowStart};
@@ -90,6 +91,37 @@ pub struct Runtime<'a> {
     ends: Words,
     /// And of these, those that end it in the middle of a loop too.
     splits: Words,
+    known: Box<Known>,
+}
+
+/// What the translation file knows of the page that a vCPU translated last: which ways its branches go.
+struct Known {
+    page: Option<(PageDigest, Ctx)>,
+    /// There is something.
+    is_any: bool,
+    ways: [Words; 2],
+}
+
+impl Known {
+    /// The same for this page. What is learned of it while the vCPU translates nothing else stays unseen: [`renew`](renew::renew) is there for that.
+    fn ways(
+        &mut self,
+        kept: &Kept<'_>,
+        page: (PageDigest, Ctx),
+        words: &[u32],
+    ) -> Option<[&Words; 2]> {
+        if self.page != Some(page) {
+            let profile = kept.profile(page.0, page.1);
+            let notes = profile.and_then(|profile| Notes::decode(profile.bytes(), words));
+            if let Some(notes) = &notes {
+                self.ways = notes.all_ways(words);
+            }
+            self.is_any = notes.is_some();
+            self.page = Some(page);
+        }
+        let [on, jumped] = &self.ways;
+        self.is_any.then_some([on, jumped])
+    }
 }
 
 /// How often a unit or a table finds the cache full, though room was just made, before there is none for
@@ -195,6 +227,11 @@ impl<'a> Runtime<'a> {
             tagged: Vec::new(),
             ends: Words::NONE,
             splits: Words::NONE,
+            known: Box::new(Known {
+                page: None,
+                is_any: false,
+                ways: [Words::NONE; 2],
+            }),
         }
     }
 
@@ -521,11 +558,14 @@ impl<'a> Runtime<'a> {
                     let is_copy = returns
                         && self.ends != Words::NONE
                         && before.is_some_and(|before| translator.goes_on(before, key.ctx));
+                    let known = &mut self.known;
                     let hints = Hints {
                         tagged: &self.tagged,
                         ends: &self.ends,
                         splits: &self.splits,
-                        ways: None,
+                        // The units of another translator, or of an older one, aren't there any more, but what was learned with them is.
+                        ways: kept
+                            .and_then(|(kept, digest)| known.ways(kept, (digest, key.ctx), words)),
                     };
                     let unit = &mut self.unit;
                     if !translator.translate(words, word, key.ctx, &hints, &mut peek, unit) {
