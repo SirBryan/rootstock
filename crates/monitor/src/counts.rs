@@ -406,9 +406,17 @@ mod on {
             with(unsafe { &mut *self.line.get() })
         }
 
-        fn changes(&self, now: u64, to: What) {
+        fn changes(&self, now: u64, to: u32) {
             let is_tried = core::ptr::eq(self, &TRIED);
-            self.line(|line| timeline::change(line, now, number(to) as u32, !is_tried));
+            self.line(|line| timeline::change(line, now, to, !is_tried));
+        }
+
+        /// A part is over that began in the state `before`, when all this was about `what`: this goes on, which may be a part
+        /// itself. Unless it is known now what all this is about.
+        fn goes_back(&self, now: u64, before: u32, what: What) {
+            let is = number(self.now.get().what);
+            let is_same = is == number(what);
+            self.changes(now, if is_same { before } else { is as u32 });
         }
 
         /// What is going on is this.
@@ -436,18 +444,18 @@ mod on {
                 }
             }
             self.sent.iter().for_each(|them| them.set(Them::Runs));
-            self.changes(now, next);
+            self.changes(now, number(next) as u32);
             now
         }
 
         /// Runs a part of what is going on, whose time is not to count as that.
         fn part<T>(&self, what: What, run: impl FnOnce() -> T) -> T {
-            let around = self.now.get();
+            let (around, state) = (self.now.get(), self.line(|line| line.state()));
             self.now.set(Now { parts: 0, ..around });
             let is_rest = matches!(what, What::Asleep | What::Watches);
             let taken = || is_rest.then(|| (percpu::taken_all(), percpu::taken(apic::TIMER)));
             let (from, before) = (x86::rdtsc(), taken());
-            self.changes(from, what);
+            self.changes(from, number(what) as u32);
             let result = run();
             let to = x86::rdtsc();
             let cycles = to - from;
@@ -466,7 +474,7 @@ mod on {
                 self.line(|line| line.because(cause));
             }
             let now = self.now.get();
-            self.changes(to, now.what);
+            self.goes_back(to, state, around.what);
             self.add(what, cycles - now.parts);
             self.now.set(Now {
                 parts: around.parts + cycles,
@@ -614,11 +622,12 @@ mod on {
         let (from, (last, before)) = (x86::rdtsc(), mine.waited.get());
         let goes_on = from - last < SHORT;
         let what = if goes_on { before } else { what() };
-        mine.changes(from, what);
+        let (around, state) = (mine.now.get().what, mine.line(|line| line.state()));
+        mine.changes(from, number(what) as u32);
         turn();
         let to = x86::rdtsc();
         mine.line(|line| line.because(cause()));
-        mine.changes(to, mine.now.get().what);
+        mine.goes_back(to, state, around);
         let cycles = to - if goes_on { last } else { from };
         mine.waited.set((to, what));
         add(&mine.slots, number(what), cycles, (!goes_on).into());

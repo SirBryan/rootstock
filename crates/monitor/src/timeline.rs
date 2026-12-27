@@ -109,6 +109,11 @@ impl Line {
         self.now.state = state;
     }
 
+    /// What the vCPU is at now.
+    pub(crate) const fn state(&self) -> u32 {
+        self.now.state
+    }
+
     /// What the visit that is about to end was for.
     pub(crate) fn because(&mut self, cause: u64) {
         self.now.cause = cause;
