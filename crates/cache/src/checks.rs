@@ -174,6 +174,14 @@ impl Cache {
         })
     }
 
+    /// A vCPU, and the number of a run whose mark it has though it hasn't found the run, or the other way round, or that nobody would
+    /// take from it: a number is given to other runs, and what a vCPU has must not outlive the run that it was for. All vCPUs are in
+    /// no code, and in the cache nobody is.
+    #[must_use]
+    pub fn look_over_marks(&self) -> Option<(usize, u32)> {
+        self.runs.as_ref()?.wrong_mark()
+    }
+
     /// Looks at some entries of a context's lookup table, and at the next ones with each `turn`.
     #[must_use]
     pub fn look_over_table(&self, ctx: Ctx, turn: usize) -> Option<Flaw> {

@@ -3804,6 +3804,59 @@ fn who_comes_back_to_the_middle_of_a_unit_that_it_dropped_for_itself_walks_again
     }
 }
 
+/// A vCPU drops for itself what it has found, and before it gets that back the last page of the run goes, as its code is written:
+/// by the vCPU itself, or by another. So there is no such run any more, and the next one has its number. The vCPU has found that one
+/// by its own walks alone, and a TLBI for one page of it takes the mark from this vCPU too.
+#[test]
+fn who_gets_back_what_it_dropped_gets_no_run_that_is_gone() {
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let written = [Code(frame(0)), Dsb, ic, Dsb];
+    for global in [false, GLOBAL] {
+        for asid in [None, Some(1)] {
+            let drop = Drop::Pages {
+                va: 0,
+                count: PAGES,
+                asid,
+            };
+            let one = Drop::Page {
+                va: 0,
+                asid,
+                last: true,
+            };
+            let tlbi = [Tlbi(drop, All::Here), Dsb];
+            // From the second time on it knows what the table says.
+            let first = [&[Run(0), Back(0)][..], &tlbi, &[Run(0), Back(0)]].concat();
+            let then = [
+                Run(0),
+                Back(0),
+                Write(last(0), page(frame(9), global)),
+                Dsb,
+                Tlbi(one, EVERYWHERE),
+                Dsb,
+                Back(0),
+                Back(0),
+            ];
+            let words = tables(&[&[Some(0)]], global);
+            let itself = [&first[..], &tlbi, &written, &then].concat();
+            hold(&History {
+                words: words.clone(),
+                cpus: vec![(A, itself), (A, vec![Run(0), Back(0)])],
+                units: 32,
+            });
+            let others = History {
+                words,
+                cpus: vec![
+                    (A, [&first[..], &[Tell, Start], &tlbi, &then].concat()),
+                    (A, [&[Await(1)], &written[..], &[Run(0)]].concat()),
+                ],
+                units: 32,
+            };
+            hold(&others);
+            hold_stops(&others, &[(0, 1, 150)], &[1, 0]);
+        }
+    }
+}
+
 /// Two programs have other code at one address, and a vCPU remembers one place for both. Or the second is the first with other
 /// tables, and has its number.
 #[test]

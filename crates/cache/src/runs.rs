@@ -517,6 +517,33 @@ impl Runs {
         self.marks.has(cpu, number)
     }
 
+    /// As [`Cache::look_over_marks`].
+    #[cfg(feature = "checks")]
+    pub(crate) fn wrong_mark(&self) -> Option<(usize, u32)> {
+        for number in 0..MARKS as u32 {
+            // The lowest numbers go first.
+            let run = self.run(number)?;
+            for cpu in 0..self.vcpus.len() {
+                let vcpu = self.vcpu(cpu);
+                let its = vcpu.sets.iter();
+                let mut found =
+                    its.filter(|(_, runs)| runs.get(&number).is_some_and(|seen| seen.has));
+                let is_known = |space: SpaceId| {
+                    let of = vcpu.space(run.whose);
+                    let is_of = of == space || !of.is_always() && !space.is_always();
+                    is_of && !run.pages.all.is_empty() && run.held.contains(&(cpu, space))
+                };
+                let is_in_use = found.clone().any(|(&space, _)| vcpu.is_in_use(space));
+                if self.marks.has(cpu, number) != is_in_use
+                    || !found.all(|(&space, _)| is_known(space))
+                {
+                    return Some((cpu, number));
+                }
+            }
+        }
+        None
+    }
+
     /// Whether the run is of a common space, and some of its pages behind the first `seen`. `None`: it is of the other level.
     #[cfg(feature = "checks")]
     pub(crate) fn pages_of(

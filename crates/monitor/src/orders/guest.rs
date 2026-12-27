@@ -922,6 +922,7 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
     let cache = &shared.cache;
     let flaw = cache.look_over_all(&At(link));
     assert_eq!(flaw, None, "a unit when all is done");
+    assert_eq!(cache.look_over_marks(), None, "a mark then");
     // It is so small that one look goes through all of it.
     assert_eq!(cache.look_over_table(Ctx(0), 0), None, "a table then");
     ran
