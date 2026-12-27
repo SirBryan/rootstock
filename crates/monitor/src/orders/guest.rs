@@ -192,6 +192,8 @@ struct Own<'a> {
     told: Moment,
     /// [`Do::Unkept`] was the last thing.
     unkept: bool,
+    /// Where interrupts stopped it, by the ARM address, with the context there: the monitor remembers some of these.
+    stops: BTreeMap<u64, (Ctx, cache::Middle)>,
     /// Where EL0 is to be, once it has been sent anywhere.
     is_at: Option<u64>,
     /// That of [`At`].
@@ -382,6 +384,31 @@ impl<'a> Own<'a> {
         true
     }
 
+    /// An interrupt stops it at the second instruction of the unit at `host`, as far as [`Do::Back`] tells. The monitor may have forgotten
+    /// the place by the time of the `ERET`, and then the runtime knows the way back: here so with every other one.
+    fn stops_in(&mut self, ctx: Ctx, (pc, host): (u64, u64)) {
+        if self.list.len() % 2 != 0 {
+            self.stops.remove(&(pc + 4));
+            return;
+        }
+        let cache = &self.shared.cache;
+        // SAFETY: the vCPU is in the unit.
+        let origin = unsafe { cache.origin(host + u64::from(SECOND)) };
+        // SAFETY: the same.
+        let place = origin.and_then(|origin| unsafe { cache.left_at(&origin) });
+        if let Some(place) = place {
+            self.stops.insert(pc + 4, (ctx, place));
+        }
+    }
+
+    /// Whether an `ERET` to `pc` leads to such a place, as `way` asks where no unit begins there.
+    fn stopped_at(&self, ctx: Ctx, pc: u64) -> Option<u64> {
+        let (_, place) = self.stops.get(&pc).filter(|stop| stop.0 == ctx)?;
+        step();
+        // SAFETY: the vCPU is between two units, and goes there now or not at all.
+        unsafe { self.shared.cache.again(self.number, place) }.then_some(place.start)
+    }
+
     /// A call puts the way back to the unit at `frame.rip` on the return stack.
     fn push(&mut self, frame: &mut Frame, pc: u64) {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
@@ -532,6 +559,7 @@ impl<'a> Own<'a> {
                     continue;
                 }
                 _ if !el1 => {
+                    self.stops_in(vcpu.private.ctx, (pc, host));
                     if self.goes_by_itself(vcpu, frame, Ctx::EL1)
                         && let Some(to) = self.look_up(vcpu, KERNEL)
                     {
@@ -617,7 +645,12 @@ impl<'a> Own<'a> {
                     Goes::Looks => {}
                 }
             }
-            let Some(found) = self.look_up(vcpu, to) else {
+            let found = self.look_up(vcpu, to);
+            let found = found.or_else(|| {
+                let comes_back = el1 && !calls;
+                comes_back.then(|| self.stopped_at(vcpu.private.ctx, to))?
+            });
+            let Some(found) = found else {
                 frame.gpr[0] = to;
                 return Left::Stub(Stub::Lookup);
             };
@@ -1016,6 +1049,7 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Ran {
                 returns: Vec::new(),
                 told: Moment::default(),
                 unkept: false,
+                stops: BTreeMap::new(),
                 is_at: None,
                 stubs: link,
             };
