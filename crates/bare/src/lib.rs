@@ -178,6 +178,7 @@ pub const CASES: &[Case] = cases! {
     "begin" 4
     "jit" 4
     "aged" 4
+    "imports" 1
 };
 
 /// The first line in which two answers differ.

@@ -25,6 +25,7 @@ mod exits;
 mod far;
 mod fill;
 mod hash;
+mod imports;
 mod inside;
 mod jit;
 mod kernel_calls;
@@ -68,6 +69,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "wake" => wake::run(),
         "far" => far::run(),
         "hash" => hash::run(),
+        "imports" => imports::run(),
         "jit" => jit::run(),
         "kernel-calls" => kernel_calls::run(),
         "kernel-code" => kernel_code::run(),
