@@ -1236,6 +1236,8 @@ impl Host for Monitor {
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
+        #[cfg(feature = "checks")]
+        percpu::check_room();
         let el0 = El::of(vcpu.private.ctx) == El::El0;
         let regime = &self.regime;
         let at = regime.untag(va, true);

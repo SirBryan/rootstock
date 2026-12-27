@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+use crate::frames;
+
 pub(crate) const TARGET: &str = "x86_64-unknown-none";
 /// Of the ARM programs in `bare`.
 pub(crate) const GUEST_TARGET: &str = "aarch64-unknown-none-softfloat";
@@ -27,6 +29,7 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
         ["--checks", rest @ ..] => ("--features=selftest,checks", rest),
         _ => ("--features=selftest", tests),
     };
+    let tests_are_all = tests.is_empty();
     let monitor = ["--package=monitor", features, &format!("--target={TARGET}")];
     let programs = ["--package=bare", &format!("--target={GUEST_TARGET}")];
     if !build("building the monitor", &monitor) || !build("building the ARM programs", &programs) {
@@ -62,7 +65,7 @@ pub(crate) fn run(root: &Path, tests: &[&str]) -> ExitCode {
             checksum(&Path::new(&from).join("initramfs.cpio"))
         ),
     }
-    if passed {
+    if (!tests_are_all || frames::check(root)) && passed {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

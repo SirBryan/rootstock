@@ -80,7 +80,7 @@ pub struct Runtime<'a> {
     slots: Slots,
     /// Where the vCPU has come back to lately in the middle of units, by [`place_of`] the address. Many are places that it comes back to
     /// again and again, as a kernel's copy from a program.
-    places: Box<[Option<Came>; PLACES]>,
+    places: Box<[Option<Came>]>,
     /// The words of the page that is translated whose units take tags out.
     tagged: Vec<u16>,
     /// And those that end the unit.
@@ -168,7 +168,8 @@ impl<'a> Runtime<'a> {
             float_traps: 0,
             exits: Exits::new(plan),
             slots: Slots::NONE,
-            places: Box::new([None; PLACES]),
+            // An array would be made on the stack first, and stay a part of the frame that all else runs on.
+            places: alloc::vec![None; PLACES].into(),
             tagged: Vec::new(),
             ends: Words::NONE,
         }

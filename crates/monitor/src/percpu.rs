@@ -222,6 +222,21 @@ pub(crate) fn stacks() {
     }
 }
 
+/// Crashes unless this is the vCPU's own stack, and what is on it so far has taken no more than a quarter. For whoever is about to
+/// ask the translator, which needs much, and never comes from a vector.
+#[cfg(feature = "checks")]
+pub(crate) fn check_room() {
+    let here: u64;
+    // SAFETY: reads a register.
+    unsafe { asm!("mov {}, rsp", out(reg) here, options(nomem, nostack, preserves_flags)) };
+    let top = layout::get().percpu + u64::from(me().number) * STRIDE + RUN_TOP;
+    let taken = top.wrapping_sub(here);
+    assert!(
+        taken <= RUN.1 / 4,
+        "the translator on another stack, or on one with {taken} bytes taken"
+    );
+}
+
 /// Up to `most` words from `at` on, if that is on a stack of this vCPU.
 #[cfg(feature = "counts")]
 pub(crate) fn on_stack(at: u64, most: u64) -> &'static [AtomicU64] {

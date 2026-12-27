@@ -1,0 +1,141 @@
+//! How much of its stack each function of the monitor takes, as users get it: with all that was inlined into it, which no lint
+//! sees. The stacks are 64 KiB at most, and what `host::run` takes is gone for everything else that runs on its one.
+
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+use crate::vm::{TARGET, succeeded};
+
+/// A function that takes more is named below, or the check fails.
+const MOST: u64 = 8 << 10;
+/// Parts of their names as the linker has them, the most that each may take, and why.
+const LARGE: &[(&str, u64, &str)] = &[];
+/// So many are told of.
+const TOLD: usize = 5;
+
+pub(crate) fn run(root: &Path) -> ExitCode {
+    if check(root) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Builds the monitor and looks at its functions. False if one takes too much, or nothing is known of them.
+pub(crate) fn check(root: &Path) -> bool {
+    // Where `cargo xtask case` has what the monitor is made of.
+    let target = root.join("target/case");
+    let build = Command::new("cargo")
+        .args(["rustc", "--quiet", "--locked", "--profile=dist"])
+        .args(["--package=monitor", "--target", TARGET])
+        .args(["--", "-Zemit-stack-sizes"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(root)
+        .status();
+    if !succeeded("building the monitor as users get it", build) {
+        return false;
+    }
+    let file = target.join(TARGET).join("dist/monitor");
+    let elf = match std::fs::read(&file) {
+        Ok(elf) => elf,
+        Err(error) => {
+            eprintln!("xtask: {}: {error}", file.display());
+            return false;
+        }
+    };
+    let Some(frames) = frames(&elf).filter(|frames| !frames.is_empty()) else {
+        eprintln!(
+            "xtask: {} doesn't say what its functions take",
+            file.display()
+        );
+        return false;
+    };
+    println!("xtask: the monitor's largest stack frames:");
+    for (size, name) in frames.iter().take(TOLD) {
+        println!("  {size:6} {name}");
+    }
+    let bad: Vec<_> = frames
+        .iter()
+        .filter(|(size, name)| *size > allowed(name))
+        .collect();
+    for (size, name) in &bad {
+        eprintln!(
+            "xtask: a stack frame of {size} bytes, and {} are the most: {name}",
+            allowed(name)
+        );
+    }
+    bad.is_empty()
+}
+
+fn allowed(name: &str) -> u64 {
+    let named = LARGE.iter().find(|(part, ..)| name.contains(part));
+    named.map_or(MOST, |(_, most, _)| *most)
+}
+
+/// Every function's stack frame in bytes, from the largest on, by what the compiler has left in the section `.stack_sizes`: the
+/// address of each, and a number in seven bits a byte. `None`: the file is not as it should be.
+fn frames(elf: &[u8]) -> Option<Vec<(u64, String)>> {
+    let number = |at: usize, len: usize| {
+        let bytes = elf.get(at..at.checked_add(len)?)?;
+        Some(
+            bytes
+                .iter()
+                .rev()
+                .fold(0, |sum, byte| sum << 8 | u64::from(*byte)),
+        )
+    };
+    let place = |at: usize| usize::try_from(number(at, 8)?).ok();
+    let text = |at: usize| {
+        let bytes = elf.get(at..)?;
+        std::str::from_utf8(bytes.split(|byte| *byte == 0).next()?).ok()
+    };
+    let headers = place(40)?;
+    let header = |n: u64| headers + n as usize * 64;
+    let [count, names] = [number(60, 2)?, number(62, 2)?];
+    // Its name, its bytes, and the section that belongs to it.
+    let section = |n: u64| {
+        let at = header(n);
+        let name = text(place(header(names) + 24)? + number(at, 4)? as usize)?;
+        let from = place(at + 24)?;
+        Some((
+            name,
+            from..from.checked_add(place(at + 32)?)?,
+            number(at + 40, 4)?,
+        ))
+    };
+    let sections = || (0..count).filter_map(section);
+    let (_, symbols, strings) = sections().find(|(name, ..)| *name == ".symtab")?;
+    let (_, strings, _) = section(strings)?;
+    // By address: the last name at or before one is its function's.
+    let mut known: Vec<(u64, usize)> = symbols
+        .step_by(24)
+        // Functions alone.
+        .filter(|at| number(at + 4, 1).is_some_and(|info| info & 15 == 2))
+        .filter_map(|at| Some((number(at + 8, 8)?, strings.start + number(at, 4)? as usize)))
+        .collect();
+    known.sort_unstable();
+    let mut frames = Vec::new();
+    for (_, bytes, _) in sections().filter(|(name, ..)| name.starts_with(".stack_sizes")) {
+        let mut at = bytes.start;
+        while at < bytes.end {
+            let address = number(at, 8)?;
+            at += 8;
+            let (mut size, mut shift) = (0, 0);
+            loop {
+                let byte = number(at, 1)?;
+                at += 1;
+                size |= (byte & 127) << shift;
+                shift += 7;
+                if byte & 128 == 0 {
+                    break;
+                }
+            }
+            let named = known
+                .partition_point(|(from, _)| *from <= address)
+                .checked_sub(1)?;
+            frames.push((size, text(known[named].1)?.to_owned()));
+        }
+    }
+    frames.sort_unstable_by(|one, other| other.cmp(one));
+    Some(frames)
+}

@@ -4,6 +4,7 @@ mod arm64;
 mod budget;
 mod case;
 mod check;
+mod frames;
 mod manifests;
 mod programs;
 mod referee;
@@ -23,6 +24,7 @@ commands:
   case     how long the slow cases of real systems take, each as a small ARM program without a system: [NAME...],
            --before MONITOR to take turns with another monitor's file, --counts for what the time went to
   check    format, lints, docs and every test, side by side: what a commit must pass
+  frames   what the functions of the monitor take of a stack, as users get it, and whether one takes too much
   programs real programs through run-user: `make DIR` on an ARM host, then `run DIR` or `speed DIR`
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say
   speed    how fast translated programs are beside this CPU's own, on x86-64 Linux: [NAME...] for some
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
         ["budget", args @ ..] => budget::run(args),
         ["case", args @ ..] => case::run(root, args),
         ["check"] => check::run(root),
+        ["frames"] => frames::run(root),
         ["programs", args @ ..] => programs::run(root, args),
         ["referee", args @ ..] => referee::run(root, args),
         ["speed", rest @ ..] => speed::run(root, rest),
