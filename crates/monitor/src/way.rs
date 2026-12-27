@@ -835,6 +835,15 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> bool 
     let Some((vcpu, host)) = (unsafe { way.short() }) else {
         return false;
     };
+    counts::short(el == El::El1, What::Filled);
+    if host.fill(vcpu, access.va, access.write) {
+        // To the same instruction: no register has been touched.
+        counts::enter();
+        return true;
+    }
+    if host.is_alone() {
+        return false;
+    }
     // SAFETY: the vCPU was in the unit, and has let go of nothing since.
     let Some(origin) = (unsafe { host::cache().origin(f.rip) }) else {
         return false;
@@ -846,7 +855,6 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> bool 
     if !runtime::take(&mut vcpu.cpu, &gpr, f.flags, plan, &origin) {
         return false;
     }
-    counts::short(el == El::El1, What::Filled);
     vcpu.private.ready[el as usize].returns = f.rsp;
     let Access { va, write } = runtime::as_arm_has_it(access, xlate::reach(vcpu, word));
     let after = host.data_fault(vcpu, word, va, write);

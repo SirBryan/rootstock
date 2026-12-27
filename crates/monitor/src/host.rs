@@ -271,7 +271,7 @@ impl Monitor {
         word.map(a64::decode)
     }
 
-    const fn is_alone(&self) -> bool {
+    pub(crate) const fn is_alone(&self) -> bool {
         #[cfg(feature = "selftest")]
         return self.alone;
         #[cfg(not(feature = "selftest"))]
@@ -316,6 +316,23 @@ impl Monitor {
         // EL1 with PAN set reaches nothing that is for this space alone, neither data nor code.
         let may_switch = self.regime.on && self.shadow.keeps_from_el1() && !vcpu.private.own_code;
         vcpu.private.may_switch = may_switch.into();
+    }
+
+    /// Maps the page at `va` that an access of translated code found missing, if the level it runs at may do that there.
+    /// Finding out which instruction it was takes longer than this, and only what is refused needs it. `LDTR` and its like
+    /// count as EL1's own here: where units do those, a page that EL0 may not touch is not mapped.
+    pub(crate) fn fill(&mut self, vcpu: &mut Vcpu, va: u64, write: bool) -> bool {
+        let access = if write { Access::Write } else { Access::Read };
+        let user = El::of(vcpu.private.ctx) == El::El0;
+        let pan = pan(&self.regime, vcpu);
+        let filled = self
+            .shadow
+            .fill(&self.here, &self.regime, va, access, user, pan);
+        let mapped = filled == Ok(Filled::Mapped);
+        if mapped {
+            self.tell_units(vcpu);
+        }
+        mapped
     }
 
     /// Comes first when a unit has been left, before anybody asks for anything: all that follows is for the page tables
@@ -728,7 +745,7 @@ impl Host for Monitor {
         let open = !pan(&self.regime, vcpu);
         self.tell_units(vcpu);
         let own: *mut Monitor = self;
-        percpu::me().way.serve((!self.is_alone()).then_some(own));
+        percpu::me().way.serve(Some(own));
         counts::enter();
         self.go_in();
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.

@@ -331,6 +331,8 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId, pub 
 - **The same holds for an access that faults.** `runtime::take` brings the ARM CPU's registers home from the row where the CPU stopped, `data_fault` answers as it does the runtime, and then the vCPU goes on: in the unit, where the
   runtime would, for `Next::Resume`; or at the address of `Next::Goto`, with the registers of `runtime::give`. The vector registers stay in the CPU, so a row that has them elsewhere than the plan is the runtime's. So is every other answer:
   then `enter` ends with the `Left::Fault` that it is, and the runtime begins anew, as nothing has been done.
+  **First the host maps the page if the level may use it like that**, without asking which instruction it was, and the vCPU goes on at that same host instruction, whatever its row: as at a miss of the TLB, nothing that translated
+  code can see has changed. `LDTR` counts as EL1's own there; where units do it, no page of the low half is mapped that EL0 may not touch (section 8).
 - **FPCR and FPSR are the units' and the runtime's**, as `Cpu` and MXCSR hold them: a host is not asked. xlate's units read both and write FPSR; a write that changes FPCR is the runtime's. FPCR.FZ, FPCR.DN and "FZ16 or AHP" are bits of `Ctx`, which the runtime adds to `Private::ctx`; the
   rounding is in MXCSR alone. After a write that changes one of them the vCPU goes on in another unit, with an empty return stack.
 - **Accesses by hand.** Some must not be done by the unit: those to a device, and those of EL1 to a page of the low half with AP[1] = 0 once units do `LDTR` there (section 8). Neither is in the CPU's tables then, so both
@@ -633,7 +635,7 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    change. Before it: the state is the instruction's start. After it: single-step to the next row. A fused group counts as one instruction.
    A row whose `commit` is 0 has no such byte at all: its first one is already past the start, so an interrupt is never taken there, and the steps go on to the next row.
    A step goes through `Frame`, which has neither `k1` nor the upper halves of `ymm`: from `commit` on, nothing that is still needed is in one of them.
-   After a fault that the host has mended, the row starts again from its first byte unless `commit` is past, for the same reason.
+   After a fault that the runtime had mended, the row starts again from its first byte unless `commit` is past, for the same reason.
 3. **A translation belongs to physical bytes and to a mapping.** It is entered only through a lookup table or a link of the *current* address space, and an entry is written only after a
    walk of that space's tables, with execute permission, under rule 6. One such walk is good for the whole page until a drop puts it to sleep, for every vCPU in that space or, if the page belongs to a region or to
    all, in that one: what is awake there in the same context may be linked and entered without another (`Cache::follow`), but a region's only while the vCPU has the flag of its part, for which it asks as a gate does (rule 10).
