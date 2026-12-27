@@ -590,8 +590,18 @@ struct Slot {
     notes: u32,
     /// Its last block of gates, or [`NONE`].
     gates: u32,
-    /// There is a gate in front of it, or was: somebody may still be there, who found it when its page was of another run.
-    front: bool,
+    front: Front,
+}
+
+/// The gate in front of a unit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Front {
+    /// There is none yet.
+    None,
+    /// Whoever comes from elsewhere goes by it.
+    Way,
+    /// It is of the run that the page was in before. Somebody may still be there.
+    Old,
 }
 
 /// A place for two gates of a unit, of those that aren't in front of its code. At its start is how many it has, and the unit's block
@@ -1840,7 +1850,7 @@ impl Inner {
     }
 
     /// The same for that of a unit, without a search.
-    fn code_of(&self, slot: u32) -> Option<&Code> {
+    fn record_of(&self, slot: u32) -> Option<&Code> {
         self.records.code(self.slots[slot].page)
     }
 
@@ -1981,7 +1991,7 @@ impl Inner {
             next: NONE,
             notes: kept as u32,
             gates: NONE,
-            front: false,
+            front: Front::None,
         };
         if slot as usize == self.slots.len() {
             self.slots.push(state);
@@ -2085,7 +2095,7 @@ impl Inner {
         }
         // The page that a vCPU leaves may wake in another run than it is in.
         let sleeps = self
-            .code_of(slot)
+            .record_of(slot)
             .is_none_or(|code| code.run() == Code::ASLEEP);
         if sleeps && target_run.is_some() {
             self.links[ASLEEP] += 1;
@@ -2160,7 +2170,7 @@ impl Inner {
         moments: &Moments,
     ) -> bool {
         let has_come = |slot| {
-            let code = self.code_of(slot);
+            let code = self.record_of(slot);
             code.is_some_and(|code| moments.passed(code.came()))
         };
         to.run().is_none()
@@ -2351,29 +2361,34 @@ impl Inner {
     /// Where the code is for who comes from elsewhere: that itself, or where vCPUs have marks the gate in front of it, which
     /// the first to come has made: of a unit's first entry right there, of the others in a [`Block`]. `None`: there is no room.
     fn way_to(&mut self, key: &Key, to: Found) -> Option<u64> {
-        let Some(number) = self.number(key) else {
+        let unit = self.placed.of(to.unit.slot);
+        let Some(number) = unit.run() else {
             return Some(to.host);
         };
+        let (level, at) = (level(key.ctx), unit.at);
+        // Nearly always. The page's entries are not to be searched for it.
+        let area = &self.code[level].area;
+        if self.slots[to.unit.slot].front == Front::Way && to.host == area.run(at) {
+            return Some(area.run(at - FRONT_GATE_LEN));
+        }
         let word = (to.pc.wrapping_sub(key.va_page) / 4) as u32;
         let starts = &self.pages.get(key)?.starts;
         let mut of_word = starts.entries().of(word);
         let start = of_word.find(|start| start.slot == to.unit.slot)?;
-        let level = level(key.ctx);
         let Pool { area, space } = &mut self.code[level];
         if let Err(Gate(gate)) = start.way() {
             return Some(area.run(gate));
         }
         let gates = self.gates[level]?;
         let unit = &mut self.slots[start.slot];
-        let at = self.placed.of(start.slot).at;
-        if start.way() == Ok(at) && !unit.front {
+        if start.way() == Ok(at) && unit.front == Front::None {
             let shut = at - FRONT + unit.len - SHUT_LEN;
             let number = gates.marks + number;
             let (front, end) = front_gate(to.host, number, to.pc, area.run(shut), gates.walk);
             // Others may be in the unit, but nobody has come here yet.
             area.copy(shut, &end);
             area.copy(at - FRONT_GATE_LEN, &front);
-            unit.front = true;
+            unit.front = Front::Way;
             start.set_way(Err(Gate(at - FRONT_GATE_LEN)));
             return Some(area.run(at - FRONT_GATE_LEN));
         }
@@ -2531,7 +2546,7 @@ impl Inner {
         (page.starts, page.asleep) = (starts, can);
         if can {
             page.number = None;
-            without_gates(area, &page.starts);
+            without_gates(area, &page.starts, &mut self.slots);
         }
         if can {
             let [awake, asleep] = &mut self.by_age;
@@ -2723,9 +2738,13 @@ fn code_of(area: &Area, start: &Start) -> u32 {
 }
 
 /// Has entries lead to their code, for whom the gates that there are will not do.
-fn without_gates(area: &Area, starts: &[Start]) {
+fn without_gates(area: &Area, starts: &[Start], slots: &mut Chunks<Slot>) {
     for start in starts {
         start.set_way(Ok(code_of(area, start)));
+        let front = &mut slots[start.slot].front;
+        if *front == Front::Way {
+            *front = Front::Old;
+        }
     }
 }
 

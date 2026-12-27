@@ -42,7 +42,8 @@ use crate::parts::PART;
 use crate::placed::Chunked;
 use crate::x86::displacement;
 use crate::{
-    Block, Cache, Inner, Key, Moment, NONE, PAGE, Retired, around, level, slots_of, without_gates,
+    Block, Cache, Front, Inner, Key, Moment, NONE, PAGE, Retired, around, level, slots_of,
+    without_gates,
 };
 
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
@@ -1288,7 +1289,7 @@ impl Inner {
             self.cut_across(level, slot, from);
         }
         if let Some(page) = self.pages.get_mut(key) {
-            without_gates(&self.code[level].area, &page.starts);
+            without_gates(&self.code[level].area, &page.starts, &mut self.slots);
         }
     }
 
@@ -1344,7 +1345,7 @@ impl Inner {
     pub(crate) fn free_gates(&mut self, level: usize, slot: u32) {
         let blocks: Vec<u32> = self.blocks(level, slot).collect();
         self.slots[slot].gates = NONE;
-        self.slots[slot].front = false;
+        self.slots[slot].front = Front::None;
         for block in blocks {
             self.code[level].space.give(block, Block::LEN);
         }
