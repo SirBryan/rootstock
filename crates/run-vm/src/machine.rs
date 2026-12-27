@@ -55,7 +55,8 @@ pub struct Machine<'a> {
     /// little but what other builds of the monitor have made.
     pub store_limit: u64,
     /// What each vCPU counts of itself for [`Control::counts`]: events of the CPU by AMD's numbers, the unit's mask in
-    /// bits 8 to 15 and what is above 255 of the number from bit 32 on. A guest has five counters at least.
+    /// bits 8 to 15 and what is above 255 of the number from bit 32 on. Bit 16 is for one that counts in ring 3 alone, where
+    /// ARM's code runs, and bit 17 for ring 0, the monitor's. A guest has five counters at least.
     pub count: Vec<u64>,
     /// The CPU says that it has no instructions for SHA.
     pub without_sha: bool,
@@ -118,6 +119,9 @@ pub(crate) struct Own<'a> {
     exits: &'a [Counts],
     /// The one that waits, and how many counters it has.
     writer: Option<(&'a Fd, usize)>,
+    low: &'a Memory,
+    /// What the monitor's log says so far, for whoever hears the serial port.
+    log: &'a [u8],
 }
 
 impl Control<'_> {
@@ -150,6 +154,28 @@ impl Control<'_> {
         match &self.0 {
             Devices::Own(own) => own.writer.and_then(|(vcpu, many)| vcpu.counted(many)),
             Devices::Qemu(_) => None,
+        }
+    }
+
+    /// [`Outcome::timeline`] as it is now, for whoever hears the serial port. The vCPUs go on writing it.
+    #[must_use]
+    pub fn timeline(&self) -> Vec<u8> {
+        match &self.0 {
+            Devices::Own(own) => timeline(&String::from_utf8_lossy(own.log))
+                .and_then(|(at, len)| own.low.copy(at, len))
+                .unwrap_or_default(),
+            Devices::Qemu(_) => Vec::new(),
+        }
+    }
+
+    /// Has that vCPU count other events from now on, as many as before, each from 0. False if it can't.
+    #[must_use]
+    pub fn count(&self, events: &[u64]) -> bool {
+        match &self.0 {
+            Devices::Own(own) => own
+                .writer
+                .is_some_and(|(vcpu, many)| many == events.len() && vcpu.count(events)),
+            Devices::Qemu(_) => false,
         }
     }
 
@@ -410,6 +436,8 @@ impl Common<'_> {
             serial: &self.serial,
             exits: &self.exits,
             writer: vcpu.zip(self.counters),
+            low: &self.low,
+            log: &[],
         }
     }
 
@@ -419,7 +447,10 @@ impl Common<'_> {
         text.console.push(byte);
         if byte == b'\n' {
             let line = String::from_utf8_lossy(&text.console[text.heard..]);
-            let control = Control(Devices::Own(self.devices(Some(vcpu))));
+            let control = Control(Devices::Own(Own {
+                log: &text.log,
+                ..self.devices(Some(vcpu))
+            }));
             (text.listener)(line.trim_end(), &control);
             text.heard = text.console.len();
         }

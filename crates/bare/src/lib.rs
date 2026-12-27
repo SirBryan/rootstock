@@ -99,6 +99,9 @@ macro_rules! cases {
     };
 }
 
+/// In the upper half of a case's `x0`: the monitor counts, and is to tell of each part by itself.
+pub const COUNTED: u64 = 2;
+
 /// All cases. Their places for `x0` are behind those of [`PROGRAMS`].
 pub const CASES: &[Case] = cases! {
     "all" 1

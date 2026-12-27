@@ -2,8 +2,8 @@
 //! tables and vCPUs, in which order. `cargo xtask case` runs them, and compares monitors by what they say.
 //!
 //! A case has parts, each with a name. It writes `begin NAME` where a part begins that is measured, and `NAME: MIDDLE ns, LEAST to
-//! MOST, of COUNT` behind it, both by [`Samples`]. Between them stands `end TIMES`: how often it was done since, for what the CPU
-//! has counted from the one line to the other. All parts together take a few seconds. What a case does for the first time is
+//! MOST, of COUNT` behind it, both by [`Samples`]. Between them stands `turn TIMES` now and then and `end TIMES` in the end: how
+//! often it was done since the line before, for what the CPU has counted from the one to the other. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod all;
 mod branches;
@@ -24,7 +24,7 @@ mod visits;
 
 use core::sync::atomic::Ordering::SeqCst;
 
-use crate::programs::RUNNING;
+use crate::programs::{EFFORT, RUNNING};
 
 /// Runs a case on the first vCPU.
 pub(crate) fn run(number: usize, name: &str) {
@@ -71,6 +71,10 @@ pub(crate) fn now() -> u64 {
     read!("cntvct_el0")
 }
 
+fn is_counted() -> bool {
+    EFFORT.load(SeqCst) == bare::COUNTED
+}
+
 const MOST: usize = 256;
 
 /// How long something took, each time.
@@ -79,29 +83,51 @@ pub(crate) struct Samples {
     /// Picoseconds.
     all: [u64; MOST],
     count: usize,
-    times: u64,
+    /// Since the last line: how often it was done, and how long that took. Nothing of one whose lines another one writes.
+    since: Option<(u64, u64)>,
 }
 
 impl Samples {
     /// The part begins here. What it needs is ready, and was done before.
     pub(crate) fn begin(name: &'static str) -> Samples {
         say!("begin {name}");
+        if is_counted() {
+            // SAFETY: the monitor that counts knows it: it begins again from nothing.
+            unsafe { core::arch::asm!("hlt #0x7a11") };
+        }
+        Samples {
+            since: Some((0, 0)),
+            ..Samples::beside(name)
+        }
+    }
+
+    /// For another time of the same part, which has begun.
+    pub(crate) fn beside(name: &'static str) -> Samples {
         Samples {
             name,
             all: [0; MOST],
             count: 0,
-            times: 0,
+            since: None,
         }
     }
 
     /// Something that was done `times` times took so many ticks of the counter. The counter may be a slow one, so it should
     /// be many.
     pub(crate) fn add(&mut self, ticks: u64, times: u64) {
-        self.times += times;
-        let each = u128::from(ticks) * 1_000_000_000_000 / u128::from(read!("cntfrq_el0") * times);
+        let hz = read!("cntfrq_el0");
+        let each = u128::from(ticks) * 1_000_000_000_000 / u128::from(hz * times);
         if let Some(place) = self.all.get_mut(self.count) {
             *place = each as u64;
             self.count += 1;
+        }
+        if let Some((done, took)) = &mut self.since {
+            *done += times;
+            *took += ticks;
+            // So that the line itself is nothing against it.
+            if *took >= hz / 200 {
+                say!("turn {done}");
+                self.since = Some((0, 0));
+            }
         }
     }
 
@@ -118,7 +144,13 @@ impl Samples {
     /// The same. Gives the middle one, in picoseconds.
     pub(crate) fn tell_middle(mut self) -> u64 {
         // Before what follows is translated.
-        say!("end {}", self.times);
+        if let Some((done, _)) = self.since {
+            if is_counted() {
+                // SAFETY: the monitor that counts knows it: it tells what it has.
+                unsafe { core::arch::asm!("hlt #0x7a12") };
+            }
+            say!("end {done}");
+        }
         let name = self.name;
         let all = &mut self.all[..self.count];
         all.sort_unstable();

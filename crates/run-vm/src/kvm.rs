@@ -389,13 +389,19 @@ impl Fd {
     pub(crate) fn count(&self, events: &[u64]) -> bool {
         /// Turns on those that have been told what to count, on CPUs that have a register for all together.
         const ALL: (u32, u64) = (0xc000_0301, 0x3f);
-        const EVERYWHERE_AND_ON: u64 = 1 << 16 | 1 << 17 | 1 << 22;
+        const EVERYWHERE: u64 = 1 << 16 | 1 << 17;
+        const ON: u64 = 1 << 22;
         let _ = self.set_msrs(&[ALL]);
         let each = (0..).zip(events);
         let all: Vec<_> = each
             .flat_map(|(n, event)| {
                 let select = COUNTERS + 2 * n;
-                [(select + 1, 0), (select, event | EVERYWHERE_AND_ON)]
+                let rings = if event & EVERYWHERE == 0 {
+                    EVERYWHERE
+                } else {
+                    0
+                };
+                [(select + 1, 0), (select, event | rings | ON)]
             })
             .collect();
         all.chunks(MSRS).all(|some| self.set_msrs(some))

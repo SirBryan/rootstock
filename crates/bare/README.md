@@ -45,24 +45,34 @@ and vCPUs, in which order, but nothing of that system itself. Nobody compares wh
 ```sh
 cargo xtask case                              # all, on this tree's monitor
 cargo xtask case calls --before MONITOR       # one, by turns with another monitor: a file of `cargo build`, or a flat one
-cargo xtask case calls --counts               # what the monitor's time went to
+cargo xtask case calls --counts               # what each vCPU and the monitor did with the time
+cargo xtask case opening --code               # what the CPU counted in ARM's code, without the monitor
 cargo xtask case far --small-pages            # by turns with a host that has only pages of 4 KiB for the ARM memory
 ```
 
 That needs Linux on x86-64 with `/dev/kvm`, and takes seconds. Each case is started 5 times on each monitor, by turns.
 The table has the middle time of the 5, and the least and the most.
 
-Below the times stands what the CPU counted meanwhile for each of what was measured, in the vCPU that tells of it:
-cycles and instructions; slots for operations that got no code (`no code`); branches that nothing foretold (`unseen`),
-that were foretold wrongly (`wrong`), and the returns and other jumps to an address among these; branches taken; code
-that was in no cache of decoded operations, not in L1 and not in L2; addresses of code that only the second TLB had or
-neither, and of data that neither had; data that was not in L1; loads that waited for a store they overlap; cycles that
-retired nothing. Cycles and instructions are the middle of 5 starts, the others from one start each. All that the vCPU
-did from the line `begin` to the line `end` is in them, but not what the host did meanwhile: cycles that don't fit the
-time say that the case did other things between its samples. On a host with other work, compare the cycles: they stand
-still while the host runs others, and the times don't. A count from a single start differs by 15 % between two runs of
-one monitor: run the case five times before you compare those. All of this needs a Zen 4 CPU whose KVM gives guests its
-counters.
+Something is slow because the CPU had more to do, or because it did nothing for a while. Below the times stands what it
+counted for each of what was measured, in the vCPU that tells of it: cycles and instructions; slots for operations that
+got no code (`no code`); branches that nothing foretold (`unseen`), that were foretold wrongly (`wrong`), and the
+returns and other jumps to an address among these; branches taken; code that was in no cache of decoded operations, not
+in L1 and not in L2; addresses of code that only the second TLB had or neither, and of data that neither had; data that
+was not in L1; loads that waited for a store they overlap; cycles that retired nothing (`idle`), and those of them in
+which there was nothing to retire (`none`) or the oldest waited for a load; operations retired and sent off; slots that
+got none for want of room, or as it was the turn of the core's other thread. Two lines below say as shares why it did
+nothing. What had to be fetched anew behind a wrong guess is among what had no instructions.
+
+Each number is the middle of the 5 starts, and below it stands how far they lie apart: a difference that is smaller
+says nothing. A guest has five counters, so all but cycles and instructions take turns of 5 ms or more, and a short
+part has some of them from fewer starts. All that the vCPU did from the line `begin` to the line `end` is in them, but
+not what the host did meanwhile: cycles that don't fit the time say that the case did other things between its samples.
+On a host with other work, compare the cycles: they stand still while the host runs others, and the times don't. A vCPU
+that waits for another has cycles and instructions too, more of them if the host has no CPU for that one. All of this
+needs a Zen 4 CPU whose KVM gives guests its counters.
+
+With `--counts` each part is told by itself, once: what every vCPU did, in shares of the time, that the host had no CPU
+for it, and for how long how many were at work at once; and then all that the monitor did.
 
 | Case | Shape |
 |---|---|

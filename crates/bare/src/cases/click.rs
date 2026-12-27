@@ -549,7 +549,12 @@ fn time(ways: Range<usize>) {
     }
     for way in ways {
         (0..WARM).for_each(|_| _ = own.round(way));
-        let mut samples = named(way).0.map(Samples::begin);
+        let [round, first, others] = named(way).0;
+        let mut samples = [
+            Samples::begin(round),
+            Samples::beside(first),
+            Samples::beside(others),
+        ];
         for _ in 0..ROUNDS {
             let took = own.round(way);
             for (samples, took) in samples.iter_mut().zip(took) {
