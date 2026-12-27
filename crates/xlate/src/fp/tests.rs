@@ -13,6 +13,7 @@ use a64_tests::random::Random;
 use a64_tests::values::{Pair, float, integer, partner, product};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::{Error, Tester};
+use runtime::NoPeek;
 use state::{Cpu, Features, Flags, Plan, to_arm};
 use unit::{Ctx, FlagsAt, Unit};
 
@@ -836,7 +837,7 @@ fn every_form_has_code_for_every_register_and_mode() {
                         plan: &plan,
                         limit: 1,
                     };
-                    crate::translate(&request, &mut |_, _| false, &mut unit);
+                    crate::translate(&request, &mut NoPeek, &mut unit);
                     let undefined = |reloc: &unit::Reloc| {
                         matches!(
                             reloc,
@@ -881,7 +882,7 @@ fn moves_and_signs_never_ask_the_runtime() {
                 plan: &plan,
                 limit: 1,
             };
-            crate::translate(&request, &mut |_, _| false, &mut unit);
+            crate::translate(&request, &mut NoPeek, &mut unit);
             assert!(unit.relocs.is_empty(), "{inst}");
         }
     }

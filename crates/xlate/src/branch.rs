@@ -336,6 +336,7 @@ fn maintenance(op: SysOp) -> Option<Stub> {
 mod tests {
     use alloc::vec::Vec;
 
+    use runtime::NoPeek;
     use state::{Features, Plan};
     use unit::{Ctx, Reloc, Unit};
 
@@ -353,7 +354,7 @@ mod tests {
             plan: &Plan::new(Features::default()),
             limit: words.len() as u32,
         };
-        translate(&request, &mut |_, _| false, &mut unit);
+        translate(&request, &mut NoPeek, &mut unit);
         unit
     }
 
@@ -380,6 +381,65 @@ mod tests {
         assert_eq!(exits, there);
         let last = unit.exits[3].host as usize;
         assert_eq!(unit.code.len(), last + 5, "nothing is off the way");
+    }
+
+    /// Memory in which each pointer leads 1 MiB ahead.
+    struct Ahead;
+
+    impl runtime::Peek for Ahead {
+        fn read(&mut self, _: i64, _: &mut [u8]) -> bool {
+            false
+        }
+
+        fn pointer(&mut self, _: i64) -> Option<i64> {
+            Some(1 << 20)
+        }
+    }
+
+    #[test]
+    fn a_jump_through_a_pointer_goes_straight_to_where_it_led_only_if_the_code_names_its_place() {
+        const ADRP: u32 = 0xb000_0010; // adrp x16, the next page
+        const LDR: u32 = 0xf940_0610; // ldr x16, [x16, #8]
+        const BR: u32 = 0xd61f_0200; // br x16
+        const NOP: u32 = 0xd503_201f;
+        // cbz x0, to the load
+        let around = [0xb400_0040, ADRP, LDR, BR];
+        for (words, exits) in [
+            (&[ADRP, LDR, BR][..], 1),
+            (&[ADRP, NOP, LDR, BR], 1),
+            // Somebody else may come to the load, the place may be behind a call, or the pointer changed.
+            (&around, 0),
+            (&[ADRP, 0x9400_0040, LDR, BR], 0),
+            (&[ADRP, LDR, NOP, BR], 0),
+            (&[ADRP, LDR, 0xd61f_0220], 0), // br x17
+            (&[NOP, LDR, BR], 0),
+        ] {
+            let mut unit = Unit::default();
+            let request = Request {
+                words,
+                entry: 0,
+                ctx: Ctx::default(),
+                tagged: &[],
+                ends: &unit::Words::NONE,
+                plan: &Plan::new(Features::default()),
+                limit: words.len() as u32,
+            };
+            translate(&request, &mut Ahead, &mut unit);
+            assert_eq!(unit.check(), Ok(()));
+            let known = unit.exits.iter().filter(|exit| exit.in_rax);
+            let known: Vec<i64> = known.map(|exit| exit.target).collect();
+            assert_eq!(known, [1 << 20].repeat(exits), "{words:x?}");
+            let asks = |reloc: &Reloc| {
+                matches!(
+                    reloc,
+                    Reloc::Stub {
+                        id: Stub::Lookup,
+                        ..
+                    }
+                )
+            };
+            assert!(unit.relocs.iter().any(asks), "the way for another pointer");
+        }
     }
 
     /// The first stub that the unit of one word calls.

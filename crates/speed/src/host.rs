@@ -227,8 +227,55 @@ struct Asked {
     words: Vec<u32>,
     entry: u32,
     ctx: Ctx,
-    /// What each read of memory gave, in order.
-    peeked: Vec<Option<Vec<u8>>>,
+    peeked: Vec<Peeked>,
+}
+
+/// What a read of memory gave.
+enum Peeked {
+    Bytes(Option<Vec<u8>>),
+    Pointer(Option<i64>),
+}
+
+/// Notes what is peeked at.
+struct Noting<'a> {
+    peek: &'a mut dyn Peek,
+    peeked: Vec<Peeked>,
+}
+
+impl Peek for Noting<'_> {
+    fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
+        let read = self.peek.read(at, to);
+        self.peeked.push(Peeked::Bytes(read.then(|| to.to_vec())));
+        read
+    }
+
+    fn pointer(&mut self, at: i64) -> Option<i64> {
+        let pointer = self.peek.pointer(at);
+        self.peeked.push(Peeked::Pointer(pointer));
+        pointer
+    }
+}
+
+/// Gives the same again, in order.
+struct Again<'a>(core::slice::Iter<'a, Peeked>);
+
+impl Peek for Again<'_> {
+    fn read(&mut self, _: i64, to: &mut [u8]) -> bool {
+        match self.0.next() {
+            Some(Peeked::Bytes(Some(from))) if from.len() == to.len() => {
+                to.copy_from_slice(from);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn pointer(&mut self, _: i64) -> Option<i64> {
+        match self.0.next() {
+            Some(Peeked::Pointer(pointer)) => *pointer,
+            _ => None,
+        }
+    }
 }
 
 /// A unit that counts.
@@ -258,14 +305,7 @@ impl Watched {
             let start = Instant::now();
             for asked in &self.asked {
                 unit = Unit::default();
-                let mut peeked = asked.peeked.iter();
-                let mut peek = |_: i64, to: &mut [u8]| match peeked.next() {
-                    Some(Some(from)) if from.len() == to.len() => {
-                        to.copy_from_slice(from);
-                        true
-                    }
-                    _ => false,
-                };
+                let mut peek = Again(asked.peeked.iter());
                 self.translator.translate(
                     &asked.words,
                     asked.entry,
@@ -288,14 +328,12 @@ impl Translate for Watched {
         entry: u32,
         ctx: Ctx,
         hints: &Hints<'_>,
-        peek: &mut Peek<'_>,
+        peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
-        let mut peeked = Vec::new();
-        let mut noting = |offset: i64, to: &mut [u8]| {
-            let read = peek(offset, to);
-            peeked.push(read.then(|| to.to_vec()));
-            read
+        let mut noting = Noting {
+            peek,
+            peeked: Vec::new(),
         };
         let done = self
             .translator
@@ -304,7 +342,7 @@ impl Translate for Watched {
             words: words.to_vec(),
             entry,
             ctx,
-            peeked,
+            peeked: noting.peeked,
         });
         if cfg!(feature = "count") {
             self.made.push(Made {

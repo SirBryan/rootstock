@@ -7,6 +7,7 @@ use a64_tests::block::{Kind, LARGE, Maker};
 use a64_tests::places::wrong;
 use a64_tests::random::Random;
 use a64_tests::table::Table;
+use runtime::NoPeek;
 use state::{Features, Plan};
 use unit::{Ctx, Unit};
 use xlate::{Request, translate};
@@ -44,7 +45,7 @@ fn no_instruction_needs_what_an_interrupt_loses() {
                         limit: 8,
                     };
                     let mut unit = Unit::default();
-                    translate(&request, &mut |_, _| false, &mut unit);
+                    translate(&request, &mut NoPeek, &mut unit);
                     assert_eq!(wrong(&unit, &words, &plan.map), [], "{}", decode(word));
                 }
             }
@@ -75,7 +76,7 @@ fn nor_do_instructions_done_together() {
                     limit: 4096,
                 };
                 let mut unit = Unit::default();
-                translate(&request, &mut |_, _| false, &mut unit);
+                translate(&request, &mut NoPeek, &mut unit);
                 assert_eq!(
                     wrong(&unit, request.words, &plan.map),
                     [],

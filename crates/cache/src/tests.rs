@@ -139,7 +139,11 @@ fn piece(word: u32, target: i64) -> Unit {
                 ..row
             },
         ],
-        exits: vec![Exit { host: 3, target }],
+        exits: vec![Exit {
+            host: 3,
+            target,
+            in_rax: false,
+        }],
         ..Unit::default()
     }
 }
@@ -916,6 +920,29 @@ fn links_stay_in_a_space_a_context_or_go_to_what_it_shares() {
 }
 
 #[test]
+fn a_branch_that_may_not_be_linked_asks_with_its_address_from_then_on_if_it_has_it() {
+    let one = SpaceId::region(1).0;
+    // From a region to a program's own code, and to the region's.
+    for (in_rax, to, looks_up) in [
+        (true, 5 << 14 | 1, true),
+        (false, 5 << 14 | 1, false),
+        (true, one, false),
+    ] {
+        let b = bench();
+        let mut unit = piece(0, (B - A) as i64);
+        unit.exits[0].in_rax = in_rax;
+        let from = b.place(key(1, A, one), &unit).unwrap();
+        let to = b.place(key(2, B, to), &piece(0, 0)).unwrap();
+        let exit = b.asked(from);
+        let before = jump(from.host + 3);
+        b.cache.link(exit, to);
+        let goes = jump(from.host + 3);
+        assert_eq!(goes == b.at.gates().unwrap().lookup, looks_up);
+        assert_eq!(goes == before, !in_rax);
+    }
+}
+
+#[test]
 fn a_table_that_no_vcpu_used_is_cleared_of_what_went_when_one_comes_to_it() {
     let programs = [5, 6].map(|asid| SpaceId::own(asid, 0));
     let in_region = programs.map(|space| space.within(1));
@@ -1666,26 +1693,26 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
 
     // Its second word: the first time may be the last.
     let met = origin(first);
-    assert!(!b.cache.met_tag(&met));
+    assert!(!b.cache.met(&met));
     assert_eq!((b.find(&here, 4), tagged(0x4000)), (Some(first), vec![]));
-    assert!(b.cache.met_tag(&met));
+    assert!(b.cache.met(&met));
     assert_eq!((b.find(&here, 4), tagged(0x4000)), (None, vec![5]));
     assert_eq!(b.find(&here, 8), Some(other), "met none");
     // Another vCPU may still be in the unit, whose slot may be another's by then.
     let again = b.place(here, &piece(4, 0)).unwrap();
-    assert!(b.cache.met_tag(&met));
+    assert!(b.cache.met(&met));
     assert_eq!(b.find(&here, 4), Some(again));
 
     // One of a translation from before drops at once, and takes the page along.
     let there = key(0x4000, 0xc000, 2);
     let late = b.place(there, &piece(4, 0)).unwrap();
     b.set_digest(&there, digest);
-    assert!(b.cache.met_tag(&origin(late)));
+    assert!(b.cache.met(&origin(late)));
     assert_eq!(b.find(&there, 4), None);
     assert_eq!(b.cache.digest(&there), Some(digest), "for the file");
 
     for _ in 0..2 {
-        b.cache.met_tag(&origin(other));
+        b.cache.met(&origin(other));
     }
     assert_eq!(tagged(0x4000), [5, 9]);
     assert_eq!(tagged(0x8000), []);
@@ -1703,7 +1730,7 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
 
     // Where no unit is left to compare, they may be.
     let last = origin(b.place(here, &piece(4, 0)).unwrap());
-    assert!(b.cache.met_tag(&last), "it was met before");
+    assert!(b.cache.met(&last), "it was met before");
     assert_eq!((b.find(&here, 4), tagged(0x4000)), (None, vec![5]));
     let _ = b.cache.drop_frame(0x4000);
     assert_eq!(tagged(0x4000), []);
@@ -1717,6 +1744,7 @@ fn slots_and_exits_are_used_again() {
     unit.exits.push(Exit {
         host: 11,
         target: 0,
+        in_rax: false,
     });
     for _ in 0..10 {
         for frame in 0..3 {

@@ -1,13 +1,17 @@
 //! Where a branch through a register goes, as far as it can be read from the table that a compiler made
-//! for a `switch`.
+//! for a `switch`, or from the pointer that it loads.
 //!
 //! What comes out is a hint. The unit has its own check of the real address, so a wrong target costs a few
 //! instructions that nobody runs, and a missing one a lookup.
 
 use alloc::vec::Vec;
 
-use a64::{Addr, BranchOp, Cond, Extend, Fill, Flow, Inst, Reg, Shift, Size, decode};
+use a64::{
+    Addr, Auth, BranchOp, Cond, Extend, Fill, Flow, Inst, Order, Reg, Shift, Size, Wb, decode,
+};
 use runtime::Peek;
+
+use crate::region::Pointer;
 
 /// How far back the parts of one computation are looked for, in words.
 const NEAR: usize = 24;
@@ -33,10 +37,75 @@ enum Value {
 }
 
 /// The targets of the branch at `at`, as indices into `words`, each once.
-pub(crate) fn targets(words: &[u32], at: u32, peek: &mut Peek<'_>) -> Vec<u32> {
+pub(crate) fn targets(words: &[u32], at: u32, peek: &mut dyn Peek) -> Vec<u32> {
     Code { words }
         .targets(at as usize, peek)
         .unwrap_or_default()
+}
+
+/// The pointer that the branch at `at` goes to, if the word before loads it from a place that is computed on the way there
+/// from `from`, and the word of the ADR or ADRP that this begins with.
+pub(crate) fn pointer(
+    words: &[u32],
+    from: u32,
+    at: u32,
+    peek: &mut dyn Peek,
+) -> Option<(u32, Pointer)> {
+    let (from, load) = (from as usize, (at as usize).checked_sub(1)?);
+    let Inst::BranchReg {
+        op: BranchOp::Br,
+        rn: to,
+        auth: Auth::No | Auth::With { .. },
+    } = decode(words[at as usize])
+    else {
+        return None;
+    };
+    let Inst::Load {
+        size: Size::D,
+        fill: Fill::Zero,
+        order: Order::No,
+        user: false,
+        rt,
+        addr: Addr::Imm {
+            rn,
+            wb: Wb::No,
+            off,
+        },
+    } = decode(*words.get(load)?)
+    else {
+        return None;
+    };
+    let code = Code {
+        words: words.get(..load)?,
+    };
+    let last = |before: usize| {
+        let (at, value) = code.last(rn, before, NEAR)?;
+        (at >= from).then_some((at, value))
+    };
+    let (first, base) = match last(load)? {
+        (at, Value::Place(place)) => (at, place),
+        (at, Value::Sum(of, add)) if of == rn => match last(at)? {
+            (at, Value::Place(place)) => (at, place + add),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let straight = |&word: &u32| decode(word).flow() == Flow::Next;
+    if rt != to || !words[first..load].iter().all(straight) {
+        return None;
+    }
+    let target = peek.pointer(base + i64::from(off))?;
+    // As far as a branch out of a unit goes.
+    let near = |by: i64| i32::try_from(by).is_ok();
+    let good = target % 4 == 0 && near(target - base) && near(target / 4);
+    good.then_some((
+        first as u32,
+        Pointer {
+            load: load as u32,
+            base,
+            target,
+        },
+    ))
 }
 
 struct Code<'a> {
@@ -44,7 +113,7 @@ struct Code<'a> {
 }
 
 impl Code<'_> {
-    fn targets(&self, at: usize, peek: &mut Peek<'_>) -> Option<Vec<u32>> {
+    fn targets(&self, at: usize, peek: &mut dyn Peek) -> Option<Vec<u32>> {
         let Inst::BranchReg {
             op: BranchOp::Br,
             rn,
@@ -77,7 +146,7 @@ impl Code<'_> {
             fill != Fill::Zero || matches!(extend, Extend::Sxtw | Extend::Sxtb | Extend::Sxth);
         let mut read = [0; MOST * 4];
         // There may be nothing behind a short table.
-        while !peek(table, read.get_mut(..count * bytes)?) {
+        while !peek.read(table, read.get_mut(..count * bytes)?) {
             count /= 2;
             if bound.is_some() || count == 0 {
                 return None;
@@ -230,7 +299,7 @@ mod tests {
 
     /// The targets of the last word but for those that a table leads to.
     fn found(words: &[u32], at: u32, table: (i64, &[u8])) -> Vec<u32> {
-        targets(words, at, &mut |offset, into| {
+        targets(words, at, &mut |offset: i64, into: &mut [u8]| {
             assert_eq!(offset, table.0);
             let count = into.len().min(table.1.len());
             into[..count].copy_from_slice(&table.1[..count]);

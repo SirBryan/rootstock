@@ -973,6 +973,7 @@ fn exchange(part: &Part, own: &mut Homes, plan: &Homes, class: Set) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use runtime::NoPeek;
     use state::{Features, Plan};
     use unit::Ctx;
 
@@ -991,7 +992,7 @@ mod tests {
     }
 
     fn reach(code: &[u32]) -> Region {
-        region(code, 0, 100, Ctx(0), &unit::Words::NONE, &mut |_, _| false)
+        region(code, 0, 100, Ctx(0), &unit::Words::NONE, &mut NoPeek)
     }
 
     /// The blocks and the parts.

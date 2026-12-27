@@ -10,7 +10,7 @@ use a64_tests::compare::compare_program;
 use a64_tests::places::{What, wrong};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use run_user::Tester;
-use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
+use runtime::{Hints, Host, NoPeek, Peek, Reach, Translate, Undone};
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, Unit};
 use xlate::{Request, Translator, translate};
@@ -45,7 +45,7 @@ impl Translate for Either {
         entry: u32,
         ctx: Ctx,
         hints: &Hints<'_>,
-        _: &mut Peek<'_>,
+        _: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
         if words.contains(&MARK) {
@@ -58,7 +58,7 @@ impl Translate for Either {
                 plan: &self.plan,
                 limit: 1,
             };
-            translate(&request, &mut |_, _| false, out);
+            translate(&request, &mut NoPeek, out);
         } else {
             // Some tables are read wrong.
             let mut peek = |offset: i64, into: &mut [u8]| {
@@ -620,7 +620,7 @@ fn a_store_that_is_missing_is_told() {
             limit: 512,
         };
         let mut unit = Unit::default();
-        translate(&request, &mut |_, _| false, &mut unit);
+        translate(&request, &mut NoPeek, &mut unit);
         assert_eq!(wrong(&unit, &words, &plan.map), [], "seed {seed}");
         // `mov [rbp + short], r64`, in a row of moves alone, which can be started again.
         let rows: Vec<_> = unit.side.windows(2).map(|w| (w[0], w[1].host)).collect();

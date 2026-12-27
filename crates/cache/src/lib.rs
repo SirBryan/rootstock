@@ -297,7 +297,7 @@ struct Inner {
     by_age: [[BTreeMap<u64, Key>; 2]; 2],
     /// How often a page has.
     ages: u64,
-    /// The digests of pages that `make_room` or `met_tag` dropped, until their frames change.
+    /// The digests of pages that `make_room` or `met` dropped, until their frames change.
     made_room: BTreeMap<Key, PageDigest>,
     /// For each frame, the words that met an address with a tag and are to take tags out, in order.
     tagged: BTreeMap<u64, Vec<u16>>,
@@ -615,6 +615,8 @@ struct ExitRecord {
     displacement: u32,
     /// Offset of the stub that asks for the link.
     stub: u32,
+    /// The displacement to [`Stub::Lookup`], if it may go there: [`unit::Exit::in_rax`]. Otherwise 0.
+    lookup: u32,
     /// The slot it is linked to, or [`NONE`]. The exits linked to one slot are a list, as thousands
     /// may be linked to one function: this one's neighbours in it, or [`NONE`].
     to: u32,
@@ -909,12 +911,13 @@ impl Cache {
         })
     }
 
-    /// An access of the instruction `origin` was done by hand for nothing but a tag in its address. True:
-    /// its unit is dropped, as one made from now on is to take the tag out, and [`Cache::tagged`] says so.
+    /// The runtime had to help the instruction `origin` for nothing but its address: an access with a tag in it, or a
+    /// branch by a pointer that led elsewhere when its unit was made. True: the unit is dropped, as one made from now
+    /// on is to do without help, and [`Cache::tagged`] says so.
     ///
-    /// The first time it is only noted, as making a unit costs as much as some three accesses by hand. A unit
+    /// The first time it is only noted, as making a unit costs as much as helping some three times. A unit
     /// from before the word was in [`Cache::tagged`] is dropped at once.
-    pub fn met_tag(&self, origin: &Origin) -> bool {
+    pub fn met(&self, origin: &Origin) -> bool {
         let frame = origin.key.frame;
         let Ok(word) = u16::try_from(origin.row.word) else {
             return false;
@@ -946,7 +949,7 @@ impl Cache {
         true
     }
 
-    /// Writes to `to` the words of a frame whose accesses are to take tags out, in order. A unit is right
+    /// Writes to `to` the words of a frame of which [`Cache::met`] said true, in order. A unit is right
     /// without them.
     pub fn tagged(&self, frame: u64, to: &mut Vec<u16>) {
         to.clear();
@@ -1002,7 +1005,8 @@ impl Cache {
     }
 
     /// Makes an exit jump straight to `to`. False, and nothing changes, if either unit is gone, `to`
-    /// is not where the exit goes, or rule 4 forbids the link.
+    /// is not where the exit goes, or rule 4 forbids the link; but then an exit that has its address in `rax` goes to
+    /// [`Stub::Lookup`] from now on.
     pub fn link(&self, exit: ExitId, to: Found) -> bool {
         let mut inner = self.inner.lock();
         let linked = inner.link(exit, to);
@@ -1735,13 +1739,23 @@ impl Inner {
         if !self.placed.make(slot) {
             return None;
         }
+        let lookup = match gates {
+            Some(gates) => Some(gates.lookup),
+            None => addresses.stub(Stub::Lookup, key.ctx),
+        };
         let mut exits = NONE;
         for (index, exit) in (0..).zip(view.exits()) {
             let (displacement, stub) = (at + exit.host + 1, at + code_len + index * EXIT_STUB_LEN);
+            let lookup = lookup.filter(|_| exit.in_rax);
+            let lookup = lookup.and_then(|to| {
+                let from = self.code[level].area.run(displacement);
+                x86::displacement(from, to)
+            });
             exits = self.add_exit(ExitRecord {
                 next: exits,
                 displacement,
                 stub,
+                lookup: lookup.unwrap_or(0),
                 to: NONE,
                 before: NONE,
                 after: NONE,
@@ -1845,10 +1859,18 @@ impl Inner {
         let straight = part(&from.key) == part(&target.key);
         let (from, target) = (from.key, target.key);
         // One context is one level, so both are in one area.
-        if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx || !reachable {
+        if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx {
             return false;
         }
-        let (level, at) = (level(from.ctx), self.exits[exit.0].displacement);
+        let (level, record) = (level(from.ctx), &self.exits[exit.0]);
+        let at = record.displacement;
+        if !reachable {
+            // It would ask in vain each time.
+            if record.lookup != 0 && record.to == NONE {
+                self.code[level].area.store(at, record.lookup);
+            }
+            return false;
+        }
         let to_host = if straight {
             Some(to.host)
         } else {

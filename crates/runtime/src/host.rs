@@ -334,9 +334,35 @@ pub trait Host: Memory {
     fn call_others(&mut self);
 }
 
-/// Reads guest memory at so many bytes from the first of the words that are translated. False: it can't
-/// be read. What it gives is a hint: a unit is right whatever memory holds, then or later.
-pub type Peek<'a> = dyn FnMut(i64, &mut [u8]) -> bool + 'a;
+/// Guest memory at so many bytes from the first of the words that are translated. What it gives is a hint: a unit is right
+/// whatever memory holds, then or later.
+pub trait Peek {
+    /// False: it can't be read.
+    fn read(&mut self, at: i64, to: &mut [u8]) -> bool;
+
+    /// Where the pointer there leads, from the first word on too. `None`: it can't be read, or whoever peeks is not to
+    /// know.
+    fn pointer(&mut self, at: i64) -> Option<i64> {
+        let _ = at;
+        None
+    }
+}
+
+impl<F: FnMut(i64, &mut [u8]) -> bool> Peek for F {
+    fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
+        self(at, to)
+    }
+}
+
+/// Nothing can be read.
+#[derive(Clone, Copy, Debug)]
+pub struct NoPeek;
+
+impl Peek for NoPeek {
+    fn read(&mut self, _: i64, _: &mut [u8]) -> bool {
+        false
+    }
+}
 
 /// What is known of a page beside its words. A unit is right whatever it says, and may be better for it.
 #[derive(Clone, Copy, Debug)]
@@ -368,7 +394,7 @@ pub trait Translate {
         entry: u32,
         ctx: Ctx,
         hints: &Hints<'_>,
-        peek: &mut Peek<'_>,
+        peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool;
 

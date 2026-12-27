@@ -5,7 +5,7 @@
 //! | Length | of all that follows, 4 bytes |
 //! | Notes | their length and then what is kept beside the code: [`Notes`] |
 //! | Entries | a word and where its code is |
-//! | Ways out | where the branch is in the code, and the ARM word it goes to, counted from the page's first |
+//! | Ways out | where the branch is in the code, with the top bit for [`Exit::in_rax`], and the ARM word it goes to, counted from the page's first |
 //! | Relocations | the places that depend on where the code lies, or on its page's address |
 //! | Words | those it was made from, unless they are left out: the digest in the notes does as well to compare |
 //! | Code | the rest |
@@ -53,6 +53,8 @@ pub(crate) struct Way {
     pub(crate) host: u32,
     /// Counted from the page's first word.
     pub(crate) word: i32,
+    /// [`Exit::in_rax`].
+    pub(crate) in_rax: bool,
 }
 
 impl Image {
@@ -161,7 +163,7 @@ pub(crate) fn write(
     let exits = unit.exits.iter().map(|exit| {
         let word = (exit.target % 4 == 0).then_some(exit.target / 4);
         let word = word.and_then(|word| i32::try_from(word).ok());
-        Ok(way(exit.host, word.ok_or(Malformed::Exits)?))
+        Ok(way(exit, word.ok_or(Malformed::Exits)?))
     });
     let exits = exits.collect::<Result<Vec<_>, _>>()?;
 
@@ -208,14 +210,19 @@ fn fill(bytes: &mut [u8], at: usize) {
     bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
 }
 
-fn way(host: u32, word: i32) -> [u8; 8] {
-    pair(host, word.cast_unsigned())
+/// In the place of a way out: the unit has its address in `rax`. No code is so long that it needs the bit.
+const IN_RAX: u32 = 1 << 31;
+
+fn way(exit: &Exit, word: i32) -> [u8; 8] {
+    let in_rax = if exit.in_rax { IN_RAX } else { 0 };
+    pair(exit.host | in_rax, word.cast_unsigned())
 }
 
 fn way_of(bytes: [u8; 8]) -> Way {
     Way {
-        host: number(&bytes, 0),
+        host: number(&bytes, 0) & !IN_RAX,
         word: number(&bytes, 4).cast_signed(),
+        in_rax: number(&bytes, 0) & IN_RAX != 0,
     }
 }
 
@@ -403,6 +410,7 @@ pub(crate) fn unpack(view: &View<'_>) -> Unit {
             .map(|way| Exit {
                 host: way.host,
                 target: i64::from(way.word) * 4,
+                in_rax: way.in_rax,
             })
             .collect(),
         relocs: view.relocs().flatten().collect(),
@@ -444,7 +452,7 @@ fn reloc_of(bytes: [u8; 13]) -> Option<Reloc> {
 }
 
 /// The stubs without a number, by their code. A new one goes to the end.
-pub(crate) const STUBS: [Stub; 20] = [
+pub(crate) const STUBS: [Stub; 21] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -465,6 +473,7 @@ pub(crate) const STUBS: [Stub; 20] = [
     Stub::Yield,
     Stub::FloatTrapped,
     Stub::Walk,
+    Stub::Moved,
 ];
 const OP: u32 = 1 << 16;
 const MEM: u32 = 2 << 16;
@@ -491,6 +500,7 @@ fn stub_code(stub: Stub) -> u32 {
         Stub::Yield => 17,
         Stub::FloatTrapped => 18,
         Stub::Walk => 19,
+        Stub::Moved => 20,
         Stub::Op(number) => OP | u32::from(number),
         Stub::Mem(number) => MEM | u32::from(number),
     }

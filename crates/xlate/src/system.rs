@@ -596,6 +596,7 @@ mod crc {
 mod tests {
     use alloc::string::String;
 
+    use runtime::NoPeek;
     use state::{Features, Plan};
     use unit::Unit;
 
@@ -617,7 +618,7 @@ mod tests {
             plan: &Plan::new(Features::default()),
             limit: 100,
         };
-        translate(&request, &mut |_, _| false, &mut unit);
+        translate(&request, &mut NoPeek, &mut unit);
         let places = 0..unit.code.len();
         let seen = places.filter_map(|at| {
             let mut all = pieces.iter();

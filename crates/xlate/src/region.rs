@@ -8,7 +8,7 @@ use runtime::Peek;
 use unit::{Ctx, Words};
 
 use crate::maps::members;
-use crate::switch::targets;
+use crate::switch::{pointer, targets};
 use crate::system::{DC_ZVA, IC_IVAU, cleans_address, cleans_set};
 
 /// The largest table of a branch in the unit, in entries of 4 bytes: one for each word from its first
@@ -92,6 +92,17 @@ impl Step {
     }
 }
 
+/// A pointer at a place that the code itself names, which one instruction loads and the next one goes to: with ADRP, how a
+/// library calls another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pointer {
+    /// The word of the load.
+    pub(crate) load: u32,
+    /// The value of the load's base register, and where the pointer led when it was peeked at: bytes from the first word.
+    pub(crate) base: i64,
+    pub(crate) target: i64,
+}
+
 /// What an instruction does to the flow of control: [`Flow`] without where to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -137,10 +148,20 @@ pub(crate) struct Region {
     /// The places of the steps that a branch through a register may go to, sorted. No step has the
     /// number of an empty one.
     pub(crate) switches: Vec<Vec<u32>>,
+    /// Sorted by their loads.
+    pub(crate) pointers: Vec<Pointer>,
     places: Places,
 }
 
 impl Region {
+    /// The pointer that the instruction at `word` loads and the next one goes to.
+    pub(crate) fn pointer(&self, word: u32) -> Option<Pointer> {
+        let at = self
+            .pointers
+            .binary_search_by_key(&word, |pointer| pointer.load);
+        at.ok().map(|at| self.pointers[at])
+    }
+
     /// The place of `word` among the steps.
     pub(crate) fn find(&self, word: i64) -> Option<usize> {
         self.places.of(word)
@@ -360,6 +381,8 @@ struct Reached {
     leaders: Words,
     /// Where the branches through a register with known targets are, and those.
     switches: Vec<(u32, Vec<u32>)>,
+    /// The pointers that other such branches go to, and the word that each one's place is computed from.
+    pointers: Vec<(u32, Pointer)>,
 }
 
 /// All that is reached from `entry`, `limit` words at most, but for the words in `ends` and what is reached from
@@ -371,7 +394,7 @@ fn reached(
     ctx: Ctx,
     ends: &Words,
     sure: bool,
-    peek: &mut Peek<'_>,
+    peek: &mut dyn Peek,
 ) -> Reached {
     let inside = |word: i64| {
         u32::try_from(word)
@@ -381,11 +404,13 @@ fn reached(
     let (mut seen, mut leaders) = (Words::NONE, Words::NONE);
     leaders.add(entry);
     let mut switches = Vec::new();
+    let mut pointers = Vec::new();
     let mut open = Vec::from([entry]);
     // The branches backwards, from and to.
     let mut back = Vec::new();
     let mut count = 0;
-    while let Some(mut word) = open.pop() {
+    while let Some(start) = open.pop() {
+        let mut word = start;
         while let Some(&raw) = words.get(word as usize)
             && !seen.has(word)
             && count < limit
@@ -395,7 +420,9 @@ fn reached(
             let (after, kind) = ways(raw, word, ctx, sure);
             if kind == Kind::JumpReg {
                 let targets = targets(words, word, peek);
-                if !targets.is_empty() {
+                if targets.is_empty() {
+                    pointers.extend(pointer(words, start, word, peek));
+                } else {
                     targets.iter().for_each(|&to| leaders.add(to));
                     open.extend(&targets);
                     switches.push((word, targets));
@@ -445,6 +472,7 @@ fn reached(
         seen,
         leaders,
         switches,
+        pointers,
     }
 }
 
@@ -497,7 +525,7 @@ pub(crate) fn region(
     limit: u32,
     ctx: Ctx,
     ends: &Words,
-    peek: &mut Peek<'_>,
+    peek: &mut dyn Peek,
 ) -> Region {
     let mut sure = false;
     loop {
@@ -527,6 +555,7 @@ fn steps(words: &[u32], ctx: Ctx, reached: Reached, sure: bool) -> Option<Region
         seen,
         leaders,
         switches: mut branches,
+        pointers,
     } = reached;
     let places = Places::new(seen);
     for (_, targets) in &mut branches {
@@ -540,6 +569,15 @@ fn steps(words: &[u32], ctx: Ctx, reached: Reached, sure: bool) -> Option<Region
             targets.clear();
         }
     }
+    // The base is what it is said to be only on the way straight on from ADRP.
+    let straight = |&(from, pointer): &(u32, Pointer)| {
+        let is_on_the_way = |word: u32| places.of(word.into()).is_some() && !leaders.has(word);
+        (from + 1..=pointer.load + 1)
+            .all(is_on_the_way)
+            .then_some(pointer)
+    };
+    let mut pointers: Vec<Pointer> = pointers.iter().filter_map(straight).collect();
+    pointers.sort_unstable_by_key(|pointer| pointer.load);
     let mut steps = Vec::with_capacity(places.count());
     let all = places.words.0.iter().zip((0..).step_by(64));
     let all = all.flat_map(|(&all, first)| members(all).map(move |at| first + at as u32));
@@ -596,6 +634,7 @@ fn steps(words: &[u32], ctx: Ctx, reached: Reached, sure: bool) -> Option<Region
     Some(Region {
         steps,
         switches,
+        pointers,
         places,
     })
 }
@@ -646,14 +685,12 @@ fn flags(steps: &mut [Step]) {
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use runtime::NoPeek;
 
     use super::*;
 
     fn reach(words: &[u32], entry: u32, limit: u32) -> Vec<Step> {
-        region(words, entry, limit, Ctx::EL1, &Words::NONE, &mut |_, _| {
-            false
-        })
-        .steps
+        region(words, entry, limit, Ctx::EL1, &Words::NONE, &mut NoPeek).steps
     }
 
     const RET: u32 = 0xd65f_03c0;
@@ -728,7 +765,7 @@ mod tests {
         let mut ends = Words::NONE;
         let mut reach = |entry, end| {
             ends.add(end);
-            let region = region(&code, entry, 100, Ctx::EL1, &ends, &mut |_, _| false);
+            let region = region(&code, entry, 100, Ctx::EL1, &ends, &mut NoPeek);
             let jumps = region.steps.iter().map(|step| step.jump);
             (words(&region.steps), jumps.collect::<Vec<_>>())
         };
@@ -750,7 +787,7 @@ mod tests {
         let reach = |entry, ends: &[u32]| {
             let mut words = Words::NONE;
             ends.iter().for_each(|&end| words.add(end));
-            let steps = region(&code, entry, 100, Ctx::EL1, &words, &mut |_, _| false).steps;
+            let steps = region(&code, entry, 100, Ctx::EL1, &words, &mut NoPeek).steps;
             let words: Vec<u32> = steps.iter().map(|step| step.word).collect();
             (words, leaders(&steps))
         };
@@ -818,7 +855,7 @@ mod tests {
 
     /// Which instructions start with the pages of programs open.
     fn open(code: &[u32]) -> Vec<bool> {
-        let mut region = region(code, 0, 100, Ctx::EL1, &Words::NONE, &mut |_, _| false);
+        let mut region = region(code, 0, 100, Ctx::EL1, &Words::NONE, &mut NoPeek);
         region.open_for_users();
         region.steps.iter().map(|step| step.open).collect()
     }

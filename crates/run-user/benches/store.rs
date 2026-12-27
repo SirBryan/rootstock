@@ -24,7 +24,7 @@ mod bench {
     use cache::store::{Kept, PageDigest, Room, Store};
     use cache::{Cache, Image, Key};
     use run_user::{Code, StoreFile, identity};
-    use runtime::{Hints, Translate};
+    use runtime::{Hints, NoPeek, Translate};
     use state::{Features, Plan};
     use unit::{Ctx, SpaceId, Unit};
     use xlate::Translator;
@@ -129,7 +129,7 @@ mod bench {
                         (at * APART) as u32,
                         Ctx(0),
                         &Hints::NONE,
-                        &mut |_, _| false,
+                        &mut NoPeek,
                         &mut unit,
                     );
                     unit

@@ -37,7 +37,7 @@ impl Translate for Either {
         entry: u32,
         ctx: Ctx,
         hints: &Hints<'_>,
-        peek: &mut Peek<'_>,
+        peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
         if words.contains(&MARK) {

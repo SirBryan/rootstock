@@ -76,7 +76,7 @@ pub struct Request<'a> {
 /// The words' address is not asked for, as no unit has an address in it but by a relocation.
 ///
 /// `peek` reads the tables of the code's switches. The unit is right whatever it gives.
-pub fn translate(request: &Request<'_>, peek: &mut Peek<'_>, out: &mut Unit) {
+pub fn translate(request: &Request<'_>, peek: &mut dyn Peek, out: &mut Unit) {
     let limit = request.limit.max(1);
     let (words, entry, ctx) = (request.words, request.entry, request.ctx);
     let mut region = region::region(words, entry, limit, ctx, request.ends, peek);
@@ -124,6 +124,7 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
 
 #[cfg(test)]
 mod tests {
+    use runtime::NoPeek;
     use state::Features;
     use unit::Reloc;
 
@@ -147,7 +148,7 @@ mod tests {
                     plan: &plan,
                     limit: 1,
                 };
-                translate(&request, &mut |_, _| false, &mut unit);
+                translate(&request, &mut NoPeek, &mut unit);
                 let has = |bytes: [u8; 3]| unit.code.windows(3).any(|three| three == bytes);
                 (has(CLAC), has(STAC), unit)
             };
@@ -189,7 +190,7 @@ mod tests {
                 limit: 5,
             };
             let mut unit = Unit::default();
-            translate(&request, &mut |_, _| false, &mut unit);
+            translate(&request, &mut NoPeek, &mut unit);
             let calls = unit.relocs.iter().filter_map(|reloc| match reloc {
                 Reloc::Stub {
                     at,

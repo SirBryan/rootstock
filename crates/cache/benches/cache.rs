@@ -203,6 +203,7 @@ fn template() -> Unit {
             .map(|host| Exit {
                 host: host as u32,
                 target: 0,
+                in_rax: false,
             })
             .into(),
         relocs: vec![

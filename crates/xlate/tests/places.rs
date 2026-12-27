@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use a64::{Flow, Inst, decode};
 use a64_tests::places::wrong;
+use runtime::NoPeek;
 use state::{Features, Plan};
 use unit::{Ctx, Unit};
 use xlate::{Request, translate};
@@ -67,7 +68,7 @@ fn every_unit_of_a_file_has_its_registers_where_it_says() {
                                 limit: 512,
                             };
                             let mut unit = Unit::default();
-                            translate(&request, &mut |_, _| false, &mut unit);
+                            translate(&request, &mut NoPeek, &mut unit);
                             units.fetch_add(1, Ordering::Relaxed);
                             let wrong = wrong(&unit, words, &plan.map);
                             let Some(first) = wrong.first() else { continue };

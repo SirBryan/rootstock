@@ -25,7 +25,7 @@ use slots::Slots;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use exchange::exchange;
 pub use host::{
-    Access, AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next,
+    Access, AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next, NoPeek,
     PAGE_WORDS, Part, Peek, Reach, SysReg, Translate, Undone,
 };
 pub use registers::{give, take};
@@ -445,8 +445,10 @@ impl<'a> Runtime<'a> {
                 // What the file has wrong is translated again.
                 None | Some(Err(PlaceError::OutOfReach)) => {
                     clear(&mut self.unit);
-                    let mut peek = |offset: i64, to: &mut [u8]| {
-                        host.peek(vcpu, va_page.wrapping_add_signed(offset), to)
+                    let mut peek = Peeks {
+                        host,
+                        vcpu,
+                        va_page,
                     };
                     self.cache.tagged(frame, &mut self.tagged);
                     let before = word.checked_sub(1).map(|before| words[before as usize]);
@@ -732,15 +734,21 @@ impl<'a> Runtime<'a> {
     /// Notes that `origin` was done by hand, for a tag alone if `tag`. If other code is to do it from now on,
     /// the vCPU leaves the unit.
     fn met(&self, tag: bool, origin: &Origin) -> Option<Way> {
-        if !tag || !self.cache.met_tag(origin) {
-            return None;
+        (tag && self.is_outdated(origin)).then(|| Way::To(origin.pc.wrapping_add(4), None))
+    }
+
+    /// Notes that the code of `origin` was made for another address than it has met. True: other code is to do it from
+    /// now on, and the unit is gone.
+    fn is_outdated(&self, origin: &Origin) -> bool {
+        if !self.cache.met(origin) {
+            return false;
         }
         if let Some(kept) = self.kept
             && let Some(digest) = self.cache.digest(&origin.key)
         {
             kept.outdate(digest, origin.key.ctx, origin.row.word);
         }
-        Some(Way::To(origin.pc.wrapping_add(4), None))
+        true
     }
 
     /// Goes on in the unit behind the instruction `origin`, which was done here and not by its code.
@@ -849,6 +857,10 @@ impl<'a> Runtime<'a> {
                 }
                 return way;
             }
+            Stub::Moved => {
+                self.is_outdated(origin);
+                return Some(Way::To(value, None));
+            }
             Stub::Tlbi | Stub::Ic | Stub::Dc | Stub::At => host.maintain(vcpu, word, value),
             Stub::DsbIsh => {
                 // No access before it may still be on its way. A host may come here by `syscall` and go back
@@ -882,6 +894,27 @@ impl<'a> Runtime<'a> {
             &mut vcpu.cpu,
             map.unwrap_or(&self.plan.map),
         );
+    }
+}
+
+/// What the vCPU can read, for a translation of the page at `va_page`.
+struct Peeks<'a, H> {
+    host: &'a mut H,
+    vcpu: &'a Vcpu,
+    va_page: u64,
+}
+
+impl<H: Host> Peek for Peeks<'_, H> {
+    fn read(&mut self, at: i64, to: &mut [u8]) -> bool {
+        self.host
+            .peek(self.vcpu, self.va_page.wrapping_add_signed(at), to)
+    }
+
+    fn pointer(&mut self, at: i64) -> Option<i64> {
+        let mut pointer = [0; 8];
+        let read = self.read(at, &mut pointer);
+        let pointer = u64::from_le_bytes(pointer);
+        read.then(|| pointer.wrapping_sub(self.va_page).cast_signed())
     }
 }
 

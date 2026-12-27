@@ -717,7 +717,7 @@ impl Translate for One {
         entry: u32,
         _: Ctx,
         _: &Hints<'_>,
-        _: &mut Peek<'_>,
+        _: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
         const NOP: u8 = 0x90;
@@ -739,6 +739,7 @@ impl Translate for One {
             out.exits.push(Exit {
                 host,
                 target: i64::from(entry) * 4 + by.cast_signed(),
+                in_rax: false,
             });
             out.code.extend([JMP, 0, 0, 0, 0]);
         }

@@ -233,6 +233,7 @@ fn exit(out: &mut Unit, to: u32) {
     out.exits.push(Exit {
         host: out.code.len() as u32,
         target: i64::from(to) * 4,
+        in_rax: false,
     });
     out.code.extend([JMP, 0, 0, 0, 0]);
 }
@@ -244,13 +245,13 @@ impl Translate for Translator {
         entry: u32,
         ctx: Ctx,
         hints: &Hints<'_>,
-        peek: &mut Peek<'_>,
+        peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
         self.made += 1;
         // The offset is from the first word, whatever the entry, and may be before it.
         let mut found = [0; 8];
-        assert!(peek(-16, &mut found));
+        assert!(peek.read(-16, &mut found));
         assert_eq!(u64::from_le_bytes(found), memory(PAGE - 16));
         assert_eq!(ctx.has(Ctx::FP_ONE_NAN), entry > FPCR_AT, "at {entry}");
         out.entries.push(EntryPoint {

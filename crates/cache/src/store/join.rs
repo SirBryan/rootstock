@@ -150,6 +150,7 @@ impl<'a> Group<'a> {
                     None | Some(&NOWHERE) => unit.exits.push(Exit {
                         host,
                         target: i64::from(way.word) * 4,
+                        in_rax: way.in_rax,
                     }),
                     Some(to) => {
                         let distance = to.wrapping_sub(host + 5);
@@ -247,7 +248,12 @@ mod tests {
                     code[4..].fill(0);
                     let word = i64::from(random.below(3 * NEAR)) - i64::from(NEAR);
                     let (host, target) = (host + 3, word * 4);
-                    unit.exits.push(Exit { host, target });
+                    let in_rax = random.below(2) == 0;
+                    unit.exits.push(Exit {
+                        host,
+                        target,
+                        in_rax,
+                    });
                 }
                 1 => unit.relocs.push(Reloc::Stub {
                     at: host + 2,
@@ -321,7 +327,9 @@ mod tests {
             let out = one.exits.iter().find(|out| out.host == host);
             match entry {
                 Some(entry) => out.is_none() && (host + 5).wrapping_add(to) == entry.host,
-                None => out.is_some_and(|out| out.target == exit.target),
+                None => {
+                    out.is_some_and(|out| (out.target, out.in_rax) == (exit.target, exit.in_rax))
+                }
             }
         });
         rows && relocs && exits && code == part.code

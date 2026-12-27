@@ -45,7 +45,7 @@ pub use sums::PageDigest;
 use sums::sum;
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x08";
+pub const MAGIC: [u8; 8] = *b"rootstk\x09";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -437,7 +437,11 @@ mod tests {
                 x,
                 v: [Home::Reg(31); 32],
             }],
-            exits: vec![Exit { host: 3, target }],
+            exits: vec![Exit {
+                host: 3,
+                target,
+                in_rax: false,
+            }],
             relocs,
         }
     }

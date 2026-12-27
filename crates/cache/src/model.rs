@@ -151,6 +151,11 @@ impl Random {
 /// start, `nop`s, `jmp`.
 const STAMP: u32 = 27;
 
+/// Whether the unit of this word goes to [`Stub::Lookup`] by itself once its jump may not be linked.
+fn asks_itself(word: u32) -> bool {
+    word % 2 == 1
+}
+
 fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
     let mut code = vec![0; 8];
     code.extend(from.to_le_bytes());
@@ -165,6 +170,7 @@ fn translate(word: u32, target: i64, from: u64, version: u32) -> Unit {
         exits: vec![Exit {
             host: STAMP,
             target,
+            in_rax: asks_itself(word),
         }],
         relocs: vec![Reloc::GuestPc {
             at: 0,
@@ -185,6 +191,8 @@ struct Vcpu<'a> {
     followed: u64,
     looked_up: u64,
     kept: u64,
+    /// Jumps that went to [`Stub::Lookup`].
+    asked: u64,
 }
 
 impl Vcpu<'_> {
@@ -331,7 +339,7 @@ impl Vcpu<'_> {
                 && self.linked >= 100
                 && self.followed >= 100
                 && self.looked_up >= 25
-                && self.kept >= 10
+                && self.kept.min(self.asked) >= 10
             {
                 enough = true;
                 self.guest.enough.fetch_add(1, Ordering::Relaxed);
@@ -411,6 +419,11 @@ impl Vcpu<'_> {
                     }
                 }
                 let next = self.run(host, pc);
+                if [self.at.0, self.at.gates().map_or(0, |gates| gates.lookup)].contains(&next) {
+                    assert!(asks_itself((pc % PAGE / 4) as u32), "it has no address");
+                    self.asked += 1;
+                    break;
+                }
                 // SAFETY: a stub's bytes, written before the unit could be found, or a unit's.
                 let stub = unsafe { (next as *const [u8; 5]).read_volatile() };
                 // No unit begins with such an address.
@@ -572,7 +585,8 @@ fn no_vcpu_runs_what_was_dropped() {
         ),
     };
     let (user, kernel) = (level(), level());
-    let link = user.code.run(0);
+    // Where no unit is.
+    let link = user.code.run(0) - 0x1000;
     let cache = Cache::new(user, kernel, VCPUS, ENTRIES).taking(NOTES);
     let map = || core::array::from_fn(|page| AtomicU64::new(mapping(0, page as u64)));
     let guest = Guest {
@@ -607,6 +621,7 @@ fn no_vcpu_runs_what_was_dropped() {
                     followed,
                     looked_up,
                     kept: 0,
+                    asked: 0,
                 };
                 // A failed vCPU must not leave the others waiting for its `quiet`.
                 let went = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| vcpu.go()));

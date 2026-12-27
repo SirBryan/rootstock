@@ -827,7 +827,7 @@ mod tests {
             entry: u32,
             _: Ctx,
             _: &Hints<'_>,
-            _: &mut Peek<'_>,
+            _: &mut dyn Peek,
             out: &mut Unit,
         ) -> bool {
             out.code.extend(self.0);

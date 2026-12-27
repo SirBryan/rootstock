@@ -183,6 +183,8 @@ pub(crate) enum Away {
     Through(Stub, u32),
     /// To a stub that does the instruction, after which the vCPU goes on through a lookup.
     For(Stub),
+    /// To the runtime, which does the branch at this word to the address in `rax`, not where the unit was made for.
+    Moved(u32),
     /// To the runtime, which does the access by hand, and then to the next instruction by a way out.
     ByHand,
     /// To other code for the instruction, the step with this number, and back to what follows it.
@@ -718,11 +720,55 @@ impl<'a> Emitter<'a> {
 
     /// Has the cache let a branch, whose displacement is aligned for it, lead to the code of an ARM word.
     pub(crate) fn exit_from(&mut self, from: Near, word: i64) {
+        self.exit_to(from, word * 4, false);
+    }
+
+    fn exit_to(&mut self, from: Near, target: i64, in_rax: bool) {
         debug_assert!(self.is_ready_to_leave(), "{:?}", self.steps[self.at]);
         self.out.exits.push(Exit {
             host: Asm::displacement(from) - 1,
-            target: word * 4,
+            target,
+            in_rax,
         });
+    }
+
+    /// Behind the load of a pointer into `rt`, by an address counted from `base`: if the next instruction goes there, and it
+    /// still leads where it did when this unit was made, goes there too, by a branch out of the unit like any other. After
+    /// the load was done by hand the next instruction does it.
+    ///
+    /// With another pointer the runtime has the unit made again, once: many a pointer leads to a function that replaces it
+    /// at the first call, which is when the unit is made. From then on, the next instruction does it.
+    pub(crate) fn go_where_it_leads(&mut self, rt: Reg, base: Gpr) {
+        // With the feature, each instruction is to be seen by itself.
+        let known = self.region.pointer(self.word());
+        let Some(pointer) = known.filter(|_| !cfg!(feature = "count")) else {
+            return;
+        };
+        let loaded = self.home(rt).unwrap_or(RAX);
+        if loaded == base || !self.is_ready_to_leave() {
+            return;
+        }
+        // It moves with the place it was loaded from.
+        let by = (pointer.target - pointer.base) as i32;
+        self.asm.lea(Width::B64, RCX, Mem::at(base, by));
+        if loaded != RAX {
+            self.asm.mov(Width::B64, RAX, loaded);
+        }
+        self.asm.alu(Width::B64, Alu::Cmp, RCX, RAX);
+        let branch = pointer.load + 1;
+        let again = !self.is_tagged(branch);
+        let other = if again {
+            let other = self.asm.jump_if(Cc::Ne);
+            self.lead_out(other, Away::Moved(branch), false);
+            None
+        } else {
+            Some(self.asm.skip_if(Cc::Ne))
+        };
+        let exit = self.asm.exit();
+        self.exit_to(exit, pointer.target, true);
+        if let Some(other) = other {
+            self.asm.land(other);
+        }
     }
 
     /// Whether other units can be entered from here as things are.
@@ -765,6 +811,10 @@ impl<'a> Emitter<'a> {
                 Away::Address(register) => {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.look_up(register);
+                }
+                Away::Moved(branch) => {
+                    self.push_row(self.asm.position(), branch, FlagsAt::Saved, NEVER);
+                    self.stub(Stub::Moved);
                 }
                 Away::Through(stub, back) => {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);

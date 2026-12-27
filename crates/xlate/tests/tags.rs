@@ -40,7 +40,7 @@ impl Translate for Counting {
         entry: u32,
         ctx: Ctx,
         hints: &Hints<'_>,
-        peek: &mut Peek<'_>,
+        peek: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
         self.counts.made.update(|made| made + 1);

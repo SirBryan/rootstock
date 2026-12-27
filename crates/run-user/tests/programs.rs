@@ -353,6 +353,90 @@ fn a_second_run_takes_its_code_from_the_translation_file() {
     }
 }
 
+/// A library may choose a function at the first call: until then the pointer leads to another one, which replaces it. The
+/// unit made at that call knows the first, and the file is to have one that knows the second.
+#[test]
+fn the_translation_file_has_the_pointer_that_a_library_chose_at_its_first_call() {
+    // Words behind CODE, and the pointer, at the start of the other segment's data.
+    const LOOP: usize = 2;
+    const STUB: usize = 8;
+    const CHOOSES: usize = 16;
+    const CHOSEN: usize = 24;
+    const TO_POINTER: u32 = 0x9000_0030; // adrp x16, 16 KiB ahead
+    const RET: u32 = 0xd65f_03c0;
+    let at = |word: usize| CODE + word as u32 * 4;
+    let mut code = Vec::new();
+    let mut put = |word: usize, words: &[u32]| {
+        code.resize(word, 0);
+        code.extend(words);
+    };
+    put(0, &[movz(0, 0, 0), movz(20, 9, 0)]);
+    let looped = [
+        0x9400_0000 | (STUB - LOOP) as u32, // bl stub
+        0xf100_0694,                        // subs x20, x20, #1
+        0x54ff_ffc1,                        // b.ne, to the bl
+    ];
+    put(LOOP, &looped);
+    put(LOOP + looped.len(), &call(EXIT));
+    put(
+        STUB,
+        &[TO_POINTER, ldr(16, 16) | (DATA / 8) << 10, 0xd61f_0200],
+    ); // br x16
+    put(CHOOSES, &address(17, at(CHOSEN)));
+    let replaces = [
+        TO_POINTER,
+        str(17, 16) | (DATA / 8) << 10,
+        add(0, 0, 10),
+        RET,
+    ];
+    put(CHOOSES + 2, &replaces);
+    put(CHOSEN, &[add(0, 0, 1), RET]);
+    let pointer = BASE + u64::from(at(CHOOSES));
+    let file = elf(
+        3,
+        0,
+        &[
+            Segment {
+                rights: READ | EXECUTE,
+                code,
+                data: Vec::new(),
+            },
+            Segment {
+                rights: READ | WRITE,
+                code: Vec::new(),
+                data: pointer.to_le_bytes().to_vec(),
+            },
+        ],
+    );
+    let program = Program {
+        file: &file,
+        path: b"/program",
+        arguments: &[b"program"],
+        environment: &[],
+    };
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pointer.store");
+    let _ = std::fs::remove_file(&path);
+    let plan = Plan::new(Features::default());
+    // How many units had to be made again.
+    let run = || {
+        let store = StoreFile::open(&path).unwrap();
+        let kept = Kept::open(&store, identity(&plan, HWCAP).unwrap(), Room::of(8 << 20));
+        let end = run_user::run_then(
+            &program,
+            HWCAP,
+            &mut StdOs::new().unwrap(),
+            &mut Translator::new(plan.clone()),
+            &plan,
+            Some(&kept),
+            |cache| cache.tally().tagged,
+        );
+        let (end, again) = end.unwrap();
+        assert_eq!(end, End::Status(10 + 8));
+        again
+    };
+    assert_eq!([run(), run(), run()], [1, 0, 0]);
+}
+
 /// The code for another CPU may be instructions that this one has not, or registers it does not move.
 #[test]
 fn units_made_for_other_features_of_the_host_are_not_taken_from_the_translation_file() {

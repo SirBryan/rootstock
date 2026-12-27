@@ -274,6 +274,9 @@ pub struct Exit {
     pub host: u32,
     /// The ARM address it goes to, in bytes from the request's first word.
     pub target: i64,
+    /// `rax` has that address. So where the unit may not be linked to it, as the code there is not for all who run this
+    /// unit, the branch goes to [`Stub::Lookup`] from then on.
+    pub in_rax: bool,
 }
 
 /// Where translated code asks the runtime.
@@ -306,6 +309,8 @@ pub enum Stub {
     Wfe,
     Sev,
     Yield,
+    /// `rax` is the ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made.
+    Moved,
     /// A rare operation without a memory access. 0: all that the instruction does.
     Op(u16),
     /// A rare form of a memory access.
@@ -513,6 +518,7 @@ mod tests {
             exits: vec![Exit {
                 host: 3,
                 target: -8,
+                in_rax: false,
             }],
             ..Unit::default()
         }

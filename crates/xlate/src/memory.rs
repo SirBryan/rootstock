@@ -134,6 +134,7 @@ impl Emitter<'_> {
                 let place = self.allowed(user, addr);
                 self.load(w, fill, rt, place.at);
                 self.write_back(place);
+                self.go_where_it_leads(rt, place.at.base);
             }
             Inst::LoadAuth {
                 rt, rn, wb, off, ..

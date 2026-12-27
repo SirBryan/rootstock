@@ -1,0 +1,204 @@
+//! Stubs through which one library calls another: a pointer from memory, and a branch to where it leads. A unit has a
+//! straight way to where it led when the unit was made, and has to be right for every other one.
+#![cfg(target_arch = "x86_64")]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use a64_tests::case::Case;
+use a64_tests::compare::compare_program;
+use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
+use run_user::Tester;
+use runtime::{Hints, Host, Peek, Reach, Translate, Undone};
+use state::{Cpu, Features, Plan, Vcpu};
+use unit::{Ctx, Reloc, Stub, Unit};
+use xlate::Translator;
+
+/// Where the pointer is, in the window.
+const POINTER: usize = 0x340;
+
+/// `adrp`, from the word at `at` to the window's page.
+fn adrp(register: u32, at: usize) -> u32 {
+    let from = CODE_AT + at as u64 * 4;
+    let pages = ((WINDOW_AT >> 12).wrapping_sub(from >> 12) & 0x1f_ffff) as u32;
+    0x9000_0000 | (pages & 3) << 29 | (pages >> 2) << 5 | register
+}
+
+const fn add(to: u32, from: u32, imm: u32) -> u32 {
+    0x9100_0000 | imm << 10 | from << 5 | to
+}
+
+const fn ldr(to: u32, base: u32, at: u32) -> u32 {
+    0xf940_0000 | (at / 8) << 10 | base << 5 | to
+}
+
+const fn br(register: u32) -> u32 {
+    0xd61f_0000 | register << 5
+}
+
+/// The stubs, at the word `at`: as programs have them, as libraries of arm64e do (`braa x16, x17`), and with registers that
+/// may have a host register, the base's own too.
+fn stubs(at: usize) -> [Vec<u32>; 4] {
+    let offset = POINTER as u32;
+    [
+        vec![adrp(16, at), ldr(16, 16, offset), br(16)],
+        vec![
+            adrp(17, at),
+            add(17, 17, offset),
+            ldr(16, 17, 0),
+            0xd71f_0a11,
+        ],
+        vec![adrp(8, at), ldr(1, 8, offset), br(1)],
+        vec![adrp(1, at), ldr(1, 1, offset), br(1)],
+    ]
+}
+
+/// Calls a stub six times. X20 counts, and X21 and X22 are the pointers that are in memory in turn, each for two calls.
+/// The first function adds 1 to X0, the second 16; X19 has the window's address.
+fn program(stub: usize) -> Case {
+    let mut words = vec![
+        0xd280_00d4, // mov x20, #6
+        0x9400_0008, // loop: bl stub
+        0x3600_00b4, // tbz x20, #0, over the swap
+        0xf901_a276, // str x22, [x19, #POINTER]
+        0xaa15_03f7, // mov x23, x21
+        0xaa16_03f5, // mov x21, x22
+        0xaa17_03f6, // mov x22, x23
+        0xf100_0694, // subs x20, x20, #1
+        0x5400_0000, // b.ne loop, below
+    ];
+    let end = words.len();
+    words[end - 1] |= ((1 - (end as i32 - 1)) as u32 & 0x7_ffff) << 5 | 1;
+    words.push(0); // b, to the end
+    words[1] = 0x9400_0000 | (words.len() - 1) as u32;
+    words.extend(&stubs(words.len())[stub]);
+    let functions = words.len();
+    for imm in [1, 16] {
+        words.extend([add(0, 0, imm), 0xd65f_03c0]); // ret
+    }
+    words[end] = 0x1400_0000 | (words.len() - end) as u32;
+    let mut state = State {
+        x: core::array::from_fn(|n| n as u64 * 0x1_0001),
+        sp: WINDOW_AT + 0x2000,
+        pc: CODE_AT,
+        nzcv: 0,
+        v: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    let at = |word: usize| CODE_AT + word as u64 * 4;
+    let [one, two] = [at(functions), at(functions + 2)];
+    (state.x[19], state.x[21], state.x[22]) = (WINDOW_AT, one, two);
+    let mut memory = Box::new([0; WINDOW_BYTES]);
+    memory[POINTER..][..8].copy_from_slice(&one.to_le_bytes());
+    Case {
+        words,
+        state,
+        memory,
+    }
+}
+
+fn tester() -> Result<Tester<Translator>, run_user::Error> {
+    let plan = Plan::new(Features::default());
+    Tester::new(Translator::new(plan.clone()), plan)
+}
+
+#[test]
+fn a_stub_goes_where_its_pointer_leads_now() {
+    let mut tester = tester().unwrap();
+    for stub in 0..4 {
+        let mut case = program(stub);
+        let mut window = Window {
+            at: WINDOW_AT,
+            bytes: &mut case.memory,
+        };
+        let outcome = tester.run(&case.words, &mut case.state, &mut window);
+        assert_eq!(outcome, Outcome::Done, "stub {stub}");
+        assert_eq!(case.state.x[0], 4 + 2 * 16, "stub {stub}");
+    }
+}
+
+#[test]
+fn a_stub_can_be_left_and_entered_again_at_any_instruction() {
+    let mut tester = tester().unwrap();
+    for stub in 0..4 {
+        assert_eq!(compare_program(&mut tester, &program(stub)), None);
+    }
+}
+
+/// Translates as [`Translator`], and notes of each unit with a pointer whether it asks for another one with another pointer.
+struct Noting {
+    translator: Translator,
+    asks: Rc<RefCell<Vec<bool>>>,
+}
+
+impl Translate for Noting {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        let done = self
+            .translator
+            .translate(words, entry, ctx, hints, peek, out);
+        let moved = |reloc: &Reloc| {
+            matches!(
+                reloc,
+                Reloc::Stub {
+                    id: Stub::Moved,
+                    ..
+                }
+            )
+        };
+        if out.exits.iter().any(|exit| exit.in_rax) {
+            self.asks.borrow_mut().push(out.relocs.iter().any(moved));
+        }
+        done
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.translator.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.translator.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.translator.reach(vcpu, word)
+    }
+}
+
+#[test]
+fn a_stub_whose_pointer_changes_again_and_again_is_made_again_once() {
+    // The last loads the pointer over the base, in a register of the host: nothing to compare it with is left.
+    for stub in 0..3 {
+        let plan = Plan::new(Features::default());
+        let asks = Rc::<RefCell<Vec<bool>>>::default();
+        let translator = Noting {
+            translator: Translator::new(plan.clone()),
+            asks: asks.clone(),
+        };
+        let mut tester = Tester::new(translator, plan).unwrap();
+        let mut case = program(stub);
+        case.words[0] = 0xd280_0514; // mov x20, #40
+        let mut window = Window {
+            at: WINDOW_AT,
+            bytes: &mut case.memory,
+        };
+        let outcome = tester.run(&case.words, &mut case.state, &mut window);
+        assert_eq!(outcome, Outcome::Done, "stub {stub}");
+        assert_eq!(case.state.x[0], 20 + 20 * 16, "stub {stub}");
+        assert_eq!(*asks.borrow(), [true, false], "stub {stub}");
+    }
+}
