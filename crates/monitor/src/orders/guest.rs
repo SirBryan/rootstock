@@ -5,6 +5,7 @@
 //! that is linked, or wherever the list says, as a branch to a register does. So a program's code does nothing, and is
 //! wrong only where it is another page's than the vCPU may run. A unit holds two that do the same: the second is for who
 //! comes back to the middle.
+use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
@@ -62,6 +63,8 @@ pub(crate) enum Do {
     Dsb,
     /// Places a [region](cache::regions) of these two pages, by their frames and addresses, that begins at the first one.
     Region([(u64, u64); 2]),
+    /// The same of three pages.
+    Wide([(u64, u64); 3]),
     /// EL0 asks for another unit in place of the one that it is in, which goes alone. In a region it asks for nothing.
     Met,
     /// Has all units of EL0 go by [where they stopped](Cache::go_by), and stop where any way on begins.
@@ -125,7 +128,7 @@ const STUB_LEN: u32 = 5;
 /// So far behind the others is the stub for a branch that asks.
 const ASKS: u64 = 16;
 
-/// A region has two of these pieces, that of the second page behind that of the first, and this in place of what does nothing.
+/// A region has a piece for each page, one behind the other. Each begins with this, how many there are, and which one it is.
 const PIECE: u32 = 32;
 const IN_REGION: u8 = 0x9b;
 const INT3: u8 = 0xcc;
@@ -454,17 +457,14 @@ impl<'a> Own<'a> {
         }
     }
 
-    /// The start of the unit's code, of which there is a piece at `host`, and whether it is a region.
-    fn region(host: u64) -> Option<u64> {
-        // SAFETY: only read, in the unit's code, behind its first instruction and in its jumps.
-        let is_so = |at: u64, byte: u8| unsafe { (at as *const u8).read_volatile() } == byte;
-        if !is_so(host + 1, IN_REGION) {
-            None
-        } else if is_so(host + 2, IN_REGION) {
-            Some(host - u64::from(PIECE))
-        } else {
-            Some(host)
-        }
+    /// Where the unit's code is, of which there is a piece at `host`, if it is a region.
+    fn region(host: u64) -> Option<Range<u64>> {
+        // SAFETY: only read, in the unit's code, before its jumps.
+        let [is_region, count, n] = unsafe { (host as *const [u8; 3]).read_volatile() };
+        (is_region == IN_REGION).then(|| {
+            let start = host - u64::from(n) * u64::from(PIECE);
+            start..start + u64::from(count) * u64::from(PIECE)
+        })
     }
 
     /// The other vCPUs have nothing more to do.
@@ -738,7 +738,9 @@ impl<'a> Own<'a> {
                 Some(Do::Program(_)) => return asks(frame, Stub::SysWrite),
                 Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
                 Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
-                Some(Do::Sleep(_) | Do::Region(_) | Do::Stops) => return asks(frame, Stub::Wfi),
+                Some(Do::Sleep(_) | Do::Region(_) | Do::Wide(_) | Do::Stops) => {
+                    return asks(frame, Stub::Wfi);
+                }
             };
             if !matches!(next, Some(Do::Loop(_))) {
                 self.list.pop_front();
@@ -757,10 +759,8 @@ impl<'a> Own<'a> {
             if let Some(jump) = jumps.find(|jump| to == pc + jump.1) {
                 // The next one's code, its gate or, if the jump is not linked, a stub that asks for the link.
                 let next = Own::jump(host + u64::from(jump.0));
-                if let Some(start) = region
-                    && (start..start + 2 * u64::from(PIECE)).contains(&next)
-                {
-                    // To its other page. No gate is there.
+                if region.is_some_and(|region| region.contains(&next)) {
+                    // To another page of it. No gate is there.
                     frame.rip = next;
                     step();
                     self.guest.has(Event::InRegion);
@@ -812,25 +812,27 @@ impl<'a> Own<'a> {
     }
 
     /// As the monitor does with one from the file, or that it has just made: it may be refused.
-    fn place_region(&self, pages: [(u64, u64); 2]) {
+    fn place_region(&self, pages: &[(u64, u64)]) {
         let cache = &self.shared.cache;
         let since = cache.now();
         let mut words = Vec::new();
-        for (frame, _) in pages {
+        for &(frame, _) in pages {
             step();
             let code = u32::from(self.guest.cpus().code(frame)) << 5;
             words.resize(words.len() + PAGE_WORDS, SVC | code);
         }
         step();
-        let distance = pages[1].1.wrapping_sub(pages[0].1).cast_signed();
+        let distance = |page: &(u64, u64)| page.1.wrapping_sub(pages[0].1).cast_signed();
+        let distances: Vec<i64> = pages.iter().map(distance).collect();
         let mut unit = Unit::default();
-        One::region(distance, &mut unit);
+        One::region(&distances, &mut unit);
         let image = Image::new(&unit, &words).expect("a region");
-        let keys = pages.map(|(frame, va_page)| Key {
+        let key = |&(frame, va_page): &(u64, u64)| Key {
             frame: cache::frame(frame, PAGE_WORDS),
             va_page,
             ctx: Ctx(0),
-        });
+        };
+        let keys: Vec<Key> = pages.iter().map(key).collect();
         let _: Result<_, _> = cache.place_region(&keys, since, &image, &At(self.stubs));
     }
 
@@ -1029,7 +1031,11 @@ impl Host for Own<'_> {
         let times = match self.list.pop_front() {
             Some(Do::Sleep(times)) => times,
             Some(Do::Region(pages)) => {
-                self.place_region(pages);
+                self.place_region(&pages);
+                return Next::Resume;
+            }
+            Some(Do::Wide(pages)) => {
+                self.place_region(&pages);
                 return Next::Resume;
             }
             Some(Do::Stops) => {
@@ -1073,12 +1079,11 @@ impl Memory for Own<'_> {
 struct One;
 
 impl One {
-    /// Of the first instructions of two pages. A jump from one to the other stays in it.
-    fn region(distance: i64, out: &mut Unit) {
-        let words = [0, PAGE_WORDS as u32];
+    /// Of the first instructions of some pages, which are so many bytes from the first one. A jump from one to another stays in it.
+    fn region(distances: &[i64], out: &mut Unit) {
         out.entries.push(EntryPoint { word: 0, host: 0 });
-        for (n, (first, at)) in words.into_iter().zip([0, distance]).enumerate() {
-            let piece = n as u32 * PIECE;
+        for (n, &at) in (0..).zip(distances) {
+            let (piece, first) = (n * PIECE, n * PAGE_WORDS as u32);
             out.used.push(first..first + 2);
             let rows = [(0, first), (SECOND, first + 1)];
             out.side.extend(rows.map(|(host, word)| Row {
@@ -1090,12 +1095,13 @@ impl One {
                 commit: u16::MAX,
                 enter: false,
             }));
+            out.code.extend([IN_REGION, distances.len() as u8, n as u8]);
             for (host, by) in JUMPS {
                 out.code.resize((piece + host) as usize, IN_REGION);
                 let target = at + by.cast_signed();
-                let other = [0, distance].iter().position(|&at| at == target);
-                let to = if let Some(other) = other {
-                    (other as u32 * PIECE).wrapping_sub(piece + host + JUMP_LEN)
+                let other = (0..).zip(distances).find(|&(_, &at)| at == target);
+                let to = if let Some((other, _)) = other {
+                    (other * PIECE).wrapping_sub(piece + host + JUMP_LEN)
                 } else {
                     out.exits.push(Exit {
                         host: piece + host,
@@ -1111,10 +1117,6 @@ impl One {
                 add: at,
             });
             out.code.extend([0; 8]);
-            // `Own::region` tells the two by this.
-            if n == 0 {
-                out.code[2] = 0x90;
-            }
         }
     }
 

@@ -99,7 +99,7 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
         behind.any(|does| matches!(does, Dsb))
     });
     let changes = any(&|does| matches!(does, Write(..) | Code(_) | Tlbi(_, All::Cpus)));
-    let regions = any(&|does| matches!(does, Do::Region(_)));
+    let regions = any(&|does| matches!(does, Do::Region(_) | Do::Wide(_)));
     let others = history.cpus.len() > 1;
     let needs = [
         (Event::Other, true),
@@ -6720,10 +6720,20 @@ fn hold_regions(
     last: &[usize],
     history: impl Fn(bool, bool) -> History,
 ) {
+    hold_regions_without(&[], order, last, history);
+}
+
+#[track_caller]
+fn hold_regions_without(
+    lacks: &[Event],
+    order: &[(usize, usize, usize)],
+    last: &[usize],
+    history: impl Fn(bool, bool) -> History,
+) {
     // Not all four, as each takes seconds, and nothing asks for both.
     for (is_far, global) in [(false, false), (true, GLOBAL)] {
         let history = history(is_far, global);
-        hold(&history);
+        hold_without(lacks, &history);
         hold_stops(&history, order, last);
     }
 }
@@ -7000,4 +7010,229 @@ fn who_comes_as_a_page_is_cut_finds_no_way_to_it() {
     };
     hold(&history);
     hold_stops(&history, &[(1, 1, 120)], &[2, 1, 0]);
+}
+
+/// The last of a region's three pages goes, while one vCPU is in its code and another at its gate, or on the way there. Then others need the
+/// memory.
+#[test]
+fn a_region_goes_with_its_third_page_as_well() {
+    let third = 2 * PAGE;
+    for changes in [false, true] {
+        hold_regions(&[(0, 3, 60), (1, 4, 60)], &[2, 0, 1], |is_far, global| {
+            let (words, second, its, _) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let region = Do::Wide([(frame(0), 0), (its, second), (frame(2), third)]);
+            let drop = if changes {
+                Drop::Code(frame(2))
+            } else {
+                page_of(third, Some(1), true)
+            };
+            let what = if changes {
+                Code(frame(2))
+            } else {
+                Write(last(0) + 2 * 8, page(frame(21), global))
+            };
+            let change = [what, Dsb, Tlbi(drop, EVERYWHERE), Dsb];
+            let others = [3 * PAGE, PART + 2 * PAGE, PART + 3 * PAGE].map(Run);
+            let begins = [&runs[..], &[Run(third)]].concat();
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [&begins[..], &[region, Await(2), Start], &begins, &begins].concat(),
+                    ),
+                    (A, [&begins[..], &[Tell, Await(3)], &begins, &runs].concat()),
+                    (
+                        A,
+                        [&begins[..], &[Tell, Await(3)], &change, &others, &begins].concat(),
+                    ),
+                ],
+                units: 12,
+            }
+        });
+    }
+}
+
+/// The unit that a region stands in front of goes alone, while a vCPU that the region's gate is shut for is on the way from the one to the
+/// other. Then others need the memory. The other program was at the first page before, or the region would go as it comes there.
+#[test]
+fn the_unit_behind_the_gate_of_a_region_goes_alone() {
+    hold_regions(&[(1, 1, 60), (2, 4, 80)], &[0, 1, 2], |is_far, global| {
+        let (words, second, its, _) = two_pages(is_far, global);
+        let runs = [Run(0), Run(second)];
+        let region = Do::Region([(frame(0), 0), (its, second)]);
+        let others = [2 * PAGE, 3 * PAGE, PART + 2 * PAGE, PART + 3 * PAGE].map(Run);
+        History {
+            words,
+            cpus: vec![
+                (
+                    A,
+                    [
+                        &runs[..],
+                        &[Tell, Await(3)],
+                        // The page that both have gets a run of its own by that.
+                        &runs,
+                        &[region, Start],
+                        &runs,
+                        &others,
+                        &runs,
+                    ]
+                    .concat(),
+                ),
+                (
+                    B,
+                    [&[Await(1)], &runs[..], &[Tell, Await(4)], &runs, &runs].concat(),
+                ),
+                (
+                    B,
+                    [
+                        &[Await(1)],
+                        &runs[..],
+                        &[Tell, Await(4), Run(0), Met],
+                        &others,
+                        &runs,
+                    ]
+                    .concat(),
+                ),
+            ],
+            units: 12,
+        }
+    });
+}
+
+/// Another region takes the place of one, while a vCPU has the way to its gate out of the lookup table, or is in it.
+#[test]
+fn a_region_takes_the_place_of_another_that_somebody_is_on_the_way_to() {
+    // Nothing changes.
+    let lacks = &[Event::Other];
+    hold_regions_without(
+        lacks,
+        &[(1, 1, 60), (0, 5, 100)],
+        &[2, 1, 0],
+        |is_far, global| {
+            let (words, second, its, _) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let others = [2 * PAGE, 3 * PAGE, PART + 2 * PAGE, PART + 3 * PAGE].map(Run);
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[region, Await(2), Start, region],
+                            &runs,
+                            &[region],
+                            &runs,
+                        ]
+                        .concat(),
+                    ),
+                    (A, [&runs[..], &[Tell, Await(3)], &runs, &runs].concat()),
+                    (A, [&[Tell, Await(3)][..], &others, &others].concat()),
+                ],
+                units: 12,
+            }
+        },
+    );
+}
+
+/// A vCPU leaves a region by a way that leads nowhere yet, and asks for the page there, as the region goes. Later that page goes too.
+#[test]
+fn the_way_out_of_a_region_is_asked_for_as_that_goes() {
+    for is_first in [false, true] {
+        hold_regions(&[(0, 1, 60), (1, 4, 100)], &[0, 2, 1], |is_far, global| {
+            let (words, second, its, _) = two_pages(is_far, global);
+            let runs = [Run(0), Run(second)];
+            let out = [Run(0), Run(second), Run(second + PAGE)];
+            let region = Do::Region([(frame(0), 0), (its, second)]);
+            let changes = if is_first { frame(0) } else { its };
+            let changed = |frame| [Code(frame), Dsb, Tlbi(Drop::Code(frame), EVERYWHERE), Dsb];
+            let others = [3 * PAGE, PART + 2 * PAGE, PART + 3 * PAGE].map(Run);
+            History {
+                words,
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &out[..],
+                            &[region, Await(2), Run(0), Start],
+                            &runs[1..],
+                            &out[2..],
+                            &out,
+                        ]
+                        .concat(),
+                    ),
+                    (
+                        A,
+                        [
+                            &out[..],
+                            &[Tell, Await(3)],
+                            &changed(changes),
+                            &others,
+                            // By now the region's memory is another unit's.
+                            &changed(its + PAGE),
+                            &others,
+                            &out,
+                        ]
+                        .concat(),
+                    ),
+                    (A, [&[Tell, Await(3)][..], &others, &out].concat()),
+                ],
+                units: 12,
+            }
+        });
+    }
+}
+
+/// A vCPU has called a function, and goes to sleep in the monitor before that returns. By the time that it wakes, the caller's code has
+/// gone and its memory is another unit's: nothing on its return stack leads anywhere.
+#[test]
+fn who_sleeps_in_the_monitor_returns_by_no_pair_from_before() {
+    let words = tables(&[&[Some(0), Some(1)]], false);
+    let others = [2 * PAGE, 3 * PAGE, PART, PART + PAGE, PART + 2 * PAGE].map(Run);
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    for change in [&[Code(frame(0)), Dsb, ic, Dsb][..], &[]] {
+        let history = History {
+            words: words.clone(),
+            cpus: vec![
+                (
+                    A,
+                    vec![
+                        Run(0),
+                        Bl(PAGE),
+                        Tell,
+                        Sleep(2),
+                        Run(PAGE),
+                        Ret(0),
+                        Bl(PAGE),
+                        Sleep(3),
+                        Run(PAGE),
+                        Ret(0),
+                    ],
+                ),
+                (
+                    A,
+                    [
+                        &[Await(1)],
+                        change,
+                        &others,
+                        &[Tell],
+                        change,
+                        &others,
+                        &[Tell],
+                    ]
+                    .concat(),
+                ),
+            ],
+            units: 6,
+        };
+        let lacks = if change.is_empty() {
+            &[Event::Other][..]
+        } else {
+            &[]
+        };
+        hold_without(lacks, &history);
+    }
 }
