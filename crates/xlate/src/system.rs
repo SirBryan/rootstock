@@ -341,6 +341,20 @@ impl Emitter<'_> {
                 self.asm.store(Width::B32, PSTATE, RAX);
             }
             SysReg::TTBR0_EL1 | SysReg::TTBR1_EL1 => self.switch_tables(register, rt)?,
+            // A kernel's only timer, which it mostly puts off.
+            SysReg::CNTV_TVAL_EL0 => {
+                self.count_now();
+                self.asm.mov(Width::B64, RDX, RAX);
+                // Where the stub looks for it.
+                self.copy(Width::B64, RAX, rt);
+                self.asm.sign_extend(Width::B64, Width::B32, RCX, RAX);
+                self.asm.alu(Width::B64, Alu::Add, RDX, RCX);
+                self.asm
+                    .alu(Width::B64, Alu::Cmp, RDX, place(Place::TimerFrom));
+                let hosts = self.asm.jump_if(Cc::B);
+                self.leave(hosts, Away::Through(Stub::SysWrite, 0), false);
+                self.asm.store(Width::B64, place(Place::CntvCval), RDX);
+            }
             _ => {
                 let plain = el1::plain(register).ok_or(Uncovered)?;
                 let to = Mem::state(plain.offset);
@@ -455,6 +469,12 @@ impl Emitter<'_> {
             Some(isb) => self.count_on_since(self.steps()[isb].word),
             None => self.asm.wait_for_all(),
         }
+        self.count_now();
+        self.write(rt, RAX);
+    }
+
+    /// The counter into RAX, by RDX.
+    fn count_now(&mut self) {
         self.asm.rdtsc();
         self.asm.shift(Width::B64, Shift::Shl, RDX, 32);
         self.asm.alu(Width::B64, Alu::Or, RAX, RDX);
@@ -463,7 +483,6 @@ impl Emitter<'_> {
         self.asm.shift_pair(Width::B64, RAX, RDX, 32);
         let offset = shown(offset_of!(Shown, cntvct_offset));
         self.asm.alu(Width::B64, Alu::Add, RAX, offset);
-        self.write(rt, RAX);
     }
 
     /// What an ISB does for a reading of the counter before it, unless another has.

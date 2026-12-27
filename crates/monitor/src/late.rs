@@ -3,7 +3,7 @@
 //!
 //! A lost interrupt shows here by its time, as the vCPU sleeps on until another one comes. So does a host that has no
 //! CPU for the vCPU, and KVM tells how long that was ("steal time"), so both stand side by side. Right before each halt
-//! three things are checked that must hold then, or the vCPU could sleep for too long: see [`WRONG`].
+//! two things are checked that must hold then, or the vCPU could sleep for too long: see [`WRONG`].
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::percpu::me;
@@ -32,11 +32,10 @@ const NAMES: [&str; 5] = [
 ];
 
 /// What was wrong before a halt: the interrupt controller had an interrupt for the vCPU and nobody called it, even by
-/// the end of the halt (who sends one puts it there first, and calls next); the deadline wasn't that of ARM's timers;
-/// or the CPU's timer wasn't set to it.
-const WRONG: [&str; 3] = [
+/// the end of the halt (who sends one puts it there first, and calls next); or the CPU's timer wasn't set to the
+/// deadline of ARM's.
+const WRONG: [&str; 2] = [
     "an interrupt waited of which nobody told",
-    "a timer was forgotten",
     "the timer was not set",
 ];
 
@@ -88,13 +87,9 @@ pub(crate) fn heard() {
     own().store(0, Relaxed);
 }
 
-/// The vCPU has found nothing to do. An interrupt `waits` all the same, or not; `due` is the deadline of ARM's timers,
-/// and `deadline` the one that the vCPU goes by.
-pub(crate) fn check(waits: bool, due: u64, deadline: u64) {
+/// The vCPU has found nothing to do. An interrupt `waits` all the same, or not.
+pub(crate) fn check(waits: bool) {
     WAITS[me().number as usize].store(waits, Relaxed);
-    if is_ahead(deadline) {
-        BEFORE[1].fetch_add((due != deadline).into(), Relaxed);
-    }
 }
 
 /// One that has come meanwhile is no longer due, and its interrupt waits.
@@ -107,7 +102,7 @@ pub(crate) fn halted(deadline: u64, halt: impl FnOnce()) {
     // SAFETY: the register can always be read.
     let set = unsafe { rdmsr(MSR_TSC_DEADLINE) };
     if is_ahead(deadline) {
-        BEFORE[2].fetch_add((set != deadline).into(), Relaxed);
+        BEFORE[1].fetch_add((set != deadline).into(), Relaxed);
     }
     let waits = WAITS[me().number as usize].swap(false, Relaxed);
     let (from, stolen) = (rdtsc(), patience::stolen());

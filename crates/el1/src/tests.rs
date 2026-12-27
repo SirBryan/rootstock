@@ -1569,6 +1569,32 @@ fn the_next_deadline_is_the_earlier_of_the_timers_that_can_interrupt() {
     );
 }
 
+/// So the host is asked for whatever has to happen before it looks at the timers anyway.
+#[test]
+fn units_put_the_virtual_timer_off_from_when_the_host_looks_unless_its_line_is_high() {
+    let mut fixture = Fixture::new();
+    let allowed = |fixture: &mut Fixture, from| {
+        timer::allow(&mut fixture.vcpu, from);
+        Place::TimerFrom.get(&fixture.vcpu)
+    };
+    assert_eq!(Place::TimerFrom.get(&fixture.vcpu), u64::MAX, "at a reset");
+    fixture.set(SysReg::CNTV_CVAL_EL0, 3000);
+    fixture.set(SysReg::CNTV_CTL_EL0, 1);
+    assert_eq!(allowed(&mut fixture, Some(3000)), 3000);
+    assert_eq!(allowed(&mut fixture, None), u64::MAX);
+    // As a unit does it.
+    Place::CntvCval.set(&mut fixture.vcpu, 4000);
+    assert_eq!(timer::next(&fixture.vcpu), Some(4000));
+    fixture.now = 3000;
+    assert_eq!(fixture.update(), Some(4000));
+    fixture.now = 5000;
+    assert_eq!(timer::next(&fixture.vcpu), Some(4000), "it has come since");
+    assert_eq!(fixture.update(), None);
+    assert_eq!(allowed(&mut fixture, Some(6000)), u64::MAX);
+    fixture.set(SysReg::CNTV_CVAL_EL0, 7000);
+    assert_eq!(allowed(&mut fixture, Some(6000)), 6000);
+}
+
 #[test]
 fn the_time_stamp_counter_reaches_a_count_just_when_it_is_said_to() {
     for (counter, tsc) in [

@@ -29,6 +29,13 @@ struct Timer {
     deadline: Place,
 }
 
+impl Timer {
+    /// It is on and not masked.
+    fn can_interrupt(&self, vcpu: &Vcpu) -> bool {
+        self.control.get(vcpu) & (ENABLE | MASKED) == ENABLE
+    }
+}
+
 const TIMERS: [Timer; 2] = [
     Timer {
         interrupt: VIRTUAL,
@@ -50,16 +57,9 @@ const TIMERS: [Timer; 2] = [
 pub fn update(vcpu: &mut Vcpu, machine: &Machine<'_>) -> Option<u64> {
     let before = Place::TimerLines.get(vcpu);
     let mut lines = 0;
-    let mut next: Option<u64> = None;
     for (at, timer) in TIMERS.iter().enumerate() {
-        if timer.control.get(vcpu) & (ENABLE | MASKED) != ENABLE {
-            continue;
-        }
-        let deadline = timer.deadline.get(vcpu);
-        if deadline <= machine.now {
+        if timer.can_interrupt(vcpu) && timer.deadline.get(vcpu) <= machine.now {
             lines |= 1 << at;
-        } else {
-            next = Some(next.map_or(deadline, |next| next.min(deadline)));
         }
     }
     Place::TimerLines.set(vcpu, lines);
@@ -71,7 +71,25 @@ pub fn update(vcpu: &mut Vcpu, machine: &Machine<'_>) -> Option<u64> {
             let _ = kicked(vcpu, machine.number, kicks);
         }
     }
-    next
+    next(vcpu)
+}
+
+/// When to [`update`] by the registers as they are, which a unit may have written: that may be before now.
+#[must_use]
+pub fn next(vcpu: &Vcpu) -> Option<u64> {
+    let lines = Place::TimerLines.get(vcpu);
+    let waits = (0..).zip(&TIMERS);
+    let waits = waits.filter(|(at, timer)| lines >> at & 1 == 0 && timer.can_interrupt(vcpu));
+    waits.map(|(_, timer)| timer.deadline.get(vcpu)).min()
+}
+
+/// The host does an [`update`] at the count `from` at the latest, whatever the registers are by then. So units may
+/// move the virtual timer's deadline there or further by themselves, if its line isn't high, which the write ends.
+/// `None`: not at all.
+pub fn allow(vcpu: &mut Vcpu, from: Option<u64>) {
+    let high = Place::TimerLines.get(vcpu) & VIRTUAL_LINE != 0;
+    let from = from.filter(|_| !high).unwrap_or(u64::MAX);
+    Place::TimerFrom.set(vcpu, from);
 }
 
 fn timer(register: SysReg) -> Option<&'static Timer> {

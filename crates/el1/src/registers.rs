@@ -601,6 +601,7 @@ pub(crate) fn reset(vcpu: &mut Vcpu) {
         }
     }
     Place::OsLock.set(vcpu, 1);
+    timer::allow(vcpu, None);
 }
 
 fn place(vcpu: &mut Vcpu, field: Field) -> &mut u64 {

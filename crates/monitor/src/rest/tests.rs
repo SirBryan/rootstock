@@ -83,10 +83,10 @@ struct Vcpu<'a> {
     heard: Cell<u64>,
     /// How many of the things it was given it has done.
     did: Cell<u64>,
-    /// When ARM's timer is to come, or 0; whether it has; and what the vCPU goes by, as in `system`.
+    /// When ARM's timer is to come, or 0; whether it has; and from when on units put it off, as in `system`.
     arm: Cell<u64>,
     came: Cell<bool>,
-    deadline: Cell<u64>,
+    from: Cell<u64>,
 }
 
 impl Vcpu<'_> {
@@ -172,10 +172,15 @@ impl Vcpu<'_> {
     }
 
     fn arms(&self) {
-        self.deadline.set(self.arm.get());
-        if self.deadline.get() != 0 {
-            deadline_by(self, self.deadline.get());
+        if self.arm.get() != 0 {
+            deadline_by(self, self.arm.get());
         }
+        self.tell_units();
+    }
+
+    fn tell_units(&self) {
+        let set = self.timer.get();
+        self.from.set(if set == 0 { FAR } else { set });
     }
 
     /// Does what there is to do, if the vCPU was told to `look` for it. Whether there was any.
@@ -229,7 +234,9 @@ impl Vcpu<'_> {
             }
             Timer(after) => {
                 self.arm.set(self.now() + after);
-                self.arms();
+                if self.arm.get() < self.from.get() {
+                    self.arms();
+                }
             }
             Off => {
                 self.arm.set(0);
@@ -245,10 +252,11 @@ impl Vcpu<'_> {
                         Ok(())
                     } else {
                         self.takes();
-                        Err(self.deadline.get())
+                        Err(self.arm.get())
                     }
                 };
                 rest(self, &self.own().word, look, || self.spares());
+                self.tell_units();
                 assert!(
                     !self.noted.get() || self.marks.get() != 0,
                     "vCPU {} is to attend to nothing",
@@ -370,7 +378,7 @@ fn went(does: &[&[Do]], crowded: u64, choice: Choice) -> Ran {
                 did: Cell::new(0),
                 arm: Cell::new(0),
                 came: Cell::new(false),
-                deadline: Cell::new(0),
+                from: Cell::new(FAR),
             };
             for &what in does {
                 vcpu.does(what);

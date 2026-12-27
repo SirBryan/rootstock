@@ -126,6 +126,7 @@ pub(super) fn run(number: u32) -> ! {
     kernel_registers(&mut b);
     let_in(&mut b);
     timer_control(&mut b);
+    timer_put_off(&mut b);
     control(&mut b);
     barriers(&mut b);
     stripped(&mut b);
@@ -365,6 +366,61 @@ fn timer_control(b: &mut Bench) {
             "{control}, line {line}, {deadline:#x}"
         );
     }
+    for (place, before) in places.into_iter().zip(before) {
+        b.vcpu.private.regs[place] = before;
+    }
+}
+
+/// A write of the timer's distance sets its deadline, and has the host see to the CPU's timer only if that may come too
+/// late, or the write ends an interrupt.
+fn timer_put_off(b: &mut Bench) {
+    const HIGH: u64 = 1;
+    const NEVER: u64 = u64::MAX;
+    let at = own(b.number);
+    let places = [
+        el1::Place::CntvCtl,
+        el1::Place::TimerLines,
+        el1::Place::TimerFrom,
+        el1::Place::CntvCval,
+    ]
+    .map(|place| place as usize);
+    let before = places.map(|place| b.vcpu.private.regs[place]);
+    let write = msr(SysReg::CNTV_TVAL_EL0, 1);
+    load(at, &[write, svc(WELL)]);
+    let counter = (b.vcpu.shown.cntvct_mul, b.vcpu.shown.cntvct_offset);
+    (b.vcpu.shown.cntvct_mul, b.vcpu.shown.cntvct_offset) = (1 << 26, 1 << 40);
+    let now = |b: &Bench| el1::timer::count(&b.vcpu.shown, x86::rdtsc());
+    let (far, soon) = (now(b) + (1 << 30), now(b) + (1 << 20));
+    for (line, from, value, asks) in [
+        (0, 0, 0x4000_0000, false),
+        (0, soon, 0x4000_0000, false),
+        // The upper half of the register doesn't count, and the lower one has a sign.
+        (0, soon, 0x7_4000_0000, false),
+        (0, far + (1 << 30), 0x4000_0000, true),
+        (0, soon, 0xffff_ffff, true),
+        (HIGH, NEVER, 0x4000_0000, true),
+    ] {
+        // The timer is masked, so that none of this interrupts.
+        for (place, value) in places.into_iter().zip([0b11, line, from, 0]) {
+            b.vcpu.private.regs[place] = value;
+        }
+        let ahead = i64::from(value as i32);
+        let first = now(b).wrapping_add_signed(ahead);
+        b.run(at, &[(1, value)]);
+        let last = now(b).wrapping_add_signed(ahead);
+        let [_, line_then, from_then, deadline] = places.map(|place| b.vcpu.private.regs[place]);
+        assert!(
+            (first..=last).contains(&deadline),
+            "{value:#x}: {deadline} is not in {first}..={last}"
+        );
+        // Only the host writes these.
+        assert_eq!(
+            (line_then, from_then) != (line, from),
+            asks,
+            "{value:#x}, line {line}, from {from}"
+        );
+    }
+    (b.vcpu.shown.cntvct_mul, b.vcpu.shown.cntvct_offset) = counter;
     for (place, before) in places.into_iter().zip(before) {
         b.vcpu.private.regs[place] = before;
     }

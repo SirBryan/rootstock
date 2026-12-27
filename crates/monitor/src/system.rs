@@ -105,8 +105,6 @@ fn call(cpus: u64) {
 /// One vCPU's.
 pub(crate) struct System {
     number: usize,
-    /// [`System::deadline`]. [`apic::TIMER`] may come earlier.
-    deadline: u64,
 }
 
 /// The time-stamp counter's value when the counter gets to `at`; 0 for never.
@@ -119,10 +117,7 @@ fn tsc(vcpu: &Vcpu, at: Option<u64>) -> u64 {
 
 impl System {
     pub(crate) const fn new(number: usize) -> System {
-        System {
-            number,
-            deadline: 0,
-        }
+        System { number }
     }
 
     fn machine(&self, vcpu: &Vcpu) -> el1::Machine<'static> {
@@ -235,27 +230,33 @@ impl System {
         }
     }
 
-    /// Asks for the timer's interrupt when the counter gets to `at`.
-    fn arm(&mut self, vcpu: &Vcpu, at: Option<u64>) {
-        self.deadline = tsc(vcpu, at);
-        counts::timer(self.deadline);
-        if self.deadline != 0 {
-            rest::deadline_by(&patience::Own, self.deadline);
+    /// Asks for the timer's interrupt when the counter gets to `at`. [`apic::TIMER`] may come earlier.
+    fn arm(&self, vcpu: &mut Vcpu, at: Option<u64>) {
+        let deadline = tsc(vcpu, at);
+        counts::timer(deadline);
+        if deadline != 0 {
+            rest::deadline_by(&patience::Own, deadline);
         }
+        self.tell_units(vcpu);
+    }
+
+    /// Tells units what they may do by themselves with the CPU's timer as it is set.
+    pub(crate) fn tell_units(&self, vcpu: &mut Vcpu) {
+        let set = percpu::me().timer.get();
+        let from = (set != 0).then(|| timer::count(&vcpu.shown, set));
+        timer::allow(vcpu, from);
     }
 
     /// The time-stamp counter's value at which there is something to do for the ARM timers; 0 if there is nothing.
-    pub(crate) const fn deadline(&self) -> u64 {
-        self.deadline
+    pub(crate) fn deadline(&self, vcpu: &Vcpu) -> u64 {
+        tsc(vcpu, timer::next(vcpu))
     }
 
     /// Has [`late`] check what must hold when the vCPU has found nothing to do.
     #[cfg(feature = "counts")]
-    pub(crate) fn check(&self, vcpu: &mut Vcpu) {
-        let waits = SHARED.get().gic.waits(self.number);
-        let next = timer::update(vcpu, &self.machine(vcpu));
-        late::check(waits, tsc(vcpu, next), self.deadline);
-        quiet::check(vcpu, self.deadline);
+    pub(crate) fn check(&self, vcpu: &Vcpu) {
+        late::check(SHARED.get().gic.waits(self.number));
+        quiet::check(vcpu, self.deadline(vcpu));
     }
 
     fn kick(&self, vcpu: &mut Vcpu, kicks: Kicks) {

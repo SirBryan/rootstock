@@ -671,9 +671,11 @@ impl Monitor {
             if is_on {
                 self.system.check(vcpu);
             }
-            Err(self.system.deadline())
+            Err(self.system.deadline(vcpu))
         };
         let found = patience::rest(look, || store::rest(&MACHINE.get().kept));
+        // To sleep it may have put the timer off.
+        self.system.tell_units(vcpu);
         cache().quiet(self.here.number);
         if system::parks() {
             percpu::me().way.note();

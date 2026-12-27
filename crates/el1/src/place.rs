@@ -34,6 +34,9 @@ pub enum Place {
     CntpCval,
     /// The timers' lines as the interrupt controller was last told them, a bit each.
     TimerLines,
+    /// The virtual timer's deadline is only a word while it moves to this count or a later one: see
+    /// [`crate::timer::allow`].
+    TimerFrom,
     ApiaKeyLo,
     ApiaKeyHi,
     ApibKeyLo,
