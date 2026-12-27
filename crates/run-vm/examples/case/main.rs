@@ -34,7 +34,7 @@ mod on_kvm {
     const ALWAYS: [(&str, u64); 2] = [("cycles", 0x76), ("instrs", 0xc0)];
     /// A guest has five counters, so these take turns within each part of a case, and each start begins with others. By AMD's
     /// numbers, with what [`Machine::count`] says of them.
-    const BY_TURNS: [[(&str, u64); 3]; 10] = [
+    const BY_TURNS: [[(&str, u64); 3]; 11] = [
         // Slots for operations that nothing came for from the front end; branches that the decoder had to find, as nothing
         // foretold them; and those foretold wrongly.
         [
@@ -44,6 +44,12 @@ mod on_kvm {
         ],
         // Of the wrong ones, returns and jumps to an address in a register or in memory. All that were taken.
         [("wrong ret", 0xc9), ("wrong ind", 0xca), ("taken", 0xc4)],
+        // Of the wrong ones, those that were taken, and those that were conditional and went the other way. All conditional ones.
+        [
+            ("wrong tkn", 0xc5),
+            ("wrong dir", 0x1_0000_00c7),
+            ("cond", 0xd1),
+        ],
         // Code that wasn't in the cache of decoded operations, in L1 and in L2.
         [
             ("no opc", 0x2_0000_048f),
