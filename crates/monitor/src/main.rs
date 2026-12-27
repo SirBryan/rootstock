@@ -17,17 +17,23 @@
 //! - `patience`: how a vCPU waits for another, which the host may not be running. `rest`: how it waits for work.
 //!   `waits`: how the CPU does that without running.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
+//! - `idle`: what is done while a vCPU has no work. `hot`: samples of where vCPUs are. `calls`: who calls whom, by these samples.
+//!   `follow`: asks the pages with the most samples which ways their code takes. `walk`: goes along these. `path`: makes one path of that.
+//!   `better`: has a second version of the code made along it, and puts it in place.
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `late`:
 //!   what a halted vCPU saw late. `quiet`: what stands when no vCPU has had work for seconds. `exits`: what leaving the
 //!   virtual machine costs.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames`, `slabs`, `sizes`, `copies` and `spaces` are tested there.
+//! `frames`, `slabs`, `sizes`, `copies`, `spaces`, `calls`, `walk` and `path` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(any(target_os = "none", test))]
 extern crate alloc;
 
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, expect(dead_code, reason = "its users are not in the tests"))]
+mod calls;
 #[cfg(any(target_os = "none", test))]
 mod codes;
 #[cfg(any(target_os = "none", all(test, target_arch = "x86_64")))]
@@ -51,10 +57,17 @@ mod spaces;
 #[cfg_attr(test, expect(dead_code, reason = "its users are not in the tests"))]
 mod timeline;
 
+#[cfg(any(target_os = "none", test))]
+mod path;
+#[cfg(any(target_os = "none", test))]
+mod walk;
+
 #[cfg(target_os = "none")]
 mod aes;
 #[cfg(target_os = "none")]
 mod apic;
+#[cfg(target_os = "none")]
+mod better;
 #[cfg(all(target_os = "none", feature = "checks"))]
 mod checks;
 #[cfg(target_os = "none")]
@@ -64,11 +77,15 @@ mod counts;
 #[cfg(all(target_os = "none", feature = "counts"))]
 mod exits;
 #[cfg(target_os = "none")]
+mod follow;
+#[cfg(target_os = "none")]
 mod guest;
 #[cfg(target_os = "none")]
 mod heap;
 #[cfg(target_os = "none")]
 mod host;
+#[cfg(target_os = "none")]
+mod hot;
 #[cfg(target_os = "none")]
 mod idle;
 #[cfg(all(target_os = "none", feature = "counts"))]

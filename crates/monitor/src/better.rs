@@ -1,0 +1,379 @@
+//! Better code for the ways through the ARM system's pages that are taken most, made while a vCPU has nothing to do.
+use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+use cache::{Image, Key};
+use runtime::PAGE_WORDS;
+
+use unit::Unit;
+use xlate::better::{Improve, No};
+
+use crate::hot::{self, Fate};
+use crate::path::{self, Code};
+use crate::{code, guest, host, idle, log, shares, start, store, x86};
+
+/// Between two goes of a way.
+pub(crate) const BREAK: u16 = u16::MAX;
+const _: () = assert!(cache::REGION_PAGES * PAGE_WORDS <= BREAK as usize);
+
+/// Where hot code goes: the words that one comes to, by number, 4,096 for each page.
+pub(crate) struct Way {
+    /// When the page that it begins in became hot.
+    pub(crate) since: u64,
+    pub(crate) pages: Vec<Key>,
+    /// The word of the first page where vCPUs come in.
+    pub(crate) door: u16,
+    /// Which words of these pages are linked to which.
+    pub(crate) leads: BTreeSet<(u16, u16)>,
+    /// With a [`BREAK`] behind each go.
+    pub(crate) words: Vec<u16>,
+}
+
+/// Whether the heap has room for the work, which nobody can tell that there is none once it has begun. It takes 3.3 MiB for a moment
+/// for the way of 1,700 words that takes the most in the tests of Linux, and before that 20 KiB for each page that the walks go through.
+pub(crate) fn has_room() -> bool {
+    const NEEDS: u64 = 8 << 20;
+    store::leaves(NEEDS)
+}
+/// Whether any is made, and whether samples are taken at all. Off for users until macOS is measured to gain by it.
+const IS_ON: bool = IS_FORCED;
+/// The same, for the memory that this monitor has.
+pub(crate) fn is_on() -> bool {
+    IS_ON && HAS_MEMORY.load(Relaxed)
+}
+static HAS_MEMORY: AtomicBool = AtomicBool::new(false);
+/// Before any vCPU runs ARM code: the heap has so many bytes behind the page tables.
+pub(crate) fn begin(rest: u64) {
+    HAS_MEMORY.store(shares::has_better(rest), Relaxed);
+}
+/// Whether all that runs at all is to run in better code as soon as can be, for the tests.
+pub(crate) const IS_FORCED: bool = cfg!(feature = "checks");
+/// Whether the log has what became of all samples and ways.
+pub(crate) const TELLS: bool = cfg!(any(feature = "counts", feature = "checks"));
+
+/// What was made and what runs in it, for the log.
+pub(crate) struct Told {
+    /// Samples in better code and in the quick one.
+    pub(crate) inside: AtomicU64,
+    pub(crate) inside_el1: AtomicU64,
+    pub(crate) quick: AtomicU64,
+    /// The time that vCPUs without work have given.
+    pub(crate) idle: AtomicU64,
+    made: AtomicU64,
+    ways: AtomicU64,
+    no_loop: AtomicU64,
+    known: AtomicU64,
+    refused: AtomicU64,
+    changed: AtomicU64,
+    not_placed: AtomicU64,
+    next: AtomicU64,
+}
+pub(crate) static TOLD: Told = Told {
+    inside: AtomicU64::new(0),
+    inside_el1: AtomicU64::new(0),
+    quick: AtomicU64::new(0),
+    idle: AtomicU64::new(0),
+    made: AtomicU64::new(0),
+    ways: AtomicU64::new(0),
+    no_loop: AtomicU64::new(0),
+    known: AtomicU64::new(0),
+    refused: AtomicU64::new(0),
+    changed: AtomicU64::new(0),
+    not_placed: AtomicU64::new(0),
+    next: AtomicU64::new(0),
+};
+
+/// Counts how a vCPU left a region, where that can be told by the place. The last of the three: anything but an interrupt and a fault.
+///
+/// # Safety
+/// That of [`cache::Cache::origin`].
+#[cfg(feature = "checks")]
+pub(crate) unsafe fn found(left: &runtime::Left, rip: u64) {
+    // SAFETY: the caller's word.
+    let origin = unsafe { host::cache().origin(rip) };
+    if origin.is_some_and(|origin| origin.region.is_some()) {
+        let how = match left {
+            runtime::Left::Interrupted => 0,
+            runtime::Left::Fault(..) => 1,
+            _ => 2,
+        };
+        LEFT[how].fetch_add(1, Relaxed);
+    }
+}
+static LEFT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Says at the end what there was, for a test that is to have run in regions.
+pub(crate) fn tell_all() {
+    if IS_FORCED {
+        hot::tell_then();
+        let [interrupts, faults, others] = LEFT.each_ref().map(|count| count.load(Relaxed));
+        log::log!(
+            "regions: in all {} made of {} ways, left by {interrupts} interrupts, {faults} faults and {others} others",
+            TOLD.made.load(Relaxed),
+            TOLD.ways.load(Relaxed)
+        );
+        let of = |what: &AtomicU64| what.load(Relaxed);
+        log::log!(
+            "regions: of the other ways {} had no loop, {} one already, {} were refused, {} changed, {} not placed; samples {} inside, {} in quick code; {} ms idle",
+            of(&TOLD.no_loop),
+            of(&TOLD.known),
+            of(&TOLD.refused),
+            of(&TOLD.changed),
+            of(&TOLD.not_placed),
+            of(&TOLD.inside),
+            of(&TOLD.quick),
+            of(&TOLD.idle) / (start::boot().tsc_hz / 1000)
+        );
+    }
+}
+
+/// Paths through more pages than a region has.
+static TOO_WIDE: AtomicU32 = AtomicU32::new(0);
+
+/// Says every 5 s what there is.
+pub(crate) fn tell(now: u64, second: u64) {
+    let next = TOLD.next.load(Relaxed);
+    let is_first = now >= next
+        && (TOLD.next)
+            .compare_exchange(next, now + 5 * second, Relaxed, Relaxed)
+            .is_ok();
+    if !TELLS || !is_first {
+        return;
+    }
+    let of = |what: &AtomicU64| what.load(Relaxed);
+    log::log!(
+        "regions: at {} ms: samples inside {}, in quick code {}; ways {}: made {}, no loop {}, had one {}, refused {}, changed {}, not placed {}; {} ms of idle vCPUs",
+        now / (second / 1000),
+        of(&TOLD.inside),
+        of(&TOLD.quick),
+        of(&TOLD.ways),
+        of(&TOLD.made),
+        of(&TOLD.no_loop),
+        of(&TOLD.known),
+        of(&TOLD.refused),
+        of(&TOLD.changed),
+        of(&TOLD.not_placed),
+        of(&TOLD.idle) / (second / 1000)
+    );
+}
+
+/// Makes a better unit of a way, and puts it in place, if there is anything to win.
+pub(crate) fn make(way: Way) -> Fate {
+    let count = |what: &AtomicU64| _ = what.fetch_add(1, Relaxed);
+    count(&TOLD.ways);
+    let Way {
+        since,
+        pages,
+        door,
+        leads,
+        words,
+    } = way;
+    let mut all = Vec::new();
+    copy(&pages, &mut all);
+    let at: Vec<u64> = pages.iter().map(|key| key.va_page).collect();
+    let is_start = |word: u16| {
+        let (page, word) = (
+            usize::from(word) / PAGE_WORDS,
+            usize::from(word) % PAGE_WORDS,
+        );
+        let key = pages.get(page);
+        key.is_some_and(|key| host::cache().is_start(key, word as u32))
+    };
+    let code = Code {
+        words: &all,
+        pages: &at,
+        is_start: &is_start,
+        is_led: &|from, to| leads.contains(&(from, to)),
+        must_pay: !IS_FORCED,
+    };
+    idle::breathe();
+    if cfg!(feature = "counts") {
+        tell_way(&pages, &all, &words);
+    }
+    let around = path::of(&words, BREAK, door, &code);
+    let mut fate = match around {
+        Ok(path) => place(&pages, path, since),
+        Err(path::No::Loop) => Fate::NoLoop,
+        Err(path::No::Door) => Fate::OneUnit,
+    };
+    // It goes round nothing, or nothing is won by staying in that, or the loop has its region: then it may pay to go straight on, through
+    // calls or as far as that.
+    if matches!(
+        fate,
+        Fate::NoLoop | Fate::OneUnit | Fate::Slower | Fate::Known
+    ) {
+        idle::breathe();
+        if let Some(path) = path::straight(&words, BREAK, door, &code) {
+            fate = place(&pages, path, since);
+        }
+    }
+    count(match fate {
+        Fate::Beside => &TOLD.made,
+        Fate::Known => &TOLD.known,
+        Fate::NoLoop | Fate::OneUnit | Fate::ManyPages => &TOLD.no_loop,
+        Fate::Changed => &TOLD.changed,
+        Fate::Alone | Fate::Overtaken | Fate::NoRoom => &TOLD.not_placed,
+        _ => &TOLD.refused,
+    });
+    fate
+}
+
+/// Makes a better unit of a path through these pages, and puts it in place.
+fn place(pages: &[Key], mut path: Vec<u16>, since: u64) -> Fate {
+    let begun = x86::rdtsc();
+    // The region begins with the page where it is entered, and has none that it doesn't come to.
+    let pages: Vec<Key> = path::number_anew(&mut path)
+        .into_iter()
+        .map(|page| pages[page])
+        .collect();
+    if pages.len() > cache::REGION_PAGES {
+        TOO_WIDE.fetch_add(1, Relaxed);
+        return Fate::ManyPages;
+    }
+    let mut all = Vec::new();
+    copy(&pages, &mut all);
+    if cfg!(feature = "counts") {
+        log::log!("better: {} pages: {path:x?}", pages.len());
+    }
+    if host::cache().has_region(&pages[0], path[0].into()) {
+        return Fate::Known;
+    }
+    let image = match improve(&all, &pages, &path) {
+        Ok(image) => image,
+        Err(fate) => return fate,
+    };
+    // They may have become others meanwhile. From this moment on the cache sees to that.
+    let now = host::cache().now();
+    copy(&pages, &mut all);
+    if !image.is_of(&all) {
+        return Fate::Changed;
+    }
+    let placed = host::cache().place_region(&pages, now, &image, code::get());
+    let ms = |from: u64| x86::rdtsc().saturating_sub(from) / (start::boot().tsc_hz / 1000);
+    if TELLS {
+        log::log!(
+            "better: {:x?} at {:x}, {} pages, path of {}: {placed:x?} {} ms after it was hot, made in {} ms, at {} ms, {} bytes of stack",
+            pages[0],
+            path[0],
+            pages.len(),
+            path.len(),
+            ms(since),
+            ms(begun),
+            ms(0),
+            idle::deepest()
+        );
+    }
+    match placed {
+        Ok(_) => {}
+        Err(cache::PlaceError::Alone) => return Fate::Alone,
+        Err(cache::PlaceError::Overtaken) => return Fate::Overtaken,
+        Err(_) => return Fate::NoRoom,
+    }
+    hot::has_region(&pages, &path);
+    // For the next start.
+    let first = pages[0].va_page;
+    let digests: Option<Vec<_>> = (pages.iter())
+        .map(|key| {
+            let by = key.va_page.wrapping_sub(first).cast_signed();
+            Some((by, host::cache().digest(key)?))
+        })
+        .collect();
+    if let Some(digests) = digests {
+        host::kept().add_region(pages[0].ctx, &digests, &image);
+    }
+    Fate::Beside
+}
+
+/// Writes a way to the log, all numbers but the lengths as hexadecimal ones: its pages, the ARM words that it
+/// comes to by number, and then their numbers in order, `FIRST+COUNT` for those that follow one another.
+fn tell_way(pages: &[Key], code: &[u32], words: &[u16]) {
+    const A_LINE: usize = 32;
+    log::log!("way: pages {pages:x?}");
+    let mut known: Vec<u16> = words.to_vec();
+    known.sort_unstable();
+    known.dedup();
+    let known: Vec<(u16, u32)> = known
+        .into_iter()
+        .filter_map(|word| Some((word, *code.get(usize::from(word))?)))
+        .collect();
+    for some in known.chunks(A_LINE) {
+        idle::breathe();
+        log::log!("way: words {some:x?}");
+    }
+    let runs: Vec<&[u16]> = words.chunk_by(|a, b| *a != BREAK && a + 1 == *b).collect();
+    for some in runs.chunks(A_LINE) {
+        idle::breathe();
+        let some: Vec<(u16, usize)> = some.iter().map(|run| (run[0], run.len())).collect();
+        log::log!("way: runs {some:x?}");
+    }
+}
+
+/// The words that these pages have now, one page after the other.
+fn copy(pages: &[Key], to: &mut Vec<u32>) {
+    to.clear();
+    let mut one = Vec::new();
+    for key in pages {
+        idle::breathe();
+        to.extend_from_slice(guest::words(key, &mut one));
+    }
+}
+
+/// Makes the region that goes that way through the pages, whose words these are.
+fn improve(words: &[u32], pages: &[Key], path: &[u16]) -> Result<Image, Fate> {
+    let &[entry, ..] = path else {
+        return Err(Fate::NoLoop);
+    };
+    let (mut tagged, mut its) = (Vec::new(), Vec::new());
+    for (first, key) in (0..).step_by(PAGE_WORDS).zip(pages) {
+        host::cache().tagged(key.frame & !3, &mut its);
+        tagged.extend(its.iter().map(|word| first + word));
+    }
+    let first = pages[0].va_page;
+    let places: Vec<i64> = pages
+        .iter()
+        .map(|key| key.va_page.wrapping_sub(first).cast_signed())
+        .collect();
+    let asked = Improve {
+        words,
+        pages: &places,
+        entry: entry.into(),
+        ctx: pages[0].ctx,
+        tagged: &tagged,
+        plan: host::plan(),
+        path,
+        // The tests are to run in all that can be made.
+        must_pay: !IS_FORCED,
+    };
+    if !has_room() {
+        return Err(Fate::NoRoom);
+    }
+    let mut unit = Unit::default();
+    match xlate::better::improve(&asked, &mut unit) {
+        Ok(()) => Image::new(&unit, words).map_err(|_| Fate::OtherNo),
+        Err(no) => {
+            if TELLS {
+                let word = match no {
+                    No::First(word) | No::Turn(word) | No::Head(word) | No::Nowhere(word) => word,
+                    _ => 0,
+                };
+                let raw = words.get(word as usize).copied().unwrap_or(0);
+                log::log!(
+                    "better: none: {no:x?} {raw:08x} in {:x?}, {} pages, path of {}",
+                    pages[0],
+                    pages.len(),
+                    path.len()
+                );
+            }
+            Err(match no {
+                No::First(_) => Fate::First,
+                No::Turn(_) => Fate::Turn,
+                No::Changing => Fate::Changing,
+                No::Head(_) => Fate::Head,
+                No::Nowhere(_) => Fate::Nowhere,
+                No::Slower => Fate::Slower,
+                _ => Fate::OtherNo,
+            })
+        }
+    }
+}

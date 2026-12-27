@@ -25,6 +25,9 @@
 //! 512 MiB on there is room for the largest on each of 12. If less than `work` is free, others lost more than their
 //! share is, and whoever is about to make a unit first has the units at hand given back, and then up to an eighth of the notes.
 //!
+//! What is known of hot code and the work that makes its second versions take some 24 MiB at most (`better`), out of `lost`, as
+//! no share is as large as it says all the time. [`has_better`] says from how much on that is so.
+//!
 //! They rest on the first start of macOS 26 with 2 GiB. Its notes filled 1 GB, 1.5 KB for each of 680,000 units, and 130,000
 //! had to go for others while 40 % of the heap were free. Of the units it wanted, 420,000 were at hand and 390,000 had to be
 //! made, with 250 MiB for the units at hand and the file.
@@ -95,6 +98,12 @@ pub(crate) fn second_entries(tables: u64) -> u32 {
     ((tables / 8).max(16) as usize / size_of::<cache::Entry>()).next_power_of_two() as u32
 }
 
+/// Whether second versions of hot code are made with so much behind the page tables: in 32 MiB or more. In less even one of
+/// them takes more for a moment than there is. The tests of whole machines have as much; from 192 MiB on it is there with all else full.
+pub(crate) const fn has_better(rest: u64) -> bool {
+    rest >= 32 * MIB
+}
+
 const MIB: u64 = 1 << 20;
 /// The code is mapped with pages of so many bytes.
 const LARGE: u64 = 2 * MIB;
@@ -118,6 +127,14 @@ impl Shares {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn there_is_better_code_on_the_smallest_machines_that_macos_gets() {
+        // 1 GiB of memory for the monitor, and eight vCPUs with their page tables.
+        let heap = divide(0, 1024 * MIB, 8);
+        assert!(has_better(heap - 8 * 32 * MIB));
+        assert!(!has_better(28 * MIB));
+    }
 
     #[test]
     fn notes_and_programs_code_have_as_much_room() {

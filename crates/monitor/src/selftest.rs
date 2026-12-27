@@ -16,11 +16,13 @@ use crate::percpu::{self, me, taken};
 use crate::rest::Cpu;
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
-use crate::{apic, heap, log, patience, start, system, x86};
+use crate::{apic, heap, hot, idle, log, patience, start, system, x86};
+use cache::Key;
 use core::arch::asm;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, Ordering::*};
 use state::Vcpu;
+use unit::Ctx;
 
 /// No ARM system starts here: it is not even a multiple of 4.
 pub(crate) const ENTRY: u64 = u64::MAX;
@@ -101,6 +103,8 @@ fn machinery(number: u32) -> ! {
     naps();
     meet();
     beside::beside(number);
+    meet();
+    samples(number);
     meet();
     from_the_vmm(number);
     end(number)
@@ -314,6 +318,49 @@ fn naps() {
             }
         }
     }
+}
+
+/// vCPUs that sleep count the samples that all write, each on from where the last one was stopped by an interrupt, and nothing is lost or counted twice.
+fn samples(number: u32) {
+    let cpus = start::boot().cpus;
+    let key = Key {
+        frame: u64::from(number + 1) << 20,
+        va_page: 0xffff_fe00_0000_0000 | u64::from(number) << 14,
+        ctx: Ctx::EL1,
+    };
+    let mut written = 0;
+    for round in 0..rounds(4000) {
+        for piece in 0..64.min(hot::ROOM - hot::waits()) {
+            hot::write(hot::Sample {
+                key,
+                word: piece as usize,
+                host: 0,
+                call: [0; 2],
+            });
+            written += 1;
+        }
+        // Until another one's call or the timer comes, which is soon and at any place of the work.
+        apic::deadline(x86::rdtsc() + round * 7919 % 100_000);
+        let before = percpu::taken_all();
+        let look = || {
+            let come = percpu::taken_all() != before || me().marks.take() != 0;
+            if come { Ok(()) } else { Err(me().timer.get()) }
+        };
+        patience::rest(look, || false);
+        system::wake(((number + 1) % cpus) as usize);
+    }
+    meet();
+    apic::deadline(0);
+    x86::interrupts_for_a_moment();
+    me().marks.set(0);
+    meet();
+    // Nobody else works now, as nobody sleeps.
+    while number == 0 && hot::has_work() {
+        idle::go_on();
+        me().way.take_noted();
+    }
+    meet();
+    same!(hot::counted(&key) + hot::waits(), written);
 }
 
 /// The VMM raises a line; the vCPU it is sent to finds the bit.

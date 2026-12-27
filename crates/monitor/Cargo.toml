@@ -36,8 +36,9 @@ suspend.workspace = true
 unit.workspace = true
 xlate.workspace = true
 
-# For `codes`, `spaces` and `shares`, whose tests run anywhere.
+# For `codes`, `path`, `spaces` and `shares`, whose tests run anywhere.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
+a64.workspace = true
 by-hand.workspace = true
 cache = { workspace = true, features = ["checks", "orders"] }
 mmu.workspace = true

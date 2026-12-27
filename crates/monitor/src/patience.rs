@@ -22,7 +22,7 @@ use crate::rest::{self, Cpu, Word};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
-use crate::{apic, idle};
+use crate::{apic, hot, idle};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -292,9 +292,35 @@ pub(crate) fn lacks_a_cpu() -> bool {
     lacks
 }
 
+/// Whether the host has too few CPUs for its vCPUs: they waited for one for more than an eighth of the time lately. For work that nobody
+/// waits for. [`lacks_a_cpu`] is no rule for that: KVM marks a vCPU as well while the VMM does something for it, and with a few thousand
+/// such exits a second, as a desktop's devices have, some look finds one marked every few microseconds, though half of the CPUs are idle.
+pub(crate) fn is_crowded() -> bool {
+    /// When to look again, when the last look was, what it saw of the time without a CPU, and whether that was much.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static CROWDED: AtomicBool = AtomicBool::new(false);
+    let (now, second) = (rdtsc(), boot().tsc_hz);
+    // One does it, and the others go by what it saw.
+    let next = NEXT.load(Relaxed);
+    let is_mine = || NEXT.compare_exchange(next, now + second / 200, Relaxed, Relaxed);
+    if now < next || is_mine().is_err() {
+        return CROWDED.load(Relaxed);
+    }
+    let all = ALL.iter().take(boot().cpus as usize);
+    let stolen: u64 = all.map(|seen| seen.kvm.stolen.load(Relaxed)).sum();
+    let [since, before] = LAST.each_ref().map(|last| last.load(Relaxed));
+    LAST[0].store(now, Relaxed);
+    LAST[1].store(stolen, Relaxed);
+    let took = u128::from(now.saturating_sub(since)) * 1_000_000_000 / u128::from(second);
+    let is_crowded = u128::from(stolen.saturating_sub(before)) * 8 > took;
+    CROWDED.store(is_crowded, Relaxed);
+    is_crowded
+}
+
 /// Waits until `look` has found something: [`rest::rest`]. `spare` does a little of what can wait, and says whether there was any.
 pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMut() -> bool) -> T {
-    rest::rest(&Own, &own().word, look, || {
+    let found = rest::rest(&Own, &own().word, look, || {
         if spare() {
             x86::interrupts_for_a_moment();
             return true;
@@ -302,7 +328,9 @@ pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMu
         let mut worked = false;
         without_work(|| worked = idle::go_on());
         worked
-    })
+    });
+    hot::go_on();
+    found
 }
 
 /// For so many cycles every vCPU does nothing right before it halts, as if the host had no CPU for it there.

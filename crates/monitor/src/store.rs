@@ -28,6 +28,11 @@ static LIST: Lock<(Vec<Item>, Vec<Vec<u8>>)> = Lock::new((Vec::new(), Vec::new()
 /// The bytes of the heap that nothing here may use: [`Shares::work`].
 static WORK: AtomicU64 = AtomicU64::new(0);
 
+/// Whether as much of the heap stays free as it has to, if so many bytes are taken for what can be done without.
+pub(crate) fn leaves(bytes: u64) -> bool {
+    heap::left() * PAGE > WORK.load(Relaxed) + bytes
+}
+
 /// Maps the file under the table `bare`.
 pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
     let len = b.store.len.min(STORE_MAX);
@@ -155,7 +160,7 @@ impl Sink for Disk {
     }
 
     fn room(&self) -> bool {
-        heap::left() * PAGE > WORK.load(Relaxed)
+        leaves(0)
     }
 }
 

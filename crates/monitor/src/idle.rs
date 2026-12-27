@@ -16,7 +16,7 @@ use unit::{Ctx, Unit};
 
 #[cfg(feature = "selftest")]
 use crate::selftest::beside;
-use crate::{noted, patience, percpu, x86};
+use crate::{better, hot, noted, patience, percpu, x86};
 
 /// Without self-tests there is none of their work.
 #[cfg(not(feature = "selftest"))]
@@ -28,7 +28,8 @@ mod beside {
     pub(super) fn work() {}
 }
 
-const WORDS: usize = 8192;
+/// The optimizer uses a quarter of it at most.
+const WORDS: usize = 32768;
 /// What [`switch`] leaves on a stack: six registers, and where it goes on.
 const LEFT: usize = 7;
 
@@ -97,15 +98,24 @@ impl<T: Translate> Translate for Hurried<'_, T> {
     }
 }
 
+/// How many bytes of the stack were ever used. For whoever works on it.
+pub(crate) fn deepest() -> usize {
+    // SAFETY: only the work writes there, which asks. Nothing below the stack's end is in use.
+    let words = unsafe { &(*IDLE.stack.get()).0 };
+    let unused = words.iter().take_while(|&&word| word == 0).count();
+    assert!(unused > 64, "the stack for what can wait ran over");
+    (WORDS - unused) * 8
+}
+
 /// Whether nobody else has a better use for this CPU.
 fn is_time() -> bool {
-    HURRIED.load(Relaxed) == 0 && !patience::lacks_a_cpu()
+    HURRIED.load(Relaxed) == 0 && !patience::is_crowded()
 }
 
 /// Does what can wait until an interrupt has come, others need the CPU or nothing is left. Whether the vCPU has something to look at.
 /// For one without work, with interrupts off, as they are again behind it.
 pub(crate) fn go_on() -> bool {
-    let has_work = noted::is_due() || beside::has_work();
+    let has_work = hot::has_work() || noted::is_due() || beside::has_work();
     if !has_work || !is_time() || IDLE.taken.load(Relaxed) || IDLE.taken.swap(true, Acquire) {
         return false;
     }
@@ -116,8 +126,11 @@ pub(crate) fn go_on() -> bool {
         words[WORDS - 2] = work as *const () as u64;
         IDLE.work.set((&raw const words[WORDS - 1 - LEFT]) as u64);
     }
+    let since = x86::rdtsc();
     // SAFETY: interrupts are off, and this vCPU alone has the stack, which is as `switch` left it or as if.
     unsafe { switch(IDLE.vcpu.as_ptr(), IDLE.work.get()) };
+    let took = x86::rdtsc().wrapping_sub(since);
+    better::TOLD.idle.fetch_add(took, Relaxed);
     IDLE.taken.store(false, Release);
     percpu::me().way.is_noted()
 }
@@ -126,6 +139,7 @@ pub(crate) fn go_on() -> bool {
 extern "C" fn work() -> ! {
     loop {
         x86::interrupts_on();
+        hot::work();
         if noted::is_due() {
             noted::go_over();
         }

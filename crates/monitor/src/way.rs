@@ -30,7 +30,7 @@ use crate::host::{Monitor, Slot};
 use crate::percpu::{self, GS_WAY, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
 use crate::vcpus::{self, El};
 use crate::x86::*;
-use crate::{code, host, layout, log, traps};
+use crate::{code, host, hot, layout, log, traps};
 
 /// What a vCPU keeps for its way back, at a fixed distance from `gs`.
 #[repr(C)]
@@ -1352,11 +1352,17 @@ fn page_fault(number: u32, way: &Way, f: &mut traps::Frame, el: El) -> Back {
 fn short_interrupt(way: &Way, f: &mut traps::Frame, el: El) -> Option<Back> {
     // SAFETY: the interrupt came in translated code, and what comes next is a unit or the end of `enter`.
     let (vcpu, host) = unsafe { way.asks() }?;
-    if host.is_behind(vcpu) {
+    // A sample is taken on the long way, as who takes it asks for what an interrupt's handler may not.
+    if host.is_behind(vcpu) || hot::is_due() {
+        return None;
+    }
+    // Nobody goes on in a region's middle, and to know its row takes memory, and so a lock.
+    // SAFETY: the vCPU was in the unit, and has let go of nothing since.
+    if unsafe { host::cache().is_region(f.rip) } {
         return None;
     }
     let due = host.attend(vcpu)?;
-    // SAFETY: the vCPU was in the unit, and has let go of nothing since.
+    // SAFETY: as above.
     let origin = unsafe { host::cache().origin(f.rip) }?;
     let done = f.rip - origin.start;
     if done >= origin.row.commit.into() {

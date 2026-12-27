@@ -38,8 +38,8 @@ use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
-    aes, apic, code, codes, counts, guest, heap, idle, log, noted, patience, percpu, start, store,
-    way, x86,
+    aes, apic, better, code, codes, counts, guest, heap, hot, idle, log, noted, patience, percpu,
+    start, store, way, x86,
 };
 
 /// What all vCPUs share.
@@ -111,7 +111,9 @@ pub(crate) fn make() {
     };
     assert!(plan.map.x[31] == way::SP_HOME, "SP is not in r11");
     log::log!("monitor: register plan {}", plan.id);
-    let shares = Shares::of(heap::left() * PAGE);
+    let rest = heap::left() * PAGE;
+    better::begin(rest);
+    let shares = Shares::of(rest);
     let second = shares::second_entries(user.tables.len().into());
     MACHINE.set(Machine {
         codes: Shared::new(
@@ -172,6 +174,9 @@ pub(crate) fn translator() -> Translator {
 pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Translate) -> Stopped {
     let (number, machine) = (host.here.number, MACHINE.get());
     percpu::me().way.take_short(!host.is_alone());
+    if !host.is_alone() {
+        hot::begin();
+    }
     let mut runtime = Runtime::new(&machine.codes.cache, code::get(), &machine.plan, number);
     if !host.is_alone() {
         runtime = runtime.keeping(&machine.kept);
@@ -1250,6 +1255,7 @@ impl Monitor {
         cache().away(self.here.number);
         store::finish(&MACHINE.get().kept);
         noted::tell();
+        better::tell_all();
         #[cfg(feature = "selftest")]
         percpu::stacks();
         x86::call_vmm(call);
@@ -1439,11 +1445,25 @@ impl Host for Monitor {
         #[cfg(feature = "checks")]
         self.check(vcpu, frame);
         self.go_in();
+        let from = frame.rip;
         // SAFETY: the caller's word, and `run` was given this vCPU's own state.
         let left = unsafe { way::enter(vcpu, frame, open) };
+        #[cfg(feature = "checks")]
+        // SAFETY: the vCPU was in translated code just now, and has not been `quiet` since.
+        unsafe {
+            better::found(&left, frame.rip);
+        }
         // All loads and stores of ARM's are done.
         self.shadow.sleep(&self.here);
         cache().come_out(self.here.number);
+        if let Left::Interrupted = left
+            && !self.is_alone()
+        {
+            // An interrupt that finds the vCPU where it came in has waited since before that, and says nothing of this code.
+            let rip = Some(frame.rip).filter(|&rip| rip != from);
+            // SAFETY: the vCPU was in that code just now, and has not been `quiet` since.
+            unsafe { hot::interrupted(rip, frame.gpr[usize::from(state::host::RETURNS)]) };
+        }
         counts::left(El::of(vcpu.private.ctx) == El::El1, &left);
         counts::looked_up(vcpu, &left);
         self.catch_up(vcpu);

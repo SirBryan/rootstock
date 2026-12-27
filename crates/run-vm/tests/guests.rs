@@ -11,6 +11,7 @@ mod tests {
     use std::iter::repeat;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::{Duration, Instant};
 
     /// Programs of which the monitor cannot do everything yet. Where each stops is told, and is no failure.
@@ -149,6 +150,7 @@ mod tests {
                 writeln!(text, "{line}").unwrap();
             }
         }
+        regions(&outcome.log);
         if outcome.end != End::Off {
             // Behind the first line that differs may be what it found itself.
             writeln!(
@@ -479,6 +481,82 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// What was hot in one start has its turn in the next before it is hot there, and what was made then is there with the units.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn what_was_hot_in_one_start_is_known_at_the_next() {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let programs = file("ROOTSTOCK_BARE");
+        let path = new_path("hot");
+        let is_hot = |program: &Program| program.name == "hot";
+        let number = PROGRAMS.iter().position(is_hot).unwrap();
+        for start in 0..2 {
+            let mut machine = of_program(&monitor, &programs, number, &PROGRAMS[number]);
+            machine.store = Some(path.clone());
+            let outcome = machine.run().unwrap();
+            assert_eq!(judge(&PROGRAMS[number], &outcome), None);
+            let lines = || outcome.log.lines();
+            // Only the monitors of --checks and of --counts say so.
+            let told = lines().rfind(|line| line.contains("of earlier starts "));
+            let Some((_, told)) = told.and_then(|line| line.split_once("of earlier starts "))
+            else {
+                break;
+            };
+            println!("start {start}: {told}");
+            let words = told.split_whitespace();
+            let numbers: Vec<u64> = words.filter_map(|word| word.parse().ok()).collect();
+            let [pages, regions] = numbers[..] else {
+                panic!("{told}")
+            };
+            // The first one may come to a page of this kind again too, with another address.
+            assert!(pages > 0 || start == 0, "{told}");
+            // By the counts these loops are seldom worth a region. Those checks have all made that can be.
+            assert!(
+                regions > 0 || start == 0 || !outcome.log.contains("checks: "),
+                "{told}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// What the monitors of `--checks` say of better code in this process: how much they made, how often a vCPU was met in it, and
+    /// how many of these monitors there were.
+    static REGIONS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    fn regions(log: &str) {
+        if log.contains("checks: ") {
+            REGIONS[2].fetch_add(1, Relaxed);
+        }
+        // regions: in all 5 made of 9 ways, left by 7 interrupts, 1 faults and 0 others
+        let line = log
+            .lines()
+            .find_map(|line| line.split_once("regions: in all "));
+        let Some((_, line)) = line else { return };
+        println!("regions: in all {line}");
+        let numbers: Vec<u64> = line
+            .split_whitespace()
+            .filter_map(|word| word.parse().ok())
+            .collect();
+        let [made, _, met @ ..] = &numbers[..] else {
+            panic!("no numbers in {line}")
+        };
+        REGIONS[0].fetch_add(*made, Relaxed);
+        REGIONS[1].fetch_add(met.iter().sum(), Relaxed);
+    }
+
+    /// Whether that is enough to say something of it. A monitor without the checks makes none so early.
+    fn is_enough(least: u64) -> bool {
+        let [made, met, monitors] = REGIONS.each_ref().map(|count| count.load(Relaxed));
+        monitors == 0 || made >= least && met >= least
+    }
+
+    /// A test with `--checks` that has run in no better code has said nothing of it.
+    fn ran_in_regions(least: u64) {
+        let [made, met, _] = REGIONS.each_ref().map(|count| count.load(Relaxed));
+        println!("regions: {made} made, and vCPUs were met in them {met} times");
+        assert!(is_enough(least), "it takes {least} of each");
+    }
+
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
     fn bare_programs_see_what_they_see_on_a_real_chip() {
@@ -509,7 +587,21 @@ mod tests {
                 }
             }
         }
+        // `hot` is there for better code. It runs by the clock, and on a host with much else to do little of that is made in a run.
+        let hot = PROGRAMS.iter().position(|program| program.name == "hot");
+        let hot = hot.filter(|_| only.is_none_or(|only| only == "hot"));
+        let least = if hot.is_some() { 20 } else { 0 };
+        for number in hot.into_iter().cycle().take(5) {
+            if is_enough(least) || !failed.is_empty() {
+                break;
+            }
+            if let Some(why) = run(&monitor, &programs, number, &PROGRAMS[number], harder) {
+                println!("hot FAILED:\n{why}");
+                failed.push("hot");
+            }
+        }
         assert!(failed.is_empty(), "{failed:?}");
+        ran_in_regions(least);
     }
 
     /// xorshift64.
@@ -1172,6 +1264,7 @@ mod tests {
         let is_shown = |line: &&str| line.contains("counts: ") || line.contains("stacks: ");
         let shown = log.lines().filter(is_shown);
         shown.for_each(|line| println!("{line}"));
+        regions(log);
     }
 
     /// Waits for the line that the first programs of the initramfs end with.
@@ -1183,7 +1276,8 @@ mod tests {
         };
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let mut failed = Vec::new();
-        for guest in each(&kernels, &cpus("1")) {
+        // A vCPU without work makes better code: one alone seldom has none.
+        for guest in each(&kernels, &cpus("1,4")) {
             let machine = start(&monitor, &guest, &initramfs, "");
             let outcome = machine.listen(|line, _| println!("{line}")).run().unwrap();
             println!(
@@ -1200,6 +1294,7 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+        ran_in_regions(3);
     }
 
     #[test]

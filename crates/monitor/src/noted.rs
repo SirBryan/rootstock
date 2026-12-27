@@ -22,6 +22,7 @@ use cache::Cache;
 use cache::store::{PageDigest, Profile};
 use cache::{Key, Round};
 use runtime::renew::{Page, Renewed, renew};
+use unit::Words;
 use unit::notes::Notes;
 
 use crate::{guest, host, idle, log, start, store, x86};
@@ -79,7 +80,7 @@ pub(crate) fn go_over() {
     SINCE.from.store(x86::rdtsc(), Relaxed);
     for key in core::mem::take(&mut own.stopped) {
         idle::breathe();
-        let came = own.look_at(&key);
+        let came = own.look_at(&key).and_then(|(_, came)| came);
         let add = |to: &AtomicU64, is: bool| to.fetch_add(is.into(), Relaxed);
         add(&SINCE.looked, true);
         add(&SINCE.new, came.is_some());
@@ -131,6 +132,13 @@ pub(crate) fn tell() {
     }
 }
 
+/// The same for one page, for the work alone: all that is known of its ways now. `None`: it has gone.
+pub(crate) fn look_at(key: &Key) -> Option<[Words; 2]> {
+    // SAFETY: as above.
+    let own = unsafe { &mut *OWN.0.get() };
+    own.look_at(key).map(|(ways, _)| ways)
+}
+
 impl Own {
     /// Pages get stops until there are enough of them. True if that was the last page, or the heap has no room for this.
     fn stop_at_others(&mut self) -> bool {
@@ -162,16 +170,19 @@ impl Own {
         }
     }
 
-    /// Makes the units of a page anew by what they say, and keeps that. `None`: nothing of it is new, or the heap has no room for this.
-    fn look_at(&mut self, key: &Key) -> Option<Renewed> {
+    /// Makes the units of a page anew by what they say, and keeps that. `None`: nothing of it is new. With it all that is known of
+    /// its ways now. `None`: the page has gone, or the heap has no room for this.
+    fn look_at(&mut self, key: &Key) -> Option<([Words; 2], Option<Renewed>)> {
         if !store::has_room_to_spare() {
             return None;
         }
         let words = guest::words(key, &mut self.words);
         let (digest, mut notes) = known(key, words)?;
         let (cache, kept) = (host::cache(), host::kept());
-        if !cache.ways(key, words, &mut notes, &mut idle::breathe) {
-            return None;
+        let is_new = cache.ways(key, words, &mut notes, &mut idle::breathe);
+        let ways = notes.all_ways(words);
+        if !is_new {
+            return Some((ways, None));
         }
         idle::breathe();
         cache.tagged(key.frame, &mut self.tagged);
@@ -180,7 +191,7 @@ impl Own {
             va_page: key.va_page,
             ctx: key.ctx,
             tagged: &self.tagged,
-            ways: &notes.all_ways(words),
+            ways: &ways,
         };
         let translator = self.translator.get_or_insert_with(host::translator);
         let came = renew(kept, digest, &page, translator, &mut idle::breathe);
@@ -190,12 +201,12 @@ impl Own {
         {
             kept.profiled(digest, key.ctx, &profile);
         }
-        Some(came)
+        Some((ways, Some(came)))
     }
 }
 
 /// The digest of a page, and what was known of how its code runs. `None`: it has gone.
-fn known(key: &Key, words: &[u32]) -> Option<(PageDigest, Notes)> {
+pub(crate) fn known(key: &Key, words: &[u32]) -> Option<(PageDigest, Notes)> {
     let digest = host::cache().digest(key)?;
     let known = host::kept().profile(digest, key.ctx);
     let known = known.and_then(|known| Notes::decode(known.bytes(), words));
