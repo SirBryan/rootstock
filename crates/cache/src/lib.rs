@@ -174,6 +174,20 @@ pub struct Origin {
     pub instruction: Option<u32>,
 }
 
+impl Origin {
+    /// Where a vCPU that left the row at `host` for a fault goes on once that is mended: at its start, as the registers of
+    /// then are not all that the row has made (the upper halves of `ymm` are lost). But behind what is done only once, as a
+    /// store that others may have seen, it goes on where it was, and there nothing needs them.
+    #[must_use]
+    pub fn mended(&self, host: u64) -> u64 {
+        if host.wrapping_sub(self.start) < self.row.commit.into() {
+            self.start
+        } else {
+            host
+        }
+    }
+}
+
 /// An exit of a placed unit, as its stub gets it in `rax`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]

@@ -644,11 +644,7 @@ impl<'a> Runtime<'a> {
                     };
                     match answer {
                         AfterFault::Next(Next::Resume) => {
-                            // From its start, as the frame has not all of what the row made before the
-                            // access: the upper halves of `ymm` are lost. Behind a store nothing needs it.
-                            if rip - origin.start < origin.row.commit.into() {
-                                self.frame.rip = origin.start;
-                            }
+                            self.frame.rip = origin.mended(rip);
                             None
                         }
                         AfterFault::Next(next) => onwards(next),

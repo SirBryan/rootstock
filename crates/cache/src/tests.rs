@@ -1954,6 +1954,12 @@ fn the_origin_of_code_is_its_instruction_and_where_the_registers_are() {
         (host + 3, A + 28, Some(words[7]))
     );
     assert_eq!(second.map.as_ref(), unit.maps.first());
+
+    // A fault before what is done once, and one behind it.
+    let mut once = second;
+    once.row.commit = 2;
+    let on = [0, 1, 2, 5].map(|at| once.mended(once.start + at) - once.start);
+    assert_eq!(on, [0, 0, 2, 5]);
 }
 
 #[test]

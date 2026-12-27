@@ -1022,10 +1022,7 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
     let pc = match after {
         AfterFault::Next(Next::Resume) => {
             counts::enter();
-            // As the runtime does it.
-            if f.rip - origin.start < origin.row.commit.into() {
-                f.rip = origin.start;
-            }
+            f.rip = origin.mended(f.rip);
             return Some(resume(way, f, el));
         }
         AfterFault::Next(Next::Goto(pc)) => pc,
