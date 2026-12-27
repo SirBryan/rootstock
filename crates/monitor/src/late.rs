@@ -4,7 +4,7 @@
 //! A lost interrupt shows here by its time, as the vCPU sleeps on until another one comes. So does a host that has no
 //! CPU for the vCPU, and KVM tells how long that was ("steal time"), so both stand side by side. Right before each halt
 //! three things are checked that must hold then, or the vCPU could sleep for too long: see [`WRONG`].
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::percpu::me;
 use crate::x86::{MSR_TSC_DEADLINE, rdmsr, rdtsc};
@@ -63,6 +63,9 @@ static HALTS: AtomicU64 = AtomicU64::new(0);
 /// Of each vCPU, when the first call came that it has not attended to, or 0.
 static CALLED: [AtomicU64; abi::MAX_CPUS as usize] =
     [const { AtomicU64::new(0) }; abi::MAX_CPUS as usize];
+/// Whether an interrupt waited when the vCPU last found nothing to do.
+static WAITS: [AtomicBool; abi::MAX_CPUS as usize] =
+    [const { AtomicBool::new(false) }; abi::MAX_CPUS as usize];
 /// When a line was first seen to have risen without an interrupt, or 0. Only the vCPU that gets these writes it.
 static RISEN: AtomicU64 = AtomicU64::new(0);
 
@@ -85,21 +88,28 @@ pub(crate) fn heard() {
     own().store(0, Relaxed);
 }
 
-/// Checks what must hold of the timers before a halt: `due` is the deadline of ARM's, and `deadline` the one that the
-/// vCPU goes by.
-pub(crate) fn check(due: u64, deadline: u64) {
-    // SAFETY: the register can always be read.
-    let set = unsafe { rdmsr(MSR_TSC_DEADLINE) };
-    // One that has come meanwhile is no longer due, and its interrupt waits.
-    if deadline == 0 || rdtsc() < deadline {
+/// The vCPU has found nothing to do. An interrupt `waits` all the same, or not; `due` is the deadline of ARM's timers,
+/// and `deadline` the one that the vCPU goes by.
+pub(crate) fn check(waits: bool, due: u64, deadline: u64) {
+    WAITS[me().number as usize].store(waits, Relaxed);
+    if is_ahead(deadline) {
         BEFORE[1].fetch_add((due != deadline).into(), Relaxed);
-        BEFORE[2].fetch_add((set != deadline).into(), Relaxed);
     }
 }
 
-/// Runs `halt`, which is to end at `deadline` at the latest if that is not 0, and notes what came before its end. An
-/// interrupt `waits` already, or not.
-pub(crate) fn halted(waits: bool, deadline: u64, halt: impl FnOnce()) {
+/// One that has come meanwhile is no longer due, and its interrupt waits.
+fn is_ahead(deadline: u64) -> bool {
+    deadline == 0 || rdtsc() < deadline
+}
+
+/// Runs `halt`, which is to end at `deadline` at the latest if that is not 0, and notes what came before its end.
+pub(crate) fn halted(deadline: u64, halt: impl FnOnce()) {
+    // SAFETY: the register can always be read.
+    let set = unsafe { rdmsr(MSR_TSC_DEADLINE) };
+    if is_ahead(deadline) {
+        BEFORE[2].fetch_add((set != deadline).into(), Relaxed);
+    }
+    let waits = WAITS[me().number as usize].swap(false, Relaxed);
     let (from, stolen) = (rdtsc(), patience::stolen());
     halt();
     let (to, stolen) = (rdtsc(), patience::stolen() - stolen);

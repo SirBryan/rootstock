@@ -53,8 +53,9 @@ pub(crate) enum What {
     DataAbort,
     FloatFault,
     Interrupted,
-    /// Parts of any of the above: asleep; finding a page of ARM code; copying it; translating; the
+    /// Parts of any of the above: watching for work, and asleep; finding a page of ARM code; copying it; translating; the
     /// reads of the translation file; what a `TLBI` does to the mappings, and to the units.
+    Watches,
     Asleep,
     /// Other page tables that a unit went on with.
     Switch,
@@ -243,6 +244,7 @@ mod on {
             What::FloatFault => (19, 0),
             What::Interrupted => (20, 0),
             What::Asleep => (21, 0),
+            What::Watches => (35, 0),
             What::CodePage => (22, 0),
             What::CopyCode => (23, 0),
             What::Compare => (29, 0),
@@ -329,6 +331,7 @@ mod on {
             19 => "fault of floating point".into(),
             20 => "interrupt".into(),
             21 => "- asleep".into(),
+            35 => "- watching for work".into(),
             22 => "- finding a page of code".into(),
             23 => "- copying a page of code".into(),
             24 => "- translating".into(),

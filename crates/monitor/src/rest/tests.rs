@@ -1,0 +1,433 @@
+//! Up to three vCPUs that tell each other of work, set their timers, wait and nap, in every order of their steps that
+//! has a few switches, and in random ones. Each step moves the clock on. While all wait, it goes to the next time at
+//! which one of them does not.
+//!
+//! A vCPU may be late by what others do between two steps of its own, but never because nobody will tell it: one that
+//! halts, or runs ARM code, with something to do and no interrupt on its way fails the test.
+//!
+//! What it can't show is what is behind [`Cpu`]: that an interrupt between `sti` and the CPU's wait ends that wait, for
+//! one. The self-test `watches` is for that.
+use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::boxed::Box;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::vec::Vec;
+
+use super::{Cpu, Word, call, deadline_by, nap, rest};
+use crate::orders::turns::{Choice, Ran, every, run, step, wait};
+
+const LOOK: u32 = 1;
+const TIMER: u32 = 2;
+/// In steps of the clock.
+const LEAST: u64 = 30;
+const MOST: u64 = 240;
+const MOMENT: u64 = 60;
+/// A time by which any history is over but for what was forgotten.
+const FAR: u64 = 1 << 40;
+
+#[derive(Clone, Copy, Debug)]
+enum Do {
+    /// Gives each of these vCPUs, a bit each, something to do, and tells them.
+    Tell(u64),
+    /// Sets the ARM timer to so long from now.
+    Timer(u64),
+    /// Switches it off.
+    Off,
+    /// Waits for something to do, which it does.
+    Rest,
+    /// Runs ARM code for so many steps, or until it has something to do.
+    Run(u64),
+    /// Leaves the CPU to others, as in a wait for a lock.
+    Nap,
+}
+use Do::{Nap, Off, Rest, Run, Tell, Timer};
+
+/// What others see of a vCPU.
+struct Seen {
+    word: Word,
+    /// The interrupts on their way to it.
+    asked: AtomicU32,
+    /// When its CPU's timer is set to come, or 0.
+    alarm: AtomicU64,
+    /// How many things others gave it to do, and up to which of them they have told it.
+    given: AtomicU64,
+    told: AtomicU64,
+    /// Until when it waits if no interrupt comes, or 0 if it doesn't wait.
+    waits: AtomicU64,
+    /// Its list is.
+    done: AtomicBool,
+}
+
+struct All {
+    clock: AtomicU64,
+    seen: Vec<Seen>,
+    /// Whether vCPUs seem to need the CPUs of others, at one in so many looks.
+    crowded: u64,
+}
+
+struct Vcpu<'a> {
+    all: &'a All,
+    number: usize,
+    timer: Cell<u64>,
+    taken: Cell<(u64, u64)>,
+    marks: Cell<u32>,
+    noted: Cell<bool>,
+    looks: Cell<u64>,
+    /// It is about to go on soon, and to look then.
+    naps: Cell<bool>,
+    /// How many of the things it was given it has done.
+    did: Cell<u64>,
+    /// When ARM's timer is to come, or 0; whether it has; and what the vCPU goes by, as in `system`.
+    arm: Cell<u64>,
+    came: Cell<bool>,
+    deadline: Cell<u64>,
+}
+
+impl Vcpu<'_> {
+    fn own(&self) -> &Seen {
+        &self.all.seen[self.number]
+    }
+
+    /// Takes the interrupts that are there. Whether there were any.
+    fn takes(&self) -> bool {
+        self.now();
+        let asked = self.own().asked.swap(0, SeqCst);
+        for bit in [LOOK, TIMER] {
+            if asked & bit != 0 {
+                let (all, timer) = self.taken.get();
+                self.taken.set((all + 1, timer + u64::from(bit == TIMER)));
+                self.marks.set(self.marks.get() | bit);
+                self.noted.set(true);
+                if bit == TIMER {
+                    self.timer.set(0);
+                }
+            }
+        }
+        asked != 0
+    }
+
+    /// It halts or runs ARM code, and no interrupt is on its way.
+    fn may_go_on(&self, what: &str) {
+        let (own, now) = (self.own(), self.all.clock.load(SeqCst));
+        assert!(
+            own.told.load(SeqCst) <= self.did.get(),
+            "vCPU {} {what} with something to do",
+            self.number
+        );
+        let arm = self.arm.get();
+        assert!(
+            arm == 0 || now < arm,
+            "vCPU {} {what} at {now}, and its timer was to come at {arm}",
+            self.number
+        );
+    }
+
+    /// Lets others run until `end`, an interrupt, or what `on` sees.
+    fn waits(&self, end: u64, on: impl Fn() -> bool) {
+        let own = self.own();
+        while !self.takes() && self.all.clock.load(SeqCst) < end && on() {
+            let alarm = own.alarm.load(SeqCst);
+            own.waits
+                .store(if alarm == 0 { end } else { end.min(alarm) }, SeqCst);
+            // The clock goes on by itself once all wait.
+            let mut others = self.all.seen.iter().filter(|seen| !seen.done.load(SeqCst));
+            let next = others.try_fold(FAR, |next, seen| {
+                match (seen.waits.load(SeqCst), seen.asked.load(SeqCst)) {
+                    (0, _) | (_, 1..) => None,
+                    (at, 0) => Some(next.min(at)),
+                }
+            });
+            match next {
+                Some(next) if next > self.all.clock.load(SeqCst) => {
+                    assert!(next < FAR, "all halt for ever");
+                    self.all.clock.store(next, SeqCst);
+                }
+                _ => wait(),
+            }
+        }
+        own.waits.store(0, SeqCst);
+    }
+
+    /// As `System::attend`.
+    fn attend(&self) -> bool {
+        let marks = self.marks.replace(0);
+        if marks & TIMER != 0 {
+            self.update();
+            self.arms();
+        }
+        marks & LOOK != 0
+    }
+
+    fn update(&self) {
+        if self.arm.get() != 0 && self.now() >= self.arm.get() {
+            self.arm.set(0);
+            self.came.set(true);
+        }
+    }
+
+    fn arms(&self) {
+        self.deadline.set(self.arm.get());
+        if self.deadline.get() != 0 {
+            deadline_by(self, self.deadline.get());
+        }
+    }
+
+    /// Does what there is to do, if the vCPU was told to `look` for it. Whether there was any.
+    fn found(&self, look: bool) -> bool {
+        self.update();
+        let did = self.did.get();
+        if look {
+            step();
+            self.did.set(self.own().given.load(SeqCst));
+        }
+        self.came.replace(false) || self.did.get() != did
+    }
+
+    fn does(&self, what: Do) {
+        match what {
+            Tell(whom) => {
+                let these = (0..).zip(&self.all.seen);
+                let whom = whom & !(1 << self.number);
+                let these = these.filter(|(n, _)| whom >> n & 1 != 0);
+                let given = these.map(|(n, seen)| {
+                    step();
+                    (n, seen, seen.given.fetch_add(1, SeqCst) + 1)
+                });
+                let given: Vec<_> = given.collect();
+                let rest = call(whom, self.all.seen.iter().map(|seen| &seen.word));
+                step();
+                for (n, seen, given) in given {
+                    if rest >> n & 1 != 0 {
+                        seen.asked.fetch_or(LOOK, SeqCst);
+                    }
+                    seen.told.fetch_max(given, SeqCst);
+                }
+            }
+            Timer(after) => {
+                self.arm.set(self.now() + after);
+                self.arms();
+            }
+            Off => {
+                self.arm.set(0);
+                self.arms();
+            }
+            Rest => {
+                rest(self, &self.own().word, || {
+                    let look = self.attend();
+                    if self.found(look) {
+                        Ok(())
+                    } else {
+                        Err(self.deadline.get())
+                    }
+                });
+            }
+            Run(steps) => {
+                for _ in 0..steps {
+                    if self.takes() || self.noted.get() {
+                        self.noted.set(false);
+                        let look = self.attend();
+                        if self.found(look) {
+                            break;
+                        }
+                    } else {
+                        self.may_go_on("runs");
+                    }
+                }
+            }
+            Nap => {
+                self.naps.set(true);
+                nap(self);
+                self.naps.set(false);
+            }
+        }
+    }
+}
+
+impl Cpu for Vcpu<'_> {
+    const LOOK: u32 = LOOK;
+
+    fn now(&self) -> u64 {
+        step();
+        let now = self.all.clock.fetch_add(1, SeqCst) + 1;
+        let own = self.own();
+        if (1..=now).contains(&own.alarm.load(SeqCst)) {
+            own.alarm.store(0, SeqCst);
+            own.asked.fetch_or(TIMER, SeqCst);
+        }
+        now
+    }
+    fn timer(&self) -> u64 {
+        self.timer.get()
+    }
+    fn set_timer(&self, at: u64) {
+        // What was set may come right before.
+        self.now();
+        self.timer.set(at);
+        self.own().alarm.store(at, SeqCst);
+    }
+    fn taken(&self) -> (u64, u64) {
+        self.taken.get()
+    }
+    fn marks(&self) -> u32 {
+        self.marks.get()
+    }
+    fn set_marks(&self, marks: u32) {
+        self.marks.set(marks);
+    }
+    fn note(&self) {
+        self.noted.set(true);
+    }
+    fn take_noted(&self) -> bool {
+        self.noted.replace(false)
+    }
+    fn wait(&self, word: &AtomicU32, value: u32, end: u64) {
+        self.waits(end, || word.load(SeqCst) == value);
+    }
+    fn halt(&self) {
+        self.waits(FAR, || {
+            if !self.naps.get() {
+                self.may_go_on("halts");
+            }
+            true
+        });
+    }
+    fn is_wanted(&self) -> bool {
+        self.looks.set(self.looks.get() + 1);
+        self.all.crowded != 0 && self.looks.get().is_multiple_of(self.all.crowded)
+    }
+    fn watches(&self) -> (u64, u64) {
+        (LEAST, MOST)
+    }
+    fn moment(&self) -> u64 {
+        MOMENT
+    }
+}
+
+/// Runs what each vCPU does.
+fn went(does: &[&[Do]], crowded: u64, choice: Choice) -> Ran {
+    let seen = |_| Seen {
+        word: Word::new(),
+        asked: AtomicU32::new(0),
+        alarm: AtomicU64::new(0),
+        given: AtomicU64::new(0),
+        told: AtomicU64::new(0),
+        waits: AtomicU64::new(0),
+        done: AtomicBool::new(false),
+    };
+    let all = &All {
+        clock: AtomicU64::new(0),
+        seen: does.iter().map(seen).collect(),
+        crowded,
+    };
+    let tasks = does.iter().enumerate().map(|(number, &does)| {
+        Box::new(move || {
+            let vcpu = Vcpu {
+                all,
+                number,
+                timer: Cell::new(0),
+                taken: Cell::new((0, 0)),
+                marks: Cell::new(0),
+                noted: Cell::new(false),
+                looks: Cell::new(0),
+                naps: Cell::new(false),
+                did: Cell::new(0),
+                arm: Cell::new(0),
+                came: Cell::new(false),
+                deadline: Cell::new(0),
+            };
+            for &what in does {
+                vcpu.does(what);
+            }
+            vcpu.own().done.store(true, SeqCst);
+        }) as Box<dyn FnOnce() + '_>
+    });
+    run(choice, tasks.collect())
+}
+
+/// Every order with up to `most` switches.
+fn all_orders(most: usize, does: &[&[Do]]) {
+    let orders = every(most, |picks| went(does, 0, Choice::Given(picks)));
+    std::println!("{orders} orders");
+}
+
+/// To and fro without a timer, so a call that is lost is lost for good. The first waits are for an interrupt, and the
+/// others watch.
+#[test]
+fn a_call_ends_a_wait_whenever_it_comes() {
+    let first = [Tell(2), Rest, Tell(2), Rest, Tell(2), Rest, Run(3)];
+    let second = [Rest, Tell(1), Rest, Tell(1), Rest, Tell(1), Run(3)];
+    all_orders(2, &[&first, &second]);
+}
+
+/// The timer ends the wait, and the call comes before, while or after the vCPU sees that.
+#[test]
+fn a_call_at_the_end_of_a_wait_is_heard() {
+    for before in 10..60 {
+        let waits = [Timer(5), Rest, Timer(20), Rest, Run(40)];
+        all_orders(1, &[&waits, &[Timer(before), Rest, Tell(1)]]);
+    }
+}
+
+#[test]
+fn a_timer_that_is_put_off_taken_back_or_napped_over_still_comes() {
+    let timers = [5, 50, 90, 400];
+    for (one, other) in timers
+        .iter()
+        .flat_map(|one| timers.map(|other| (*one, other)))
+    {
+        for between in [Run(1), Off, Nap, Run(70), Rest] {
+            let does = [
+                Timer(one),
+                between,
+                Timer(other),
+                Nap,
+                Rest,
+                Timer(one),
+                Rest,
+                Run(9),
+            ];
+            all_orders(1, &[&does, &[Run(20), Nap]]);
+        }
+    }
+}
+
+/// Three vCPUs at random. Each sets its timer before it waits, so that each wait ends.
+#[test]
+fn random_histories() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % below
+    };
+    for _ in 0..100_000 {
+        let mut does = || {
+            let mut does = Vec::new();
+            for _ in 0..random(12) + 2 {
+                let most = [4, 40, 400][random(3) as usize];
+                let after = 1 + random(most);
+                match random(8) {
+                    0..3 => does.push(Tell(random(8))),
+                    3 => does.push(Timer(after)),
+                    4 => does.push([Off, Nap][random(2) as usize]),
+                    5 => does.push(Run(after)),
+                    _ => does.extend([Timer(after), Rest]),
+                }
+            }
+            does
+        };
+        let does = [does(), does(), does()];
+        let choice = Choice::Seed {
+            state: random(u64::MAX) + 1,
+            one_in: [2, 5, 20][random(3) as usize],
+            naps: [0, 50][random(2) as usize],
+        };
+        let crowded = [0, 2, 9][random(3) as usize];
+        let run = || went(&[&does[0], &does[1], &does[2]], crowded, choice);
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(run)) {
+            std::println!("{does:?}, crowded {crowded}");
+            resume_unwind(panic);
+        }
+    }
+}

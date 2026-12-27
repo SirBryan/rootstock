@@ -11,15 +11,17 @@
 //! waiters spin.
 use core::cell::UnsafeCell;
 use core::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
     fence,
 };
 
 use crate::apic;
-use crate::counts;
-use crate::percpu::{me, taken_all};
+use crate::counts::{self, What};
+use crate::percpu::{me, taken, taken_all};
+use crate::rest::{self, Cpu, Word, nap};
 use crate::start::{boot, physical};
+use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
@@ -48,10 +50,11 @@ unsafe impl Sync for StealTime {}
 #[repr(C)]
 pub(crate) struct Seen {
     kvm: StealTime,
-    /// It does not run because it has nothing to do.
+    /// It waits for work, and needs no CPU for that.
     asleep: AtomicBool,
     /// It waits for others to do something.
     waiting: AtomicBool,
+    word: Word,
 }
 
 impl Seen {
@@ -77,10 +80,11 @@ static ALL: [Seen; abi::MAX_CPUS as usize] = [const {
         },
         asleep: AtomicBool::new(false),
         waiting: AtomicBool::new(false),
+        word: Word::new(),
     }
 }; abi::MAX_CPUS as usize];
 
-/// Has KVM mark this vCPU whenever it does not run.
+/// Has KVM mark this vCPU whenever it does not run, and let it sleep at once when it halts: [`rest()`] has waited by then.
 pub(crate) fn init() {
     const STEAL_TIME: u32 = 1 << 5;
     const MSR_STEAL_TIME: u32 = 0x4b56_4d03;
@@ -92,6 +96,13 @@ pub(crate) fn init() {
     // SAFETY: the feature is there. The memory is a static of the image, laid out as KVM wants it, and nothing else ever
     // is there, as the monitor stays for as long as the vCPU does.
     unsafe { wrmsr(MSR_STEAL_TIME, at | ON) };
+    const POLL_CONTROL: u32 = 1 << 12;
+    const MSR_POLL_CONTROL: u32 = 0x4b56_4d05;
+    // Only another vCPU writes to the word: one alone has nothing from it, and KVM's own watching is as good.
+    if boot().cpus > 1 && x86::kvm_features() & POLL_CONTROL != 0 {
+        // SAFETY: the feature is there, and 0 only has KVM let a vCPU sleep at once.
+        unsafe { wrmsr(MSR_POLL_CONTROL, 0) };
+    }
 }
 
 fn own() -> &'static Seen {
@@ -194,9 +205,9 @@ pub(crate) fn is_waited_for() -> bool {
 /// Naps, again and again until those run that wait for others. The host may have other programs to run in place of them,
 /// so it is not for long.
 pub(crate) fn nap_until_waiters_run() {
-    let end = rdtsc() + 8 * nap_length();
+    let end = rdtsc() + 8 * Own.moment();
     loop {
-        nap();
+        nap(&Own);
         if !is_waited_for() || rdtsc() >= end {
             return;
         }
@@ -208,53 +219,103 @@ fn nap_for(wanted: impl Fn(u32, &Seen) -> bool) {
     if others().any(|(cpu, seen)| {
         seen.kvm.preempted.load(Relaxed) != 0 && !seen.asleep.load(Relaxed) && wanted(cpu, seen)
     }) {
-        nap();
+        nap(&Own);
     }
 }
 
-/// 20 microseconds: some switches from one thread to another.
-pub(crate) fn nap_length() -> u64 {
-    boot().tsc_hz / 50_000
+/// Tells those of `cpus`, a bit each by number, that watch for work that there is some. Gives those that need an
+/// interrupt.
+pub(crate) fn call(cpus: u64) -> u64 {
+    rest::call(
+        cpus,
+        ALL.iter().take(boot().cpus as usize).map(|seen| &seen.word),
+    )
 }
 
-/// Leaves the CPU to others for a moment, or until an interrupt comes. The timer still comes when it was to.
-pub(crate) fn nap() {
-    let me = me();
-    let until = rdtsc() + nap_length();
-    let before = me.timer.get();
-    if before != 0 && before <= until {
+/// Waits until `look` has found something: [`rest::rest`].
+pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>) -> T {
+    rest::rest(&Own, &own().word, look)
+}
+
+/// This vCPU's CPU.
+pub(crate) struct Own;
+
+impl Cpu for Own {
+    const LOOK: u32 = 1 << (apic::LOOK - 0xe0);
+
+    fn now(&self) -> u64 {
+        rdtsc()
+    }
+
+    fn timer(&self) -> u64 {
+        me().timer.get()
+    }
+
+    fn set_timer(&self, at: u64) {
+        apic::deadline(at);
+    }
+
+    fn taken(&self) -> (u64, u64) {
+        (taken_all(), taken(apic::TIMER))
+    }
+
+    fn marks(&self) -> u32 {
+        me().marks.get()
+    }
+
+    fn set_marks(&self, marks: u32) {
+        me().marks.set(marks);
+    }
+
+    fn note(&self) {
+        me().way.note();
+    }
+
+    fn take_noted(&self) -> bool {
+        me().way.take_noted()
+    }
+
+    fn wait(&self, word: &AtomicU32, value: u32, end: u64) {
+        without_work(|| counts::part(What::Watches, || waits::until(word, value, end)));
+    }
+
+    fn halt(&self) {
+        without_work(x86::sleep);
+    }
+
+    fn sleep(&self) {
+        let sleep = || counts::part(What::Asleep, || self.halt());
+        #[cfg(feature = "counts")]
+        crate::late::halted(self.timer(), sleep);
+        #[cfg(not(feature = "counts"))]
         sleep();
-        return;
     }
-    let taken = || {
-        let timer = me.taken[usize::from(apic::TIMER - 0xe0)].load(Relaxed);
-        (taken_all(), timer)
-    };
-    let (marks, noted, (all, timer)) = (me.marks.get(), me.way.take_noted(), taken());
-    apic::deadline(until);
-    sleep();
-    // If the host kept the vCPU from running until the other deadline had passed as well, the nap's interrupt is as good
-    // as that one's: it has been told, or waits to be taken.
-    if before != 0 && rdtsc() >= before {
-        return;
+
+    fn is_wanted(&self) -> bool {
+        others()
+            .any(|(_, seen)| seen.kvm.preempted.load(Relaxed) != 0 && !seen.asleep.load(Relaxed))
     }
-    if me.timer.get() != before {
-        apic::deadline(before);
+
+    /// At least about what it takes to end a sleep, and at most as long as KVM would by its defaults; but no more than
+    /// the least if the CPU has to work for it.
+    fn watches(&self) -> (u64, u64) {
+        if boot().cpus == 1 {
+            return (0, 0);
+        }
+        let least = boot().tsc_hz / 1_000_000 * 12;
+        let (_, idle) = waits::name();
+        (least, if idle { 16 * least } else { least })
     }
-    // The timer's interrupt was the nap's own, so nobody is to be told of it.
-    if taken() == (all + 1, timer + 1) {
-        me.marks.set(marks);
-        me.way.take_noted();
-    }
-    if noted {
-        me.way.note();
+
+    fn moment(&self) -> u64 {
+        boot().tsc_hz / 50_000
     }
 }
 
-/// [`x86::sleep`], during which this vCPU needs no CPU.
-pub(crate) fn sleep() {
+/// Runs what lets this vCPU wait for work. It needs no CPU meanwhile, though it may have one.
+fn without_work(wait: impl FnOnce()) {
     let asleep = &own().asleep;
     asleep.store(true, Relaxed);
-    x86::sleep();
+    wait();
     asleep.store(false, Relaxed);
 }

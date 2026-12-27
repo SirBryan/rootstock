@@ -177,7 +177,7 @@ fn is_code(name: &str) -> bool {
 
 /// Whether the vCPU had nothing to do. A `wfi` is the way there and back.
 fn is_asleep(name: &str) -> bool {
-    name == "- asleep"
+    matches!(name, "- asleep" | "- watching for work")
 }
 
 /// The table, of what lies between the two.
@@ -290,6 +290,7 @@ rootstock: counts: 30000 ms on all vCPUs together, 9 MiB of heap left
 rootstock: counts:  40.00 %       2000 times  6000000 ns  translated code of EL0
 rootstock: counts:  26.67 %    2000000 times     4000 ns  link
 rootstock: counts:  16.67 %       1000 times  5000000 ns  - asleep
+rootstock: counts:   3.33 %       1000 times  1000000 ns  - watching for work
 rootstock: counts:  16.67 %    1000000 times     5000 ns  - waiting for a lock
 rootstock: counts: counting takes 20000 ps for each change of the reason and 10000 ps for each part, 500000 instructions timed, 2 vCPUs
 rootstock: counts: of it   1.00 %       1000 times     1000 ns  f8000000 Store";
@@ -298,7 +299,7 @@ rootstock: counts: of it   1.00 %       1000 times     1000 ns  f8000000 Store";
     fn a_line_that_is_a_part_of_others_is_not_added_to_them() {
         let sums = sums(LOG);
         assert_eq!(sums.len(), 2);
-        assert_eq!([sums[0].lines.len(), sums[1].lines.len()], [3, 4]);
+        assert_eq!([sums[0].lines.len(), sums[1].lines.len()], [3, 5]);
     }
 
     #[test]
@@ -306,7 +307,7 @@ rootstock: counts: of it   1.00 %       1000 times     1000 ns  f8000000 Store";
         let text = of(LOG, Some((0.0, 60.0))).unwrap();
         // 8 s of code, 7 of links, 5 of waiting.
         assert!(
-            text.starts_with("20.00 s awake and 0.00 s asleep"),
+            text.starts_with("20.00 s awake and 1.00 s asleep"),
             "{text}"
         );
         assert!(
@@ -327,7 +328,7 @@ rootstock: counts: of it   1.00 %       1000 times     1000 ns  f8000000 Store";
     fn without_a_time_it_is_the_longest_sum() {
         let text = of(LOG, None).unwrap();
         assert!(
-            text.starts_with("25.00 s awake and 5.00 s asleep"),
+            text.starts_with("25.00 s awake and 6.00 s asleep"),
             "{text}"
         );
         assert!(of("nothing", None).is_err());

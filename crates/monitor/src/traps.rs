@@ -6,7 +6,7 @@
 //! fault is the monitor's own.
 use crate::percpu::{self, GS_CRASH_TOP, GS_IST_MAIN, KERNEL_CODE, Pointer};
 use crate::way::{self, Back};
-use crate::{apic, log, x86};
+use crate::{apic, log, waits, x86};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering::Relaxed;
@@ -160,7 +160,11 @@ extern "C" fn trap(f: &mut Frame) -> Back {
                 me.timer.set(0);
             }
             apic::end();
-            way::interrupted(f)
+            if waits::interrupted(f) {
+                Back::Any
+            } else {
+                way::interrupted(f)
+            }
         }
         apic::SPURIOUS => Back::Any,
         _ => {
@@ -168,6 +172,9 @@ extern "C" fn trap(f: &mut Frame) -> Back {
             if let Some(hook) = me.hook.get()
                 && hook(f)
             {
+                return Back::Any;
+            }
+            if waits::refused(f) {
                 return Back::Any;
             }
             way::exception(f).unwrap_or_else(|| broken(f, "in the monitor"))

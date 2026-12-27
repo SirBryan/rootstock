@@ -135,15 +135,15 @@ pub(crate) fn boot(number: u32) -> ! {
         (start::boot().arm_entry, start::boot().arm_x0)
     } else {
         // Nothing is made yet, so this is not `Monitor::sleep`.
-        loop {
+        patience::rest(|| {
             if let Some(orders) = system::power()[number as usize].orders() {
-                break orders;
+                return Ok(orders);
             }
             if system::parks() {
                 park(number, None);
             }
-            patience::sleep();
-        }
+            Err(0)
+        })
     };
     // SAFETY: this vCPU's own, and the only reference to it.
     let vcpu = unsafe { &mut *vcpus::vcpu(number, El::El1) };
@@ -412,26 +412,22 @@ impl Monitor {
     fn sleep<T>(&mut self, vcpu: &mut Vcpu, found: impl Fn(&System, &mut Vcpu) -> Option<T>) -> T {
         // Whoever wants a dropped unit's memory need not wait for a sleeper.
         cache().away(self.here.number);
-        let found = loop {
+        let found = patience::rest(|| {
             self.system.attend(vcpu);
             if let Some(found) = found(&self.system, vcpu) {
-                break found;
+                return Ok(found);
             }
+            let number = self.here.number;
+            let is_on = !self.is_alone() && system::power()[number].is_on();
             if system::parks() {
-                let number = self.here.number;
-                park(
-                    number as u32,
-                    system::power()[number].is_on().then_some(vcpu),
-                );
+                park(number as u32, is_on.then_some(vcpu));
             }
-            if !percpu::me().way.take_noted() {
-                if self.is_alone() {
-                    counts::part(What::Asleep, patience::sleep);
-                } else {
-                    self.system.halt(vcpu);
-                }
+            #[cfg(feature = "counts")]
+            if is_on {
+                self.system.check(vcpu);
             }
-        };
+            Err(self.system.deadline())
+        });
         cache().quiet(self.here.number);
         found
     }

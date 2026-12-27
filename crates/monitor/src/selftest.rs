@@ -9,10 +9,12 @@ mod ways;
 
 use crate::layout::PAGE;
 use crate::paging::{self, DATA, map};
+use crate::patience::Own;
 use crate::percpu::{me, taken};
+use crate::rest::{self, Cpu};
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
-use crate::{apic, heap, log, patience, start, x86};
+use crate::{apic, heap, log, patience, start, system, x86};
 use core::arch::asm;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, Ordering::*};
@@ -84,6 +86,8 @@ fn machinery(number: u32) -> ! {
     requests(number);
     meet();
     sets(number);
+    meet();
+    watches(number);
     meet();
     timer();
     naps();
@@ -197,6 +201,47 @@ fn sets(number: u32) {
     }
 }
 
+/// Two vCPUs hand a turn to and fro with nothing but [`system::wake`], at once or after so long that the other has
+/// stopped to watch for it, and in between the timer comes. A turn that isn't seen would hang here.
+fn watches(number: u32) {
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    if start::boot().cpus < 2 || number > 1 {
+        return;
+    }
+    let taken_before = taken(apic::LOOK);
+    let mut seen = 0;
+    for round in 0..rounds(20_000) as u32 {
+        let mine = || TURN.load(Acquire) == 2 * round + number;
+        patience::rest(|| {
+            seen += me().marks.take() >> (apic::LOOK - 0xe0) & 1;
+            if mine() {
+                Ok(())
+            } else {
+                Err(me().timer.get())
+            }
+        });
+        if round % 16 == number {
+            let until = x86::rdtsc() + u64::from(round) % 128 * start::boot().tsc_hz / 1_000_000;
+            while x86::rdtsc() < until {
+                core::hint::spin_loop();
+            }
+        }
+        if round % 5 == number {
+            apic::deadline(x86::rdtsc() + u64::from(round) * 7 % 90_000);
+        }
+        TURN.store(2 * round + number + 1, Release);
+        system::wake(1 - number as usize);
+    }
+    // None is left for the next test.
+    apic::deadline(0);
+    x86::interrupts_for_a_moment();
+    me().marks.set(0);
+    log::log!(
+        "{seen} calls seen, {} by interrupt",
+        taken(apic::LOOK) - taken_before
+    );
+}
+
 /// The timer comes, and not early.
 fn timer() {
     for step in 1..=20 {
@@ -218,13 +263,13 @@ fn naps() {
     let marked = || me().marks.take() >> (apic::TIMER - 0xe0) & 1 != 0;
     marked();
     for step in 0..2000 {
-        let at = x86::rdtsc() + step * 7919 % (3 * patience::nap_length());
+        let at = x86::rdtsc() + step * 7919 % (3 * Own.moment());
         apic::deadline(at);
         // Some have come before the nap, and wait to be taken.
         while step % 4 == 0 && x86::rdtsc() < at {
             core::hint::spin_loop();
         }
-        patience::nap();
+        rest::nap(&Own);
         let mut told = marked();
         if told && x86::rdtsc() < at {
             log::crash(format_args!("told of a nap's own end"));

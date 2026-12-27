@@ -4,7 +4,7 @@
 //! Where the CPU doesn't do the controller itself for a virtual machine, as most AMD CPUs in PCs, KVM does, and each
 //! access leaves the machine for some 0.8 us. So the end of an interrupt is told in memory where KVM looks for it there
 //! ([its documentation](https://docs.kernel.org/virt/kvm/x86/msr.html), under `MSR_KVM_EOI_EN`), and the timer is set
-//! no more often than it must be: [`deadline_by`].
+//! no more often than it must be: [`deadline_by`](crate::rest::deadline_by).
 use core::arch::asm;
 use core::sync::atomic::AtomicU32;
 
@@ -142,15 +142,6 @@ const fn kind(vector: u8) -> fn(Them) -> What {
 fn order() {
     // SAFETY: every x86-64 CPU has both, and they only order memory accesses.
     unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
-}
-
-/// Asks for [`TIMER`] when the time-stamp counter reaches `at` or earlier: as kernels mostly put their next deadline
-/// off, what is asked for already often does. Whoever is told looks at the clock, and asks again.
-pub(crate) fn deadline_by(at: u64) {
-    let set = me().timer.get();
-    if set == 0 || at < set {
-        deadline(at);
-    }
 }
 
 /// Has [`TIMER`] come again and again, some milliseconds apart, or no more. A single one may come before the

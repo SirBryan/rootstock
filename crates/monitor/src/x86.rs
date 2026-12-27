@@ -247,7 +247,6 @@ pub(crate) fn sleep() {
 }
 
 /// Takes the interrupts that are waiting, and goes on. Interrupts are off before and after.
-#[cfg(feature = "selftest")]
 pub(crate) fn interrupts_for_a_moment() {
     // SAFETY: as in `sleep`. The first instruction behind `sti` still runs before any of them.
     unsafe { asm!("sti", "nop", "nop", "cli") };

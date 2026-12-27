@@ -11,7 +11,8 @@
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END, STORE_MAX};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
-    apic, code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus, x86,
+    apic, code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus,
+    waits, x86,
 };
 use abi::Boot;
 use core::arch::global_asm;
@@ -343,6 +344,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     // SAFETY: the area is this vCPU's by its number.
     unsafe { percpu::load(area) };
     patience::init();
+    waits::init();
     apic::end_in_memory();
     // SAFETY: nobody uses any before `ONLINE` lets all on.
     unsafe { vcpus::reset(number as u32) };
@@ -356,9 +358,10 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
         vcpus::tell();
         let b = boot();
         log::log!(
-            "monitor: {} vCPUs, {} MiB of heap left",
+            "monitor: {} vCPUs, {} MiB of heap left, waits by {}",
             b.cpus,
-            heap::left() >> 8
+            heap::left() >> 8,
+            waits::name().0
         );
         x86::call_vmm(abi::Call::Ready);
     }

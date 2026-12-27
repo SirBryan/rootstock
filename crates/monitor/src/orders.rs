@@ -36,6 +36,6 @@ mod guest;
 mod histories;
 mod pages;
 mod tlb;
-mod turns;
+pub(crate) mod turns;
 
 pub(crate) use turns::{step, wait};

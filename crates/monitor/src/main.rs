@@ -15,7 +15,8 @@
 //!   share.
 //! - `store`: the translation file, as the VMM shows and keeps it.
 //! - `percpu`: a vCPU's stacks, descriptor tables and data. `traps`: every exception and interrupt.
-//! - `patience`: how a vCPU waits for another, which the host may not be running.
+//! - `patience`: how a vCPU waits for another, which the host may not be running. `rest`: how it waits for work.
+//!   `waits`: how the CPU does that without running.
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `late`:
 //!   what a halted vCPU saw late.
@@ -40,6 +41,8 @@ mod frames;
 mod lock;
 #[cfg(any(target_os = "none", test))]
 mod regions;
+#[cfg(any(target_os = "none", test))]
+mod rest;
 #[cfg(any(target_os = "none", test))]
 mod shares;
 #[cfg(any(target_os = "none", test))]
@@ -100,6 +103,8 @@ mod tables;
 mod traps;
 #[cfg(target_os = "none")]
 mod vcpus;
+#[cfg(target_os = "none")]
+mod waits;
 #[cfg(target_os = "none")]
 mod way;
 #[cfg(target_os = "none")]
