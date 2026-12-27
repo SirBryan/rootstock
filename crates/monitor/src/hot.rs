@@ -4,12 +4,13 @@
 //! two has a random part, and an interrupt that comes for something else is none: whoever runs in step with a timer, or right behind an
 //! interrupt, would be met too often. A vCPU without work then [counts](work) them by [`Page`].
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::{BTreeMap, Entry};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
+    fence,
 };
 
 use a64::Flow;
@@ -113,6 +114,9 @@ struct Page {
     seen: u32,
     /// When it had enough.
     since: u64,
+    /// It is in [`Counted::hot`], and in [`Counted::told`].
+    is_hot: bool,
+    is_told: bool,
     /// What came of it last, of the words that this is known of, the newest last, and of all others.
     fates: Vec<(Box<Words>, Fate)>,
     fate: Fate,
@@ -142,6 +146,17 @@ struct Built {
 impl Page {
     fn votes(&self) -> u32 {
         self.all.saturating_add(self.called)
+    }
+
+    /// Whether it has enough samples, and twice as many as when it was looked at last.
+    fn is_due(&self) -> bool {
+        self.votes() >= HOT.max(self.seen.saturating_mul(2))
+    }
+
+    /// Whether half of its samples are news for later starts, and more than chance.
+    fn has_news(&self) -> bool {
+        const FEW: u32 = 4;
+        self.fresh_all >= FEW && self.fresh_all.saturating_mul(2) >= self.all
     }
 
     /// What to say of a sample at a word, of a vCPU that came in at `door`: that a region is entered there, or has the word, and still
@@ -280,7 +295,7 @@ pub(crate) fn came_to(key: &Key, words: &Words, fate: Fate) {
     const MOST: usize = 24;
     // SAFETY: the work alone calls this, and `work` holds no page meanwhile.
     let counted = unsafe { &mut *COUNTED.0.get() };
-    if let Some(page) = counted.get_mut(key) {
+    if let Some(page) = counted.pages.get_mut(key) {
         page.fate = fate;
         if !better::TELLS {
             return;
@@ -300,7 +315,7 @@ pub(crate) type Met = Vec<(u16, u16)>;
 pub(crate) fn met(key: &Key) -> [Met; 3] {
     // SAFETY: as above.
     let counted = unsafe { &*COUNTED.0.get() };
-    let page = counted.get(key);
+    let page = counted.pages.get(key);
     page.map_or_else(Default::default, |page| {
         [page.met.clone(), page.doors.clone(), page.inner.clone()]
     })
@@ -317,7 +332,7 @@ pub(crate) fn has_region(pages: &[Key], path: &[u16]) {
         return;
     };
     for (number, key) in pages.iter().enumerate() {
-        let Some(page) = counted.get_mut(key) else {
+        let Some(page) = counted.pages.get_mut(key) else {
             continue;
         };
         let mut words = Box::new(Words::NONE);
@@ -333,7 +348,9 @@ pub(crate) fn has_region(pages: &[Key], path: &[u16]) {
     }
 }
 
-fn tell_fates(counted: &BTreeMap<Key, Box<Page>>) {
+fn tell_fates() {
+    // SAFETY: as in `take`.
+    let counted = unsafe { &*COUNTED.0.get() };
     let (now, second) = (x86::rdtsc(), start::boot().tsc_hz);
     if !better::TELLS || now < TOLD_AT.load(Relaxed) {
         return;
@@ -350,7 +367,7 @@ fn tell_fates(counted: &BTreeMap<Key, Box<Page>>) {
     crate::log::log!("calls: {told:?}");
     let mut last = [[0_u64; FATES]; 2];
     let mut pages = [[0_u64; FATES]; 2];
-    for (key, page) in counted {
+    for (key, page) in &counted.pages {
         idle::breathe();
         let el = usize::from(key.ctx.has(Ctx::EL1));
         let fate = if page.all < HOT {
@@ -389,13 +406,27 @@ fn tell_fates(counted: &BTreeMap<Key, Box<Page>>) {
             of(&pages)
         );
     }
+    TOLD_AT.store(x86::rdtsc() + pause * second, Relaxed);
 }
 
 /// What the work has counted so far. The work's alone.
-struct Counted(core::cell::UnsafeCell<BTreeMap<Key, Box<Page>>>);
+struct Counted {
+    pages: BTreeMap<Key, Box<Page>>,
+    /// Those of which nothing was known in this start before their first sample, those that are [due](Page::is_due) and those that
+    /// [have news](Page::has_news): each step goes on with one of these, and none goes over all pages.
+    new: Vec<Key>,
+    hot: Vec<Key>,
+    told: Vec<Key>,
+}
+struct Place(core::cell::UnsafeCell<Counted>);
 // SAFETY: only `work` uses it, which one vCPU does at a time.
-unsafe impl Sync for Counted {}
-static COUNTED: Counted = Counted(core::cell::UnsafeCell::new(BTreeMap::new()));
+unsafe impl Sync for Place {}
+static COUNTED: Place = Place(core::cell::UnsafeCell::new(Counted {
+    pages: BTreeMap::new(),
+    new: Vec::new(),
+    hot: Vec::new(),
+    told: Vec::new(),
+}));
 
 struct Known(core::cell::UnsafeCell<Calls>);
 // SAFETY: as above.
@@ -520,7 +551,7 @@ pub(crate) fn waits() -> u64 {
 pub(crate) fn counted(key: &Key) -> u64 {
     // SAFETY: `work` isn't on, by the test.
     let counted = unsafe { &*COUNTED.0.get() };
-    counted.get(key).map_or(0, |page| page.all.into())
+    counted.pages.get(key).map_or(0, |page| page.all.into())
 }
 
 fn waiting(of: &Samples) -> u64 {
@@ -535,51 +566,27 @@ pub(crate) fn has_work() -> bool {
     HAS_WORK.load(Relaxed)
 }
 
-/// Counts the samples that wait, and asks where the vCPUs go that come to the page that got the most. On the stack of [`idle`] alone.
+/// One step: counts the samples that wait, and then goes on with what is due by them, at most one page of better code. On the stack of
+/// [`idle`] alone.
 pub(crate) fn work() {
-    // Before any page is held here, as it notes what came of them.
-    while follow::go_on() {
-        idle::breathe();
-    }
+    take();
     // The caches have a better use for what is left, and what is hot now will be met again.
     if !better::has_room() {
         forget();
     }
-    // SAFETY: one vCPU at a time does this, and goes on with it only where it was.
-    let counted = unsafe { &mut *COUNTED.0.get() };
-    for of in &ALL {
-        // Its vCPU goes on meanwhile. What it has written over is as good.
-        let from = of.counted.load(Relaxed);
-        let to = of.written.load(Acquire);
-        for n in from.max(to.saturating_sub(ROOM))..to {
-            idle::breathe();
-            let place = &of.ring[(n % ROOM) as usize];
-            count(
-                counted,
-                Sample::unpack(place.each_ref().map(|word| word.load(Relaxed))),
-            );
-        }
-        of.counted.store(to, Relaxed);
-    }
+    let mut did = false;
     if better::is_on() {
-        follow::look_for_known(|key, words, entry| {
-            let entry = (*key, entry);
-            if better::TELLS {
-                page_of(counted, key).built.push(Built { words, entry });
-            }
-        });
-        keep(counted);
+        did = look();
+        did |= keep();
+        did |= ask();
+        // Behind the others, which take little: what is asked meanwhile has its answer sooner, and later starts know what this one knew
+        // though it never has time for all.
+        did |= follow::go_on();
     }
-    while better::is_on()
-        && better::has_room()
-        && let Some((key, page)) = hottest(counted)
-    {
-        follow::ask(&key, page.since);
-        page.seen = page.votes();
-        page.fate = Fate::Asked;
-        idle::breathe();
+    tell_fates();
+    if did {
+        return;
     }
-    tell_fates(counted);
     // Not before: whoever is without work goes on with this only as long as there is some. One that has just written enough and
     // saw that there was some says so with its next sample.
     HAS_WORK.store(false, Relaxed);
@@ -588,21 +595,90 @@ pub(crate) fn work() {
     }
 }
 
+/// Counts the samples that wait. Whatever takes long calls it now and then, as there is room for 2.5 s of a vCPU: no page is held here
+/// meanwhile, and nothing of [`calls`].
+pub(crate) fn take() {
+    // SAFETY: one vCPU at a time does this, and goes on with it only where it was.
+    let counted = unsafe { &mut *COUNTED.0.get() };
+    for of in &ALL {
+        let mut n = of.counted.load(Relaxed);
+        loop {
+            let written = of.written.load(Acquire);
+            n = n.max(written.saturating_sub(ROOM));
+            if n >= written {
+                break;
+            }
+            idle::breathe();
+            let place = &of.ring[(n % ROOM) as usize];
+            let sample = place.each_ref().map(|word| word.load(Relaxed));
+            fence(Acquire);
+            // Its vCPU goes on meanwhile, and may be writing the next one over this.
+            if of.written.load(Relaxed) < n + ROOM {
+                count(counted, Sample::unpack(sample));
+            }
+            n += 1;
+            of.counted.store(n, Relaxed);
+        }
+    }
+}
+
+/// Looks what earlier starts knew of the pages that had their first sample in this one.
+fn look() -> bool {
+    // SAFETY: as in `take`.
+    let counted = unsafe { &mut *COUNTED.0.get() };
+    let Some(key) = counted.new.pop() else {
+        return false;
+    };
+    follow::look_at(&key, &mut |key, words, entry| {
+        let entry = (*key, entry);
+        if better::TELLS {
+            page_of(counted, key).built.push(Built { words, entry });
+        }
+    });
+    true
+}
+
+/// Asks where the vCPUs go that come to the page with the most samples, of those that are due.
+fn ask() -> bool {
+    // SAFETY: as in `take`.
+    let counted = unsafe { &mut *COUNTED.0.get() };
+    let votes = |key: &Key| counted.pages.get(key).map_or(0, |page| page.votes());
+    let most = (0..counted.hot.len()).max_by_key(|&at| votes(&counted.hot[at]));
+    let Some(key) = most.map(|at| counted.hot.swap_remove(at)) else {
+        return false;
+    };
+    if let Some(page) = counted.pages.get_mut(&key) {
+        page.is_hot = false;
+        if better::has_room() {
+            page.seen = page.votes();
+            page.fate = Fate::Asked;
+            follow::ask(&key, page.since, page.seen);
+        }
+    }
+    true
+}
+
 /// Gives back the memory of all that is known here of what runs often. Only what comes of the pages that are asked is still taken.
 fn forget() {
     // SAFETY: as in `work`, which has nothing of it yet.
-    unsafe { &mut *COUNTED.0.get() }.clear();
+    let counted = unsafe { &mut *COUNTED.0.get() };
+    counted.pages.clear();
+    for list in [&mut counted.new, &mut counted.hot, &mut counted.told] {
+        list.clear();
+    }
     *calls() = Calls::new();
     follow::forget();
 }
 
-fn page_of<'a>(counted: &'a mut BTreeMap<Key, Box<Page>>, key: &Key) -> &'a mut Page {
+fn page_of<'a>(counted: &'a mut Counted, key: &Key) -> &'a mut Page {
     let none = || {
         Box::new(Page {
             in_region: 0,
             all: 0,
             seen: 0,
             since: 0,
+            is_hot: false,
+            is_told: false,
             fates: Vec::new(),
             fate: Fate::Waits,
             built: Vec::new(),
@@ -614,25 +690,32 @@ fn page_of<'a>(counted: &'a mut BTreeMap<Key, Box<Page>>, key: &Key) -> &'a mut 
             fresh_all: 0,
         })
     };
-    counted.entry(*key).or_insert_with(none)
+    match counted.pages.entry(*key) {
+        Entry::Occupied(its) => its.into_mut(),
+        Entry::Vacant(its) => {
+            counted.new.push(*key);
+            its.insert(none())
+        }
+    }
 }
 
-/// Has later starts know where the samples were, of each page that has got half of its own since the last time.
-fn keep(counted: &mut BTreeMap<Key, Box<Page>>) {
-    /// So few are chance.
-    const FEW: u32 = 4;
-    for (key, page) in counted.iter_mut() {
-        if page.fresh_all < FEW || 2 * page.fresh_all < page.all {
-            continue;
-        }
-        idle::breathe();
+/// Has later starts know where the samples of a page were, of one that has news.
+fn keep() -> bool {
+    // SAFETY: as in `take`.
+    let counted = unsafe { &mut *COUNTED.0.get() };
+    let Some(key) = counted.told.pop() else {
+        return false;
+    };
+    if let Some(page) = counted.pages.get_mut(&key) {
+        page.is_told = false;
         let mut samples = [0; PIECES];
         for (piece, count) in page.fresh.drain(..) {
             samples[usize::from(piece)] = count;
         }
         page.fresh_all = 0;
-        follow::keep(key, &samples);
+        follow::keep(&key, &samples);
     }
+    true
 }
 
 /// One more of a word.
@@ -670,14 +753,14 @@ fn inner(key: &Key, door: u16, word: u16) -> Option<u16> {
     }
 }
 
-fn count(counted: &mut BTreeMap<Key, Box<Page>>, sample: Sample) {
+fn count(counted: &mut Counted, sample: Sample) {
     let Sample {
         key,
         word,
         host,
         call,
     } = sample;
-    if counted.len() >= PAGES && !counted.contains_key(&key) {
+    if counted.pages.len() >= PAGES && !counted.pages.contains_key(&key) {
         return;
     }
     // Numbers that are 0 are none, and a test that has no cache writes such samples.
@@ -706,6 +789,10 @@ fn count(counted: &mut BTreeMap<Key, Box<Page>>, sample: Sample) {
             if page.since == 0 {
                 page.since = x86::rdtsc();
             }
+            if !page.is_hot && page.is_due() {
+                page.is_hot = true;
+                counted.hot.push(caller);
+            }
         }
     }
     let page = page_of(counted, &key);
@@ -730,20 +817,23 @@ fn count(counted: &mut BTreeMap<Key, Box<Page>>, sample: Sample) {
         None => page.fresh.push((piece, 1)),
     }
     page.fresh_all += 1;
-    if !better::TELLS {
-        return;
+    if better::TELLS {
+        let fate = page.fate_at(word, &key, door);
+        if let Fate::Shut | Fate::Returned | Fate::Outside | Fate::Dropped = fate {
+            page.in_region += 1;
+        }
+        THEN[usize::from(key.ctx.has(Ctx::EL1))][fate as usize].fetch_add(1, Relaxed);
     }
-    let fate = page.fate_at(word, &key, door);
-    if let Fate::Shut | Fate::Returned | Fate::Outside | Fate::Dropped = fate {
-        page.in_region += 1;
+    let [is_hot, is_told] = [
+        !page.is_hot && page.is_due(),
+        !page.is_told && page.has_news(),
+    ];
+    page.is_hot |= is_hot;
+    page.is_told |= is_told;
+    if is_hot {
+        counted.hot.push(key);
     }
-    THEN[usize::from(key.ctx.has(Ctx::EL1))][fate as usize].fetch_add(1, Relaxed);
-}
-
-/// The page with the most samples, of those that have enough and twice as many as when they were looked at last.
-fn hottest(counted: &mut BTreeMap<Key, Box<Page>>) -> Option<(Key, &mut Page)> {
-    let due = counted.iter_mut();
-    let due = due.filter(|(_, page)| page.votes() >= HOT.max(2 * page.seen));
-    let most = due.max_by_key(|(_, page)| page.votes());
-    most.map(|(&key, page)| (key, &mut **page))
+    if is_told {
+        counted.told.push(key);
+    }
 }

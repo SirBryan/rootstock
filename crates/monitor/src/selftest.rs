@@ -427,7 +427,7 @@ fn samples(number: u32) {
     };
     let mut written = 0;
     for round in 0..rounds(4000) {
-        for piece in 0..64.min(hot::ROOM - hot::waits()) {
+        for piece in 0..64.min(hot::ROOM - 1 - hot::waits()) {
             hot::write(hot::Sample {
                 key,
                 word: piece as usize,

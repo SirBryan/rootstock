@@ -229,7 +229,11 @@ extern "C" fn work() -> ! {
             noted::go_over();
         }
         beside::work();
-        leave();
+        if hot::has_work() || noted::is_due() || beside::has_work() {
+            breathe();
+        } else {
+            leave();
+        }
     }
 }
 

@@ -4,8 +4,8 @@
 //! once. A little later its answer is there, and so its ways are known, through the pages too that it calls: one of which nothing is known
 //! is asked as well, and the page has its turn behind it. What is known of a page is kept with it in the translation file.
 //!
-//! So are the [samples](keep) that it got. A page that an earlier start was often met in is [found](look_for_known) soon after it has
-//! units in this one, and has its turn then, with the samples and the ways of the earlier starts: it need not get hot once more.
+//! So are the [samples](keep) that it got. A page that an earlier start was often met in has its turn as soon as
+//! [one sample](look_at) of this one is there, with the samples and the ways of the earlier starts: it need not get hot once more.
 //!
 //! All of this is done on the stack of [`idle`].
 use alloc::boxed::Box;
@@ -46,15 +46,14 @@ struct Asked {
     waited: u8,
     /// Nobody was met there: a way of another page comes through it.
     is_other: bool,
+    /// How many were, in this start and by what earlier ones say.
+    samples: u32,
 }
 
 struct Own {
     asked: BTreeMap<Key, Asked>,
     /// The ways that are known, by [`all_ways`](unit::notes::Notes::all_ways).
     ways: BTreeMap<Key, Box<[Words; 2]>>,
-    /// The pages that were looked at for what earlier starts knew, and when others are.
-    seen: BTreeSet<Key>,
-    look: u64,
     /// The samples of earlier starts in each piece of a page, of those that have some.
     before: BTreeMap<Key, Vec<(u8, u8)>>,
 }
@@ -64,8 +63,6 @@ unsafe impl Sync for Place {}
 static OWN: Place = Place(UnsafeCell::new(Own {
     asked: BTreeMap::new(),
     ways: BTreeMap::new(),
-    seen: BTreeSet::new(),
-    look: 0,
     before: BTreeMap::new(),
 }));
 
@@ -84,12 +81,12 @@ pub(crate) fn forget() {
     own().before.clear();
 }
 
-/// Has the page, hot `since` then, say from now on which ways its branches go.
-pub(crate) fn ask(key: &Key, since: u64) {
-    ask_for(key, since, 0, false);
+/// Has the page, hot `since` then with so many samples, say from now on which ways its branches go.
+pub(crate) fn ask(key: &Key, since: u64, samples: u32) {
+    ask_for(key, since, 0, Some(samples));
 }
 
-fn ask_for(key: &Key, since: u64, waited: u8, is_other: bool) {
+fn ask_for(key: &Key, since: u64, waited: u8, samples: Option<u32>) {
     // A page of 4 KiB has fewer words than the numbers of a region give each.
     if key.frame & 1 != 0 || own().asked.contains_key(key) {
         return;
@@ -106,7 +103,8 @@ fn ask_for(key: &Key, since: u64, waited: u8, is_other: bool) {
         since,
         at: x86::rdtsc(),
         waited,
-        is_other,
+        is_other: samples.is_none(),
+        samples: samples.unwrap_or(0),
     };
     own().asked.insert(*key, asked);
 }
@@ -125,30 +123,9 @@ fn ways_of(key: &Key, words: &[u32]) -> Option<[Words; 2]> {
     Some(ways)
 }
 
-/// Looks at the pages that have got units since the last time, now and then: those that earlier starts were often met in have their turn
-/// from now on. `has` gets each region that a page has already, by its page, its words there and the one where it is entered. It is called
-/// with nothing of this module held, and calls nothing here.
-pub(crate) fn look_for_known(mut has: impl FnMut(&Key, Box<Words>, u32)) {
-    /// The pause behind a look, as a part of a second, and at most: it is longer the fewer pages were new.
-    const SHORT: u64 = 8;
-    const MOST: u64 = 2;
-    let (now, second) = (x86::rdtsc(), start::boot().tsc_hz);
-    if now < own().look {
-        return;
-    }
-    let (mut last, mut new) = (None, 0);
-    while let Some(key) = host::cache().next_page(last.as_ref()) {
-        idle::breathe();
-        last = Some(key);
-        if own().seen.insert(key) {
-            new += 1;
-            look_at(&key, &mut has);
-        }
-    }
-    own().look = x86::rdtsc() + (second * MOST / (1 + new)).max(second / SHORT);
-}
-
-fn look_at(key: &Key, has: &mut impl FnMut(&Key, Box<Words>, u32)) {
+/// Has a page that earlier starts were often met in take its turn from now on. `has` gets each region that it has already, by its page,
+/// its words there and the one where it is entered. It is called with nothing of this module held, and calls nothing here.
+pub(crate) fn look_at(key: &Key, has: &mut impl FnMut(&Key, Box<Words>, u32)) {
     /// So many samples of earlier starts say that it pays: those of 20 ms.
     const ENOUGH: u32 = 8;
     let mut words = Vec::new();
@@ -161,7 +138,8 @@ fn look_at(key: &Key, has: &mut impl FnMut(&Key, Box<Words>, u32)) {
     };
     let samples = (0..PIECES).map(|piece| (piece as u8, notes.samples(piece * PIECE)));
     let samples: Vec<(u8, u8)> = samples.filter(|&(_, samples)| samples != 0).collect();
-    if samples.iter().map(|its| u32::from(its.1)).sum::<u32>() < ENOUGH {
+    let all: u32 = samples.iter().map(|its| u32::from(its.1)).sum();
+    if all < ENOUGH {
         return;
     }
     KNOWN[0].fetch_add(1, Relaxed);
@@ -192,6 +170,7 @@ fn look_at(key: &Key, has: &mut impl FnMut(&Key, Box<Words>, u32)) {
         at: now,
         waited: 0,
         is_other: false,
+        samples: all,
     });
 }
 
@@ -273,12 +252,9 @@ fn met(key: &Key) -> [Met; 3] {
 /// Goes on with a page that has been asked for long enough, if there is one.
 pub(crate) fn go_on() -> bool {
     let (now, long) = (x86::rdtsc(), start::boot().tsc_hz / LONG);
-    let mut all = own().asked.iter();
-    // Those first that others wait for.
-    let due = all
-        .clone()
-        .find(|(_, asked)| asked.is_other && now.saturating_sub(asked.at) >= long);
-    let due = due.or_else(|| all.find(|(_, asked)| now.saturating_sub(asked.at) >= long));
+    let due = (own().asked.iter()).filter(|(_, asked)| now.saturating_sub(asked.at) >= long);
+    // Those first that others wait for, and then the one with the most samples: in a login there is time for few.
+    let due = due.max_by_key(|(_, asked)| (asked.is_other, asked.samples));
     let Some(key) = due.map(|(key, _)| *key) else {
         return false;
     };
@@ -498,6 +474,7 @@ fn make(key: &Key, asked: &Asked) {
             continue;
         }
         idle::breathe();
+        hot::take();
         let mut walk = Walk::new(first.clone(), &mut land);
         let words = walk.goes((0, door), BREAK);
         if better::TELLS {
@@ -527,16 +504,16 @@ fn make(key: &Key, asked: &Asked) {
         hot::came_to(key, &its, fate);
     }
     if is_split {
-        ask_for(key, asked.since, asked.waited, false);
+        ask_for(key, asked.since, asked.waited, Some(asked.samples));
     }
     if unknown.is_empty() {
         return;
     }
     for key in unknown {
         idle::breathe();
-        ask_for(&key, asked.since, 0, true);
+        ask_for(&key, asked.since, 0, None);
     }
-    ask_for(key, asked.since, asked.waited + 1, false);
+    ask_for(key, asked.since, asked.waited + 1, Some(asked.samples));
 }
 
 /// Which words of these pages are linked to which, by the numbers that a way has.
