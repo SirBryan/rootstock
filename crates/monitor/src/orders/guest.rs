@@ -38,6 +38,8 @@ pub(crate) enum Do {
     Ret(u64),
     /// EL1 does, for once.
     Call(u64),
+    /// On the next way to EL1 nobody keeps where EL0's return stack is: the way back is with its place of before.
+    Unkept,
     /// Goes to another program.
     Program(Program),
     /// Writes an entry of a table: where, and what.
@@ -158,6 +160,8 @@ struct Own<'a> {
     returns: Vec<(u64, u64)>,
     /// The last drop that it has come out for by itself.
     told: Moment,
+    /// [`Do::Unkept`] was the last thing.
+    unkept: bool,
 }
 
 struct Waits<'a> {
@@ -269,7 +273,7 @@ impl<'a> Own<'a> {
     }
 
     /// Goes to the other level by itself, as `way` does, if its lookup table is current.
-    fn goes_by_itself(&self, vcpu: &mut Vcpu, frame: &mut Frame, to: Ctx) -> bool {
+    fn goes_by_itself(&mut self, vcpu: &mut Vcpu, frame: &mut Frame, to: Ctx) -> bool {
         let to = to.with(vcpu.cpu.float_ctx());
         let from = usize::from(vcpu.private.ctx.has(Ctx::EL1));
         let ready = vcpu.private.ready[usize::from(to.has(Ctx::EL1))];
@@ -278,7 +282,10 @@ impl<'a> Own<'a> {
         }
         vcpu.private.ctx = to;
         let returns = &mut frame.gpr[usize::from(RETURNS)];
-        vcpu.private.ready[from].returns = core::mem::replace(returns, ready.returns);
+        let left = core::mem::replace(returns, ready.returns);
+        if !core::mem::take(&mut self.unkept) {
+            vcpu.private.ready[from].returns = left;
+        }
         true
     }
 
@@ -427,6 +434,11 @@ impl<'a> Own<'a> {
                         continue;
                     }
                     to
+                }
+                Some(Do::Unkept) => {
+                    self.list.pop_front();
+                    self.unkept = true;
+                    continue;
                 }
                 _ if !el1 => {
                     if self.goes_by_itself(vcpu, frame, Ctx::EL1)
@@ -840,6 +852,7 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
                 to: 0,
                 returns: Vec::new(),
                 told: Moment::default(),
+                unkept: false,
             };
             vcpu.private.ctx = Ctx::EL1;
             vcpu.cpu.pc = KERNEL;

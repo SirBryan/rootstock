@@ -10,7 +10,7 @@ use std::vec::Vec;
 use super::guest::{All, Do, History, KERNEL_FRAME, run};
 use super::tlb::{Drop, PAGE, PAGES, PART, PARTS, Program, block, page, table};
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
-use Do::{Await, Bl, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Write};
+use Do::{Await, Bl, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Unkept, Write};
 
 const GLOBAL: bool = true;
 
@@ -1361,7 +1361,12 @@ fn a_return_goes_to_no_code_that_was_dropped_since_the_call() {
         let own = [&[Run(0), Bl(PAGE)], &change[..], &others, &[Ret(0)]].concat();
         let its = [&[Await(1)], &change[..], &others].concat();
         let waits = vec![Run(0), Bl(PAGE), Tell, Run(PAGE), Loop(PAGE), Ret(0)];
-        for (first, second) in [(waits, its), (own, vec![Run(0), Run(PAGE)])] {
+        // The same if the way to EL1 at the change does not keep the stack's place, and the one before had the call on it:
+        // the drop is over before the ERET, and so is what the vCPU knew of the stack.
+        let begins = [Run(0), Bl(PAGE), Tell, Run(PAGE), Ret(0), Unkept];
+        let older = [&begins, &change[..], &[Run(PAGE)], &others, &[Ret(0)]].concat();
+        let runs = vec![Run(0), Run(PAGE)];
+        for (first, second) in [(waits, its), (own, runs.clone()), (older, runs)] {
             for units in [4, 32] {
                 hold(&History {
                     words: tables(&[&[Some(0), Some(1)]], GLOBAL),
