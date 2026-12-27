@@ -39,7 +39,7 @@ const KEEPERS: u64 = 0xff;
 const STOPPED: u64 = KEEPERS + 1;
 
 /// Entries of the log of pages that are worth it. It may lose some: they are asked for again.
-const WANTED: usize = 256;
+const WANTED: usize = 4096;
 /// Shared words: how many were asked for, and the last ones, each one more than the page's number.
 pub(super) const SHARED: usize = 1 + WANTED;
 /// Mappings that write to pages that are to be kept.
@@ -82,6 +82,8 @@ pub(super) struct Watch {
     /// Up to where the log is read, and how many `TLBI`s of all are to come before the next look.
     read: u64,
     left: u32,
+    /// How often [`Shadow::keep_for_others`] left it at that.
+    waited: u32,
     /// How often mappings were looked through. A set that was not used since holds some that it shouldn't.
     pub(super) looks: u64,
 }
@@ -106,6 +108,7 @@ impl Watch {
             before: [u32::MAX; OPEN],
             read: 0,
             left: 0,
+            waited: 0,
             looks: 0,
         }
     }
@@ -246,8 +249,16 @@ impl Watch {
         self.count += 1;
     }
 
+    /// Whether nobody can have written to a page unseen since its word was this.
+    pub(super) fn is_kept_by_all(&self, word: u64) -> bool {
+        word & KEEPERS == self.cpus
+    }
+
     /// Says that a page is worth it.
-    fn ask<H: Hardware>(&self, h: &H, page: usize) {
+    pub(super) fn ask<H: Hardware>(&self, h: &H, page: usize) {
+        if page == usize::MAX {
+            return;
+        }
         let number = h.add(self.log, 1);
         h.store(self.log + 1 + number as usize % WANTED, page as u64 + 1);
     }
@@ -329,6 +340,24 @@ impl Shadow {
         }
         self.watch.left = self.watch.settled - 1;
         self.keep_more(h);
+    }
+
+    /// The set in use is about to give way to another, or the vCPU to sleep: keeps again what was written, if the last `TLBI`s would
+    /// have [had use](super::origins) for it, and what others have asked for since. That costs a look at all mappings, so it waits
+    /// until there is more, or it has waited long.
+    pub(super) fn keep_for_others<H: Hardware>(&mut self, h: &H) {
+        const MORE: u64 = 32;
+        const LONG: u32 = 64;
+        if !core::mem::take(&mut self.origins.is_open) {
+            return;
+        }
+        self.keep_again(h, false);
+        let more = h.load(self.watch.log) - self.watch.read;
+        self.watch.waited += 1;
+        if more >= MORE || more != 0 && self.watch.waited >= LONG {
+            self.watch.waited = 0;
+            self.keep_more(h);
+        }
     }
 
     /// No mapping in use writes any more to a page that this vCPU is to keep, so it does. `all`: a `TLBI` of all

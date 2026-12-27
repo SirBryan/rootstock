@@ -56,9 +56,11 @@ use crate::walk::{
     Access, Beside, Fault, Known, LastTable, Leaf, Noted, Path, TOGETHER, Tables, Walker,
 };
 
+mod origins;
 mod places;
 mod watch;
 
+use origins::Origins;
 use places::Places;
 use watch::{Compared, Watch};
 
@@ -466,6 +468,7 @@ pub struct Shadow {
     /// Where the low half has had pages that ARM calls global since [`Shadow::drop_all`]: a bit for each of its
     /// [`pieces`]. A `TLBI` for any ASID drops them, and macOS has them in a few parts of every program.
     globals: Box<[u64; PIECES / 64]>,
+    origins: Origins,
     /// The sets of each group of ASIDs, one bit each.
     holders: Box<[u64; GROUPS]>,
     /// The `TLBI`s of this vCPU that no `dsb` has finished: the first few, and the log's number
@@ -564,6 +567,7 @@ impl Shadow {
             for_all: many(Op::All),
             for_all_count: 0,
             globals: many(0),
+            origins: Origins::new(),
             holders: many(0),
             waiting: [Op::All; 8],
             waiting_count: 0,
@@ -748,6 +752,7 @@ impl Shadow {
             self.drop_low(h);
         }
         self.globals.fill(0);
+        self.origins.forget();
         self.drop_high(h);
     }
 
@@ -800,6 +805,7 @@ impl Shadow {
         if self.high_private.is_some_and(|asid| asid != key.asid) {
             self.drop_high(h);
         }
+        self.keep_for_others(h);
         if self.has_open_low() {
             self.keep_again(h, false);
         }
@@ -930,6 +936,7 @@ impl Shadow {
 
     /// This vCPU runs no ARM code until [`Shadow::wake`], and need not be asked meanwhile.
     pub fn sleep<H: Hardware>(&mut self, h: &H) {
+        self.keep_for_others(h);
         self.asleep = true;
         h.store(self.shape.cpu(self.cpu, IN_USE), 0);
     }
@@ -1224,6 +1231,18 @@ impl Shadow {
 
     /// Drops what `op` names from the tables and from the TLB.
     fn apply<H: Hardware>(&mut self, h: &H, op: &Op) {
+        if let Op::Range {
+            asid: Some(asid),
+            va,
+            len,
+        } = *op
+            && !is_high(va)
+            && self.has_globals(va, len)
+            && let Some(part) = within_half(va, len)
+        {
+            self.apply_for_one(h, op, asid, part);
+            return;
+        }
         self.apply_low(h, self.now, op, true);
         // In the other sets too, but for what the TLB may still have of them.
         let only = match *op {
@@ -1243,10 +1262,38 @@ impl Shadow {
                 self.sets[set].stale |= gone;
             }
         } else {
-            self.for_all[self.for_all_count as usize % RECENT] = *op;
-            self.for_all_count += 1;
+            self.miss(*op);
         }
         self.apply_high(h, op);
+    }
+
+    /// The same for a range of the low half that one ASID is named for, and where there are global pages. Of the other sets only those
+    /// go that [may have changed](origins).
+    fn apply_for_one<H: Hardware>(&mut self, h: &H, op: &Op, asid: u16, part: (u64, u64)) {
+        let now = self.now;
+        for set in self.held(asid) {
+            // The others there may be only as their ASIDs are alike.
+            if self.sets[set].key.is_none_or(|key| key.asid != asid) {
+                continue;
+            }
+            let gone = self.apply_low(h, set, op, set == now);
+            self.sets[set].stale |= gone && set != now;
+        }
+        for (first, last) in self.origins.changed(h, &self.watch, part).iter() {
+            let op = Op::Range {
+                asid: Some(asid),
+                va: first,
+                len: last - first + 1,
+            };
+            self.apply_low(h, now, &op, true);
+            self.miss(op);
+        }
+    }
+
+    /// The other sets follow this as they are put to use.
+    fn miss(&mut self, op: Op) {
+        self.for_all[self.for_all_count as usize % RECENT] = op;
+        self.for_all_count += 1;
     }
 
     /// The same for the high half, which all sets share.
@@ -1486,6 +1533,11 @@ impl Shadow {
         if !high && leaf.allows.global {
             for piece in pieces((leaf.va, leaf.va + ((1 << leaf.bits) - 1))) {
                 self.globals[piece / 64] |= 1 << (piece % 64);
+            }
+            // A page of 16 KiB has an ARM table for each of the pieces. Anything larger may be in several of them.
+            let table = (leaf.bits == 14 && of != 0).then_some(of & ADDRESS);
+            for va in (leaf.va..leaf.va + (1 << leaf.bits)).step_by(1 << PIECE_BITS) {
+                self.origins.add(h, &self.watch, va, table);
             }
         }
         let first = (leaf.va >> own & 511) as usize;

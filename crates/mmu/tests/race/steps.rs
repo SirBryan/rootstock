@@ -1588,3 +1588,288 @@ fn a_block_that_was_written_whole_for_want_of_a_frame_is_kept_again() {
         }
     }
 }
+
+/// Libraries: pages that all programs have at the same addresses, global ones, by an ARM table of the last level that they share.
+const COMMON: u64 = 4 << 25;
+/// A page that every space has with the same translation.
+const GLOBAL: u64 = OPEN | 1 << 7;
+/// The ASID of a program that ends, whose `TLBI`s name all that it had: what is global there goes from every space.
+const ENDED: u16 = 0xfff0;
+
+/// Where a space's entry is that leads to the table of [`COMMON`].
+fn link_of(machine: &Machine, space: usize) -> u64 {
+    machine.world().guest.table_above(space, NEAR) + (COMMON >> 25) * 8
+}
+
+#[test]
+fn a_tlbi_for_one_asid_takes_nothing_from_others_where_nobody_wrote() {
+    let (machine, shape) = machine(true, 80);
+    let library = TABLES_AT + 40 * PAGE;
+    // Two pages in one 4 KiB of the table, and one in the next.
+    let numbers = [0, 300, 700];
+    let pages = numbers.map(|n| COMMON + n * PAGE);
+    let entries = numbers.map(|n| (MEMORY + n * PAGE) | GLOBAL);
+    for (n, entry) in numbers.into_iter().zip(entries) {
+        machine.world().tables.insert(library + n * 8, entry);
+    }
+    let mut one = One::new(&machine, shape);
+    for space in [0, 1] {
+        let link = link_of(&machine, space);
+        machine.world().tables.insert(link, library | 3);
+    }
+    let there = |one: &One<'_>| pages.map(|va| one.reach(va).is_some());
+    let end = |one: &mut One<'_>| one.invalidate(Some(ENDED), COMMON, 1 << 25);
+    let settle = |one: &mut One<'_>| {
+        // Once somebody has asked for it all CPUs keep the table, and what they find there from then on is known.
+        for _ in 0..3 {
+            for space in [0, 1] {
+                one.enter(space);
+                pages.iter().for_each(|&va| one.touch(va));
+            }
+            end(one);
+            one.settle();
+        }
+        for space in [0, 1] {
+            one.enter(space);
+            pages.iter().for_each(|&va| one.touch(va));
+        }
+    };
+    settle(&mut one);
+    for space in [0, 1, 0] {
+        end(&mut one);
+        assert_eq!(there(&one), [true; 3]);
+        one.enter(space);
+        assert_eq!(there(&one), [true; 3], "{space}");
+    }
+    for (n, way) in (0..).zip(ways()) {
+        // One goes, and with it what else may have changed unseen: what is in the same 4 KiB of the table.
+        one.write_at(way, library + numbers[1] * 8, 0);
+        end(&mut one);
+        assert_eq!(there(&one), [false, false, true], "{n}");
+        one.enter(1);
+        assert_eq!(there(&one), [false, false, true], "{n}");
+        one.write_at(way, library + numbers[1] * 8, entries[1]);
+        one.enter(0);
+        settle(&mut one);
+        end(&mut one);
+        assert_eq!(there(&one), [true; 3], "{n}");
+    }
+}
+
+/// Of two pages that were written together, one is named by a `TLBI` first and then the other: neither stays.
+#[test]
+fn what_a_tlbi_for_one_asid_did_not_name_goes_with_the_next_one() {
+    for apart in [1, 511, 512, 1500] {
+        let (machine, shape) = machine(true, 80);
+        let library = TABLES_AT + 40 * PAGE;
+        let pages = [0, apart].map(|n| COMMON + n * PAGE);
+        let ats = [0, apart].map(|n| library + n * 8);
+        for (n, at) in (0..).zip(ats) {
+            let entry = (MEMORY + n * PAGE) | GLOBAL;
+            machine.world().tables.insert(at, entry);
+        }
+        let mut one = One::new(&machine, shape);
+        for space in [0, 1] {
+            let link = link_of(&machine, space);
+            machine.world().tables.insert(link, library | 3);
+        }
+        for round in 0..6 {
+            one.enter(round % 2);
+            pages.iter().for_each(|&va| one.touch(va));
+            one.invalidate(Some(ENDED), COMMON, 1 << 25);
+            one.settle();
+        }
+        for space in [0, 1] {
+            one.enter(space);
+            pages.iter().for_each(|&va| one.touch(va));
+        }
+        for at in ats {
+            one.write_at(None, at, 0);
+        }
+        // One beside them, which nobody has: the CPU sees that it was written, and keeps the table again as it changes spaces.
+        one.invalidate(Some(ENDED), COMMON + 2 * PAGE, PAGE);
+        one.enter(0);
+        for va in pages {
+            one.invalidate(Some(ENDED), va, PAGE);
+        }
+        for space in [1, 0] {
+            one.enter(space);
+            let left = pages.map(|va| one.reach(va).is_some());
+            assert_eq!(left, [false; 2], "{apart} pages apart, {space}");
+        }
+    }
+}
+
+/// Nobody does a `TLBI` for this CPU alone, so it has to keep the tables that others would have use for as programs change.
+#[test]
+fn libraries_come_to_stay_as_programs_change() {
+    let (machine, shape) = machine(true, 80);
+    let library = TABLES_AT + 40 * PAGE;
+    machine.world().tables.insert(library, MEMORY | GLOBAL);
+    let mut one = One::new(&machine, shape);
+    for space in [0, 1] {
+        let link = link_of(&machine, space);
+        machine.world().tables.insert(link, library | 3);
+    }
+    let mut gone = 0;
+    for round in 0..300 {
+        machine.world().steps = 0;
+        one.enter(round % 2);
+        gone += usize::from(one.reach(COMMON).is_none());
+        if one.reach(COMMON).is_none() {
+            one.touch(COMMON);
+        }
+        // It is written now and then, to what it was.
+        if round % 100 == 99 {
+            one.write_at(Some(WINDOWS[0]), library, MEMORY | GLOBAL);
+        }
+        one.invalidate(Some(ENDED), COMMON, 1 << 25);
+    }
+    assert!((60..120).contains(&gone), "{gone} times of 300");
+}
+
+/// A block is for many times what a table is for, and a `TLBI` may name any address in it.
+#[test]
+fn a_global_block_goes_by_any_of_its_addresses() {
+    let (machine, shape) = machine(true, 60);
+    let mut one = One::new(&machine, shape);
+    let first = COMMON & !((1 << 30) - 1) | 1 << 30;
+    // A run of 32 blocks of 32 MiB, whose entries say that they are one: 1 GiB.
+    let set = |machine: &Machine, pa: u64| {
+        for space in [0, 1] {
+            let above = machine.world().guest.table_above(space, NEAR);
+            for n in 0..32 {
+                let entry = (pa + (n << 25)) | (GLOBAL & !2) | 1 << 52;
+                let at = above + ((first >> 25) + n) * 8;
+                machine.world().tables.insert(at, entry);
+            }
+        }
+    };
+    for (n, named) in (0..).zip([0, 1, 3, 31]) {
+        // The place was a table's before, or another block's.
+        set(&machine, (4 + n) << 30);
+        for space in [0, 1] {
+            one.enter(space);
+            one.touch(first);
+        }
+        set(&machine, (12 + n) << 30);
+        one.invalidate(Some(ENDED), first + (named << 25) + 5 * PAGE, PAGE);
+        assert_eq!(one.reach(first), None, "{named}");
+        one.enter(0);
+        assert_eq!(one.reach(first), None, "{named}");
+    }
+}
+
+/// Libraries at two addresses so far apart that a vCPU has one number for both.
+#[test]
+fn a_library_far_from_another_goes_with_a_tlbi_for_one_asid_too() {
+    const FAR: u64 = COMMON + (1 << 37);
+    let (machine, shape) = machine(true, 80);
+    let [near, far, middle] = [40, 41, 42].map(|n| TABLES_AT + n * PAGE);
+    let mut one = One::new(&machine, shape);
+    for (table, pa) in [(near, MEMORY), (far, MEMORY + PAGE)] {
+        machine.world().tables.insert(table, pa | GLOBAL);
+    }
+    let link = link_of(&machine, 0);
+    let first = machine.world().guest.spaces[0].key.table;
+    let add = |at, table| machine.world().tables.insert(at, table | 3);
+    add(link, near);
+    add(first + 2 * 8, middle);
+    add(middle + (COMMON >> 25) * 8, far);
+    for round in 0..4 {
+        one.enter(0);
+        one.touch(COMMON);
+        one.touch(FAR);
+        one.enter(1);
+        machine
+            .world()
+            .tables
+            .insert(far, (MEMORY + (round + 2) * PAGE) | GLOBAL);
+        one.invalidate(Some(ENDED), FAR, 1 << 25);
+        one.enter(0);
+        assert_eq!(one.reach(FAR), None, "{round}");
+    }
+}
+
+#[test]
+fn libraries_change_while_programs_come_and_go() {
+    const TABLES: usize = 12;
+    const PLACES: [u64; 4] = [0, 1, 5, 700];
+    let asids = [1, 2, 0, 3];
+    for (seed, frames) in [(1, 24), (2, 30), (3, 40), (4, 90), (5, 90)] {
+        let (machine, shape) = machine(seed % 2 == 0, frames);
+        let mut one = One::new(&machine, shape);
+        one.touch_kernel();
+        let table = |n: usize| TABLES_AT + (40 + n as u64) * PAGE;
+        let mut random = Random(seed);
+        let mut pages = [[None; PLACES.len()]; TABLES];
+        let mut has: [[Option<usize>; 4]; 4] = [[None; 4]; 4];
+        let (mut brought, mut told) = (0, 0);
+        for round in 0..6000 {
+            // Each round is a run of its own, as far as it matters how long one takes.
+            machine.world().steps = 0;
+            let space = [0, 1, 3][random.below(3)];
+            if random.one_in(20) {
+                // Mostly all have the same table there.
+                let place = random.below(4);
+                let to = if random.one_in(3) {
+                    random.below(TABLES)
+                } else {
+                    place
+                };
+                has[space][place] = Some(to);
+                let link = link_of(&machine, space) + place as u64 * 8;
+                machine.world().tables.insert(link, table(to) | 3);
+                let va = COMMON + ((place as u64) << 25);
+                one.invalidate(Some(asids[space]), va, 1 << 25);
+            }
+            // An entry leads elsewhere or nowhere. Who tells of it does so for an ASID that nobody has.
+            let (n, at) = (random.below(TABLES), random.below(PLACES.len()));
+            if random.one_in(4) {
+                let to = MEMORY + random.below(1 << 14) as u64 * PAGE;
+                pages[n][at] = (!random.one_in(3)).then_some(to);
+                let entry = pages[n][at].map_or(0, |pa| pa | GLOBAL);
+                let way = [Some(WINDOWS[0]), Some(WINDOWS[1]), None][random.below(3)];
+                one.write_at(way, table(n) + PLACES[at] * 8, entry);
+                for place in 0..4 {
+                    if has.iter().any(|has| has[place] == Some(n)) {
+                        let near = COMMON + ((place as u64) << 25);
+                        let (va, len) = match random.below(4) {
+                            0 => (COMMON, 4 << 25),
+                            1 => (near, 1 << 25),
+                            // From the middle of it on, or up to there.
+                            2 if at < 3 => (near, 6 * PAGE),
+                            2 => (near + 6 * PAGE, 3 << 25),
+                            _ => (near + PLACES[at] * PAGE, PAGE),
+                        };
+                        one.invalidate(Some(ENDED), va, len);
+                        told += 1;
+                    }
+                }
+            } else if random.one_in(2) {
+                one.invalidate(Some(ENDED), COMMON, 4 << 25);
+            }
+            if random.one_in(3) {
+                one.invalidate_here(Op::All);
+            }
+            for next in [space, one.space] {
+                for (place, n) in (0..).zip(has[one.space]) {
+                    for (at, page) in PLACES.into_iter().enumerate() {
+                        let va = COMMON + (place << 25) + page * PAGE;
+                        let right = n.and_then(|n| pages[n][at]);
+                        let there = one.reach(va);
+                        assert!(there.is_none() || there == right, "{seed}: round {round}");
+                        brought += usize::from(there.is_some());
+                        if right.is_some() && random.one_in(3) {
+                            one.touch(va);
+                        }
+                    }
+                }
+                let kernel = one.reach(KERNEL);
+                assert!(kernel.is_none_or(|pa| pa == MEMORY + 40 * PAGE));
+                one.enter(next);
+            }
+        }
+        assert!(brought > 5000 && told > 500, "{brought} {told}");
+    }
+}
