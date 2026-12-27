@@ -1890,6 +1890,111 @@ fn a_tlbi_waits_for_who_is_still_in_a_page_of_the_block_whose_code_changed() {
     });
 }
 
+/// What the three programs have in one part: the first two pages are the same ones, and the third is each one's own or, as
+/// long as the first program's is global, whatever a vCPU has found.
+fn mostly_global(first: bool, last_one: bool) -> BTreeMap<u64, u64> {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[Some(2)]], GLOBAL);
+    for program in 1..3 {
+        for n in 0..2 {
+            words.insert(last(program) + n * 8, page(frame(n), GLOBAL));
+        }
+    }
+    words.insert(last(0) + 2 * 8, page(frame(2), first));
+    words.insert(last(1) + 2 * 8, page(frame(6), false));
+    // The same page as the first one's.
+    words.insert(last(2) + 2 * 8, page(frame(2), last_one));
+    words
+}
+
+/// Code that is global until one page beside it is not: a vCPU has found that page for one ASID, by the entry that all had
+/// it by, or by its own, and goes to a program that has another one there.
+#[test]
+fn a_page_of_one_asid_beside_global_ones_stays_with_its_program() {
+    let runs = [Run(0), Run(PAGE), Run(FAR), Run(0)];
+    let turn = |to| [&[Do::Program(to)][..], &runs].concat();
+    let drops = [
+        Tlbi(Drop::All, EVERYWHERE),
+        all_at(FAR, EVERYWHERE),
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+    ];
+    for (first, last_one) in [(GLOBAL, false), (false, GLOBAL), (false, false)] {
+        let words = mostly_global(first, last_one);
+        // Its entry stays, or says something else of whom it is for.
+        hold_some(&History {
+            words: words.clone(),
+            cpus: vec![
+                (A, [&runs[..], &turn(B), &turn(A), &turn(B)].concat()),
+                (C, [&runs[..], &turn(B), &turn(C), &turn(B)].concat()),
+                (B, [&runs[..], &turn(C), &turn(B), &turn(A)].concat()),
+            ],
+            units: 48,
+        });
+        for drop in drops {
+            let becomes = Write(last(0) + 2 * 8, page(frame(2), !first));
+            hold_some(&History {
+                words: words.clone(),
+                cpus: vec![
+                    (A, [&runs[..], &turn(A), &turn(B), &turn(A)].concat()),
+                    (
+                        A,
+                        [&runs[..], &[becomes, Dsb, drop, Dsb], &turn(B)].concat(),
+                    ),
+                    (B, [&runs[..], &turn(A), &turn(B)].concat()),
+                ],
+                units: 48,
+            });
+        }
+    }
+}
+
+/// A global page changes, and so does the one beside it that is one ASID's. Each `TLBI` that is for one of them has it
+/// found again by whoever has it, in whichever program it is, and there are those for one vCPU alone.
+#[test]
+fn a_global_page_goes_in_every_program_with_each_tlbi_that_is_for_it() {
+    let runs = [Run(0), Run(PAGE), Run(FAR), Run(0)];
+    let turn = |to| [&[Do::Program(to)][..], &runs].concat();
+    let its = |va, asid| Drop::Page {
+        va,
+        asid,
+        last: true,
+    };
+    let global = Write(last(0), page(frame(9), GLOBAL));
+    let own = Write(last(0) + 2 * 8, page(frame(9), false));
+    for all in [EVERYWHERE, All::Here] {
+        for (change, drop) in [
+            (global, Drop::All),
+            (global, its(0, None)),
+            (global, its(0, Some(1))),
+            (global, its(0, Some(2))),
+            (global, its(0, Some(9))),
+            (own, Drop::All),
+            (own, Drop::Asid(1)),
+            (own, its(FAR, Some(1))),
+            // Not for them: they may go on.
+            (global, Drop::Asid(1)),
+            (own, its(FAR, Some(2))),
+        ] {
+            let changes = [change, Dsb, Tlbi(drop, all), Dsb];
+            for mut words in [mostly_global(false, false), mostly_global(GLOBAL, false)] {
+                // One entry for the first page is enough: all have the first program's table for it.
+                words.insert(root(2), to(Some(0)));
+                hold_some(&History {
+                    words: words.clone(),
+                    cpus: vec![
+                        (
+                            A,
+                            [&runs[..], &turn(B), &changes, &runs, &turn(A), &turn(C)].concat(),
+                        ),
+                        (A, [&runs[..], &turn(C), &turn(B), &turn(A)].concat()),
+                        (C, [&runs[..], &turn(A), &runs].concat()),
+                    ],
+                    units: 48,
+                });
+            }
+        }
+    }
+}
+
 /// EL0 and EL1 run code at one address, of one program after the other.
 #[test]
 fn an_entry_of_one_level_is_not_the_other_levels() {
@@ -2039,7 +2144,8 @@ fn kernel_step(random: &mut Random, global: bool, list: &mut Vec<Do>) {
                 n @ 0..6 => frame(n),
                 _ => LARGE + at * PAGE,
             };
-            let its = page(its, global && n < 2);
+            // One page of a table that is global may be a program's own.
+            let its = page(its, global && n < 2 && !random.one_in(6));
             let entry = if random.one_in(5) { 0 } else { its };
             list.push(Write(last(n) + at * 8, entry));
         }
