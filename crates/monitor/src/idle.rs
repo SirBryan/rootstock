@@ -112,7 +112,9 @@ pub(crate) fn deepest() -> usize {
 
 /// Whether nobody else has a better use for this CPU.
 fn is_time() -> bool {
-    HURRIED.load(Relaxed) == 0 && !patience::is_crowded()
+    // The tests wait for this work, and are to run in second versions, on a full host as well.
+    let is_test = cfg!(any(feature = "selftest", feature = "checks"));
+    HURRIED.load(Relaxed) == 0 && (is_test || !patience::is_crowded())
 }
 
 /// Does what can wait until an interrupt has come, others need the CPU or nothing is left. Whether the vCPU has something to look at.
