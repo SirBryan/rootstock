@@ -182,8 +182,9 @@ pub(crate) enum Away {
     Through(Stub, u32),
     /// To a stub that does the instruction, after which the vCPU goes on through a lookup.
     For(Stub),
-    /// To the runtime, which does the branch at this word to the address in this register, not where the unit was made for.
-    Moved(u32, Gpr),
+    /// To the runtime, which does the branch at this word to the address in this register, not where the unit was made for. True: it
+    /// was made for none, and the next one is to be made now.
+    Moved(u32, Gpr, bool),
     /// To the runtime, which does the access by hand, and then to the next instruction by a way out. But if a unit has
     /// written a register of the page tables since the host last followed them, as [`Away::Tables`].
     ByHand(Option<u32>),
@@ -941,8 +942,8 @@ impl<'a> Emitter<'a> {
     /// the load was done by hand the next instruction does it.
     ///
     /// With another pointer the runtime has the unit made again, once: many a pointer leads to a function that replaces it
-    /// at the first call, which is when the unit is made. So it does where the pointer couldn't be read then: its page is
-    /// often brought in by this very load. From then on, the next instruction does it.
+    /// at the first call, which is when the unit is made. So it does, and at once, where the pointer couldn't be read then: its
+    /// page is often brought in by this very load. From then on, the next instruction does it.
     pub(crate) fn go_where_it_leads(&mut self, rt: Reg, base: Gpr) {
         // With the feature, each instruction is to be seen by itself.
         let known = self.region.pointer(self.word());
@@ -961,7 +962,7 @@ impl<'a> Emitter<'a> {
         let Some(target) = pointer.target else {
             if again {
                 let other = self.asm.jump();
-                self.lead_out(other, Away::Moved(branch, loaded), false);
+                self.lead_out(other, Away::Moved(branch, loaded, true), false);
             }
             return;
         };
@@ -971,7 +972,7 @@ impl<'a> Emitter<'a> {
         self.asm.alu(Width::B64, Alu::Cmp, RCX, loaded);
         let other = if again {
             let other = self.asm.jump_if(Cc::Ne);
-            self.lead_out(other, Away::Moved(branch, loaded), false);
+            self.lead_out(other, Away::Moved(branch, loaded, false), false);
             None
         } else {
             Some(self.asm.skip_if(Cc::Ne))
@@ -1059,11 +1060,13 @@ impl<'a> Emitter<'a> {
                     self.site(cold.from);
                     self.look_up(RAX);
                 }
-                Away::Moved(branch, to) => {
+                Away::Moved(branch, to, unknown) => {
                     self.push_row(self.asm.position(), branch, FlagsAt::Saved, NEVER);
                     if to != RAX {
                         self.asm.mov(Width::B64, RAX, to);
                     }
+                    let entry = u64::from(self.steps[self.entry].word) + 1;
+                    self.asm.mov_imm(RDX, if unknown { entry } else { 0 });
                     self.stub(Stub::Moved);
                 }
                 Away::Through(stub, back) => {

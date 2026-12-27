@@ -11,7 +11,9 @@ use by_hand::Translator;
 use cache::store::{ALIGN, Kept, Room};
 use linux_user::{Program, StdOs};
 use run_user::{End, HWCAP, StoreFile, identity};
-use state::{Features, Plan};
+use runtime::{Hints, Host, NoPeek, Peek, Reach, Translate, Undone};
+use state::{Cpu, Features, Plan, Vcpu};
+use unit::{Ctx, Unit};
 
 #[path = "../src/words.rs"]
 #[expect(dead_code, reason = "the tests inside the crate use the rest")]
@@ -374,10 +376,9 @@ fn batches(path: &Path) -> Vec<u8> {
     bytes.split_off(bytes.len().min(FIRST as usize))
 }
 
-/// A library may choose a function at the first call: until then the pointer leads to another one, which replaces it. The
-/// unit made at that call knows the first, and the file is to have one that knows the second.
-#[test]
-fn the_translation_file_has_the_pointer_that_a_library_chose_at_its_first_call() {
+/// A program that calls a stub so often. Its pointer leads to a function that counts, or at first to one that puts that one's
+/// address in its place and counts 10.
+fn calls_a_stub(calls: u32, chooses: bool) -> Vec<u8> {
     // Words behind CODE, and the pointer, at the start of the other segment's data.
     const LOOP: usize = 2;
     const STUB: usize = 8;
@@ -391,7 +392,7 @@ fn the_translation_file_has_the_pointer_that_a_library_chose_at_its_first_call()
         code.resize(word, 0);
         code.extend(words);
     };
-    put(0, &[movz(0, 0, 0), movz(20, 9, 0)]);
+    put(0, &[movz(0, 0, 0), movz(20, calls, 0)]);
     let looped = [
         0x9400_0000 | (STUB - LOOP) as u32, // bl stub
         0xf100_0694,                        // subs x20, x20, #1
@@ -412,8 +413,8 @@ fn the_translation_file_has_the_pointer_that_a_library_chose_at_its_first_call()
     ];
     put(CHOOSES + 2, &replaces);
     put(CHOSEN, &[add(0, 0, 1), RET]);
-    let pointer = BASE + u64::from(at(CHOOSES));
-    let file = elf(
+    let pointer = BASE + u64::from(at(if chooses { CHOOSES } else { CHOSEN }));
+    elf(
         3,
         0,
         &[
@@ -428,35 +429,110 @@ fn the_translation_file_has_the_pointer_that_a_library_chose_at_its_first_call()
                 data: pointer.to_le_bytes().to_vec(),
             },
         ],
-    );
+    )
+}
+
+/// Runs a program three times with one translation file: how each run ended, and how many units it had to make again.
+#[expect(clippy::unwrap_used, reason = "a helper of the tests here")]
+fn made_again<T: Translate>(
+    name: &str,
+    file: &[u8],
+    translator: impl Fn(Plan) -> T,
+) -> [(End, u64); 3] {
     let program = Program {
-        file: &file,
+        file,
         path: b"/program",
         arguments: &[b"program"],
         environment: &[],
     };
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pointer.store");
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_file(&path);
     let plan = Plan::new(Features::default());
-    // How many units had to be made again.
-    let run = || {
+    [(); 3].map(|()| {
         let store = StoreFile::open(&path).unwrap();
-        let mut translator = Translator::new(plan.clone());
-        let kept = Kept::open(&store, identity(&translator, HWCAP), Room::of(8 << 20));
-        let end = run_user::run_then(
+        let identity = identity(&Translator::new(plan.clone()), HWCAP);
+        let kept = Kept::open(&store, identity, Room::of(8 << 20));
+        run_user::run_then(
             &program,
             HWCAP,
             &mut StdOs::new().unwrap(),
-            &mut translator,
+            &mut translator(plan.clone()),
             &plan,
             Some(&kept),
             |cache| cache.tally().tagged,
-        );
-        let (end, again) = end.unwrap();
-        assert_eq!(end, End::Status(10 + 8));
-        again
-    };
-    assert_eq!([run(), run(), run()], [1, 0, 0]);
+        )
+        .unwrap()
+    })
+}
+
+/// A library may choose a function at the first call: until then the pointer leads to another one, which replaces it. The
+/// unit made at that call knows the first, and the file is to have one that knows the second.
+#[test]
+fn the_translation_file_has_the_pointer_that_a_library_chose_at_its_first_call() {
+    let file = calls_a_stub(9, true);
+    let runs = made_again("pointer.store", &file, Translator::new);
+    assert_eq!(runs, [1, 0, 0].map(|again| (End::Status(10 + 8), again)));
+}
+
+/// Translates as [`Translator`] where no pointer can be read until the program has: its page comes with the first access.
+struct Blind {
+    translator: Translator,
+    stubs: u32,
+}
+
+impl Translate for Blind {
+    fn translate(
+        &mut self,
+        words: &[u32],
+        entry: u32,
+        ctx: Ctx,
+        hints: &Hints<'_>,
+        peek: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        // adrp x16
+        self.stubs += u32::from(words[entry as usize] & 0x9f00_001f == 0x9000_0010);
+        let peek = if self.stubs < 2 { &mut NoPeek } else { peek };
+        self.translator
+            .translate(words, entry, ctx, hints, peek, out)
+    }
+
+    fn goes_on(&self, word: u32, ctx: Ctx) -> bool {
+        self.translator.goes_on(word, ctx)
+    }
+
+    fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
+        self.translator.operate(number, cpu, word);
+    }
+
+    fn access(
+        &mut self,
+        number: u16,
+        vcpu: &mut Vcpu,
+        word: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Undone> {
+        self.translator.access(number, vcpu, word, host)
+    }
+
+    fn reach(&mut self, vcpu: &Vcpu, word: u32) -> Option<Reach> {
+        self.translator.reach(vcpu, word)
+    }
+}
+
+/// The unit made before is not to stay in the file, or each start makes it again, and all that lies in one unit with it there. So
+/// that holds for a stub that is called once, too.
+#[test]
+fn the_translation_file_has_the_pointer_whose_page_came_with_the_first_call() {
+    for calls in [1u8, 9] {
+        let file = calls_a_stub(calls.into(), false);
+        let runs = made_again("blind.store", &file, |plan| Blind {
+            translator: Translator::new(plan),
+            stubs: 0,
+        });
+        let expected = [1, 0, 0].map(|again| (End::Status(calls), again));
+        assert_eq!(runs, expected, "{calls} calls");
+    }
 }
 
 /// The code for another CPU may be instructions that this one has not, or registers it does not move, and that for

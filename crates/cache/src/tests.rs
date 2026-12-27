@@ -3954,10 +3954,11 @@ fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
     assert_eq!(b.find(&there, 4), None);
     assert_eq!(b.cache.digest(&there), Some(digest), "for the file");
 
-    for _ in 0..2 {
-        b.cache.met(&origin(other));
-    }
-    assert_eq!(tagged(0x4000), [5, 9]);
+    assert!(
+        b.cache.met_unknown(&origin(other)),
+        "it knew nothing, so once is enough"
+    );
+    assert_eq!((b.find(&here, 8), tagged(0x4000)), (None, vec![5, 9]));
     assert_eq!(tagged(0x8000), []);
     let _ = b.cache.drop_frame(0x8000);
     assert_eq!(tagged(0x4000), [5, 9]);

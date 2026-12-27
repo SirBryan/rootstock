@@ -308,7 +308,8 @@ pub enum Stub {
     Wfe,
     Sev,
     Yield,
-    /// `rax` is the ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made.
+    /// `rax` is the ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made, with 0 in `rdx`. Or it
+    /// couldn't be read then: `rdx` is one more than the word that the unit is to be made from again.
     Moved,
     /// Only has the host follow the page tables, if a unit has written another register of them (`Private::switched`). The
     /// instruction that found out begins again, or does without.

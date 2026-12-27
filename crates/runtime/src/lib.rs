@@ -862,13 +862,18 @@ impl<'a> Runtime<'a> {
     /// Notes that `origin` was done by hand, for a tag alone if `tag`. If other code is to do it from now on,
     /// the vCPU leaves the unit.
     fn met(&self, tag: bool, origin: &Origin) -> Option<Way> {
-        (tag && self.is_outdated(origin)).then(|| Way::To(origin.pc.wrapping_add(4), None))
+        (tag && self.is_outdated(origin, false)).then(|| Way::To(origin.pc.wrapping_add(4), None))
     }
 
-    /// Notes that the code of `origin` was made for another address than it has met. True: other code is to do it from
-    /// now on, and the unit is gone.
-    fn is_outdated(&self, origin: &Origin) -> bool {
-        if !self.cache.met(origin) {
+    /// Notes that the code of `origin` was made for another address than it has met, or for none if `unknown`. True: other
+    /// code is to do it from now on, and the unit is gone.
+    fn is_outdated(&self, origin: &Origin, unknown: bool) -> bool {
+        let is_gone = if unknown {
+            self.cache.met_unknown(origin)
+        } else {
+            self.cache.met(origin)
+        };
+        if !is_gone {
             return false;
         }
         if let Some(kept) = self.kept
@@ -1015,7 +1020,16 @@ impl<'a> Runtime<'a> {
                 return way;
             }
             Stub::Moved => {
-                self.is_outdated(origin);
+                let again = self.frame.gpr[2].checked_sub(1);
+                if self.is_outdated(origin, again.is_some())
+                    && let Some(word) = again
+                {
+                    // Now, as the vCPU may not come again before the machine ends, and then the next start would do all this once more. If
+                    // it can't be, whoever comes next has it made.
+                    vcpu.cpu.pc = origin.key.va_page + word * 4;
+                    let _ = self.code(vcpu, host, translator, false, &mut None);
+                    vcpu.cpu.pc = origin.pc;
+                }
                 return Some(Way::To(value, None));
             }
             Stub::Tlbi | Stub::Ic | Stub::Dc | Stub::At => host.maintain(vcpu, word, value),

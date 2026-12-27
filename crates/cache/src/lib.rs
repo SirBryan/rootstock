@@ -1517,6 +1517,16 @@ impl Cache {
     /// The first time it is only noted, as making a unit costs as much as helping some three times. A unit
     /// from before the word was in [`Cache::tagged`] is dropped at once.
     pub fn met(&self, origin: &Origin) -> bool {
+        self.do_without_help(origin, false)
+    }
+
+    /// The same where the unit knew nothing yet of what it needs, so that there is no doubt: it is dropped the first time. In a
+    /// later start, with the translation file, such a unit would take all others of its page along.
+    pub fn met_unknown(&self, origin: &Origin) -> bool {
+        self.do_without_help(origin, true)
+    }
+
+    fn do_without_help(&self, origin: &Origin, at_once: bool) -> bool {
         let frame = origin.key.frame;
         let Ok(word) = u16::try_from(origin.row.word) else {
             return false;
@@ -1529,7 +1539,7 @@ impl Cache {
             // Spread, as copies of a program have their words at the same offsets.
             let place = at.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - MET.ilog2());
             let last = core::mem::replace(&mut inner.met[place as usize], at | 1);
-            if last != at | 1 {
+            if last != at | 1 && !at_once {
                 return false;
             }
             if inner.tagged.len() >= inner.most_remembered() {
