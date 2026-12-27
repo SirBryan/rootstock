@@ -1,7 +1,7 @@
 //! What each thing costs that is done to a cache with a few things in it, and to one with eight times as many. The steps are the
 //! instructions that this thread did, as the CPU counted them: no loop is left out, and no other work on the machine counts.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Error, Read};
 use std::os::fd::FromRawFd;
 use std::{eprintln, format};
@@ -13,46 +13,33 @@ const MANY: u64 = 8 * FEW;
 /// Trees and lists that grow take a little more for each thing.
 const MOST: f64 = 1.5;
 
-/// The instructions of this thread outside the kernel.
-struct Steps(File);
+/// The instructions of this thread outside the kernel: a count for each kind of core that the machine has.
+struct Steps(Vec<File>);
 
 impl Steps {
     fn new() -> Steps {
-        /// `struct perf_event_attr` in its first version, with the count of instructions.
-        #[repr(C)]
-        struct Attributes {
-            kind: u32,
-            size: u32,
-            config: u64,
-            rest: [u64; 3],
-            flags: u64,
-            last: [u64; 2],
-        }
-        let attributes = Attributes {
-            kind: 0,
-            size: size_of::<Attributes>() as u32,
-            config: 1,
-            rest: [0; 3],
-            // Neither the kernel's nor a hypervisor's.
-            flags: 1 << 5 | 1 << 6,
-            last: [0; 2],
+        // Where there are two kinds, each counts what ran on its own, and names itself by a number.
+        let number = |name: &str| {
+            let text = fs::read_to_string(format!("/sys/bus/event_source/devices/{name}/type"));
+            text.ok()?.trim().parse::<u64>().ok()
         };
-        let at = core::ptr::from_ref(&attributes);
-        // SAFETY: the structure says its own size, and is only read. This thread, on any CPU, in no group.
-        let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, at, 0, -1, -1, 0) };
-        assert!(
-            fd >= 0,
-            "this machine lets nobody count instructions: {}",
-            Error::last_os_error()
-        );
-        // SAFETY: just opened, and nothing else has it.
-        Steps(unsafe { File::from_raw_fd(fd as i32) })
+        let mut kinds: Vec<u64> = ["cpu_core", "cpu_atom"]
+            .into_iter()
+            .filter_map(number)
+            .collect();
+        if kinds.is_empty() {
+            kinds.push(0);
+        }
+        Steps(kinds.into_iter().map(count).collect())
     }
 
     fn now(&self) -> u64 {
-        let mut count = [0; 8];
-        (&self.0).read_exact(&mut count).unwrap();
-        u64::from_ne_bytes(count)
+        let one = |mut file: &File| {
+            let mut count = [0; 8];
+            file.read_exact(&mut count).unwrap();
+            u64::from_ne_bytes(count)
+        };
+        self.0.iter().map(one).sum()
     }
 
     fn of(&self, work: impl FnOnce()) -> u64 {
@@ -60,6 +47,39 @@ impl Steps {
         work();
         self.now() - before
     }
+}
+
+/// The count of instructions by the cores with this number, or by all if it is 0.
+fn count(cores: u64) -> File {
+    /// `struct perf_event_attr` in its first version, with the count of instructions.
+    #[repr(C)]
+    struct Attributes {
+        kind: u32,
+        size: u32,
+        config: u64,
+        rest: [u64; 3],
+        flags: u64,
+        last: [u64; 2],
+    }
+    let attributes = Attributes {
+        kind: 0,
+        size: size_of::<Attributes>() as u32,
+        config: cores << 32 | 1,
+        rest: [0; 3],
+        // Neither the kernel's nor a hypervisor's.
+        flags: 1 << 5 | 1 << 6,
+        last: [0; 2],
+    };
+    let at = core::ptr::from_ref(&attributes);
+    // SAFETY: the structure says its own size, and is only read. This thread, on any CPU, in no group.
+    let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, at, 0, -1, -1, 0) };
+    assert!(
+        fd >= 0,
+        "this machine lets nobody count instructions: {}",
+        Error::last_os_error()
+    );
+    // SAFETY: just opened, and nothing else has it.
+    unsafe { File::from_raw_fd(fd as i32) }
 }
 
 const TABLE: u64 = 1 << 25;
