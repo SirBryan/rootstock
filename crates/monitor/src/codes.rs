@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
 use cache::{Asked, Cache, Mapping, Moment};
-use mmu::{Access, Fault, Leaf, Op, Regime, Tables, Walker};
+use mmu::{Access, Fault, Half, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::Ready;
 use unit::{Ctx, SpaceId};
@@ -29,6 +29,8 @@ const LOW: RangeInclusive<u64> = 0..=(1 << 55) - 1;
 const HIGH: RangeInclusive<u64> = 1 << 55..=u64::MAX;
 /// What EL1 has found is not a program's: it is in no program's space.
 const KERNEL: RangeInclusive<SpaceId> = SpaceId::GLOBAL..=SpaceId::GLOBAL;
+/// Of what it has found by global mappings, EL0 for all programs.
+const COMMON: RangeInclusive<SpaceId> = SpaceId::COMMON..=SpaceId::COMMON;
 const EVERY: RangeInclusive<SpaceId> = SpaceId::own(0, 0)..=SpaceId::GLOBAL;
 
 /// What all vCPUs share.
@@ -235,6 +237,15 @@ impl Codes {
             // EL0's return stack and lookup table are another program's now, and an ERET may go on with them
             // without asking for the space. This has it ask.
             *ready = Ready::NOT;
+        }
+        // Another program is no reason to find what is global again, but all else that says what a table's entries mean is.
+        let meaning = |regime: &Regime| Regime {
+            low: regime.low.map(|half| Half { table: 0, ..half }),
+            asid: 0,
+            ..*regime
+        };
+        if meaning(before) != meaning(now) {
+            self.forget(shared, COMMON, ALL);
         }
         if low(before) != low(now) && core::mem::take(&mut self.is_low) {
             self.forget(shared, KERNEL, LOW);

@@ -484,6 +484,8 @@ So links inside a run are straight, and a program's jumps from one of its pages 
   One of an ASID, of everything or of one vCPU for itself alone takes what was found in those spaces (`forget`), and the vCPU looks at a run's every page when it comes there again.
 - **A new page is reached by gates until every vCPU has been quiet since it came**: one may be in the run that has not found it, or in the page since before it slept (`Page::came`). Then the links there are made straight (`straighten`).
 - **What was found is kept for each space**, and `go_to` puts the marks of another where gates read them. Those of `GLOBAL`, for EL1's contexts, are always there.
+- **What EL0 finds by global mappings it has found for all programs** until a TLBI, as the TLB of an ARM CPU has it, and macOS maps its libraries so. Runs of such pages are apart from the others, and a vCPU has one mark for each, in the space `COMMON`, which is always there too.
+  So a switch, or a TLBI of an ASID, takes nothing of them. One by address does, and one of everything, as does another TCR, SCTLR.M or TTBR1. A page of such a run that a walk finds for one ASID alone goes to a run of the other kind, and stays there until it sleeps again.
 - A vCPU that is in a run as its mark goes lets go of it at its next `quiet`, which the `dsb` waits for, and then goes on by an ARM address, so through a gate or by `find`. The marks are written under the cache's lock, and gates, `follow` and `follow_in` read them without it.
 - A number is given to another run only once every vCPU has been quiet since the last page went. In the monitor the marks lie behind the vCPU's return stack, and ring 3 can only read them.
 
@@ -804,7 +806,7 @@ Rust 2024, the toolchain in `rust-toolchain.toml`, `#![forbid(unsafe_op_in_unsaf
 
 **Why.** At least 98 % of the lookups and links on a macOS desktop look for code that is there. What is missing is the word that this vCPU may run it, and that is asked for once for each link and each entry, while a TLBI and ARM's tables speak of pages. So it is asked for once for each page.
 
-**The property that everything here serves: no vCPU is ever given what its own walk didn't find.** Every page of code that a vCPU runs, it has found by a walk of its own tables, with the right to execute, since the last TLBI that was for it. No other vCPU's walk counts, and no flag of another space.
+**The property that everything here serves: no vCPU is ever given what its own walk didn't find.** Every page of code that a vCPU runs, it has found by a walk of its own tables, with the right to execute, since the last TLBI that was for it. No other vCPU's walk counts. What it has found by a global mapping it has found for all spaces, as ARM's TLB has it.
 That holds for the kernel's pages, the libraries' and a program's own, and ends the difference of plan.md, section 6, by which all vCPUs have one TLB for code.
 
 ### 12.1 What there is

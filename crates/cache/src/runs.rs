@@ -12,6 +12,10 @@
 //! **What a vCPU has found is kept for each space it was in.** Only the marks of the space it is in now are where gates
 //! read them, beside those of the kernel's code, which is the same in every space. [`Cache::go_to`] puts others there.
 //!
+//! **What a vCPU has found by global mappings it has found for all programs**, as its TLB would have it until a `TLBI`. macOS has
+//! its libraries so. A run of such pages has one mark for a vCPU, in [`SpaceId::COMMON`], and a page that a walk finds for one
+//! ASID alone is none of them.
+//!
 //! **Programs may have the same page beside others that differ.** Who asks for it finds that some of the run's pages
 //! aren't theirs. These leave together, for a run of their own. So in the end a run is what always goes together.
 //!
@@ -46,6 +50,9 @@ const fn part(va: u64) -> u64 {
 /// How many entries [`Vcpu::forgotten`] has at most: it only tells apart why a vCPU asks.
 const FORGOTTEN: usize = 1 << 14;
 
+/// What a run can have pages of: a context, the addresses of one last-level table, and whether its marks are for every program.
+type Whose = (Ctx, u64, bool);
+
 /// What a vCPU has found in a space.
 type Set = (usize, SpaceId);
 
@@ -54,7 +61,7 @@ pub(crate) struct Runs {
     marks: Marks,
     numbers: Numbers,
     all: BTreeMap<u32, Run>,
-    at: BTreeMap<(Ctx, u64), Vec<u32>>,
+    at: BTreeMap<Whose, Vec<u32>>,
     vcpus: Box<[Vcpu]>,
     /// How many pages were noted and runs made. No two entries of any log have the same place.
     noted: u64,
@@ -68,7 +75,7 @@ pub(crate) struct Runs {
 }
 
 struct Run {
-    whose: (Ctx, u64),
+    whose: Whose,
     pages: BTreeSet<Key>,
     /// The pages to look at again, and whether a `TLBI` is why.
     log: VecDeque<(Key, bool)>,
@@ -84,7 +91,7 @@ struct Run {
 }
 
 struct Vcpu {
-    /// The space whose marks are where gates read them, beside [`SpaceId::GLOBAL`]'s.
+    /// The space whose marks are where gates read them, beside those that [are always](SpaceId::is_always).
     now: SpaceId,
     /// For each space the runs that the vCPU has looked at. What it has forgotten isn't there, so a `TLBI` for spaces that
     /// it has not been in since the last one costs nothing.
@@ -143,22 +150,25 @@ impl Runs {
         self.all.len() * OF_RUN
     }
 
-    /// What a vCPU goes by for a context.
-    fn set(&self, cpu: usize, ctx: Ctx) -> Set {
-        let el1 = ctx.has(Ctx::EL1);
-        (
-            cpu,
-            if el1 {
-                SpaceId::GLOBAL
-            } else {
-                self.vcpus[cpu].now
-            },
-        )
+    /// What a vCPU goes by for a context, and for runs that are common or not.
+    fn set(&self, cpu: usize, ctx: Ctx, is_common: bool) -> Set {
+        let space = if ctx.has(Ctx::EL1) {
+            SpaceId::GLOBAL
+        } else if is_common {
+            SpaceId::COMMON
+        } else {
+            self.vcpus[cpu].now
+        };
+        (cpu, space)
+    }
+
+    fn is_common(&self, number: u32) -> bool {
+        self.all.get(&number).is_some_and(|run| run.whose.2)
     }
 
     /// Whether gates read this set's marks.
     fn is_in_use(&self, (cpu, space): Set) -> bool {
-        space == SpaceId::GLOBAL || self.vcpus[cpu].now == space
+        space.is_always() || self.vcpus[cpu].now == space
     }
 
     pub(crate) fn has(&self, cpu: usize, number: u32) -> bool {
@@ -173,8 +183,7 @@ impl Runs {
             return;
         }
         for (space, is_there) in [(before, false), (space, true)] {
-            // The kernel's marks are always there.
-            if space == SpaceId::GLOBAL {
+            if space.is_always() {
                 continue;
             }
             let runs = self.vcpus[cpu].sets.get(&space).into_iter().flatten();
@@ -202,8 +211,9 @@ impl Runs {
             }
             run.read = end;
             let vcpu = &mut self.vcpus[cpu];
-            any |= space == SpaceId::GLOBAL || vcpu.now == space;
-            if space == SpaceId::GLOBAL || vcpu.now == space {
+            let is_in_use = space.is_always() || vcpu.now == space;
+            any |= is_in_use;
+            if is_in_use {
                 self.marks.take(cpu, number);
             }
             let seen = Seen {
@@ -237,7 +247,7 @@ impl Runs {
     }
 
     /// A run of these pages, if there is a number for one.
-    fn make(&mut self, whose: (Ctx, u64)) -> Option<u32> {
+    fn make(&mut self, whose: Whose) -> Option<u32> {
         let number = self.numbers.take()?;
         self.noted += 1;
         let run = Run {
@@ -358,9 +368,9 @@ impl Runs {
             if vcpu.forgotten.len() > FORGOTTEN {
                 vcpu.forgotten.clear();
             }
-            any |= spaces.contains(&vcpu.now) || spaces.contains(&SpaceId::GLOBAL);
+            any |= spaces.contains(&vcpu.now) || spaces.end().is_always();
             for (&space, numbers) in vcpu.sets.range_mut(spaces.clone()) {
-                let is_in_use = space == SpaceId::GLOBAL || vcpu.now == space;
+                let is_in_use = space.is_always() || vcpu.now == space;
                 numbers.retain(|&number, seen| {
                     let Some(run) = self.all.get_mut(&number) else {
                         return false;
@@ -433,22 +443,35 @@ impl Cache {
             inner.wake(key);
             return true;
         };
-        let set = runs.set(cpu, key.ctx);
         // The walk that counts: a `TLBI` for it was before this, and then the walk sees what is there now, or takes the mark.
-        if !astray((&mut inner.pages, &mut inner.places), look, &[*key]).is_empty() {
+        let found = walked((&mut inner.pages, &mut inner.places), look, &[*key]);
+        let Some(mapping) = found.first().and_then(|asked| asked.found) else {
             return false;
+        };
+        let is_global = mapping.global && !key.ctx.has(Ctx::EL1);
+        let is_common = number.map_or(is_global, |number| runs.is_common(number));
+        if is_common && !is_global {
+            // It comes to another run, and stays there, whoever finds it, until it sleeps again.
+            self.put_to_sleep(inner, *key);
+            return self.let_in(inner, cpu, key, since, look);
         }
+        let set = runs.set(cpu, key.ctx, is_common);
         let number = if let Some(number) = number {
             let (mut unread, why) = runs.unread(number, set);
             unread.retain(|other| other != key);
             runs.asked(why, unread.len() + 1);
-            let wrong = astray((&mut inner.pages, &mut inner.places), look, &unread);
+            let wrong = astray(
+                (&mut inner.pages, &mut inner.places),
+                look,
+                &unread,
+                is_common,
+            );
             if !wrong.is_empty() {
                 self.split(inner, number, &wrong);
             }
             number
         } else {
-            let Some(number) = inner.run_for(set, key, look) else {
+            let Some(number) = inner.run_for(set, key, is_common, look) else {
                 return false;
             };
             self.join(inner, number, set, key);
@@ -557,7 +580,7 @@ impl Cache {
             let is_global = page.global;
             let any = runs.take(number, |(_, space)| {
                 let is_named = spaces.is_none_or(|spaces| spaces.contains(&space));
-                is_named || is_global || space == SpaceId::GLOBAL
+                is_named || is_global || space.is_always()
             });
             runs.note(number, &key, true);
             runs.unmarked += u64::from(any);
@@ -624,37 +647,51 @@ impl Mapping {
     };
 }
 
-/// Those of some pages that a vCPU's tables don't lead to.
-fn astray(
+/// Walks to some pages.
+fn walked(
     (pages, places): (&mut BTreeMap<Key, Page>, &mut Places),
     look: &mut dyn FnMut(&mut [Asked]),
     keys: &[Key],
-) -> Vec<Key> {
+) -> Vec<Asked> {
     let asked = |&key| Asked { key, found: None };
     let mut asked: Vec<Asked> = keys.iter().map(asked).collect();
     if !asked.is_empty() {
         look(&mut asked);
     }
-    let mut wrong = Vec::new();
-    for Asked { key, found } in asked {
-        if let Some(mapping) = found {
-            // Before anybody gets a mark for it: a `TLBI` that names another address or another ASID may be for it too.
-            if let Some(page) = pages.get_mut(&key) {
-                places.found_by(&key, page, mapping);
-            }
-        } else {
-            wrong.push(key);
+    for Asked { key, found } in &asked {
+        // Before anybody gets a mark for it: a `TLBI` that names another address or another ASID may be for it too.
+        if let (Some(mapping), Some(page)) = (found, pages.get_mut(key)) {
+            places.found_by(key, page, *mapping);
         }
     }
-    wrong
+    asked
+}
+
+/// Those of some pages that a vCPU's tables don't lead to, or not by global mappings if it is to be these.
+fn astray(
+    all: (&mut BTreeMap<Key, Page>, &mut Places),
+    look: &mut dyn FnMut(&mut [Asked]),
+    keys: &[Key],
+    is_common: bool,
+) -> Vec<Key> {
+    let stands = |mapping: Mapping| mapping.global || !is_common;
+    let asked = walked(all, look, keys).into_iter();
+    let wrong = asked.filter(|asked| !asked.found.is_some_and(stands));
+    wrong.map(|asked| asked.key).collect()
 }
 
 impl Inner {
     /// The run that a page comes to: one that the set has the mark of, or whose every page is its own as well, or a new one.
     /// `None`: there is no number.
-    fn run_for(&mut self, set: Set, key: &Key, look: &mut dyn FnMut(&mut [Asked])) -> Option<u32> {
+    fn run_for(
+        &mut self,
+        set: Set,
+        key: &Key,
+        is_common: bool,
+        look: &mut dyn FnMut(&mut [Asked]),
+    ) -> Option<u32> {
         let runs = self.runs.as_mut()?;
-        let whose = (key.ctx, part(key.va_page));
+        let whose = (key.ctx, part(key.va_page), is_common);
         let numbers = runs.at.get(&whose).cloned().unwrap_or_default();
         let found = runs.vcpus[set.0].sets.get(&set.1);
         let has =
@@ -668,7 +705,8 @@ impl Inner {
             let (first, others) = unread.split_at(unread.len().min(1));
             let mut stands = |keys: &[Key]| {
                 runs.asks[why].1 += keys.len() as u64;
-                astray((&mut self.pages, &mut self.places), look, keys).is_empty()
+                let all = (&mut self.pages, &mut self.places);
+                astray(all, look, keys, is_common).is_empty()
             };
             if stands(first) && stands(others) {
                 runs.asks[why].0 += 1;

@@ -612,6 +612,64 @@ fn a_tlbi_for_an_asid_is_for_all_its_spaces_and_for_what_is_global() {
 }
 
 #[test]
+fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
+    let (b, marks) = marking();
+    let own = |asid| SpaceId::own(asid, 0);
+    let (one, other) = (key(1, A), key(2, B));
+    // Nobody has found them yet.
+    for key in [one, other] {
+        let unit = image(&piece(0, 0));
+        b.cache
+            .place(key, b.cache.now(), None, &unit, &b.at)
+            .unwrap();
+    }
+    // The walks that a vCPU does to find a page in a space where the pages in `apart` are one ASID's.
+    let walks = |cpu, space, at: usize, apart: &[Key]| {
+        b.cache.go_to(cpu, own(space));
+        let mut walks = Vec::new();
+        let look = |pages: &mut [Asked]| {
+            for page in pages {
+                walks.push(page.key);
+                page.found = Some(Mapping {
+                    global: !apart.contains(&page.key),
+                    ..Mapping::PAGE
+                });
+            }
+        };
+        let key = [one, other][at];
+        assert!(b.cache.find(cpu, &key, 0, b.cache.now(), look).is_some());
+        walks
+    };
+    assert_eq!(walks(0, 1, 0, &[]), [one]);
+    assert_eq!(walks(0, 1, 1, &[]), [other]);
+    // Another program has both, and another vCPU nothing.
+    assert_eq!(walks(0, 2, 0, &[]), []);
+    assert_eq!(walks(0, 2, 1, &[]), []);
+    assert_eq!(walks(1, 2, 0, &[]), [one, other]);
+    // An ASID's end is not theirs, but a page's is that of the whole run.
+    b.cache.forget(None, SpaceId::all_of(2), EVERYWHERE);
+    assert_eq!(walks(0, 2, 0, &[]), []);
+    b.cache.unmark(Some(&SpaceId::all_of(3)), B..=B);
+    assert_eq!(walks(0, 1, 0, &[]), [one, other]);
+    b.cache.forget(Some(0), SpaceId(0)..=SpaceId::GLOBAL, B..=B);
+    assert_eq!(walks(1, 1, 0, &[]), [one, other]);
+    assert_eq!(walks(0, 1, 0, &[]), [one, other]);
+    // Where a page is one ASID's it leaves, and each program finds it by itself from then on.
+    b.cache.forget(Some(0), SpaceId(0)..=SpaceId::GLOBAL, B..=B);
+    assert_eq!(walks(0, 1, 1, &[other]), [other, other]);
+    assert_eq!(walks(0, 1, 1, &[other]), []);
+    assert_eq!(walks(0, 2, 1, &[]), [other]);
+    assert_eq!(walks(1, 2, 0, &[]), []);
+    let has = |cpu: usize| {
+        marks[cpu]
+            .iter()
+            .filter(|mark| mark.load(Ordering::SeqCst) != 0)
+    };
+    // vCPU 0 has not been back in the first page's run.
+    assert_eq!([has(0).count(), has(1).count()], [1, 1]);
+}
+
+#[test]
 fn a_tlbi_is_for_the_pages_whose_mapping_has_the_address_and_for_no_others() {
     // By how large a mapping the page was found, how far from it the address is that is named, and whether it is for the page.
     let of_page = |bits| Mapping {

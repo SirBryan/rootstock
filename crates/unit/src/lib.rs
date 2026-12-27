@@ -47,7 +47,7 @@ impl Ctx {
     }
 }
 
-/// A name for an address space: an ASID with the tables of one low half, or [`SpaceId::GLOBAL`]. What a vCPU has found
+/// A name for an address space: an ASID with the tables of one low half, or one of the two that are always there. What a vCPU has found
 /// there is kept under it. What code is, does not depend on it.
 ///
 /// Two vCPUs may use one ASID for different tables at the same time (without `TTBR.CnP`), and macOS does,
@@ -59,6 +59,8 @@ pub struct SpaceId(pub u32);
 impl SpaceId {
     /// That of EL1, whichever program's tables it uses.
     pub const GLOBAL: SpaceId = SpaceId(u32::MAX);
+    /// Every program's at once: for what EL0 finds by global mappings alone, which an ARM CPU's TLB has for all of them too.
+    pub const COMMON: SpaceId = SpaceId(u32::MAX - 1);
     /// An ASID's spaces are next to each other.
     const ASID: u32 = u8::BITS;
 
@@ -66,6 +68,12 @@ impl SpaceId {
     #[must_use]
     pub const fn own(asid: u16, number: u8) -> SpaceId {
         SpaceId((asid as u32) << SpaceId::ASID | number as u32)
+    }
+
+    /// Whether what is found there is good for whatever a vCPU uses.
+    #[must_use]
+    pub const fn is_always(self) -> bool {
+        self.0 >= SpaceId::COMMON.0
     }
 
     /// The ASID of one that is a program's.
