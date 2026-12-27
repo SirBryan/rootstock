@@ -334,6 +334,8 @@ struct Sources {
     /// The units that are on their way, the newest last, and whether they were made with more care. The first has this age.
     waiting: Vec<(Image, bool)>,
     age: u32,
+    /// There was no memory for all of these, so some are missing.
+    is_short: bool,
     /// The quick ones in the file count no more.
     anew: bool,
     /// What is known of it, if that is on its way.
@@ -761,7 +763,7 @@ impl New {
     /// Where to look for a page's units. `found_by`: see [`Store::salted`]. The table is left to the caller, as it takes a read.
     fn sources(&mut self, page: &Page, found_by: &Page) -> Sources {
         let mut waiting: Vec<(Image, bool)> = Vec::new();
-        let (mut anew, mut regions) = (false, Vec::new());
+        let (mut anew, mut regions, mut is_short) = (false, Vec::new(), false);
         let outdated = self.outdated.get(page).cloned().unwrap_or_default();
         let leaving = self.leaving.as_ref().map(|its| &*its.batch);
         for (batch, is_leaving) in leaving
@@ -782,6 +784,14 @@ impl New {
                 waiting.retain(|(_, optimized)| *optimized);
             }
             let [quick, optimized] = batch.units(page);
+            // A page has thousands where many places are jumped to.
+            if waiting
+                .try_reserve_exact(quick.len() + optimized.len())
+                .is_err()
+            {
+                is_short = true;
+                continue;
+            }
             let quick = quick.iter().map(|unit| (unit, false));
             let units = quick.chain(optimized.iter().map(|unit| (unit, true)));
             waiting.extend(
@@ -801,6 +811,7 @@ impl New {
             first: self.ring.first(),
             waiting,
             age,
+            is_short,
             anew,
             profile,
             regions,
@@ -819,11 +830,15 @@ impl New {
     /// that used them last, if that is an earlier one.
     fn add_again(&mut self, page: &Page, places: &[Place], regions: &[Region], start: Option<u32>) {
         let start = start.filter(|_| !self.batch.has(page));
-        let mut places: Vec<&Place> = places.iter().collect();
+        let mut all: Vec<&Place> = Vec::new();
+        if all.try_reserve_exact(places.len()).is_err() {
+            return;
+        }
+        all.extend(places);
         // The newest last, as they were added.
-        places.sort_by_key(|place| place.age);
-        places.dedup_by_key(|place| place.age);
-        for place in places {
+        all.sort_unstable_by_key(|place| place.age);
+        all.dedup_by_key(|place| place.age);
+        for place in all {
             let waits = self.batch.units(page)[usize::from(place.optimized)]
                 .iter()
                 .any(|unit| unit.is(&place.unit));
@@ -1186,8 +1201,10 @@ impl<'a> Kept<'a> {
             if let Some(there) = there {
                 // Those that this run made may be nowhere else.
                 there.places.retain(|place| place.age >= NEW);
-                its.places.append(&mut there.places);
-                settle(&mut its.places);
+                if its.places.try_reserve(there.places.len()).is_ok() {
+                    its.places.append(&mut there.places);
+                    settle(&mut its.places);
+                }
             }
             if !is_all {
                 new.partly.insert(key);
@@ -1210,11 +1227,19 @@ impl<'a> Kept<'a> {
             // More would be all that is at hand.
             let bytes = bytes.filter(|bytes| block(bytes.as_slice()) <= self.at_hand / 2);
             let bytes = bytes.map(Arc::new);
-            let units = bytes.iter().flat_map(|bytes| Image::all_of(bytes, 0));
-            Read {
-                record,
-                units: units.zip(age..age + OF_RECORD).collect(),
+            let mut units = Vec::new();
+            for its in bytes
+                .iter()
+                .flat_map(|bytes| Image::all_of(bytes, 0))
+                .zip(age..age + OF_RECORD)
+            {
+                if units.try_reserve(1).is_err() {
+                    units.clear();
+                    break;
+                }
+                units.push(its);
             }
+            Read { record, units }
         };
         wanted.iter().map(units).collect()
     }
@@ -1238,7 +1263,7 @@ impl<'a> Kept<'a> {
     /// more than may be at hand.
     fn page(&self, from: &Sources) -> (OfPage, bool) {
         let waiting = from.waiting.iter().zip(from.age..);
-        let waiting = waiting.flat_map(|((unit, optimized), age)| places_of(unit, age, *optimized));
+        let waiting = waiting.map(|((unit, optimized), age)| places_of(unit, age, *optimized));
         // Of the newest batches the rows of those that have left may still be noted.
         let is_unit = |record: &&Record| {
             let is_other = matches!(record.kind(), None | Some(Kind::Profile | Kind::Region));
@@ -1261,9 +1286,15 @@ impl<'a> Kept<'a> {
         let unread: Vec<(u32, Record)> = unread.collect();
         let bytes: usize = unread.iter().map(|(_, record)| record.range().len()).sum();
         let is_all = bytes <= self.at_hand / 4;
-        let mut places: Vec<Place> = waiting.collect();
-        settle(&mut places);
-        let is_old = false;
+        let mut places: Vec<Place> = Vec::new();
+        let many = waiting.clone().map(|places| places.len()).sum();
+        let has_room = places.try_reserve_exact(many).is_ok();
+        if has_room {
+            places.extend(waiting.flatten());
+            settle(&mut places);
+        }
+        // Without all of them the page is looked for anew next time.
+        let is_old = from.is_short || !has_room;
         (
             OfPage {
                 places,

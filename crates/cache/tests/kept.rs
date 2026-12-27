@@ -28,11 +28,17 @@ unsafe impl GlobalAlloc for Bounded {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
     use cache::Image;
-    use cache::store::{Identity, InMemory, Kept, PageDigest, Room};
+    use cache::store::{Act, File, Identity, InMemory, Kept, PageDigest, Room, Sink};
     use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
     use super::*;
+
+    /// One test at a time has its requests refused.
+    static ALONE: Mutex<()> = Mutex::new(());
 
     const IDENTITY: Identity = Identity {
         units: 1,
@@ -73,6 +79,7 @@ mod tests {
     /// the page's units are there again once there is memory.
     #[test]
     fn a_page_with_very_many_entries_that_find_no_memory_counts_as_not_in_the_file() {
+        let _alone = ALONE.lock();
         let versions = [1_u32, 2, 3, 4].map(|n| vec![n; WORDS as usize]);
         let disk = InMemory::new(16 * MIB);
         let kept = open(&disk);
@@ -95,5 +102,71 @@ mod tests {
         println!("{} bytes in the file: {found:?}", disk.written());
         assert!(!found[0] && found.is_sorted(), "{found:?}");
         assert!(found.last().is_some_and(|found| *found) && ask(&open(&disk)));
+    }
+
+    /// A file that is asked for room.
+    struct Full {
+        file: InMemory,
+        has_room: AtomicBool,
+    }
+
+    impl File for Full {
+        fn size(&self) -> usize {
+            self.file.size()
+        }
+
+        fn read(&self, at: usize, to: &mut [u8]) -> bool {
+            self.file.read(at, to)
+        }
+    }
+
+    impl Sink for Full {
+        fn ready(&self) -> bool {
+            self.file.ready()
+        }
+
+        fn hand(&self, acts: Vec<Act>) {
+            self.file.hand(acts);
+        }
+
+        fn room(&self) -> bool {
+            self.has_room.load(Relaxed)
+        }
+    }
+
+    /// A program that goes to each word of a page gives it thousands of units, and with a slow disk all wait for the file. A list of them
+    /// that finds no memory ended the monitor once.
+    #[test]
+    fn a_page_with_very_many_units_that_wait_is_had_without_them_while_there_is_no_memory() {
+        let _alone = ALONE.lock();
+        let words = vec![1; WORDS as usize];
+        let file = Full {
+            file: InMemory::new(64 * MIB),
+            has_room: AtomicBool::new(true),
+        };
+        let kept = Kept::open(&file, IDENTITY, Room::of(64 * MIB));
+        for word in 0..WORDS {
+            let mut unit = unit();
+            unit.used = std::iter::once(word..word + 1).collect();
+            unit.entries = vec![EntryPoint { word, host: 0 }];
+            unit.side[0].word = word;
+            kept.add(PAGE, Ctx(0), word, &Image::new(&unit, &words).unwrap());
+        }
+        let ask = |word| kept.unit(PAGE, Ctx(0), word, &words).is_some();
+        let nothing_stays_at_hand = || {
+            file.has_room.store(false, Relaxed);
+            assert!(!kept.has_room());
+            file.has_room.store(true, Relaxed);
+        };
+        assert!(ask(9));
+        // The last has room for the units, but not for their places.
+        for largest in [32 << 10, 64 << 10, 100 << 10] {
+            nothing_stays_at_hand();
+            LARGEST.store(largest, Relaxed);
+            let found = ask(9);
+            LARGEST.store(usize::MAX, Relaxed);
+            assert!(!found, "found with blocks of {largest} bytes");
+            assert!(ask(9) && ask(WORDS - 1));
+        }
     }
 }
