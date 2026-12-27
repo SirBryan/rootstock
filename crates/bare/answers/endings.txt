@@ -1,11 +1,11 @@
-# seed 30266fd0fead
+# seed 3032ffe41bd3
 programs that take turns: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
-# 16000 compared, 0 ended, 0 pages changed, 0 regions anew, 145 interrupts, 6039 switches, 2506 ns a call
+# 16000 compared, 0 late, 0 in a borrowed region, 0 ended, 0 pages changed, 0 regions anew, 126 interrupts, 6096 switches, 2466 ns a call
 programs that end: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
-# 15893 compared, 1868 ended, 0 pages changed, 0 regions anew, 436 interrupts, 8846 switches, 22315 ns a call
+# 14929 compared, 0 late, 297 in a borrowed region, 1916 ended, 0 pages changed, 0 regions anew, 354 interrupts, 8681 switches, 6468 ns a call
 pages that change: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
-# 14573 compared, 6 ended, 9905 pages changed, 0 regions anew, 367 interrupts, 9614 switches, 7709 ns a call
+# 15112 compared, 0 late, 0 in a borrowed region, 6 ended, 9974 pages changed, 0 regions anew, 280 interrupts, 9532 switches, 5072 ns a call
 regions made anew: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
-# 15901 compared, 1875 ended, 0 pages changed, 137 regions anew, 397 interrupts, 8706 switches, 33549 ns a call
+# 14954 compared, 0 late, 201 in a borrowed region, 1883 ended, 0 pages changed, 124 regions anew, 341 interrupts, 8674 switches, 5547 ns a call
 all of these: 0 wrong numbers, 0 spoilt registers, 0 exceptions too many, 0 stuck
-# 15003 compared, 1019 ended, 2445 pages changed, 21 regions anew, 209 interrupts, 8170 switches, 4463 ns a call
+# 14910 compared, 0 late, 35 in a borrowed region, 982 ended, 2411 pages changed, 20 regions anew, 247 interrupts, 8128 switches, 4069 ns a call

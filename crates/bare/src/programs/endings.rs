@@ -369,6 +369,9 @@ static ASTRAY: AtomicU64 = AtomicU64::new(0);
 static STUCK: AtomicU64 = AtomicU64::new(0);
 /// Threads that ran on in a page that was no longer theirs, as they may until the next exception.
 static LATE: AtomicU64 = AtomicU64::new(0);
+/// System calls from a region that the program's own tables lead to nowhere: another program of the region has found it there,
+/// and its global entries count for all.
+static BORROWED: AtomicU64 = AtomicU64::new(0);
 /// Numbers that were compared.
 static SEEN: AtomicU64 = AtomicU64::new(0);
 /// Programs that ended, pages that changed, regions made anew, interrupts, and changes of program.
@@ -722,6 +725,7 @@ extern "C" fn main() {
             &ASTRAY,
             &STUCK,
             &LATE,
+            &BORROWED,
             &SEEN,
             &ENDED,
             &CHANGED,
@@ -746,6 +750,7 @@ extern "C" fn main() {
             astray,
             stuck,
             late,
+            borrowed,
             seen,
             ended,
             changed,
@@ -757,7 +762,7 @@ extern "C" fn main() {
             "{what}: {wrong} wrong numbers, {spoilt} spoilt registers, {astray} exceptions too many, {stuck} stuck"
         );
         say!(
-            "# {seen} compared, {late} late, {ended} ended, {changed} pages changed, {anew} regions anew, {interrupts} interrupts, {switches} switches, {took} ns a call"
+            "# {seen} compared, {late} late, {borrowed} in a borrowed region, {ended} ended, {changed} pages changed, {anew} regions anew, {interrupts} interrupts, {switches} switches, {took} ns a call"
         );
     }
 }
@@ -986,6 +991,10 @@ fn has_missed(cpu: usize, thread: (usize, usize), frame: &Frame) -> bool {
 /// Compares, and then does something that a kernel does. Whether the thread is to go on here at once.
 fn at_call(kind: usize, thread: (usize, usize), frame: &mut Frame, random: &mut Random) -> bool {
     let is_right = SYSTEM.with(|system| {
+        // It has just come through all of the region's pages.
+        if system.programs[thread.0].absent & 1 << REGION != 0 {
+            BORROWED.fetch_add(1, SeqCst);
+        }
         if system.programs[thread.0].state != State::Alive {
             // It may have run what its pages are now.
             return false;
