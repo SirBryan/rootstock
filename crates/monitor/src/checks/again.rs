@@ -4,7 +4,10 @@
 //! unit. Its parts lie one behind the other as they were made, and each ended where one before it began. So each part is
 //! made again from the words that the page has now, and [compared](compare). What was known of the page as this start made one is
 //! [written down](MADE), and with the same hints it has to be the same to the byte. What an earlier start knew, nobody knows any more, nor
-//! what it read of memory: such a part is made with what it may have known, and nothing is said if it is another one then.
+//! what it read of memory: such a part is made with what it may have known. If it is another one then, that is no fault yet, but such parts are
+//! counted and told of, as nobody has looked at them: [`Came::Unknown`].
+//!
+//! Of a unit whose parts all came the same, the words it was made from and its entries have to be those of its parts, or more.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -23,10 +26,17 @@ use crate::log::log;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Came {
     Same,
-    /// Its instructions lie elsewhere, or memory has said something else, or nobody knows how it was made.
+    /// Its instructions lie elsewhere.
     Elsewhere,
+    /// They are the same, but not the code, from this byte of the unit on. It may be right: it was made by a table or a pointer that may
+    /// say something else now, if that is true, or by an earlier start.
+    Unknown(u32, bool),
     /// It is another one from this byte of the unit on.
     Other(u32),
+    /// All parts are the same, but one of them is made from this word, and the unit doesn't say so.
+    Word(u32),
+    /// The same, but the unit isn't entered at this word, or at an older part.
+    Entry(u32),
 }
 
 /// What was known of a page as a unit of it was made: [`Hints`], as lists.
@@ -89,6 +99,7 @@ pub(crate) fn make(
     let parts = parts(all);
     let digest = PageDigest::of(page);
     let mut before = Words::NONE;
+    let (mut used, mut entries) = (Words::NONE, BTreeMap::new());
     let made = parts.iter().map(|&(word, host)| {
         let mut again = |hints: &Hints<'_>| {
             let mut notes = Notes {
@@ -98,7 +109,16 @@ pub(crate) fn make(
             let mut part = Unit::default();
             host::translator().translate(page, word, ctx, hints, &mut notes, &mut part);
             match compare(&part, all, host) {
-                Came::Other(_) if !notes.all.is_empty() => Came::Elsewhere,
+                Came::Other(at) if !notes.all.is_empty() => Came::Unknown(at, true),
+                Came::Same => {
+                    part.used
+                        .iter()
+                        .cloned()
+                        .flatten()
+                        .for_each(|word| used.add(word));
+                    entries.extend(part.entries.iter().map(|its| (its.word, host + its.host)));
+                    Came::Same
+                }
                 came => came,
             }
         };
@@ -115,8 +135,8 @@ pub(crate) fn make(
             };
             match again(&hints) {
                 Came::Same => return Came::Same,
-                Came::Other(at) => came = Came::Other(at),
-                Came::Elsewhere => {}
+                other if came == Came::Elsewhere => came = other,
+                _ => {}
             }
         }
         // It may be an earlier start's: those of a page without units before, and of one with some.
@@ -130,18 +150,39 @@ pub(crate) fn make(
             (&before, &[]),
             (&others, &[]),
         ];
-        let is_same = tries.iter().any(|(ends, tagged)| {
+        let mut is_same = false;
+        for (ends, tagged) in tries {
             let hints = Hints {
                 tagged,
                 ends,
                 ways: None,
             };
-            again(&hints) == Came::Same
-        });
+            match again(&hints) {
+                Came::Same => {
+                    is_same = true;
+                    break;
+                }
+                Came::Other(at) if came == Came::Elsewhere => came = Came::Unknown(at, false),
+                other @ Came::Unknown(..) if came == Came::Elsewhere => came = other,
+                _ => {}
+            }
+        }
         before.add(word);
         if is_same { Came::Same } else { came }
     });
-    made.collect()
+    let mut made: Vec<Came> = made.collect();
+    if made.iter().all(|came| *came == Came::Same) {
+        // Of a part that isn't entered where it begins any more, nobody knows, so the unit may have more words, and entries further behind.
+        let word = (0..page.len() as u32).find(|&word| used.has(word) && !all.uses(word));
+        let is_there = |(&word, &host): (&u32, &u32)| {
+            let mut its = all.entries.iter();
+            its.any(|entry| entry.word == word && entry.host >= host)
+        };
+        let entry = entries.iter().find(|&(word, host)| !is_there((word, host)));
+        made.extend(word.map(Came::Word));
+        made.extend(entry.map(|(&word, _)| Came::Entry(word)));
+    }
+    made
 }
 
 /// Whether a unit is the part of another that begins at `base`.

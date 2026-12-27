@@ -103,8 +103,9 @@ pub(crate) struct Checks {
     /// The page that a unit is made again of next, and the last ones that were.
     next: Option<Key>,
     done: BTreeSet<UnitId>,
-    /// Parts of units that were made again, and those of them whose instructions came elsewhere.
-    again: [u64; 2],
+    /// Parts of units that were made again, those of them whose instructions came elsewhere, and those that came otherwise as nobody
+    /// knows what they were made by.
+    again: [u64; 3],
     /// Pages, pairs, spaces and units that were compared.
     compared: [u64; 4],
     /// Pages that EL0 may enter by another program's global mapping, while its own tables don't lead there.
@@ -125,7 +126,7 @@ impl Checks {
             turn: 0,
             next: None,
             done: BTreeSet::new(),
-            again: [0; 2],
+            again: [0; 3],
             compared: [0; 4],
             borrowed: 0,
             wrong: 0,
@@ -177,9 +178,9 @@ impl Checks {
             self.told = all;
             let [pages, pairs, spaces, units] = self.compared;
             let (borrowed, wrong) = (self.borrowed, self.wrong);
-            let [again, elsewhere] = self.again;
+            let [again, elsewhere, unknown] = self.again;
             log!(
-                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} of them with others beside: {wrong} wrong"
+                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} of them with others beside and {unknown} by what nobody knows any more: {wrong} wrong"
             );
         }
     }
@@ -317,11 +318,33 @@ impl Checks {
 
     /// What has come of its parts.
     pub(crate) fn came(&mut self, cpu: usize, key: &Key, parts: &[Came]) {
+        let unit = format_args!("a unit of {key:x?}");
         for part in parts {
             self.again[0] += 1;
             match *part {
                 Came::Same => {}
                 Came::Elsewhere => self.again[1] += 1,
+                Came::Unknown(at, has_read) => {
+                    self.again[2] += 1;
+                    if self.again[2] <= LINES {
+                        let why = if has_read {
+                            "memory may say something else now"
+                        } else {
+                            "an earlier start made it"
+                        };
+                        log!("checks: {unit} is not compared from byte {at:#x} on: {why}");
+                    }
+                }
+                Came::Word(word) => self.say(
+                    cpu,
+                    format_args!(
+                        "{unit} has a part that is made from word {word:#x}, and doesn't say so"
+                    ),
+                ),
+                Came::Entry(word) => self.say(
+                    cpu,
+                    format_args!("{unit} is not entered at {word:#x} as its parts are"),
+                ),
                 Came::Other(at) => self.say(
                     cpu,
                     format_args!(
