@@ -937,14 +937,14 @@ impl<'a> Emitter<'a> {
         });
     }
 
-    /// Behind the load of a pointer into `rt`, by an address counted from `base`: if the next instruction goes there, and it
-    /// still leads where it did when this unit was made, goes there too, by a branch out of the unit like any other. After
-    /// the load was done by hand the next instruction does it.
+    /// Behind the load of a pointer into `rt`: if the next instruction goes there, and it still leads where it did when this
+    /// unit was made, goes there too, by a branch out of the unit like any other. After the load was done by hand the next
+    /// instruction does it.
     ///
     /// With another pointer the runtime has the unit made again, once: many a pointer leads to a function that replaces it
     /// at the first call, which is when the unit is made. So it does, and at once, where the pointer couldn't be read then: its
     /// page is often brought in by this very load. From then on, the next instruction does it.
-    pub(crate) fn go_where_it_leads(&mut self, rt: Reg, base: Gpr) {
+    pub(crate) fn go_where_it_leads(&mut self, rt: Reg) {
         // With the feature, each instruction is to be seen by itself.
         let known = self.region.pointer(self.word());
         let Some(pointer) = known.filter(|_| !cfg!(feature = "count")) else {
@@ -953,7 +953,7 @@ impl<'a> Emitter<'a> {
         let loaded = self.home(rt).unwrap_or(RAX);
         let here = self.there();
         let way = self.maps.way(&here, &self.maps.plan());
-        if loaded == base || way.loads != 0 || !self.flags.are_saved() || self.open {
+        if way.loads != 0 || !self.flags.are_saved() || self.open {
             return;
         }
         let branch = pointer.load + 1;
@@ -966,9 +966,9 @@ impl<'a> Emitter<'a> {
             }
             return;
         };
-        // It moves with the place it was loaded from.
-        let by = (target - pointer.base) as i32;
-        self.asm.lea(Width::B64, RCX, Mem::at(base, by));
+        // Not by its distance from the base register, which the unit's own ADRP has made: whoever goes on at this row may bring
+        // another one, and the branch out leads to where the unit's own place says.
+        self.guest_address(RCX, target);
         self.asm.alu(Width::B64, Alu::Cmp, RCX, loaded);
         let other = if again {
             let other = self.asm.jump_if(Cc::Ne);

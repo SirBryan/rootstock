@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use a64_tests::case::Case;
-use a64_tests::compare::compare_program;
+use a64_tests::compare::{compare_changed, compare_program};
 use a64_tests::{CODE_AT, Machine, Outcome, State, WINDOW_AT, WINDOW_BYTES, Window};
 use by_hand::Translator;
 use run_user::Tester;
@@ -63,6 +63,7 @@ fn stubs(at: usize) -> [Vec<u32>; 5] {
 
 /// Calls a stub six times. X20 counts, and X21 and X22 are the pointers that are in memory in turn, each for two calls.
 /// The first function adds 1 to X0, the second 16; X19 has the window's address.
+/// The window's next page has another pointer at the same place, to as far behind the first function.
 fn program(stub: usize) -> Case {
     let mut words = vec![
         0xd280_00d4, // mov x20, #6
@@ -99,6 +100,7 @@ fn program(stub: usize) -> Case {
     (state.x[19], state.x[21], state.x[22]) = (WINDOW_AT, one, two);
     let mut memory = Box::new([0; WINDOW_BYTES]);
     memory[POINTER..][..8].copy_from_slice(&one.to_le_bytes());
+    memory[POINTER + 4096..][..8].copy_from_slice(&(one + 4096).to_le_bytes());
     Case {
         words,
         state,
@@ -131,6 +133,20 @@ fn a_stub_can_be_left_and_entered_again_at_any_instruction() {
     let mut tester = tester().unwrap();
     for stub in 0..5 {
         assert_eq!(compare_program(&mut tester, &program(stub)), None);
+    }
+}
+
+/// The unit has the pointer's address by its own ADRP. Who comes in behind that may bring another one, as after a jump into the
+/// middle of the stub, and there may be a pointer that leads as far from its own place as the one that the unit knows.
+#[test]
+fn a_stub_that_is_entered_at_its_load_goes_by_the_base_register_that_is_there_then() {
+    let mut tester = tester().unwrap();
+    for stub in 0..5 {
+        assert_eq!(
+            compare_changed(&mut tester, &program(stub)),
+            None,
+            "stub {stub}"
+        );
     }
 }
 
@@ -229,15 +245,14 @@ fn asks(stub: usize, blind: bool) -> Result<Vec<bool>, run_user::Error> {
 
 #[test]
 fn a_stub_whose_pointer_changes_again_and_again_is_made_again_once() {
-    // The last loads the pointer over the base, in a register of the host: nothing to compare it with is left.
-    for stub in 0..4 {
+    for stub in 0..5 {
         assert_eq!(asks(stub, false).unwrap(), [true, false], "stub {stub}");
     }
 }
 
 #[test]
 fn a_stub_whose_pointer_was_not_there_when_it_was_made_is_made_again_once() {
-    for stub in 0..4 {
+    for stub in 0..5 {
         assert_eq!(asks(stub, true).unwrap(), [true, false], "stub {stub}");
     }
 }

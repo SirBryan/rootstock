@@ -102,7 +102,6 @@ pub(crate) fn pointer(
         first as u32,
         Pointer {
             load: load as u32,
-            base,
             target,
         },
     ))

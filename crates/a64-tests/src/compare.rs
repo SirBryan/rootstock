@@ -288,10 +288,18 @@ enum Others {
     Odd,
     /// The even ones, but these a little: what counts something is still in range mostly.
     EvenByTwo,
+    /// Addresses of the window alone, which are a page further on or back: something as good may be there.
+    Page,
 }
 
 impl Others {
-    const ALL: [Others; 4] = [Others::All, Others::Even, Others::Odd, Others::EvenByTwo];
+    const ALL: [Others; 5] = [
+        Others::All,
+        Others::Even,
+        Others::Odd,
+        Others::EvenByTwo,
+        Others::Page,
+    ];
 }
 
 /// `None`: the run ends before that.
@@ -336,8 +344,14 @@ fn changed_at<M: Disturbed>(
 /// Others in these registers. Addresses of the window stay there, and have the same alignment. SP and the flags count as even.
 fn other_registers(state: &State, others: Others) -> State {
     let window = WINDOW_AT..WINDOW_AT + WINDOW_BYTES as u64;
+    if matches!(others, Others::Page) {
+        let mut to = *state;
+        let all = to.x.iter_mut().chain([&mut to.sp]);
+        all.filter(|x| window.contains(x)).for_each(|x| *x ^= 4096);
+        return to;
+    }
     let is_one = |n: usize| match others {
-        Others::All => true,
+        Others::All | Others::Page => true,
         Others::Even | Others::EvenByTwo => n.is_multiple_of(2),
         Others::Odd => !n.is_multiple_of(2),
     };
