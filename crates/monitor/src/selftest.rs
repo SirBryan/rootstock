@@ -9,6 +9,9 @@ pub(crate) mod sharing;
 mod units;
 mod ways;
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::layout::PAGE;
 use crate::paging::{self, DATA, map};
 use crate::patience::Own;
@@ -16,8 +19,7 @@ use crate::percpu::{self, me, taken};
 use crate::rest::Cpu;
 use crate::traps::Frame;
 use crate::vcpus::{self, El};
-use crate::{apic, heap, hearing, hot, idle, log, patience, start, system, x86};
-use alloc::vec::Vec;
+use crate::{apart, apic, heap, hearing, hot, idle, log, patience, start, system, x86};
 use cache::Key;
 use core::arch::asm;
 use core::mem::offset_of;
@@ -149,8 +151,58 @@ fn machinery(number: u32) -> ! {
         deaf();
     }
     meet();
+    crumbs(number);
+    meet();
     from_the_vmm(number);
     end(number)
+}
+
+/// A heap without any block of two frames gives lists that grow all the same. And what one vCPU writes to a large piece the others read, also
+/// where they have read another one at the same address before.
+fn crumbs(number: u32) {
+    /// The window for such pieces has room for 128 of them, so the addresses come again.
+    const LEN: usize = 512 << 10;
+    /// The piece, whose words all have the number of the round.
+    static PIECE: AtomicPtr<u64> = AtomicPtr::new(null_mut());
+    static ROUND: AtomicU64 = AtomicU64::new(0);
+    static READ: AtomicU32 = AtomicU32::new(0);
+    let others = start::boot().cpus - 1;
+    let rounds = rounds(400);
+    if number != 0 {
+        for round in 1..=rounds {
+            while ROUND.load(Acquire) < round {
+                apart::pass();
+                core::hint::spin_loop();
+            }
+            for word in (0..LEN / 8).step_by(PAGE as usize / 8) {
+                let at = PIECE.load(Relaxed).wrapping_add(word);
+                // SAFETY: vCPU 0 keeps the piece until all have read it.
+                let value = unsafe { at.read_volatile() };
+                same!(value, round);
+            }
+            READ.fetch_add(1, AcqRel);
+        }
+        return;
+    }
+    apart::in_crumbs(|| {
+        let mut list = Vec::new();
+        for n in 0..LEN {
+            list.push(n);
+        }
+        assert!(list.iter().copied().eq(0..LEN));
+        drop(list);
+        for round in 1..=rounds {
+            let mut piece = vec![round; LEN / 8];
+            PIECE.store(piece.as_mut_ptr(), Relaxed);
+            READ.store(0, Relaxed);
+            ROUND.store(round, Release);
+            while READ.load(Acquire) != others {
+                core::hint::spin_loop();
+            }
+            drop(piece);
+            apart::pass();
+        }
+    });
 }
 
 /// One page of memory in the vCPU's own corner of the slot, between unmapped ones, which ARM code's

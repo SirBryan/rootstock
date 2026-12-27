@@ -21,7 +21,7 @@ use crate::rest::{self, Cpu, Word};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
-use crate::{apic, hearing, hot, idle};
+use crate::{apart, apic, hearing, hot, idle};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -231,7 +231,12 @@ fn turn() -> bool {
     core::hint::spin_loop();
     let turns = me().turns.get().wrapping_add(1);
     me().turns.set(turns);
-    turns.is_multiple_of(TURNS)
+    let is_time = turns.is_multiple_of(TURNS);
+    if is_time {
+        // Others may wait for that, and this one for them.
+        apart::flush();
+    }
+    is_time
 }
 
 /// Every vCPU but this one, by number.
@@ -336,7 +341,14 @@ pub(crate) fn is_crowded() -> bool {
 }
 
 /// Waits until `look` has found something: [`rest::rest`]. `spare` does a little of what can wait, and says whether there was any.
-pub(crate) fn rest<T>(look: impl FnMut() -> Result<T, u64>, mut spare: impl FnMut() -> bool) -> T {
+pub(crate) fn rest<T>(
+    mut look: impl FnMut() -> Result<T, u64>,
+    mut spare: impl FnMut() -> bool,
+) -> T {
+    let look = || {
+        apart::pass();
+        look()
+    };
     let found = rest::rest(&Own, &own().word, look, || {
         hearing::say();
         if hearing::during(hearing::What::Spare, &mut spare) {

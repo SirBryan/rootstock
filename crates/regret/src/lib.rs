@@ -35,6 +35,9 @@ bounds! {
     Jumps "jumps in the lookup tables" [],
     /// Where an address leads that a vCPU left the code for. The cost is the same.
     Known "code that a way out leads to" [],
+    /// A large piece of memory whose frames don't lie together, as the heap had no such block. Nothing is lost by that, but the memory is
+    /// slower.
+    Joined "large pieces of single frames" ["monitor/joined.rs PAGES"],
     /// A jump from one unit to another, of which one went.
     LinkGone "links as a unit went" [],
     /// The same, and the page of one fell asleep or moved.

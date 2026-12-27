@@ -38,8 +38,8 @@ use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
-    aes, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log, noted, patience,
-    percpu, start, store, way, x86,
+    aes, apart, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log, noted,
+    patience, percpu, start, store, way, x86,
 };
 
 /// What all vCPUs share.
@@ -1452,6 +1452,7 @@ impl Host for Monitor {
     #[inline(always)]
     unsafe fn enter(&mut self, vcpu: &mut Vcpu, frame: &mut Frame) -> Left {
         patience::done();
+        apart::pass();
         let open = !pan(&self.regime, vcpu);
         self.tell_units(vcpu);
         let own: *mut Monitor = self;

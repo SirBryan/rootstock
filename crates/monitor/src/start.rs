@@ -11,8 +11,8 @@
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
-    aes, apic, code, guest, heap, host, layout, log, patience, percpu, shares, traps, vcpus, waits,
-    x86,
+    aes, apart, apic, code, guest, heap, host, layout, log, patience, percpu, shares, traps, vcpus,
+    waits, x86,
 };
 use abi::Boot;
 use core::arch::global_asm;
@@ -114,6 +114,11 @@ unsafe extern "C" {
     static END: u8;
 }
 
+/// Where the monitor's instructions are.
+pub(crate) fn instructions() -> core::ops::Range<u64> {
+    &raw const IMAGE as u64..&raw const CONSTANTS_START as u64
+}
+
 const STACK_SIZE: usize = 0x4000;
 #[repr(C, align(16))]
 struct Stack(core::cell::UnsafeCell<[u64; STACK_SIZE / 8]>);
@@ -212,6 +217,7 @@ unsafe extern "C" fn first(at: *mut Boot) -> Crossing {
     // SAFETY: `log` and `heap` are next used on our own tables.
     unsafe { log::set_shared((layout.own + boot.shared.at) as *mut u8) };
     heap::moved(layout.own);
+    apart::moved(&layout);
     Crossing {
         tables,
         image: layout.image,
@@ -332,6 +338,7 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
     vcpus::make(bare, l, b.cpus)?;
     code::make(bare, l, b.cache)?;
     guest::make(b, l, bare)?;
+    apart::make(l, bare)?;
     BARE.store(bare, Relaxed);
     let slot = l.slot as u64 * 8;
     // SAFETY: both tables are ours, and the VMM's own is where CR3 says.
@@ -347,7 +354,7 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
 }
 
 /// The tests of the monitor's own machinery run in place of an ARM system, and make what they need.
-fn is_selftest() -> bool {
+pub(crate) fn is_selftest() -> bool {
     #[cfg(feature = "selftest")]
     return boot().arm_entry == crate::selftest::ENTRY;
     #[cfg(not(feature = "selftest"))]
@@ -368,6 +375,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     unsafe { x86::write_cr3(bare()) };
     // SAFETY: the area is this vCPU's by its number.
     unsafe { percpu::load(area) };
+    apart::come();
     patience::init();
     waits::init();
     apic::end_in_memory();

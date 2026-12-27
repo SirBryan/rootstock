@@ -11,6 +11,7 @@ use crate::x86::*;
 use crate::{apic, heap, layout, start};
 use core::arch::asm;
 use core::cell::Cell;
+use core::fmt;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use state::Features;
@@ -134,13 +135,55 @@ pub(crate) fn me() -> &'static PerCpu {
     }
 }
 
+/// Whether this vCPU has its own area yet.
+pub(crate) fn is_there() -> bool {
+    // SAFETY: the base is 0 until `load`, by the reset state the VMM starts a vCPU in.
+    unsafe { rdmsr(MSR_GS_BASE) != 0 }
+}
+
 /// This vCPU's number, also before it has its own area.
 pub(crate) fn number() -> u32 {
-    // SAFETY: the base is 0 until `load`, by the reset state the VMM starts a vCPU in.
-    if unsafe { rdmsr(MSR_GS_BASE) } == 0 {
-        cpuid(1, 0).ebx >> 24
-    } else {
+    if is_there() {
         me().number
+    } else {
+        cpuid(1, 0).ebx >> 24
+    }
+}
+
+/// So many of those who called are told.
+pub(crate) const CALLERS: usize = 8;
+
+/// Who called, the last one first, by what is on this vCPU's stack: how far behind the monitor's first byte each goes on. What an earlier call left
+/// there may be among them.
+pub(crate) fn callers() -> [u64; CALLERS] {
+    let mut all = [0; CALLERS];
+    if !is_there() {
+        return all;
+    }
+    let here: u64;
+    // SAFETY: reads a register.
+    unsafe { asm!("mov {}, rsp", out(reg) here, options(nomem, nostack, preserves_flags)) };
+    let text = start::instructions();
+    let calls = on_stack(here, u64::MAX).iter().filter_map(|word| {
+        let at = word.load(Relaxed);
+        // Behind `call rel32`.
+        let call = at.checked_sub(5).filter(|call| text.contains(call))?;
+        // SAFETY: in the monitor's code, which is mapped for good and which nobody writes to.
+        (unsafe { *(call as *const u8) } == 0xe8).then_some(at - text.start)
+    });
+    all.iter_mut().zip(calls).for_each(|(to, at)| *to = at);
+    all
+}
+
+pub(crate) struct Callers(pub(crate) [u64; CALLERS]);
+
+impl fmt::Display for Callers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let all = self.0.iter().take_while(|at| **at != 0);
+        all.enumerate().try_for_each(|(n, at)| {
+            let before = if n == 0 { "by" } else { "," };
+            write!(f, "{before} +{at:#x}")
+        })
     }
 }
 
@@ -246,7 +289,6 @@ pub(crate) fn check_room() {
 }
 
 /// Up to `most` words from `at` on, if that is on a stack of this vCPU.
-#[cfg(feature = "counts")]
 pub(crate) fn on_stack(at: u64, most: u64) -> &'static [AtomicU64] {
     let area = layout::get().percpu + u64::from(me().number) * STRIDE;
     let offset = at.wrapping_sub(area);

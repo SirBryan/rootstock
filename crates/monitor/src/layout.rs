@@ -7,6 +7,7 @@
 //! | 32 GiB | The ARM system's memory: ARM-physical address `a` at `ram + a` |
 //! | 256 GiB | The image: text, constants, data, each with its own permission |
 //! | 288 GiB | Each vCPU's own data and stacks ([`percpu`](crate::percpu)) |
+//! | 305 GiB | Large pieces of the heap whose frames don't lie together ([`joined`](crate::joined)) |
 //! | 320 GiB | Ring 3's window: each vCPU's ARM registers and return stack ([`vcpus`](crate::vcpus)) |
 //! | 352 GiB | Ring 0's window: the same |
 //! | 384 GiB | EL0's stubs, translated code and lookup tables ([`code`](crate::code)) |
@@ -37,6 +38,7 @@ pub(crate) struct Layout {
     pub(crate) ram: u64,
     pub(crate) image: u64,
     pub(crate) percpu: u64,
+    pub(crate) joined: u64,
     /// Ring 3's and ring 0's.
     pub(crate) windows: [u64; 2],
     /// Where EL0's and EL1's translated code runs.
@@ -55,6 +57,7 @@ impl Layout {
             ram: start + (32 + random() % 32) * GIB,
             image: start + 256 * GIB + large(),
             percpu: start + 288 * GIB + page(),
+            joined: start + 305 * GIB + large() % (14 * GIB),
             windows: [320, 352].map(|at| start + at * GIB + page()),
             code: [384, 416].map(|at| start + at * GIB + large()),
         }

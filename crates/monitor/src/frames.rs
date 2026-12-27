@@ -135,7 +135,7 @@ impl Frames {
         Some(self.base + index * FRAME)
     }
 
-    /// Takes back what `take` gave with the same order.
+    /// Takes back what `take` gave with the same order, or a part of that.
     pub(crate) fn give(&mut self, at: u64, order: usize, reach: Reach) {
         let mut index = (at - self.base) / FRAME;
         assert!(

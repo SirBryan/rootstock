@@ -162,6 +162,15 @@ pub(crate) fn invlpg(va: u64) {
     unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
 }
 
+/// Forgets all that the TLB has, global pages too, on any CPU.
+pub(crate) fn empty_tlb() {
+    let now = read_cr4();
+    // SAFETY: only whether entries outlive a change of tables. Any change of it empties the TLB.
+    unsafe { write_cr4(now & !CR4_PGE) };
+    // SAFETY: as before.
+    unsafe { write_cr4(now) };
+}
+
 /// Forgets all that the TLB has, global pages and pointers to lower tables too, under every tag. By both makers'
 /// manuals that is what kind 2 is.
 ///

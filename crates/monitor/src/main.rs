@@ -3,7 +3,7 @@
 //!
 //! - `start`: from the VMM's first instruction to every vCPU on the monitor's own page tables.
 //! - `layout`: where things are in the one top-level slot of addresses the monitor keeps to itself.
-//! - `frames`, `slabs`, `sizes`, `heap`: the monitor's memory. `shares`: who may take how much of it. `paging`: its own
+//! - `frames`, `slabs`, `sizes`, `heap`: the monitor's memory. `joined`: its large pieces whose frames don't lie together, and `apart`: where they are on this machine. `shares`: who may take how much of it. `paging`: its own
 //!   x86 page tables. `copies`: `memcpy` and its kin.
 //! - `vcpus`: the ARM registers and return stacks, as each ring reaches them.
 //! - `code`: the memory for translated code, and its stubs. `way`: into translated code and out of it. `codes`: which of
@@ -25,7 +25,7 @@
 //!   virtual machine costs.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
-//! `frames`, `slabs`, `sizes`, `copies`, `spaces`, `calls`, `walk` and `path` are tested there.
+//! `frames`, `slabs`, `sizes`, `joined`, `copies`, `spaces`, `calls`, `walk` and `path` are tested there.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(any(target_os = "none", test))]
@@ -67,6 +67,8 @@ mod walk;
 #[cfg(target_os = "none")]
 mod aes;
 #[cfg(target_os = "none")]
+mod apart;
+#[cfg(target_os = "none")]
 mod apic;
 #[cfg(target_os = "none")]
 mod better;
@@ -92,6 +94,8 @@ mod host;
 mod hot;
 #[cfg(target_os = "none")]
 mod idle;
+#[cfg(any(target_os = "none", test))]
+mod joined;
 #[cfg(all(target_os = "none", feature = "counts"))]
 mod late;
 #[cfg(target_os = "none")]
@@ -159,5 +163,9 @@ const _: () = assert!(!cfg!(target_feature = "sse"));
 #[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    log::crash(format_args!("{info}"))
+    log::crash(format_args!(
+        "{info}, {}; frames left, pages joined and pages waiting: {:?}",
+        percpu::Callers(percpu::callers()),
+        apart::told()
+    ))
 }

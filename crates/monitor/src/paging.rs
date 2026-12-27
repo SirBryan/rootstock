@@ -1,5 +1,5 @@
 //! x86 page tables: the format, and the mapping of the monitor's own memory. All of it stays as it
-//! is after the start.
+//! is after the start, but for the pages of [`joined`](crate::joined), whose tables are there from the start.
 use crate::heap::{reach, zeroed};
 use crate::layout::{LARGE, PAGE};
 
@@ -36,6 +36,34 @@ pub(crate) fn entry(table: u64, va: u64, level: u32) -> *mut u64 {
 pub(crate) enum Error {
     Memory,
     Taken(u64),
+}
+
+/// Hangs an empty table for the 2 MiB from `va` on under the top-level table `root`.
+///
+/// # Safety
+/// As for [`map`]. The table is a frame of ours that nothing else uses.
+pub(crate) unsafe fn hang(root: u64, va: u64, table: u64) -> Result<(), Error> {
+    assert!(va.is_multiple_of(LARGE) && table.is_multiple_of(PAGE));
+    let mut above = root;
+    for level in [4, 3] {
+        let e = entry(above, va, level);
+        // SAFETY: `above` is one of our tables.
+        let mut value = unsafe { e.read() };
+        if value == 0 {
+            value = zeroed(0).ok_or(Error::Memory)? | PRESENT | WRITE;
+            // SAFETY: as above.
+            unsafe { e.write(value) };
+        }
+        above = value & ADDRESS;
+    }
+    let e = entry(above, va, 2);
+    // SAFETY: as above.
+    if unsafe { e.read() } != 0 {
+        return Err(Error::Taken(va));
+    }
+    // SAFETY: as above.
+    unsafe { e.write(table | PRESENT | WRITE) };
+    Ok(())
 }
 
 /// Maps `len` bytes from `va` to `pa` under the top-level table `root`, with 2 MiB pages where both

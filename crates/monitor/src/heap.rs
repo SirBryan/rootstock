@@ -1,7 +1,9 @@
 //! The monitor's memory by name: whole frames, and Rust's allocator on top of them.
 //!
 //! Frames are known by guest-physical address. [`reach`] gives the address to use one at: the same
-//! number on the VMM's page tables, in the window for our own memory on ours.
+//! number on the VMM's page tables, in the window for our own memory on ours. A large allocation is a block of frames, or if there is none
+//! as large, single ones that lie [`apart`]: its [`parts`] say where it is.
+use crate::apart;
 use crate::frames::{FRAME, Frames};
 use crate::lock::Lock;
 use crate::sizes::{self, CLASSES};
@@ -10,7 +12,8 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-static FRAMES: Lock<Frames> = Lock::new(Frames::EMPTY);
+/// Whoever has pieces of [`apart`] locked may take this, and never the other way round.
+pub(crate) static FRAMES: Lock<Frames> = Lock::new(Frames::EMPTY);
 /// What to add to a guest-physical address of our own memory.
 static OWN: AtomicU64 = AtomicU64::new(0);
 
@@ -19,8 +22,14 @@ pub(crate) fn reach(at: u64) -> *mut u8 {
     (OWN.load(Relaxed) + at) as *mut u8
 }
 
-/// The guest-physical address of something in our own memory.
+/// The guest-physical address of something in our own memory that lies in one frame. What may be larger has [`parts`].
 pub(crate) fn physical(at: *const u8) -> u64 {
+    assert!(apart::page(at as u64).is_none(), "its frames lie apart");
+    of_block(at)
+}
+
+/// The same of a block, however large.
+fn of_block(at: *const u8) -> u64 {
     at as u64 - OWN.load(Relaxed)
 }
 
@@ -47,6 +56,30 @@ pub(crate) unsafe fn init(span: abi::Span) {
 /// Frames left.
 pub(crate) fn left() -> u64 {
     FRAMES.lock().left()
+}
+
+/// The guest-physical addresses of `len` bytes of an allocation, from its first on, in as few parts as they lie in.
+pub(crate) fn parts(at: *const u8, len: u64) -> impl Iterator<Item = (u64, u64)> {
+    let first = apart::page(at as u64);
+    assert!(
+        first.is_none() || (at as u64).is_multiple_of(FRAME),
+        "not its first byte"
+    );
+    let mut from = 0;
+    core::iter::from_fn(move || {
+        let left = len.checked_sub(from).filter(|left| *left != 0)?;
+        let Some(first) = first else {
+            from = len;
+            return Some((of_block(at), len));
+        };
+        let begins = apart::frame(first + from / FRAME);
+        let mut its = FRAME;
+        while its < left && apart::frame(first + (from + its) / FRAME) == begins + its {
+            its += FRAME;
+        }
+        from += its;
+        Some((begins, its.min(left)))
+    })
 }
 
 /// 2^`order` frames, zeroed.
@@ -86,11 +119,12 @@ fn class(l: Layout) -> Option<usize> {
     sizes::class(l.size(), l.align())
 }
 
+fn pages(l: Layout) -> u64 {
+    (l.size() as u64).div_ceil(FRAME)
+}
+
 fn order(l: Layout) -> usize {
-    l.size()
-        .div_ceil(FRAME as usize)
-        .next_power_of_two()
-        .ilog2() as usize
+    pages(l).next_power_of_two().ilog2() as usize
 }
 
 // SAFETY: a block is free or with one caller, never both; its size covers the layout's size, and it is aligned as
@@ -101,10 +135,14 @@ unsafe impl GlobalAlloc for Heap {
             if l.align() as u64 > FRAME {
                 return null_mut();
             }
-            return FRAMES
-                .lock()
-                .take(order(l), reach)
-                .map_or(null_mut(), reach);
+            let block = || Some(reach(FRAMES.lock().take(order(l), reach)?));
+            let joined = || apart::take(pages(l));
+            let found = if apart::is_first() {
+                joined().or_else(block)
+            } else {
+                block().or_else(joined)
+            };
+            return found.unwrap_or(null_mut());
         };
         let mut small = self.small[class].lock();
         let block = small.take(reach).or_else(|| {
@@ -118,11 +156,19 @@ unsafe impl GlobalAlloc for Heap {
             unsafe { small.add(at, order, reach) };
             small.take(reach)
         });
-        block.map_or(null_mut(), reach)
+        drop(small);
+        // Of these sizes one takes two frames.
+        let joined = || (l.size() as u64 > FRAME).then(|| apart::take(pages(l)))?;
+        block.map(reach).or_else(joined).unwrap_or(null_mut())
     }
 
     unsafe fn dealloc(&self, block: *mut u8, l: Layout) {
-        let at = physical(block);
+        if l.size() as u64 > FRAME
+            && let Some(first) = apart::page(block as u64)
+        {
+            return apart::give(first, pages(l));
+        }
+        let at = of_block(block);
         let Some(class) = class(l) else {
             FRAMES.lock().give(at, order(l), reach);
             return;

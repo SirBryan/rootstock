@@ -22,8 +22,20 @@ struct Disk;
 
 static FILE: Fetched<Disk> = Fetched::new(Disk);
 
-/// The one it has now, which stays until it is done with it, and the bytes that it names.
-static LIST: Lock<(Vec<Item>, Vec<Vec<u8>>)> = Lock::new((Vec::new(), Vec::new()));
+/// The one it has now, which stays until it is done with it.
+static LIST: Lock<List> = Lock::new(List {
+    items: Vec::new(),
+    writes: Vec::new(),
+    is_whole: true,
+});
+
+struct List {
+    items: Vec<Item>,
+    /// The bytes that they name.
+    writes: Vec<Vec<u8>>,
+    /// Every write is among them.
+    is_whole: bool,
+}
 
 /// The [`ITEMS`] places for reads, in the heap for ever, and those of them that a vCPU has just now.
 static PLACES: AtomicPtr<Item> = AtomicPtr::new(null_mut());
@@ -168,29 +180,54 @@ impl Drop for Places {
     }
 }
 
+/// One read, of a part or some of it.
+struct Read {
+    part: usize,
+    /// Where it goes in our memory, and where it is in the file.
+    at: u64,
+    from: u64,
+    len: u64,
+}
+
+impl Read {
+    /// Those of one part. What is longer than a read may be takes several, and what lies in several places of our memory does.
+    fn all(n: usize, part: &mut Part) -> Vec<Read> {
+        let mut all = Vec::new();
+        let mut from = part.at as u64;
+        for (at, len) in heap::parts(part.bytes.as_mut_ptr(), part.bytes.len() as u64) {
+            for start in (0..len).step_by(LONGEST) {
+                all.push(Read {
+                    part: n,
+                    at: at + start,
+                    from: from + start,
+                    len: (len - start).min(LONGEST as u64),
+                });
+            }
+            from += len;
+        }
+        all
+    }
+}
+
 impl Disk {
-    /// Has some reads done, each of a part from a byte of it on.
-    fn read(parts: &mut [Part], reads: &[(usize, usize)]) {
+    fn read(parts: &mut [Part], reads: &[Read]) {
         let places = Places::take(reads.len());
         if let Some(places) = &places {
-            for (place, &(n, start)) in (0..).zip(reads) {
-                let part = &mut parts[n];
-                let len = LONGEST.min(part.bytes.len() - start);
-                let to = &mut part.bytes[start..start + len];
+            for (place, read) in (0..).zip(reads) {
                 let item = Item {
                     what: Do::Read as u32,
-                    at: heap::physical(to.as_mut_ptr()),
-                    to: (part.at + start) as u64,
-                    len: len as u64,
+                    at: read.at,
+                    to: read.from,
+                    len: read.len,
                     ..Item::default()
                 };
                 places.put(place, item);
             }
             places.read(reads.len() as u32);
         }
-        for (place, &(n, _)) in (0..).zip(reads) {
+        for (place, read) in (0..).zip(reads) {
             let had = places.as_ref().map(|places| places.done(place));
-            let part = &mut parts[n];
+            let part = &mut parts[read.part];
             part.had = part.had.and(had.unwrap_or(Err(Miss::Late)));
         }
     }
@@ -202,13 +239,10 @@ impl Host for Disk {
     }
 
     fn fetch(&self, parts: &mut [Part]) {
-        let late = parts.iter().enumerate().filter(|(_, part)| part.is_late());
-        // What is longer than a read may be takes several, and has come only if they all have.
-        let reads = late.flat_map(|(n, part)| {
-            let starts = (0..part.bytes.len()).step_by(LONGEST);
-            starts.map(move |start| (n, start))
-        });
-        let reads: Vec<(usize, usize)> = reads.collect();
+        let late = parts.iter_mut().enumerate();
+        let late = late.filter(|(_, part)| part.is_late());
+        // A part has come only if all of its reads have.
+        let reads: Vec<Read> = late.flat_map(|(n, part)| Read::all(n, part)).collect();
         for part in parts.iter_mut().filter(|part| part.is_late()) {
             part.had = Ok(());
         }
@@ -242,32 +276,53 @@ impl Host for Disk {
 
     fn took(&self) -> bool {
         let list = LIST.lock();
-        let writes = list.0.iter().filter(|item| item.what == Do::Write as u32);
-        writes.into_iter().all(|item| item.done.load(Relaxed) == 1)
+        let mut writes = list
+            .items
+            .iter()
+            .filter(|item| item.what == Do::Write as u32);
+        list.is_whole && writes.all(|item| item.done.load(Relaxed) == 1)
     }
 
     fn hand(&self, acts: Vec<Act>) {
         let mut list = LIST.lock();
-        let (items, writes) = &mut *list;
+        let List {
+            items,
+            writes,
+            is_whole,
+        } = &mut *list;
         items.clear();
         writes.clear();
+        *is_whole = true;
+        let item = |what: Do, at, to, len| Item {
+            what: what as u32,
+            at,
+            to,
+            len,
+            ..Item::default()
+        };
+        let mut left = acts.len();
         for act in acts {
-            let (what, at, range) = match act {
+            left -= 1;
+            let (what, range) = match act {
                 Act::Write { to, bytes } => {
-                    let (at, end) = (heap::physical(bytes.as_ptr()), to + bytes.len());
+                    let parts = || heap::parts(bytes.as_ptr(), bytes.len() as u64);
+                    // Its frames may lie apart. If there is no room to name them all it isn't written, as if the disk had failed.
+                    if (items.len() + parts().count() + left) as u64 > ITEMS {
+                        *is_whole = false;
+                        continue;
+                    }
+                    let mut to = to as u64;
+                    for (at, len) in parts() {
+                        items.push(item(Do::Write, at, to, len));
+                        to += len;
+                    }
                     writes.push(bytes);
-                    (Do::Write, at, to..end)
+                    continue;
                 }
-                Act::GiveBack(range) => (Do::GiveBack, 0, range),
-                Act::ReadAhead(range) => (Do::ReadAhead, 0, range),
+                Act::GiveBack(range) => (Do::GiveBack, range),
+                Act::ReadAhead(range) => (Do::ReadAhead, range),
             };
-            items.push(Item {
-                what: what as u32,
-                at,
-                to: range.start as u64,
-                len: range.len() as u64,
-                ..Item::default()
-            });
+            items.push(item(what, 0, range.start as u64, range.len() as u64));
         }
         assert!(items.len() as u64 <= ITEMS);
         if items.is_empty() {

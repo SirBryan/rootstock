@@ -11,7 +11,7 @@ use crate::heap::{begun, reach, zeroed};
 use crate::layout;
 use crate::lock::Once;
 use crate::paging::ADDRESS;
-use crate::x86::{self, CR4_PCIDE, CR4_PGE};
+use crate::x86::{self, CR4_PCIDE};
 use crate::{apic, guest, heap, log, patience, shares, start};
 
 /// 64 bits of a table.
@@ -183,11 +183,7 @@ impl Hardware for Here {
             // SAFETY: the CPU has it.
             return unsafe { x86::invpcid_all() };
         }
-        let now = x86::read_cr4();
-        // SAFETY: only whether entries outlive a change of tables. Any change of it empties the TLB.
-        unsafe { x86::write_cr4(now & !CR4_PGE) };
-        // SAFETY: as before.
-        unsafe { x86::write_cr4(now) };
+        x86::empty_tlb();
     }
 
     fn use_tables(&self, root: u64, tag: u16, keep: bool) {

@@ -30,7 +30,8 @@ it can't show.
 translated code it compares the marks, the space and the return stack with ARM's tables, and units, gates, links and the lookup
 table with what they are to be. It makes each new unit twice, and units that are there once more, so that what the translation
 file has brought is compared too. The feature `checks` does the same with any other guest, and says in lines with `checks:`
-what is wrong and how much it has compared. What it can't see is said in [`checks.rs`](src/checks.rs).
+what is wrong and how much it has compared. Every third large piece of memory is one [whose frames don't lie together](src/joined.rs) then,
+which is seldom needed otherwise. What it can't see is said in [`checks.rs`](src/checks.rs).
 
 To see where the time goes, `cargo xtask vm --counts --no-capture linux_runs` starts Linux on a monitor with the
 feature `counts`. It names everything that translated code is left for, how often that was and how long it took. A
@@ -89,4 +90,10 @@ Every build says how long a vCPU let no interrupt in, as macOS may stand still f
 the longest of each kind, and how many were over 20 ms (`src/hearing.rs`). A vCPU without work that comes back 50 ms or more behind its timer, though
 the host had a CPU for it, says so too: `rested for 4970 ms past its timer`, with what woke it at last and what its timer was set to.
 
-When the monitor finds its own state wrong it writes why to the log, tells the VMM, and stops the machine.
+When the monitor finds its own state wrong it writes why to the log, tells the VMM, and stops the machine. A panic also names who called, as
+`+0x...` from the monitor's first byte, the last one first. What an earlier call left on the stack may be among them. They are addresses of the file as it was linked, and each is
+behind a call:
+
+```sh
+llvm-symbolizer -i -C -f -e target/x86_64-unknown-none/release/monitor 0x...
+```
