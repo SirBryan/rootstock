@@ -1,5 +1,5 @@
 //! What the cache costs with as much code in it as a start of macOS translates: `cargo bench -p cache
-//! --profile dist`, some ten seconds.
+//! --profile dist`, some ten seconds. `-- full`: only with a store that stays full.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
 //! shared region, both global, and a third in 100 programs' spaces, which use the same addresses.
@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use cache::{Addresses, Area, Cache, ExitId, Found, Key, Level, Moment, PAGE, PlaceError, Table};
 use unit::{
-    Ctx, EntryPoint, Exit, FlagsAt, HostFlags, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit,
+    Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
+    Stub, Unit,
 };
 
 const PAGES: usize = 10_000;
@@ -173,15 +174,29 @@ fn template() -> Unit {
         word: n as u32,
         len: 1,
         flags: flags[mix(n) % 4],
-        map: MapId::PLAN,
+        map: MapId((n % 5) as u16),
         commit: (n % 5) as u16,
+    };
+    // Loops have others of the registers at hand.
+    let map = |n: usize| {
+        let at = |of: usize| {
+            if of < 14 || of == 14 + n {
+                Home::Reg(of as u8)
+            } else {
+                Home::Slot
+            }
+        };
+        RegisterMap {
+            x: core::array::from_fn(at),
+            v: core::array::from_fn(at),
+        }
     };
     Unit {
         code,
         used: core::iter::once(0..WORDS as u32).collect(),
         entries: vec![EntryPoint { word: 0, host: 0 }],
         side: (0..WORDS).map(row).collect(),
-        maps: Vec::new(),
+        maps: (0..4).map(map).collect(),
         exits: [CODE - 13, CODE - 5]
             .map(|host| Exit {
                 host: host as u32,
@@ -361,6 +376,9 @@ fn print_times(times: &mut [f64]) {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "full") {
+        return full_store();
+    }
     let (link, [user, kernel, user_tables, kernel_tables]) = areas([128, 80, 16, 16]);
     let level = |code, tables| Level { code, tables };
     COUNT.store(true, Ordering::Relaxed);
@@ -390,6 +408,7 @@ fn main() {
     for spaces in [1, 10, 100] {
         flush_and_return(spaces);
     }
+    full_store();
 }
 
 std::thread_local! {
@@ -816,4 +835,215 @@ fn longest_wait(b: &Bench, run: impl FnOnce()) -> f64 {
         done.store(true, Ordering::Relaxed);
         other.join().unwrap_or(f64::NAN)
     })
+}
+
+/// A store that stays full, as a small machine's on a desktop: four vCPUs run through more code than it holds, by links where
+/// there are any and as the runtime would where there are none, and place what is gone. Prints what one waited for that.
+fn full_store() {
+    const CPUS: usize = 4;
+    const FOR: Duration = Duration::from_secs(3);
+    /// Units there are, and how many fit.
+    const ALL: usize = KERNEL_PAGES * UNITS_IN_PAGE;
+    const FIT: usize = ALL / 2;
+    let (stub, [user, kernel, user_tables, kernel_tables]) = areas([4, 80, 1, 16]);
+    let (user, kernel) = (
+        Level {
+            code: user,
+            tables: user_tables,
+        },
+        Level {
+            code: kernel,
+            tables: kernel_tables,
+        },
+    );
+    let b = Bench {
+        cache: Cache::new(user, kernel, CPUS, [TABLE_ENTRIES; 2])
+            .taking(FIT * 1250)
+            .waiting_by(std::thread::yield_now),
+        at: At(stub),
+    };
+    // What a vCPU waits for that needs room: the others leave their units, as if interrupted.
+    let asked = AtomicBool::new(false);
+    let begin = Instant::now();
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let one = |cpu: usize| {
+            let (b, asked) = (&b, &asked);
+            move || {
+                let mut template = template();
+                let mut stats = Stats::default();
+                b.cache.quiet(cpu);
+                let Some(table) = b.cache.table(cpu, SpaceId::GLOBAL, Ctx::EL1) else {
+                    fail("no room for a table")
+                };
+                let mut seen = b.cache.now();
+                let mut random = mix(cpu);
+                // The unit it is in and its code; none, if it comes from elsewhere.
+                let (mut unit, mut host) = (mix(cpu) % ALL, None::<u64>);
+                loop {
+                    random = mix(random);
+                    // Now and then to code that is seldom run, and mostly by one of the two exits.
+                    let by = match random % 256 {
+                        0..=1 => None,
+                        n => Some(n % 2),
+                    };
+                    let to = by.map_or(random / 256 % ALL, |by| targets(unit)[by]);
+                    stats.jumps += 1;
+                    let mut left_by = None;
+                    if let (Some(by), Some(host_now), false) =
+                        (by, host, asked.load(Ordering::Relaxed))
+                    {
+                        let at = host_now + (CODE - [13, 5][by] + 1) as u64;
+                        let its_stub = host_now + (CODE + by * EXIT_STUB) as u64;
+                        // SAFETY: the unit stays until this vCPU is quiet, and its displacement is written in one store.
+                        let distance = unsafe { &*(at as *const std::sync::atomic::AtomicI32) };
+                        let next =
+                            (at + 4).wrapping_add_signed(distance.load(Ordering::Acquire).into());
+                        if next != its_stub {
+                            (unit, host) = (to, Some(next));
+                            continue;
+                        }
+                        // SAFETY: as in `exit`.
+                        left_by = Some(ExitId(unsafe {
+                            ((its_stub + 1) as *const u32).read_unaligned()
+                        }));
+                    }
+                    if begin.elapsed() > FOR {
+                        b.cache.away(cpu);
+                        return stats;
+                    }
+                    let start = Instant::now();
+                    let next = b.by_hand(
+                        cpu,
+                        &mut seen,
+                        left_by,
+                        to,
+                        table,
+                        asked,
+                        &mut template,
+                        &mut stats,
+                    );
+                    let took = start.elapsed();
+                    stats.stubs += 1;
+                    stats.took += took;
+                    stats.longest = stats.longest.max(took);
+                    (unit, host) = (to, Some(next));
+                }
+            }
+        };
+        let threads: Vec<_> = (0..CPUS).map(|cpu| scope.spawn(one(cpu))).collect();
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.join().ok())
+            .collect()
+    });
+    let all = results.iter().fold(Stats::default(), |a, b| Stats {
+        jumps: a.jumps + b.jumps,
+        stubs: a.stubs + b.stubs,
+        places: a.places + b.places,
+        linked: a.linked + b.linked,
+        lost: a.lost + b.lost,
+        full: a.full + b.full,
+        took: a.took + b.took,
+        longest: a.longest.max(b.longest),
+    });
+    let tally = b.cache.tally();
+    println!(
+        "a full store, 4 vCPUs: {:.1} million jumps, of 1,000 of them {:.1} by hand, {:.0} ns each, the longest {:.2} ms; {} units placed, {} linked, {} exits forgotten, {} times full; {} units left, {} gone",
+        all.jumps as f64 / 1e6,
+        all.stubs as f64 * 1e3 / all.jumps as f64,
+        all.took.as_nanos() as f64 / all.stubs as f64,
+        all.longest.as_secs_f64() * 1e3,
+        all.places,
+        all.linked,
+        all.lost,
+        all.full,
+        tally.units,
+        tally.gone_for_notes,
+    );
+}
+
+#[derive(Default)]
+struct Stats {
+    jumps: usize,
+    stubs: usize,
+    places: usize,
+    linked: usize,
+    lost: usize,
+    full: usize,
+    took: Duration,
+    longest: Duration,
+}
+
+impl Bench {
+    /// What the runtime does for a jump to `unit`: gives its code.
+    #[expect(clippy::too_many_arguments, reason = "the state of a vCPU")]
+    fn by_hand(
+        &self,
+        cpu: usize,
+        seen: &mut Moment,
+        exit: Option<ExitId>,
+        unit: usize,
+        table: Table,
+        asked: &AtomicBool,
+        template: &mut Unit,
+        stats: &mut Stats,
+    ) -> u64 {
+        let (page, word) = position(unit);
+        let (key, pc) = (key(page), pc(unit));
+        let mut exit = exit;
+        // As the runtime does first.
+        let known = if let Some(exit) = exit {
+            // SAFETY: the vCPU has been quiet last before it came to the unit that it left by this exit.
+            unsafe { self.cache.follow(exit, |_| false) }.and_then(|(_, found)| found)
+        } else if let Some(host) = self.cache.look_up(table, pc) {
+            return host;
+        } else {
+            // SAFETY: the same.
+            unsafe { self.cache.follow_in([table; 2], pc, |_| false) }
+        };
+        if let Some(found) = known {
+            stats.linked += 1;
+            return found.host;
+        }
+        loop {
+            let now = self.cache.now();
+            if *seen != now {
+                self.cache.quiet(cpu);
+                *seen = now;
+                stats.lost += usize::from(exit.take().is_some());
+            }
+            if exit.is_none()
+                && let Some(host) = self.cache.look_up(table, pc)
+            {
+                return host;
+            }
+            let since = self.cache.now();
+            if let Some(found) = self.cache.find(&key, word, since) {
+                match exit {
+                    Some(exit) => stats.linked += usize::from(self.cache.link(exit, found)),
+                    None => _ = self.cache.enter(table, found),
+                }
+                return found.host;
+            }
+            become_unit(template, unit);
+            match self
+                .cache
+                .place(key, since, &COPY, None, template, &self.at)
+            {
+                Ok(_) => stats.places += 1,
+                Err(PlaceError::Overtaken) => {}
+                Err(PlaceError::Full) => {
+                    stats.full += 1;
+                    let moment = self.cache.make_room(key.ctx);
+                    while !self.cache.passed(moment) {
+                        asked.store(true, Ordering::Relaxed);
+                        self.cache.quiet(cpu);
+                        std::thread::yield_now();
+                    }
+                    asked.store(false, Ordering::Relaxed);
+                }
+                Err(error) => fail(&format!("unit {unit}: {error:?}")),
+            }
+        }
+    }
 }

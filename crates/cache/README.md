@@ -38,3 +38,5 @@ macOS start has:
 ```sh
 cargo bench -p cache --profile dist
 ```
+
+With `-- full` it only times a store that stays full while four threads run, link and place more code than it holds.
