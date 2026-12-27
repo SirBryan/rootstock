@@ -133,6 +133,7 @@ pub const CASES: &[Case] = cases! {
     "page" 4
     "fill" 4
     "slept" 4
+    "slide" 4
     "tiny" 1
     "begin" 4
 };

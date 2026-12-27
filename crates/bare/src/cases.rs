@@ -25,6 +25,7 @@ mod own_page;
 mod page;
 mod range;
 mod slept;
+mod slide;
 mod switch;
 mod timer;
 mod tiny;
@@ -56,6 +57,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "click" => click::click(),
         "opening" => click::opening(),
         "slept" => slept::run(),
+        "slide" => slide::run(),
         "switch" => switch::run(),
         "page" => page::run(),
         "tiny" => tiny::run(),
@@ -77,6 +79,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "own-page" => own_page::other(),
         "page" => page::other(),
         "slept" => slept::other(),
+        "slide" => slide::other(number),
         "fill" => fill::other(number),
         "begin" => begin::other(number),
         _ => {

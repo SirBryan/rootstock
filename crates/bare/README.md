@@ -101,6 +101,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `page` | A `TLBI` for one page of a run, which has not changed, and then the whole run on three other vCPUs |
 | `fill` | Up to 150 programs take turns, each with 243 pages at like addresses, which it had before: what one costs that a machine with tables of its own has to find again, because other programs came between, or `TLBI`s, or because the program was on another vCPU |
 | `slept` | A vCPU sleeps for 20 or 100 ms while three others do 15,000 `TLBI`s a second for a page that nobody has, and goes on in its program of 512 pages, which are as they were |
+| `slide` | A program of 32 pages begins again and again at other addresses, on one vCPU and on four at once: its code is the same memory each time |
 | `tiny` | Two rows of numbers made into one, by a weight for each, with FPCR.FZ: ordinary numbers, denormal ones, the least normal ones, and NaNs |
 
 The x86-64 kernel is in the monitor's self-tests, `src/selftest/cases.rs` of [`monitor`](../monitor), and has the parts of
