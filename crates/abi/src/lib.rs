@@ -34,7 +34,7 @@ pub const VERSION: u32 = 8;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
-/// vCPUs at most.
+/// vCPUs at most, with the monitor's own one.
 pub const MAX_CPUS: u32 = 64;
 /// The state of a machine has no more bytes than this, whatever machine it is.
 pub const STATE_LEN: u64 = 256 << 10;
@@ -47,7 +47,8 @@ pub struct ImageHeader {
     pub jump: [u8; 8],
     pub magic: u64,
     pub version: u32,
-    pub reserved: u32,
+    /// How many vCPUs of its own it has work for, 0 or 1. A monitor from before there were any says 0.
+    pub own_cpus: u32,
     /// Bytes of memory the image takes, its zeroed data included: a multiple of 4096.
     pub memory: u64,
 }
@@ -140,6 +141,13 @@ pub struct Boot {
     /// Before the first vCPU runs, the VMM has put back all memory, all devices, and `level` and `raised` as they were behind the
     /// devices. It has also marked the state as used, on the disk: a second machine from one state would write over the disk of the first.
     pub state: Span,
+    /// How many vCPUs there are beside those, 0 or 1. It has the number `cpus`, starts as the others do and is parked with them, and never
+    /// runs ARM code: it does work of the monitor's that can wait. The ARM machine isn't told of it.
+    ///
+    /// No more than [`ImageHeader::own_cpus`]. A VMM from before there were any writes nothing here, and the memory that `Boot` is in begins as
+    /// zeros. So a monitor and a VMM of one version go together, whether or not either knows of this.
+    pub own_cpus: u32,
+    pub zero: u32,
 }
 
 impl Boot {
@@ -168,7 +176,7 @@ pub struct Shared {
     /// An SPI's line has gone up. Set by the VMM after `level`, cleared by the monitor with an exchange. The monitor takes both over once before the
     /// first ARM instruction, with its interrupts on already. So what stands here then needs no interrupt.
     pub raised: [AtomicU64; 16],
-    /// The vCPU that gets the VMM's interrupts, [`VECTOR`] on its local APIC. Written by the monitor; the VMM reads it for each one.
+    /// The vCPU that gets the VMM's interrupts, [`VECTOR`] on its local APIC, and never the monitor's own one. Written by the monitor; the VMM reads it for each one.
     pub irq_cpu: AtomicU32,
     /// Not 0: every vCPU is to stop between two ARM instructions, write its [`Registers`] with this number in `parked`, and make the call
     /// [`Call::Parked`]. The VMM sets it, sends each vCPU [`VECTOR`], and makes it 0 once it has seen enough, or doesn't want to wait
@@ -356,7 +364,7 @@ pub enum Call {
 
 const _: () = {
     assert!(
-        size_of::<Boot>() == 384 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
+        size_of::<Boot>() == 392 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
     );
     assert!(
         offset_of!(Boot, image) == 16
@@ -381,7 +389,7 @@ const _: () = {
     assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
     assert!(offset_of!(Boot, store_len) == 160 && offset_of!(Boot, firmware) == 176);
     assert!(offset_of!(Boot, engine) == 192 && offset_of!(Engine, key) == 16);
-    assert!(offset_of!(Boot, state) == 368);
+    assert!(offset_of!(Boot, state) == 368 && offset_of!(Boot, own_cpus) == 384);
     assert!(size_of::<EngineKey>() == 40 && offset_of!(EngineKey, key) == 8);
     assert!(
         offset_of!(Shared, raised) == 128

@@ -51,7 +51,7 @@ pub fn flat(elf: &[u8]) -> Result<Vec<u8>, Error> {
     let [magic, version, last] = [
         offset_of!(abi::ImageHeader, magic),
         offset_of!(abi::ImageHeader, version),
-        offset_of!(abi::ImageHeader, reserved),
+        offset_of!(abi::ImageHeader, memory),
     ];
     let is_empty = |bytes: &[u8]| bytes.iter().all(|byte| *byte == 0);
     if image.len() < size_of::<abi::ImageHeader>()
@@ -63,7 +63,7 @@ pub fn flat(elf: &[u8]) -> Result<Vec<u8>, Error> {
         ));
     }
     let mut put = |at: usize, value: &[u8]| image[at..at + value.len()].copy_from_slice(value);
-    // The version is the monitor's own word, as it may be of another time than this.
+    // The version and what it can use are the monitor's own words, as it may be of another time than this.
     put(magic, &abi::MAGIC.to_le_bytes());
     let memory = memory.next_multiple_of(4096) as u64;
     put(offset_of!(abi::ImageHeader, memory), &memory.to_le_bytes());

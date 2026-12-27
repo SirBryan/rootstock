@@ -23,7 +23,8 @@ typedef struct MonitorImageHeader {
     uint8_t jump[8];
     uint64_t magic;
     uint32_t version;
-    uint32_t reserved;
+    /* How many vCPUs of its own it has work for, 0 or 1. */
+    uint32_t own_cpus;
     uint64_t memory;
 } MonitorImageHeader;
 
@@ -68,6 +69,9 @@ typedef struct MonitorBoot {
     MonitorSpan firmware;
     MonitorEngine engine;
     MonitorSpan state;
+    /* vCPUs of the monitor's own, by the numbers from `cpus` on: no more than the image's header says. */
+    uint32_t own_cpus;
+    uint32_t zero;
 } MonitorBoot;
 
 #define MONITOR_LOG_LEN (16384 - 496)
@@ -153,7 +157,7 @@ enum MonitorCall {
 };
 
 static_assert(sizeof(MonitorImageHeader) == 32, "MonitorImageHeader");
-static_assert(sizeof(MonitorBoot) == 384, "MonitorBoot");
+static_assert(sizeof(MonitorBoot) == 392, "MonitorBoot");
 static_assert(offsetof(MonitorBoot, image) == 16, "image");
 static_assert(offsetof(MonitorBoot, shared) == 64, "shared");
 static_assert(offsetof(MonitorBoot, low_base) == 96, "low_base");
@@ -162,6 +166,7 @@ static_assert(offsetof(MonitorBoot, gicr) == 152, "gicr");
 static_assert(offsetof(MonitorBoot, store_len) == 160, "store_len");
 static_assert(offsetof(MonitorBoot, engine) == 192, "engine");
 static_assert(offsetof(MonitorBoot, state) == 368, "state");
+static_assert(offsetof(MonitorBoot, own_cpus) == 384, "own_cpus");
 static_assert(sizeof(MonitorEngineKey) == 40, "MonitorEngineKey");
 static_assert(offsetof(MonitorEngine, key) == 16, "key");
 static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");

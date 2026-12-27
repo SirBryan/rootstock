@@ -1116,6 +1116,8 @@ impl<'a> Machine<'a> {
             reserved: 0,
             firmware: self.firmware(),
             engine: self.engine,
+            own_cpus: 0,
+            zero: 0,
             state,
         };
         let low = Memory::new(end)?;
