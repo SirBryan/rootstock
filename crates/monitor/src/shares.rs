@@ -19,7 +19,7 @@
 //! `work` is for the requests that can't be refused. The largest unit needs [`UNIT`] at once,
 //! and a batch for the file has a head of less than 64 KiB. All vCPUs may make one at the same time: from a heap of
 //! 512 MiB on there is room for the largest on each of 12. If less than `work` is free, others lost more than their
-//! share is, and whoever is about to make a unit first has the units at hand given back, and then an eighth of the notes.
+//! share is, and whoever is about to make a unit first has the units at hand given back, and then up to an eighth of the notes.
 //!
 //! They rest on the first start of macOS 26 with 2 GiB. Its notes filled 1 GB, 1.5 KB for each of 680,000 units, and 130,000
 //! had to go for others while 40 % of the heap were free. Of the units it wanted, 420,000 were at hand and 390,000 had to be

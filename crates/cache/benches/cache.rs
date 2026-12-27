@@ -1081,6 +1081,7 @@ impl Bench {
             stats.linked += 1;
             return found.host;
         }
+        let mut tries = 0;
         loop {
             let now = self.cache.now();
             if *seen != now {
@@ -1110,7 +1111,8 @@ impl Bench {
                 Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
                     stats.full += 1;
-                    let moment = self.cache.make_room(key.ctx);
+                    let moment = self.cache.make_room(key.ctx, tries);
+                    tries += 1;
                     while !self.cache.passed(moment) {
                         asked.store(true, Ordering::Relaxed);
                         self.cache.quiet(cpu);

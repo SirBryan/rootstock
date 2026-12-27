@@ -142,12 +142,14 @@ mod tests {
                 if n % 64 == 0 {
                     cache.unmark(None, key.va_page..=key.va_page);
                 }
+                let mut tries = 0;
                 loop {
                     match cache.place(key, cache.now(), None, &unit(word), &at) {
                         Ok(_) => break,
                         Err(PlaceError::Full) => {
                             rooms += 1;
-                            cache.make_room(key.ctx);
+                            cache.make_room(key.ctx, tries);
+                            tries += 1;
                             cache.quiet(0);
                         }
                         Err(error) => panic!("{error:?}"),

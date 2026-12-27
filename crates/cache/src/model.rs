@@ -169,6 +169,7 @@ impl Vcpu<'_> {
     /// Finds or makes the code of `pc`. It is quiet when it has to wait for room.
     fn get(&mut self, pc: u64) -> Found {
         let (page, word) = (page_of(pc), (pc % PAGE / 4) as u32);
+        let mut tries = 0;
         loop {
             let since = self.cache.now();
             let frame = self.walk(page);
@@ -197,7 +198,8 @@ impl Vcpu<'_> {
             match self.cache.place(key, since, None, &unit, &self.at) {
                 Ok(_) | Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) => {
-                    self.cache.make_room(Ctx(0));
+                    self.cache.make_room(Ctx(0), tries);
+                    tries += 1;
                     self.quiet();
                     std::thread::yield_now();
                 }

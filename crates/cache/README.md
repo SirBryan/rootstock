@@ -15,8 +15,8 @@ What makes that hard is that ARM code changes while other vCPUs run it. The cach
   waits for less, `let_go`: that nobody is in translated code who has not been quiet since. A vCPU says by `go_in` and
   `come_out` whether it is there, and asks each time it goes in whether it has `missed` a moment that was waited for.
 - A unit made from bytes that were read before a drop is refused, and its maker starts again.
-- When there is no room, the pages that came first are dropped, an eighth of the memory at a time. How long a page has
-  been there is known without a word from translated code. How often it runs is not, so no unit counts that.
+- When there is no room, pages are dropped, a 64th of the memory at a time: those that have slept for longest. How often a page
+  runs is known to nobody, as no unit counts that. So pages are put to sleep before the memory is full, and those that run wake.
 
 The [crate's documentation](src/lib.rs) has the calls in the order a vCPU makes them, and rules 3 to 6 of
 [docs/interfaces.md](../../docs/interfaces.md), section 9, say why.

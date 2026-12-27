@@ -688,9 +688,19 @@ const UNIT_NOTES: usize = 64;
 /// first of its entries.
 const PAGE_NOTES: usize = 512;
 
-/// The share of the code area, or of the bytes for notes, that is made free at once. Each time every vCPU is asked to let go, so it
-/// is not to be often.
-const ROOM: u32 = 8;
+/// The share of the code area, or of the bytes for notes, that is made free at once: one of two to this power. Whoever needs
+/// it waits for that, and every vCPU is asked to let go, so it is neither to be much nor often.
+const BITE: u32 = 6;
+/// The same for somebody to whom smaller ones were of no use.
+const LARGEST_BITE: u32 = 3;
+
+/// The share that is the last to fill. While it does, pages are put to sleep, until as large a share of them sleeps.
+const LAST: usize = 8;
+
+/// How many pages are put to sleep at most as a new one comes, and at how many somebody looks for each. It costs what the links to
+/// all their units do, and if all are used all the time, it is for nothing.
+const TIRED: usize = 4;
+const LOOKS: usize = 8;
 
 /// How many digests of dropped pages are kept at most, in some 3 MiB, and how many frames' words that met tags.
 /// Past that all are forgotten. Neither takes more than a 16th of the bytes for notes.
@@ -954,6 +964,10 @@ impl Cache {
             return Err(PlaceError::Overtaken);
         }
         self.reclaim(&mut inner);
+        // Before it is there, as it may be the only one awake.
+        if !inner.pages.contains_key(&key) {
+            self.tire(&mut inner, level);
+        }
         // One alone may take more than there is for all.
         let is_much = |inner: &Inner| {
             inner.units > 0 && inner.noted() + ready.kept + PAGE_NOTES > inner.most_notes
@@ -1465,38 +1479,65 @@ impl Cache {
         }
     }
 
-    /// Drops the pages that came first, so that there is room for units of `ctx` once every vCPU has been
-    /// quiet since the moment returned. What still waits for that counts as room.
-    pub fn make_room(&self, ctx: Ctx) -> Moment {
+    /// Drops the pages that have slept for longest, so that there is room for units of `ctx` once every vCPU has been
+    /// quiet since the moment returned. What still waits for that counts as room. It is a 64th of all, and twice as much for each of
+    /// `tries`, the times that this was not enough for the same unit, up to an eighth: a large one may need more, and all in one piece.
+    pub fn make_room(&self, ctx: Ctx, tries: u32) -> Moment {
+        let bite = BITE.saturating_sub(tries).max(LARGEST_BITE);
+        let bite = |of: usize| (of >> bite).max(1);
         let inner = self.inner.lock();
         let has_runs = inner.runs.as_ref().is_none_or(Names::has_left);
         if !has_runs || !inner.records.has_left() {
-            let enough = inner.pages.len() - inner.pages.len() / ROOM as usize;
+            let enough = inner.pages.len().saturating_sub(bite(inner.pages.len()));
             let lacks = |inner: &Inner| inner.pages.len() > enough;
             return self.drop_oldest(inner, 0..1, Why::Notes, lacks);
         }
         // Which of the two ran out. Notes are those of both levels.
-        if inner.noted() - inner.waiting() > inner.most_notes - inner.much() {
-            return self.drop_noted(inner);
+        let much = bite(inner.most_notes);
+        if inner.noted() - inner.waiting() > inner.most_notes - much {
+            return self.drop_noted(inner, much);
         }
         let level = level(ctx);
-        let enough = (inner.code[level].area.len() / ROOM).max(1);
+        let enough = bite(inner.code[level].area.len() as usize) as u32;
         let lacks = |inner: &Inner| inner.unfreed[level] < enough;
         self.drop_oldest(inner, level..level + 1, Why::Code, lacks)
     }
 
-    /// The same for the host: gives back an eighth of the bytes that notes may take, though there may be room for
-    /// more of them.
+    /// The same for the host: gives back a 64th of the bytes that notes may take, though there may be room for
+    /// more of them. [`Cache::free`] frees them after that moment.
     pub fn give_back(&self) -> Moment {
-        self.drop_noted(self.inner.lock())
+        let inner = self.inner.lock();
+        let much = (inner.most_notes >> BITE).max(1);
+        self.drop_noted(inner, much)
     }
 
-    fn drop_noted(&self, inner: Guard<'_, Inner>) -> Moment {
-        let enough = inner.much();
+    /// Frees all that was dropped and that no vCPU can be in any more. Else it goes by and by, as units are placed.
+    pub fn free(&self) {
+        let mut inner = self.inner.lock();
+        while self.reclaim(&mut inner) {
+            inner = inner.give_way();
+        }
+    }
+
+    fn drop_noted(&self, inner: Guard<'_, Inner>, enough: usize) -> Moment {
         self.drop_oldest(inner, 0..2, Why::Notes, |inner| inner.waiting() < enough)
     }
 
-    /// Drops the pages of these levels that came first, while `lacks` says that it isn't enough.
+    /// Has a few pages sleep that have been awake for longest, if there is little room left. Who still uses one wakes it, and then it
+    /// goes last. So what makes room is what nobody has used for as long as pages sleep. Marks alone don't tell: a page that is used
+    /// all the time is asked for once.
+    fn tire(&self, inner: &mut Inner, level: usize) {
+        for (what, levels) in [(Why::Notes, 0..2), (Why::Code, level..level + 1)] {
+            for _ in 0..inner.too_few_sleep(what, levels.clone()).min(TIRED) {
+                let Some(key) = inner.awake_longest(levels.clone(), LOOKS) else {
+                    break;
+                };
+                self.put_to_sleep(inner, key);
+            }
+        }
+    }
+
+    /// Drops the pages of these levels that [`Inner::oldest`] names, while `lacks` says that it isn't enough.
     fn drop_oldest(
         &self,
         mut inner: Guard<'_, Inner>,
@@ -2272,9 +2313,37 @@ impl Inner {
         self.unfreed_notes + self.retired.bytes() + self.old_bytes
     }
 
-    /// How many bytes of notes are made free at once.
-    fn much(&self) -> usize {
-        (self.most_notes / ROOM as usize).max(1)
+    /// How many bytes there may be, of notes or of a level's code.
+    fn most(&self, what: Why, level: usize) -> usize {
+        match what {
+            Why::Code => self.code[level].area.len() as usize,
+            _ => self.most_notes,
+        }
+    }
+
+    /// The bytes of notes, or of a level's code, that no drop has let go of.
+    fn stays(&self, what: Why, level: usize) -> usize {
+        match what {
+            Why::Code => self.code[level].taken() as usize - self.unfreed[level] as usize,
+            _ => self.noted() - self.waiting(),
+        }
+    }
+
+    /// How many more pages of these levels are to sleep. The less room there is for `what`, the more, so that they don't all fall asleep
+    /// at once: none while an eighth is left, and an eighth of the pages when nothing is.
+    fn too_few_sleep(&self, what: Why, levels: core::ops::Range<usize>) -> usize {
+        let most = self.most(what, levels.start);
+        let last = (most / LAST).max(1);
+        let filled = self.stays(what, levels.start).saturating_sub(most - last);
+        if filled == 0 {
+            return 0;
+        }
+        let [awake, asleep] = [0, 1].map(|asleep| {
+            let by_age = &self.by_age[asleep][levels.clone()];
+            by_age.iter().map(BTreeMap::len).sum::<usize>()
+        });
+        let wanted = (awake + asleep) / LAST * filled / last;
+        wanted.saturating_sub(asleep)
     }
 
     fn most_remembered(&self) -> usize {
@@ -2286,22 +2355,18 @@ impl Inner {
     /// The page to make room first, of these levels: the one that has been asleep for longest, or if none is,
     /// awake.
     fn oldest(&mut self, levels: core::ops::Range<usize>) -> Option<Key> {
-        loop {
-            let [awake, asleep] = &self.by_age;
-            let (age, key) = [asleep, awake].into_iter().find_map(|by_age| {
-                let firsts = by_age[levels.clone()]
-                    .iter()
-                    .filter_map(BTreeMap::first_key_value);
-                firsts
-                    .min_by_key(|&(age, _)| age)
-                    .map(|(age, key)| (*age, *key))
-            })?;
-            let page = self.pages.get_mut(&key).filter(|page| !page.asleep);
-            let is_used =
-                |page: &&mut Page| self.records.code(page.code).is_some_and(Code::was_used);
-            let Some(page) = page.filter(is_used) else {
+        let asleep = first(&self.by_age[1][levels.clone()]).map(|(_, key)| key);
+        asleep.or_else(|| self.awake_longest(levels, usize::MAX))
+    }
+
+    /// The page of these levels that has been awake for longest since anybody came to it. `None` if it is not among so many.
+    fn awake_longest(&mut self, levels: core::ops::Range<usize>, looks: usize) -> Option<Key> {
+        for _ in 0..looks {
+            let (age, key) = first(&self.by_age[0][levels.clone()])?;
+            let page = self.pages.get_mut(&key)?;
+            if !self.records.code(page.code).is_some_and(Code::was_used) {
                 return Some(key);
-            };
+            }
             // Somebody has come to it since, so others go before it.
             let by_age = &mut self.by_age[0][level(key.ctx)];
             by_age.remove(&age);
@@ -2309,6 +2374,7 @@ impl Inner {
             by_age.insert(page.age, key);
             self.ages += 1;
         }
+        None
     }
 
     /// Keeps the digest of a page whose units are about to go, though its words stay.
@@ -2679,6 +2745,13 @@ impl<'a> Ready<'a> {
             notes,
         })
     }
+}
+
+/// The page that came first to any of these, and when.
+fn first(by_age: &[BTreeMap<u64, Key>]) -> Option<(u64, Key)> {
+    let firsts = by_age.iter().filter_map(BTreeMap::first_key_value);
+    let (age, key) = firsts.min_by_key(|&(age, _)| age)?;
+    Some((*age, *key))
 }
 
 /// Where the code of an entry is, behind its gate.

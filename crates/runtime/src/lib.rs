@@ -79,7 +79,7 @@ pub struct Runtime<'a> {
 }
 
 /// How often a unit or a table finds the cache full, though room was just made, before there is none for
-/// it. For a unit an eighth of the cache goes each time, so by then everything has gone several times.
+/// it. For a unit an eighth of the cache goes from the fourth time on, so by then everything has gone several times.
 /// Fewer would do for a single vCPU; others may fill the room first.
 const TRIES: u32 = 32;
 
@@ -300,7 +300,7 @@ impl<'a> Runtime<'a> {
         returns: bool,
         exit: &mut Option<ExitId>,
     ) -> Result<Result<Found, Fault>, Stopped> {
-        let (mut tries, mut gave) = (0, false);
+        let (mut tries, mut gave) = (0, 0);
         loop {
             let since = self.cache.now();
             let page = match host.code_page(vcpu, vcpu.cpu.pc) {
@@ -333,13 +333,14 @@ impl<'a> Runtime<'a> {
             {
                 return Ok(Ok(found));
             }
-            // Nothing that follows can do with less than it asks for. Once is enough: what has gone by then is more
-            // than one unit takes.
-            if !gave && self.kept.is_some_and(|kept| !kept.has_room()) {
-                gave = true;
+            // Nothing that follows can do with less than it asks for. After so many times an eighth of the notes has gone, which is
+            // more than one unit takes.
+            if gave < 8 && self.kept.is_some_and(|kept| !kept.has_room()) {
+                gave += 1;
                 *exit = None;
                 let moment = self.cache.give_back();
                 self.wait_for(moment, vcpu, host);
+                self.cache.free();
                 continue;
             }
             let kept = self.kept.map(|kept| {
@@ -431,7 +432,7 @@ impl<'a> Runtime<'a> {
                 Err(PlaceError::Full) if tries < 2 * TRIES => {
                     tries += 1;
                     *exit = None;
-                    let moment = self.cache.make_room(key.ctx);
+                    let moment = self.cache.make_room(key.ctx, tries - 1);
                     self.wait_for(moment, vcpu, host);
                 }
                 Err(PlaceError::Full) => return Err(Stopped::NoRoom),
