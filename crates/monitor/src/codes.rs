@@ -11,7 +11,7 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
-use cache::{Asked, Cache, Mapping, Moment};
+use cache::{Asked, Cache, Mapping, Moment, Sender};
 use mmu::{Access, Fault, Half, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
 use state::Ready;
@@ -111,7 +111,6 @@ impl Shared {
 
 impl Codes {
     /// Whether the marks of programs that it goes by are those of the regime's tables.
-    #[cfg(feature = "checks")]
     pub(crate) fn is_in(&self, regime: &Regime) -> bool {
         self.own.is_some_and(|(own, _)| own == program(regime))
     }
@@ -277,7 +276,16 @@ impl Codes {
 
     /// Mappings were dropped, `all` vCPUs' or this one's: whoever wants to run the code that was reached by them has to find
     /// it by a walk again.
-    pub(crate) fn unmap(&mut self, shared: &Shared, (op, all): (Op, bool), ready: &mut Ready) {
+    ///
+    /// Where all vCPUs are to do so, this one looks at once by the tables that it uses now, `regime`'s.
+    pub(crate) fn unmap(
+        &mut self,
+        shared: &Shared,
+        regime: &Regime,
+        around: &mut impl Around,
+        (op, all): (Op, bool),
+        ready: &mut Ready,
+    ) {
         let cache = &shared.cache;
         // An ASID's goes in all of its spaces: the kernel says nothing of tables. EL1 uses them all, one after the other.
         // Asked after each vCPU was made to forget the ASID's. One that has walked to such code before that, and noted it only
@@ -321,7 +329,12 @@ impl Codes {
             }),
             Op::Range { asid, va, len } => {
                 let va = va..=va.saturating_add(len - 1);
-                cache.unmark(asid.map(SpaceId::all_of).as_ref(), va)
+                let spaces = asid.map(SpaceId::all_of);
+                // A kernel may have other tables in use than those of the program that it runs its marks by.
+                let (cpu, is_in) = (self.number, self.is_in(regime));
+                let look = &mut |pages: &mut [Asked]| self.look(shared, regime, around, pages);
+                let sender = is_in.then_some(Sender { cpu, look });
+                cache.unmark_by(sender, spaces.as_ref(), va)
             }
         };
         self.queue(dropped);

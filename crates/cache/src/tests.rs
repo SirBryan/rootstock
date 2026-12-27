@@ -950,6 +950,105 @@ fn a_vcpu_gets_no_mark_of_a_run_that_goes_while_it_walks() {
     assert_eq!(gone, None);
 }
 
+/// The vCPU that names a page looks where it leads now, as it would to get the mark.
+#[test]
+fn who_names_a_page_that_stays_keeps_its_mark() {
+    let global = Mapping {
+        global: true,
+        ..Mapping::PAGE
+    };
+    let larger = Mapping {
+        bits: Mapping::PAGE.bits + 1,
+        ..Mapping::PAGE
+    };
+    // What its tables lead to, whether it is the one of the two vCPUs that sends it, and who has the mark then.
+    for (found, cpu, left) in [
+        (Some(Mapping::PAGE), 0, [true, false]),
+        (Some(Mapping::PAGE), 1, [false, true]),
+        // It never had the mark.
+        (Some(Mapping::PAGE), 2, [false, false]),
+        (None, 0, [false, false]),
+        // The run has noted the mapping as it was: another ASID's `TLBI`, or one for another address of it, would pass the page by.
+        (Some(global), 0, [false, false]),
+        (Some(larger), 0, [false, false]),
+    ] {
+        let (b, marks) = marking();
+        let has = |cpu: usize| marks[cpu][0].load(Ordering::SeqCst) != 0;
+        for key in [key(1, A), key(2, B)] {
+            b.place(key, &piece(0, 0)).unwrap();
+        }
+        let its = b.cache.find(1, &key(2, B), 0, b.cache.now(), all);
+        assert!(its.is_some() && has(0) && has(1));
+        (0..3).for_each(|cpu| b.cache.quiet(cpu));
+        let mut asked = vec![];
+        let look = &mut |pages: &mut [Asked]| {
+            for page in pages {
+                asked.push(page.key);
+                page.found = found;
+            }
+        };
+        let sender = Some(Sender { cpu, look });
+        let moment = b.cache.unmark_by(sender, Some(&only(5)), B..=B);
+        assert_eq!([0, 1].map(has), left, "{found:?} of vCPU {cpu}");
+        let looks = if cpu == 2 { vec![] } else { vec![key(2, B)] };
+        assert_eq!(asked, looks);
+        // The others are waited for as ever.
+        assert!(!b.cache.passed(moment));
+        let looked = [0, 1].map(|kept| u64::from(cpu != 2 && left.contains(&true) == (kept == 1)));
+        assert_eq!(b.cache.tally().looked, looked);
+    }
+}
+
+#[test]
+fn nobody_waits_for_who_alone_had_the_mark_and_keeps_it() {
+    let (b, marks) = marking();
+    b.place(key(2, B), &piece(0, 0)).unwrap();
+    (0..3).for_each(|cpu| b.cache.quiet(cpu));
+    let look = &mut |pages: &mut [Asked]| all(pages);
+    let sender = Some(Sender { cpu: 0, look });
+    let moment = b.cache.unmark_by(sender, Some(&only(5)), B..=B);
+    assert!(b.cache.passed(moment));
+    // Whoever comes later has to walk, and the next change takes it from both.
+    let its = b.cache.find(1, &key(2, B), 0, b.cache.now(), |_| {});
+    assert_eq!(its, None);
+    let its = b.cache.find(1, &key(2, B), 0, b.cache.now(), all);
+    assert!(its.is_some());
+    let moment = b.cache.unmark(Some(&only(5)), B..=B);
+    assert!(!b.cache.passed(moment));
+    assert!((0..2).all(|cpu| marks[cpu][0].load(Ordering::SeqCst) == 0));
+}
+
+#[test]
+fn a_tlbi_during_the_look_of_another_takes_the_mark() {
+    let (b, marks) = marking();
+    b.place(key(2, B), &piece(0, 0)).unwrap();
+    let look = &mut |pages: &mut [Asked]| {
+        all(pages);
+        b.cache.unmark(Some(&only(5)), B..=B);
+    };
+    let sender = Some(Sender { cpu: 0, look });
+    let moment = b.cache.unmark_by(sender, Some(&only(5)), B..=B);
+    assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
+    assert!(!b.cache.passed(moment));
+}
+
+#[test]
+fn all_pages_that_a_tlbi_names_have_to_stay() {
+    let (b, marks) = marking();
+    for key in [key(1, A), key(2, B)] {
+        b.place(key, &piece(0, 0)).unwrap();
+    }
+    let look = &mut |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = (page.key.frame == 1).then_some(Mapping::PAGE);
+        }
+    };
+    let sender = Some(Sender { cpu: 0, look });
+    b.cache
+        .unmark_by(sender, Some(&only(5)), A.min(B)..=A.max(B));
+    assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn a_tlbi_waits_for_who_had_to_forget_a_mark_before_it_and_may_be_there_still() {
     let (b, _) = marking();

@@ -656,8 +656,9 @@ impl Host for Own<'_> {
                 len: count * PAGE,
             },
         };
-        let ready = &mut vcpu.private.ready[0];
-        self.codes.unmap(self.shared, (op, all), ready);
+        let (mut around, ready) = (self.around(), &mut vcpu.private.ready[0]);
+        self.codes
+            .unmap(self.shared, &self.regime, &mut around, (op, all), ready);
         self.finish_early();
         Next::Resume
     }

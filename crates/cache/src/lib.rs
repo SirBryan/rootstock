@@ -83,7 +83,7 @@ use pages::{Code, Gate, Number, Pages, Start, Starts};
 use parts::Parts;
 use placed::{Left, Placed, Units};
 use queue::Queue;
-pub use runs::{Asked, Mapping};
+pub use runs::{Asked, Mapping, Sender};
 use runs::{Asking, Names, Runs};
 use store::PageDigest;
 pub use x86::GATE_SHUT;
@@ -469,6 +469,8 @@ pub struct Tally {
     /// that back.
     pub marked: u64,
     pub unmarked: u64,
+    /// How often the vCPU of a `TLBI` for few pages had their run's mark: it lost it, as its tables don't lead there any more, or it kept it.
+    pub looked: [u64; 2],
     /// How often a vCPU without the mark came to a page, and how many of the run's pages it looked at. In this order: it
     /// never had the run in this space; since a `TLBI` of all of the
     /// space; since one by address; since another page came to the run.
@@ -1919,6 +1921,7 @@ impl Cache {
             asks,
             marked,
             unmarked: runs.map_or(0, |runs| runs.unmarked.load(Ordering::Relaxed)),
+            looked: runs.map_or_else(Default::default, |runs| runs.looked()),
             taken_over: inner.taken_over,
             copies: inner.copies,
             returns: self

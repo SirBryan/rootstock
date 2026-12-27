@@ -125,6 +125,8 @@ pub(crate) struct Runs {
     vcpus: Box<[Lock<Vcpu>]>,
     /// How often a `TLBI` for a page took marks.
     pub(crate) unmarked: AtomicU64,
+    /// How often the vCPU of such a `TLBI` had the mark and lost it as its tables led elsewhere, and how often it kept it.
+    looked: [AtomicU64; 2],
     /// How vCPUs wait for one of these locks.
     waits: Waits,
 }
@@ -197,6 +199,13 @@ struct Seen {
     has: bool,
     /// The run's addresses.
     part: u64,
+}
+
+/// The vCPU that does a `TLBI`, in the space of the tables that it uses at that moment.
+pub struct Sender<'a> {
+    pub cpu: usize,
+    /// Says of some pages whether these tables lead to them now.
+    pub look: &'a mut dyn FnMut(&mut [Asked]),
 }
 
 /// What came of asking for a run's mark.
@@ -287,6 +296,16 @@ impl Run {
 
     fn end(&self) -> u64 {
         self.first + self.log.len() as u64
+    }
+
+    /// Whether a vCPU that has found the page so may have the mark for it, with nothing to [note](Asking::Wider) before.
+    fn has_as(&self, page: &Asked) -> bool {
+        let (_, _, is_common) = self.whose;
+        page.found.is_some_and(|by| {
+            let its = self.pages.get(&page.key);
+            let is_known = its.is_some_and(|its| by.bits <= its.bits && by.global <= its.global);
+            is_known && (by.global || !is_common)
+        })
     }
 
     /// Everybody without the mark is to look at a page.
@@ -404,6 +423,7 @@ impl Runs {
             vcpus: (0..marks.cpus()).map(|_| Lock::new(Vcpu::new())).collect(),
             marks,
             unmarked: AtomicU64::new(0),
+            looked: [const { AtomicU64::new(0) }; 2],
             waits,
         }
     }
@@ -531,23 +551,39 @@ impl Runs {
 
     /// A `TLBI` is for these pages of a run, some of them global or not, of these spaces or of all. A vCPU may be in it by a mark that
     /// this took, or that it lost before: [`Run::left`] is for both.
+    ///
+    /// `stays` is a vCPU whose tables have led to all of the pages since the `TLBI`. It would be given the mark at once if it asked, so it
+    /// keeps the one that it has.
     fn unmark(
         &self,
         number: u32,
         run: &mut Run,
         (pages, is_global): (&[Key], bool),
         spaces: Option<&RangeInclusive<SpaceId>>,
+        stays: Option<usize>,
         moments: &Moments,
     ) {
-        let any = self.take(number, run, |(_, space)| {
-            let is_named = spaces.is_none_or(|spaces| spaces.contains(&space));
-            is_named || is_global || space.is_always()
+        let stays = stays.map(|cpu| (cpu, self.vcpu(cpu).space(run.whose)));
+        let any = self.take(number, run, |set| {
+            let is_named = spaces.is_none_or(|spaces| spaces.contains(&set.1));
+            (is_named || is_global || set.1.is_always()) && Some(set) != stays
         });
         run.note_all(pages.iter());
         if any {
             run.left = moments.next();
             self.unmarked.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// What a vCPU that has a run's mark finds of some of its pages. `None`: it hasn't, or they are many.
+    fn found_by(&self, sender: &mut Sender<'_>, number: u32, keys: &[Key]) -> Option<Vec<Asked>> {
+        if keys.len() > LOG / 2 || !self.marks.has(sender.cpu, number) {
+            return None;
+        }
+        let asked = keys.iter().map(|&key| Asked { key, found: None });
+        let mut pages: Vec<Asked> = asked.collect();
+        (sender.look)(&mut pages);
+        Some(pages)
     }
 
     /// Somebody else has the run's lock during `act`.
@@ -749,6 +785,11 @@ impl Runs {
         }
         // Now, and not the last from above: another may have made some vCPU forget first, but after that one.
         any.then(|| moments.next())
+    }
+
+    /// As [`Tally::looked`](crate::Tally::looked).
+    pub(crate) fn looked(&self) -> [u64; 2] {
+        [0, 1].map(|at| self.looked[at].load(Ordering::Relaxed))
     }
 
     /// How often a vCPU got a mark, and [`Tally::asks`](crate::Tally::asks).
@@ -1029,6 +1070,20 @@ impl Cache {
         spaces: Option<&RangeInclusive<SpaceId>>,
         va: RangeInclusive<u64>,
     ) -> Moment {
+        self.unmark_by(None, spaces, va)
+    }
+
+    /// The same, but the vCPU that does the `TLBI` looks at once, with none of the cache's locks. If its tables still lead to all that is named,
+    /// it goes on with its marks, and nobody has to wait for it. macOS has it so where a page was only to be told that it is in
+    /// use: the fault writes the entry with its access flag, and names the page.
+    ///
+    /// Only the sender: whether another vCPU has the tables of a space in use, it knows alone.
+    pub fn unmark_by(
+        &self,
+        mut sender: Option<Sender<'_>>,
+        spaces: Option<&RangeInclusive<SpaceId>>,
+        va: RangeInclusive<u64>,
+    ) -> Moment {
         let Some(runs) = &self.runs else {
             return self.drop_mapping(va);
         };
@@ -1057,9 +1112,15 @@ impl Cache {
             let mut has_moved = false;
             pages.sort_unstable();
             for pages in pages.chunk_by(|one, other| one.0 == other.0) {
-                let Some((number, mut run)) =
-                    (pages.first()).and_then(|&(number, _)| Some((number, runs.run(number)?)))
-                else {
+                let Some(&(number, _)) = pages.first() else {
+                    continue;
+                };
+                // Before the run's lock. If another `TLBI` comes between, it takes the mark, and this one gives none.
+                let found = sender.as_mut().and_then(|sender| {
+                    let keys: Vec<Key> = pages.iter().map(|&(_, key)| key).collect();
+                    runs.found_by(sender, number, &keys)
+                });
+                let Some(mut run) = runs.run(number) else {
                     has_moved = true;
                     continue;
                 };
@@ -1071,7 +1132,14 @@ impl Cache {
                 }
                 let is_global = its.iter().any(|&(_, is_global)| is_global);
                 let keys: Vec<Key> = its.into_iter().map(|(key, _)| key).collect();
-                runs.unmark(number, &mut run, (&keys, is_global), spaces, &self.moments);
+                let stand = found.map(|found| found.iter().all(|page| run.has_as(page)));
+                if let Some(stand) = stand {
+                    runs.looked[usize::from(stand)].fetch_add(1, Ordering::Relaxed);
+                }
+                let stays = sender.as_ref().filter(|_| stand == Some(true));
+                let stays = stays.map(|sender| sender.cpu);
+                let pages = (&keys[..], is_global);
+                runs.unmark(number, &mut run, pages, spaces, stays, &self.moments);
                 last = last.max(run.left);
             }
             if !has_moved {
@@ -1132,7 +1200,7 @@ impl Cache {
                 let (pages, is_global) = run.pages.named(va, &wide);
                 if !pages.is_empty() {
                     let pages = (&pages[..], is_global);
-                    runs.unmark(number, &mut run, pages, spaces, &self.moments);
+                    runs.unmark(number, &mut run, pages, spaces, None, &self.moments);
                     last = last.max(run.left);
                 }
             }

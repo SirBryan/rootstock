@@ -716,7 +716,12 @@ impl Monitor {
         });
         counts::part(What::Uncache, || {
             let ready = &mut vcpu.private.ready[El::El0 as usize];
-            self.codes.unmap(shared(), (op, all), ready);
+            let mut around = Waits {
+                shadow: &mut self.shadow,
+                here: &self.here,
+            };
+            self.codes
+                .unmap(shared(), &self.regime, &mut around, (op, all), ready);
         });
     }
 

@@ -659,6 +659,10 @@ mod on {
             cache.taken_over,
             cache.slept
         );
+        let [lost, kept] = cache.looked;
+        log::log!(
+            "counts: whose TLBI named few pages of a run that it had the mark of: kept it {kept}, was led elsewhere {lost}"
+        );
         let [linked, gone, asleep, full, busy] = cache.links;
         log::log!(
             "counts: exits linked {linked}; not linked: unit gone {gone}, page asleep {asleep}, no room {full}, lock taken {busy}"
