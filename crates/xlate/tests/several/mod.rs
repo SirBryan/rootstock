@@ -48,7 +48,7 @@ impl Machine {
         Machine {
             words: words.into(),
             code,
-            cache: Cache::new(user, kernel, VCPUS, [1 << 10; 2]),
+            cache: Cache::new(user, kernel, VCPUS, 1 << 10),
             plan: Plan::new(Features::default()),
         }
     }
@@ -119,8 +119,6 @@ impl Host for Vm<'_> {
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: 0,
-            space: SPACE,
-            for_all: false,
         })
     }
 

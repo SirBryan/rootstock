@@ -1,8 +1,8 @@
 //! What the cache knows of x86-64's encoding: displacements, relocations, and the stub of an exit.
 
-use unit::{JMP, Reloc, Stub};
+use unit::{JMP, Reloc};
 
-use crate::{Addresses, Area, ExitId, Gates, Key};
+use crate::{Addresses, Area, ExitId, Key};
 
 /// `mov eax, exit; jmp Link`.
 pub(crate) const EXIT_STUB_LEN: u32 = 10;
@@ -11,10 +11,14 @@ pub(crate) const EXIT_STUB_LEN: u32 = 10;
 pub(crate) const GATE_LEN: u32 = 28;
 /// How it begins: `cmp byte ptr [rbp + disp32], imm8`.
 pub(crate) const GATE_OPCODE: [u8; 2] = [0x80, 0xbd];
-/// In it the displacement to the unit's entry.
+/// Where in it is how far the byte is.
+const GATE_FLAG: u32 = 2;
+/// The displacement to the unit's entry.
 const GATE_IN: u32 = 9;
-/// And what it goes on with when it is shut.
+/// What it goes on with when it is shut.
 pub const GATE_SHUT: u32 = 13;
+/// And the ARM address.
+const GATE_PC: u32 = 15;
 
 /// The displacement from the end of the 4 bytes at `at` to `to`.
 pub(crate) fn displacement(at: u64, to: u64) -> Option<u32> {
@@ -29,7 +33,6 @@ pub(crate) fn relocate(
     relocs: impl Iterator<Item = Reloc>,
     key: &Key,
     addresses: &dyn Addresses,
-    gates: Option<Gates>,
 ) -> Option<()> {
     for reloc in relocs {
         let (at, to) = match reloc {
@@ -38,17 +41,7 @@ pub(crate) fn relocate(
                 area.copy(start + at, &pc.to_le_bytes());
                 continue;
             }
-            Reloc::Region { at, add } => {
-                if gates.is_some() {
-                    let to = area.load(start + at).wrapping_add(add);
-                    area.copy(start + at, &to.to_le_bytes());
-                }
-                continue;
-            }
-            Reloc::Stub { at, id } => match (id, gates) {
-                (Stub::Lookup, Some(gates)) => (at, Some(gates.lookup)),
-                _ => (at, addresses.stub(id, key.ctx)),
-            },
+            Reloc::Stub { at, id } => (at, addresses.stub(id, key.ctx)),
             Reloc::Known { at, id } => (at, addresses.known(id, key.ctx)),
         };
         let to = displacement(area.run(start + at), to?)?;
@@ -70,7 +63,7 @@ pub(crate) fn write_exit(area: &mut Area, exit: u32, stub: u32, id: ExitId, link
     area.copy(stub, &code);
 }
 
-/// A way into a region's unit for code from elsewhere, to be at the address `at`: to `entry` if the flag is set that is so
+/// A way into a unit for code from elsewhere, to be at the address `at`: to `entry` if the byte is not 0 that is so
 /// far from the state register, and otherwise to `walk`, with the ARM address `pc`. Both are in reach of the area. Flags of
 /// the CPU and `rax` mean nothing where a unit is entered.
 pub(crate) fn gate_to(
@@ -85,11 +78,11 @@ pub(crate) fn gate_to(
     let near =
         |from: u32, to: u64| (to.wrapping_sub(at + u64::from(from) + 4) as u32).to_le_bytes();
     put(0, &GATE_OPCODE);
-    put(2, &flag.to_le_bytes());
+    put(GATE_FLAG, &flag.to_le_bytes());
     put(6, &[0, 0x0f, 0x85]); // jne, to the unit
     put(GATE_IN, &near(GATE_IN, entry));
     put(GATE_SHUT, &[0x48, 0xb8]); // mov rax, imm64
-    put(15, &pc.to_le_bytes());
+    put(GATE_PC, &pc.to_le_bytes());
     put(23, &[JMP]);
     put(24, &near(24, walk));
     code

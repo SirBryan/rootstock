@@ -348,9 +348,9 @@ mod tests {
         EntryPoint, Exit, FlagsAt, Home, HostFlags, MapId, RegisterMap, Reloc, Row, Stub, Unit,
     };
 
+    use crate::Key;
     use crate::image::STUBS;
     use crate::tests::{Bench, bench_of};
-    use crate::{Key, SpaceId};
 
     use super::*;
 
@@ -437,11 +437,7 @@ mod tests {
                 x,
                 v: [Home::Reg(31); 32],
             }],
-            exits: vec![Exit {
-                host: 3,
-                target,
-                in_rax: false,
-            }],
+            exits: vec![Exit { host: 3, target }],
             relocs,
         }
     }
@@ -675,7 +671,6 @@ mod tests {
             frame: b.cache.tally().units,
             va_page: 0,
             ctx: Ctx(0),
-            space: SpaceId(0),
         };
         let since = b.cache.now();
         let Ok((_, at)) = b.cache.place(key, since, None, unit, &b.at) else {

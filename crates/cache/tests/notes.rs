@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use cache::{Addresses, Area, Cache, Image, Key, Level, PlaceError};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Row, SpaceId, Stub, Unit};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Row, Stub, Unit};
 
 struct Counting;
 static BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -105,13 +105,7 @@ mod tests {
             used: std::iter::once(word..word + WORDS).collect(),
             entries: vec![EntryPoint { word, host: 0 }],
             side: (0..WORDS).map(row).collect(),
-            exits: exits
-                .map(|host| Exit {
-                    host,
-                    target: 0,
-                    in_rax: false,
-                })
-                .into(),
+            exits: exits.map(|host| Exit { host, target: 0 }).into(),
             code,
             ..Unit::default()
         };
@@ -126,7 +120,7 @@ mod tests {
             let ([user, kernel], at) = levels();
             let at = At(at);
             let before = BYTES.load(Relaxed);
-            let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(most);
+            let cache = Cache::new(user, kernel, 1, 1024).taking(most);
             let mut rooms = 0;
             for n in 0..UNITS {
                 let page = n / u64::from(units_in_page);
@@ -135,11 +129,10 @@ mod tests {
                     frame: page << 14,
                     va_page: page << 14,
                     ctx: if page % 4 == 0 { Ctx::EL1 } else { Ctx(0) },
-                    space: SpaceId(1 + page as u32 % 7),
                 };
                 cache.quiet(0);
                 if n % 64 == 0 {
-                    cache.drop_spaces(key.space..=key.space);
+                    cache.unmark(None, key.va_page..=key.va_page);
                 }
                 loop {
                     match cache.place(key, cache.now(), None, &unit(word), &at) {
@@ -171,7 +164,7 @@ mod tests {
         for units_in_page in [300, 1] {
             let ([user, kernel], at) = levels();
             let at = At(at);
-            let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(64 * MIB);
+            let cache = Cache::new(user, kernel, 1, 1024).taking(64 * MIB);
             LARGEST.store(0, Relaxed);
             for _ in 0..2 {
                 for n in 0..UNITS {
@@ -180,7 +173,6 @@ mod tests {
                         frame: page << 14,
                         va_page: page << 14,
                         ctx: if page % 2 == 0 { Ctx::EL1 } else { Ctx(0) },
-                        space: SpaceId(1),
                     };
                     let unit = unit((n % units_in_page) as u32 * WORDS);
                     cache.place(key, cache.now(), None, &unit, &at).unwrap();

@@ -22,7 +22,7 @@ start it with a test's number and read its log. Built for any other target the c
 checks of the workspace run on every host.
 
 Whether a vCPU can ever run code that an ARM CPU could not run there any more is asked by [`orders`](src/orders.rs): the
-real runtime, code cache, regions and spaces, with a small guest, one step at a time in an order that the test decides.
+real runtime, code cache and spaces, with a small guest, one step at a time in an order that the test decides.
 It is part of the crate's tests and runs on any host; its documentation says how long to run it for which change, and what
 it can't show.
 
@@ -61,7 +61,7 @@ The mapping of that size is the monitor's memory. `Rss` is how much of it is use
 The [crate's documentation](src/main.rs) lists the modules. Start with `start.rs` (from the first instruction to every
 vCPU on its own page tables), `way.rs` (into translated code and out of it), `host.rs` (what the runtime asks for),
 `system.rs` (what an ARM kernel sees of its CPU, by [`el1`](../el1) and [`gic`](../gic)) and
-`tables.rs` (the x86 page tables that ARM code runs on, filled by [`mmu`](../mmu)). `spaces.rs` and `regions.rs` say whose
-code a program may run. `store.rs` is the translation file, if the VMM keeps one.
+`tables.rs` (the x86 page tables that ARM code runs on, filled by [`mmu`](../mmu)). `codes.rs` says which translated code
+a vCPU may run, and `spaces.rs` which program is which. `store.rs` is the translation file, if the VMM keeps one.
 
 When the monitor finds its own state wrong it writes why to the log, tells the VMM, and stops the machine.

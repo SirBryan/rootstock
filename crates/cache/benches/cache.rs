@@ -2,7 +2,8 @@
 //! --profile dist`, some ten seconds. `-- full`: only with a store that stays full.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
-//! shared region, both global, and a third in 100 programs' spaces, which use the same addresses.
+//! shared region, both global, and a third in 100 programs' spaces, which use the same addresses. Each vCPU has to find
+//! a page before it goes there, as in the monitor.
 //! Each operation is timed in short rounds, by 1, 4 and 8 threads at once that do nothing else. What
 //! is printed is the time one thread waits for one operation: in the fastest round, and in the
 //! median one. The fastest is the one to compare, as a busy machine takes the CPU away in others.
@@ -11,12 +12,12 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::RangeInclusive;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cache::{
-    Addresses, Area, Cache, ExitId, Found, Image, Key, Level, Moment, PAGE, PlaceError, Table,
-    Waits,
+    Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, MARKS, MarkSet, Moment,
+    PAGE, PlaceError, Table, Waits,
 };
 use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
@@ -96,33 +97,42 @@ fn mix(n: usize) -> usize {
     (n ^ n >> 31) as usize
 }
 
+/// Where every program has its own code.
+const PROGRAM: u64 = 0x1_0000_0000;
+
 fn key(page: usize) -> Key {
-    let (space, ctx, va) = if page < KERNEL_PAGES {
-        (SpaceId::GLOBAL, Ctx::EL1, 0xffff_fe00_0700_0000)
+    let (ctx, va) = if page < KERNEL_PAGES {
+        (Ctx::EL1, 0xffff_fe00_0700_0000 + page as u64 * PAGE)
     } else if page < GLOBAL_PAGES {
-        (SpaceId::GLOBAL, Ctx(0), 0x1_8000_0000)
+        (Ctx(0), 0x1_8000_0000 + page as u64 * PAGE)
     } else {
-        let space = (page - GLOBAL_PAGES) / SPACE_PAGES;
         let page = (page - GLOBAL_PAGES) % SPACE_PAGES;
-        return Key {
-            va_page: 0x1_0000_0000 + page as u64 * PAGE,
-            ..key_of(space, frame(space * SPACE_PAGES + page + GLOBAL_PAGES))
-        };
+        (Ctx(0), PROGRAM + page as u64 * PAGE)
     };
     Key {
         frame: frame(page),
-        va_page: va + page as u64 * PAGE,
+        va_page: va,
         ctx,
-        space,
     }
 }
 
-fn key_of(space: usize, frame: u64) -> Key {
-    Key {
-        frame,
-        va_page: 0,
-        ctx: Ctx(0),
-        space: SpaceId(space as u32),
+/// The program that has a page, if only one does.
+fn space_of(page: usize) -> Option<usize> {
+    Some(page.checked_sub(GLOBAL_PAGES)? / SPACE_PAGES)
+}
+
+/// What the tables of a program lead to: all but the pages of others.
+fn look(space: usize) -> impl Fn(&mut [Asked]) {
+    move |pages| {
+        for page in pages {
+            let n = page.key.va_page.wrapping_sub(PROGRAM) / PAGE;
+            page.found = if n < SPACE_PAGES as u64 {
+                let own = frame(GLOBAL_PAGES + space * SPACE_PAGES + n as usize);
+                (page.key.frame == own).then_some(false)
+            } else {
+                Some(true)
+            };
+        }
     }
 }
 
@@ -204,7 +214,6 @@ fn template() -> Unit {
             .map(|host| Exit {
                 host: host as u32,
                 target: 0,
-                in_rax: false,
             })
             .into(),
         relocs: vec![
@@ -241,6 +250,12 @@ impl Addresses for At {
     fn known(&self, _: u32, _: Ctx) -> Option<u64> {
         Some(self.0)
     }
+    fn gates(&self, _: Ctx) -> Option<Gates> {
+        Some(Gates {
+            marks: 0,
+            walk: self.0,
+        })
+    }
 }
 
 /// Areas of these lengths side by side, so that one stub is in reach of all.
@@ -264,6 +279,18 @@ fn areas<const N: usize>(megabytes: [usize; N]) -> (u64, [Area; N]) {
         }
     });
     (start, areas)
+}
+
+/// For each vCPU what it has found.
+fn marks(cpus: usize) -> Box<[&'static MarkSet]> {
+    let set = |_| {
+        let set = Vec::leak((0..MARKS).map(|_| AtomicU8::new(0)).collect());
+        match <&MarkSet>::try_from(&*set) {
+            Ok(set) => set,
+            Err(_) => fail("the marks are refused"),
+        }
+    };
+    (0..cpus).map(set).collect()
 }
 
 /// The exit's number, out of its stub behind the unit's code.
@@ -302,16 +329,31 @@ impl Bench {
         }
     }
 
-    fn found(&self, unit: usize) -> Found {
+    /// What vCPU `cpu` finds, by a walk that it begins now.
+    fn walk(&self, cpu: usize, key: &Key, space: usize, word: u32) -> Option<Found> {
+        self.cache
+            .find(cpu, key, word, self.cache.now(), look(space))
+    }
+
+    /// In the unit's own space.
+    fn found_by(&self, cpu: usize, unit: usize) -> Found {
         let (page, word) = position(unit);
-        match self.cache.find(&key(page), word, self.cache.now()) {
+        let space = space_of(page);
+        if let Some(space) = space {
+            self.cache.go_to(cpu, SpaceId(space as u32));
+        }
+        match self.walk(cpu, &key(page), space.unwrap_or(0), word) {
             Some(found) => found,
             None => fail("a unit is not found"),
         }
     }
 
-    fn table(&self, space: usize, ctx: Ctx) -> Table {
-        match self.cache.table(0, SpaceId(space as u32), ctx) {
+    fn found(&self, unit: usize) -> Found {
+        self.found_by(0, unit)
+    }
+
+    fn table(&self, ctx: Ctx) -> Table {
+        match self.cache.table(ctx) {
             Some(table) => table,
             None => fail("no room for a table"),
         }
@@ -391,7 +433,7 @@ fn main() {
     COUNT.store(true, Ordering::Relaxed);
     let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
     let b = Bench {
-        cache: Cache::new(user, kernel, VCPUS, [TABLE_ENTRIES; 2]),
+        cache: Cache::new(user, kernel, VCPUS, TABLE_ENTRIES).marking(marks(VCPUS)),
         at: At(link),
     };
     b.quiet();
@@ -457,15 +499,15 @@ fn find_and_link(b: &Bench, found: &[Found]) {
         "find, a hit",
         (THREADS, 40, 1000),
         || {},
-        |_, n| {
-            b.found(random(n));
+        |thread, n| {
+            b.found_by(thread, random(n));
         },
     );
     b.time(
         "find, a miss",
         (THREADS, 40, 1000),
         || {},
-        |_, n| {
+        |thread, n| {
             let (page, word) = position(random(n));
             // A page with units, and one without.
             let absent = Key {
@@ -477,12 +519,11 @@ fn find_and_link(b: &Bench, found: &[Found]) {
             } else {
                 absent
             };
-            assert!(b.cache.find(&key, word + 1, b.cache.now()).is_none());
+            let space = space_of(page).unwrap_or(0);
+            assert!(b.walk(thread, &key, space, word + 1).is_none());
         },
     );
-    let tables: Vec<[Table; 2]> = (0..SPACES)
-        .map(|space| [Ctx(0), Ctx::EL1].map(|ctx| b.table(space, ctx)))
-        .collect();
+    let tables = [Ctx(0), Ctx::EL1].map(|ctx| b.table(ctx));
     b.time(
         "enter",
         (THREADS, 40, 1000),
@@ -490,27 +531,24 @@ fn find_and_link(b: &Bench, found: &[Found]) {
         |_, n| {
             let unit = random(n);
             let page = unit / UNITS_IN_PAGE;
-            let space = page
-                .checked_sub(GLOBAL_PAGES)
-                .map_or(n % SPACES, |page| page / SPACE_PAGES);
-            let table = tables[space][usize::from(page < KERNEL_PAGES)];
+            let table = tables[usize::from(page < KERNEL_PAGES)];
             assert!(b.cache.enter(table, found[unit]));
         },
     );
     // As vCPUs do that come to the same function of the kernel.
-    assert!(b.cache.enter(tables[0][1], found[0]));
+    assert!(b.cache.enter(tables[1], found[0]));
     b.time(
         "look_up, one address for all",
         (THREADS, 40, 1000),
         || {},
         |_, _| {
-            let found = b.cache.look_up(tables[0][1], found[0].pc);
+            let found = b.cache.look_up(tables[1], found[0].pc);
             assert!(core::hint::black_box(found).is_some());
         },
     );
     // What a vCPU does that has jumped to an address which is not in its table: of code that others run.
     let kernel = |n| &found[mix(n) % (KERNEL_PAGES * UNITS_IN_PAGE).min(1000)];
-    let table = tables[0][1];
+    let table = tables[1];
     b.time(
         "find and enter, 1000 units",
         (THREADS, 40, 1000),
@@ -518,7 +556,7 @@ fn find_and_link(b: &Bench, found: &[Found]) {
         |_, n| {
             let to = kernel(n);
             let (page, word) = position(mix(n) % 1000);
-            let to_now = b.cache.find(&key(page), word, b.cache.now());
+            let to_now = b.walk(0, &key(page), 0, word);
             assert_eq!(to_now.map(|to| to.host), Some(to.host));
             assert!(b.cache.enter(table, *to));
         },
@@ -529,15 +567,15 @@ fn find_and_link(b: &Bench, found: &[Found]) {
         || {},
         |_, n| {
             // SAFETY: nothing is dropped in this round.
-            assert!(unsafe { b.cache.follow_in([table; 2], kernel(n).pc, |_| false) }.is_some());
+            assert!(unsafe { b.cache.follow_in(0, table, kernel(n).pc) }.is_some());
         },
     );
     b.time(
-        "table, a known space",
+        "table",
         (THREADS, 40, 1000),
         || {},
-        |_, n| {
-            b.table(mix(n) % SPACES, Ctx(0));
+        |_, _| {
+            b.table(Ctx(0));
         },
     );
     b.time(
@@ -570,27 +608,23 @@ fn drop_data_page(b: &Bench, n: usize) -> Moment {
     } else {
         (None, 0xffff_fe10_0000_0000 + page)
     };
-    b.cache.drop_mapping(space, va..=va + PAGE - 1)
+    b.cache.unmark(space.as_ref(), va..=va + PAGE - 1)
 }
 
 fn nothing_to_drop(b: &Bench) {
     let run = |_, n| {
         drop_data_page(b, n);
     };
-    b.time(
-        "drop_mapping, nothing there",
-        (THREADS, 40, 1000),
-        || {},
-        run,
-    );
+    b.time("unmark, nothing there", (THREADS, 40, 1000), || {}, run);
     // All the addresses of programs, in a space that has no code there.
     b.time(
-        "drop_mapping, only others have code there",
+        "unmark, only others have code there",
         (THREADS, 20, 50),
         || {},
         |_, _| {
             let space = Some(only(SPACES as u32));
-            b.cache.drop_mapping(space, 0x1_0000_0000..=0x1_7fff_ffff);
+            b.cache
+                .unmark(space.as_ref(), PROGRAM..=PROGRAM + 0x7fff_ffff);
         },
     );
     // vCPUs do other things between two TLBIs. What the drop costs then is the difference.
@@ -604,7 +638,7 @@ fn nothing_to_drop(b: &Bench) {
         |_, n| work(n),
     );
     b.time(
-        "drop_mapping, nothing there, after such work",
+        "unmark, nothing there, after such work",
         (THREADS, 40, 1000),
         || {},
         |thread, n| {
@@ -652,10 +686,10 @@ fn nothing_to_drop(b: &Bench) {
     b.quiet();
     for space in SPACES - 8..SPACES - 1 {
         b.cache
-            .drop_mapping(Some(only(space as u32)), 0x1_0000_0000..=0x1_7fff_ffff);
+            .unmark(Some(&only(space as u32)), PROGRAM..=PROGRAM + 0x7fff_ffff);
     }
     // vCPU 8 is not quiet.
-    let name = "the same, 10,500 units just put to sleep";
+    let name = "the same, 10,500 units just shut";
     b.time(
         name,
         (THREADS, 20, 50),
@@ -702,7 +736,7 @@ fn drops(b: &Bench) {
             b.cache.drop_frame(key(0).frame);
             b.cache.compare(key(0).frame, b.cache.now(), &COPY);
             // Not there if another thread has dropped it again by now.
-            let _: Option<Found> = b.cache.find(&key(0), 0, b.cache.now());
+            let _: Option<Found> = b.walk(0, &key(0), 0, 0);
         },
     );
 
@@ -712,38 +746,46 @@ fn drops(b: &Bench) {
         start.elapsed().as_nanos() as f64
     };
     let end = |space| {
-        b.cache.drop_spaces(only(space));
+        b.cache.forget(None, only(space), 0..=u64::MAX);
+    };
+    // Its last vCPU has found all that it has.
+    let begin = |space: u32| {
+        let first = GLOBAL_PAGES + space as usize * SPACE_PAGES;
+        for page in first..first + SPACE_PAGES {
+            b.found(page * UNITS_IN_PAGE);
+        }
     };
     // What waits to be freed is freed by whoever comes first.
     let next = || {
         drop_data_page(b, 0);
-        b.table(0, Ctx(0));
+        b.table(Ctx(0));
     };
     let (mut ends, mut nexts, mut waits) = (Vec::new(), Vec::new(), Vec::new());
     for space in 60..75 {
+        begin(space);
         ends.push(timed(&|| end(space)));
         b.quiet();
         nexts.push(timed(&next));
     }
     for space in 75..90 {
+        begin(space);
         waits.push(longest_wait(b, || end(space)));
         b.quiet();
     }
-    print_row("drop_spaces, 1500 units", &mut ends);
+    print_row("forget, 1500 units", &mut ends);
     print_row("the first call after every vCPU left them", &mut nexts);
     print_row("the longest wait of another vCPU meanwhile", &mut waits);
 
-    // To make room, as the runtime does it.
     let mut took = 0.0;
     let wait = longest_wait(b, || {
         took = timed(&|| {
-            b.cache.drop_mapping(None, 0..=u64::MAX);
+            b.cache.unmark(None, 0..=u64::MAX);
         });
     });
-    print_row("drop_mapping, everything", &mut [took]);
+    print_row("unmark, everything", &mut [took]);
     print_row("the longest wait of another vCPU meanwhile", &mut [wait]);
     let but_one = || (0..8).for_each(|cpu| b.cache.quiet(cpu));
-    let name = "drop_mapping, nothing, before all have left";
+    let name = "unmark, nothing, before all have left";
     b.time(name, (THREADS, 3, 5), but_one, |_, n| {
         drop_data_page(b, n);
     });
@@ -752,8 +794,8 @@ fn drops(b: &Bench) {
 }
 
 /// What macOS does at a switch between two programs with other libraries: a TLBI of 44 pages with code that
-/// all spaces share. Then a vCPU comes back to them, by 177 links and 105 entries of its table. All of the
-/// `spaces` have the same entries in theirs.
+/// all spaces share. Then a vCPU comes back to them: whatever led there still does, and it walks to all of them at the
+/// first. All of the `spaces` have found them, and have the same entries in their tables.
 fn flush_and_return(spaces: usize) {
     const COUNT: usize = 44;
     const LINKS: usize = 177;
@@ -762,7 +804,7 @@ fn flush_and_return(spaces: usize) {
     let level = |code, tables| Level { code, tables };
     let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
     let b = Bench {
-        cache: Cache::new(user, kernel, 1, [TABLE_ENTRIES; 2]),
+        cache: Cache::new(user, kernel, 1, TABLE_ENTRIES).marking(marks(1)),
         at: At(at),
     };
     let first = KERNEL_PAGES * UNITS_IN_PAGE;
@@ -777,8 +819,9 @@ fn flush_and_return(spaces: usize) {
         b.put(&template, first + n);
     }
     let nth = |n: usize| n * 499 % (COUNT * UNITS_IN_PAGE);
-    let enter = |space| {
-        let table = b.table(space, Ctx(0));
+    let enter = |space: usize| {
+        b.cache.go_to(0, SpaceId(space as u32));
+        let table = b.table(Ctx(0));
         for n in 0..ENTRIES {
             if !b.cache.enter(table, b.found(first + nth(n))) {
                 fail("an entry is refused");
@@ -796,15 +839,16 @@ fn flush_and_return(spaces: usize) {
     let (start, end) = (key(KERNEL_PAGES), key(KERNEL_PAGES + COUNT - 1));
     let (mut flushes, mut returns) = (Vec::new(), Vec::new());
     for round in 0..21 {
+        (1..spaces).for_each(enter);
+        b.cache.go_to(0, SpaceId(0));
         let begin = Instant::now();
+        b.found(first);
+        let back = begin.elapsed().as_nanos() as f64;
         links();
         enter(0);
-        let back = begin.elapsed().as_nanos() as f64;
-        (1..spaces).for_each(enter);
         b.cache.quiet(0);
         let begin = Instant::now();
-        b.cache
-            .drop_mapping(None, start.va_page..=end.va_page + PAGE - 1);
+        b.cache.unmark(None, start.va_page..=end.va_page + PAGE - 1);
         if round > 0 {
             flushes.push(begin.elapsed().as_nanos() as f64);
             returns.push(back);
@@ -812,7 +856,7 @@ fn flush_and_return(spaces: usize) {
         b.cache.quiet(0);
     }
     print_row(&format!("flush of 44 pages, {spaces} spaces"), &mut flushes);
-    print_row("the way back: 177 links, 105 entries", &mut returns);
+    print_row("the way back", &mut returns);
 }
 
 fn print_row(name: &str, times: &mut [f64]) {
@@ -829,7 +873,7 @@ fn longest_wait(b: &Bench, run: impl FnOnce()) -> f64 {
             let mut longest = Duration::ZERO;
             while !done.load(Ordering::Relaxed) {
                 let start = Instant::now();
-                b.table(0, Ctx(0));
+                b.table(Ctx(0));
                 longest = longest.max(start.elapsed());
                 started.store(true, Ordering::Relaxed);
             }
@@ -864,7 +908,7 @@ fn full_store() {
         },
     );
     let b = Bench {
-        cache: Cache::new(user, kernel, CPUS, [TABLE_ENTRIES; 2])
+        cache: Cache::new(user, kernel, CPUS, TABLE_ENTRIES)
             .taking(FIT * 1250)
             .waiting_by(Waits {
                 name: || 1,
@@ -882,7 +926,7 @@ fn full_store() {
                 let mut template = template();
                 let mut stats = Stats::default();
                 b.cache.quiet(cpu);
-                let Some(table) = b.cache.table(cpu, SpaceId::GLOBAL, Ctx::EL1) else {
+                let Some(table) = b.cache.table(Ctx::EL1) else {
                     fail("no room for a table")
                 };
                 let mut seen = b.cache.now();
@@ -1004,12 +1048,12 @@ impl Bench {
         // As the runtime does first.
         let known = if let Some(exit) = exit {
             // SAFETY: the vCPU has been quiet last before it came to the unit that it left by this exit.
-            unsafe { self.cache.follow(exit, |_| false) }.and_then(|(_, found)| found)
+            unsafe { self.cache.follow(cpu, exit) }.and_then(|(_, found)| found)
         } else if let Some(host) = self.cache.look_up(table, pc) {
             return host;
         } else {
             // SAFETY: the same.
-            unsafe { self.cache.follow_in([table; 2], pc, |_| false) }
+            unsafe { self.cache.follow_in(cpu, table, pc) }
         };
         if let Some(found) = known {
             stats.linked += 1;
@@ -1028,7 +1072,7 @@ impl Bench {
                 return host;
             }
             let since = self.cache.now();
-            if let Some(found) = self.cache.find(&key, word, since) {
+            if let Some(found) = self.cache.find(cpu, &key, word, since, look(0)) {
                 match exit {
                     Some(exit) => stats.linked += usize::from(self.cache.link(exit, found)),
                     None => _ = self.cache.enter(table, found),

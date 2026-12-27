@@ -1,11 +1,12 @@
 //! Units written by hand, and a cache for them.
 use alloc::boxed::Box;
 
-use cache::{Cache, Found, Image, Key};
-use unit::{Ctx, EntryPoint, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
+use cache::{Asked, Cache, Found, Image, Key};
+use unit::{Ctx, EntryPoint, FlagsAt, JMP, MapId, Reloc, Row, Stub, Unit};
 
 use crate::lock::Once;
-use crate::vcpus::El;
+use crate::percpu::me;
+use crate::vcpus::{self, El};
 use crate::{code, log, start};
 
 pub(super) const NOP: u8 = 0x90;
@@ -55,15 +56,35 @@ pub(super) fn make_cache() {
         log::crash(format_args!("no memory for the cache"))
     };
     let cpus = start::boot().cpus as usize;
-    CACHE.set(Cache::new(user, kernel, cpus, [4096; 2]));
+    let marks = (0..cpus as u32).map(vcpus::marks).collect();
+    CACHE.set(Cache::new(user, kernel, cpus, 4096).marking(marks));
 }
 
 pub(super) fn cache() -> &'static Cache {
     CACHE.get()
 }
 
-/// Places `bytes` as the unit of the first word of `frame`, mapped at its own address in a space.
-pub(super) fn place(space: SpaceId, el: El, frame: u64, bytes: Bytes) -> Found {
+/// The unit of the first word of `frame`, mapped at its own address, once this vCPU has walked there.
+pub(super) fn find(el: El, frame: u64) -> Option<Found> {
+    let all = |pages: &mut [Asked]| {
+        for page in pages {
+            page.found = Some(false);
+        }
+    };
+    let (cpu, since) = (me().number as usize, cache().now());
+    cache().find(cpu, &key(el, frame), 0, since, all)
+}
+
+fn key(el: El, frame: u64) -> Key {
+    Key {
+        frame,
+        va_page: frame,
+        ctx: if el == El::El1 { Ctx::EL1 } else { Ctx(0) },
+    }
+}
+
+/// Places `bytes` as that unit.
+pub(super) fn place(el: El, frame: u64, bytes: Bytes) -> Found {
     let mut unit = Box::new(bytes.0);
     // The translator says it itself.
     if unit.entries.is_empty() {
@@ -78,19 +99,12 @@ pub(super) fn place(space: SpaceId, el: El, frame: u64, bytes: Bytes) -> Found {
             commit: 0,
         });
     }
-    let ctx = if el == El::El1 { Ctx::EL1 } else { Ctx(0) };
-    let key = Key {
-        frame,
-        va_page: frame,
-        ctx,
-        space,
-    };
-    let since = cache().now();
+    let (key, since) = (key(el, frame), cache().now());
     let Ok(unit) = Image::new(&unit, &[0]) else {
         log::crash(format_args!("the test's unit is none"));
     };
     let placed = cache().place(key, since, None, &unit, code::get());
-    match (placed, cache().find(&key, 0, since)) {
+    match (placed, find(el, frame)) {
         (Ok(_), Some(found)) => found,
         (error, _) => log::crash(format_args!("a unit was not placed: {error:?}")),
     }

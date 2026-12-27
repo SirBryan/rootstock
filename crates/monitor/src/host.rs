@@ -9,7 +9,7 @@ use core::sync::atomic::{
 
 use a64::{Inst, SysOp};
 use cache::store::Kept;
-use cache::{Cache, Moment};
+use cache::{Asked, Cache, Moment};
 use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
@@ -54,9 +54,9 @@ pub(crate) fn cache_tally() -> cache::Tally {
     cache().tally()
 }
 
-/// Entries of a lookup table for a program's own code, 64 KiB, and for the kernel's or that of the libraries, 1 MiB: a
-/// program jumps to some hundred places of its own, and all of them together to tens of thousands in these.
-const LOOKUP_ENTRIES: [u32; 2] = [1 << 12, 1 << 16];
+/// Entries of a lookup table, 1 MiB: the kernel jumps to tens of thousands of places, and programs together to as many in the
+/// libraries.
+const LOOKUP_ENTRIES: u32 = 1 << 16;
 
 /// The walk led to where there is no memory: ARM's code for an external abort.
 const NO_MEMORY: Fault = Fault(0b01_0000);
@@ -99,6 +99,7 @@ pub(crate) fn make() {
         codes: Shared::new(
             Cache::new(user, kernel, cpus, LOOKUP_ENTRIES)
                 .taking(shares.notes as usize)
+                .marking((0..cpus as u32).map(vcpus::marks).collect())
                 .waiting_by(patience::WAITS),
         ),
         kept: store::open(&plan, shares),
@@ -250,7 +251,7 @@ impl Monitor {
             },
             shadow: tables::shadow(number as usize),
             regime,
-            codes: Codes::new(number as usize, vcpus::parts(number)),
+            codes: Codes::new(number as usize),
             aborted: None,
             system: System::new(number as usize),
             events: EVENTS.load(Relaxed),
@@ -264,14 +265,17 @@ impl Monitor {
         monitor
     }
 
-    /// The registers that say how addresses are translated have changed.
-    pub(crate) fn translate(&mut self, registers: &Registers) {
+    /// The registers that say how addresses are translated are others now.
+    pub(crate) fn translate(&mut self, vcpu: &mut Vcpu, registers: &Registers) {
         let regime = Regime::new(registers).unwrap_or_else(refused);
         let before = core::mem::replace(&mut self.regime, regime);
         if common(&before) != common(&regime) {
             self.shadow.drop_all(&self.here);
         }
         self.enter_space();
+        let ready = &mut vcpu.private.ready[El::El0 as usize];
+        // EL1 leaves the code it is in after each write of such a register, and one that is only noted leads to no other code.
+        self.codes.follow(shared(), (&before, &self.regime), ready);
     }
 
     fn enter_space(&mut self) {
@@ -347,7 +351,8 @@ impl Monitor {
     pub(crate) fn tell_units(&self, vcpu: &mut Vcpu) {
         vcpu.private.low_end = self.shadow.low_end();
         // EL1 with PAN set reaches nothing that is for this space alone, neither data nor code.
-        let may_switch = self.regime.on && self.shadow.keeps_from_el1() && !vcpu.private.own_code;
+        let may_switch =
+            self.regime.on && self.shadow.keeps_from_el1() && !self.codes.has_spaces_own();
         vcpu.private.may_switch = may_switch.into();
     }
 
@@ -537,23 +542,16 @@ impl Monitor {
             }
         });
         counts::part(What::Uncache, || {
-            let mut around = Waits {
-                shadow: &mut self.shadow,
-                here: &self.here,
-            };
             let ready = &mut vcpu.private.ready[El::El0 as usize];
-            self.codes
-                .unmap(shared(), &self.regime, &mut around, (op, all), ready);
+            self.codes.unmap(shared(), (op, all), ready);
         });
     }
 
     /// The vCPU's registers that say how addresses are translated have changed.
     fn follow(&mut self, vcpu: &mut Vcpu) {
-        let before = self.regime;
-        self.translate(&system::paging(vcpu));
+        let registers = system::paging(vcpu);
+        self.translate(vcpu, &registers);
         vcpu.private.recalled = Private::NO_PAGE;
-        let ready = &mut vcpu.private.ready[El::El0 as usize];
-        self.codes.follow(shared(), (&before, &self.regime), ready);
     }
 
     /// Calls `each` with every aligned piece of `len` bytes from `va` on: where it is, how far that is from `va`, and its length of 1, 2, 4 or 8 bytes. An access of such a size to a multiple
@@ -840,18 +838,8 @@ impl Host for Monitor {
     }
 
     fn space(&mut self, vcpu: &Vcpu) -> SpaceId {
-        let el1 = El::of(vcpu.private.ctx) == El::El1;
-        let mut around = Waits {
-            shadow: &mut self.shadow,
-            here: &self.here,
-        };
-        if !el1 {
-            counts::part(What::Compare, || {
-                self.codes.share(shared(), &self.regime, &mut around);
-            });
-        }
-        let exact = !el1 || vcpu.private.own_code;
-        self.codes.space(shared(), &self.regime, &mut around, exact)
+        let is_exact = El::of(vcpu.private.ctx) == El::El0;
+        self.codes.space(shared(), &self.regime, is_exact)
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
@@ -868,6 +856,14 @@ impl Host for Monitor {
             codes.page(shared(), regime, &mut around, (at, el0), may_run)
         });
         page.map_err(|fault| Fault(fault.status().into()))
+    }
+
+    fn look(&mut self, pages: &mut [Asked]) {
+        let mut around = Waits {
+            shadow: &mut self.shadow,
+            here: &self.here,
+        };
+        self.codes.look(shared(), &self.regime, &mut around, pages);
     }
 
     fn copy_code(
@@ -1075,7 +1071,7 @@ impl Host for Monitor {
             SEVL => self.events = EVENTS.load(Relaxed).wrapping_sub(1),
             YIELD => {
                 counts::about(What::Pause);
-                patience::pause_for_unknown();
+                patience::pause_for_lock();
             }
             _ => {}
         }

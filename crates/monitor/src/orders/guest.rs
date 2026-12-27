@@ -5,13 +5,14 @@
 //! next table, by a jump that is linked, or wherever the list says, as a branch to a register does. So a program's code
 //! does nothing, and is wrong only where it is another page's than the vCPU may run.
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 use std::boxed::Box;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
-use cache::{Addresses, Area, Cache, Entry, Gates, Level, Moment};
+use cache::{Addresses, Area, Asked, Cache, Entry, Gates, Level, MARKS, MarkSet, Moment};
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next, PAGE_WORDS,
@@ -21,7 +22,7 @@ use state::host::RETURNS;
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
 
-use super::tlb::{self, Cpus, Drop, PAGE, PART, Program};
+use super::tlb::{self, Cpus, Drop, KERNEL, KERNEL_ROOT, PAGE, PART, Program};
 use super::turns::{self, Choice, Ran, step, wait};
 use crate::codes::{Around, Codes, Shared};
 
@@ -40,7 +41,7 @@ pub(crate) enum Do {
     Call(u64),
     /// On the next way to EL1 nobody keeps where EL0's return stack is: the way back is with its place of before.
     Unkept,
-    /// Goes to another program.
+    /// Goes to another program, or turns the MMU off. EL1 has no code of its own then but what it is at.
     Program(Program),
     /// Writes an entry of a table: where, and what.
     Write(u64, u64),
@@ -71,30 +72,28 @@ pub(crate) struct History {
     pub(crate) words: BTreeMap<u64, u64>,
     /// For each vCPU, its program and what it does.
     pub(crate) cpus: Vec<(Program, Vec<Do>)>,
-    /// How many units there is room for, and lookup tables.
-    pub(crate) room: (usize, usize),
+    /// How many units there is room for.
+    pub(crate) units: usize,
 }
 
 /// EL1's page, its table, and that one's.
-const KERNEL: u64 = 0xffff_fff0_0000_0000;
 pub(crate) const KERNEL_FRAME: u64 = 0x7000_0000;
-const KERNEL_TABLE: u64 = 0x7100_0000;
-const KERNEL_ROOT: u64 = 0x7200_0000;
+pub(crate) const KERNEL_TABLE: u64 = 0x7100_0000;
 
 const SVC: u32 = 0xd400_0001;
 /// `dsb ish`: any word that the runtime asks the host about.
 const DSB: u32 = 0xd503_3b9f;
 
 /// The bytes that a unit takes with the stub of its exit, and the entries of a lookup table.
-const UNIT: usize = 64;
+const UNIT: usize = 96;
 const ENTRIES: u32 = 4;
 /// The unit's jumps: where they are, each with its displacement at a multiple of 4, and how far they go.
-const JUMPS: [(u32, u64); 2] = [(11, PAGE), (19, PART)];
+const JUMPS: [(u32, u64); 3] = [(3, 4), (11, PAGE), (19, PART)];
 const JUMP_LEN: u32 = 5;
 /// Where the unit has its own ARM address, behind the jumps.
 const ITS_PC: u32 = 24;
 /// A jump that is not linked goes to its stub, which is so near to the unit's start. No other unit is.
-const STUBS: u64 = 52;
+const STUBS: u64 = 62;
 
 /// `rsp` of an empty return stack, and the bytes of a pair.
 const EMPTY: u64 = 1 << 16;
@@ -133,9 +132,10 @@ impl Tables for Guest {
     }
 }
 
-fn regime((asid, root): Program) -> Regime {
+fn regime(program: Program) -> Regime {
+    let (asid, root) = program;
     let registers = Registers {
-        sctlr: 1,
+        sctlr: u64::from(program != tlb::OFF),
         // 36 bits of address in both halves, pages of 16 KiB, and 16 bits of ASID.
         tcr: 28 | 2 << 14 | 28 << 16 | 1 << 30 | 5 << 32 | 1 << 36,
         ttbr0: root | u64::from(asid) << 48,
@@ -149,6 +149,7 @@ fn regime((asid, root): Program) -> Regime {
 /// A vCPU, and the machine around it.
 struct Own<'a> {
     number: usize,
+    marks: &'static MarkSet,
     guest: &'a Guest,
     shared: &'a Shared,
     regime: Regime,
@@ -221,8 +222,8 @@ impl<'a> Own<'a> {
     }
 
     /// The unit at the host address `at` is what the vCPU runs now: it must be one that an ARM CPU could run. Returns its
-    /// ARM address, and whether it is a region's.
-    fn check(&self, at: u64) -> (u64, bool) {
+    /// ARM address.
+    fn check(&self, at: u64) -> u64 {
         // SAFETY: only read. If the cache is wrong, and gave the unit's memory away, this finds another one, or none.
         let origin = unsafe { self.shared.cache.origin(at) };
         let Some(origin) = origin else {
@@ -236,9 +237,9 @@ impl<'a> Own<'a> {
             "vCPU {} has another address",
             self.number
         );
-        if origin.pc >= KERNEL {
+        if (KERNEL..KERNEL + PAGE).contains(&origin.pc) {
             assert_eq!(origin.key.frame, KERNEL_FRAME, "of the kernel");
-            return (origin.pc, false);
+            return origin.pc;
         }
         let page = origin.pc & !(PAGE - 1);
         let code = origin.instruction.unwrap_or_default() >> 5;
@@ -246,14 +247,13 @@ impl<'a> Own<'a> {
         let cpus = self.guest.cpus();
         assert!(
             cpus.may_run(self.number, page, has),
-            "vCPU {} runs {has:x?} at {:#x} of {:?}, where it may only find frames {:x?}, and code {}",
+            "vCPU {} runs {has:x?} at {:#x}, where it may only find frames {:x?}, and code {}",
             self.number,
             origin.pc,
-            origin.key.space,
             cpus.frames(self.number, page),
             cpus.code(origin.key.frame),
         );
-        (origin.pc, origin.key.space.as_region().is_some())
+        origin.pc
     }
 
     /// Where the jump at `at` leads.
@@ -309,7 +309,7 @@ impl<'a> Own<'a> {
         };
         step();
         assert_eq!(
-            self.check(host).0,
+            self.check(host),
             to,
             "vCPU {} returns to other code",
             self.number
@@ -319,34 +319,23 @@ impl<'a> Own<'a> {
         true
     }
 
-    /// The code that a branch to a register finds, in a unit that is a region's or not.
-    fn look_up(&self, vcpu: &Vcpu, pc: u64, by_regions: bool) -> Option<u64> {
-        let ctx = vcpu.private.ctx;
-        let (shown, private) = (&vcpu.shown, &vcpu.private);
-        let look = |(at, mask)| self.shared.cache.look_up_at(ctx, at, mask, pc);
-        if ctx.has(Ctx::EL1) {
-            let first = look((private.lookup, private.lookup_mask));
-            return first.or_else(|| look((private.second, private.second_mask)));
-        }
-        let (own, regions) = (
-            (shown.lookup, shown.lookup_mask),
-            (shown.second, shown.second_mask),
-        );
-        if !by_regions {
-            return look(own);
-        }
-        look(regions).or_else(|| {
-            step();
-            look(own).or_else(|| look(regions))
-        })
+    /// The code that a branch to a register finds.
+    fn look_up(&self, vcpu: &Vcpu, pc: u64) -> Option<u64> {
+        let (ctx, shown, private) = (vcpu.private.ctx, &vcpu.shown, &vcpu.private);
+        let (at, mask) = if ctx.has(Ctx::EL1) {
+            (private.lookup, private.lookup_mask)
+        } else {
+            (shown.lookup, shown.lookup_mask)
+        };
+        self.shared.cache.look_up_at(ctx, at, mask, pc)
     }
 
     /// The unit that a jump to `at` gets to, which is that or the gate in front of it. An error is the ARM address behind
     /// a gate that is shut.
-    fn pass(vcpu: &Vcpu, at: u64) -> Result<u64, u64> {
+    fn pass(&self, at: u64) -> Result<u64, u64> {
         // SAFETY: a gate's bytes, or a unit's. If the cache is wrong they are others by now, which `check` finds.
         let bytes = unsafe { (at as *const [u8; 23]).read_volatile() };
-        // cmp byte ptr [rbp + the flag's place], 0; jne the unit; mov rax, the address
+        // cmp byte ptr [rbp + the flag's or the mark's place], 0; jne the unit; mov rax, the address
         let [
             0x80,
             0xbd,
@@ -369,12 +358,11 @@ impl<'a> Own<'a> {
             return Ok(at);
         };
         let pc = u64::from_le_bytes(pc);
-        assert_eq!(
-            u32::from_le_bytes([f0, f1, f2, f3]),
-            SpaceId::part(pc).into()
-        );
+        let byte = u32::from_le_bytes([f0, f1, f2, f3]);
         step();
-        if !vcpu.shown.parts.has(pc) {
+        let number = byte - MARKED;
+        let is_open = self.marks[number as usize].load(SeqCst) != 0;
+        if !is_open {
             return Err(pc);
         }
         step();
@@ -396,7 +384,7 @@ impl<'a> Own<'a> {
             if self.guest.each[self.number].asked.swap(false, SeqCst) {
                 return Left::Interrupted;
             }
-            match Own::pass(vcpu, frame.rip) {
+            match self.pass(frame.rip) {
                 Ok(unit) => frame.rip = unit,
                 Err(pc) => {
                     frame.gpr[0] = pc;
@@ -408,7 +396,7 @@ impl<'a> Own<'a> {
                 frame.eflags &= !Frame::TRAP;
                 return Left::Interrupted;
             }
-            let (pc, by_regions) = self.check(frame.rip);
+            let pc = self.check(frame.rip);
             let el1 = vcpu.private.ctx.has(Ctx::EL1);
             let next = self.list.front().copied();
             let to = match next {
@@ -442,7 +430,7 @@ impl<'a> Own<'a> {
                 }
                 _ if !el1 => {
                     if self.goes_by_itself(vcpu, frame, Ctx::EL1)
-                        && let Some(to) = self.look_up(vcpu, KERNEL, false)
+                        && let Some(to) = self.look_up(vcpu, KERNEL)
                     {
                         frame.rip = to;
                         continue;
@@ -510,7 +498,7 @@ impl<'a> Own<'a> {
                 frame.rip = next;
                 continue;
             }
-            let Some(found) = self.look_up(vcpu, to, el1 || by_regions) else {
+            let Some(found) = self.look_up(vcpu, to) else {
                 frame.gpr[0] = to;
                 return Left::Stub(Stub::Lookup);
             };
@@ -546,14 +534,8 @@ impl Host for Own<'_> {
     }
 
     fn space(&mut self, vcpu: &Vcpu) -> SpaceId {
-        let el1 = vcpu.private.ctx.has(Ctx::EL1);
-        let mut around = self.around();
-        if !el1 {
-            self.codes.share(self.shared, &self.regime, &mut around);
-        }
-        let exact = !el1 || vcpu.private.own_code;
-        self.codes
-            .space(self.shared, &self.regime, &mut around, exact)
+        let is_exact = !vcpu.private.ctx.has(Ctx::EL1);
+        self.codes.space(self.shared, &self.regime, is_exact)
     }
 
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault> {
@@ -564,6 +546,12 @@ impl Host for Own<'_> {
             .codes
             .page(self.shared, &self.regime, &mut around, (va, el0), may_run);
         page.map_err(|fault| Fault(fault.status().into()))
+    }
+
+    fn look(&mut self, pages: &mut [Asked]) {
+        let mut around = self.around();
+        self.codes
+            .look(self.shared, &self.regime, &mut around, pages);
     }
 
     fn copy_code(
@@ -622,7 +610,8 @@ impl Host for Own<'_> {
         let ready = &mut vcpu.private.ready[0];
         self.codes
             .follow(self.shared, (&before, &self.regime), ready);
-        Some(Next::Resume)
+        // As the monitor does after such a write.
+        Some(Next::Goto(vcpu.cpu.pc.wrapping_add(4)))
     }
 
     fn maintain(&mut self, vcpu: &mut Vcpu, _: u32, _: u64) -> Next {
@@ -646,10 +635,8 @@ impl Host for Own<'_> {
                 len: PAGE,
             },
         };
-        let mut around = self.around();
         let ready = &mut vcpu.private.ready[0];
-        self.codes
-            .unmap(self.shared, &self.regime, &mut around, (op, all), ready);
+        self.codes.unmap(self.shared, (op, all), ready);
         self.finish_early();
         Next::Resume
     }
@@ -739,7 +726,6 @@ impl Translate for One {
             out.exits.push(Exit {
                 host,
                 target: i64::from(entry) * 4 + by.cast_signed(),
-                in_rax: false,
             });
             out.code.extend([JMP, 0, 0, 0, 0]);
         }
@@ -772,11 +758,10 @@ impl Addresses for At {
     fn known(&self, _: u32, _: Ctx) -> Option<u64> {
         None
     }
-    fn gates(&self) -> Option<Gates> {
+    fn gates(&self, _: Ctx) -> Option<Gates> {
         Some(Gates {
-            flags: 0,
+            marks: MARKED,
             walk: self.0,
-            lookup: self.0,
         })
     }
 }
@@ -793,12 +778,33 @@ fn area(lines: &mut Vec<Line>, bytes: usize) -> Area {
     unsafe { Area::new(write, write.as_ptr() as u64, lines.len() * 64) }.unwrap()
 }
 
-struct Vcpus(*mut Vcpu);
+/// The mark of run 0.
+const MARKED: u32 = 0x1000;
 
-impl core::ops::Drop for Vcpus {
+/// A vCPU's, none of which is set. They are there for good, so the next run has them again.
+struct Marks(&'static MarkSet);
+
+static UNUSED: Mutex<Vec<&'static MarkSet>> = Mutex::new(Vec::new());
+
+impl Marks {
+    fn unused() -> Marks {
+        let unused = UNUSED.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        Marks(unused.unwrap_or_else(|| {
+            let marks: Vec<AtomicU8> = (0..MARKS).map(|_| AtomicU8::new(0)).collect();
+            let marks: &'static [AtomicU8] = Vec::leak(marks);
+            marks.first_chunk().expect("as many")
+        }))
+    }
+}
+
+impl core::ops::Drop for Marks {
     fn drop(&mut self) {
-        // SAFETY: made of a box, which nobody has any more.
-        drop(unsafe { Box::from_raw(self.0) });
+        // The lowest numbers go first, and there is no room for as many units.
+        for mark in &self.0[..1024] {
+            mark.store(0, Relaxed);
+        }
+        let mut unused = UNUSED.lock().unwrap_or_else(PoisonError::into_inner);
+        unused.push(self.0);
     }
 }
 
@@ -816,42 +822,39 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
         each: (0..count).map(|_| Each::default()).collect(),
         told: AtomicUsize::new(0),
     };
-    let (units, tables) = history.room;
     let table = ENTRIES as usize * size_of::<Entry>();
     let mut memory = [const { Vec::new() }; 4];
     let [code, lookup, kernel, kernel_lookup] = &mut memory;
     let user = Level {
-        code: area(code, units * UNIT),
-        tables: area(lookup, tables * table),
+        code: area(code, history.units * UNIT),
+        tables: area(lookup, table),
     };
     let link = user.code.start();
     let kernel = Level {
         code: area(kernel, 64 * UNIT),
-        tables: area(kernel_lookup, (1 + count) * table),
+        tables: area(kernel_lookup, table),
     };
-    let cache = Cache::new(user, kernel, count, [ENTRIES; 2]).waiting_by(cache::Waits {
+    let marks: Vec<_> = (0..count).map(|_| Marks::unused()).collect();
+    let sets = marks.iter().map(|marks| marks.0).collect();
+    let cache = Cache::new(user, kernel, count, ENTRIES);
+    let cache = cache.marking(sets).waiting_by(cache::Waits {
         name: || 1,
         pause: |_| wait(),
     });
     let shared = Shared::new(cache);
     let plan = Plan::new(Features::default());
-    // Each is there for as long as the regions, which know where its flags are.
-    let vcpus: Vec<_> = (0..count)
-        .map(|_| Vcpus(Box::into_raw(Box::new(Vcpu::RESET))))
-        .collect();
     let tasks = history.cpus.iter().enumerate().map(|(number, cpu)| {
-        let (guest, shared, plan, vcpu) = (&guest, &shared, &plan, &vcpus[number]);
+        let (guest, shared, plan) = (&guest, &shared, &plan);
+        let marks = marks[number].0;
         let task = move || {
-            // SAFETY: there until all are done, and the regions that keep the flags go before it does.
-            let parts = unsafe { &(*vcpu.0).shown.parts };
-            // SAFETY: as above, and this task's alone but for the flags, which are atomic.
-            let vcpu = unsafe { &mut *vcpu.0 };
+            let vcpu = &mut *Box::new(Vcpu::RESET);
             let mut own = Own {
                 number,
+                marks,
                 guest,
                 shared,
                 regime: regime(cpu.0),
-                codes: Codes::new(number, parts),
+                codes: Codes::new(number),
                 list: cpu.1.iter().copied().collect(),
                 to: 0,
                 returns: Vec::new(),

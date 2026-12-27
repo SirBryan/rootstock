@@ -5,9 +5,11 @@ space again once no vCPU can still be inside.
 
 What makes that hard is that ARM code changes while other vCPUs run it. The cache's answer:
 
-- A unit is dropped by cutting every way into it first: links, then lookup table entries, then the unit itself. Units
-  that spaces share are in the tables of hundreds of programs. Only the tables that vCPUs use are cleared at once: who
-  comes to another one first clears it of what went meanwhile.
+- A unit is dropped by cutting every way into it first: links, then its entries in the lookup table, of which there is one
+  for each context, then the unit itself.
+- Code belongs to no program: it is known by its page and the address it is mapped at, and all that have the page there have the
+  same. A vCPU goes there only after a walk of its own through the ARM tables, since the last `TLBI`. That it has done so is a
+  mark that the gate in front of a unit asks for, so a `TLBI` takes marks and leaves the code and what leads to it.
 - Each drop gets a `Moment`. A vCPU calls `quiet` whenever it is outside translated code, and a unit's memory is used
   again only after every vCPU has been quiet since. `passed` tells whether that is so. A `dsb`
   waits for less, `let_go`: that nobody is in translated code who has not been quiet since. A vCPU says by `go_in` and
@@ -25,7 +27,6 @@ It works on two areas of memory for each exception level that its user maps, and
 
 - `src/lib.rs`: `Cache` and all its calls. `src/moments.rs`: who has let go of what.
 - `src/area.rs`, `src/extents.rs`, `src/chunks.rs`, `src/queue.rs`: memory for code, tables and records. `src/lock.rs`: the lock.
-- `src/lookups.rs`: which lookup tables there are, whose, who uses them, and what went lately.
 - `src/placed.rs`: what a vCPU reads without the lock, of the unit that it leaves and of the one it goes to.
 - `src/image.rs`: a unit as bytes, as the cache and the file have it. Of its parts, `src/side.rs` packs the side table, `src/maps.rs` the register maps and `src/source.rs` what it was made from, with `src/sha256.rs`. `src/x86.rs`: the few x86 bytes the cache writes itself.
 - `src/store.rs`: the form in which units are kept in a file. `src/store/kept.rs`: that file while a machine runs: what it

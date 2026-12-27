@@ -453,9 +453,8 @@ mod tests {
             };
             translate(&request, &mut Ahead, &mut unit);
             assert_eq!(unit.check(), Ok(()));
-            let known = unit.exits.iter().filter(|exit| exit.in_rax);
-            let known: Vec<i64> = known.map(|exit| exit.target).collect();
-            assert_eq!(known, [1 << 20].repeat(exits), "{words:x?}");
+            let known = unit.exits.iter().filter(|exit| exit.target == 1 << 20);
+            assert_eq!(known.count(), exits, "{words:x?}");
             let asks = |reloc: &Reloc| {
                 matches!(
                     reloc,

@@ -41,6 +41,8 @@ pub(crate) enum What {
     /// A jump to an address that the unit does not know, and one that it can be linked to.
     Lookup,
     Link,
+    /// A gate that was shut.
+    Shut,
     Svc,
     Eret,
     Hvc,
@@ -72,7 +74,6 @@ pub(crate) enum What {
     Switch,
     CodePage,
     CopyCode,
-    Compare,
     Translate,
     Stored,
     Unmap,
@@ -244,6 +245,7 @@ mod on {
             What::Units(el1) => (1, el1.into()),
             What::Lookup => (2, 0),
             What::Link => (3, 0),
+            What::Shut => (11, 0),
             What::Svc => (4, 0),
             What::Eret => (5, 0),
             What::Hvc => (6, 0),
@@ -265,7 +267,6 @@ mod on {
             What::Watches => (35, 0),
             What::CodePage => (22, 0),
             What::CopyCode => (23, 0),
-            What::Compare => (29, 0),
             What::Translate => (24, 0),
             What::Stored => (26, 0),
             What::Unmap => (27, 0),
@@ -335,6 +336,7 @@ mod on {
                 op.name().map_or_else(|| format!("{op:?}"), String::from)
             }
             10 => "dsb".into(),
+            11 => "shut gate".into(),
             12 => "wfi".into(),
             13 => "wfe, sev or yield".into(),
             40 => "a wait for the kick of a lock".into(),
@@ -443,6 +445,7 @@ mod on {
         tell_if_due(mine().turn(match left {
             Left::Stub(Stub::Lookup) => What::Lookup,
             Left::Stub(Stub::Link) => What::Link,
+            Left::Stub(Stub::Walk) => What::Shut,
             Left::Stub(Stub::Mem(_)) => What::Memory,
             Left::Stub(_) => What::Operate,
             Left::Fault(_) => What::Filled,
@@ -613,7 +616,19 @@ mod on {
         exits::tell();
         samples::tell();
         log::log!("counts: units {:?}", host::kept().tally());
-        log::log!("counts: cache {:?}", host::cache_tally());
+        let cache = host::cache_tally();
+        log::log!("counts: cache {cache:?}");
+        // How often and for how many pages: runs that are new to a vCPU, after a TLBI of a whole space, after one by
+        // address, after another page came.
+        log::log!(
+            "counts: asks {:?}, marked {}, unmarked {}, split {}, moved {}, asleep {}",
+            cache.asks,
+            cache.marked,
+            cache.unmarked,
+            cache.split,
+            cache.taken_over,
+            cache.slept
+        );
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.
         for (word, (times, cycles)) in words.into_iter().take(TOLD) {
             log::log!(

@@ -413,6 +413,19 @@ fn windows(number: u32) -> ! {
     assert_eq!(refused(user, Write, true), FINE);
     assert_eq!(refused(user + shown as u64, Write, true), READ_ONLY);
     assert_eq!(refused(user + private as u64, Read, true), ABSENT);
+    let marks = user - vcpus::VCPU + vcpus::MARKS;
+    for at in [marks, marks + size_of_val(vcpus::marks(number)) as u64 - 1] {
+        assert_eq!(refused(at, Read, true), FINE);
+        assert_eq!(refused(at, Write, true), READ_ONLY);
+    }
+    let theirs = kernel - vcpus::VCPU + vcpus::MARKS;
+    assert_eq!(refused(theirs, Read, false), FINE);
+    assert_eq!(refused(theirs, Write, false), READ_ONLY);
+    vcpus::marks(number)[1].store(5, Relaxed);
+    for marks in [marks, theirs] {
+        assert_eq!(peek(marks) >> 8 & 0xff, 5);
+    }
+    vcpus::marks(number)[1].store(0, Relaxed);
     for part in [cpu, shown, private] {
         assert_eq!(refused(kernel + part as u64, Write, false), FINE);
     }

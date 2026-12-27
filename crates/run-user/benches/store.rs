@@ -26,7 +26,7 @@ mod bench {
     use run_user::{Code, StoreFile, identity};
     use runtime::{Hints, NoPeek, Translate};
     use state::{Features, Plan};
-    use unit::{Ctx, SpaceId, Unit};
+    use unit::{Ctx, Unit};
     use xlate::Translator;
 
     const PAGES: usize = 200;
@@ -102,15 +102,14 @@ mod bench {
         let plan = Plan::new(Features::default());
         let mut translator = Translator::new(plan.clone());
         let (code, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
-        let cache = Cache::new(user, kernel, 1, [4096; 2]);
+        let cache = Cache::new(user, kernel, 1, 4096);
         let place = |page: usize, unit: &Image| {
             let at = page as u64 * cache::PAGE;
-            let (ctx, space) = (Ctx(0), SpaceId(0));
+            let ctx = Ctx(0);
             let key = Key {
                 frame: at,
                 va_page: at,
                 ctx,
-                space,
             };
             cache.place(key, cache.now(), None, unit, &code)
         };
@@ -178,16 +177,15 @@ mod bench {
         }
         // As a start does it when a page's code first runs.
         let (_, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
-        let cache = Cache::new(user, kernel, 1, [4096; 2]);
+        let cache = Cache::new(user, kernel, 1, 4096);
         let mut at_once = Vec::new();
         for (page, words) in pages.iter().enumerate() {
             let at = page as u64 * cache::PAGE;
-            let (ctx, space) = (Ctx(0), SpaceId(0));
+            let ctx = Ctx(0);
             let key = Key {
                 frame: at,
                 va_page: at,
                 ctx,
-                space,
             };
             timed(&mut at_once, || {
                 let digest = PageDigest::of(words);

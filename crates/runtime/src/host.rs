@@ -1,6 +1,7 @@
 //! What a host gives the runtime: the monitor, or a test host such as `run-user`
 //! (docs/interfaces.md, section 6).
 
+use cache::Asked;
 use state::{Cpu, Vcpu};
 use unit::{Ctx, SpaceId, Stub, Unit, Words};
 
@@ -165,11 +166,6 @@ pub struct CodePage {
     pub words: usize,
     /// Its ARM physical address.
     pub frame: u64,
-    /// [`SpaceId::GLOBAL`] if the mapping is. If it is of the vCPU's own space, that is the one that its
-    /// registers name now.
-    pub space: SpaceId,
-    /// The mapping is for every ASID, though the page is in a program's own space.
-    pub for_all: bool,
 }
 
 /// The most words a page has.
@@ -249,12 +245,19 @@ pub trait Host: Memory {
     /// address no instruction has.
     fn empty_returns(&self, el1: bool) -> u64;
 
-    /// The address space the vCPU is in: [`SpaceId::FLAT`] while its MMU is off. In EL1 it may be the last one that this or
-    /// [`Host::code_page`] has said, unless [`Private::own_code`](state::Private::own_code) is set.
+    /// The address space of the program that the vCPU runs: whose code it has found. In EL1 it may be the last one that this
+    /// has said, as what EL1 has found is the same in all of them.
     fn space(&mut self, vcpu: &Vcpu) -> SpaceId;
 
     /// Walks to the page `va` is on, with execute permission for the current context.
     fn code_page(&mut self, vcpu: &Vcpu, va: u64) -> Result<CodePage, Fault>;
+
+    /// Says of some pages of code whether this vCPU's tables lead to them now, and let it run them: the one that
+    /// [`Host::code_page`] has just found, and others near it. Asked under the cache's lock, and only where pages have
+    /// [marks](cache::Cache::marking).
+    fn look(&mut self, pages: &mut [Asked]) {
+        let _ = pages;
+    }
 
     /// Copies the words of the page that [`Host::code_page`] has just found, with volatile reads. It is
     /// asked only when there is no code for them yet.

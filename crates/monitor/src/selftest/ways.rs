@@ -9,7 +9,7 @@ use state::{BIAS, Features, Plan, Vcpu};
 use unit::{Ctx, Home, SpaceId, Stub};
 use xlate::Translator;
 
-use super::units::{Bytes, LOAD, MOV_EAX_7, NOP, STORE, cache, make_cache, place};
+use super::units::{Bytes, LOAD, MOV_EAX_7, NOP, STORE, cache, find, make_cache, place};
 use super::{end, meet};
 use crate::paging::{USER_DATA, map};
 use crate::percpu::{features, me, taken};
@@ -27,8 +27,8 @@ struct Bench {
     vcpu: &'static mut Vcpu,
     /// The next unit's ARM page.
     next: u64,
-    /// Where the second lookup table is, in the RAM: an entry that is no address's.
-    second: u64,
+    /// Where its lookup table is, in the RAM.
+    table: u64,
 }
 
 fn flags(set: u32) -> u64 {
@@ -53,10 +53,6 @@ const fn fault(va: u64, write: bool) -> Left {
 impl Bench {
     /// A frame with a value of its own in every register, for the unit made of `bytes`.
     fn frame(&mut self, bytes: Bytes) -> Box<Frame> {
-        self.frame_in(SpaceId(0), bytes)
-    }
-
-    fn frame_in(&mut self, space: SpaceId, bytes: Bytes) -> Box<Frame> {
         let mut frame = Box::new(Frame::RESET);
         let vectors = if features().has(Features::AVX512) {
             32
@@ -74,7 +70,7 @@ impl Bench {
         frame.eflags = flags(0b1_1010);
         // Towards zero, flushing, with all exceptions noted.
         frame.mxcsr = 0xffff;
-        frame.rip = place(space, self.el, self.next, bytes).host;
+        frame.rip = place(self.el, self.next, bytes).host;
         self.next += ARM_PAGE;
         frame
     }
@@ -92,26 +88,24 @@ impl Bench {
         start::boot().ram.at + (u64::from(self.number()) << 20)
     }
 
-    /// Has the second lookup table be one with this mask, and a program's own the one of the same size behind it.
+    /// Has its lookup table be one with this mask.
     fn show(&mut self, mask: u64) {
         let (shown, private) = (&mut self.vcpu.shown, &mut self.vcpu.private);
-        (shown.second, shown.second_mask) = (self.second, mask);
-        (shown.lookup, shown.lookup_mask) = (self.second + 32, mask);
-        (private.second, private.second_mask) = (self.second, mask);
-        (private.lookup, private.lookup_mask) = (self.second + 32, mask);
+        (shown.lookup, shown.lookup_mask) = (self.table, mask);
+        (private.lookup, private.lookup_mask) = (self.table, mask);
     }
 
-    /// Writes the entries of both, the second one's first.
-    fn tables(&self, entries: [[u64; 2]; 4]) {
-        let Some(at) = guest::ram(self.second) else {
-            log::crash(format_args!("{:#x} is no RAM", self.second))
+    /// Writes its two entries.
+    fn write_table(&self, entries: [[u64; 2]; 2]) {
+        let Some(at) = guest::ram(self.table) else {
+            log::crash(format_args!("{:#x} is no RAM", self.table))
         };
         // SAFETY: the test's own part of the RAM.
-        unsafe { at.cast::<[[u64; 2]; 4]>().write(entries) };
+        unsafe { at.cast::<[[u64; 2]; 2]>().write(entries) };
     }
 
-    fn no_tables(&mut self) {
-        self.tables([[0; 2]; 4]);
+    fn no_table(&mut self) {
+        self.write_table([[0; 2]; 2]);
         self.show(0);
     }
 
@@ -125,11 +119,6 @@ impl Bench {
             assert!(steps < 64, "it goes elsewhere");
         }
         steps
-    }
-
-    fn has_part(&self, va: u64, has: bool) {
-        let part = usize::from(SpaceId::part(va));
-        self.vcpu.shown.parts.0[part].store(u8::from(has), SeqCst);
     }
 
     fn enter(&mut self, frame: &mut Frame) -> Left {
@@ -183,7 +172,7 @@ pub(super) fn run(number: u32) -> ! {
         el: El::El0,
         vcpu,
         next: u64::from(number) << 32,
-        second: start::boot().ram.at + (u64::from(number) << 20) + (1 << 19),
+        table: start::boot().ram.at + (u64::from(number) << 20) + (1 << 19),
     };
     b.show(0);
     for el in [El::El0, El::El1] {
@@ -191,7 +180,7 @@ pub(super) fn run(number: u32) -> ! {
         b.vcpu.private.ctx = if el == El::El1 { Ctx::EL1 } else { Ctx(0) };
         for (name, test) in [
             ("registers", registers as fn(&mut Bench)),
-            ("second table", second_table),
+            ("end of the return stack", unreturned),
             ("jump by register", jump_by_register),
             ("gates", gates),
             ("stubs", stubs),
@@ -256,32 +245,26 @@ fn registers(b: &mut Bench) {
     assert_eq!(frame.v[1], before.v[9]);
 }
 
-/// Two lookup tables with two entries each: the second has [`PC`], and a program's own [`OWN`]. The unit there is this.
-fn two_tables(b: &mut Bench) -> u64 {
+/// A lookup table with two entries, of which one has [`PC`]. The unit there is this.
+fn two_entries(b: &mut Bench) -> u64 {
     let unit = b.frame(Bytes::default().call(Stub::Brk)).rip;
-    let entries = [[PC, 0], [PC, unit], [PC, 0], [OWN, unit]];
-    b.tables(entries);
+    b.write_table([[PC, 0], [PC, unit]]);
     b.show(16);
     unit
 }
 
 /// It is the second in a table with two entries.
 const PC: u64 = 0xffff_fe00_0123_4564;
-/// So is this.
-const OWN: u64 = PC + 8;
-const NEITHER: u64 = PC + 4;
+/// Others that would be in the first, and in the second.
+const NEITHER: [u64; 2] = [PC + 4, PC + 8];
 
-/// [`code::second`] goes on where a table has the ARM address, and leaves with the address where they have another. EL0's
-/// looks into both.
-fn second_table(b: &mut Bench) {
-    let unit = two_tables(b);
+/// [`code::unreturned`] goes on where the table has the ARM address, and leaves with the address where it has another.
+fn unreturned(b: &mut Bench) {
+    let unit = two_entries(b);
     let mut frame = b.frame(Bytes::of(&[NOP]));
-    frame.rip = code::second(b.el);
-    let own = match b.el {
-        El::El0 => Stub::Brk,
-        El::El1 => Stub::Lookup,
-    };
-    for (pc, left) in [(PC, Stub::Brk), (OWN, own), (NEITHER, Stub::Lookup)] {
+    frame.rip = code::unreturned(b.el);
+    let lookup = NEITHER.map(|pc| (pc, Stub::Lookup));
+    for (pc, left) in lookup.into_iter().chain([(PC, Stub::Brk)]) {
         frame.gpr[0] = pc;
         let mut after = frame.clone();
         assert_eq!(b.enter(&mut after), Left::Stub(left), "{pc:#x}");
@@ -291,13 +274,11 @@ fn second_table(b: &mut Bench) {
         same(&after, &frame);
     }
     // One instruction at a time.
-    frame.gpr[0] = PC;
-    assert!(b.steps_to(&mut frame, unit) < 20, "a stub is not that long");
-    b.no_tables();
+    assert!(b.steps_to(&mut frame, unit) < 12, "a stub is not that long");
+    b.no_table();
 }
 
-/// A jump through a register goes by itself to a unit that its table has: in EL0 that is the program's own, but the
-/// region's for a unit of that one, which finds the program's by the stub. In EL1 it is the first.
+/// A jump through a register goes by itself to a unit that the lookup table has.
 fn jump_by_register(b: &mut Bench) {
     const BR_X0: u32 = 0xd61f_0000;
     let plan = Plan::new(features());
@@ -305,61 +286,53 @@ fn jump_by_register(b: &mut Bench) {
         log::crash(format_args!("X0 is in memory"))
     };
     let mut translator = Translator::new(plan);
-    let unit = two_tables(b);
-    let region = SpaceId::region(1);
-    let cases = match b.el {
-        // Each unit's space, what it finds at once, and what by the stub.
-        El::El0 => &[(SpaceId(0), OWN, None), (region, PC, Some(OWN))][..],
-        El::El1 => &[(SpaceId(0), OWN, Some(PC))][..],
-    };
-    for &(space, first, by_stub) in cases {
-        let mut jump = Bytes::default();
-        let mut peek = |_, _: &mut [u8]| false;
-        let ctx = b.vcpu.private.ctx;
-        let made = translator.translate(&[BR_X0], 0, ctx, &Hints::NONE, &mut peek, &mut jump.0);
-        assert!(made, "a unit");
-        let mut frame = b.frame_in(space, jump);
-        for pc in [PC, OWN, NEITHER] {
-            frame.gpr[usize::from(x0)] = pc;
-            let known = pc == first || Some(pc) == by_stub;
-            let left = if known { Stub::Brk } else { Stub::Lookup };
-            assert_eq!(b.enter(&mut frame.clone()), Left::Stub(left), "{pc:#x}");
-            if known {
-                let steps = b.steps_to(&mut frame.clone(), unit);
-                assert_eq!(steps < 14, pc == first, "{pc:#x} in {steps} steps");
-            }
-        }
+    let unit = two_entries(b);
+    let mut jump = Bytes::default();
+    let mut peek = |_, _: &mut [u8]| false;
+    let ctx = b.vcpu.private.ctx;
+    let made = translator.translate(&[BR_X0], 0, ctx, &Hints::NONE, &mut peek, &mut jump.0);
+    assert!(made, "a unit");
+    let mut frame = b.frame(jump);
+    for pc in NEITHER {
+        frame.gpr[usize::from(x0)] = pc;
+        let left = b.enter(&mut frame.clone());
+        assert_eq!(left, Left::Stub(Stub::Lookup), "{pc:#x}");
     }
-    b.no_tables();
+    frame.gpr[usize::from(x0)] = PC;
+    assert_eq!(b.enter(&mut frame.clone()), Left::Stub(Stub::Brk));
+    let steps = b.steps_to(&mut frame, unit);
+    assert!(steps < 14, "{steps} steps");
+    b.no_table();
 }
 
-/// The gate of a region's unit lets those in whose part is the region's, and has the others walk.
+/// The gate of a unit lets the vCPU in that has walked to its page, and has it walk otherwise.
 fn gates(b: &mut Bench) {
-    if b.el == El::El1 {
-        return;
-    }
-    let at = b.next;
-    let found = place(
-        SpaceId::region(1),
-        b.el,
-        at,
-        Bytes::default().call(Stub::Brk),
-    );
-    b.next += ARM_PAGE;
-    // Its own program, as the vCPUs of one share its table, and all would write the same entry.
-    let program = SpaceId::own(1 + b.number() as u16, 0).within(1);
+    let cpu = b.number();
+    // In a page of its own, as all vCPUs have one table.
+    let at = b.next + u64::from(cpu) * ARM_PAGE;
+    let found = place(b.el, at, Bytes::default().call(Stub::Brk));
+    b.next = at + ARM_PAGE;
     let gate = cache()
-        .table(b.number() as usize, program, Ctx(0))
+        .table(b.vcpu.private.ctx)
         .filter(|&table| cache().enter(table, found))
         .and_then(|table| cache().look_up(table, found.pc));
     let Some(gate) = gate else {
-        log::crash(format_args!("a region's unit has no gate"))
+        log::crash(format_args!("a unit has no gate"))
     };
     assert_ne!(gate, found.host);
     let mut frame = b.frame(Bytes::of(&[NOP]));
     frame.rip = gate;
-    for has in [false, true, false] {
-        b.has_part(at, has);
+    for has in [true, false, true] {
+        if has {
+            assert_eq!(find(b.el, at), Some(found));
+        } else {
+            // It is in no program, so it has found this where all have the same.
+            cache().forget(
+                Some(cpu as usize),
+                SpaceId::GLOBAL..=SpaceId::GLOBAL,
+                0..=u64::MAX,
+            );
+        }
         let mut after = frame.clone();
         let left = if has { Stub::Brk } else { Stub::Walk };
         assert_eq!(b.enter(&mut after), Left::Stub(left));
@@ -370,9 +343,7 @@ fn gates(b: &mut Bench) {
         (after.gpr[0], after.eflags) = (frame.gpr[0], frame.eflags);
         same(&after, &frame);
     }
-    b.has_part(at, true);
     assert_eq!(b.steps_to(&mut frame, found.host), 2);
-    b.has_part(at, false);
 }
 
 fn stubs(b: &mut Bench) {
@@ -770,7 +741,7 @@ pub(super) fn wild_kernel(number: u32) -> ! {
             el: El::El1,
             vcpu,
             next: 0,
-            second: 0,
+            table: 0,
         };
         let mut frame = b.frame(Bytes::of(&STORE));
         frame.gpr[7] = start::image();

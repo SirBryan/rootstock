@@ -245,50 +245,36 @@ pub(crate) fn stub_el1(number: u32, called: bool) -> [u8; 32] {
     code.bytes
 }
 
-/// The bytes of [`second`].
-pub(crate) const SECOND_LEN: usize = 96;
+/// The bytes of [`unreturned`].
+pub(crate) const UNRETURNED_LEN: usize = 64;
 
-/// What code of a level does with the ARM address in `rax` that is not in the lookup table it looked into, or for which it
-/// looked into none: goes to the unit that a table has for it, or `leave` bytes on from the start of this. An entry is read
-/// as one, as another vCPU may be writing it. `rcx`, `xmm0` and the flags are nobody's here (docs/interfaces.md, section 3).
-///
-/// In EL0 those who come are a region's units, whose own table is the second, and who has come to the end of the return
-/// stack. In EL1 it is whoever finds nothing in the first.
-pub(crate) fn second(el: El, leave: i32) -> [u8; SECOND_LEN] {
-    let shown = |[at, mask]: [usize; 2]| [at, mask].map(|field| offset_of!(Vcpu, shown) + field);
-    let private =
-        |[at, mask]: [usize; 2]| [at, mask].map(|field| offset_of!(Vcpu, private) + field);
-    let tables = match el {
-        El::El0 => &[
-            shown([offset_of!(Shown, lookup), offset_of!(Shown, lookup_mask)]),
-            shown([offset_of!(Shown, second), offset_of!(Shown, second_mask)]),
-        ][..],
-        El::El1 => &[private([
-            offset_of!(Private, second),
-            offset_of!(Private, second_mask),
-        ])],
-    };
-    let field = |at: usize| (at - BIAS) as u32;
-    let mut code = Bytes::new();
-    for &[at, mask] in tables {
-        code.put(&[0x48, 0x8d, 0x0c, 0x85]).word(0); // lea rcx, [rax * 4]
-        code.put(&[0x48, 0x23, 0x8d]).word(field(mask)); // and rcx, [rbp + mask]
-        code.put(&[0x48, 0x03, 0x8d]).word(field(at)); // add rcx, [rbp + at]
-        code.put(&[0xc5, 0xf9, 0x6f, 0x01]); // vmovdqa xmm0, [rcx]
-        code.put(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc1]); // vmovq rcx, xmm0
-        code.put(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
-        code.put(&[0x75, 8]); // jne behind this
-        code.put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
-        code.put(&[0xff, 0xe1]); // jmp rcx
+/// What code of a level does that has come to the end of the return stack with the ARM address in `rax`: goes to the unit that
+/// the lookup table has for it, or `leave` bytes on from the start of this. An entry is read as one, as another vCPU may be
+/// writing it. `rcx`, `xmm0` and the flags are nobody's here (docs/interfaces.md, section 3).
+pub(crate) fn unreturned(el: El, leave: i32) -> [u8; UNRETURNED_LEN] {
+    let [at, mask] = match el {
+        El::El0 => [offset_of!(Shown, lookup), offset_of!(Shown, lookup_mask)]
+            .map(|field| offset_of!(Vcpu, shown) + field),
+        El::El1 => [
+            offset_of!(Private, lookup),
+            offset_of!(Private, lookup_mask),
+        ]
+        .map(|field| offset_of!(Vcpu, private) + field),
     }
+    .map(|at| (at - BIAS) as u32);
+    let mut code = Bytes::new();
+    code.put(&[0x48, 0x8d, 0x0c, 0x85]).word(0); // lea rcx, [rax * 4]
+    code.put(&[0x48, 0x23, 0x8d]).word(mask); // and rcx, [rbp + mask]
+    code.put(&[0x48, 0x03, 0x8d]).word(at); // add rcx, [rbp + at]
+    code.put(&[0xc5, 0xf9, 0x6f, 0x01]); // vmovdqa xmm0, [rcx]
+    code.put(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc1]); // vmovq rcx, xmm0
+    code.put(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
+    code.put(&[0x75, 8]); // jne behind this
+    code.put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
+    code.put(&[0xff, 0xe1]); // jmp rcx
     let next = code.len as i32 + 5;
     code.put(&[0xe9]).word((leave - next) as u32); // jmp leave
     code.bytes
-}
-
-/// Where [`Shown::parts`] is in a [`Vcpu`].
-pub(crate) const fn parts() -> usize {
-    offset_of!(Vcpu, shown) + offset_of!(Shown, parts)
 }
 
 /// Machine code, one piece after the other; `int3` where there is none.
@@ -801,22 +787,13 @@ fn look_up(vcpu: &Vcpu, pc: u64) -> To {
     let ctx = vcpu.private.ctx.with(vcpu.cpu.float_ctx());
     let ready = vcpu.private.ready[el as usize];
     let good = ready.ctx == ctx && ready.returns != 0;
-    let (shown, private) = (&vcpu.shown, &vcpu.private);
-    let tables = match el {
-        El::El0 => [
-            (shown.second, shown.second_mask),
-            (shown.lookup, shown.lookup_mask),
-        ],
-        El::El1 => [
-            (private.lookup, private.lookup_mask),
-            (private.second, private.second_mask),
-        ],
+    let (at, mask) = match el {
+        El::El0 => (vcpu.shown.lookup, vcpu.shown.lookup_mask),
+        El::El1 => (vcpu.private.lookup, vcpu.private.lookup_mask),
     };
-    // Where its part is not its region's, that one's table is not for it.
-    let but = usize::from(el == El::El0 && !shown.parts.has(pc));
-    let mut tables = tables.into_iter().skip(but).filter(|_| good);
-    let unit = tables.find_map(|(at, mask)| host::cache().look_up_at(ctx, at, mask, pc));
+    let unit = good.then(|| host::cache().look_up_at(ctx, at, mask, pc));
     let returns = if good { ready.returns } else { 0 };
+    let unit = unit.flatten();
     To { el, unit, returns }
 }
 

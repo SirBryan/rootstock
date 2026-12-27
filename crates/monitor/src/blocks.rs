@@ -1,4 +1,4 @@
-//! Which ARM code came from mappings larger than a page.
+//! What a `TLBI` for some addresses drops besides the pages there: which ARM code came from mappings larger than a page.
 //!
 //! A `TLBI` for one address drops the whole mapping that the address is in. The code cache knows its
 //! units by their pages, and once the mapping is gone nobody can say how large it was. So whoever

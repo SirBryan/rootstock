@@ -14,7 +14,7 @@ use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use unit::{Ctx, Row, SpaceId};
+use unit::{Ctx, Row};
 
 use crate::area::{Entry, load_16, store_16};
 use crate::chunks::CHUNK;
@@ -32,11 +32,19 @@ pub(crate) struct Placed {
     pub(crate) code_len: u32,
     /// [`Notes`].
     pub(crate) notes: Box<[u8]>,
+    /// That of its page's run, which says whether a vCPU may enter it, or [`NONE`].
+    pub(crate) number: AtomicU32,
 }
 
 impl Placed {
     pub(crate) fn notes(&self) -> Notes<'_> {
         Notes::of(&self.notes)
+    }
+
+    /// The number of its page's run.
+    pub(crate) fn run(&self) -> Option<u32> {
+        let number = self.number.load(Ordering::Acquire);
+        (number != NONE).then_some(number)
     }
 }
 
@@ -72,25 +80,24 @@ impl Known {
         Known((0..places).map(|_| UnsafeCell::new(EMPTY)).collect())
     }
 
-    fn at(&self, space: SpaceId, ctx: Ctx, pc: u64) -> NonNull<Entry> {
-        let of = u64::from(space.0) << 32 | u64::from(ctx.0);
-        let mixed =
-            (pc >> 2 ^ of.wrapping_mul(0xff51_afd7_ed55_8ccd)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    fn at(&self, ctx: Ctx, pc: u64) -> NonNull<Entry> {
+        let of = u64::from(ctx.0).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        let mixed = (pc >> 2 ^ of).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let place = mixed >> (u64::BITS - self.0.len().ilog2());
         NonNull::from(&self.0[place as usize]).cast()
     }
 
-    fn get(&self, space: SpaceId, ctx: Ctx, pc: u64) -> Entry {
+    fn get(&self, ctx: Ctx, pc: u64) -> Entry {
         step();
         // SAFETY: an entry of the box, which is aligned.
-        unsafe { load_16(self.at(space, ctx, pc)) }
+        unsafe { load_16(self.at(ctx, pc)) }
     }
 
     /// One caller at a time.
-    fn set(&self, space: SpaceId, ctx: Ctx, pc: u64, entry: Entry) {
+    fn set(&self, ctx: Ctx, pc: u64, entry: Entry) {
         step();
         // SAFETY: an entry of the box, which is aligned, in memory that is written to.
-        unsafe { store_16(self.at(space, ctx, pc), entry) };
+        unsafe { store_16(self.at(ctx, pc), entry) };
     }
 }
 
@@ -354,6 +361,11 @@ impl Units {
         }
     }
 
+    /// Its page is of another run now. Somebody may be reading that.
+    pub(crate) fn renumber(&mut self, slot: u32, number: u32) {
+        self.of(slot).number.store(number, Ordering::Release);
+    }
+
     pub(crate) fn generation(&self, slot: u32) -> u32 {
         let slot = self.shared.slot(slot);
         slot.map_or(0, |slot| slot.generation.load(Ordering::Relaxed))
@@ -393,16 +405,16 @@ impl Units {
             host: to.host,
         };
         let known = &self.shared.known;
-        if known.get(key.space, key.ctx, to.pc) != entry {
-            known.set(key.space, key.ctx, to.pc, entry);
+        if known.get(key.ctx, to.pc) != entry {
+            known.set(key.ctx, to.pc, entry);
         }
     }
 
     /// Has no vCPU find it any more, before its unit's generation is another or it is dropped.
-    pub(crate) fn forget(&mut self, key: &Key, pc: u64, host: u64) {
+    pub(crate) fn forget(&mut self, ctx: Ctx, pc: u64, host: u64) {
         let known = &self.shared.known;
-        if known.get(key.space, key.ctx, pc) == (Entry { pc, host }) {
-            known.set(key.space, key.ctx, pc, EMPTY);
+        if known.get(ctx, pc) == (Entry { pc, host }) {
+            known.set(ctx, pc, EMPTY);
         }
     }
 
@@ -459,39 +471,36 @@ impl Left {
         Some((unit.key, to))
     }
 
-    /// The code of an address in a space, or in one that all of its vCPUs share, if a vCPU went there lately and
-    /// its page is awake. `may` as for [`crate::Cache::follow`].
+    /// The code of an address, if a vCPU went there lately and its page is awake. `may` says of its page's number whether
+    /// this one may enter it.
     ///
     /// # Safety
     ///
     /// The calling vCPU is not away.
     pub(crate) unsafe fn known(
         &self,
-        space: SpaceId,
         ctx: Ctx,
         pc: u64,
-        may: impl Fn(u64) -> bool,
+        may: impl Fn(Option<u32>) -> bool,
     ) -> Option<Found> {
         let known = &self.0.known;
-        space.reaches().find_map(|space| {
-            let entry = known.get(space, ctx, pc);
-            if entry.pc != pc || entry.host == 0 || space.as_region().is_some() && !may(pc) {
-                return None;
-            }
-            // SAFETY: the entry was there, so whoever drops the unit waits for this vCPU to be quiet after that.
-            let (slot, unit, _) = unsafe { self.0.at(entry.host) }?;
-            // Others may share the place.
-            if (unit.key.space, unit.key.ctx) != (space, ctx) {
-                return None;
-            }
-            step();
-            let generation = self.0.slot(slot)?.generation.load(Ordering::Acquire);
-            // As long as it is there the generation is that of what is awake. Otherwise it may be a later one.
-            (known.get(space, ctx, pc) == entry).then_some(Found {
-                unit: UnitId { slot, generation },
-                pc,
-                host: entry.host,
-            })
+        let entry = known.get(ctx, pc);
+        if entry.pc != pc || entry.host == 0 {
+            return None;
+        }
+        // SAFETY: the entry was there, so whoever drops the unit waits for this vCPU to be quiet after that.
+        let (slot, unit, _) = unsafe { self.0.at(entry.host) }?;
+        // Another context may share the place.
+        if unit.key.ctx != ctx || !may(unit.run()) {
+            return None;
+        }
+        step();
+        let generation = self.0.slot(slot)?.generation.load(Ordering::Acquire);
+        // As long as it is there the generation is that of what is awake. Otherwise it may be a later one.
+        (known.get(ctx, pc) == entry).then_some(Found {
+            unit: UnitId { slot, generation },
+            pc,
+            host: entry.host,
         })
     }
 }

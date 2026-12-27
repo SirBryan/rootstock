@@ -16,7 +16,7 @@ use crate::lock::Once;
 use crate::paging::{CONSTANTS, Error, TEXT, USER_CONSTANTS, USER_TEXT, map};
 use crate::shares;
 use crate::vcpus::El;
-use crate::way;
+use crate::{vcpus, way};
 
 /// The stubs with a name, by their number.
 const NAMED: [Stub; 22] = [
@@ -50,9 +50,9 @@ const OP: u32 = 32;
 const MEM: u32 = OP + RARE;
 /// In EL0's range, what [`way::land`] says has the place of this stub, which nothing else has.
 const LAND: u32 = OP - 1;
-/// In both ranges, [`way::second`] has the place of these.
-const SECOND: u32 = LAND - (way::SECOND_LEN / STUB) as u32;
-const _: () = assert!(NAMED.len() <= SECOND as usize);
+/// In both ranges, [`way::unreturned`] has the place of these.
+const UNRETURNED: u32 = LAND - (way::UNRETURNED_LEN / STUB) as u32;
+const _: () = assert!(NAMED.len() <= UNRETURNED as usize);
 
 /// Bytes of one stub, and of all.
 const STUB: usize = 32;
@@ -143,12 +143,12 @@ pub(crate) fn make(root: u64, l: &Layout, memory: abi::Span) -> Result<(), Error
             // SAFETY: as above, and inside the stubs' part.
             unsafe { to.cast::<[u8; STUB]>().write(bytes(number, called(stub))) };
         }
-        let to = reach(part.at + u64::from(SECOND) * STUB as u64);
-        let first = -((SECOND as usize * STUB) as i32);
+        let to = reach(part.at + u64::from(UNRETURNED) * STUB as u64);
+        let first = -((UNRETURNED as usize * STUB) as i32);
         // SAFETY: as above.
         unsafe {
-            to.cast::<[u8; way::SECOND_LEN]>()
-                .write(way::second(el, first))
+            to.cast::<[u8; way::UNRETURNED_LEN]>()
+                .write(way::unreturned(el, first))
         };
     }
     let land = reach(code.0[El::El0 as usize].at + u64::from(LAND) * STUB as u64);
@@ -163,9 +163,9 @@ pub(crate) fn land() -> u64 {
     range(El::El0).start + u64::from(LAND) * STUB as u64
 }
 
-/// A stub that looks into the lookup tables for the ARM address in `rax` before it asks.
-pub(crate) fn second(el: El) -> u64 {
-    range(el).start + u64::from(SECOND) * STUB as u64
+/// Where `el` has [`way::unreturned`].
+pub(crate) fn unreturned(el: El) -> u64 {
+    range(el).start + u64::from(UNRETURNED) * STUB as u64
 }
 
 /// Whether the stub is called, and not jumped to.
@@ -209,18 +209,13 @@ pub(crate) unsafe fn levels() -> Option<[Level; 2]> {
 impl Addresses for Code {
     fn stub(&self, stub: Stub, ctx: Ctx) -> Option<u64> {
         let part = self.0[El::of(ctx) as usize];
-        if stub == Stub::Lookup && ctx.has(Ctx::EL1) {
-            return Some(second(El::El1));
-        }
-        // A program's own unit has looked into the table that it fills by asking.
         Some(part.run + u64::from(number(stub)?) * STUB as u64)
     }
 
-    fn gates(&self) -> Option<Gates> {
+    fn gates(&self, ctx: Ctx) -> Option<Gates> {
         Some(Gates {
-            flags: (way::parts() - state::BIAS) as u32,
-            walk: self.stub(Stub::Walk, Ctx(0))?,
-            lookup: second(El::El0),
+            marks: (vcpus::MARKS - vcpus::VCPU) as u32 - state::BIAS as u32,
+            walk: self.stub(Stub::Walk, ctx)?,
         })
     }
 

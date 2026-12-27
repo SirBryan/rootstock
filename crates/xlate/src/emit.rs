@@ -33,15 +33,6 @@ use crate::vector::Zeros;
 /// [`Row::commit`] of an instruction that may always be started again.
 const NEVER: u16 = u16::MAX;
 
-/// How far the table of a program's region is behind its own in the state.
-const SECOND: u32 = {
-    use state::Shown;
-    let own = [offset_of!(Shown, lookup), offset_of!(Shown, lookup_mask)];
-    let second = [offset_of!(Shown, second), offset_of!(Shown, second_mask)];
-    assert!(second[0] - own[0] == second[1] - own[1]);
-    (second[0] - own[0]) as u32
-};
-
 /// What EFLAGS says about NZCV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
@@ -188,8 +179,8 @@ pub(crate) enum Away {
     Through(Stub, u32),
     /// To a stub that does the instruction, after which the vCPU goes on through a lookup.
     For(Stub),
-    /// To the runtime, which does the branch at this word to the address in `rax`, not where the unit was made for.
-    Moved(u32),
+    /// To the runtime, which does the branch at this word to the address in this register, not where the unit was made for.
+    Moved(u32, Gpr),
     /// To the runtime, which does the access by hand, and then to the next instruction by a way out. But if a unit has
     /// written a register of the page tables since the host last followed them, as [`Away::Tables`].
     ByHand(Option<u32>),
@@ -747,15 +738,14 @@ impl<'a> Emitter<'a> {
 
     /// Has the cache let a branch, whose displacement is aligned for it, lead to the code of an ARM word.
     pub(crate) fn exit_from(&mut self, from: Near, word: i64) {
-        self.exit_to(from, word * 4, false);
+        self.exit_to(from, word * 4);
     }
 
-    fn exit_to(&mut self, from: Near, target: i64, in_rax: bool) {
+    fn exit_to(&mut self, from: Near, target: i64) {
         debug_assert!(self.is_ready_to_leave(), "{:?}", self.steps[self.at]);
         self.out.exits.push(Exit {
             host: Asm::displacement(from) - 1,
             target,
-            in_rax,
         });
     }
 
@@ -778,21 +768,18 @@ impl<'a> Emitter<'a> {
         // It moves with the place it was loaded from.
         let by = (pointer.target - pointer.base) as i32;
         self.asm.lea(Width::B64, RCX, Mem::at(base, by));
-        if loaded != RAX {
-            self.asm.mov(Width::B64, RAX, loaded);
-        }
-        self.asm.alu(Width::B64, Alu::Cmp, RCX, RAX);
+        self.asm.alu(Width::B64, Alu::Cmp, RCX, loaded);
         let branch = pointer.load + 1;
         let again = !self.is_tagged(branch);
         let other = if again {
             let other = self.asm.jump_if(Cc::Ne);
-            self.lead_out(other, Away::Moved(branch), false);
+            self.lead_out(other, Away::Moved(branch, loaded), false);
             None
         } else {
             Some(self.asm.skip_if(Cc::Ne))
         };
         let exit = self.asm.exit();
-        self.exit_to(exit, pointer.target, true);
+        self.exit_to(exit, pointer.target);
         if let Some(other) = other {
             self.asm.land(other);
         }
@@ -848,8 +835,11 @@ impl<'a> Emitter<'a> {
                     self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
                     self.look_up(register);
                 }
-                Away::Moved(branch) => {
+                Away::Moved(branch, to) => {
                     self.push_row(self.asm.position(), branch, FlagsAt::Saved, NEVER);
+                    if to != RAX {
+                        self.asm.mov(Width::B64, RAX, to);
+                    }
                     self.stub(Stub::Moved);
                 }
                 Away::Through(stub, back) => {
@@ -1534,8 +1524,7 @@ impl<'a> Emitter<'a> {
         self.stub(Stub::Op(0));
     }
 
-    /// Goes to the code of the ARM address in `register`, or to the runtime for it. In EL0 it looks into the program's own
-    /// lookup table, or where the unit is a region's into that one's.
+    /// Goes to the code of the ARM address in `register`, or to the runtime for it.
     pub(crate) fn look_up(&mut self, register: Gpr) {
         let (table, mask) = if self.ctx.has(Ctx::EL1) {
             (
@@ -1553,11 +1542,6 @@ impl<'a> Emitter<'a> {
         self.asm.lea_scaled(Width::B64, RCX, RAX, 2);
         for (op, field) in [(Alu::And, mask), (Alu::Add, table)] {
             self.asm.alu(Width::B64, op, RCX, Mem::state(field));
-            if !self.ctx.has(Ctx::EL1) {
-                // The displacement is what the instruction ends in.
-                let at = self.asm.position() - 4;
-                self.out.relocs.push(Reloc::Region { at, add: SECOND });
-            }
         }
         // Both halves in one access: another vCPU may be writing the entry.
         self.asm.vector_load(entry, Mem::at(RCX, 0));

@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use cache::store::{Kept, PageDigest};
-use cache::{Addresses, Cache, ExitId, Found, Image, Key, Moment, Origin, PlaceError, Table, Walk};
+use cache::{Addresses, Cache, ExitId, Found, Image, Key, Moment, Origin, PlaceError, Table};
 use state::{Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, Malformed, RegisterMap, SpaceId, Stub, Unit, Words};
 
@@ -61,9 +61,9 @@ pub struct Runtime<'a> {
     stale: [bool; 2],
     /// The moment of the last `quiet`, and what was current then.
     seen: Option<(Moment, SpaceId)>,
-    /// The lookup tables of the current space last used in EL0 and EL1: nearly every system call goes
-    /// from one to the other and back.
-    tables: [Option<(Ctx, [Table; 2])>; 2],
+    /// The lookup tables last used in EL0 and EL1: nearly every system call goes from one to the other and
+    /// back.
+    tables: [Option<Table>; 2],
     /// [`Cache::tables_dropped`], from before they were asked for.
     dropped: u64,
     /// Why the vCPU comes for the code of an address.
@@ -90,7 +90,7 @@ enum Asks {
     Host,
     /// Code that has not found it in its table.
     Code,
-    /// A region's unit at that address, which is not for this program now.
+    /// The gate of the unit at that address, which was shut.
     Gate,
 }
 
@@ -189,71 +189,57 @@ impl<'a> Runtime<'a> {
             return after(host.exception(vcpu, Exception::Misaligned), pc);
         }
         // An exit's number means nothing after a `quiet`.
-        let mut space = host.space(vcpu);
+        let space = host.space(vcpu);
         if self.settle(space) {
             exit = None;
-            // It is in no unit now, and the return stacks are empty.
-            let own = self.tables[1].is_some_and(|(_, [_, own])| own.space() != SpaceId::GLOBAL);
-            vcpu.private.own_code &= own;
         }
         let ctx = ctx(vcpu);
         let asks = core::mem::replace(&mut self.asks, Asks::Host);
         // It may go on in the middle of what one unit has already.
         let returns = exit.is_none() && asks == Asks::Host;
         let mut tries = 0;
-        let (start, [first, second]) = loop {
+        let (start, table) = loop {
             // Translated code would go there without asking, so the way back from a system call or an
             // exception takes no walk and no copy either. An exit is to be linked, which needs the unit. And behind a
             // gate that was shut there is another.
             if exit.is_none()
                 && asks != Asks::Gate
-                && let Some(tables) = self.tables(space, ctx)
-                && let Some(start) = self.look_up(vcpu, tables, pc, asks)
+                && let Some(table) = self.table(ctx)
+                && let Some(start) = self.cache.look_up(table, pc)
             {
-                break (start, tables);
+                break (start, table);
             }
-            let (found, of) = match self.code(vcpu, host, translator, returns, &mut exit) {
+            let found = match self.code(vcpu, host, translator, returns, &mut exit) {
                 Ok(Ok(found)) => found,
                 Ok(Err(fault)) => {
                     return after(host.exception(vcpu, Exception::Fetch(fault)), pc);
                 }
                 Err(stopped) => return Way::Stop(stopped),
             };
-            if ctx.has(Ctx::EL1) && of != SpaceId::GLOBAL {
-                // The table and what is on the return stack are for the space that EL1 was in last.
-                let elsewhere = of != space;
-                if elsewhere {
-                    self.settle(of);
-                    (space, exit) = (of, None);
-                }
-                vcpu.private.own_code = true;
-                if elsewhere {
-                    continue;
-                }
-            }
             // Asked for again, as making room for the code lets go of it.
-            if let Some(tables) = self.tables(space, ctx)
-                && let Some(tables) = self.reach((tables, asks), exit, found, of)
-            {
-                break (found.host, tables);
+            if let Some(table) = self.table(ctx) {
+                // Translated code gets there by itself next time. The cache refuses what another vCPU has just dropped.
+                match exit {
+                    Some(exit) => self.cache.link(exit, found),
+                    None => self.cache.enter(table, found),
+                };
+                break (found.host, table);
             }
             if tries == TRIES {
                 return Way::Stop(Stopped::NoRoom);
             }
             tries += 1;
             exit = None;
-            let moment = self.cache.drop_tables();
+            let moment = self.cache.drop_table(ctx);
             self.wait_for(moment, vcpu, host);
         };
         let el1 = ctx.has(Ctx::EL1);
         if el1 {
             let to = &mut vcpu.private;
-            (to.lookup, to.lookup_mask) = (first.at, first.mask);
-            (to.second, to.second_mask) = (second.at, second.mask);
+            (to.lookup, to.lookup_mask) = (table.at, table.mask);
         } else {
             let to = &mut vcpu.shown;
-            (to.lookup, to.lookup_mask) = (first.at, first.mask);
-            (to.second, to.second_mask) = (second.at, second.mask);
+            (to.lookup, to.lookup_mask) = (table.at, table.mask);
         }
         registers::enter(&mut self.frame, &mut vcpu.cpu, self.plan, start);
         // Before the vCPU runs anything: `jump` goes by `ready` alone, and may be asked before the runtime has settled
@@ -284,7 +270,7 @@ impl<'a> Runtime<'a> {
         self.cache.quiet(self.number);
         // Most drops leave the tables alone, and asking for them takes the cache's lock.
         let dropped = self.cache.tables_dropped();
-        if self.seen.is_none_or(|(_, before)| before != space) || self.dropped != dropped {
+        if self.dropped != dropped {
             self.tables = [None; 2];
             self.dropped = dropped;
         }
@@ -292,74 +278,16 @@ impl<'a> Runtime<'a> {
         true
     }
 
-    /// Has translated code get to `found`, which is of the space `of`, by itself next time. Returns the tables it goes
-    /// on with, which are others if those of the kernel are not for this unit; `None`: there is no room for that.
-    fn reach(
-        &mut self,
-        (tables, asks): ([Table; 2], Asks),
-        exit: Option<ExitId>,
-        found: Found,
-        of: SpaceId,
-    ) -> Option<[Table; 2]> {
-        let [first, _] = tables;
-        if let Some(exit) = exit {
-            self.cache.link(exit, found);
-        } else if let Some(&table) = tables.iter().find(|table| table.space() == of) {
-            // It refuses what another vCPU has just dropped.
-            self.cache.enter(table, found);
-            // The program's own unit that asks looks into its own table alone.
-            if table != first && asks != Asks::Host && of.as_region().is_some() {
-                self.cache.enter(first, found);
-            }
-        } else if first.space() != SpaceId::GLOBAL {
-            // Everybody's, met by a program that is in a region.
-            self.cache.enter(first, found);
-        } else {
-            let own = self.cache.table(self.number, of, first.ctx())?;
-            self.cache.enter(own, found);
-            self.tables[1] = Some((first.ctx(), [first, own]));
-            return Some([first, own]);
+    /// The lookup table of a context.
+    fn table(&mut self, ctx: Ctx) -> Option<Table> {
+        let last = &mut self.tables[usize::from(ctx.has(Ctx::EL1))];
+        if last.is_none_or(|table| table.ctx() != ctx) {
+            *last = self.cache.table(ctx);
         }
-        Some(tables)
+        *last
     }
 
-    /// What the lookup tables have for `pc`: of those of its region only what the vCPU may run now.
-    fn look_up(&self, vcpu: &Vcpu, tables: [Table; 2], pc: u64, asks: Asks) -> Option<u64> {
-        let [first, second] = tables;
-        self.cache.look_up(first, pc).or_else(|| {
-            let is_regions = second.space().as_region().is_some();
-            let may = !is_regions || vcpu.shown.parts.has(pc);
-            let start = self.cache.look_up(second, pc).filter(|_| may)?;
-            if is_regions && asks != Asks::Host {
-                self.cache.enter_shared(tables, pc);
-            }
-            Some(start)
-        })
-    }
-
-    /// The current lookup tables. In EL0 the first is the program's own, for its own units, and the second that of its
-    /// region, for the region's. In EL1 it is the one all spaces share, twice until a unit is met that is not for all.
-    fn tables(&mut self, space: SpaceId, ctx: Ctx) -> Option<[Table; 2]> {
-        let el1 = ctx.has(Ctx::EL1);
-        let last = &mut self.tables[usize::from(el1)];
-        if let Some((its_ctx, tables)) = *last
-            && its_ctx == ctx
-        {
-            return Some(tables);
-        }
-        let tables = if el1 && space != SpaceId::FLAT {
-            [self.cache.table(self.number, SpaceId::GLOBAL, ctx)?; 2]
-        } else {
-            self.cache.tables(self.number, space, ctx)?
-        };
-        // The cache keeps only the last one right. So whatever comes of this, no way into this level that asks nobody
-        // is to lead to the one before.
-        self.stale[usize::from(el1)] = true;
-        *last = Some((ctx, tables));
-        Some(tables)
-    }
-
-    /// Finds the code of `vcpu.cpu.pc` and the space it is of, or has it made. `exit` is forgotten if that took a `quiet`.
+    /// Finds the code of `vcpu.cpu.pc`, or has it made. `exit` is forgotten if that took a `quiet`.
     ///
     /// The vCPU `returns` if no code went there. Then it was mostly stopped there by an interrupt or a fault, which can be
     /// at any instruction, and what follows is in some unit already. Nobody keeps the one for the way back to that, as the
@@ -371,7 +299,7 @@ impl<'a> Runtime<'a> {
         translator: &mut impl Translate,
         returns: bool,
         exit: &mut Option<ExitId>,
-    ) -> Result<Result<(Found, SpaceId), Fault>, Stopped> {
+    ) -> Result<Result<Found, Fault>, Stopped> {
         let (mut tries, mut gave) = (0, false);
         loop {
             let since = self.cache.now();
@@ -381,19 +309,18 @@ impl<'a> Runtime<'a> {
             };
             let offset = vcpu.cpu.pc % (page.words as u64 * 4);
             let (va_page, word) = (vcpu.cpu.pc - offset, (offset / 4) as u32);
-            let (frame, space) = (cache::frame(page.frame, page.words), page.space);
+            let frame = cache::frame(page.frame, page.words);
             let key = Key {
                 frame,
                 va_page,
                 ctx: ctx(vcpu),
-                space,
             };
-            let walk = Walk {
-                since,
-                for_all: page.for_all,
+            let (cache, number) = (self.cache, self.number);
+            let find = |host: &mut _| {
+                cache.find(number, &key, word, since, |pages| Host::look(host, pages))
             };
-            if let Some(found) = self.cache.find(&key, word, walk) {
-                return Ok(Ok((found, space)));
+            if let Some(found) = find(host) {
+                return Ok(Ok(found));
             }
             // A change after the walk is one after `since` as well, so `place` refuses what is made of
             // the wrong words.
@@ -402,9 +329,9 @@ impl<'a> Runtime<'a> {
             }
             let words = &self.words[..page.words];
             if self.cache.compare(frame, since, words)
-                && let Some(found) = self.cache.find(&key, word, walk)
+                && let Some(found) = find(host)
             {
-                return Ok(Ok((found, space)));
+                return Ok(Ok(found));
             }
             // Nothing that follows can do with less than it asks for. Once is enough: what has gone by then is more
             // than one unit takes.
@@ -425,12 +352,8 @@ impl<'a> Runtime<'a> {
             let place = |unit: &Image| {
                 let (cache, addresses) = (self.cache, self.addresses);
                 let digest = kept.map(|(_, digest)| digest);
-                let (id, start) = cache.place(key, walk, digest, unit, addresses)?;
-                Ok(unit.entry(word).map(|entry| Found {
-                    unit: id,
-                    pc: vcpu.cpu.pc,
-                    host: start + u64::from(entry),
-                }))
+                cache.place(key, since, digest, unit, addresses)?;
+                Ok(unit.entry(word).is_some())
             };
             let is_new = kept.is_some() && self.cache.is_new(&key);
             // Those of the file are larger than what is translated now, and there may be too little room for one.
@@ -488,15 +411,22 @@ impl<'a> Runtime<'a> {
                 Some(placed) => placed,
             };
             match placed {
-                // If another vCPU has dropped it already, it is not linked or entered, and this one leaves it when it
-                // is asked to.
-                Ok(Some(found)) => {
-                    if is_new && let Some((kept, digest)) = kept {
-                        self.place_all(host, (key, walk), kept, (digest, words), unit.as_ref());
+                Ok(true) => {
+                    if let Some(found) = find(host) {
+                        if is_new && let Some((kept, digest)) = kept {
+                            self.place_all(
+                                host,
+                                (key, since),
+                                kept,
+                                (digest, words),
+                                unit.as_ref(),
+                            );
+                        }
+                        return Ok(Ok(found));
                     }
-                    return Ok(Ok((found, space)));
+                    // Another vCPU has dropped it already.
                 }
-                Ok(None) => return Err(Stopped::Unit(None)),
+                Ok(false) => return Err(Stopped::Unit(None)),
                 Err(PlaceError::Overtaken) => {}
                 Err(PlaceError::Full) if tries < 2 * TRIES => {
                     tries += 1;
@@ -515,7 +445,7 @@ impl<'a> Runtime<'a> {
     fn place_all(
         &self,
         host: &mut impl Host,
-        (key, walk): (Key, Walk),
+        (key, since): (Key, Moment),
         kept: &Kept<'_>,
         (digest, words): (PageDigest, &[u32]),
         placed: Option<&Image>,
@@ -526,7 +456,7 @@ impl<'a> Runtime<'a> {
             if units.is_empty() {
                 break;
             }
-            let place = || self.cache.place_more(key, walk, &units, self.addresses);
+            let place = || self.cache.place_more(key, since, &units, self.addresses);
             if !host.part(Part::Place, place) {
                 return;
             }
@@ -544,7 +474,8 @@ impl<'a> Runtime<'a> {
             self.cache.quiet(self.number);
             self.cache.pause();
         }
-        // They may have gone since `settle`.
+        // More may have gone since `settle`: from the return stacks, and the tables.
+        self.stale = [true; 2];
         self.tables = [None; 2];
     }
 
@@ -598,8 +529,7 @@ impl<'a> Runtime<'a> {
                 Left::Stub(Stub::Link) => {
                     let exit = ExitId(self.frame.gpr[0] as u32);
                     // SAFETY: the vCPU left by it just now.
-                    let Some((pc, found)) =
-                        (unsafe { self.cache.follow(exit, |pc| vcpu.shown.parts.has(pc)) })
+                    let Some((pc, found)) = (unsafe { self.cache.follow(self.number, exit) })
                     else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
@@ -701,17 +631,13 @@ impl<'a> Runtime<'a> {
         if self.interrupted || !there || !same || !pc.is_multiple_of(4) {
             return None;
         }
-        let (its_ctx, tables) = self.tables[level]?;
-        let (shown, private) = (&vcpu.shown, &vcpu.private);
-        let at = [
-            [shown.lookup, shown.second],
-            [private.lookup, private.second],
-        ][level];
-        if its_ctx != ctx || at != tables.map(|table| table.at) {
+        let table = self.tables[level]?;
+        let at = [vcpu.shown.lookup, vcpu.private.lookup][level];
+        if table.ctx() != ctx || table.at != at {
             return None;
         }
         // SAFETY: the vCPU has been quiet last in `settle`, and goes there now.
-        unsafe { self.cache.follow_in(tables, pc, |pc| shown.parts.has(pc)) }
+        unsafe { self.cache.follow_in(self.number, table, pc) }
     }
 
     /// Goes on at the start of a unit, as an exit of the last one would.

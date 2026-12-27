@@ -42,7 +42,7 @@ mod tests {
     use cache::{Addresses, Area, Cache, Image, Key, Level};
     use runtime::{Hints, Translate};
     use state::{Features, Plan};
-    use unit::{Ctx, SpaceId, Stub, Unit};
+    use unit::{Ctx, Stub, Unit};
     use xlate::{MOST_BYTES, Translator};
 
     use super::*;
@@ -113,7 +113,7 @@ mod tests {
             code: memory.area(first),
             tables: memory.area(first + 1),
         };
-        let cache = Cache::new(level(0), level(2), 1, [16; 2]);
+        let cache = Cache::new(level(0), level(2), 1, 16);
         let identity = Identity {
             translator: 0,
             plan: 0,
@@ -136,7 +136,6 @@ mod tests {
             frame: 0,
             va_page: 0,
             ctx,
-            space: SpaceId(1),
         };
         let before = BYTES.load(Relaxed);
         MOST.store(before, Relaxed);

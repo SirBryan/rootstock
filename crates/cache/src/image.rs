@@ -5,7 +5,7 @@
 //! | Length | of all that follows, 4 bytes |
 //! | Notes | their length and then what is kept beside the code: [`Notes`] |
 //! | Entries | a word and where its code is |
-//! | Ways out | where the branch is in the code, with the top bit for [`Exit::in_rax`], and the ARM word it goes to, counted from the page's first |
+//! | Ways out | where the branch is in the code, and the ARM word it goes to, counted from the page's first |
 //! | Relocations | the places that depend on where the code lies, or on its page's address |
 //! | Words | those it was made from, unless they are left out: the digest in the notes does as well to compare |
 //! | Code | the rest |
@@ -53,8 +53,6 @@ pub(crate) struct Way {
     pub(crate) host: u32,
     /// Counted from the page's first word.
     pub(crate) word: i32,
-    /// [`Exit::in_rax`].
-    pub(crate) in_rax: bool,
 }
 
 impl Image {
@@ -163,7 +161,7 @@ pub(crate) fn write(
     let exits = unit.exits.iter().map(|exit| {
         let word = (exit.target % 4 == 0).then_some(exit.target / 4);
         let word = word.and_then(|word| i32::try_from(word).ok());
-        Ok(way(exit, word.ok_or(Malformed::Exits)?))
+        Ok(way(exit.host, word.ok_or(Malformed::Exits)?))
     });
     let exits = exits.collect::<Result<Vec<_>, _>>()?;
 
@@ -248,19 +246,14 @@ fn fill(bytes: &mut [u8], at: usize) {
     bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
 }
 
-/// In the place of a way out: the unit has its address in `rax`. No code is so long that it needs the bit.
-const IN_RAX: u32 = 1 << 31;
-
-pub(crate) fn way(exit: &Exit, word: i32) -> [u8; 8] {
-    let in_rax = if exit.in_rax { IN_RAX } else { 0 };
-    pair(exit.host | in_rax, word.cast_unsigned())
+pub(crate) fn way(host: u32, word: i32) -> [u8; 8] {
+    pair(host, word.cast_unsigned())
 }
 
 fn way_of(bytes: [u8; 8]) -> Way {
     Way {
-        host: number(&bytes, 0) & !IN_RAX,
+        host: number(&bytes, 0),
         word: number(&bytes, 4).cast_signed(),
-        in_rax: number(&bytes, 0) & IN_RAX != 0,
     }
 }
 
@@ -297,9 +290,7 @@ impl<'a> View<'a> {
         need(notes.pcs().eq(own), Malformed::Relocs)?;
         let sized = |reloc: Option<Reloc>| match reloc {
             Some(Reloc::GuestPc { at, .. }) => inside(at, 8),
-            Some(Reloc::Stub { at, .. } | Reloc::Known { at, .. } | Reloc::Region { at, .. }) => {
-                inside(at, 4)
-            }
+            Some(Reloc::Stub { at, .. } | Reloc::Known { at, .. }) => inside(at, 4),
             None => false,
         };
         need(relocs.all(sized), Malformed::Relocs)?;
@@ -460,7 +451,6 @@ pub(crate) fn unpack(view: &View<'_>) -> Unit {
             .map(|way| Exit {
                 host: way.host,
                 target: i64::from(way.word) * 4,
-                in_rax: way.in_rax,
             })
             .collect(),
         relocs: view.relocs().flatten().collect(),
@@ -476,7 +466,6 @@ fn reloc_code(reloc: Reloc) -> [u8; RELOC] {
         Reloc::GuestPc { at, add } => (GUEST_PC, at, add),
         Reloc::Known { at, id } => (1, at, id.into()),
         Reloc::Stub { at, id } => (2, at, stub_code(id).into()),
-        Reloc::Region { at, add } => (3, at, add.into()),
     };
     let mut bytes = [tag; RELOC];
     bytes[1..5].copy_from_slice(&at.to_le_bytes());
@@ -496,10 +485,6 @@ fn reloc_of(bytes: [u8; RELOC]) -> Option<Reloc> {
         2 => Reloc::Stub {
             at,
             id: stub_of(value.try_into().ok()?)?,
-        },
-        3 => Reloc::Region {
-            at,
-            add: value.try_into().ok()?,
         },
         _ => return None,
     })

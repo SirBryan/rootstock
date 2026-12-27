@@ -8,28 +8,32 @@
 //! | From a vCPU's place in a window | What |
 //! |---|---|
 //! | 0x1000 | [`Vcpu`] |
-//! | 0x10000 | The return stack, 4096 pairs |
+//! | 0x8000 | The return stack, 4096 pairs |
+//! | 0x20000 | In ring 3's, to be read alone: its [`MarkSet`] |
 //!
 //! Every page not named here is unmapped.
 use core::ops::Range;
 use core::sync::atomic::Ordering::{Relaxed, Release};
 
 use abi::Registers;
+use cache::MarkSet;
 use el1::Place;
-use state::{Cpu, Parts, Private, Shown, Vcpu};
+use state::{Cpu, Private, Shown, Vcpu};
 use unit::Ctx;
 
 use crate::heap::{reach, zeroed};
 use crate::layout::{self, Layout, PAGE};
 use crate::lock::Once;
-use crate::paging::{DATA, Error, USER_CONSTANTS, USER_DATA, map};
-use crate::{code, log, way};
+use crate::paging::{CONSTANTS, DATA, Error, USER_CONSTANTS, USER_DATA, map};
+use crate::{code, log};
 
 /// Between one vCPU's place and the next.
 const STRIDE: u64 = 0x40000;
-const VCPU: u64 = 0x1000;
-const RETURNS: u64 = 0x10000;
+pub(crate) const VCPU: u64 = 0x1000;
+const RETURNS: u64 = 0x8000;
 const RETURNS_LEN: u64 = 0x10000;
+pub(crate) const MARKS: u64 = 0x20000;
+const MARKS_LEN: u64 = size_of::<MarkSet>() as u64;
 
 /// The level whose code runs, and so the ring and the window it uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +54,8 @@ impl El {
 struct Memory {
     vcpus: u64,
     returns: u64,
+    /// Of each vCPU, which pages of programs' own code it has found.
+    marks: u64,
     /// Of each vCPU's [`abi::Registers`].
     shown: u64,
 }
@@ -66,6 +72,7 @@ pub(crate) fn make(root: u64, l: &Layout, cpus: u32) -> Result<(), Error> {
     let memory = Memory {
         vcpus: block(cpus * size_of::<Vcpu>() as u64)?,
         returns: block(cpus * 2 * RETURNS_LEN)?,
+        marks: block(cpus * MARKS_LEN)?,
         shown: block(cpus * size_of::<Registers>() as u64)?,
     };
     let (cpu, shown, private) = (
@@ -81,8 +88,20 @@ pub(crate) fn make(root: u64, l: &Layout, cpus: u32) -> Result<(), Error> {
             (user + VCPU, at, cpu, USER_DATA),
             (user + VCPU + cpu, at + cpu, shown, USER_CONSTANTS),
             (user + RETURNS, returns, RETURNS_LEN, USER_DATA),
+            (
+                user + MARKS,
+                memory.marks + n * MARKS_LEN,
+                MARKS_LEN,
+                USER_CONSTANTS,
+            ),
             (kernel + VCPU, at, cpu + shown + private, DATA),
             (kernel + RETURNS, returns + RETURNS_LEN, RETURNS_LEN, DATA),
+            (
+                kernel + MARKS,
+                memory.marks + n * MARKS_LEN,
+                MARKS_LEN,
+                CONSTANTS,
+            ),
         ] {
             // SAFETY: the tables are new, and what ring 3 gets is its own vCPU's part.
             unsafe { map(root, va, pa, len, flags)? };
@@ -97,12 +116,11 @@ pub(crate) fn vcpu(number: u32, el: El) -> *mut Vcpu {
     (place(number, el) + VCPU) as *mut Vcpu
 }
 
-/// Which parts of its region's code it may enter.
-pub(crate) fn parts(number: u32) -> &'static Parts {
-    let parts = vcpu(number, El::El1) as usize + way::parts();
-    // SAFETY: the memory is mapped for good, and all of it are atomics, which any vCPU may write. Whoever has the rest
-    // of the `Vcpu` to itself uses them in no other way.
-    unsafe { &*(parts as *const Parts) }
+/// Which runs of pages of code vCPU `number` may enter.
+pub(crate) fn marks(number: u32) -> &'static MarkSet {
+    let marks = reach(MEMORY.get().marks + u64::from(number) * MARKS_LEN);
+    // SAFETY: `make` made it, for good, and all of it are atomics, which every vCPU uses as such.
+    unsafe { &*marks.cast::<MarkSet>() }
 }
 
 /// Its return stack for `el`, where that level's code has it.
@@ -118,9 +136,9 @@ pub(crate) fn last_pair(number: u32, el: El) -> *mut [u64; 2] {
 }
 
 /// `rsp` for an empty return stack: it points at a pair that no ARM address matches and whose code is
-/// [`code::second`]. The pair is written here each time, as a program may have written over its own.
+/// [`code::unreturned`]. The pair is written here each time, as a program may have written over its own.
 pub(crate) fn empty(number: u32, el: El) -> u64 {
-    let lookup = code::second(el);
+    let lookup = code::unreturned(el);
     // SAFETY: the vCPU's own return stack, and it is in the monitor now.
     unsafe { last_pair(number, el).write([1, lookup]) };
     returns(number, el).end - 16
@@ -213,7 +231,9 @@ fn registers(vcpu: &Vcpu) -> Registers {
 }
 
 const _: () = {
-    assert!(VCPU + (size_of::<Vcpu>() as u64) < RETURNS && RETURNS + RETURNS_LEN < STRIDE);
+    // With a page between them that is not there, for a stack that runs out or over.
+    assert!(VCPU + (size_of::<Vcpu>() as u64) < RETURNS && RETURNS + RETURNS_LEN < MARKS);
+    assert!(MARKS + MARKS_LEN <= STRIDE);
     // Whole pairs, so that the first half of one is what finds no room.
     assert!(RETURNS_LEN.is_multiple_of(16));
 };

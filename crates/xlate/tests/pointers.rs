@@ -126,7 +126,7 @@ fn a_stub_can_be_left_and_entered_again_at_any_instruction() {
     }
 }
 
-/// Translates as [`Translator`], and notes of each unit with a pointer whether it asks for another one with another pointer.
+/// Translates as [`Translator`], and notes of each unit of a stub whether it asks for another one with another pointer.
 struct Noting {
     translator: Translator,
     asks: Rc<RefCell<Vec<bool>>>,
@@ -154,7 +154,8 @@ impl Translate for Noting {
                 }
             )
         };
-        if out.exits.iter().any(|exit| exit.in_rax) {
+        let adrp = |word: u32| word & 0x9f00_0000 == 0x9000_0000;
+        if adrp(words[entry as usize]) {
             self.asks.borrow_mut().push(out.relocs.iter().any(moved));
         }
         done

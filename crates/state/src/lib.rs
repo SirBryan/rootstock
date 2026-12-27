@@ -8,4 +8,4 @@ mod vcpu;
 
 pub use flags::{ARITHMETIC, Flags, Nzcv, to_arm, to_eflags};
 pub use plan::{Features, Plan, host};
-pub use vcpu::{BIAS, Cpu, HOST_REGS, Parts, Private, Ready, Shown, Vcpu};
+pub use vcpu::{BIAS, Cpu, HOST_REGS, Private, Ready, Shown, Vcpu};

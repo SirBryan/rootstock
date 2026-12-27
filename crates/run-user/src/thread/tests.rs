@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU32;
 use std::thread;
 
 use cache::{Cache, ExitId, Found, Image, Key};
-use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Unit};
+use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, Unit};
 
 use runtime::Access;
 
@@ -78,7 +78,6 @@ impl Bytes {
         self.0.exits.push(Exit {
             host: self.0.code.len() as u32,
             target: pages * cache::PAGE as i64,
-            in_rax: false,
         });
         self.then(&[JMP, 0, 0, 0, 0])
     }
@@ -90,7 +89,7 @@ impl Bench {
         Bench {
             thread: Thread::new(code, &plan()).unwrap(),
             code,
-            cache: Cache::new(user, kernel, 1, [16; 2]),
+            cache: Cache::new(user, kernel, 1, 16),
             vcpu: Box::new(Vcpu::RESET),
             next: 0,
         }
@@ -113,7 +112,6 @@ impl Bench {
             frame: self.next,
             va_page: self.next,
             ctx: Ctx(0),
-            space: SpaceId(0),
         };
         self.next += cache::PAGE;
         let since = self.cache.now();
@@ -126,7 +124,7 @@ impl Bench {
                 &self.code,
             )
             .unwrap();
-        self.cache.find(&key, 0, since).unwrap()
+        self.cache.find(0, &key, 0, since, |_| {}).unwrap()
     }
 
     /// A frame with a value of its own in every register, for the unit made of `bytes`.

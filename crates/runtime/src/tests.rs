@@ -9,11 +9,11 @@ use core::ptr::NonNull;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use cache::store::{File, Identity, Room, Sink};
-use cache::{Area, Gates, Level};
-use state::{Cpu, Features, Parts};
+use cache::{Area, Asked, Gates, Level, MarkSet};
+use state::{Cpu, Features};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
 
 use super::*;
@@ -162,11 +162,10 @@ impl Addresses for Stubs {
             .position(|&other| other == stub)
             .map(|at| self.0 + at as u64)
     }
-    fn gates(&self) -> Option<Gates> {
+    fn gates(&self, ctx: Ctx) -> Option<Gates> {
         Some(Gates {
-            flags: 0,
-            walk: self.stub(Stub::Walk, Ctx(0))?,
-            lookup: self.0,
+            marks: 0,
+            walk: self.stub(Stub::Walk, ctx)?,
         })
     }
     fn known(&self, _: u32, _: Ctx) -> Option<u64> {
@@ -233,7 +232,6 @@ fn exit(out: &mut Unit, to: u32) {
     out.exits.push(Exit {
         host: out.code.len() as u32,
         target: i64::from(to) * 4,
-        in_rax: false,
     });
     out.code.extend([JMP, 0, 0, 0, 0]);
 }
@@ -448,9 +446,9 @@ struct Machine<'a> {
     interrupt_at: u64,
     interrupts: u32,
     written: Option<u64>,
-    /// The vCPU's, and that of its page of code.
     space: SpaceId,
-    page_space: SpaceId,
+    /// What the vCPU has found, where gates ask for it.
+    marks: Option<&'static MarkSet>,
     /// A unit was dropped since the last entry, so no return address may be left.
     dropped: bool,
     /// The vCPU has let go of everything since then, so neither level's table and return stack are good.
@@ -459,8 +457,6 @@ struct Machine<'a> {
     recalls: Option<u64>,
     /// That drop, until this vCPU was seen to have let go of it, and whether it has left the unit since.
     recalled: Option<(Moment, bool)>,
-    /// The walks when this vCPU came out of a unit to ask for another.
-    asked_at: Option<u32>,
     /// Both were good at some entry.
     both_ready: bool,
     ctx: Ctx,
@@ -484,7 +480,7 @@ impl Machine<'_> {
     }
 
     /// Runs host code until it leaves.
-    fn execute(&mut self, frame: &mut Frame, parts: &Parts) -> Left {
+    fn execute(&mut self, frame: &mut Frame) -> Left {
         let returns = &mut frame.gpr[usize::from(RETURNS)];
         if core::mem::take(&mut self.dropped) {
             assert_eq!(*returns, SENTINEL, "a return address into a dropped unit");
@@ -570,8 +566,9 @@ impl Machine<'_> {
                 }
                 // A gate's `cmp` of a flag with 0, and `jne`.
                 0x80 => {
-                    let flag = u32::from_le_bytes(bytes(frame.rip + 2));
-                    let shut = parts.0[flag as usize].load(SeqCst) == 0;
+                    let number = u32::from_le_bytes(bytes(frame.rip + 2));
+                    let mark = &self.marks.unwrap()[number as usize];
+                    let shut = mark.load(SeqCst) == 0;
                     frame.eflags = frame.eflags & !ZF | if shut { ZF } else { 0 };
                     frame.rip += 7;
                 }
@@ -593,7 +590,6 @@ impl Machine<'_> {
                         // Behind the others the unit goes on.
                         if matches!(stub, Stub::Link | Stub::Lookup | Stub::Walk) {
                             self.leave_unit();
-                            self.asked_at = Some(self.walks);
                         }
                         return Left::Stub(stub);
                     }
@@ -643,11 +639,12 @@ impl Host for Machine<'_> {
         } else {
             vcpu.shown.lookup
         };
-        let good = [self.space, SpaceId::GLOBAL].map(|space| self.cache.table(1, space, ctx));
-        let is_good = good.iter().flatten().any(|good| good.at == table);
-        // One that had to make room is another one's by now.
-        let full = good.contains(&None);
-        assert!(is_good || full, "the table of a space it is not in");
+        // One that had to make room is another one's by now, and there may be no room for this one.
+        let good = self.cache.table(ctx);
+        assert!(
+            good.is_none_or(|good| good.at == table),
+            "the table of a context it is not in"
+        );
         let [mine, other] = &mut vcpu.private.ready;
         let (mine, other) = if ctx.has(Ctx::EL1) {
             (other, mine)
@@ -666,20 +663,7 @@ impl Host for Machine<'_> {
             frame.gpr[0] = to;
             return Left::Stub(Stub::Lookup);
         }
-        let parts = &vcpu.shown.parts;
-        // None is for an address of the kernel.
-        let shut = self.page_space.as_region().is_some() && !parts.has(PAGE);
-        if let Some(walks) = self.asked_at.take()
-            && shut
-            && !ctx.has(Ctx::EL1)
-        {
-            let by_gate = bytes(frame.rip) == [0x80];
-            assert!(
-                by_gate || self.walks > walks,
-                "the part is not the region's"
-            );
-        }
-        let left = self.execute(frame, parts);
+        let left = self.execute(frame);
         frame.eflags &= !Frame::TRAP;
         left
     }
@@ -690,6 +674,7 @@ impl Host for Machine<'_> {
 
     fn space(&mut self, _: &Vcpu) -> SpaceId {
         self.lookups.set(self.lookups.get() + 1);
+        self.cache.go_to(0, self.space);
         self.space
     }
 
@@ -698,15 +683,17 @@ impl Host for Machine<'_> {
             return Err(Fault(4));
         }
         self.walks += 1;
-        if self.page_space != SpaceId::GLOBAL && self.page_space.as_region().is_none() {
-            self.space = self.page_space;
-        }
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: FRAME,
-            space: self.page_space,
-            for_all: false,
         })
+    }
+
+    fn look(&mut self, pages: &mut [Asked]) {
+        for page in pages {
+            let is_there = (page.key.frame, page.key.va_page) == (FRAME, PAGE);
+            page.found = is_there.then_some(false);
+        }
     }
 
     fn copy_code(
@@ -852,8 +839,10 @@ struct Setup {
     device: bool,
     /// The translator can do a load by hand.
     hands: bool,
-    /// Other address spaces have taken all the room for lookup tables.
+    /// Other contexts have taken all the room for lookup tables.
     crowded: bool,
+    /// The cache says who has found what.
+    marking: bool,
 }
 
 /// Runs the program to its end, and returns how many host instructions that took.
@@ -865,6 +854,7 @@ fn run(limit: usize, code: usize, interrupt_at: u64) -> u64 {
         device: false,
         hands: false,
         crowded: false,
+        marking: false,
     })
     .0
 }
@@ -942,6 +932,7 @@ fn ready<T>(
         device,
         hands,
         crowded,
+        marking,
     } = setup;
     let level = || Level {
         code: area(code),
@@ -952,9 +943,18 @@ fn ready<T>(
     let at = user.code.start() - 64;
     let (addresses, stubs) = (Stubs(at), Stubs(at));
     // The second one is ours, to see which tables there are.
-    let cache = Cache::new(user, kernel, 2, [16; 2]);
+    let mut cache = Cache::new(user, kernel, 2, 16);
+    let mut marks = None;
+    if marking {
+        let sets = [(); 2].map(|()| {
+            let set = Vec::leak((0..cache::MARKS).map(|_| AtomicU8::new(0)).collect());
+            <&MarkSet>::try_from(&*set).unwrap()
+        });
+        marks = Some(sets[0]);
+        cache = cache.marking(sets.into());
+    }
     if crowded {
-        let mut others = (2..).map(|space| cache.table(1, SpaceId(space), Ctx(0)));
+        let mut others = (1..).map(|n| cache.table(Ctx(n << 8)));
         while let Some(Some(_)) = others.next() {}
     }
     let plan = Plan::new(Features::default());
@@ -977,12 +977,11 @@ fn ready<T>(
         interrupts: 0,
         written: None,
         space: SpaceId(1),
-        page_space: SpaceId(1),
+        marks,
         dropped: false,
         let_go: true,
         recalls: None,
         recalled: None,
-        asked_at: None,
         both_ready: false,
         ctx: Ctx(0),
     };
@@ -1035,10 +1034,9 @@ fn no_table_is_walked_where_translated_code_would_not_ask_either() {
             // The first time it enters here, and links what is left.
             run(machine, &last);
             assert_eq!(run(machine, &last), 0, "{limit} in a unit");
-            // Units are there that no table leads to: that takes a walk, but none of the words. Each drop takes
-            // a few, and each context and level has two.
-            for _ in 0..16 {
-                machine.cache.drop_tables();
+            // Units are there that no table leads to: that takes a walk, but none of the words.
+            for ctx in [Ctx(0), Ctx::EL1].repeat(16) {
+                machine.cache.drop_table(ctx);
             }
             machine.copies = 0;
             assert!(run(machine, &last) > 0, "{limit} in a unit, no table");
@@ -1085,168 +1083,91 @@ fn a_page_said_to_change_costs_one_copy_if_its_bytes_are_the_same() {
     }
 }
 
+/// Runs the last part of the program, which drops nothing, from its instruction `first` on.
+fn run_last(
+    (machine, vcpu): (&mut Machine<'_>, &mut Vcpu),
+    (runtime, translator): (&mut Runtime<'_>, &mut Translator),
+    (level, space): (Ctx, SpaceId),
+    first: usize,
+) {
+    let mut starts = machine.expected.iter();
+    let start = starts.position(|&(pc, _)| pc == PAGE + 9 * 4).unwrap();
+    let start = machine.expected[start + first];
+    *vcpu = Vcpu::RESET;
+    vcpu.private.ctx = level;
+    vcpu.cpu.pc = start.0;
+    vcpu.cpu.x[..20].copy_from_slice(&start.1);
+    machine.space = space;
+    (machine.written, machine.walks, machine.copies) = (None, 0, 0);
+    assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+}
+
 #[test]
 fn what_one_space_found_of_the_kernel_every_other_has() {
-    // The last part of the program, which drops nothing.
-    let from = PAGE + 9 * 4;
-    let [one, other, flat, global] = [SpaceId(1), SpaceId(2), SpaceId::FLAT, SpaceId::GLOBAL];
-    // The page's space, the first the vCPU is in, the next, and whether that takes a walk.
-    let cases = [
-        (Ctx::EL1, global, one, other, false),
-        (Ctx::EL1, global, one, flat, true),
-        (Ctx::EL1, one, one, other, true),
-        (Ctx::EL1, flat, flat, one, true),
-        (Ctx(0), global, one, other, true),
-        // With the MMU off a space's own table is the first to be asked.
-        (Ctx::EL1, flat, flat, flat, false),
-    ];
-    for limit in 1..=PROGRAM.len() {
+    for (limit, marking) in (1..=PROGRAM.len()).flat_map(|limit| [(limit, false), (limit, true)]) {
         let setup = Setup {
             limit,
             device: false,
+            marking,
             ..DEVICE
         };
-        for (at, (level, page_space, first, next, walks)) in cases.into_iter().enumerate() {
+        for (level, walks) in [(Ctx::EL1, false), (Ctx(0), true)] {
             ready(setup, None, |machine, vcpu, runtime, translator| {
-                let start = *machine
-                    .expected
-                    .iter()
-                    .find(|&&(pc, _)| pc == from)
-                    .unwrap();
-                machine.page_space = page_space;
                 let mut run = |space| {
-                    *vcpu = Vcpu::RESET;
-                    vcpu.private.ctx = level;
-                    vcpu.cpu.pc = start.0;
-                    vcpu.cpu.x[..20].copy_from_slice(&start.1);
-                    machine.space = space;
-                    (machine.written, machine.walks) = (None, 0);
-                    let stopped = runtime.run(vcpu, machine, translator);
-                    assert_eq!(stopped, Stopped::Left);
-                    assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+                    let of = (level, SpaceId(space));
+                    run_last((machine, vcpu), (runtime, translator), of, 0);
                     machine.walks
                 };
-                assert!(run(first) > 0);
+                assert!(run(1) > 0);
                 // Some are linked only now.
-                run(first);
-                assert_eq!(run(next) > 0, walks, "case {at}, {limit} in a unit");
+                run(1);
+                // All have one table. Without marks nobody asks at a unit that it leads to.
+                assert_eq!(run(2) > 0, walks && marking, "{level:?}, {limit} in a unit");
             });
         }
     }
 }
 
 #[test]
-fn a_program_finds_its_regions_code_without_a_walk_where_the_part_is_the_regions() {
-    // The last part of the program, which drops nothing.
-    let from = PAGE + 9 * 4;
-    for (limit, has) in (1..=PROGRAM.len()).flat_map(|limit| [(limit, true), (limit, false)]) {
+fn a_program_goes_to_what_others_have_found_only_after_a_walk_of_its_own() {
+    for limit in 1..=PROGRAM.len() {
         let setup = Setup {
             limit,
             device: false,
+            marking: true,
             ..DEVICE
         };
         ready(setup, None, |machine, vcpu, runtime, translator| {
-            let first = machine.expected.iter().position(|&(pc, _)| pc == from);
-            let starts = machine.expected[first.unwrap()..].to_vec();
-            machine.page_space = SpaceId::region(3);
-            let mut run = |asid, has, first: usize, limit| {
+            let cache = machine.cache;
+            let mut run = |space, first, limit| {
                 translator.limit = limit;
-                let start = starts[first];
-                *vcpu = Vcpu::RESET;
-                let part = usize::from(SpaceId::part(from));
-                vcpu.shown.parts.0[part].store(u8::from(has), SeqCst);
-                vcpu.cpu.pc = start.0;
-                vcpu.cpu.x[..20].copy_from_slice(&start.1);
-                machine.space = SpaceId::own(asid, 0).within(3);
-                (machine.written, machine.walks) = (None, 0);
-                let stopped = runtime.run(vcpu, machine, translator);
-                assert_eq!(stopped, Stopped::Left);
-                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-                machine.walks
+                let of = (Ctx(0), SpaceId(space));
+                run_last((machine, vcpu), (runtime, translator), of, first);
+                (machine.walks > 0, machine.copies)
             };
-            assert!(run(1, has, 0, limit) > 0);
-            run(1, has, 0, limit);
-            // Another program has it as well.
-            assert_eq!(run(2, has, 0, limit) > 0, !has, "{has}, {limit} in a unit");
-            // The code that its own table has by now is behind a gate.
-            assert!(run(2, false, 0, limit) > 0, "{has}, {limit} in a unit");
+            assert!(run(1, 0, limit).0);
+            run(1, 0, limit);
+            assert_eq!(run(1, 0, limit), (false, 0), "{limit} in a unit");
+            assert_eq!(run(2, 0, limit), (true, 0), "{limit} in a unit");
+            // Each has what it has found when it comes back.
+            assert_eq!(run(2, 0, limit), (false, 0), "{limit} in a unit");
+            assert_eq!(run(1, 0, limit), (false, 0), "{limit} in a unit");
+            // Whatever leads there still, its own table say, asks.
+            let one = SpaceId(1)..=SpaceId(1);
+            let _: Moment = cache.forget(None, one, 0..=u64::MAX);
+            assert_eq!(run(2, 0, limit), (false, 0), "{limit} in a unit");
+            assert_eq!(run(1, 0, limit), (true, 0), "{limit} in a unit");
             // Nor does an exit that nobody has taken yet lead there: those of short units in the middle of others.
             for first in 1..6 {
-                run(2, false, first, 1);
+                run(3, first, 1);
             }
         });
     }
 }
 
 #[test]
-fn a_walk_finds_the_table_of_kernel_code_that_one_space_has() {
-    let from = PAGE + 9 * 4;
-    // Whether the host says only then which space EL1 is in.
-    for (limit, late) in (1..=PROGRAM.len()).flat_map(|limit| [(limit, false), (limit, true)]) {
-        let setup = Setup {
-            limit,
-            device: false,
-            ..DEVICE
-        };
-        ready(setup, None, |machine, vcpu, runtime, translator| {
-            let start = *machine
-                .expected
-                .iter()
-                .find(|&&(pc, _)| pc == from)
-                .unwrap();
-            let mut walks = 0;
-            for _ in 0..3 {
-                *vcpu = Vcpu::RESET;
-                vcpu.private.ctx = Ctx::EL1;
-                vcpu.cpu.pc = start.0;
-                vcpu.cpu.x[..20].copy_from_slice(&start.1);
-                (machine.written, machine.walks) = (None, 0);
-                if late {
-                    machine.space = SpaceId(machine.page_space.0 + 1);
-                }
-                let stopped = runtime.run(vcpu, machine, translator);
-                assert_eq!(stopped, Stopped::Left);
-                assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-                walks = machine.walks;
-            }
-            // One in each of the two contexts that the program has.
-            // To go to another space is to let go of the table.
-            let more = u32::from(late);
-            assert_eq!(walks, 2 + more, "{limit} in a unit");
-        });
-    }
-}
-
-#[test]
-fn kernel_code_dropped_before_its_table_has_it_leaves_the_kernel_that_table() {
-    let setup = Setup {
-        limit: 1,
-        device: false,
-        ..DEVICE
-    };
-    for page_space in [SpaceId::GLOBAL, SpaceId(1)] {
-        ready(setup, None, |machine, vcpu, runtime, translator| {
-            machine.page_space = page_space;
-            vcpu.private.ctx = Ctx::EL1;
-            let tables = runtime.tables(machine.space, Ctx::EL1).unwrap();
-            let (found, of) = runtime
-                .code(vcpu, machine, translator, false, &mut None)
-                .unwrap()
-                .unwrap();
-            // As another vCPU may, between the two.
-            machine.cache.drop_frame(FRAME);
-            let tables = runtime.reach((tables, Asks::Code), None, found, of);
-            let next = runtime.tables(machine.space, Ctx::EL1);
-            for tables in [tables, next] {
-                let spaces = tables.unwrap().map(|table| table.space());
-                assert_eq!(spaces, [SpaceId::GLOBAL, page_space]);
-            }
-        });
-    }
-}
-
-#[test]
-fn a_level_whose_vcpu_has_asked_for_another_table_is_entered_only_by_the_runtime() {
+fn after_a_wait_for_other_vcpus_each_level_is_entered_only_by_the_runtime() {
     let setup = Setup {
         limit: 1,
         device: false,
@@ -1261,16 +1182,17 @@ fn a_level_whose_vcpu_has_asked_for_another_table_is_entered_only_by_the_runtime
         };
         vcpu.private.ctx = Ctx::EL1;
         go(machine, vcpu, runtime);
-        for asks in [false, true] {
+        for waits in [false, true] {
             vcpu.private.ready[0] = Ready {
                 ctx: Ctx(0),
                 returns: 8,
             };
-            if asks {
-                runtime.tables(machine.space, Ctx::TBI).unwrap();
+            if waits {
+                // It may let go of more than the runtime knew of as it began.
+                runtime.wait_for(machine.cache.now(), vcpu, machine);
             }
             // Has the machine see to it that EL0 is not ready.
-            machine.let_go = asks;
+            machine.let_go = waits;
             go(machine, vcpu, runtime);
         }
     });
@@ -1315,7 +1237,6 @@ fn a_vcpu_that_is_asked_between_two_units_lets_go_before_it_runs_the_next() {
                     frame,
                     va_page: PAGE * 2,
                     ctx: Ctx(0),
-                    space: machine.space,
                 };
                 let unit = Unit {
                     code: vec![NOP],
@@ -1351,6 +1272,7 @@ const DEVICE: Setup = Setup {
     device: true,
     hands: true,
     crowded: false,
+    marking: false,
 };
 
 #[test]
@@ -1690,9 +1612,24 @@ fn a_program_larger_than_its_room_still_runs() {
 }
 
 #[test]
-fn a_space_that_finds_no_room_for_its_table_makes_some() {
+fn a_context_that_finds_no_room_for_its_table_makes_some() {
     let crowded = true;
     run_all(Setup { crowded, ..DEVICE });
+}
+
+#[test]
+fn a_program_runs_as_its_instructions_say_where_each_page_has_to_be_found() {
+    let marking = true;
+    run_all(Setup { marking, ..DEVICE });
+    // Each drop has them found again, and there is hardly any room.
+    for lines in 3..26 {
+        run_all(Setup {
+            code: 64 * lines,
+            limit: 1,
+            marking,
+            ..DEVICE
+        });
+    }
 }
 
 /// Or it would be made again each time, and never do it.

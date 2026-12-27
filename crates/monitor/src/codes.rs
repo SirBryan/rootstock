@@ -1,30 +1,44 @@
 //! Which translated code a vCPU may run, and what a `TLBI` or other tables do to that.
 //!
+//! **No vCPU is given what its own walk didn't find.** The cache keeps for each vCPU, and for each space that it has been
+//! in, which code it has found by a walk of its own (`cache::Cache::find`). A `TLBI` takes that back from those that it is
+//! for, and nothing else: the code stays, and all that leads there.
+//!
 //! All that vCPUs share for it is in [`Shared`], and what is one vCPU's in [`Codes`]. The machine around them, with
 //! the ARM tables to read and the other vCPUs to wait for, is [`Around`]: the monitor's own, or a test's that decides
 //! in which order the vCPUs take their steps.
 use core::ops::RangeInclusive;
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::Ordering::SeqCst;
 
-use cache::{Cache, Moment};
-use mmu::{Access, Fault, LastTable, Leaf, Op, Regime, Tables, Walker};
+use cache::{Asked, Cache, Moment};
+use mmu::{Access, Fault, Leaf, Op, Regime, Tables, Walker};
 use runtime::{CodePage, PAGE_WORDS};
-use state::{Parts, Ready};
+use state::Ready;
 use unit::{Ctx, SpaceId};
 
 use crate::blocks::Blocks;
-use crate::lock::Lock;
-use crate::regions::{Code, Member, REGIONS, Regions};
+use crate::lock::{Lock, step};
 use crate::spaces::{Program, Spaces};
 
 /// What the code cache itself sees as one page, in address bits.
 const KNOWN: u32 = cache::PAGE.ilog2();
+
+const ALL: RangeInclusive<u64> = 0..=u64::MAX;
+/// The addresses of the half that programs have, and of the kernel's.
+const LOW: RangeInclusive<u64> = 0..=(1 << 55) - 1;
+const HIGH: RangeInclusive<u64> = 1 << 55..=u64::MAX;
+/// What EL1 has found is not a program's: it is in no program's space.
+const KERNEL: RangeInclusive<SpaceId> = SpaceId::GLOBAL..=SpaceId::GLOBAL;
+const EVERY: RangeInclusive<SpaceId> = SpaceId::own(0, 0)..=SpaceId::GLOBAL;
 
 /// What all vCPUs share.
 pub(crate) struct Shared {
     pub(crate) cache: Cache,
     pub(crate) blocks: Blocks,
     spaces: Lock<Spaces>,
-    regions: Regions,
+    /// Whether EL1 has ever run code from a page of the high half that is one ASID's.
+    kernels_own: AtomicBool,
 }
 
 /// The machine around one vCPU.
@@ -39,38 +53,27 @@ pub(crate) trait Around {
     fn is_held(&self, cpu: usize) -> bool;
 }
 
-/// Drops what the vCPU's tables no longer lead to of the code of some spaces.
-fn look_over(
-    shared: &Shared,
-    regime: &Regime,
-    around: &mut impl Around,
-    spaces: &RangeInclusive<SpaceId>,
-) {
-    around.by_hand(|tables| {
-        let mut walker = Walker::new(tables, regime);
-        shared.cache.look_over(spaces, |key| {
-            let el0 = !key.ctx.has(Ctx::EL1);
-            let leaf = walker.walk(key.va_page, el0).ok()?;
-            let words = 1 << (leaf.bits.min(KNOWN) - 2);
-            let (is_all, global) = (key.space == SpaceId::GLOBAL, leaf.allows.global);
-            let still = cache::frame(leaf.at(key.va_page), words) == key.frame
-                && leaf.check(Access::Fetch, el0, false).is_ok()
-                && (global || !is_all);
-            still.then_some(global && !is_all)
-        });
-    });
+/// The words of the page of code that a mapping is, or that it is a part of.
+fn words(regime: &Regime, leaf: &Leaf) -> usize {
+    // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
+    if leaf.bits < KNOWN && regime.on {
+        PAGE_WORDS / 4
+    } else {
+        PAGE_WORDS
+    }
 }
 
 /// What one vCPU may run.
 pub(crate) struct Codes {
-    /// The space it is in, as far as code goes, and what for. EL1 may use other tables meanwhile: see
+    /// The vCPU's number.
+    number: usize,
+    /// The space it is in, as far as programs' code goes, and what for. EL1 may use other tables meanwhile: see
     /// [`Codes::space`].
     own: Option<(Program, SpaceId)>,
-    /// Which code of other programs its programs run.
-    member: Member,
-    /// The space that it has looked over since it came to these tables and since its last `TLBI` for itself alone. All that
-    /// it can reach there is what its tables have led to at some time since, and ARM lets it keep that.
-    looked: Option<SpaceId>,
+    /// EL1 has found code by the low half's tables, since they were last others.
+    is_low: bool,
+    /// The same of code in the high half that is for one ASID alone, since the vCPU had another ASID.
+    is_own: bool,
     /// The last drop of this vCPU from the code cache that no `dsb` has waited for.
     queued: Option<Moment>,
 }
@@ -96,66 +99,38 @@ impl Shared {
             cache,
             blocks: Blocks::new(),
             spaces: Lock::new(Spaces::new()),
-            regions: Regions::new(REGIONS),
+            kernels_own: AtomicBool::new(false),
         }
-    }
-}
-
-impl Code for Cache {
-    fn drop(&self, region: u8, va: RangeInclusive<u64>) -> Moment {
-        let region = SpaceId::region(region);
-        self.drop_mapping(Some(region..=region), va)
-    }
-
-    fn moment(&self) -> Moment {
-        Cache::moment(self)
     }
 }
 
 impl Codes {
-    /// `parts` is what the vCPU's translated code asks.
-    pub(crate) fn new(number: usize, parts: &'static Parts) -> Codes {
+    pub(crate) fn new(number: usize) -> Codes {
         Codes {
+            number,
             own: None,
-            member: Member::new(number, parts),
-            looked: None,
+            is_low: false,
+            is_own: false,
             queued: None,
         }
     }
 
-    /// The space of the vCPU, whose programs' code [`Codes::share`] has looked at. Unless `exact`, the last one will do.
+    /// The space of the vCPU, for whose programs' code it has the marks from now on. Unless `exact`, the last one will do.
     ///
-    /// While EL1 runs nothing but what all spaces share, the last space is as good as its own. Kernels go
-    /// through others: at a switch between programs, they load the new ASID and the new tables one after the other,
-    /// with empty tables in between.
-    pub(crate) fn space(
-        &mut self,
-        shared: &Shared,
-        regime: &Regime,
-        around: &mut impl Around,
-        exact: bool,
-    ) -> SpaceId {
-        if !regime.on {
-            return SpaceId::FLAT;
-        }
-        let own = match self.own {
+    /// While EL1 runs no program's code, the last space is as good as its own. Kernels go
+    /// through others: at a switch between programs, they load the new ASID and the new tables one after the
+    /// other, with empty tables in between.
+    pub(crate) fn space(&mut self, shared: &Shared, regime: &Regime, exact: bool) -> SpaceId {
+        match self.own {
             Some((_, own)) if !exact => own,
-            _ => self.enter_own(shared, regime, around),
-        };
-        own.within(self.member.region())
+            _ => self.go_to_own(shared, regime),
+        }
     }
 
-    /// Before EL0 runs: goes to the region of the code that its tables have.
-    pub(crate) fn share(&mut self, shared: &Shared, regime: &Regime, around: &mut impl Around) {
-        if !regime.on {
-            return;
-        }
-        let own = self.enter_own(shared, regime, around);
-        let member = &mut self.member;
-        around.by_hand(|tables| {
-            let code = &shared.cache;
-            shared.regions.enter(member, own, regime, tables, code);
-        });
+    /// Whether EL1 may be running code that is another one in another space.
+    #[cfg(target_os = "none")]
+    pub(crate) const fn has_spaces_own(&self) -> bool {
+        self.is_low || self.is_own
     }
 
     /// The page of code at `at`, an address without a tag. `check` says whether it may be run.
@@ -167,65 +142,61 @@ impl Codes {
         (at, el0): (u64, bool),
         check: impl Fn(&Leaf) -> Result<(), Fault>,
     ) -> Result<CodePage, Fault> {
-        /// Stands for the space that the vCPU is in.
-        const OWN: SpaceId = SpaceId::own(0, 0);
-        let member = &self.member;
-        let mut page = around.by_hand(|tables| {
-            let walk = || loop {
-                let (leaf, place) = Walker::new(tables, regime)
-                    .walk_in_last(at, el0)
-                    .and_then(|found| check(&found.0).map(|()| found))?;
+        let leaf = around.by_hand(|tables| {
+            loop {
+                let leaf = Walker::new(tables, regime).walk(at, el0)?;
+                check(&leaf)?;
                 if leaf.bits <= KNOWN || shared.blocks.note(at, leaf.bits) {
-                    return Ok::<(Leaf, Option<(LastTable, u64)>), Fault>((leaf, place));
+                    return Ok(leaf);
                 }
-            };
-            let (leaf, is_shared) = if el0 && regime.on && is_low(at) {
-                let code = &shared.cache;
-                shared.regions.find(member, at, tables, walk, code)?
-            } else {
-                (walk()?.0, false)
-            };
-            // With the MMU off, a walk speaks of 4 KiB only because nothing says more.
-            let words = if leaf.bits < KNOWN && regime.on {
-                PAGE_WORDS / 4
-            } else {
-                PAGE_WORDS
-            };
-            let page = CodePage {
-                words,
-                frame: leaf.at(at) & !(words as u64 * 4 - 1),
-                space: if !regime.on {
-                    SpaceId::FLAT
-                } else if is_shared {
-                    SpaceId::region(member.region())
-                } else if leaf.allows.global && !is_low(at) {
-                    SpaceId::GLOBAL
-                } else {
-                    OWN
-                },
-                for_all: leaf.allows.global && is_low(at) && regime.on && !is_shared,
-            };
-            Ok(page)
+            }
         })?;
-        if page.space == OWN {
-            let own = self.enter_own(shared, regime, around);
-            page.space = own.within(self.member.region());
+        if !el0 && is_low(at) {
+            self.is_low = true;
         }
-        Ok(page)
+        let words = words(regime, &leaf);
+        Ok(CodePage {
+            words,
+            frame: leaf.at(at) & !(words as u64 * 4 - 1),
+        })
     }
 
-    /// Goes to the space of the tables that are used now, if it is not there. If this vCPU has just come to them, or has
-    /// done a `TLBI` for itself alone, it looks over the code there: some may be awake for others that keep a page which
-    /// has changed, and nobody waits for this one when they let go of it.
-    fn enter_own(&mut self, shared: &Shared, regime: &Regime, around: &mut impl Around) -> SpaceId {
-        let own = self.go_to_own(shared, regime);
-        if self.looked != Some(own) {
-            look_over(shared, regime, around, &own.in_any());
-            self.looked = Some(own);
-        }
-        own
+    /// Looks whether the vCPU's tables lead to some pages of code now, and let it run them. Under the cache's lock.
+    pub(crate) fn look(
+        &mut self,
+        shared: &Shared,
+        regime: &Regime,
+        around: &mut impl Around,
+        pages: &mut [Asked],
+    ) {
+        around.by_hand(|tables| {
+            let mut walker = Walker::new(tables, regime);
+            for page in pages {
+                let (key, el0) = (page.key, !page.key.ctx.has(Ctx::EL1));
+                let leaf = loop {
+                    let leaf = walker.walk(key.va_page, el0).ok().filter(|leaf| {
+                        cache::frame(leaf.at(key.va_page), words(regime, leaf)) == key.frame
+                            && leaf.check(Access::Fetch, el0, false).is_ok()
+                    });
+                    // As in `page`: this vCPU may have it from a larger mapping than all before.
+                    let is_known = |bits| bits <= KNOWN || shared.blocks.note(key.va_page, bits);
+                    if leaf.is_none_or(|leaf| is_known(leaf.bits)) {
+                        break leaf;
+                    }
+                    walker = Walker::new(tables, regime);
+                };
+                page.found = leaf.map(|leaf| leaf.allows.global);
+                let is_kernels = !el0 && !is_low(key.va_page) && page.found == Some(false);
+                self.is_own |= is_kernels;
+                if is_kernels && !shared.kernels_own.load(SeqCst) {
+                    step();
+                    shared.kernels_own.store(true, SeqCst);
+                }
+            }
+        });
     }
 
+    /// Goes to the space of the tables that are used now, if it is not there.
     fn go_to_own(&mut self, shared: &Shared, regime: &Regime) -> SpaceId {
         let to = program(regime);
         if let Some((program, own)) = self.own
@@ -247,99 +218,85 @@ impl Codes {
                 continue;
             };
             // No vCPU is in it, so nobody is to let go of anything before the number is given again.
-            let _: Moment = shared.cache.drop_spaces(space.in_any());
+            let _: Moment = shared.cache.forget(None, space..=space, ALL);
             spaces.lock().left(Some(space.asid()), ticket);
         };
         self.own = Some((to, own));
+        shared.cache.go_to(self.number, own);
         own
     }
 
-    /// The regime has changed. `ready` is what an ERET to EL0 goes on with.
+    /// The regime has changed. `ready` is what an ERET to EL0 goes on with. EL1 leaves the code that it is
+    /// in, as it may not find it any more.
     pub(crate) fn follow(
         &mut self,
         shared: &Shared,
         (before, now): (&Regime, &Regime),
         ready: &mut Ready,
     ) {
-        // Whatever says where EL0's code is.
+        // Whatever says where EL0's code is, and where EL1's.
         let low = |regime: &Regime| Regime {
             high: None,
             ..*regime
         };
+        let high = |regime: &Regime| Regime {
+            low: None,
+            asid: 0,
+            ..*regime
+        };
         if low(before) != low(now) {
-            shared.regions.leave(&mut self.member);
-            self.looked = None;
             // EL0's return stack and lookup table are another program's now, and an ERET may go on with them
             // without asking for the space. This has it ask.
             *ready = Ready::NOT;
         }
+        if low(before) != low(now) && core::mem::take(&mut self.is_low) {
+            self.forget(shared, KERNEL, LOW);
+        }
+        // No TLBI comes with another ASID, and the kernel's code that is one ASID's alone may be other code there.
+        let has_other = before.asid != now.asid && self.is_own;
+        if high(before) != high(now) || has_other {
+            self.is_own = false;
+            self.forget(shared, KERNEL, HIGH);
+        }
     }
 
-    /// Sees to the code that programs share, when mappings of these addresses are dropped, `all` vCPUs' or this
-    /// one's: those of an ASID, which has none of a global page, or of every one.
-    fn unshare(
-        &mut self,
-        shared: &Shared,
-        around: &mut impl Around,
-        (va, asid, all): (&RangeInclusive<u64>, Option<u16>, bool),
-        ready: &mut Ready,
-    ) {
-        let (regions, member) = (&shared.regions, &mut self.member);
-        if !all {
-            if asid.is_some() {
-                member.look_again();
+    /// This vCPU alone has to find what is at these addresses again before it runs it.
+    fn forget(&self, shared: &Shared, spaces: RangeInclusive<SpaceId>, va: RangeInclusive<u64>) {
+        let _: Moment = shared.cache.forget(Some(self.number), spaces, va);
+    }
+
+    /// Mappings were dropped, `all` vCPUs' or this one's: whoever wants to run the code that was reached by them has to find
+    /// it by a walk again.
+    pub(crate) fn unmap(&mut self, shared: &Shared, (op, all): (Op, bool), ready: &mut Ready) {
+        let (cache, blocks) = (&shared.cache, &shared.blocks);
+        // An ASID's goes in all of its spaces: the kernel says nothing of tables. EL1 uses them all, one after the other.
+        // Asked after the cache's lock was held for the drop. Who notes such code later has the lock after that, and then sees
+        // ARM's tables as they are now.
+        let kernels = || {
+            step();
+            if shared.kernels_own.load(SeqCst) {
+                ALL
             } else {
-                regions.dropped(member, va);
+                LOW
             }
+        };
+        if !all {
+            // Its return stack leads into code, behind the gates.
             *ready = Ready::NOT;
+            match op {
+                Op::All => self.forget(shared, EVERY, ALL),
+                Op::Space(asid) => {
+                    self.forget(shared, SpaceId::all_of(asid), ALL);
+                    self.forget(shared, KERNEL, kernels());
+                }
+                Op::Range { va, len, .. } => {
+                    // Which pages are global there, is not known of so many at once.
+                    let (first, last) = blocks.around(va, va.saturating_add(len - 1));
+                    self.forget(shared, EVERY, first..=last);
+                }
+            }
             return;
         }
-        let (last, own) =
-            around.by_hand(|tables| regions.look(member, va, asid, tables, &shared.cache));
-        if own {
-            *ready = Ready::NOT;
-        }
-        if let Some(moment) = last {
-            self.queue(moment);
-        }
-    }
-
-    /// This vCPU has dropped its mappings of an ASID, or all it has. Kernels do so at switches between programs, and
-    /// for the others nothing has changed. So its code stays, but this vCPU looks whether its own tables lead there
-    /// still: now for the kernel's, and for a program's before it next runs that.
-    fn look_again(
-        &mut self,
-        shared: &Shared,
-        regime: &Regime,
-        around: &mut impl Around,
-        asid: Option<u16>,
-        ready: &mut Ready,
-    ) {
-        self.looked = None;
-        // Of the code that programs share, what this one's tables lead to.
-        self.unshare(shared, around, (&(0..=u64::MAX), asid, false), ready);
-        if asid.is_none() && regime.on {
-            look_over(shared, regime, around, &(SpaceId::GLOBAL..=SpaceId::GLOBAL));
-        }
-    }
-
-    /// Mappings were dropped, `all` vCPUs' or this one's: so is the code that was reached by them.
-    pub(crate) fn unmap(
-        &mut self,
-        shared: &Shared,
-        regime: &Regime,
-        around: &mut impl Around,
-        (op, all): (Op, bool),
-        ready: &mut Ready,
-    ) {
-        match op {
-            Op::All if !all => return self.look_again(shared, regime, around, None, ready),
-            Op::Space(asid) if !all => {
-                return self.look_again(shared, regime, around, Some(asid), ready);
-            }
-            _ => {}
-        }
-        let cache = &shared.cache;
         // Of `asid`, or of all.
         let leave = |asid, drop: &dyn Fn() -> Moment| {
             let ticket = shared.spaces.lock().leave(asid);
@@ -347,25 +304,15 @@ impl Codes {
             shared.spaces.lock().left(asid, ticket);
             moment
         };
-        // Translated code is every vCPU's, so it goes for all. An ASID's goes in all of its spaces: the kernel
-        // says nothing of tables.
         let dropped = match op {
-            Op::All => {
-                self.unshare(shared, around, (&(0..=u64::MAX), None, all), ready);
-                leave(None, &|| cache.drop_mapping(None, 0..=u64::MAX))
-            }
-            Op::Space(asid) => {
-                let whose = (&(0..=u64::MAX), Some(asid), all);
-                self.unshare(shared, around, whose, ready);
-                leave(Some(asid), &|| cache.drop_spaces(SpaceId::all_of(asid)))
-            }
+            Op::All => leave(None, &|| cache.forget(None, EVERY, ALL)),
+            Op::Space(asid) => leave(Some(asid), &|| {
+                let its = cache.forget(None, SpaceId::all_of(asid), ALL);
+                its.max(cache.forget(None, KERNEL, kernels()))
+            }),
             Op::Range { asid, va, len } => {
-                let last = va.saturating_add(len - 1);
-                let (first, last) = shared.blocks.around(va, last);
-                if is_low(first) {
-                    self.unshare(shared, around, (&(first..=last), None, all), ready);
-                }
-                cache.drop_mapping(asid.map(SpaceId::all_of), first..=last)
+                let (first, last) = blocks.around(va, va.saturating_add(len - 1));
+                cache.unmark(asid.map(SpaceId::all_of).as_ref(), first..=last)
             }
         };
         self.queue(dropped);
