@@ -9,7 +9,8 @@ use std::vec::Vec;
 
 use super::guest::{All, Do, History, KERNEL_FRAME, KERNEL_TABLE, run};
 use super::tlb::{
-    Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, block, page, table, unused,
+    Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, ROW, block, page, page_of_row, table,
+    unused,
 };
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
@@ -3976,6 +3977,92 @@ fn a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it() {
                 });
             }
         }
+    }
+}
+
+/// Pages in a row are found by one mapping for all, and who gives its marks back comes in again as its table says what it said. That
+/// is no walk, so nobody notes then that a `TLBI` for another page of the row is for these too: the walk before has to have done it.
+/// The first who finds the pages has them one by one.
+#[test]
+fn who_comes_back_to_pages_in_a_row_hears_of_a_tlbi_for_another_one_of_them() {
+    let range = Drop::Pages {
+        va: 0,
+        count: PART / PAGE + PAGES,
+        asid: None,
+    };
+    let own = [Tlbi(range, All::Here), Dsb];
+    let runs = [Run(0), Run(PART), Run(PART + PAGE)];
+    let mut words = tables(&[&[Some(0), Some(1)], &[Some(2), Some(3)], &[None]], false);
+    for n in 0..PAGES {
+        words.insert(last(1) + n * 8, page_of_row(LARGE + n * PAGE, false));
+        words.insert(last(3) + n * 8, page(LARGE + n * PAGE, false));
+        words.insert(last(4) + n * 8, page(frame(20 + n), false));
+    }
+    let drops = [(Some(1), false), (None, false), (Some(1), true)];
+    for (asid, waits) in drops {
+        let change = [
+            // Before the vCPU is there again, or behind it.
+            Await(if waits { 3 } else { 2 }),
+            Write(root(0) + 8, 0),
+            Dsb,
+            Tlbi(page_of(PART + 3 * PAGE, asid, false), EVERYWHERE),
+            Dsb,
+            Write(root(0) + 8, to(Some(4))),
+            Dsb,
+        ];
+        let its = [&[Await(1)], &runs[..], &[Tell], &own, &runs, &[Tell], &runs];
+        hold(&History {
+            words: words.clone(),
+            cpus: vec![
+                (B, [&runs[..], &[Tell], &runs].concat()),
+                (A, [&its.concat()[..], &runs].concat()),
+                (C, change.to_vec()),
+            ],
+            units: 48,
+        });
+    }
+}
+
+/// Two vCPUs find a page by the first larger mapping in a part, for two programs. For one of them it changes, and the `TLBI`, which names a
+/// page without code, saw nobody's note of such a mapping. If the other program's vCPU notes it next, that is no word for the first
+/// one, which has walked before the change: it must not take that for a note from before its walk.
+#[test]
+fn who_finds_the_first_larger_mapping_walks_again_whoever_notes_it() {
+    let mut words = tables(&[&[None], &[Some(2), Some(3)], &[None]], true);
+    for n in 0..PAGES {
+        words.insert(last(1) + n * 8, page_of_row(LARGE + n * PAGE, true));
+        words.insert(last(3) + n * 8, page(LARGE + n * PAGE, true));
+        words.insert(last(4) + n * 8, page_of_row(LARGE + ROW + n * PAGE, true));
+    }
+    for (before, after) in [
+        (to(Some(1)), to(Some(4))),
+        (block(LARGE, true), block(LARGE + PART, true)),
+    ] {
+        words.extend([(root(0) + 8, before), (root(2) + 8, before)]);
+        let change = [
+            Await(1),
+            Write(root(0) + 8, 0),
+            Dsb,
+            Tlbi(page_of(PART + 3 * PAGE, Some(1), false), EVERYWHERE),
+            Dsb,
+            Write(root(0) + 8, after),
+            Dsb,
+        ];
+        // The code is there already, found page by page.
+        let there = [Run(PART), Run(PART + PAGE), Do::Program(A)];
+        let begins = [Tlbi(Drop::All, All::Here), Dsb, Start];
+        let runs = [Run(PART), Run(PART)];
+        let history = History {
+            words: words.clone(),
+            cpus: vec![
+                (B, [&there[..], &begins, &runs].concat()),
+                (C, vec![Await(1), Run(PART)]),
+                (C, change.to_vec()),
+            ],
+            units: 32,
+        };
+        hold(&history);
+        hold_stops(&history, &[(0, 1, 150)], &[2, 1, 0]);
     }
 }
 

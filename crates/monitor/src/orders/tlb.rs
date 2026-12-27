@@ -25,6 +25,10 @@ const VALID: u64 = 3;
 const BLOCK: u64 = 1;
 const USED: u64 = 1 << 10;
 const NOT_GLOBAL: u64 = 1 << 11;
+/// The 128 entries around this one lead to memory in a row, so a TLB may have one entry for all.
+const IN_A_ROW: u64 = 1 << 52;
+/// What such entries are for together.
+pub(crate) const ROW: u64 = 128 * PAGE;
 
 /// An entry for a page that EL0 may read and run.
 pub(crate) const fn page(frame: u64, global: bool) -> u64 {
@@ -45,6 +49,11 @@ pub(crate) const fn table(at: u64) -> u64 {
 /// An entry of a first table that is for all its pages at once.
 pub(crate) const fn block(frame: u64, global: bool) -> u64 {
     page(frame, global) & !VALID | BLOCK
+}
+
+/// The same for one of many pages in a row, the first of which is a multiple of [`ROW`] here and there.
+pub(crate) const fn page_of_row(frame: u64, global: bool) -> u64 {
+    page(frame, global) | IN_A_ROW
 }
 
 const fn leads_to(entry: u64) -> Option<u64> {
@@ -196,8 +205,14 @@ impl Tlb {
                 let entries = words.all(table + n * 8);
                 let is_page = |entry: &u64| leads_to(*entry).is_some() && entry & USED != 0;
                 let pages = entries.filter(is_page);
-                self.pages
-                    .extend(pages.map(|entry| Mapping::new(entry, asid, (at, PAGE))));
+                self.pages.extend(pages.map(|entry| {
+                    if entry & IN_A_ROW == 0 {
+                        return Mapping::new(entry, asid, (at, PAGE));
+                    }
+                    let mut row = Mapping::new(entry, asid, (at / ROW * ROW, ROW));
+                    row.frame = row.frame / ROW * ROW;
+                    row
+                }));
             }
         }
     }
@@ -495,6 +510,26 @@ mod tests {
         cpus.done(0);
         assert_eq!(cpus.frames(1, 0), [NEW]);
         assert_eq!(cpus.frames(1, PAGE), []);
+    }
+
+    #[test]
+    fn pages_in_a_row_go_with_a_tlbi_for_any_of_them() {
+        let entries = (0..PAGES).map(|n| (TABLE + n * 8, page_of_row(OLD + n * PAGE, false)));
+        let words = entries.chain([(ROOT, table(TABLE))]).collect();
+        let mut cpus = Cpus::new(words, &[(1, ROOT), (1, ROOT)]);
+        assert_eq!(cpus.frames(1, PAGE), [OLD + PAGE]);
+        cpus.write(0, ROOT, 0);
+        cpus.done(0);
+        for (va, left) in [(ROW, 1), (3 * PAGE, 0)] {
+            let drop = Drop::Page {
+                va,
+                asid: Some(1),
+                last: false,
+            };
+            cpus.tlbi(0, drop, true);
+            cpus.done(0);
+            assert_eq!(cpus.frames(1, PAGE).len(), left, "{va:#x}");
+        }
     }
 
     #[test]

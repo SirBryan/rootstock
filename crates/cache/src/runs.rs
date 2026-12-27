@@ -143,6 +143,10 @@ pub(crate) struct Runs {
     pub(crate) looked: [AtomicU64; 2],
     /// As [`Tally::named`](crate::Tally::named).
     pub(crate) named: [AtomicU64; 2],
+    /// How often it was noted of a run that somebody has found a page by a larger mapping than all before, or by the first global
+    /// one. Who had walked to it before must not take that for its own note: a `TLBI` in between may have been for the mapping, by an
+    /// address or an ASID that said nothing of the page then, so that nobody was told.
+    noted: AtomicU64,
     /// How vCPUs wait for one of these locks.
     waits: Waits,
 }
@@ -567,6 +571,7 @@ impl Runs {
             unmarked: AtomicU64::new(0),
             looked: [const { AtomicU64::new(0) }; 2],
             named: [const { AtomicU64::new(0) }; 2],
+            noted: AtomicU64::new(0),
             waits,
         }
     }
@@ -858,10 +863,11 @@ impl Runs {
                 (seen.to == Some(*at)).then(|| Arc::clone(says))
             });
             vcpu.asks[why].0 += 1;
-            let (end, times) = (run.end(), vcpu.times);
+            let (end, times, noted) = (run.end(), vcpu.times, self.noted.load(Ordering::SeqCst));
             run.read = end;
             // The last time nobody gets in between.
             let kept = (tries > TRIES).then_some((run, vcpu));
+            let may_be_noted = kept.is_none();
             let is_own = |by: Mapping| is_common && !by.global;
             let stands = |page: &Asked| page.found.is_some_and(|by| !is_own(by));
             let mut walked = 0;
@@ -940,7 +946,8 @@ impl Runs {
             if key.is_some_and(|key| run.pages.get(key).is_none()) || run.pages.all.is_empty() {
                 return Asking::Gone;
             }
-            if vcpu.times != times {
+            let is_noted = may_be_noted && self.noted.load(Ordering::SeqCst) != noted;
+            if vcpu.times != times || is_noted {
                 continue;
             }
             if run.end() == end {
@@ -1529,7 +1536,9 @@ impl Cache {
                 let Some(&(number, _)) = pages.first() else {
                     continue;
                 };
-                // Before the run's lock. If another `TLBI` comes between, it takes the mark, and this one gives none.
+                // Before the run's lock. If another `TLBI` comes between, it takes the mark, and this one gives none. Unless it is for
+                // a mapping that is noted only then.
+                let noted = runs.noted.load(Ordering::SeqCst);
                 let found = sender.as_mut().and_then(|sender| {
                     let keys: Vec<Key> = pages.iter().map(|&(_, key)| key).collect();
                     runs.found_by(sender, number, &keys)
@@ -1546,7 +1555,9 @@ impl Cache {
                 }
                 let is_global = its.iter().any(|&(_, is_global)| is_global);
                 let keys: Vec<Key> = its.into_iter().map(|(key, _)| key).collect();
-                let stand = found.map(|found| found.iter().all(|page| run.has_as(page)));
+                let is_noted = runs.noted.load(Ordering::SeqCst) != noted;
+                let stand =
+                    found.map(|found| !is_noted && found.iter().all(|page| run.has_as(page)));
                 if let Some(stand) = stand {
                     runs.looked[usize::from(stand)].fetch_add(1, Ordering::Relaxed);
                 }
@@ -1760,6 +1771,7 @@ impl Inner {
                 if let Some(its) = run.pages.get_mut(&key) {
                     its.bits = its.bits.max(by.bits);
                     its.global |= by.global;
+                    runs.noted.fetch_add(1, Ordering::SeqCst);
                     if by.global
                         && let Some(names) = &mut self.runs
                     {
