@@ -12,6 +12,8 @@ The type `Unit`: a piece of translated code on its way from the translator to th
 A unit has no address in it but through a relocation or an exit, so the same bytes serve every address, every process and
 the file on disk.
 
-The crate has no logic but `Unit::check`, which refuses a unit that breaks these rules, and no dependencies.
+`notes` is what is known of how a page's code runs, and its form in the file.
+
+The crate has no logic beside that but `Unit::check`, which refuses a unit that breaks these rules, and no dependencies.
 [`xlate`](../xlate) makes units and [`cache`](../cache) places them. Section 5 of
 [docs/interfaces.md](../../docs/interfaces.md) is the contract.
