@@ -181,6 +181,8 @@ mod tests {
                     ctx: if page % 2 == 0 { Ctx::EL1 } else { Ctx(0) },
                 };
                 let unit = unit((n % units_in_page) as u32 * WORDS);
+                // With each unit the page gets another list of its entries, and the last one waits for this.
+                cache.quiet(0);
                 cache.place(key, cache.now(), None, &unit, &at).unwrap();
             }
             cache.drop_changed(|_, _, _| false);

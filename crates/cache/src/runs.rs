@@ -39,7 +39,9 @@ use crate::moments::{Dropped, Moments};
 use crate::parts::PART;
 use crate::placed::Chunked;
 use crate::x86::displacement;
-use crate::{Block, Cache, Inner, Key, Moment, NONE, PAGE, Retired, around, level, slots_of};
+use crate::{
+    Block, Cache, Inner, Key, Moment, NONE, PAGE, Retired, around, level, slots_of, without_gates,
+};
 
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
 const LOG: usize = 32;
@@ -738,7 +740,9 @@ impl Cache {
         while let Some(number) = inner.number(key) {
             match inner.ask(runs, (cpu, number), Some(key), look) {
                 Asking::In => {
-                    inner.is_used(key);
+                    if let Some(code) = inner.code_at(key) {
+                        code.is_used();
+                    }
                     return true;
                 }
                 Asking::Apart(pages) => self.split(inner, number, &pages),
@@ -824,6 +828,10 @@ impl Cache {
             if idle {
                 inner.free_gates(level, slot);
             }
+        }
+        // Last: whoever sees it sees that the marks of the others are gone.
+        if let Some(code) = inner.code_at(key) {
+            code.set_run(number);
         }
         true
     }
@@ -1147,7 +1155,10 @@ impl Inner {
             return;
         };
         page.number = Some(to);
-        let starts = page.starts.clone();
+        if let Some(code) = self.records.code(page.code) {
+            code.set_run(to);
+        }
+        let starts = page.starts.to_vec();
         // While it is known where the gates are.
         self.clear_entries(key, &starts);
         for &slot in &slots_of(&starts) {
@@ -1156,9 +1167,7 @@ impl Inner {
             self.cut_across(level, slot, from);
         }
         if let Some(page) = self.pages.get_mut(key) {
-            for start in &mut page.starts {
-                *start = start.without_gate(&self.code[level].area);
-            }
+            without_gates(&self.code[level].area, &page.starts);
         }
     }
 

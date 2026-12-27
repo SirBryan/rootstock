@@ -60,7 +60,7 @@ impl Marks {
     }
 }
 
-/// The numbers that no run has.
+/// The numbers, of runs or of pages, that none has.
 pub(crate) struct Numbers {
     /// A bit for each, set while nobody has it: so it takes no more memory however many are given back.
     free: Box<[u64]>,
@@ -78,7 +78,7 @@ impl Numbers {
         }
     }
 
-    /// The lowest, so that marks lie in few pages of memory.
+    /// The lowest, so that what they name lies in few pages of memory.
     pub(crate) fn take(&mut self) -> Option<u32> {
         let words = &mut self.free[self.first..];
         let next = words.iter().position(|&word| word != 0);
@@ -89,7 +89,7 @@ impl Numbers {
         Some(self.first as u32 * u64::BITS + bit)
     }
 
-    /// Nobody can go by its marks any more, and there are none.
+    /// Nobody can go by its marks or its record any more, and nothing leads there.
     pub(crate) fn give(&mut self, number: u32) {
         let (word, bit) = ((number / u64::BITS) as usize, 1 << (number % u64::BITS));
         assert!(self.free[word] & bit == 0, "a number was given back twice");

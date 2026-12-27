@@ -425,7 +425,7 @@ impl Cache {
     pub fn link_page(&self, k: &Key);
     pub fn link(&self, exit: ExitId, to: Found) -> bool;                     // checked under the lock: false if either is gone, or rule 4 forbids it
     /// Where an exit goes, and the code there if this vCPU may enter its page: linked, without a walk. And the same for an address that was not in its table, entered there.
-    /// Where vCPUs went lately they find without the lock, and only link or enter it if they can have the lock at once.
+    /// They find it without the lock, and only link or enter it if they can have the lock at once.
     pub unsafe fn follow(&self, cpu: usize, exit: ExitId) -> Option<(u64, Option<Found>)>;
     pub unsafe fn follow_in(&self, cpu: usize, t: Table, pc: u64) -> Option<Found>;
     pub fn table(&self, ctx: Ctx) -> Option<Table>;                          // address and mask for `lookup`: one table for a context, for all vCPUs and programs, made when first asked for. Every drop clears it
@@ -488,7 +488,7 @@ So links inside a run are straight, and a program's jumps from one of its pages 
 - **What EL0 finds by global mappings it has found for all programs** until a TLBI, as the TLB of an ARM CPU has it, and macOS maps its libraries so. Runs of such pages are apart from the others, and a vCPU has one mark for each, in the space `COMMON`, which is always there too.
   So a switch, or a TLBI of an ASID, takes nothing of them. One by address does, and one of everything, as does another TCR, SCTLR.M or TTBR1. A page of such a run that a walk finds for one ASID alone goes to a run of the other kind, and stays there until it sleeps again.
 - A vCPU that is in a run as its mark goes lets go of it at its next `quiet`, which the `dsb` waits for, and then goes on by an ARM address, so through a gate or by `find`. Gates, `follow` and `follow_in` read the marks without a lock.
-- **Asking takes no lock that all share.** Each run has one, for its pages, its log and which sets have its mark, and each vCPU one for what it has found. `find` looks the page up under the cache's lock and gives that back. It reads what is new in the run, walks with no lock, and then looks a second time, with both: is the page still of the run, has nothing come to the log, and was the vCPU not made to forget anything? Then it has the mark. Else it goes on with what is new, and after some rounds keeps both locks during the walk.
+- **Asking takes no lock that all share.** Each run has one, for its pages, its log and which sets have its mark, and each vCPU one for what it has found. `find` finds the page without one as well (12.8). It reads what is new in the run, walks with no lock, and then looks a second time, with both: is the page still of the run, has nothing come to the log, and was the vCPU not made to forget anything? Then it has the mark. Else it goes on with what is new, and after some rounds keeps both locks during the walk.
   A TLBI by address takes the run's lock and then, one after the other, those of the vCPUs that have its mark; `forget` only the vCPUs'. The order is the cache's, a run's, a vCPU's. Which run a page is of changes under the cache's lock.
 - **A TLBI by address takes no lock where there is no code**, which is nearly always. For each 32 MiB of addresses there is a count of the pages that exist there, and of those that were dropped and may still be run. It goes up before anybody walks to the page, and the TLBI reads it behind the write of the table: so if it is 0, whoever comes later walks by the new table.
   A mapping of more than 32 MiB would be missed so. The first to find one notes that there is any and walks again, and from then on each such TLBI takes the lock.
@@ -797,16 +797,17 @@ Rust 2024, the toolchain in `rust-toolchain.toml`, `#![forbid(unsafe_op_in_unsaf
 
 ## 12. Pages of code without a space: what is built, and what is to come
 
-**Built: pages have no space, each vCPU finds them by itself, and a run of pages has one mark** (section 7, rules 3, 4 and 10; steps 1 to 4 of 12.10). It has a simpler form than the text below, as all but the asking is under the cache's one lock. The rest is to come, and needs what is said here:
+**Built: pages have no space, each vCPU finds them by itself, and a run of pages has one mark** (section 7, rules 3, 4 and 10; steps 1 to 4 of 12.10). It has a simpler form than the text below, as whatever changes a page is under the cache's one lock. Finding one is not (12.8). The rest is to come, and needs what is said here:
 
 | | Built | To come |
 |---|---|---|
 | Marks (12.1, 12.2) | One byte for each run and vCPU, for the space that it is in: a switch takes those of one program out and puts those of the other in. That a page is global is noted with the page | Sets behind tables of their own (branch `sets`), if a switch turns out to cost too much |
-| Taking them (12.3), asking (12.4) | Under two short locks, the run's and the vCPU's, with the walks outside of them and a second look. The page is found, and one that sleeps wakes, under the cache's lock | Without that one, once each page has its own (step 7) |
+| Taking them (12.3), asking (12.4) | Under two short locks, the run's and the vCPU's, with the walks outside of them and a second look. A page that sleeps wakes under the cache's lock | Without that one, once each page has its own (step 7) |
 | Doubt (12.5) | A set in doubt loses all it has found, at once and by whoever does the TLBI. It looks at a run's pages when it next comes there | The same |
 | Runs (12.12) | Several for the addresses of one last-level table. Pages that don't stand for who asks leave together, for one new run, and whoever has the mark of the old one gets that of the new. The log is under the run's lock | |
 | Sleep, `Recent` (12.9) | Kept for three: a page that nobody has been let into yet, one whose frame an `ic` named, and one that may move | Gone |
 | Moving (12.7) | As taking over: a page that sleeps, or whose run nobody has a mark for, once all were quiet. Links in and out are cut | Links that are cut are remembered |
+| Finding (12.8) | By the page's record, with no lock: its place or its address gives the number, and the record the run, the entries, and `life` | The third index, by digest |
 | Lookup tables | One for each context | One for each vCPU and context |
 
 **Why.** At least 98 % of the lookups and links on a macOS desktop look for code that is there. What is missing is the word that this vCPU may run it, and that is asked for once for each link and each entry, while a TLBI and ARM's tables speak of pages. So it is asked for once for each page.
@@ -948,7 +949,10 @@ A build of 64 files makes 120,000 to 140,000 links anew and would make 11,000: c
 ### 12.8 Finding without a lock, and a lock for each page
 
 **The outline is agreed with whoever has `follow`; its text is theirs.**
-- Three indexes, read without a lock: frame to its numbers, each with address and context; (digest, context) to numbers; address to numbers, for TLBIs. Buckets of one line with a sequence number. What is taken out is freed once all were quiet, so a reader may hold a number until its own `quiet`.
+- Three indexes, read without a lock: frame to its numbers, each with address and context; address to numbers; (digest, context) to numbers. What is taken out is freed once all were quiet, so a reader may hold a number until its own `quiet`.
+  **Built, but for the third** (`pages`). An index has lines of 14 words, each with a number and some bits of the key, and the record says whether it is the one. A word never moves, so a reader needs no second look at the line.
+  A reader takes from the record its `life` and place, the run, the entry, and what the entry's unit is called; then reads the run and `life` again. If they are the same, all of it was so at one moment, when the page was awake. If a drop comes behind that, it waits for this vCPU's `quiet`, as with a gate that was passed just before.
+  `starts` is a sorted list and up to 16 entries that came later. What is there stays, but for the way in, by a gate or straight, which is one word. If there is no room for another entry the page gets a new list, and the old one is freed as units are.
 - **The number is the index of the record, the lock and the mark.**
 - **A link** from an exit in page S to page T. It takes T's lock, and takes no lock of S. *Try* it; busy: go on without the link, the next pass makes it. 1. T's `life` still even, and the start still there; make the gate if there is none. 2. Claim the exit: compare-and-swap its `to` from none to T, as another vCPU may be linking it to another page at the same address, under another lock.
   3. Into T's list; store the 4 bytes. 4. **Full barrier.** 5. Read S's `life`, and whether the unit still stands: if not, take the link out again, under the same lock.

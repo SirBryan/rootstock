@@ -133,8 +133,7 @@ impl<T> Chunked<T> {
         Some(unsafe { &*value })
     }
 
-    /// Makes the chunk with `index`, if there is none and there may be one. Returns the bytes that took. One
-    /// caller at a time.
+    /// Makes the chunk with `index`, if there is none and there may be one. Returns the bytes that took.
     pub(crate) fn make(&self, index: u32) -> usize {
         let Some(chunk) = self.chunks.get(index as usize / Self::EACH) else {
             return 0;
@@ -143,7 +142,17 @@ impl<T> Chunked<T> {
             return 0;
         }
         let values: Box<[T]> = (0..Self::EACH).map(|_| (self.value)()).collect();
-        chunk.store(Box::into_raw(values).cast(), Ordering::Release);
+        let values = Box::into_raw(values);
+        let (none, order) = (ptr::null_mut(), Ordering::AcqRel);
+        step();
+        if chunk
+            .compare_exchange(none, values.cast(), order, Ordering::Acquire)
+            .is_err()
+        {
+            // SAFETY: somebody else was quicker, and nobody has seen this one.
+            drop(unsafe { Box::from_raw(values) });
+            return 0;
+        }
         CHUNK
     }
 }
@@ -434,6 +443,13 @@ impl Units {
 pub(crate) struct Left(Arc<Shared>);
 
 impl Left {
+    /// How many units a slot has had, as [`Units::generation`] says it.
+    pub(crate) fn generation(&self, slot: u32) -> u32 {
+        step();
+        let slot = self.0.slot(slot);
+        slot.map_or(0, |slot| slot.generation.load(Ordering::Acquire))
+    }
+
     /// What the code at a host address was made from. `None` if that is in no unit's own code.
     ///
     /// # Safety
@@ -502,5 +518,31 @@ impl Left {
             pc,
             host: entry.host,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    #[test]
+    fn several_that_need_a_chunk_at_once_get_the_same_one() {
+        for _ in 0..200 {
+            let chunked = Chunked::new(1 << 20, || AtomicU32::new(0));
+            let taken: usize = std::thread::scope(|scope| {
+                let threads = [(); 4].map(|()| {
+                    scope.spawn(|| {
+                        let took = chunked.make(7);
+                        chunked.get(7).unwrap().fetch_add(1, Ordering::Relaxed);
+                        took
+                    })
+                });
+                threads.map(|thread| thread.join().unwrap()).iter().sum()
+            });
+            assert_eq!(taken, CHUNK);
+            assert_eq!(chunked.get(7).unwrap().load(Ordering::Relaxed), 4);
+        }
     }
 }

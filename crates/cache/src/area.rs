@@ -176,6 +176,24 @@ unsafe impl Send for Entries {}
 unsafe impl Sync for Entries {}
 
 impl Entries {
+    /// The address that others have for an offset, as [`Area::run`] says it.
+    pub(crate) fn run(&self, at: u32) -> u64 {
+        self.run + u64::from(at)
+    }
+
+    /// Reads 4 bytes that nobody writes any more, as [`Area::load`] does.
+    ///
+    /// # Safety
+    ///
+    /// The area lives, and that is so of these bytes.
+    pub(crate) unsafe fn word(&self, at: u32) -> u32 {
+        assert!(at <= self.len - 4, "a word outside of its area");
+        // SAFETY: inside the area, by the check above.
+        let from = unsafe { self.from.add(at as usize) };
+        // SAFETY: by the caller's word.
+        unsafe { from.cast::<u32>().read_unaligned() }
+    }
+
     /// The entry whose address for others is `run`, if the area has it.
     ///
     /// # Safety

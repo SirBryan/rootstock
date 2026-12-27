@@ -88,10 +88,10 @@ pub(crate) fn gate_to(
     code
 }
 
-/// Where the gate at an offset of the area leads to.
-pub(crate) fn behind_gate(area: &Area, gate: u32) -> u32 {
+/// Where the gate at an offset of an area leads to. `load` reads 4 bytes of that.
+pub(crate) fn behind_gate(gate: u32, load: impl FnOnce(u32) -> u32) -> u32 {
     let at = gate + GATE_IN;
-    (at + 4).wrapping_add(area.load(at))
+    (at + 4).wrapping_add(load(at))
 }
 
 fn put(code: &mut [u8], at: u32, bytes: &[u8]) {

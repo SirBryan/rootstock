@@ -72,6 +72,14 @@ impl Moments {
         fence(Ordering::SeqCst);
     }
 
+    /// The next moment, whenever it comes: who is quiet since then has been quiet since this call.
+    pub(crate) fn coming(&self) -> Moment {
+        // As in `next`: whoever is quiet after a moment that this doesn't see yet finds what was written before this call.
+        fence(Ordering::SeqCst);
+        step();
+        Moment(self.now.0.load(Ordering::SeqCst) + 1)
+    }
+
     pub(crate) fn away(&self, cpu: usize) {
         step();
         self.seen[cpu].0.quiet.store(AWAY, Ordering::SeqCst);

@@ -923,7 +923,7 @@ fn what_a_vcpu_has_found_by_global_mappings_it_has_for_all_programs() {
     assert_eq!(walks(0, 1, 0, &[]), [one, other]);
     // Where a page is one ASID's it leaves, and each program finds it by itself from then on.
     b.cache.forget(Some(0), SpaceId(0)..=SpaceId::GLOBAL, B..=B);
-    assert_eq!(walks(0, 1, 1, &[other]), [other, other]);
+    assert_eq!(walks(0, 1, 1, &[other]), [other; 3]);
     assert_eq!(walks(0, 1, 1, &[other]), []);
     // That it is global here is new, and noted before it counts.
     assert_eq!(walks(0, 2, 1, &[]), [other; 3]);
@@ -1513,10 +1513,10 @@ fn a_vcpu_goes_where_others_went_while_somebody_has_the_lock() {
     let [one, other] = [0, 2].map(|word| b.place(key(1, A), &piece(word, target)).unwrap());
     let to = b.place(key(2, B), &piece(0, 0)).unwrap();
     let table = b.table();
-    assert_eq!(b.follow(b.asked(one)), Some((B, Some(to))));
     let exit = b.asked(other);
 
     let held = b.cache.inner.lock();
+    assert_eq!(b.follow(b.asked(one)), Some((B, Some(to))));
     assert_eq!(b.follow(exit), Some((B, Some(to))));
     assert_eq!(b.follow_in(table, B), Some(to));
     drop(held);
@@ -1536,6 +1536,22 @@ fn a_vcpu_goes_where_others_went_while_somebody_has_the_lock() {
     b.change(2);
     assert_eq!(b.follow(exit), Some((B, None)));
     assert_eq!(b.follow_in(table, B), None);
+}
+
+#[test]
+fn a_vcpu_finds_what_others_found_while_somebody_has_the_lock() {
+    let (b, marks) = marking();
+    let page = key(1, A);
+    let there = b.place(page, &piece(0, 0)).unwrap();
+    let held = b.cache.inner.lock();
+    let find = |word, look| b.cache.find(1, &page, word, b.cache.now(), look);
+    let astray: fn(&mut [Asked]) = |_| {};
+    assert_eq!(find(0, astray), None, "its tables don't lead there");
+    assert_eq!(marks[1][0].load(Ordering::SeqCst), 0);
+    assert_eq!(find(0, all), Some(there));
+    assert_eq!(find(0, |_| panic!("it has walked there")), Some(there));
+    assert_eq!(find(1, all), None, "no such entry");
+    drop(held);
 }
 
 #[test]
@@ -2012,6 +2028,20 @@ fn pages_that_nobody_has_found_make_room_before_older_ones_that_are_run() {
     let is_there = |n| inner.pages.contains_key(&page(n));
     let gone: Vec<u64> = (0..units).filter(|&n| !is_there(n)).collect();
     assert_eq!(gone, (units / 2..units / 2 + share).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_page_that_another_vcpu_has_asked_for_makes_room_after_the_others() {
+    let (b, _) = marking();
+    let pages = [0, 1, 2].map(|n| key(n, A + n * PAGE));
+    for page in pages {
+        b.place(page, &piece(0, 0)).unwrap();
+    }
+    let oldest = || b.cache.inner.lock().oldest(0..2);
+    assert_eq!(oldest(), Some(pages[0]));
+    assert!(b.cache.find(1, &pages[0], 0, b.cache.now(), all).is_some());
+    assert_eq!(oldest(), Some(pages[1]));
+    assert_eq!(oldest(), Some(pages[1]), "nobody has come since");
 }
 
 #[test]

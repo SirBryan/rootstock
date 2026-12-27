@@ -13,13 +13,11 @@
 //!    [`Table`] only if [`Cache::tables_dropped`] says that none was dropped.
 //!    Before it runs translated code again, it runs a serializing instruction, as `iret` is.
 //!
-//! [`Cache::find`] gives the cache's one lock back before it has the vCPU walk to code that it has no mark for (`runs`).
-//!
 //! The locks inside are held with interrupts off in the monitor: its caller sees to that.
-//! Hot paths are [`Cache::look_up`], [`Cache::origin`] and [`Cache::behind`], which take no lock, and
-//! [`Cache::find`], [`Cache::link`], [`Cache::enter`], and a drop that finds nothing, as nearly every one
-//! does. None of them allocates, and those that take the lock hold it for a few reads and writes.
-//! Whatever has more to do gives the lock up after each page's units, so that others get it.
+//! Hot paths are [`Cache::look_up`], [`Cache::origin`] and [`Cache::behind`], which take no lock, [`Cache::find`],
+//! [`Cache::follow`] and [`Cache::follow_in`], which don't wait for one where the page is awake (`pages`), and
+//! [`Cache::link`], [`Cache::enter`], and a drop that finds nothing, as nearly every one does. None of them allocates, and
+//! those that take the lock hold it for a few reads and writes. Whatever has more to do gives the lock up after each page's units, so that others get it.
 #![no_std]
 extern crate alloc;
 
@@ -37,6 +35,7 @@ mod moments;
 pub mod orders;
 #[cfg(not(feature = "orders"))]
 mod orders;
+mod pages;
 mod parts;
 mod placed;
 mod queue;
@@ -72,6 +71,7 @@ use marks::Marks;
 pub use marks::{MARKS, MarkSet};
 pub use moments::Moment;
 use moments::{Dropped, Moments, Recent};
+use pages::{Code, Gate, Number, Pages, Start, Starts};
 use parts::Parts;
 use placed::{Left, Placed, Units};
 use queue::Queue;
@@ -82,9 +82,6 @@ pub use x86::GATE_SHUT;
 use x86::{
     EXIT_STUB_LEN, GATE_LEN, GATE_OPCODE, behind_gate, displacement, gate_to, relocate, write_exit,
 };
-
-/// So many entries of a unit are put at their places among the page's one by one.
-const FEW: usize = 8;
 
 /// The largest ARM page.
 pub const PAGE: u64 = 16384;
@@ -251,6 +248,10 @@ pub struct Cache {
     runs: Option<Arc<Runs>>,
     /// Where there is code, for a `TLBI`.
     parts: Parts,
+    /// The pages, for whoever has no lock.
+    records: Arc<Pages>,
+    /// The memory of the code of EL0 and EL1, as `entries`.
+    codes: [Entries; 2],
     inner: Lock<Inner>,
 }
 
@@ -293,6 +294,13 @@ struct Inner {
     free_exits: u32,
     /// The pages with live units.
     pages: BTreeMap<Key, Page>,
+    /// What others read of them.
+    records: Arc<Pages>,
+    /// What nobody finds any more, but somebody may have found. [`Cache::keep`] has it wait in `old`, in the order of their moments.
+    replaced: Vec<Old>,
+    old: Queue<(Moment, Old)>,
+    /// The bytes of the entries in both.
+    old_bytes: usize,
     places: Places,
     /// Units that have gone, by [`Why`].
     gone: [u64; 5],
@@ -475,18 +483,6 @@ impl Places {
             })
     }
 
-    /// The pages of a context that an address is in, the last to begin first.
-    fn with(&self, ctx: Ctx, pc: u64) -> impl Iterator<Item = Key> {
-        let (first, last) = ((pc & !(PAGE - 1), 0, Ctx(0)), (pc, u64::MAX, Ctx(u32::MAX)));
-        let pages = self.all.range(first..=last).rev();
-        let pages = pages.filter(move |its| its.2 == ctx);
-        pages.map(|&(va_page, frame, ctx)| Key {
-            frame,
-            va_page,
-            ctx,
-        })
-    }
-
     /// Every page that one of these addresses is in, or may be.
     fn at(&self, va: &RangeInclusive<u64>) -> impl Iterator<Item = Key> {
         let first = (va.start() & !(PAGE - 1), 0, Ctx(0));
@@ -522,10 +518,11 @@ impl Places {
 /// No exit, or no slot.
 const NONE: u32 = u32::MAX;
 
-#[derive(Default)]
 struct Page {
-    /// Every entry of its live units, sorted by word. There is at least one.
-    starts: Vec<Start>,
+    /// That of its record, where all of this can be read without the lock that whoever goes there needs.
+    code: Number,
+    /// Every entry of its live units. There is at least one.
+    starts: Starts,
     digest: Option<PageDigest>,
     /// Its place in `by_age`.
     age: u64,
@@ -541,33 +538,6 @@ struct Page {
     wide: Option<u8>,
     /// When it last came to its run. Before all were quiet since, somebody may be in the run who has not found it.
     came: Moment,
-}
-
-/// Where a live unit can be entered.
-#[derive(Clone, Copy)]
-struct Start {
-    word: u32,
-    /// Offset of its code in the area, or with [`Start::GATE`] that of the gate in front of it.
-    host: u32,
-    slot: u32,
-}
-
-impl Start {
-    /// No area is so long.
-    const GATE: u32 = 1 << 31;
-
-    /// The same, for whom the gate that there is will not do.
-    fn without_gate(self, area: &Area) -> Start {
-        let host = self
-            .gate()
-            .map_or(self.host, |gate| behind_gate(area, gate));
-        Start { host, ..self }
-    }
-
-    /// Where the gate is, if anybody has come from elsewhere yet.
-    fn gate(&self) -> Option<u32> {
-        (self.host & Start::GATE != 0).then_some(self.host & !Start::GATE)
-    }
 }
 
 /// What changes about a unit, and what is asked for when it does. Without a unit only `next` counts.
@@ -645,6 +615,14 @@ enum Retired {
     },
 }
 
+/// What a vCPU without the lock may still be reading.
+enum Old {
+    /// The entries that a page had.
+    Starts(Starts),
+    /// The number of a page that is gone.
+    Page(Number),
+}
+
 /// An exit of a placed unit, or a free one, of which only `next` counts.
 struct ExitRecord {
     /// The next exit of the same unit, or the next free one, or [`NONE`].
@@ -697,9 +675,12 @@ impl Cache {
         let table_len = entries.clamp(4, 1 << 24).next_power_of_two() * size_of::<Entry>() as u32;
         let placed = Units::new([&user.code, &kernel.code]);
         let places = Places::default();
+        let records = Arc::new(Pages::new(user.code.len() + kernel.code.len()));
         Cache {
             moments: Moments::new(cpus),
             entries: [user.tables.entries(), kernel.tables.entries()],
+            codes: [user.code.entries(), kernel.code.entries()],
+            records: records.clone(),
             left: placed.left(),
             tables_dropped: Line(AtomicU64::new(0)),
             busy: AtomicU64::new(0),
@@ -717,6 +698,10 @@ impl Cache {
                 free_exits: NONE,
                 pages: BTreeMap::new(),
                 places,
+                records,
+                replaced: Vec::new(),
+                old: Queue::new(),
+                old_bytes: 0,
                 gone: [0; 5],
                 slept: 0,
                 taken_over: 0,
@@ -808,36 +793,32 @@ impl Cache {
         mut look: impl FnMut(&mut [Asked]),
     ) -> Option<Found> {
         let mut look = |pages: &mut [Asked]| self.parts.walk(pages, &mut look);
-        let mut inner = self.inner.lock();
         // Nearly always there is a page, and this is asked very often.
+        if let Some((number, life)) = self.records.at_place(key)
+            && let Some(code) = self.records.code(number)
+            && let Some((run, found)) = self.entry((code, life, key), word)
+        {
+            let found = found?;
+            if self.may(cpu)(run) {
+                return Some(found);
+            }
+            code.is_used();
+            // What goes meanwhile stands until this vCPU is quiet, as if it had gone right after this.
+            if let (Some(runs), Some(run)) = (&self.runs, run) {
+                match runs.ask(cpu, run, Some(key), &mut look) {
+                    Asking::In => return Some(found),
+                    Asking::Astray => return None,
+                    _ => {}
+                }
+            }
+        }
+        let mut inner = self.inner.lock();
         if !inner.pages.contains_key(key) {
             inner.take_over(key, &self.moments);
             // For the next that need it at other addresses, as nobody can take over one that is awake. So there are few more copies
             // than programs that run.
             for unused in inner.unused(key, &self.moments) {
                 self.put_to_sleep(&mut inner, unused);
-            }
-        }
-        if let Some(runs) = &self.runs
-            && let Some(number) = inner.number(key)
-        {
-            let to = inner.start(key, word)?;
-            if runs.has(cpu, number) {
-                return Some(to);
-            }
-            inner.is_used(key);
-            drop(inner);
-            // What goes meanwhile stands until this vCPU is quiet, as if it had gone right after this.
-            match runs.ask(cpu, number, Some(key), &mut look) {
-                Asking::In => return Some(to),
-                Asking::Astray => return None,
-                asking => {
-                    inner = self.inner.lock();
-                    if matches!(asking, Asking::Own) && inner.number(key) == Some(number) {
-                        // As in `let_in`.
-                        self.put_to_sleep(&mut inner, *key);
-                    }
-                }
             }
         }
         self.let_in(&mut inner, cpu, key, since, &mut look)
@@ -915,7 +896,10 @@ impl Cache {
                 return Err(PlaceError::Full);
             }
         }
-        let placed = inner.place(key, at, ready, addresses);
+        let mut starts = Vec::new();
+        let placed = inner.place(key, at, ready, addresses, &mut starts);
+        inner.lead_to(&key, starts);
+        self.keep(&mut inner);
         let Some(placed) = placed else {
             inner.code[level].extents.give(at, len);
             return Err(PlaceError::OutOfReach);
@@ -949,6 +933,8 @@ impl Cache {
         let level = level(key.ctx);
         let mut inner = self.inner.lock();
         self.reclaim(&mut inner);
+        let mut starts: Vec<Start> = Vec::new();
+        let mut has_room = true;
         for ready in ready {
             // `place` may have made room for others meanwhile.
             let stays = inner.pages.get(&key).is_some_and(|page| !page.asleep)
@@ -956,22 +942,33 @@ impl Cache {
                 && !inner.recent.overtook(&key, since);
             // So nothing has to go for them soon either.
             let spare = |what| inner.stays(what, level) < inner.most(what, level) / 4 * 3;
-            if !stays || !spare(Why::Notes) || !spare(Why::Code) {
-                return false;
+            has_room = stays && spare(Why::Notes) && spare(Why::Code);
+            if !has_room {
+                break;
             }
-            let is_there = |entry: EntryPoint| inner.start(&key, entry.word).is_some();
+            let is_there = |entry: EntryPoint| {
+                let is_it = |start: &Start| start.word == entry.word;
+                inner.start(&key, entry.word).is_some() || starts.iter().any(is_it)
+            };
             if ready.view.entries().all(is_there) {
                 continue;
             }
             let len = ready.len;
             let Some(at) = inner.code[level].extents.take(len) else {
-                return false;
+                has_room = false;
+                break;
             };
-            if inner.place(key, at, ready, addresses).is_none() {
+            if inner
+                .place(key, at, ready, addresses, &mut starts)
+                .is_none()
+            {
                 inner.code[level].extents.give(at, len);
             }
         }
-        true
+        // All at once, as each time the page gets a new list.
+        inner.lead_to(&key, starts);
+        self.keep(&mut inner);
+        has_room
     }
 
     /// Links the units of a page to one another and to what is there of others, as their first jumps would.
@@ -1059,7 +1056,7 @@ impl Cache {
     /// Adds to `to` the words of a page that its units can be entered at.
     pub fn known(&self, key: &Key, to: &mut Words) {
         let inner = self.inner.lock();
-        let starts = inner.pages.get(key).map(|page| page.starts.as_slice());
+        let starts = inner.pages.get(key).map(|page| &*page.starts);
         for start in starts.unwrap_or_default() {
             to.add(start.word);
         }
@@ -1070,8 +1067,7 @@ impl Cache {
     /// And the code there, if vCPU `cpu` may enter its page: then it has walked to it since it was last dropped, so it may go
     /// there without another walk, as by a link. The exit is linked to it, if it can be.
     ///
-    /// It takes the lock only if nobody went there lately. To link an exit is no reason to wait for the lock: a vCPU
-    /// that comes again finds it as quickly.
+    /// It takes the lock only to link the exit, which is no reason to wait for it: a vCPU that comes again finds it as quickly.
     ///
     /// # Safety
     ///
@@ -1081,21 +1077,95 @@ impl Cache {
         // SAFETY: whoever frees the unit waits for this vCPU.
         let (Key { ctx, .. }, pc) = unsafe { self.left.exit(exit.0) }?;
         // SAFETY: it is in a unit.
-        if let Some(to) = unsafe { self.left.known(ctx, pc, self.may(cpu)) } {
+        if let Some(to) = unsafe { self.left.known(ctx, pc, self.may(cpu)) }
+            .or_else(|| self.at_address(cpu, ctx, pc))
+        {
             if let Some(mut inner) = self.inner.try_lock() {
+                inner.know(to);
                 inner.link(exit, to, &self.moments);
             } else {
                 self.busy.fetch_add(1, Ordering::Relaxed);
             }
             return Some((pc, Some(to)));
         }
-        let mut inner = self.inner.lock();
-        let to = inner.awake(ctx, pc, self.may(cpu));
-        if let Some(to) = to {
-            inner.know(to);
-            inner.link(exit, to, &self.moments);
+        Some((pc, None))
+    }
+
+    /// The code of an address, if the vCPU may enter the page: it has found it by a walk since it was last dropped. A hot path, so
+    /// without the lock.
+    fn at_address(&self, cpu: usize, ctx: Ctx, pc: u64) -> Option<Found> {
+        let mut found = None;
+        self.records.with_address(ctx, pc, |code, life, key| {
+            let word = ((pc - key.va_page) / 4) as u32;
+            if found.is_none()
+                && let Some((run, to)) = self.entry((code, life, key), word)
+                && self.may(cpu)(run)
+            {
+                found = to;
+            }
+        });
+        found
+    }
+
+    /// The run of a page, `None` if any vCPU may enter it, and the code of its word, if there is any. `None`: it is asleep, or its
+    /// record, which had `life` when it was good for `key`, is another's. A hot path, so without the lock.
+    fn entry(
+        &self,
+        (code, life, key): (&Code, u32, &Key),
+        word: u32,
+    ) -> Option<(Option<u32>, Option<Found>)> {
+        let run = code.run();
+        if run == Code::ASLEEP {
+            return None;
         }
-        Some((pc, to))
+        // SAFETY: the vCPU is not away, as it is to use what this returns before its next `quiet`.
+        let start = unsafe { code.starts() }.of(word).next();
+        let found = start.map(|start| {
+            let area = &self.codes[level(key.ctx)];
+            // SAFETY: the area lives as long as the cache, and the gate until every vCPU has been quiet.
+            let gate = |Gate(gate)| behind_gate(gate, |at| unsafe { area.word(at) });
+            Found {
+                unit: UnitId {
+                    slot: start.slot,
+                    generation: self.left.generation(start.slot),
+                },
+                pc: key.pc(word),
+                host: area.run(start.way().unwrap_or_else(gate)),
+            }
+        });
+        // Then all of this was so while the page was good for `key`, and that unit was awake: it falls asleep before its
+        // generation is another, and before its page is somewhere else.
+        let stays = code.run() == run && code.life() == life;
+        stays.then_some(((run != Code::OPEN).then_some(run), found))
+    }
+
+    /// Has what [`Inner::replaced`] names wait until every vCPU has been quiet.
+    fn keep(&self, inner: &mut Inner) {
+        /// So many bytes may wait for a moment that comes by itself. Each moment has every vCPU let go of its return stack.
+        const MOST: usize = 1 << 17;
+        let moment = self.moments.coming();
+        for what in inner.replaced.drain(..) {
+            inner.old.push_back((moment, what));
+        }
+        // If none has come since the first of them. Then all wait for one moment.
+        let first = inner.old.front().map(|&(first, _)| first);
+        if inner.old_bytes > MOST && first == Some(moment) {
+            self.moments.next();
+        }
+        self.free_old(inner);
+    }
+
+    /// Frees what a vCPU without the lock may have been reading, if all have been quiet since.
+    fn free_old(&self, inner: &mut Inner) {
+        while let Some((moment, _)) = inner.old.front()
+            && self.moments.passed(*moment)
+        {
+            match inner.old.pop_front() {
+                Some((_, Old::Page(number))) => inner.records.free(number),
+                Some((_, Old::Starts(starts))) => inner.old_bytes -= starts.bytes(),
+                None => {}
+            }
+        }
     }
 
     /// Whether vCPU `cpu` may go to the code of a page without a walk: the mark says it for one that has a number.
@@ -1161,7 +1231,7 @@ impl Cache {
     }
 
     /// The code of an address that is not in a vCPU's `table`, as [`Cache::follow`] finds it. It is in it from then on, if
-    /// nobody has the lock or it takes it in any case.
+    /// nobody has the lock.
     ///
     /// # Safety
     ///
@@ -1169,15 +1239,15 @@ impl Cache {
     #[must_use]
     pub unsafe fn follow_in(&self, cpu: usize, table: Table, pc: u64) -> Option<Found> {
         // SAFETY: the caller's word.
-        if let Some(to) = unsafe { self.left.known(table.ctx, pc, self.may(cpu)) } {
+        if let Some(to) = unsafe { self.left.known(table.ctx, pc, self.may(cpu)) }
+            .or_else(|| self.at_address(cpu, table.ctx, pc))
+        {
             if let Some(mut inner) = self.inner.try_lock() {
                 inner.enter(table, to);
             }
             return Some(to);
         }
-        let mut inner = self.inner.lock();
-        let to = inner.awake(table.ctx, pc, self.may(cpu))?;
-        inner.enter(table, to).then_some(to)
+        None
     }
 
     /// The bytes of a frame may have changed (`ic ivau`): what was made from it is not found any more
@@ -1240,7 +1310,8 @@ impl Cache {
     /// quiet since the moment returned. What still waits for that counts as room.
     pub fn make_room(&self, ctx: Ctx) -> Moment {
         let inner = self.inner.lock();
-        if inner.runs.as_ref().is_some_and(|runs| !runs.has_left()) {
+        let has_runs = inner.runs.as_ref().is_none_or(Names::has_left);
+        if !has_runs || !inner.records.has_left() {
             let enough = inner.pages.len() - inner.pages.len() / ROOM as usize;
             let lacks = |inner: &Inner| inner.pages.len() > enough;
             return self.drop_oldest(inner, 0..1, Why::Notes, lacks);
@@ -1285,7 +1356,13 @@ impl Cache {
             inner = inner.give_way();
         }
         let last = inner.retired.back();
-        last.map_or(Moment::PAST, |&(moment, _)| moment)
+        let last = last.map_or(Moment::PAST, |&(moment, _)| moment);
+        // What waits there counts as room too. Its moment may be one that is to come yet.
+        match inner.old.back() {
+            Some(&(moment, _)) if moment == self.moments.coming() => self.moments.next(),
+            Some(&(moment, _)) => last.max(moment),
+            None => last,
+        }
     }
 
     /// Takes a lookup table out of use, that which was asked for longest ago of those for the level of `ctx`, so that there is room
@@ -1406,6 +1483,7 @@ impl Cache {
         // Before the page itself goes: it may still be run.
         inner.places.parts.add(key.va_page);
         let (first, units, number) = inner.cut(&key, only);
+        self.keep(inner);
         inner.gone[why as usize] += units as u64;
         // When every cut is written.
         let moment = self.moments.next();
@@ -1420,6 +1498,7 @@ impl Cache {
     /// Frees the memory of the units dropped first, one page's, if every vCPU has been quiet since.
     /// Whoever drops a page or places a unit calls this, so what waits to be freed does not pile up.
     fn reclaim(&self, inner: &mut Inner) -> bool {
+        self.free_old(inner);
         while let Some((moment, first)) = inner.retired.front()
             && self.moments.passed(*moment)
         {
@@ -1608,6 +1687,7 @@ impl Inner {
         self.by_age[1][level(key.ctx)].insert(page.age, *key);
         self.places.parts.add(key.va_page);
         self.places.parts.take(from.va_page);
+        self.records.move_to(page.code, key);
         self.pages.insert(*key, page);
         self.taken_over += 1;
     }
@@ -1631,6 +1711,11 @@ impl Inner {
         unused
     }
 
+    /// What is known of a page without the lock.
+    fn code_at(&self, key: &Key) -> Option<&Code> {
+        self.records.code(self.pages.get(key)?.code)
+    }
+
     fn number(&self, key: &Key) -> Option<u32> {
         self.pages.get(key)?.number
     }
@@ -1650,18 +1735,8 @@ impl Inner {
     /// Whether a page has the number that it needs, or can have one.
     fn has_number(&self, key: &Key) -> bool {
         let runs = self.runs.as_ref();
-        runs.is_none_or(|runs| self.number(key).is_some() || runs.has_left())
-    }
-
-    /// Others make room before a page that somebody has come to.
-    fn is_used(&mut self, key: &Key) {
-        if let Some(page) = self.pages.get_mut(key).filter(|page| !page.asleep) {
-            let by_age = &mut self.by_age[0][level(key.ctx)];
-            by_age.remove(&page.age);
-            page.age = self.ages;
-            by_age.insert(page.age, *key);
-            self.ages += 1;
-        }
+        let has_run = runs.is_none_or(|runs| self.number(key).is_some() || runs.has_left());
+        has_run && (self.pages.contains_key(key) || self.records.has_left())
     }
 
     /// Lets addresses lead to a page's units again, if it is asleep.
@@ -1676,14 +1751,18 @@ impl Inner {
             awake[level(key.ctx)].insert(self.ages, *key);
             self.ages += 1;
             self.places.list(key, page.wide);
+            if self.runs.is_none()
+                && let Some(code) = self.records.code(page.code)
+            {
+                code.set_run(Code::OPEN);
+            }
         }
     }
 
     /// The code of a page's word, whether the page is awake or not.
     fn start(&self, key: &Key, word: u32) -> Option<Found> {
-        let starts = &self.pages.get(key)?.starts;
-        let start = starts.get(starts.partition_point(|start| start.word < word))?;
-        (start.word == word).then(|| Found {
+        let start = self.pages.get(key)?.starts.entries().of(word).next()?;
+        Some(Found {
             unit: UnitId {
                 slot: start.slot,
                 generation: self.placed.generation(start.slot),
@@ -1696,28 +1775,30 @@ impl Inner {
     /// The code itself of an entry, behind its gate.
     fn host_of(&self, level: usize, start: &Start) -> u64 {
         let area = &self.code[level].area;
-        area.run(match start.gate() {
-            Some(gate) => behind_gate(area, gate),
-            None => start.host,
-        })
+        area.run(code_of(area, start))
     }
 
-    /// The code of an address in the pages that are awake, of those that `may` be entered, by their number.
+    /// The code of an address in the pages that are awake, of those whose run `may` be the one.
     fn awake(&self, ctx: Ctx, pc: u64, may: impl Fn(Option<u32>) -> bool) -> Option<Found> {
-        let pages = self.places.with(ctx, pc);
-        pages
-            .filter(|key| may(self.number(key)))
-            .find_map(|key| self.start(&key, ((pc - key.va_page) / 4) as u32))
+        let mut found = None;
+        self.records.with_address(ctx, pc, |_, _, key| {
+            let page = self.pages.get(key).filter(|page| !page.asleep);
+            if found.is_none() && page.is_some_and(|page| may(page.number)) {
+                found = self.start(key, ((pc - key.va_page) / 4) as u32);
+            }
+        });
+        found
     }
 
-    /// Writes a unit at `at`, where there is room. `None`, and nothing changes, if something it needs
-    /// is out of reach.
+    /// Writes a unit at `at`, where there is room, and adds its entries to `starts`, for [`Inner::lead_to`]. `None`, and nothing
+    /// changes, if something it needs is out of reach.
     fn place(
         &mut self,
         key: Key,
         at: u32,
         ready: Ready<'_>,
         addresses: &dyn Addresses,
+        starts: &mut Vec<Start>,
     ) -> Option<UnitId> {
         let Ready {
             view,
@@ -1748,6 +1829,8 @@ impl Inner {
         if !self.placed.make(slot) {
             return None;
         }
+        let record = self.pages.get(&key).map(|page| page.code);
+        let record = record.or_else(|| Some(self.records.enter(&key)?.0))?;
         let mut exits = NONE;
         for (index, exit) in (0..).zip(view.exits()) {
             let (displacement, stub) = (at + exit.host + 1, at + code_len + index * EXIT_STUB_LEN);
@@ -1799,41 +1882,54 @@ impl Inner {
             number: AtomicU32::new(number.unwrap_or(NONE)),
         };
         self.placed.put(slot, len, placed);
-        let page = self.pages.entry(key).or_default();
         if is_new {
             self.places.parts.add(key.va_page);
             // One that needs marks is for nobody yet: `find` lets the first in.
-            page.asleep = self.runs.is_some();
-            page.age = self.ages;
+            let asleep = self.runs.is_some();
+            let page = Page {
+                code: record,
+                starts: Starts::NONE,
+                digest: None,
+                age: self.ages,
+                asleep,
+                slept: Moment::PAST,
+                number: None,
+                wide: None,
+                came: Moment::PAST,
+            };
             self.ages += 1;
-            self.by_age[usize::from(page.asleep)][level].insert(page.age, key);
+            self.by_age[usize::from(asleep)][level].insert(page.age, key);
             self.notes += PAGE_NOTES;
-            if !page.asleep {
+            if !asleep {
                 self.places.list(&key, page.wide);
             }
+            self.pages.insert(key, page);
         }
-        let starts = &mut page.starts;
-        let entries = view.entries();
-        if starts.capacity() - starts.len() < entries.len() {
-            // In small steps: a page has some hundred in the end, and is kept for long.
-            starts.reserve_exact(entries.len().max(starts.len() / 8));
-        }
-        let new = entries.map(|entry| Start {
-            word: entry.word,
-            host: at + entry.host,
-            slot,
-        });
-        // Behind what is there for the same word, which stays the one that is found.
-        if new.len() > FEW {
-            starts.extend(new);
-            starts.sort_by_key(|start| start.word);
-        } else {
-            for new in new {
-                let behind = starts.partition_point(|other| other.word <= new.word);
-                starts.insert(behind, new);
+        starts.extend(
+            view.entries()
+                .map(|entry| Start::new(entry.word, slot, at + entry.host)),
+        );
+        Some(id)
+    }
+
+    /// Lets the entries of new units be found, behind what the page has for the same word, which stays the one that is found.
+    fn lead_to(&mut self, key: &Key, starts: Vec<Start>) {
+        let Some(page) = self.pages.get_mut(key).filter(|_| !starts.is_empty()) else {
+            return;
+        };
+        let before = page.starts.add(starts);
+        if let Some(code) = self.records.code(page.code) {
+            if before.is_some() {
+                code.publish(&page.starts);
+            }
+            if !page.asleep && page.number.is_none() {
+                code.set_run(Code::OPEN);
             }
         }
-        Some(id)
+        if let Some(before) = before.filter(|before| !before.is_empty()) {
+            self.old_bytes += before.bytes();
+            self.replaced.push(Old::Starts(before));
+        }
     }
 
     fn add_exit(&mut self, exit: ExitRecord) -> u32 {
@@ -1994,8 +2090,7 @@ impl Inner {
         let key = self.placed.of(slot).key;
         let word = (pc.wrapping_sub(key.va_page) / 4) as u32;
         let starts = &self.pages.get(&key)?.starts;
-        let of_word = starts[starts.partition_point(|start| start.word < word)..].iter();
-        let mut of_word = of_word.take_while(|start| start.word == word);
+        let mut of_word = starts.entries().of(word);
         of_word.find(|start| start.slot == slot)
     }
 
@@ -2049,12 +2144,13 @@ impl Inner {
     fn noted(&self) -> usize {
         let runs = self.runs.as_ref().map_or(0, Names::bytes);
         let records = self.slots.bytes() + self.exits.bytes() + self.placed.bytes() + runs;
-        self.notes + self.retired.bytes() + records
+        let old = self.old.bytes() + self.old_bytes + self.records.bytes();
+        self.notes + self.retired.bytes() + old + records
     }
 
     /// Those of them that come free once every vCPU has been quiet.
     fn waiting(&self) -> usize {
-        self.unfreed_notes + self.retired.bytes()
+        self.unfreed_notes + self.retired.bytes() + self.old_bytes
     }
 
     /// How many bytes there may be, of notes or of a level's code.
@@ -2086,14 +2182,30 @@ impl Inner {
 
     /// The page to make room first, of these levels: the one that has been asleep for longest, or if none is,
     /// awake.
-    fn oldest(&self, levels: core::ops::Range<usize>) -> Option<Key> {
-        let [awake, asleep] = &self.by_age;
-        [asleep, awake].into_iter().find_map(|by_age| {
-            let firsts = by_age[levels.clone()]
-                .iter()
-                .filter_map(BTreeMap::first_key_value);
-            firsts.min_by_key(|&(age, _)| age).map(|(_, key)| *key)
-        })
+    fn oldest(&mut self, levels: core::ops::Range<usize>) -> Option<Key> {
+        loop {
+            let [awake, asleep] = &self.by_age;
+            let (age, key) = [asleep, awake].into_iter().find_map(|by_age| {
+                let firsts = by_age[levels.clone()]
+                    .iter()
+                    .filter_map(BTreeMap::first_key_value);
+                firsts
+                    .min_by_key(|&(age, _)| age)
+                    .map(|(age, key)| (*age, *key))
+            })?;
+            let page = self.pages.get_mut(&key).filter(|page| !page.asleep);
+            let is_used =
+                |page: &&mut Page| self.records.code(page.code).is_some_and(Code::was_used);
+            let Some(page) = page.filter(is_used) else {
+                return Some(key);
+            };
+            // Somebody has come to it since, so others go before it.
+            let by_age = &mut self.by_age[0][level(key.ctx)];
+            by_age.remove(&age);
+            page.age = self.ages;
+            by_age.insert(page.age, key);
+            self.ages += 1;
+        }
     }
 
     /// Keeps the digest of a page whose units are about to go, though its words stay.
@@ -2136,15 +2248,12 @@ impl Inner {
             return Some(to.host);
         };
         let word = (to.pc.wrapping_sub(key.va_page) / 4) as u32;
-        let starts = &mut self.pages.get_mut(key)?.starts;
-        let first = starts.partition_point(|start| start.word < word);
-        let start = starts[first..]
-            .iter_mut()
-            .find(|start| start.slot == to.unit.slot)
-            .filter(|start| start.word == word)?;
+        let starts = &self.pages.get(key)?.starts;
+        let mut of_word = starts.entries().of(word);
+        let start = of_word.find(|start| start.slot == to.unit.slot)?;
         let level = level(key.ctx);
         let Pool { area, extents } = &mut self.code[level];
-        if let Some(gate) = start.gate() {
+        if let Err(Gate(gate)) = start.way() {
             return Some(area.run(gate));
         }
         let gates = self.gates[level]?;
@@ -2172,7 +2281,7 @@ impl Inner {
         area.copy(at, &code);
         area.store(block, Block::head(before, n + 1));
         *last = block;
-        start.host = at | Start::GATE;
+        start.set_way(Err(Gate(at)));
         Some(area.run(at))
     }
 
@@ -2219,14 +2328,22 @@ impl Inner {
             return (NONE, 0, None);
         };
         let mut gone = None;
-        let cut: Vec<Start> = match only {
-            None => core::mem::take(&mut page.starts),
-            Some(slot) => page
-                .starts
-                .extract_if(.., |start| start.slot == slot)
-                .collect(),
-        };
-        if page.starts.is_empty() {
+        let of_it = |start: &Start| only.is_none_or(|slot| start.slot == slot);
+        let (cut, left): (Vec<Start>, Vec<Start>) = page.starts.iter().cloned().partition(of_it);
+        let goes = left.is_empty();
+        if let Some(code) = self.records.code(page.code) {
+            if goes {
+                code.set_run(Code::ASLEEP);
+                code.go();
+            }
+            let left = Starts::new(left);
+            code.publish(&left);
+            let before = core::mem::replace(&mut page.starts, left);
+            self.old_bytes += before.bytes();
+            self.replaced.push(Old::Starts(before));
+        }
+        if goes {
+            self.replaced.push(Old::Page(page.code));
             self.by_age[usize::from(page.asleep)][level].remove(&page.age);
             if let (Some(number), Some(runs)) = (page.number, &mut self.runs) {
                 gone = runs.part(number, key).then_some(number);
@@ -2273,6 +2390,9 @@ impl Inner {
             .all(|&slot| self.placed.generation(slot) != u32::MAX);
         if can {
             // First, as whoever finds a unit takes the generation it has as long as it is there.
+            if let Some(code) = self.records.code(page.code) {
+                code.set_run(Code::ASLEEP);
+            }
             self.clear_entries(key, &starts);
             for slot in slots {
                 self.cut_links(slot, Some(key));
@@ -2291,9 +2411,7 @@ impl Inner {
         (page.starts, page.asleep) = (starts, can);
         if can {
             page.number = None;
-            for start in &mut page.starts {
-                *start = start.without_gate(area);
-            }
+            without_gates(area, &page.starts);
         }
         if can {
             let [awake, asleep] = &mut self.by_age;
@@ -2350,8 +2468,8 @@ impl Inner {
         let is_gated = self.runs.is_some();
         let ways = starts
             .iter()
-            .filter(|start| !is_gated || start.gate().is_some());
-        let host = |start: &Start| start.host & !Start::GATE;
+            .filter(|start| !is_gated || start.way().is_err());
+        let host = |start: &Start| start.way().unwrap_or_else(|Gate(gate)| gate);
         let mask = u64::from(self.table_len - size_of::<Entry>() as u32);
         let mut lookups = self.lookups.iter();
         let Some(lookup) = lookups.find(|lookup| lookup.ctx == key.ctx) else {
@@ -2458,6 +2576,19 @@ impl Ready<'_> {
             view,
             notes,
         })
+    }
+}
+
+/// Where the code of an entry is, behind its gate.
+fn code_of(area: &Area, start: &Start) -> u32 {
+    let gate = |Gate(gate)| behind_gate(gate, |at| area.load(at));
+    start.way().unwrap_or_else(gate)
+}
+
+/// Has entries lead to their code, for whom the gates that there are will not do.
+fn without_gates(area: &Area, starts: &[Start]) {
+    for start in starts {
+        start.set_way(Ok(code_of(area, start)));
     }
 }
 
