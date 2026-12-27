@@ -18,7 +18,7 @@ use super::tlb::{
 };
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
-    Await, Back, Bl, Branch, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Stops, Tell, Tlbi,
+    Await, Back, Bl, Branch, Call, Code, Dsb, Loop, Met, Ret, Run, Sleep, Start, Stops, Tell, Tlbi,
     Unkept, Write,
 };
 
@@ -107,6 +107,7 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
         (Event::Overtaken, changes && others),
         (Event::InRegion, regions),
         (Event::Stopped, any(&|does| matches!(does, Stops)) && others),
+        (Event::Met, any(&|does| matches!(does, Met))),
     ];
     needs
         .into_iter()
@@ -6979,4 +6980,24 @@ fn who_is_at_a_stop_goes_on_whatever_has_become_of_it() {
         };
         hold_without(lacks, &history);
     }
+}
+
+/// A page's only unit goes for another one to be made. Meanwhile a program comes to the page in front of it, which that has as well, with
+/// another one behind. The first page is all that its run has left then, but links from there have led straight to the unit.
+#[test]
+fn who_comes_as_a_page_is_cut_finds_no_way_to_it() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)]], false);
+    words.insert(last(1), page(frame(0), false));
+    let runs = [Run(0), Run(PAGE)];
+    let history = History {
+        words,
+        cpus: vec![
+            (A, [&runs[..], &[Tell], &runs].concat()),
+            (A, vec![Await(1), Start, Run(PAGE), Met, Run(0), Run(PAGE)]),
+            (B, [&[Await(2)], &runs[..], &runs].concat()),
+        ],
+        units: 32,
+    };
+    hold(&history);
+    hold_stops(&history, &[(1, 1, 120)], &[2, 1, 0]);
 }

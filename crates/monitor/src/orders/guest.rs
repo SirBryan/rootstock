@@ -62,6 +62,8 @@ pub(crate) enum Do {
     Dsb,
     /// Places a [region](cache::regions) of these two pages, by their frames and addresses, that begins at the first one.
     Region([(u64, u64); 2]),
+    /// EL0 asks for another unit in place of the one that it is in, which goes alone. In a region it asks for nothing.
+    Met,
     /// Has all units of EL0 go by [where they stopped](Cache::go_by), and stop where any way on begins.
     Stops,
     /// Goes on once this has been said so often.
@@ -145,10 +147,12 @@ pub(crate) enum Event {
     InRegion,
     /// It comes to a stop, and by the time that it is let on that was put back, or is there anew.
     Stopped,
+    /// A unit goes by [`Do::Met`].
+    Met,
 }
 
 /// How many kinds there are.
-pub(crate) const EVENTS: usize = 5;
+pub(crate) const EVENTS: usize = 6;
 
 struct Guest {
     cpus: Mutex<Cpus>,
@@ -673,6 +677,17 @@ impl<'a> Own<'a> {
                 Some(Do::Unkept) => {
                     self.list.pop_front();
                     self.unkept = true;
+                    continue;
+                }
+                Some(Do::Met) => {
+                    self.list.pop_front();
+                    // SAFETY: the vCPU is in the unit.
+                    let origin = unsafe { self.shared.cache.origin(frame.rip) };
+                    // Of EL1's own nobody asks for another.
+                    if let Some(origin) = origin.filter(|_| !el1 && region.is_none()) {
+                        self.shared.cache.met_unknown(&origin);
+                        self.guest.has(Event::Met);
+                    }
                     continue;
                 }
                 _ if !el1 => {

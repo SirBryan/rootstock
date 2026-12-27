@@ -3207,7 +3207,7 @@ impl Inner {
         let Some(page) = self.pages.get_mut(key) else {
             return (NONE, 0, None);
         };
-        let mut gone = None;
+        let mut number = None;
         let of_it = |start: &Start| only.is_none_or(|slot| start.slot == slot);
         let (cut, left): (Vec<Start>, Vec<Start>) = page.starts.iter().cloned().partition(of_it);
         let goes = left.is_empty();
@@ -3226,9 +3226,7 @@ impl Inner {
         if goes {
             self.replaced.push(Old::Page(page.code));
             self.by_age[usize::from(page.asleep)][level].remove(&page.age);
-            if let (Some(number), Some(runs)) = (page.number, &mut self.runs) {
-                gone = runs.part(number, key).then_some(number);
-            }
+            number = page.number;
             self.notes -= PAGE_NOTES;
             self.places.unlist(key, page.wide);
             self.pages.remove(key);
@@ -3256,6 +3254,12 @@ impl Inner {
             }
         }
         self.clear_entries(key, &cut);
+        // Last. Who has another page there gets the run's mark as soon as this one is not in it, without the cache's lock, and links from
+        // the run's other pages have led straight here.
+        let gone = number.filter(|&number| {
+            let runs = self.runs.as_mut();
+            runs.is_some_and(|runs| runs.part(number, key))
+        });
         (first, slots.len(), gone)
     }
 
