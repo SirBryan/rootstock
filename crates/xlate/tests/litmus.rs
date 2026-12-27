@@ -62,7 +62,9 @@ fn no_vcpu_finds_what_arm_forbids() {
     for shape in SHAPES {
         let (mut seen, mut ways) = (0, 0);
         for choice in shape.some(variants, first) {
-            if ways != 0 && enough.is_some_and(|enough| Instant::now() > enough) {
+            // One way is enough of what is forbidden; what is allowed has to be seen, or the vCPUs never met.
+            let told = ways != 0 && (seen != 0 || !shape.allowed);
+            if told && enough.is_some_and(|enough| Instant::now() > enough) {
                 break;
             }
             let rounds = run(shape, choice, count);
