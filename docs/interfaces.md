@@ -763,9 +763,16 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
 - **Device access: the monitor does one plain `mov` of 1 to 8 bytes at the device's guest-physical address**, which leaves the VM as an ordinary MMIO exit. Doorbells with an `ioeventfd` then work
   as they do for x86-64 guests. What the guest maps as ARM device memory always goes this way; what it maps as normal memory is mapped, whatever is behind it.
   **A plain load or store of one register, to a page that this vCPU has met, never gets to the runtime**: the monitor's vector for the fault reads the entries of the last walk again, does the access and goes on
-  at the next row, if the registers but the loaded one are where they were. Any other access, and one to the interrupt controller, whose answer may be an interrupt, is an access by hand (section 6).
+  at the next row, if the registers but the loaded one are where they were. Any other access, and one to the interrupt controller or the AES engine whose answer may be an interrupt, is an access by hand (section 6).
 - The GIC, the timers and PSCI are in the monitor. The VMM only moves SPI lines: `level`, then `raised` for a rise, then an interrupt on one vCPU. So a pulse is not lost.
   A fall is told in the same way, or the guest takes an interrupt again and again that is over. It needs no interrupt of its own while `raised` still has a bit in that word, as the monitor then has yet to look.
+- **The AES engine of a machine for macOS is in the monitor too**, where `Boot.engine` names one and its keys. The monitor clears the
+  keys there before the first ARM instruction, and says none in its log. It moves the engine's line in `level` and `raised` itself, by atomic
+  changes of that one bit, as the VMM has to do with all others. At the first thing that it doesn't know it lowers the line, writes to the VMM's engine what that has to know
+  (key, beginning, last flag, mask, the words of an unfinished command), and leaves the engine to it until the next reset. So the VMM has a whole
+  engine, which stays as a reset leaves it, with its line down, if nobody gets to it.
+- **What a command of that engine does to memory** the vCPU does behind the access that ends the command, outside of `by_hand_with`, as others may wait for that.
+  If another vCPU gets to the engine before, that one does it first, under the engine's lock.
 - The guest's memory is one span, `Boot.ram`, and from version 3 on a second one for firmware that has memory of its own, `Boot.firmware`. Only there does the monitor fetch code and read page
   tables, and with the MMU off all else counts as devices.
 - Before the VMM makes a vCPU it asks KVM not to end `mwait` in the guest, if KVM offers that (`KVM_CAP_X86_DISABLE_EXITS`, bit 0 alone). A vCPU without work first watches a word for some microseconds, on AMD's CPUs by

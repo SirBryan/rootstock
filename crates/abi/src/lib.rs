@@ -56,7 +56,8 @@ pub struct Span {
     pub len: u64,
 }
 
-/// An engine for AES that a machine for macOS has beside its CPUs, and that the monitor answers for itself.
+/// An engine for AES that a machine for macOS has beside its CPUs, and that the monitor answers for itself. It clears all of this once it has
+/// read it, as the keys are to be nowhere that a report of a crash could have.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Engine {
