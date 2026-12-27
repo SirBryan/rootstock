@@ -3,16 +3,35 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::orders::step;
 
+/// How vCPUs wait for each other.
+#[derive(Clone, Copy)]
+pub struct Waits {
+    /// The name of the vCPU that asks, which is not 0.
+    pub name: fn() -> u32,
+    /// One turn of a wait for the vCPU that has this name. For 0 nobody knows which it is.
+    pub pause: fn(u32),
+}
+
+impl Waits {
+    /// As if each had a CPU of its own.
+    pub(crate) const SPINNING: Waits = Waits {
+        name: || 1,
+        pause: |_| core::hint::spin_loop(),
+    };
+}
+
 pub(crate) struct Lock<T> {
-    held: Line<AtomicBool>,
+    /// The name of who has it, or 0. So whoever waits can look whether that one has a CPU, and spins if it has: it will be done
+    /// in a moment, whatever becomes of the others.
+    held: Line<AtomicU32>,
     /// How many wait for it, and how often one that waited has had it.
     waiting: Line<AtomicU32>,
     had: AtomicU32,
-    pause: fn(),
+    waits: Waits,
     value: UnsafeCell<T>,
 }
 
@@ -29,47 +48,60 @@ pub(crate) struct Guard<'a, T>(&'a Lock<T>);
 impl<T> Lock<T> {
     pub(crate) const fn new(value: T) -> Lock<T> {
         Lock {
-            held: Line(AtomicBool::new(false)),
+            held: Line(AtomicU32::new(0)),
             waiting: Line(AtomicU32::new(0)),
             had: AtomicU32::new(0),
-            pause: core::hint::spin_loop,
+            waits: Waits::SPINNING,
             value: UnsafeCell::new(value),
         }
     }
 
-    /// The same lock, whose waiters call `pause` at each turn.
-    pub(crate) fn waiting_by(self, pause: fn()) -> Lock<T> {
-        Lock { pause, ..self }
+    /// The same lock, for vCPUs that wait so.
+    pub(crate) fn waiting_by(self, waits: Waits) -> Lock<T> {
+        Lock { waits, ..self }
     }
 
-    /// One turn of waiting.
-    pub(crate) fn pause(&self) {
-        (self.pause)();
+    /// How its vCPUs wait.
+    pub(crate) fn waits(&self) -> Waits {
+        self.waits
+    }
+
+    fn take(&self, waits: Waits) -> bool {
+        let (name, done) = ((waits.name)(), Ordering::Acquire);
+        let taken = self
+            .held
+            .0
+            .compare_exchange(0, name, done, Ordering::Relaxed);
+        taken.is_ok()
     }
 
     /// `None`: somebody has it.
     pub(crate) fn try_lock(&self) -> Option<Guard<'_, T>> {
         step();
-        let free = !self.held.0.load(Ordering::Relaxed);
-        (free && !self.held.0.swap(true, Ordering::Acquire)).then(|| Guard(self))
+        let free = self.held.0.load(Ordering::Relaxed) == 0;
+        (free && self.take(self.waits)).then(|| Guard(self))
     }
 
     pub(crate) fn lock(&self) -> Guard<'_, T> {
+        self.lock_by(self.waits)
+    }
+
+    /// The same for whoever knows better than the lock how vCPUs wait.
+    pub(crate) fn lock_by(&self, waits: Waits) -> Guard<'_, T> {
         step();
-        if self.held.0.swap(true, Ordering::Acquire) {
-            self.wait();
+        if !self.take(waits) {
+            self.wait(waits);
         }
         Guard(self)
     }
 
-    fn wait(&self) {
+    fn wait(&self, waits: Waits) {
         self.waiting.0.fetch_add(1, Ordering::Relaxed);
         loop {
-            while self.held.0.load(Ordering::Relaxed) {
-                self.pause();
-            }
-            if !self.held.0.swap(true, Ordering::Acquire) {
-                break;
+            match self.held.0.load(Ordering::Relaxed) {
+                0 if self.take(waits) => break,
+                0 => core::hint::spin_loop(),
+                holder => (waits.pause)(holder),
             }
         }
         self.waiting.0.fetch_sub(1, Ordering::Relaxed);
@@ -95,7 +127,7 @@ impl<'a, T> Guard<'a, T> {
             {
                 break;
             }
-            lock.pause();
+            (lock.waits.pause)(lock.held.0.load(Ordering::Relaxed));
         }
         // What others do in between is what the tests are about.
         #[cfg(test)]
@@ -124,7 +156,7 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.0.held.0.store(false, Ordering::Release);
+        self.0.held.0.store(0, Ordering::Release);
         step();
     }
 }
@@ -140,7 +172,10 @@ mod tests {
 
     #[test]
     fn one_that_naps_while_it_waits_gets_the_lock_at_the_first_chance() {
-        let lock = Lock::new(0).waiting_by(|| sleep(Duration::from_micros(20)));
+        let lock = Lock::new(0).waiting_by(Waits {
+            pause: |_| sleep(Duration::from_micros(20)),
+            ..Waits::SPINNING
+        });
         scope(|scope| {
             for _ in 0..20 {
                 let mut held = lock.lock();
@@ -155,5 +190,30 @@ mod tests {
                 waiter.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn who_waits_is_told_who_has_the_lock() {
+        static HOLDER: AtomicU32 = AtomicU32::new(0);
+        std::thread_local!(static NAME: core::cell::Cell<u32> = const { core::cell::Cell::new(7) });
+        let lock = Lock::new(()).waiting_by(Waits {
+            name: || NAME.get(),
+            pause: |holder| HOLDER.store(holder, Ordering::Relaxed),
+        });
+        let held = lock.lock();
+        scope(|scope| {
+            let waiter = scope.spawn(|| {
+                NAME.set(9);
+                drop(lock.lock());
+            });
+            while HOLDER.load(Ordering::Relaxed) == 0 {
+                yield_now();
+            }
+            assert!(lock.try_lock().is_none());
+            drop(held);
+            waiter.join().unwrap();
+        });
+        assert_eq!(HOLDER.load(Ordering::Relaxed), 7);
+        assert!(lock.try_lock().is_some());
     }
 }

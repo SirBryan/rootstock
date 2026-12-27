@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use cache::{
     Addresses, Area, Cache, ExitId, Found, Image, Key, Level, Moment, PAGE, PlaceError, Table,
+    Waits,
 };
 use unit::{
     Ctx, EntryPoint, Exit, FlagsAt, Home, HostFlags, JMP, MapId, RegisterMap, Reloc, Row, SpaceId,
@@ -865,7 +866,10 @@ fn full_store() {
     let b = Bench {
         cache: Cache::new(user, kernel, CPUS, [TABLE_ENTRIES; 2])
             .taking(FIT * 1250)
-            .waiting_by(std::thread::yield_now),
+            .waiting_by(Waits {
+                name: || 1,
+                pause: |_| std::thread::yield_now(),
+            }),
         at: At(stub),
     };
     // What a vCPU waits for that needs room: the others leave their units, as if interrupted.

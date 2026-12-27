@@ -61,6 +61,7 @@ use chunks::Chunks;
 use extents::{Extents, GRAIN};
 pub use image::Image;
 use image::{View, block};
+pub use lock::Waits;
 use lock::{Guard, Line, Lock};
 use lookups::{Lookup, Lookups, Whose};
 pub use moments::Moment;
@@ -718,19 +719,18 @@ impl Cache {
         self
     }
 
-    /// The same cache, for vCPUs that the host may put off their CPUs: one that waits for others calls `pause` at each
-    /// turn, which may leave its CPU to them.
+    /// The same cache, for vCPUs that the host may put off their CPUs: one that waits for others may leave its CPU to them.
     #[must_use]
-    pub fn waiting_by(self, pause: fn()) -> Cache {
+    pub fn waiting_by(self, waits: Waits) -> Cache {
         Cache {
-            inner: self.inner.waiting_by(pause),
+            inner: self.inner.waiting_by(waits),
             ..self
         }
     }
 
     /// One turn of a loop that waits for other vCPUs, for [`Cache::passed`] say.
     pub fn pause(&self) {
-        self.inner.pause();
+        (self.inner.waits().pause)(0);
     }
 
     /// The moment to give [`Cache::place`]. Take it before the walk and the copy of the page.

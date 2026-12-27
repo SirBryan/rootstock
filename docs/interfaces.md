@@ -463,7 +463,7 @@ impl Cache {
     pub fn come_out(&self, cpu: usize);                                      // out of translated code
     pub fn let_go(&self, m: Moment) -> bool;                                 // nobody is in translated code who has not been quiet since: the `dsb` may return
     pub fn is_behind(&self, cpu: usize, m: Moment) -> bool;                  // this one has not
-    pub fn waiting_by(self, pause: fn()) -> Cache;                           // `pause` is called at every turn of a wait for the lock
+    pub fn waiting_by(self, waits: Waits) -> Cache;                          // the name of the vCPU that asks, and a turn of a wait for the one that has a lock, by its name
     pub fn pause(&self);                                                     // and here, by whoever waits for others in a loop of its own
     pub fn find_host(&self, host: u64) -> Option<(UnitId, Row)>;             // for any address, under the lock; also in a dropped unit, until its memory is used again
 }

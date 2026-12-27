@@ -829,7 +829,10 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
         code: area(kernel, 64 * UNIT),
         tables: area(kernel_lookup, (1 + count) * table),
     };
-    let cache = Cache::new(user, kernel, count, [ENTRIES; 2]).waiting_by(wait);
+    let cache = Cache::new(user, kernel, count, [ENTRIES; 2]).waiting_by(cache::Waits {
+        name: || 1,
+        pause: |_| wait(),
+    });
     let shared = Shared::new(cache);
     let plan = Plan::new(Features::default());
     // Each is there for as long as the regions, which know where its flags are.

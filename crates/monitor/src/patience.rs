@@ -152,14 +152,27 @@ pub(crate) fn done() {
     }
 }
 
-/// One turn of a loop that waits for a lock, whose holder has that [`name`].
+/// One turn of a loop that waits for a lock, whose holder has that [`name`]. While that one runs this is no more than a pause,
+/// whoever else has no CPU: it is done sooner than a nap is.
 pub(crate) fn pause_for_holder(holder: u32) {
+    let is_it = |cpu, _: &Seen| cpu + 1 == holder;
     counts::waits(|| {
-        if turn() {
-            nap_for(|cpu, _| cpu + 1 == holder);
+        if turn() && has_no_cpu(is_it) {
+            // It may just be coming back.
+            (0..TURNS).for_each(|_| core::hint::spin_loop());
+            nap_for(is_it);
         }
     });
 }
+
+/// How vCPUs wait for the cache's locks.
+pub(crate) const WAITS: cache::Waits = cache::Waits {
+    name,
+    pause: |holder| match holder {
+        0 => pause_for_lock(),
+        holder => pause_for_holder(holder),
+    },
+};
 
 /// The same where nobody knows who holds it.
 pub(crate) fn pause_for_lock() {
@@ -214,11 +227,16 @@ pub(crate) fn nap_until_waiters_run() {
     }
 }
 
-/// Naps if one of the vCPUs that are `wanted` has something to do but no CPU.
-fn nap_for(wanted: impl Fn(u32, &Seen) -> bool) {
-    if others().any(|(cpu, seen)| {
+/// Whether one of the vCPUs that are `wanted` has something to do but no CPU.
+fn has_no_cpu(wanted: impl Fn(u32, &Seen) -> bool) -> bool {
+    others().any(|(cpu, seen)| {
         seen.kvm.preempted.load(Relaxed) != 0 && !seen.asleep.load(Relaxed) && wanted(cpu, seen)
-    }) {
+    })
+}
+
+/// Naps if so.
+fn nap_for(wanted: impl Fn(u32, &Seen) -> bool) {
+    if has_no_cpu(wanted) {
         nap(&Own);
     }
 }
