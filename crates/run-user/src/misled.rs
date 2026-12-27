@@ -58,6 +58,13 @@ impl Random {
         ends
     }
 
+    /// Which way branches are said to go: any.
+    fn ways(&mut self) -> Words {
+        let mut ways = Words::NONE;
+        ways.0.iter_mut().for_each(|all| *all = self.next());
+        ways
+    }
+
     /// Words that are said to have met tags: all that have, as a stub asks for a new unit until it is there, and some more.
     fn tagged(&mut self, known: &[u16], entry: u32) -> Vec<u16> {
         let more = (0..self.below(5)).map(|_| entry as usize + self.below(64));
@@ -146,10 +153,11 @@ impl<T: Translate> Translate for Misled<T> {
         let Misled { translator, random } = self;
         for _ in 0..TRIES {
             let (ends, tagged) = (random.ends(hints.ends), random.tagged(hints.tagged, entry));
+            let ways = [random.ways(), random.ways()];
             let hints = Hints {
                 tagged: &tagged,
                 ends: &ends,
-                ways: hints.ways,
+                ways: (random.below(4) != 0).then_some([&ways[0], &ways[1]]),
             };
             // The first time to see which words it lists by these hints. Then all others change.
             let mut made = |words: &[u32], random: &mut Random, out: &mut Unit| {
