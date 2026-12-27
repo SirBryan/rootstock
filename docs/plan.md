@@ -449,16 +449,15 @@ and 0.8 % on 4. On 4 vCPUs a wait for the lock is 10 us long and one for other v
 macOS 26 on 4 vCPUs of a Zen 4, without a translation file, with an AMD card, from its start to a desktop that has nothing to do, by the monitor's own sums every 10 seconds, one start on the same day
 at 84998379 with 05716334:
 
-| | Awake, of 4 vCPUs | The monitor's | Linking | Lookups | Translating | TLBIs on units | Faults for our tables | Comparing at a switch | Waiting for locks, vCPUs | The kernel's code |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| Start, 56 s | 96 % | 43.7 | 4.4 | 5.2 | 7.9 | 3.5 | 6.1 | 1.6 | 5.9 | 22.6 |
-| Apps opened and ended, 195 s | 57 % | 43.1 | 3.1 | 4.9 | 3.3 | 5.4 | 7.1 | 2.3 | 8.9 | 20.2 |
-| Typing, 53 s | 7 % | 40.6 | 4.7 | 3.7 | 0.5 | 6.6 | 0.8 | 5.2 | 5.7 | 19.2 |
-| Idle, 61 s | 2 % | 42.2 | 0.9 | 2.1 | 1.0 | 2.0 | 3.3 | 8.5 | 3.8 | 31.6 |
-| The whole run | 47 % | 43.4 | 3.6 | 5.0 | 4.8 | 4.8 | 6.6 | 2.2 | 7.8 | 20.9 |
+| | The monitor's | Linking | Lookups | Translating | TLBIs on units | Faults for our tables | Comparing at a switch | Waiting for locks, vCPUs | The kernel's code |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Start | 43.7 | 4.4 | 5.2 | 7.9 | 3.5 | 6.1 | 1.6 | 5.9 | 22.6 |
+| Apps opened and ended | 43.1 | 3.1 | 4.9 | 3.3 | 5.4 | 7.1 | 2.3 | 8.9 | 20.2 |
+| Typing | 40.6 | 4.7 | 3.7 | 0.5 | 6.6 | 0.8 | 5.2 | 5.7 | 19.2 |
+| Idle | 42.2 | 0.9 | 2.1 | 1.0 | 2.0 | 3.3 | 8.5 | 3.8 | 31.6 |
+| The whole run | 43.4 | 3.6 | 5.0 | 4.8 | 4.8 | 6.6 | 2.2 | 7.8 | 20.9 |
 
-KVM left the virtual machine 26 000 times a second with the apps and 1 900 times when idle. The same start just before 05716334, by which a `TLBI` for one program leaves what others use, had 53.2 % in
-all, 54.1 % with the apps: waits for locks and for other vCPUs were 18 points of it.
+The same start just before 05716334, by which a `TLBI` for one program leaves what others use, had 53.2 % in all, 54.1 % with the apps: waits for locks and for other vCPUs were 18 points of it.
 
 **What was tried for the faults of our tables, and is not in.** A start of macOS 26 like that one, 330 s, each form once with every fault counted, on a loaded Zen 4, so the counts say more than the times
 (2026-12-26). It has 3.47 million faults that only fill our tables. In 13 % a vCPU sees the page for the first time. Nearly all others fill what was there before and had not changed: 28 % after another program on the vCPU, as
