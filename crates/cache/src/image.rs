@@ -139,6 +139,16 @@ impl Image {
         &self.bytes
     }
 
+    /// The bytes that a placed unit takes for it, where it is kept to compare with.
+    pub(crate) fn kept_to_compare(&self) -> usize {
+        if cfg!(feature = "checks") {
+            // And the counts and the vector.
+            block(self.bytes()) + 48
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         let bytes = &self.bytes[self.at as usize..];
         &bytes[..4 + number(bytes, 0) as usize]
@@ -179,8 +189,9 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
         code: &unit.code,
     };
     parts.write(bytes, true);
-    debug_assert!(
-        is_exact(unit, words, &bytes[start + 4..]),
+    let compares = cfg!(any(debug_assertions, feature = "checks"));
+    assert!(
+        !compares || is_exact(unit, words, &bytes[start + 4..]),
         "a unit's bytes say something else"
     );
     Ok(())

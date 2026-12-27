@@ -896,7 +896,13 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
         };
         Box::new(task) as Box<dyn FnOnce() + '_>
     });
-    turns::run(choice, tasks.collect())
+    let ran = turns::run(choice, tasks.collect());
+    let cache = &shared.cache;
+    let flaw = cache.look_over_all(&At(link));
+    assert_eq!(flaw, None, "a unit when all is done");
+    // It is so small that one look goes through all of it.
+    assert_eq!(cache.look_over_table(Ctx(0), 0), None, "a table then");
+    ran
 }
 
 /// No history can have this: with the MMU off there is no code for EL1 to come to, and the other registers never change.

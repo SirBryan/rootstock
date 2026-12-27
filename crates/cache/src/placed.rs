@@ -35,6 +35,9 @@ pub(crate) struct Placed {
     pub(crate) notes: Box<[u8]>,
     /// That of its page's run, which says whether a vCPU may enter it, or [`NONE`].
     pub(crate) number: AtomicU32,
+    /// What it was placed from, to compare with.
+    #[cfg(feature = "checks")]
+    pub(crate) image: crate::Image,
 }
 
 impl Placed {
@@ -389,6 +392,18 @@ impl Units {
             slot.generation.store(next, Ordering::Release);
         }
         next.is_some()
+    }
+
+    /// The level and the slot of the unit that has a host address: its code, its stubs or its gates.
+    #[cfg(feature = "checks")]
+    pub(crate) fn whose(&self, host: u64) -> Option<(usize, u32)> {
+        let areas = self.shared.areas.iter().enumerate();
+        areas.into_iter().find_map(|(level, area)| {
+            let at = u32::try_from(host.checked_sub(area.run)?).ok()?;
+            // SAFETY: only this `Units` takes units out, and it is borrowed.
+            let of = unsafe { self.shared.of_grain(area, at) };
+            of.map(|(slot, _)| (level, slot))
+        })
     }
 
     /// The slot of the exit whose data is at a place in a level's area, and its unit. `None` if none can be there.

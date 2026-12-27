@@ -33,7 +33,7 @@ xlate.workspace = true
 
 # For `codes`, `spaces` and `shares`, whose tests run anywhere.
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
-cache = { workspace = true, features = ["orders"] }
+cache = { workspace = true, features = ["checks", "orders"] }
 mmu.workspace = true
 runtime.workspace = true
 state.workspace = true

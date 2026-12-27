@@ -234,6 +234,15 @@ impl Vcpu<'_> {
         let has_found = self.found[self.space][page] >> frame & 1 != 0;
         assert!(has_found || !self.is_marking, "what others have found");
         assert!(version >= versions[frame as usize], "old bytes' code");
+        drop(frames);
+        #[cfg(feature = "checks")]
+        if self.random.below(4) == 0 {
+            let words = [version; WORDS as usize];
+            let looked = self.cache.look_over(host, &self.at, |_| &words);
+            assert!(matches!(looked, Some((_, _, None))), "{looked:x?}");
+            let turn = self.random.below(64) as usize;
+            assert_eq!(self.cache.look_over_table(Ctx(0), turn), None);
+        }
         // SAFETY: the jump's displacement, which the cache writes with atomic stores.
         let distance = unsafe { &*((host + u64::from(STAMP) + 1) as *const AtomicU32) };
         let distance = distance.load(Ordering::Acquire).cast_signed();

@@ -146,6 +146,8 @@ pub(crate) fn run(host: &mut Monitor, vcpu: &mut Vcpu, translator: &mut impl Tra
     }
     #[cfg(feature = "counts")]
     let translator = &mut counts::Timed(translator);
+    #[cfg(feature = "checks")]
+    let translator = &mut crate::checks::Twice(translator);
     runtime.run(vcpu, host, translator)
 }
 
@@ -579,7 +581,7 @@ impl Monitor {
         };
         let who = (self.here.number, &self.codes, shared());
         let rsp = frame.gpr[usize::from(state::host::RETURNS)];
-        let at = (El::of(vcpu.private.ctx), rsp);
+        let at = (vcpu.private.ctx.with(vcpu.cpu.float_ctx()), frame.rip, rsp);
         self.checks.look(who, &self.regime, &mut around, at);
     }
 

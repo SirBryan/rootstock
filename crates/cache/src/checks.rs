@@ -2,8 +2,13 @@
 
 use alloc::vec::Vec;
 
+use unit::{Ctx, Reloc};
+
+use crate::links::{displacement_of, word_of};
+use crate::pages::Gate;
 use crate::runs::Runs;
-use crate::{Cache, Key, MARKS};
+use crate::x86::{EXIT_CALL, FRONT, FRONT_GATE_LEN, SHUT_LEN, displacement, front_gate, gate_to};
+use crate::{Addresses, Cache, Inner, Key, MARKS, UnitId, level};
 
 /// Some pages of a run whose mark a vCPU has, as the gates read it.
 #[derive(Debug)]
@@ -24,6 +29,24 @@ pub struct Place {
 impl Place {
     pub const FIRST: Place = Place { number: 0, seen: 0 };
 }
+
+/// What is wrong with a unit as it lies in memory, or with a way into it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flaw {
+    /// A byte of its code, so far from its start, is not what was placed.
+    Code { at: u32, is: u8, was: u8 },
+    /// Its exit to an ARM address leads to a host address that is not the way there.
+    Exit { pc: u64, host: u64 },
+    /// A gate has another mark or another entry than its own.
+    Gate { pc: u64, host: u64 },
+    /// The lookup table leads to something else than the way to the ARM address.
+    Entry { pc: u64, host: u64 },
+    /// The page has other words now than it was made from. Nobody has said so yet, which may be still to come.
+    Words,
+}
+
+/// How many entries of a lookup table one look goes through.
+const ENTRIES: u32 = 32;
 
 /// How many pages one look gives, and how many numbers it goes through for them.
 const PAGES: usize = 32;
@@ -61,6 +84,14 @@ impl Cache {
         (self.runs.as_ref()).is_some_and(|runs| runs.has_page(number, key) && runs.has(cpu, number))
     }
 
+    /// Whether vCPU `cpu` has the mark of a page.
+    #[must_use]
+    pub fn has_mark(&self, cpu: usize, key: &Key) -> bool {
+        let number = self.inner.lock().number(key);
+        let of = self.runs.as_ref().zip(number);
+        of.is_some_and(|(runs, number)| runs.has(cpu, number))
+    }
+
     /// Whether vCPU `cpu`, which is in no translated code, has lost the mark of a page without a moment for it: it would go on there
     /// by its return stack, and nobody would wait for it.
     ///
@@ -82,5 +113,217 @@ impl Cache {
     #[must_use]
     pub fn is_quiet_since_all(&self, cpu: usize) -> bool {
         self.moments.is_quiet_since_all(cpu)
+    }
+
+    /// Compares the unit that has this host address, in its code, its stubs or its gates, with what was placed, and each way out
+    /// of it and into it with where that is to lead. `words` gives those that its page has now. `None`: no unit has the address.
+    pub fn look_over<'a>(
+        &self,
+        host: u64,
+        addresses: &dyn Addresses,
+        words: impl FnOnce(&Key) -> &'a [u32],
+    ) -> Option<(UnitId, Key, Option<Flaw>)> {
+        let inner = self.inner.lock();
+        let (_, slot) = inner.placed.whose(host)?;
+        let id = UnitId {
+            slot,
+            generation: inner.placed.generation(slot),
+        };
+        let key = inner.placed.of(slot).key;
+        Some((id, key, inner.flaw(slot, addresses, words)))
+    }
+
+    /// The same for one unit of a page, another one with each `turn`.
+    pub fn look_over_one_of<'a>(
+        &self,
+        key: &Key,
+        turn: usize,
+        addresses: &dyn Addresses,
+        words: impl FnOnce(&Key) -> &'a [u32],
+    ) -> Option<Flaw> {
+        let inner = self.inner.lock();
+        let starts = inner.pages.get(key)?.starts.entries();
+        let count = starts.all().count().max(1);
+        let slot = starts.all().nth(turn % count)?.slot;
+        inner.flaw(slot, addresses, words)
+    }
+
+    /// The same for every unit that there is, but for the words, which nobody gives.
+    #[must_use]
+    pub fn look_over_all(&self, addresses: &dyn Addresses) -> Option<(Key, Flaw)> {
+        let inner = self.inner.lock();
+        (0..inner.slots.len() as u32).find_map(|slot| {
+            let key = inner.placed.get(slot)?.key;
+            Some((key, inner.flaw_in_memory(slot, addresses)?))
+        })
+    }
+
+    /// Looks at some entries of a context's lookup table, and at the next ones with each `turn`.
+    #[must_use]
+    pub fn look_over_table(&self, ctx: Ctx, turn: usize) -> Option<Flaw> {
+        let inner = self.inner.lock();
+        let lookup = inner.lookups.iter().find(|lookup| lookup.ctx == ctx)?;
+        let (level, len) = (level(ctx), size_of::<crate::Entry>() as u32);
+        let count = inner.table_len / len;
+        let first = (turn as u32).wrapping_mul(ENTRIES) % count;
+        (first..count.min(first + ENTRIES)).find_map(|n| {
+            let entry = inner.tables[level].area.entry(lookup.at + n * len);
+            let flaw = Flaw::Entry {
+                pc: entry.pc,
+                host: entry.host,
+            };
+            (entry.host != 0 && !inner.leads_to(ctx, entry.pc, entry.host)).then_some(flaw)
+        })
+    }
+}
+
+impl Inner {
+    /// Whether a host address is the way for whoever comes from elsewhere to an ARM address, in a page that is awake.
+    fn leads_to(&self, ctx: Ctx, pc: u64, host: u64) -> bool {
+        let area = &self.code[level(ctx)].area;
+        let mut leads = false;
+        self.records.with_address(ctx, pc, |_, _, key| {
+            let Some(page) = self.pages.get(key).filter(|page| !page.asleep) else {
+                return;
+            };
+            let word = ((pc - key.va_page) / 4) as u32;
+            leads |= page.starts.entries().of(word).any(|start| {
+                let way = start.way();
+                let at = way.unwrap_or_else(|Gate(gate)| gate);
+                page.number.is_some() == way.is_err() && area.run(at) == host
+            });
+        });
+        leads
+    }
+
+    fn flaw<'a>(
+        &self,
+        slot: u32,
+        addresses: &dyn Addresses,
+        words: impl FnOnce(&Key) -> &'a [u32],
+    ) -> Option<Flaw> {
+        self.flaw_in_memory(slot, addresses).or_else(|| {
+            let unit = self.placed.of(slot);
+            let is_awake = self.pages.get(&unit.key).is_some_and(|page| !page.asleep);
+            let is_known = self.changed.contains_key(&unit.key.frame);
+            let is_asked = self.slots[slot].live && is_awake && !is_known;
+            let is_old = || !unit.notes().source.is_of(words(&unit.key));
+            (is_asked && is_old()).then_some(Flaw::Words)
+        })
+    }
+
+    fn flaw_in_memory(&self, slot: u32, addresses: &dyn Addresses) -> Option<Flaw> {
+        self.flaw_in_code(slot, addresses)
+            .or_else(|| self.flaw_in_exits(slot))
+            .or_else(|| self.flaw_in_gates(slot))
+    }
+
+    fn flaw_in_code(&self, slot: u32, addresses: &dyn Addresses) -> Option<Flaw> {
+        let unit = self.placed.of(slot);
+        let area = &self.code[level(unit.key.ctx)].area;
+        let view = unit.image.view();
+        let is = area.bytes(unit.at, view.code.len());
+        let mut was = view.code.to_vec();
+        let mut put = |at: u32, bytes: &[u8]| {
+            was[at as usize..][..bytes.len()].copy_from_slice(bytes);
+        };
+        for reloc in view.relocs().flatten() {
+            let (at, to) = match reloc {
+                Reloc::GuestPc { at, add } => {
+                    let pc = unit.key.va_page.wrapping_add_signed(add);
+                    put(at, &pc.to_le_bytes());
+                    continue;
+                }
+                Reloc::Stub { at, id } => (at, addresses.stub(id, unit.key.ctx)),
+                Reloc::Known { at, id } => (at, addresses.known(id, unit.key.ctx)),
+            };
+            if let Some(to) = to.and_then(|to| displacement(area.run(unit.at + at), to)) {
+                put(at, &to.to_le_bytes());
+            }
+        }
+        for way in view.exits() {
+            let at = way.host + 1;
+            put(at, &is[at as usize..][..4]);
+        }
+        let at = is.iter().zip(&was).position(|(is, was)| is != was)?;
+        Some(Flaw::Code {
+            at: at as u32,
+            is: is[at],
+            was: was[at],
+        })
+    }
+
+    fn flaw_in_exits(&self, slot: u32) -> Option<Flaw> {
+        if !self.slots[slot].live {
+            // Its exits lead where they did. Whoever is in it still has not been quiet since, so what is there stays too.
+            return None;
+        }
+        let unit = self.placed.of(slot);
+        let level = level(unit.key.ctx);
+        let area = &self.code[level].area;
+        let mut exits = self.exits_of(slot).zip(unit.image.view().exits());
+        exits.find_map(|(exit, way)| {
+            let at = unit.at + way.host + 1;
+            let distance = i64::from(area.load(at).cast_signed());
+            let host = area.run(at + 4).wrapping_add_signed(distance);
+            let pc = unit.address(way.word);
+            let is_own = displacement_of(area, exit) == at && word_of(area, exit) == way.word;
+            let asks = host == area.run(exit - EXIT_CALL);
+            let leads = || {
+                let to = self.link_of(level, exit)?.to;
+                let (start, target) = (self.start_of(to, pc)?, self.placed.of(to));
+                let page = self.pages.get(&target.key)?;
+                let is_same = target.key == unit.key;
+                if page.asleep && !is_same || target.key.ctx != unit.key.ctx {
+                    return None;
+                }
+                let is_straight = is_same || target.run() == unit.run() || page.number.is_none();
+                let goes_straight = host == self.host_of(level, start);
+                let goes_by_gate = start.way().is_err_and(|Gate(gate)| host == area.run(gate));
+                Some(goes_straight && is_straight || goes_by_gate)
+            };
+            let is_right = is_own && (asks || leads() == Some(true));
+            (!is_right).then_some(Flaw::Exit { pc, host })
+        })
+    }
+
+    fn flaw_in_gates(&self, slot: u32) -> Option<Flaw> {
+        let unit = self.placed.of(slot);
+        let level = level(unit.key.ctx);
+        let (area, page) = (&self.code[level].area, self.pages.get(&unit.key)?);
+        let view = unit.image.view();
+        let starts = page.starts.entries();
+        starts
+            .all()
+            .filter(|start| start.slot == slot)
+            .find_map(|start| {
+                let pc = unit.key.pc(start.word);
+                let entry = view.entries().find(|entry| entry.word == start.word);
+                let host = entry.map(|entry| unit.at + entry.host);
+                let is_right = |host: u32| {
+                    let Err(Gate(gate)) = start.way() else {
+                        return Some(start.way() == Ok(host));
+                    };
+                    let its = self.gates[level]?;
+                    let flag = its.marks + page.number?;
+                    if gate == unit.at - FRONT_GATE_LEN {
+                        let shut = unit.at - FRONT + self.slots[slot].len - SHUT_LEN;
+                        let (front, end) =
+                            front_gate(area.run(unit.at), flag, pc, area.run(shut), its.walk);
+                        let is_whole = area.bytes(gate, front.len()) == front;
+                        return Some(
+                            host == unit.at && is_whole && area.bytes(shut, end.len()) == end,
+                        );
+                    }
+                    let made = gate_to(area.run(gate), area.run(host), flag, pc, its.walk);
+                    Some(area.bytes(gate, made.len()) == made)
+                };
+                // One that is asleep still has the number of before, and gets another one as it wakes.
+                let is_same = page.asleep || page.number == unit.run();
+                let is_right = is_same && host.and_then(is_right) == Some(true);
+                let at = start.way().unwrap_or_else(|Gate(gate)| gate);
+                let host = area.run(at);
+                (!is_right).then_some(Flaw::Gate { pc, host })
+            })
     }
 }

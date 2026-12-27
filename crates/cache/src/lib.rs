@@ -66,7 +66,7 @@ use unit::{Ctx, EntryPoint, JMP, RegisterMap, Row, Stub, Words};
 pub use area::{Area, Entry};
 use area::{Entries, Room, Space};
 #[cfg(feature = "checks")]
-pub use checks::{Marked, Place};
+pub use checks::{Flaw, Marked, Place};
 use chunks::Chunks;
 use extents::GRAIN;
 use frames::{Absent, Frames};
@@ -2076,6 +2076,8 @@ impl Inner {
             len,
             notes,
             kept,
+            #[cfg(feature = "checks")]
+            image,
         } = ready;
         let code_len = view.code.len() as u32;
         let exits = view.exits().len() as u32 * EXIT_LEN;
@@ -2126,6 +2128,8 @@ impl Inner {
             code_len,
             notes,
             number: AtomicU32::new(number.unwrap_or(NONE)),
+            #[cfg(feature = "checks")]
+            image: image.clone(),
         };
         let memory = at / GRAIN * GRAIN;
         self.placed.put(slot, memory..memory + len, placed);
@@ -2813,6 +2817,8 @@ struct Ready<'a> {
     notes: Box<[u8]>,
     /// The bytes of the allocations that stay.
     kept: usize,
+    #[cfg(feature = "checks")]
+    image: &'a Image,
 }
 
 /// A unit whose code is in the area, where nobody knows of it yet.
@@ -2844,9 +2850,14 @@ impl<'a> Ready<'a> {
                 .checked_add(code)?
                 .checked_add(stubs.checked_mul(EXIT_LEN)?)?,
             // The block that a page's vector is in may be twice as large as what it needs.
-            kept: UNIT_NOTES + block(&*notes) + 2 * view.entries().len() * size_of::<Start>(),
+            kept: UNIT_NOTES
+                + block(&*notes)
+                + 2 * view.entries().len() * size_of::<Start>()
+                + image.kept_to_compare(),
             view,
             notes,
+            #[cfg(feature = "checks")]
+            image,
         })
     }
 }

@@ -27,7 +27,8 @@ It is part of the crate's tests and runs on any host; its documentation says how
 it can't show.
 
 `cargo xtask vm --checks bare_programs_see` asks the same of the monitor as it runs: before some of the entries into
-translated code it compares the marks, the space and the return stack with ARM's tables. The feature `checks` does the same
+translated code it compares the marks, the space and the return stack with ARM's tables, and units, gates, links and the lookup
+table with what they are to be. The feature `checks` does the same
 with any other guest, and says in lines with `checks:` what is wrong and how much it has compared. What it can't see is said
 in [`checks.rs`](src/checks.rs).
 

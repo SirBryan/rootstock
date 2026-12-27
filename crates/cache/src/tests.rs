@@ -3055,3 +3055,74 @@ fn others_have_the_caches_lock_while_a_tlbi_for_a_page_waits_for_its_run() {
     });
     assert_eq!(marks[0][0].load(Ordering::SeqCst), 0);
 }
+
+#[cfg(feature = "checks")]
+#[test]
+fn each_flaw_of_a_unit_and_of_a_way_to_it_is_seen() {
+    const PC: u64 = 0x4_0000;
+    let (b, _) = marking();
+    let (from, to) = (key(0x8000, PC), key(0xc000, PC + PAGE));
+    let looks = |host, words: &[u32]| b.cache.look_over(host, &b.at, |_| words).unwrap().2;
+    let from = b.place(from, &piece(0, PAGE as i64)).unwrap();
+    let to = b.place(to, &piece(0, 0)).unwrap();
+    assert!(b.cache.link(b.asked(from), to));
+    let table = b.table();
+    assert!(b.cache.enter(table, to));
+    assert_eq!([from, to].map(|it| looks(it.host, &WORDS)), [None; 2]);
+    let table_flaw = || (0..4).find_map(|turn| b.cache.look_over_table(table.ctx(), turn));
+    assert_eq!(table_flaw(), None);
+
+    // Other words, until somebody says so.
+    let other = WORDS.map(|word| word ^ 1);
+    assert_eq!(looks(to.host, &other), Some(Flaw::Words));
+
+    let start = b.at.0;
+    let change = |host: u64, more: u8| {
+        let mut inner = b.cache.inner.lock();
+        let area = &mut inner.code[0].area;
+        let at = (host - start) as u32;
+        let byte = area.bytes(at, 1)[0];
+        area.copy(at, &[byte.wrapping_add(more)]);
+    };
+    let seen = |host: u64, unit: Found| {
+        change(host, 1);
+        let flaw = looks(unit.host, &WORDS);
+        change(host, u8::MAX);
+        assert_eq!(looks(unit.host, &WORDS), None);
+        flaw
+    };
+    let flaw = seen(from.host + 1, from);
+    let (is, was) = (0x91, 0x90);
+    assert_eq!(flaw, Some(Flaw::Code { at: 1, is, was }));
+    // The displacement of its jump, and then the mark that the gate of the other asks for.
+    let flaw = seen(from.host + 4, from);
+    assert!(matches!(flaw, Some(Flaw::Exit { pc, .. }) if pc == to.pc));
+    let gate = to.host - u64::from(FRONT_GATE_LEN);
+    assert_eq!(
+        seen(gate + 2, to),
+        Some(Flaw::Gate {
+            pc: to.pc,
+            host: gate
+        })
+    );
+
+    let host = to.host;
+    let entry = Entry { pc: to.pc, host };
+    let write = |entry| {
+        let mut inner = b.cache.inner.lock();
+        let at = inner.lookups[0].at + entry_offset(to.pc, table.mask);
+        inner.tables[0].area.store_entry(at, entry);
+    };
+    // Past the gate.
+    write(entry);
+    assert_eq!(table_flaw(), Some(Flaw::Entry { pc: to.pc, host }));
+    write(Entry {
+        host: gate,
+        ..entry
+    });
+    assert_eq!(table_flaw(), None);
+
+    // Who has slept has other gates later, and no links from other pages.
+    b.cache.forget(None, SpaceId::all_of(0), EVERYWHERE);
+    assert_eq!([from, to].map(|it| looks(it.host, &WORDS)), [None; 2]);
+}

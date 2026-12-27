@@ -123,6 +123,19 @@ impl Area {
         unsafe { to.as_ref() }.store(value, Ordering::Release);
     }
 
+    /// Some bytes, which nobody writes now.
+    #[cfg(feature = "checks")]
+    pub(crate) fn bytes(&self, at: u32, len: usize) -> alloc::vec::Vec<u8> {
+        let mut bytes = alloc::vec![0; len];
+        let from = self.at(at, len);
+        // SAFETY: `at` checked the range, and `bytes` is as long.
+        unsafe {
+            from.as_ptr()
+                .copy_to_nonoverlapping(bytes.as_mut_ptr(), len)
+        };
+        bytes
+    }
+
     /// Reads 4 bytes that nobody writes any more.
     pub(crate) fn load(&self, at: u32) -> u32 {
         let from = self.at(at, 4).cast::<u32>();
