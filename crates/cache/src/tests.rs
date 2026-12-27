@@ -13,6 +13,9 @@ use unit::{CALL, Exit, FlagsAt, Home, JMP, Malformed, MapId, RegisterMap, Reloc,
 use super::*;
 use crate::area::load_16;
 
+#[cfg(target_os = "linux")]
+mod growth;
+
 /// Memory for an area, written and read at the same address.
 pub(crate) fn area(len: usize) -> Area {
     #[repr(C, align(64))]

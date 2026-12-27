@@ -38,7 +38,9 @@ It works on two areas of memory for each exception level that its user maps, and
 
 ## Tests and speed
 
-`src/model.rs` runs random calls from several threads against a plain model. Speed, with the amount of code that a
+`src/model.rs` runs random calls from several threads against a plain model. `src/tests/growth.rs` does each thing in a cache
+with 64 others and in one with 512, and fails if it takes more than half as many steps again: the CPU's count of this
+thread's instructions, so it needs Linux and a machine that lets it count. Whatever new is done to a cache gets a line there. Speed, with the amount of code that a
 macOS start has:
 
 ```sh

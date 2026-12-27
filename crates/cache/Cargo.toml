@@ -18,6 +18,9 @@ checks = []
 regret.workspace = true
 unit.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
 [[bench]]
 name = "cache"
 harness = false
