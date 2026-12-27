@@ -151,11 +151,17 @@ fn door(goes: &[Vec<u16>], head: u16, wish: u16, code: &Code<'_>) -> Option<u16>
 }
 
 /// The straight way from a word on, with the calls and returns in it: the words from there on, each time that the way came to it, one time
-/// after the other. `None`: nothing would be won, or it was met too seldom to say where it goes.
+/// after the other, and whether each comes to that word again, so that this is a loop all the same. `None`: nothing would be won, or it was
+/// met too seldom to say where it goes.
 ///
 /// What it is worth is counted in instructions of the host. Each word costs a region less than it does quick units, and so does each way
 /// from one of these to another; and each time that it is left it costs what brings the registers back.
-pub(crate) fn straight(way: &[u16], gap: u16, first: u16, code: &Code<'_>) -> Option<Vec<u16>> {
+pub(crate) fn straight(
+    way: &[u16],
+    gap: u16,
+    first: u16,
+    code: &Code<'_>,
+) -> Option<(Vec<u16>, bool)> {
     /// So many times say which way is the usual one.
     const TIMES: usize = 8;
     let goes: Vec<Vec<u16>> = way
@@ -178,12 +184,17 @@ pub(crate) fn straight(way: &[u16], gap: u16, first: u16, code: &Code<'_>) -> Op
     }
     // Whether it was over there, or only what was noted of it.
     let mut ways: Vec<(&[u16], bool)> = Vec::new();
+    let mut rounds = 0;
     for go in &mut all {
         let over = end(go, code);
+        let is_round = |over| go.get(over) == Some(&first) && code.flow(go[over - 1]) != Flow::Ret;
+        rounds += usize::from(over.is_some_and(is_round));
         *go = &go[..over.unwrap_or(go.len())];
         ways.push((go, over.is_some()));
     }
-    (worth(ways, code) > 0 || !code.must_pay).then(|| all.concat())
+    // Nobody leaves a loop at the end of a turn, so there it pays with whatever it saves. The optimizer says whether that is enough.
+    let loops = 2 * rounds > all.len();
+    (loops || worth(ways, code) > 0 || !code.must_pay).then(|| (all.concat(), loops))
 }
 
 /// Where the optimizer ends a way: at the return from the function that it began in, when it comes to its first word again, in front of a
@@ -471,7 +482,8 @@ mod tests {
             way.extend(through(100));
             way.push(GAP);
         }
-        let path = straight(&way, GAP, 100, &code).unwrap();
+        let (path, loops) = straight(&way, GAP, 100, &code).unwrap();
+        assert!(!loops);
         assert_eq!(path[..through(100).len()], through(100));
         assert_eq!(path.iter().filter(|&&word| word == 100).count(), 8);
     }
@@ -490,7 +502,8 @@ mod tests {
         let round = [&[50][..], &through(100)].concat();
         let goes = (0..round.len()).map(|at| [&round.repeat(3)[at..at + 150], &[GAP]].concat());
         let way: Vec<u16> = goes.flatten().collect();
-        let path = straight(&way, GAP, 100, &code).unwrap();
+        let (path, loops) = straight(&way, GAP, 100, &code).unwrap();
+        assert!(!loops);
         assert_eq!(path[0], 100);
     }
 
@@ -507,10 +520,10 @@ mod tests {
         let go = [&[50][..], &through(100), &[GAP]].concat();
         assert_eq!(straight(&go.repeat(7), GAP, 100, &code), None);
         let path = straight(&go.repeat(8), GAP, 100, &code);
-        assert_eq!(path, Some(through(100).repeat(8)));
+        assert_eq!(path, Some((through(100).repeat(8), false)));
         code.must_pay = false;
         let path = straight(&go, GAP, 100, &code);
-        assert_eq!(path, Some(through(100)));
+        assert_eq!(path, Some((through(100), false)));
     }
 
     #[test]
@@ -542,7 +555,7 @@ mod tests {
             ..code
         };
         let path = straight(&go.concat(), GAP, 100, &code);
-        assert_eq!(path.as_deref(), Some(&all[..loops.start]));
+        assert_eq!(path, Some((all[..loops.start].to_vec(), false)));
     }
 
     #[test]
@@ -563,6 +576,24 @@ mod tests {
         assert_eq!(enters(3, &|_, _| true), Ok(3));
         assert_eq!(enters(3, &|_, to| to == 5), Ok(5));
         assert_eq!(enters(3, &|_, _| false), Err(No::Door));
+    }
+
+    #[test]
+    fn a_short_way_that_comes_to_its_begin_again_is_a_loop() {
+        let mut words = functions();
+        (words[329], words[50]) = (b(50 - 329), b(320 - 50));
+        let code = Code {
+            words: &words,
+            pages: &[0x4000],
+            is_start: &|_| true,
+            is_led: &|_, _| true,
+            must_pay: true,
+        };
+        let turn: Vec<u16> = (320..330).chain([50]).collect();
+        let go = [&turn.repeat(3)[..], &[GAP]].concat();
+        let (path, loops) = straight(&go.repeat(4), GAP, 320, &code).unwrap();
+        assert!(loops);
+        assert_eq!(path, turn.repeat(12));
     }
 
     #[test]

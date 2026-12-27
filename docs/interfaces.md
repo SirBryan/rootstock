@@ -750,7 +750,8 @@ pub struct Improve<'a> {
     pub ctx: Ctx,
     pub tagged: &'a [u16],  // loads and stores that have met an address with a tag
     pub plan: &'a Plan,
-    pub path: &'a [u16],    // the words that ran one after the other from there on, some turns of the loop
+    pub path: &'a [u16],    // the words that ran one after the other from there on, some turns of a loop
+    pub loops: bool,        // whether it goes round; else it is what ran each time that somebody came to `entry`, one time after the other
     pub must_pay: bool,     // refuse a region that by its counts is no faster than the quick version (`No::Slower`)
     pub breathe: &'a dyn Fn(), // called at the head of each instruction of the path, each operation of the region and each quick unit made to compare with
 }

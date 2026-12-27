@@ -207,7 +207,7 @@ pub(crate) fn make(way: Way) -> Fate {
     }
     let around = path::of(&words, BREAK, door, &code);
     let mut fate = match around {
-        Ok(path) => place(&pages, path, since, is_inner),
+        Ok(path) => place(&pages, path, true, since, is_inner),
         Err(path::No::Loop) => Fate::NoLoop,
         Err(path::No::Door) => Fate::OneUnit,
     };
@@ -218,8 +218,8 @@ pub(crate) fn make(way: Way) -> Fate {
         Fate::NoLoop | Fate::OneUnit | Fate::Slower | Fate::Known
     ) {
         idle::breathe();
-        if let Some(path) = path::straight(&words, BREAK, door, &code) {
-            fate = place(&pages, path, since, is_inner);
+        if let Some((path, loops)) = path::straight(&words, BREAK, door, &code) {
+            fate = place(&pages, path, loops, since, is_inner);
         }
     }
     count(match fate {
@@ -235,7 +235,7 @@ pub(crate) fn make(way: Way) -> Fate {
 }
 
 /// Makes a better unit of a path through these pages, and puts it in place, or if `is_inner` has units end there first.
-fn place(pages: &[Key], mut path: Vec<u16>, since: u64, is_inner: bool) -> Fate {
+fn place(pages: &[Key], mut path: Vec<u16>, loops: bool, since: u64, is_inner: bool) -> Fate {
     let begun = x86::rdtsc();
     // The region begins with the page where it is entered, and has none that it doesn't come to.
     let pages: Vec<Key> = path::number_anew(&mut path)
@@ -263,7 +263,7 @@ fn place(pages: &[Key], mut path: Vec<u16>, since: u64, is_inner: bool) -> Fate 
     if later.any(|its| its.pages[0] == pages[0] && its.path[0] == path[0]) {
         return Fate::Alone;
     }
-    let image = match improve(&all, &pages, &path) {
+    let image = match improve(&all, &pages, &path, loops) {
         Ok(image) => image,
         Err(fate) => return fate,
     };
@@ -437,7 +437,7 @@ fn copy(pages: &[Key], to: &mut Vec<u32>) {
 }
 
 /// Makes the region that goes that way through the pages, whose words these are.
-fn improve(words: &[u32], pages: &[Key], path: &[u16]) -> Result<Image, Fate> {
+fn improve(words: &[u32], pages: &[Key], path: &[u16], loops: bool) -> Result<Image, Fate> {
     let &[entry, ..] = path else {
         return Err(Fate::NoLoop);
     };
@@ -459,6 +459,7 @@ fn improve(words: &[u32], pages: &[Key], path: &[u16]) -> Result<Image, Fate> {
         tagged: &tagged,
         plan: host::plan(),
         path,
+        loops,
         // The tests are to run in all that can be made.
         must_pay: !IS_FORCED,
         breathe: &idle::breathe,

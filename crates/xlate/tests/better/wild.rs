@@ -984,6 +984,7 @@ fn an_address_keeps_its_tag_where_arm_does_not_take_it_out() {
             tagged,
             plan: &plan,
             path: &path,
+            loops: true,
             must_pay: false,
             breathe: &|| (),
         };

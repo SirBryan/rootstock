@@ -140,6 +140,7 @@ impl Translate for Twice {
                     tagged: hints.tagged,
                     plan: &self.plan,
                     path: &wish.path,
+                    loops: true,
                     must_pay: false,
                     breathe: &|| (),
                 };

@@ -45,6 +45,9 @@ pub struct Improve<'a> {
     pub plan: &'a Plan,
     /// The words that ran one after the other, from `entry` on, some turns of the loop. The region is right whatever this says.
     pub path: &'a [u16],
+    /// Whether the path goes round. If not, it is what ran each time that somebody came to `entry`, one time after the other: a function comes
+    /// back to its caller at the end, and not to its first word.
+    pub loops: bool,
     /// Whether to refuse a loop whose second version is not likely to be faster.
     pub must_pay: bool,
     /// Called again and again, a third of a microsecond apart mostly, and once for each quick unit that is made to compare with: whoever
@@ -228,12 +231,13 @@ pub fn improve(asked: &Improve<'_>, out: &mut Unit) -> Result<(), No> {
     if asked.pages.first() != Some(&0) || asked.words.len() > listed {
         return Err(No::Pages);
     }
-    let no = match loop_of(asked) {
-        Ok(unit) => {
+    let no = match asked.loops.then(|| loop_of(asked)) {
+        Some(Ok(unit)) => {
             *out = unit;
             return Ok(());
         }
-        Err(no) => no,
+        Some(Err(no)) => no,
+        None => No::Turns,
     };
     if !matches!(no, No::Turns | No::First(_) | No::Turn(_) | No::Changing) {
         return Err(no);
@@ -906,6 +910,7 @@ mod tests {
                 tagged: &[],
                 plan: &plan,
                 path: &path,
+                loops: true,
                 must_pay: true,
                 breathe: &|| (),
             };
@@ -970,12 +975,15 @@ mod tests {
                 tagged: &[],
                 plan: &plan,
                 path: &path.repeat(4),
+                loops: false,
                 must_pay: true,
                 breathe: &|| (),
             };
             let mut unit = Unit::default();
             let made = improve(&asked, &mut unit);
             assert_eq!(made, Ok(()), "{function} {depth}");
+            // It goes back to its caller by the quick version's return, and doesn't ask whether that is its own first word.
+            assert!(unit.exits.iter().all(|exit| exit.target != 0));
             let whole = depth * 11 + 6 < 200;
             assert!(
                 !whole
@@ -1008,6 +1016,7 @@ mod tests {
                 tagged: &[],
                 plan: &plan,
                 path: &turn.repeat(4),
+                loops: true,
                 must_pay: true,
                 breathe: &|| (),
             };
@@ -1046,6 +1055,7 @@ mod tests {
             tagged: &[],
             plan: &plan,
             path: &[4, 5, 6, 4, 5, 6, 4, 5, 6, 4],
+            loops: true,
             must_pay: false,
             breathe: &|| (),
         };
@@ -1066,6 +1076,7 @@ mod tests {
             tagged: &[],
             plan: &plan,
             path: &[0, 1, 2, 3].repeat(8),
+            loops: false,
             must_pay: true,
             breathe: &|| (),
         };
