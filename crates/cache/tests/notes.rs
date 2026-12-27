@@ -67,20 +67,26 @@ mod tests {
     /// Of a unit.
     const WORDS: u32 = 12;
 
-    /// And where its code runs.
-    fn level() -> (Level, u64) {
-        let area = |len: usize| {
-            #[repr(C, align(4096))]
-            #[derive(Clone)]
-            struct Page([u8; 4096]);
-            let memory = Vec::leak(vec![Page([0; 4096]); len / 4096]);
-            let write = NonNull::from(&mut *memory).cast::<u8>();
-            // SAFETY: leaked, so it lives for ever, and nothing else has it.
-            let area = unsafe { Area::new(write, write.as_ptr() as u64, len) };
-            (area.unwrap(), write.as_ptr() as u64)
+    /// The programs' and the kernel's, and where the programs' code runs. Out of one block: code of one reaches a stub in
+    /// the other by a jump of 2 GiB at most, and two blocks may lie further apart.
+    fn levels() -> ([Level; 2], u64) {
+        #[repr(C, align(4096))]
+        #[derive(Clone)]
+        struct Page([u8; 4096]);
+        const LEVEL: usize = 33 * MIB;
+        let memory = Vec::leak(vec![Page([0; 4096]); 2 * LEVEL / 4096]);
+        let write = NonNull::from(&mut *memory).cast::<u8>();
+        let area = |at: usize, len: usize| {
+            // SAFETY: inside of the block.
+            let write = unsafe { write.add(at) };
+            // SAFETY: leaked, so it lives for ever, and nothing else has this part.
+            unsafe { Area::new(write, write.as_ptr() as u64, len) }.unwrap()
         };
-        let ((code, at), (tables, _)) = (area(32 * MIB), area(MIB));
-        (Level { code, tables }, at)
+        let level = |at| Level {
+            code: area(at, 32 * MIB),
+            tables: area(at + 32 * MIB, MIB),
+        };
+        ([level(0), level(LEVEL)], write.as_ptr() as u64)
     }
 
     fn unit(word: u32) -> Image {
@@ -111,8 +117,7 @@ mod tests {
     fn it_takes_no_more_than_it_was_told() {
         let _alone = ALONE.lock();
         for (most, units_in_page) in [(2 * MIB, 1_u32), (3 * MIB, 5), (3 * MIB, 40)] {
-            // A stub in reach of both.
-            let ((user, at), (kernel, _)) = (level(), level());
+            let ([user, kernel], at) = levels();
             let at = At(at);
             let before = BYTES.load(Relaxed);
             let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(most);
@@ -158,7 +163,7 @@ mod tests {
         const UNITS: u64 = 40_000;
         let _alone = ALONE.lock();
         for units_in_page in [300, 1] {
-            let ((user, at), (kernel, _)) = (level(), level());
+            let ([user, kernel], at) = levels();
             let at = At(at);
             let cache = Cache::new(user, kernel, 1, [1024; 2]).taking(64 * MIB);
             LARGEST.store(0, Relaxed);
