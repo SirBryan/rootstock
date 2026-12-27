@@ -60,6 +60,9 @@ const MOST_OF_KERNEL: usize = 1 << 16;
 /// Lists of pages are made in pieces of so many, 40 KiB, as the monitor's heap may have no larger one.
 const PIECE: usize = 1024;
 
+/// If a vCPU's tables lead to none of so many pages beside the one that it asks for, it looks at no more of the run.
+const FEW: usize = 16;
+
 /// How many runs are looked at for one that a page can come to.
 const LOOKED_AT: usize = 8;
 
@@ -152,7 +155,7 @@ pub(crate) struct Names {
     count: usize,
     bytes: usize,
     /// How often pages left a run for another.
-    pub(crate) split: u64,
+    pub(crate) split: [u64; 2],
 }
 
 struct Run {
@@ -326,6 +329,8 @@ pub(crate) enum Asking {
     Own,
     /// Its tables don't lead to these others of the run.
     Apart(Vec<Key>),
+    /// They lead to the page, but to none of the first [`FEW`] others, or of all if there are no more.
+    Alone,
     /// They lead to some by a larger mapping than all before, or by the first that is global, which is to be [noted](Inner::ask)
     /// first.
     Wider(Vec<(Key, Mapping)>),
@@ -451,25 +456,40 @@ impl Run {
         has_forgotten: bool,
         key: Option<&Key>,
     ) -> (Vec<Vec<Asked>>, usize) {
-        let others = |other: &Key| key != Some(other);
         let from = seen.and_then(|seen| seen.to?.checked_sub(self.first));
         let Some(from) = from else {
-            let others = self.pages.iter().map(|(key, _)| key).filter(others);
-            let all = key.into_iter().copied().chain(others);
+            let all = key.into_iter().copied().chain(self.others(key, None));
+            // Of a large run those come first that say whether it is worth to look at the rest.
+            let all = all.take(if self.is_large() { 1 + FEW } else { usize::MAX });
             return (in_pieces(all), usize::from(has_forgotten));
         };
         let log = self.log.range(from as usize..);
         let is_tlbi = log.clone().any(|&(_, is_tlbi)| is_tlbi);
-        let mut others: Vec<Key> = log.map(|&(key, _)| key).filter(others).collect();
+        let mut others: Vec<Key> = log.map(|&(key, _)| key).collect();
         others.sort_unstable();
         others.dedup();
-        others.retain(|key| self.pages.get(key).is_some());
+        others.retain(|other| key != Some(other) && self.pages.get(other).is_some());
         let pages = in_pieces(key.into_iter().copied().chain(others));
         (pages, if is_tlbi { 2 } else { 3 })
     }
+
+    /// Whether the first pages that a set looks at are not all.
+    fn is_large(&self) -> bool {
+        self.pages.all.len() > 1 + FEW
+    }
+
+    /// All its pages but `key`, in order, or those behind another one.
+    fn others(&self, key: Option<&Key>, behind: Option<Key>) -> impl Iterator<Item = Key> {
+        let from = behind.map_or(Bound::Unbounded, |key| {
+            Bound::Excluded((key.va_page, key.frame))
+        });
+        let all = self.pages.all.range((from, Bound::Unbounded));
+        let all = all.map(|(&at, _)| self.pages.key(at));
+        all.filter(move |other| key != Some(other))
+    }
 }
 
-/// The first alone, and then so many as go in a piece.
+/// The first alone, then [`FEW`], and then so many as go in a piece.
 fn in_pieces(mut pages: impl Iterator<Item = Key>) -> Vec<Vec<Asked>> {
     let (mut lists, mut most) = (Vec::new(), 1);
     loop {
@@ -478,8 +498,8 @@ fn in_pieces(mut pages: impl Iterator<Item = Key>) -> Vec<Vec<Asked>> {
         if list.is_empty() {
             return lists;
         }
+        most = if lists.is_empty() { FEW } else { PIECE };
         lists.push(list);
-        most = PIECE;
     }
 }
 
@@ -753,6 +773,15 @@ impl Runs {
         run.held.is_empty() && moments.passed(run.left)
     }
 
+    /// Whether no vCPU has the mark.
+    fn is_forgotten(&self, number: u32) -> bool {
+        let Some(mut run) = self.run(number) else {
+            return true;
+        };
+        self.sweep(number, &mut run);
+        run.held.is_empty()
+    }
+
     /// Leaves out the sets that have forgotten the mark.
     fn sweep(&self, number: u32, run: &mut Run) {
         let Run { held, left, .. } = run;
@@ -812,6 +841,8 @@ impl Runs {
             let has_forgotten =
                 seen.is_some_and(|seen| seen.to.is_none()) || run.held.contains(&(cpu, space));
             let (mut pages, why) = run.unread(seen, has_forgotten, key);
+            // Then these are not all.
+            let is_large = why < 2 && run.is_large();
             // What the tables said of the pages that it need not look at now.
             let known = seen.and_then(|seen| {
                 let (at, says) = seen.known.as_ref()?;
@@ -825,13 +856,33 @@ impl Runs {
             let is_own = |by: Mapping| is_common && !by.global;
             let stands = |page: &Asked| page.found.is_some_and(|by| !is_own(by));
             let mut walked = 0;
+            let (mut stops, mut is_alone) = (false, false);
             for (at, pages) in pages.iter_mut().enumerate() {
                 walks.look(pages);
                 walked += pages.len();
                 // The one that is asked for, or any: one will do to say no.
-                if at == 0 && !pages.iter().all(stands) {
+                stops = at == 0 && !pages.iter().all(stands);
+                is_alone = at == 1 && key.is_some() && why < 2 && !pages.iter().any(stands);
+                if stops || is_alone {
                     break;
                 }
+            }
+            if is_large && !stops && !is_alone {
+                let last = pages.iter().flatten().next_back().map(|page| page.key);
+                let all = |run: &Run| run.others(key, last).map(Asked::new).collect();
+                let mut rest: Vec<Asked> = match &kept {
+                    Some((run, _)) => all(run),
+                    None => match self.run(number) {
+                        // Whatever came meanwhile may stand before the last.
+                        Some(run) if run.end() == end => all(&run),
+                        _ => continue,
+                    },
+                };
+                for pages in rest.chunks_mut(PIECE) {
+                    walks.look(pages);
+                }
+                walked += rest.len();
+                pages.push(rest);
             }
             let (mut run, mut vcpu) = match kept {
                 Some(kept) => kept,
@@ -867,6 +918,9 @@ impl Runs {
                 && key == first
             {
                 return Asking::Astray;
+            }
+            if is_alone {
+                return Asking::Alone;
             }
             if !wrong.is_empty() {
                 return Asking::Apart(wrong);
@@ -1134,7 +1188,7 @@ impl Names {
             mixed: BTreeSet::new(),
             count: 0,
             bytes: 0,
-            split: 0,
+            split: [0; 2],
         }
     }
 
@@ -1253,7 +1307,14 @@ impl Cache {
                     }
                     return true;
                 }
-                Asking::Apart(pages) => self.split(inner, number, &pages),
+                Asking::Apart(pages) => self.split(inner, number, pages),
+                // A kernel has taken the entries of the run away, and they come back one by one. Those that have come are together in
+                // another run, or this is the first of them.
+                Asking::Alone if runs.is_forgotten(number) => {
+                    self.put_to_sleep(inner, *key);
+                    return self.let_in(inner, cpu, key, since, walks);
+                }
+                Asking::Alone => self.split(inner, number, Vec::from([*key])),
                 Asking::Own => {
                     // It comes to another run, and stays there, whoever finds it, until it sleeps again.
                     self.put_to_sleep(inner, *key);
@@ -1344,33 +1405,45 @@ impl Cache {
         true
     }
 
-    /// Some pages of a run leave it together, for one of their own: somebody has the others beside other pages. Whoever has
-    /// the mark has found all, so it has both from now on, and nobody has to let go.
-    fn split(&self, inner: &mut Inner, number: u32, pages: &[Key]) {
+    /// Some pages of a run leave it together, for one of their own: those that somebody has not found beside the others, or the
+    /// others. Whoever has the mark has found all, so it has both from now on, and nobody has to let go.
+    fn split(&self, inner: &mut Inner, number: u32, mut pages: Vec<Key>) {
         let Some(names) = &mut inner.runs else {
             return;
         };
         let runs = names.runs.clone();
-        let Some(whose) = runs.run(number).map(|run| run.whose) else {
-            return;
+        let whose = {
+            let Some(run) = runs.run(number) else {
+                return;
+            };
+            // The others leave if they are fewer.
+            if 2 * pages.len() > run.pages.all.len() {
+                pages.sort_unstable();
+                let others = run.pages.iter().map(|(key, _)| key);
+                pages = others
+                    .filter(|key| pages.binary_search(key).is_err())
+                    .collect();
+            }
+            run.whose
         };
         let Some(new) = names.make(whose) else {
             // Then they are for whoever finds them anew.
-            for &key in pages {
+            for key in pages {
                 self.put_to_sleep(inner, key);
             }
             return;
         };
-        names.split += 1;
+        names.split[0] += 1;
+        names.split[1] += pages.len() as u64;
         // As long as a gate asks for the old mark, that one is for these pages too. Until the cache's lock is free nobody
         // asks for the new one, and nobody else has two of these locks.
-        for key in pages {
+        for key in &pages {
             inner.renumber(key, number, new);
         }
         let (Some(mut run), Some(mut to)) = (runs.run(number), runs.run(new)) else {
             return;
         };
-        for key in pages {
+        for key in &pages {
             if let Some(by) = run.pages.take(key) {
                 to.pages.put(key, by);
             }

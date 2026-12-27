@@ -440,6 +440,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "ranges") {
         return ranges();
     }
+    if std::env::args().any(|arg| arg == "back") {
+        return back_one_by_one();
+    }
     let (link, [user, kernel, user_tables, kernel_tables]) = areas([128, 80, 16, 16]);
     let level = |code, tables| Level { code, tables };
     COUNT.store(true, Ordering::Relaxed);
@@ -475,6 +478,7 @@ fn main() {
         flush_and_return(spaces);
     }
     ranges();
+    back_one_by_one();
     full_store();
     kept();
 }
@@ -987,6 +991,104 @@ fn ranges() {
                 times.push(end(tables));
             }
             print_row(&format!("TLBI of {tables} tables, {what}"), &mut times);
+        }
+    }
+}
+
+/// A kernel takes a run's entries away, as it does to see which pages are used, or as it wants their memory. Then they come back one by
+/// one, as somebody needs them, while three other vCPUs want nothing but the cache's lock.
+fn back_one_by_one() {
+    const UNITS: usize = 8;
+    const LIBRARY: u64 = 0x1_8000_0000;
+    let key = |page: usize| Key {
+        frame: 0x8_0000_0000 + page as u64 * PAGE,
+        va_page: LIBRARY + page as u64 * PAGE,
+        ctx: Ctx(0),
+    };
+    println!(
+        "pages of a run that come back one by one: ns for each, and three others' waits for the lock, mean and longest of a round"
+    );
+    let mut template = template();
+    for pages in [64, 256, 1024] {
+        let mut times = [const { Vec::new() }; 3];
+        for _ in 0..11 {
+            let (at, [user, kernel, user_tables, kernel_tables]) = areas([64, 1, 16, 1]);
+            let level = |code, tables| Level { code, tables };
+            let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
+            let b = Bench {
+                cache: Cache::new(user, kernel, 4, TABLE_ENTRIES).marking(marks(4)),
+                at: At(at),
+            };
+            for n in 0..pages * UNITS {
+                become_unit(&mut template, n % UNITS);
+                let Ok(image) = Image::new(&template, &COPY) else {
+                    fail("the template is no unit");
+                };
+                let key = key(n / UNITS);
+                if let Err(error) = b.cache.place(key, b.cache.now(), None, &image, &b.at) {
+                    fail(&format!("unit {n}: {error:?}"));
+                }
+            }
+            let find = |cpu: usize, page: usize, there: usize| {
+                let look = |pages: &mut [Asked]| {
+                    for page in pages {
+                        let n = ((page.key.va_page - LIBRARY) / PAGE) as usize;
+                        page.found = (n < there).then_some(Mapping {
+                            global: true,
+                            ..Mapping::PAGE
+                        });
+                    }
+                };
+                b.cache.find(cpu, &key(page), 0, b.cache.now(), look)
+            };
+            let all = |there: fn(usize, usize) -> usize| {
+                for page in 0..pages {
+                    if find(0, page, there(page, pages)).is_none() {
+                        fail("a page is not found");
+                    }
+                }
+            };
+            all(|_, pages| pages);
+            for page in 0..pages {
+                let at = key(page).va_page;
+                b.cache.unmark(None, at..=at);
+            }
+            b.cache.quiet(0);
+            let done = AtomicBool::new(false);
+            let ready = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let others = [1, 2, 3].map(|cpu| {
+                    let (done, ready, find) = (&done, &ready, &find);
+                    scope.spawn(move || {
+                        let (mut sum, mut longest, mut n) = (0.0, 0.0f64, 0.0);
+                        ready.fetch_add(1, Ordering::SeqCst);
+                        while !done.load(Ordering::Relaxed) {
+                            // A page that the cache does not have: whether it does is asked under the lock.
+                            let begin = Instant::now();
+                            core::hint::black_box(find(cpu, pages + cpu, 0));
+                            let took = begin.elapsed().as_nanos() as f64;
+                            (sum, longest, n) = (sum + took, longest.max(took), n + 1.0);
+                            for _ in 0..1000 {
+                                core::hint::spin_loop();
+                            }
+                        }
+                        (sum / n, longest)
+                    })
+                });
+                while ready.load(Ordering::SeqCst) < 3 {
+                    core::hint::spin_loop();
+                }
+                let begin = Instant::now();
+                all(|page, _| page + 1);
+                times[0].push(begin.elapsed().as_nanos() as f64 / pages as f64);
+                done.store(true, Ordering::Relaxed);
+                let waits = others.map(|other| other.join().unwrap_or((f64::NAN, f64::NAN)));
+                times[1].push(waits.iter().map(|its| its.0).sum::<f64>() / 3.0);
+                times[2].push(waits.iter().map(|its| its.1).fold(0.0, f64::max));
+            });
+        }
+        for (what, times) in ["", ", mean wait", ", longest wait"].iter().zip(&mut times) {
+            print_row(&format!("{pages} pages{what}"), times);
         }
     }
 }

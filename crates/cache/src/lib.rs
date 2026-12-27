@@ -483,8 +483,8 @@ pub struct Tally {
     /// How often a vCPU looked at once at all that a `TLBI` for a range had taken from it alone, how many runs it had again after
     /// that, and how many not, as its tables led elsewhere.
     pub given_back: [u64; 3],
-    /// How often some pages left a run for one of their own.
-    pub split: u64,
+    /// How often some pages left a run for one of their own, and how many.
+    pub split: [u64; 2],
     /// How often an exit was linked, and how often not, so that its next jump comes here again: a unit was gone, the page that it
     /// leaves was asleep, there was no memory for a gate, somebody else had the lock.
     pub links: [u64; 5],
@@ -1958,7 +1958,7 @@ impl Cache {
             tables: inner.tables.each_ref().map(Pool::taken),
             most_tables: inner.tables.each_ref().map(|pool| pool.area.len().into()),
             slept: inner.slept,
-            split: inner.runs.as_ref().map_or(0, |runs| runs.split),
+            split: inner.runs.as_ref().map_or([0; 2], |runs| runs.split),
             asks,
             given_back: runs.map_or_else(Default::default, |runs| runs.given_back()),
             marked,
