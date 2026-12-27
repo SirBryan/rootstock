@@ -107,6 +107,7 @@ pub const PROGRAMS: &[Program] = programs! {
     "straddle-4k" 4
     "signed" 1
     "again" 1
+    "again-smp" 2
     "endings" RACERS
     "wakes" RACERS
     "devices" 1

@@ -47,6 +47,7 @@ pub(crate) fn run(number: usize, name: &str) {
     match name {
         "exceptions" => exceptions::run(),
         "again" => again::run(),
+        "again-smp" => again::run_with_another(),
         "registers" => registers::run(),
         "psci" => psci::run(),
         "exclusives" => exclusives::run(),
@@ -89,6 +90,7 @@ pub(crate) fn other(number: usize, started: &Started) -> ! {
         "straddle-16k" | "straddle-4k" => straddle::other(number),
         "interrupts-smp" => interrupts::other(number),
         "wakes" => wakes::other(),
+        "again-smp" => again::other(),
         name => {
             say!("{name} has nothing to do for vCPU {number}");
             crate::psci::off()

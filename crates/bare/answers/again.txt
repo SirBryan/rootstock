@@ -14,9 +14,23 @@ the timer came in the middle: true
 the timer in a run of el1's: [2cb5a094e852ca23, b2aa327ffc5a75af] 32 times
 vector registers, a run alone: 0x3682c19e29171106, fpsr 0x10
 and interrupted: [128, 128] times the same, in the middle: true
+vector registers that are seldom in use, a run alone: 0x96f80ec25f8df852, fpsr 0x0
+and interrupted: [128, 128] times the same, in the middle: true
 other words by then: [56000fff, 4d, 56000fff, 1] 32 times
 another page by then: [56000fff, 4d, 56000fff, 1] 32 times
 no page by then: [82000007, 0, 7, 56000fff, 1] 32 times
+floating point taken away by then: [1fe00000, 1, 56000fff, 4008000000000000] 32 times
+small numbers are zero by then: [56000fff, 0] 32 times
+small numbers are something by then: [56000fff, 5] 32 times
+there is one nan by then: [56000fff, 7ff8000000000000] 32 times
+there are many nans by then: [56000fff, 7ff8000000001234] 32 times
+numbers are rounded up by then: [56000fff, 3ff0000000000001] 32 times
+numbers are rounded to the nearest by then: [56000fff, 3ff0000000000000] 32 times
+an illegal state by then: [3a000000, 0, 100000, 56000fff] 32 times
+the timer between ldxr and stxr: [56000fff, 1] 32 times
+the timer among atomic additions: [56000fff, f9ff, 7a118300] 32 times
+another program by then, with other code: [2, 1, 1, 2] 32 times
+pan by then: [9600000f] 32 times
 00000000, then f0000000: [00000000, f0000000, 00000001] 32 times
 f0000000, then 00000000: [f0000000, 00000000, 00000001] 32 times
 50000000, then a0000000: [50000000, a0000000, 00000001] 32 times
@@ -73,7 +87,7 @@ ldtr behind a switch: [1, 3, 2, 0, 1] 32 times
 sttr behind a switch: [abc, 1, abc, 0, 1] 32 times
 with pan off behind a switch: [1, 2, 2, 0, 1] 32 times
 ldtr behind a switch, and the timer then: [1, 1b] 32 times
-# 19 ns for a switch and a store with the rights of that program
+# 28 ns for a switch and a store with the rights of that program
 ldtr, a page a program's since before the switch: [1, 1, 0] 32 times
 ldtr, a page a program's since behind the switch: [1, 1, 0] 32 times
 ldtr, a page a program's to read since before the switch: [1, 1, 0] 32 times
@@ -122,4 +136,4 @@ str without pan, a page el1's since before the switch: [abc, abc, 0] 32 times
 str without pan, a page el1's since behind the switch: [abc, abc, 0] 32 times
 str without pan, a page el1's to read since before the switch: [abc, 1, 9600004f] 32 times
 str without pan, a page el1's to read since behind the switch: [abc, 1, 9600004f] 32 times
-# to EL0 and back: 46 ns by svc, 79 by a fault; 605 for a page taken away, missed and mapped
+# to EL0 and back: 67 ns by svc, 114 by a fault; 692 for a page taken away, missed and mapped

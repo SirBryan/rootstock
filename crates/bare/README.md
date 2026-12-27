@@ -21,7 +21,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
 | `endings` | Short programs of two threads that start and end on 4 vCPUs, with fewer ASIDs than programs, and frames and tables used again at once |
-| `again` | Accesses that fault, are mended and tried again: interrupts, timers, PSTATE, flags, exclusives and other tables that come between |
+| `again`, `again-smp` | Accesses that fault, are mended and tried again: interrupts, timers, PSTATE, flags, exclusives, other tables, and other code, that come between |
 | `devices` | Registers of a device, by the same loads and stores again and again: every register and flag beside them; an address that is a device's, then memory's, another space's or nobody's |
 | `straddle-16k`, `straddle-4k` | Loads and stores of every form over the ends of pages, which go and come back in another frame while a block runs, against a model |
 
