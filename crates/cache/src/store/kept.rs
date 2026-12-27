@@ -836,11 +836,11 @@ impl<'a> Kept<'a> {
     pub fn unit(&self, page: PageDigest, ctx: Ctx, word: u32, words: &[u32]) -> Option<Image> {
         let (key, short) = ((page, ctx), u16::try_from(word).ok()?);
         let mut gone = self.going.gone();
-        let mut found = self.new.lock().find(&key, short, &mut gone.lists);
-        if found.is_none() {
-            self.read(key);
-            found = self.new.lock().find(&key, short, &mut gone.lists);
-        }
+        let found = self.new.lock().find(&key, short, &mut gone.lists);
+        let found = found.or_else(|| {
+            // Under one lock, or the page may be gone again.
+            self.read(key, |new| new.find(&key, short, &mut gone.lists))
+        });
         let mut old = None;
         let mut places = found?.into_iter().flatten();
         let place = places.find(|place| {
@@ -953,7 +953,7 @@ impl<'a> Kept<'a> {
         let mut new = self.new.lock();
         if new.places(&key, &mut gone.lists).is_none() {
             drop(new);
-            self.read(key);
+            self.read(key, |_| ());
             new = self.new.lock();
         }
         if let Some(places) = new.places(&key, &mut gone.lists) {
@@ -968,7 +968,7 @@ impl<'a> Kept<'a> {
         let key = (page, ctx);
         let mut gone = self.going.gone();
         if self.new.lock().places(&key, &mut gone.lists).is_none() {
-            self.read(key);
+            self.read(key, |_| ());
         }
         let mut firsts: Vec<Place> = Vec::new();
         {
@@ -1013,8 +1013,8 @@ impl<'a> Kept<'a> {
     }
 
     /// Has the units of a page at hand that the file has, or that are on their way there: none, if there is no memory for them, and the newest, if there
-    /// are too many.
-    fn read(&self, key: (PageDigest, Ctx)) {
+    /// are too many. `then`: what is to be done before the page may have to go for others.
+    fn read<T>(&self, key: (PageDigest, Ctx), then: impl FnOnce(&mut New) -> T) -> T {
         let (mut gone, mut unknown) = (self.going.gone(), self.unknown.gone());
         let mut parted = self.parted.gone();
         self.store.use_page(key.0);
@@ -1047,6 +1047,7 @@ impl<'a> Kept<'a> {
         for region in &regions {
             new.list(key.1, region, false, &mut parted.lists);
         }
+        then(&mut new)
     }
 
     /// The units of several pages that are entered in a page, one for an entry.
@@ -1148,7 +1149,7 @@ impl<'a> Kept<'a> {
         let was_at_hand = regret::needed(Bound::AtHand, named(&key, first));
         let mut gone = self.going.gone();
         if room && self.new.lock().places(&key, &mut gone.lists).is_none() {
-            self.read(key);
+            self.read(key, |_| ());
         }
         {
             let mut new = self.new.lock();
@@ -1221,7 +1222,7 @@ impl<'a> Kept<'a> {
             return;
         }
         if self.new.lock().places(&key, &mut gone.lists).is_none() {
-            self.read(key);
+            self.read(key, |_| ());
         }
         {
             let mut new = self.new.lock();
@@ -1253,7 +1254,7 @@ impl<'a> Kept<'a> {
         let key = (page, ctx);
         let mut gone = self.going.gone();
         if self.has_room() && self.new.lock().places(&key, &mut gone.lists).is_none() {
-            self.read(key);
+            self.read(key, |_| ());
         }
         let mut new = self.new.lock();
         let end = new.age;
@@ -1283,7 +1284,7 @@ impl<'a> Kept<'a> {
             return false;
         }
         if self.new.lock().places(&key, &mut gone.lists).is_none() {
-            self.read(key);
+            self.read(key, |_| ());
         }
         let mut entries: Vec<Made> = Vec::new();
         for unit in units {
@@ -1385,7 +1386,7 @@ impl<'a> Kept<'a> {
                 return listed(&mut new, &mut parted.lists);
             }
         }
-        self.read(key);
+        self.read(key, |_| ());
         listed(&mut self.new.lock(), &mut parted.lists)
     }
 
@@ -1396,7 +1397,7 @@ impl<'a> Kept<'a> {
         let mut gone = self.going.gone();
         let read = self.new.lock().places(&key, &mut gone.lists).is_some();
         if !read {
-            self.read(key);
+            self.read(key, |_| ());
         }
         let mut new = self.new.lock();
         let New {
