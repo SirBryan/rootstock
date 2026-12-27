@@ -264,7 +264,7 @@ The last two rows are by macOS's own clock, of the processes that run at the log
 
 ### How fast whole programs are, for M7
 
-This table, that of the kernel's programs, the build's and that of the monitor's share are from before 12e32dc4, by which code belongs to its page and not to a program. No later table has been made of them.
+This table, that of the kernel's programs, the build's on a Core and that of the monitor's share are from before 12e32dc4, by which code belongs to its page and not to a program. No later table has been made of them.
 
 Milliseconds on a CPU, the middle one of five turns with the least in brackets, by `cargo xtask speed --whole` at f1605c79 on a Ryzen 7 8745H (Zen 4) on which others had 1 % at most, 2026-12-26. The
 first start has an empty translation file, the second what the first one left. Cycles and instructions are those of the program's own code in the VM, in times of the native build's (`--whole
@@ -532,20 +532,25 @@ the Zen 4 at 6565ff4a for 5 691 at f1605c79). Since 12e32dc4 there is no such co
 does the first `LDTR` or `STTR` after a switch by hand, once, 1 to 2 us. The test kernels have CONFIG_ARM64_TLB_RANGE, as distributions do and macOS has its like: one TLBI does for all pages of an
 unmapping. Without it a page read for the first time took 2 109 ns for 1 461, and 1 MiB mapped, touched and unmapped 174 us for 129 (Zen 4, before faults had their short way).
 
-**A build runs at 48 % of native speed on a Zen 4, and at 38 % on a 13th-generation Core.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at
-all of them again, and links them. Milliseconds on a CPU by `cargo xtask speed --whole` at f1605c79, the middle one of 5 turns on machines without other work, 2026-12-26; every output is the same as
-on the host:
+**A small build runs at 95 % of native speed on a Zen 4 with one vCPU, and at 73 % with four compilers at a time.** `scripts/programs/src/build.sh` has the shell write 64 small C files and start a compiler for each, looks at
+all of them again, and links them. Milliseconds on a CPU by `cargo xtask speed --whole`, the middle one of 5 turns with the least in brackets, on machines without other work; every output is the same as
+on the host. Zen 4 at 2363727b, 2026-12-27; its x86-64 guest and the Core at f1605c79, 2026-12-26:
 
 | | On the host | x86-64 guest | First start | Second start | Second, of the host's speed |
 |---|--:|--:|--:|--:|--:|
-| Zen 4, 1 vCPU | 104 | 57 | 313 | 217 | 48 % |
-| Zen 4, 4 vCPUs, 4 compilers at a time | 117 | 76 | 729 | 444 | 26 % |
+| Zen 4, 1 vCPU | 103 (90) | 57 | 142 (140) | 107 (106) | 95 % |
+| Zen 4, 4 vCPUs, 4 compilers at a time | 112 (108) | 76 | 266 (247) | 160 (152) | 73 % |
 | 13th-generation Core, 1 vCPU | 110 | 84 | 411 | 295 | 38 % |
 | 13th-generation Core, 4 vCPUs | 148 | 104 | 922 | 547 | 27 % |
 
-What each of the 65 compilers costs, on a Zen 4 with one vCPU and a translation file, by the monitor's counts at fafdfb9f: 8.0 ms, of which 3.6 are the program's and the kernel's code. Linux sends ten
-`TLBI ASIDE1IS` for its two forks, its exec and its exits. They put 144 pages of code to sleep, 1.2 ms, and after them 2 160 jumps between pages have to be joined again, 1.9 ms, though the next
-process has the same code at the same place. 503 lookups are 0.7 ms. On 4 vCPUs waiting for the lock is another quarter. Since 12e32dc4 a `TLBI` puts no page of code to sleep: a vCPU walks to it once more, and goes on.
+The host's own times differ by 13 % from turn to turn on one vCPU, those of the VM by 2 %: by the least of each it is 85 %, and 71 % on four.
+
+This is a build of 65 processes that live for 1.5 ms each, with a compiler of 700 KB. It says what processes cost, and little of a compiler that works on one file for a second.
+
+What four at a time cost more than one, by `cargo xtask speed --where --whole` at 8dda9c57, the middle of four second starts on a Zen 4 with a load of 12 to 20 from other programs, 2026-12-27: all vCPUs together are awake
+for 460 ms instead of 195. Waiting is 114 of the 265 more: 45 where Linux waits for another CPU, in 35,700 `WFE`s; 33 in 250 ARM interrupts to a vCPU that is asleep; 31 for the other vCPUs that a `TLBI` asks, 450 times; and 6 for
+the monitor's locks. At 70 to 130 us for one of those interrupts or questions, most of that is a host that has given the CPU to somebody else. The kernel's code takes 48 more, and is entered 98,000 times instead of 38,000, for the most part behind those `WFE`s. The programs'
+code takes 21 more for as many entries. On one vCPU translated code is 81 % of the time: 52 % the programs' and 29 % the kernel's.
 
 ### What the monitor takes of the time, for M7
 
