@@ -45,11 +45,13 @@ The hashes and `gzip` lose, as their loops want more registers than there are an
 that says which registers it leaves alone (0.3 to 0.6 % of the instructions), and taking temporaries for dead that the ABI calls so (0.5 to 1.2 %). What is left is mostly ARM code that saves registers for its caller, so the
 unit gains there only where it has the call's other side too.
 
-Two more were tried on paper, over the same units and exact counts, and are not in:
+Three more were tried on paper, the first two over the same units and exact counts, and are not in:
 - **Giving registers out anew at each instruction, by which is used next**, and not once for each loop. By a model of it with the same 3 registers, SQLite would execute 3.8 % fewer x86 instructions than with the maps, and awk 1.5 %,
   Python 1.4 %, the C compiler 0.8 %, sort 0.4 % and Lua none. Moves between registers, which it needs where ways meet, are not in that. Not worth a second allocator.
 - **Joining a small function with its caller when both are on one page.** Of all calls, 5 % in Lua and at most 0.5 % in awk, the C compiler, Python, sort and SQLite go to a function that is on the caller's page, calls nothing and runs
   10 instructions or fewer. On whatever page, it is 21, 27, 11, 19, 19 and 6 %. So it needs units that span pages.
+- **Testing once, in front of a loop, whether its LDPs and STPs have aligned addresses**, and not in each turn. In the loop that would gain most, that is 2 of some 23 micro-operations a turn. The way for an address that isn't aligned
+  comes back into the loop, so there would have to be two versions of it. All such loops are 1.4 % of the time in macOS's kernel, so it would gain at most 0.3 % of its translated cycles.
 
 One was built, measured and left out:
 - **Moving a pair of registers with one move of 16 bytes**, through a vector register, for LDP and STP of two X registers. The programs execute 1.0 to 3.3 % fewer x86 instructions, and take no fewer cycles: the C compiler +0.2 %,
@@ -87,6 +89,8 @@ The register plan is data. A second plan for CPUs with 32 general registers is a
 - **Vectors.** Page faults, invalid opcodes and general faults go through the side table to ARM exceptions. External interrupts and requests between vCPUs follow rules 2 and 5.
 - **System registers.** The ones that change translation or paging (SCTLR, TCR, TTBR, MAIR, CPACR, PSTATE.PAN) are written in one place. All others are stored and given back, each on a list.
   Unlisted ones are an error with a name.
+- **No routines that do what a whole kernel function does**, for page tables, copying and zeroing. By samples of the CPU's counters (macOS 26, 4 vCPUs, 26 December 2026), macOS spends 2.2 % of the cycles in which a CPU is awake in such functions and
+  in entering and leaving exceptions while it starts, and 4.3 % while a shell starts programs, plus 1 to 2 % in assembly that isn't told apart. That is all they could gain, and each has to know one kernel's code.
 - **Interrupt controller and timers.** GICv3 with its CPU interface, as macOS uses it, and GICv2m's message frame. ARM timers are x86 deadline timers.
 - **All vCPUs.** PSCI `CPU_ON` wakes a waiting vCPU. Requests between vCPUs are x86 interrupts, answered at the `dsb`.
 
