@@ -195,19 +195,19 @@ of the state into ARM's order it takes 23.8.
 
 | | macOS | python | tcc |
 |---|--:|--:|--:|
-| The ARM instructions themselves | 55 % | 53 % | 57 % |
-| Registers loaded from the vCPU | 8.5 % | 6.8 % | 5.9 % |
-| Registers stored to it | 12 % | 9.3 % | 8.6 % |
-| Of these two, at the borders of units and loops | 7.2 % | 6.4 % | 5.5 % |
+| The ARM instructions themselves | 55 % | 55 % | 59 % |
+| Registers loaded from the vCPU | 8.5 % | 7.0 % | 6.1 % |
+| Registers stored to it | 12 % | 9.5 % | 8.9 % |
+| Of these two, at the borders of units and loops | 7.2 % | 6.6 % | 5.8 % |
 | Moves, as x86 overwrites an operand | 1.7 % | 1.7 % | 1.9 % |
-| Flags | 4.7 % | 6.6 % | 8.4 % |
+| Flags | 4.7 % | 6.7 % | 8.7 % |
 | Addresses that need an instruction | 1.9 % | 1.7 % | 1.9 % |
-| Constants | 1.3 % | 0.9 % | 0.9 % |
-| Calls and returns | 3.0 % | 6.0 % | 4.4 % |
-| Other branches to a register | 4.7 % | 6.0 % | 1.3 % |
-| Jumps between units and in them | 1.0 % | 2.7 % | 3.4 % |
-| The rest | 5.7 % | 5.3 % | 6.7 % |
-| x86 for each ARM instruction | 1.90 | 2.02 | 1.99 |
+| Constants | 1.3 % | 0.4 % | 0.1 % |
+| Calls and returns | 3.0 % | 6.2 % | 4.6 % |
+| Other branches to a register | 4.7 % | 6.2 % | 1.4 % |
+| Jumps between units and in them | 1.0 % | 2.1 % | 2.6 % |
+| The rest | 5.7 % | 3.7 % | 4.5 % |
+| x86 for each ARM instruction | 1.90 | 1.94 | 1.88 |
 
 macOS's column is an estimate. 59,784 samples of the program counter on Zen 4 say how long each stretch of code between two branches took, its pages were translated again, and the time of a stretch is spread evenly over
 its instructions: so one that waits for memory weighs more than it was run. The two others are exact. What stands out: registers in memory weigh most there, flags and calls little, and ADRP is 8 % of all
