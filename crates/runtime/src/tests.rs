@@ -701,6 +701,7 @@ impl Host for Machine<'_> {
         };
         let returns = frame.gpr[usize::from(RETURNS)];
         assert_eq!(*mine, Ready { ctx, returns }, "the level entered");
+        assert_ne!(returns, 0, "there is no return stack");
         let let_go = core::mem::take(&mut self.let_go);
         assert!(!let_go || other.returns == 0, "the other level");
         let went = core::mem::take(&mut self.went);
@@ -1269,6 +1270,80 @@ fn after_a_wait_for_other_vcpus_each_level_is_entered_only_by_the_runtime() {
             // Has the machine see to it that EL0 is not ready.
             machine.let_go = waits;
             go(machine, vcpu, runtime);
+        }
+    });
+}
+
+/// Sets the vCPU to the program's last part, at this level of this space, and has the runtime go there once.
+fn go_once(
+    (machine, vcpu): (&mut Machine<'_>, &mut Vcpu),
+    (runtime, translator): (&mut Runtime<'_>, &mut Translator),
+    (level, space): (Ctx, SpaceId),
+) {
+    let mut starts = machine.expected.iter();
+    let &(pc, x) = starts.find(|&&(pc, _)| pc == PAGE + 9 * 4).unwrap();
+    (vcpu.private.ctx, vcpu.cpu.pc) = (level, pc);
+    vcpu.cpu.x[..20].copy_from_slice(&x);
+    machine.space = space;
+    let way = runtime.go(vcpu, machine, translator, None);
+    assert!(matches!(way, Way::To(..)), "the program goes on");
+}
+
+/// The host has gone to another program by itself, whose code the vCPU has found before. A jump gets there without the way that
+/// sees to the return stack elsewhere.
+#[test]
+fn a_jump_right_behind_a_change_of_program_finds_an_empty_return_stack() {
+    let setup = Setup {
+        limit: 1,
+        device: false,
+        marking: true,
+        ..DEVICE
+    };
+    // Context 0 is also what a level says that is not ready.
+    for level in [Ctx(0), Ctx(1 << 8)] {
+        // The second one is of a host that forgot to say it.
+        for left in [
+            Ready::NOT,
+            Ready {
+                ctx: level,
+                returns: 8,
+            },
+        ] {
+            ready(setup, None, |machine, vcpu, runtime, translator| {
+                for space in [2, 1] {
+                    let of = (level, SpaceId(space));
+                    go_once((machine, vcpu), (runtime, translator), of);
+                }
+                machine.space = SpaceId(2);
+                vcpu.private.ready[0] = left;
+                runtime.frame.gpr[usize::from(RETURNS)] = left.returns;
+                let found = runtime.jump(vcpu, machine, PAGE + 9 * 4);
+                assert!(found.is_some(), "its code is there, {level:?}");
+                let empty = Ready {
+                    ctx: level,
+                    returns: SENTINEL,
+                };
+                assert_eq!(vcpu.private.ready[0], empty, "{level:?} {left:?}");
+                let returns = runtime.frame.gpr[usize::from(RETURNS)];
+                assert_eq!(returns, SENTINEL, "{level:?} {left:?}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_change_of_program_that_is_noticed_at_el1_leaves_el0_not_ready() {
+    let setup = Setup {
+        limit: 1,
+        device: false,
+        ..DEVICE
+    };
+    ready(setup, None, |machine, vcpu, runtime, translator| {
+        for (level, space) in [(Ctx::EL1, 1), (Ctx(0), 1), (Ctx::EL1, 2)] {
+            // It asks the runtime for that.
+            machine.let_go |= space == 2;
+            let of = (level, SpaceId(space));
+            go_once((machine, vcpu), (runtime, translator), of);
         }
     });
 }
