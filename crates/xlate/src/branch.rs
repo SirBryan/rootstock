@@ -217,7 +217,7 @@ impl Emitter<'_> {
             SysReg::TPIDR_EL0 => offset_of!(Cpu, tpidr_el0),
             SysReg::TPIDRRO_EL0 => offset_of!(Vcpu, shown) + offset_of!(Shown, tpidrro_el0),
             _ => {
-                self.stub(Stub::SysRead);
+                self.stub_for(register, Stub::SysRead);
                 self.write(rt, RAX);
                 return Ok(());
             }
@@ -226,6 +226,16 @@ impl Emitter<'_> {
         self.asm.mov(Width::B64, to, Mem::state(field));
         self.write(rt, to);
         Ok(())
+    }
+
+    /// `other`, but for registers that a host does at once.
+    fn stub_for(&mut self, register: SysReg, other: Stub) {
+        if self.ctx.has(Ctx::EL1) && el1::is_quick(register) {
+            self.asm.mov_imm(RCX, register.0.into());
+            self.stub(Stub::Quick);
+        } else {
+            self.stub(other);
+        }
     }
 
     fn write_system(&mut self, register: SysReg, rt: Reg) -> Done {
@@ -256,7 +266,7 @@ impl Emitter<'_> {
             }
             _ => {
                 self.copy(Width::B64, RAX, rt);
-                self.stub(Stub::SysWrite);
+                self.stub_for(register, Stub::SysWrite);
             }
         }
         Ok(())
@@ -548,6 +558,7 @@ mod tests {
     fn only_a_stub_that_returns_is_called() {
         for (word, stub, called) in [
             (0xd500_409f, Stub::Tables, true),
+            (0xd538_cc00, Stub::Quick, true),
             (0xd400_0001, Stub::Svc, false),
             (0xd69f_03e0, Stub::Eret, false),
             (0xd508_871f, Stub::Tlbi, false),
@@ -566,6 +577,37 @@ mod tests {
                 &[unit::CALL, 0, 0, 0, 0, unit::JMP]
             };
             assert!(unit.code[..at].ends_with(way), "{stub:?}");
+        }
+    }
+
+    /// Or an interrupt that comes right behind it would have it done twice, as an acknowledged interrupt that is lost.
+    #[test]
+    fn what_a_host_does_at_once_is_done_where_it_returns() {
+        for word in [
+            0xd538_c800, // mrs x0, icc_iar0_el1
+            0xd538_cc00, // mrs x0, icc_iar1_el1
+            0xd518_c820, // msr icc_eoir0_el1, x0
+            0xd518_cc20, // msr icc_eoir1_el1, x0
+            0xd518_cba0, // msr icc_sgi1r_el1, x0
+        ] {
+            let unit = unit(Ctx::EL1, &[word]);
+            let at = unit.relocs.iter().find_map(|reloc| match reloc {
+                Reloc::Stub {
+                    at,
+                    id: Stub::Quick,
+                } => Some(*at),
+                _ => None,
+            });
+            let returns = at.unwrap() + 4;
+            let row = unit::locate(&unit.side, returns).unwrap();
+            // Or it is the start of the next row already.
+            let done = row.host == returns || returns - row.host >= u32::from(row.commit);
+            assert!(done, "{word:#x}: {returns} in {row:?}");
+            let call = unit::locate(&unit.side, returns - 5).unwrap();
+            assert!(
+                returns - 5 - call.host < u32::from(call.commit),
+                "{word:#x}"
+            );
         }
     }
 

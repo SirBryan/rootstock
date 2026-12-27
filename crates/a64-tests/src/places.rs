@@ -372,7 +372,7 @@ impl Check<'_> {
             Goes::Either(distance) => self.come(Some(row), target(distance), places),
             Goes::To(distance) => {
                 match self.calls.get(&(next - 4)) {
-                    Some(Some(stub)) if stub.comes_back() => {
+                    Some(Some(stub)) if stub.behind().is_some() => {
                         places.clear = false;
                         return self.come(Some(row), next, places);
                     }
@@ -397,8 +397,8 @@ impl Check<'_> {
                     self.come(Some(row), target(distance), places);
                     return self.come(None, next, Places::at_entry(self.plan));
                 }
-                // A function.
-                Some(None) => places.clear = false,
+                // A function, and a stub that goes on behind the call.
+                Some(None | Some(Stub::Quick)) => places.clear = false,
                 Some(Some(_)) => return,
             },
             Goes::Away => return self.go_out(&row, at, places),

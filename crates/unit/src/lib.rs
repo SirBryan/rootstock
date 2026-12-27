@@ -226,6 +226,9 @@ pub enum Stub {
     /// A system register that is not a plain field of `Vcpu`.
     SysRead,
     SysWrite,
+    /// The same for a register of the interrupt controller that handlers of interrupts use, whose number, bits 20 to 5 of the word,
+    /// is in `ecx`. The host may do it at once, and return.
+    Quick,
     Tlbi,
     Ic,
     Dc,
@@ -248,17 +251,22 @@ pub enum Stub {
 }
 
 impl Stub {
-    /// Where a unit goes on, counted from the address that it left a stub of those that [come back](Stub::comes_back): behind
-    /// the `jmp` there.
-    pub const BEHIND: u64 = 5;
-
-    /// Whether the unit goes on once the runtime has done what it asks for.
+    /// Whether the unit calls it, as a host may return from it by itself. The others have the address behind a call as well, but
+    /// jump to the stub.
     #[must_use]
-    pub const fn comes_back(self) -> bool {
-        matches!(
-            self,
-            Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_)
-        )
+    pub const fn is_called(self) -> bool {
+        matches!(self, Stub::Tables | Stub::Quick)
+    }
+
+    /// Where the unit goes on once the runtime has done what it asks for, counted from the address that it left there: behind the
+    /// `jmp`, if it has one. `None`: it doesn't.
+    #[must_use]
+    pub const fn behind(self) -> Option<u64> {
+        match self {
+            Stub::SysRead | Stub::SysWrite | Stub::Op(_) | Stub::Mem(_) => Some(5),
+            Stub::Quick => Some(0),
+            _ => None,
+        }
     }
 }
 

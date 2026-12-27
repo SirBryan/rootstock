@@ -222,7 +222,7 @@ impl Translator {
 }
 
 fn call(out: &mut Unit, id: Stub) {
-    if id.comes_back() {
+    if id.behind() == Some(5) {
         out.code.extend([CALL, 0, 0, 0, 0, JMP]);
     } else {
         out.code.push(CALL);

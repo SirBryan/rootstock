@@ -129,7 +129,7 @@ impl Translate for Small {
             });
             out.code.extend(piece.before);
             if let Some(id) = piece.stub {
-                if id.comes_back() {
+                if !id.is_called() {
                     out.code.extend([CALL, 0, 0, 0, 0, JMP]);
                 } else {
                     out.code.push(CALL);

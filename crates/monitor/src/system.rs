@@ -235,6 +235,13 @@ impl System {
         value
     }
 
+    /// [`el1::quick`]: what is read, if it is done.
+    pub(crate) fn quick(&self, vcpu: &mut Vcpu, register: SysReg, value: u64) -> Option<u64> {
+        let (read, kicks) = el1::quick(vcpu, &SHARED.get().gic, self.number, register, value)?;
+        self.kick_others(kicks);
+        Some(read)
+    }
+
     /// `None`: undefined here. What is left to do is only [`Effect::Paging`].
     pub(crate) fn write(
         &mut self,

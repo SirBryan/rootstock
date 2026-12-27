@@ -1481,6 +1481,67 @@ fn a_masked_interrupt_ends_a_wait_and_stays() {
     assert_eq!(fixture.interrupt(), Some(VECTORS + 0x280));
 }
 
+/// What a handler does, with [`quick`] and by the long way.
+#[test]
+fn a_handler_gets_the_same_from_the_quick_way_and_leaves_nothing_to_look_at() {
+    const EACH: [(bool, u64, SysReg, SysReg); 2] = [
+        (true, 0x280, SysReg::ICC_IAR1_EL1, SysReg::ICC_EOIR1_EL1),
+        (false, 0x300, SysReg::ICC_IAR0_EL1, SysReg::ICC_EOIR0_EL1),
+    ];
+    for (group1, vector, acknowledge, end) in EACH {
+        for quickly in [false, true] {
+            let mut fixture = Fixture::new();
+            let ask = |fixture: &mut Fixture, register, value| {
+                if !quickly {
+                    if register == acknowledge {
+                        return fixture.get(register);
+                    }
+                    fixture.set(register, value);
+                    return 0;
+                }
+                let done = quick(&mut fixture.vcpu, &fixture.gic, 0, register, value);
+                let (read, kicks) = done.unwrap();
+                assert_eq!(kicks, Kicks::NONE);
+                read
+            };
+            fixture.listen(timer::VIRTUAL, group1);
+            fixture.set(SysReg::CNTV_CTL_EL0, 1);
+            fixture.set(SysReg::DAIF, 0);
+            assert_eq!(fixture.interrupt(), Some(VECTORS + vector));
+            assert_eq!(ask(&mut fixture, acknowledge, 0), 27);
+            // The kernel may let others in now without a way out.
+            assert_eq!(fixture.vcpu.private.pending, 0);
+            assert_eq!(ask(&mut fixture, acknowledge, 0), 1023);
+            // The line is high still, so it comes again.
+            ask(&mut fixture, end, 27);
+            assert_eq!(fixture.vcpu.private.pending, LOOK);
+            assert_eq!(ask(&mut fixture, acknowledge, 0), 27);
+            fixture.set(SysReg::CNTV_CTL_EL0, 0);
+            ask(&mut fixture, end, 27);
+            assert_eq!(fixture.vcpu.private.pending, 0);
+            assert_eq!(ask(&mut fixture, acknowledge, 0), 1023);
+        }
+    }
+}
+
+#[test]
+fn what_an_interrupt_may_follow_at_once_is_not_done_quickly() {
+    let mut fixture = Fixture::new();
+    let (end, send) = (SysReg::ICC_EOIR1_EL1, SysReg::ICC_SGI1R_EL1);
+    let (own, others) = (3 << 24 | 0b01, 3 << 24 | 0b10);
+    let done = |fixture: &mut Fixture, register, value| {
+        quick(&mut fixture.vcpu, &fixture.gic, 0, register, value).is_some()
+    };
+    for (daif, masked) in [(0, false), (1 << 7, false), (1 << 6, false), (3 << 6, true)] {
+        fixture.set(SysReg::DAIF, daif);
+        assert_eq!(done(&mut fixture, end, 27), masked);
+        assert_eq!(done(&mut fixture, send, own), masked);
+        assert!(done(&mut fixture, send, others));
+    }
+    assert!(!done(&mut fixture, SysReg::ICC_PMR_EL1, 0));
+    assert!(!is_quick(SysReg::ICC_PMR_EL1));
+}
+
 #[test]
 fn an_interrupt_for_another_vcpu_is_passed_on() {
     let mut fixture = Fixture::new();

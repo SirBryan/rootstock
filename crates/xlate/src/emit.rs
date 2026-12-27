@@ -1881,7 +1881,7 @@ impl<'a> Emitter<'a> {
     pub(crate) fn stub(&mut self, id: Stub) {
         // It may change any register.
         self.zeros = Zeros::default();
-        let to = if id == Stub::Tables {
+        let to = if id.is_called() {
             self.asm.call()
         } else {
             // The CPU expects the one that is called to return, and would guess the next return wrong, and each one after it.
@@ -1891,7 +1891,7 @@ impl<'a> Emitter<'a> {
             self.asm.changed_elsewhere();
             self.asm.jump()
         };
-        if id.comes_back() {
+        if id.behind().is_some() {
             // What it did is not to be done twice.
             self.asm.changed_elsewhere();
         }

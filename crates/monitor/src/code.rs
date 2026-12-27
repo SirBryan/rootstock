@@ -19,7 +19,7 @@ use crate::vcpus::El;
 use crate::{vcpus, way};
 
 /// The stubs with a name, by their number.
-const NAMED: [Stub; 23] = [
+const NAMED: [Stub; 24] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,
@@ -43,6 +43,7 @@ const NAMED: [Stub; 23] = [
     Stub::Moved,
     Stub::Tables,
     Stub::Site,
+    Stub::Quick,
 ];
 /// How many `Op`s and how many `Mem`s there can be. The translator has a few hundred at most.
 const RARE: u32 = 1024;

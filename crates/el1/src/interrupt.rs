@@ -4,7 +4,8 @@
 //! into account; PSTATE's I and F say whether the vCPU lets it in. `gic`'s docs have the protocol by
 //! which no interrupt is missed. The flag it calls *look* is [`LOOK`].
 
-use gic::{Kicks, Signal};
+use a64::SysReg;
+use gic::{Gic, Kicks, Signal};
 use state::Vcpu;
 
 use crate::exception::enter;
@@ -42,7 +43,7 @@ pub fn interrupt(vcpu: &mut Vcpu, machine: &Machine<'_>) -> Option<u64> {
     if !due(vcpu) {
         return None;
     }
-    let (mask, vector) = match ask(vcpu, machine)? {
+    let (mask, vector) = match ask(vcpu, machine.gic, machine.number)? {
         Signal::Irq => (psr::I, IRQ),
         Signal::Fiq => (psr::F, FIQ),
         Signal::Wake => return None,
@@ -59,12 +60,59 @@ pub fn interrupt(vcpu: &mut Vcpu, machine: &Machine<'_>) -> Option<u64> {
 #[must_use]
 pub fn wakes(vcpu: &mut Vcpu, machine: &Machine<'_>) -> bool {
     let _ = timer::update(vcpu, machine);
-    vcpu.private.pending & LOOK != 0 && ask(vcpu, machine).is_some()
+    vcpu.private.pending & LOOK != 0 && ask(vcpu, machine.gic, machine.number).is_some()
 }
 
-fn ask(vcpu: &mut Vcpu, machine: &Machine<'_>) -> Option<Signal> {
+/// Whether [`quick()`] may do what `MRS` or `MSR` of this register does. Handlers of interrupts use these again and again, and each
+/// goes in one direction alone.
+#[must_use]
+pub fn is_quick(register: SysReg) -> bool {
+    use SysReg as R;
+    matches!(
+        register,
+        R::ICC_IAR0_EL1 | R::ICC_IAR1_EL1 | R::ICC_EOIR0_EL1 | R::ICC_EOIR1_EL1 | R::ICC_SGI1R_EL1
+    )
+}
+
+/// `MRS` or `MSR` of `register` at EL1, by vCPU `number` itself: what is read, and whom it kicks beside this one. `None`: nothing
+/// is done, as this vCPU might have to take an interrupt behind it.
+///
+/// A hot path, and one that finds its code in no cache: what it runs is to be little, and in one place.
+pub fn quick(
+    vcpu: &mut Vcpu,
+    gic: &Gic<'_>,
+    number: usize,
+    register: SysReg,
+    value: u64,
+) -> Option<(u64, Kicks)> {
+    let masked = u64::from(LOOK) & !Place::Pstate.get(vcpu) == 0;
+    let kicks = match register {
+        SysReg::ICC_IAR0_EL1 if masked => {
+            return Some((acknowledge(vcpu, gic, number, 0), Kicks::NONE));
+        }
+        SysReg::ICC_IAR1_EL1 if masked => {
+            return Some((acknowledge(vcpu, gic, number, 1), Kicks::NONE));
+        }
+        SysReg::ICC_EOIR0_EL1 if masked => gic.end(number, 0, value),
+        SysReg::ICC_EOIR1_EL1 if masked => gic.end(number, 1, value),
+        SysReg::ICC_SGI1R_EL1 if masked || gic::receivers(number, value) >> number & 1 == 0 => {
+            gic.send(number, value, true)
+        }
+        _ => return None,
+    };
+    Some((0, kicked(vcpu, number, kicks)))
+}
+
+/// Behind this, [`LOOK`] says whether anything else waits: mostly it doesn't, and the handler may let interrupts in as it likes.
+pub(crate) fn acknowledge(vcpu: &mut Vcpu, gic: &Gic<'_>, number: usize, group: usize) -> u64 {
+    let intid = gic.acknowledge(number, group);
+    let _ = ask(vcpu, gic, number);
+    intid
+}
+
+fn ask(vcpu: &mut Vcpu, gic: &Gic<'_>, number: usize) -> Option<Signal> {
     vcpu.private.pending &= !LOOK;
-    let signal = machine.gic.signal(machine.number)?;
+    let signal = gic.signal(number)?;
     vcpu.private.pending |= LOOK;
     Some(signal)
 }

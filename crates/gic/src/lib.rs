@@ -551,6 +551,8 @@ impl Gic<'_> {
         let new = loop {
             let new = how(old);
             if new == old {
+                // An SGI that waits already. What its sender has stored before is seen by whoever takes it, only because
+                // the DSB that has to come before it is a locked operation: this load is none.
                 return Kicks::NONE;
             }
             match cell.compare_exchange_weak(old.0, new.0, SeqCst, SeqCst) {
@@ -1028,9 +1030,12 @@ impl Gic<'_> {
         })
     }
 
+    /// `MRS` of `ICC_IAR0_EL1` or `ICC_IAR1_EL1`, by `group`.
+    ///
     /// Tells nobody: this was the most urgent interrupt of those waiting, and none of the others is
     /// above the priority that runs now.
-    fn acknowledge(&self, cpu: usize, group: usize) -> u64 {
+    #[must_use]
+    pub fn acknowledge(&self, cpu: usize, group: usize) -> u64 {
         let own = &self.cpus[cpu];
         loop {
             if !self.is_awake(cpu) {
@@ -1071,7 +1076,8 @@ impl Gic<'_> {
         self.id(Some(cpu), value as u32 & 0xff_ffff)
     }
 
-    fn end(&self, cpu: usize, group: usize, value: u64) -> Kicks {
+    /// `MSR` of `ICC_EOIR0_EL1` or `ICC_EOIR1_EL1`, by `group`.
+    pub fn end(&self, cpu: usize, group: usize, value: u64) -> Kicks {
         let own = &self.cpus[cpu];
         let active = own.active();
         let Some(id) = self.named(cpu, value) else {
@@ -1113,21 +1119,11 @@ impl Gic<'_> {
         self.tell(cpu) | self.offer_any()
     }
 
-    fn send(&self, from: usize, value: u64, group1: bool) -> Kicks {
-        let field = |at: u32, bits: u32| (value >> at) as u32 & ((1 << bits) - 1);
-        let intid = field(24, 4);
-        let targets = if field(40, 1) != 0 {
-            // All but the sender.
-            !(1 << from)
-        } else {
-            let cluster = field(48, 8) << 16 | field(32, 8) << 8 | field(16, 8);
-            match cluster {
-                0..4 => u64::from(field(0, 16)) << (16 * cluster),
-                _ => 0,
-            }
-        };
+    /// `MSR` of `ICC_SGI1R_EL1`, or with `group1` false of one of the two others.
+    pub fn send(&self, from: usize, value: u64, group1: bool) -> Kicks {
+        let intid = field(value, 24, 4);
         let mut kicks = Kicks::NONE;
-        for cpu in bits(targets).take_while(|cpu| *cpu < self.cpus.len()) {
+        for cpu in bits(receivers(from, value)).take_while(|cpu| *cpu < self.cpus.len()) {
             kicks |= self.change(Id::Private { cpu, intid }, |state| {
                 if group1 || state.group() == 0 {
                     state.with(LATCH, true)
@@ -1137,6 +1133,24 @@ impl Gic<'_> {
             });
         }
         kicks
+    }
+}
+
+fn field(value: u64, at: u32, bits: u32) -> u32 {
+    (value >> at) as u32 & ((1 << bits) - 1)
+}
+
+/// The vCPUs that vCPU `from` names in this value for `ICC_SGI1R_EL1` or one of its like, a bit each. Some may not be there.
+#[must_use]
+pub fn receivers(from: usize, value: u64) -> u64 {
+    if field(value, 40, 1) != 0 {
+        // All but the sender.
+        return !(1 << from);
+    }
+    let cluster = field(value, 48, 8) << 16 | field(value, 32, 8) << 8 | field(value, 16, 8);
+    match cluster {
+        0..4 => u64::from(field(value, 0, 16)) << (16 * cluster),
+        _ => 0,
     }
 }
 

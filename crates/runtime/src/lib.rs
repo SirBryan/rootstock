@@ -721,8 +721,8 @@ impl<'a> Runtime<'a> {
                         return Way::Stop(Stopped::Lost(rip));
                     };
                     self.take(vcpu, &at.origin, &at.moves);
-                    if stub.comes_back() {
-                        self.frame.rip = rip.wrapping_add(Stub::BEHIND);
+                    if let Some(behind) = stub.behind() {
+                        self.frame.rip = rip.wrapping_add(behind);
                     }
                     let way = self.stub(vcpu, host, translator, stub, &at);
                     self.exits.keep(at);
@@ -917,8 +917,9 @@ impl<'a> Runtime<'a> {
         host: &mut impl Host,
         translator: &mut impl Translate,
         stub: Stub,
-        Exit { origin, moves, .. }: &Exit,
+        exit: &Exit,
     ) -> Option<Way> {
+        let Exit { origin, moves, .. } = exit;
         let Some(word) = origin.instruction else {
             return Some(Way::Stop(Stopped::Lost(self.frame.rip)));
         };
@@ -937,6 +938,12 @@ impl<'a> Runtime<'a> {
             Stub::Undefined => return raise(vcpu, host, Exception::Undefined(word)),
             Stub::Eret => return raise(vcpu, host, Exception::Eret),
             Stub::FloatTrapped => return raise(vcpu, host, Exception::FloatTrapped),
+            // The host didn't do it at once.
+            Stub::Quick => {
+                let reads = word >> 21 & 1 != 0;
+                let long = if reads { Stub::SysRead } else { Stub::SysWrite };
+                return self.stub(vcpu, host, translator, long, exit);
+            }
             Stub::SysRead if SysReg(immediate) == SysReg::FPCR => {
                 self.frame.gpr[0] = vcpu.cpu.fpcr.into();
                 return None;

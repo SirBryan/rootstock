@@ -841,6 +841,11 @@ impl Monitor {
         }
     }
 
+    /// What is read, if it is done. `None`: nothing has changed.
+    pub(crate) fn quick(&mut self, vcpu: &mut Vcpu, register: u16, value: u64) -> Option<u64> {
+        self.system.quick(vcpu, a64::SysReg(register), value)
+    }
+
     /// `ERET`, to a state that this CPU has. The address where that leads is a vector's if it lets an interrupt in.
     pub(crate) fn go_back(&mut self, vcpu: &mut Vcpu) -> u64 {
         let to = el1::eret(vcpu, |_, _| Ok(()));

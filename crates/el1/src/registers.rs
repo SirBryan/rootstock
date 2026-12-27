@@ -11,7 +11,7 @@ use unit::{Ctx, FlagsAt};
 
 use crate::identity::Absent;
 use crate::identity::{self, Identity};
-use crate::interrupt::{LOOK, kicked};
+use crate::interrupt::{LOOK, acknowledge, kicked};
 use crate::place::{Place, at_el1, go, psr, pstate, sctlr, set_context, set_pstate};
 use crate::{Machine, timer};
 
@@ -444,6 +444,12 @@ pub fn read(vcpu: &mut Vcpu, machine: &Machine<'_>, register: SysReg) -> Result<
             .identity
             .read(register, machine.number)
             .ok_or(missing)?,
+        Kept::Gic if register == SysReg::ICC_IAR0_EL1 => {
+            acknowledge(vcpu, machine.gic, machine.number, 0)
+        }
+        Kept::Gic if register == SysReg::ICC_IAR1_EL1 => {
+            acknowledge(vcpu, machine.gic, machine.number, 1)
+        }
         Kept::Gic => machine
             .gic
             .read_register(machine.number, register.0)
