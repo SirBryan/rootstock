@@ -12,14 +12,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
-use cache::{Addresses, Area, Asked, Cache, Entry, Gates, Level, MARKS, MarkSet, Moment};
+use cache::{
+    Addresses, Area, Asked, Cache, Entry, Gates, Image, Key, Level, MARKS, MarkSet, Moment,
+};
 use mmu::{Access, Op, Regime, Registers, Tables};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next, PAGE_WORDS,
     Peek, Reach, Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::host::RETURNS;
-use state::{Cpu, Features, Plan, Vcpu};
+use state::{Cpu, Features, Plan, Ready, Vcpu};
 use unit::{Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
 
 use super::tlb::{self, Cpus, Drop, KERNEL, KERNEL_ROOT, PAGE, PART, Program};
@@ -132,9 +134,9 @@ impl Tables for Guest {
     }
 }
 
-fn regime(program: Program) -> Regime {
+fn registers(program: Program) -> Registers {
     let (asid, root) = program;
-    let registers = Registers {
+    Registers {
         sctlr: u64::from(program != tlb::OFF),
         // 36 bits of address in both halves, pages of 16 KiB, and 16 bits of ASID.
         tcr: 28 | 2 << 14 | 28 << 16 | 1 << 30 | 5 << 32 | 1 << 36,
@@ -142,8 +144,11 @@ fn regime(program: Program) -> Regime {
         ttbr1: KERNEL_ROOT,
         mair: 0xff,
         pa_bits: 48,
-    };
-    Regime::new(&registers).unwrap()
+    }
+}
+
+fn regime(program: Program) -> Regime {
+    Regime::new(&registers(program)).unwrap()
 }
 
 /// A vCPU, and the machine around it.
@@ -702,16 +707,8 @@ impl Memory for Own<'_> {
 /// Makes a unit of one instruction.
 struct One;
 
-impl Translate for One {
-    fn translate(
-        &mut self,
-        _: &[u32],
-        entry: u32,
-        _: Ctx,
-        _: &Hints<'_>,
-        _: &mut dyn Peek,
-        out: &mut Unit,
-    ) -> bool {
+impl One {
+    fn unit(entry: u32, out: &mut Unit) {
         const NOP: u8 = 0x90;
         out.used.push(entry..entry + 1);
         out.entries.push(EntryPoint {
@@ -739,6 +736,20 @@ impl Translate for One {
             add: i64::from(entry) * 4,
         });
         out.code.extend([0; 8]);
+    }
+}
+
+impl Translate for One {
+    fn translate(
+        &mut self,
+        _: &[u32],
+        entry: u32,
+        _: Ctx,
+        _: &Hints<'_>,
+        _: &mut dyn Peek,
+        out: &mut Unit,
+    ) -> bool {
+        One::unit(entry, out);
         true
     }
 
@@ -813,6 +824,28 @@ impl core::ops::Drop for Marks {
     }
 }
 
+/// A cache with room for so many units of EL0, and an address in reach of them. The memory has to outlive it.
+fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared, u64) {
+    let table = ENTRIES as usize * size_of::<Entry>();
+    let [code, lookup, kernel, kernel_lookup] = memory;
+    let user = Level {
+        code: area(code, units * UNIT),
+        tables: area(lookup, table),
+    };
+    let link = user.code.start();
+    let kernel = Level {
+        code: area(kernel, 64 * UNIT),
+        tables: area(kernel_lookup, table),
+    };
+    let sets = marks.iter().map(|marks| marks.0).collect();
+    let cache = Cache::new(user, kernel, marks.len(), ENTRIES);
+    let cache = cache.marking(sets).waiting_by(cache::Waits {
+        name: || 1,
+        pause: |_| wait(),
+    });
+    (Shared::new(cache), link)
+}
+
 /// Runs a history in one order. It panics where a vCPU runs what it may not.
 pub(crate) fn run(history: &History, choice: Choice) -> Ran {
     cache::orders::ask(step);
@@ -827,26 +860,9 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
         each: (0..count).map(|_| Each::default()).collect(),
         told: AtomicUsize::new(0),
     };
-    let table = ENTRIES as usize * size_of::<Entry>();
     let mut memory = [const { Vec::new() }; 4];
-    let [code, lookup, kernel, kernel_lookup] = &mut memory;
-    let user = Level {
-        code: area(code, history.units * UNIT),
-        tables: area(lookup, table),
-    };
-    let link = user.code.start();
-    let kernel = Level {
-        code: area(kernel, 64 * UNIT),
-        tables: area(kernel_lookup, table),
-    };
     let marks: Vec<_> = (0..count).map(|_| Marks::unused()).collect();
-    let sets = marks.iter().map(|marks| marks.0).collect();
-    let cache = Cache::new(user, kernel, count, ENTRIES);
-    let cache = cache.marking(sets).waiting_by(cache::Waits {
-        name: || 1,
-        pause: |_| wait(),
-    });
-    let shared = Shared::new(cache);
+    let (shared, link) = shared(&mut memory, history.units, &marks);
     let plan = Plan::new(Features::default());
     let tasks = history.cpus.iter().enumerate().map(|(number, cpu)| {
         let (guest, shared, plan) = (&guest, &shared, &plan);
@@ -877,4 +893,74 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
         Box::new(task) as Box<dyn FnOnce() + '_>
     });
     turns::run(choice, tasks.collect())
+}
+
+/// No history can have this: with the MMU off there is no code for EL1 to come to, and the other registers never change.
+#[test]
+fn what_is_global_is_found_again_where_tables_mean_something_else() {
+    const ROOT: u64 = 0x100_0000;
+    const LAST: u64 = 0x200_0000;
+    const FRAME: u64 = 0x300_0000;
+    let program = (1, ROOT);
+    let before = registers(program);
+    let off = Registers { sctlr: 0, ..before };
+    // SCTLR.WXN: what can be written doesn't run.
+    let writable = Registers {
+        sctlr: before.sctlr | 1 << 19,
+        ..before
+    };
+    // TCR.T0SZ: addresses of one bit less. TCR.EPD0: no walks for them.
+    let narrow = Registers {
+        tcr: before.tcr + 1,
+        ..before
+    };
+    let none = Registers {
+        tcr: before.tcr | 1 << 7,
+        ..before
+    };
+    // What is global is another program's as well.
+    let other = registers((2, ROOT + PAGE));
+    let changes = [
+        (other, true),
+        (off, false),
+        (writable, false),
+        (narrow, false),
+        (none, false),
+    ];
+    for (after, stays) in changes {
+        let words = [(ROOT, tlb::table(LAST)), (LAST, tlb::page(FRAME, true))];
+        let guest = Guest {
+            cpus: Mutex::new(Cpus::new(words.into(), &[program])),
+            each: vec![Each::default()],
+            told: AtomicUsize::new(0),
+        };
+        let mut memory = [const { Vec::new() }; 4];
+        let marks = [Marks::unused()];
+        let (shared, link) = shared(&mut memory, 4, &marks);
+        let has = || marks[0].0.iter().any(|mark| mark.load(SeqCst) != 0);
+        let mut unit = Unit::default();
+        One::unit(0, &mut unit);
+        let image = Image::new(&unit, &[SVC; PAGE_WORDS]).unwrap();
+        let key = Key {
+            frame: cache::frame(FRAME, PAGE_WORDS),
+            va_page: 0,
+            ctx: Ctx(0),
+        };
+        let mut around = Waits {
+            number: 0,
+            guest: &guest,
+        };
+        let regimes = [before, after].map(|registers| Regime::new(&registers).unwrap());
+        let mut codes = Codes::new(0);
+        codes.space(&shared, &regimes[0], true);
+        let since = shared.cache.now();
+        let placed = shared.cache.place(key, since, None, &image, &At(link));
+        assert!(placed.is_ok());
+        let look = |pages: &mut [Asked]| codes.look(&shared, &regimes[0], &mut around, pages);
+        assert!(shared.cache.find(0, &key, 0, since, look).is_some());
+        assert!(has());
+        let mut ready = Ready::NOT;
+        codes.follow(&shared, (&regimes[0], &regimes[1]), &mut ready);
+        assert_eq!(has(), stays, "{after:x?}");
+    }
 }

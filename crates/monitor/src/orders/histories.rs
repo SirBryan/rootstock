@@ -2132,6 +2132,33 @@ fn many_pages_that_are_dropped_while_somebody_looks_at_them_are_looked_at_again(
     }
 }
 
+/// A vCPU is about to have two pages again, by one walk. Another program has the first page beside another second one, so that
+/// one comes to be by itself just then, and its `TLBI` is only for who has it so.
+#[test]
+fn a_page_that_leaves_the_others_while_somebody_looks_at_it_is_looked_at_again() {
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    words.insert(last(1), page(frame(0), false));
+    let change = [
+        Await(2),
+        Write(last(0) + 8, page(frame(9), false)),
+        Dsb,
+        all_at(PAGE, EVERYWHERE),
+        Dsb,
+    ];
+    let drops = [Tlbi(Drop::All, EVERYWHERE), Dsb, Tell];
+    for goes in [[Run(PAGE), Run(0)], [Run(0), Run(PAGE)]] {
+        hold(&History {
+            words: words.clone(),
+            cpus: vec![
+                (A, [&[Run(0), Run(PAGE)], &drops[..], &goes].concat()),
+                (B, vec![Await(1), Run(0), Tell]),
+                (C, change.to_vec()),
+            ],
+            units: 32,
+        });
+    }
+}
+
 /// Two programs have the same two pages. A `TLBI` for the first page is for one of them, and the next for the other, which
 /// comes back by the second page and goes on to the first.
 #[test]
