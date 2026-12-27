@@ -3,7 +3,7 @@
 use by_hand::Translator;
 use cache::Image;
 use cache::store::{Identity, InMemory, Kept, PageDigest, Room};
-use runtime::renew::{Page, Renewed, renew};
+use runtime::renew::{Page, Renewed, is_worth, renew};
 use runtime::{Hints, NoPeek, Peek, Translate};
 use state::{Features, Plan};
 use unit::{Ctx, Malformed, Unit, Words};
@@ -174,4 +174,14 @@ fn a_page_whose_switch_has_its_table_elsewhere_stays_what_it_was() {
         let now = kept.unit(PageDigest::of(&words), Ctx(0), 0, &words);
         assert!(now.unwrap().uses(7));
     }
+}
+
+#[test]
+fn a_page_that_learns_way_by_way_is_made_again_a_few_times_only() {
+    let makes = |step: usize| {
+        let numbers: Vec<u32> = (0..=900).step_by(step).collect();
+        let worth = numbers.windows(2).filter(|ways| is_worth(ways[0], ways[1]));
+        worth.count()
+    };
+    assert_eq!([1, 100, 900].map(makes), [10, 4, 1]);
 }

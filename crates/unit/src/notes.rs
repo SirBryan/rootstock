@@ -159,6 +159,13 @@ impl Notes {
         *known != before
     }
 
+    /// How many ways are known.
+    #[must_use]
+    pub fn known(&self) -> u32 {
+        let known = |ways: &Ways| u32::from(ways.on) + u32::from(ways.jumped);
+        self.ways.iter().map(known).sum()
+    }
+
     /// The samples of the piece that `word` of the page is in.
     #[must_use]
     pub fn samples(&self, word: usize) -> u8 {

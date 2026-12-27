@@ -35,6 +35,14 @@ pub enum Renewed {
     Full,
 }
 
+/// Whether what was learned of a page is worth making its units once more: where they were made with so many known ways `before`, and there are
+/// so many `now`. All of a page's units are made, however little is new, and a page that many programs use has some new way again and again. So
+/// it is made with the first ones, and then each time that the number has a bit more.
+#[must_use]
+pub fn is_worth(before: u32, now: u32) -> bool {
+    now.checked_ilog2() > before.checked_ilog2()
+}
+
 /// Makes the quick units that are kept of a page once more, and has the new ones take their places. `breathe` is called before each
 /// is made.
 pub fn renew(

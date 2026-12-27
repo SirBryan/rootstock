@@ -21,7 +21,7 @@ use by_hand::Translator;
 use cache::Cache;
 use cache::store::{PageDigest, Profile};
 use cache::{Key, Round};
-use runtime::renew::{Page, Renewed, renew};
+use runtime::renew::{Page, Renewed, is_worth, renew};
 use unit::Words;
 use unit::notes::Notes;
 
@@ -170,7 +170,7 @@ impl Own {
         }
     }
 
-    /// Makes the units of a page anew by what they say, and keeps that. `None`: nothing of it is new. With it all that is known of
+    /// Keeps what they say, and makes the units of the page anew by that where it is worth it. `None`: nothing of it is new. With it all that is known of
     /// its ways now. `None`: the page has gone, or the heap has no room for this.
     fn look_at(&mut self, key: &Key) -> Option<([Words; 2], Option<Renewed>)> {
         if !store::has_room_to_spare() {
@@ -178,26 +178,30 @@ impl Own {
         }
         let words = guest::words(key, &mut self.words);
         let (digest, mut notes) = known(key, words)?;
-        let (cache, kept) = (host::cache(), host::kept());
+        let (cache, kept, before) = (host::cache(), host::kept(), notes.known());
         let is_new = cache.ways(key, words, &mut notes, &mut idle::breathe);
         let ways = notes.all_ways(words);
         if !is_new {
             return Some((ways, None));
         }
         idle::breathe();
-        cache.tagged(key.frame, &mut self.tagged);
-        let mut splits = Words::NONE;
-        cache.splits(key.frame, &mut splits);
-        let page = Page {
-            words,
-            va_page: key.va_page,
-            ctx: key.ctx,
-            tagged: &self.tagged,
-            splits: &splits,
-            ways: &ways,
+        let came = if is_worth(before, notes.known()) {
+            cache.tagged(key.frame, &mut self.tagged);
+            let mut splits = Words::NONE;
+            cache.splits(key.frame, &mut splits);
+            let page = Page {
+                words,
+                va_page: key.va_page,
+                ctx: key.ctx,
+                tagged: &self.tagged,
+                splits: &splits,
+                ways: &ways,
+            };
+            let translator = self.translator.get_or_insert_with(host::translator);
+            renew(kept, digest, &page, translator, &mut idle::breathe)
+        } else {
+            Renewed::Same
         };
-        let translator = self.translator.get_or_insert_with(host::translator);
-        let came = renew(kept, digest, &page, translator, &mut idle::breathe);
         // Without room for the units it is new the next time too.
         if came != Renewed::Full
             && let Some(profile) = Profile::new(&notes.encode())
