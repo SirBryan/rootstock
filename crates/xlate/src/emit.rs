@@ -1646,14 +1646,19 @@ impl<'a> Emitter<'a> {
         for (op, field) in [(Alu::And, mask), (Alu::Add, table)] {
             self.asm.alu(Width::B64, op, RCX, Mem::state(field));
         }
-        // Both halves in one access: another vCPU may be writing the entry.
+        // Both halves in one access, as another vCPU may be writing the entry, and that one says whether to go there. But the
+        // address comes to the jump some 6 cycles sooner by a load of its own than out of a vector register.
+        self.asm.mov(Width::B64, RDX, Mem::at(RCX, 8));
         self.asm.vector_load(entry, Mem::at(RCX, 0));
         self.asm.low_half(RCX, entry);
         self.asm.alu(Width::B64, Alu::Cmp, RCX, RAX);
         let other = self.asm.skip_if(Cc::Ne);
         self.asm.high_half(RCX, entry);
-        self.asm.jump_to(RCX);
+        self.asm.alu(Width::B64, Alu::Cmp, RCX, RDX);
+        let overtaken = self.asm.skip_if(Cc::Ne);
+        self.asm.jump_to(RDX);
         self.asm.land(other);
+        self.asm.land(overtaken);
         let miss = self.asm.jump();
         self.looks_up(miss);
     }

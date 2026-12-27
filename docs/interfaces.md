@@ -113,6 +113,7 @@ pub struct Private {
 #[repr(C)] pub struct Ready { pub ctx: Ctx, pub returns: u64 }
 /// Read by one aligned 16-byte `vmovdqa` into a scratch register, and written by `lock cmpxchg16b`: two loads could pair one entry's
 /// address with the next one's code.
+/// Who has `host` by a load of its own as well, because it comes sooner from that one, compares it with that of the `vmovdqa` before going there.
 #[repr(C, align(16))] pub struct Entry { pub pc: u64, pub host: u64 }  // an empty one holds an address of another entry: a branch may go to any address, odd ones too
 
 /// Where each ARM register lives. Its number is part of every key and file.
@@ -278,7 +279,7 @@ that has done the next one's work. It is false also for whatever is no start of 
 
 | Stub | Meaning |
 |---|---|
-| `Lookup` | `rax` = ARM address: find or make code, jump there. The host looks into the level's lookup table first, for all units, which changes `rcx`, `xmm0` and the flags; the monitor then into EL0's second one. A BR does the same in its unit, so that each has a jump of its own for the CPU to guess |
+| `Lookup` | `rax` = ARM address: find or make code, jump there. The host looks into the level's lookup table first, for all units, which changes `rcx`, `rdx`, `xmm0` and the flags; the monitor then into EL0's second one. A BR does the same in its unit, so that each has a jump of its own for the CPU to guess |
 | `Walk` | The same behind a gate that was shut (section 7): the runtime does not ask the lookup table, which led there or has nothing better. No unit names it. In the monitor a shut gate comes here by code that asks the table first (`way::shut`), and goes on by itself if the entry's gate is open |
 | `Link` | A direct branch not yet linked: the address behind the call is its `ExitId` |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |

@@ -207,7 +207,8 @@ impl Addresses for Code {
 }
 
 /// Goes to the unit that the lookup table has for the ARM address in `rax`, and if it has none leaves by [`Stub::Lookup`]'s
-/// stub, which is the first of all. An entry is read as one, as another thread may be writing it.
+/// stub, which is the first of all. An entry is read as one, as another thread may be writing it. The code's address comes sooner by a
+/// load of its own, and counts if the entry says the same.
 fn look_up() -> [u8; LOOK_UP_LEN] {
     let field = |at: usize| ((offset_of!(Vcpu, shown) + at - BIAS) as u32).to_le_bytes();
     let mut code = [0xcc; LOOK_UP_LEN];
@@ -221,13 +222,16 @@ fn look_up() -> [u8; LOOK_UP_LEN] {
     put(&field(offset_of!(Shown, lookup_mask)));
     put(&[0x48, 0x03, 0x8d]); // add rcx, [rbp + table]
     put(&field(offset_of!(Shown, lookup)));
+    put(&[0x48, 0x8b, 0x51, 8]); // mov rdx, [rcx + 8]
     put(&[0xc5, 0xf9, 0x6f, 0x01]); // vmovdqa xmm0, [rcx]
     put(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc1]); // vmovq rcx, xmm0
     put(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
-    put(&[0x75, 8]); // jne behind the jump
+    put(&[0x75, 13]); // jne behind the jump
     put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
-    put(&[0xff, 0xe1]); // jmp rcx
-    let end = LOOK_UP as i32 + 44 + 5;
+    put(&[0x48, 0x39, 0xd1]); // cmp rcx, rdx
+    put(&[0x75, 2]); // jne behind the jump
+    put(&[0xff, 0xe2]); // jmp rdx
+    let end = LOOK_UP as i32 + 53 + 5;
     put(&[0xe9]); // jmp to the first stub
     put(&(-end).to_le_bytes());
     code

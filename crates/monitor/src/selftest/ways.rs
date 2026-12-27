@@ -227,7 +227,8 @@ fn registers(b: &mut Bench) {
             assert_eq!(b.enter(&mut after), Left::Stub(Stub::Lookup));
             after.rip = jump.rip;
             // These are nobody's there: the table is looked into first.
-            (after.gpr[1], after.v[0], after.eflags) = (jump.gpr[1], jump.v[0], jump.eflags);
+            after.gpr[1..=2].copy_from_slice(&jump.gpr[1..=2]);
+            (after.v[0], after.eflags) = (jump.v[0], jump.eflags);
             same(&after, &jump);
         }
     }
@@ -275,11 +276,12 @@ fn unreturned(b: &mut Bench) {
         assert_eq!(b.enter(&mut after), Left::Stub(left), "{pc:#x}");
         // All but what is scratch between two instructions.
         after.rip = frame.rip;
-        (after.gpr[1], after.v[0], after.eflags) = (frame.gpr[1], frame.v[0], frame.eflags);
+        after.gpr[1..=2].copy_from_slice(&frame.gpr[1..=2]);
+        (after.v[0], after.eflags) = (frame.v[0], frame.eflags);
         same(&after, &frame);
     }
     // One instruction at a time.
-    assert!(b.steps_to(&mut frame, unit) < 12, "a stub is not that long");
+    assert!(b.steps_to(&mut frame, unit) < 16, "a stub is not that long");
     b.no_table();
 }
 
@@ -305,11 +307,12 @@ fn second_table(b: &mut Bench) {
         assert_eq!(b.enter(&mut after), Left::Stub(left), "{pc:#x}");
         assert_eq!(b.vcpu.cpu.seconds, seconds);
         after.rip = frame.rip;
-        (after.gpr[1], after.v[0], after.eflags) = (frame.gpr[1], frame.v[0], frame.eflags);
+        after.gpr[1..=2].copy_from_slice(&frame.gpr[1..=2]);
+        (after.v[0], after.eflags) = (frame.v[0], frame.eflags);
         same(&after, &frame);
     }
     frame.gpr[0] = PC;
-    assert!(b.steps_to(&mut frame, unit) < 24, "a stub is not that long");
+    assert!(b.steps_to(&mut frame, unit) < 30, "a stub is not that long");
     b.vcpu.cpu.seconds = 0;
     b.no_table();
 }

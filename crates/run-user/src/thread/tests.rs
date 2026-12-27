@@ -1,8 +1,9 @@
 //! Hand-written x86 code, entered and left.
 
 use std::arch::asm;
+use std::cell::UnsafeCell;
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 
 use cache::{Cache, ExitId, Found, Image, Key};
@@ -214,7 +215,8 @@ fn a_lookup_goes_to_the_unit_that_the_table_has_and_leaves_with_every_register_o
         assert_eq!(b.enter(&mut after), Left::Stub(left), "{pc:#x}");
         // All but what is scratch between two instructions.
         after.rip = frame.rip;
-        (after.gpr[1], after.v[0], after.eflags) = (frame.gpr[1], frame.v[0], frame.eflags);
+        after.gpr[1..=2].copy_from_slice(&frame.gpr[1..=2]);
+        (after.v[0], after.eflags) = (frame.v[0], frame.eflags);
         same(&after, &frame);
     }
     // An interruption on the way is one like in a unit: whoever let it pass would run the unit and not hear of it.
@@ -223,7 +225,59 @@ fn a_lookup_goes_to_the_unit_that_the_table_has_and_leaves_with_every_register_o
         assert_eq!(b.enter(&mut frame), Left::Interrupted);
         frame.rip == unit
     });
-    assert_eq!(steps, Some(10));
+    assert_eq!(steps, Some(13));
+}
+
+/// The address of a unit comes by another load than the one that says whose it is.
+#[test]
+fn a_lookup_goes_to_no_other_unit_while_the_entry_changes() {
+    const PC: [u64; 2] = [0x1_0000_4564, 0x1_0002_4564];
+    #[repr(align(16))]
+    struct Entry(UnsafeCell<[u64; 2]>);
+    // SAFETY: only ever reached by single instructions, here and in the code under test.
+    unsafe impl Sync for Entry {}
+    impl Entry {
+        fn at(&self) -> *mut [u64; 2] {
+            self.0.get()
+        }
+    }
+
+    let mut b = Bench::new();
+    let units = [Stub::Brk, Stub::Svc].map(|stub| b.place(Bytes::default().call(stub)).host);
+    let entry = Entry(UnsafeCell::new([PC[0], units[0]]));
+    b.vcpu.shown.lookup = entry.at() as u64;
+    b.vcpu.shown.lookup_mask = 0;
+    let mut frame = b.frame(Bytes::default().jump(Stub::Lookup));
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_over.load(Ordering::Relaxed) {
+                for (pc, unit) in PC.into_iter().zip(units) {
+                    // SAFETY: the entry is there until the end of the scope, and aligned.
+                    unsafe {
+                        asm!(
+                            "vmovq xmm0, {pc}", "vpinsrq xmm0, xmm0, {unit}, 1", "vmovdqa [{at}], xmm0",
+                            pc = in(reg) pc, unit = in(reg) unit, at = in(reg) entry.at(),
+                            out("xmm0") _, options(nostack, preserves_flags),
+                        );
+                    }
+                }
+            }
+        });
+        let mut found = [0; 2];
+        for turn in 0..1_000_000 {
+            let which = turn % 2;
+            frame.gpr[0] = PC[which];
+            let left = b.enter(&mut frame.clone());
+            if left != Left::Stub(Stub::Lookup) {
+                found[which] += 1;
+                let its = [Stub::Brk, Stub::Svc][which];
+                assert!(left == Left::Stub(its), "{left:?} in turn {turn}");
+            }
+        }
+        is_over.store(true, Ordering::Relaxed);
+        assert!(found.iter().all(|&found| found > 1000), "{found:?}");
+    });
 }
 
 #[test]
