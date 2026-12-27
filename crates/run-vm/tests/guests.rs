@@ -1224,6 +1224,39 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
     }
 
+    /// Kernels of one source that were built in other ways have many functions in common, and other words around them. So have
+    /// one's pages before and after it has fitted itself to its vCPUs.
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
+    fn linux_takes_its_code_from_the_translation_file_that_other_kernels_have_filled() {
+        let Some((kernels, initramfs)) = linux() else {
+            return;
+        };
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let path = new_path("common");
+        let run = |guest: (PathBuf, u32)| {
+            let mut machine = start(&monitor, &guest, &initramfs, "");
+            machine.store = Some(path.clone());
+            machine.store_len = 256 << 20;
+            let outcome = machine.run().unwrap();
+            let bytes = batches(&path).len();
+            println!("{guest:?}: {:?}, {bytes} bytes then", outcome.took);
+            let well = outcome.console.contains("guest: all is well");
+            let log = format!("{}\n{}\n{}", outcome.console, outcome.log, outcome.cpus);
+            assert!(outcome.end == End::Off && well, "{guest:?}\n{log}");
+            bytes
+        };
+        let first = run((kernels[0].clone(), 1));
+        let mut filled = first;
+        for kernel in &kernels[1..] {
+            filled = run((kernel.clone(), 1));
+        }
+        // What it had translated again would be added.
+        let added = run((kernels[0].clone(), 4)) - filled;
+        assert!(added < first / 2, "{added} added, {first} at first");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// The devices come to rest after the vCPUs, so a line may still move when nobody takes that any more. The machine that goes on begins with it.
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and ROOTSTOCK_LINUX: cargo xtask vm"]
