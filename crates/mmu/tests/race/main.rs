@@ -118,6 +118,9 @@ mod tests {
                         return;
                     }
                 }
+                if self.shadow.has_device(va) && self.by_hand(&regime, what, kind == 1) {
+                    return;
+                }
                 match self.fill(va, write, user, kind == 1) {
                     Ok(Filled::Mapped) => {}
                     Ok(Filled::ByHand(_)) => {
@@ -145,7 +148,7 @@ mod tests {
             on.step().fail("an access never gets done");
         }
 
-        /// The access by the monitor, through a walk of its own. False if that finds a fault.
+        /// The access by the monitor, through a walk of its own or one that `shadow` knows. False if that finds a fault.
         fn by_hand(&mut self, regime: &Regime, what: Use, pan: bool) -> bool {
             let on = self.on;
             let access = if what.write {
@@ -153,9 +156,18 @@ mod tests {
             } else {
                 Access::Read
             };
-            let done = |on: &On<'_>| {
-                let leaf = walk(on, regime, what.va, what.user)
-                    .and_then(|leaf| leaf.check(access, what.user, pan).map(|()| leaf));
+            let done = |shadow: &Shadow, on: &On<'_>| {
+                let known = shadow
+                    .device(on, regime, what.va, (what.write, what.user, pan))
+                    .copied();
+                on.step().guest.counts.known += u64::from(known.is_some());
+                let leaf = known.map_or_else(
+                    || {
+                        let leaf = walk(on, regime, what.va, what.user)?;
+                        leaf.check(access, what.user, pan).map(|()| leaf)
+                    },
+                    Ok,
+                );
                 if let Ok(leaf) = leaf {
                     let (pa, by_hand) = (leaf.at(what.va), true);
                     let mut w = on.machine.world();
@@ -176,9 +188,9 @@ mod tests {
                 leaf.is_ok()
             };
             if on.step().broken == Broken::ByHand {
-                done(&on)
+                done(&self.shadow, &on)
             } else {
-                self.shadow.by_hand(&on, done)
+                self.shadow.by_hand_with(&on, |shadow, on| done(shadow, on))
             }
         }
 

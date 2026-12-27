@@ -119,6 +119,15 @@ pub(crate) fn register(cpu: &Cpu, register: Reg) -> u64 {
     }
 }
 
+/// The register of an address as it is added.
+pub(crate) const fn extended(index: u64, extend: Extend) -> u64 {
+    match extend {
+        Extend::Uxtw => index & 0xffff_ffff,
+        Extend::Sxtw => index as i32 as u64,
+        _ => index,
+    }
+}
+
 /// The first address that an instruction accesses. `None`: it is not one that takes it from a register.
 pub(crate) fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
     let based = |rn: Reg, wb: Wb, off: i32| {
@@ -132,12 +141,7 @@ pub(crate) fn address(cpu: &Cpu, inst: &Inst) -> Option<u64> {
         | Inst::VStore { addr, .. } => match addr {
             Addr::Imm { rn, wb, off } => based(rn, wb, off),
             Addr::Reg { rn, rm, ext, shift } => {
-                let index = register(cpu, rm);
-                let index = match ext {
-                    Extend::Uxtw => index & 0xffff_ffff,
-                    Extend::Sxtw => i64::from(index as i32) as u64,
-                    _ => index,
-                };
+                let index = extended(register(cpu, rm), ext);
                 register(cpu, rn).wrapping_add(index << shift)
             }
         },

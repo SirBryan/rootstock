@@ -117,6 +117,81 @@ pub(crate) struct Path {
     last: (u64, Table),
 }
 
+/// A whole [`walk`] for data and where it led, for later ones of the same mapping. It stands for them as a [`Path`] does: only
+/// where the registers say the same of these addresses, and each entry on it is read again and is what it was.
+///
+/// It is asked behind each exit of the VM, where the CPU has forgotten which way its branches go. So it has few.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Known {
+    /// [`Regime::says`] of these addresses.
+    says: [u64; 4],
+    /// The last ones are there more than once if they are fewer.
+    entries: [(u64, u64); LEVELS],
+    leaf: Leaf,
+    /// Whether it was EL0's, which has no way at all into some halves.
+    user: bool,
+    /// What it allows: a bit for each [`Known::may`].
+    may: u8,
+}
+
+impl Known {
+    fn may(write: bool, pan: bool) -> u8 {
+        1 << (u8::from(write) | u8::from(pan) << 1)
+    }
+
+    /// Whether it may be a walk of `va`, by the address alone.
+    pub(crate) fn has(&self, va: u64) -> bool {
+        (self.leaf.va ^ va) >> self.leaf.bits == 0
+    }
+
+    /// Where a walk of `va` leads now for a read or a write, if this one tells and it is allowed.
+    pub(crate) fn leaf(
+        &self,
+        tables: &impl Tables,
+        regime: &Regime,
+        va: u64,
+        (write, user, pan): (bool, bool, bool),
+    ) -> Option<&Leaf> {
+        let mut other = 0;
+        for (now, then) in regime.says(va).iter().zip(&self.says) {
+            other |= now ^ then;
+        }
+        for &(at, entry) in &self.entries {
+            other |= tables.read(at)? ^ entry;
+        }
+        let may = self.may & Known::may(write, pan) != 0;
+        (self.has(va) & (other == 0) & (self.user == user) & may).then_some(&self.leaf)
+    }
+}
+
+impl<T: Tables> Noted<'_, T> {
+    /// The one walk of `va` that this has noted, which ended at `leaf`.
+    pub(crate) fn known(&self, regime: &Regime, va: u64, user: bool, leaf: Leaf) -> Option<Known> {
+        let read = &self.words[..self.count.get()];
+        let last = read.last()?.get();
+        let mut entries = [(last.0, last.1?); LEVELS];
+        for (to, word) in entries.iter_mut().zip(read) {
+            let (at, entry) = word.get();
+            *to = (at, entry?);
+        }
+        let mut may = 0;
+        for (access, write) in [(Access::Read, false), (Access::Write, true)] {
+            for pan in [false, true] {
+                if leaf.check(access, user, pan).is_ok() {
+                    may |= Known::may(write, pan);
+                }
+            }
+        }
+        Some(Known {
+            says: regime.says(va),
+            entries,
+            leaf,
+            user,
+            may,
+        })
+    }
+}
+
 impl<'a, 'b, T: Tables> Walker<'a, Noted<'b, T>> {
     /// As [`Walker::new`], for one walk of `va` that may go along `path`.
     pub(crate) fn along(
@@ -661,7 +736,7 @@ fn run_bits(h: &Half, level: u32) -> u32 {
 mod tests {
     extern crate std;
 
-    use super::{LEVELS, Leaf, Noted, Path, Tables, Walker, walk};
+    use super::{Access, Known, LEVELS, Leaf, Noted, Path, Tables, Walker, walk};
     use crate::regime::{Regime, Registers};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
@@ -699,15 +774,15 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_along_a_path_ends_as_a_new_one_does_whatever_has_changed() {
+    fn a_walk_that_is_known_ends_as_a_new_one_does_whatever_has_changed() {
         let mut state = 1_u64;
         let mut below = |n: u64| {
             state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
             (state >> 33) % n
         };
         let memory = Memory::default();
-        let mut path: Option<Path> = None;
-        let (mut along, mut beside, mut table) = (0, 0, AT);
+        let (mut path, mut known): (Option<Path>, Option<Known>) = (None, None);
+        let (mut along, mut beside, mut whole, mut table) = (0, 0, 0, AT);
         let (mut pa_bits, mut flat) = (48, false);
         for _ in 0..200_000 {
             match below(40) {
@@ -732,6 +807,21 @@ mod tests {
             let mut walker = Walker::along(&tables, &regime, path.as_ref(), va);
             let is_along = walker.is_along();
             assert_eq!(walker.walk(va, user), expected);
+            memory.reads.set(0);
+            let (write, pan) = (below(2) == 0, below(2) == 0);
+            let access = if write { Access::Write } else { Access::Read };
+            let allowed = expected.and_then(|leaf| leaf.check(access, user, pan).map(|()| leaf));
+            let again = |known: &Known| {
+                let leaf = known.leaf(&memory, &regime, va, (write, user, pan));
+                leaf.copied()
+            };
+            if let Some(leaf) = known.as_ref().and_then(again) {
+                assert_eq!(Ok(leaf), allowed);
+                assert!(memory.reads.get() >= 3, "all that it stands on");
+                whole += 1;
+            } else if let Ok(leaf) = expected {
+                known = tables.known(&regime, va, user, leaf);
+            }
             if let Ok(leaf) = expected {
                 for (va, pa) in tables.beside(&leaf, pa_bits).into_iter().flatten() {
                     assert_eq!(
@@ -750,7 +840,10 @@ mod tests {
                 path = Some(new);
             }
         }
-        assert!(along > 20_000 && beside > 1000, "{along}, {beside}");
+        assert!(
+            along > 20_000 && beside > 1000 && whole > 2000,
+            "{along}, {beside}, {whole}"
+        );
         assert!(path.unwrap().entries.len() < LEVELS);
     }
 }

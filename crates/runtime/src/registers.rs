@@ -101,7 +101,7 @@ fn store_flags(cpu: &mut Cpu, flags: FlagsAt, eflags: u64) {
 
 /// Where the general registers and NZCV are at the start of a unit's row, short, for a host that takes an exception by itself
 /// with the vector registers still in the CPU.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Homes {
     /// The ARM register that each of the host's has, or [`Homes::NONE`].
     general: [u8; 16],
@@ -129,6 +129,22 @@ impl Homes {
         })
     }
 
+    /// Whether `after` has all where this has it, but for one register.
+    fn stays(&self, after: &Homes, but: Option<u8>) -> bool {
+        let others = |homes: &Homes| {
+            let but = |arm| if Some(arm) == but { Homes::NONE } else { arm };
+            homes.general.map(but)
+        };
+        others(self) == others(after) && self.flags == after.flags
+    }
+
+    fn host(&self, arm: u8) -> Option<u8> {
+        (0..)
+            .zip(self.general)
+            .find(|home| home.1 == arm)
+            .map(|home| home.0)
+    }
+
     /// The ARM CPU's state there, by the general registers and EFLAGS, but for PC and what floating point has noted in MXCSR.
     /// It can be done again, here or by the runtime, from the same registers.
     pub fn take(&self, cpu: &mut Cpu, gpr: &[u64; 16], eflags: u64) {
@@ -138,6 +154,42 @@ impl Homes {
             }
         }
         store_flags(cpu, self.flags, eflags);
+    }
+}
+
+/// An instruction that somebody does for a vCPU in place of its code, which changes one general register at most: where that finds
+/// its registers, and where the vCPU goes on. The others stay where the CPU has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aside {
+    before: Homes,
+    after: Homes,
+    /// The host address behind it.
+    pub host: u64,
+}
+
+impl Aside {
+    /// Of `origin`, whose next row is `behind`, if X`changed` is all that it changes. `None`: more is to be moved.
+    #[must_use]
+    pub fn of(origin: &Origin, behind: &Origin, changed: Option<u8>, plan: &Plan) -> Option<Aside> {
+        let alone = origin.row.len == 1 && behind.pc == origin.pc.wrapping_add(4);
+        let (before, after) = (Homes::of(origin, plan)?, Homes::of(behind, plan)?);
+        (alone && before.stays(&after, changed)).then_some(Aside {
+            before,
+            after,
+            host: behind.start,
+        })
+    }
+
+    /// The host's register that has X`arm` before it, or SP for 31. `None`: it is in [`Cpu`].
+    #[must_use]
+    pub fn from(&self, arm: u8) -> Option<u8> {
+        self.before.host(arm)
+    }
+
+    /// The one that is to have it behind it.
+    #[must_use]
+    pub fn to(&self, arm: u8) -> Option<u8> {
+        self.after.host(arm)
     }
 }
 
@@ -286,6 +338,37 @@ mod tests {
         frame.gpr.fill_with(|| next.next());
         frame.v.fill_with(|| [next.next(), next.next()]);
         (cpu, frame)
+    }
+
+    #[test]
+    fn an_instruction_done_aside_leaves_all_registers_but_its_own_where_they_are() {
+        let mut before = Homes {
+            general: [Homes::NONE; 16],
+            flags: FlagsAt::Saved,
+        };
+        for (arm, host) in [(0, 7), (1, 6), (19, 12)] {
+            before.general[host] = arm;
+        }
+        assert!(before.stays(&before, None));
+        assert!(before.stays(&before, Some(1)));
+        // X1 goes to another place, or to memory.
+        let mut moved = before;
+        moved.general.swap(6, 9);
+        assert_eq!((before.host(1), moved.host(1)), (Some(6), Some(9)));
+        let mut away = before;
+        away.general[6] = Homes::NONE;
+        assert_eq!(away.host(1), None);
+        for (one, other) in [(before, moved), (before, away), (away, before)] {
+            assert!(one.stays(&other, Some(1)));
+            assert!(!one.stays(&other, Some(19)));
+            assert!(!one.stays(&other, None));
+        }
+        // X0 and X19 change places, or NZCV gets another one.
+        let mut others = before;
+        others.general.swap(7, 12);
+        assert!(!before.stays(&others, Some(1)));
+        let flags = FlagsAt::Logic;
+        assert!(!before.stays(&Homes { flags, ..before }, Some(1)));
     }
 
     /// Different numbers, the same ones for the same start.

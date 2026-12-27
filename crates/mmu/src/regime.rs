@@ -166,6 +166,25 @@ impl Regime {
         }
     }
 
+    /// All that a walk of `va` takes from the registers, but for how many bits an address has.
+    pub(crate) fn says(&self, va: u64) -> [u64; 4] {
+        let half = if va >> 55 & 1 == 0 {
+            &self.low
+        } else {
+            &self.high
+        };
+        let Some(half) = half else { return [0; 4] };
+        let sizes = u64::from(half.granule.bits())
+            | u64::from(half.bits) << 8
+            | u64::from(half.first) << 16
+            | u64::from(self.pa_bits) << 24;
+        let flags = u64::from(half.flat_permissions)
+            | u64::from(half.el1_only) << 1
+            | u64::from(self.writable_never_runs) << 2
+            | u64::from(self.on) << 3;
+        [half.table, sizes, flags, self.mair]
+    }
+
     /// `va` without a tag: the address that a data access or, with `code`, a fetch is about.
     pub fn untag(&self, va: u64, code: bool) -> u64 {
         let (half, high) = self.half(va);

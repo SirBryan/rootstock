@@ -665,6 +665,8 @@ impl Shadow {                                                                   
     pub fn by_hand<T>(&mut self, h: &H, access: impl FnOnce(&H) -> T) -> T;      // an access by a walk of its own, which a `dsb` waits for
     pub fn by_hand_with<T>(&mut self, h: &H, access: impl FnOnce(&mut Shadow, &H) -> T) -> T;    // the same for one that may write, which calls
     pub fn writes(&mut self, h: &H, pa: u64);                                    // before it does
+    pub fn has_device(&self, va: u64) -> bool;                                   // whether `fill` has lately found a device's page there, and
+    pub fn device(&self, h: &H, r: &Regime, va: u64, (write, user, pan): (bool, bool, bool)) -> Option<&Leaf>;    // in `by_hand_with`: it, if all that the walk read is still so
     pub fn low_end(&self) -> u64;                                                // for `Private.low_end`
     pub fn close(&mut self, h: &H);                                              // units do `LDTR` and `STTR` here from now on
     pub fn invalidate(&mut self, h: &H, op: Op);                                 // a TLBI for all vCPUs, finished by
@@ -683,6 +685,8 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
 - **ARM physical addresses below 4 GiB are placed elsewhere** (`Boot::guest_physical`), since the x86 APIC pages would fall into the ARM machine's PCI window.
 - **Device access: the monitor does one plain `mov` of 1 to 8 bytes at the device's guest-physical address**, which leaves the VM as an ordinary MMIO exit. Doorbells with an `ioeventfd` then work
   as they do for x86-64 guests. What the guest maps as ARM device memory always goes this way; what it maps as normal memory is mapped, whatever is behind it.
+  **A plain load or store of one register, to a page that this vCPU has met, never gets to the runtime**: the monitor's vector for the fault reads the entries of the last walk again, does the access and goes on
+  at the next row, if the registers but the loaded one are where they were. Any other access, and one to the interrupt controller, whose answer may be an interrupt, is an access by hand (section 6).
 - The GIC, the timers and PSCI are in the monitor. The VMM only moves SPI lines: `level`, then `raised` for a rise, then an interrupt on one vCPU. So a pulse is not lost.
   A fall is told in the same way, or the guest takes an interrupt again and again that is over. It needs no interrupt of its own while `raised` still has a bit in that word, as the monitor then has yet to look.
 - The guest's memory is one span, `Boot.ram`, and from version 3 on a second one for firmware that has memory of its own, `Boot.firmware`. Only there does the monitor fetch code and read page

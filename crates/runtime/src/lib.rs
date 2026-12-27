@@ -34,7 +34,7 @@ pub use host::{
     Access, AfterFault, CodePage, Exception, Fault, Frame, Hints, Host, Left, Memory, Next, NoPeek,
     PAGE_WORDS, Part, Peek, Reach, SysReg, Translate, Undone,
 };
-pub use registers::{Homes, give};
+pub use registers::{Aside, Homes, give};
 
 /// Why a vCPU does not go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

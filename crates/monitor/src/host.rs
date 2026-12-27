@@ -4,24 +4,25 @@
 //! [`system`](crate::system)'s.
 use alloc::boxed::Box;
 use alloc::vec;
+use core::hint::cold_path;
 use core::sync::atomic::{
     AtomicU8, AtomicU32,
     Ordering::{Relaxed, SeqCst},
 };
 
-use a64::{Inst, SysOp};
+use a64::{Inst, Reg, SysOp};
 use cache::store::Kept;
-use cache::{Asked, Cache, Moment, Says, UnitId};
+use cache::{Asked, Cache, Moment, Origin, Says, UnitId};
 use el1::psci::{self, Call};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
 use runtime::{
-    AfterFault, CodePage, Exception, Fault, Frame, Homes, Host, Left, Memory, Next, PAGE_WORDS,
-    Part, Runtime, Stopped, SysReg, Translate, Undone,
+    AfterFault, Aside, CodePage, Exception, Fault, Frame, Homes, Host, Left, Memory, Next,
+    PAGE_WORDS, Part, Runtime, Stopped, SysReg, Translate, Undone,
 };
 use state::{Plan, Private, Vcpu};
 use unit::SpaceId;
-use xlate::Translator;
+use xlate::{Plain, Translator};
 
 use crate::codes::{Around, Codes, Shared};
 use crate::counts::{Target, What};
@@ -202,6 +203,7 @@ pub(crate) struct Monitor {
     aborted: Option<Aborted>,
     /// Those that faulted last, each at a place that its address gives it.
     known: Box<[Option<Known>]>,
+    reached: Box<[Option<Reached>]>,
     system: System,
     /// How many of [`EVENTS`] this vCPU knows of. Another number: its event register is set.
     events: u32,
@@ -254,6 +256,94 @@ const KNOWN: usize = 256;
 /// So many have one place.
 const WAYS: usize = 2;
 
+/// A plain load or store that has reached a device, for the vector that does it.
+#[derive(Clone, Copy)]
+pub(crate) struct Site {
+    pub(crate) plain: Plain,
+    /// The registers of its address, the one that it stores, and the one that it loads, behind it.
+    pub(crate) base: Slot,
+    pub(crate) index: Slot,
+    pub(crate) from: Slot,
+    pub(crate) to: Slot,
+    /// The host address behind it.
+    pub(crate) behind: u64,
+}
+
+/// An access that has reached a device.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Reached {
+    /// As in [`Known`].
+    rip: u64,
+    unit: UnitId,
+    /// `None`: it is no plain one, or more would change than its own register.
+    site: Option<Site>,
+}
+const _: () = assert!(size_of::<Reached>() <= 128);
+
+/// How many of them are kept, each at a place that its address gives it.
+const REACHED: usize = 64;
+
+/// Where the vector finds an ARM register.
+#[derive(Clone, Copy)]
+pub(crate) enum Slot {
+    /// In the host's of this number.
+    Host(u8),
+    /// In [`Cpu`](state::Cpu).
+    X(u8),
+    Sp,
+    /// It is ZR.
+    Zero,
+}
+
+impl Reached {
+    /// # Safety
+    /// That of [`Cache::origin`].
+    #[cold]
+    unsafe fn find(rip: u64) -> Option<Reached> {
+        // SAFETY: the caller's word.
+        let origin = unsafe { cache().origin(rip) }?;
+        Some(Reached {
+            rip,
+            unit: origin.unit,
+            // SAFETY: the same.
+            site: unsafe { Site::of(&origin, rip) },
+        })
+    }
+}
+
+impl Site {
+    /// # Safety
+    /// `origin` is what [`Cache::origin`] says of `rip`, and that of it.
+    unsafe fn of(origin: &Origin, rip: u64) -> Option<Site> {
+        // Of one that has been begun there may be more to do.
+        if origin.mended(rip) != origin.start {
+            return None;
+        }
+        let plain = Plain::of(&a64::decode(origin.instruction?))?;
+        // SAFETY: as above.
+        let behind = unsafe { cache().behind(origin) }?;
+        let changed = (!plain.writes()).then_some(plain.rt.0);
+        let aside = Aside::of(origin, &behind, changed, plan())?;
+        let home = |register: Reg, host: fn(&Aside, u8) -> Option<u8>| match register {
+            Reg::ZR => Slot::Zero,
+            Reg(n) => match (host(&aside, n), register) {
+                (Some(host), _) => Slot::Host(host),
+                (None, Reg::SP) => Slot::Sp,
+                (None, _) => Slot::X(n),
+            },
+        };
+        Some(Site {
+            plain,
+            base: home(plain.base, Aside::from),
+            index: home(plain.index, Aside::from),
+            from: home(plain.rt, Aside::from),
+            to: home(plain.rt, Aside::to),
+            behind: aside.host,
+        })
+    }
+}
+
 /// The registers that say how addresses are translated, as an ARM CPU starts: the MMU is off.
 pub(crate) fn reset() -> Registers {
     Registers {
@@ -295,6 +385,7 @@ impl Monitor {
             codes: Codes::new(number as usize),
             aborted: None,
             known: vec![None; KNOWN].into(),
+            reached: vec![None; REACHED].into(),
             system: System::new(number as usize),
             events: EVENTS.load(Relaxed),
             row: Row::default(),
@@ -411,6 +502,57 @@ impl Monitor {
             origin.pc
         };
         Some((set[0].as_ref()?, pc))
+    }
+
+    /// The plain load or store at `rip`, where a vCPU has left it for a fault. `None`: it is something else, or more would change
+    /// than its own register.
+    ///
+    /// # Safety
+    /// That of [`Cache::origin`].
+    pub(crate) unsafe fn site(&mut self, rip: u64) -> Option<&Site> {
+        let at = (rip ^ rip >> 6 ^ rip >> 12) as usize % REACHED;
+        // SAFETY: the caller's word.
+        let still = |it: &Reached| it.rip == rip && unsafe { cache().still(it.unit) }.is_some();
+        if !self.reached[at].as_ref().is_some_and(still) {
+            // SAFETY: the same.
+            self.reached[at] = Some(unsafe { Reached::find(rip) }?);
+        }
+        self.reached[at].as_ref()?.site.as_ref()
+    }
+
+    /// Whether [`Monitor::device`] may know the page at `va`.
+    pub(crate) fn has_device(&self, va: u64) -> bool {
+        self.shadow.has_device(va)
+    }
+
+    /// Reads or, with a `value`, writes `bytes` of a device at `va`, a multiple of them, for the level that the vCPU is at: in
+    /// short, on a page that has been found out about before. `None`: nothing has been done.
+    pub(crate) fn device(
+        &mut self,
+        vcpu: &Vcpu,
+        va: u64,
+        bytes: usize,
+        value: Option<u64>,
+    ) -> Option<u64> {
+        let user = El::of(vcpu.private.ctx) == El::El0;
+        let asked = (value.is_some(), user, pan(&self.regime, vcpu));
+        // It may take the VMM long to answer, and no other vCPU is to wait for this one meanwhile.
+        self.shadow.sleep(&self.here);
+        let regime = &self.regime;
+        let done = self.shadow.by_hand_with(&self.here, |shadow, here| {
+            let leaf = shadow.device(here, regime, va, asked)?;
+            let pa = leaf.at(va);
+            // The RAM needs more than this if it is written. A write to the interrupt controller may have an interrupt come at
+            // once.
+            if guest::ram(pa).is_some() || system::has(pa) {
+                cold_path();
+                return None;
+            }
+            counts::about(What::ByHand(Target::new(pa, leaf.allows.memory)));
+            Some(guest::device(pa, bytes, value))
+        });
+        self.shadow.wake(&self.here);
+        done
     }
 
     /// [`Host::data_fault`] of an instruction, for whoever may have it at hand, and maybe what [`Monitor::fill`] has just

@@ -89,6 +89,8 @@ pub(crate) struct PerCpu {
     pub(crate) timer: Cell<u64>,
     /// The turns of its waiting loops so far.
     pub(crate) turns: Cell<u32>,
+    /// The guest-physical page that [`window`] shows, and 1; or 0 before it has been asked for any.
+    shown: Cell<u64>,
     /// The interrupts this vCPU has taken, by vector from 0xe0 on.
     pub(crate) taken: [AtomicU64; 32],
     /// An interrupt is being handled, on the stack that the next one would start at the top of again.
@@ -164,7 +166,13 @@ pub(crate) fn make(root: u64, area: u64, number: u32) -> Result<(), paging::Erro
 
 /// Where this vCPU has the byte at guest-physical `at`, until the next call.
 pub(crate) fn window(at: u64) -> *mut u8 {
-    let page = layout::get().percpu + u64::from(me().number) * STRIDE + WINDOW;
+    let me = me();
+    let page = layout::get().percpu + u64::from(me.number) * STRIDE + WINDOW;
+    let shown = at & paging::ADDRESS | 1;
+    if me.shown.replace(shown) == shown {
+        // Many accesses in a row are of one device.
+        return (page + at % PAGE) as *mut u8;
+    }
     let mut table = start::bare();
     for level in (2..=4).rev() {
         // SAFETY: a table of the monitor's own, which `make` has made for this address.

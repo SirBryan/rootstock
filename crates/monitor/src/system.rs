@@ -271,6 +271,11 @@ impl System {
     }
 }
 
+/// Whether the interrupt controller is at `pa`.
+pub(crate) fn has(pa: u64) -> bool {
+    frame(pa).is_some()
+}
+
 /// A read of the interrupt controller's memory; `None` if none of it is at `pa`.
 pub(crate) fn load(pa: u64, bytes: usize) -> Option<u64> {
     let (frame, offset) = frame(pa)?;

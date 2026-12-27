@@ -79,11 +79,7 @@ impl Piece {
             Piece::Ram(at) if bytes == 16 => unsafe { x86::load_16(at) },
             // SAFETY: the RAM is mapped for good.
             Piece::Ram(at) => unsafe { x86::load(at, bytes) }.into(),
-            Piece::Device(pa) => {
-                counts::device(pa, None);
-                // SAFETY: the window has the page, and what a device does is the ARM system's affair.
-                counts::exit(Exit::Device, || unsafe { x86::load(window(pa), bytes) }).into()
-            }
+            Piece::Device(pa) => device(pa, bytes, None).into(),
         }
     }
 
@@ -100,14 +96,26 @@ impl Piece {
             // SAFETY: likewise.
             Piece::Ram(at) => unsafe { x86::store(at, bytes, low) },
             Piece::Device(pa) => {
-                counts::device(pa, Some(low));
-                // SAFETY: as in `load`.
-                counts::exit(Exit::Device, || unsafe {
-                    x86::store(window(pa), bytes, low)
-                });
+                device(pa, bytes, Some(low));
             }
         }
     }
+}
+
+/// Reads or, with a `value`, writes 1, 2, 4 or 8 bytes of what the VMM has at an ARM-physical address.
+pub(crate) fn device(pa: u64, bytes: usize, value: Option<u64>) -> u64 {
+    counts::device(pa, value);
+    let at = window(pa);
+    counts::exit(Exit::Device, || {
+        if let Some(value) = value {
+            // SAFETY: the window has the page, and what a device does is the ARM system's affair.
+            unsafe { x86::store(at, bytes, value) };
+            0
+        } else {
+            // SAFETY: as above.
+            unsafe { x86::load(at, bytes) }
+        }
+    })
 }
 
 /// Where this vCPU has the page of an ARM-physical address, until it asks for another.

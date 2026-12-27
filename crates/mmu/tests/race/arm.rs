@@ -197,6 +197,8 @@ pub(crate) struct Counts {
     pub(crate) loads: u64,
     pub(crate) stores: u64,
     pub(crate) by_hand: u64,
+    /// To devices, by walks that had been done before.
+    pub(crate) known: u64,
     pub(crate) faults: u64,
     pub(crate) requests: u64,
     pub(crate) changes: u64,
@@ -219,6 +221,7 @@ impl Counts {
         self.loads += other.loads;
         self.stores += other.stores;
         self.by_hand += other.by_hand;
+        self.known += other.known;
         self.faults += other.faults;
         self.requests += other.requests;
         self.changes += other.changes;

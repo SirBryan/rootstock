@@ -52,7 +52,7 @@ use runtime::Peek;
 use state::Plan;
 use unit::{Ctx, Stub, Unit, Words};
 
-pub use by_hand::access;
+pub use by_hand::{Plain, access};
 use emit::{Done, Emitter, Uncovered};
 pub use soft::{TAGS, operate};
 pub use translator::{MOST_BYTES, Translator, reach};

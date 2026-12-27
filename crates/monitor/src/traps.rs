@@ -9,6 +9,7 @@ use crate::way::{self, Back};
 use crate::{apic, log, waits, x86};
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
+use core::mem::offset_of;
 use core::sync::atomic::Ordering::Relaxed;
 
 /// What a vector's code leaves on the stack: the interrupted program's registers.
@@ -40,6 +41,22 @@ pub(crate) struct Frame {
     pub(crate) flags: u64,
     pub(crate) rsp: u64,
     pub(crate) ss: u64,
+}
+
+impl Frame {
+    /// A general register by its number in instructions.
+    pub(crate) fn general(&mut self, number: u8) -> &mut u64 {
+        // A table, as a jump by one would be a guess.
+        macro_rules! places {
+            ($($register:ident)*) => { [$(offset_of!(Frame, $register) as u8),*] };
+        }
+        const PLACES: [u8; 16] =
+            places!(rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15);
+        let place = PLACES[usize::from(number % 16)];
+        let place = (&raw mut *self).wrapping_byte_add(place.into());
+        // SAFETY: a field of this.
+        unsafe { &mut *place.cast() }
+    }
 }
 
 #[cfg(feature = "selftest")]

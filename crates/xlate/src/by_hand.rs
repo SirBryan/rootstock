@@ -16,12 +16,12 @@ mod atomics;
 use core::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 use core::sync::atomic::fence;
 
-use a64::{Addr, Fill, Inst, Order, Post, Reg, Size, V, Wb, ZVA_BYTES, decode};
+use a64::{Addr, Extend, Fill, Inst, Order, Post, Reg, Size, V, Wb, ZVA_BYTES, decode};
 use runtime::{Access, Memory, Undone};
 use state::Vcpu;
 
 use crate::system::{DC_ZVA, cleans_address};
-use crate::translator::{address, register};
+use crate::translator::{address, extended, register};
 
 type Done<T = ()> = Result<T, Undone>;
 
@@ -259,6 +259,87 @@ pub fn access(vcpu: &mut Vcpu, word: u32, memory: &mut dyn Memory) -> Result<(),
         _ => atomics::access(&mut hand, &inst, va)?,
     }
     Ok(())
+}
+
+/// A load or a store of one general register that does nothing else: no order, no write-back, not with EL0's rights. It is one
+/// access where it is aligned, and so what most drivers do with a register of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plain {
+    size: Size,
+    /// How a load fills the register. `None`: it is a store.
+    fill: Option<Fill>,
+    /// What it loads or stores.
+    pub rt: Reg,
+    /// What its address is made of; [`Reg::ZR`] if there is no second register.
+    pub base: Reg,
+    pub index: Reg,
+    by: By,
+}
+
+/// What else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Distance(i64),
+    Register(Extend, u8),
+}
+
+impl Plain {
+    #[must_use]
+    pub fn of(inst: &Inst) -> Option<Plain> {
+        let access = inst.access()?;
+        if access.ordered || access.write_back || access.user {
+            return None;
+        }
+        let (size, fill, rt, addr) = match *inst {
+            Inst::Load {
+                size,
+                fill,
+                rt,
+                addr,
+                ..
+            } if rt.0 < 31 => (size, Some(fill), rt, addr),
+            Inst::Store { size, rt, addr, .. } => (size, None, rt, addr),
+            _ => return None,
+        };
+        let (base, index, by) = match addr {
+            Addr::Imm { rn, off, .. } => (rn, Reg::ZR, By::Distance(off.into())),
+            Addr::Reg { rn, rm, ext, shift } => (rn, rm, By::Register(ext, shift)),
+        };
+        (size.bytes() <= 8).then_some(Plain {
+            size,
+            fill,
+            rt,
+            base,
+            index,
+            by,
+        })
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.size.bytes() as usize
+    }
+
+    #[must_use]
+    pub const fn writes(&self) -> bool {
+        self.fill.is_none()
+    }
+
+    /// Its address, by the values of its two registers.
+    #[must_use]
+    pub const fn address(&self, base: u64, index: u64) -> u64 {
+        match self.by {
+            By::Distance(distance) => base.wrapping_add_signed(distance),
+            By::Register(extend, shift) => base.wrapping_add(extended(index, extend) << shift),
+        }
+    }
+
+    /// What the register of a load gets of these bytes, with zeros above them.
+    #[must_use]
+    pub fn loaded(&self, bytes: u64) -> u64 {
+        self.fill
+            .map_or(bytes, |fill| filled(bytes, self.size, fill))
+    }
 }
 
 /// Behind a load that acquires: no later access comes before it. The CPU of an x86-64 host keeps that order

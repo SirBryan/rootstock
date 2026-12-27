@@ -52,7 +52,9 @@ use alloc::vec;
 use core::ops::Range;
 
 use crate::regime::Regime;
-use crate::walk::{Access, Beside, Fault, LastTable, Leaf, Noted, Path, TOGETHER, Tables, Walker};
+use crate::walk::{
+    Access, Beside, Fault, Known, LastTable, Leaf, Noted, Path, TOGETHER, Tables, Walker,
+};
 
 mod places;
 mod watch;
@@ -468,6 +470,9 @@ pub struct Shadow {
     places: Places,
     /// How the last walk for a fault in the low and in the high half got to its last table. The next one mostly gets to the same.
     paths: [Option<Path>; 2],
+    /// The last walks to pages of devices, each at a place that its address gives it: an access of one is done by hand each time,
+    /// and a driver does many of the same page.
+    devices: Box<[Option<Known>; DEVICES]>,
 }
 
 const _: () = assert!(size_of::<Shadow>() <= 1536);
@@ -478,6 +483,15 @@ fn many<T: Clone, const N: usize>(value: T) -> Box<[T; N]> {
         Ok(all) => all,
         Err(_) => unreachable!("a vector of another length"),
     }
+}
+
+/// How many walks to devices are kept.
+const DEVICES: usize = 16;
+
+/// Where the one of this address is kept.
+fn device_at(va: u64) -> usize {
+    // By pages of 16 KiB. A driver's lie side by side, and those of two as far apart as whatever.
+    (va >> 14 ^ va >> 18 ^ va >> 23) as usize % DEVICES
 }
 
 struct NoFrame;
@@ -549,6 +563,7 @@ impl Shadow {
             watch: Watch::new(&shape, cpu),
             places: Places::new(),
             paths: [None; 2],
+            devices: many(None),
         };
         for frame in (1..shape.frames).rev() {
             s.release(h, frame);
@@ -1344,7 +1359,12 @@ impl Shadow {
             // under it. Whoever has read what is new in it also finds that nothing leads to it now.
             if tables.is_same() {
                 return match found? {
-                    Found::ByHand(leaf) => Ok(Filled::ByHand(leaf)),
+                    Found::ByHand(leaf) => {
+                        if leaf.allows.device {
+                            self.devices[device_at(va)] = tables.known(regime, va, user, leaf);
+                        }
+                        Ok(Filled::ByHand(leaf))
+                    }
                     Found::Page(_) => continue,
                 };
             }
@@ -1396,6 +1416,24 @@ impl Shadow {
         let result = access(self, h);
         h.store(word, turn + 2);
         result
+    }
+
+    /// Whether [`Shadow::device`] may know the page at `va`, an address without a tag. It is quick to say.
+    pub fn has_device(&self, va: u64) -> bool {
+        self.devices[device_at(va)].is_some_and(|known| known.has(va))
+    }
+
+    /// The mapping of `va` for a read or a write that [`Shadow::by_hand_with`] runs, if that is a device's page which
+    /// [`Shadow::fill`] has met, a walk now would end there as it did then, and the access is allowed. `None` says nothing at all.
+    pub fn device<H: Hardware>(
+        &self,
+        h: &H,
+        regime: &Regime,
+        va: u64,
+        (write, user, pan): (bool, bool, bool),
+    ) -> Option<&Leaf> {
+        let known = self.devices[device_at(va)].as_ref()?;
+        known.leaf(h, regime, va, (write, user, pan))
     }
 
     fn root_of(&self, va: u64) -> usize {

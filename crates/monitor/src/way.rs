@@ -25,7 +25,7 @@ use state::{BIAS, Cpu, Private, Shown, Vcpu, host::RETURNS, host::STATE};
 use unit::{Ctx, Home, Stub};
 
 use crate::counts::{self, What};
-use crate::host::Monitor;
+use crate::host::{Monitor, Slot};
 use crate::percpu::{self, GS_WAY, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
 use crate::vcpus::{self, El};
 use crate::x86::*;
@@ -1087,6 +1087,11 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
     // SAFETY: the fault came from translated code, and what comes next is a unit or the end of `enter`.
     let (vcpu, host) = unsafe { way.short() }?;
     counts::short(el == El::El1, What::Filled);
+    if host.has_device(access.va)
+        && let Some(back) = device(way, f, el, access, (vcpu, host))
+    {
+        return Some(back);
+    }
     let first = host.fill(vcpu, access.va, access.write);
     if first == Ok(true) {
         // To the same instruction: no register has been touched.
@@ -1139,6 +1144,47 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
     way.to_rsp.set(returns);
     way.to_open.set(u64::from(!host::closed(vcpu)));
     Some(Back::El1Unit)
+}
+
+/// Does an access of a device that is a plain load or store, and says how to get behind it. `None`: nothing has been done.
+///
+/// Most drivers' accesses come here, and the CPU is slow behind each exit of the VM, as its caches of code and its guesses are the
+/// host's then. So the way through this is straight.
+fn device(
+    way: &Way,
+    f: &mut traps::Frame,
+    el: El,
+    Access { va, write }: Access,
+    (vcpu, host): (&mut Vcpu, &mut Monitor),
+) -> Option<Back> {
+    // SAFETY: the vCPU was in the unit, and has let go of nothing since.
+    let site = *unsafe { host.site(f.rip) }?;
+    let mut value = |slot| match slot {
+        Slot::Host(n) => *f.general(n),
+        Slot::X(n) => vcpu.cpu.x[usize::from(n)],
+        Slot::Sp => vcpu.cpu.sp,
+        Slot::Zero => 0,
+    };
+    let bytes = site.plain.bytes();
+    // The fault may be of the second page of one that is not aligned, and the address may have had a tag.
+    let whole = site.plain.address(value(site.base), value(site.index)) == va;
+    if !whole || va & (bytes as u64 - 1) != 0 || site.plain.writes() != write {
+        return None;
+    }
+    let stored = write.then(|| value(site.from));
+    let read = host.device(vcpu, va, bytes, stored)?;
+    if !write {
+        let read = site.plain.loaded(read);
+        match site.to {
+            Slot::Host(n) => *f.general(n) = read,
+            Slot::X(n) => vcpu.cpu.x[usize::from(n)] = read,
+            // No load is into one of these.
+            Slot::Sp | Slot::Zero => {}
+        }
+    }
+    counts::enter();
+    f.rip = site.behind;
+    Some(resume(way, f, el))
 }
 
 /// The level, if translated code or a stub of it was interrupted.

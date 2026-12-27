@@ -458,6 +458,18 @@ fn windows(number: u32) -> ! {
     let own = unsafe { &*vcpus::vcpu(number, El::El1) };
     // SAFETY: this vCPU, which is not in a call.
     unsafe { vcpus::show(number, Some(own)) };
+    // The window shows the page asked for last, whatever it showed before.
+    let frames = [1, 2].map(|mark| (heap::zeroed(0).unwrap_or(0), mark));
+    assert!(frames.iter().all(|&(frame, _)| frame != 0), "no frames");
+    for (frame, mark) in frames {
+        // SAFETY: the window has a frame of ours, which nobody reaches in another way.
+        unsafe { percpu::window(frame + 8).cast::<u64>().write_volatile(mark) };
+    }
+    for (frame, mark) in [frames[0], frames[0], frames[1], frames[0]] {
+        // SAFETY: as above.
+        let there = unsafe { percpu::window(frame + 8).cast::<u64>().read_volatile() };
+        same!(there, mark);
+    }
     let shared = log::shared();
     let told =
         shared.registers_at.load(Acquire) + shared.registers_size.load(Acquire) * u64::from(number);
