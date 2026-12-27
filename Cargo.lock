@@ -260,6 +260,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "suspend"
+version = "0.1.0"
+dependencies = [
+ "a64",
+ "abi",
+ "aes",
+ "el1",
+ "gic",
+ "state",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,20 @@
+[package]
+name = "suspend"
+description = "The state of an ARM machine as bytes: out of one monitor and into another"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+a64.workspace = true
+abi.workspace = true
+aes.workspace = true
+el1.workspace = true
+gic.workspace = true
+state.workspace = true
+
+[lints]
+workspace = true
