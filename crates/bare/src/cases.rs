@@ -22,6 +22,7 @@ mod exits;
 mod far;
 mod fill;
 mod hash;
+mod jit;
 mod kernel_calls;
 mod kernel_code;
 mod kicks;
@@ -60,6 +61,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "wake" => wake::run(),
         "far" => far::run(),
         "hash" => hash::run(),
+        "jit" => jit::run(),
         "kernel-calls" => kernel_calls::run(),
         "kernel-code" => kernel_code::run(),
         "kicks" => kicks::run(),
@@ -88,6 +90,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "engine" => engine::other(),
         "events" => events::other(),
         "wake" => wake::other(),
+        "jit" => jit::other(),
         "kicks" => kicks::other(),
         "own-page" => own_page::other(),
         "page" => page::other(),

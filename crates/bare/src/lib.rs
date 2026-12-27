@@ -170,6 +170,7 @@ pub const CASES: &[Case] = cases! {
     "slide" 4
     "tiny" 1
     "begin" 4
+    "jit" 4
 };
 
 /// The first line in which two answers differ.

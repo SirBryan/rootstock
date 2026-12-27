@@ -49,6 +49,11 @@ impl Program {
         self.tables.map(va, 3, frame, bits);
     }
 
+    /// Has it read, write and run a frame.
+    pub(crate) fn both(&self, va: u64, frame: u64) {
+        self.tables.map(va, 3, frame, MEMORY | USER | NOT_GLOBAL);
+    }
+
     /// Has it read and write 32 MiB of memory by one entry.
     pub(crate) fn block(&self, va: u64, memory: u64) {
         let bits = MEMORY | USER | NOT_GLOBAL | UXN;
