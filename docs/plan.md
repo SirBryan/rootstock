@@ -177,10 +177,18 @@ with other contents, the old length and the old time is taken for the right one,
 So suspending must never be the only copy of anything: it stands in for leaving the machine on, not for saving. Before it saves, whoever asks for it could have the guest write its files out, which makes that case mild.
 
 **What the seconds are.** The mark: from the command to a desktop that can be used in less than 5 s with 8 GiB of memory. Measured on 27 December 2026, macOS 26 with 8 GiB on a host with Intel's graphics (Iris Xe), three runs, the memory packed by QEMU's own zstd streams: 3.4 to 3.6 s to suspend, and 2.0 to 2.5 s from the new QEMU's start to the first right picture.
-Not packed is for fast disks. The monitor's part is some 30 KB of state, then faults and units for what the guest touches first, as after any switch to a program that ran a while ago. The memory decides, and it is best read whole
-into large pages of the machine's own, before the guest runs. Measured on 27 December 2026 on a host with an NVMe disk of 7 GB/s (980 PRO, btrfs), with a file of 2.15 GB that was not in the host's memory: 8 threads that read
-pieces of 2 MiB took 0.85 to 0.99 s, one thread 1.2 s, and 4 KiB at a time 2.2 to 3.1 s. So 8 GiB are 3.5 to 3.9 s, and pages of zeros need not be read. A file mapped privately is there at once, but each page that is touched first costs
-60 µs from the disk and 2.5 from the host's memory, and it has small pages for good.
+The new QEMU was up after 0.15 to 0.26 s there, and loading the memory, 2.7 GiB packed in eight streams, took 1.75 to 1.91 s of the rest. Not packed is for fast disks. The monitor's part is some 30 KB of state, then faults and units for what the guest touches first, as after any switch to a program that ran a while ago.
+The memory decides, and it is best read whole into large pages of the machine's own, before the guest runs. What a state that isn't packed takes, measured on 27 December 2026 on two hosts with NVMe disks and much other work, one for each row, with a file that was not in the host's memory, read by 4 or 8 threads in pieces of 2 MiB:
+
+| Memory | Read | Private memory, 4 and 8 threads | Shared memory (`memfd`), 4 and 8 |
+|---|---|---|---|
+| 4 GiB, half of it zeros | 2.07 GiB | 1.12 s, 0.99 s | 1.03 s, 1.01 s |
+| 4 GiB, no zeros | 4.00 GiB | 2.31 s, 2.11 s | 2.15 s, 2.12 s |
+
+So it is half a second for each GiB that isn't zeros, whichever kind of memory it is. Worked out from that, 8 GiB take 2.0 to 2.3 s if half of them are zeros and 4.2 to 4.6 s if none are. Pages of zeros need not be read, and all of it is in large pages afterwards. A file mapped privately is there at once,
+but each page of 16 KiB that is touched first costs 55 to 190 µs, and it has small pages for good.
+
+The reading should begin before the VMM and its graphics device are up. QEMU's own streams can't: QEMU reads them itself, once it is there. That costs little where it is up at once, as above, and more on NVIDIA, whose Vulkan takes 2.4 s to open: there an unpacked state, read by the starter meanwhile, may be the faster way. Nobody has measured it.
 To read it while the VMM still starts, a starter makes the memory and hands it over: a memfd that is sealed against shrinking (`F_SEAL_SHRINK`), as the kernel lets the graphics device share no other. The starter sees to that before the start, or the machine could never be saved.
 
 **What the design leaves to others to answer:**
