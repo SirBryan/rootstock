@@ -19,7 +19,7 @@
 //! - `x86`: the instructions Rust has no word for. `apic`: interrupts between vCPUs, and the timer.
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `late`:
 //!   what a halted vCPU saw late. `quiet`: what stands when no vCPU has had work for seconds. `exits`: what leaving the
-//!   virtual machine costs.
+//!   virtual machine costs. `callers`: whether each caller's jumps go to one place.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
 //! `frames`, `slabs`, `sizes`, `copies` and `spaces` are tested there.
@@ -55,6 +55,9 @@ mod timeline;
 mod aes;
 #[cfg(target_os = "none")]
 mod apic;
+#[cfg(any(test, all(target_os = "none", feature = "counts")))]
+#[cfg_attr(test, expect(dead_code, reason = "the names are for the log"))]
+mod callers;
 #[cfg(all(target_os = "none", feature = "checks"))]
 mod checks;
 #[cfg(target_os = "none")]

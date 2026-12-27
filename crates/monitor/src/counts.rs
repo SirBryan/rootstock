@@ -124,12 +124,17 @@ impl Target {
 mod off {
     use super::{Exit, Them, What};
     use a64::SysReg;
-    use runtime::Left;
+    use runtime::{Frame, Left};
     use state::Vcpu;
 
     pub(crate) fn enter() {}
     pub(crate) fn left(_: bool, _: &Left) {}
-    pub(crate) fn looked_up(_: &Vcpu, _: &Left) {}
+    #[derive(Clone, Copy)]
+    pub(crate) struct Seen;
+    pub(crate) fn before(_: &Vcpu) -> Seen {
+        Seen
+    }
+    pub(crate) fn looked_up(_: &Vcpu, _: &Frame, _: &Left, _: Seen) {}
     pub(crate) fn short(_: bool, _: What) {}
     pub(crate) fn about(_: What) {}
     pub(crate) fn part<T>(_: What, run: impl FnOnce() -> T) -> T {
@@ -168,15 +173,17 @@ mod on {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
     use a64::{SysOp, SysReg};
-    use runtime::{Hints, Host, Left, Part, Peek, Reach, Translate, Undone};
+    use runtime::{Frame, Hints, Host, Left, Part, Peek, Reach, Translate, Undone};
     use state::{Cpu, Vcpu};
     use unit::{Ctx, Stub, Unit};
 
     use super::{Target, Them, What};
+    pub(crate) use crate::callers::before;
     pub(crate) use crate::exits::timed as exit;
     use crate::lock::Lock;
     use crate::{
-        apic, exits, heap, host, late, log, patience, percpu, quiet, samples, start, timeline, x86,
+        apic, callers, exits, heap, host, late, log, patience, percpu, quiet, samples, start,
+        timeline, x86,
     };
 
     /// Places for different things, more than there are.
@@ -736,8 +743,13 @@ mod on {
     static LOOKED_UP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     /// Before the runtime begins to count anew.
-    pub(crate) fn looked_up(vcpu: &Vcpu, left: &Left) {
-        if !matches!(left, Left::Stub(Stub::Lookup)) {
+    pub(crate) fn looked_up(
+        vcpu: &mut Vcpu,
+        frame: &Frame,
+        left: &Left,
+        masks: Option<callers::Masks>,
+    ) {
+        if callers::after(vcpu, frame, left, masks) || !matches!(left, Left::Stub(Stub::Lookup)) {
             return;
         }
         let ([second, written, neither], seconds) = (&LOOKED_UP, vcpu.cpu.seconds);
@@ -793,6 +805,7 @@ mod on {
         log::log!(
             "counts: EL0's jumps past the first lookup table: {second} by the second, {written} to have the first one written, {neither} in neither"
         );
+        callers::tell();
         late::tell();
         exits::tell();
         samples::tell();
