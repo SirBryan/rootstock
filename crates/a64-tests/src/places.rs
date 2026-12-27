@@ -371,13 +371,17 @@ impl Check<'_> {
             Goes::Either(_) if is_exit(self.unit) => self.go_out(&row, at, places),
             Goes::Either(distance) => self.come(Some(row), target(distance), places),
             Goes::To(distance) => {
-                if is_exit(self.unit) || self.calls.contains_key(&(next - 4)) {
-                    self.go_out(&row, at, places);
-                } else {
-                    self.come(Some(row), target(distance), places);
+                match self.calls.get(&(next - 4)) {
+                    // One that has the runtime do the instruction, with the registers where its row says.
+                    Some(Some(stub)) if !matches!(stub, Stub::Lookup | Stub::Walk | Stub::Link) => {
+                    }
+                    None if !is_exit(self.unit) => self.come(Some(row), target(distance), places),
+                    _ => self.go_out(&row, at, places),
                 }
                 return;
             }
+            // Only for the address of what is behind.
+            Goes::Call(0) if !self.calls.contains_key(&(next - 4)) => {}
             // An ARM call. It comes back as units are entered.
             Goes::Call(_) if is_exit(self.unit) => {
                 self.go_out(&row, at, places);

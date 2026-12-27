@@ -254,8 +254,8 @@ mod tests {
                 } => Some(*at),
                 _ => None,
             });
-            // The displacement of a call that is the first thing in its row.
-            let rows = |at| unit.side.iter().find(|row| row.host + 1 == at);
+            // The displacement of the jump behind a call that is the first thing in its row.
+            let rows = |at| unit.side.iter().find(|row| row.host + 6 == at);
             let rows = calls.map(|at| rows(at).map(|row| row.word));
             rows.collect::<Vec<_>>()
         };

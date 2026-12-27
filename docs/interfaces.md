@@ -377,7 +377,8 @@ pub struct CodePage { pub words: usize, pub frame: u64 }                        
   other than ZVA, reads a byte there: nothing is to be done about the line, but the address may fault, for which the host finds the DC at `pc`. A write of DAIF that leaves I or F clear asks the
   host if `Private.pending` has `el1::LOOK`, and is the unit's own otherwise. So a host sets that bit before the vCPU goes on in translated code, whenever an interrupt may be waiting, masked or not.
 - **The runtime needs no operands of stubs.** It takes the ARM word from the unit: those of `Svc` are for a host that does it by itself, and `SysRead` and `SysWrite` have only the value, in `rax`.
-- **A stub other than `Lookup` and `Link` is called from inside its instruction's row**, before that instruction has changed any ARM register. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
+- **A stub other than `Lookup` and `Link` gets the address behind a call that is inside its instruction's row**, before that instruction has changed any ARM register. One that
+  nothing goes on behind is not called itself, as the CPU would guess all later returns wrong: the unit calls what is right behind, which the CPU doesn't take for a call, and jumps to the stub. `SysRead`, `SysWrite`, `Op` and `Mem` go on behind
   the call, which counts as their first change (rule 2); `Op` and `Mem` leave their results in the ARM registers, in the row's map, and flags in `Cpu.flags`. After all others the vCPU goes on through a lookup, at the next instruction, or behind `Moved` where the branch goes.
 - **The host sets `rbp`** in `enter`, as the vCPU has one address for each ring (rule 11). The runtime leaves it alone.
 - An interrupt inside an instruction that must not be started again (rule 2) is taken after it: the runtime sets the trap flag in `Frame.eflags` and enters again.

@@ -488,6 +488,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_stub_that_comes_back_is_called() {
+        for (word, stub, called) in [
+            (0xd400_0001, Stub::Svc, false),
+            (0xd69f_03e0, Stub::Eret, false),
+            (0xd508_871f, Stub::Tlbi, false),
+            (0xd51b_4403, Stub::SysWrite, true),
+        ] {
+            let unit = unit(Ctx::EL1, &[word]);
+            let at = unit.relocs.iter().find_map(|reloc| match reloc {
+                Reloc::Stub { at, id } if *id == stub => Some(*at as usize),
+                _ => None,
+            });
+            let at = at.unwrap();
+            // Its address is on the stack all the same.
+            let way: &[u8] = if called {
+                &[unit::CALL]
+            } else {
+                &[unit::CALL, 0, 0, 0, 0, unit::JMP]
+            };
+            assert!(unit.code[..at].ends_with(way), "{stub:?}");
+        }
+    }
+
+    #[test]
     fn floating_points_registers_are_read_and_written_in_the_unit() {
         // MRS and MSR of FPSR, then of FPCR, which leaves the unit if it changes.
         for (word, stub) in [
