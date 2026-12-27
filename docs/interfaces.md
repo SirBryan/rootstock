@@ -384,6 +384,7 @@ pub struct CodePage { pub words: usize, pub frame: u64, pub space: SpaceId }    
 
 ```rust
 pub struct Key { pub frame: u64, pub va_page: u64, pub ctx: Ctx, pub space: SpaceId }   // SpaceId::GLOBAL for the kernel, SpaceId::region(n) for what programs share
+pub const fn frame(at: u64, words: usize) -> u64;       // `Key::frame`: which page of ARM memory, and of which size. All that takes a frame takes this
 impl Cache {
     pub fn now(&self) -> Moment;                                             // taken before the walk and the copy of the page (rule 6)
     pub fn find(&self, k: &Key, word: u32, since: Moment) -> Option<Found>;  // the unit and the host address; `None` if the page was put to sleep after `since`, or waits for `compare`
@@ -441,6 +442,8 @@ In EL1 translated code looks into `lookup`, and the stub then into `second`. The
 until it next lets go. With the MMU off, `space` is `FLAT`, and nothing is shared: an address means itself there.
 **No vCPU finds a dropped unit in a table, a region's in a program's neither**, whatever the flags say, as a gate only knows whether the part is the region's, not whether its own unit is still there. So a drop takes the unit out of the table of its own space
 and out of those that vCPUs use, and a program that comes back later has its table cleared of the rest first (`Cache::table`).
+**A page of 4 KiB and one of 16 KiB that begin at the same place are two frames.** Kernels with 4 KiB pages say of 16 of them or of a block that they are one mapping, and later split it. What was made of the large page goes on behind the small one's end,
+where another page may be then. So a host names a frame by its address and its size (`cache::frame`), and after an `ic` it drops both.
 **A TLBI or an `ic` drops no unit, it puts its page to sleep**: the links from other pages, the table entries and every `Found` of it are cut, and the vCPUs let go of it, as if it were dropped. After a TLBI
 a walk that finds the same frame at the same address finds the units again. After an `ic` the first to come there compares the words that each was made from with a new copy of the page, for all
 that was made from the frame, and those that differ are dropped. So a host that puts other bytes in a frame says so with `drop_frames`: `drop_mapping` alone is for an address that means another frame. Kernels do both far more often than code changes: Linux with each fork, and macOS with `ic ivau` for each page of code it brings in.

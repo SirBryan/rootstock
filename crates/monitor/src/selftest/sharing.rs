@@ -235,10 +235,11 @@ pub(super) fn reused_asid(t: &Test, b: &mut Bench) {
     }
 }
 
-/// A run of pages that say that they are one mapping, then pages by themselves in its place, and back.
+/// A run of pages that say that they are one mapping, then pages by themselves in its place, some the same as before, and back.
 pub(super) fn runs(t: &Test, b: &mut Bench) {
     let (form, asid) = (t.form, t.asid(b, 0));
     let looks = t.program(b, 1, &LOOK);
+    let crosses = t.program(b, 3, &[blr(10), svc(WELL)]);
     let count = if form.page == 12 { 16 } else { 128 };
     let aligned = |n: &u64| form.page(*n).is_multiple_of(count * form.size());
     let start = (0..PAGES).find(aligned).unwrap_or(PAGES);
@@ -250,7 +251,7 @@ pub(super) fn runs(t: &Test, b: &mut Bench) {
     for round in 0..4 {
         let run = round % 2 == 0;
         let page = |n: u64| {
-            if run {
+            if run || n % 4 == round / 2 {
                 start + n
             } else {
                 (n * 3 + round) % PAGES
@@ -263,6 +264,10 @@ pub(super) fn runs(t: &Test, b: &mut Bench) {
         }
         for n in (0..count).rev().step_by(5).chain(0..count) {
             look(b, looks, LOW + n * form.size(), page(n));
+        }
+        for n in 1..count {
+            b.run(crosses, &[(10, LOW + n * form.size() - 4), (1, !0)]);
+            assert_eq!(b.vcpu.cpu.x[1], page(n), "from the page before {n}");
         }
         for n in 0..count {
             at(entry + n * 8).store(0, SeqCst);

@@ -51,8 +51,8 @@ fn look_over(
         shared.cache.look_over(spaces, |key| {
             let el0 = !key.ctx.has(Ctx::EL1);
             walker.walk(key.va_page, el0).is_ok_and(|leaf| {
-                let page = (1 << leaf.bits.min(KNOWN)) - 1;
-                leaf.at(key.va_page) & !page == key.frame
+                let words = 1 << (leaf.bits.min(KNOWN) - 2);
+                cache::frame(leaf.at(key.va_page), words) == key.frame
                     && leaf.check(Access::Fetch, el0, false).is_ok()
                     && (leaf.allows.global || key.space != SpaceId::GLOBAL)
             })

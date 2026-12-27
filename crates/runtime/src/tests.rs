@@ -20,7 +20,7 @@ use super::*;
 
 /// Where the program's page is.
 const PAGE: u64 = 0x10000;
-const FRAME: u64 = 5;
+const FRAME: u64 = 5 << 14;
 
 /// `op`, an operand and a register.
 const fn word(op: u32, operand: u32, register: u32) -> u32 {

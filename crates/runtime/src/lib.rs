@@ -366,7 +366,7 @@ impl<'a> Runtime<'a> {
             };
             let offset = vcpu.cpu.pc % (page.words as u64 * 4);
             let (va_page, word) = (vcpu.cpu.pc - offset, (offset / 4) as u32);
-            let (frame, space) = (page.frame, page.space);
+            let (frame, space) = (cache::frame(page.frame, page.words), page.space);
             let key = Key {
                 frame,
                 va_page,

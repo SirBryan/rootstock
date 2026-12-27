@@ -569,10 +569,9 @@ impl Monitor {
                     Err(next) => return next,
                 };
                 // Pages of either size may have been copied from there.
-                let [small, large] = [PAGE, cache::PAGE].map(|size| pa & !(size - 1));
-                self.codes.queue(cache().drop_frame(large));
-                if small != large {
-                    self.codes.queue(cache().drop_frame(small));
+                for size in [PAGE, cache::PAGE] {
+                    let frame = cache::frame(pa, size as usize / 4);
+                    self.codes.queue(cache().drop_frame(frame));
                 }
                 if El::of(vcpu.private.ctx) == El::El1 {
                     vcpu.private.recalled = value & !(PAGE - 1);
@@ -580,7 +579,7 @@ impl Monitor {
             }
             // IC IALLUIS, IC IALLU
             (0, IC, 1 | 5, 0) => self.codes.queue(cache().drop_changed(|key, first, words| {
-                let from = key.frame + u64::from(first) * 4;
+                let from = key.at(first);
                 (from..).step_by(4).zip(words).all(|(at, to)| {
                     let word = self::word(at);
                     *to = word.unwrap_or_default();

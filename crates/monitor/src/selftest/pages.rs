@@ -196,6 +196,8 @@ fn make_high(form: Form) -> u64 {
     assert!(high.next <= ram(74 * MIB), "the tables run into others");
     let number = |page: u64, n: u64| {
         load(page, &[movz(1, n as u32, 0), RET]);
+        // From its last word on to the next page.
+        load(page + form.size() - 4, &[NOP]);
         at(page + u64::from(DATA)).store(n, SeqCst);
     };
     for n in 0..PAGES {
@@ -937,7 +939,7 @@ fn tags(t: &Test, b: &mut Bench) {
                 }
                 if !stops {
                     let mut words = Vec::new();
-                    let frame = own(b.number) & !(cache::PAGE - 1);
+                    let frame = cache::frame(own(b.number), size as usize / 4);
                     host::cache().tagged(frame, &mut words);
                     assert_eq!(!words.is_empty(), is_low, "at {va:#x}: {words:?}");
                 }

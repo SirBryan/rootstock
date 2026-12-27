@@ -54,7 +54,9 @@ pub(super) fn load(at: u64, words: &[u32]) {
         // SAFETY: a word of the ARM system's memory.
         unsafe { AtomicU32::from_ptr(to.cast()) }.store(*word, Relaxed);
     }
-    host::cache().drop_frame(at & !(ARM_PAGE - 1));
+    for size in [4096, ARM_PAGE] {
+        host::cache().drop_frame(cache::frame(at, size as usize / 4));
+    }
 }
 
 impl Bench {

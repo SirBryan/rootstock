@@ -72,10 +72,20 @@ use x86::{EXIT_STUB_LEN, GATE_LEN, behind_gate, displacement, gate_to, relocate,
 /// The largest ARM page.
 pub const PAGE: u64 = 16384;
 
+/// The name of a page of ARM code by its physical address `at` and how many words it has: [`PAGE`] or 4 KiB of them. A larger page may
+/// begin where a smaller one does, for a kernel that joins pages and splits them again. Its code goes on behind the smaller one's
+/// end, where the next page is another now. So the two are different frames.
+#[must_use]
+pub const fn frame(at: u64, words: usize) -> u64 {
+    let len = words as u64 * 4;
+    let is_small = if len < PAGE { 1 } else { 0 };
+    at & !(len - 1) | is_small
+}
+
 /// What a unit was translated from: a frame, mapped at an address, in a context and a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
-    /// The ARM physical address of the page.
+    /// The page, as [`frame`] names it.
     pub frame: u64,
     /// The address it is mapped at.
     pub va_page: u64,
@@ -89,6 +99,12 @@ impl Key {
     /// by a gate, which asks.
     const fn is_gated(&self) -> bool {
         self.space.as_region().is_some() && !self.ctx.has(Ctx::EL1)
+    }
+
+    /// The ARM physical address of a word of the page.
+    #[must_use]
+    pub const fn at(&self, word: u32) -> u64 {
+        (self.frame & !3) + word as u64 * 4
     }
 
     /// The ARM address of a word of the page.
