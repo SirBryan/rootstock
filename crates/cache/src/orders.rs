@@ -8,13 +8,24 @@ mod asked {
 
     static ASKED: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
-    /// Has every step ask `whom`, in all threads, for good.
-    pub fn ask(whom: fn()) {
+    static FEW: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// Has every step ask `whom`, in all threads, for good, and whoever has two ways for few things and for many ask `few` how
+    /// many are few.
+    pub fn ask(whom: fn(), few: fn() -> usize) {
+        FEW.store(few as *mut (), Ordering::Relaxed);
         ASKED.store(whom as *mut (), Ordering::Relaxed);
     }
 
-    pub(crate) fn is_asked() -> bool {
-        !ASKED.load(Ordering::Relaxed).is_null()
+    /// So many are few: `usual`, unless somebody is asked.
+    pub(crate) fn few(usual: usize) -> usize {
+        let whom = FEW.load(Ordering::Relaxed);
+        if whom.is_null() {
+            return usual;
+        }
+        // SAFETY: `ask` stored a function of this type, and nothing else is ever stored.
+        let whom: fn() -> usize = unsafe { core::mem::transmute(whom) };
+        whom()
     }
 
     pub(crate) fn step() {
@@ -30,14 +41,14 @@ mod asked {
 #[cfg(feature = "orders")]
 pub use asked::ask;
 #[cfg(feature = "orders")]
-pub(crate) use asked::{is_asked, step};
+pub(crate) use asked::{few, step};
 
 #[cfg(not(feature = "orders"))]
 #[inline(always)]
 pub(crate) const fn step() {}
 
-/// Whether somebody is asked.
+/// So many are few.
 #[cfg(not(feature = "orders"))]
-pub(crate) const fn is_asked() -> bool {
-    false
+pub(crate) const fn few(usual: usize) -> usize {
+    usual
 }

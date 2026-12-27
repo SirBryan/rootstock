@@ -864,7 +864,7 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
 
 /// Runs a history in one order. It panics where a vCPU runs what it may not.
 pub(crate) fn run(history: &History, choice: Choice) -> Ran {
-    cache::orders::ask(step);
+    cache::orders::ask(step, turns::few);
     let mut words = history.words.clone();
     words.insert(KERNEL_ROOT, tlb::table(KERNEL_TABLE));
     // Global, and EL1's alone to run.

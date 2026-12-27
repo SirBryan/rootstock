@@ -176,6 +176,11 @@ fn all_at(va: u64, all: All) -> Do {
     Tlbi(drop, all)
 }
 
+/// The page at an address, for an ASID or all.
+const fn page_of(va: u64, asid: Option<u16>, last: bool) -> Drop {
+    Drop::Page { va, asid, last }
+}
+
 #[test]
 fn a_page_that_is_taken_away_is_left() {
     for (global, all) in [
@@ -3551,6 +3556,208 @@ fn el1_finds_its_own_programs_code_though_the_kernels_was_dropped() {
     };
     hold(&history);
     hold_stops(&history, &[(1, 40, 121), (0, 1, 150)], &[1, 0]);
+}
+
+/// The vCPU of a `TLBI` may go on in what is named, as its own tables still lead there. The next change is told by another one's, which may come in
+/// the middle of the first.
+#[test]
+fn who_keeps_a_page_that_its_own_tlbi_names_hears_of_the_next_change() {
+    for global in [false, GLOBAL] {
+        for last_level in [false, true] {
+            let same = Tlbi(page_of(0, None, last_level), EVERYWHERE);
+            let change = [Write(last(0), page(frame(9), global)), Dsb];
+            for next in [B, A] {
+                hold(&History {
+                    words: tables(&[&[Some(0)], &[Some(0)]], global),
+                    cpus: vec![
+                        (A, vec![Run(0), same, Dsb, Run(0), Run(PAGE), Run(0)]),
+                        (
+                            next,
+                            [
+                                &[Run(0)][..],
+                                &change,
+                                &[all_at(0, EVERYWHERE), Dsb, Run(0)],
+                            ]
+                            .concat(),
+                        ),
+                    ],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
+/// The kernel changes a program's page with other tables loaded, of another ASID or of the same one, which have the page as it was.
+#[test]
+fn a_tlbi_with_other_tables_loaded_says_nothing_of_the_programs_pages() {
+    for global in [false, GLOBAL] {
+        for other in [B, (1, root(1))] {
+            for asid in [None, Some(1)] {
+                let mut words = tables(&[&[Some(0)], &[Some(1)]], global);
+                words.insert(last(1), page(frame(0), global));
+                let change = [
+                    Do::Program(other),
+                    Write(last(0), page(frame(9), global)),
+                    Dsb,
+                    Tlbi(page_of(0, asid, true), EVERYWHERE),
+                    Dsb,
+                    Do::Program(A),
+                ];
+                hold(&History {
+                    words,
+                    cpus: vec![
+                        (A, [&[Run(0), Run(PAGE)][..], &change, &[Run(0)]].concat()),
+                        (other, vec![Run(0), Run(PAGE), Run(0)]),
+                    ],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
+/// The page's own entry says the same as before, but the table that it is in is no longer the program's. Before that somebody
+/// has asked by the old one.
+#[test]
+fn a_tlbi_for_a_page_whose_table_is_another_now_is_looked_at_from_the_first_table_on() {
+    for global in [false, GLOBAL] {
+        for asid in [None, Some(1)] {
+            let named = Tlbi(page_of(0, asid, false), EVERYWHERE);
+            let runs = [Run(0), Run(PAGE)];
+            let change = [
+                named,
+                Dsb,
+                Write(root(0), 0),
+                Dsb,
+                named,
+                Dsb,
+                Write(root(0), to(Some(1))),
+                Dsb,
+            ];
+            let at_once = [named, Dsb, Write(root(0), to(Some(1))), Dsb, named, Dsb];
+            for change in [&change[..], &at_once] {
+                hold(&History {
+                    words: tables(&[&[Some(0)], &[Some(1)]], global),
+                    cpus: vec![
+                        (A, [&runs[..], change, &[Run(0)]].concat()),
+                        (A, runs.to_vec()),
+                    ],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
+/// The page leads to the same frame as before, but as a global one, or by a block: the vCPU of the `TLBI` for that goes on. The next `TLBI`
+/// names another ASID, or another page of the block.
+#[test]
+fn a_page_that_stays_but_is_global_or_of_a_block_now_goes_with_what_names_it_so() {
+    let last_one = |entry| [Write(last(0), entry), Dsb, all_at(0, EVERYWHERE), Dsb];
+    let global = [
+        last_one(page(frame(0), GLOBAL)),
+        [
+            Write(last(0), page(frame(9), GLOBAL)),
+            Dsb,
+            Tlbi(page_of(0, Some(3), true), EVERYWHERE),
+            Dsb,
+        ],
+    ];
+    let whole = |entry, va| {
+        [
+            Write(root(0), entry),
+            Dsb,
+            Tlbi(page_of(va, Some(1), false), EVERYWHERE),
+            Dsb,
+        ]
+    };
+    let larger = [whole(block(LARGE, false), 0), whole(to(Some(1)), 3 * PAGE)];
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    hold(&History {
+        words: words.clone(),
+        cpus: vec![
+            (
+                A,
+                [&[Run(0)][..], &global[0], &[Run(0)], &global[1], &[Run(0)]].concat(),
+            ),
+            (A, vec![Run(0), Run(PAGE), Run(0)]),
+        ],
+        units: 32,
+    });
+    words.extend((0..PAGES).map(|n| (last(0) + n * 8, page(LARGE + n * PAGE, false))));
+    hold(&History {
+        words,
+        cpus: vec![
+            (
+                A,
+                [&[Run(0)][..], &larger[0], &[Run(0)], &larger[1], &[Run(0)]].concat(),
+            ),
+            (A, vec![Run(0), Run(PAGE), Run(0)]),
+        ],
+        units: 32,
+    });
+}
+
+/// Two programs have a page each by a table of its own. The one whose entry has changed runs on another vCPU than the `TLBI`, whose own tables lead
+/// there as before. That one goes on, and the other is waited for.
+#[test]
+fn a_tlbi_whose_vcpu_goes_on_takes_the_page_from_the_others_and_waits_for_them() {
+    for global in [false, GLOBAL] {
+        for asid in [None, Some(2)] {
+            for stays in [&[Loop(0)][..], &[Run(0), Run(PAGE), Run(0)]] {
+                let mut words = tables(&[&[Some(0)], &[Some(1)]], global);
+                words.insert(last(1), page(frame(0), global));
+                hold(&History {
+                    words,
+                    cpus: vec![
+                        (
+                            A,
+                            vec![
+                                Run(0),
+                                Write(last(1), page(frame(9), global)),
+                                Dsb,
+                                Tlbi(page_of(0, asid, true), EVERYWHERE),
+                                Dsb,
+                                Run(0),
+                            ],
+                        ),
+                        (B, [&[Run(0)][..], stays].concat()),
+                    ],
+                    units: 32,
+                });
+            }
+        }
+    }
+}
+
+/// Of several pages that a `TLBI` names, one has changed, whichever it is.
+#[test]
+fn a_tlbi_for_some_pages_is_for_each_of_them_also_where_its_vcpu_looks() {
+    for global in [false, GLOBAL] {
+        for changed in [0, 1, 2] {
+            let runs = [Run(0), Run(PAGE), Run(2 * PAGE)];
+            let named = Drop::Pages {
+                va: 0,
+                count: 3,
+                asid: Some(1),
+            };
+            let change = [
+                Write(last(0) + changed * 8, page(frame(9), global)),
+                Dsb,
+                Tlbi(named, EVERYWHERE),
+                Dsb,
+            ];
+            hold(&History {
+                words: tables(&[&[Some(0)]], global),
+                cpus: vec![
+                    (A, [&runs[..], &change, &runs].concat()),
+                    (A, runs.to_vec()),
+                ],
+                units: 32,
+            });
+        }
+    }
 }
 
 /// xorshift64.

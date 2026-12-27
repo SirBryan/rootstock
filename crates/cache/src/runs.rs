@@ -1092,7 +1092,7 @@ impl Cache {
         }
         let dropped = Dropped::Mapping(va.clone());
         // The order model's `TLBI`s name few, and are to go both ways.
-        let few = if orders::is_asked() { 1 } else { FEW_PAGES };
+        let few = orders::few(FEW_PAGES);
         let mut last = Moment::PAST;
         let mut pages: Vec<(u32, Key)> = Vec::new();
         loop {
