@@ -85,7 +85,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `exits` | EL1 reads a register that the machine answers, and calls the firmware, each again and again from one place: ways out of the code and back |
 | `timer` | The deadline of the virtual timer put off, set earlier, and let come |
 | `wake` | A vCPU sleeps for 20 us to 5 ms until another one sends it an interrupt |
-| `events` | One of each: a call, faults, interrupts, a device's register, another program's tables, and the `tlbi` of a page that 0, 1 or 3 other vCPUs read |
+| `events` | One of each: a call, faults, interrupts, faults with cold caches, a device's register, another program's tables, and the `tlbi` of a page that 0, 1 or 3 other vCPUs read |
 | `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
 | `device` | EL1 reads and writes registers of a device that the VMM answers for, by one instruction each |
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |

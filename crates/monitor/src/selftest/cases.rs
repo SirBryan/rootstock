@@ -60,6 +60,23 @@ fn measure(name: &str, times: u64, mut each: impl FnMut()) {
     });
 }
 
+/// Memory of that size.
+fn caches() -> *const u8 {
+    match heap::zeroed(CACHES.ilog2() as usize - 12) {
+        Some(memory) => heap::reach(memory),
+        None => log::crash(format_args!("no memory")),
+    }
+}
+
+/// Reads that many bytes of [`caches`].
+fn read(memory: *const u8, bytes: u64) {
+    for at in (0..bytes).step_by(64) {
+        let at = memory.wrapping_add(at as usize);
+        // SAFETY: memory of ours, of that length.
+        black_box(unsafe { at.read_volatile() });
+    }
+}
+
 fn us(n: u64) -> u64 {
     n * start::boot().tsc_hz / 1_000_000
 }
@@ -102,17 +119,10 @@ pub(super) fn wake(number: u32) -> ! {
     static WOKE: AtomicU64 = AtomicU64::new(0);
     take_over();
     if number == 0 {
-        let memory = heap::zeroed(CACHES.ilog2() as usize - 12).map(heap::reach);
-        let Some(memory) = memory else {
-            log::crash(format_args!("no memory"))
-        };
+        let memory = caches();
         for (name, reads) in [("at once, warm", 0), ("at once, cold", CACHES)] {
             sample(name, 1, || {
-                for at in (0..reads).step_by(64) {
-                    let at = memory.wrapping_add(at as usize);
-                    // SAFETY: memory of ours, of that length.
-                    black_box(unsafe { at.read_volatile() });
-                }
+                read(memory, reads);
                 apic::send(0, apic::REQUEST);
                 let since = now();
                 sleep();
@@ -409,6 +419,25 @@ pub(super) fn events(number: u32) -> ! {
     });
     traps("the kernel's fault and back", 100, || {
         (0..100).for_each(|_| load(place(NOTHING)));
+    });
+    let memory = caches();
+    let cold = |name, once: &dyn Fn()| {
+        sample(name, 1, || {
+            read(memory, CACHES);
+            let since = now();
+            once();
+            now() - since
+        });
+    };
+    cold("nothing, cold", &|| {});
+    cold("a program's load and call, cold", &|| {
+        program(&raw const case_loads, 1, place(LOADED));
+    });
+    cold("a program's fault and call, cold", &|| {
+        program(&raw const case_loads, 1, place(NOTHING));
+    });
+    cold("the kernel's fault and back, cold", &|| {
+        load(place(NOTHING));
     });
     // SAFETY: what it was.
     unsafe { x86::wrmsr(x86::MSR_LSTAR, call) };

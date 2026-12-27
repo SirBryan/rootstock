@@ -1,11 +1,11 @@
 //! One of each event that leaves a program or a kernel's code: calls, faults, interrupts, TLBIs, another program's tables,
 //! a device. The handlers do no more than they must, so that the event itself is what takes the time, and count.
 use core::arch::{asm, global_asm};
-use core::hint::spin_loop;
+use core::hint::{black_box, spin_loop};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use super::measure;
+use super::{Samples, measure, now};
 use crate::gic::{self, send};
 use crate::mmu::{
     Granule, HIGH, MEMORY, NOT_GLOBAL, TABLE, Tables, USER, climb, fresh, reach, use_low,
@@ -16,6 +16,10 @@ use crate::start::{CPUS, number};
 const CODE: u64 = 0x10_0000_0000;
 const DATA: u64 = CODE + (1 << 26);
 const NOTHING: u64 = CODE + (2 << 26);
+/// More than a machine will remember that an instruction faulted there.
+const PLACES: usize = 640;
+/// More than the second cache of any CPU that this is for.
+const CACHES: u64 = 4 << 20;
 /// The serial port's flags.
 const FLAGS: u64 = bare::SERIAL + 0x18;
 
@@ -51,10 +55,15 @@ global_asm!(
     "lsr x0, x0, #26",
     "cmp x0, #0x15",
     "b.eq 4f",
-    // A fault: on behind the load.
+    // A fault: on behind the load, or, if the address ends in 8, back to the load, which then has the address in x2.
+    "mrs x1, far_el1",
+    "tbnz x1, #3, 6f",
     "mrs x1, elr_el1",
     "add x1, x1, #4",
     "msr elr_el1, x1",
+    "b 5f",
+    "6:",
+    "str x2, [sp, #8]",
     "b 5f",
     // A call. The last one goes back to who entered EL0.
     "4:",
@@ -90,14 +99,25 @@ global_asm!(
     "b.ne 1b",
     "mov x8, #1",
     "svc #0",
+    // The same once, in many places, each with the load in the middle.
+    ".globl event_places",
+    "event_places:",
+    ".rept {places}",
+    "mov x9, #0",
+    "ldr x9, [x1]",
+    "mov x8, #1",
+    "svc #0",
+    ".endr",
     ".globl event_end",
     "event_end:",
+    places = const PLACES,
 );
 
 unsafe extern "C" {
     static event_vectors: [u32; 0];
     static event_calls: [u32; 0];
     static event_loads: [u32; 0];
+    static event_places: [[u32; 4]; PLACES];
     static event_end: [u32; 0];
 }
 
@@ -118,7 +138,7 @@ fn program(code: *const [u32; 0], times: u64, address: u64) {
     // SAFETY: the code changes these registers alone, and the handler comes back here with the stack as it is now.
     unsafe {
         asm!("msr elr_el1, {at}", "msr spsr_el1, xzr", "adr x28, 2f", "eret", "2:", at = in(reg) at,
-            inout("x0") times => _, inout("x1") address => _, out("x9") _, inout("x8") 0u64 => _, out("x28") _)
+            inout("x0") times => _, inout("x1") address => _, in("x2") DATA, out("x9") _, inout("x8") 0u64 => _, out("x28") _)
     };
 }
 
@@ -149,10 +169,35 @@ extern "C" fn main() {
         program(&raw const event_loads, 100, NOTHING);
     });
     traps("the kernel's fault and back", 100, || {
-        for _ in 0..100 {
-            // SAFETY: the handler goes on behind it.
-            unsafe { asm!("ldr {}, [{at}]", out(reg) _, at = in(reg) NOTHING) };
-        }
+        (0..100).for_each(|_| load(NOTHING));
+    });
+    let memory = fresh(CACHES >> 14);
+    cold(memory, "nothing, cold", || {});
+    cold(memory, "a program's load and call, cold", || {
+        program(&raw const event_loads, 1, DATA);
+    });
+    cold(memory, "a program's fault and call, cold", || {
+        program(&raw const event_loads, 1, NOTHING);
+    });
+    // As most faults of a system: from some place that nobody remembers, and back to the same load.
+    let mut n = 0;
+    let mut elsewhere = || {
+        n = (n + 1) % PLACES;
+        // SAFETY: one of the places.
+        let place = unsafe { (&raw const event_places).cast::<[u32; 4]>().add(n) };
+        program(place.cast(), 1, NOTHING + 8);
+    };
+    (0..PLACES).for_each(|_| elsewhere());
+    measure("a program's fault from a new place and call", 100, || {
+        (0..100).for_each(|_| elsewhere());
+    });
+    cold(
+        memory,
+        "a program's fault from a new place and call, cold",
+        elsewhere,
+    );
+    cold(memory, "the kernel's fault and back, cold", || {
+        load(NOTHING)
     });
 
     // SAFETY: the handler keeps all registers.
@@ -232,8 +277,28 @@ fn interrupts(to: usize) {
     }
 }
 
+/// `once`, for which all code and data come from the last cache or from memory, as for what a system does now and then. The time is
+/// its alone, but the CPU counts what puts it out of the caches too: that is the part that does nothing.
+fn cold(memory: u64, name: &'static str, mut once: impl FnMut()) {
+    let mut each = || {
+        for at in (memory..memory + CACHES).step_by(64) {
+            // SAFETY: memory of ours.
+            black_box(unsafe { (at as *const u64).read_volatile() });
+        }
+        let since = now();
+        once();
+        now() - since
+    };
+    each();
+    let mut samples = Samples::begin(name);
+    while !samples.is_full() {
+        samples.add(each(), 1);
+    }
+    samples.tell();
+}
+
 fn load(at: u64) {
-    // SAFETY: a page that is mapped.
+    // SAFETY: the page is there, or else the handler goes on behind the load.
     unsafe { asm!("ldr {}, [{at}]", out(reg) _, at = in(reg) at) };
 }
 
