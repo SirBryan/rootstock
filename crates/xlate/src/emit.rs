@@ -1524,8 +1524,25 @@ impl<'a> Emitter<'a> {
         self.stub(Stub::Op(0));
     }
 
-    /// Goes to the code of the ARM address in `register`, or to the runtime for it.
+    /// Goes to the code of the ARM address in `register`, or to the runtime for it: [`Stub::Lookup`], where the host looks
+    /// into the lookup table for all units. This is for the ways that few take. A BR has [`Emitter::look_up_here`].
     pub(crate) fn look_up(&mut self, register: Gpr) {
+        self.asm.mov(Width::B64, RAX, register);
+        let jump = self.asm.jump();
+        self.looks_up(jump);
+    }
+
+    /// Has the jump or call lead to [`Stub::Lookup`], with the ARM address in `rax`.
+    pub(crate) fn looks_up(&mut self, from: Near) {
+        self.out.relocs.push(Reloc::Stub {
+            at: Asm::displacement(from),
+            id: Stub::Lookup,
+        });
+    }
+
+    /// The same by code of its own, in place. An interpreter goes on to its next operation by BR, and the CPU guesses worse
+    /// where all of them do so by one jump: Lua took 1.1 % more cycles on Zen 4.
+    fn look_up_here(&mut self, register: Gpr) {
         let (table, mask) = if self.ctx.has(Ctx::EL1) {
             (
                 offset_of!(Vcpu, private) + offset_of!(state::Private, lookup),
@@ -1552,10 +1569,7 @@ impl<'a> Emitter<'a> {
         self.asm.jump_to(RCX);
         self.asm.land(other);
         let miss = self.asm.jump();
-        self.out.relocs.push(Reloc::Stub {
-            at: Asm::displacement(miss),
-            id: Stub::Lookup,
-        });
+        self.looks_up(miss);
     }
 
     /// Goes to the address in `register`: to one of the places the region knows for this branch, without
@@ -1571,7 +1585,7 @@ impl<'a> Emitter<'a> {
         });
         let Some((number, first, last)) = words else {
             let to = self.read(register, RAX);
-            return self.look_up(to);
+            return self.look_up_here(to);
         };
         // How many words behind the first one it goes. An address between two words, or before the first,
         // becomes a large number.

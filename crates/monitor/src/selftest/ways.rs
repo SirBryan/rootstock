@@ -224,6 +224,8 @@ fn registers(b: &mut Bench) {
             after = jump.clone();
             assert_eq!(b.enter(&mut after), Left::Stub(Stub::Lookup));
             after.rip = jump.rip;
+            // These are nobody's there: the table is looked into first.
+            (after.gpr[1], after.v[0], after.eflags) = (jump.gpr[1], jump.v[0], jump.eflags);
             same(&after, &jump);
         }
     }
@@ -259,11 +261,11 @@ const PC: u64 = 0xffff_fe00_0123_4564;
 /// Others that would be in the first, and in the second.
 const NEITHER: [u64; 2] = [PC + 4, PC + 8];
 
-/// [`code::unreturned`] goes on where the table has the ARM address, and leaves with the address where it has another.
+/// [`code::look_up`] goes on where the table has the ARM address, and leaves with the address where it has another.
 fn unreturned(b: &mut Bench) {
     let unit = two_entries(b);
     let mut frame = b.frame(Bytes::of(&[NOP]));
-    frame.rip = code::unreturned(b.el);
+    frame.rip = code::look_up(b.el);
     let lookup = NEITHER.map(|pc| (pc, Stub::Lookup));
     for (pc, left) in lookup.into_iter().chain([(PC, Stub::Brk)]) {
         frame.gpr[0] = pc;

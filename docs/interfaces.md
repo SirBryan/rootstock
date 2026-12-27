@@ -266,7 +266,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 
 | Stub | Meaning |
 |---|---|
-| `Lookup` | `rax` = ARM address: find or make code, jump there. The host may look into tables first, which may change `rcx`, `xmm0` and the flags |
+| `Lookup` | `rax` = ARM address: find or make code, jump there. The host looks into the level's lookup table first, for all units, which changes `rcx`, `xmm0` and the flags. A BR does the same in its unit, so that each has a jump of its own for the CPU to guess |
 | `Walk` | The same behind a gate that was shut (section 7): the runtime does not ask the lookup table, which led there or has nothing better. No unit names it. In the monitor a shut gate comes here by code that asks the table first (`way::shut`), and goes on by itself if the entry's gate is open |
 | `Link` | A direct branch not yet linked: the address behind the call is its `ExitId` |
 | `Svc`, `Hvc`, `Brk`, `Undefined`, `Eret` | Exceptions, with exact state. At `Svc` and `Eret` all registers are where the plan has them and NZCV is saved, and at `Svc` `rax` is the ARM address behind it and `edx` its immediate: enough to go on in another unit without a look at this one |

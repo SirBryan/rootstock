@@ -195,16 +195,34 @@ fn every_register_and_flag_goes_in_and_comes_out_of_a_call() {
 }
 
 #[test]
-fn every_register_and_flag_comes_out_of_a_jump() {
+fn a_lookup_goes_to_the_unit_that_the_table_has_and_leaves_with_every_register_otherwise() {
+    /// It is the second of the two.
+    const PC: u64 = 0x1_0000_4564;
+
     let mut b = Bench::new();
+    let unit = b.place(Bytes::default().call(Stub::Brk)).host;
+    // The ARM address is the lower half of an entry, and the unit's the upper one.
+    let table = [1, u128::from(unit) << 64 | u128::from(PC)];
+    b.vcpu.shown.lookup = table.as_ptr() as u64;
+    b.vcpu.shown.lookup_mask = 16;
     let mut frame = b.frame(Bytes::default().jump(Stub::Lookup));
-    for set in 0..1 << FLAGS.len() {
-        frame.eflags = flags(set);
+    let others = [PC + 4, PC + 8].map(|pc| (pc, Stub::Lookup));
+    for (pc, left) in others.into_iter().chain([(PC, Stub::Brk)]) {
+        frame.gpr[0] = pc;
         let mut after = frame.clone();
-        assert_eq!(b.enter(&mut after), Left::Stub(Stub::Lookup));
+        assert_eq!(b.enter(&mut after), Left::Stub(left), "{pc:#x}");
+        // All but what is scratch between two instructions.
         after.rip = frame.rip;
+        (after.gpr[1], after.v[0], after.eflags) = (frame.gpr[1], frame.v[0], frame.eflags);
         same(&after, &frame);
     }
+    // An interruption on the way is one like in a unit: whoever let it pass would run the unit and not hear of it.
+    let steps = (1..20).find(|_| {
+        frame.eflags |= Frame::TRAP;
+        assert_eq!(b.enter(&mut frame), Left::Interrupted);
+        frame.rip == unit
+    });
+    assert_eq!(steps, Some(10));
 }
 
 #[test]

@@ -13,6 +13,7 @@ use runtime::Left;
 use super::context::Context;
 use super::way::Way;
 use super::{RETURNS, Thread, empty_returns};
+use crate::code::Code;
 use crate::memory::{Error, Mapping};
 
 /// Sent to a thread to interrupt it. Its usual effect is none, so one that comes late harms nobody.
@@ -28,8 +29,7 @@ const STACK: usize = 1 << 16;
 /// The entry a thread is in, for its signal handlers.
 pub(crate) struct Inside {
     way: *mut Way,
-    /// Where translated code is.
-    units: Range<u64>,
+    code: Code,
     /// The return stack.
     returns: Range<u64>,
     /// `rsp` when it is empty.
@@ -59,7 +59,7 @@ impl Inside {
             way,
             traps: Cell::new(traps),
             until,
-            units: thread.code.units(),
+            code: thread.code,
             returns: thread.returns.inside(),
             empty: empty_returns(&thread.returns),
             upper: thread.upper,
@@ -185,26 +185,26 @@ unsafe extern "C" fn handle(signal: c_int, _: *mut siginfo_t, context: *mut c_vo
         }
         return;
     };
-    let in_unit = inside.units.contains(&cpu.rip());
+    let in_code = inside.code.is_inside(cpu.rip());
     match signal {
-        INTERRUPT if in_unit => inside.leave(&mut cpu, Left::Interrupted),
+        INTERRUPT if in_code => inside.leave(&mut cpu, Left::Interrupted),
         // SAFETY: the way of this entry. Whoever sent the signal set the flag for the next one, for the
         // case that this one is already on its way out.
         INTERRUPT => unsafe { Way::turn_back(inside.way) },
-        SIGTRAP if inside.traps.get() > 1 && in_unit && inside.until != Some(cpu.rip()) => {
+        SIGTRAP if inside.traps.get() > 1 && in_code && inside.until != Some(cpu.rip()) => {
             inside.traps.update(|left| left - 1);
         }
-        SIGTRAP if inside.traps.get() != 0 && in_unit => inside.leave(&mut cpu, Left::Interrupted),
+        SIGTRAP if inside.traps.get() != 0 && in_code => inside.leave(&mut cpu, Left::Interrupted),
         // The one instruction went to a stub, or was the way back itself: that is why it leaves.
         SIGTRAP if inside.traps.get() != 0 => cpu.clear_trap(),
-        SIGSEGV | SIGBUS if in_unit => {
+        SIGSEGV | SIGBUS if in_code => {
             let access = cpu.fault();
             match access.and_then(|access| inside.emptied(access.va, cpu.rsp())) {
                 Some(rsp) => cpu.set_rsp(rsp),
                 None => inside.leave(&mut cpu, Left::Fault(access)),
             }
         }
-        SIGFPE if in_unit && cpu.is_float() => inside.leave(&mut cpu, Left::Float),
+        SIGFPE if in_code && cpu.is_float() => inside.leave(&mut cpu, Left::Float),
         _ => as_before(signal),
     }
 }

@@ -72,7 +72,7 @@ impl Emitter<'_> {
                 BranchOp::Blr => {
                     self.copy(Width::B64, RAX, rn);
                     let call = self.call();
-                    self.leave(call, Away::Address(RAX), true);
+                    self.looks_up(call);
                     self.come_back();
                 }
                 BranchOp::Ret => {
@@ -408,6 +408,16 @@ mod tests {
         assert_eq!(exits, there);
         let last = unit.exits[3].host as usize;
         assert_eq!(unit.code.len(), last + 5, "nothing is off the way");
+    }
+
+    #[test]
+    fn a_call_through_a_register_looks_its_target_up_by_the_code_that_all_units_share() {
+        let unit = unit(Ctx::default(), &[0xd63f_0100]); // blr x8
+        let looks_up =
+            |reloc: &&Reloc| matches!(reloc, Reloc::Stub { id, .. } if *id == Stub::Lookup);
+        assert_eq!(unit.relocs.iter().filter(looks_up).count(), 1);
+        // The address, X30, the pair and the call, and the way out behind them.
+        assert!(unit.code.len() < 48, "{:x?}", unit.code);
     }
 
     /// Memory in which each pointer leads 1 MiB ahead.

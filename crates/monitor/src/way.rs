@@ -259,13 +259,14 @@ fn table_of(el: El) -> [u32; 2] {
     .map(|at| (at - BIAS) as u32)
 }
 
-/// The bytes of [`unreturned`].
-pub(crate) const UNRETURNED_LEN: usize = 64;
+/// The bytes of [`look_up_code`].
+pub(crate) const LOOK_UP_LEN: usize = 64;
 
-/// What code of a level does that has come to the end of the return stack with the ARM address in `rax`: goes to the unit that
-/// the lookup table has for it, or `leave` bytes on from the start of this. An entry is read as one, as another vCPU may be
-/// writing it. `rcx`, `xmm0` and the flags are nobody's here (docs/interfaces.md, section 3).
-pub(crate) fn unreturned(el: El, leave: i32) -> [u8; UNRETURNED_LEN] {
+/// What all code of a level does with an ARM address in `rax` that it has no link for: goes to the unit that the lookup table
+/// has for it, or `leave` bytes on from the start of this. A BR has the same in its unit, and the end of the return stack
+/// leads here. An entry is read as one, as another vCPU may be writing it. `rcx`, `xmm0` and the flags are nobody's here
+/// (docs/interfaces.md, section 3).
+pub(crate) fn look_up_code(el: El, leave: i32) -> [u8; LOOK_UP_LEN] {
     let [at, mask] = table_of(el);
     let mut code = Bytes::new();
     code.put(&[0x48, 0x8d, 0x0c, 0x85]).word(0); // lea rcx, [rax * 4]
@@ -288,7 +289,7 @@ pub(crate) const SHUT_LEN: usize = 96;
 /// Where the gate of a unit leads that this vCPU has not walked to, with the unit's ARM address in `rax`. The vCPU's program may have
 /// another page at that address: a link has led here that was made for another program, or before the kernel moved the page to another
 /// frame. The runtime leaves the lookup table with what it finds, so if the entry there is of a unit whose gate is open, this goes to
-/// that; and otherwise `leave` bytes on from the start of this. As in [`unreturned`], `rcx`, `xmm0` and the flags are nobody's.
+/// that; and otherwise `leave` bytes on from the start of this. As in [`look_up_code`], `rcx`, `xmm0` and the flags are nobody's.
 pub(crate) fn shut(el: El, leave: i32) -> [u8; SHUT_LEN] {
     let [at, mask] = table_of(el);
     let mut code = Bytes::new();

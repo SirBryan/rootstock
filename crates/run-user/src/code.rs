@@ -3,12 +3,13 @@
 //! All of it is one range: the stubs, then the code, then the tables, so each reaches the others with
 //! 4 bytes of displacement. It lives as long as the process, as the areas handed out name no owner.
 
-use std::ops::Range;
+use std::mem::offset_of;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cache::{Addresses, Area, Level};
 use libc::{MAP_FAILED, PROT_EXEC, PROT_READ, PROT_WRITE};
+use state::{BIAS, Shown, Vcpu};
 use unit::{Ctx, Stub};
 
 use crate::memory::{Error, PAGE};
@@ -64,6 +65,9 @@ const STUB: usize = 16;
 /// Where the addresses are that stubs jump to: first for a call, then for a
 /// jump. No stub has the number.
 const WAYS: usize = 0xffff * STUB;
+/// Where [`look_up`] is, which has no stub's number either.
+const LOOK_UP: usize = 0xfff0 * STUB;
+const LOOK_UP_LEN: usize = 64;
 /// The bytes for all stubs. The system gives memory only for the pages that are written.
 const STUBS: usize = (MEM as usize + (1 << 16)) * STUB;
 
@@ -127,12 +131,18 @@ impl Code {
         for (at, way) in [way_from_call(), way_from_jump()].into_iter().enumerate() {
             this.word(WAYS + at * 8).store(way, Ordering::Release);
         }
+        this.address(Stub::Lookup);
+        for (at, bytes) in look_up().as_chunks().0.iter().enumerate() {
+            let half = u64::from_le_bytes(*bytes);
+            this.word(LOOK_UP + at * 8).store(half, Ordering::Release);
+        }
         Ok((this, [user, kernel]))
     }
 
-    /// The addresses units run at.
-    pub(crate) fn units(&self) -> Range<u64> {
-        self.units.0..self.units.1
+    /// Whether translated code runs there, and is on no way out: a unit, or [`look_up`].
+    pub(crate) fn is_inside(&self, at: u64) -> bool {
+        (self.units.0..self.units.1).contains(&at)
+            || at.wrapping_sub(self.look_up()) < LOOK_UP_LEN as u64
     }
 
     /// The stub's address. Its code is written when it is first asked for.
@@ -165,6 +175,11 @@ impl Code {
         Some(self.run + at as u64)
     }
 
+    /// Where code goes on with an ARM address in `rax`: [`look_up`].
+    pub(crate) fn look_up(&self) -> u64 {
+        self.run + LOOK_UP as u64
+    }
+
     /// 8 bytes of the stubs' memory.
     fn word(&self, at: usize) -> &AtomicU64 {
         assert!(at < STUBS && at.is_multiple_of(8), "no part of a stub");
@@ -177,12 +192,45 @@ impl Code {
 
 impl Addresses for Code {
     fn stub(&self, stub: Stub, ctx: Ctx) -> Option<u64> {
-        (!ctx.has(Ctx::EL1)).then(|| self.address(stub)).flatten()
+        if ctx.has(Ctx::EL1) {
+            return None;
+        }
+        match stub {
+            Stub::Lookup => Some(self.look_up()),
+            stub => self.address(stub),
+        }
     }
 
     fn known(&self, _: u32, _: Ctx) -> Option<u64> {
         None
     }
+}
+
+/// Goes to the unit that the lookup table has for the ARM address in `rax`, and if it has none leaves by [`Stub::Lookup`]'s
+/// stub, which is the first of all. An entry is read as one, as another thread may be writing it.
+fn look_up() -> [u8; LOOK_UP_LEN] {
+    let field = |at: usize| ((offset_of!(Vcpu, shown) + at - BIAS) as u32).to_le_bytes();
+    let mut code = [0xcc; LOOK_UP_LEN];
+    let mut len = 0;
+    let mut put = |bytes: &[u8]| {
+        code[len..len + bytes.len()].copy_from_slice(bytes);
+        len += bytes.len();
+    };
+    put(&[0x48, 0x8d, 0x0c, 0x85, 0, 0, 0, 0]); // lea rcx, [rax * 4]
+    put(&[0x48, 0x23, 0x8d]); // and rcx, [rbp + mask]
+    put(&field(offset_of!(Shown, lookup_mask)));
+    put(&[0x48, 0x03, 0x8d]); // add rcx, [rbp + table]
+    put(&field(offset_of!(Shown, lookup)));
+    put(&[0xc5, 0xf9, 0x6f, 0x01]); // vmovdqa xmm0, [rcx]
+    put(&[0xc4, 0xe1, 0xf9, 0x7e, 0xc1]); // vmovq rcx, xmm0
+    put(&[0x48, 0x39, 0xc1]); // cmp rcx, rax
+    put(&[0x75, 8]); // jne behind the jump
+    put(&[0xc4, 0xe3, 0xf9, 0x16, 0xc1, 1]); // vpextrq rcx, xmm0, 1
+    put(&[0xff, 0xe1]); // jmp rcx
+    let end = LOOK_UP as i32 + 44 + 5;
+    put(&[0xe9]); // jmp to the first stub
+    put(&(-end).to_le_bytes());
+    code
 }
 
 fn whole_pages(len: usize) -> Result<usize, Error> {

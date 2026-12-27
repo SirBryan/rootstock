@@ -150,9 +150,9 @@ pub(crate) fn pair(number: u32, el: El, rsp: u64, above: u64) -> Option<[u64; 2]
 }
 
 /// `rsp` for an empty return stack: it points at a pair that no ARM address matches and whose code is
-/// [`code::unreturned`]. The pair is written here each time, as a program may have written over its own.
+/// [`code::look_up`]. The pair is written here each time, as a program may have written over its own.
 pub(crate) fn empty(number: u32, el: El) -> u64 {
-    let lookup = code::unreturned(el);
+    let lookup = code::look_up(el);
     // SAFETY: the vCPU's own return stack, and it is in the monitor now.
     unsafe { last_pair(number, el).write([1, lookup]) };
     returns(number, el).end - 16
