@@ -212,7 +212,7 @@ impl Inner {
             len,
             exits: view.exits().len() as u32 * EXIT_LEN,
             sites: view.sites().count() as u32 * EXIT_LEN,
-            linked_here: NONE,
+            linked_here: [NONE; 2],
             next: NONE,
             notes: kept as u32,
             gates: NONE,
@@ -324,7 +324,7 @@ impl Inner {
         let Some(distance) = crate::x86::displacement(self.code[level].area.run(at), to) else {
             return false;
         };
-        self.add_link(level, exit, region, false);
+        self.add_link(level, exit, region, false, false);
         self.code[level].area.store(at, distance);
         true
     }

@@ -10,18 +10,40 @@ use alloc::vec::Vec;
 use regret::Bound;
 
 use crate::chunks::Chunks;
-use crate::x86::{CAME, EXIT_BACK, EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, LINKED, NO_LINK};
-use crate::{Area, Inner, Key, NONE, Placed, level, slots_of};
+use crate::x86::{
+    CAME, EXIT_BACK, EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, LINKED, NO_LINK, displacement,
+};
+use crate::{Area, Found, Inner, Key, NONE, Placed, UnitId, level, slots_of};
 
 /// Of an exit that jumps to another unit, or to its own. One that is free has only `after`: the next free one.
 pub(crate) struct Link {
     pub(crate) exit: u32,
-    /// The slot of the unit.
-    pub(crate) to: u32,
-    /// The exits that are linked to one slot are a list, as thousands may be linked to one function: this one's neighbours in
-    /// it, or [`NONE`].
+    /// The slot of the unit, and [`STRAIGHT`].
+    to: u32,
+    /// The exits that are linked to one slot are two lists, as thousands may be linked to one function: this one's neighbours in
+    /// its list, or [`NONE`].
     before: u32,
     pub(crate) after: u32,
+}
+
+/// The exit jumps to the code itself, and not to the gate in front of it.
+const STRAIGHT: u32 = 1 << 31;
+
+impl Link {
+    /// The slot of the unit.
+    pub(crate) fn to(&self) -> u32 {
+        self.to & !STRAIGHT
+    }
+
+    /// Whether it goes past the gate.
+    pub(crate) fn is_straight(&self) -> bool {
+        self.to & STRAIGHT != 0
+    }
+
+    /// Which of the slot's lists it is in.
+    fn list(&self) -> usize {
+        usize::from(self.is_straight())
+    }
 }
 
 pub(crate) struct Links {
@@ -116,21 +138,92 @@ impl Inner {
         (data & (CAME | LINKED) != LINKED).then_some(data & CAME != 0)
     }
 
-    /// Notes that an exit is linked to a unit now, and whether as a vCPU came to it.
-    pub(crate) fn add_link(&mut self, level: usize, exit: u32, to: u32, came: bool) {
+    /// Notes that an exit is linked to a unit now, whether past its gate, and whether as a vCPU came to it.
+    pub(crate) fn add_link(
+        &mut self,
+        level: usize,
+        exit: u32,
+        to: u32,
+        is_straight: bool,
+        came: bool,
+    ) {
         self.unlink(level, exit);
-        let after = self.slots[to].linked_here;
         let link = self.links.add(Link {
             exit,
-            to,
+            to: if is_straight { to | STRAIGHT } else { to },
             before: NONE,
-            after,
+            after: NONE,
         });
-        self.slots[to].linked_here = link;
+        self.attach(link);
+        self.name_link(level, exit, link, if came { CAME } else { LINKED });
+    }
+
+    /// Puts a link into its list.
+    fn attach(&mut self, link: u32) {
+        let (to, list) = (self.links.get(link).to(), self.links.get(link).list());
+        let after = core::mem::replace(&mut self.slots[to].linked_here[list], link);
+        let its = &mut self.links.all[link];
+        (its.before, its.after) = (NONE, after);
         if after != NONE {
             self.links.all[after].before = link;
         }
-        self.name_link(level, exit, link, if came { CAME } else { LINKED });
+    }
+
+    /// Takes a link out of its list.
+    fn detach(&mut self, link: u32) {
+        let its = self.links.get(link);
+        let (to, list, before, after) = (its.to(), its.list(), its.before, its.after);
+        if after != NONE {
+            self.links.all[after].before = before;
+        }
+        if before == NONE {
+            self.slots[to].linked_here[list] = after;
+        } else {
+            self.links.all[before].after = after;
+        }
+    }
+
+    /// Has a link go to where its unit is entered from now on, `host`: the code itself, or the gate in front of it. False, and nothing
+    /// changes, if that is too far.
+    pub(crate) fn turn_link(
+        &mut self,
+        level: usize,
+        exit: u32,
+        host: u64,
+        is_straight: bool,
+    ) -> bool {
+        let area = &mut self.code[level].area;
+        let at = displacement_of(area, exit);
+        let Some((distance, link)) =
+            displacement(area.run(at), host).zip(self.link_at(level, exit))
+        else {
+            return false;
+        };
+        if self.links.get(link).is_straight() != is_straight {
+            self.detach(link);
+            self.links.all[link].to ^= STRAIGHT;
+            self.attach(link);
+        }
+        self.code[level].area.store(at, distance);
+        true
+    }
+
+    /// Has a straight link go to the gate, as whoever is where it comes from need not have found where it goes any more. If there can be no
+    /// gate it is cut.
+    pub(crate) fn bend(&mut self, level: usize, exit: u32) {
+        let to = self.link_of(level, exit).map(Link::to);
+        let gate = to
+            .zip(self.exit(level, exit).map(|(.., pc)| pc))
+            .and_then(|(slot, pc)| {
+                let key = self.placed.of(slot).key;
+                let host = self.host_of(level, self.start_of(slot, pc)?);
+                let generation = self.placed.generation(slot);
+                let unit = UnitId { slot, generation };
+                self.way_to(&key, Found { unit, pc, host })
+            });
+        if !gate.is_some_and(|gate| self.turn_link(level, exit, gate, false)) {
+            self.ask_again(level, exit, Bound::LinkRun);
+        }
     }
 
     /// Only who has the lock reads that. `who` is added to what is known of who came.
@@ -146,18 +239,9 @@ impl Inner {
             return;
         };
         self.name_link(level, exit, NO_LINK, 0);
-        let its = &mut self.links.all[link];
-        let (to, before) = (its.to, its.before);
-        let after = core::mem::replace(&mut its.after, self.links.free);
+        self.detach(link);
+        self.links.all[link].after = self.links.free;
         self.links.free = link;
-        if after != NONE {
-            self.links.all[after].before = before;
-        }
-        if before == NONE {
-            self.slots[to].linked_here = after;
-        } else {
-            self.links.all[before].after = after;
-        }
     }
 
     /// Cuts one link: the exit jumps to its stub.
@@ -212,11 +296,12 @@ impl Inner {
     /// The exits that are linked to a unit.
     pub(crate) fn linked_to(&self, slot: u32) -> Vec<u32> {
         let mut exits = Vec::new();
-        let mut linked = self.slots[slot].linked_here;
-        while linked != NONE {
-            let Link { exit, after, .. } = *self.links.get(linked);
-            exits.push(exit);
-            linked = after;
+        for mut linked in self.slots[slot].linked_here {
+            while linked != NONE {
+                let Link { exit, after, .. } = *self.links.get(linked);
+                exits.push(exit);
+                linked = after;
+            }
         }
         exits
     }
@@ -226,31 +311,41 @@ impl Inner {
         let level = level(key.ctx);
         for exit in self.exits_of(slot) {
             let link = self.link_of(level, exit);
-            if link.is_some_and(|link| self.placed.of(link.to).key != *key) {
+            if link.is_some_and(|link| self.placed.of(link.to()).key != *key) {
                 self.ask_again(level, exit, Bound::LinkAsleep);
             }
         }
     }
 
-    /// Cuts links from other pages to one, as when it falls asleep or leaves its run, but no more than so many. Whether there may be more.
-    pub(crate) fn thin(&mut self, key: &Key, most: usize, why: Bound) -> bool {
+    /// Cuts links from other pages to one, as when it falls asleep, or, if it `parts` with its run, has the straight ones [go to
+    /// gates](Inner::bend), but no more than so many. Whether there may be more.
+    pub(crate) fn thin(&mut self, key: &Key, most: usize, parts: bool) -> bool {
         let Some(page) = self.pages.get(key) else {
             return false;
         };
-        let (level, slots, mut cut) = (level(key.ctx), slots_of(&page.starts), 0);
+        let (level, slots, mut done) = (level(key.ctx), slots_of(&page.starts), 0);
         for slot in slots {
-            let mut linked = self.slots[slot].linked_here;
-            while linked != NONE {
-                let Link { exit, after, .. } = *self.links.get(linked);
-                let from = self.placed.whose_exit(level, exit);
-                if from.is_none_or(|(_, unit)| unit.key != *key) {
-                    if cut == most {
-                        return true;
+            for mut linked in self.slots[slot]
+                .linked_here
+                .into_iter()
+                .skip(usize::from(parts))
+            {
+                while linked != NONE {
+                    let Link { exit, after, .. } = *self.links.get(linked);
+                    let from = self.placed.whose_exit(level, exit);
+                    if from.is_none_or(|(_, unit)| unit.key != *key) {
+                        if done == most {
+                            return true;
+                        }
+                        if parts {
+                            self.bend(level, exit);
+                        } else {
+                            self.ask_again(level, exit, Bound::LinkAsleep);
+                        }
+                        done += 1;
                     }
-                    self.ask_again(level, exit, why);
-                    cut += 1;
+                    linked = after;
                 }
-                linked = after;
             }
         }
         false
@@ -260,9 +355,7 @@ impl Inner {
     /// unit goes.
     pub(crate) fn cut_links(&mut self, level: usize, slot: u32, but: Option<&Key>) {
         let why = but.map_or(Bound::LinkGone, |_| Bound::LinkAsleep);
-        let mut linked = self.slots[slot].linked_here;
-        while linked != NONE {
-            let Link { exit, after, .. } = *self.links.get(linked);
+        for exit in self.linked_to(slot) {
             let stays = but.is_some_and(|but| {
                 let from = self.placed.whose_exit(level, exit);
                 from.is_some_and(|(_, unit)| unit.key == *but)
@@ -270,7 +363,6 @@ impl Inner {
             if !stays {
                 self.ask_again(level, exit, why);
             }
-            linked = after;
         }
     }
 }

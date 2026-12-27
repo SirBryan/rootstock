@@ -2359,7 +2359,11 @@ fn a_page_beside_that_another_vcpu_does_not_find_gets_a_run_of_its_own() {
     };
     let found = b.cache.find(1, &key(2, B), 0, b.cache.now(), only_one);
     assert_eq!(found, Some(beside));
-    assert_eq!(b.asked(beside), exit, "it would be led there");
+    assert_eq!(
+        gate(jump(beside.host + 3)),
+        (to.host, A, Some(0)),
+        "it would be led there"
+    );
     // SAFETY: no unit is freed here.
     let others = unsafe { b.cache.follow(1, exit) };
     assert_eq!(others, Some((A, None)));
@@ -2368,7 +2372,6 @@ fn a_page_beside_that_another_vcpu_does_not_find_gets_a_run_of_its_own() {
         Some((A, Some(to))),
         "who had found both has both"
     );
-    assert_eq!(gate(jump(beside.host + 3)), (to.host, A, Some(0)));
     let tally = b.cache.tally();
     assert_eq!((tally.split[0], tally.asleep), (1, 0));
 }
@@ -2851,12 +2854,7 @@ fn the_links_between_a_page_and_others_are_cut_some_at_a_time_and_its_own_stay()
         let inner = b.cache.inner.lock();
         inner.linked_to(to.unit.slot).len()
     };
-    let thin = || {
-        b.cache
-            .inner
-            .lock()
-            .thin(&key(1, A), 2, regret::Bound::LinkRun)
-    };
+    let thin = || b.cache.inner.lock().thin(&key(1, A), 2, false);
     assert_eq!(linked(), 4);
     assert!(thin(), "there is one more");
     assert_eq!(linked(), 2);
@@ -2912,31 +2910,78 @@ fn whoever_had_the_mark_has_that_of_pages_that_left_one_by_one() {
     assert_eq!(b.cache.tally().split, [1, 3]);
 }
 
-/// The links to a page that is to leave are cut before, some at a time, and whoever has the lock in between may link there again.
+/// The links to a page that is to leave go to its gate before, some at a time, and whoever has the lock in between may make a straight one.
 #[test]
-fn a_link_made_to_a_page_after_its_links_were_cut_goes_as_it_leaves() {
+fn a_page_that_leaves_its_run_has_its_links_go_by_its_gate() {
     let (b, _) = marking_in(bench_of(1 << 16));
     let (keys, [_, to], mut others) = parting(&b);
-    let from = b.place(keys[0], &piece(8, 6 * PAGE as i64)).unwrap();
-    let there = b.find(&keys[6], 0).unwrap();
-    let linked = || {
-        let inner = b.cache.inner.lock();
-        inner.linked_to(there.unit.slot).len()
-    };
-    assert!(b.cache.link(b.asked(from), there));
-    assert_eq!(linked(), 1);
+    // From a page that stays, one that leaves, and one that has left. The last one is of another run now.
+    let from = [0, 5, 7].map(|n| {
+        let away = keys[6].va_page.wrapping_sub(keys[n].va_page) as i64;
+        b.place(keys[n], &piece(8, away)).unwrap()
+    });
+    let back = b.place(keys[6], &piece(8, -6 * PAGE as i64)).unwrap();
+    let (there, first) = (b.find(&keys[6], 0).unwrap(), b.find(&keys[0], 0).unwrap());
+    b.cache.quiet(0);
+    b.cache.quiet(1);
+    b.cache.quiet(2);
+    let exits = from.map(|from| b.asked(from));
+    let is_straight = || from.map(|from| jump(from.host + 3) == there.host);
+    let own = b.asked(back);
+    let link = || exits.map(|exit| assert!(b.cache.link(exit, there)));
+    link();
+    assert!(b.cache.link(own, first));
+    assert_eq!(is_straight(), [true, true, false]);
+    assert_eq!(jump(back.host + 3), first.host);
     let next = others.next(b.cache.runs.as_ref().unwrap()).unwrap();
     assert_eq!(next, keys[6]);
     let thin = |most| {
         let mut inner = b.cache.inner.lock();
-        inner.thin(&next, most, regret::Bound::LinkRun)
+        inner.thin(&next, most, true)
     };
-    assert!(thin(0) && !thin(1));
-    assert_eq!(linked(), 0);
-    assert!(b.cache.link(b.asked(from), there));
+    assert!(thin(1) && !thin(1));
+    assert_eq!(is_straight(), [false; 3]);
+    link();
+    let by_gate = jump(from[2].host + 3);
+
+    part_on(&b, others, true);
+    // Nobody has to ask for where they lead.
+    let leads = |exit| {
+        let (level, exit) = b.cache.place_of(exit).unwrap();
+        b.cache.inner.lock().link_of(level, exit).is_some()
+    };
+    assert!(exits.into_iter().chain([own]).all(leads));
+    assert_eq!(from.map(|from| jump(from.host + 3)), [by_gate; 3]);
+    assert_ne!(jump(back.host + 3), first.host);
+    assert_eq!(gate(by_gate).2, Some(to));
+    // Once nobody can be there who has not found all, those that left together need no gate.
+    for cpu in 0..3 {
+        b.cache.quiet(cpu);
+    }
+    b.place(key(20, FAR), &piece(0, 0)).unwrap();
+    assert_eq!(is_straight(), [false, true, true]);
+}
+
+/// Whoever goes to a page by a lookup table finds the way that was there before the page came to another run, whichever entry it is.
+#[test]
+fn a_page_that_leaves_its_run_has_all_of_its_gates_ask_for_the_other_one() {
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let (keys, [from, to], others) = parting(&b);
+    let last = &keys[6];
+    b.place(*last, &entered_anywhere(8..13)).unwrap();
+    let table = b.table();
+    let ways = [0, 8, 9, 10, 11, 12].map(|word| {
+        let found = b.find(last, word).unwrap();
+        assert!(b.cache.enter(table, found));
+        let way = lookup(table, found.pc).host;
+        assert_eq!(gate(way), (found.host, found.pc, Some(from)));
+        (found, way)
+    });
     part_on(&b, others, false);
-    assert_eq!(b.cache.inner.lock().number(&next), Some(to));
-    assert_eq!(linked(), 0, "it leads there without a gate");
+    for (found, way) in ways {
+        assert_eq!(lookup(table, found.pc).host, way);
+        assert_eq!(gate(way), (found.host, found.pc, Some(to)));
+    }
 }
 
 #[test]
@@ -3675,22 +3720,28 @@ fn links_stay_in_a_context() {
     assert!(!b.cache.link(b.asked(from), to), "the exit goes elsewhere");
 }
 
+/// A unit without exits that is entered at each of these words.
+fn entered_anywhere(words: core::ops::Range<u32>) -> Unit {
+    let mut unit = piece(0, 0);
+    let row = unit.side[0];
+    unit.code = vec![0x90; 3 * words.len()];
+    unit.used = core::iter::once(words.clone()).collect();
+    unit.exits.clear();
+    let at = |word| (word, (word - words.start) * 3);
+    let entry = |(word, host)| EntryPoint { word, host };
+    unit.entries = words.clone().map(at).map(entry).collect();
+    let side = |(word, host)| Row { word, host, ..row };
+    unit.side = words.clone().map(at).map(side).collect();
+    unit
+}
+
 #[test]
 fn a_unit_has_gates_for_the_entries_that_somebody_came_to_and_they_go_with_it() {
     let (b, _) = marking();
     b.cache.away(1);
     let whose = key(1, B);
     let words = 0..5;
-    let mut unit = piece(0, 0);
-    let row = unit.side[0];
-    unit.code = vec![0x90; 15];
-    unit.used = core::iter::once(words.clone()).collect();
-    unit.exits.clear();
-    let at = |word| (word, word * 3);
-    let entry = |(word, host)| EntryPoint { word, host };
-    unit.entries = words.clone().map(at).map(entry).collect();
-    let side = |(word, host)| Row { word, host, ..row };
-    unit.side = words.clone().map(at).map(side).collect();
+    let unit = entered_anywhere(words.clone());
     b.cache.quiet(0);
     b.place(whose, &unit).unwrap();
     let without = b.cache.tally().code[0];

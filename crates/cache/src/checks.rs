@@ -328,7 +328,8 @@ impl Inner {
                 displacement_of(area, exit) == at && unit.address(word_of(area, exit)) == pc;
             let asks = host == area.run(exit - EXIT_CALL);
             let leads = || {
-                let to = self.link_of(level, exit)?.to;
+                let (link, unit) = (self.link_of(level, exit)?, unit);
+                let to = link.to();
                 if self.placed.of(to).region.is_some() {
                     return Some(self.is_way_to_region(to, pc, host));
                 }
@@ -341,7 +342,8 @@ impl Inner {
                 let is_straight = is_same || target.run() == unit.run() || page.number.is_none();
                 let goes_straight = host == self.host_of(level, start);
                 let goes_by_gate = start.way().is_err_and(|Gate(gate)| host == area.run(gate));
-                Some(goes_straight && is_straight || goes_by_gate)
+                let is_listed = link.is_straight() == goes_straight;
+                Some(is_listed && (goes_straight && is_straight || goes_by_gate))
             };
             let is_right = is_own && (asks || leads() == Some(true));
             (!is_right).then_some(Flaw::Exit { pc, host })

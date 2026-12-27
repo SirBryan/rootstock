@@ -192,6 +192,17 @@ pub(crate) fn gate_to(
     code
 }
 
+/// Where to write 4 bytes, and what, so that a gate asks for another byte from then on, which may be while somebody goes through it. How far
+/// the bytes are from the state register differs in the lower three bytes alone: [`Gates::marks`](crate::Gates::marks).
+pub(crate) fn ask_for(gate: u32, flag: u32) -> (u32, u32) {
+    let at = gate + GATE_FLAG;
+    if at.is_multiple_of(4) {
+        return (at, flag);
+    }
+    assert!(at % 4 == 1, "a gate where none is made");
+    (at - 1, flag << 8 | u32::from(GATE_OPCODE[1]))
+}
+
 /// The same for the first entry of a unit, in two parts. The first is right in front of the entry, which an open gate falls
 /// through to, so it is on the way there already and takes no jump and no line of its own. The other is at `shut`.
 pub(crate) fn front_gate(
@@ -286,18 +297,38 @@ mod tests {
     fn an_address_in_a_gate_is_told_from_one_beside_it() {
         const AT: u64 = 0x1_0000;
         let mut code = [0; 3 * GRAIN as usize];
-        code[32..60].copy_from_slice(&gate_to(AT + 32, 0, 0, 0, 0));
+        code[30..58].copy_from_slice(&gate_to(AT + 30, 0, 0, 0, 0));
         // And one in front of a unit, with its other part at the end of that.
         let unit = GRAIN + FRONT;
         let (front, end) = front_gate(AT + u64::from(unit), 0, 0, AT + 150, 0);
         put(&mut code, unit - FRONT_GATE_LEN, &front);
         put(&mut code, 150, &end);
         let into = |at| in_gate(AT + at, |at| code[(at - AT) as usize]);
-        for (start, shut) in [(32, 45), (67, 150)] {
+        for (start, shut) in [(30, 43), (67, 150)] {
             assert_eq!([start, start + 7].map(into), [Some(0), Some(7)]);
             assert_eq!([shut, shut + 10].map(into), [Some(GATE_SHUT), Some(23)]);
         }
         // No gate is there yet, and none can be.
-        assert_eq!([4, 31, 0, 60, 80].map(into), [None; 5]);
+        assert_eq!([2, 29, 0, 60, 80].map(into), [None; 5]);
+    }
+
+    #[test]
+    fn a_gate_asks_for_another_mark_by_one_aligned_store() {
+        const AT: u64 = 0x1_0000;
+        let [one, other] = [0x1234, 0x1_4321].map(|flag| {
+            let mut code = [0; 2 * GRAIN as usize];
+            put(&mut code, 30, &gate_to(AT + 30, 0, flag, 0, 0));
+            let unit = GRAIN + FRONT;
+            let (front, _) = front_gate(AT + u64::from(unit), flag, 0, AT, 0);
+            put(&mut code, unit - FRONT_GATE_LEN, &front);
+            code
+        });
+        let mut code = one;
+        for gate in [30, GRAIN + FRONT - FRONT_GATE_LEN] {
+            let (at, bytes) = ask_for(gate, 0x1_4321);
+            assert!(at.is_multiple_of(4));
+            put(&mut code, at, &bytes.to_le_bytes());
+        }
+        assert_eq!(code, other);
     }
 }

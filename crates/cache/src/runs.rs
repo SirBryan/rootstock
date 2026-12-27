@@ -36,17 +36,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use unit::{Ctx, SpaceId};
 
-use crate::links::displacement_of;
+use crate::links::Link;
 use crate::lock::{Guard, Lock, Waits};
 use crate::marks::{MARKS, Marks, Numbers};
 use crate::moments::{Dropped, Moments};
 use crate::orders::{self, step};
 use crate::parts::{PART, Wider, is_wide};
 use crate::placed::Chunked;
-use crate::x86::displacement;
+use crate::x86::ask_for;
 use crate::{
-    Block, Cache, Front, Inner, Key, Moment, NONE, PAGE, Start, around, level, slots_of,
-    without_gates,
+    Block, Cache, Front, Gate, Inner, Key, Moment, NONE, PAGE, Retired, Start, around, level,
+    slots_of,
 };
 
 /// How many pages back a vCPU can read. One that is further behind looks at the whole run.
@@ -550,6 +550,8 @@ pub(crate) struct Parting {
     /// `None`: none has left, and the first gets a number for all.
     to: Option<u32>,
     pages: Vec<Key>,
+    /// Those that have left.
+    gone: Vec<Key>,
 }
 
 impl Parting {
@@ -579,8 +581,13 @@ pub(crate) fn split(runs: &Runs, from: u32, mut pages: Vec<Key>) -> Option<Parti
             .filter(|key| pages.binary_search(key).is_err())
             .collect();
     }
-    let to = None;
-    (!pages.is_empty()).then_some(Parting { from, to, pages })
+    let (to, gone) = (None, Vec::new());
+    (!pages.is_empty()).then_some(Parting {
+        from,
+        to,
+        pages,
+        gone,
+    })
 }
 
 /// The run that a page comes to.
@@ -2039,7 +2046,7 @@ impl Cache {
         names.split[1] += 1;
         inner.renumber(&key, number, new);
         self.retire_regions(inner);
-        inner.check_leaves(number, &key, &[]);
+        inner.check_leaves(number, &key, &[], false);
         let (mut run, mut to) = (runs.run(number)?, runs.run(new)?);
         let by = run.pages.take(&key)?;
         to.pages.put(&key, by);
@@ -2058,8 +2065,29 @@ impl Cache {
                 runs.mark(new, &mut to, (cpu, vcpu), space, (None, is_wide));
             }
         }
+        drop((run, to));
         parting.to = Some(new);
-        (!parting.pages.is_empty()).then_some(parting)
+        self.goes_on(inner, key, parting)
+    }
+
+    /// A page has left its run. What is returned are the others, if there are any.
+    fn goes_on(&self, inner: &mut Inner, key: Key, mut parting: Parting) -> Option<Parting> {
+        parting.gone.push(key);
+        if !parting.pages.is_empty() {
+            return Some(parting);
+        }
+        self.have_parted(inner, parting.gone);
+        None
+    }
+
+    /// Pages have left their run together. Links from one to the other were made to go to gates, as nobody knew yet that the other would follow.
+    fn have_parted(&self, inner: &mut Inner, gone: Vec<Key>) {
+        if gone.len() > 1 {
+            let moment = self.moments.next();
+            for key in gone {
+                inner.retired.push_back((moment, Retired::Parted(key)));
+            }
+        }
     }
 
     /// The next of some pages that [`split`] names leaves its run, for the one where the first of them went. What is returned are the
@@ -2086,6 +2114,8 @@ impl Cache {
             let (mut run, mut to) = (runs.run(from)?, runs.run(into)?);
             // The last one may as well stay, and a run without pages is gone.
             if run.pages.all.len() == 1 || to.pages.all.is_empty() {
+                drop((run, to));
+                self.have_parted(inner, parting.gone);
                 return None;
             }
             let by = *run.pages.get(&key)?;
@@ -2115,7 +2145,7 @@ impl Cache {
         names.followed += 1;
         inner.renumber(&key, from, into);
         self.retire_regions(inner);
-        inner.check_leaves(from, &key, &[]);
+        inner.check_leaves(from, &key, &[], false);
         let left = {
             let (mut run, mut to) = (runs.run(from)?, runs.run(into)?);
             run.pages.take(&key);
@@ -2141,7 +2171,7 @@ impl Cache {
         {
             code.set_came(code.came().max(left));
         }
-        (!parting.pages.is_empty()).then_some(parting)
+        self.goes_on(inner, key, parting)
     }
 
     /// Addresses mean something else now (`tlbi`), for all vCPUs, in these spaces and for all that is global, or in every
@@ -2536,7 +2566,7 @@ impl Inner {
         gone: &[Start],
         moments: &Moments,
     ) -> Option<u32> {
-        self.check_leaves(number, key, gone);
+        self.check_leaves(number, key, gone, true);
         self.runs
             .as_mut()?
             .part(number, key, moments)
@@ -2544,8 +2574,9 @@ impl Inner {
     }
 
     /// Nothing in a run leads to a page's units, which are about to be of no run, or of another. What goes wrong if something does shows
-    /// in one order of steps of some hundreds, or thousands. Here tests and `checks` see it each time.
-    fn check_leaves(&self, number: u32, key: &Key, gone: &[Start]) {
+    /// in one order of steps of some hundreds, or thousands. Here tests and `checks` see it each time. If it only comes to another run, and
+    /// not `goes`, its gates ask for that one, so what leads to them may stay.
+    fn check_leaves(&self, number: u32, key: &Key, gone: &[Start], goes: bool) {
         if !cfg!(any(test, feature = "checks")) {
             return;
         }
@@ -2558,6 +2589,10 @@ impl Inner {
         let still = page.map_or(&[][..], |page| &page.starts);
         for start in gone.iter().chain(still) {
             for exit in self.linked_to(start.slot) {
+                let is_straight = self.link_of(level, exit).is_some_and(Link::is_straight);
+                if !is_straight && !goes {
+                    continue;
+                }
                 let from = self.exit(level, exit).map(|(_, from, _)| from);
                 let from = from.filter(|from| from.key != *key && from.run() == Some(number));
                 assert!(
@@ -2566,12 +2601,15 @@ impl Inner {
                     from.map(|from| from.key)
                 );
             }
+            if !goes {
+                continue;
+            }
             let (pc, host) = (key.pc(start.word), self.host_of(level, start));
             assert!(
                 !self.placed.knows(key.ctx, pc, host),
                 "vCPUs may still find {pc:#x} of {key:x?} as it leaves the run"
             );
-            if let Err(crate::Gate(gate)) = start.way() {
+            if let Err(Gate(gate)) = start.way() {
                 let way = self.code[level].area.run(gate);
                 let leads = |(place, _)| self.tables[level].area.entry(place).host == way;
                 assert!(
@@ -2582,8 +2620,8 @@ impl Inner {
         }
     }
 
-    /// A page of a run, `from`, is another's now, `to`. Links between the two runs ask, and so does all that leads there from
-    /// elsewhere.
+    /// A page of a run, `from`, is another's now, `to`. Its gates ask for that one's mark, whoever comes by them, and links that went straight
+    /// between the two runs go to gates. What vCPUs know of its units says which run they are of.
     fn renumber(&mut self, key: &Key, from: u32, to: u32) {
         self.cut_regions(key);
         let level = level(key.ctx);
@@ -2595,50 +2633,31 @@ impl Inner {
             code.set_run(to);
         }
         let starts = page.starts.to_vec();
-        // While it is known where the gates are.
-        self.clear_entries(key, &starts);
-        for &slot in &slots_of(&starts) {
-            // Whoever finds it by an old entry has either mark, or none.
-            self.placed.renumber(slot, to);
-            self.cut_across(level, slot, from);
-        }
-        if let Some(page) = self.pages.get_mut(key) {
-            without_gates(&self.code[level].area, &page.starts, &mut self.slots);
-        }
-    }
-
-    /// Cuts the links of a unit whose run is another now: all that go to a gate of it, and those that go straight between it
-    /// and its old run, `from`.
-    fn cut_across(&mut self, level: usize, slot: u32, from: u32) {
-        let its = self.placed.of(slot);
-        let (key, number) = (its.key, its.run());
-        let mut cut = Vec::new();
-        // Of other pages' links none is left if they were cut before, some at a time: this is for `let_in`, which has the lock for all.
-        for exit in self.linked_to(slot) {
-            if let Some((_, other, pc)) = self.exit(level, exit) {
-                let is_straight = self.is_straight(level, exit, slot, pc);
-                let stays = other.key == key || is_straight && other.run() == number;
-                if !stays {
-                    cut.push(exit);
+        if let Some(gates) = self.gates[level] {
+            for start in &starts {
+                if let Err(Gate(gate)) = start.way() {
+                    let (at, bytes) = ask_for(gate, gates.marks + to);
+                    self.code[level].area.store(at, bytes);
                 }
             }
         }
-        cut.extend(self.exits_of(slot).filter(|&exit| {
-            let link = self.link_of(level, exit);
-            link.is_some_and(|link| self.placed.of(link.to).run() == Some(from))
-        }));
-        for exit in cut {
-            self.ask_again(level, exit, regret::Bound::LinkRun);
+        for &slot in &slots_of(&starts) {
+            // Whoever finds it by an old entry has either mark, or none.
+            self.placed.renumber(slot, to);
         }
-    }
-
-    /// Whether an exit goes to the code of a unit at `pc`, and not to its gate.
-    fn is_straight(&self, level: usize, exit: u32, slot: u32, pc: u64) -> bool {
-        let area = &self.code[level].area;
-        let at = displacement_of(area, exit);
-        let start = self.start_of(slot, pc);
-        let to = start.and_then(|start| displacement(area.run(at), self.host_of(level, start)));
-        to == Some(area.load(at))
+        // Few are left, as they went some at a time before.
+        self.thin(key, usize::MAX, true);
+        for &slot in &slots_of(&starts) {
+            for exit in self.exits_of(slot) {
+                let link = self.link_of(level, exit);
+                let across = |link: &Link| {
+                    link.is_straight() && self.placed.of(link.to()).run() == Some(from)
+                };
+                if link.is_some_and(across) {
+                    self.bend(level, exit);
+                }
+            }
+        }
     }
 
     /// Gives back a unit's gates, that nobody can be at.

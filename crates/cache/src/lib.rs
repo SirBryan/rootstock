@@ -76,7 +76,7 @@ pub use image::maps::Homes;
 use image::{GRAIN, View, block};
 pub use image::{Image, PAGE, REGION_PAGES};
 pub use lines::{LINE, Lines};
-use links::{Links, displacement_of};
+use links::{Link, Links, displacement_of};
 pub use lock::Waits;
 use lock::{Guard, Line, Lock};
 use marks::Marks;
@@ -310,6 +310,15 @@ pub struct Gates {
     pub marks: u32,
     /// [`Stub::Walk`].
     pub walk: u64,
+}
+
+impl Gates {
+    /// How far all the marks are from the state register differs in the lower three bytes: a gate can be made to ask for another by one
+    /// aligned store of four, though the fourth is on the other side of it.
+    fn can_change(&self) -> bool {
+        let last = self.marks.checked_add(MARKS as u32 - 1);
+        last.is_some_and(|last| last >> 24 == self.marks >> 24)
+    }
 }
 
 /// The memory for one exception level.
@@ -724,8 +733,8 @@ struct Slot {
     exits: u32,
     /// The bytes of the stubs of its sites, behind those.
     sites: u32,
-    /// The first of the [links](links::Link) to it, or [`NONE`].
-    linked_here: u32,
+    /// The first of the [links](Link) to its gates, and of those that go past them, or [`NONE`].
+    linked_here: [u32; 2],
     /// Of a dropped unit the next one that was dropped with it, of a free slot the next free one, or [`NONE`].
     next: u32,
     /// The bytes of its own allocations.
@@ -750,13 +759,14 @@ enum Front {
     Old,
 }
 
-/// A place for two gates of a unit, of those that aren't in front of its code. At its start is how many it has, and the unit's block
-/// before it.
+/// A place for two gates of a unit, of those that aren't in front of its code. Behind them is how many it has, and the unit's block
+/// before it. The bytes in a gate that say which mark it asks for are aligned, as they are [written](Inner::renumber) while it is used.
 struct Block;
 
 impl Block {
     const LEN: u32 = GRAIN;
     const GATES: u32 = 2;
+    const HEAD: u32 = Block::LEN - 4;
 
     /// Offsets are multiples of the length, and so is what stands for [`NONE`].
     const fn head(before: u32, gates: u32) -> u32 {
@@ -765,18 +775,18 @@ impl Block {
 
     /// The block before this one, and how many gates it has.
     fn read(area: &Area, block: u32) -> (u32, u32) {
-        let head = area.load(block);
+        let head = area.load(block + Block::HEAD);
         let before = head & !(Block::LEN - 1);
         let none = before == Block::head(NONE, 0);
         (if none { NONE } else { before }, head & (Block::LEN - 1))
     }
 
     const fn gate(block: u32, n: u32) -> u32 {
-        block + 4 + n * GATE_LEN
+        block + 2 + n * GATE_LEN
     }
 }
 
-const _: () = assert!(Block::gate(0, Block::GATES) <= Block::LEN);
+const _: () = assert!(Block::gate(0, Block::GATES) <= Block::HEAD);
 
 /// How far into a gate the host address is, if it is in one, for an address in the code's area that no unit has. `byte` reads the
 /// area. From [`GATE_SHUT`] on, the gate was shut.
@@ -822,6 +832,8 @@ enum Retired {
     Units(Key, u32, Option<u8>),
     /// Nothing: from then on the links between a page and others of its run may go without gates.
     Came(Key),
+    /// The same for those from a page that left its run to others that did so with it.
+    Parted(Key),
     /// Of a run that went.
     Number(u32),
     Table {
@@ -1219,7 +1231,7 @@ impl Cache {
                 // copies than programs that run.
                 for unused in inner.unused(key, &self.moments) {
                     // One that all programs call may have thousands of links, and to cut all takes milliseconds.
-                    while inner.thin(&unused, LINKS_AT_ONCE, regret::Bound::LinkAsleep) {
+                    while inner.thin(&unused, LINKS_AT_ONCE, false) {
                         inner = inner.give_way();
                     }
                     if inner.is_unused(&unused, &self.moments) {
@@ -1238,10 +1250,10 @@ impl Cache {
                 Turn::Part(parting) => {
                     let mut left = Some(parting);
                     while let Some(mut parting) = left {
-                        // As above. What is cut goes in any case as the page leaves.
-                        let why = regret::Bound::LinkRun;
+                        // As above. What goes to a gate now has to in any case as the page leaves.
                         let next = parting.next(runs);
-                        let has_more = next.is_some_and(|key| inner.thin(&key, LINKS_AT_ONCE, why));
+                        let has_more =
+                            next.is_some_and(|key| inner.thin(&key, LINKS_AT_ONCE, true));
                         left = if has_more {
                             Some(parting)
                         } else {
@@ -2136,7 +2148,7 @@ impl Cache {
             // As in `find_by`. While the lock is given up the page may go, or fall asleep, and there is no second look at it below.
             if let Some(key) = &to
                 && inner.pages.get(key).is_some_and(|page| !page.asleep)
-                && inner.thin(key, LINKS_AT_ONCE, regret::Bound::LinkAsleep)
+                && inner.thin(key, LINKS_AT_ONCE, false)
             {
                 inner = inner.give_way();
                 continue;
@@ -2234,9 +2246,9 @@ impl Cache {
         {
             let frees = matches!(first, Retired::Table { .. })
                 || matches!(first, Retired::Units(_, slot, _) if *slot != NONE);
-            if let Retired::Came(key) = first {
-                let key = *key;
-                inner.straighten(&key, &self.moments);
+            if let Retired::Came(key) | Retired::Parted(key) = first {
+                let (key, all) = (*key, matches!(first, Retired::Came(_)));
+                inner.straighten(&key, all, &self.moments);
             }
             inner.reclaim_first();
             if frees {
@@ -2659,6 +2671,10 @@ impl Inner {
             None => self.records.enter(&key)?.0,
         };
         let at = room.keep();
+        assert!(
+            gates.is_none_or(|gates| gates.can_change()),
+            "marks are too far from each other"
+        );
         self.gates[level] = gates;
         let first = front.filter(|&(run, _)| number == Some(run));
         let first = first.map(|(_, word)| word);
@@ -2681,7 +2697,7 @@ impl Inner {
             len,
             exits,
             sites,
-            linked_here: NONE,
+            linked_here: [NONE; 2],
             next: NONE,
             notes: kept as u32,
             gates: NONE,
@@ -2831,6 +2847,7 @@ impl Inner {
         } else {
             self.way_to(&target, to)
         };
+        let is_past_gate = to_host == Some(to.host);
         let area = &self.code[level].area;
         let at = displacement_of(area, exit);
         let run = area.run(at);
@@ -2838,7 +2855,7 @@ impl Inner {
             self.linking[FULL] += 1;
             return false;
         };
-        self.add_link(level, exit, to.unit.slot, came);
+        self.add_link(level, exit, to.unit.slot, is_past_gate, came);
         self.code[level].area.store(at, distance);
         if !straight && from_run == target_run {
             // For [`Inner::straighten`]. Most pages that come to a run have none of these.
@@ -2908,8 +2925,8 @@ impl Inner {
             || from.run() == to.run() && has_come(from_slot) && has_come(to_slot)
     }
 
-    /// Has the links between a page and others of its run go there straight, if they may.
-    fn straighten(&mut self, key: &Key, moments: &Moments) {
+    /// Has the links from a page to others of its run go there straight, if they may, and if `all` those to it as well.
+    fn straighten(&mut self, key: &Key, all: bool, moments: &Moments) {
         let Some(page) = self.pages.get(key).filter(|page| !page.asleep) else {
             return;
         };
@@ -2918,16 +2935,20 @@ impl Inner {
             if !moments.passed(code.came()) {
                 return;
             }
-            code.set_bent(false);
+            if all {
+                code.set_bent(false);
+            }
         }
         let level = level(key.ctx);
         let mut links = Vec::new();
         for slot in slots_of(&page.starts) {
-            links.append(&mut self.linked_to(slot));
+            if all {
+                links.append(&mut self.linked_to(slot));
+            }
             links.extend(self.exits_of(slot));
         }
         for exit in links {
-            let Some(slot) = self.link_of(level, exit).map(|link| link.to) else {
+            let Some(slot) = self.link_of(level, exit).map(Link::to) else {
                 continue;
             };
             let Some((from_slot, from, pc)) = self.exit(level, exit) else {
@@ -2940,10 +2961,8 @@ impl Inner {
             let host = self
                 .start_of(slot, pc)
                 .map(|start| self.host_of(level, start));
-            let area = &mut self.code[level].area;
-            let at = displacement_of(area, exit);
-            if let Some(distance) = host.and_then(|host| displacement(area.run(at), host)) {
-                area.store(at, distance);
+            if let Some(host) = host {
+                self.turn_link(level, exit, host, true);
             }
         }
     }
@@ -3228,7 +3247,7 @@ impl Inner {
         );
         // Nothing leads there yet.
         area.copy(at, &code);
-        area.store(block, Block::head(before, n + 1));
+        area.store(block + Block::HEAD, Block::head(before, n + 1));
         *last = block;
         start.set_way(Err(Gate(at)));
         Some(area.run(at))
@@ -3439,7 +3458,7 @@ impl Inner {
         for (moment, retired) in self.retired.iter().rev() {
             match retired {
                 // Of an earlier moment than what is before it, maybe.
-                Retired::Came(_) => {}
+                Retired::Came(_) | Retired::Parted(_) => {}
                 // Nor in what was cut before that.
                 _ if *moment <= oldest => break,
                 Retired::Units(key, _, wide) if dropped.hits(key, *wide) => return *moment,
@@ -3462,7 +3481,7 @@ impl Inner {
                 }
                 return;
             }
-            Some((_, Retired::Came(_))) => return,
+            Some((_, Retired::Came(_) | Retired::Parted(_))) => return,
             Some((_, Retired::Units(key, first, _))) => {
                 self.places.parts.take(key.va_page);
                 first
