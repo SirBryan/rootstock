@@ -239,7 +239,7 @@ impl Inner {
             #[cfg(feature = "checks")]
             image: image.clone(),
         };
-        let memory = at / GRAIN * GRAIN;
+        let memory = at - REGION_FRONT;
         self.placed.put(slot, memory..memory + len, placed);
         for key in pages {
             if let Some(page) = self.pages.get_mut(key) {

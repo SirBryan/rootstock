@@ -49,8 +49,10 @@ pub(crate) const FRONT: u32 = 16;
 pub(crate) const FRONT_GATE_LEN: u32 = 13;
 pub(crate) const SHUT_LEN: u32 = 15;
 
-/// How far into its first [`GRAIN`] a region begins, right behind its gate: so all of the gate is in one line with the first code.
-pub(crate) const REGION_FRONT: u32 = 56;
+/// How far into its memory a region begins, right behind its gate. A multiple of 16, as [`FRONT`] is: constants of 16 bytes in the code
+/// are read in ways that fault anywhere else.
+pub(crate) const REGION_FRONT: u32 = 64;
+const _: () = assert!(FRONT % 16 == 0 && REGION_FRONT % 16 == 0);
 
 /// The displacement from the end of the 4 bytes at `at` to `to`.
 pub(crate) fn displacement(at: u64, to: u64) -> Option<u32> {

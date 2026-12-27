@@ -22,7 +22,7 @@ use crate::area::{Entry, load_16, store_16};
 use crate::chunks::CHUNK;
 use crate::orders::step;
 use crate::regions::Region;
-use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses};
+use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses, REGION_FRONT};
 use crate::{Area, Found, InRegion, Key, NONE, Origin, UnitId, level};
 use image::{GRAIN, Named, Notes};
 
@@ -46,6 +46,15 @@ pub(crate) struct Placed {
 impl Placed {
     pub(crate) fn notes(&self) -> Notes<'_> {
         Notes::of(&self.notes)
+    }
+
+    /// Where its memory begins, in which there is a gate in front of the code.
+    pub(crate) fn memory(&self) -> u32 {
+        if self.region.is_some() {
+            self.at - REGION_FRONT
+        } else {
+            self.at / GRAIN * GRAIN
+        }
     }
 
     /// The address of a word, counted from its page on.

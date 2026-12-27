@@ -802,17 +802,15 @@ pub fn in_gate(host: u64, byte: impl Fn(u64) -> u8) -> Option<u32> {
         return Some(GATE_SHUT + SHUT_JMP);
     }
     let grain = host & !(u64::from(GRAIN) - 1);
-    if host < grain + u64::from(REGION_FRONT)
-        && region_gates().any(|at| {
-            let gate = grain + u64::from(at);
-            let begins: &[u8] = if at == REGION_FRONT - FRONT_GATE_LEN {
-                &GATE_OPCODE
-            } else {
-                &REGION_OPCODE
-            };
-            gate <= host && has(gate, begins)
-        })
-    {
+    if region_gates().any(|at| {
+        let gate = grain + u64::from(at);
+        let begins: &[u8] = if at == REGION_FRONT - FRONT_GATE_LEN {
+            &GATE_OPCODE
+        } else {
+            &REGION_OPCODE
+        };
+        gate <= host && has(gate, begins)
+    }) {
         // A region's has no part of its own that is shut.
         return Some(0);
     }
@@ -3505,7 +3503,7 @@ impl Inner {
                 self.code[level].space.give(block, Block::LEN);
                 self.unfreed[level] -= Block::LEN;
             }
-            self.code[level].space.give(unit.at / GRAIN * GRAIN, len);
+            self.code[level].space.give(unit.memory(), len);
             self.unfreed[level] -= len.next_multiple_of(GRAIN);
             self.units -= 1;
             self.notes -= notes as usize;

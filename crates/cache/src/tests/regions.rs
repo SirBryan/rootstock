@@ -303,6 +303,15 @@ fn a_better_region_takes_the_place_of_one_at_the_same_word() {
     assert_eq!(b.cache.inner.lock().pages[&SECOND].regions.len(), 1);
 }
 
+/// As a quick unit's does: `vmovdqa` reads a constant behind the code.
+#[test]
+fn a_regions_code_begins_at_a_multiple_of_16() {
+    let two = two();
+    two.place_region(two.b.cache.now()).unwrap();
+    let (_, open, _) = gate_of(two.way());
+    assert_eq!([open, two.quick.host].map(|host| host % 16), [0; 2]);
+}
+
 #[test]
 fn a_row_of_a_region_is_of_the_page_that_its_word_is_in() {
     let two = two();
