@@ -1,13 +1,14 @@
 //! AES, SHA-1, SHA-2, SHA-3 and the products of polynomials.
 //!
 //! x86's instructions for AES and SHA do the same steps as ARM's, but cut elsewhere, and SHA's have the
-//! words in another order. The round functions of SHA-1 and SHA-256 are the runtime's where the host has
-//! no such instructions; those of SHA-512 are done in vector registers.
+//! words in another order. Where the host has none for SHA, the rounds of SHA-1 and SHA-256 are done in
+//! general registers, whose rotations leave their source alone; those of SHA-512 in vector registers.
 
 use a64::{Crypto2Op, Crypto3Op, Crypto4Op, Inst, Lanes, Size, V, V3LongOp, V3Op};
 
-use crate::asm::{RAX, Rm, Vm, Vop, Width, Xmm};
+use crate::asm::{Alu, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Vm, Vop, Width, Xmm};
 use crate::emit::{Done, Emitter, Uncovered};
+use crate::memory::above;
 use crate::vop::*;
 
 use super::{ByImmediate, PSLL, PSRL, SLLD, SLLDQ, SLLQ, SRLD, SRLDQ, SRLQ, of, shuffle, splat};
@@ -39,6 +40,20 @@ const MOST: u8 = 0b1110_1000;
 /// The lower half twice, and the halves in the other order, for `VPSHUFD`.
 const TWICE_LOWER: u8 = 0b01_00_01_00;
 const SWAPPED: u8 = 0b01_00_11_10;
+
+/// Where the rounds of SHA-256 and SHA-1 have their state, and SHA-256's one value more, beside the general scratch registers. The
+/// first are those that hold an ARM register least often.
+const ROUNDS_IN: [Gpr; 9] = [
+    Gpr(8),
+    Gpr(9),
+    Gpr(10),
+    Gpr(3),
+    Gpr(6),
+    Gpr(7),
+    Gpr(12),
+    Gpr(13),
+    Gpr(14),
+];
 
 /// SHA512H and SHA512H2 for the same rounds.
 struct Pair {
@@ -451,8 +466,32 @@ impl Emitter<'_> {
                 }
                 return Ok(());
             }
-            Sha1c | Sha1p | Sha1m | Sha256h | Sha256h2 => {
-                self.operate();
+            Sha256h | Sha256h2 => {
+                let first = op == Sha256h;
+                self.displace(&ROUNDS_IN);
+                let both = if first {
+                    self.other_half([d, n, m])
+                } else {
+                    None
+                };
+                let state = if first { [d, n] } else { [n, d] };
+                let new = self.four_rounds_in_general(state, m);
+                let (abcd, efgh) = new.split_at(4);
+                self.vector_from_words(d, if first { abcd } else { efgh });
+                if both.is_some() {
+                    self.vector_from_words(n, efgh);
+                }
+                self.put_back();
+                if let Some(Some((op, registers))) = both {
+                    return self.hash_of_three(op, registers);
+                }
+                return Ok(());
+            }
+            Sha1c | Sha1p | Sha1m => {
+                self.displace(&ROUNDS_IN[..5]);
+                let state = self.four_sha1_rounds(op, [d, n, m]);
+                self.vector_from_words(d, &state);
+                self.put_back();
                 return Ok(());
             }
             Sm3partw1 | Sm3partw2 | Sm4ekey => return Err(Uncovered),
@@ -509,6 +548,127 @@ impl Emitter<'_> {
         self.sha(SHA256RNDS2, t2, t1);
         self.vector1_imm(VPSHUFD, t0, t0, 0b1110);
         self.sha(SHA256RNDS2, t1, t2);
+    }
+
+    /// Where the words of a register can be read from: its place in the vCPU, or the scratch words with this number.
+    fn vector_words(&mut self, from: V, waiting: u8) -> impl Fn(usize) -> Mem + use<> {
+        let at = match self.vector_operand(from) {
+            Vm::Mem(slot) => slot,
+            _ => {
+                let [t0, ..] = self.vector_scratch();
+                let home = self.vector_read(from, t0);
+                self.asm.vector_store_all(Self::waiting(waiting), home);
+                Self::waiting(waiting)
+            }
+        };
+        move |n| above(at, 4 * n as i32)
+    }
+
+    /// The register = these four words, whose registers change. Not by way of memory: a load of 16 bytes would wait until the stores
+    /// of their parts are done.
+    fn vector_from_words(&mut self, to: V, words: &[Gpr]) {
+        let [t0, t1, _] = self.vector_scratch();
+        for (half, pair) in [t0, t1].into_iter().zip(words.chunks(2)) {
+            self.asm.shift(Width::B64, Shift::Shl, pair[1], 32);
+            self.asm.alu(Width::B64, Alu::Or, pair[1], pair[0]);
+            let from = Rm::Reg(pair[1]);
+            self.asm.vector_from(VMOVD, Width::B64, half, Xmm(0), from);
+        }
+        let home = self.vector_dest(to, t0);
+        self.asm.vector(VPUNPCKLQDQ, home, t0, t1);
+        self.vector_write(to, home);
+    }
+
+    /// `to += from ror a ^ from ror b ^ from ror c`.
+    fn add_sigma(&mut self, to: Gpr, from: Gpr, by: [u8; 3]) {
+        self.asm.rorx(Width::B32, RAX, from, by[0]);
+        for by in [by[1], by[2]] {
+            self.asm.rorx(Width::B32, RCX, from, by);
+            self.asm.alu(Width::B32, Alu::Xor, RAX, RCX);
+        }
+        self.asm.alu(Width::B32, Alu::Add, to, RAX);
+    }
+
+    /// `to += if ? then : other`, bit by bit.
+    fn add_chosen(&mut self, to: Gpr, [if_, then, other]: [Gpr; 3]) {
+        // No bit is in both parts.
+        self.asm.andn(Width::B32, RAX, if_, other);
+        self.asm.mov(Width::B32, RCX, if_);
+        self.asm.alu(Width::B32, Alu::And, RCX, then);
+        for part in [RAX, RCX] {
+            self.asm.alu(Width::B32, Alu::Add, to, part);
+        }
+    }
+
+    /// Four rounds of SHA-256 in [`ROUNDS_IN`], and the new state there: from A to H.
+    fn four_rounds_in_general(&mut self, [abcd, efgh]: [V; 2], words: V) -> [Gpr; 8] {
+        let [state @ .., last] = ROUNDS_IN;
+        let mut state: [Gpr; 8] = state;
+        let halves = [self.vector_words(abcd, 1), self.vector_words(efgh, 2)];
+        let words = self.vector_words(words, 0);
+        for (n, &register) in state.iter().enumerate() {
+            self.asm.mov(Width::B32, register, halves[n / 4](n % 4));
+        }
+        // What most of A, B and C have is B, but where A and B differ and B and C do as well. One round's A and B are the next one's
+        // B and C.
+        let mut differ = [last, RDX];
+        self.asm.mov(Width::B32, last, state[1]);
+        self.asm.alu(Width::B32, Alu::Xor, last, state[2]);
+        for round in 0..4 {
+            let [a, b, _, d, e, f, g, h] = state;
+            self.asm.alu(Width::B32, Alu::Add, h, words(round));
+            self.add_sigma(h, e, [6, 11, 25]);
+            self.add_chosen(h, [e, f, g]);
+            self.asm.alu(Width::B32, Alu::Add, d, h);
+            self.add_sigma(h, a, [2, 13, 22]);
+            let [before, now] = differ;
+            self.asm.mov(Width::B32, now, a);
+            self.asm.alu(Width::B32, Alu::Xor, now, b);
+            self.asm.alu(Width::B32, Alu::And, before, now);
+            self.asm.alu(Width::B32, Alu::Xor, before, b);
+            self.asm.alu(Width::B32, Alu::Add, h, before);
+            differ = [now, before];
+            state.rotate_right(1);
+        }
+        state
+    }
+
+    /// Four rounds of SHA-1 by the function of this instruction in [`ROUNDS_IN`], and the new A to D there.
+    fn four_sha1_rounds(&mut self, op: Crypto3Op, [abcd, e, words]: [V; 3]) -> [Gpr; 4] {
+        let [a, b, c, d, last, ..] = ROUNDS_IN;
+        let mut state = [a, b, c, d, last];
+        let (old, first) = (self.vector_words(abcd, 1), self.vector_words(e, 2));
+        let words = self.vector_words(words, 0);
+        for (n, register) in [a, b, c, d].into_iter().enumerate() {
+            self.asm.mov(Width::B32, register, old(n));
+        }
+        self.asm.mov(Width::B32, last, first(0));
+        for round in 0..4 {
+            let [a, b, c, d, e] = state;
+            self.asm.alu(Width::B32, Alu::Add, e, words(round));
+            self.asm.rorx(Width::B32, RAX, a, 27);
+            self.asm.alu(Width::B32, Alu::Add, e, RAX);
+            if op == Crypto3Op::Sha1c {
+                self.add_chosen(e, [b, c, d]);
+            } else {
+                self.asm.mov(Width::B32, RAX, b);
+                self.asm.alu(Width::B32, Alu::Xor, RAX, c);
+                if op == Crypto3Op::Sha1m {
+                    // Most have what B and C both have, or D where they differ.
+                    self.asm.mov(Width::B32, RCX, b);
+                    self.asm.alu(Width::B32, Alu::And, RCX, c);
+                    self.asm.alu(Width::B32, Alu::Add, e, RCX);
+                    self.asm.alu(Width::B32, Alu::And, RAX, d);
+                } else {
+                    self.asm.alu(Width::B32, Alu::Xor, RAX, d);
+                }
+                self.asm.alu(Width::B32, Alu::Add, e, RAX);
+            }
+            self.asm.rorx(Width::B32, b, b, 2);
+            state.rotate_right(1);
+        }
+        let [a, b, c, d, _] = state;
+        [a, b, c, d]
     }
 
     /// The same by x86's instruction for two rounds, which does what both of ARM's do together. Each gives it

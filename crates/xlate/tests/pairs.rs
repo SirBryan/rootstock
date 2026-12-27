@@ -434,24 +434,29 @@ fn halves_do_together_what_they_do_alone() {
 
 #[test]
 fn rounds_of_sha256_do_together_what_they_do_alone() {
+    together_as_alone(rounds, 750, Features::default()).unwrap();
     if is_x86_feature_detected!("sha") {
-        together_as_alone(rounds, 1_500, Features::SHA).unwrap();
+        together_as_alone(rounds, 750, Features::SHA).unwrap();
     }
 }
 
 #[test]
 fn hashes_between_pairs_do_what_they_do_alone_wherever_they_are_disturbed() {
-    if !is_x86_feature_detected!("sha") {
-        return;
+    hashes_between_pairs_as_alone(Features::default()).unwrap();
+    if is_x86_feature_detected!("sha") {
+        hashes_between_pairs_as_alone(Features::SHA).unwrap();
     }
+}
+
+fn hashes_between_pairs_as_alone(features: Features) -> Result<(), Error> {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
-    let plan = Plan::new(Features::SHA);
+    let plan = Plan::new(features);
     let translator = Either {
         translator: Translator::new(plan.clone()),
         plan: plan.clone(),
     };
-    let mut tester = Tester::by_hand(translator, plan).unwrap();
-    for _ in 0..150 {
+    let mut tester = Tester::by_hand(translator, plan)?;
+    for _ in 0..75 {
         let mut state = State {
             x: [0; 31],
             sp: 0,
@@ -471,6 +476,7 @@ fn hashes_between_pairs_do_what_they_do_alone_wherever_they_are_disturbed() {
         };
         assert_eq!(compare_program(&mut tester, &case), None);
     }
+    Ok(())
 }
 
 /// Compares many such programs, for a host with these features and one with AVX-512 too.
