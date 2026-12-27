@@ -427,8 +427,8 @@ struct Machine<'a> {
     faults: u32,
     /// How often each does.
     tries: u32,
-    /// The next unit ends with an `ERET` to this address, which the host does.
-    eret: Option<u64>,
+    /// The next unit ends with an `ERET` to this address and level, which the host does.
+    eret: Option<(u64, Ctx)>,
     /// The memory is a device's: the CPU never reads it, but [`Memory::read`] does.
     device: bool,
     /// How often the CPU was refused it.
@@ -654,10 +654,10 @@ impl Host for Machine<'_> {
         self.both_ready |= other.returns != 0;
         // As if this stay had been at the other level as well.
         *other = Ready { ctx, returns: 8 };
-        if let Some(to) = self.eret.take() {
-            vcpu.private.ctx = Ctx(0);
+        if let Some((to, level)) = self.eret.take() {
+            vcpu.private.ctx = level;
             frame.gpr[0] = to;
-            return Left::Stub(Stub::Lookup);
+            return Left::Back;
         }
         let left = self.execute(frame);
         frame.eflags &= !Frame::TRAP;
@@ -1478,27 +1478,31 @@ fn a_unit_ends_where_another_begins() {
     }
 }
 
-/// The host may do the `ERET` by itself, and finds no unit there.
+/// The host may do the `ERET` by itself, and finds no unit there. A kernel goes back into itself as well.
 #[test]
 fn what_an_eret_of_the_host_goes_on_in_the_middle_of_is_not_kept() {
-    let disk = Disk::default();
-    let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
-    ready(DEVICE, Some(&kept), |machine, vcpu, runtime, translator| {
-        translator.middles = true;
-        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
-        let mut states = machine.expected.iter().copied();
-        let (pc, x) = states.find(|(pc, _)| *pc == PAGE + 4 * 4).unwrap();
-        let before = (translator.made, kept.tally().made);
-        *vcpu = Vcpu::RESET;
-        (vcpu.cpu.pc, vcpu.private.ctx) = (PAGE, Ctx::EL1);
-        vcpu.cpu.x[..20].copy_from_slice(&x);
-        (machine.eret, machine.written) = (Some(pc), None);
-        assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
-        assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
-        // Of EL1 it is one. What the TLBI drops is in the file.
-        assert!(translator.made > before.0 + 1);
-        assert_eq!(kept.tally().made, before.1 + 1);
-    });
+    for level in [Ctx(0), Ctx::EL1] {
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, Room::of(8 << 20));
+        ready(DEVICE, Some(&kept), |machine, vcpu, runtime, translator| {
+            translator.middles = true;
+            vcpu.private.ctx = level;
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            let mut states = machine.expected.iter().copied();
+            let (pc, x) = states.find(|(pc, _)| *pc == PAGE + 4 * 4).unwrap();
+            let before = (translator.made, kept.tally().made);
+            *vcpu = Vcpu::RESET;
+            (vcpu.cpu.pc, vcpu.private.ctx) = (PAGE, Ctx::EL1);
+            vcpu.cpu.x[..20].copy_from_slice(&x);
+            (machine.eret, machine.written) = (Some((pc, level)), None);
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            // What the TLBI drops is in the file, and so is EL1's first one, if all ran there before.
+            let first = u32::from(level != Ctx::EL1);
+            assert!(translator.made > before.0 + first);
+            assert_eq!(kept.tally().made, before.1 + u64::from(first));
+        });
+    }
 }
 
 #[test]

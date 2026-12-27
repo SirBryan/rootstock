@@ -443,7 +443,7 @@ mod on {
     pub(crate) fn left(el1: bool, left: &Left) {
         about(What::Units(el1));
         tell_if_due(mine().turn(match left {
-            Left::Stub(Stub::Lookup) => What::Lookup,
+            Left::Back | Left::Stub(Stub::Lookup) => What::Lookup,
             Left::Stub(Stub::Link) => What::Link,
             Left::Stub(Stub::Walk) => What::Shut,
             Left::Stub(Stub::Mem(_)) => What::Memory,

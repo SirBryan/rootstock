@@ -86,7 +86,7 @@ const TRIES: u32 = 32;
 /// Who has the vCPU come for the code of an address.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asks {
-    /// The host, a link, or an `ERET` to EL0 that the host did by itself.
+    /// The host, a link, or an `ERET` that the host did by itself.
     Host,
     /// Code that has not found it in its table.
     Code,
@@ -495,7 +495,6 @@ impl<'a> Runtime<'a> {
                 let (slots, frame) = (&self.slots, &self.frame);
                 slots.spoil(&mut vcpu.cpu, frame, self.plan, origin.as_ref());
             }
-            let was_el1 = vcpu.private.ctx.has(Ctx::EL1);
             // SAFETY: `go` made the frame for an entry of a unit just found, and set the table and `rsp`.
             // After that only what a stub or a fault was to change did, and this vCPU has not been quiet.
             let left = unsafe { host.enter(vcpu, &mut self.frame) };
@@ -507,20 +506,18 @@ impl<'a> Runtime<'a> {
             vcpu.private.ready[level].returns = self.frame.gpr[usize::from(RETURNS)];
             let rip = self.frame.rip;
             let way = match left {
-                Left::Stub(stub @ (Stub::Lookup | Stub::Walk)) => {
+                Left::Back | Left::Stub(Stub::Lookup | Stub::Walk) => {
                     let pc = self.frame.gpr[0];
-                    let shut = stub == Stub::Walk;
+                    let shut = left == Left::Stub(Stub::Walk);
                     let known = (!shut).then(|| self.jump(vcpu, host, pc));
                     if let Some(found) = known.flatten() {
                         self.go_straight(found);
                         None
                     } else {
-                        self.asks = if shut {
-                            Asks::Gate
-                        } else if was_el1 && level == 0 {
-                            Asks::Host
-                        } else {
-                            Asks::Code
+                        self.asks = match left {
+                            Left::Back => Asks::Host,
+                            _ if shut => Asks::Gate,
+                            _ => Asks::Code,
                         };
                         self.store(vcpu, None, FlagsAt::Saved);
                         Some(Way::To(pc, None))

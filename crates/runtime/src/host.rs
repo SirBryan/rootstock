@@ -47,6 +47,9 @@ pub enum Left {
     /// It called a stub: [`Frame::rip`] is the address after the call, which is off the stack
     /// again. It jumps to [`Stub::Lookup`] and [`Stub::Walk`]; then `rip` means nothing.
     Stub(Stub),
+    /// The host has done an `ERET` by itself, and has not found the code where that leads. `rax` has the ARM address, as
+    /// for [`Stub::Lookup`].
+    Back,
     /// The CPU refused the memory access of the instruction at [`Frame::rip`], which did nothing.
     ///
     /// `None` if the CPU told no address, as x86 does (#GP) for two reasons: the address is not

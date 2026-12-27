@@ -792,7 +792,10 @@ fn go_on(
     let To { el, unit, returns } = look_up(vcpu, pc);
     counts::enter();
     let Some(unit) = unit else {
-        way.left.set(Some(Left::Stub(Stub::Lookup)));
+        way.left.set(Some(match what {
+            What::Eret => Left::Back,
+            _ => Left::Stub(Stub::Lookup),
+        }));
         way.to.set(pc);
         way.rsp.set(returns);
         return Short::Lookup;
