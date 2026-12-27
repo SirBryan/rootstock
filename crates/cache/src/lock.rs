@@ -165,41 +165,65 @@ impl<T> Drop for Guard<'_, T> {
 mod tests {
     extern crate std;
 
-    use core::time::Duration;
-    use std::thread::{scope, sleep, yield_now};
+    use core::cell::Cell;
+    use core::sync::atomic::AtomicBool;
+    use std::thread::{scope, yield_now};
 
     use super::*;
 
+    std::thread_local!(static NAME: Cell<u32> = const { Cell::new(1) });
+
     #[test]
     fn one_that_naps_while_it_waits_gets_the_lock_at_the_first_chance() {
+        const WAITER: u32 = 2;
+        // The waiter sleeps until the one that gives way has paused three times, and that one's pause then lasts until the
+        // waiter has had the lock: as naps of one length do, but by order and not by time.
+        static ASLEEP: AtomicBool = AtomicBool::new(false);
+        static AWAKE: AtomicBool = AtomicBool::new(false);
+        static HAD: AtomicBool = AtomicBool::new(false);
+        static PAUSES: AtomicU32 = AtomicU32::new(0);
+        fn until(is: &AtomicBool) {
+            while !is.load(Ordering::Relaxed) {
+                yield_now();
+            }
+        }
         let lock = Lock::new(0).waiting_by(Waits {
-            pause: |_| sleep(Duration::from_micros(20)),
-            ..Waits::SPINNING
+            name: || NAME.get(),
+            pause: |_| {
+                if NAME.get() == WAITER {
+                    ASLEEP.store(true, Ordering::Relaxed);
+                    until(&AWAKE);
+                } else if PAUSES.fetch_add(1, Ordering::Relaxed) == 2 {
+                    AWAKE.store(true, Ordering::Relaxed);
+                    until(&HAD);
+                }
+            },
         });
         scope(|scope| {
-            for _ in 0..20 {
-                let mut held = lock.lock();
-                let before = *held;
-                let waiter = scope.spawn(|| *lock.lock() += 1);
-                while lock.waiting.0.load(Ordering::Relaxed) == 0 {
-                    yield_now();
-                }
-                held = held.give_way();
-                assert_eq!(*held, before + 1);
-                drop(held);
-                waiter.join().unwrap();
-            }
+            let mut held = lock.lock();
+            scope.spawn(|| {
+                NAME.set(WAITER);
+                *lock.lock() += 1;
+                HAD.store(true, Ordering::Relaxed);
+            });
+            until(&ASLEEP);
+            held = held.give_way();
+            let had = *held;
+            // One that slept through its chance is not to hold up the test.
+            AWAKE.store(true, Ordering::Relaxed);
+            drop(held);
+            assert_eq!(had, 1);
         });
     }
 
     #[test]
     fn who_waits_is_told_who_has_the_lock() {
         static HOLDER: AtomicU32 = AtomicU32::new(0);
-        std::thread_local!(static NAME: core::cell::Cell<u32> = const { core::cell::Cell::new(7) });
         let lock = Lock::new(()).waiting_by(Waits {
             name: || NAME.get(),
             pause: |holder| HOLDER.store(holder, Ordering::Relaxed),
         });
+        NAME.set(7);
         let held = lock.lock();
         scope(|scope| {
             let waiter = scope.spawn(|| {
