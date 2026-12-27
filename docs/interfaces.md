@@ -756,10 +756,14 @@ Each vCPU has x86 tables of its own, a set for each address space (`Key`: the AS
   set may hold them, and only the set in use is looked at when one goes.
 - A process switch loads CR3; where the CPU has PCID it keeps entries, and the design needs none.
 - What a set misses of the `TLBI`s while it is not in use it reads from their log when it is used again. If the log has moved on too far, it starts empty.
+- **A `TLBI` by address for one ASID is for the other sets only where one of ARM's tables of the last level was written.** On an ARM CPU it takes global pages from every space, and macOS's libraries are global: as each program ends, a
+  `TLBI` over gigabytes names them all, and nothing of them has changed. So a vCPU knows for each 32 MiB of the low half where it has global pages which one table they come from, and the words of its 4 KiB pages as they were before the
+  first entry was read (see "Only what was written"). While all vCPUs keep a page and its word is still that one, the others don't hear of the `TLBI`. It is for all as before where two tables have been for the same 32 MiB, where a table is
+  not in 16 KiB pages, or beyond 512 times 32 MiB. The words are read behind the `TLBI`, and anew before the others are told.
 - **A `TLBI` for one vCPU** drops what ARM's tables no longer say, and leaves the rest: an ARM CPU may walk them again right behind it. The set in use is compared at once, the others when they are used
   again. macOS does one over the whole shared region at most switches between programs, and as a rule nothing has changed.
 - **Only what was written is compared again.** One of ARM's tables of the last level that was found unchanged a few times is read-only in every vCPU's x86 tables, although ARM lets it be written. The first store there faults:
-  the vCPU adds to the word of that 4 KiB, which all share, and may write from then on until its own next `TLBI` of all. Each x86 table remembers which of ARM's it was compared with, and that word: while both are the
+  the vCPU adds to the word of that 4 KiB, which all share, and may write from then on until its own next `TLBI` of all, or until it changes sets or sleeps, if the tables of libraries are waiting for it. Each x86 table remembers which of ARM's it was compared with, and that word: while both are the
   same nothing of it is read. **So whatever of the monitor's writes to the ARM system's memory by hand says so first**: `Shadow::writes`, inside `by_hand_with`. **What a device or the VMM writes is not seen.** A table that is in use is written by
   a CPU alone; what was written before it came into use is no matter. Of ARM's tables above the last level
   the kernel's are read-only in the same way, and a program's are walked each time.
