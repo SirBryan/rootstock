@@ -2219,13 +2219,18 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
     }
 }
 
-/// Two vCPUs drop all that a third has, each going through the vCPUs by itself. The one whose `dsb` ends first may find that
-/// the other has just taken from the third what it was to take, and has to wait for that one to let go of it as well.
+/// Two vCPUs drop all that a third has, or its page, each going through the vCPUs by itself. The one whose `dsb` ends first may find
+/// that the other has just taken from the third what it was to take, and has to wait for that one to let go of it as well.
 #[test]
 fn a_tlbi_waits_for_who_is_made_to_leave_by_another_one_at_the_same_time() {
     // Behind its `dsb` it comes here by itself, by the mark, and goes along inside the page.
     let along = [Run(0), Run(4), Run(8), Run(12)];
-    for drop in [Drop::All, Drop::Asid(1)] {
+    let its = Drop::Page {
+        va: 0,
+        asid: Some(1),
+        last: true,
+    };
+    for drop in [Drop::All, Drop::Asid(1), its] {
         let change = [
             Await(2),
             Write(last(0), page(frame(9), false)),
