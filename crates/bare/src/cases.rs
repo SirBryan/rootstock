@@ -6,6 +6,7 @@
 //! has counted from the one line to the other. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
 mod calls;
+mod click;
 pub(crate) mod common;
 mod far;
 mod kernel_calls;
@@ -29,6 +30,8 @@ pub(crate) fn run(number: usize, name: &str) {
         "kernel-calls" => kernel_calls::run(),
         "kicks" => kicks::run(),
         "lookup" => lookup::run(),
+        "click" => click::click(),
+        "opening" => click::opening(),
         "switch" => switch::run(),
         "page" => page::run(),
         "range" => range::run(),
@@ -39,6 +42,7 @@ pub(crate) fn run(number: usize, name: &str) {
 /// What the other vCPUs do once started.
 pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
+        "click" | "opening" => click::other(number),
         "kicks" => kicks::other(),
         "page" => page::other(),
         _ => {

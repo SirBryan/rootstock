@@ -55,10 +55,12 @@ Below the times stands what the CPU counted meanwhile for each of what was measu
 cycles and instructions; slots for operations that got no code (`no code`); branches that nothing foretold (`unseen`),
 that were foretold wrongly (`wrong`), and the returns and other jumps to an address among these; branches taken; code
 that was in no cache of decoded operations, not in L1 and not in L2; addresses of code that only the second TLB had or
-neither, and of data that neither had; data that was not in L1; loads that waited for a store they overlap; cycles
-that retired nothing. Cycles and instructions are the middle of 5 starts, the others from one start each. All that the
-vCPU did from the line `begin` to the line `end` is in them, but not what the host did meanwhile: cycles that don't
-fit the time say that the case did other things between its samples. That needs a Zen 4 CPU whose KVM gives guests its
+neither, and of data that neither had; data that was not in L1; loads that waited for a store they overlap; cycles that
+retired nothing. Cycles and instructions are the middle of 5 starts, the others from one start each. All that the vCPU
+did from the line `begin` to the line `end` is in them, but not what the host did meanwhile: cycles that don't fit the
+time say that the case did other things between its samples. On a host with other work, compare the cycles: they stand
+still while the host runs others, and the times don't. A count from a single start differs by 15 % between two runs of
+one monitor: run the case five times before you compare those. All of this needs a Zen 4 CPU whose KVM gives guests its
 counters.
 
 | Case | Shape |
@@ -68,6 +70,8 @@ counters.
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
 | `kicks` | A vCPU does a `TLBI` by address and a `DSB` for a page, of code or not, while three others run code that has nothing to do with it, is in the same program, or in the page's run. It also says what that costs them |
 | `lookup` | Calls through a register to 64 up to 32,000 places all over 64 MiB of code, some of them much more often than others, and to libraries that begin at like addresses |
+| `click` | A click on a menu of a desktop, on 4 vCPUs: a chain of 1,400 pieces of work on the first, through code all over the libraries of several programs and the kernel's, and light work beside it that is handed to vCPUs that sleep. Pages, programs and the timer come between as often as there. The caches are swept before each round. Then the same with one of these left out at a time, or with more or fewer changes to a program with other libraries, after which a `TLBI` for a range has the vCPU find all that it runs again |
+| `opening` | The same for the start of a large program: its threads are on all vCPUs, and its own pages of code go and come all the time |
 | `switch` | A vCPU goes round 16 programs that share six libraries, each in a run of code of its own |
 | `range` | A `TLBI` of a range for every ASID on the own vCPU alone, and then 400 runs of 10 pages that have not changed |
 | `page` | A `TLBI` for one page of a run, which has not changed, and then the whole run on three other vCPUs |
