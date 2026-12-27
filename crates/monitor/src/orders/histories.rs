@@ -1996,6 +1996,35 @@ fn a_tlbi_waits_for_who_is_still_in_code_that_made_room() {
         ],
         units: 8,
     });
+
+    // The same while the page is on its way out: the `TLBI` waits for no lock, as its vCPU has the kernel's code for it.
+    let needs = |n: Range<u64>| n.map(|n| Run(n * 4));
+    let change = |to| {
+        let entry = Write(last(1), page(frame(to), false));
+        [entry, Dsb, all_at(PART, EVERYWHERE), Dsb]
+    };
+    let there = [Run(PART), Tell, Await(3), Start, Run(PART), Run(PART)];
+    let history = History {
+        words: tables(&[&[None, Some(1)], &[Some(0)], &[None]], false),
+        cpus: vec![
+            (A, [&[Await(1)], &there[..]].concat()),
+            (
+                B,
+                [Await(2)]
+                    .into_iter()
+                    .chain(needs(0..6))
+                    .chain([Tell, Await(4)])
+                    .chain(needs(6..12))
+                    .collect(),
+            ),
+            (
+                C,
+                [&change(4)[..], &[Run(0), Tell, Await(4)], &change(9)].concat(),
+            ),
+        ],
+        units: 8,
+    };
+    hold_stops(&history, &[(0, 1, 12), (1, 1, 200)], &[2, 0, 1]);
 }
 
 /// A page's code changes, and what was made of it goes, as the next one looks for it. A vCPU is still in there, whom a `TLBI`
