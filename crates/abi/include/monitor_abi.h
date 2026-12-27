@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define MONITOR_MAGIC 0x00726f74696e6f6dULL
-#define MONITOR_VERSION 3
+#define MONITOR_VERSION 4
 #define MONITOR_LOW_END 0xfec00000ULL
 #define MONITOR_VECTOR 0xe0
 #define MONITOR_PORT 0x5e00
@@ -53,7 +53,7 @@ typedef struct MonitorBoot {
     MonitorSpan firmware;
 } MonitorBoot;
 
-#define MONITOR_LOG_LEN (16384 - 312)
+#define MONITOR_LOG_LEN (16384 - 448)
 
 typedef struct MonitorShared {
     uint64_t level[16];
@@ -65,6 +65,8 @@ typedef struct MonitorShared {
     uint64_t save_at;
     uint64_t save_len;
     uint64_t saved;
+    uint64_t plain[8][2];
+    uint64_t plain_changes;
     uint64_t log_end;
     uint8_t log[MONITOR_LOG_LEN];
 } MonitorShared;
@@ -120,7 +122,8 @@ static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");
 static_assert(offsetof(MonitorShared, irq_cpu) == 256, "irq_cpu");
 static_assert(offsetof(MonitorShared, registers_at) == 264, "registers_at");
 static_assert(offsetof(MonitorShared, save_at) == 280, "save_at");
-static_assert(offsetof(MonitorShared, log) == 312, "log");
+static_assert(offsetof(MonitorShared, plain) == 304, "plain");
+static_assert(offsetof(MonitorShared, log) == 448, "log");
 static_assert(sizeof(MonitorRegisters) == 936, "MonitorRegisters");
 static_assert(offsetof(MonitorRegisters, sp_el0) == 248, "sp_el0");
 static_assert(offsetof(MonitorRegisters, fpcr) == 280, "fpcr");

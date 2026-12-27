@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 /// "monitor\0"
 pub const MAGIC: u64 = u64::from_le_bytes(*b"monitor\0");
 /// Counted up by any change of this file that the other side can notice.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
@@ -145,12 +145,21 @@ pub struct Shared {
     /// How many batches the VMM is done with since this start or reset. It counts one also where the file took none of it, for want of
     /// room or a file: the next start then simply does not find it.
     pub saved: AtomicU64,
+    /// Memory that a device has and that is plain memory of the VM too, such as a screen's: where it begins in ARM-physical addresses, and
+    /// its length. It lies below 4 GiB, apart from `ram` and `firmware`, and both numbers are multiples of 64 KiB. A length of 0: no such
+    /// one. The monitor lets ARM code reach it as it does the RAM, whatever kind of memory ARM's own tables say it is. What is
+    /// not here works too, by an exit for each access or by hand.
+    ///
+    /// The VMM writes here while no vCPU runs, adds 1 to `plain_changes`, and sends every vCPU [`VECTOR`] before one runs on.
+    pub plain: [[AtomicU64; 2]; 8],
+    /// How often `plain` has changed. Each vCPU takes its interrupt before it goes on with ARM code, and gives up all it has mapped.
+    pub plain_changes: AtomicU64,
     /// Bytes ever written to the log; the next goes to this modulo its length. The VMM prints what is new at [`Call::Log`].
     pub log_end: AtomicU64,
     pub log: Log,
 }
 
-pub const LOG_LEN: usize = 16384 - 312;
+pub const LOG_LEN: usize = 16384 - 448;
 #[repr(transparent)]
 pub struct Log(pub [core::cell::UnsafeCell<u8>; LOG_LEN]);
 /// SAFETY: one writer at a time, under the monitor's own lock; the VMM is outside of Rust's view.
@@ -267,9 +276,13 @@ const _: () = {
     assert!(
         offset_of!(Shared, save_len) == 288
             && offset_of!(Shared, saved) == 296
-            && offset_of!(Shared, log_end) == 304
+            && offset_of!(Shared, plain) == 304
     );
-    assert!(offset_of!(Shared, log) == 312);
+    assert!(
+        offset_of!(Shared, plain_changes) == 432
+            && offset_of!(Shared, log_end) == 440
+            && offset_of!(Shared, log) == 448
+    );
     assert!(
         size_of::<Registers>() == 936
             && offset_of!(Registers, sp_el0) == 248
