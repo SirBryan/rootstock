@@ -384,6 +384,8 @@ pub(crate) struct Guest {
     pub(crate) turns_over: bool,
     /// Pages for tables that nothing leads to.
     spare: Vec<u64>,
+    /// The addresses, and their bits, that the last changes were for. A CPU that has missed one goes wrong there and nowhere else.
+    recent: VecDeque<(u64, u32)>,
     /// The words of the tables that aren't 0, as they will be when all stores that were planned are done.
     known: BTreeMap<u64, u64>,
     pages: Vec<Page>,
@@ -450,6 +452,7 @@ impl Guest {
             turns_over: random.one_in(2),
             // The last page is left alone.
             spare: vec![TABLES_END - 2 * PAGE, TABLES_END - 3 * PAGE],
+            recent: VecDeque::new(),
             known: BTreeMap::new(),
             pages: Vec::new(),
             changes: Vec::new(),
@@ -701,8 +704,26 @@ impl Guest {
         }
     }
 
-    /// An address for an access in `space`: mostly one that is mapped there.
+    /// An address for an access in `space`: mostly one that is mapped there, or was until a moment ago.
     pub(crate) fn address_in(&self, random: &mut Random, space: usize) -> u64 {
+        if !self.recent.is_empty() && random.one_in(3) {
+            let (va, bits) = self.recent[random.below(self.recent.len())];
+            let near = |slot: &&Slot| {
+                let bits = bits.max(slot.bits);
+                slot.va >> bits == va >> bits && self.regions[slot.region].spaces.contains(&space)
+            };
+            let slots: Vec<_> = self.slots.iter().filter(near).collect();
+            if !slots.is_empty() {
+                let slot = random.pick(&slots);
+                // Of what was for a block, also where no smaller page is.
+                let (va, bits) = if bits == BLOCK_BITS && random.one_in(2) {
+                    (va, bits)
+                } else {
+                    (slot.va, slot.bits)
+                };
+                return va + (random.next() & ((1 << bits) - 1));
+            }
+        }
         for _ in 0..8 {
             let n = self.a_slot(random);
             let slot = &self.slots[n];
@@ -1734,10 +1755,17 @@ impl Guest {
             }
             // A page of a block stands for all of it. Of a run of 128 each has to be named: a CPU may have them one by one.
             4..=8 if bits == BLOCK_BITS && !is_table => {
-                let page = random.next() & ((1 << bits) - 1) & !(PAGE - 1);
+                // Also one where a CPU may have a page of the table in place of the block by now.
+                let in_it = |slot: &&Slot| slot.va >> bits == va >> bits;
+                let slots: Vec<_> = self.slots.iter().filter(in_it).collect();
+                let page = if random.one_in(2) {
+                    random.pick(&slots).va
+                } else {
+                    va + (random.next() & ((1 << bits) - 1) & !(PAGE - 1))
+                };
                 vec![Op::Range {
                     asid,
-                    va: va + page,
+                    va: page,
                     len: PAGE,
                 }]
             }
@@ -1766,6 +1794,15 @@ impl Guest {
             return Vec::new();
         }
         self.counts.changes += 1;
+        /// More are too many for any of them to be met.
+        const RECENT: usize = 6;
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(match self.changes[change].target {
+            Target::Mapping { va, bits, .. } | Target::Upper { va, bits, .. } => (va, bits),
+            Target::Space(_) => (0, NEAR_BITS),
+        });
         let stores = self.after(random, change);
         self.note(&stores);
         stores
