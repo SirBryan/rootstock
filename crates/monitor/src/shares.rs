@@ -3,8 +3,9 @@
 //! [`divide`] gives five eighths of all to the heap and three to translated code. A desktop of macOS 26 with a few apps ran 613,000
 //! units with 990 bytes of code each, and 2,040 of what is kept about one, so the heap ran full while over
 //! half of the memory for code was empty. Of that for code the kernel's has a sixth, some three times what
-//! its code took, and in each part an eighth is for lookup tables, of which that desktop filled a third. A
-//! machine with little memory gives the kernel more, as each part needs so much for its tables ([`code`](crate::code)).
+//! its code took, and in each part an eighth is for lookup tables, of which that desktop filled a third.
+//! With little memory it is not notes that run out, but the lookup tables, of which one for many spaces has 1 MiB. So up to
+//! 64 MiB half of all is for code, a quarter of that the kernel's, and a quarter of each part for its tables.
 //!
 //! The x86 page tables come first, once: half of the heap, or 32 MiB for each vCPU if that is less
 //! ([`tables::make`](crate::tables::make)). They reuse their own frames and ask for no more. [`Shares`] divides the rest:
@@ -39,8 +40,20 @@ pub(crate) struct Shares {
 /// Where the memory for translated code is to begin, if the VMM gave the heap in `heap` and right behind it that for code up to `end`: where
 /// one ends and the other begins is for the monitor to say.
 pub(crate) fn divide(heap: u64, end: u64) -> u64 {
+    let all = end - heap;
+    let code = (all / 8 * 3).max((all / 2).min(64 * MIB));
     // It is mapped with large pages.
-    (end - (end - heap) / 8 * 3).next_multiple_of(2 * MIB)
+    (end - code).next_multiple_of(2 * MIB)
+}
+
+/// How much of the memory for translated code is the kernel's.
+pub(crate) fn kernel(code: u64) -> u64 {
+    (code / 6).max((code / 4).min(16 * MIB))
+}
+
+/// How much of one level's part of that is for its lookup tables.
+pub(crate) fn lookups(part: u64) -> u64 {
+    (part / 8).max((part / 4).min(12 * MIB))
 }
 
 const MIB: u64 = 1 << 20;
@@ -68,7 +81,21 @@ mod tests {
     #[test]
     fn three_eighths_of_heap_and_cache_are_for_code() {
         assert_eq!(divide(7 * MIB, 4096 * MIB), 2564 * MIB);
-        assert_eq!(divide(8 * MIB, 136 * MIB), 88 * MIB);
+        assert_eq!(
+            [kernel(1536 * MIB), lookups(1280 * MIB)],
+            [256, 160].map(|mib| mib * MIB)
+        );
+    }
+
+    #[test]
+    fn a_machine_with_little_memory_has_enough_for_its_lookup_tables() {
+        // What the tests' machines have: 64 MiB of each.
+        let start = divide(8 * MIB, 136 * MIB);
+        let code = 136 * MIB - start;
+        let kernel = kernel(code);
+        let parts = [code - kernel, kernel];
+        assert_eq!([start, code], [72 * MIB, 64 * MIB]);
+        assert_eq!(parts.map(lookups), [12 * MIB, 4 * MIB]);
     }
 
     #[test]
