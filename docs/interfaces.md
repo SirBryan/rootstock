@@ -698,19 +698,23 @@ pub fn improve(asked: &Improve<'_>, out: &mut Unit) -> Result<(), No>; // `Err`:
 pub struct Improve<'a> {
     pub words: &'a [u32],   // copies of all its pages, one after the other. The way begins in the first
     pub pages: &'a [i64],   // how far each is from the first, in bytes. The region is good only where they are at these distances
-    pub entry: u32,         // the head of a loop
+    pub entry: u32,         // a word that runs often: a loop's head, or where a way through some functions begins
     pub ctx: Ctx,
     pub tagged: &'a [u16],  // loads and stores that have met an address with a tag
     pub plan: &'a Plan,
     pub path: &'a [u16],    // the words that ran one after the other from there on, some turns of the loop
+    pub must_pay: bool,     // refuse a region that by its counts is no faster than the quick version (`No::Slower`)
 }
 ```
 
 It takes copies and gives a unit. It knows no address, no lock and nothing of the monitor, so it runs the same in a test. Whatever `path` says, the region does what the words do: a wrong way is only one that is left again.
-There is none if nothing closes to a loop, a way comes to an instruction that it leaves to the quick version, or the values don't fit in the registers and the vCPU's scratch words.
+There is none if the way is too short for one, comes at once to an instruction that is left to the quick version, or the values don't fit in the registers and the vCPU's scratch words.
+
+**A region that is no faster never takes the quick version's place**, if `must_pay` is set. Both versions of the path's words are at hand, so their code is compared: the bytes that all turns run through in quick units, against those in the region.
+Added to the first are what a jump from unit to unit takes, more for one that looks an address up, and to the second what each turn that leaves a loop takes, and the end of a way without one. It has to be a sixteenth less. Whoever asks counts the refusals (`No::Slower`).
 
 <a id="regions"></a>**What it gives is a region: one way through the code, the one that is taken most.** It is entered at one word like any unit, in the plan with the flags saved: at `entry` or, where the instruction there may have to leave in front of itself, at a later word of the way (`Unit.entries`), as the way out would lead to the gate again. So the quick version needs a unit that begins there. From there it follows the usual side of each branch, goes into the functions that are called and out of them again,
-and over an indirect branch to its usual target, behind a comparison of the address (a guard). At a loop's head it closes. What is taken less often has a second way in the region, up to where it meets the first one again, or leaves it. So a region has:
+and over an indirect branch to its usual target, behind a comparison of the address (a guard). At a loop's head it closes. Where the path closes to no loop, **the region is a way without one**: from `entry` through the calls that it makes up to its own function's return, a second visit of the same branch backwards, 256 instructions, or the first word that the path or the optimizer doesn't know. There it goes out like at any way out. What is taken less often has a second way in the region, up to where it meets the first one again, or leaves it. So a region has:
 - **Words of up to 8 pages.** `Unit.used`, `entries` and `Row.word` count them through these pages, 4,096 for each, wherever they are: word 4,096 is the first one of the second page. So a word has 16 bits there as in every unit, and `Image::new` takes the copies of the pages one after the other. The first page is the one that the region is entered in. What
   is counted in bytes, `Exit.target` and `Reloc::GuestPc`, is real, from the start of the first page. The image names each further page: its distance and its `PageDigest`, by which it is looked for. It is good only where all of them are at these distances
   and have the words it was made from, by one SHA-256 digest of these words of all its pages, as each unit has one of its own.
@@ -727,6 +731,7 @@ and over an indirect branch to its usual target, behind a comparison of the addr
   only where it runs out of registers or at a way out, so the map says how to work a value out that is nowhere (`RegisterMap::made`): `Sum { reg, add }`, what a host register has plus a number; `Added(by)`, the same of the register's own place in the vCPU; `Kept { word, add }` of one of the vCPU's scratch words; `Value(i64)`; and `Pc(i32)`, an address so
   many bytes from the first page. NZCV comes from the operands of a comparison (`FlagsAt::Of`), of one and up to two CCMPs behind it, each with its condition and its own flags (`Chain`), or is in its saved form where an operand would be (`Word`). An operand has a home like a register, or `Register { arm, add }`: what that ARM register has once all of them are
   worked out, plus a number. Whoever takes the registers from a stop does all this once (`Origin::region`), as with `Smallest` now. Where nobody reads NZCV any more before it is written, a row may say `Saved` and have something else there, as a quick unit's does.
+- **An address may have a tag**, which ARM ignores and x86 does not: in a context with `Ctx::TBI`, at the words in `tagged`, the region takes it out, once for each value, and the register keeps its tag. At any other word a tag faults, the quick version does that instruction, and whoever counts these faults asks for the region again with the word in `tagged`.
 - **An instruction that the optimizer has no form for is the quick unit's code** (vector instructions, floating point, atomics, division), with the general registers where the region has them and the vector registers in the plan, where they
   are all through a region. What that code would do by a stub is a way out in front of the instruction: the quick version does it. An instruction whose code always asks a stub, or has rows of its own, ends the way.
 - **No row of it is `enter`.** After a fault that is mended, an interrupt, or an instruction done by hand, the vCPU goes on in the quick version, at the word where it was, with the registers in the plan.
