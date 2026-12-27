@@ -13,7 +13,7 @@ use std::{format, println};
 
 use crate::CONSTANTS;
 
-const CRATES: [&str; 4] = ["cache", "mmu", "monitor", "runtime"];
+const CRATES: [&str; 5] = ["cache", "image", "mmu", "monitor", "runtime"];
 
 /// Files that only look at the rest, by how their paths begin.
 const LOOK: [&str; 11] = [
@@ -73,11 +73,9 @@ const OTHERS: &[(&str, &[&str])] = &[
         "The size of something, or a number that stands for something",
         &[
             "cache/chunks.rs EACH",
-            "cache/extents.rs GRAIN",
-            "cache/image.rs RELOC",
+            "image/image.rs RELOC",
             "cache/lib.rs GATES",
             "cache/lib.rs LEN",
-            "cache/lib.rs PAGE",
             "cache/lines.rs LINE",
             "cache/lines.rs LINES",
             "cache/pages/record.rs ASLEEP",
@@ -85,21 +83,21 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/queue.rs BLOCK",
             "cache/queue.rs EACH",
             "cache/regions.rs WORDS",
-            "cache/sha256.rs BLOCK",
-            "cache/sha256.rs UNKNOWN",
-            "cache/side.rs LEN",
-            "cache/side.rs WIDE",
-            "cache/side.rs WIDE",
-            "cache/side/forms.rs COUNT",
-            "cache/source.rs DIGEST",
-            "cache/source.rs FEW",
+            "image/sha256.rs BLOCK",
+            "image/sha256.rs UNKNOWN",
+            "image/side.rs LEN",
+            "image/side.rs WIDE",
+            "image/side.rs WIDE",
+            "image/side/forms.rs COUNT",
+            "image/source.rs DIGEST",
+            "image/source.rs FEW",
             "cache/store.rs ALIGN",
             "cache/store.rs FIXED",
             "cache/store.rs HEADER",
             "cache/store.rs IDENTITY",
             "cache/store.rs INDEX_ROW",
             "cache/store.rs LONGEST",
-            "cache/store/join.rs WORDS",
+            "image/join.rs WORDS",
             "cache/store/kept.rs NEW",
             "cache/store/ring.rs HEAD",
             "cache/store/sums.rs BLOCK",
@@ -147,11 +145,11 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/runs.rs LOOKED_AT",
             "cache/runs.rs PIECE",
             "cache/runs.rs TOGETHER",
-            "cache/side.rs MOST",
-            "cache/side.rs MOST",
+            "image/side.rs MOST",
+            "image/side.rs MOST",
             "cache/store.rs MOST",
             "cache/store.rs MOST_ROWS",
-            "cache/store/join.rs MOST",
+            "image/join.rs MOST",
             "cache/store/ring.rs HEADS",
             "cache/store/table.rs STEP",
             "cache/store/table.rs TRIES",
@@ -177,7 +175,7 @@ const OTHERS: &[(&str, &[&str])] = &[
         "How things are spread over places that hold any number, or a number of them alone",
         &[
             "cache/frames.rs PLACES",
-            "cache/maps.rs RUN",
+            "image/maps.rs RUN",
             "cache/pages/index.rs WORDS",
             "cache/parts.rs PAGES",
             "cache/parts.rs PLACES",
@@ -208,7 +206,7 @@ const OTHERS: &[(&str, &[&str])] = &[
     ),
     (
         "Whoever makes a region ends it there, and goes on from it by a jump",
-        &["cache/regions.rs REGION_PAGES"],
+        &["image/lib.rs REGION_PAGES"],
     ),
     (
         "After so many TLBIs a table counts as settled",

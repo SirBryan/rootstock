@@ -2,8 +2,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
-/// Everything is placed at a multiple of this and takes a multiple of it: a cache line.
-pub(crate) const GRAIN: u32 = 64;
+use image::GRAIN;
 
 /// Free ranges, joined with their neighbours, handed out smallest fit first.
 pub(crate) struct Extents {

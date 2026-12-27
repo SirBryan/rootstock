@@ -2,10 +2,10 @@
 //! instructions from its start to a desktop with a few apps, and each has a row.
 //!
 //! Most rows say one of few things: how long their code is, how much of it is before `commit`, and that their word and
-//! map go on from the row before. [`forms`] has the most frequent ones, and a row is the number of one of them.
+//! map go on from the row before. `forms` has the most frequent ones, and a row is the number of one of them.
 //!
 //! Every fault, trap and interrupt in translated code asks for the row it is in. So a search goes over few, and by a table:
-//! [`forms::step`].
+//! `forms::step`.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -20,7 +20,7 @@ use forms::{Form, MapIs, WordIs};
 
 /// Rows in the order of their host offsets.
 #[derive(Clone, Copy)]
-pub(crate) struct Side<'a> {
+pub struct Side<'a> {
     count: u32,
     /// Where the first begins.
     first: u32,
@@ -96,7 +96,7 @@ impl Start {
 
 /// Packs rows one after the other, in the order of their host offsets. Every unit that is made goes through here, so it
 /// has no branch that the rows' contents decide, but for those that are rare.
-pub(crate) struct Packer {
+pub struct Packer {
     first: u32,
     count: u32,
     index: Vec<Start>,
@@ -113,7 +113,7 @@ const MOST: usize = 16;
 
 impl Packer {
     /// For about so many rows.
-    pub(crate) fn new(rows: usize) -> Packer {
+    pub fn new(rows: usize) -> Packer {
         Packer {
             first: 0,
             count: 0,
@@ -125,7 +125,7 @@ impl Packer {
         }
     }
 
-    pub(crate) fn add(&mut self, row: Row) {
+    pub fn add(&mut self, row: Row) {
         match self.last.replace(row) {
             Some(last) => self.pack(&last, row.host - last.host),
             None => (self.first, self.now.host) = (row.host, row.host),
@@ -134,7 +134,7 @@ impl Packer {
 
     /// Adds the rows of a table whose code begins `further` behind. `maps` has the numbers that its maps have here. Most rows
     /// say nothing that depends on it, and are the same byte here.
-    pub(crate) fn append(&mut self, side: Side<'_>, further: u32, maps: &[MapId]) {
+    pub fn append(&mut self, side: Side<'_>, further: u32, maps: &[MapId]) {
         let moved = |row: Row| Row {
             host: row.host + further,
             map: row.map.index().map_or(MapId::PLAN, |index| maps[index]),
@@ -234,7 +234,7 @@ impl Packer {
     }
 
     /// Adds the table to `to`.
-    pub(crate) fn finish(mut self, to: &mut Vec<u8>) {
+    pub fn finish(mut self, to: &mut Vec<u8>) {
         if let Some(last) = self.last.take() {
             // Where the last one ends is nobody's question, so it gets what most have.
             let own = match last.commit {
@@ -274,7 +274,7 @@ fn wide(row: &Row, own: u32) -> u128 {
 }
 
 impl<'a> Side<'a> {
-    pub(crate) fn read(read: &mut Reader<'a>) -> Result<Side<'a>, Short> {
+    pub fn read(read: &mut Reader<'a>) -> Result<Side<'a>, Short> {
         let (count, first, len) = (read.varint()?, read.varint()?, read.varint()?);
         let (count, is_wide) = (count >> 1, count & 1 != 0);
         let index = (count as usize).div_ceil(BLOCK).saturating_sub(1);
@@ -289,13 +289,13 @@ impl<'a> Side<'a> {
     }
 
     /// The bytes of the rows, and of where some of them start.
-    pub(crate) fn parts(self) -> [usize; 2] {
+    pub fn parts(self) -> [usize; 2] {
         [self.bytes.len(), self.index.len()]
     }
 
     /// The row that holds the host offset `host`: what [`unit::locate`] finds in the rows. Every fault asks, so it goes over
     /// the rows before it without unpacking them.
-    pub(crate) fn locate(self, host: u32) -> Option<Row> {
+    pub fn locate(self, host: u32) -> Option<Row> {
         if host < self.first {
             return None;
         }
@@ -323,19 +323,19 @@ impl<'a> Side<'a> {
     }
 
     /// The first row that starts behind `host`.
-    pub(crate) fn behind(self, host: u32) -> Option<Row> {
+    pub fn behind(self, host: u32) -> Option<Row> {
         let block = self.block_of(host);
         let mut rows = self.run(block).chain(self.run(block + 1));
         rows.find(|row| row.host > host)
     }
 
-    pub(crate) fn count(self) -> usize {
+    pub fn count(self) -> usize {
         self.count as usize
     }
 
     /// The row in which a vCPU may go on with this word, in the code from `host` on, where a unit is entered at an earlier one. As a
     /// unit has its words in order, but for what is off its main way, it ends at the first later one.
-    pub(crate) fn way_in(self, host: u32, word: u32) -> Option<Row> {
+    pub fn way_in(self, host: u32, word: u32) -> Option<Row> {
         /// A unit has fewer. Behind it there may be others: a page's from the file are one.
         const MOST: usize = 2048;
         let blocks = self.block_of(host)..=self.index.len() / Start::len(self.is_wide);
@@ -348,7 +348,7 @@ impl<'a> Side<'a> {
             .find(|row| row.word == word)
     }
 
-    pub(crate) fn rows(self) -> impl Iterator<Item = Row> + use<'a> {
+    pub fn rows(self) -> impl Iterator<Item = Row> + use<'a> {
         let blocks = self.index.len() / Start::len(self.is_wide);
         (0..=blocks).flat_map(move |block| self.run(block))
     }

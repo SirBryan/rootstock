@@ -11,7 +11,7 @@ use crate::reader::{Reader, Short, number, varint};
 
 /// Some maps in a row.
 #[derive(Clone, Copy)]
-pub(crate) struct Maps<'a> {
+pub struct Maps<'a> {
     count: u32,
     /// Where every [`RUN`]th but the first begins, so that a search reads few: a unit may have some hundred.
     runs: &'a [[u8; 4]],
@@ -24,7 +24,7 @@ pub(crate) struct Maps<'a> {
 /// Where each register is, a byte each: X0 to X30, SP, V0 to V31. It is a [`RegisterMap`] in an eighth of the bytes, for
 /// whoever is in a hurry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Homes(pub(crate) [u8; 64]);
+pub struct Homes(pub [u8; 64]);
 
 impl Homes {
     /// [`Home::Slot`]: no host has a register 255.
@@ -89,7 +89,7 @@ fn map_of(homes: &[u8; 64]) -> RegisterMap {
 }
 
 /// Adds maps to `to`, as [`Maps::read`] reads them.
-pub(crate) fn pack(to: &mut Vec<u8>, maps: impl ExactSizeIterator<Item = Homes>) {
+pub fn pack(to: &mut Vec<u8>, maps: impl ExactSizeIterator<Item = Homes>) {
     let count = maps.len();
     let mut runs = Vec::new();
     let mut bytes = Vec::with_capacity(count * 32);
@@ -120,23 +120,23 @@ pub(crate) fn pack(to: &mut Vec<u8>, maps: impl ExactSizeIterator<Item = Homes>)
 }
 
 impl<'a> Maps<'a> {
-    pub(crate) fn read(read: &mut Reader<'a>) -> Result<Maps<'a>, Short> {
+    pub fn read(read: &mut Reader<'a>) -> Result<Maps<'a>, Short> {
         let (count, len) = (read.varint()?, read.varint()?);
         let runs = read.items(count.div_ceil(RUN as u32).saturating_sub(1))?;
         let bytes = read.bytes(len as usize)?;
         Ok(Maps { count, runs, bytes })
     }
 
-    pub(crate) fn bytes(self) -> usize {
+    pub fn bytes(self) -> usize {
         self.bytes.len() + size_of_val(self.runs)
     }
 
-    pub(crate) fn count(self) -> usize {
+    pub fn count(self) -> usize {
         self.count as usize
     }
 
     /// Every fault that isn't in the plan asks.
-    pub(crate) fn get(self, index: usize) -> Option<Homes> {
+    pub fn get(self, index: usize) -> Option<Homes> {
         let mut bytes = self.run(index / RUN);
         let mut homes = BEFORE;
         for _ in 0..=index % RUN {
@@ -145,7 +145,7 @@ impl<'a> Maps<'a> {
         Some(Homes(homes))
     }
 
-    pub(crate) fn all(self) -> impl Iterator<Item = Homes> + use<'a> {
+    pub fn all(self) -> impl Iterator<Item = Homes> + use<'a> {
         (0..=self.runs.len()).flat_map(move |run| {
             let (mut bytes, mut homes) = (self.run(run), BEFORE);
             core::iter::from_fn(move || unpack(&mut bytes, &mut homes).map(|()| Homes(homes)))

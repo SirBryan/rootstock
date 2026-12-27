@@ -113,15 +113,21 @@ fn digest_by(bytes: &[u8], native: bool) -> [u8; 32] {
 }
 
 /// A digest of words that lie in several places, each with its low byte first.
-pub(crate) struct Hash {
+pub struct Hash {
     state: [u32; 8],
     block: [u8; BLOCK],
     bytes: usize,
     native: bool,
 }
 
+impl Default for Hash {
+    fn default() -> Hash {
+        Hash::new()
+    }
+}
+
 impl Hash {
-    pub(crate) fn new() -> Hash {
+    pub fn new() -> Hash {
         Hash::by(native())
     }
 
@@ -134,7 +140,7 @@ impl Hash {
         }
     }
 
-    pub(crate) fn add(&mut self, words: &[u32]) {
+    pub fn add(&mut self, words: &[u32]) {
         const WORDS: usize = BLOCK / 4;
         let fill = self.bytes.wrapping_neg() % BLOCK / 4;
         let (first, rest) = words.split_at(fill.min(words.len()));
@@ -162,7 +168,7 @@ impl Hash {
         }
     }
 
-    pub(crate) fn end(mut self) -> [u32; 8] {
+    pub fn end(mut self) -> [u32; 8] {
         // The rest, a bit, zeros, and the length in bits.
         let rest = self.bytes % BLOCK;
         let mut end = [0; 2 * BLOCK];

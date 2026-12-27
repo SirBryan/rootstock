@@ -7,7 +7,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use abi::{Do, Item};
-use cache::sha256;
 use cache::store::{Act, File, Identity, Kept, Room, Sink};
 use state::Plan;
 
@@ -80,7 +79,7 @@ pub(crate) fn finish(kept: &Kept<'_>) {
 /// A number for this build of the monitor, and so of its translator: a digest of its code and constants, in
 /// which its place in memory changes nothing.
 fn build() -> u32 {
-    let [a, b, c, d, ..] = sha256::digest(start::text());
+    let [a, b, c, d, ..] = image::sha256::digest(start::text());
     u32::from_le_bytes([a, b, c, d])
 }
 

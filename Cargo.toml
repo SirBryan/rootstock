@@ -24,6 +24,7 @@ cache = { path = "crates/cache" }
 disk = { path = "crates/disk" }
 el1 = { path = "crates/el1" }
 gic = { path = "crates/gic" }
+image = { path = "crates/image" }
 inplace = { path = "crates/inplace" }
 linux-user = { path = "crates/linux-user" }
 litmus = { path = "crates/litmus" }

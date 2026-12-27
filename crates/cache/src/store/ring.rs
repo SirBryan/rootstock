@@ -14,7 +14,7 @@ use core::ops::Range;
 use super::sums::sum;
 use super::table::{Has, Shape};
 use super::{ALIGN, File};
-use crate::reader::{Reader, Short};
+use image::reader::{Reader, Short};
 
 /// A head starts with this. Its last byte is the version of the form.
 const MAGIC: [u8; 8] = *b"rootrng\x02";

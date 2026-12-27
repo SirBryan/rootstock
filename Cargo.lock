@@ -57,6 +57,7 @@ dependencies = [
 name = "cache"
 version = "0.1.0"
 dependencies = [
+ "image",
  "libc",
  "regret",
  "unit",
@@ -125,6 +126,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "image"
+version = "0.1.0"
+dependencies = [
+ "unit",
+]
+
+[[package]]
 name = "inplace"
 version = "0.1.0"
 dependencies = [
@@ -164,6 +172,7 @@ dependencies = [
  "cache",
  "el1",
  "gic",
+ "image",
  "mmu",
  "regret",
  "runtime",

@@ -37,22 +37,22 @@ pub struct Image {
 
 /// The parts of an [`Image`].
 #[derive(Clone, Copy)]
-pub(crate) struct View<'a> {
-    pub(crate) notes: &'a [u8],
+pub struct View<'a> {
+    pub notes: &'a [u8],
     entries: &'a [[u8; 8]],
     exits: &'a [[u8; 8]],
     relocs: &'a [[u8; RELOC]],
     words: &'a [[u8; 4]],
-    pub(crate) code: &'a [u8],
+    pub code: &'a [u8],
 }
 
 /// A branch of a unit to a word of its page, or of another one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Way {
+pub struct Way {
     /// The last byte of its opcode. The displacement is behind it.
-    pub(crate) host: u32,
+    pub host: u32,
     /// Counted from the page's first word.
-    pub(crate) word: i32,
+    pub word: i32,
 }
 
 impl Image {
@@ -73,7 +73,7 @@ impl Image {
     }
 
     /// The units of a record from this byte on. It ends at what is none, and one that can't be placed is left out.
-    pub(crate) fn all_of(record: &Arc<Vec<u8>>, from: usize) -> impl Iterator<Item = Image> {
+    pub fn all_of(record: &Arc<Vec<u8>>, from: usize) -> impl Iterator<Item = Image> {
         let mut rest = Reader(record.get(from..).unwrap_or_default());
         core::iter::from_fn(move || {
             let at = u32::try_from(record.len() - rest.0.len()).ok()?;
@@ -87,14 +87,14 @@ impl Image {
         .flatten()
     }
 
-    /// How many pages it has words of. One that has any of others than its own is for [`place_region`](crate::Cache::place_region).
+    /// How many pages it has words of. One that has any of others than its own is a region, for `cache::Cache::place_region`.
     #[must_use]
     pub fn pages(&self) -> usize {
         let last = Notes::of(self.view().notes).source.ranges().last();
         last.map_or(0, |(_, end)| (end as usize).div_ceil(PAGE as usize / 4))
     }
 
-    pub(crate) fn view(&self) -> View<'_> {
+    pub fn view(&self) -> View<'_> {
         let mut read = Reader(&self.bytes[self.at as usize..]);
         let view = read
             .u32()
@@ -132,22 +132,22 @@ impl Image {
     }
 
     /// Whether it was made from this word of its page, among others.
-    pub(crate) fn uses(&self, word: u32) -> bool {
+    pub fn uses(&self, word: u32) -> bool {
         self.view().notes().source.uses(word)
     }
 
     /// Whether it is this very one.
-    pub(crate) fn is(&self, other: &Image) -> bool {
+    pub fn is(&self, other: &Image) -> bool {
         self.at == other.at && Arc::ptr_eq(&self.bytes, &other.bytes)
     }
 
     /// All that it shares with others.
-    pub(crate) fn record(&self) -> &Arc<Vec<u8>> {
+    pub fn record(&self) -> &Arc<Vec<u8>> {
         &self.bytes
     }
 
     /// The bytes that a placed unit takes for it, where it is kept to compare with.
-    pub(crate) fn kept_to_compare(&self) -> usize {
+    pub fn kept_to_compare(&self) -> usize {
         if cfg!(feature = "checks") {
             // And the counts and the vector.
             block(self.bytes()) + 48
@@ -156,7 +156,7 @@ impl Image {
         }
     }
 
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         let bytes = &self.bytes[self.at as usize..];
         &bytes[..4 + number(bytes, 0) as usize]
     }
@@ -206,22 +206,22 @@ fn write(bytes: &mut Vec<u8>, unit: &Unit, words: &[u32]) -> Result<(), Malforme
 }
 
 /// What a unit's bytes are made of.
-pub(crate) struct Parts<'a> {
+pub struct Parts<'a> {
     /// The words that it was made from, and which of them are kept. `words` has all of its page's.
-    pub(crate) used: &'a [Range<u32>],
-    pub(crate) kept: &'a Words,
-    pub(crate) words: &'a [u32],
-    pub(crate) rows: side::Packer,
-    pub(crate) maps: &'a [Homes],
-    pub(crate) entries: &'a [[u8; 8]],
-    pub(crate) exits: &'a [[u8; 8]],
-    pub(crate) relocs: &'a [[u8; RELOC]],
-    pub(crate) code: &'a [u8],
+    pub used: &'a [Range<u32>],
+    pub kept: &'a Words,
+    pub words: &'a [u32],
+    pub rows: side::Packer,
+    pub maps: &'a [Homes],
+    pub entries: &'a [[u8; 8]],
+    pub exits: &'a [[u8; 8]],
+    pub relocs: &'a [[u8; RELOC]],
+    pub code: &'a [u8],
 }
 
 impl Parts<'_> {
     /// Adds the unit to `bytes`, with the words it was made from if `whole`.
-    pub(crate) fn write(self, bytes: &mut Vec<u8>, whole: bool) {
+    pub fn write(self, bytes: &mut Vec<u8>, whole: bool) {
         bytes.reserve(self.code.len() * 2 + 13 * self.relocs.len() + 256);
         let start = bytes.len();
         bytes.extend([0; 8]);
@@ -260,7 +260,7 @@ fn fill(bytes: &mut [u8], at: usize) {
     bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
 }
 
-pub(crate) fn way(host: u32, word: i32) -> [u8; 8] {
+pub fn way(host: u32, word: i32) -> [u8; 8] {
     pair(host, word.cast_unsigned())
 }
 
@@ -340,19 +340,19 @@ impl<'a> View<'a> {
         )
     }
 
-    pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = EntryPoint> + Clone + use<'a> {
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryPoint> + Clone + use<'a> {
         self.entries.iter().map(|entry| EntryPoint {
             word: number(entry, 0),
             host: number(entry, 4),
         })
     }
 
-    pub(crate) fn exits(&self) -> impl ExactSizeIterator<Item = Way> + Clone + use<'a> {
+    pub fn exits(&self) -> impl ExactSizeIterator<Item = Way> + Clone + use<'a> {
         self.exits.iter().map(|&way| way_of(way))
     }
 
     /// As their bytes, with the code `further` behind.
-    pub(crate) fn relocs_moved(&self, further: u32) -> impl Iterator<Item = [u8; RELOC]> + use<'a> {
+    pub fn relocs_moved(&self, further: u32) -> impl Iterator<Item = [u8; RELOC]> + use<'a> {
         self.relocs.iter().map(move |reloc| {
             let mut moved = *reloc;
             moved[1..5].copy_from_slice(&(number(reloc, 1) + further).to_le_bytes());
@@ -366,7 +366,7 @@ impl<'a> View<'a> {
     }
 
     /// The places of [`Reloc::Site`], each with where it leads in the unit.
-    pub(crate) fn sites(&self) -> impl Iterator<Item = (u32, u32)> + Clone + use<'a> {
+    pub fn sites(&self) -> impl Iterator<Item = (u32, u32)> + Clone + use<'a> {
         let view = *self;
         view.relocs()
             .flatten()
@@ -377,23 +377,23 @@ impl<'a> View<'a> {
     }
 
     /// `None` for one that means nothing.
-    pub(crate) fn relocs(&self) -> impl Iterator<Item = Option<Reloc>> + Clone + use<'a> {
+    pub fn relocs(&self) -> impl Iterator<Item = Option<Reloc>> + Clone + use<'a> {
         self.relocs.iter().map(|&reloc| reloc_of(reloc))
     }
 
-    pub(crate) fn notes(&self) -> Notes<'a> {
+    pub fn notes(&self) -> Notes<'a> {
         Notes::of(self.notes)
     }
 
     /// The words it was made from and their places in the page, if it has them.
-    pub(crate) fn words(&self) -> impl Iterator<Item = (u32, u32)> + use<'a> {
+    pub fn words(&self) -> impl Iterator<Item = (u32, u32)> + use<'a> {
         let ranges = self.notes().source.ranges();
         let places = ranges.flat_map(|(start, end)| start..end);
         places.zip(self.words.iter().map(|word| u32::from_le_bytes(*word)))
     }
 
     /// Whether it has its words.
-    pub(crate) fn has_words(&self) -> bool {
+    pub fn has_words(&self) -> bool {
         !self.words.is_empty()
     }
 }
@@ -401,16 +401,16 @@ impl<'a> View<'a> {
 /// What is kept about a unit beside its code: the words it was made from, its rows, their register maps, and where the
 /// code has an ARM address, in 8 bytes that go with its page's.
 #[derive(Clone, Copy)]
-pub(crate) struct Notes<'a> {
-    pub(crate) source: Source<'a>,
-    pub(crate) side: Side<'a>,
-    pub(crate) maps: Maps<'a>,
+pub struct Notes<'a> {
+    pub source: Source<'a>,
+    pub side: Side<'a>,
+    pub maps: Maps<'a>,
     /// How far each is behind the one before: [`varint`].
     pcs: &'a [u8],
 }
 
 /// What a unit's notes are made of.
-pub(crate) const PARTS: [&str; 9] = [
+pub const PARTS: [&str; 9] = [
     "digests",
     "words",
     "which words",
@@ -434,7 +434,7 @@ impl<'a> Notes<'a> {
     }
 
     /// How many bytes each part takes, by [`PARTS`]: the last is what the allocator adds.
-    pub(crate) fn parts(bytes: &[u8]) -> [usize; PARTS.len()] {
+    pub fn parts(bytes: &[u8]) -> [usize; PARTS.len()] {
         let notes = Notes::of(bytes);
         let [digest, words, bits] = notes.source.parts();
         let [rows, index] = notes.side.parts();
@@ -446,7 +446,7 @@ impl<'a> Notes<'a> {
     }
 
     /// Where the code has an ARM address.
-    pub(crate) fn pcs(&self) -> impl Iterator<Item = u32> + use<'a> {
+    pub fn pcs(&self) -> impl Iterator<Item = u32> + use<'a> {
         let mut read = Reader(self.pcs);
         let mut at = 0_u32;
         core::iter::from_fn(move || {
@@ -456,7 +456,7 @@ impl<'a> Notes<'a> {
     }
 
     /// The notes of a unit that was checked.
-    pub(crate) fn of(bytes: &'a [u8]) -> Notes<'a> {
+    pub fn of(bytes: &'a [u8]) -> Notes<'a> {
         match Notes::read(bytes) {
             Ok(notes) => notes,
             Err(Short) => unreachable!("a unit that was checked has no notes"),
@@ -466,12 +466,12 @@ impl<'a> Notes<'a> {
 
 /// What an allocation takes by the monitor's allocator: up to 8192 bytes it has eight sizes between one power of two and the
 /// next, and above that powers of two.
-pub(crate) fn block<T: ?Sized>(of: &T) -> usize {
+pub fn block<T: ?Sized>(of: &T) -> usize {
     rounded(size_of_val(of))
 }
 
 /// The same by its size.
-pub(crate) const fn rounded(bytes: usize) -> usize {
+pub const fn rounded(bytes: usize) -> usize {
     match bytes {
         0 => 0,
         bytes @ 1..=128 => bytes.next_multiple_of(16),
@@ -508,7 +508,7 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
 }
 
 /// The unit again.
-pub(crate) fn unpack(view: &View<'_>) -> Unit {
+pub fn unpack(view: &View<'_>) -> Unit {
     let notes = view.notes();
     Unit {
         code: view.code.into(),
@@ -534,7 +534,7 @@ pub(crate) fn unpack(view: &View<'_>) -> Unit {
 }
 
 /// The bytes of a relocation: what it is, where, and a number of 8 bytes.
-pub(crate) const RELOC: usize = 13;
+pub const RELOC: usize = 13;
 const GUEST_PC: u8 = 0;
 
 fn reloc_code(reloc: Reloc) -> [u8; RELOC] {
@@ -569,7 +569,7 @@ fn reloc_of(bytes: [u8; RELOC]) -> Option<Reloc> {
 }
 
 /// The stubs without a number, by their code. A new one goes to the end.
-pub(crate) const STUBS: [Stub; 24] = [
+pub const STUBS: [Stub; 24] = [
     Stub::Lookup,
     Stub::Link,
     Stub::Svc,

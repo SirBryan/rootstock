@@ -14,10 +14,10 @@ use crate::reader::{Reader, Short, number, varint};
 use crate::sha256::Hash;
 
 /// How many words there are and in how many ranges. The start and end of each range, in 2 bytes each. Then all words, if
-/// they are not more than [`FEW`]. Otherwise their digest, for each a bit, set if it is kept, and those that are, behind
+/// they are not more than `FEW`. Otherwise their digest, for each a bit, set if it is kept, and those that are, behind
 /// how many.
 #[derive(Clone, Copy)]
-pub(crate) struct Source<'a> {
+pub struct Source<'a> {
     count: u32,
     ranges: &'a [[u8; 4]],
     /// `None`: `kept` has them all.
@@ -31,30 +31,30 @@ const DIGEST: usize = 32;
 /// So many words take no more than their digest. Half of all units have no more.
 const FEW: usize = DIGEST / 4;
 
-/// Some words of a page, or of those of a [region](crate::regions).
+/// Some words of a page, or of those of a region, one after the other.
 #[derive(Clone)]
-pub(crate) struct Words(Vec<u64>);
+pub struct Words(Vec<u64>);
 
 impl Words {
     /// None, of so many pages.
-    pub(crate) fn of_pages(pages: usize) -> Words {
+    pub fn of_pages(pages: usize) -> Words {
         Words(vec![0; pages * PAGE as usize / 4 / 64])
     }
 
     /// Nothing, if the pages have no such word.
-    pub(crate) fn add(&mut self, word: u32) {
+    pub fn add(&mut self, word: u32) {
         if let Some(bits) = self.0.get_mut(word as usize / 64) {
             *bits |= 1 << (word % 64);
         }
     }
 
-    pub(crate) fn has(&self, word: u32) -> bool {
+    pub fn has(&self, word: u32) -> bool {
         let bits = self.0.get(word as usize / 64);
         bits.is_some_and(|bits| bits >> (word % 64) & 1 != 0)
     }
 
     /// As few ranges as have them all.
-    pub(crate) fn ranges(&self) -> Vec<Range<u32>> {
+    pub fn ranges(&self) -> Vec<Range<u32>> {
         let mut ranges: Vec<Range<u32>> = Vec::new();
         for (first, &bits) in (0..).step_by(64).zip(&self.0) {
             let mut left = bits;
@@ -73,7 +73,7 @@ impl Words {
 }
 
 /// Which words of a unit are kept.
-pub(crate) fn kept_of(unit: &Unit, words: &[u32]) -> Words {
+pub fn kept_of(unit: &Unit, words: &[u32]) -> Words {
     let mut kept = Words::of_pages(words.len().div_ceil(PAGE as usize / 4));
     for row in &unit.side {
         // Whether one is kept is as good as random, so this is no branch.
@@ -94,7 +94,7 @@ pub(crate) fn kept_of(unit: &Unit, words: &[u32]) -> Words {
 }
 
 /// Adds the source of a unit to `bytes`, that is made from these ranges of `words`, its pages'.
-pub(crate) fn pack(bytes: &mut Vec<u8>, used: &[Range<u32>], kept: &Words, words: &[u32]) {
+pub fn pack(bytes: &mut Vec<u8>, used: &[Range<u32>], kept: &Words, words: &[u32]) {
     let its = used
         .iter()
         .map(|range| &words[range.start as usize..range.end as usize]);
@@ -130,7 +130,7 @@ pub(crate) fn pack(bytes: &mut Vec<u8>, used: &[Range<u32>], kept: &Words, words
 }
 
 impl<'a> Source<'a> {
-    pub(crate) fn read(read: &mut Reader<'a>) -> Result<Source<'a>, Short> {
+    pub fn read(read: &mut Reader<'a>) -> Result<Source<'a>, Short> {
         let count = read.varint()?;
         let ranges = read.varint()?;
         let ranges = read.items(ranges)?;
@@ -156,7 +156,7 @@ impl<'a> Source<'a> {
     }
 
     /// Whether the ranges are sorted, end at `most` or before it, and have as many words as they should.
-    pub(crate) fn is_sound(&self, most: u32) -> bool {
+    pub fn is_sound(&self, most: u32) -> bool {
         let mut before = 0;
         let mut count = 0;
         for (start, end) in self.ranges() {
@@ -169,25 +169,25 @@ impl<'a> Source<'a> {
     }
 
     /// The bytes of its digest, of the words themselves, and of what says which words they are.
-    pub(crate) fn parts(&self) -> [usize; 3] {
+    pub fn parts(&self) -> [usize; 3] {
         let digest = if self.digest.is_some() { DIGEST } else { 0 };
         let which = size_of_val(self.ranges) + self.bits.len();
         [digest, size_of_val(self.kept), which]
     }
 
     /// The start and end of each range of words.
-    pub(crate) fn ranges(&self) -> impl Iterator<Item = (u32, u32)> + use<'a> {
+    pub fn ranges(&self) -> impl Iterator<Item = (u32, u32)> + use<'a> {
         let ranges = self.ranges.iter();
         ranges.map(|range| (number(range, 0) & 0xffff, number(range, 0) >> 16))
     }
 
     /// Whether the unit was made from `word`.
-    pub(crate) fn uses(&self, word: u32) -> bool {
+    pub fn uses(&self, word: u32) -> bool {
         place(self.ranges(), word).is_some()
     }
 
     /// Whether `page` has the same words where these are from.
-    pub(crate) fn is_of(&self, page: &[u32]) -> bool {
+    pub fn is_of(&self, page: &[u32]) -> bool {
         let its = |(start, end)| page.get(start as usize..end as usize);
         if !self.ranges().all(|range| its(range).is_some()) {
             return false;
@@ -196,7 +196,7 @@ impl<'a> Source<'a> {
     }
 
     /// Whether the same words are there now. `read` copies those from one of the page on, or says that it can't, and `room` is for them.
-    pub(crate) fn is_still(
+    pub fn is_still(
         &self,
         room: &mut Vec<u32>,
         mut read: impl FnMut(u32, &mut [u32]) -> bool,
@@ -224,7 +224,7 @@ impl<'a> Source<'a> {
     }
 
     /// A number for the words and where they are from. Others have another, nearly always.
-    pub(crate) fn number(&self) -> u32 {
+    pub fn number(&self) -> u32 {
         let first = self.digest.map_or(0, |digest| number(digest, 0));
         let few = self.kept.iter().filter(|_| self.digest.is_none());
         self.ranges.iter().chain(few).fold(first, |sum, item| {
@@ -233,7 +233,7 @@ impl<'a> Source<'a> {
     }
 
     /// A word, if it is of an instruction that a row begins with and that somebody may ask for. Of a few words, any.
-    pub(crate) fn word(&self, word: u32) -> Option<u32> {
+    pub fn word(&self, word: u32) -> Option<u32> {
         let n = place(self.ranges(), word)?;
         let index = if self.digest.is_some() {
             let (before, last) = (self.bits.get(..n / 8)?, *self.bits.get(n / 8)?);
@@ -254,7 +254,7 @@ impl<'a> Source<'a> {
     }
 
     /// The words that [`Source::word`] has.
-    pub(crate) fn kept(&self) -> impl Iterator<Item = u32> + use<'a> {
+    pub fn kept(&self) -> impl Iterator<Item = u32> + use<'a> {
         let (few, bits) = (self.digest.is_none(), self.bits);
         let words = self.ranges().flat_map(|(start, end)| start..end);
         let is_kept = move |n: usize| few || bits.get(n / 8).is_some_and(|b| b >> (n % 8) & 1 != 0);

@@ -6,13 +6,12 @@ use alloc::vec::Vec;
 
 use unit::MapId;
 
-use crate::PAGE;
-use crate::extents::GRAIN;
 use crate::image::{Image, Parts, View, way};
 use crate::maps::Homes;
 use crate::reader::pair;
 use crate::side::Packer;
 use crate::source::Words;
+use crate::{GRAIN, PAGE};
 
 /// The words of a page.
 const WORDS: usize = PAGE as usize / 4;
@@ -23,7 +22,7 @@ const MOST: usize = 64 << 10;
 
 /// Adds to `bytes` the units of a page as few ones. Of `images` the last is the newest. One is left out if newer ones
 /// have all its entries.
-pub(super) fn join(images: &[Image], bytes: &mut Vec<u8>) {
+pub fn join(images: &[Image], bytes: &mut Vec<u8>) {
     let mut groups: Vec<Group<'_>> = Vec::new();
     for image in images.iter().rev() {
         let view = image.view();

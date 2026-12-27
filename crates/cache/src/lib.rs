@@ -28,11 +28,9 @@ mod chunks;
 mod extents;
 mod frames;
 mod guesses;
-mod image;
 mod lines;
 mod links;
 mod lock;
-mod maps;
 mod marks;
 #[cfg(test)]
 mod model;
@@ -45,12 +43,8 @@ mod pages;
 mod parts;
 mod placed;
 mod queue;
-mod reader;
 mod regions;
 mod runs;
-pub mod sha256;
-mod side;
-mod source;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -72,17 +66,16 @@ use area::{Entries, Room, Space};
 #[cfg(feature = "checks")]
 pub use checks::{Flaw, Marked, Place};
 use chunks::Chunks;
-use extents::GRAIN;
 use frames::{Absent, Frames};
 pub use guesses::SiteId;
 use guesses::Sites;
-pub use image::Image;
-use image::{View, block};
+pub use image::maps::Homes;
+use image::{GRAIN, View, block};
+pub use image::{Image, PAGE, REGION_PAGES};
 pub use lines::{LINE, Lines};
 use links::{Links, displacement_of};
 pub use lock::Waits;
 use lock::{Guard, Line, Lock};
-pub use maps::Homes;
 use marks::Marks;
 pub use marks::{MARKS, MarkSet};
 pub use moments::Moment;
@@ -91,7 +84,6 @@ use pages::{Code, Gate, Number, Pages, Start, Starts};
 use parts::{Counted, Parts};
 use placed::{Left, Placed, Units};
 use queue::Queue;
-pub use regions::REGION_PAGES;
 use regions::{Cut, Region};
 pub use runs::{Asked, Look, Mapping, Said, Says, Sender, Walks};
 use runs::{Asking, Looks, Names, Runs, Turn};
@@ -114,9 +106,6 @@ pub fn is_for_tests() -> bool {
         feature = "orders"
     ))
 }
-
-/// The largest ARM page.
-pub const PAGE: u64 = 16384;
 
 /// The name of a page of ARM code by its physical address `at` and how many words it has: [`PAGE`] or 4 KiB of them. A larger page may
 /// begin where a smaller one does, for a kernel that joins pages and splits them again. Its code goes on behind the smaller one's

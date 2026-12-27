@@ -13,8 +13,8 @@ use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::image::rounded;
 use crate::orders::step;
+use image::rounded;
 
 /// Where a live unit can be entered.
 pub(crate) struct Start {

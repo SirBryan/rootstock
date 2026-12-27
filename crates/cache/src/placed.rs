@@ -20,12 +20,11 @@ use unit::{Ctx, Row};
 
 use crate::area::{Entry, load_16, store_16};
 use crate::chunks::CHUNK;
-use crate::extents::GRAIN;
-use crate::image::Notes;
 use crate::orders::step;
 use crate::regions::Region;
 use crate::x86::{EXIT_CALL, EXIT_LEN, Guesses};
 use crate::{Area, Found, Key, NONE, Origin, UnitId, level};
+use image::{GRAIN, Notes};
 
 pub(crate) struct Placed {
     pub(crate) key: Key,

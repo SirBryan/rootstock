@@ -2,11 +2,10 @@
 
 use alloc::vec::Vec;
 
+use image::{GRAIN, REGION_PAGES};
 use unit::{CALL, JMP, Reloc};
 
 use crate::area::Room;
-use crate::extents::GRAIN;
-use crate::regions::REGION_PAGES;
 use crate::{Addresses, Key, NONE};
 
 /// The stub of an exit, `call Link` and the exit's data. Nothing of it is aligned.

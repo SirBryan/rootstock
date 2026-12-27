@@ -21,9 +21,9 @@ use super::{
     ALIGN, Batch, File, Identity, Index, Kind, MOST_RECORDS, Opened, PROFILES, PageDigest, Profile,
     Record, Region, Store, Written, regions, wanted,
 };
-use crate::image::block;
 use crate::lock::Lock;
 use crate::{Image, REGION_PAGES};
+use image::block;
 
 /// The file, and what is to be done with it.
 pub trait Sink: File {

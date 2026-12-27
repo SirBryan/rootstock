@@ -17,16 +17,14 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
 
+use image::GRAIN;
+
 use crate::area::Entry;
-use crate::extents::GRAIN;
 use crate::x86::{EXIT_LEN, REGION_FRONT, region_gate};
 use crate::{
     Addresses, Cache, Front, Image, Inner, Key, Moment, NONE, PAGE, PlaceError, Placed, Ready,
     Retired, Slot, UnitId, Written, entry_offset, level, slots_of,
 };
-
-/// How many pages a region may have words of, and so of how many runs.
-pub const REGION_PAGES: usize = 8;
 
 /// What a unit has that is a region.
 pub(crate) struct Region {

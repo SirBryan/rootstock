@@ -1,0 +1,19 @@
+[package]
+name = "image"
+description = "A unit of translated code as bytes, for the code cache and the translation file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+# For a monitor that compares what a vCPU may enter with ARM's tables.
+checks = []
+
+[dependencies]
+unit = { workspace = true }
+
+[lints]
+workspace = true

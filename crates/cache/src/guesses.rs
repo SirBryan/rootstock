@@ -13,10 +13,10 @@
 
 use alloc::vec::Vec;
 
+use image::GRAIN;
 use unit::{Ctx, Stub};
 
 use crate::chunks::Chunks;
-use crate::extents::GRAIN;
 use crate::links::displacement_of;
 use crate::x86::{EXIT_CALL, EXIT_LEN, EXIT_LINK, EXIT_WORD, Guesses, displacement, exit_stub};
 use crate::{Addresses, Cache, ExitId, Inner, NONE, level};

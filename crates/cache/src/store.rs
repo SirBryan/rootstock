@@ -26,7 +26,6 @@
 //!
 //! Numbers are little-endian, and nothing is padded but a batch's end.
 
-mod join;
 mod kept;
 mod memory;
 mod regions;
@@ -46,8 +45,8 @@ use unit::Ctx;
 
 use crate::Image;
 use crate::queue::Queue;
-use crate::reader::{Reader, Short};
-use join::join;
+use image::join;
+use image::reader::{Reader, Short};
 pub use kept::{Act, All, Kept, Room, Sink, Tally};
 pub use memory::InMemory;
 pub use regions::Region;
@@ -722,8 +721,8 @@ mod tests {
     };
 
     use crate::Key;
-    use crate::image::STUBS;
     use crate::tests::{Bench, bench_of};
+    use image::STUBS;
 
     use super::*;
 

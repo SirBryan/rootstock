@@ -24,7 +24,7 @@ use regret::Bound as Kind;
 use super::kept::{Half, Page, named};
 use super::sums::sum;
 use super::{ALIGN, Act, File, PageDigest, Record};
-use crate::reader::{Reader, Short};
+use image::reader::{Reader, Short};
 
 const ROW: usize = size_of::<Record>();
 /// A block's sum, its number and the count of its rows are as long as this.

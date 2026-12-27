@@ -27,6 +27,7 @@ cache.workspace = true
 el1.workspace = true
 aes.workspace = true
 gic.workspace = true
+image.workspace = true
 mmu.workspace = true
 regret.workspace = true
 runtime.workspace = true

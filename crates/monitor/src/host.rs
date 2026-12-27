@@ -25,7 +25,6 @@ use runtime::{
 };
 use state::{Plan, Private, Vcpu};
 use unit::{Ctx, SpaceId};
-use xlate::Plain;
 
 use crate::aes::Quick;
 use crate::codes::{Around, Codes, Shared};
