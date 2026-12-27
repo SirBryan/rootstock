@@ -581,7 +581,11 @@ mod tests {
                 begun.elapsed()
             );
             if let Some(why) = judge(program, &outcome) {
-                println!("{name} FAILED:\n{why}");
+                // Which call went wrong and how is behind the first line that differs, and it seldom does so twice.
+                println!(
+                    "{name} FAILED:\n{why}\n{}\n{}",
+                    outcome.console, outcome.log
+                );
                 failed.push(name);
             }
         }
