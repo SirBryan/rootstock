@@ -451,6 +451,54 @@ fn a_guess_is_written_before_anybody_is_led_there() {
     });
 }
 
+/// The kernel writes an entry, and before its `TLBI` a program finds the new page: it comes to the run that has the old one still. A vCPU
+/// that knows that run by its table looks at what is new there. That says nothing of the old page, and once the `TLBI` is done the
+/// table is no word for a run that has it.
+#[test]
+fn who_knows_a_run_by_its_table_does_not_find_two_pages_by_one_entry() {
+    let its = page_of(0, Some(1), true);
+    let many = Drop::Pages {
+        va: 0,
+        count: PAGES,
+        asid: Some(1),
+    };
+    let runs = [Run(0), Run(PAGE)];
+    for drop in [its, many] {
+        // Two programs with one table.
+        let mut words = tables(&[&[Some(0)], &[None], &[None]], GLOBAL);
+        words.insert(root(2), to(Some(0)));
+        let knows = [&runs[..], &[Tell, Await(2)], &runs, &[Tell, Await(6)]];
+        let looks = [Run(PAGE), Tell, Await(8), Run(PAGE), Run(0)];
+        // At a word that nobody has gone to, so it walks, with the run's mark.
+        let finds = [Await(3), Run(PAGE), Tell, Await(5), Run(8), Tell];
+        hold(&History {
+            words,
+            cpus: vec![
+                (A, [&knows.concat()[..], &looks].concat()),
+                (C, finds.to_vec()),
+                (
+                    B,
+                    vec![
+                        Await(1),
+                        Tlbi(Drop::All, EVERYWHERE),
+                        Dsb,
+                        Tell,
+                        Await(4),
+                        Write(last(0), page(frame(9), GLOBAL)),
+                        Dsb,
+                        Tell,
+                        Await(7),
+                        Tlbi(drop, EVERYWHERE),
+                        Dsb,
+                        Tell,
+                    ],
+                ),
+            ],
+            units: 32,
+        });
+    }
+}
+
 /// No `dsb` waits for a vCPU that is out of translated code: on its way to a unit that it has found, asleep, or at EL1
 /// for something else that the monitor does. From there it goes back to EL0 by itself.
 #[test]
