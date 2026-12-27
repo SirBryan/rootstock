@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use crate::counts::{self, Exit};
 use crate::layout::{self, GIB, Layout};
 use crate::paging::{DATA, Error, map};
-use crate::{log, percpu, start, system, x86};
+use crate::{aes, log, percpu, start, system, x86};
 
 /// The ARM system's memory in pieces that the VM has whole. The first 4 GiB of ARM-physical addresses lie
 /// apart from the rest, so the RAM may have one on each side.
@@ -32,6 +32,13 @@ pub(crate) fn ram(at: u64) -> Option<*mut u8> {
     let b = start::boot();
     let holds = |span: abi::Span| at.wrapping_sub(span.at) < span.len;
     (holds(b.ram) || holds(b.firmware)).then(|| (layout::get().ram + at) as *mut u8)
+}
+
+/// Where the monitor has these bytes of the RAM, if all are of it.
+pub(crate) fn span(at: u64, len: u64) -> Option<*mut u8> {
+    let ram = start::boot().ram;
+    let before = at.checked_sub(ram.at)?;
+    (before < ram.len && len <= ram.len - before).then(|| (layout::get().ram + at) as *mut u8)
 }
 
 /// Whether all of this is in memory that a device has: [`abi::Shared::plain`]. If the VMM changes that meanwhile, the answer may be
@@ -116,7 +123,8 @@ impl Piece {
 
 /// Reads or, with a `value`, writes 1, 2, 4 or 8 bytes of what the VMM has at an ARM-physical address.
 pub(crate) fn device(pa: u64, bytes: usize, value: Option<u64>) -> u64 {
-    counts::device(pa, value);
+    // What the AES engine is given may be a key, which nobody is to find anywhere.
+    counts::device(pa, value.map(|value| if aes::has(pa) { 0 } else { value }));
     let at = window(pa);
     counts::exit(Exit::Device, || {
         if let Some(value) = value {

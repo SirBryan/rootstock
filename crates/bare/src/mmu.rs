@@ -4,6 +4,7 @@
 //! high half, as an operating system's kernel does, with all memory and the devices at [`HIGH`] plus
 //! their physical address. The low half is free then for the program.
 use core::arch::asm;
+use core::iter::once;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -221,7 +222,9 @@ pub(crate) fn climb(granule: Granule, main: extern "C" fn()) -> ! {
     let blocks = |from: u64, len: u64| (from..from + len).step_by(block as usize);
     let everything = blocks(RAM, bare::RAM_LEN).map(|at| (at, MEMORY)).chain(
         // The interrupt controller and the serial port.
-        blocks(bare::GICD, 32 << 20).map(|at| (at, VALID | DEVICE | ACCESSED | PXN | UXN)),
+        blocks(bare::GICD, 32 << 20)
+            .chain(once(bare::SERIAL / block * block))
+            .map(|at| (at, VALID | DEVICE | ACCESSED | PXN | UXN)),
     );
     for (at, bits) in everything {
         low.map(at, 2, at, bits);

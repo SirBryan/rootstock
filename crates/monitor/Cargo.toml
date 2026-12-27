@@ -24,6 +24,7 @@ a64.workspace = true
 abi.workspace = true
 cache.workspace = true
 el1.workspace = true
+aes.workspace = true
 gic.workspace = true
 mmu.workspace = true
 regret.workspace = true

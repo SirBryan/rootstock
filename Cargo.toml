@@ -17,6 +17,7 @@ repository = "https://github.com/steelbrain/rootstock"
 a64 = { path = "crates/a64" }
 a64-tests = { path = "crates/a64-tests" }
 abi = { path = "crates/abi" }
+aes = { path = "crates/aes" }
 bare = { path = "crates/bare" }
 cache = { path = "crates/cache" }
 disk = { path = "crates/disk" }

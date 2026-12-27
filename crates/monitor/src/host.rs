@@ -25,6 +25,7 @@ use state::{Plan, Private, Vcpu};
 use unit::SpaceId;
 use xlate::{Plain, Translator};
 
+use crate::aes::Quick;
 use crate::codes::{Around, Codes, Shared};
 use crate::counts::{Target, What};
 use crate::guest::Piece;
@@ -34,7 +35,7 @@ use crate::system::{self, Said, System};
 use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
-    apic, code, codes, counts, guest, heap, log, patience, percpu, start, store, way, x86,
+    aes, apic, code, codes, counts, guest, heap, log, patience, percpu, start, store, way, x86,
 };
 
 /// What all vCPUs share.
@@ -553,7 +554,11 @@ impl Monitor {
                 return None;
             }
             counts::about(What::ByHand(Target::new(pa, leaf.allows.memory)));
-            Some(guest::device(pa, bytes, value))
+            match aes::quick(pa, bytes, value) {
+                Quick::Here(value) => Some(value),
+                Quick::Vmms => Some(guest::device(pa, bytes, value)),
+                Quick::Long => None,
+            }
         });
         self.shadow.wake(&self.here);
         done
@@ -1455,7 +1460,14 @@ impl Memory for Monitor {
             let mut value = [0; 16];
             value[..len].copy_from_slice(&from[at..][..len]);
             piece.store(len, u128::from_le_bytes(value));
-        })
+        })?;
+        if aes::has_job() {
+            // It takes a while, and no other vCPU is to wait for this one meanwhile.
+            self.shadow.sleep(&self.here);
+            aes::finish();
+            self.shadow.wake(&self.here);
+        }
+        Ok(())
     }
 
     fn exchange(

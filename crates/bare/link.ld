@@ -2,7 +2,7 @@
 ENTRY(_start)
 SECTIONS
 {
-  . = 0x40200000;
+  . = LOAD;
   .text : { KEEP(*(.text.start)) *(.text .text.*) }
   .rela.dyn : { __rela = .; *(.rela.dyn .rela .rela.*) __rela_end = .; }
   .dynamic : { *(.dynamic) }

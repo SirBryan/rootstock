@@ -11,7 +11,7 @@
 use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
-    apic, code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus,
+    aes, apic, code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus,
     waits, x86,
 };
 use abi::Boot;
@@ -180,8 +180,10 @@ struct Crossing {
 ///
 /// # Safety
 /// As `abi` promises for the first instruction.
-unsafe extern "C" fn first(at: *const Boot) -> Crossing {
-    // SAFETY: the VMM's promise for `rdi`.
+unsafe extern "C" fn first(at: *mut Boot) -> Crossing {
+    // SAFETY: the VMM's promise for `rdi`: it is there to be written too, and nobody else has it yet.
+    aes::take(unsafe { &mut (*at).engine });
+    // SAFETY: the same promise.
     let boot = unsafe { &*at };
     // SAFETY: the VMM's tables map the page at its own address, until `set_shared` below.
     unsafe { log::set_shared(boot.shared.at as *mut u8) };

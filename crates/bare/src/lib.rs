@@ -17,19 +17,43 @@ extern crate std;
 
 use core::fmt;
 
+/// Where everything is in a machine.
+struct Board {
+    ram: u64,
+    serial: u64,
+    distributor: u64,
+    redistributors: u64,
+}
+
+/// QEMU's `virt`, which our own machines are like, or its `vmapple` with `BARE_BOARD=vmapple` at the build.
+const BOARD: Board = match option_env!("BARE_BOARD") {
+    None => Board {
+        ram: 0x4000_0000,
+        serial: 0x0900_0000,
+        distributor: 0x0800_0000,
+        redistributors: 0x080a_0000,
+    },
+    Some(_) => Board {
+        ram: 0x1_0000_0000,
+        serial: 0x2001_0000,
+        distributor: 0x1000_0000,
+        redistributors: 0x1001_0000,
+    },
+};
+
 /// The machine: the memory, at least [`RAM_LEN`] bytes, the serial port, a PL011, and the interrupt
-/// controller with 0x20000 bytes for each vCPU's redistributor. QEMU's `virt` has them here too.
-pub const RAM: u64 = 0x4000_0000;
+/// controller with 0x20000 bytes for each vCPU's redistributor.
+pub const RAM: u64 = BOARD.ram;
 pub const RAM_LEN: u64 = 256 << 20;
 /// 512 MiB that the machine has for cases only. It starts with zeros, and no table of [`RAM`]'s has it.
-pub const FAR: u64 = 0x8000_0000;
+pub const FAR: u64 = RAM + 0x4000_0000;
 pub const FAR_LEN: u64 = 512 << 20;
-pub const SERIAL: u64 = 0x0900_0000;
-pub const GICD: u64 = 0x0800_0000;
-pub const GICR: u64 = 0x080a_0000;
+pub const SERIAL: u64 = BOARD.serial;
+pub const GICD: u64 = BOARD.distributor;
+pub const GICR: u64 = BOARD.redistributors;
 /// Where the file goes and its first instruction is. The memory before it and behind it is the
 /// programs' own.
-pub const LOAD: u64 = 0x4020_0000;
+pub const LOAD: u64 = RAM + 0x20_0000;
 /// The serial port's interrupt, an SPI from 0.
 pub const SERIAL_SPI: u32 = 1;
 
@@ -100,6 +124,9 @@ pub struct Case {
 pub const DISK: &str = "disk";
 /// In the number of its rounds: beside writes to the flash memory.
 pub const BESIDE_FLASH: u64 = 1 << 31;
+/// The one that needs a machine with the AES engine of `vmapple`, and from which number in the upper half of `x0` on it is a test.
+pub const ENGINE: &str = "engine";
+pub const COMPARED: u64 = 16;
 
 macro_rules! cases {
     ($($name:literal $cpus:literal $(x86 $x86:literal)?)*) => {
@@ -116,6 +143,7 @@ pub const CASES: &[Case] = cases! {
     "branches" 1
     "calls" 1
     "device" 1
+    "engine" 2
     "disk" 1
     "exits" 1
     "timer" 1 x86 11

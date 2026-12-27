@@ -88,6 +88,7 @@ for it, and for how long how many were at work at once; and then all that the mo
 | `events` | One of each: a call, faults, interrupts, faults with cold caches, a device's register, another program's tables, and the `tlbi` of a page that 0, 1 or 3 other vCPUs read |
 | `far` | Reads from anywhere in 512 MiB, one after the other, by pages of 16 KiB in no order and by blocks of 32 MiB: page walks |
 | `device` | EL1 reads and writes registers of a device that the VMM answers for, by one instruction each |
+| `engine` | Commands for the AES engine of QEMU's `vmapple` board, as macOS gives them. It needs that board: [`aes`](../aes) says how it is started |
 | `disk` | Reads of a virtio disk, one and several at once, from 4 to 256 KiB: `cargo xtask disk` starts it, in QEMU |
 | `kernel-calls` | EL1 calls and jumps through a register, within 1 MiB of code, to one of 16, 256 or 4096 functions |
 | `begin` | A small program from its begin to its end, on one vCPU and on four at once: a new space, 384 functions of libraries that all programs share, 256 pages by a fault, a quarter of them copied when they are written to, 192 calls of the kernel, and a `TLBI` for each range at the end. Each part for itself, and then all as it goes, with code of the kernel and the program between, which nobody ran for a while |

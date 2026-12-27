@@ -3,8 +3,8 @@
 #[cfg(test)]
 mod tests {
     use abi::Span;
-    use bare::{LOAD, PROGRAMS, Program, RAM, RAM_LEN, differences};
-    use run_vm::{Control, End, Linux, Machine, flat};
+    use bare::{CASES, COMPARED, ENGINE, LOAD, PROGRAMS, Program, RAM, RAM_LEN, differences};
+    use run_vm::{Control, End, Linux, Machine, Outcome, flat};
     use std::fmt::Write;
     use std::iter::repeat;
     use std::os::unix::fs::PermissionsExt;
@@ -537,6 +537,65 @@ mod tests {
             (0xc80, &interrupt),
             (0x1000, &program),
         ]);
+    }
+
+    /// The machine has the AES engine that macOS's has, with other keys. The program is a case, as no chip has its answer.
+    fn with_engine(which: u64) -> Outcome {
+        let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
+        let mut machine = Machine::new(monitor);
+        let place = CASES.iter().position(|case| case.name == ENGINE).unwrap();
+        machine.cpus = CASES[place].cpus;
+        machine.ram = Span {
+            at: RAM,
+            len: RAM_LEN,
+        };
+        machine.load.push((LOAD, file("ROOTSTOCK_BARE")));
+        machine.arm_entry = LOAD;
+        machine.arm_x0 = (COMPARED + which) << 32 | (PROGRAMS.len() + place) as u64;
+        machine.engine = abi::Engine {
+            at: 0x3022_0000,
+            spi: 18,
+            keys: 1,
+            ..abi::Engine::default()
+        };
+        machine.engine.key[0] = abi::EngineKey {
+            name: 1,
+            bits: 256,
+            key: std::array::from_fn(|n| n as u8),
+        };
+        machine.run().unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn the_monitor_is_the_aes_engine_and_another_vcpu_sees_the_data_at_the_interrupt() {
+        let outcome = with_engine(0);
+        assert_eq!(outcome.end, End::Off, "{}{}", outcome.log, outcome.cpus);
+        println!("{}", outcome.console);
+        let of = |what: &str| {
+            let line = outcome.console.lines().find(|line| line.contains(what));
+            line.unwrap_or_else(|| panic!("nothing about {what}"))
+        };
+        // The key 0 to 31, and the first block is 0 once it is chained to the beginning.
+        assert!(
+            of("the one of zeros")
+                .contains("[f2, 90, 00, b6, 2a, 49, 9f, d0, a9, f3, 9a, 6a, dd, 2e, 77, 80]")
+        );
+        assert!(
+            of("back in its place")
+                .contains("[00, 01, 02, 03, 04, 05, 06, 07, 08, 09, 0a, 0b, 0c, 0d, 0e, 0f]")
+        );
+        assert!(of("another vCPU").contains("500 of 500"));
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
+    fn a_command_that_the_monitor_does_not_know_goes_to_the_vmm_behind_the_key() {
+        let outcome = with_engine(2);
+        let End::Broken(why) = outcome.end else {
+            panic!("ended by {:?}\n{}", outcome.end, outcome.log)
+        };
+        assert!(why.contains("0x30220200 (written: 0x11"), "{why}");
     }
 
     /// The program changes code 6000 times that its other vCPUs run, and each time waits until they have let go of the

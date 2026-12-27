@@ -12,7 +12,7 @@ mod on_kvm {
     use std::time::Duration;
 
     use abi::Span;
-    use bare::{CASES, COUNTED, Case, DISK, FAR, FAR_LEN, LOAD, PROGRAMS, RAM};
+    use bare::{CASES, COUNTED, Case, DISK, ENGINE, FAR, FAR_LEN, LOAD, PROGRAMS, RAM};
     use run_vm::{Control, End, Machine, flat};
 
     use crate::whose::Whose;
@@ -106,12 +106,19 @@ mod on_kvm {
             if *name == DISK {
                 return Err("the disk is QEMU's: cargo xtask disk".into());
             }
+            if *name == ENGINE {
+                return Err(
+                    "only QEMU's vmapple board has the AES engine: see the crate aes".into(),
+                );
+            }
             if !CASES.iter().any(|case| case.name == *name) {
                 return Err(format!("there is no case {name}").into());
             }
         }
         for (number, case) in CASES.iter().enumerate() {
-            if names.is_empty() && case.name != DISK || names.contains(&case.name) {
+            if names.is_empty() && ![DISK, ENGINE].contains(&case.name)
+                || names.contains(&case.name)
+            {
                 println!("{}", case.name);
                 if counts {
                     for (file, monitor) in monitors.iter().zip(&loaded) {

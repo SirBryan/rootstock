@@ -52,6 +52,8 @@ mod spaces;
 mod timeline;
 
 #[cfg(target_os = "none")]
+mod aes;
+#[cfg(target_os = "none")]
 mod apic;
 #[cfg(all(target_os = "none", feature = "checks"))]
 mod checks;

@@ -20,7 +20,7 @@ use runtime::Next;
 use state::Vcpu;
 
 use crate::lock::{Lock, Once};
-use crate::{apic, counts, log, patience, percpu, rest, start, x86};
+use crate::{aes, apic, counts, log, patience, percpu, rest, start, x86};
 #[cfg(feature = "counts")]
 use crate::{late, quiet};
 
@@ -271,14 +271,35 @@ impl System {
     }
 }
 
+/// Has the vCPUs look that this is about, from an access of this one.
+fn tell(kicks: Kicks) {
+    let me = percpu::me();
+    let system = System::new(me.number as usize);
+    system.kick_others(kicks);
+    if kicks.contains(system.number) {
+        me.mark(apic::LOOK);
+        me.way.note();
+    }
+}
+
+/// The lines have changed that `spi` is among, by a device that the monitor has itself.
+pub(crate) fn moved(spi: u32) {
+    let (shared, word) = (log::shared(), spi as usize / 64);
+    if let (Some(level), Some(raised)) = (shared.level.get(word), shared.raised.get(word)) {
+        tell(SHARED.get().gic.move_lines(word, level, raised));
+    }
+}
+
 /// Whether the interrupt controller is at `pa`.
 pub(crate) fn has(pa: u64) -> bool {
     frame(pa).is_some()
 }
 
-/// A read of the interrupt controller's memory; `None` if none of it is at `pa`.
+/// A read of a device that the monitor has itself; `None` if none of it is at `pa`.
 pub(crate) fn load(pa: u64, bytes: usize) -> Option<u64> {
-    let (frame, offset) = frame(pa)?;
+    let Some((frame, offset)) = frame(pa) else {
+        return aes::access(pa, bytes, None);
+    };
     let read = SHARED.get().gic.read(frame, offset, bytes as u32);
     Some(read.unwrap_or_else(|refused| {
         once(
@@ -291,17 +312,11 @@ pub(crate) fn load(pa: u64, bytes: usize) -> Option<u64> {
 
 /// The same for a write.
 pub(crate) fn store(pa: u64, bytes: usize, value: u64) -> Option<()> {
-    let (frame, offset) = frame(pa)?;
+    let Some((frame, offset)) = frame(pa) else {
+        return aes::access(pa, bytes, Some(value)).map(drop);
+    };
     match SHARED.get().gic.write(frame, offset, bytes as u32, value) {
-        Ok(kicks) => {
-            let me = percpu::me();
-            let system = System::new(me.number as usize);
-            system.kick_others(kicks);
-            if kicks.contains(system.number) {
-                me.mark(apic::LOOK);
-                me.way.note();
-            }
-        }
+        Ok(kicks) => tell(kicks),
         Err(refused) => once(
             Said::Memory(pa, true),
             format_args!("{refused}: {value:#x} to {pa:#x}"),
@@ -331,6 +346,8 @@ pub(crate) enum Said {
     Register(SysReg, bool),
     Unmet(SysReg),
     Memory(u64, bool),
+    /// An AES engine that has been given to the VMM.
+    Aes,
     Word(u32),
     /// Of `hvc`.
     Call(u32),

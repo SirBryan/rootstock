@@ -21,6 +21,10 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
+name = "aes"
+version = "0.1.0"
+
+[[package]]
 name = "bare"
 version = "0.1.0"
 dependencies = [
@@ -143,6 +147,7 @@ version = "0.1.0"
 dependencies = [
  "a64",
  "abi",
+ "aes",
  "cache",
  "el1",
  "gic",

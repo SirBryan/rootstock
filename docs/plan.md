@@ -101,7 +101,8 @@ What of the `vmapple` machine is tied to QEMU's ARM target, read in its source:
 
 | Part | Tied? | In our accelerator |
 |---|---|---|
-| Boot disks, configuration, clock, AES, PCI host, USB, our GPU device, serial port | No | As they are |
+| AES engine | No | The monitor is it for all that macOS does (`aes`), which makes 130,000 accesses in a start. For anything else, QEMU's |
+| Boot disks, configuration, clock, PCI host, USB, our GPU device, serial port | No | As they are |
 | ARM CPU object: identity registers, start address, PSCI through `hvc` | Yes | Kept as the vCPU's outside form. Its thread runs an x86 vCPU. The identity values go to the monitor at the start |
 | Interrupt controller `arm-gicv3`: its CPU interface is part of the ARM CPU model | Yes | A class of our own, as HVF has one: it takes the devices' lines and passes them to the monitor |
 | GICv2m | No | As it is |

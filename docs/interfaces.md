@@ -22,6 +22,7 @@ The same translator runs in an ordinary Linux process for tests, and later on ma
 | `cache` | Units placed in memory: keys, lookup tables, links, dropping, reuse of space; the file form | yes, `alloc` |
 | `runtime` | The loop around units: finds, makes, links and enters them, does what stubs ask for, turns faults and interrupts into the exact ARM state. The `Host` and `Translate` traits | yes, `alloc` |
 | `mmu` | Reading ARM page tables; each vCPU's x86 tables that stand for them; what a TLBI drops, and the wait for it. Pure logic over a trait for the machine | yes |
+| `aes` | The AES engine of the `vmapple` board as macOS uses it: its registers, its commands, the cipher | yes |
 | `gic` | GICv3 distributor, redistributors, CPU interface. Pure logic | yes |
 | `regret` | Which bounds throw something away, and in a monitor that counts: how often that was needed again, and what it cost. `cache` and `runtime` tell it; without the feature `counts` every call is empty | yes |
 | `inplace` | For arm64 hosts ([how](arm64-host.md)): which instructions the host's CPU can't do, and what takes their place. Pure logic | yes |
@@ -766,9 +767,9 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   at the next row, if the registers but the loaded one are where they were. Any other access, and one to the interrupt controller or the AES engine whose answer may be an interrupt, is an access by hand (section 6).
 - The GIC, the timers and PSCI are in the monitor. The VMM only moves SPI lines: `level`, then `raised` for a rise, then an interrupt on one vCPU. So a pulse is not lost.
   A fall is told in the same way, or the guest takes an interrupt again and again that is over. It needs no interrupt of its own while `raised` still has a bit in that word, as the monitor then has yet to look.
-- **The AES engine of a machine for macOS is in the monitor too**, where `Boot.engine` names one and its keys. The monitor clears the
+- **The AES engine of a machine for macOS is in the monitor too** (`aes`), where `Boot.engine` names one and its keys. The monitor clears the
   keys there before the first ARM instruction, and says none in its log. It moves the engine's line in `level` and `raised` itself, by atomic
-  changes of that one bit, as the VMM has to do with all others. At the first thing that it doesn't know it lowers the line, writes to the VMM's engine what that has to know
+  changes of that one bit, as the VMM has to do with all others. At the first thing that `aes` doesn't know it lowers the line, writes to the VMM's engine what that has to know
   (key, beginning, last flag, mask, the words of an unfinished command), and leaves the engine to it until the next reset. So the VMM has a whole
   engine, which stays as a reset leaves it, with its line down, if nobody gets to it.
 - **What a command of that engine does to memory** the vCPU does behind the access that ends the command, outside of `by_hand_with`, as others may wait for that.

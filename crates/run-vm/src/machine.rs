@@ -46,6 +46,8 @@ pub struct Machine<'a> {
     pub ram: Span,
     /// Memory of the firmware's own, apart from that: where it is, and what is in it at the start.
     pub firmware: (u64, Vec<u8>),
+    /// An AES engine that the monitor answers for itself. No device is behind it: what the monitor leaves to the VMM ends the machine.
+    pub engine: abi::Engine,
     /// What is in the RAM at the start: an ARM physical address and the bytes there.
     pub load: Vec<(u64, Vec<u8>)>,
     pub arm_entry: u64,
@@ -652,6 +654,7 @@ impl<'a> Machine<'a> {
                 len: 256 * MIB,
             },
             firmware: (0, Vec::new()),
+            engine: abi::Engine::default(),
             load: Vec::new(),
             arm_entry: 1 << 30,
             arm_x0: 0,
@@ -906,7 +909,7 @@ impl<'a> Machine<'a> {
             gicr: GICR,
             store: stored.map_or(Span::default(), |len| Span { at: STORE, len }),
             firmware: self.firmware(),
-            engine: abi::Engine::default(),
+            engine: self.engine,
         };
         let low = Memory::new(end)?;
         // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.
