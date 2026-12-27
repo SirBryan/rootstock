@@ -1117,6 +1117,40 @@ fn units_asleep_go_to_another_address_that_has_the_frame_once_nobody_is_in_them(
 
 /// The walk was too old, so the page changes hands and stays asleep.
 #[test]
+fn a_program_that_starts_and_ends_at_ever_other_addresses_has_few_copies() {
+    // How many run at once.
+    for many in 1..=4 {
+        let (b, _) = marking();
+        let place = |key| {
+            b.cache
+                .place(key, b.cache.now(), None, &image(&piece(0, 0)), &b.at)
+        };
+        for start in 0..100 {
+            let its = |n: u64| (SpaceId::own(n as u16, 0), key(1, A + n * PAGE));
+            let (space, key) = its(start);
+            b.cache.go_to(0, space);
+            let look = |pages: &mut [Asked]| {
+                for page in pages {
+                    page.found = (page.key == key).then_some(Mapping::PAGE);
+                }
+            };
+            if b.cache.find(0, &key, 0, b.cache.now(), look).is_none() {
+                place(key).unwrap();
+                assert!(b.cache.find(0, &key, 0, b.cache.now(), look).is_some());
+            }
+            if let Some(ended) = start.checked_sub(many - 1) {
+                b.cache.go_to(0, SpaceId(77));
+                b.cache
+                    .forget(None, its(ended).0..=its(ended).0, EVERYWHERE);
+            }
+            (0..3).for_each(|cpu| b.cache.quiet(cpu));
+        }
+        let pages = b.cache.tally().pages;
+        assert!((many..=many + 2).contains(&pages), "{pages} for {many}");
+    }
+}
+
+#[test]
 fn a_page_that_was_taken_over_for_nothing_makes_room() {
     let b = bench();
     b.place(key(2, B), &piece(0, 0)).unwrap();

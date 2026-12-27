@@ -300,6 +300,8 @@ struct Inner {
     taken_over: u64,
     /// The first of [`Tally::links`].
     links: [u64; 4],
+    /// As [`Tally::copies`].
+    copies: [u64; 3],
     /// The keys of `pages`, for those awake and those asleep, of EL0 and EL1, in the order they came, woke or
     /// fell asleep.
     by_age: [[BTreeMap<u64, Key>; 2]; 2],
@@ -383,6 +385,9 @@ pub struct Tally {
     /// How often an exit was linked, and how often not, so that its next jump comes here again: a unit was gone, the page that it
     /// leaves was asleep, there was no memory for a gate, somebody else had the lock.
     pub links: [u64; 5],
+    /// How often somebody needed a page at another address, how many of it were awake then at others, and how
+    /// many of these nobody used.
+    pub copies: [u64; 3],
     /// Units that went to make room for what is kept about others, or for the code of others.
     pub gone_for_notes: u64,
     pub gone_for_code: u64,
@@ -716,6 +721,7 @@ impl Cache {
                 slept: 0,
                 taken_over: 0,
                 links: [0; 4],
+                copies: [0; 3],
                 by_age: Default::default(),
                 ages: 0,
                 made_room: BTreeMap::new(),
@@ -804,12 +810,13 @@ impl Cache {
         let mut look = |pages: &mut [Asked]| self.parts.walk(pages, &mut look);
         let mut inner = self.inner.lock();
         // Nearly always there is a page, and this is asked very often.
-        if !inner.pages.contains_key(key)
-            && !inner.take_over(key, &self.moments)
-            && let Some(unused) = inner.unused(key, &self.moments)
-        {
-            // For the next that needs it at another address.
-            self.put_to_sleep(&mut inner, unused);
+        if !inner.pages.contains_key(key) {
+            inner.take_over(key, &self.moments);
+            // For the next that need it at other addresses, as nobody can take over one that is awake. So there are few more copies
+            // than programs that run.
+            for unused in inner.unused(key, &self.moments) {
+                self.put_to_sleep(&mut inner, unused);
+            }
         }
         if let Some(runs) = &self.runs
             && let Some(number) = inner.number(key)
@@ -1449,6 +1456,7 @@ impl Cache {
             marked,
             unmarked: inner.runs.as_ref().map_or(0, |runs| runs.unmarked),
             taken_over: inner.taken_over,
+            copies: inner.copies,
             links: [
                 inner.links[0],
                 inner.links[1],
@@ -1565,9 +1573,9 @@ impl Inner {
     /// Gives a page that has no units those of another address that are of the same frame, if they are asleep and no vCPU
     /// can be in them: a process that ends leaves the code of its program to the next. True if it did.
     /// They stay asleep: whether anybody may have them at all, `find` says.
-    fn take_over(&mut self, key: &Key, moments: &Moments) -> bool {
+    fn take_over(&mut self, key: &Key, moments: &Moments) {
         if self.pages.contains_key(key) {
-            return false;
+            return;
         }
         let idle = |(from, page): &(&Key, &Page)| {
             page.asleep && from.ctx == key.ctx && moments.passed(page.slept)
@@ -1575,10 +1583,10 @@ impl Inner {
         let mut anywhere = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
         let from = anywhere.find(|it| it.0.frame == key.frame && idle(it));
         let Some(from) = from.map(|(from, _)| *from) else {
-            return false;
+            return;
         };
         let Some(page) = self.pages.remove(&from) else {
-            return false;
+            return;
         };
         let further = key.va_page.wrapping_sub(from.va_page);
         for slot in slots_of(&page.starts) {
@@ -1599,18 +1607,25 @@ impl Inner {
         self.places.parts.take(from.va_page);
         self.pages.insert(*key, page);
         self.taken_over += 1;
-        true
     }
 
-    /// A page of the same frame as `key`, at another address, that nobody has a mark for, nor can be in.
-    fn unused(&self, key: &Key, moments: &Moments) -> Option<Key> {
-        let names = self.runs.as_ref()?;
-        let its = |other: &&Key| other.frame == key.frame && other.ctx == key.ctx;
+    /// The pages of the same frame as `key`, at other addresses, that nobody has a mark for, nor can be in.
+    fn unused(&mut self, key: &Key, moments: &Moments) -> Vec<Key> {
+        let Some(names) = &self.runs else {
+            return Vec::new();
+        };
         let pages = self.pages.range(first_of(key.frame)..).take(LOOKED_AT);
-        let mut pages = pages.filter_map(|(key, page)| Some((key, page.number?)));
-        pages
-            .find(|(other, number)| its(other) && names.runs.is_unused(*number, moments))
-            .map(|(other, _)| *other)
+        let its = pages.take_while(|(other, _)| other.frame == key.frame);
+        let its = its.filter(|(other, _)| other.ctx == key.ctx);
+        let awake: Vec<(Key, u32)> = its
+            .filter_map(|(key, page)| Some((*key, page.number?)))
+            .collect();
+        let is_unused = |&(key, number)| names.runs.is_unused(number, moments).then_some(key);
+        let unused: Vec<Key> = awake.iter().filter_map(is_unused).collect();
+        self.copies[0] += 1;
+        self.copies[1] += awake.len() as u64;
+        self.copies[2] += unused.len() as u64;
+        unused
     }
 
     fn number(&self, key: &Key) -> Option<u32> {
