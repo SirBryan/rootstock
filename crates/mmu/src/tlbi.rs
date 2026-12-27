@@ -7,7 +7,8 @@ use crate::shadow::Op;
 /// `None`: there is no such instruction.
 ///
 /// Those for the last level alone may drop more than ARM asks for, and those for the outer shareable
-/// domain are for all vCPUs too.
+/// domain are for all vCPUs too. The hint of a level (TTL) isn't looked at: where it is wrong nothing
+/// need go, and here every level does.
 pub fn tlbi(crm: u16, op2: u16, value: u64, regime: &Regime) -> Option<(Op, bool)> {
     let (all, range) = match crm {
         1 | 3 => (true, false),
