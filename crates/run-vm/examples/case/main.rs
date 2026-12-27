@@ -395,7 +395,7 @@ mod on_kvm {
             machine.arm_x0 |= COUNTED << 32;
         }
         // A monitor that counts takes 32 MiB for its timeline, and is to keep as much code as others.
-        let heap = if whole { 288 } else { 256 };
+        let heap = case.room.max(256) + if whole { 32 } else { 0 };
         machine.heap = machine.heap.max(heap << 20);
         machine.limit = Duration::from_secs(60);
         let outcome = machine.run()?;

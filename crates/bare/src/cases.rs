@@ -9,6 +9,7 @@
 mod all;
 mod apps;
 mod atomics;
+mod back;
 mod begin;
 mod branches;
 mod calls;
@@ -50,6 +51,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "all" => all::run(),
         "apps" => apps::run(),
         "atomics" => atomics::run(),
+        "back" => back::run(),
         "branches" => branches::run(),
         "calls" => calls::run(),
         "device" => device::run(),
@@ -85,6 +87,7 @@ pub(crate) fn run(number: usize, name: &str) {
 /// What the other vCPUs do once started.
 pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
+        "back" => back::other(number),
         "click" | "opening" => click::other(number),
         "disk" => disk::other(),
         "engine" => engine::other(),

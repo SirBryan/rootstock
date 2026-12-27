@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use crate::cpu::{DONE, SVC, enter, user};
 use crate::mmu::{
-    Granule, MEMORY, NOT_GLOBAL, READ_ONLY, Tables, USER, UXN, fresh, reach, use_low,
+    Granule, MEMORY, NOT_GLOBAL, PXN, READ_ONLY, Tables, USER, UXN, fresh, reach, use_low,
 };
 
 pub(crate) const PAGE: u64 = 1 << 14;
@@ -60,6 +60,12 @@ impl Program {
         self.tables.map(va, 2, memory, bits);
     }
 
+    /// Has its kernel read and write 32 MiB of memory by one entry, at an address of the low half.
+    pub(crate) fn kernels(&self, va: u64, memory: u64) {
+        let bits = MEMORY | NOT_GLOBAL | PXN | UXN;
+        self.tables.map(va, 2, memory, bits);
+    }
+
     /// The entry of a page, to be written anew.
     pub(crate) fn entry(&self, va: u64) -> *mut u64 {
         self.tables.place(va, 3)
@@ -73,11 +79,7 @@ impl Program {
     /// The same for the first time: it forgets everything it knows of the low half. From then on EL1 has PAN, as every kernel has it
     /// that runs programs: also after an exception, as without SPAN that sets it.
     pub(crate) fn go_first(&self) {
-        const SPAN: u64 = 1 << 23;
-        use_low(self.root());
-        set!("sctlr_el1", read!("sctlr_el1") & !SPAN);
-        // SAFETY: no access of the case's EL1 is by the low half.
-        unsafe { core::arch::asm!(".inst 0xd500419f") }; // msr pan, #1
+        first(self.root());
     }
 
     /// What `TTBR0_EL1` gets.
@@ -89,6 +91,15 @@ impl Program {
     pub(crate) const fn operand(&self, va: u64) -> u64 {
         self.asid << 48 | va >> 12 & ((1 << 44) - 1)
     }
+}
+
+/// What [`Program::go_first`] does, for the tables of another vCPU's program: its [`Program::root`].
+pub(crate) fn first(root: u64) {
+    const SPAN: u64 = 1 << 23;
+    use_low(root);
+    set!("sctlr_el1", read!("sctlr_el1") & !SPAN);
+    // SAFETY: no access of the case's EL1 is by the low half.
+    unsafe { core::arch::asm!(".inst 0xd500419f") }; // msr pan, #1
 }
 
 /// Runs EL0 code of the program that this vCPU is in, from `pc` to its [`END`], and returns its `x0`.

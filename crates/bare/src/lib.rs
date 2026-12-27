@@ -117,6 +117,8 @@ pub const PROGRAMS: &[Program] = programs! {
 pub struct Case {
     pub name: &'static str,
     pub cpus: u32,
+    /// MiB that the monitor needs for its code and notes, if that is more than for the others.
+    pub room: u64,
     /// The monitor's self-test, if there is one, that does the same as an x86-64 kernel: what an ordinary guest pays for it.
     pub x86: &'static [u64],
 }
@@ -130,8 +132,8 @@ pub const ENGINE: &str = "engine";
 pub const COMPARED: u64 = 16;
 
 macro_rules! cases {
-    ($($name:literal $cpus:literal $(x86 $x86:literal)?)*) => {
-        &[$(Case { name: $name, cpus: $cpus, x86: &[$($x86)?] }),*]
+    ($($name:literal $cpus:literal $(room $room:literal)? $(x86 $x86:literal)?)*) => {
+        &[$(Case { name: $name, cpus: $cpus, room: 0 $(+ $room)?, x86: &[$($x86)?] }),*]
     };
 }
 
@@ -143,6 +145,7 @@ pub const CASES: &[Case] = cases! {
     "all" 1
     "apps" 1
     "atomics" 1
+    "back" 8 room 3840
     "branches" 1
     "calls" 1
     "device" 1
