@@ -24,7 +24,9 @@ use runtime::{
 };
 use state::host::RETURNS;
 use state::{Cpu, Features, Plan, Ready, Vcpu};
-use unit::{CALL, Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit};
+use unit::{
+    CALL, Ctx, EntryPoint, Exit, FlagsAt, JMP, MapId, Reloc, Row, SpaceId, Stub, Unit, Words,
+};
 
 use super::tlb::{self, Cpus, Drop, KERNEL, KERNEL_ROOT, PAGE, PART, Program};
 use super::turns::{self, Choice, Ran, step, wait, wait_for};
@@ -60,6 +62,8 @@ pub(crate) enum Do {
     Dsb,
     /// Places a [region](cache::regions) of these two pages, by their frames and addresses, that begins at the first one.
     Region([(u64, u64); 2]),
+    /// Has all units of EL0 go by [where they stopped](Cache::go_by), and stop where any way on begins.
+    Stops,
     /// Goes on once this has been said so often.
     Await(usize),
     /// The same, but it sleeps in the monitor until then.
@@ -122,6 +126,7 @@ const ASKS: u64 = 16;
 /// A region has two of these pieces, that of the second page behind that of the first, and this in place of what does nothing.
 const PIECE: u32 = 32;
 const IN_REGION: u8 = 0x9b;
+const INT3: u8 = 0xcc;
 
 /// `rsp` of an empty return stack, and the bytes of a pair.
 const EMPTY: u64 = 1 << 16;
@@ -138,10 +143,12 @@ pub(crate) enum Event {
     Overtaken,
     /// A vCPU goes from one page to the other in a region.
     InRegion,
+    /// It comes to a stop, and by the time that it is let on that was put back, or is there anew.
+    Stopped,
 }
 
 /// How many kinds there are.
-pub(crate) const EVENTS: usize = 4;
+pub(crate) const EVENTS: usize = 5;
 
 struct Guest {
     cpus: Mutex<Cpus>,
@@ -151,6 +158,8 @@ struct Guest {
     events: AtomicU32,
     /// How many stores to tables and code and `TLBI`s there were.
     changes: AtomicU64,
+    /// How often stops were put back.
+    stopped: AtomicU64,
     /// The code that somebody ran last at each page.
     ran: Mutex<BTreeMap<u64, (u64, u16)>>,
 }
@@ -362,6 +371,29 @@ impl<'a> Own<'a> {
             self.guest.has(Event::Other);
         }
         (its_pc, host)
+    }
+
+    /// Goes over the first byte of the instruction at `at`, as a CPU and `way` do. An `int3` that it finds there may be gone, or be there
+    /// again, by the time that somebody looks whose it is.
+    fn go_over(&self, at: u64) {
+        // SAFETY: a unit's byte, which the cache writes with atomic stores.
+        let byte = unsafe { &*(at as *const AtomicU8) };
+        step();
+        if byte.load(SeqCst) != INT3 {
+            return;
+        }
+        let before = self.guest.stopped.load(SeqCst);
+        step();
+        // SAFETY: this vCPU is in the unit.
+        let goes_on = unsafe { self.shared.cache.pass(at) };
+        assert!(
+            goes_on,
+            "vCPU {} is at an int3 that nobody put there",
+            self.number
+        );
+        if self.guest.stopped.load(SeqCst) != before {
+            self.guest.has(Event::Stopped);
+        }
     }
 
     /// Where the jump at `at` leads.
@@ -601,6 +633,7 @@ impl<'a> Own<'a> {
                 return Left::Interrupted;
             }
             let (pc, host) = self.check(frame.rip);
+            self.go_over(frame.rip);
             let region = Own::region(host);
             let el1 = vcpu.private.ctx.has(Ctx::EL1);
             if !el1 {
@@ -690,7 +723,7 @@ impl<'a> Own<'a> {
                 Some(Do::Program(_)) => return asks(frame, Stub::SysWrite),
                 Some(Do::Tlbi(..)) => return asks(frame, Stub::Tlbi),
                 Some(Do::Dsb) => return asks(frame, Stub::DsbIsh),
-                Some(Do::Sleep(_) | Do::Region(_)) => return asks(frame, Stub::Wfi),
+                Some(Do::Sleep(_) | Do::Region(_) | Do::Stops) => return asks(frame, Stub::Wfi),
             };
             if !matches!(next, Some(Do::Loop(_))) {
                 self.list.pop_front();
@@ -784,6 +817,23 @@ impl<'a> Own<'a> {
             ctx: Ctx(0),
         });
         let _: Result<_, _> = cache.place_region(&keys, since, &image, &At(self.stubs));
+    }
+
+    /// As a vCPU without work does it, a page at a time. Each word is said to be a branch to itself.
+    fn put_stops(&self) {
+        /// `cbz x0, .`
+        const BRANCH: u32 = 0xb400_0000;
+        let cache = &self.shared.cache;
+        let mut last = None;
+        while let Some(key) = cache.next_page(last.as_ref()) {
+            if key.ctx == Ctx(0) {
+                cache.go_by(&key, &mut step);
+                self.guest.stopped.fetch_add(1, SeqCst);
+                let words = [BRANCH; PAGE_WORDS];
+                cache.stop_at_ways(&key, &words, [&Words::NONE; 2], &mut step);
+            }
+            last = Some(key);
+        }
     }
 
     fn el1(vcpu: &mut Vcpu) -> Next {
@@ -967,6 +1017,10 @@ impl Host for Own<'_> {
                 self.place_region(pages);
                 return Next::Resume;
             }
+            Some(Do::Stops) => {
+                self.put_stops();
+                return Next::Resume;
+            }
             _ => unreachable!("another list"),
         };
         self.shared.cache.away(self.number);
@@ -1049,7 +1103,8 @@ impl One {
         }
     }
 
-    fn unit(entry: u32, out: &mut Unit) {
+    /// Of code that is this word. Where stops may be, the unit has other bytes than those of other code.
+    fn unit(entry: u32, word: u32, out: &mut Unit) {
         const NOP: u8 = 0x90;
         out.used.push(entry..entry + 2);
         out.entries.push(EntryPoint {
@@ -1083,20 +1138,23 @@ impl One {
         out.code.resize(SITE as usize, NOP);
         out.relocs.push(Reloc::Site { at: SITE + 1 });
         out.code.extend([JMP, 0, 0, 0, 0, NOP]);
+        for host in [0, SECOND] {
+            out.code[host as usize] = 0x40 | (word >> 5) as u8 & 7;
+        }
     }
 }
 
 impl Translate for One {
     fn translate(
         &mut self,
-        _: &[u32],
+        words: &[u32],
         entry: u32,
         _: Ctx,
         _: &Hints<'_>,
         _: &mut dyn Peek,
         out: &mut Unit,
     ) -> bool {
-        One::unit(entry, out);
+        One::unit(entry, words[entry as usize], out);
         true
     }
 
@@ -1209,6 +1267,7 @@ pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Went 
         told: AtomicUsize::new(0),
         events: AtomicU32::new(0),
         changes: AtomicU64::new(0),
+        stopped: AtomicU64::new(0),
         ran: Mutex::default(),
     };
     let mut memory = [const { Vec::new() }; 4];
@@ -1299,6 +1358,7 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
             told: AtomicUsize::new(0),
             events: AtomicU32::new(0),
             changes: AtomicU64::new(0),
+            stopped: AtomicU64::new(0),
             ran: Mutex::default(),
         };
         let mut memory = [const { Vec::new() }; 4];
@@ -1306,7 +1366,7 @@ fn what_is_global_is_found_again_where_tables_mean_something_else() {
         let (shared, link) = shared(&mut memory, 4, &marks);
         let has = || marks[0].0.iter().any(|mark| mark.load(SeqCst) != 0);
         let mut unit = Unit::default();
-        One::unit(0, &mut unit);
+        One::unit(0, SVC, &mut unit);
         let image = Image::new(&unit, &[SVC; PAGE_WORDS]).unwrap();
         let key = Key {
             frame: cache::frame(FRAME, PAGE_WORDS),
@@ -1383,6 +1443,7 @@ fn a_table_says_the_same_as_long_as_its_entries_and_the_rights_above_it_stay() {
         told: AtomicUsize::new(0),
         events: AtomicU32::new(0),
         changes: AtomicU64::new(0),
+        stopped: AtomicU64::new(0),
         ran: Mutex::default(),
     };
     let mut around = Waits {

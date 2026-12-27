@@ -18,8 +18,8 @@ use super::tlb::{
 };
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
-    Await, Back, Bl, Branch, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Unkept,
-    Write,
+    Await, Back, Bl, Branch, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Stops, Tell, Tlbi,
+    Unkept, Write,
 };
 
 const GLOBAL: bool = true;
@@ -106,6 +106,7 @@ fn needs(history: &History) -> impl Iterator<Item = Event> {
         (Event::Waits, waits && others),
         (Event::Overtaken, changes && others),
         (Event::InRegion, regions),
+        (Event::Stopped, any(&|does| matches!(does, Stops)) && others),
     ];
     needs
         .into_iter()
@@ -6936,5 +6937,46 @@ fn the_way_out_of_a_region_goes_with_it() {
                 units,
             }
         });
+    }
+}
+
+/// A vCPU is at a stop, and before it is let on somebody puts all of them back, and has new ones. Or its unit goes meanwhile: another
+/// program takes the page over, its code is another now, or others need the memory.
+#[test]
+fn who_is_at_a_stop_goes_on_whatever_has_become_of_it() {
+    let goes = [Run(0), Run(PAGE)];
+    let ic = Tlbi(Drop::Code(frame(0)), EVERYWHERE);
+    let again = [&[ic][..], &goes, &[Stops, Dsb], &goes, &[Stops]].concat();
+    let needs = [0, 1, 2].map(|of| [0, 1, 2, 3].map(|n| Run(PART + (of * 4 + n) * 4)));
+    let needs = needs.map(|its| [&its[..], &[Stops]].concat()).concat();
+    // Of those the unit is mostly gone by the next stops. With some after each, somebody is at one that goes.
+    let often = (0..12).flat_map(|n| [Run(PART + n * 4), Stops]).collect();
+    let same = &[Event::Other][..];
+    for (program, its, units, lacks) in [
+        (A, vec![Stops, Stops], 32, same),
+        // With the same tables.
+        ((B.0, A.1), again.clone(), 32, same),
+        (
+            A,
+            [&[Code(frame(0)), Dsb], &again[..]].concat(),
+            32,
+            &[][..],
+        ),
+        (A, needs.repeat(2), 6, &[Event::Other, Event::Stopped]),
+        (A, often, 6, same),
+    ] {
+        let first = [&goes[..], &[Tell, Await(2), Tell]].concat();
+        let history = History {
+            words: tables(&[&[Some(0), Some(1)]], false),
+            cpus: vec![
+                (A, [first, goes.repeat(3)].concat()),
+                (
+                    program,
+                    [&[Await(1), Stops, Tell, Await(3)], &its[..]].concat(),
+                ),
+            ],
+            units,
+        };
+        hold_without(lacks, &history);
     }
 }
