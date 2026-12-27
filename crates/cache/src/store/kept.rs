@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use regret::{Again, Bound};
 use unit::{Ctx, Words};
 
-use super::{Batch, File, Identity, PageDigest, Store};
+use super::{Batch, File, Identity, Kind, PROFILES, PageDigest, Profile, Store};
 use crate::Image;
 use crate::image::block;
 use crate::lock::Lock;
@@ -41,6 +41,9 @@ const PIECE: usize = 1 << 16;
 /// twenty units, each a piece of memory, so that takes microseconds, and a tenth of a millisecond.
 const FREED: usize = 4;
 const FREED_AT_REST: usize = 64;
+/// The two kinds of batches: of units, and of what is known of pages.
+const UNITS: usize = 0;
+const KNOWN: usize = 1;
 /// Units for one word of a page, each made from other words. The digest does not tell them apart if the ARM
 /// system had written to the page and code of it ran before the `IC`.
 const FOR_A_WORD: usize = 4;
@@ -60,6 +63,8 @@ pub struct Room {
     /// Which pages the file had at the start. If they don't fit, the rest count as not in it, and the file begins anew: see
     /// [`Store`].
     pub index: usize,
+    /// What is known of pages, at hand.
+    pub profiles: usize,
 }
 
 impl Room {
@@ -67,10 +72,11 @@ impl Room {
     #[must_use]
     pub const fn of(bytes: usize) -> Room {
         Room {
-            at_hand: bytes / 2,
+            at_hand: bytes / 2 - bytes / 32,
             waiting: bytes / 8,
             added: bytes / 4,
             index: bytes / 8,
+            profiles: bytes / 32,
         }
     }
 }
@@ -92,6 +98,7 @@ pub struct Kept<'a> {
     /// What had to go of [`New::at_hand`] and [`New::added`].
     going: Going<Place>,
     forgotten: Going<Made>,
+    unknown: Going<Profile>,
 }
 
 /// Lists for pages that had to go. A half has thousands, and to free them all takes a vCPU some 10 milliseconds, so whoever
@@ -188,25 +195,29 @@ pub struct Tally {
 }
 
 struct New {
+    /// What is on its way to the file: units, and what is known of pages.
     batch: Batch,
+    known: Batch,
     /// For the units that this run has added to the file: the words they can be entered at, and what they were made from,
     /// sorted. One that is made again would go to the file each time. What the file had at the start is not here, as a
     /// page that is asked for again is read again: but for the words that [`Kept::outdate`] was told of, each with [`OLD`].
     added: Halves<Made>,
     /// That of the next record: [`Place::age`].
     age: u32,
-    /// What was there of `batch` by its ages at the last mark but one, and at the last with its time: [`Kept::rest`].
-    old: u64,
-    mark: (u64, u64),
+    /// What was there of `batch` and `known` by their ages at the last mark but one, and at the last with its time: [`Kept::rest`].
+    old: [u64; 2],
+    mark: (u64, [u64; 2]),
     /// A vCPU is handing a batch over.
     leaving: bool,
-    /// The next batch is the one that the file begins anew with.
-    begins: bool,
+    /// The next batch is the one that the file begins anew with: of units, and of what is known.
+    begins: [bool; 2],
     /// The pages whose units go to the file once more. They are not in `added`, as they are read from the file like all others,
     /// each time that they are asked for and not at hand.
     again: BTreeSet<Page>,
     /// The units read from the file, and those made in this run.
     at_hand: Halves<Place>,
+    /// What is known of pages, by the file or by this run. An empty list: nothing.
+    profiles: Halves<Profile>,
     /// Pages of which the file has more than may be at hand. It gets nothing more for them: what is not at hand would be
     /// added again at every start.
     partly: BTreeSet<Page>,
@@ -245,6 +256,13 @@ impl OfEntry for Place {
 impl OfEntry for Made {
     fn made(&self) -> Made {
         *self
+    }
+}
+
+/// A page has one.
+impl OfEntry for Profile {
+    fn made(&self) -> Made {
+        (0, 0)
     }
 }
 
@@ -337,12 +355,14 @@ impl<T: OfEntry> Halves<T> {
 type Made = (u16, u32);
 
 /// Where a unit is. A page's are sorted by the word, with a place for each entry, and those for one word have
-/// the newest first: it was made because the others did not do.
+/// the newest first: it was made because the others did not do. But first of all is the one that was made with more care.
 #[derive(Clone)]
 struct Place {
     made: Made,
     /// Of two, the one made later has more.
     age: u32,
+    /// It was made with more care, and comes before those that weren't. A word has one at most.
+    optimized: bool,
     unit: Image,
 }
 
@@ -377,7 +397,7 @@ impl All {
 }
 
 /// Those for one word.
-type Found = [Option<Place>; FOR_A_WORD];
+type Found = [Option<Place>; FOR_A_WORD + 1];
 
 impl New {
     /// The places of a page. None: the file is to be read for it first.
@@ -393,6 +413,25 @@ impl New {
         }))
     }
 
+    /// Notes what is known of a page, or that nothing is.
+    fn know(&mut self, page: &Page, profile: Option<Profile>, gone: &mut Vec<Half<Profile>>) {
+        let list: Vec<Profile> = profile.into_iter().collect();
+        let bytes = profiles_size(&list).unwrap_or(0);
+        // What was there counts until its half goes.
+        self.profiles.of[1].remove(page);
+        self.profiles.grow(bytes, gone);
+        self.profiles.of[0].insert(*page, list);
+    }
+
+    /// [`UNITS`], or [`KNOWN`].
+    fn batch_of(&mut self, which: usize) -> &mut Batch {
+        if which == UNITS {
+            &mut self.batch
+        } else {
+            &mut self.known
+        }
+    }
+
     /// Has the units of a page that the file had go there once more, as it begins anew. If there is no room for them, it is tried
     /// again when the page is read again, or they are made again at the next start.
     fn add_again(&mut self, page: &Page, places: &[Place]) {
@@ -404,7 +443,11 @@ impl New {
         places.sort_by_key(|place| place.age);
         places.dedup_by_key(|place| place.age);
         for place in places {
-            self.batch.add(page.0, page.1, &place.unit);
+            if place.optimized {
+                self.batch.add_optimized(page.0, page.1, &place.unit);
+            } else {
+                self.batch.add(page.0, page.1, &place.unit);
+            }
         }
     }
 }
@@ -425,14 +468,16 @@ impl<'a> Kept<'a> {
             next_rest: AtomicU64::new(0),
             new: Lock::new(New {
                 batch: Batch::default(),
+                known: Batch::default(),
                 added: Halves::new(Bound::Added, room.added),
                 age: NEW,
-                old: 0,
-                mark: (0, 0),
+                old: [0; 2],
+                mark: (0, [0; 2]),
                 leaving: false,
-                begins: renews,
+                begins: [renews; 2],
                 again: BTreeSet::new(),
                 at_hand: Halves::new(Bound::AtHand, room.at_hand),
+                profiles: Halves::new(Bound::Profiles, room.profiles),
                 partly: BTreeSet::new(),
                 most_waiting: room.waiting,
                 tally: Tally {
@@ -442,6 +487,7 @@ impl<'a> Kept<'a> {
             }),
             going: Going::new(),
             forgotten: Going::new(),
+            unknown: Going::new(),
         }
     }
 
@@ -458,7 +504,7 @@ impl<'a> Kept<'a> {
     }
 
     /// A unit with an entry at `word` of this page, made from these very words of it, in this run or in
-    /// an earlier one.
+    /// an earlier one: the one that was made with more care, if there is one.
     pub fn unit(&self, page: PageDigest, ctx: Ctx, word: u32, words: &[u32]) -> Option<Image> {
         let (key, short) = ((page, ctx), u16::try_from(word).ok()?);
         let mut gone = self.going.gone();
@@ -467,10 +513,66 @@ impl<'a> Kept<'a> {
             self.read(key);
             found = self.new.lock().find(&key, short, &mut gone.lists);
         }
-        let mut units = found?.into_iter().flatten().map(|place| place.unit);
-        let unit = units.find(|unit| unit.is_of(words))?;
-        self.new.lock().tally.found += 1;
-        Some(unit)
+        let mut old = None;
+        let mut places = found?.into_iter().flatten();
+        let place = places.find(|place| {
+            let is_right = place.unit.is_of(words);
+            if place.optimized && !is_right {
+                old = Some(place.unit.clone());
+            }
+            is_right
+        });
+        let mut new = self.new.lock();
+        if let Some(old) = old
+            && let Some(places) = new.places(&key, &mut gone.lists)
+        {
+            // It costs a comparison each time, and has more words than others that may have changed.
+            places.retain(|place| !place.unit.is(&old));
+        }
+        let place = place?;
+        new.tally.found += 1;
+        Some(place.unit)
+    }
+
+    /// What earlier runs of a page have shown, in this start or before it. It reads the file only if the page's units aren't at hand
+    /// either.
+    pub fn profile(&self, page: PageDigest, ctx: Ctx) -> Option<Profile> {
+        let (key, mut gone) = ((page, ctx), self.unknown.gone());
+        let known = |new: &mut New, gone: &mut Vec<_>| {
+            let list = new.profiles.get(&key, profiles_size, gone)?;
+            Some(list.first().cloned())
+        };
+        if let Some(known) = known(&mut self.new.lock(), &mut gone.lists) {
+            return known;
+        }
+        let profile = self.read_profile(&key);
+        let mut new = self.new.lock();
+        // Another vCPU may have been quicker.
+        known(&mut new, &mut gone.lists).unwrap_or_else(|| {
+            new.know(&key, profile.clone(), &mut gone.lists);
+            profile
+        })
+    }
+
+    /// Keeps what is known of a page now, in place of what was: it is for whoever writes it to put both together. It leaves for the
+    /// file as units do.
+    pub fn profiled(&self, page: PageDigest, ctx: Ctx, profile: &Profile) {
+        let (key, mut gone) = ((page, ctx), self.unknown.gone());
+        if !self.has_room() {
+            return;
+        }
+        let mut new = self.new.lock();
+        new.know(&key, Some(profile.clone()), &mut gone.lists);
+        // They are small, and few pages have one that changes much.
+        if new.known.size() < new.most_waiting / 4 {
+            new.known.add_profile(page, ctx, profile.clone());
+        }
+    }
+
+    fn read_profile(&self, key: &Page) -> Option<Profile> {
+        let last = self.store.of_page(*key).last();
+        let record = last.filter(|record| record.is_profile())?;
+        Profile::new(&self.store.read(self.file, record)?)
     }
 
     /// Adds to `to` the words of a page that units of it can be entered at, of this run or an earlier one.
@@ -527,6 +629,7 @@ impl<'a> Kept<'a> {
             self.new.lock().at_hand.clear(&mut gone.lists);
             drop(gone);
             self.going.free_all();
+            self.unknown.free_all();
             self.forgotten.free_all();
             self.file.room()
         }
@@ -535,8 +638,9 @@ impl<'a> Kept<'a> {
     /// Has the units of a page at hand that the file has: none, if there is no memory for them, and the newest, if there
     /// are too many.
     fn read(&self, key: (PageDigest, Ctx)) {
-        let mut gone = self.going.gone();
+        let (mut gone, mut unknown) = (self.going.gone(), self.unknown.gone());
         let places = self.places(&key);
+        let profile = self.read_profile(&key);
         let counted = places.and_then(|(places, all)| Some((taken(&places)?, places, all)));
         let (bytes, mut places, all) = match counted {
             Some((bytes, ..)) if bytes > self.at_hand / 2 => (0, Vec::new(), false),
@@ -561,9 +665,19 @@ impl<'a> Kept<'a> {
             }
             new.at_hand.of[0].insert(key, places);
         }
+        let known = new
+            .profiles
+            .get(&key, profiles_size, &mut unknown.lists)
+            .is_some();
+        if !known {
+            if let Some(profile) = profile.as_ref().filter(|_| renews) {
+                new.known.add_profile(key.0, key.1, profile.clone());
+            }
+            new.know(&key, profile, &mut unknown.lists);
+        }
         drop(new);
         if renews {
-            self.hand_over(self.held, u64::MAX, PIECE);
+            self.hand_over(UNITS, self.held, u64::MAX, PIECE);
         }
     }
 
@@ -573,7 +687,15 @@ impl<'a> Kept<'a> {
         let (mut found, mut count) = (Vec::new(), 0);
         let (mut bytes, mut all) = (0, true);
         // The last in the file is the newest, and in a record.
-        for record in self.store.records(self.file, key.0, key.1).rev() {
+        for record in self.store.of_page(*key).iter().rev() {
+            let optimized = match record.kind() {
+                Some(Kind::Quick) => false,
+                Some(Kind::Optimized) => true,
+                Some(Kind::Profile) | None => continue,
+            };
+            let Some(record) = self.store.read(self.file, record) else {
+                continue;
+            };
             // Half of what a page may take, as there are lists too, and this run has units of its own.
             bytes += block(record.as_slice());
             if count > 0 && bytes > self.at_hand / 4 {
@@ -583,17 +705,21 @@ impl<'a> Kept<'a> {
             let mut units: Vec<Image> = Image::all_of(&Arc::new(record)).collect();
             while let Some(unit) = units.pop() {
                 count += 1;
-                let places = places_of(&unit, NEW - count);
+                let places = places_of(&unit, NEW - count, optimized);
                 found.try_reserve(places.len()).ok()?;
                 found.extend(places);
             }
         }
-        found.sort_by_key(|place: &Place| place.made.0);
+        found.sort_by_key(|place: &Place| (place.made.0, !place.optimized));
         let mut places: Vec<Place> = Vec::new();
         places.try_reserve_exact(found.len()).ok()?;
         for place in found {
             let word = |other: &&Place| other.made.0 == place.made.0;
-            let mut newer = places.iter().rev().take_while(word);
+            let is_like = |other: &&Place| other.optimized == place.optimized;
+            let mut newer = places.iter().rev().take_while(word).filter(is_like);
+            if place.optimized && newer.next().is_some() {
+                continue;
+            }
             if newer.clone().count() < FOR_A_WORD && newer.all(|newer| newer.made != place.made) {
                 places.push(place);
             }
@@ -609,7 +735,7 @@ impl<'a> Kept<'a> {
             return Again::NONE;
         };
         // The asked for one first: where there are too many, it is the one that counts.
-        let places = places_of(unit, 0);
+        let places = places_of(unit, 0, false);
         let first = (word, places.clone().next().map_or(0, |place| place.made.1));
         let mut entries = Vec::with_capacity(places.len());
         entries.push(first);
@@ -632,13 +758,20 @@ impl<'a> Kept<'a> {
             new.age = age.saturating_add(1);
             if let Some(places) = new.places(&key, &mut gone.lists) {
                 let its = places.iter().filter(|place| place.made.0 == word);
+                let its = its.filter(|place| !place.optimized);
                 (known, enough) = (
                     its.clone().any(|place| place.made == first),
                     its.count() >= FOR_A_WORD,
                 );
                 for &made in &entries {
                     let unit = unit.clone();
-                    put_first(places, Place { made, age, unit });
+                    let place = Place {
+                        made,
+                        age,
+                        optimized: false,
+                        unit,
+                    };
+                    put_first(places, place);
                 }
                 let places = entries.len() * size_of::<Place>();
                 new.at_hand
@@ -680,8 +813,42 @@ impl<'a> Kept<'a> {
                 return was_at_hand;
             }
         }
-        self.hand_over(self.held, u64::MAX, PIECE);
+        self.hand_over(UNITS, self.held, u64::MAX, PIECE);
         was_at_hand
+    }
+
+    /// Keeps a unit that was made with more care for the entries it has: at hand, and for the file. From now on it is the one that
+    /// [`Kept::unit`] finds, until one of the words changes that it was made from.
+    pub fn add_optimized(&self, page: PageDigest, ctx: Ctx, unit: &Image) {
+        let key = (page, ctx);
+        let mut gone = self.going.gone();
+        if !self.has_room() {
+            return;
+        }
+        if self.new.lock().places(&key, &mut gone.lists).is_none() {
+            self.read(key);
+        }
+        {
+            let mut new = self.new.lock();
+            let new = &mut *new;
+            let age = new.age;
+            new.age = age.saturating_add(1);
+            if let Some(places) = new.places(&key, &mut gone.lists) {
+                let its = places_of(unit, age, true);
+                let bytes = block(unit.bytes()) + 2 * its.len() * size_of::<Place>();
+                its.for_each(|place| put_first(places, place));
+                new.at_hand.grow(bytes, &mut gone.lists);
+            }
+            let has_room = !new.partly.contains(&key) && new.batch.size() < new.most_waiting;
+            if !has_room || !new.batch.add_optimized(page, ctx, unit) {
+                new.tally.lost += u64::from(new.most_waiting != 0);
+                return;
+            }
+            if new.leaving || new.batch.size() < self.held {
+                return;
+            }
+        }
+        self.hand_over(UNITS, self.held, u64::MAX, PIECE);
     }
 
     /// Forgets the units made from this word of a page, among others: others are to be made, which the file
@@ -726,54 +893,66 @@ impl<'a> Kept<'a> {
     /// Hands over what is there, as a machine that ends does. False: the batch before is not written
     /// yet, so ask again.
     pub fn save(&self) -> bool {
-        while self.hand_over(0, u64::MAX, BATCH) {}
-        self.new.lock().batch.is_empty()
+        for which in [UNITS, KNOWN] {
+            while self.hand_over(which, 0, u64::MAX, BATCH) {}
+        }
+        let new = self.new.lock();
+        new.batch.is_empty() && new.known.is_empty()
     }
 
     /// For a vCPU that has nothing to do: hands over a little of the pages that got nothing for `age`, so that a machine that
     /// is ended without a word leaves nearly all of them in the file. `now` is a time in the unit of `age`. Whether it did.
     /// It frees a little of what had to go before.
     pub fn rest(&self, now: u64, age: u64) -> bool {
-        if self.going.free(FREED_AT_REST) || self.forgotten.free(FREED_AT_REST) {
+        if self.going.free(FREED_AT_REST)
+            || self.forgotten.free(FREED_AT_REST)
+            || self.unknown.free(FREED_AT_REST)
+        {
             return true;
         }
         // Whoever sleeps often asks often, and mostly there is nothing: that costs one look.
         if now < self.next_rest.load(Ordering::Relaxed) {
             return false;
         }
-        let old = {
+        let (which, old) = {
             let mut new = self.new.lock();
             if now.saturating_sub(new.mark.0) >= age {
                 new.old = new.mark.1;
-                new.mark = (now, new.batch.ages);
+                new.mark = (now, [new.batch.ages, new.known.ages]);
             }
-            let old = new.old;
-            if new.begins || !new.batch.has_from(old) {
+            let (old, begins) = (new.old, new.begins);
+            let is_due =
+                |which: &usize| !begins[*which] && new.batch_of(*which).has_from(old[*which]);
+            let Some(which) = [UNITS, KNOWN].into_iter().find(is_due) else {
                 self.next_rest.store(new.mark.0 + age, Ordering::Relaxed);
                 return false;
-            }
-            old
+            };
+            (which, old[which])
         };
-        self.hand_over(0, old, PIECE)
+        self.hand_over(which, 0, old, PIECE)
     }
 
     /// Hands a batch of some `most` bytes over if there are `least` and the one before is done with: of the pages that got nothing
     /// after `age`. Whether it did.
-    fn hand_over(&self, least: usize, age: u64, most: usize) -> bool {
+    fn hand_over(&self, which: usize, least: usize, age: u64, most: usize) -> bool {
         let (batch, begins) = {
             let mut new = self.new.lock();
-            let due = new.batch.has_from(age) && new.batch.size() >= least;
+            let batch = new.batch_of(which);
+            let due = batch.has_from(age) && batch.size() >= least;
             if !due || new.leaving || !self.file.ready() {
                 return false;
             }
             new.leaving = true;
             // A file that begins anew does so with a whole batch, or a machine that ends soon would leave next to nothing in it.
-            let most = if new.begins { BATCH } else { most };
-            (new.batch.split(most, age), new.begins)
+            let begins = new.begins[which];
+            let most = if begins { BATCH } else { most };
+            (new.batch_of(which).split(most, age), begins)
         };
+        let identity = [self.identity, PROFILES][which];
+        let start = self.store.start();
         // To make one unit of a page's and the sums take long, so others have the lock meanwhile. It takes memory that can't
         // be refused, too.
-        let bytes = (self.file.room()).then(|| batch.bytes(&self.identity, begins));
+        let bytes = (self.file.room()).then(|| batch.bytes(&identity, start, begins));
         let bytes = bytes.flatten();
         let has_begun = bytes.is_some();
         if let Some(bytes) = bytes {
@@ -781,18 +960,23 @@ impl<'a> Kept<'a> {
         }
         let mut new = self.new.lock();
         new.leaving = false;
-        new.begins &= !has_begun;
+        new.begins[which] &= !has_begun;
         true
     }
 }
 
 /// Where a unit is found.
-fn places_of(unit: &Image, age: u32) -> impl ExactSizeIterator<Item = Place> + Clone {
+fn places_of(
+    unit: &Image,
+    age: u32,
+    optimized: bool,
+) -> impl ExactSizeIterator<Item = Place> + Clone {
     let from = unit.view().notes().source.number();
     // No page has 65,536 words.
     unit.view().entries().map(move |entry| Place {
         made: (entry.word as u16, from),
         age,
+        optimized,
         unit: unit.clone(),
     })
 }
@@ -806,6 +990,13 @@ fn taken(places: &[Place]) -> Option<usize> {
     records.dedup_by(|a, b| Arc::ptr_eq(a, b));
     let records: usize = records.iter().map(|record| block(record.as_slice())).sum();
     Some(NODE + records + block(places))
+}
+
+/// The bytes that what is known of a page takes, if that is there.
+fn profiles_size(list: &[Profile]) -> Option<usize> {
+    // The list, and the two counts.
+    let its = |profile: &Profile| 32 + block(profile.bytes());
+    Some(NODE + list.first().map_or(0, its))
 }
 
 /// The bytes that a page's entries take which this run has added.
@@ -842,11 +1033,24 @@ fn insert(had: &mut Vec<Made>, made: Made) -> bool {
     room
 }
 
-/// Puts a place before the others for its word, unless there are enough, it is there, or there is no memory for it.
+/// Puts a place before the others like it for its word, unless there are enough, it is there, or there is no memory for it. One that
+/// was made with more care takes the place of the last.
 fn put_first(places: &mut Vec<Place>, place: Place) {
     let word = place.made.0;
-    let first = places.partition_point(|place| place.made.0 < word);
+    let mut first = places.partition_point(|place| place.made.0 < word);
     let last = places.partition_point(|place| place.made.0 <= word);
+    if places[first..last].first().is_some_and(|its| its.optimized) {
+        if place.optimized {
+            places[first] = place;
+            return;
+        }
+        first += 1;
+    } else if place.optimized {
+        if places.try_reserve(1).is_ok() {
+            places.insert(first, place);
+        }
+        return;
+    }
     let others = &places[first..last];
     let new = others.len() < FOR_A_WORD && others.iter().all(|other| other.made != place.made);
     if new && places.try_reserve(1).is_ok() {
@@ -926,7 +1130,7 @@ mod tests {
         let mut pages: Vec<_> = store.records.iter().map(Record::key).collect();
         pages.dedup();
         let records = pages.into_iter().flat_map(|(page, ctx)| {
-            let records = store.records(disk, page, ctx);
+            let records = store.units(disk, page, ctx);
             records.map(|record| Image::all_of(&Arc::new(record)).count())
         });
         records.sum()
@@ -940,6 +1144,7 @@ mod tests {
         waiting: WAITING,
         added: AT_HAND,
         index: AT_HAND,
+        profiles: AT_HAND,
     };
 
     #[test]
@@ -1263,6 +1468,130 @@ mod tests {
         assert_eq!(units_of(&disk.restarted()), WAITING / (BATCH / 2));
     }
 
+    #[test]
+    fn a_unit_made_with_more_care_is_found_before_others_until_its_words_change() {
+        let mut disk = Disk::default();
+        let careful = Image::new(&full(8), &WORDS).unwrap();
+        for run in 0..3 {
+            let kept = Kept::open(&disk, IDENTITY, ROOM);
+            let find = |word, words| kept.get(PAGE, Ctx(0), word, words);
+            if run == 0 {
+                kept.put(PAGE, Ctx(0), 3, &full(0), &WORDS);
+                kept.add_optimized(PAGE, Ctx(0), &careful);
+                kept.put(PAGE, Ctx(0), 3, &full(4), &WORDS);
+            }
+            for word in [3, 9] {
+                assert_eq!(find(word, &WORDS), Some(full(8)), "in run {run}");
+            }
+            assert!(kept.save() && kept.save());
+            if run == 2 {
+                kept.outdate(PAGE, Ctx(0), 4);
+                assert_eq!(find(3, &WORDS), None);
+            }
+            drop(kept);
+            assert_eq!(disk.added.lock().unwrap().len(), usize::from(run == 0));
+            disk = disk.restarted();
+        }
+    }
+
+    #[test]
+    fn a_unit_made_with_more_care_from_words_that_changed_leaves_its_place_to_others() {
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        let mut changed = WORDS;
+        changed[4] ^= 1;
+        kept.add_optimized(PAGE, Ctx(0), &Image::new(&full(8), &WORDS).unwrap());
+        assert_eq!(kept.get(PAGE, Ctx(0), 3, &WORDS), Some(full(8)));
+        assert_eq!(kept.get(PAGE, Ctx(0), 3, &changed), None);
+        kept.put(PAGE, Ctx(0), 3, &full(0), &changed);
+        assert_eq!(kept.get(PAGE, Ctx(0), 3, &changed), Some(full(0)));
+        // The next one takes the place of the last.
+        for target in [12, 16] {
+            kept.add_optimized(PAGE, Ctx(0), &Image::new(&full(target), &changed).unwrap());
+            assert_eq!(kept.get(PAGE, Ctx(0), 3, &changed), Some(full(target)));
+        }
+    }
+
+    #[test]
+    fn what_is_known_of_a_page_is_there_for_the_next_monitor_and_the_last_counts() {
+        const OTHER: PageDigest = PageDigest(2);
+        let profile = |byte: u8, len| Profile::new(&vec![byte; len]).unwrap();
+        assert_eq!(Profile::new(&[0; Profile::MOST + 1]), None);
+        let mut disk = Disk::default();
+        let mut size = 0;
+        for run in 0..4 {
+            // Units of another translator are of no use.
+            let identity = Identity {
+                translator: run,
+                ..IDENTITY
+            };
+            let kept = Kept::open(&disk, identity, ROOM);
+            let known = |page, ctx| kept.profile(page, ctx);
+            let last = (run > 0).then(|| profile(run as u8, 512 - run as usize + 1));
+            assert_eq!(known(PAGE, Ctx(0)), last, "in run {run}");
+            assert_eq!(known(PAGE, Ctx::EL1), None);
+            assert_eq!(known(OTHER, Ctx(0)), None);
+            assert_eq!(kept.get(PAGE, Ctx(0), 3, &WORDS), None);
+            // Some come in between, and one of them is written by a vCPU at rest.
+            for byte in [100, 101, run as u8 + 1] {
+                let new = profile(byte, 512 - run as usize);
+                kept.profiled(PAGE, Ctx(0), &new);
+                assert_eq!(known(PAGE, Ctx(0)), Some(new));
+                if byte == 100 {
+                    let now = u64::from(run) + 1;
+                    let wrote = (0..4)
+                        .filter(|n| kept.rest(now * 1000 + n * 10, 10))
+                        .count();
+                    assert_eq!(wrote, 1);
+                }
+            }
+            kept.put(PAGE, Ctx(0), 3, &full(0), &WORDS);
+            assert!(kept.save() && kept.save());
+            drop(kept);
+            // Two with what is known, and one with a unit.
+            assert_eq!(disk.added.lock().unwrap().len(), 3);
+            disk = disk.restarted();
+            size = disk.start.len();
+        }
+        let store = Store::open(&disk, &IDENTITY, usize::MAX);
+        assert_eq!(store.of_page((PAGE, Ctx(0))).len(), 1 + 1, "{size}");
+        assert_eq!(store.start(), 5);
+    }
+
+    #[test]
+    fn what_is_known_of_pages_goes_on_into_a_file_that_begins_anew() {
+        let page = |n| PageDigest(n);
+        let profile = Profile::new(&[7; 100]).unwrap();
+        let disk = Disk::default();
+        let kept = Kept::open(&disk, IDENTITY, ROOM);
+        for n in 0..100 {
+            kept.put(page(n), Ctx(0), 3, &full(0), &WORDS);
+            kept.profiled(page(n), Ctx(0), &profile);
+        }
+        assert!(kept.save() && kept.save());
+        drop(kept);
+        let disk = disk.restarted();
+        let room = Room {
+            index: 150 * size_of::<Record>(),
+            ..ROOM
+        };
+        let kept = Kept::open(&disk, IDENTITY, room);
+        // Only what comes in this run goes on, as far as the index went.
+        let has = |kept: &Kept<'_>, n| {
+            let unit = kept.get(page(n), Ctx(0), 3, &WORDS).is_some();
+            (unit, kept.profile(page(n), Ctx(0)).is_some())
+        };
+        assert!((0..50).all(|n| has(&kept, n).0));
+        let known = (0..50).filter(|&n| has(&kept, n).1).count();
+        assert!(known > 0);
+        assert!(kept.save() && kept.save());
+        drop(kept);
+        let disk = disk.restarted();
+        let kept = Kept::open(&disk, IDENTITY, room);
+        assert!((0..50).all(|n| has(&kept, n).0));
+        assert_eq!((0..100).filter(|&n| has(&kept, n).1).count(), known);
+    }
+
     /// The program waits for as long as that takes.
     #[test]
     fn a_vcpu_with_work_hands_over_and_frees_a_little_at_a_time() {
@@ -1336,7 +1665,7 @@ mod tests {
         let disk = disk.restarted();
         assert!(disk.start.len() > 15 * BATCH);
         let store = Store::open(&disk, &IDENTITY, usize::MAX);
-        assert_eq!(store.records(&disk, PageDigest(0), Ctx(0)).count(), 1);
+        assert_eq!(store.units(&disk, PageDigest(0), Ctx(0)).count(), 1);
     }
 
     /// Without one, a machine that is ended without a word loses all that waits.
@@ -1353,7 +1682,7 @@ mod tests {
         put(20);
         assert!(!kept.rest(2 * AGE - 1, AGE));
         assert!(kept.rest(2 * AGE, AGE) && !kept.rest(2 * AGE, AGE));
-        assert_eq!(kept.new.lock().batch.records.len(), 1);
+        assert_eq!(kept.new.lock().batch.pages_with.len(), 1);
         assert!(kept.rest(3 * AGE, AGE) && !kept.rest(9 * AGE, AGE));
         assert_eq!(units_of(&disk.restarted()), 21);
 
@@ -1636,10 +1965,10 @@ mod tests {
         }
         while !kept.save() {}
         let batches = disk.added.lock().unwrap().len();
-        assert!(batches >= 3000_usize.div_ceil(super::super::MOST_PAGES));
+        assert!(batches >= 3000_usize.div_ceil(super::super::MOST_RECORDS));
         const {
             assert!(
-                super::super::HEADER + super::super::MOST_PAGES * super::super::INDEX_ROW
+                super::super::HEADER + super::super::MOST_RECORDS * super::super::INDEX_ROW
                     < 64 << 10
             )
         };

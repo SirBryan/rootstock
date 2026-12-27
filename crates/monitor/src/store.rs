@@ -40,7 +40,7 @@ pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
     let file = start::boot().store.at != 0;
     let mut room = Room::of(shares.kept as usize);
     if !file {
-        (room.at_hand, room.waiting) = (shares.kept as usize, 0);
+        (room.at_hand, room.waiting) = (shares.kept as usize - room.profiles, 0);
     }
     Kept::open(
         &Disk,

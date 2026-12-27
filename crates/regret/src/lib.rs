@@ -41,6 +41,8 @@ bounds! {
     LinkAsleep "links as a page fell asleep" [],
     /// The same, and the page of one came to another run.
     LinkRun "links as a page changed its run" [],
+    /// There were more profiles of pages at hand than may be.
+    Profiles "profiles at hand" [],
 }
 
 /// Cycles of the CPU's clock, or 0 if nothing is counted.

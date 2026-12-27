@@ -6,11 +6,11 @@
 //! | Part | Contents |
 //! |---|---|
 //! | Header | [`MAGIC`], the [`Identity`], the batch's length and number of records, whether the file [begins anew](Store) with it, a sum of these and the index |
-//! | Index | For each record: the [`PageDigest`] of its ARM page, its context, its length, a sum of itself |
-//! | Records | One after the other: the units made from a page in a context, each as [`Image`] has it |
+//! | Index | For each record: the [`PageDigest`] of its ARM page, a sum of itself, its context, its length, the number of the start that wrote it, its `Kind` |
+//! | Records | One after the other: units made from a page in a context, each as [`Image`] has it, or what is known of the page |
 //!
 //! So a start reads the indexes alone, and a record is read and checked when its page first runs. What a batch has of a
-//! page is one unit, if it is made from the same words and not too large.
+//! page's quick units is one unit, if it is made from the same words and not too large.
 //! A batch of another identity, one that is torn or damaged, and a damaged record are passed over:
 //! their pages are translated again. An empty file is a store with nothing in it.
 //!
@@ -31,6 +31,7 @@ mod kept;
 mod sums;
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -46,7 +47,7 @@ pub use sums::PageDigest;
 use sums::sum;
 
 /// A batch starts with this. Its last byte is the version of the form.
-pub const MAGIC: [u8; 8] = *b"rootstk\x0d";
+pub const MAGIC: [u8; 8] = *b"rootstk\x0e";
 
 /// Batches start at multiples of this. Whoever appends one to a file of another length, as a crash
 /// may leave it, goes to the next multiple first.
@@ -74,43 +75,134 @@ pub struct Identity {
     pub guest_features: u64,
 }
 
+/// What a record is. One that this monitor doesn't know is passed over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    /// The units that were made when somebody needed them.
+    Quick,
+    /// One unit that was made with more care.
+    Optimized,
+    /// A [`Profile`]. It is good for any monitor, so it is in a batch of its own, whose identity is always [`PROFILES`].
+    Profile,
+}
+
+impl Kind {
+    const fn of(code: u8) -> Option<Kind> {
+        match code {
+            0 => Some(Kind::Quick),
+            1 => Some(Kind::Optimized),
+            2 => Some(Kind::Profile),
+            _ => None,
+        }
+    }
+}
+
+/// The identity of the batches with profiles.
+const PROFILES: Identity = Identity {
+    translator: u32::MAX,
+    plan: 0,
+    host_features: 0,
+    guest_features: 0,
+};
+
+/// What earlier runs of a page have shown, for whoever makes units of it. The store doesn't look into it: whoever writes it says
+/// in it by which rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile(Arc<[u8]>);
+
+impl Profile {
+    /// Its bytes at most.
+    pub const MOST: usize = 512;
+
+    /// `None`: it is too long.
+    #[must_use]
+    pub fn new(bytes: &[u8]) -> Option<Profile> {
+        (bytes.len() <= Profile::MOST).then(|| Profile(bytes.into()))
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Magic, identity, length, count, whether it begins anew.
 const FIXED: usize = 8 + IDENTITY + 8 + 4 + 4;
 const IDENTITY: usize = 24;
 const HEADER: usize = FIXED + 8;
-const INDEX_ROW: usize = 8 + 4 + 4 + 8;
+const INDEX_ROW: usize = 8 + 8 + 4 + 4 + 4 + 4;
 /// The most records a batch has. So nobody makes room for more because of a damaged count.
 const MOST_ROWS: usize = 1 << 16;
 
-/// The most pages that a batch is made of, so that its index is less than 64 KiB: that is made in one piece.
-const MOST_PAGES: usize = 900;
+/// So many records a batch gets at most with its last page but one, so that its index is less than 64 KiB, or little more: that is
+/// made in one piece.
+const MOST_RECORDS: usize = 1_800;
+/// A record is shorter than this.
+const LONGEST: usize = 1 << 24;
 
-/// Units on their way to the store.
+/// Units and profiles on their way to the store.
 #[derive(Default)]
 pub struct Batch {
-    /// Of each page the units, and when it last got one.
-    records: BTreeMap<(PageDigest, Ctx), (u64, Vec<Image>)>,
+    pages_with: BTreeMap<(PageDigest, Ctx), OfPage>,
     /// The pages of all units, in the order they came. One counts for nothing if its page has got another unit since.
     pages: Queue<(u64, (PageDigest, Ctx))>,
     ages: u64,
-    /// The bytes of the units.
+    /// How many records it makes at most, and the bytes in them.
+    records: usize,
     len: usize,
+}
+
+/// What a batch has of a page.
+#[derive(Default)]
+struct OfPage {
+    /// When it last got something.
+    age: u64,
+    quick: Vec<Image>,
+    optimized: Vec<Image>,
+    profile: Option<Profile>,
+}
+
+impl OfPage {
+    /// As in [`Batch`].
+    fn records(&self) -> usize {
+        usize::from(!self.quick.is_empty())
+            + self.optimized.len()
+            + usize::from(self.profile.is_some())
+    }
+
+    fn len(&self) -> usize {
+        let units = self.quick.iter().chain(&self.optimized);
+        let units: usize = units.map(|unit| unit.bytes().len()).sum();
+        units + self.profile.as_ref().map_or(0, |its| its.0.len())
+    }
 }
 
 impl Batch {
     /// Adds a unit made from the page with this digest. False, and nothing changes, if there is no memory for it.
     pub fn add(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
+        self.put((page, ctx), |its| push(&mut its.quick, unit))
+    }
+
+    /// The same for one that was made with more care.
+    fn add_optimized(&mut self, page: PageDigest, ctx: Ctx, unit: &Image) -> bool {
+        self.put((page, ctx), |its| push(&mut its.optimized, unit))
+    }
+
+    /// Adds what is known of a page, in place of what was to be written of it.
+    fn add_profile(&mut self, page: PageDigest, ctx: Ctx, profile: Profile) {
+        self.put((page, ctx), |its| its.profile.replace(profile));
+    }
+
+    fn put<T>(&mut self, page: (PageDigest, Ctx), act: impl FnOnce(&mut OfPage) -> T) -> T {
         self.ages += 1;
-        let page = (page, ctx);
-        let (age, units) = self.records.entry(page).or_default();
         self.pages.push_back((self.ages, page));
-        *age = self.ages;
-        let added = units.try_reserve(1).is_ok();
-        if added {
-            units.push(unit.clone());
-            self.len += unit.bytes().len();
-        }
-        added
+        let its = self.pages_with.entry(page).or_default();
+        its.age = self.ages;
+        let before = (its.records(), its.len());
+        let done = act(its);
+        self.records = self.records - before.0 + its.records();
+        self.len = self.len - before.1 + its.len();
+        done
     }
 
     /// Takes records out until there are as many bytes as that, or as many pages as a batch has, or all but those that
@@ -118,27 +210,29 @@ impl Batch {
     fn split(&mut self, bytes: usize, age: u64) -> Batch {
         let mut part = Batch::default();
         while part.size() < bytes
-            && part.records.len() < MOST_PAGES
+            && part.records < MOST_RECORDS
             && self.has_from(age)
-            && let Some((age, page)) = self.pages.pop_front()
+            && let Some((_, page)) = self.pages.pop_front()
+            && let Some(its) = self.pages_with.remove(&page)
         {
-            let units = self.records.remove(&page).map_or(Vec::new(), |its| its.1);
-            let len = units.iter().map(|unit| unit.bytes().len()).sum::<usize>();
+            let (records, len) = (its.records(), its.len());
+            self.records -= records;
+            part.records += records;
             self.len -= len;
             part.len += len;
-            part.records.insert(page, (age, units));
+            part.pages_with.insert(page, its);
         }
         part
     }
 
     fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.pages_with.is_empty()
     }
 
     /// Whether a page got nothing after `age`. If so, the first of `pages` is the one for longest.
     fn has_from(&mut self, age: u64) -> bool {
         while let Some((first, page)) = self.pages.front() {
-            if self.records.get(page).is_some_and(|its| its.0 == *first) {
+            if (self.pages_with.get(page)).is_some_and(|its| its.age == *first) {
                 return *first <= age;
             }
             self.pages.pop_front();
@@ -146,37 +240,55 @@ impl Batch {
         false
     }
 
-    /// The bytes it takes in memory, or about as many as it takes in the file at most: there, the units of a page are
+    /// The bytes it takes in memory, or about as many as it takes in the file at most: there, the quick units of a page are
     /// one.
     #[must_use]
     pub fn size(&self) -> usize {
-        (HEADER + self.records.len() * INDEX_ROW + self.len).next_multiple_of(ALIGN)
+        (HEADER + self.records * INDEX_ROW + self.len).next_multiple_of(ALIGN)
     }
 
-    /// The bytes to append. None: there is no memory for them. `begins`: nothing before it in the file counts any more.
+    /// The bytes to append in the start with this number. None: there is no memory for them. `begins`: nothing before it in the
+    /// file counts any more that has this identity.
     #[must_use]
-    pub fn bytes(&self, identity: &Identity, begins: bool) -> Option<Vec<u8>> {
+    pub fn bytes(&self, identity: &Identity, start: u32, begins: bool) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(self.size()).ok()?;
-        let first = HEADER + self.records.len() * INDEX_ROW;
+        let first = HEADER + self.records * INDEX_ROW;
         bytes.resize(first, 0);
         let mut head = Vec::with_capacity(first);
         head.extend(MAGIC);
         put_identity(&mut head, identity);
         let place = place(&head[8..]);
-        let mut rows = Vec::with_capacity(self.records.len() * INDEX_ROW);
-        for ((page, ctx), (_, units)) in &self.records {
-            let start = bytes.len();
-            join(units, &mut bytes);
-            let record = &bytes[start..];
+        let mut rows = Vec::with_capacity(self.records * INDEX_ROW);
+        let mut record = |bytes: &[u8], from: usize, (page, ctx): (PageDigest, Ctx), kind: Kind| {
+            let record = &bytes[from..];
             rows.extend(page.0.to_le_bytes());
+            rows.extend(sum(place.wrapping_add(from as u64), record).to_le_bytes());
             rows.extend(ctx.0.to_le_bytes());
             rows.extend((record.len() as u32).to_le_bytes());
-            rows.extend(sum(place.wrapping_add(start as u64), record).to_le_bytes());
+            rows.extend(start.to_le_bytes());
+            rows.extend([kind as u8, 0, 0, 0]);
+        };
+        for (&page, its) in &self.pages_with {
+            if !its.quick.is_empty() {
+                let from = bytes.len();
+                join(&its.quick, &mut bytes);
+                record(&bytes, from, page, Kind::Quick);
+            }
+            for unit in &its.optimized {
+                let from = bytes.len();
+                bytes.extend(unit.bytes());
+                record(&bytes, from, page, Kind::Optimized);
+            }
+            if let Some(profile) = &its.profile {
+                let from = bytes.len();
+                bytes.extend(profile.bytes());
+                record(&bytes, from, page, Kind::Profile);
+            }
         }
         bytes.resize(bytes.len().next_multiple_of(ALIGN), 0);
         head.extend((bytes.len() as u64).to_le_bytes());
-        head.extend((self.records.len() as u32).to_le_bytes());
+        head.extend((self.records as u32).to_le_bytes());
         head.extend(u32::from(begins).to_le_bytes());
         bytes[..FIXED].copy_from_slice(&head);
         head.extend(&rows);
@@ -184,6 +296,15 @@ impl Batch {
         bytes[HEADER..first].copy_from_slice(&rows);
         Some(bytes)
     }
+}
+
+/// Puts one more there, if there is memory for it.
+fn push(units: &mut Vec<Image>, unit: &Image) -> bool {
+    let has_room = units.try_reserve(1).is_ok();
+    if has_room {
+        units.push(unit.clone());
+    }
+    has_room
 }
 
 /// What the file had at the start.
@@ -194,10 +315,12 @@ pub struct Store {
     /// In the order of [`Record::order`]. One list, as a start of macOS to its desktop leaves over 100,000: a tree with a list for
     /// each page took several times as much.
     records: Vec<Record>,
-    /// Where the records of a batch at 0 would count from for their sums.
-    place: u64,
+    /// Where the records of a batch at 0 would count from for their sums: units, and profiles.
+    places: [u64; 2],
     /// It has all that the file has for this identity.
     whole: bool,
+    /// The number of this start: one more than that of any that has written to the file.
+    start: u32,
 }
 
 /// Where a record is.
@@ -208,6 +331,7 @@ struct Record {
     /// Of its batch, in [`ALIGN`]s, and the record's in the batch.
     batch: u32,
     start: u32,
+    /// And its kind, in the highest 8 bits.
     len: u32,
     ctx: Ctx,
 }
@@ -218,14 +342,23 @@ impl Record {
         (self.page, self.ctx)
     }
 
-    /// Those of a page are together, the last in the file behind the others.
-    fn order(&self) -> (PageDigest, Ctx, u32, u32) {
-        (self.page, self.ctx, self.batch, self.start)
+    fn kind(&self) -> Option<Kind> {
+        Kind::of((self.len >> LONGEST.ilog2()) as u8)
+    }
+
+    fn is_profile(&self) -> bool {
+        self.kind() == Some(Kind::Profile)
+    }
+
+    /// Those of a page are together, the last in the file behind the others, and behind the units what is known of it.
+    fn order(&self) -> (PageDigest, Ctx, bool, u32, u32) {
+        let (page, ctx) = self.key();
+        (page, ctx, self.is_profile(), self.batch, self.start)
     }
 
     fn range(&self) -> Range<usize> {
         let start = self.batch as usize * ALIGN + self.start as usize;
-        start..start + self.len as usize
+        start..start + self.len as usize % LONGEST
     }
 }
 
@@ -234,22 +367,28 @@ impl Store {
     /// that counts as not in the file.
     #[must_use]
     pub fn open(file: &dyn File, identity: &Identity, most: usize) -> Store {
-        let mut wanted = Vec::new();
-        put_identity(&mut wanted, identity);
+        let wanted = [identity, &PROFILES].map(|identity| {
+            let mut wanted = Vec::new();
+            put_identity(&mut wanted, identity);
+            wanted
+        });
         let mut store = Store {
             records: Vec::new(),
-            place: place(&wanted),
+            places: wanted.each_ref().map(|wanted| place(wanted)),
             whole: true,
+            start: 1,
         };
         let most = most / size_of::<Record>();
         let mut at = 0;
         while at < file.size() {
             let len = match Index::read(file, at) {
                 Ok(index) => {
-                    if index.identity == *wanted {
+                    let of = |wanted: &Vec<u8>| index.identity == **wanted;
+                    if let Some(which) = wanted.iter().position(of) {
                         if index.begins {
                             store.whole = true;
-                            store.records.clear();
+                            let are_others = |its: &Record| its.is_profile() != (which == 1);
+                            store.records.retain(are_others);
                         }
                         store.whole = store.whole && store.add(at, &index, most).is_some();
                     }
@@ -260,6 +399,14 @@ impl Store {
             at = at.saturating_add(len);
         }
         store.records.sort_unstable_by_key(Record::order);
+        // Of what is known of a page the last counts.
+        store.records.dedup_by(|last, before| {
+            let is_later = last.is_profile() && before.is_profile() && last.key() == before.key();
+            if is_later {
+                core::mem::swap(last, before);
+            }
+            is_later
+        });
         store
     }
 
@@ -269,10 +416,19 @@ impl Store {
         let mut start = u32::try_from(HEADER + size_of_val(&*index.rows)).ok()?;
         for row in &index.rows {
             let mut read = Reader(row);
-            let fields = (read.array(), read.u32(), read.u32(), read.array());
-            let (Ok(page), Ok(ctx), Ok(len), Ok(sum)) = fields else {
+            let fields = (read.array(), read.array(), read.u32(), read.u32());
+            let (Ok(page), Ok(sum), Ok(ctx), Ok(len)) = fields else {
                 return Some(());
             };
+            let (Ok(number), Ok([kind, ..])) = (read.u32(), read.array::<4>()) else {
+                return Some(());
+            };
+            self.start = self.start.max(number.saturating_add(1));
+            let from = start;
+            start = start.checked_add(len)?;
+            if Kind::of(kind).is_none() || len as usize >= LONGEST {
+                continue;
+            }
             if self.records.len() >= most {
                 return None;
             }
@@ -281,11 +437,10 @@ impl Store {
                 page: PageDigest(u64::from_le_bytes(page)),
                 sum,
                 batch,
-                start,
-                len,
+                start: from,
+                len: len | u32::from(kind) << LONGEST.ilog2(),
                 ctx: Ctx(ctx),
             });
-            start = start.checked_add(len)?;
         }
         Some(())
     }
@@ -295,30 +450,41 @@ impl Store {
         self.whole
     }
 
-    /// The records of the page with this digest, in this context. What is damaged is left out.
-    pub(crate) fn records(
-        &self,
-        file: &dyn File,
-        page: PageDigest,
-        ctx: Ctx,
-    ) -> impl DoubleEndedIterator<Item = Vec<u8>> {
+    /// The number of this start.
+    const fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// The records of a page, the last in the file behind the others, and what is known of it behind the units.
+    fn of_page(&self, (page, ctx): (PageDigest, Ctx)) -> &[Record] {
         let key = (page, ctx);
         let from = self.records.partition_point(|record| record.key() < key);
         let its = &self.records[from..];
-        let its = &its[..its.partition_point(|record| record.key() == key)];
-        its.iter().filter_map(|record| {
-            let range = record.range();
-            // Before there is room made for it: the end may be missing.
-            if range.end > file.size() {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(range.len()).ok()?;
-            bytes.resize(range.len(), 0);
-            let had = file.read(range.start, &mut bytes);
-            let place = self.place.wrapping_add(record.start.into());
-            (had && sum(place, &bytes).to_le_bytes() == record.sum).then_some(bytes)
-        })
+        &its[..its.partition_point(|record| record.key() == key)]
+    }
+
+    /// The bytes of a record. `None` if it isn't as it was written, or there is no memory for it.
+    fn read(&self, file: &dyn File, record: &Record) -> Option<Vec<u8>> {
+        let range = record.range();
+        // Before there is room made for it: the end may be missing.
+        if range.end > file.size() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(range.len()).ok()?;
+        bytes.resize(range.len(), 0);
+        let had = file.read(range.start, &mut bytes);
+        let place = self.places[usize::from(record.is_profile())];
+        let place = place.wrapping_add(record.start.into());
+        (had && sum(place, &bytes).to_le_bytes() == record.sum).then_some(bytes)
+    }
+
+    /// The records of a page's units.
+    #[cfg(test)]
+    fn units(&self, file: &dyn File, page: PageDigest, ctx: Ctx) -> impl Iterator<Item = Vec<u8>> {
+        let its = self.of_page((page, ctx)).iter();
+        let units = its.filter(|record| !record.is_profile());
+        units.filter_map(|record| self.read(file, record))
     }
 }
 
@@ -509,7 +675,7 @@ mod tests {
                 .all(|&(page, ctx, unit)| batch.add(page, ctx, &image(unit)))
         );
         let size = batch.size();
-        let bytes = batch.bytes(&IDENTITY, false).unwrap();
+        let bytes = batch.bytes(&IDENTITY, 1, false).unwrap();
         assert!(bytes.len() <= size && bytes.len().is_multiple_of(ALIGN));
         bytes
     }
@@ -525,7 +691,7 @@ mod tests {
             units.map(|unit| unit.unit()).collect::<Vec<_>>()
         };
         let store = Store::open(file, &IDENTITY, usize::MAX);
-        let records = store.records(file, page, ctx);
+        let records = store.units(file, page, ctx);
         records.flat_map(unpacked).collect()
     }
 
@@ -567,7 +733,7 @@ mod tests {
         for other in others {
             let mut batch = Batch::default();
             batch.add(ONE, Ctx(0), &image(&full(8)));
-            let mut mixed = batch.bytes(&other, false).unwrap();
+            let mut mixed = batch.bytes(&other, 1, false).unwrap();
             mixed.extend(&bytes);
             assert_eq!(get(&mixed, ONE, Ctx(0)), [a.clone(), b.clone()]);
             assert_eq!(
@@ -590,7 +756,7 @@ mod tests {
         let batch = |unit, identity: &Identity, begins| {
             let mut batch = Batch::default();
             assert!(batch.add(ONE, Ctx(0), &image(unit)));
-            batch.bytes(identity, begins).unwrap()
+            batch.bytes(identity, 1, begins).unwrap()
         };
         let (old, new) = (batch(&a, &IDENTITY, false), batch(&b, &IDENTITY, true));
         let last = batch(&c, &IDENTITY, false);
@@ -666,7 +832,9 @@ mod tests {
                 assert!(batch.add(page, ctx, &image(unit)));
             }
             let plan = IDENTITY.plan + 1;
-            batch.bytes(&Identity { plan, ..IDENTITY }, false).unwrap()
+            batch
+                .bytes(&Identity { plan, ..IDENTITY }, 1, false)
+                .unwrap()
         };
         let len = |unit| {
             let mut bytes = Vec::new();
@@ -775,7 +943,7 @@ mod tests {
         let mut batch = Batch::default();
         batch.add(ONE, Ctx(0), &image(&full(0)));
         let used = HEADER + INDEX_ROW + batch.len;
-        let bytes = batch.bytes(&IDENTITY, false).unwrap();
+        let bytes = batch.bytes(&IDENTITY, 1, false).unwrap();
         let b = bench_of(1 << 22);
         for at in 0..used {
             for value in [0, 1, 0x7f, 0x80, 0xff] {
@@ -784,7 +952,7 @@ mod tests {
                 seal(&mut changed);
                 let file = Bytes(&changed);
                 let store = Store::open(&file, &IDENTITY, usize::MAX);
-                for record in store.records(&file, ONE, Ctx(0)) {
+                for record in store.units(&file, ONE, Ctx(0)) {
                     for unit in Image::all_of(&Arc::new(record)) {
                         use_it(&b, &unit);
                     }

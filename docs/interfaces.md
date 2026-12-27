@@ -572,13 +572,16 @@ multiple of 4096:
 | Part | Contents |
 |---|---|
 | Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, whether the file begins anew with it, a 64-bit sum of these and the index |
-| Index | For each record: a 64-bit hash of the 16 KiB ARM page, its context, its length, a sum of itself, its place in the batch and the identity |
-| Records | One after the other: the units made from a page in a context, each as an `Image` without its words |
+| Index | For each record, in 32 bytes: a 64-bit hash of the 16 KiB ARM page, a sum of the record, its place in the batch and the identity, its context, its length, the number of the start that wrote it, its kind |
+| Records | One after the other: units made from a page in a context, each as an `Image` without its words, or what is known of the page |
 
 - **A start reads the indexes alone.** A page is looked up by its hash (`PageDigest`) when it is first run, and only then are its records read and their sums checked, once in a run. A sum finds what disks and machines that stop do: zeros, an end that is missing, bytes of an earlier file or of another record. It is no help against somebody who writes to the file on purpose, who can write to the machine's disk as well.
 - **A unit has one form, the `Image`, in the file, at hand and on its way into the cache**: a run of bytes with what the cache keeps about it (the digest of its words, its rows in some 1.5 bytes each, their register maps, the places of its page's address), its entries,
   its ways out, its relocations and its code. It is little-endian, has no pointers, and nothing in it depends on a space or an address. So a unit is packed once, when it is made, and placing it copies its code and its notes, and goes once through its ways out and its relocations.
-- **What one run made of a page is one unit in the file** (`cache::store::join`), but for units that were made from other words and what is more than 64 KiB of code: with the entries of all, the newest unit's where two have one, and with the branches from one to
+- **A record is of one of three kinds**, and a kind that the monitor doesn't know is passed over. *Quick*: the units that were made when somebody needed them. *Optimized*: one unit made with more care (`Kept::add_optimized`). At each of its entries it is found before any quick one, whichever is newer, until
+  words change that it was made from; of two the last one counts. *Profile*: up to 512 bytes of what earlier runs of the page have shown (`Kept::profiled`), which the store doesn't look into; the last one counts. Units are good for one monitor alone, but a profile is for any, so profiles are in batches of their own with an identity that never changes,
+  and whoever writes one says in it by which rules.
+- **The quick units that one run made of a page are one in the file** (`cache::store::join`), but for units that were made from other words and what is more than 64 KiB of code: with the entries of all, the newest unit's where two have one, and with the branches from one to
   the other going straight there. So a start finds, checks and places it at once. It is dropped as one, too, if one of its words changes.
 - **What was read, and what is translated in this run, stays at hand**, what was asked for longest ago going first, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
 - **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, by their SHA-256 digest. So two pages with the same hash, and a hash taken a little too early, cost time and no more.
