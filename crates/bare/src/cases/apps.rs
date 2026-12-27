@@ -1,6 +1,9 @@
-//! A user goes from app to app, and each has its own code: 12,800 functions of 32 instructions in 100 pages. Two apps in
-//! turn are what a machine that translates has room for with this case's memory. Fourteen are too many for one that makes them,
-//! and twenty-four for one that reads them from its translation file as well, whose pages take less.
+//! A user goes from app to app, and each has its own code: 12,800 functions of 64 instructions in 200 pages. Two apps in
+//! turn are what a machine that translates has room for with this case's memory. Fourteen are a quarter more than one has room
+//! for, and twenty-four twice as many.
+//!
+//! Whoever translates keeps the code and notes about it, and has memory for both. The functions have as many branches as it takes for as
+//! much of one as of the other, which is what macOS's code needs: 1.02 bytes of notes for one of code after its login.
 //!
 //! On a real chip it makes no difference. A machine that keeps translated code makes room once there is too much, and what went is
 //! made again at the next visit. Each function changes the sum by a number of its own, so code that is not the right one shows too.
@@ -10,9 +13,11 @@ use crate::mmu::{Granule, climb, fresh};
 
 const MOST: usize = 24;
 /// Of an app.
-const PAGES: u64 = 100;
+const PAGES: u64 = 200;
 /// Words of a function, and functions of a page.
-const LEN: usize = 32;
+const LEN: usize = 64;
+/// Of a function, never taken.
+const BRANCHES: usize = 13;
 const EACH: usize = PAGE as usize / 4 / LEN;
 const FUNCTIONS: u64 = PAGES * EACH as u64;
 const ROUNDS: usize = 2;
@@ -27,29 +32,36 @@ const CALLS: [u32; 8] = [
     0xd280_0000, // mov x0, #0
     0xd2c0_0403, // mov x3, #0x2000000000, which is DATA
     0xd63f_0040, // blr x2
-    0x9102_0042, // add x2, x2, #128
+    0x9104_0042, // add x2, x2, #256
     0xeb01_005f, // cmp x2, x1
     0x54ff_ffa3, // b.lo, to the blr
     END,
 ];
 
-/// Function `number` of all: eight branches to its end that are not taken, some arithmetic, and a store.
+/// Function `number` of all: branches to its end that are not taken, a store, and arithmetic.
 fn function(number: u32) -> [u32; LEN] {
     let mut words = [RET; LEN];
     words[0] = 0x5280_0009 | (number & 0xffff) << 5; // mov w9, #number
     words[1] = 0x72a0_0009 | (number >> 16) << 5; // movk w9, #number >> 16, lsl #16
     words[2] = 0xcac0_1d20; // eor x0, x9, x0, ror #7
-    for branch in 0..8 {
+    for branch in 0..BRANCHES {
         let at = 3 + 3 * branch;
         let away = (LEN - 1 - (at + 1)) as u32;
         words[at] = 0xf940_006a | (branch as u32) << 10; // ldr x10, [x3, #8 * branch], which is 0
         words[at + 1] = 0xb500_000a | away << 5; // cbnz x10, the ret
         words[at + 2] = 0x8b0a_0000; // add x0, x0, x10
     }
-    words[27] = 0xf900_8060; // str x0, [x3, #256]
-    words[28] = 0x9100_052b; // add x11, x9, #1
-    words[29] = 0xca09_016c; // eor x12, x11, x9
-    words[30] = 0x8b0b_018d; // add x13, x12, x11
+    let rest = &mut words[3 + 3 * BRANCHES..LEN - 1];
+    rest[0] = 0xf900_8060; // str x0, [x3, #256]
+    rest[1] = 0x9100_052b; // add x11, x9, #1
+    rest[2] = 0xca09_016d; // eor x13, x11, x9
+    for (n, word) in rest[3..].iter_mut().enumerate() {
+        *word = if n.is_multiple_of(2) {
+            0x8b0b_01ad // add x13, x13, x11
+        } else {
+            0xca09_01ad // eor x13, x13, x9
+        };
+    }
     words
 }
 
