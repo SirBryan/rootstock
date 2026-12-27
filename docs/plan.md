@@ -658,6 +658,17 @@ guest would need one of these here too:
 Then, in any order: native versions of known hot functions, x86-64 apps run directly, Windows on Hyper-V. **Windows starts beside M4**, as only QEMU's side differs: its first step is the monitor printing
 a line there.
 
+### What the monitor takes of the host's memory, for M7
+
+After macOS 26's login with a few apps it had about 1.9 GB in use on 27 December 2026: 750 MB of translated code, 700 MB of notes about it for 230,606 units, 256 MiB of x86 page tables, and the units at hand. The marks are 1.6 GB after
+the login and ten apps, and 2.0 GB after an hour, by `Rss` as in [the monitor's README](../crates/monitor/README.md). Open, in this order:
+
+1. **The VMM reserves by what the guest leaves over**: half of what the host has beyond the guest's RAM, at least 1 GiB and at most the 4,064 MiB that it is always now. The memory limit of its control group counts as the host's, if it has one. The
+   monitor divides any size evenly between code and notes, and a suspended machine goes on in a monitor with more or with less.
+2. **Memory goes back while the host is short of it.** Nothing does now: what the code cache drops stays the monitor's own, and the host can only swap it. A vCPU that waits for swapped code or page tables stands still for milliseconds. Linux tells a
+   program of such pressure, so the VMM could ask the monitor for some MiB, a vCPU without work would drop the pages that slept for longest, and whole free pieces of 2 MiB would go back by `madvise`. Code first: there such pieces are
+   common, and in the heap they are rare. It waits for an hour with ten apps on a host of 16 GB, which has to show that there is pressure at all.
+
 ### What it takes of the lab
 
 - Everything but M5 runs without a GPU. M1 to M3 are short jobs: 2 to 4 CPUs, 1 to 4 GiB of memory, minutes.

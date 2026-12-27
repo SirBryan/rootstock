@@ -505,7 +505,7 @@ mod tests {
         *state
     }
 
-    /// Runs what `machine` makes to its end, but suspends it `HOPS` times on the way, and has it go on in another monitor each time. `ran` is how
+    /// Runs what `machine` makes to its end, but suspends it `HOPS` times on the way, and has it go on in another monitor each time, with twice the memory and with as much as at first in turn. `ran` is how
     /// long it ran without that: the moments are spread over it, at random. Gives how often it was, which may be more or less. `look` sees each state.
     fn hop(
         machine: impl Fn() -> Machine<'static>,
@@ -519,6 +519,11 @@ mod tests {
         for hops in 0.. {
             let mut machine = machine();
             machine.from = from.take();
+            // No state says how much memory its monitor had, as the next may be on a host with more of it or less.
+            if hops % 2 == 1 {
+                machine.heap *= 2;
+                machine.cache *= 2;
+            }
             let after = random(state) % twice.max(1);
             // It ends some day: a new monitor translates all code again, and may do little else in so short a time.
             machine.suspend = (hops < 2 * most).then_some(Duration::from_nanos(after));
