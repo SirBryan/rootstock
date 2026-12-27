@@ -16,7 +16,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
+use cache::store::{Act, File, Identity, Kept, PageDigest, Room, Sink};
 use cache::{
     Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, MARKS, Mapping,
     MarkSet, Moment, PAGE, PlaceError, Table, Waits,
@@ -1351,7 +1351,7 @@ fn kept() {
         fn ready(&self) -> bool {
             true
         }
-        fn append(&self, _: Vec<u8>) {}
+        fn hand(&self, _: Vec<Act>) {}
     }
     const EACH: usize = PAGES * 25;
     let identity = Identity {

@@ -28,38 +28,11 @@ unsafe impl GlobalAlloc for Bounded {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use cache::Image;
-    use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
+    use cache::store::{Identity, InMemory, Kept, PageDigest, Room};
     use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
     use super::*;
-
-    #[derive(Default)]
-    struct Disk {
-        start: Vec<u8>,
-        added: Mutex<Vec<u8>>,
-    }
-
-    impl File for Disk {
-        fn size(&self) -> usize {
-            self.start.len()
-        }
-        fn read(&self, at: usize, to: &mut [u8]) -> bool {
-            let from = self.start.get(at..at + to.len());
-            from.map(|from| to.copy_from_slice(from)).is_some()
-        }
-    }
-
-    impl Sink for Disk {
-        fn ready(&self) -> bool {
-            true
-        }
-        fn append(&self, batch: Vec<u8>) {
-            self.added.lock().unwrap().extend(batch);
-        }
-    }
 
     const IDENTITY: Identity = Identity {
         translator: 1,
@@ -92,7 +65,7 @@ mod tests {
         }
     }
 
-    fn open(disk: &Disk) -> Kept<'_> {
+    fn open(disk: &InMemory) -> Kept<'_> {
         Kept::open(disk, IDENTITY, Room::of(16 * MIB))
     }
 
@@ -101,21 +74,16 @@ mod tests {
     #[test]
     fn a_page_with_very_many_entries_that_find_no_memory_counts_as_not_in_the_file() {
         let versions = [1_u32, 2, 3, 4].map(|n| vec![n; WORDS as usize]);
-        let disk = Disk::default();
+        let disk = InMemory::new(16 * MIB);
         let kept = open(&disk);
         for words in &versions {
             kept.add(PAGE, Ctx(0), 0, &Image::new(&unit(), words).unwrap());
         }
         assert!(kept.save());
         drop(kept);
-        let start = disk.added.into_inner().unwrap();
-        let disk = Disk {
-            start,
-            ..Disk::default()
-        };
         let ask = |kept: &Kept<'_>| kept.unit(PAGE, Ctx(0), 9, &versions[0]).is_some();
         let mut found = Vec::new();
-        for largest in (disk.start.len()..MIB).step_by(16 << 10) {
+        for largest in (disk.written()..MIB).step_by(16 << 10) {
             let kept = open(&disk);
             let another = Image::new(&unit(), &versions[1]).unwrap();
             LARGEST.store(largest, Relaxed);
@@ -124,7 +92,7 @@ mod tests {
             kept.add(PAGE, Ctx(0), 9, &another);
             LARGEST.store(usize::MAX, Relaxed);
         }
-        println!("{} bytes in the file: {found:?}", disk.start.len());
+        println!("{} bytes in the file: {found:?}", disk.written());
         assert!(!found[0] && found.is_sorted(), "{found:?}");
         assert!(found.last().is_some_and(|found| *found) && ask(&open(&disk)));
     }

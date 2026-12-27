@@ -2,27 +2,26 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use cache::store::{ALIGN, Identity, Sink};
+use cache::store::{Act, Identity, Sink};
 use sha2::{Digest, Sha256};
 use state::Plan;
 
-/// A translation file, as it was when it was opened, and batches behind that.
+/// A translation file: a sparse one that always has this length, unless it was longer.
 pub struct StoreFile {
     file: File,
     size: usize,
-    /// Where the next batch goes. [`FULL`]: nowhere.
-    end: AtomicU64,
+    /// Another process has the file, or it takes nothing more.
+    done: AtomicBool,
+    /// It took the last list.
+    took: AtomicBool,
 }
 
-const FULL: u64 = u64::MAX;
-
-/// The file gets no larger. One that nearly is when it is opened is begun anew: it may hold little but what
-/// other builds of this program have made.
-const LIMIT: u64 = 1 << 30;
+const SIZE: u64 = 1 << 30;
 
 impl StoreFile {
     /// Opens the file, or makes it. While another process has it open, nothing is added to it.
@@ -36,16 +35,48 @@ impl StoreFile {
         let file = options.open(path)?;
         let alone = file.try_lock().is_ok();
         let mut size = file.metadata()?.len();
-        if alone && size > LIMIT / 8 * 7 {
-            file.set_len(0)?;
-            size = 0;
+        if alone && size < SIZE {
+            file.set_len(SIZE)?;
+            size = SIZE;
         }
-        let end = if alone { size } else { FULL };
         Ok(StoreFile {
             file,
             size: size as usize,
-            end: AtomicU64::new(end),
+            done: AtomicBool::new(!alone),
+            took: AtomicBool::new(true),
         })
+    }
+
+    /// Whether the list was done.
+    fn act(&self, acts: Vec<Act>) -> io::Result<()> {
+        acts.into_iter().try_for_each(|act| match act {
+            Act::Write { to, bytes } => self.file.write_all_at(&bytes, to as u64),
+            Act::GiveBack(range) => self.give_back(range),
+            // The kernel does that by itself.
+            Act::ReadAhead(_) => Ok(()),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn give_back(&self, range: Range<usize>) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        let (at, len) = (range.start as i64, range.len() as i64);
+        // SAFETY: it touches no memory.
+        let done = unsafe { libc::fallocate(self.file.as_raw_fd(), how, at, len) };
+        (done == 0)
+            .then_some(())
+            .ok_or_else(io::Error::last_os_error)
+    }
+
+    /// Only if it is the whole file.
+    #[cfg(not(target_os = "linux"))]
+    fn give_back(&self, range: Range<usize>) -> io::Result<()> {
+        if range == (0..self.size) {
+            self.file.set_len(0)?;
+            self.file.set_len(self.size as u64)?;
+        }
+        Ok(())
     }
 }
 
@@ -61,28 +92,23 @@ impl cache::store::File for StoreFile {
 
 impl Sink for StoreFile {
     fn ready(&self) -> bool {
-        self.end.load(Ordering::Relaxed) != FULL
+        !self.done.load(Ordering::Relaxed)
     }
 
-    fn append(&self, batch: Vec<u8>) {
-        let at = self
-            .end
-            .load(Ordering::Relaxed)
-            .next_multiple_of(ALIGN as u64);
-        let written = if at + batch.len() as u64 > LIMIT {
-            Err(io::Error::other("it is as large as it may be"))
-        } else {
-            self.file.write_all_at(&batch, at)
-        };
-        let end = match written {
-            Ok(()) => at + batch.len() as u64,
-            Err(error) => {
-                eprintln!("run-user: nothing more is added to the translation file: {error}");
-                FULL
-            }
-        };
-        // One batch at a time comes here.
-        self.end.store(end, Ordering::Relaxed);
+    fn took(&self) -> bool {
+        self.took.load(Ordering::Relaxed)
+    }
+
+    fn hand(&self, acts: Vec<Act>) {
+        if !self.ready() {
+            return;
+        }
+        let did = self.act(acts);
+        self.took.store(did.is_ok(), Ordering::Relaxed);
+        if let Err(error) = did {
+            eprintln!("run-user: nothing more is added to the translation file: {error}");
+            self.done.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -108,40 +134,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batches_go_to_multiples_behind_what_was_there() {
+    fn one_process_writes_and_each_reads_what_is_there() {
+        const BLOCK: usize = cache::store::ALIGN;
         let path = std::env::temp_dir().join(format!("rootstock-store-{}", std::process::id()));
-        std::fs::write(&path, b"torn").unwrap();
         let file = StoreFile::open(&path).unwrap();
-        file.append(vec![1; ALIGN]);
-        file.append(vec![2; ALIGN]);
-        assert_eq!(file.size(), 4, "as it was at the start");
+        assert_eq!(file.size() as u64, SIZE);
+        let write = |to, byte| Act::Write {
+            to,
+            bytes: vec![byte; BLOCK],
+        };
+        file.hand(vec![write(BLOCK, 1), write(2 * BLOCK, 2)]);
         let other = StoreFile::open(&path).unwrap();
-        assert!(file.ready() && !other.ready(), "one process adds to it");
-        assert_eq!(other.size(), 3 * ALIGN);
-        let mut bytes = [0; 2];
-        assert!(other.read(2 * ALIGN - 1, &mut bytes));
-        assert_eq!(bytes, [1, 2]);
-        assert!(!other.read(3 * ALIGN - 1, &mut bytes));
+        assert!(file.ready() && file.took() && !other.ready());
+        let read = |file: &StoreFile, at| {
+            let mut bytes = [9; 2];
+            assert!(file.read(at, &mut bytes));
+            bytes
+        };
+        for file in [&file, &other] {
+            assert_eq!(read(file, 2 * BLOCK - 1), [1, 2]);
+            assert_eq!(read(file, BLOCK - 1), [0, 1]);
+            assert!(!file.read(file.size() - 1, &mut [0; 2]));
+        }
+        other.hand(vec![write(BLOCK, 3)]);
+        assert_eq!(read(&file, BLOCK), [1, 1]);
+        file.hand(vec![Act::GiveBack(0..file.size())]);
+        assert_eq!(read(&file, 2 * BLOCK - 1), [0, 0]);
         std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn a_file_at_its_limit_gets_nothing_more_and_is_begun_anew() {
-        let path = std::env::temp_dir().join(format!("rootstock-limit-{}", std::process::id()));
-        // It takes no room on the disk, as nothing is written there.
-        let len = LIMIT / 8 * 7;
-        File::create(&path).unwrap().set_len(len).unwrap();
-        let file = StoreFile::open(&path).unwrap();
-        assert_eq!(file.size() as u64, len);
-        file.append(vec![1; (LIMIT - len) as usize + 1]);
-        assert!(!file.ready());
-        drop(file);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
-
-        let whole = File::options().write(true).open(&path).unwrap();
-        whole.set_len(len + 1).unwrap();
-        let file = StoreFile::open(&path).unwrap();
-        assert_eq!((file.size(), file.ready()), (0, true));
+    fn a_longer_file_stays_as_long() {
+        let path = std::env::temp_dir().join(format!("rootstock-long-{}", std::process::id()));
+        File::create(&path).unwrap().set_len(2 * SIZE).unwrap();
+        assert_eq!(StoreFile::open(&path).unwrap().size() as u64, 2 * SIZE);
         std::fs::remove_file(&path).unwrap();
     }
 }

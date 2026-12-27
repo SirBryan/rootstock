@@ -566,12 +566,12 @@ floating-point instructions, and any with a `Reloc::Stub` in its row; `None` for
 code are in separate areas, as SMEP keeps ring 0 from running ring 3's pages. No link crosses from one to the other. Units are placed at multiples of 64.
 
 **The translation file** (`cache::store`) keeps translated code across starts. There is one for each VM, beside macOS's disk, and macOS never sees it: it is no device of the ARM
-machine. It fills by itself with what is translated while the VM runs, and what a second round makes of hot code comes into the same file later. It only grows, by batches, each written whole at a
-multiple of 4096:
+machine. It fills by itself with what is translated while the VM runs, and what a second round makes of hot code comes into the same file later. It has a fixed length and is sparse. Its first two
+blocks of 4096 bytes have a head each, written in turns, and the rest is a ring of batches (`cache::store::ring`), each written whole at a multiple of 4096:
 
 | Part | Contents |
 |---|---|
-| Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), length, number of records, whether the file begins anew with it, a 64-bit sum of these and the index |
+| Header | Magic with the form's version, the identity (translator version, plan id, host features, guest feature set), the batch's place, length, number of records, a 64-bit sum of these and the index |
 | Index | For each record, in 32 bytes: a 64-bit hash of the 16 KiB ARM page, a sum of the record, its place in the batch and the identity, its context, its length, the number of the start that wrote it, its kind |
 | Records | One after the other: units made from a page in a context, each as an `Image` without its words, or what is known of the page |
 
@@ -585,27 +585,28 @@ multiple of 4096:
   the other going straight there. So a start finds, checks and places it at once. It is dropped as one, too, if one of its words changes.
 - **What was read, and what is translated in this run, stays at hand**, what was asked for longest ago going first, so the next process with the same page, or a page that comes back after it had to make room, has it from there.
 - **The hash only says where to look.** A unit is used if the words it was made from are the ones the page has now, by their SHA-256 digest. So two pages with the same hash, and a hash taken a little too early, cost time and no more.
+- **A batch's place** is a number of blocks that only ever goes up; what is left of it by the ring's length says where it lies. The batch has it in its header, so one that was there a round before is not taken for one that is there now. A head says between which places there may be batches, and
+  a little more than there are, so not every batch needs another one. A start looks at the header of each, one behind the other, and at each block where there is none.
+- **When there is no room left the oldest batch goes**, some at a time and before the room is needed. What this run has asked for of it goes behind the newest once more, once in a run, and so do optimized units and profiles that one of the last 100 starts has asked for. So a full file keeps what is used, never has to begin anew, and
+  isn't written all the time. An index that has no room in memory has the oldest batches go in the same way.
+- **What this run has written it can read again**, as soon as the host says that it is there. So the cache and the units at hand may have a page go at any time: it comes back in some tens of microseconds, and nothing is made twice for want of memory. What is still on its way is found there. If the disk took a batch only in part, it counts as never written.
 - **Every part is copied first, then checked, and only the copy is used**, as the file may turn into zeros between two reads (section 8).
 - **A unit is good at every address.** So `Translate::translate` is not told the page's address: what needs it has a `Reloc::GuestPc`.
-- **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, an empty file is a good one, and neither a
-  macOS update nor another CPU needs the file cleared. Whoever appends goes to the next multiple of 4096 first, so that what follows a torn batch is found.
+- **What is torn, damaged or of another identity counts as not translated yet.** So a crash costs the last batches and never correctness, a file of zeros is a good one, and neither a
+  macOS update nor another CPU needs the file cleared.
 - **Code runs from the cache's memory, never from the file.**
 - `cache::store::Kept` is the file while a machine runs, shared by all vCPUs. `Runtime::keeping` has the loop ask it for a unit that can be entered at a word before it translates, and hand it each new one. The file
-  gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy) and `Sink` (`ready`: the batch before is done with; `append`). A batch has
-  1 MiB. It leaves once half of `Room::waiting` is on its way, with the pages that got nothing for longest, so that a page is not strewn over the file and a start reads it in few pieces. The rest leaves
+  gets up to four units for a word, each made from other words of the page: a digest can be from before a write that is not followed by an `IC` yet. A host gives it two small traits: `File` (`size`, `read` into a copy) and `Sink` (`hand`: a list of writes, ranges to give back and ranges to read ahead; `ready`: all of the last list is done with; `took`: its writes are there). A batch has
+  64 KiB or a little more, as to make one takes a vCPU a while. It leaves once half of `Room::waiting` is on its way, with the pages that got nothing for longest, so that a page is not strewn over the file and a start reads it in few pieces. The rest leaves
   with `Kept::save` when the machine ends. While the host is not ready the rest waits.
   Of several units for a word, the last one in the file is asked first, and those that `Kept::outdate` names are not asked again in this run.
 - **A unit of the file is placed when it is asked for.** It has all that was made of its page at about the same time, so what ran together comes together. The page's other units in the file are mostly for other programs, or for later: to
   place and link them with the first took the cache's lock for so long that four vCPUs waited for each other. **What this run made of a page is placed all at once** when the page comes to another address, or back (`Kept::all`, `Cache::place_more`), as those are single
   units: each by itself would cost its first jump a walk, a copy of the page and a search. Of units that have a newer one at each of their entries none is placed. What never runs takes memory, so this ends where a quarter of the room for code or for notes is left.
-- **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, which ones this run has added, and the file's index. What comes past that is
+- **What is kept in memory is bounded**, each part as `Kept::open` is told (`Room`): the units at hand, those that wait for the host, where those are that this run has added, and the file's index. What comes past that is
   not kept, nor is anything while `Sink::room` says that memory is short. The runtime asks before it makes a unit (`Kept::has_room`), as no request for one can be refused: `xlate::MOST_BYTES` are what it takes at
   most. If memory is short, the units at hand go, and then up to an eighth of what the cache notes, a 64th at a time (`Cache::give_back`). No batch or record needs much more than 1 MiB in one piece. The monitor's shares are in its module `shares`.
-- **A unit may be in the file more than once.** Which ones a run has added is forgotten for the pages asked for longest ago, once that is too much. One of them that is made again is added again: so the file grows by
-  no more than what is made again, and it has its limit. A start takes one of those that are the same.
-- **A file whose index does not fit in memory begins anew.** It serves that start as far as the index goes. The first batch that the start adds says that what lies before it counts no more, and
-  behind it comes what the start makes, and once more what it uses of the old. So code that nobody runs any more goes, and no start has to make all again. The VMM knows nothing of it: the bytes stay
-  in the file until it has its limit.
+- **A unit may be in the file more than once.** Where this run's are is forgotten for the pages asked for longest ago, once that is too much. One of them that is needed again is made again, and added. A start takes one of those that are the same.
 - **Without a file the units at hand are all there is.** The monitor has them always: a program that starts again, mostly at another address, takes its code from there.
 - **It is made on the user's own computer and never leaves it**, as it holds Apple's code in translated form: not shipped, uploaded or put in a report. Deleting the VM deletes it. Deleting
   the file alone costs only time.
@@ -771,12 +772,18 @@ pub fn tlbi(crm: u16, op2: u16, value: u64, r: &Regime) -> Option<(Op, bool)>;  
   order, while x86 lets a load go before an earlier store elsewhere: two vCPUs that signal to each other through such memory alone could see that. We accept it, as nobody uses a screen like that. The VMM changes the table while it holds all vCPUs, counts `Shared.plain_changes` up and leaves
   each an interrupt. So whoever still has the old place mapped gives that up before it runs ARM code again: none runs while the VMM writes, units run with interrupts on, and one that sleeps in `hlt` wakes by it.
   **What ARM forbids of a device's memory works there**: an unaligned access and `DC ZVA` are no faults, and exclusives are those of memory. We accept that, so only memory that the VMM itself has for a device is given, as for a screen, and never that of a real device behind it.
-- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, and from version 2 on, save.
-- **The translation file** (section 7), version 2: the VMM maps it read-only behind the ARM machine's first 4 GiB, as it is at the start: `Boot.store`. Length 0 is a new file, address 0 is none.
-  To save, the monitor fills a buffer of its own, puts its place and length in `Shared` and calls save. The VMM appends it on a thread of its own, at the next multiple of 4096, and counts
-  `Shared.saved` up when it is done with it, written or not, so no vCPU waits. A full disk is logged once and ends the saving, and the VM runs on. A clean exit finishes the batch in hand and
-  flushes the file. At its size limit nothing more is appended,
-  and one that is nearly there at a start begins anew as an empty file: what fills it may be other builds' code. run-vm's limit is 1 GiB.
+- `out` to port 0x5e00 asks the VMM: off, reset, crash, log, parked, ready, and save.
+- **The translation file** (section 7), version 5: a sparse file whose length never changes while the machine runs, `Boot.store.len`, and which the VMM maps read-only behind the ARM machine's first 4 GiB. What the monitor sees
+  there is the file as it is, so what this run has written can be read back in it. Where nothing was written it reads as zeros. An address of 0 is none.
+  - The monitor asks with a list of up to 64 `Item`s: write these bytes there, give this range back to the disk, or read this one ahead as it will be wanted in the next seconds. It puts the list's place and length in `Shared` and calls save. The VMM reads the list once, does the
+    items in order on a thread of its own, writes to each whether it is done, and counts `Shared.saved` up, so no vCPU waits. Offsets and lengths are multiples of 4096. Neither the list nor the bytes change before that. A read ahead is not waited for.
+  - **The VMM trusts no item.** One outside of the file, or a write from outside of the monitor's heap and code cache, is not done and is logged. A list that lies elsewhere or has more items ends the machine, as the monitor's own state is wrong then.
+  - A full disk leaves a write undone, and the VM runs on; what the file has there may be anything then, which the sums find. If the disk fails to give a page, zeros take the place of the whole file, and nothing is done from then on. A write that the
+    host puts off may fail later, unseen, and after a power cut any part of what was written last may be missing, whichever was first: that is for the sums as well. A clean exit finishes the list in hand and flushes the file. So does a reset, after which the file is as it was left.
+  - **The file's length** is its limit, or what it is already, if that is more: a VMM never cuts it. If the user names no limit, it is 64 GiB, or a tenth of what the host's disk has free if that is less. It ends where the guest-physical addresses do: with 39 bits it has 252 GiB, with 37 it has 60 GiB. A disk whose file system has no
+    sparse files (the file takes room as soon as it has its length) gets none. The VMM locks the file, and a second machine goes without.
+  - The monitor uses the first 4 GiB for now, as a start looks at every batch's header.
+  - A file that isn't in the host's memory is read page by page as the monitor asks, which once cost a start 47 s. **So the monitor's first list asks for what it will read at the start, before it looks for a unit.**
 - **The registers for a debugger**, version 3: ARM's own view of them, `Registers`, is in the monitor's memory at `Shared.registers_at`, one after the other. The monitor's `Vcpu` is no part of the
   contract. To look, once `registers_at` is there, the VMM sets `Shared.park` to 1 and sends every vCPU the interrupt. Each stops between two ARM instructions, writes its `Registers` and calls parked, which returns once
   `park` is 0. A vCPU that sleeps does so too, and one that is switched off, which says just that. Before the call it lets go of the page tables and the code cache, so a vCPU that waits for

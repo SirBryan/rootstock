@@ -136,7 +136,25 @@ mod tests {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Runs one of the ARM programs with a translation file and returns what is in the file then.
+    /// Where the translation file has its first batch.
+    const FIRST: usize = 2 * 4096;
+
+    /// The batches in a translation file.
+    fn batches(path: &Path) -> Vec<u8> {
+        let mut bytes = std::fs::read(path).unwrap();
+        let end = bytes.iter().rposition(|byte| *byte != 0).unwrap_or(0) + 1;
+        bytes.truncate(end.next_multiple_of(4096));
+        bytes.split_off(FIRST.min(bytes.len()))
+    }
+
+    /// Has a translation file with other bytes in place of its first batches.
+    fn put(path: &Path, bytes: &[u8]) {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.write_all_at(bytes, FIRST as u64).unwrap();
+    }
+
+    /// Runs one of the ARM programs with a translation file and returns what batches are there then.
     fn kept(monitor: &[u8], path: &Path, set: impl FnOnce(&mut Machine<'_>)) -> Vec<u8> {
         let programs = file("ROOTSTOCK_BARE");
         let (number, program) = (0..)
@@ -145,10 +163,11 @@ mod tests {
             .unwrap();
         let set = |machine: &mut Machine<'_>| {
             machine.store = Some(path.to_path_buf());
+            machine.store_len = 32 << 20;
             set(machine);
         };
         assert_eq!(run(monitor, &programs, number, program, set), None);
-        std::fs::read(path).unwrap()
+        batches(path)
     }
 
     /// Cycles, instructions and mispredicted branches of a program, from one of its lines to the next. Where the host's
@@ -232,13 +251,15 @@ mod tests {
         let added = second.len() - first.len();
         assert!(added < first.len() / 10, "{added} added to {}", first.len());
         for part in 1..8 {
-            std::fs::write(&path, &first[..first.len() * part / 8]).unwrap();
+            let mut torn = first.clone();
+            torn[first.len() * part / 8..].fill(0);
+            put(&path, &torn);
             start();
         }
         // A bit here and there turned over.
         let mut damaged = first;
         damaged.iter_mut().step_by(1009).for_each(|byte| *byte ^= 1);
-        std::fs::write(&path, damaged).unwrap();
+        put(&path, &damaged);
         start();
         std::fs::remove_file(path).unwrap();
     }
@@ -282,24 +303,23 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm, the monitor and the ARM programs: cargo xtask vm"]
-    fn a_translation_file_is_the_users_alone_and_stays_below_its_limit() {
+    fn a_translation_file_is_the_users_alone_and_stays_as_long_as_it_is() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let path = new_path("limit");
         let first = kept(&monitor, &path, |_| ());
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        // Room for a page and no more, so nothing is added. The file is not near its limit yet.
-        let limit = first.len() as u64 * 5 / 4;
-        let start = |len: usize| {
-            std::fs::write(&path, vec![0; len]).unwrap();
-            kept(&monitor, &path, |machine| machine.store_limit = limit)
-        };
-        let len = first.len() / 2;
-        assert_eq!(start(len), vec![0; len], "there is no room for it");
-        // It is now: at the next start it is empty, and all is kept again.
-        let anew = start(first.len() * 5 / 4);
-        assert_eq!(anew[..8], first[..8], "what every such file begins with");
-        assert!(anew.len() as u64 <= limit);
+        std::fs::remove_file(&path).unwrap();
+        // There is room for what one CPU's start leaves and not for two, so the oldest batches go.
+        let len = first.len() as u64 * 5 / 4 / 4096 * 4096;
+        for start in 0..4 {
+            let there = kept(&monitor, &path, |machine| {
+                machine.store_len = len;
+                machine.without_sha = start % 2 == 1;
+            });
+            assert!(there.len() as u64 > len / 2, "{} of {len}", there.len());
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+        }
         std::fs::remove_file(path).unwrap();
     }
 

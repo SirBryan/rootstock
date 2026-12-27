@@ -42,7 +42,13 @@ fn the_header_has_the_same_fields() {
     );
     same("pub struct Span {", "typedef struct MonitorSpan {");
     same("pub struct Boot {", "typedef struct MonitorBoot {");
+    same("pub struct Engine {", "typedef struct MonitorEngine {");
+    same(
+        "pub struct EngineKey {",
+        "typedef struct MonitorEngineKey {",
+    );
     same("pub struct Shared {", "typedef struct MonitorShared {");
+    same("pub struct Item {", "typedef struct MonitorItem {");
 }
 
 #[test]
@@ -68,6 +74,7 @@ fn the_header_has_the_same_numbers() {
     assert_eq!(number("MONITOR_VECTOR"), abi::VECTOR as u64);
     assert_eq!(number("MONITOR_PORT"), abi::PORT as u64);
     assert_eq!(number("MONITOR_MAX_CPUS"), abi::MAX_CPUS as u64);
+    assert_eq!(number("MONITOR_ITEMS"), abi::ITEMS);
     assert!(C.contains("#define MONITOR_LOG_LEN (16384 - 448)") && abi::LOG_LEN == 16384 - 448);
     for (name, call) in [
         ("MONITOR_CALL_OFF", abi::Call::Off),
@@ -79,6 +86,13 @@ fn the_header_has_the_same_numbers() {
         ("MONITOR_CALL_SAVE", abi::Call::Save),
     ] {
         assert_eq!(number(name), call as u64);
+    }
+    for (name, what) in [
+        ("MONITOR_DO_WRITE", abi::Do::Write),
+        ("MONITOR_DO_GIVE_BACK", abi::Do::GiveBack),
+        ("MONITOR_DO_READ_AHEAD", abi::Do::ReadAhead),
+    ] {
+        assert_eq!(number(name), what as u64);
     }
 }
 

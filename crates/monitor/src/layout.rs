@@ -11,7 +11,7 @@
 //! | 352 GiB | Ring 0's window: the same |
 //! | 384 GiB | EL0's stubs, translated code and lookup tables ([`code`](crate::code)) |
 //! | 416 GiB | EL1's |
-//! | 448 GiB | The translation file, as it was at the start ([`store`](crate::store)) |
+//! | 448 GiB | The translation file ([`store`](crate::store)) |
 //!
 //! Each begins at a random distance from its place, and so does the slot, among those that Linux
 //! and macOS leave empty: Linux uses the high half's first slots for a map of memory and those from
@@ -29,8 +29,9 @@ const FIRST: u64 = 288;
 const SLOTS: u64 = 64;
 /// The ARM system's memory ends below this ARM-physical address.
 pub(crate) const RAM_END: u64 = 192 * GIB;
-/// The translation file is no longer than this.
-pub(crate) const STORE_MAX: u64 = 32 * GIB;
+/// Of the translation file no more than this is used, as a start looks at the header of each batch, every 64 KiB or so. A file that
+/// is longer can be used further once that is no longer so.
+pub(crate) const STORE_MAX: u64 = 4 * GIB;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {

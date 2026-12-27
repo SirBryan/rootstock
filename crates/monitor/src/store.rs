@@ -1,17 +1,18 @@
-//! The translation file (docs/interfaces.md, section 7): as it was at the start, where the VMM shows it, and
-//! the batches of this run, which the VMM appends. If there is none, it is an empty one that stays so.
+//! The translation file (docs/interfaces.md, section 7), where the VMM shows it as it is, and the lists of what the VMM is to do with
+//! it. If there is none, it is an empty one that stays so.
 //!
 //! The whole file turns to zeros if its disk fails, at any moment. So it is only ever copied, as raw bytes, and
 //! `cache` checks the copy.
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
+use abi::{Do, Item};
 use cache::sha256;
-use cache::store::{File, Identity, Kept, Room, Sink};
+use cache::store::{Act, File, Identity, Kept, Room, Sink};
 use state::Plan;
 
 use crate::counts::{self, What};
-use crate::layout::{self, Layout, PAGE};
+use crate::layout::{self, Layout, PAGE, STORE_MAX};
 use crate::lock::Lock;
 use crate::paging::{CONSTANTS, Error, map};
 use crate::shares::Shares;
@@ -19,17 +20,17 @@ use crate::{heap, log, start, x86};
 
 struct Disk;
 
-/// How many batches the VMM was given.
+/// How many lists the VMM was given.
 static GIVEN: AtomicU64 = AtomicU64::new(0);
-/// The one it has now, which stays until it is done with it.
-static BATCH: Lock<Vec<u8>> = Lock::new(Vec::new());
+/// The one it has now, which stays until it is done with it, and the bytes that it names.
+static LIST: Lock<(Vec<Item>, Vec<Vec<u8>>)> = Lock::new((Vec::new(), Vec::new()));
 
 /// The bytes of the heap that nothing here may use: [`Shares::work`].
 static WORK: AtomicU64 = AtomicU64::new(0);
 
 /// Maps the file under the table `bare`.
 pub(crate) fn make(b: &abi::Boot, l: &Layout, bare: u64) -> Result<(), Error> {
-    let len = b.store.len.next_multiple_of(PAGE);
+    let len = b.store.len.min(STORE_MAX);
     // SAFETY: the tables are new, and nothing else is at these addresses.
     unsafe { map(bare, l.store, b.store.at, len, CONSTANTS) }
 }
@@ -85,7 +86,7 @@ fn build() -> u32 {
 
 impl File for Disk {
     fn size(&self) -> usize {
-        start::boot().store.len as usize
+        start::boot().store.len.min(STORE_MAX) as usize
     }
 
     fn read(&self, at: usize, to: &mut [u8]) -> bool {
@@ -106,14 +107,44 @@ impl Sink for Disk {
         log::shared().saved.load(Acquire) == GIVEN.load(Relaxed)
     }
 
-    fn append(&self, batch: Vec<u8>) {
-        let mut given = BATCH.lock();
-        *given = batch;
+    fn took(&self) -> bool {
+        let list = LIST.lock();
+        let writes = list.0.iter().filter(|item| item.what == Do::Write as u32);
+        writes.into_iter().all(|item| item.done.load(Relaxed) == 1)
+    }
+
+    fn hand(&self, acts: Vec<Act>) {
+        let mut list = LIST.lock();
+        let (items, writes) = &mut *list;
+        items.clear();
+        writes.clear();
+        for act in acts {
+            let (what, at, range) = match act {
+                Act::Write { to, bytes } => {
+                    let (at, end) = (heap::physical(bytes.as_ptr()), to + bytes.len());
+                    writes.push(bytes);
+                    (Do::Write, at, to..end)
+                }
+                Act::GiveBack(range) => (Do::GiveBack, 0, range),
+                Act::ReadAhead(range) => (Do::ReadAhead, 0, range),
+            };
+            items.push(Item {
+                what: what as u32,
+                at,
+                to: range.start as u64,
+                len: range.len() as u64,
+                ..Item::default()
+            });
+        }
+        assert!(items.len() as u64 <= abi::ITEMS);
+        if items.is_empty() {
+            return;
+        }
         let shared = log::shared();
         shared
             .save_at
-            .store(heap::physical(given.as_ptr()), Relaxed);
-        shared.save_len.store(given.len() as u64, Release);
+            .store(heap::physical(items.as_ptr().cast()), Relaxed);
+        shared.save_len.store(items.len() as u64, Release);
         GIVEN.fetch_add(1, Relaxed);
         x86::call_vmm(abi::Call::Save);
     }

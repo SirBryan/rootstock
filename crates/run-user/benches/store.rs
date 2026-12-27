@@ -19,9 +19,10 @@ fn main() {}
 #[cfg(target_arch = "x86_64")]
 mod bench {
     use std::error::Error;
+    use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
 
-    use cache::store::{Kept, PageDigest, Room, Store};
+    use cache::store::{Kept, PageDigest, Room};
     use cache::{Cache, Image, Key};
     use run_user::{Code, StoreFile, identity};
     use runtime::{Hints, NoPeek, Translate};
@@ -117,7 +118,12 @@ mod bench {
         let path = std::env::temp_dir().join(format!("rootstock-bench-{}", std::process::id()));
         let file = StoreFile::open(&path)?;
         let by = identity(&plan, [0; 2])?;
-        let kept = Kept::open(&file, by, Room::of(8 << 30));
+        // Next to nothing stays at hand, so what this run has made it reads again.
+        let room = Room {
+            at_hand: 1 << 20,
+            ..Room::of(8 << 30)
+        };
+        let kept = Kept::open(&file, by, room);
         let [mut translate, mut packing, mut placing, mut adding] = [(); 4].map(|()| Vec::new());
         for (number, words) in pages.iter().enumerate() {
             let units: Vec<Unit> = timed(&mut translate, || {
@@ -153,27 +159,34 @@ mod bench {
                 }
             });
         }
-        kept.save();
+        while !kept.save() {}
+        let find = |kept: &Kept<'_>, digest, words: &[u32]| {
+            let word = |at: usize| (at * APART) as u32;
+            let units = (0..UNITS).map(|at| kept.unit(digest, Ctx(0), word(at), words));
+            units.flatten().count()
+        };
+        let mut back = Vec::new();
+        for words in &pages {
+            let digest = PageDigest::of(words);
+            let found = timed(&mut back, || find(&kept, digest, words));
+            assert_eq!(found, UNITS);
+        }
         drop(kept);
         drop(file);
         print("translate", translate);
         print("pack", packing);
         print("place", placing);
         print("add to the file", adding);
+        print("read back in the same run", back);
 
         let file = StoreFile::open(&path)?;
         let mut opening = Vec::new();
-        timed(&mut opening, || Store::open(&file, &by, 1 << 30));
-        let kept = Kept::open(&file, by, Room::of(8 << 30));
+        let kept = timed(&mut opening, || Kept::open(&file, by, Room::of(8 << 30)));
         let [mut digests, mut reading] = [(); 2].map(|()| Vec::new());
         let mut found = 0;
         for words in &pages {
             let digest = timed(&mut digests, || PageDigest::of(words));
-            found += timed(&mut reading, || {
-                let word = |at: usize| (at * APART) as u32;
-                let units = (0..UNITS).map(|at| kept.unit(digest, Ctx(0), word(at), words));
-                units.flatten().count()
-            });
+            found += timed(&mut reading, || find(&kept, digest, words));
         }
         // As a start does it when a page's code first runs. The file has made one unit of the page's.
         let (_, [user, kernel]) = Code::new(64 << 20, 1 << 20)?;
@@ -197,11 +210,12 @@ mod bench {
             })
             .ok_or("a page's units are not placed")?;
         }
+        // A sparse file, in blocks of 512 bytes.
+        let size = std::fs::metadata(&path)?.blocks() as usize * 512;
         std::fs::remove_file(&path)?;
         print("the page's digest", digests);
         print("read, check and compare", reading);
         print("a page at once, with its digest", at_once);
-        let size = cache::store::File::size(&file);
         println!(
             "\n{found} of {} units found; {} bytes each; opened in {:.0} us",
             PAGES * UNITS,

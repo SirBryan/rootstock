@@ -1,10 +1,13 @@
 //! `run-user` on programs made here, word by word, as a user would start it.
 #![cfg(target_arch = "x86_64")]
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use cache::store::{File as _, Kept, Room};
+use cache::store::{ALIGN, Kept, Room};
 use linux_user::{Program, StdOs};
 use run_user::{End, HWCAP, StoreFile, identity};
 use state::{Features, Plan};
@@ -333,7 +336,7 @@ fn a_second_run_takes_its_code_from_the_translation_file() {
             .output()
             .unwrap();
         ended(&output, status as i32, "");
-        std::fs::read(&store).unwrap()
+        batches(&store)
     };
     let first = run(7);
     assert!(!first.is_empty());
@@ -343,14 +346,32 @@ fn a_second_run_takes_its_code_from_the_translation_file() {
     assert!(both.len() > first.len());
     assert_eq!(run(7).len(), both.len());
 
+    let file = File::options().write(true).open(&store).unwrap();
     for at in (0..first.len()).step_by(97) {
-        std::fs::write(&store, &first[..at]).unwrap();
+        let mut torn = first.clone();
+        torn[at..].fill(0);
+        file.write_all_at(&torn, FIRST).unwrap();
         run(7);
         let mut changed = first.clone();
         changed[at] ^= 0x10;
-        std::fs::write(&store, &changed).unwrap();
+        file.write_all_at(&changed, FIRST).unwrap();
         run(7);
     }
+}
+
+/// Where a translation file has its first batch.
+const FIRST: u64 = 2 * ALIGN as u64;
+
+/// The batches in a translation file. They are few. No file has none.
+fn batches(path: &Path) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let read = |file: File| file.take(64 << 20).read_to_end(&mut bytes);
+    if File::open(path).and_then(read).is_err() {
+        return Vec::new();
+    }
+    let end = bytes.iter().rposition(|byte| *byte != 0).unwrap_or(0) + 1;
+    bytes.truncate(end.next_multiple_of(ALIGN));
+    bytes.split_off(bytes.len().min(FIRST as usize))
 }
 
 /// A library may choose a function at the first call: until then the pointer leads to another one, which replaces it. The
@@ -460,14 +481,14 @@ fn units_made_for_another_plan_are_not_taken_from_the_translation_file() {
     // How many bytes a run adds.
     let run = |plan: &Plan| {
         let store = StoreFile::open(&path).unwrap();
-        let before = store.size();
+        let before = batches(&path).len();
         let kept = Kept::open(&store, identity(plan, HWCAP).unwrap(), Room::of(8 << 20));
         let mut translator = Translator::new(plan.clone());
         let mut os = StdOs::new().unwrap();
         let end = run_user::run(&program, HWCAP, &mut os, &mut translator, plan, Some(&kept));
         assert!(matches!(end, Ok(End::Status(7))), "{end:?}");
         drop(kept);
-        std::fs::metadata(&path).unwrap().len() as usize - before
+        batches(&path).len() - before
     };
     // The program uses none of them, so any host runs it with these.
     let sets = [

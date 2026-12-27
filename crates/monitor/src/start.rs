@@ -8,7 +8,7 @@
     clippy::multiple_unsafe_ops_per_block,
     reason = "the image's own bounds and relocations are read as one table"
 )]
-use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END, STORE_MAX};
+use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
 use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
 use crate::{
     apic, code, guest, heap, host, layout, log, patience, percpu, shares, store, traps, vcpus,
@@ -251,7 +251,7 @@ fn check(b: &Boot) {
     {
         log::crash(format_args!("the firmware's memory is {more:x?}"));
     }
-    if !b.store.at.is_multiple_of(PAGE) || b.store.len > STORE_MAX {
+    if !(b.store.at | b.store.len).is_multiple_of(PAGE) {
         log::crash(format_args!("the translation file is {:x?}", b.store));
     }
     let (basic, more, extended) = (

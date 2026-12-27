@@ -8,10 +8,9 @@
 //! What a unit has in it is of no interest here, but for its size.
 
 use std::ops::Range;
-use std::sync::Mutex;
 
 use cache::Image;
-use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
+use cache::store::{Identity, InMemory, Kept, PageDigest, Room};
 use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 
 /// Milliseconds.
@@ -33,37 +32,6 @@ const IDENTITY: Identity = Identity {
     guest_features: 0,
 };
 static PAGE: [u32; 4096] = [0; 4096];
-
-/// A file in memory, which a run reads as it was at its start.
-#[derive(Default)]
-struct Disk {
-    start: Vec<u8>,
-    added: Mutex<Vec<u8>>,
-}
-
-impl File for Disk {
-    fn size(&self) -> usize {
-        self.start.len()
-    }
-    fn read(&self, at: usize, to: &mut [u8]) -> bool {
-        let from = self.start.get(at..at + to.len());
-        from.is_some_and(|from| {
-            to.copy_from_slice(from);
-            true
-        })
-    }
-}
-
-impl Sink for Disk {
-    fn ready(&self) -> bool {
-        true
-    }
-    fn append(&self, batch: Vec<u8>) {
-        if let Ok(mut added) = self.added.lock() {
-            added.extend(batch);
-        }
-    }
-}
 
 /// The same numbers each time.
 struct Random(u64);
@@ -149,7 +117,7 @@ fn unit(word: u32) -> Option<Image> {
 }
 
 /// Runs what comes in a time, and says how many of its units had to be made, the kernel's and others.
-fn run(disk: &Disk, all: &[Comes], span: Range<u64>) -> [usize; 2] {
+fn run(disk: &InMemory, all: &[Comes], span: Range<u64>) -> [usize; 2] {
     let kept = Kept::open(disk, IDENTITY, ROOM);
     let mut made = [0; 2];
     let mut idle = span.start;
@@ -176,17 +144,10 @@ fn run(disk: &Disk, all: &[Comes], span: Range<u64>) -> [usize; 2] {
 fn main() {
     let all = all();
     for end in [30_000, 90_000, 180_000, 240_000] {
-        let disk = Disk::default();
+        let disk = InMemory::new(1 << 30);
         let first: usize = run(&disk, &all, 0..end).iter().sum();
-        let Ok(bytes) = disk.added.into_inner() else {
-            return;
-        };
-        let size = bytes.len() as f64 / 1e6;
-        let next = Disk {
-            start: bytes,
-            ..Disk::default()
-        };
-        let [kernel, programs] = run(&next, &all, 0..end);
+        let size = disk.written() as f64 / 1e6;
+        let [kernel, programs] = run(&disk, &all, 0..end);
         println!(
             "ended after {:3} s, with {first:6} units and {size:5.1} MB written: the next start makes {kernel:5} of the kernel's and {programs:5} others",
             end / 1000,

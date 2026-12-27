@@ -9,7 +9,7 @@
 //! | 0xfec00000 | 4 GiB | Nothing: the x86 interrupt controllers' addresses |
 //! | 4 GiB | `Boot::low_base` | ARM physical addresses 4 GiB and up, at the same numbers |
 //! | `Boot::low_base` | + 4 GiB | ARM physical addresses 0 to 4 GiB: firmware and devices |
-//! | behind that | | `Boot::store`: the translation file, read-only |
+//! | behind that | | `Boot::store`: the translation file as it is now, read-only |
 //!
 //! [`Boot::guest_physical`] is that rule. It never changes while the machine runs, and holds for addresses with nothing behind them. What is
 //! behind an address (memory, a device, nothing) is the VMM's to change, and the monitor does not ask: an access to a device leaves the virtual
@@ -20,7 +20,7 @@
 //! executable. CR4 has PAE, OSFXSR and OSXMMEXCPT, EFER has LME, LMA and NXE; all else is the monitor's to turn on. The local
 //! APIC has the vCPU's number as its id, in xAPIC mode, as after an x86 reset; the monitor turns x2APIC on itself. There is no other x86
 //! interrupt controller. After a machine reset the image, `Boot` and `Shared` are as at the first
-//! start, but for `Boot::store`, and the heap and the cache hold whatever they held. A batch being saved is written before the reset.
+//! start, and the heap and the cache hold whatever they held. All that was asked for of the file is done before the reset.
 #![no_std]
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, AtomicU64};
@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 /// "monitor\0"
 pub const MAGIC: u64 = u64::from_le_bytes(*b"monitor\0");
 /// Counted up by any change of this file that the other side can notice.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// The monitor's own memory ends here at the latest.
 pub const LOW_END: u64 = 0xfec0_0000;
 
@@ -54,6 +54,36 @@ pub struct ImageHeader {
 pub struct Span {
     pub at: u64,
     pub len: u64,
+}
+
+/// An engine for AES that a machine for macOS has beside its CPUs, and that the monitor answers for itself.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Engine {
+    /// Where its registers are, in ARM physical addresses. 0: the machine has none.
+    pub at: u64,
+    /// Which SPI it raises, from 0: 18 is interrupt 50.
+    pub spi: u32,
+    /// How many of `key` there are: the keys that the machine has itself, and which ARM code can use but not read.
+    pub keys: u32,
+    pub key: [EngineKey; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct EngineKey {
+    /// The number by which ARM code asks for it.
+    pub name: u32,
+    /// Its length: 128, 192 or 256.
+    pub bits: u32,
+    pub key: [u8; 32],
+}
+
+/// Without the key, so that no log has it.
+impl core::fmt::Debug for EngineKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "key {} of {} bits", self.name, self.bits)
+    }
 }
 
 /// Written by the VMM before the start, only read after it.
@@ -89,8 +119,9 @@ pub struct Boot {
     /// The GIC's distributor, its redistributors (0x20000 for each vCPU) in ARM physical addresses. The monitor answers there itself.
     pub gicd: u64,
     pub gicr: u64,
-    /// The translation file as it was at this start or reset, read-only. Its length is 0 for a new file.
-    /// `at` is 0 where the VMM keeps none: then [`Call::Save`] writes nothing.
+    /// The translation file, read-only and as it is at each moment: what a [`Do::Write`] has put there can be read here once that is done.
+    /// Its length never changes while the machine runs, and is a multiple of 4096. Where nothing was written, or what was is given
+    /// back, it reads as zeros. `at` is 0 where the VMM keeps no file: then no [`Item`] is done.
     ///
     /// All of it turns to zeros, at any moment, if the disk fails to give a page. So what is checked and what is then used must be one copy.
     pub store: Span,
@@ -98,6 +129,7 @@ pub struct Boot {
     /// size that ARM has, so both numbers are multiples of 64 KiB.
     /// Its length is 0 where there is none.
     pub firmware: Span,
+    pub engine: Engine,
 }
 
 impl Boot {
@@ -137,13 +169,13 @@ pub struct Shared {
     /// `Ready`.
     pub registers_at: AtomicU64,
     pub registers_size: AtomicU64,
-    /// Where the batch to append to the translation file is, inside `Boot::heap` or `Boot::cache`. Written by the monitor before
-    /// [`Call::Save`], as is `save_len`. Neither they nor the batch change until `saved` has gone up.
+    /// Where a list of [`Item`]s is, whole and inside `Boot::heap` or `Boot::cache`: what is to be done with the translation file. Written
+    /// by the monitor before [`Call::Save`], as is `save_len`. Neither they nor the list nor the bytes it names change until `saved` has
+    /// gone up.
     pub save_at: AtomicU64,
-    /// Its length in bytes.
+    /// How many items it has: 1 to [`ITEMS`].
     pub save_len: AtomicU64,
-    /// How many batches the VMM is done with since this start or reset. It counts one also where the file took none of it, for want of
-    /// room or a file: the next start then simply does not find it.
+    /// How many lists the VMM is through with since this start or reset. What came of each item is in [`Item::done`], written before.
     pub saved: AtomicU64,
     /// Memory that a device has and that is plain memory of the VM too, such as a screen's: where it begins in ARM-physical addresses, and
     /// its length. It lies below 4 GiB, apart from `ram` and `firmware`, and both numbers are multiples of 64 KiB. A length of 0: no such
@@ -157,6 +189,40 @@ pub struct Shared {
     /// Bytes ever written to the log; the next goes to this modulo its length. The VMM prints what is new at [`Call::Log`].
     pub log_end: AtomicU64,
     pub log: Log,
+}
+
+/// Something to do with the translation file. The VMM reads a list once, as [`Call::Save`] comes, and does its items one after the other.
+///
+/// An item outside of the file, or a write from outside of `Boot::heap` and `Boot::cache`, is not done, and the VMM's log says so. A list
+/// that lies elsewhere or is too long ends the machine: the monitor's own state is wrong then.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct Item {
+    /// A [`Do`].
+    pub what: u32,
+    /// Written by the VMM, and good once `saved` has gone up: 1, it is done. 2: it is not, as the disk is full or fails, or for want of a
+    /// file. Then those bytes of the file may be anything.
+    pub done: AtomicU32,
+    /// For [`Do::Write`]: where the bytes are, a guest-physical address.
+    pub at: u64,
+    /// Which bytes of the file, from its first on. This and the length are multiples of 4096, and the length is at most 512 MiB, but for
+    /// [`Do::GiveBack`].
+    pub to: u64,
+    pub len: u64,
+}
+
+/// A list has this many items at most.
+pub const ITEMS: u64 = 64;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Do {
+    /// Writes the bytes to the file. What comes to the disk first nobody says, if the host stops.
+    Write = 1,
+    /// Those bytes of the file are needed no more: the disk has the room again, and they read as zeros.
+    GiveBack = 2,
+    /// The monitor will read these soon. Done at once, whether they are in memory by then or not.
+    ReadAhead = 3,
 }
 
 pub const LOG_LEN: usize = 16384 - 448;
@@ -233,13 +299,13 @@ pub enum Call {
     Parked = 5,
     /// The monitor has set itself up, from the first vCPU, before the first ARM instruction.
     Ready = 6,
-    /// The batch at `Shared::save_at` is to be appended to the translation file. Returns at once; one batch at a time.
+    /// The [`Item`]s at `Shared::save_at` are to be done. Returns at once; one list at a time.
     Save = 7,
 }
 
 const _: () = {
     assert!(
-        size_of::<Boot>() == 192 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
+        size_of::<Boot>() == 368 && size_of::<Shared>() == 16384 && size_of::<ImageHeader>() == 32
     );
     assert!(
         offset_of!(Boot, image) == 16
@@ -263,6 +329,8 @@ const _: () = {
     );
     assert!(offset_of!(Boot, gicd) == 144 && offset_of!(Boot, gicr) == 152);
     assert!(offset_of!(Boot, store) == 160 && offset_of!(Boot, firmware) == 176);
+    assert!(offset_of!(Boot, engine) == 192 && offset_of!(Engine, key) == 16);
+    assert!(size_of::<EngineKey>() == 40 && offset_of!(EngineKey, key) == 8);
     assert!(
         offset_of!(Shared, raised) == 128
             && offset_of!(Shared, irq_cpu) == 256
@@ -289,5 +357,7 @@ const _: () = {
             && offset_of!(Registers, fpcr) == 280
             && offset_of!(Registers, v) == 288
     );
+    assert!(size_of::<Item>() == 32 && offset_of!(Item, done) == 4 && offset_of!(Item, at) == 8);
+    assert!(offset_of!(Item, to) == 16 && offset_of!(Item, len) == 24);
     assert!(offset_of!(Registers, sctlr) == 824 && offset_of!(Registers, on) == 928);
 };

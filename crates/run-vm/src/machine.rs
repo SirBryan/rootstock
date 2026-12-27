@@ -4,13 +4,14 @@ use crate::kvm::{self, CpuidEntry, Fd, MemoryRegion, Regs, Run, Segment};
 use crate::places::{GICD, GICR, SERIAL, SERIAL_LEN, SERIAL_SPI};
 use crate::serial::Serial;
 use crate::{Error, Linux, qemu};
-use abi::{Boot, Call, Registers, Shared, Span};
+use abi::{Boot, Call, Do, Item, Registers, Shared, Span};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::c_ulong;
 use std::fmt::Write;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
@@ -49,11 +50,10 @@ pub struct Machine<'a> {
     pub load: Vec<(u64, Vec<u8>)>,
     pub arm_entry: u64,
     pub arm_x0: u64,
-    /// The translation file: made if it isn't there, and new batches go to its end.
+    /// The translation file: made if it isn't there.
     pub store: Option<PathBuf>,
-    /// The translation file gets no larger than this. One that nearly is at the start is begun anew: it may hold
-    /// little but what other builds of the monitor have made.
-    pub store_limit: u64,
+    /// Its length, unless it is longer already: a multiple of 4096.
+    pub store_len: u64,
     /// What each vCPU counts of itself for [`Control::counts`]: events of the CPU by AMD's numbers, the unit's mask in
     /// bits 8 to 15 and what is above 255 of the number from bit 32 on. Bit 16 is for one that counts in ring 3 alone, where
     /// ARM's code runs, and bit 17 for ring 0, the monitor's. A guest has five counters at least.
@@ -272,6 +272,20 @@ impl Memory {
         Ok(Memory { host, len })
     }
 
+    /// A file as it is at each moment, to read.
+    fn of(file: &File, len: u64) -> Result<Memory, Error> {
+        let len = len as usize;
+        let (null, fd) = (std::ptr::null_mut(), file.as_raw_fd());
+        // SAFETY: a new mapping at an address of the kernel's choice.
+        let at = unsafe { libc::mmap(null, len, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+        let host = (at != libc::MAP_FAILED).then(|| NonNull::new(at.cast()));
+        let host = host.flatten().ok_or_else(|| {
+            let error = io::Error::last_os_error();
+            Error::new(format!("mapping the translation file: {error}"))
+        })?;
+        Ok(Memory { host, len })
+    }
+
     fn put(&self, at: u64, bytes: &[u8]) -> Result<(), Error> {
         let at = at as usize;
         if at.checked_add(bytes.len()).is_none_or(|end| end > self.len) {
@@ -305,6 +319,21 @@ impl Memory {
         let at = unsafe { self.host.add(SHARED as usize) };
         // SAFETY: aligned, zeroed, and made of atomics and cells alone.
         unsafe { at.cast::<Shared>().as_ref() }
+    }
+
+    /// What the monitor wants done with the translation file, if that is inside.
+    fn items(&self, at: u64, count: u64) -> Option<&[Item]> {
+        if count > abi::ITEMS {
+            return None;
+        }
+        let end = at.checked_add(count * size_of::<Item>() as u64)?;
+        if at == 0 || !at.is_multiple_of(8) || end > self.len as u64 {
+            return None;
+        }
+        // SAFETY: inside the mapping, as checked above.
+        let from = unsafe { self.host.add(at as usize) };
+        // SAFETY: aligned and inside, and any bytes are numbers. The monitor changes none of them until `saved` has gone up.
+        Some(unsafe { std::slice::from_raw_parts(from.cast().as_ptr(), count as usize) })
     }
 
     /// What the monitor says of a vCPU at `at`, if that is inside.
@@ -425,9 +454,8 @@ struct Common<'a> {
     stop: AtomicBool,
     serial: Mutex<Serial>,
     text: Mutex<Text<'a>>,
-    /// The translation file and its length. None once writing it has failed, too.
-    store: Mutex<Option<(File, u64)>>,
-    store_limit: u64,
+    /// The translation file and its length.
+    store: Option<(File, u64)>,
     end: Mutex<Option<End>>,
     ended: Condvar,
     parked: AtomicU32,
@@ -551,22 +579,40 @@ impl Common<'_> {
         }
     }
 
-    /// Appends the batch that the monitor has ready to the translation file.
+    /// Does what the monitor wants done with the translation file.
     fn save(&self) {
         let shared = self.low.shared();
-        let (at, len) = (shared.save_at.load(SeqCst), shared.save_len.load(SeqCst));
-        let mut store = lock(&self.store);
-        let written = store.as_ref().and_then(|(file, end)| {
-            let end = end.next_multiple_of(PAGE);
-            if end + len > self.store_limit {
-                return None;
+        let (at, count) = (shared.save_at.load(SeqCst), shared.save_len.load(SeqCst));
+        let Some(items) = self.low.items(at, count) else {
+            let what = format!("the monitor has {count} things to save at {at:#x}");
+            return self.end(End::Broken(what));
+        };
+        for item in items {
+            let done = self.act(item).is_some();
+            item.done.store(if done { 1 } else { 2 }, SeqCst);
+        }
+    }
+
+    fn act(&self, item: &Item) -> Option<()> {
+        let (file, size) = self.store.as_ref()?;
+        let end = item.to.checked_add(item.len)?;
+        if end > *size || !(item.to | item.len).is_multiple_of(PAGE) {
+            return None;
+        }
+        match item.what {
+            what if what == Do::Write as u32 => {
+                let bytes = self.low.copy(item.at, item.len)?;
+                file.write_all_at(&bytes, item.to).ok()
             }
-            file.write_all_at(&self.low.copy(at, len)?, end).ok()?;
-            Some(end + len)
-        });
-        match (&mut *store, written) {
-            (Some((_, end)), Some(now)) => *end = now,
-            (store, _) => *store = None,
+            what if what == Do::GiveBack as u32 => {
+                let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+                let (at, len) = (item.to as i64, item.len as i64);
+                // SAFETY: it touches no memory but the file's, which only ever is copied.
+                let done = unsafe { libc::fallocate(file.as_raw_fd(), how, at, len) };
+                (done == 0).then_some(())
+            }
+            // The kernel reads ahead by itself.
+            what => (what == Do::ReadAhead as u32).then_some(()),
         }
     }
 
@@ -610,7 +656,7 @@ impl<'a> Machine<'a> {
             arm_entry: 1 << 30,
             arm_x0: 0,
             store: None,
-            store_limit: 1 << 30,
+            store_len: 1 << 30,
             count: Vec::new(),
             without_sha: false,
             small_pages: false,
@@ -700,9 +746,8 @@ impl<'a> Machine<'a> {
         let tsc_hz = first.call("KVM_GET_TSC_KHZ", kvm::GET_TSC_KHZ, 0)? as u64 * 1000;
 
         let store = self.store.as_deref();
-        let store = store.map(|path| open(path, self.store_limit)).transpose()?;
-        let stored = store.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
-        let (low, ram) = self.memory(tsc_hz, store.is_some().then_some(stored))?;
+        let store = store.map(|path| open(path, self.store_len)).transpose()?;
+        let (low, ram) = self.memory(tsc_hz, store.as_ref().map(|(_, len)| *len))?;
         let firmware = Memory::new(self.firmware().len.max(PAGE))?;
         firmware.put(0, &self.firmware.1)?;
         let low_len = low.len as u64;
@@ -720,9 +765,9 @@ impl<'a> Machine<'a> {
             let Span { at, len } = self.firmware();
             regions.push(firmware.region(3, LOW_BASE + at, 0, len));
         }
-        let shown = Memory::new(stored.next_multiple_of(PAGE).max(PAGE))?;
-        if let Some((_, bytes)) = &store {
-            shown.put(0, bytes)?;
+        let shown = store.as_ref().map(|(file, len)| Memory::of(file, *len));
+        let shown = shown.transpose()?;
+        if let Some(shown) = &shown {
             regions.push(MemoryRegion {
                 flags: kvm::MEM_READONLY,
                 ..shown.region(4, STORE, 0, shown.len as u64)
@@ -766,8 +811,7 @@ impl<'a> Machine<'a> {
             stop: AtomicBool::new(false),
             serial: Mutex::new(Serial::new()),
             text: Mutex::new(text),
-            store: Mutex::new(store.map(|(file, _)| (file, stored))),
-            store_limit: self.store_limit,
+            store,
             end: Mutex::new(None),
             ended: Condvar::new(),
             parked: AtomicU32::new(0),
@@ -862,6 +906,7 @@ impl<'a> Machine<'a> {
             gicr: GICR,
             store: stored.map_or(Span::default(), |len| Span { at: STORE, len }),
             firmware: self.firmware(),
+            engine: abi::Engine::default(),
         };
         let low = Memory::new(end)?;
         // SAFETY: `Boot` is made of numbers without gaps, which `abi` checks field by field.
@@ -903,19 +948,17 @@ fn timeline(log: &str) -> Option<(u64, u64)> {
     Some((u64::from_str_radix(at, 16).ok()?, len.parse().ok()?))
 }
 
-/// The translation file, open to add to it, and what it has.
-fn open(path: &Path, limit: u64) -> Result<(File, Vec<u8>), Error> {
+/// The translation file, and its length.
+fn open(path: &Path, len: u64) -> Result<(File, u64), Error> {
     let told = |error| Error::new(format!("{}: {error}", path.display()));
     let mut options = File::options();
     // It holds the ARM system's code, translated, so it is the user's alone.
     options.read(true).write(true).create(true).mode(0o600);
-    let mut file = options.open(path).map_err(told)?;
-    if file.metadata().map_err(told)?.len() > limit / 8 * 7 {
-        file.set_len(0).map_err(told)?;
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(told)?;
-    Ok((file, bytes))
+    let file = options.open(path).map_err(told)?;
+    let had = file.metadata().map_err(told)?.len();
+    let len = had.next_multiple_of(PAGE).max(len);
+    file.set_len(len).map_err(told)?;
+    Ok((file, len))
 }
 
 /// What this vCPU's CPUID says beyond KVM's own: its number, and the timer mode that KVM names

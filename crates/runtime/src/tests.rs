@@ -10,10 +10,9 @@ use alloc::vec::Vec;
 use core::ptr::NonNull;
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use cache::store::{File, Identity, Room, Sink};
+use cache::store::{Act, File, Identity, InMemory, Room, Sink};
 use cache::{Area, Asked, Gates, Level, Mapping, MarkSet};
 use state::{Cpu, Features};
 use unit::{EntryPoint, Exit, Home, MapId, Reloc, Row};
@@ -1465,24 +1464,34 @@ fn a_load_that_nobody_can_do_by_hand_is_undefined() {
     });
 }
 
-/// A translation file in memory. What is appended shows at the next start.
-#[derive(Default)]
+/// A translation file in memory.
 struct Disk {
-    start: Vec<u8>,
-    added: Mutex<Vec<u8>>,
+    file: InMemory,
+    /// Bytes in batches.
+    added: AtomicU32,
     reads: AtomicU32,
     /// It says that there is no memory.
     short: bool,
 }
 
+impl Default for Disk {
+    fn default() -> Disk {
+        Disk {
+            file: InMemory::new(8 << 20),
+            added: AtomicU32::new(0),
+            reads: AtomicU32::new(0),
+            short: false,
+        }
+    }
+}
+
 impl File for Disk {
     fn size(&self) -> usize {
-        self.start.len()
+        self.file.size()
     }
     fn read(&self, at: usize, to: &mut [u8]) -> bool {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        to.copy_from_slice(&self.start[at..][..to.len()]);
-        true
+        self.file.read(at, to)
     }
 }
 
@@ -1490,8 +1499,15 @@ impl Sink for Disk {
     fn ready(&self) -> bool {
         true
     }
-    fn append(&self, batch: Vec<u8>) {
-        self.added.lock().unwrap().extend(batch);
+    fn hand(&self, acts: Vec<Act>) {
+        for act in &acts {
+            if let Act::Write { to, bytes } = act
+                && *to >= 2 * cache::store::ALIGN
+            {
+                self.added.fetch_add(bytes.len() as u32, Ordering::Relaxed);
+            }
+        }
+        self.file.hand(acts);
     }
     fn room(&self) -> bool {
         !self.short
@@ -1518,7 +1534,7 @@ const IDENTITY: Identity = Identity {
 };
 
 fn runs_in_a_row(limit: usize, code: usize, short: bool) -> [Did; 3] {
-    let mut disk = Disk {
+    let disk = Disk {
         short,
         ..Disk::default()
     };
@@ -1534,9 +1550,7 @@ fn runs_in_a_row(limit: usize, code: usize, short: bool) -> [Did; 3] {
         let (_, _, made, copies) = run_keeping(setup, Some(&kept));
         assert!(kept.save());
         let reads = disk.reads.load(Ordering::Relaxed);
-        let new = disk.added.get_mut().unwrap();
-        let added = new.len();
-        disk.start.append(new);
+        let added = disk.added.swap(0, Ordering::Relaxed) as usize;
         Did {
             made,
             added,

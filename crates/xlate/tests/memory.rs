@@ -38,7 +38,7 @@ mod tests {
     use a64::{Inst, decode};
     use a64_tests::random::Random;
     use a64_tests::table::Table;
-    use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
+    use cache::store::{Act, File, Identity, Kept, PageDigest, Room, Sink};
     use cache::{Addresses, Area, Cache, Image, Key, Level};
     use runtime::{Hints, Translate};
     use state::{Features, Plan};
@@ -77,7 +77,7 @@ mod tests {
         fn ready(&self) -> bool {
             false
         }
-        fn append(&self, _: Vec<u8>) {}
+        fn hand(&self, _: Vec<Act>) {}
     }
 
     /// Memory for a cache's areas, one after the other: whoever has had it before has to be gone.

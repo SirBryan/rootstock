@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 use std::time::{Duration, Instant};
 
-use cache::store::{File, Identity, Kept, PageDigest, Room, Sink};
+use cache::store::{Act, File, Identity, InMemory, Kept, PageDigest, Room, Sink};
 use cache::{
     Addresses, Area, Asked, Cache, ExitId, Found, Gates, Image, Key, Level, MARKS, Mapping,
     MarkSet, Moment, PAGE,
@@ -46,23 +46,21 @@ const IDENTITY: Identity = Identity {
 };
 static WORDS_OF_PAGE: [u32; 4096] = [0; 4096];
 
-/// A file in memory.
-#[derive(Default)]
-struct Disk {
-    start: Vec<u8>,
-    added: Mutex<Vec<u8>>,
-}
+/// A file in memory, which stays as it is and has no lock. Behind these bytes it has zeros.
+struct Disk(Vec<u8>);
+
+const SIZE: usize = 1 << 30;
 
 impl File for Disk {
     fn size(&self) -> usize {
-        self.start.len()
+        SIZE
     }
     fn read(&self, at: usize, to: &mut [u8]) -> bool {
-        let from = self.start.get(at..at + to.len());
-        from.is_some_and(|from| {
-            to.copy_from_slice(from);
-            true
-        })
+        match self.0.get(at..at + to.len()) {
+            Some(from) => to.copy_from_slice(from),
+            None => to.fill(0),
+        }
+        at + to.len() <= SIZE
     }
 }
 
@@ -70,11 +68,7 @@ impl Sink for Disk {
     fn ready(&self) -> bool {
         true
     }
-    fn append(&self, batch: Vec<u8>) {
-        if let Ok(mut added) = self.added.lock() {
-            added.extend(batch);
-        }
-    }
+    fn hand(&self, _: Vec<Act>) {}
 }
 
 /// As the monitor's memory: there from the start, in blocks of a few sizes, and one lock for each size. The memory that an operating
@@ -235,7 +229,7 @@ fn unit(page: usize, n: usize) -> Image {
 }
 
 fn file() -> Disk {
-    let mut disk = Disk::default();
+    let disk = InMemory::new(SIZE);
     for record in 0..RECORDS {
         let kept = Kept::open(&disk, IDENTITY, ROOM);
         for page in 0..PAGES {
@@ -244,12 +238,8 @@ fn file() -> Disk {
             }
         }
         while !kept.save() {}
-        drop(kept);
-        let more = std::mem::take(&mut disk.added);
-        disk.start
-            .extend(more.into_inner().unwrap_or_else(|_| fail("a panic")));
     }
-    disk
+    Disk(disk.bytes())
 }
 
 struct At(u64);
@@ -420,7 +410,7 @@ fn main() {
     let disk = file();
     println!(
         "{PAGES} pages of {UNITS} units in {RECORDS} records, {} bytes a unit",
-        disk.start.len() / (PAGES * UNITS)
+        disk.0.len() / (PAGES * UNITS)
     );
     println!("us of a vCPU for a page:  to place  first jumps  together");
     for (name, caches, vcpus) in [
