@@ -471,7 +471,7 @@ impl Cache {
 }
 ```
 
-**A page's code belongs to no program.** All that have the frame at that address, in that context, run the same units, and the kernel's are no different. What belongs to a program is the way there: **a vCPU enters a page only after a walk of its own, in the space it is in, since the last TLBI for it** (section 9, rule 3).
+**A page's code belongs to no program.** All that have the frame at that address, in that context, run the same units, and the kernel's are no different. What belongs to a program is the way there: **a vCPU enters a page only after a walk of its own, in the space it is in, since the last TLBI for it** (section 9, rule 3). For a global mapping, a walk in any space is one.
 Where the cache is `marking`, as the monitor's is, a unit is entered from elsewhere by a gate that asks for that: `cmp byte [rbp + the marks + the number of its run], 0; jne entry; mov rax, pc; jmp Walk`. `enter` and `link` make the gate when the first comes to that entry, in lines of the code area apart from units, two to a line, and it goes
 with the unit. Lookup tables and links hold the gate. `Found.host` is the entry itself, for a vCPU whose way there has just been looked at. A gate changes `rax` and the flags, which mean nothing where a unit is entered.
 
@@ -976,6 +976,19 @@ A build of 64 files makes 120,000 to 140,000 links anew and would make 11,000: c
 Everything above uses the marks by four operations: `mark(set, page)`, `unmark(set, page)`, `is_marked(set, page)`, and `way_in(page, entry)`, which gives the address that links and tables hold. With **a mapping**, a page's code lies at a place worked out from its ARM address, and a mark is the present bit of that place in the set's x86 tables:
 `way_in` is the entry itself, a shut gate is a fetch fault, `unmark` also needs the vCPU's TLB, which it empties of it before it goes on, and links need no lists of who leads here. The pages, asking and its second look, `changes`, `life`, doubt, the `dsb` and rule 5 are the same.
 A page then lies at one place for each address and context, so two frames at one address in two programs need two sets of tables below the root, as they have now. So nothing outside of these four may read a mark or build a gate.
+
+With several x86 addresses for the same code, one for each distance between where it was made for and where it lies, programs that have a file at different addresses would share it. What has an ARM address in it now:
+
+| Recipe | The address is |
+|---|---|
+| ADR, ADRP | The result |
+| BL, BLR | What x30 gets, and the return stack |
+| LDR of a literal | Where it reads |
+| SVC | Behind it |
+| A jump through a table of the unit's own | Taken off the table's entry |
+| A gate; exits, faults and links | Where it goes; worked out from the page's key |
+
+The five recipes have one `mov` of 8 bytes for it, which is patched when a page moves. With one x86 address for each distance it would be a `lea` from `rip` and a subtraction. With the distance in memory it is a load and an addition more, about 3 to 5 % more instructions in all code (an estimate), and each gate has to write it, as each file has its own: not worth it.
 
 **In what order.** Each step runs macOS and lands by itself.
 1. Finding without the lock (`follow`), on the keys of now, and the size of a page in its place.
