@@ -6,7 +6,7 @@
 //! | Part | Contents |
 //! |---|---|
 //! | Header | [`MAGIC`], the [`Identity`], the batch's place in the ring, its length and number of records, a sum of these and the index |
-//! | Index | For each record: the [`PageDigest`] of its ARM page, a sum of itself, its context, its length, the number of the start that wrote it, its `Kind` |
+//! | Index | For each record: the [`PageDigest`] of its ARM page, a sum of itself, its context, its length, the number of the start that wrote it, its `Kind`, and by six bits each the words that its units are entered at |
 //! | Records | One after the other: units made from a page in a context, each as [`Image`] has it, or what is known of the page |
 //!
 //! A start reads the indexes of the newest alone, as the `table` has the rows of the others, and a record is read and checked when
@@ -41,6 +41,7 @@ use alloc::vec::Vec;
 use core::array::from_fn;
 use core::fmt;
 use core::ops::Range;
+use core::slice;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use unit::Ctx;
@@ -59,7 +60,7 @@ use table::{Filter, Shape};
 
 /// A batch starts with this. Its last byte is the version of the form. Raise it too with the mend of any fault by which a wrong unit may
 /// have got into a file, wherever that was: a monitor with the same translator goes on with the file, and no digest can know of it.
-pub const MAGIC: [u8; 8] = *b"rootstk\x11";
+pub const MAGIC: [u8; 8] = *b"rootstk\x12";
 
 /// Batches start at multiples of this.
 pub const ALIGN: usize = 4096;
@@ -204,13 +205,13 @@ impl Profile {
 const FIXED: usize = 8 + IDENTITY + 8 + 8 + 4 + 4;
 const IDENTITY: usize = 8 * PARTS.len();
 const HEADER: usize = FIXED + 8;
-const INDEX_ROW: usize = 8 + 8 + 4 + 4 + 4 + 4;
+const INDEX_ROW: usize = 8 + 8 + 4 + 4 + 4 + 4 + 8;
 /// The most records a batch has. So nobody makes room for more because of a damaged count.
 const MOST_ROWS: usize = 1 << 16;
 
 /// So many records a batch gets at most with its last page but one, so that its index is less than 64 KiB, or little more: that is
 /// made in one piece.
-const MOST_RECORDS: usize = 1_800;
+const MOST_RECORDS: usize = 1_500;
 /// A record is shorter than this.
 const LONGEST: usize = 1 << 24;
 
@@ -356,7 +357,7 @@ impl Batch {
         let mut records = Vec::with_capacity(self.records);
         for (&(page, ctx), its) in &self.pages_with {
             let start = its.start.unwrap_or(start);
-            let mut record = |bytes: &[u8], from: usize, kind: Kind| {
+            let mut record = |bytes: &[u8], from: usize, kind: Kind, units: &[Image]| {
                 let record = Record {
                     page,
                     sum: sum(place.wrapping_add(from as u64), &bytes[from..]).to_le_bytes(),
@@ -364,6 +365,10 @@ impl Batch {
                     start: from as u32,
                     len: (bytes.len() - from) as u32 | (kind as u32) << LONGEST.ilog2(),
                     ctx,
+                    entries: units
+                        .iter()
+                        .flat_map(Image::entries)
+                        .fold(0, |all, word| all | bit(word)),
                 };
                 rows.extend(record.row(start));
                 records.push(record);
@@ -372,22 +377,22 @@ impl Batch {
                 let from = bytes.len();
                 join(&its.quick, &mut bytes);
                 let kind = [Kind::Quick, Kind::Anew][usize::from(its.anew)];
-                record(&bytes, from, kind);
+                record(&bytes, from, kind, &its.quick);
             }
             for unit in &its.optimized {
                 let from = bytes.len();
                 bytes.extend(unit.bytes());
-                record(&bytes, from, Kind::Optimized);
+                record(&bytes, from, Kind::Optimized, slice::from_ref(unit));
             }
             for region in &its.regions {
                 let from = bytes.len();
                 regions::write(region, &mut bytes);
-                record(&bytes, from, Kind::Region);
+                record(&bytes, from, Kind::Region, &[]);
             }
             if let Some(profile) = &its.profile {
                 let from = bytes.len();
                 bytes.extend(profile.bytes());
-                record(&bytes, from, Kind::Profile);
+                record(&bytes, from, Kind::Profile, &[]);
             }
         }
         bytes.resize(bytes.len().next_multiple_of(ALIGN), 0);
@@ -497,8 +502,15 @@ struct Record {
     /// And its kind, in the highest 8 bits.
     len: u32,
     ctx: Ctx,
+    /// The [bits](bit) of the words that its units are entered at. So a page of many records needs one or two of them read for a word.
+    entries: u64,
 }
-const _: () = assert!(size_of::<Record>() == 32);
+const _: () = assert!(size_of::<Record>() == 40);
+
+/// The one of 64 bits for a word: functions often start at multiples of four, so its low bits alone won't do.
+const fn bit(word: u32) -> u64 {
+    1 << (word.wrapping_mul(0x9e37_79b9) >> 26)
+}
 
 impl Record {
     fn key(&self) -> (PageDigest, Ctx) {
@@ -532,6 +544,7 @@ impl Record {
         for (to, number) in bytes[16..].chunks_mut(4).zip(numbers) {
             to.copy_from_slice(&number.to_le_bytes());
         }
+        bytes[32..].copy_from_slice(&self.entries.to_le_bytes());
         bytes
     }
 
@@ -545,6 +558,7 @@ impl Record {
             start: number(5),
             len: number(6),
             ctx: Ctx(number(7)),
+            entries: u64::from_le_bytes(eight[4]),
         }
     }
 
@@ -563,6 +577,7 @@ impl Record {
         row[20..24].copy_from_slice(&(self.range().len() as u32).to_le_bytes());
         row[24..28].copy_from_slice(&start.to_le_bytes());
         row[28] = (self.len >> LONGEST.ilog2()) as u8;
+        row[32..].copy_from_slice(&self.entries.to_le_bytes());
         row
     }
 }
@@ -754,6 +769,7 @@ impl Index {
             let (page, sum) = (read.array().ok()?, read.array().ok()?);
             let (ctx, len) = (read.u32().ok()?, read.u32().ok()?);
             let (start, [kind, ..]) = (read.u32().ok()?, read.array::<4>().ok()?);
+            let entries = u64::from_le_bytes(read.array().ok()?);
             let from = next;
             next = next.checked_add(len as usize)?;
             let is_known = Kind::of(kind).is_some() && (len as usize) < LONGEST;
@@ -764,6 +780,7 @@ impl Index {
                 start: u32::try_from(from).ok()?,
                 len: len | u32::from(kind) << LONGEST.ilog2(),
                 ctx: Ctx(ctx),
+                entries,
             };
             Some(is_known.then_some((record, start)))
         });
@@ -1053,7 +1070,7 @@ mod tests {
             for (page, unit) in [(ONE, &a), (TWO, &b)] {
                 let found = get(&changed, page, Ctx(0));
                 assert!(
-                    found.is_empty() || found == core::slice::from_ref(unit),
+                    found.is_empty() || found == slice::from_ref(unit),
                     "byte {at}"
                 );
             }
@@ -1136,10 +1153,7 @@ mod tests {
         for left in 0.. {
             let file = Failing(&bytes, AtomicUsize::new(left));
             let units = found(&file, ONE, Ctx(1), &WORDS);
-            assert!(
-                units.is_empty() || units == core::slice::from_ref(&b),
-                "{left}"
-            );
+            assert!(units.is_empty() || units == slice::from_ref(&b), "{left}");
             if !units.is_empty() {
                 assert!(left > 1000, "all that was read");
                 break;

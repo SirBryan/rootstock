@@ -83,7 +83,7 @@ mod tests {
         drop(kept);
         let ask = |kept: &Kept<'_>| kept.unit(PAGE, Ctx(0), 9, &versions[0]).is_some();
         let mut found = Vec::new();
-        for largest in (disk.written()..MIB).step_by(16 << 10) {
+        for largest in (64 << 10..MIB).step_by(16 << 10) {
             let kept = open(&disk);
             let another = Image::new(&unit(), &versions[1]).unwrap();
             LARGEST.store(largest, Relaxed);

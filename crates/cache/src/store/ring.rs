@@ -17,7 +17,7 @@ use super::{ALIGN, Differs, File, IDENTITY};
 use image::reader::{Reader, Short};
 
 /// A head starts with this. Its last byte is the version of the form.
-const MAGIC: [u8; 8] = *b"rootrng\x03";
+const MAGIC: [u8; 8] = *b"rootrng\x04";
 const HEADS: u64 = 2;
 /// Magic, nine numbers, the identity of the units that were written last, and a sum of these.
 const HEAD: usize = 8 + 8 * 9 + IDENTITY + 8;

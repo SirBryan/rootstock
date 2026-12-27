@@ -4,6 +4,8 @@
 //!   and one that it has; and what the next start costs, before the first unit. The file is one in memory that keeps only a part of
 //!   the code: a record takes 7 KiB.
 //! - `TABLE_CASE=full`: what goes from a file of 1 GiB when far more is made than it has room for, and how long a vCPU is away for it.
+//! - `TABLE_CASE=login`: a login with a file that other starts have written: each page has six records there, one of each start, and three
+//!   units of it are asked for, with so many others in between that the page is no longer at hand mostly.
 //! - `TABLE_FILE=PATH`: the same as the first with a real file, which is made there and removed again, and what a start and a page cost
 //!   when the host has nothing of it in memory. It is written at 50 MB a second.
 
@@ -109,8 +111,15 @@ impl Sink for Sparse {
 }
 
 fn unit() -> Option<Image> {
+    unit_with(CODE, &[0])
+}
+
+/// One that is entered at these words.
+fn unit_with(code: usize, entries: &[u32]) -> Option<Image> {
+    // Of the code: its rest is said to be behind the last word's.
+    let each = code as u32 / 500;
     let row = |n: u32| Row {
-        host: n * 12,
+        host: n * each,
         word: n,
         len: 1,
         flags: FlagsAt::Saved,
@@ -118,10 +127,14 @@ fn unit() -> Option<Image> {
         commit: 1,
         enter: true,
     };
+    let entry = |&word: &u32| EntryPoint {
+        word,
+        host: word * each,
+    };
     let unit = Unit {
-        code: vec![NOP; CODE],
+        code: vec![NOP; code],
         used: core::iter::once(0..WORDS).collect(),
-        entries: vec![EntryPoint { word: 0, host: 0 }],
+        entries: entries.iter().map(entry).collect(),
         side: (0..WORDS).map(row).collect(),
         ..Unit::default()
     };
@@ -252,6 +265,46 @@ fn long(gib: usize) -> Result<(), &'static str> {
         found += u32::from(kept.unit(its, Ctx(0), 0, &PAGE).is_some());
     });
     println!("{found} of 100000 found: the code of one batch in eight is there");
+    Ok(())
+}
+
+/// As counted in a login of macOS: six reads of the file for each unit that was asked for, before a row said which words a record is for.
+fn login() -> Result<(), &'static str> {
+    const PAGES: u64 = 20_000;
+    const STARTS: u32 = 6;
+    const LOOKS: u64 = 60_000;
+    let disk = Sparse {
+        size: 1 << 30,
+        has: 1,
+        ..Sparse::default()
+    };
+    let room = Room::of(ROOM.at_hand / 2);
+    let entries = |start: u32| [0, 13, 26, 39].map(|word| start * 50 + word);
+    for start in 0..STARTS {
+        let unit = unit_with(CODE / 4, &entries(start)).ok_or("a unit has a form")?;
+        let kept = Kept::open(&disk, IDENTITY, room);
+        for number in 0..PAGES {
+            assert!(kept.unit(page(number), Ctx(0), start * 50, &PAGE).is_none());
+            kept.add(page(number), Ctx(0), start * 50, &unit);
+            while !kept.rest(number, 1_000) && !disk.ready() {}
+        }
+        while !kept.save() {}
+        assert_eq!(kept.tally().lost, 0);
+    }
+    let kept = Kept::open(&disk, IDENTITY, room);
+    let used = used();
+    let mut missing = 0;
+    each(&disk, "a unit is asked for", LOOKS, |number| {
+        let random = page(number).0;
+        let word = entries(random as u32 % STARTS)[(random >> 32) as usize % 4];
+        let its = page((random >> 8) % PAGES);
+        missing += u32::from(kept.unit(its, Ctx(0), word, &PAGE).is_none());
+    });
+    let used = (self::used() - used) * 1e6 / LOOKS as f64;
+    println!(
+        "{used:.2} us of it on a CPU; a page was read {} times; {missing} were not there",
+        kept.tally().pages
+    );
     Ok(())
 }
 
@@ -528,10 +581,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("TABLE_FILE") {
         return Ok(real::long(path.as_ref(), gib)?);
     }
-    if std::env::var("TABLE_CASE").is_ok_and(|case| case == "full") {
-        full()?;
-    } else {
-        long(gib)?;
+    match std::env::var("TABLE_CASE").as_deref() {
+        Ok("full") => full()?,
+        Ok("login") => login()?,
+        _ => long(gib)?,
     }
     Ok(())
 }

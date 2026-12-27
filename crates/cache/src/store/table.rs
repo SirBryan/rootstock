@@ -31,10 +31,12 @@ const ROW: usize = size_of::<Record>();
 const HEADER: usize = 16;
 /// The rows of a block.
 const ROWS: usize = (ALIGN - HEADER) / ROW;
-/// More blocks come into use before those that are have more rows than this on average. How many a block has is chance, so hardly any
-/// is full then.
-const FULL: u64 = 85;
-/// The ring has so many blocks for one of the table at most. The units of a page take some 7 KiB, and what is known of it half a KiB.
+/// More blocks come into use before those that are have more rows than this on average. A page's rows are all in one block, three of them on
+/// average and up to 38 after a start of macOS. So with two thirds of a block one row in fifty would find no room, and with one third
+/// one in some thousand.
+const FULL: u64 = 34;
+/// The ring has so many blocks for one of the table at most. A record of units takes some 6.5 KiB on
+/// average, and what is known of a page half a KiB. In a file that is full its blocks have some 50 rows then, and the oldest leave soon.
 const SHARE: u64 = 64;
 /// So often a block is read whose sum isn't right: it may be written just then.
 const TRIES: usize = 3;
@@ -234,7 +236,7 @@ impl Filter {
 
 /// Rows on their way to the table.
 pub(super) struct Merge {
-    rows: Arc<Half<Record>>,
+    rows: Arc<Half<Vec<Record>>>,
     /// Where the batches end that they are of.
     to: u64,
     /// So many blocks are in use, and so many are to be.
@@ -274,7 +276,7 @@ pub(super) struct Has {
 impl Merge {
     /// `count`: so many rows these are. `to`: where the batches end that they are of.
     pub(super) fn new(
-        rows: Arc<Half<Record>>,
+        rows: Arc<Half<Vec<Record>>>,
         count: usize,
         to: u64,
         shape: Shape,
