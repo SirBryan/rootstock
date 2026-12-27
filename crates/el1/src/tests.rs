@@ -1712,9 +1712,8 @@ fn psci_refuses_what_does_not_exist() {
             "{x:x?}"
         );
     }
-    // The first two have no 64-bit form. The last one waits for another vCPU, which a kernel calls only where
-    // the service is offered.
-    for function in [0xc400_0000, 0xc400_0008, 0x8400_000c, 0xc300_0005] {
+    // The first two have no 64-bit form. The last one is of a hypervisor's service, but not there.
+    for function in [0xc400_0000, 0xc400_0008, 0x8400_000c, 0xc300_0004] {
         assert_eq!(
             call(&mut fixture, &power, [function, 0, 0, 0]),
             (Call::Unknown(function as u32), NOT_SUPPORTED)
@@ -1724,13 +1723,34 @@ fn psci_refuses_what_does_not_exist() {
 }
 
 #[test]
-fn a_kernel_that_asks_for_a_hypervisors_service_hears_that_there_is_none() {
+fn a_kernel_that_asks_for_a_hypervisors_service_finds_the_two_calls_for_locks() {
     let mut fixture = Fixture::new();
-    for function in [0x8300_ff01, 0x8300_ff03, 0x8300_feff] {
-        assert_eq!(
-            call(&mut fixture, &[], [function, 0, 0, 0]),
-            (Call::NotOffered(function as u32), NOT_SUPPORTED)
-        );
+    fixture.vcpu.cpu.x[..4].copy_from_slice(&[0x8300_ff01, 0, 0, 0]);
+    assert_eq!(hvc(&mut fixture.vcpu, 0, &[]), Call::Done);
+    // Its name, whose bytes the kernel reads from the last one to the first.
+    let name = fixture.vcpu.cpu.x[..4].iter().rev();
+    let name: Vec<u8> = name.flat_map(|x| (*x as u32).to_be_bytes()).collect();
+    assert_eq!(
+        name,
+        0x3b87_8185_aa62_4e1f_9dc9_d679_9cbb_6ebb_u128.to_be_bytes()
+    );
+    for (x, answer) in [
+        ([0x8300_feff, 0xc300_0005, 0, 0], (Call::Done, 0)),
+        ([0x8300_feff, 0xc300_0006, 0, 0], (Call::Done, 0)),
+        (
+            [0x8300_feff, 0xc300_0004, 0, 0],
+            (Call::NotOffered(0xc300_0004), NOT_SUPPORTED),
+        ),
+    ] {
+        assert_eq!(call(&mut fixture, &[], x), answer, "{x:x?}");
+    }
+    let power = [Power::new(true), Power::new(true)];
+    for (x, answer) in [
+        ([0xc300_0005, 1, 0, 0], (Call::AwaitKick, 0)),
+        ([0xc300_0006, 1, 0, 0], (Call::Kick(1), 0)),
+        ([0xc300_0006, 2, 0, 0], (Call::Done, INVALID)),
+    ] {
+        assert_eq!(call(&mut fixture, &power, x), answer, "{x:x?}");
     }
 }
 

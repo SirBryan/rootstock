@@ -2,7 +2,10 @@
 //!
 //! Memory, through the ARM page tables, is here. What a kernel sees of its CPU is
 //! [`system`](crate::system)'s.
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU8, AtomicU32,
+    Ordering::{Relaxed, SeqCst},
+};
 
 use a64::{Inst, SysOp};
 use cache::store::Kept;
@@ -66,6 +69,13 @@ const APPLES_FIRMWARE: u64 = 1 << 20;
 
 /// How often a vCPU has done `sev`.
 static EVENTS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether each vCPU has been kicked, or sleeps until it is.
+static KICKS: [AtomicU8; abi::MAX_CPUS as usize] =
+    [const { AtomicU8::new(NOTHING) }; abi::MAX_CPUS as usize];
+const NOTHING: u8 = 0;
+const KICKED: u8 = 1;
+const SLEEPS: u8 = 2;
 
 /// Makes the shared part. The first vCPU calls it once, on the monitor's own tables.
 pub(crate) fn make() {
@@ -174,11 +184,20 @@ pub(crate) struct Monitor {
     system: System,
     /// How many of [`EVENTS`] this vCPU knows of. Another number: its event register is set.
     events: u32,
+    row: Row,
     /// The last moment that [`Monitor::go_in`] has come back for.
     told: Moment,
     /// There is no ARM kernel: an exception ends [`run`], and any interrupt ends a `wfi`.
     #[cfg(feature = "selftest")]
     pub(crate) alone: bool,
+}
+
+/// The `wfe`s that came one right after the other: the loop of somebody who waits.
+#[derive(Clone, Copy, Default)]
+struct Row {
+    count: u32,
+    /// When the last one ended.
+    ended: u64,
 }
 
 /// An access that raised a data abort.
@@ -232,6 +251,7 @@ impl Monitor {
             aborted: None,
             system: System::new(number as usize),
             events: EVENTS.load(Relaxed),
+            row: Row::default(),
             told: Moment::default(),
             #[cfg(feature = "selftest")]
             alone: false,
@@ -434,9 +454,24 @@ impl Monitor {
 
     /// `wfe`: waits for a `sev`, or for a store to where the vCPU's last load-exclusive was, which is how
     /// kernels wait for a lock. ARM lets it end at any time, so it does after a microsecond: only then does
-    /// an interrupt come through. Then it is also time to let another vCPU run that has no CPU, as the lock may be
-    /// that one's.
+    /// an interrupt come through.
+    ///
+    /// Where some vCPU has no CPU, the lock may be that one's, or the next turn at it, and what counts is to give a CPU up.
+    /// macOS's kernel sleeps [until it is kicked](Monitor::await_kick), but only after 100 of these. So the first ones
+    /// of a row end at once, and whoever goes on after them, as he has no such sleep, naps.
     fn wait_for_event(&mut self, vcpu: &Vcpu) {
+        const TRIES: u32 = 128;
+        // More than a turn of such a loop takes.
+        let short = start::boot().tsc_hz / 200_000;
+        let goes_on = x86::rdtsc() - self.row.ended < short;
+        self.row.count = if goes_on { self.row.count + 1 } else { 0 };
+        if self.row.count >= TRIES || !patience::lacks_a_cpu() {
+            self.watch_for_event(vcpu);
+        }
+        self.row.ended = x86::rdtsc();
+    }
+
+    fn watch_for_event(&mut self, vcpu: &Vcpu) {
         let (address, first) = (vcpu.cpu.excl_addr, vcpu.cpu.excl_val[0] as u8);
         let mut watched = None;
         if address != state::Cpu::RESET.excl_addr {
@@ -472,6 +507,21 @@ impl Monitor {
         } else {
             self.sleep(vcpu, |system, vcpu| system.wakes(vcpu).then_some(()));
         }
+    }
+
+    /// The kernel has spun for a while for a lock whose holder, or another waiter before this one, may have no CPU. Now
+    /// this vCPU sleeps until it is kicked.
+    fn await_kick(&mut self, vcpu: &mut Vcpu) {
+        let kick = &KICKS[self.here.number];
+        if kick
+            .compare_exchange(NOTHING, SLEEPS, SeqCst, SeqCst)
+            .is_ok()
+        {
+            self.sleep(vcpu, |system, vcpu| {
+                (kick.load(SeqCst) == KICKED || system.wakes(vcpu)).then_some(())
+            });
+        }
+        kick.store(NOTHING, SeqCst);
     }
 
     /// Drops mappings, `all` vCPUs' or this one's, and the code that was reached by them.
@@ -678,9 +728,20 @@ impl Monitor {
                 self.sleep_until_interrupted(vcpu);
                 return self.start(vcpu, entry, context);
             }
+            Call::AwaitKick => {
+                counts::about(What::AwaitKick);
+                self.await_kick(vcpu);
+            }
+            Call::Kick(cpu) => {
+                if KICKS[cpu].swap(KICKED, SeqCst) == SLEEPS {
+                    system::wake(cpu);
+                }
+            }
             Call::NotOffered(function) => system::once(
                 Said::Call(function),
-                format_args!("hvc {function:#x} asks for a hypervisor's own service: none offered"),
+                format_args!(
+                    "a hypervisor's function {function:#x} is asked for, which is not offered"
+                ),
             ),
             Call::Unknown(function) => system::once(
                 Said::Call(function),

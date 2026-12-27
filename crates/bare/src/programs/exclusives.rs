@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use crate::cpu::{Frame, forget, hook, step_over};
 use crate::mmu::{Granule, climb};
-use crate::psci::cpu_off;
+use crate::psci::{call, cpu_off};
 use crate::start::number;
 
 const CPUS: usize = 4;
@@ -169,7 +169,7 @@ fn alone() {
 
 type Step = fn(cpu: usize);
 /// What all vCPUs do at once. Each step has the memory zeroed before.
-const STEPS: [(&str, Step); 14] = [
+const STEPS: [(&str, Step); 15] = [
     ("add by ldxr and stxr", |_| {
         repeat(|| {
             // SAFETY: an addition to `A`, here and in the steps below.
@@ -324,7 +324,38 @@ const STEPS: [(&str, Step); 14] = [
             }
         }
     }),
+    (
+        "a turn that goes round, and whoever waits for it sleeps",
+        |cpu| {
+            let kicks = kicks();
+            for n in 0..ROUNDS / 4 {
+                let mine = n * CPUS as u64 + cpu as u64;
+                while A.get() != mine {
+                    if kicks {
+                        call(AWAIT_KICK, [0; 3]);
+                    }
+                    spin_loop();
+                }
+                // From no time to longer than a waiter goes on looking before it sleeps.
+                (0..n % 64 * 32).for_each(|_| spin_loop());
+                A.set(mine + 1);
+                if kicks {
+                    call(KICK, [(cpu as u64 + 1) % CPUS as u64, 0, 0]);
+                }
+            }
+        },
+    ),
 ];
+
+/// Of Apple's hypervisor's own service: whose it is, and the calls by which a vCPU sleeps until another one wakes it.
+const OWNER: u64 = 0x8300_ff01;
+const AWAIT_KICK: u64 = 0xc300_0005;
+const KICK: u64 = 0xc300_0006;
+
+/// Whether the machine has that service. Without it vCPUs only look again.
+fn kicks() -> bool {
+    call(OWNER, [0; 3]) == 0x9cbb_6ebb
+}
 
 static SEEN: [Line; 2] = [const { Line::new() }; 2];
 static HERE: [Line; 2] = [const { Line::new() }; 2];

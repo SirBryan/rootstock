@@ -4,7 +4,9 @@
 //! macOS calls two more services the same way. One sets the keys of pointer signatures, as a virtual
 //! machine of Apple's gives a kernel none of its own: signatures are not checked here, so there is nothing
 //! to do, but the kernel stops for good if it is refused. The other is what Apple's hypervisor offers beside
-//! that. The kernel asks whether it is there and does without ([`Call::NotOffered`]).
+//! that. The kernel asks whose service there is and which calls it has, and does without what is not there. Two of
+//! them are here: a vCPU that has waited for a lock for a while sleeps, and who gives the lock to it wakes it
+//! ([`Call::AwaitKick`], [`Call::Kick`]).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
@@ -37,8 +39,13 @@ pub enum Call {
         entry: u64,
         context: u64,
     },
-    /// It asks for a hypervisor's own service, and X0 says that there is none, as is meant: on after the
-    /// instruction. For the log.
+    /// Wait for a [`Call::Kick`] of this vCPU, also one that came before, or for what ends a `wfi`. It may end at any
+    /// other time too: the kernel looks at its lock again. The answer is in X0.
+    AwaitKick,
+    /// Wake vCPU `cpu` from [`Call::AwaitKick`], or its next one ends at once. The answer is in X0.
+    Kick(usize),
+    /// It asks for a function of the hypervisor's own service, and X0 says that there is none, as is meant: on after
+    /// the instruction. For the log.
     NotOffered(u32),
     /// There is no such function, and X0 says so: on after the instruction. For the log.
     Unknown(u32),
@@ -84,9 +91,15 @@ const KEYS: [u32; 7] = [
 /// kernel gives them to its own first task and to programs that have no keys of their own.
 const DEFAULT_KEYS: u32 = 0xc100_0001;
 
-/// The questions about a hypervisor's own service: whose it is, its revision, and which functions it has.
-/// A kernel that gets no name calls none of its functions.
-const SERVICE: [u32; 3] = [0x8300_ff01, 0x8300_ff03, 0x8300_feff];
+/// The questions about a hypervisor's own service: whose it is, its revision, and whether it has a function.
+const OWNER: u32 = 0x8300_ff01;
+const REVISION: u32 = 0x8300_ff03;
+const HAS: u32 = 0x8300_feff;
+/// The name that a macOS kernel knows such a service by, in W0 to W3. It calls no function of another one's.
+const NAME: [u64; 4] = [0x9cbb_6ebb, 0x9dc9_d679, 0xaa62_4e1f, 0x3b87_8185];
+/// Waits for a lock, whose holder then kicks the vCPU with the affinity in X1.
+const AWAIT_KICK: u32 = 0xc300_0005;
+const KICK: u32 = 0xc300_0006;
 
 /// Whether a vCPU runs, for all of them to see, and where it is to start.
 #[derive(Debug)]
@@ -242,10 +255,33 @@ pub fn hvc(vcpu: &mut Vcpu, immediate: u16, power: &[Power]) -> Call {
             vcpu.cpu.x[1..=3].fill(0);
             SUCCESS
         }
-        _ if SERVICE.contains(&function) => {
-            call = Call::NotOffered(function);
-            NOT_SUPPORTED
+        _ if function == OWNER => {
+            vcpu.cpu.x[1..=3].copy_from_slice(&NAME[1..]);
+            NAME[0]
         }
+        _ if function == REVISION => {
+            vcpu.cpu.x[1] = 0;
+            1
+        }
+        _ if function == HAS => {
+            if matches!(first as u32, AWAIT_KICK | KICK) {
+                SUCCESS
+            } else {
+                call = Call::NotOffered(first as u32);
+                NOT_SUPPORTED
+            }
+        }
+        _ if function == AWAIT_KICK => {
+            call = Call::AwaitKick;
+            SUCCESS
+        }
+        _ if function == KICK => match number(first, power.len()) {
+            Some(cpu) => {
+                call = Call::Kick(cpu);
+                SUCCESS
+            }
+            None => INVALID_PARAMETERS,
+        },
         _ => {
             call = Call::Unknown(function);
             NOT_SUPPORTED

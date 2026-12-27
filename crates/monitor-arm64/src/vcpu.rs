@@ -923,6 +923,8 @@ impl Runner {
             Call::Goto(_) => return,
             Call::Wake(cpu) => system::wake(cpu),
             Call::Suspend => self.sleep(|system, vcpu| system.wakes(vcpu).then_some(())),
+            // The kernel spins on.
+            Call::AwaitKick | Call::Kick(_) => {}
             Call::Off => {
                 power[self.system.number].set_off();
                 let (pc, x0) = self.wait_for_orders();
@@ -934,7 +936,9 @@ impl Runner {
             }
             Call::NotOffered(function) => system::once(
                 Said::Call(function),
-                format_args!("hvc {function:#x} asks for a hypervisor's own service: none offered"),
+                format_args!(
+                    "a hypervisor's function {function:#x} is asked for, which is not offered"
+                ),
             ),
             Call::Unknown(function) => system::once(
                 Said::Call(function),

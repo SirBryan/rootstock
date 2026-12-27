@@ -52,6 +52,8 @@ pub(crate) enum What {
     Dsb,
     Wfi,
     Pause,
+    /// A kernel's wait for a [kick](el1::psci::Call::AwaitKick).
+    AwaitKick,
     /// An instruction, or a part of it, that Rust does: on registers, and with memory. The first is also what
     /// an exception counts as that has no name here.
     Operate,
@@ -249,6 +251,7 @@ mod on {
             What::Dsb => (10, 0),
             What::Wfi => (12, 0),
             What::Pause => (13, 0),
+            What::AwaitKick => (40, 0),
             What::Operate => (14, 0),
             What::Memory => (15, 0),
             What::Filled => (16, 0),
@@ -332,6 +335,7 @@ mod on {
             10 => "dsb".into(),
             12 => "wfi".into(),
             13 => "wfe, sev or yield".into(),
+            40 => "a wait for the kick of a lock".into(),
             14 => "an instruction's work on registers".into(),
             15 => "an instruction's accesses".into(),
             16 => "fault: mapped".into(),

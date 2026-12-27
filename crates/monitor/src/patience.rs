@@ -58,6 +58,10 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    fn is_put_off(&self) -> bool {
+        self.kvm.preempted.load(Relaxed) != 0 && !self.asleep.load(Relaxed)
+    }
+
     #[cfg(feature = "counts")]
     pub(crate) fn them(&self) -> counts::Them {
         if self.asleep.load(Relaxed) {
@@ -229,9 +233,7 @@ pub(crate) fn nap_until_waiters_run() {
 
 /// Whether one of the vCPUs that are `wanted` has something to do but no CPU.
 fn has_no_cpu(wanted: impl Fn(u32, &Seen) -> bool) -> bool {
-    others().any(|(cpu, seen)| {
-        seen.kvm.preempted.load(Relaxed) != 0 && !seen.asleep.load(Relaxed) && wanted(cpu, seen)
-    })
+    others().any(|(cpu, seen)| seen.is_put_off() && wanted(cpu, seen))
 }
 
 /// Naps if so.
@@ -248,6 +250,23 @@ pub(crate) fn call(cpus: u64) -> u64 {
         cpus,
         ALL.iter().take(boot().cpus as usize).map(|seen| &seen.word),
     )
+}
+
+/// Whether some other vCPU has something to do but no CPU, or had none a moment ago: then there are fewer CPUs than
+/// vCPUs that need one, and the next to lose its CPU is any of them.
+pub(crate) fn lacks_a_cpu() -> bool {
+    /// Until when it counts that one was seen without a CPU.
+    static LACKING: AtomicU64 = AtomicU64::new(0);
+    let now = rdtsc();
+    if now < LACKING.load(Relaxed) {
+        return true;
+    }
+    let lacks = others().any(|(_, seen)| seen.is_put_off());
+    if lacks {
+        // 5 milliseconds: some turns of the host's scheduler.
+        LACKING.store(now + boot().tsc_hz / 200, Relaxed);
+    }
+    lacks
 }
 
 /// Waits until `look` has found something: [`rest::rest`].

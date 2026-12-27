@@ -28,3 +28,4 @@ a message by stlr and ldar: 100000 0, wrong 0
 a message by dmb ishst and dmb ishld: 100000 0, wrong 0
 both stores before both loads, with dmb ish: 20000 0, wrong 0
 a pair stored and loaded at once: 100000 100000, wrong 0
+a turn that goes round, and whoever waits for it sleeps: 20000 0, wrong 0
