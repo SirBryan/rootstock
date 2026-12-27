@@ -577,6 +577,7 @@ pub(crate) fn work() {
     let mut did = false;
     if better::is_on() {
         did = look();
+        did |= better::place_later();
         did |= keep();
         did |= ask();
         // Behind the others, which take little: what is asked meanwhile has its answer sooner, and later starts know what this one knew
@@ -668,6 +669,7 @@ fn forget() {
     }
     *calls() = Calls::new();
     follow::forget();
+    better::forget();
 }
 
 fn page_of<'a>(counted: &'a mut Counted, key: &Key) -> &'a mut Page {

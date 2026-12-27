@@ -54,6 +54,7 @@ const NOT_YET: &[&str] = &[
     // The same for all words of tables under registers that weren't seen for so long.
     "monitor/codes.rs MOST",
     // Of hot code: whoever wants the ways of a page that went asks it again, and what is met often is met again.
+    "monitor/better.rs WAITING",
     "monitor/follow.rs MOST",
     "monitor/hot.rs PAGES",
     "monitor/hot.rs ROOM",
@@ -176,7 +177,6 @@ const OTHERS: &[(&str, &[&str])] = &[
             "monitor/copies.rs TURN",
             "monitor/follow.rs AT_HAND",
             "monitor/follow.rs DOORS",
-            "monitor/follow.rs MOST",
             "monitor/host.rs TRIES",
             "monitor/hot.rs MOST",
             "monitor/lock.rs MOST",

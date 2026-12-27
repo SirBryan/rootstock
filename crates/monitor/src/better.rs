@@ -1,6 +1,7 @@
 //! Better code for the ways through the ARM system's pages that are taken most, made while a vCPU has nothing to do.
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use cache::{Image, Key};
@@ -71,6 +72,8 @@ pub(crate) struct Told {
     refused: AtomicU64,
     changed: AtomicU64,
     not_placed: AtomicU64,
+    /// Of these, those that were placed later.
+    later: AtomicU64,
     next: AtomicU64,
 }
 pub(crate) static TOLD: Told = Told {
@@ -86,6 +89,7 @@ pub(crate) static TOLD: Told = Told {
     refused: AtomicU64::new(0),
     changed: AtomicU64::new(0),
     not_placed: AtomicU64::new(0),
+    later: AtomicU64::new(0),
     next: AtomicU64::new(0),
 };
 
@@ -120,12 +124,13 @@ pub(crate) fn tell_all() {
         );
         let of = |what: &AtomicU64| what.load(Relaxed);
         log::log!(
-            "regions: of the other ways {} had no loop, {} one already, {} were refused, {} changed, {} not placed; samples {} inside, {} in quick code; {} ms idle",
+            "regions: of the other ways {} had no loop, {} one already, {} were refused, {} changed, {} not placed, {} of these later; samples {} inside, {} in quick code; {} ms idle",
             of(&TOLD.no_loop),
             of(&TOLD.known),
             of(&TOLD.refused),
             of(&TOLD.changed),
             of(&TOLD.not_placed),
+            of(&TOLD.later),
             of(&TOLD.inside),
             of(&TOLD.quick),
             of(&TOLD.idle) / (start::boot().tsc_hz / 1000)
@@ -148,7 +153,7 @@ pub(crate) fn tell(now: u64, second: u64) {
     }
     let of = |what: &AtomicU64| what.load(Relaxed);
     log::log!(
-        "regions: at {} ms: samples inside {}, in quick code {}; ways {}: made {}, no loop {}, had one {}, split {}, refused {}, changed {}, not placed {}; {} ms of idle vCPUs",
+        "regions: at {} ms: samples inside {}, in quick code {}; ways {}: made {}, no loop {}, had one {}, split {}, refused {}, changed {}, not placed {}, {} of these later; {} ms of idle vCPUs",
         now / (second / 1000),
         of(&TOLD.inside),
         of(&TOLD.quick),
@@ -160,6 +165,7 @@ pub(crate) fn tell(now: u64, second: u64) {
         of(&TOLD.refused),
         of(&TOLD.changed),
         of(&TOLD.not_placed),
+        of(&TOLD.later),
         of(&TOLD.idle) / (second / 1000)
     );
 }
@@ -252,6 +258,11 @@ fn place(pages: &[Key], mut path: Vec<u16>, since: u64, is_inner: bool) -> Fate 
         }
         return Fate::Known;
     }
+    // SAFETY: as said there.
+    let mut later = unsafe { &*LATER.0.get() }.iter().map(|its| &its.made);
+    if later.any(|its| its.pages[0] == pages[0] && its.path[0] == path[0]) {
+        return Fate::Alone;
+    }
     let image = match improve(&all, &pages, &path) {
         Ok(image) => image,
         Err(fate) => return fate,
@@ -259,46 +270,123 @@ fn place(pages: &[Key], mut path: Vec<u16>, since: u64, is_inner: bool) -> Fate 
     if is_inner {
         return split(&pages[0], path[0]);
     }
-    // They may have become others meanwhile. From this moment on the cache sees to that.
-    let now = host::cache().now();
-    copy(&pages, &mut all);
-    if !image.is_of(&all) {
-        return Fate::Changed;
+    let made = Made { pages, path, image };
+    let fate = made.settle(since, begun);
+    // SAFETY: as said there.
+    let later = unsafe { &mut *LATER.0.get() };
+    if fate == Fate::Alone && later.len() < WAITING {
+        later.push(Later {
+            made,
+            since,
+            at: x86::rdtsc() + start::boot().tsc_hz,
+            tries: 0,
+        });
     }
-    let placed = host::cache().place_region(&pages, now, &image, code::get());
-    let ms = |from: u64| x86::rdtsc().saturating_sub(from) / (start::boot().tsc_hz / 1000);
-    if TELLS {
-        log::log!(
-            "better: {:x?} at {:x}, {} pages, path of {}: {placed:x?} {} ms after it was hot, made in {} ms, at {} ms, {} bytes of stack",
-            pages[0],
-            path[0],
-            pages.len(),
-            path.len(),
-            ms(since),
-            ms(begun),
-            ms(0),
-            idle::deepest()
-        );
+    fate
+}
+
+/// A region, and the path that it was made of.
+struct Made {
+    /// Its own first.
+    pages: Vec<Key>,
+    path: Vec<u16>,
+    image: Image,
+}
+
+/// One that was [refused](cache::PlaceError::Alone), as some of its pages had no units then or were asleep. Hot code goes through all of them,
+/// so they will be there soon, and to make another takes a millisecond or more.
+struct Later {
+    made: Made,
+    since: u64,
+    /// When it has its next turn, behind so many.
+    at: u64,
+    tries: u32,
+}
+/// So many, of some 20 KiB each.
+const WAITING: usize = 64;
+struct Waiting(UnsafeCell<Vec<Later>>);
+// SAFETY: only the work uses it, which one vCPU does at a time and which goes on only where it was.
+unsafe impl Sync for Waiting {}
+static LATER: Waiting = Waiting(UnsafeCell::new(Vec::new()));
+
+/// Tries once more to place one that is due. Whether there was one. The work's alone.
+pub(crate) fn place_later() -> bool {
+    /// Pauses of 1, 2, 4, 8 and 16 s.
+    const TRIES: u32 = 5;
+    // SAFETY: as said there.
+    let later = unsafe { &mut *LATER.0.get() };
+    let now = x86::rdtsc();
+    let Some(at) = later.iter().position(|its| its.at <= now) else {
+        return false;
+    };
+    let mut its = later.swap_remove(at);
+    if host::cache().has_region(&its.made.pages[0], its.made.path[0].into()) {
+        return true;
     }
-    match placed {
-        Ok(_) => {}
-        Err(cache::PlaceError::Alone) => return Fate::Alone,
-        Err(cache::PlaceError::Overtaken) => return Fate::Overtaken,
-        Err(_) => return Fate::NoRoom,
+    match its.made.settle(its.since, now) {
+        Fate::Alone if its.tries + 1 < TRIES => {
+            its.tries += 1;
+            its.at = now + (start::boot().tsc_hz << its.tries);
+            later.push(its);
+        }
+        Fate::Beside => _ = TOLD.later.fetch_add(1, Relaxed),
+        _ => {}
     }
-    hot::has_region(&pages, &path);
-    // For the next start.
-    let first = pages[0].va_page;
-    let digests: Option<Vec<_>> = (pages.iter())
-        .map(|key| {
-            let by = key.va_page.wrapping_sub(first).cast_signed();
-            Some((by, host::cache().digest(key)?))
-        })
-        .collect();
-    if let Some(digests) = digests {
-        host::kept().add_region(pages[0].ctx, &digests, &image);
+    true
+}
+
+/// Gives back their memory.
+pub(crate) fn forget() {
+    // SAFETY: as said there.
+    unsafe { &mut *LATER.0.get() }.clear();
+}
+
+impl Made {
+    /// Puts it in place, and into the file for the next start.
+    fn settle(&self, since: u64, begun: u64) -> Fate {
+        let Made { pages, path, image } = self;
+        let mut all = Vec::new();
+        // They may have become others meanwhile. From this moment on the cache sees to that.
+        let now = host::cache().now();
+        copy(pages, &mut all);
+        if !image.is_of(&all) {
+            return Fate::Changed;
+        }
+        let placed = host::cache().place_region(pages, now, image, code::get());
+        let ms = |from: u64| x86::rdtsc().saturating_sub(from) / (start::boot().tsc_hz / 1000);
+        if TELLS {
+            log::log!(
+                "better: {:x?} at {:x}, {} pages, path of {}: {placed:x?} {} ms after it was hot, made in {} ms, at {} ms, {} bytes of stack",
+                pages[0],
+                path[0],
+                pages.len(),
+                path.len(),
+                ms(since),
+                ms(begun),
+                ms(0),
+                idle::deepest()
+            );
+        }
+        match placed {
+            Ok(_) => {}
+            Err(cache::PlaceError::Alone) => return Fate::Alone,
+            Err(cache::PlaceError::Overtaken) => return Fate::Overtaken,
+            Err(_) => return Fate::NoRoom,
+        }
+        hot::has_region(pages, path);
+        // For the next start.
+        let first = pages[0].va_page;
+        let digests: Option<Vec<_>> = (pages.iter())
+            .map(|key| {
+                let by = key.va_page.wrapping_sub(first).cast_signed();
+                Some((by, host::cache().digest(key)?))
+            })
+            .collect();
+        if let Some(digests) = digests {
+            host::kept().add_region(pages[0].ctx, &digests, image);
+        }
+        Fate::Beside
     }
-    Fate::Beside
 }
 
 /// Has the units of a page end in front of a word, in this start and in the file.
