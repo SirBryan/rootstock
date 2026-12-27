@@ -91,6 +91,8 @@ mod patience {
 }
 #[cfg(target_os = "none")]
 mod percpu;
+#[cfg(all(target_os = "none", feature = "counts"))]
+mod samples;
 #[cfg(all(target_os = "none", feature = "selftest"))]
 mod selftest;
 #[cfg(target_os = "none")]

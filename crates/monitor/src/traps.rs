@@ -148,6 +148,10 @@ pub(crate) fn load() {
 
 /// What the vectors' code calls.
 extern "C" fn trap(f: &mut Frame) -> Back {
+    #[cfg(feature = "counts")]
+    if f.vector == 2 && crate::samples::taken(f) {
+        return Back::Any;
+    }
     let me = percpu::me();
     if f.exceptions == me.crash_top && f.vector < 32 {
         broken(f, "while handling another");

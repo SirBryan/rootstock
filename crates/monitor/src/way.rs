@@ -998,6 +998,12 @@ fn short_fault(way: &Way, f: &mut traps::Frame, el: El, access: Access) -> Optio
 }
 
 /// The level, if translated code or a stub of it was interrupted.
+#[cfg(feature = "counts")]
+pub(crate) fn running(f: &traps::Frame) -> Option<El> {
+    in_code(&percpu::me().way, f)
+}
+
+/// The same.
 fn in_code(way: &Way, f: &traps::Frame) -> Option<El> {
     let el = way.inside.get()?;
     let cs = match el {

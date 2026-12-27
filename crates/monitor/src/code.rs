@@ -227,3 +227,22 @@ impl Addresses for Code {
         None
     }
 }
+
+/// The number of the stub that has the host address, in either range.
+#[cfg(feature = "counts")]
+pub(crate) fn number_at(at: u64) -> Option<u64> {
+    let offset = [El::El0, El::El1].map(|el| at.wrapping_sub(range(el).start));
+    let offset = offset.into_iter().find(|&offset| offset < STUBS)?;
+    Some(offset / STUB as u64)
+}
+
+/// The byte at an address of the area where code runs, ring 3's too.
+#[cfg(feature = "counts")]
+pub(crate) fn byte_at(at: u64) -> u8 {
+    let byte: u8;
+    // SAFETY: the area is mapped for good, and any byte of it may be read. SMAP lets this through for the one instruction.
+    unsafe {
+        core::arch::asm!("stac", "mov {}, [{}]", "clac", out(reg_byte) byte, in(reg) at, options(nostack, readonly));
+    }
+    byte
+}

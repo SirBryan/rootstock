@@ -9,8 +9,12 @@ pub(crate) const EXIT_STUB_LEN: u32 = 10;
 
 /// What [`gate_to`] makes.
 pub(crate) const GATE_LEN: u32 = 28;
+/// How it begins: `cmp byte ptr [rbp + disp32], imm8`.
+pub(crate) const GATE_OPCODE: [u8; 2] = [0x80, 0xbd];
 /// In it the displacement to the unit's entry.
 const GATE_IN: u32 = 9;
+/// And what it goes on with when it is shut.
+pub const GATE_SHUT: u32 = 13;
 
 /// The displacement from the end of the 4 bytes at `at` to `to`.
 pub(crate) fn displacement(at: u64, to: u64) -> Option<u32> {
@@ -80,11 +84,11 @@ pub(crate) fn gate_to(
     let mut put = |from: u32, bytes: &[u8]| put(&mut code, from, bytes);
     let near =
         |from: u32, to: u64| (to.wrapping_sub(at + u64::from(from) + 4) as u32).to_le_bytes();
-    put(0, &[0x80, 0xbd]); // cmp byte ptr [rbp + disp32], imm8
+    put(0, &GATE_OPCODE);
     put(2, &flag.to_le_bytes());
     put(6, &[0, 0x0f, 0x85]); // jne, to the unit
     put(GATE_IN, &near(GATE_IN, entry));
-    put(13, &[0x48, 0xb8]); // mov rax, imm64
+    put(GATE_SHUT, &[0x48, 0xb8]); // mov rax, imm64
     put(15, &pc.to_le_bytes());
     put(23, &[JMP]);
     put(24, &near(24, walk));
@@ -99,4 +103,21 @@ pub(crate) fn behind_gate(area: &Area, gate: u32) -> u32 {
 
 fn put(code: &mut [u8], at: u32, bytes: &[u8]) {
     code[at as usize..][..bytes.len()].copy_from_slice(bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::in_gate;
+
+    #[test]
+    fn an_address_in_a_gate_is_told_from_one_beside_it() {
+        const BLOCK: u64 = 0x1_0000;
+        let mut block = [0; 64];
+        block[32..60].copy_from_slice(&gate_to(BLOCK + 32, 0, 0, 0, 0));
+        let into = |at| in_gate(BLOCK + at, |at| block[(at - BLOCK) as usize]);
+        assert_eq!([into(32), into(59)], [Some(0), Some(27)]);
+        // No gate is there yet, and none can be.
+        assert_eq!([into(4), into(31), into(0), into(60)], [None; 4]);
+    }
 }

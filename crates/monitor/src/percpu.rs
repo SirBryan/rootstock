@@ -161,6 +161,20 @@ pub(crate) fn window(at: u64) -> *mut u8 {
     (page + at % PAGE) as *mut u8
 }
 
+/// Up to `most` words from `at` on, if that is on a stack of this vCPU.
+#[cfg(feature = "counts")]
+pub(crate) fn on_stack(at: u64, most: u64) -> &'static [AtomicU64] {
+    let area = layout::get().percpu + u64::from(me().number) * STRIDE;
+    let offset = at.wrapping_sub(area);
+    let stacks = PARTS.iter().skip(1);
+    let left = stacks.map(|&(from, len)| (from..from + len, from + len - offset.min(from + len)));
+    let Some((_, left)) = left.into_iter().find(|(stack, _)| stack.contains(&offset)) else {
+        return &[];
+    };
+    // SAFETY: `make` mapped the stacks for good, and this is from an address in one up to its end at most.
+    unsafe { core::slice::from_raw_parts(at as *const AtomicU64, (left / 8).min(most) as usize) }
+}
+
 /// Takes the area at `area` for the vCPU that calls, with every control register as the monitor
 /// wants it.
 ///

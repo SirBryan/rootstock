@@ -369,5 +369,7 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     if boot().arm_entry == crate::selftest::ENTRY {
         crate::selftest::run(number as u32, boot().arm_x0)
     }
+    #[cfg(feature = "counts")]
+    crate::samples::begin();
     host::boot(number as u32)
 }

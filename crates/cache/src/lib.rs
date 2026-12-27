@@ -69,7 +69,10 @@ use moments::{Dropped, Moments, Recent};
 use placed::{Left, Placed, Units};
 use queue::Queue;
 use store::PageDigest;
-use x86::{EXIT_STUB_LEN, GATE_LEN, behind_gate, displacement, gate_to, relocate, write_exit};
+pub use x86::GATE_SHUT;
+use x86::{
+    EXIT_STUB_LEN, GATE_LEN, GATE_OPCODE, behind_gate, displacement, gate_to, relocate, write_exit,
+};
 
 /// So many entries of a unit are put at their places among the page's one by one.
 const FEW: usize = 8;
@@ -596,6 +599,21 @@ impl Block {
 }
 
 const _: () = assert!(Block::gate(0, Block::GATES) <= Block::LEN);
+
+/// How far into a gate the host address is, if it is in one, for an address in the code's area that no unit has. `byte` reads the
+/// area. From [`GATE_SHUT`] on, the gate was shut.
+#[must_use]
+pub fn in_gate(host: u64, byte: impl Fn(u64) -> u8) -> Option<u32> {
+    let block = host & !(u64::from(Block::LEN) - 1);
+    let gates = (0..Block::GATES).map(|n| block + u64::from(Block::gate(0, n)));
+    let mut gates = gates.filter(|gate| (*gate..gate + u64::from(GATE_LEN)).contains(&host));
+    let gate = gates.next()?;
+    let is_one = GATE_OPCODE
+        .into_iter()
+        .zip(gate..)
+        .all(|(opcode, at)| byte(at) == opcode);
+    is_one.then_some((host - gate) as u32)
+}
 
 /// Dropped, with memory that a vCPU may still be using.
 enum Retired {
