@@ -17,6 +17,18 @@ cargo xtask check                                         # format, lints, docs 
 It needs [rustup](https://rustup.rs), which installs the toolchain `rust-toolchain.toml` names, and
 [cargo-nextest](https://nexte.st).
 
+## Which CPUs it was tested on
+
+| CPU | What has run there |
+|---|---|
+| AMD Zen 4 | Every test, and macOS 26 and 27 |
+| Intel Core, 13th generation | Every test, and macOS 26 |
+| Intel Core Ultra 9 | Translated programs in a process, no virtual machine |
+| AMD Zen 2 and Zen 3 | **Nothing.** The guest is promised that 8 bytes anywhere inside 16 aligned ones are read and written at once. AMD promises it for 8 aligned bytes only. The litmus test "8 bytes at once" (`cargo xtask vm bare`) has to pass there before we call them supported |
+| Any other | Nothing |
+
+The host's time-stamp counter has to be steady: where Linux keeps time by something else, as on some laptops, the start is refused and says so.
+
 ## License
 
 GPL-2.0-or-later OR LGPL-3.0-or-later, at your choice: see [LICENSE](LICENSE).
