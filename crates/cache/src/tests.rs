@@ -4593,6 +4593,19 @@ fn code_that_changed_and_changed_back_is_only_what_was_made_of_the_last_words() 
 }
 
 #[test]
+fn a_word_that_met_tags_is_counted_from_its_own_page_of_4_kib() {
+    let b = bench();
+    let here = key(0x5001, 0x9000);
+    let placed = b.place(here, &piece(4, 0)).unwrap();
+    let met = b.origin(placed.host + 3).unwrap();
+    assert!(!b.cache.met(&met));
+    assert!(b.cache.met(&met));
+    let mut words = vec![9];
+    b.cache.tagged(here.frame, &mut words);
+    assert_eq!(words, [5]);
+}
+
+#[test]
 fn a_word_that_met_tags_is_told_to_whoever_translates_its_frame() {
     let b = bench();
     let tagged = |frame| {

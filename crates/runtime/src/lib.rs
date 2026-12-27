@@ -903,7 +903,8 @@ impl<'a> Runtime<'a> {
         if let Some(kept) = self.kept
             && let Some(digest) = self.cache.digest(&origin.key)
         {
-            kept.outdate(digest, origin.key.ctx, origin.row.word);
+            let word = (origin.pc - origin.key.va_page) / 4;
+            kept.outdate(digest, origin.key.ctx, word as u32);
         }
         true
     }

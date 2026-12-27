@@ -1579,9 +1579,8 @@ impl Cache {
 
     fn do_without_help(&self, origin: &Origin, at_once: bool) -> bool {
         let frame = origin.key.frame;
-        let Ok(word) = u16::try_from(origin.row.word) else {
-            return false;
-        };
+        // A region counts its words through all of its pages, and `key` is the one that this word is in.
+        let word = (origin.pc.wrapping_sub(origin.key.va_page) / 4) as u16;
         let mut inner = self.inner.lock();
         let words = inner.tagged.get(&frame);
         if words.is_none_or(|words| words.binary_search(&word).is_err()) {
