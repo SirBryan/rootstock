@@ -196,6 +196,8 @@ mod on {
         /// The same with the parts, for what had any.
         whole: [Slot; SLOTS],
         words: [Slot; WORDS],
+        /// The same for what is done on registers alone, by what it [`met`] as well.
+        numbers: [Slot; WORDS],
         now: Cell<Now>,
         /// When the last turn of a wait was over, and what it was for.
         waited: Cell<(u64, What)>,
@@ -225,6 +227,7 @@ mod on {
             slots: [const { empty() }; SLOTS],
             whole: [const { empty() }; SLOTS],
             words: [const { empty() }; WORDS],
+            numbers: [const { empty() }; WORDS],
             now: Cell::new(Now {
                 what: What::Interrupted,
                 since: 0,
@@ -803,6 +806,20 @@ mod on {
         log::log!(
             "counts: returns to where no unit begins: {inside} into the middle of one, {again} to the same place again, {none} to words that none has in a row to enter"
         );
+        // By instruction, what was done on registers.
+        let numbers = summed(TABLES.iter().flat_map(|table| &table.numbers));
+        for (number, (times, cycles)) in numbers.into_iter().take(TOLD) {
+            let met: Vec<_> = (0..MET.len())
+                .filter(|bit| number >> 32 >> bit & 1 != 0)
+                .map(|bit| MET[bit])
+                .collect();
+            log::log!(
+                "counts: on registers {times:>10} times {:>8} ns  {:08x} {met:?} {:?}",
+                cycles * 1000 / times / mhz.max(1),
+                number as u32,
+                a64::decode(number as u32)
+            );
+        }
         // These are parts of the above, and of what is their own time: walks and pages found on the way too.
         for (word, (times, cycles)) in words.into_iter().take(TOLD) {
             log::log!(
@@ -813,6 +830,52 @@ mod on {
             );
         }
     }
+
+    /// What an instruction finds in the vector registers that it reads, for which it may be here: bits of [`MET`], for S or D by the
+    /// bit that says so in most of the instructions with floating point. The others are not of interest.
+    fn met(cpu: &Cpu, word: u32) -> u8 {
+        let is_double = word & 1 << 22 != 0;
+        let is_scalar = word & 1 << 28 != 0;
+        let of = |bits: u64, exponent: u32| {
+            let top = (1 << exponent) - 1;
+            let digits = if exponent == 11 { 52 } else { 23 };
+            let (its, rest) = (bits >> digits & top, bits & ((1 << digits) - 1));
+            let is = [
+                its == 0 && rest != 0,
+                its == 1 && rest == 0,
+                its == top && rest == 0,
+                its == top && rest != 0,
+            ];
+            is.iter().rev().fold(0, |all, &is| all << 1 | u8::from(is))
+        };
+        let read = a64::decode(word).uses().v;
+        let numbers = (0..32).filter(|v| read >> v & 1 != 0).map(|v| {
+            let [low, high] = cpu.v[v];
+            match (is_double, is_scalar) {
+                (true, true) => of(low, 11),
+                (true, false) => of(low, 11) | of(high, 11),
+                (false, true) => of(low & 0xffff_ffff, 8),
+                (false, false) => [low, low >> 32, high, high >> 32]
+                    .iter()
+                    .fold(0, |all, &bits| all | of(bits & 0xffff_ffff, 8)),
+            }
+        });
+        let numbers = numbers.fold(0, |all, one| all | one);
+        // FZ and DN.
+        let modes = (cpu.fpcr >> 24 & 3) as u8;
+        let by_exception = matches!(mine().now.get().what, What::FloatFault);
+        numbers | modes << 4 | u8::from(by_exception) << 6
+    }
+
+    const MET: [&str; 7] = [
+        "denormal",
+        "smallest",
+        "infinity",
+        "NaN",
+        "FZ",
+        "DN",
+        "by exception",
+    ];
 
     /// Runs what Rust does for the instruction `word`.
     fn for_word<T>(word: u32, run: impl FnOnce() -> T) -> T {
@@ -845,7 +908,10 @@ mod on {
         }
 
         fn operate(&mut self, number: u16, cpu: &mut Cpu, word: u32) {
-            for_word(word, || self.0.operate(number, cpu, word));
+            let from = x86::rdtsc();
+            let met = u64::from(met(cpu, word)) << 32 | u64::from(word);
+            self.0.operate(number, cpu, word);
+            add(&mine().numbers, met, x86::rdtsc() - from, 1);
         }
 
         fn access(
