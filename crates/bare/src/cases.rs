@@ -70,6 +70,7 @@ pub(crate) fn run(number: usize, name: &str) {
 pub(crate) fn other(number: usize, name: &str) -> ! {
     match name {
         "click" | "opening" => click::other(number),
+        "disk" => disk::other(),
         "events" => events::other(),
         "wake" => wake::other(),
         "kicks" => kicks::other(),

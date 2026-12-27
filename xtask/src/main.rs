@@ -27,7 +27,8 @@ commands:
            --counts for what the time went to
   check    format, lints, docs and every test, side by side: what a commit must pass
   disk     what one read of a virtual machine's disk takes, beside an x86-64 machine: ROOTSTOCK_QEMU names a QEMU with the
-           accelerator, ROOTSTOCK_QEMU_PC one for x86-64; [WAY...] says how QEMU reads: crates/disk/README.md
+           accelerator, ROOTSTOCK_QEMU_PC one for x86-64; [WAY...] says how QEMU reads, and `storm`
+           looks for lost interrupts instead: crates/disk/README.md
   frames   what the functions of the monitor take of a stack, as users get it, and whether one takes too much
   programs real programs through run-user: `make DIR` on an ARM host, then `run DIR` or `speed DIR`
   referee  run the ARM programs of `bare` on an ARM Mac's own CPU; --record keeps what they say

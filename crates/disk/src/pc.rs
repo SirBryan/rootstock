@@ -1,6 +1,5 @@
 //! The x86-64 program: a PC's first instructions up to 64-bit code, its interrupt, and the same reads as on ARM.
 use core::arch::{asm, global_asm};
-use core::cell::Cell;
 use core::fmt::{self, Write};
 
 use disk::Machine;
@@ -143,10 +142,7 @@ impl Write for Serial {
     }
 }
 
-struct Pc {
-    /// How many interrupts were seen.
-    seen: Cell<u32>,
-}
+struct Pc;
 
 impl Pc {
     fn new() -> Pc {
@@ -168,16 +164,11 @@ impl Pc {
         set_register(0x80f, 0x1ff);
         // SAFETY: the one interrupt has its handler.
         unsafe { asm!("sti", options(nostack)) };
-        Pc { seen: Cell::new(0) }
+        Pc
     }
 
     fn at(device: u32, register: u32) {
         send(0xcf8, 1 << 31 | device << 11 | register);
-    }
-
-    fn count() -> u32 {
-        // SAFETY: the handler's count.
-        unsafe { (COUNT as *const u32).read_volatile() }
     }
 }
 
@@ -209,30 +200,28 @@ impl Machine for Pc {
         // SAFETY: only waits.
         unsafe { asm!("mfence", options(nostack)) };
     }
-    fn interrupted(&self) -> bool {
-        let count = Pc::count();
-        self.seen.replace(count) != count
+    fn hertz(&self) -> u64 {
+        let leaf = |n| core::arch::x86_64::__cpuid(n).eax;
+        // As KVM says it.
+        if leaf(0x4000_0000) < 0x4000_0010 {
+            0
+        } else {
+            u64::from(leaf(0x4000_0010)) * 1000
+        }
     }
-    fn sleep(&self) {
+    fn interrupts(&self) -> u32 {
+        // SAFETY: the handler's count.
+        unsafe { (COUNT as *const u32).read_volatile() }
+    }
+    fn sleep(&self, known: u32) {
         // SAFETY: no interrupt between the look and the `hlt`, which the `sti` before it lets in only then.
         unsafe { asm!("cli", options(nostack)) };
-        while Pc::count() == self.seen.get() {
+        while self.interrupts() == known {
             // SAFETY: as above.
             unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
         }
-        self.seen.set(Pc::count());
         // SAFETY: as it was.
         unsafe { asm!("sti", options(nostack)) };
-    }
-}
-
-/// Of the counter, if KVM says it.
-fn hertz() -> u64 {
-    let leaf = |n| core::arch::x86_64::__cpuid(n).eax;
-    if leaf(0x4000_0000) < 0x4000_0010 {
-        0
-    } else {
-        u64::from(leaf(0x4000_0010)) * 1000
     }
 }
 
@@ -245,7 +234,7 @@ extern "C" fn main() {
                 out,
                 "{} MiB, {} ticks a second",
                 disk.sectors >> 11,
-                hertz()
+                pc.hertz()
             );
             // SAFETY: memory that nothing else is in, of zeros and large enough.
             let times = unsafe { &mut *(SAMPLES as *mut Times) };

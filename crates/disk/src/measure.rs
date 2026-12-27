@@ -51,6 +51,12 @@ pub enum Trouble {
         is: u64,
     },
     Small,
+    /// A read was done, and no interrupt came for it.
+    Lost,
+    /// A read wasn't done within a second.
+    Late,
+    /// More interrupts than there was reason for.
+    TooMany,
 }
 
 impl fmt::Display for Trouble {
@@ -59,6 +65,9 @@ impl fmt::Display for Trouble {
             Trouble::Failed => write!(f, "the disk failed"),
             Trouble::Wrong { at, is } => write!(f, "at {at:#x} lies {is:#x}"),
             Trouble::Small => write!(f, "the disk is too small"),
+            Trouble::Lost => write!(f, "an interrupt was lost"),
+            Trouble::Late => write!(f, "a read took over a second"),
+            Trouble::TooMany => write!(f, "more interrupts than reasons"),
         }
     }
 }
@@ -116,7 +125,7 @@ fn once<M: Machine>(
     len: u64,
 ) -> Result<[u64; STEPS], Trouble> {
     let machine = disk.machine;
-    let before = disk.asked();
+    let (before, mut known) = (disk.asked(), machine.interrupts());
     let since = machine.now();
     for (slot, at) in (0..).zip(places) {
         let ask = match len {
@@ -145,10 +154,11 @@ fn once<M: Machine>(
     }
     match wait {
         Wait::Looking => {}
-        Wait::Awake => while !machine.interrupted() {},
+        Wait::Awake => while machine.interrupts() == known {},
         Wait::Asleep => {
             while disk.done() != all {
-                machine.sleep();
+                machine.sleep(known);
+                known = machine.interrupts();
             }
         }
     }

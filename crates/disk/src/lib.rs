@@ -8,6 +8,7 @@
 
 pub mod measure;
 pub mod pci;
+pub mod storm;
 pub mod virtio;
 
 /// What the driver needs of the machine around it.
@@ -25,8 +26,10 @@ pub trait Machine {
     fn now(&self) -> u64;
     /// What was written before is seen by a device before what is written next, and nothing after is read before.
     fn barrier(&self);
-    /// Whether the interrupt has come since the last time. It is taken and ended.
-    fn interrupted(&self) -> bool;
-    /// Lets the CPU sleep until the interrupt has come, and takes it.
-    fn sleep(&self);
+    /// Of the clock, in a second.
+    fn hertz(&self) -> u64;
+    /// How many interrupts the CPU has taken and ended.
+    fn interrupts(&self) -> u32;
+    /// Lets the CPU sleep while that is `known`.
+    fn sleep(&self, known: u32);
 }

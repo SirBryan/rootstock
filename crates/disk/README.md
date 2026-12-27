@@ -29,6 +29,25 @@ request for which QEMU reads nothing. What was read is compared.
 | `raw` | no overlay |
 | `cold` | the host's memory loses the file every 2 ms, so that reads go to its disk |
 
-- `src/virtio.rs`: the driver. `src/pci.rs`: finds the disk and sets it up. `src/measure.rs`: what is read, and the times.
+## Whether anything is lost
+
+```sh
+cargo xtask disk storm storm+loop flash     # with the same words for how QEMU reads
+```
+
+Run it behind every change of the way that a disk's interrupt takes: in the monitor's interrupt controller, in how a vCPU
+sleeps and wakes, and in QEMU. Only the ARM machine runs, and what is wrong ends it with a line that says what.
+
+- `storm`: 10,000 times (`DISK_ROUNDS`) 16 reads at once of which only the interrupt's handler looks what is done, as in a driver. So one that
+  comes while the last is still active has to be taken too. Then as many, each of which wants an interrupt, beside a CPU that does nothing else,
+  that raises the same interrupt itself, that forbids and allows the disk's message, and that does both. A read without its
+  interrupt within a second is an error, and so are more interrupts than there were reasons for. Then as many single reads, each behind a pause of up to
+  4 ms in which nothing happens: QEMU has gone to sleep, and has to wake for the request and for its end.
+- `flash`: as many single reads, each beside one write of another vCPU to the flash memory. QEMU's thread for that vCPU waits for its file
+  itself, and may take away the event by which QEMU's main loop was to hear of the read.
+
+## Where things are
+
+- `src/virtio.rs`: the driver. `src/pci.rs`: finds the disk and sets it up. `src/measure.rs`: what is read, and the times. `src/storm.rs`: whether anything is lost.
 - `src/pc.rs`: the x86-64 program, from a PC's first instruction on.
 - What starts QEMU is `examples/disk.rs` in [`run-vm`](../run-vm).

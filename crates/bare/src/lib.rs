@@ -98,6 +98,8 @@ pub struct Case {
 
 /// The case that needs a machine with a disk: `cargo xtask disk`.
 pub const DISK: &str = "disk";
+/// In the number of its rounds: beside writes to the flash memory.
+pub const BESIDE_FLASH: u64 = 1 << 31;
 
 macro_rules! cases {
     ($($name:literal $cpus:literal $(x86 $x86:literal)?)*) => {

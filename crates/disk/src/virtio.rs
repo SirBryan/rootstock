@@ -66,6 +66,8 @@ pub struct Disk<'a, M> {
     memory: u64,
     doorbell: *mut u16,
     asked: u16,
+    /// The entry with the disk's message.
+    message: u64,
     /// Of the disk, in sectors.
     pub sectors: u64,
 }
@@ -78,6 +80,7 @@ impl<'a, M: Machine> Disk<'a, M> {
             memory,
             doorbell: core::ptr::null_mut(),
             asked: 0,
+            message: places.message,
             sectors: 0,
         };
         let register = |at: u64| places.common + at;
@@ -233,6 +236,24 @@ impl<'a, M: Machine> Disk<'a, M> {
             done.wrapping_sub(1),
         );
         self.machine.barrier();
+    }
+
+    /// Where the queue says how many are done, and where it is told [when to tell](Disk::tell_at), less 1: for an interrupt's handler.
+    #[must_use]
+    pub fn counts(&self) -> [*mut u16; 2] {
+        let tell = ASKED + 4 + 2 * u64::from(QUEUE);
+        [DONE + 2, tell].map(|at| self.machine.reach(self.memory + at).cast())
+    }
+
+    /// Forbids or allows the disk's message. One that is due meanwhile is sent once it is allowed again.
+    pub fn forbid(&self, on: bool) {
+        self.put(self.message + 12, u32::from(on));
+    }
+
+    /// Raises the disk's interrupt as the disk does, by a write of its message, where the machine takes one from the CPU too.
+    pub fn raise(&self) {
+        let (to, what) = self.machine.message();
+        self.put(to, what);
     }
 
     /// Whether a slot's request went well.

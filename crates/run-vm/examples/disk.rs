@@ -3,7 +3,9 @@
 //!
 //! The disk is a file in DIRECTORY that the host has in its memory, below an empty overlay. A way has some of these words, with a `+`
 //! between: `threads` or `uring` for how QEMU reads, `loop` for a thread of its own for the disk, `raw` for a disk without the overlay,
-//! `cold` for one that the host's memory loses all the time.
+//! `cold` for one that the host's memory loses all the time. With `storm` nothing is measured: the ARM machine looks whether an interrupt
+//! of the disk's is lost or sent twice, in DISK_ROUNDS rounds of 16 reads, 10,000 if that isn't set. With `flash` it
+//! makes so many single reads instead, each beside another vCPU's write to the flash memory, for which QEMU waits in that vCPU's thread.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod on_kvm {
     use std::error::Error;
@@ -13,17 +15,20 @@ mod on_kvm {
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
-    use bare::{CASES, DISK, LOAD, PROGRAMS};
+    use bare::{BESIDE_FLASH, CASES, DISK, LOAD, PROGRAMS};
     use run_vm::flat;
 
     const SIZE: u64 = 256 << 20;
     const CLUSTER: u64 = 64 << 10;
     const LIMIT: Duration = Duration::from_secs(240);
-    const WORDS: [&str; 5] = ["threads", "uring", "loop", "raw", "cold"];
+    const WORDS: [&str; 7] = ["threads", "uring", "loop", "raw", "cold", "storm", "flash"];
+    /// Bytes of `virt`'s flash memory.
+    const FLASH: u64 = 64 << 20;
 
     /// QEMU for a machine, with what it needs besides a disk.
     struct Machine {
@@ -63,16 +68,16 @@ mod on_kvm {
         }
         let monitor_at = directory.0.join("monitor");
         fs::write(&monitor_at, monitor)?;
-        let number = PROGRAMS.len()
+        let number = (PROGRAMS.len()
             + CASES
                 .iter()
                 .position(|case| case.name == DISK)
-                .ok_or("there is no such case")?;
+                .ok_or("there is no such case")?) as u64;
         let mut machines = vec![Machine {
             name: "arm",
             qemu: (*qemu).into(),
             options: format!(
-                "-accel rootstock,monitor={},x-x0={number} -M virt,highmem-ecam=off -cpu max,cntfrq=24000000 \
+                "-accel rootstock,monitor={},x-x0=NUMBER -M virt,highmem-ecam=off -cpu max,cntfrq=24000000 \
                  -device loader,force-raw=on,file={programs},addr={LOAD} -device loader,addr={LOAD},cpu-num=0",
                 monitor_at.display()
             ),
@@ -87,9 +92,23 @@ mod on_kvm {
                 ),
             });
         }
+        let is_storm = |word| ["storm", "flash"].contains(&word);
         let raw = directory.0.join("raw");
         fill(&raw)?;
-        for way in ways {
+        for way in ways.iter().filter(|way| way.split('+').any(is_storm)) {
+            let rounds =
+                std::env::var("DISK_ROUNDS").map_or(Ok(10_000), |rounds| rounds.parse::<u64>())?;
+            let effort = if way.split('+').any(|word| word == "flash") {
+                rounds | BESIDE_FLASH
+            } else {
+                rounds.max(2)
+            };
+            println!("{way}:");
+            for line in start(&machines[0], way, &directory.0, (effort << 32) | number)? {
+                println!("  {line}");
+            }
+        }
+        for way in ways.iter().filter(|way| !way.split('+').any(is_storm)) {
             let is_cold = way.split('+').any(|word| word == "cold");
             let all = while_losing(&raw, is_cold, || -> Result<_, Box<dyn Error>> {
                 println!(
@@ -105,7 +124,8 @@ mod on_kvm {
                 machines
                     .iter()
                     .map(|machine| {
-                        run(machine, way, &directory.0)
+                        start(machine, way, &directory.0, number)
+                            .map(|lines| rows(&lines))
                             .map_err(|error| format!("{}, {way}: {error}", machine.name).into())
                     })
                     .collect::<Result<Vec<_>, Box<dyn Error>>>()
@@ -239,7 +259,34 @@ mod on_kvm {
         Ok(times[times.len() / 2])
     }
 
-    fn run(machine: &Machine, way: &str, directory: &Path) -> Result<Vec<Row>, Box<dyn Error>> {
+    /// Puts a thread and this one onto one CPU, the last of those that this one may have.
+    fn share_a_cpu(id: i32) {
+        // SAFETY: a set of CPUs is bits, of which any are allowed.
+        let mut may: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a set of that size, for this thread.
+        unsafe { libc::sched_getaffinity(0, size_of_val(&may), &raw mut may) };
+        let all = libc::CPU_SETSIZE as usize;
+        // SAFETY: a number that such a set has.
+        let last = (0..all).rfind(|&cpu| unsafe { libc::CPU_ISSET(cpu, &may) });
+        // SAFETY: as above.
+        let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        unsafe { libc::CPU_SET(last.unwrap_or(0), &mut one) };
+        for id in [id, 0] {
+            // SAFETY: only reads the set.
+            if unsafe { libc::sched_setaffinity(id, size_of_val(&one), &raw const one) } != 0 {
+                eprintln!("no CPU to share: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+
+    /// Runs a machine to its end, and gives what it wrote. `number`: what the ARM one has in `x0`.
+    fn start(
+        machine: &Machine,
+        way: &str,
+        directory: &Path,
+        number: u64,
+    ) -> Result<Vec<String>, Box<dyn Error>> {
         let has = |what: &str| way.split('+').any(|word| word == what);
         let raw = directory.join("raw");
         let (file, format) = if has("raw") {
@@ -250,8 +297,21 @@ mod on_kvm {
             (file, "qcow2")
         };
         let mut command = Command::new(&machine.qemu);
-        command.args(machine.options.split_whitespace());
-        command.args(["-m", "1G", "-smp", "1", "-nodefaults", "-display", "none"]);
+        command.args(
+            machine
+                .options
+                .replace("NUMBER", &number.to_string())
+                .split_whitespace(),
+        );
+        command.args(["-m", "1G", "-nodefaults", "-display", "none"]);
+        if has("flash") {
+            let file = directory.join("flash");
+            File::create(&file)?.set_len(FLASH)?;
+            let flash = format!("if=pflash,unit=1,format=raw,file={}", file.display());
+            command.args(["-smp", "2", "-drive", &flash]);
+        } else {
+            command.args(["-smp", "1"]);
+        }
         command.args(["-serial", "stdio", "-action", "reboot=shutdown"]);
         let aio = if has("uring") { "io_uring" } else { "threads" };
         command.args([
@@ -287,6 +347,21 @@ mod on_kvm {
                 }
             }
         });
+        // What the main loop's thread is late for shows if it has to share a CPU. Its number is the process's, and the others are there by then.
+        let over = Arc::new(AtomicBool::new(!has("flash")));
+        let beside = std::thread::spawn({
+            let (over, id) = (over.clone(), child.id() as i32);
+            move || {
+                std::thread::sleep(Duration::from_secs(1));
+                if over.load(Relaxed) {
+                    return;
+                }
+                share_a_cpu(id);
+                while !over.load(Relaxed) {
+                    std::hint::spin_loop();
+                }
+            }
+        });
         let (since, mut lines) = (Instant::now(), Vec::new());
         while let Ok(line) = heard.recv_timeout(LIMIT.saturating_sub(since.elapsed())) {
             lines.push(line);
@@ -294,12 +369,13 @@ mod on_kvm {
         // It has ended, or never will.
         let _ = child.kill();
         child.wait()?;
-        let rows = rows(&lines);
+        over.store(true, Relaxed);
+        let _ = beside.join();
         if lines.last().is_none_or(|line| line != "all was read") {
             let errors = errors.join().unwrap_or_default();
             return Err(format!("it ended early\n{}\n{errors}", lines.join("\n")).into());
         }
-        Ok(rows)
+        Ok(lines)
     }
 
     /// `N MiB, N ticks a second`, and then lines `NAME: written MIDDLE MEAN rung MIDDLE MEAN` and so on, in ticks.

@@ -19,6 +19,8 @@ pub struct Places {
     /// So far apart are the doorbells of its queues.
     pub apart: u32,
     pub own: u64,
+    /// The entry with its message.
+    pub message: u64,
 }
 
 /// Finds the first virtio device and makes it ready to use.
@@ -45,6 +47,7 @@ pub fn find(machine: &impl Machine) -> Option<Places> {
                 }
                 MESSAGES => {
                     let table = at.get(word(4) as usize & 7)? + u64::from(word(4) & !7);
+                    places.message = table;
                     let (to, what) = machine.message();
                     let entry = machine.reach(table).cast::<u32>();
                     for (n, value) in [to as u32, (to >> 32) as u32, what, 0]
