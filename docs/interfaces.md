@@ -280,6 +280,7 @@ pub fn locate(side: &[Row], host: u32) -> Option<&Row>;
 | `DsbIsh` | Where queued maintenance must be finished: in EL1 only if `Private.unfinished` says so; `DMB` is emitted inline, and `ISB` is nothing (rule 7) |
 | `Wfi`, `Wfe`, `Sev`, `Yield` | Waiting |
 | `Moved` | `rax` = ARM address that a branch goes to, by a pointer that led elsewhere when the unit was made |
+| `Tables` | Nothing but that the host follows the page tables, as it does whenever a unit has been left (section 8). The instruction that found `Private.switched` set begins again behind it |
 | `Op(n)` | A rare operation done in Rust: `fn(&mut Cpu, word: u32)`, no memory access. `n` is below 1024; `Op(0)` is all that the instruction does |
 | `Mem(n)` | A rare memory form: does its accesses through `Memory::read`/`write`. `n` is below 1024; `Mem(0)` is all that the instruction does |
 
@@ -573,7 +574,7 @@ and `STTR`**: ring 0 would reach it, and so a kernel copy from user memory could
 - **A write of TTBR0_EL1 or TTBR1_EL1 may be noted and done later.** Linux writes three for one switch between programs, with an empty table in the middle, and each would cost a way out and
   a CR3. With PAN set, EL1 reaches no page of the low half that programs may reach too. So while the tables in use have no other there, no mapping of the high half is for one ASID
   alone, and EL1 runs only code that all spaces share, the host sets `Private.may_switch`. Such a unit then stores the register and `Private.switched`, and goes on with the CPU's tables of before.
-  **Whatever could reach the low half asks the host first**: `low_end` is 0 from the write on, so each `LDTR` and `STTR` goes by hand; `MSR PAN, #0` leaves if `switched` is set, and the short ways of `ERET` and of a fault have the host change the tables first;
+  **Whatever could reach the low half asks the host first**: `low_end` is 0 from the write on, so the next `LDTR` or `STTR` asks before it goes by hand, and so does `MSR PAN, #0`: if `switched` is set they call `Tables` and begin again. The short ways of `ERET` and of a fault have the host change the tables first;
   everything else is a fault or a stub. The host changes the tables as soon as `enter` is over, before it does anything else. In the high half nothing has to wait for that: what is mapped there stays until
   a TLBI anyway, and what is not is a fault. The unit writes the register first and `switched` right behind it, so that the host never sees to half of a write that an interrupt stopped.
 - Units never write EFLAGS as a whole, so no `popf`: it would carry AC, IF and TF. `sahf` is fine.
