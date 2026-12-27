@@ -90,6 +90,8 @@ const SLEEPS: u8 = 2;
 static MADE: AtomicBool = AtomicBool::new(false);
 
 /// Makes the shared part, and lets the vCPUs go on. The first one calls it once, on the monitor's own tables.
+// By itself, or its frame of 7 KiB would be a part of `start::main`'s, which all that this vCPU ever does runs on.
+#[inline(never)]
 pub(crate) fn make() {
     // SAFETY: the machine's one cache.
     let Some([user, kernel]) = (unsafe { code::levels() }) else {
