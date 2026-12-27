@@ -1585,7 +1585,8 @@ impl Cache {
         }
     }
 
-    /// Adds to `to` the words of a page that its units can be entered at.
+    /// Adds to `to` the words of a page that its units can be entered at. Only for a vCPU that is not [away](Cache::away), and so for none that
+    /// has no number here.
     pub fn known(&self, key: &Key, to: &mut Words) {
         let page = self.records.at_place(key);
         let Some(code) = page.and_then(|(number, _)| self.records.code(number)) else {

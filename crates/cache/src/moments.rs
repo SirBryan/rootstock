@@ -145,7 +145,7 @@ impl Moments {
 }
 
 /// What a drop was for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Dropped {
     Frames(RangeInclusive<u64>),
     Mapping(RangeInclusive<u64>),
@@ -186,9 +186,12 @@ impl Recent {
         }
     }
 
-    /// Notes a drop. `at` is later than every one before.
+    /// Notes a drop. `at` is later than every one before. If it is of the same as the last one, that one goes: who asks wants to know of any
+    /// behind a moment. A kernel that brings in one page of code drops it 256 times.
     pub(crate) fn note(&mut self, at: Moment, dropped: Dropped) {
-        self.newest = (self.newest + 1) % KEPT;
+        if self.drops[self.newest].1 != dropped {
+            self.newest = (self.newest + 1) % KEPT;
+        }
         self.drops[self.newest] = (at, dropped);
     }
 

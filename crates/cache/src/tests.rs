@@ -3505,12 +3505,21 @@ fn a_translation_that_a_drop_overtook_is_refused() {
     }
     let b = bench();
     let since = b.cache.now();
+    // As for each line of a page that a kernel has brought in.
     for _ in 0..300 {
         b.cache.drop_frame(2);
     }
     let placed = b
         .cache
         .place(key(1, A), since, None, &image(&piece(0, 0)), &b.at);
+    assert!(placed.is_ok(), "all of them of another page");
+    let since = b.cache.now();
+    for at in 0..300 {
+        b.cache.drop_frame(2 + at % 2);
+    }
+    let placed = b
+        .cache
+        .place(key(1, A + PAGE), since, None, &image(&piece(0, 0)), &b.at);
     assert_eq!(placed, Err(PlaceError::Overtaken), "too long ago to know");
 }
 
