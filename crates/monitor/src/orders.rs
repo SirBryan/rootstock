@@ -11,12 +11,13 @@
 //! random ones ten:
 //!
 //! ```sh
-//! ORDERS_SECONDS=60 cargo test --release -p monitor orders::histories
+//! ORDERS_SECONDS=60 ORDERS_FIRST=1 cargo test --release -p monitor orders::histories
 //! ORDERS_SECONDS=600 ORDERS_FIRST=1 cargo test --release -p monitor random_histories -- --nocapture
 //! ```
 //!
-//! `ORDERS_FIRST` is another number each time. Whoever adds a step that others may see, a load or a store of what vCPUs
-//! share, puts a `step()` before it, and has a history for it that goes wrong without it.
+//! `ORDERS_FIRST` is another number each time, so that short runs add up; what goes wrong says which it was. Whoever adds
+//! a step that others may see, a load or a store of what vCPUs share, puts a `step()` before it, and has a history for it
+//! that goes wrong without it.
 //!
 //! What it can't show:
 //! - Stores that others see late or in another order: here each step is seen by all at once. The barriers are up to
