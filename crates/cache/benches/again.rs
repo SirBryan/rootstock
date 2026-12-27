@@ -17,7 +17,7 @@ use unit::{Ctx, EntryPoint, FlagsAt, MapId, Row, Unit};
 /// Milliseconds.
 const IDLE_EACH: u64 = 10;
 /// After which a page that gets nothing more is written, as the monitor has it.
-const AGE: u64 = 5_000;
+const AGE: u64 = 2_000;
 /// Pages, the units of each, and how many of 100 come when others of the page have come long since.
 const KERNEL: (usize, usize, u64) = (1_300, 27, 60);
 const PROGRAMS: (usize, usize, u64) = (13_200, 18, 20);

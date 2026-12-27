@@ -54,10 +54,10 @@ pub(crate) fn open(plan: &Plan, shares: Shares) -> Kept<'static> {
     )
 }
 
-/// Gives the VMM a little of what is not in the file yet, if it is there for a few seconds. For a vCPU before it sleeps. Whether
-/// there was any.
+/// Gives the VMM a little of what is not in the file yet, if its page got nothing more for a while. For a vCPU before it sleeps.
+/// Whether there was any. What the while is worth: `cargo bench -p cache --bench again`.
 pub(crate) fn rest(kept: &Kept<'_>) -> bool {
-    const SECONDS: u64 = 5;
+    const SECONDS: u64 = 2;
     kept.rest(x86::rdtsc(), SECONDS * start::boot().tsc_hz)
 }
 
