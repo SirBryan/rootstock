@@ -9,7 +9,8 @@ machine.cpus = 4;
 let outcome = machine.run()?;       // how it ended, its log, and how long it took
 ```
 
-Every run ends: the machine is stopped once `limit` has passed. It keeps to [`abi`](../abi) and offers nothing beyond
+Every run ends: the machine is stopped once `limit` has passed. The time doesn't count for which the host had no CPU for
+a vCPU, but only so far that no run takes ten times its limit. It keeps to [`abi`](../abi) and offers nothing beyond
 it, so what works here is what QEMU has to provide as well.
 
 It also starts ARM systems. A flat program goes into `load`, with its first instruction in `arm_entry`. A Linux kernel

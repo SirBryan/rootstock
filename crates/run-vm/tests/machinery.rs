@@ -265,6 +265,7 @@ mod tests {
         machine.limit = Duration::from_millis(300);
         let outcome = machine.run().unwrap();
         ends(&outcome, &End::Late);
-        assert!(outcome.took < Duration::from_secs(3));
+        // Ten times that on a host that is full, and then some.
+        assert!(outcome.took < Duration::from_secs(6));
     }
 }

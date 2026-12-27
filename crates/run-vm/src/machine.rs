@@ -56,7 +56,8 @@ pub struct Machine<'a> {
     pub store_limit: u64,
     /// The CPU says that it has no instructions for SHA.
     pub without_sha: bool,
-    /// The machine is stopped after this long, however it is doing.
+    /// The machine is stopped after this long, however it is doing. While a vCPU wants to run and the host has no CPU for
+    /// it the time doesn't count, but after ten times this it ends all the same.
     pub limit: Duration,
     pub(crate) linux: Option<Linux>,
     pub(crate) monitor: Vec<u8>,
@@ -800,11 +801,15 @@ fn run_all(
     unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
 
     std::thread::scope(|scope| {
-        let mut threads = Vec::new();
+        let (mut threads, mut tasks) = (Vec::new(), Vec::new());
         for (n, vcpu) in (0..).zip(vcpus) {
             let id = std::sync::Arc::new(AtomicU64::new(0));
             let own = id.clone();
+            let task = std::sync::Arc::new(AtomicU32::new(0));
+            tasks.push(task.clone());
             let thread = scope.spawn(move || {
+                // SAFETY: asks for this thread's number.
+                task.store(unsafe { libc::gettid() } as u32, SeqCst);
                 // SAFETY: asks for this thread's own name.
                 own.store(unsafe { libc::pthread_self() } as u64, SeqCst);
                 if let Err(e) = run_one(common, n, vcpu) {
@@ -817,7 +822,8 @@ fn run_all(
         let started = Instant::now();
         let mut panicked = None;
         let end = loop {
-            let left = limit.saturating_sub(started.elapsed());
+            let put_off = tasks.iter().map(|task| put_off(task.load(SeqCst))).sum();
+            let left = left(limit, started.elapsed(), put_off);
             let wait = look.as_ref().map_or(left, |(every, _)| left.min(*every));
             if let Some(end) = common.wait(wait, || false) {
                 break end;
@@ -826,7 +832,9 @@ fn run_all(
                 Some((_, look)) if wait < left => {
                     panicked = common.look(vcpus.len() as u32, look);
                 }
-                _ => break End::Late,
+                // It may have been put off since.
+                _ if left == Duration::ZERO => break End::Late,
+                _ => {}
             }
         };
         common.stop.store(true, SeqCst);
@@ -847,6 +855,23 @@ fn run_all(
         }
         end
     })
+}
+
+/// How much of `limit` is left for a machine that has run for `elapsed`, if its vCPUs were `put_off` for so long together.
+/// They mostly wait for each other, so all of that counts.
+fn left(limit: Duration, elapsed: Duration, put_off: Duration) -> Duration {
+    let own = elapsed.saturating_sub(put_off).max(elapsed / 10);
+    limit.saturating_sub(own)
+}
+
+/// For how long the host had no CPU for one of our threads that wanted to run, as far as it tells.
+fn put_off(task: u32) -> Duration {
+    let told = std::fs::read_to_string(format!("/proc/self/task/{task}/schedstat"));
+    // The time it ran, the time it waited, and how often it ran.
+    let waited = told
+        .ok()
+        .and_then(|told| told.split(' ').nth(1)?.parse().ok());
+    Duration::from_nanos(waited.unwrap_or(0))
 }
 
 fn run_one(common: &Common, number: u32, vcpu: &Fd) -> Result<(), Error> {
@@ -980,4 +1005,37 @@ fn registers(number: u32, vcpu: &Fd) -> Result<String, Error> {
         s.cs.selector, s.cr2, s.cr3
     );
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_without_a_cpu_does_not_count_but_every_machine_ends() {
+        let s = Duration::from_secs;
+        assert_eq!(left(s(10), s(4), s(0)), s(6));
+        assert_eq!(left(s(10), s(13), s(5)), s(2));
+        assert_eq!(left(s(10), s(10), s(0)), s(0));
+        // Four that wait at the same time.
+        assert_eq!(left(s(10), s(50), s(200)), s(5));
+        assert_eq!(left(s(10), s(100), s(400)), s(0));
+    }
+
+    #[test]
+    fn a_thread_that_shares_its_cpu_is_put_off() {
+        // SAFETY: asks for this thread's number.
+        let task = unsafe { libc::gettid() } as u32;
+        let before = put_off(task);
+        // It waits for a CPU at least once: there are more threads than CPUs.
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let end = Instant::now() + Duration::from_millis(100);
+        std::thread::scope(|scope| {
+            for _ in 0..=cpus {
+                scope.spawn(|| while Instant::now() < end {});
+            }
+            while Instant::now() < end {}
+        });
+        assert!(put_off(task) > before);
+    }
 }
