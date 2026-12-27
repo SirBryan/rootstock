@@ -147,6 +147,10 @@ fn emit(emitter: &mut Emitter<'_>, inst: &Inst) -> Done {
         emitter.stub(Stub::FloatTrapped);
         return Ok(());
     }
+    // No other has a branch.
+    if emitter.is_branch() && emitter.branch(inst).is_ok() {
+        return Ok(());
+    }
     // The most frequent first. Where two have forms of one instruction, the order matters.
     let modules = [
         Emitter::integer,

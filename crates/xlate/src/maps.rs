@@ -230,13 +230,19 @@ impl Maps {
 
     /// Where the registers are to be before a step that reads `uses` and writes `defs`, if they are `now`
     /// where the step before it has left them: what it reads is at home, and the homes of what it only writes
-    /// are free. The second is what may come home by being written.
-    pub(crate) fn before(&self, now: &Held, step: usize, uses: Mask, defs: Mask) -> (Held, Set) {
+    /// are free. The second is what may come home by being written. `None`: as they are.
+    pub(crate) fn before(
+        &self,
+        now: &Held,
+        step: usize,
+        uses: Mask,
+        defs: Mask,
+    ) -> Option<(Held, Set)> {
         let part = self.part[step];
         let homes = &self.homes[usize::from(part)];
         let out = (set(uses) | set(defs)) & homes.own & !now.own;
         if out == 0 {
-            return (*now, 0);
+            return None;
         }
         // Vector registers don't come home by being written.
         let come = out & (set(uses) | VECTORS);
@@ -249,7 +255,7 @@ impl Maps {
             own: now.own | come,
             changed: now.changed & now.own,
         };
-        (to, gains)
+        Some((to, gains))
     }
 
     /// Those of `registers` that a step's part has a home for which nothing is in.

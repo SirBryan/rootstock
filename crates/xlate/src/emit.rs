@@ -83,6 +83,9 @@ pub(crate) struct Uncovered;
 /// What an emitter returns.
 pub(crate) type Done = Result<(), Uncovered>;
 
+/// Has one of the emitters do an instruction.
+type Emit = fn(&mut Emitter<'_>, &Inst) -> Done;
+
 /// Where flags are at some point.
 #[derive(Clone, Copy, Debug)]
 struct Flags {
@@ -360,7 +363,7 @@ impl<'a> Emitter<'a> {
     // ------------------------------------------------------------------ the unit
 
     /// Emits all of the region, and what is off its main way.
-    pub(crate) fn run(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
+    pub(crate) fn run(mut self, emit: Emit) {
         let (entry, steps) = (self.entry, self.steps);
         let mut comes = false;
         while let Some(step) = steps.get(self.at) {
@@ -384,10 +387,11 @@ impl<'a> Emitter<'a> {
                 // Whatever ended the stretch may have been another address space.
                 self.tested = Tested::default();
             }
-            self.instruction(step, &emit);
-            let done = &steps[self.at..][..usize::from(self.fused)];
-            for step in done {
-                self.tested.pass(&step.inst, step.defs.x);
+            self.instruction(step, emit);
+            if self.open {
+                for step in &steps[self.at..][..usize::from(self.fused)] {
+                    self.tested.pass(&step.inst, step.defs.x);
+                }
             }
             let last = &steps[self.at + usize::from(self.fused) - 1];
             self.at += usize::from(self.fused);
@@ -402,7 +406,7 @@ impl<'a> Emitter<'a> {
             self.count(self.steps[entry].word, [RDX, RCX]);
             self.go_on_in(entry, self.steps[entry].word);
         }
-        self.finish(&emit);
+        self.finish(emit);
     }
 
     /// From the end of `last` to the next word, wherever its code is. False if that is not what comes now.
@@ -473,10 +477,10 @@ impl<'a> Emitter<'a> {
         self.open
     }
 
-    fn instruction(&mut self, step: &Step, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
+    fn instruction(&mut self, step: &Step, emit: Emit) {
         self.places[self.at] = Some(self.asm.position());
         self.count(step.word, [RAX, RCX]);
-        if is_users(&step.inst) && self.ctx.has(Ctx::EL1) {
+        if self.ctx.has(Ctx::EL1) && is_users(&step.inst) {
             self.open_users(true, step.word, NEVER);
         }
         let kept = step.live & !step.defs.nzcv;
@@ -507,8 +511,8 @@ impl<'a> Emitter<'a> {
             // Nobody reads the flags there are, so losing them is no reason not to start again.
             self.flags = Flags::SAVED;
         }
-        if !is_border(step) {
-            let (there, gains) = self.maps.before(&self.now, self.at, step.uses, step.defs);
+        let before = self.maps.before(&self.now, self.at, step.uses, step.defs);
+        if let Some((there, gains)) = before.filter(|_| !is_border(step)) {
             self.rearrange(there, step.word, NEVER);
             self.gains = gains;
         }
@@ -794,7 +798,7 @@ impl<'a> Emitter<'a> {
         self.is_at(&self.maps.plan()) && self.flags.are_saved() && !self.open
     }
 
-    fn finish(mut self, emit: impl Fn(&mut Emitter<'a>, &Inst) -> Done) {
+    fn finish(mut self, emit: Emit) {
         self.fused = 1;
         self.again = true;
         // The other way of doing an instruction may leave some to the runtime, and adds that here.
@@ -874,7 +878,8 @@ impl<'a> Emitter<'a> {
                 Away::Again(step, back) => {
                     (self.at, self.flags, self.zeros) = (step, Flags::SAVED, Zeros::default());
                     let again = self.steps[step];
-                    (_, self.gains) = self.maps.before(&self.now, step, again.uses, again.defs);
+                    let before = self.maps.before(&self.now, step, again.uses, again.defs);
+                    self.gains = before.map_or(0, |(_, gains)| gains);
                     self.begin();
                     let inst = again.inst;
                     let done = emit(&mut self, &inst);
@@ -972,6 +977,11 @@ impl<'a> Emitter<'a> {
 
     pub(crate) fn steps(&self) -> &'a [Step] {
         self.steps
+    }
+
+    /// Whether this instruction goes elsewhere, and not by an exception.
+    pub(crate) fn is_branch(&self) -> bool {
+        !matches!(self.steps[self.at].kind, Kind::Next | Kind::Exception)
     }
 
     /// This instruction's word.
