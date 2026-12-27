@@ -20,6 +20,7 @@ mod own_page;
 mod page;
 mod range;
 mod switch;
+mod tiny;
 mod visits;
 
 use core::sync::atomic::Ordering::SeqCst;
@@ -43,6 +44,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "opening" => click::opening(),
         "switch" => switch::run(),
         "page" => page::run(),
+        "tiny" => tiny::run(),
         "range" => range::run(),
         "fill" => fill::run(),
         _ => say!("{name} is listed and not there"),
