@@ -1,5 +1,5 @@
-//! What an ordinary x86-64 kernel pays, as a guest of the same host, for what the measuring programs `timer`, `wake` and
-//! `events` of `bare` do on ARM: `cargo xtask case` shows both. The parts have the same names, and are written alike.
+//! What an ordinary x86-64 kernel pays, as a guest of the same host, for what the measuring programs `timer`, `wake`,
+//! `events` and `hash` of `bare` do on ARM: `cargo xtask case` shows both. The parts have the same names, and are written alike.
 //!
 //! It is a kernel of its own as far as that matters: its gates, its handlers, which do no more than they must, and an end
 //! of the interrupt in memory, as systems do it on KVM.
@@ -58,6 +58,72 @@ fn measure(name: &str, times: u64, mut each: impl FnMut()) {
         each();
         now() - since
     });
+}
+
+global_asm!(
+    // The state, as the CPU wants it, at rdi, and rsi to rdx blocks of 64 bytes.
+    "case_hash:",
+    "vzeroupper",
+    // Four rounds, and unless it is one of the last four times, the words for the rounds 16 further on.
+    ".macro hash_rounds a, b, c, d, more",
+    "movdqa xmm0, [rcx]",
+    "add rcx, 16",
+    "paddd xmm0, xmm\\a",
+    "sha256rnds2 xmm2, xmm1, xmm0",
+    "pshufd xmm0, xmm0, 0x0e",
+    "sha256rnds2 xmm1, xmm2, xmm0",
+    ".if \\more",
+    "movdqa xmm7, xmm\\d",
+    "palignr xmm7, xmm\\c, 4",
+    "sha256msg1 xmm\\a, xmm\\b",
+    "paddd xmm\\a, xmm7",
+    "sha256msg2 xmm\\a, xmm\\d",
+    ".endif",
+    ".endm",
+    "movdqa xmm1, [rdi]",
+    "movdqa xmm2, [rdi + 16]",
+    "2:",
+    "lea rcx, [rip + case_hash_constants]",
+    "movdqa xmm8, xmm1",
+    "movdqa xmm9, xmm2",
+    ".irp n, 3, 4, 5, 6",
+    "movdqu xmm\\n, [rsi + 16 * (\\n - 3)]",
+    "pshufb xmm\\n, [rip + case_hash_swap]",
+    ".endr",
+    ".rept 3",
+    "hash_rounds 3, 4, 5, 6, 1",
+    "hash_rounds 4, 5, 6, 3, 1",
+    "hash_rounds 5, 6, 3, 4, 1",
+    "hash_rounds 6, 3, 4, 5, 1",
+    ".endr",
+    "hash_rounds 3, 4, 5, 6, 0",
+    "hash_rounds 4, 5, 6, 3, 0",
+    "hash_rounds 5, 6, 3, 4, 0",
+    "hash_rounds 6, 3, 4, 5, 0",
+    "paddd xmm1, xmm8",
+    "paddd xmm2, xmm9",
+    "add rsi, 64",
+    "dec rdx",
+    "jnz 2b",
+    "movdqa [rdi], xmm1",
+    "movdqa [rdi + 16], xmm2",
+    "ret",
+    ".balign 16",
+    "case_hash_swap:",
+    ".long 0x00010203, 0x04050607, 0x08090a0b, 0x0c0d0e0f",
+    "case_hash_constants:",
+    ".long 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5",
+    ".long 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174",
+    ".long 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da",
+    ".long 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967",
+    ".long 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85",
+    ".long 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070",
+    ".long 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3",
+    ".long 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2",
+);
+
+unsafe extern "C" {
+    static case_hash: [u8; 0];
 }
 
 /// Memory of that size.
@@ -509,5 +575,47 @@ pub(super) fn events(number: u32) -> ! {
     OVER.store(1, SeqCst);
     // SAFETY: as it was.
     unsafe { asm!("cli") };
+    end(number)
+}
+
+/// ABEF, CDGH: what a hash begins with.
+const FIRST: [u32; 8] = [
+    0x9b05_688c,
+    0x510e_527f,
+    0xbb67_ae85,
+    0x6a09_e667,
+    0x5be0_cd19,
+    0x1f83_d9ab,
+    0xa54f_f53a,
+    0x3c6e_f372,
+];
+/// H0 of it behind a block of zeros.
+const OF_ZEROS: u32 = 0xda56_98be;
+
+pub(super) fn hash(number: u32) -> ! {
+    #[repr(align(16))]
+    struct State([u32; 8]);
+    if !core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 << 29 != 0 {
+        log::crash(format_args!("this CPU has no instructions for SHA-256"));
+    }
+    let memory = caches();
+    let mut state = State(FIRST);
+    let mut hash = |blocks: u64| {
+        // SAFETY: reads that much of the memory, writes the state, and changes these registers alone.
+        unsafe {
+            asm!("call {case_hash}", case_hash = sym case_hash, in("rdi") state.0.as_mut_ptr(),
+                inout("rsi") memory => _, inout("rdx") blocks => _, out("rcx") _, out("xmm0") _, out("xmm1") _,
+                out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+                out("xmm8") _, out("xmm9") _)
+        };
+        state.0[3]
+    };
+    let of_zeros = hash(1);
+    assert!(of_zeros == OF_ZEROS, "a wrong hash: {of_zeros:x}");
+    measure("SHA-256 of 16 KiB", 4, || {
+        for _ in 0..4 {
+            hash((1 << 14) / 64);
+        }
+    });
     end(number)
 }

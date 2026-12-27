@@ -121,6 +121,7 @@ pub const CASES: &[Case] = cases! {
     "timer" 1 x86 11
     "wake" 2 x86 12
     "events" 4 x86 13
+    "hash" 1 x86 14
     "far" 1
     "kernel-calls" 1
     "kicks" 4

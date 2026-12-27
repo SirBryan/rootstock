@@ -39,6 +39,7 @@ pub(crate) fn run(number: u32, test: u64) -> ! {
         11 => cases::timer(number),
         12 => cases::wake(number),
         13 => cases::events(number),
+        14 => cases::hash(number),
         _ => log::crash(format_args!("no self-test {test}")),
     }
 }

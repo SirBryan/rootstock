@@ -18,6 +18,7 @@ mod events;
 mod exits;
 mod far;
 mod fill;
+mod hash;
 mod kernel_calls;
 mod kicks;
 mod lookup;
@@ -50,6 +51,7 @@ pub(crate) fn run(number: usize, name: &str) {
         "timer" => timer::run(),
         "wake" => wake::run(),
         "far" => far::run(),
+        "hash" => hash::run(),
         "kernel-calls" => kernel_calls::run(),
         "kicks" => kicks::run(),
         "lookup" => lookup::run(),
