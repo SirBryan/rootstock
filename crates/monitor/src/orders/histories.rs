@@ -1,5 +1,6 @@
 //! What the vCPUs do: histories that were wrong once, or would be if one step of the code were left out, and random
 //! ones. [`orders`](super) says how to run them for longer.
+use core::cell::Cell;
 use core::ops::Range;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -59,8 +60,8 @@ fn tables(programs: &[&[Option<u64>]], global: bool) -> BTreeMap<u64, u64> {
 }
 
 /// Runs a history in this order, or says what is wrong.
-fn went(history: &History, choice: Choice) -> Result<Ran, String> {
-    catch_unwind(AssertUnwindSafe(|| run(history, choice))).map_err(|panic| {
+fn went(history: &History, choice: Choice, all_are_few: bool) -> Result<Ran, String> {
+    catch_unwind(AssertUnwindSafe(|| run(history, choice, all_are_few))).map_err(|panic| {
         let text = panic.downcast::<String>().map(|text| *text);
         text.unwrap_or_else(|panic| panic.downcast_ref::<&str>().map_or("?", |text| text).into())
     })
@@ -76,7 +77,7 @@ fn seed(number: u64) -> Choice {
 
 /// Some order in which it goes wrong, by a number of [`seed`].
 fn search(history: &History, mut orders: Range<u64>) -> Option<(u64, String)> {
-    orders.find_map(|number| Some((number, went(history, seed(number)).err()?)))
+    orders.find_map(|number| Some((number, went(history, seed(number), false).err()?)))
 }
 
 /// The history without the steps that the fault does not need, as far as that is found in some seconds. One where everybody
@@ -109,13 +110,23 @@ fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
 }
 
-/// All orders with one switch or none, and random ones: some thousands, or for as many seconds as the environment says.
+/// All orders with one switch or none, with [one page as many](super::turns::few) and without, and random ones: some thousands, or for as
+/// many seconds as the environment says.
 fn hold(history: &History) {
-    let orders = every(1, |picks| {
-        let choice = Choice::Given(picks.clone());
-        went(history, choice).unwrap_or_else(|why| panic!("{why}\n{picks:?} of {history:#x?}"))
-    });
-    assert!(orders > 10, "{orders} orders");
+    // Where nobody asks what is few, both ways are the same.
+    let few_asked = Cell::new(true);
+    for all_are_few in [false, true].into_iter().filter(|_| few_asked.get()) {
+        few_asked.set(false);
+        let orders = every(1, |picks| {
+            let ran = went(history, Choice::Given(picks.clone()), all_are_few);
+            let ran = ran.unwrap_or_else(|why| {
+                panic!("{why}\n{picks:?}, all few: {all_are_few}, of {history:#x?}")
+            });
+            few_asked.set(few_asked.get() || ran.few_asked);
+            ran
+        });
+        assert!(orders > 10, "{orders} orders");
+    }
     hold_some(history);
 }
 
@@ -150,8 +161,13 @@ fn hold_stops(history: &History, order: &[(usize, usize, usize)], last: &[usize]
         let stops = order.iter().zip(&lengths).map(|(of, &steps)| (of.0, steps));
         let last = last.iter().map(|&cpu| (cpu, usize::MAX));
         let plan: VecDeque<_> = starts.into_iter().chain(stops).chain(last).collect();
-        if let Err(why) = went(history, Choice::Plan(plan.clone())) {
-            panic!("{why}\n{plan:?} of {history:#x?}");
+        for all_are_few in [false, true] {
+            match went(history, Choice::Plan(plan.clone()), all_are_few) {
+                // Both ways are the same.
+                Ok(ran) if !ran.few_asked => break,
+                Ok(_) => {}
+                Err(why) => panic!("{why}\n{plan:?}, all few: {all_are_few}, of {history:#x?}"),
+            }
         }
         let more = lengths
             .iter_mut()

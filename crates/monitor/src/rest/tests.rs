@@ -346,6 +346,9 @@ impl Cpu for Vcpu<'_> {
     }
 }
 
+/// What [`All::crowded`] is, in turn.
+const CROWDED: [u64; 3] = [0, 2, 9];
+
 /// Runs what each vCPU does.
 fn went(does: &[&[Do]], crowded: u64, choice: Choice) -> Ran {
     let seen = |_| Seen {
@@ -386,13 +389,15 @@ fn went(does: &[&[Do]], crowded: u64, choice: Choice) -> Ran {
             vcpu.own().done.store(true, SeqCst);
         }) as Box<dyn FnOnce() + '_>
     });
-    run(choice, tasks.collect())
+    run(choice, false, tasks.collect())
 }
 
-/// Every order with up to `most` switches.
+/// Every order with up to `most` switches, each where nobody needs the CPUs and where others do.
 fn all_orders(most: usize, does: &[&[Do]]) {
-    let orders = every(most, |picks| went(does, 0, Choice::Given(picks)));
-    std::println!("{orders} orders");
+    for crowded in CROWDED {
+        let orders = every(most, |picks| went(does, crowded, Choice::Given(picks)));
+        std::println!("{orders} orders");
+    }
 }
 
 /// To and fro without a timer, so a call that is lost is lost for good. The first waits are for an interrupt, and the
@@ -491,7 +496,7 @@ fn random_histories() {
             one_in: [2, 5, 20][random(3) as usize],
             naps: [0, 50][random(2) as usize],
         };
-        let crowded = [0, 2, 9][random(3) as usize];
+        let crowded = CROWDED[random(3) as usize];
         let run = || went(&[&does[0], &does[1], &does[2]], crowded, choice);
         if let Err(panic) = catch_unwind(AssertUnwindSafe(run)) {
             std::println!("{does:?}, crowded {crowded}");

@@ -62,6 +62,8 @@ struct State {
     /// In a plan: this one goes on behind the next step, as it has waited for who has that.
     waited: Option<usize>,
     all_are_few: bool,
+    /// Whether that made a difference: some code asked for it.
+    few_asked: bool,
 }
 
 struct Turns {
@@ -97,11 +99,15 @@ pub(crate) fn wait_for(other: usize) {
     ask(true);
 }
 
-/// How many are few, for what has another way for many: one, so that no history needs many. But in half of the orders that go by
-/// random numbers all are few, as the other way is to be seen as well.
+/// How many are few, for what has another way for many: one, so that no history needs many. But in half of the orders all are few, as
+/// the other way is to be seen as well.
 pub(crate) fn few() -> usize {
     let turns = NOW.with_borrow(Clone::clone);
-    let all = turns.is_some_and(|turns| turns.state.borrow().all_are_few);
+    let all = turns.is_some_and(|turns| {
+        let state = &mut *turns.state.borrow_mut();
+        state.few_asked = true;
+        state.all_are_few
+    });
     if all { usize::MAX } else { 1 }
 }
 
@@ -138,14 +144,20 @@ fn say_nothing_of_these() {
 /// What [`run`] tells of a history that went through.
 pub(crate) struct Ran {
     pub(crate) others: Vec<(usize, u8)>,
+    /// Whether it asked for how many are [`few`].
+    pub(crate) few_asked: bool,
 }
 
-/// Runs the tasks in the order that `choice` says, or panics as the first one that did.
-pub(crate) fn run(choice: Choice, tasks: Vec<Box<dyn FnOnce() + '_>>) -> Ran {
+/// Runs the tasks in the order that `choice` says, or panics as the first one that did. By random numbers all are [`few`] or not,
+/// whatever `all_are_few` says.
+pub(crate) fn run(choice: Choice, all_are_few: bool, tasks: Vec<Box<dyn FnOnce() + '_>>) -> Ran {
     say_nothing_of_these();
     let count = tasks.len();
     // No low bit, which says something of the other two as well.
-    let all_are_few = matches!(choice, Choice::Seed { state, .. } if state >> 40 & 1 != 0);
+    let all_are_few = match choice {
+        Choice::Seed { state, .. } => state >> 40 & 1 != 0,
+        Choice::Given(_) | Choice::Plan(_) => all_are_few,
+    };
     let turns = Rc::new(Turns {
         state: RefCell::new(State {
             now: 0,
@@ -158,6 +170,7 @@ pub(crate) fn run(choice: Choice, tasks: Vec<Box<dyn FnOnce() + '_>>) -> Ran {
             other: None,
             waited: None,
             all_are_few,
+            few_asked: false,
         }),
         paused: (0..=count).map(|_| Paused::default()).collect(),
         failed: Cell::new(None),
@@ -192,8 +205,11 @@ pub(crate) fn run(choice: Choice, tasks: Vec<Box<dyn FnOnce() + '_>>) -> Ran {
     if let Some(why) = turns.failed.take() {
         resume_unwind(why);
     }
-    let others = core::mem::take(&mut turns.state.borrow_mut().others);
-    Ran { others }
+    let state = &mut *turns.state.borrow_mut();
+    Ran {
+        others: core::mem::take(&mut state.others),
+        few_asked: state.few_asked,
+    }
 }
 
 /// Another task has failed.
@@ -365,7 +381,7 @@ mod tests {
             step();
             sum.set(before + 1);
         };
-        let ran = run(choice, vec![Box::new(add), Box::new(add)]);
+        let ran = run(choice, false, vec![Box::new(add), Box::new(add)]);
         (ran, sum.get())
     }
 
@@ -412,7 +428,7 @@ mod tests {
         };
         let plan = [(0, usize::MAX), (1, usize::MAX)];
         let tasks: Vec<Box<dyn FnOnce()>> = vec![Box::new(waits), Box::new(goes)];
-        run(Choice::Plan(plan.into()), tasks);
+        run(Choice::Plan(plan.into()), false, tasks);
         assert_eq!((seen.get(), steps.get()), (2, 10));
     }
 
@@ -440,7 +456,7 @@ mod tests {
         // The first gives its turn to the second, and that has the last one never begin.
         let tasks: Vec<Box<dyn FnOnce()>> = vec![Box::new(waits), Box::new(fails), Box::new(waits)];
         let went = catch_unwind(AssertUnwindSafe(|| {
-            run(Choice::Given(Vec::new()), tasks);
+            run(Choice::Given(Vec::new()), false, tasks);
         }));
         let why = went.expect_err("one has failed");
         assert_eq!(why.downcast_ref(), Some(&"this one"));

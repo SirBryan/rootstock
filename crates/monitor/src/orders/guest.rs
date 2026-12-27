@@ -867,8 +867,8 @@ fn shared(memory: &mut [Vec<Line>; 4], units: usize, marks: &[Marks]) -> (Shared
     (Shared::new(cache), link)
 }
 
-/// Runs a history in one order. It panics where a vCPU runs what it may not.
-pub(crate) fn run(history: &History, choice: Choice) -> Ran {
+/// Runs a history in one order, as [`turns::run`] does. It panics where a vCPU runs what it may not.
+pub(crate) fn run(history: &History, choice: Choice, all_are_few: bool) -> Ran {
     cache::orders::ask(step, turns::few);
     let mut words = history.words.clone();
     words.insert(KERNEL_ROOT, tlb::table(KERNEL_TABLE));
@@ -913,7 +913,7 @@ pub(crate) fn run(history: &History, choice: Choice) -> Ran {
         };
         Box::new(task) as Box<dyn FnOnce() + '_>
     });
-    let ran = turns::run(choice, tasks.collect());
+    let ran = turns::run(choice, all_are_few, tasks.collect());
     let cache = &shared.cache;
     let flaw = cache.look_over_all(&At(link));
     assert_eq!(flaw, None, "a unit when all is done");
