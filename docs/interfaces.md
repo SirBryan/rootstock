@@ -875,7 +875,10 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    **16 bytes at once.** The guest is told LSE2 (ID_AA64MMFR2_EL1.AT = 1), as every Mac has it and Apple's Objective-C runtime counts on it for its method caches. An aligned 16-byte
    `vmovdqa` (or `vmovdqu` to an aligned address) is atomic on every Intel and AMD CPU with AVX, by both makers' manuals. So LDP, STP and Q loads and stores use one 16-byte access, but for a base of SP or
    X29, which use two 8-byte moves: no other CPU reads a stack slot pair it was not given by an ordered store. An LDP of two 8-byte registers also uses two where bit 3 of its address is
-   set, as ARM promises no more there, and the one access waits some 20 cycles if a half of it was just stored. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
+   set, as ARM promises no more there, and the one access waits some 20 cycles if a half of it was just stored. Out of a vector
+   register a value comes 5 cycles later than by a load of 8 bytes. So an LDP may have such loads beside its one access, to go on with sooner, if (1) that one alone decides: both are compared, and where they differ its value
+   counts; (2) nothing that uses the value stands before the compare; (3) no register of ARM's has changed until all loads are done, and a fault of any is a fault of the whole instruction, which starts again or is done by hand;
+   (4) the first load of all is at the lower address, as that is the one ARM tells. This is for memory only: a device's page is never in the tables, so it hears of none of them. CASP and 16-byte exclusives are `lock cmpxchg16b`. LSE2 also makes smaller unaligned
    accesses inside 16 bytes atomic. Intel promises that within a cache line. On AMD it is measured on
    Zen 4, not promised: AMD promises it within 8 bytes only. `LITMUS_VARIANTS=200 LITMUS_ROUNDS=3000 cargo nextest run --release -p xlate --test litmus` shows it ("8 bytes at once"), so run that on another CPU before it is trusted.
 10. **An address space is its ASID with the first table of its low half.** Our x86 tables and what each vCPU has found are a cache keyed by both: any of them may be thrown away at any time.

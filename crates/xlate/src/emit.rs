@@ -188,6 +188,9 @@ pub(crate) enum Away {
     /// Has the host follow the page tables, and then back into the same instruction at this position, where nothing has been
     /// done yet and no scratch register holds anything.
     Tables(u32),
+    /// To the two registers of a pair from the vector register that has it whole, as `rax` and `rdx` have something else, and back into
+    /// the same row at this position.
+    Whole(u32),
     /// To other code for the instruction, the step with this number, and back to what follows it.
     Again(usize, u32),
     /// Into the middle of the same row at this position, with this NZCV in EFLAGS. See
@@ -977,6 +980,14 @@ impl<'a> Emitter<'a> {
                     self.stub(stub);
                 }
                 Away::Tables(back) => self.follow_tables(back, word, commit),
+                Away::Whole(back) => {
+                    self.push_row(self.asm.position(), word, FlagsAt::Saved, commit);
+                    let [both, ..] = self.plan.vector_scratch().map(Xmm);
+                    self.asm.low_half(RAX, both);
+                    self.asm.high_half(RDX, both);
+                    let jump = self.asm.jump();
+                    self.asm.aim(jump, back);
+                }
                 Away::ByHand(back) => {
                     if let Some(back) = back {
                         let start = self.asm.position();

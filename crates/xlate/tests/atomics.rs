@@ -123,6 +123,36 @@ const PAIR_AT_8: &[u32] = &[
     0x54ff_fea1, // b.ne -11
 ];
 
+/// The same where each half goes on into an address, so that it is loaded by itself as well.
+const PAIR_FOR_ADDRESSES_AT_16: &[u32] = &[
+    0xa941_0c02, // ldp x2, x3, [x0, #16]
+    0x927d_0846, // and x6, x2, #0x38
+    0x927d_0867, // and x7, x3, #0x38
+    0xf866_6806, // ldr x6, [x0, x6]
+    0xf867_6807, // ldr x7, [x0, x7]
+    0xeb03_005f, // cmp x2, x3
+    0x5400_00a1, // b.ne +5
+    0x8b09_0028, // add x8, x1, x9
+    0xa901_2008, // stp x8, x8, [x0, #16]
+    0xf100_0421, // subs x1, x1, #1
+    0x54ff_fec1, // b.ne -10
+];
+
+/// The same at another offset.
+const PAIR_FOR_ADDRESSES_AT_8: &[u32] = &[
+    0xa940_8c02, // ldp x2, x3, [x0, #8]
+    0x927d_0846, // and x6, x2, #0x38
+    0x927d_0867, // and x7, x3, #0x38
+    0xf866_6806, // ldr x6, [x0, x6]
+    0xf867_6807, // ldr x7, [x0, x7]
+    0xeb03_005f, // cmp x2, x3
+    0x5400_00a1, // b.ne +5
+    0x8b09_0028, // add x8, x1, x9
+    0xa900_a008, // stp x8, x8, [x0, #8]
+    0xf100_0421, // subs x1, x1, #1
+    0x54ff_fec1, // b.ne -10
+];
+
 /// Sets and clears the bit in X2, which no other vCPU touches, and flips it twice. The greatest and the
 /// least X1 go to X0 + 8 and X0 + 16.
 const BITS: &[u32] = &[
@@ -286,7 +316,12 @@ fn a_lock_keeps_the_others_out() {
 /// The offset or the base, or both, make the address a multiple of 16.
 #[test]
 fn nobody_sees_half_of_an_aligned_pair() {
-    for (words, base) in [(PAIR_AT_16, 0), (PAIR_AT_8, 1)] {
+    for (words, base) in [
+        (PAIR_AT_16, 0),
+        (PAIR_AT_8, 1),
+        (PAIR_FOR_ADDRESSES_AT_16, 0),
+        (PAIR_FOR_ADDRESSES_AT_8, 1),
+    ] {
         let memory = Shared::new();
         together(words, VCPUS, |number| {
             let mut registers = [0; 10];

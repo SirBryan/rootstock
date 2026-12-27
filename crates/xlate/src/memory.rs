@@ -13,7 +13,8 @@ use a64::{Addr, Extend, Fill, Inst, Order, Reg, Size, Wb};
 use state::{Private, Vcpu};
 
 use crate::asm::{Alu, Cc, Gpr, Mem, RAX, RCX, RDX, Rm, Shift, Width, Xmm};
-use crate::emit::{Done, Emitter, Uncovered};
+use crate::emit::{Away, Done, Emitter, Uncovered};
+use crate::translator::base;
 
 pub(crate) fn width(size: Size) -> Result<Width, Uncovered> {
     match size {
@@ -185,7 +186,7 @@ impl Emitter<'_> {
                     Size::S => self.load_words(fill, rt, rt2, place.at),
                     Size::D => {
                         let whole = self.loads_whole(rn, place.at);
-                        self.load_pair(whole, rt, rt2, place.at);
+                        self.load_pair(whole, rt, rt2, place);
                     }
                     _ => return Err(Uncovered),
                 }
@@ -392,7 +393,8 @@ impl Emitter<'_> {
     }
 
     /// Two registers of 64 bits.
-    fn load_pair(&mut self, whole: bool, rt: Reg, rt2: Reg, at: Mem) {
+    fn load_pair(&mut self, whole: bool, rt: Reg, rt2: Reg, place: Place) {
+        let at = place.at;
         // Nothing is written before both halves are there, as the second access may fault.
         let second = self.dest(rt2, RDX);
         if !whole {
@@ -402,12 +404,75 @@ impl Emitter<'_> {
             return self.write(rt, RAX);
         }
         let [both, ..] = self.plan.vector_scratch().map(Xmm);
+        // The new base is made of what `rcx` holds.
+        let has_room = place.back.is_none() || at.base != RCX;
+        let soon = [rt, rt2].map(|register| has_room && self.leads_on(register));
+        if soon != [false; 2] {
+            // The one access says what the halves are (docs/interfaces.md, rule 9). But out of a vector register they come some 5
+            // cycles later than by a load of their own.
+            self.asm.vector_load_all(both, at);
+            let mut differs = [None; 2];
+            for (n, to) in [RAX, RDX].into_iter().enumerate() {
+                if soon[n] {
+                    self.asm.mov(Width::B64, to, above(at, 8 * n as i32));
+                }
+            }
+            for (n, to) in [RAX, RDX].into_iter().enumerate() {
+                let its = if soon[n] { RCX } else { to };
+                if n == 0 {
+                    self.asm.low_half(its, both);
+                } else {
+                    self.asm.high_half(its, both);
+                }
+                if soon[n] {
+                    self.asm.alu(Width::B64, Alu::Cmp, RCX, to);
+                    differs[n] = Some(self.asm.jump_if(Cc::Ne));
+                }
+            }
+            let back = self.asm.position();
+            for jump in differs.into_iter().flatten() {
+                self.leave(jump, Away::Whole(back), false);
+            }
+            self.write(rt2, RDX);
+            return self.write(rt, RAX);
+        }
         self.asm.vector_load_all(both, at);
         let first = self.dest(rt, RAX);
         self.asm.low_half(first, both);
         self.write(rt, first);
         self.asm.high_half(second, both);
         self.write(rt2, second);
+    }
+
+    /// Whether an address of one of the next instructions, or where a branch goes, is made of what is loaded into this register here.
+    /// It looks no further than some instructions in a row: what comes later does not wait for the load.
+    fn leads_on(&self, register: Reg) -> bool {
+        const NEXT: usize = 12;
+        let bit = |register: Reg| 1_u32.checked_shl(register.0.into()).unwrap_or(0);
+        let mut made = bit(register);
+        let (steps, here) = (self.steps(), self.here());
+        for (step, before) in steps[here + 1..].iter().zip(&steps[here..]).take(NEXT) {
+            if made == 0 || !before.next || step.word != before.word + 1 {
+                return false;
+            }
+            let address = match step.inst {
+                Inst::BranchReg { rn, .. } => bit(rn),
+                Inst::Load {
+                    addr: Addr::Reg { rn, rm, .. },
+                    ..
+                } => bit(rn) | bit(rm),
+                _ => base(&step.inst).map_or(0, bit),
+            };
+            if address & made != 0 {
+                return true;
+            }
+            if step.uses.x & made == 0 {
+                made &= !step.defs.x;
+            } else if address == 0 {
+                made |= step.defs.x;
+            }
+        }
+        false
     }
 
     fn store_pair(&mut self, stack: bool, rt: Reg, rt2: Reg, at: Mem) {
