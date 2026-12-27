@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 use mmu::{Hardware, SETS, Shadow, Shape, Tables};
 
 use crate::frames::FRAME;
-use crate::heap::{reach, zeroed};
+use crate::heap::{begun, reach, zeroed};
 use crate::layout;
 use crate::lock::Once;
 use crate::paging::ADDRESS;
@@ -70,7 +70,9 @@ pub(crate) fn make(cpus: usize) {
     let of_pages = (pages / 512).max(1).next_power_of_two().ilog2();
     let (Some(shared), Some(cpus), Some(of_pages)) = (
         zeroed(shared as usize),
-        (0..cpus).map(|_| zeroed(order as usize)).collect(),
+        (0..cpus)
+            .map(|_| begun(order as usize, shape.zero_words() / 512))
+            .collect(),
         zeroed(of_pages as usize),
     ) else {
         log::crash(format_args!("the heap has no room for page tables"))

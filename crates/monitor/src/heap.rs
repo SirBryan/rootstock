@@ -51,9 +51,15 @@ pub(crate) fn left() -> u64 {
 
 /// 2^`order` frames, zeroed.
 pub(crate) fn zeroed(order: usize) -> Option<u64> {
+    begun(order, 1 << order)
+}
+
+/// 2^`order` frames, of which the first so many are zeroed. The others are as they were: the host gives memory as it is touched.
+pub(crate) fn begun(order: usize, zeroed: usize) -> Option<u64> {
+    assert!(zeroed <= 1 << order, "more frames than there are");
     let at = FRAMES.lock().take(order, reach)?;
-    // SAFETY: the frames are ours since the line above.
-    unsafe { reach(at).write_bytes(0, (FRAME as usize) << order) };
+    // SAFETY: the frames are ours since the line above, and there are as many.
+    unsafe { reach(at).write_bytes(0, FRAME as usize * zeroed) };
     Some(at)
 }
 

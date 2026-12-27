@@ -186,7 +186,7 @@ const LINE: usize = 8;
 const UPPER: u64 = !0 << 32;
 
 impl Shape {
-    /// Words before the first vCPU's frames: whole frames, zero at the start.
+    /// Words before the first vCPU's: whole frames, zero at the start.
     pub const fn shared_words(&self) -> usize {
         (self.cpu(self.cpus, 0) + watch::SHARED).next_multiple_of(WORDS)
     }
@@ -197,7 +197,12 @@ impl Shape {
         ((self.before_frames() + self.frames) * WORDS).next_power_of_two()
     }
 
-    /// All words. Behind the vCPUs' there is one for each of [`Shape::pages`].
+    /// Of these, so many are zero at the start: whole frames. Behind them may be anything, and nobody touches it before it is needed.
+    pub const fn zero_words(&self) -> usize {
+        self.before_frames() * WORDS
+    }
+
+    /// All words. Behind the vCPUs' there is one for each of [`Shape::pages`], zero at the start.
     pub const fn words(&self) -> usize {
         self.states() + self.pages
     }
@@ -459,10 +464,12 @@ pub struct Shadow {
     sets: Box<[Set; SETS]>,
     /// The set in use.
     now: usize,
-    /// Free frames, linked.
+    /// Free frames, linked: those that have been in use, then the others in their order.
     free: u64,
     /// How many are not, if that is counted.
     taken: u64,
+    /// The first of the others, which hold anything.
+    fresh: usize,
     /// A frame whose upper half is what every root's should be, and the frames below it.
     high_root: usize,
     high_frames: u64,
@@ -538,7 +545,7 @@ enum Found {
 }
 
 impl Shadow {
-    /// Makes the tables of vCPU `cpu`, empty, on zeroed words. `reserved`: an entry of the top level
+    /// Makes the tables of vCPU `cpu`, empty, on words that [are zero](Shape::zero_words). `reserved`: an entry of the top level
     /// that every set has, by its index.
     pub fn new<H: Hardware>(
         h: &H,
@@ -571,6 +578,7 @@ impl Shadow {
             now: 0,
             free: NONE,
             taken: shape.frames as u64,
+            fresh: 1,
             high_root: 0,
             high_frames: NONE,
             high_time: 1,
@@ -595,6 +603,7 @@ impl Shadow {
         for frame in (1..shape.frames).rev() {
             s.release(h, frame);
         }
+        h.clear(s.word(s.high_root, 0), WORDS);
         s.reserve(h);
         h.store(shape.cpu(cpu, FOLLOWED), s.followed);
         s
@@ -623,7 +632,12 @@ impl Shadow {
         self.free = h.load(self.about(frame, LINK));
         self.taken += u64::from(regret::ON);
         regret::filled(Bound::Frames, self.taken, self.shape.frames as u64);
-        self.clear(h, frame, !0);
+        if frame < self.fresh {
+            self.clear(h, frame, !0);
+        } else {
+            h.clear(self.word(frame, 0), WORDS);
+            self.fresh = frame + 1;
+        }
         // It may come to stand for other addresses, and so for another page of the same table.
         h.store(self.about(frame, SEEN), 0);
         Ok(frame)

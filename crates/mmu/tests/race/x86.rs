@@ -189,6 +189,19 @@ pub(crate) struct On<'a> {
     pub(crate) cpu: usize,
 }
 
+/// The words as a vCPU finds them at the start. A frame that has not been in use holds entries that lead astray.
+fn words(shape: &Shape) -> Vec<u64> {
+    let mut words = vec![0; shape.words()];
+    for pool in (0..shape.cpus).map(|cpu| shape.pool(cpu)) {
+        let frames = &mut words[pool..pool + shape.frames * 512];
+        frames
+            .iter_mut()
+            .step_by(61)
+            .for_each(|word| *word = WORDS_AT | 7);
+    }
+    words
+}
+
 impl Machine {
     pub(crate) fn new(
         mut random: Random,
@@ -223,7 +236,7 @@ impl Machine {
                 broken,
                 tags,
                 shape,
-                words: vec![0; shape.words()],
+                words: words(&shape),
                 tables: HashMap::new(),
                 cpus: cpus.collect(),
                 guest,
