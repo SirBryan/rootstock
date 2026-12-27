@@ -283,11 +283,13 @@ fn naps() {
             log::crash(format_args!("told of a nap's own end"));
         }
         while !told {
-            if x86::rdtsc() > at + start::boot().tsc_hz {
-                log::crash(format_args!("a nap lost the timer"));
-            }
+            // Asked before the look, as the host may take the CPU away in between for as long as it likes.
+            let is_late = x86::rdtsc() > at + start::boot().tsc_hz;
             x86::interrupts_for_a_moment();
             told = marked();
+            if is_late && !told {
+                log::crash(format_args!("a nap lost the timer"));
+            }
         }
     }
 }

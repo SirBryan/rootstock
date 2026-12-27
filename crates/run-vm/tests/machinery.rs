@@ -171,14 +171,15 @@ mod tests {
         // is no instruction: no vector is set, so what follows never ends, and the log says so.
         let words = [0x9100_2000u32, 0xd400_0002, 0];
         let program: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        for (x0, end) in [(0x8400_0000, End::Off), (5, End::Late)] {
+        for (x0, end, most) in [(0x8400_0000, End::Off, 100), (5, End::Late, 5)] {
             let mut machine = Machine::new(monitor());
             machine.cpus = 2;
             // QEMU has a device tree at the start of the memory.
             machine.arm_entry = machine.ram.at + (2 << 20);
             machine.load.push((machine.arm_entry, program.clone()));
             machine.arm_x0 = x0;
-            machine.limit = Duration::from_secs(1);
+            // Until the second one has said what it has to, which takes a busy host longer.
+            machine.limit = Duration::from_secs(most);
             let outcome = machine.run().unwrap();
             ends(&outcome, &end);
             let told = outcome
