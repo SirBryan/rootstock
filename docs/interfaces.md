@@ -744,3 +744,227 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
 
 Rust 2024, the toolchain in `rust-toolchain.toml`, `#![forbid(unsafe_op_in_unsafe_fn)]`. License: GPL-2.0-or-later OR LGPL-3.0-or-later. No code copied from GPL or unlicensed projects; from an MIT or
 0BSD one only with its notice, named in the commit. No Apple code in the repository, nor anything translated or recorded from it. No names of machines, people or paths in any text.
+
+## 12. To come: pages of code without a space
+
+**Proposed, not built.** It takes the place of section 7's `Key`, of rules 3, 4 and 10 as far as they are about code, and of the parts of rules 5, 6 and 7 named here. Section 12.11 says what is open.
+
+**Why.** At least 98 % of the lookups and links on a macOS desktop look for code that is there. What is missing is the word that this vCPU may run it, and that is asked for once for each link and each entry, while a TLBI and ARM's tables speak of pages. So it is asked for once for each page.
+
+**The property that everything here serves: no vCPU is ever given what its own walk didn't find.** Every page of code that a vCPU runs, it has found by a walk of its own tables, with the right to execute, since the last TLBI that was for it. No other vCPU's walk counts, and no flag of another space.
+That holds for the kernel's pages, the libraries' and a program's own, and ends the difference of plan.md, section 6, by which all vCPUs have one TLB for code.
+
+### 12.1 What there is
+
+- **A page of code** (`Code`) is what was made from one page of ARM code at one address in one context: units, gates, links. It has a **number**, below 2^17, and no space. All programs that have this page at this address have the same units.
+- **Its place** is (frame, address, context), one at a time. It is a page of 16 KiB, or of 4 KiB where ARM's tables have those, as `CodePage.words` says now. **The size is part of the place** (bit 0 of the frame): four pages of 4 KiB that lie side by side are one of 16 KiB while ARM's tables say so, and are split again, and code for the words behind the first 4 KiB must not come along. With the MMU off, address and frame are the same, and there is a set of marks for that (`FLAT`). **Its words** are what each unit was made from, as now, and the digest of the whole page if it is known.
+- **A mark** is one byte for a page's number: "this vCPU, in this space, has found the page by a walk of its own". 0: no. 1: found, for this ASID alone. 2: found, and global.
+- **A set of marks** goes with each set of x86 tables that a vCPU has (`mmu::Key`: ASID and first table), so with a space, on one vCPU. EL1 has one set for each vCPU, as the high half is one for all spaces.
+- **A gate** is in front of an entry that is reached from another page: `cmp byte [rbp + MARKS + number], 0; jne entry; mov rax, pc; jmp Walk`. Lookup tables and links between pages lead to gates. **Links inside a page are straight.**
+  The `cmp` overwrites EFLAGS. **So an entry finds the ARM flags in their saved form**, as every entry does now; whoever changes that has to give the gate another test.
+
+```rust
+struct Code {                     // one cache line of what is read without its lock, then the rest
+    life: AtomicU32,              // even: it stands. Odd: it goes, or moves. Goes up at both ends of that
+    good_for: AtomicU64,          // the change of the frame that its units were compared for (12.5)
+    place: (Frame, VaPage, Ctx),  // written only while `life` is odd
+    starts: *const Starts,        // sorted (word, host): never changed, a new one takes its place
+    asked: AtomicU32,             // when it was last asked for, in units of 2^20 cycles of the TSC
+    left: AtomicMoment,           // once this has passed, no vCPU runs what a mark or a unit of it was taken from (12.3)
+    leaving: AtomicU32,           // how many are taking marks or units from it right now, and have not written `left` yet
+    lock: Lock<Inside>,           // units, words, digest, gates, the links that lead here
+}
+```
+
+**Marks lie at one distance from `rbp`, for both rings.** Each set of x86 tables has a root of its own already. It gets a third-level table of its own for the monitor's slot, the same as the others' but for one entry of 1 GiB, behind which its marks are. So a switch between programs does nothing for them but the CR3 write that is there,
+and the entries of the TLB have the right tag where the CPU has PCID. Ring 3 may only read them. **These tables belong to a set's number for good**, on each vCPU, and are not frames of `Shadow`: neither a TLBI nor a set thrown away gives them back, so an entry of the TLB under that number's tag can lead to no other set's marks. The leaves are not global, as such an entry would outlive a write of CR3; and whoever looks through another vCPU's upper half does not go down that entry.
+Where a TLBI of an ASID empties that ASID from the TLB, the marks' own entries go too, which costs a walk for each piece and no more. A 4 KiB piece without any mark is one page of zeros for all, so a set costs 12 KiB of tables and what its marks touch: some 36 KiB for 35,000 pages, as numbers are given out from the lowest free one.
+
+### 12.2 Who writes what
+
+| What | Who writes it | Who reads it without a lock |
+|---|---|---|
+| A mark, from 0 | Its own vCPU alone, in 12.4 | Gates; whoever takes it away |
+| A mark, to 0 | Anybody, at any time, by the rule of 12.3: it costs an ask and is never wrong | |
+| `doubt` of a set | Anybody sets it, its own vCPU clears it | Its vCPU, on the way into translated code |
+| `place`, `life` | Whoever holds the page's lock | Asking, looking again |
+| `starts` | The holder of the lock, by one store of the pointer. The old one is freed as units are, once all were quiet | Lookups |
+| A lookup table | Its vCPU writes entries; whoever drops code empties them | Units, stubs |
+| A link | The holder of the lock of the page it leads **to**, by one store of 4 bytes | Units |
+| `changes` of a frame | An `ic`, by a locked add | Asking, translating |
+
+### 12.3 Taking marks: one rule for everybody
+
+A TLBI, an `ic`, doubt, a drop, a move and step 6 of 12.4 all take marks, from others' sets or from one's own. Each does it so, for a page or for several at once:
+
+1. `leaving += 1` of the page, a locked add. 2. The marks to 0. 3. **Full barrier.** 4. Read `in_use` of the vCPUs whose sets had one. 5. `left` is raised to `moments.next()`, and never lowered: two takers may come to this step in the other order. 6. `leaving -= 1`.
+Between 1 and 6 nobody waits, takes a lock or is interrupted.
+
+- **A mark of 0 does not say that nobody is in the page.** Another may have taken it a moment ago, with its vCPU still on the way out. So a `dsb` or a move that depends on nobody being there asks for `left`, whoever wrote it: read the mark, then `leaving`, then `left`. If `leaving` is not 0, take a `moments.next()` of one's own, and spin on nothing: it is later than the mark that one has seen go.
+  Then wait until every vCPU has been quiet since. If that has passed, or no set in use had a mark now or since `left`, there is nothing to wait for.
+- **A page stays in the indexes by address and by frame until its `left` has passed**, also one that is dropped, moves or has lost its place. A TLBI or an `ic` has to find it.
+- **Whoever takes a mark of its own set in use** empties its return stacks, which lead past gates. And it does not go on in the unit where it was, but by the ARM address, through a gate or a lookup: links inside a page are straight, so a loop in it would never come to a gate again.
+- The barrier of step 3 has its other half in a switch (`in_use = s`, full barrier, then gates read marks): either the taker sees the set in use, or the vCPU sees the mark gone.
+
+### 12.4 Asking: a shut gate, or an address that no table has
+
+`Walk` and `Lookup` come here with an ARM address. The set in use is `s`. **This is the only place where a mark is set.** Every walk here, and every read of ARM's entries for a set in doubt or for a log (12.12), is one by hand in the sense of rule 7: announced before its first read and withdrawn after its last, and the `dsb` of a TLBI waits for those announced before it. So a table that a walk has come to is not another's before the walk is over.
+
+1. Walk this vCPU's own tables with the right to execute: frame, global or not. A fault is walked for twice (rule 6) and is ARM's. If the mapping is larger than a page, note that in `Blocks`, as now.
+2. Find the page for (frame, address, context). None: 12.6 or 12.7 gives one. Read `life`, then `place`: `life` odd, or `place` not what was looked for: this is not the page, look on. An index may have been read just before a move.
+   **Nobody waits here for a page that goes**: a new one is made beside it. It goes only once this vCPU too has been quiet, and who asks again and again is not.
+3. If `changes[frame]` is not its `good_for`: compare first (12.5).
+4. `s[number] = 1 or 2`. If it is the first mark in its piece of 4 KiB: the piece is published for others before that, and this vCPU drops the page of zeros from its own TLB.
+5. **Full barrier.**
+6. Walk again; read `life`, `place` and `changes[frame]` again. Anything else than before: take the mark, by the rule of 12.3 with all it says of one's own set, and back to 1. The page may have been marked before, and a return stack lead into it.
+7. Find the word in `starts`, or translate it (12.6). Write the entry of the vCPU's own table, full barrier, read `life` again and look the word up in `starts` again: if `life` is another, or the word leads elsewhere now, empty the entry, back to 1.
+   Who takes a unit away stores the new `starts`, has a full barrier, and then empties the entries that still lead to that unit.
+8. Go to the entry, and not to its gate. **If this vCPU has been quiet since step 6**, as it may be when a translation needs room: only if the mark is still there and `s` is in no doubt. Otherwise back to 1.
+   If another vCPU's TLBI took the mark behind step 4 and changed nothing for this one, it goes on with a mark of 0, rightly: its second walk was later, and that TLBI's `dsb` waits for this vCPU's next `quiet`, which empties the return stacks. From then on the page is asked for again.
+
+**A shut gate never changes the link that led to it.** So where one link serves two programs that have different pages behind it, nothing goes to and fro. For the other program the runtime first looks into the vCPU's table: if that leads to a gate of another page whose mark is there, it goes to that, and asks for nothing.
+
+### 12.5 What happens when
+
+**A TLBI for all vCPUs, by address.** The guest has written its tables.
+1. As now for the x86 tables: the log. 2. **Full barrier.** 3. Find the pages of code at these addresses, widened to blocks as now. Mostly there are none, and that is all. 4. For each of them take marks (12.3): in each set of each vCPU, in use or not, that is of the TLBI's ASID, or any set if the TLBI has none, or where the mark is 2. 5. The `dsb` waits for their `left`.
+   EL1's set has the ASID that is in use, as code of one program alone may be in the high half too.
+   A range with more pages than a set has marks goes over the marks instead.
+
+**A TLBI for all vCPUs, by ASID or of everything.** 1 and 2 as above. 3. `doubt = 1` on every set of that ASID, or on all. 4. **Full barrier.** 5. Is one of them in use? Then `moments.next()`, and the `dsb` waits for that. A set not in use is waited for by nobody.
+
+**A set in doubt** is looked through by its own vCPU before it runs code by it: `doubt.swap(0)`, a full barrier, and for each mark one walk at the page's address. If it leads to the page's frame, with the right to execute and as global as before, `life` is even and `good_for` is right, the mark stays; else it is taken (12.3). Looking through never sets a mark.
+It speaks of the page that has the number *now*, so a mark from an earlier owner of the number is put right as well. A parent that forks keeps its marks so, and asks for nothing again.
+
+**A TLBI for this vCPU alone.** By address: its own marks at these pages are looked at in that way, at once in the set in use, by `doubt` in the others. By ASID or of everything: `doubt` on its own sets, and the one in use is looked through at once. **Whatever its marks say, the vCPU lets go**: it empties its return stacks and goes on by the ARM address, through a gate. Another's TLBI may have taken its mark a moment ago, with this vCPU still in the page and that one's `dsb` not there yet. No other vCPU is concerned, and none has got anything by this one's walk.
+macOS does one over the whole region of the libraries at a switch between programs of two regions. It costs one read of ARM's entry for each marked page, or, if the count says that this is too much, it takes the marks and keeps them aside, and the next ask for one of them needs that one read and no more.
+
+**An `ic` for a frame.** 1. `changes[frame] += 1`, a locked add, and so a barrier. 2. For each page that has or had this frame, which the first index of 12.8 gives by the frame alone: take the marks in all sets (12.3). 3. The `dsb` waits as above. No lock is taken. `changes` is a table of 2^16 counters by a hash of the frame, never freed: two frames with one counter cost a comparison.
+**`ic iallu`**: one counter for all, which is part of every `changes`, and `doubt` on all sets.
+
+**Comparing** (step 3 of 12.4), under the page's lock: read `changes`, copy the page, compare the words of each unit. The digest of the whole page is the short way. Same words: all units, links and entries are as they were: macOS does an `ic` for each page of code it brings in.
+Other words: if there is a page with this digest, address and context that nobody has a mark for, the frame becomes *its* place, and the old one stays without a place, for when its bytes come back. A place is given and taken with `life` odd, so that step 6 of 12.4 sees it. If there is none, and some units still match, these stay and the others go: code that a program adds to a page as it runs. If none matches, the frame gets a new page.
+**`good_for` is the last store**: behind the new `starts`, the cut of straight links to units that go, and the emptied entries. Whoever sees it right goes in at once.
+**A page without a place is given to nobody and found by its digest alone.**
+
+**A switch to another program.** 1. `in_use = s`. 2. **Full barrier.** 3. `s.doubt`? Look through it. 4. Empty EL0's return stack. 5. CR3. No link, no entry and no unit changes.
+If the vCPU has no set for the space, it takes the one used longest ago: `whose = nobody`, all marks to 0, `whose = the new one`, full barrier. Nothing is asked of others. `doubt` is never cleared but by a swap before looking through. **The memory of a piece of marks stays one for good**: a TLBI for the old space may still write a 0 there.
+If EL1 has marks of value 1, which are code of one space, they are taken at a switch. A write of TTBR1, TCR or SCTLR is `doubt` on EL1's set.
+
+**A vCPU that stops** has `in_use` at 0, and nobody waits for it. So it has let go first, as at a switch: its return stacks are empty and it keeps no address of the host's. When it goes on, it does steps 1 to 5 of a switch, to the set it had.
+
+**After every `quiet`**, and before a vCPU enters translated code again, it reads `doubt` of the sets in use. Doubt about EL0's set while EL1 runs makes `Ready` for EL0 `NOT`, so that an `ERET` in translated code comes here first, as it does now.
+
+**A drop for room** takes whole pages, an eighth of the room at a time. `asked` is written at every ask (12.4, step 4) and by nobody else, so it is never cleared. But a page that is used all the time is asked for once and never again, and would look old. So marks are taken to find out:
+a hand goes round the pages, 1/32 of the room ahead of need, and takes marks. What is used is asked for again, at the price of one ask for each vCPU, and is young then. What goes are the pages without marks that were asked for longest ago. Taken only when room is short, all those marks would come back as one wave of asks. Pages without a place go before all. If there are too few without marks, the oldest go with them.
+1. Its lock; `life` odd; its place is taken away, so that who asks for it makes a new page. TLBIs and `ic` still find this one by the indexes. 2. **Full barrier.** 3. Its marks are taken in all sets of all vCPUs. 4. Links that lead here back to their stubs; entries for its starts emptied in each vCPU's tables; its own links out of the lists of the pages they lead to, one lock at a time (12.8). 5. Out of the index by digest. 6. `left` is raised to `moments.next()`.
+7. **When all have been quiet since: out of the indexes by frame and by address, and its memory, its record and its number are free.** Nothing else is needed for the number: whoever set a mark late has seen `life` in step 6 of 12.4 and has taken it back, before its own `quiet`.
+
+**One unit goes alone** (`met_tag`, a comparison): steps 4 and 6 for that unit, inside links as well. Marks stay.
+
+### 12.6 A new unit, a new page
+
+A unit is made from bytes, so **only an `ic` can overtake it, no longer a TLBI**. 1. Read `life`, `place` and `changes[frame]`. 2. Copy the words. 3. Translate. 4. Under the page's lock: are `life` and `place` still those? If not, the page has moved or goes, and the unit has the wrong address in it: back to 1 of 12.4. Is `changes[frame]` still that, and `good_for` too? If not, compare with a new copy; keep it if it is the same.
+5. Put its links to units of the page, then the new `starts`, one store. 6. The vCPU that made it goes there by 12.4 like anybody else.
+An `ic` that comes after 4 finds the page by its frame, and takes the marks. `Recent`, the notes of the last 256 drops, goes.
+
+**A new page is in the index by address first, then by digest, then by frame, and `life` is odd until it is in all.** It goes out in the opposite order. So whoever can find it by its frame knows that a TLBI finds it by its address.
+
+### 12.7 The same page at another address
+
+Programs at random addresses (PIE), and libraries too outside macOS, have the same bytes at another address: 90 % of the pages taken over in a macOS start. Code has its own address in it (`GuestPc`, gates), so it is not shared at two addresses at once.
+
+A page is wanted at (digest, context) and another address, or in another frame:
+1. **Move one that nobody uses.** Candidates are pages with this digest and context, the one asked for longest ago first. For each set that has a mark for it, walk *that set's* tables from its root: if they still lead to the page's frame, it is in use, and the next candidate's turn. If not, the program has ended or let go of it, and the mark is taken. The walk reads memory that may be another's by now, and can only be wrong in the choice.
+   **A move takes two visits.** The first: its lock, `life` odd, its place taken away, full barrier, all marks taken once more, links in and out and entries taken away as in a drop, and then `left` raised to `moments.next()` whether there was a mark or not. For a vCPU without a mark runs a gate as well: it has read a link just before the cut, finds the gate shut, and takes the address from the gate.
+   A later visit: if all have been quiet since that `left`, change its constants and its gates' addresses, give it the new place, put it into the indexes anew, and make `life` even. Pages that lost their place earlier need the second visit alone, so these are candidates first. For the one who asks now, if there is none of these:
+2. **copy**: take the units from the file, or from those at hand, and place them, all at once. At most one in twelve needed that in a macOS start.
+
+**A wrong link must not lead to a gate, not even a shut one**: `Walk` goes on at the address that the gate names, which is that of its own page. So a move cuts all links in both directions. **What is cut is remembered**, in a second step (12.10): the exit goes back to its stub, and the page at the *other* end of the link keeps a hint: the exit, the number of the page it led to, the word. Only a move can make two addresses fit again, so only a move looks: once `life` is even again, the page takes its own hints and tries each. It fits: linked. If not, the hint goes to the other end again.
+A hint is never trusted. The exit's memory may be another unit's by now, or just being written, so linking by a hint **looks first**, under the lock of the page it is to lead to: is `life` of the exit's page even, the unit still in its `starts`, and the exit's own address the one of the word? Then as in 12.8, with the look behind the store. So nobody takes hints away when a page or a unit goes. A page has one for each exit, and 1,024 at most.
+A build of 64 files makes 120,000 to 140,000 links anew and would make 11,000: counted with links that rest over a page's sleep, which is the same thing.
+
+### 12.8 Finding without a lock, and a lock for each page
+
+**The outline is agreed with whoever has `follow`; its text is theirs.**
+- Three indexes, read without a lock: frame to its numbers, each with address and context; (digest, context) to numbers; address to numbers, for TLBIs. Buckets of one line with a sequence number. What is taken out is freed once all were quiet, so a reader may hold a number until its own `quiet`.
+- **The number is the index of the record, the lock and the mark.**
+- **A link** from an exit in page S to page T. It takes T's lock, and takes no lock of S. *Try* it; busy: go on without the link, the next pass makes it. 1. T's `life` still even, and the start still there; make the gate if there is none. 2. Claim the exit: compare-and-swap its `to` from none to T, as another vCPU may be linking it to another page at the same address, under another lock.
+  3. Into T's list; store the 4 bytes. 4. **Full barrier.** 5. Read S's `life`, and whether the unit still stands: if not, take the link out again, under the same lock.
+  **Who drops S** makes `life` odd, or marks the one unit as going; full barrier; and only then reads the `to` of each exit. If there is one, it takes that page's lock, reads `to` again, and takes the exit out of the list. So one of the two sees the other. Without that, T's list would keep an exit whose memory is somebody else's by the next cut.
+  **A cut** writes the stub's distance first, and `to` = none last.
+- **One lock at a time**, so there is no order of locks to keep. Held with interrupts off, never while waiting for another vCPU.
+- Each vCPU has a piece of the code area and of the notes for itself. Only taking a new piece has a lock for all.
+- `Known`'s key loses the space: (address, context) to entry and number, and the mark says whether it may be run.
+
+### 12.9 What becomes of what there is
+
+| Now | Then |
+|---|---|
+| `Key` with a space; units of a space, of a region, `GLOBAL` | A page's place, without a space |
+| Regions, their parts, members and notes; `Shown.parts`, `second`, `Reloc::Region` | Gone. Programs share a library's page as they share any other |
+| Sleep, waking, `by_age` of sleepers | Gone: a TLBI takes marks and touches no unit. That an `ic` finds the same words again is `good_for`; that what nobody uses makes room first is 12.5 |
+| Taking over a page from another space | At the same address there is nothing to take. At another one, 12.7 |
+| Lookup tables for each space, `idle`, `drop_tables`; `Gone`, `clear_to` | One table for each vCPU and context. No switch and no TLBI changes it, and there are so few that a drop empties its entries in all of them at once |
+| `drop_mapping`, `drop_spaces` | `unmark(addresses, asid)`, `doubt(asid)` |
+| `drop_frame`, `compare` | `changes`, `good_for`, 12.5 |
+| `Recent` | `changes` and `life` |
+| Numbers of spaces and their tickets (`Spaces`) | Only a set's `whose` |
+| Rule 4's straight links in one part of a region | Straight inside a page, and nowhere else |
+
+### 12.10 A gate is one way to ask, a mapping would be another
+
+Everything above uses the marks by four operations: `mark(set, page)`, `unmark(set, page)`, `is_marked(set, page)`, and `way_in(page, entry)`, which gives the address that links and tables hold. With **a mapping**, a page's code lies at a place worked out from its ARM address, and a mark is the present bit of that place in the set's x86 tables:
+`way_in` is the entry itself, a shut gate is a fetch fault, `unmark` also needs the vCPU's TLB, which it empties of it before it goes on, and links need no lists of who leads here. The pages, asking and its second look, `changes`, `life`, doubt, the `dsb` and rule 5 are the same.
+A page then lies at one place for each address and context, so two frames at one address in two programs need two sets of tables below the root, as they have now. So nothing outside of these four may read a mark or build a gate.
+
+**In what order.** Each step runs macOS and lands by itself.
+1. Finding without the lock (`follow`), on the keys of now, and the size of a page in its place.
+2. Marks and gates for programs' own code, one mark for each run (12.12), in place of sleep at a TLBI; keys still with a space.
+3. Marks behind a table of each x86 set. By itself it changes nothing.
+4. **The space goes out of the key**, for programs, libraries and the kernel in one step, and with it regions, parts, sleep and `Recent`; `doubt` comes. The cache keeps its one lock, the tables for each space and its comparing by frame, and a page moves as taking over does now: when nobody has a mark for it and all were quiet since `left`.
+   **This is the smallest set after which macOS runs on these pages throughout.** What follows is speed, in any order.
+5. Links that are cut by a move and remembered, and the choice of what moves (12.7).
+6. A page's units placed all at once, from the file or from units at hand (12.6, 12.7).
+7. The indexes without a lock, a lock for each page, memory for each vCPU (12.8).
+
+### 12.11 What it costs, what can end it, what is open
+
+- **Counted: how often a page would have to be asked for.** Over 10 million in 6 minutes of a desktop ends it. The only number so far: pages were put to sleep 3.96 million times in 6.5 minutes, and with a mark for each vCPU it is estimated at four times that at most, without what a switch to a space that has lost its set adds.
+- **Measured: what gates cost** (12.12). In front of every link to another page they take 2 to 4 %, which is too much, with the test in the 16 or 64 bytes before a unit 0.5 to 2 %. In front of links between runs alone: python and lua 0.2 % by the lower quartile and 0.0 by the least, SQLite 0.8 and 0.5.
+- **Memory, for 8 vCPUs and 100 programs**: at most 64 sets for each vCPU, each with 12 KiB of tables and up to 36 KiB of marks, so 24 MiB at most, and 8 to 16 where programs' marks lie in few pieces.
+- **Open: how many gates are passed in a loop or a fall-through over a page's border.** Such a pair could do with one test for each round. Only if the trial shows it.
+- **Open: a set in doubt with many marks.** One walk is a read or two. At 1,000 marks that may be 20 to 50 us, some hundred times a second on macOS. The count of marks for each such TLBI decides between looking through and keeping aside (12.5).
+- **Open: a process that goes to another vCPU** asks for its pages again there. An ARM CPU has the same misses, at a walk each. Setting the marks of a page's neighbours in the same go, one read each, would take most of it. Only after the count.
+- **Open: the vCPU's one lookup table**, for programs that have different pages at one address: each has the entry written over by the other. The look at the table (12.4) doesn't help there. If the count shows it, programs get tables by a few bits of their ASID. Until then each space keeps its own, as now. A miss there costs a look into `Known` for a page whose mark is there, and no walk.
+
+**How it is checked.** The order model has the property at the top as its rule: a vCPU runs a page only if its *own* TLB could have it. The allowance for what others' TLBs have goes, for all kinds of pages, and whole local flushes are among its histories. It gets a step at each load and store that 12.2 calls lock-free.
+Histories to begin with: a mark set by a walk that a TLBI overtook; two TLBIs for one page, the second of which finds no mark while a vCPU is still in the page; the same with a drop for room, a move or an `ic` as the first; doubt set while a set is being looked through; a set taken for another space during a TLBI for the old one; a number given again with a mark still in a set not in use; an `ic` between a unit's copy and its `starts`; a page moved while a vCPU is still in it; an index read just before a move; a vCPU that takes a mark of the page whose loop it is in; code that changed while no program had it; a global page and a TLBI for another ASID.
+The cache's random tests hold the units, links and constants to a plain model, and compare each unit's own address at every run.
+
+### 12.12 A mark for a run of pages
+
+**Why.** A gate behind every jump to another page costs 2 to 4 % (Core Ultra 9 275HX, whole programs in a process, both builds in turns, lower quartile: python 1.9, lua 3.2, SQLite 3.9, tcc 1.5, awk 3.1), nearly all of it for one more taken branch. Nearly all of these jumps lead to a page of the same file.
+
+**A run** is the pages of code of one context that lie in one last-level table of ARM's (32 MiB with pages of 16 KiB) and always go together. **It has the number, not the page**, and a mark says: this vCPU, in this space, has found *every page of the run* by a walk of its own. So links inside a run are straight, and only lookup tables and links from other runs lead to gates.
+The property of 12 stays as it is: no vCPU is given what its own walk didn't find.
+
+**A run has a log** of its pages that somebody has to look at again: each entry is a page and nothing more, and each set of marks notes how far it has read. The log is a ring of 64. Whoever is further behind looks at every page of the run.
+
+| What | What it does to the run |
+|---|---|
+| A page comes to it, or wakes | It goes into the index by address and into the log; the marks of all sets but the one in use of the vCPU that brings it are taken, by 12.3; full barrier; **then that vCPU walks to it again** and reads `changes` again, as it may have the run's mark already. Something else: the page leaves the run before anybody goes in. **A straight link to the page is made only once all have been quiet since the marks went**: until that, a vCPU may still be in the run that has not walked to it. Until then a link goes to its gate, which is shut for those |
+| A TLBI by address for one of its pages | Into the log; all marks are taken, as a page's were in 12.5. Nothing else: links, entries and units stay |
+| `doubt`, a TLBI of everything | As in 12.5, for every page of each run that has a mark |
+| An `ic` for the frame of a page | Into the log, and the marks are taken. Who asks compares first |
+| **Asking** (12.4) for a page of a run whose mark is not there | Steps 1 to 3 for that page. Then for each other page of the log that this set hasn't read: one read of ARM's entry, in the last-level table that step 1 has found, still in the same walk as rule 7 sees it. If it still leads to the page's frame, with the right to execute, it stands. Then the mark, the barrier, and step 6 for the log: has anything come to it? Then back to 1 |
+| Such a page does not stand, or the log names it 8 times | **It leaves the run**, for all. While it still has the run's number: cut the straight links to it and out of it, and empty its entries, as their gates test that number; full barrier; `left` of the run it gets = `moments.next()`; only then its number is that of a run of its own, and new gates are made. The asker needs not wait for anybody, but the next TLBI for this page does: a vCPU with the old run's mark may still be in it |
+| A drop of the page for room | Its ways in and out are cut, `left` is raised, and it goes when that has passed, by 12.5. The run keeps its number and its marks. The hand that takes marks to find out what is used takes those of a whole run |
+
+**The mark is 2 if any page of the run is global**, so that no TLBI for another ASID passes over it.
+
+**What it costs.** A TLBI for a page of code costs each vCPU in that space one ask at its next entry into the run, with a read for the page itself. That is the number of asks of 12.4, and not more: a TLBI for *any* page of the run shuts all of it, but opens it again by one read.
+What gets worse: the ask comes to a vCPU that runs in the run and would not have needed that page. The count that tells: asks for each TLBI that hits a page of code.
+
+**Programs that differ.** Two programs can have the same page beside different others: a library's text beside another library. Then the run is right for one of them only. The second to ask finds a page that does not stand, and that page leaves the run. So runs get smaller until they are what always goes together, once and for good, and a run is never given to a program that has not all of it.
+To begin with, a run is made for each (space, context, last-level table), as keys have a space in step 2. In step 3, for each (digest of the first page that came, context, table's address).
