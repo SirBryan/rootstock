@@ -1914,8 +1914,14 @@ impl View {
         let index = |va: u64| (va >> shift) as usize % WORDS;
         let (first, end) = (index(va), index(last) + 1);
         let start = va >> shift >> 9 << 9 << shift;
-        let lines = !0 << (first / LINE) & !0 >> (63 - (end - 1) / LINE);
-        let mut filled = h.load(self.about + ABOUT * table + FILLED) & lines;
+        let lines: u64 = !0 << (first / LINE) & !0 >> (63 - (end - 1) / LINE);
+        // A line without entries is 0, so a single one is read itself, not first what says whether it has some: both are in no cache
+        // mostly, and a `TLBI` is for one page mostly.
+        let mut filled = if lines.is_power_of_two() {
+            lines
+        } else {
+            h.load(self.about + ABOUT * table + FILLED) & lines
+        };
         while filled != 0 {
             let line = filled.trailing_zeros() as usize * LINE;
             filled &= filled - 1;

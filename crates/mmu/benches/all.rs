@@ -1,4 +1,5 @@
-//! What a `TLBI` of all for one vCPU costs: `cargo bench -p mmu --bench all --profile dist`, a few seconds.
+//! What a `TLBI` of all for one vCPU costs, and one of a page or of a range: `cargo bench -p mmu --bench all --profile dist`, a few
+//! seconds.
 //!
 //! macOS 27's kernel does one at most switches between programs. The shape is that of one start with Safari opened three
 //! times (2026-12-26): 606 x86 tables of the last level for the kernel and 161 blocks of 32 MiB, some 105 for each of two programs
@@ -45,6 +46,8 @@ const PROGRAM: u64 = 1 << 36;
 /// A page or, without bit 1, a block of normal memory that EL1 may write.
 const LEAF: u64 = 1 << 10;
 const TABLE: u64 = 3;
+/// So many `TLBI`s in a row, each for another place.
+const OPS: usize = 16;
 
 struct Machine {
     words: Vec<AtomicU64>,
@@ -52,6 +55,8 @@ struct Machine {
     arm: Vec<AtomicU64>,
     /// How many of their words were read, if they are counted.
     read: AtomicU64,
+    /// The same of the x86 tables and what is about them.
+    loaded: AtomicU64,
     is_counted: AtomicBool,
 }
 
@@ -66,6 +71,9 @@ impl Tables for Machine {
 
 impl Hardware for Machine {
     fn load(&self, word: usize) -> u64 {
+        if self.is_counted.load(Relaxed) {
+            self.loaded.fetch_add(1, Relaxed);
+        }
         self.words[word].load(Acquire)
     }
     fn store(&self, word: usize, value: u64) {
@@ -227,6 +235,7 @@ fn main() {
         words: zeros(shape.words()),
         arm: zeros(POOL as usize / 8),
         read: AtomicU64::new(0),
+        loaded: AtomicU64::new(0),
         is_counted: AtomicBool::new(false),
     };
     let mut random = Random(1);
@@ -351,5 +360,43 @@ fn main() {
             }
             println!();
         }
+    }
+
+    machine.loaded.store(0, Relaxed);
+    println!(
+        "\nLeast, middle and most of 200 rounds in nanoseconds, for each of {OPS} with what they look at in no cache, and the words of x86 tables"
+    );
+    let own = programs[case.now].1.clone();
+    for (what, all, len) in [
+        ("a page of the kernel", &pages, PAGE),
+        ("a page of the program", &own, PAGE),
+        ("2 MiB of the kernel", &pages, LARGE),
+        ("32 MiB of the program", &own, PART),
+        ("256 MiB of the program", &own, 8 * PART),
+    ] {
+        let mut times = Vec::new();
+        for round in 0..=200 {
+            let mut of = || all[random.below(all.len() as u64) as usize];
+            let ops: [u64; OPS] = core::array::from_fn(|_| of() & !(len.min(PART) - 1));
+            all.iter().for_each(|&va| case.fill(va, Access::Read));
+            spoil();
+            // The last is counted.
+            machine.is_counted.store(round == 200, Relaxed);
+            let start = Instant::now();
+            for va in ops {
+                let asid = None;
+                case.shadow
+                    .invalidate(&machine, Op::Range { asid, va, len });
+                case.shadow.finish(&machine, 0);
+            }
+            let took = start.elapsed();
+            if round < 200 {
+                times.push(took.as_secs_f64() * 1e9 / OPS as f64);
+            }
+            machine.is_counted.store(false, Relaxed);
+        }
+        let [least, middle, most] = middle(times);
+        let loaded = machine.loaded.swap(0, Relaxed) as f64 / OPS as f64;
+        println!("{what:34}{least:9.0} {middle:6.0} {most:6.0} {loaded:7.1}");
     }
 }
