@@ -609,6 +609,73 @@ fn a_vcpu_that_a_tlbi_overtakes_on_its_walk_walks_again() {
     assert_eq!((found, b.cache.tally().split), (Some(to), 1));
 }
 
+/// The first to come to a page brings it to a run. A `TLBI` for a whole space takes no lock that he has.
+#[test]
+fn who_brings_a_page_to_a_run_walks_again_if_a_tlbi_overtakes_him() {
+    let (b, marks) = marking();
+    let unit = image(&piece(0, 0));
+    b.cache
+        .place(key(2, B), b.cache.now(), None, &unit, &b.at)
+        .unwrap();
+    let mut walks = 0;
+    let found = b.cache.find(1, &key(2, B), 0, b.cache.now(), |pages| {
+        walks += 1;
+        if walks == 1 {
+            all(pages);
+            b.cache.forget(None, only(5), EVERYWHERE);
+        }
+    });
+    assert_eq!((found, walks), (None, 2));
+    assert_eq!(marks[1][0].load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_page_beside_that_one_asid_has_leaves_a_run_that_is_common() {
+    let (b, _) = marking();
+    let [one, other] = [key(1, A), key(2, B)];
+    for key in [one, other] {
+        let unit = image(&piece(0, 0));
+        b.cache
+            .place(key, b.cache.now(), None, &unit, &b.at)
+            .unwrap();
+    }
+    let walk = |cpu, key, is_apart: bool| {
+        let look = |pages: &mut [Asked]| {
+            for page in pages {
+                page.found = Some(Mapping {
+                    global: !is_apart || page.key == one,
+                    ..Mapping::PAGE
+                });
+            }
+        };
+        b.cache.find(cpu, key, 0, b.cache.now(), look).unwrap()
+    };
+    let run = |key| b.cache.inner.lock().number(key);
+    walk(0, &one, false);
+    walk(0, &other, false);
+    assert_eq!(run(&one), run(&other));
+    walk(1, &one, true);
+    assert_ne!(run(&one), run(&other));
+}
+
+#[test]
+fn a_vcpu_gets_no_mark_of_a_run_that_goes_while_it_walks() {
+    let (b, marks) = marking();
+    b.place(key(2, B), &piece(0, 0)).unwrap();
+    let found = b.cache.find(1, &key(2, B), 0, b.cache.now(), |pages| {
+        all(pages);
+        b.cache.drop_frame(2);
+    });
+    assert_eq!(found, None);
+    assert_eq!(marks[1][0].load(Ordering::SeqCst), 0);
+    // The number is given again.
+    (0..2).for_each(|cpu| b.cache.quiet(cpu));
+    b.place(key(3, A), &piece(0, 0)).unwrap();
+    assert_eq!(marks[0][0].load(Ordering::SeqCst), 1);
+    let gone = b.cache.find(1, &key(3, A), 0, b.cache.now(), |_| {});
+    assert_eq!(gone, None);
+}
+
 #[test]
 fn a_tlbi_waits_for_who_had_to_forget_a_mark_before_it_and_may_be_there_still() {
     let (b, _) = marking();
@@ -627,6 +694,39 @@ fn a_tlbi_waits_for_who_had_to_forget_a_mark_before_it_and_may_be_there_still() 
     assert_eq!(b.cache.tally().unmarked, 0);
     b.cache.quiet(1);
     assert!(b.cache.passed(moment));
+}
+
+#[test]
+fn a_tlbi_for_a_page_that_left_its_run_waits_for_who_may_be_there_since_before() {
+    type Act = fn(&Cache) -> Moment;
+    let acts: [Act; 2] = [
+        |cache| cache.forget(None, only(5), EVERYWHERE),
+        |cache| cache.unmark(Some(&only(5)), B..=B),
+    ];
+    for act in acts {
+        let (b, _) = marking();
+        b.cache.go_to(2, SpaceId(6));
+        for key in [key(1, A), key(2, B)] {
+            b.place(key, &piece(0, 0)).unwrap();
+        }
+        let its = b.cache.find(1, &key(2, B), 0, b.cache.now(), all);
+        assert!(its.is_some());
+        act(&b.cache);
+        let others = || [0, 2].map(|cpu| b.cache.quiet(cpu));
+        others();
+        let one_of_them = |pages: &mut [Asked]| {
+            for page in pages {
+                page.found = (page.key.frame == 2).then_some(Mapping::PAGE);
+            }
+        };
+        let its = b.cache.find(2, &key(2, B), 0, b.cache.now(), one_of_them);
+        assert!(its.is_some() && b.cache.tally().split == 1);
+        let moment = b.cache.unmark(Some(&only(5)), A..=A);
+        others();
+        assert!(!b.cache.passed(moment), "vCPU 1 may be there");
+        b.cache.quiet(1);
+        assert!(b.cache.passed(moment));
+    }
 }
 
 #[test]
