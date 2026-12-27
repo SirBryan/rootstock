@@ -205,6 +205,7 @@ extern "C" fn main() {
     measure("an interrupt to itself, taken and ended", 20, || {
         interrupts(0)
     });
+    cold(memory, "an interrupt to itself, cold", || interrupt(0));
     // SAFETY: a register of the serial port, whose read changes nothing.
     let flags = || unsafe { reach::<u32>(FLAGS).read_volatile() };
     measure("a read of a device", 10, || {
@@ -267,13 +268,15 @@ fn traps(name: &'static str, times: u64, mut each: impl FnMut()) {
 
 /// 20 interrupts, each taken by the vCPU before the next.
 fn interrupts(to: usize) {
+    (0..20).for_each(|_| interrupt(to));
+}
+
+fn interrupt(to: usize) {
     let taken = &TAKEN[to].0;
-    for _ in 0..20 {
-        let before = taken.load(SeqCst);
-        send(8, 1 << to);
-        while taken.load(SeqCst) == before {
-            spin_loop();
-        }
+    let before = taken.load(SeqCst);
+    send(8, 1 << to);
+    while taken.load(SeqCst) == before {
+        spin_loop();
     }
 }
 
@@ -283,7 +286,7 @@ fn cold(memory: u64, name: &'static str, mut once: impl FnMut()) {
     let mut each = || {
         for at in (memory..memory + CACHES).step_by(64) {
             // SAFETY: memory of ours.
-            black_box(unsafe { (at as *const u64).read_volatile() });
+            black_box(unsafe { reach::<u64>(at).read_volatile() });
         }
         let since = now();
         once();

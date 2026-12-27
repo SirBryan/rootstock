@@ -412,13 +412,15 @@ fn leaf(page: u64) -> *mut u64 {
 
 /// 20 interrupts, each taken by the vCPU before the next.
 fn interrupts(other: &PerCpu) {
+    (0..20).for_each(|_| one(other));
+}
+
+fn one(other: &PerCpu) {
     let taken = &other.taken[usize::from(apic::REQUEST) - 0xe0];
-    for _ in 0..20 {
-        let before = taken.load(SeqCst);
-        apic::send(other.number, apic::REQUEST);
-        while taken.load(SeqCst) == before {
-            spin_loop();
-        }
+    let before = taken.load(SeqCst);
+    apic::send(other.number, apic::REQUEST);
+    while taken.load(SeqCst) == before {
+        spin_loop();
     }
 }
 
@@ -513,6 +515,17 @@ pub(super) fn events(number: u32) -> ! {
     measure("an interrupt to itself, taken and ended", 20, || {
         interrupts(me());
     });
+    let memory = caches();
+    let cold = |name, once: &dyn Fn()| {
+        sample(name, 1, || {
+            read(memory, CACHES);
+            let since = now();
+            once();
+            now() - since
+        });
+    };
+    cold("nothing, cold", &|| {});
+    cold("an interrupt to itself, cold", &|| one(me()));
     let flags = window(start::boot().guest_physical(FLAGS)).cast::<u32>();
     measure("a read of a device", 10, || {
         for _ in 0..10 {
