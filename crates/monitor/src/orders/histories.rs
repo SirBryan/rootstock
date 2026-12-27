@@ -25,6 +25,9 @@ const fn frame(n: u64) -> u64 {
     0x300_0000 + n * PAGE
 }
 
+/// What a [`block`] leads to.
+const LARGE: u64 = 0x800_0000;
+
 /// The entry that leads to a table of the last level, or none.
 const fn to(part: Option<u64>) -> u64 {
     match part {
@@ -733,7 +736,6 @@ fn programs_with_one_asid_take_turns() {
 /// or the block one for one of its addresses.
 #[test]
 fn pages_that_are_joined_or_split_are_found_as_they_are_now() {
-    const LARGE: u64 = 0x800_0000;
     for global in [false, GLOBAL] {
         for (joins, all) in [
             (true, EVERYWHERE),
@@ -1798,6 +1800,57 @@ fn an_entry_for_two_programs_is_shut_for_the_one_whose_page_changed() {
     }
 }
 
+/// Some have a page by an entry of its own, and others the same one by a [`block`]. The `TLBI` for the block names another page
+/// of it: who had it by that finds what is there now, and the others may keep it. Any of them is the first to come, and with
+/// or without the page beside it.
+#[test]
+fn a_page_that_some_have_by_a_block_goes_with_a_tlbi_for_another_page_of_it() {
+    let runs = [Run(0), Run(PAGE), Run(FAR), Run(0)];
+    for global in [false, GLOBAL] {
+        let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], global);
+        for n in 0..PAGES {
+            words.insert(last(0) + n * 8, page(LARGE + n * PAGE, global));
+        }
+        words.insert(root(1), block(LARGE, global));
+        let drops = [Some(2), None].map(|asid| Drop::Page {
+            va: 3 * PAGE,
+            asid,
+            last: false,
+        });
+        for (drop, all) in [
+            (drops[0], EVERYWHERE),
+            (drops[1], EVERYWHERE),
+            (Drop::Asid(2), EVERYWHERE),
+            (drops[0], All::Here),
+        ] {
+            let change = [
+                Write(root(1), 0),
+                Dsb,
+                Tlbi(drop, all),
+                Dsb,
+                Write(root(1), to(Some(1))),
+                Dsb,
+            ];
+            let turn = |to| [&[Do::Program(to)][..], &runs].concat();
+            // Who has it by its own entry comes first, last, or whenever; and who changes it has had it by either.
+            for (first, second) in [
+                (&[Tell][..], &[Await(1)][..]),
+                (&[Await(1)], &[Tell]),
+                (&[], &[]),
+            ] {
+                let by_page = [&runs[..], first, &runs, &turn(B), &turn(A)].concat();
+                let by_block = [&runs[..], second, &change, &runs, &turn(A), &turn(B)].concat();
+                let beside = [&turn(A)[..], &turn(B), &turn(A), &turn(B)].concat();
+                hold_some(&History {
+                    words: words.clone(),
+                    cpus: vec![(A, by_page), (B, by_block), (C, beside)],
+                    units: 48,
+                });
+            }
+        }
+    }
+}
+
 /// EL0 and EL1 run code at one address, of one program after the other.
 #[test]
 fn an_entry_of_one_level_is_not_the_other_levels() {
@@ -1850,11 +1903,18 @@ fn el1_finds_a_page_of_one_asid_again_under_the_next() {
     let goes = [turn(B), turn(A), turn(B)].concat();
     let all = [all_at(AT, EVERYWHERE), Dsb];
     let its = [Tlbi(Drop::Asid(1), EVERYWHERE), Dsb];
+    let its_page = Drop::Page {
+        va: AT,
+        asid: Some(1),
+        last: true,
+    };
+    let its_page = [Tlbi(its_page, EVERYWHERE), Dsb];
     for (before, drops) in [
         (false, &[][..]),
         (GLOBAL, &all),
         (false, &all),
         (false, &its),
+        (false, &its_page),
     ] {
         let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
         words.insert(KERNEL_TABLE + 8, page(frame(8), before));
@@ -1918,7 +1978,7 @@ impl Random {
     }
 }
 
-/// Of so many tables of the last level the first are for pages that are global.
+/// Of so many tables of the last level the first are for pages that are global, as is a [`block`] in such a history.
 const TABLES: u64 = 3;
 const PROGRAMS: [Program; 4] = [(1, root(0)), (2, root(1)), (1, root(2)), (3, root(1))];
 
@@ -1934,15 +1994,26 @@ fn kernel_step(random: &mut Random, global: bool, list: &mut Vec<Do>) {
     match random.below(10) {
         0..4 => {
             let n = random.below(TABLES);
-            let its = page(frame(random.below(6)), global && n < 2);
+            let at = random.below(PAGES);
+            // The same page as in a block, now and then.
+            let its = match random.below(8) {
+                n @ 0..6 => frame(n),
+                _ => LARGE + at * PAGE,
+            };
+            let its = page(its, global && n < 2);
             let entry = if random.one_in(5) { 0 } else { its };
-            list.push(Write(last(n) + random.below(PAGES) * 8, entry));
+            list.push(Write(last(n) + at * 8, entry));
         }
         4..7 => {
             let part = (!random.one_in(4)).then(|| random.below(TABLES));
+            let entry = if random.one_in(4) {
+                block(LARGE, global)
+            } else {
+                to(part)
+            };
             list.push(Write(
                 root(random.below(3)) + random.below(PARTS) * 8,
-                to(part),
+                entry,
             ));
         }
         7 => {
