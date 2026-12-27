@@ -22,6 +22,7 @@ use cache::{
     Addresses, Asked, Cache, ExitId, Found, Image, Key, Look, Middle, Moment, Origin, PlaceError,
     SiteId, Table, Walks, WayBack,
 };
+use regret::Bound;
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
 use unit::{Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
 
@@ -116,6 +117,19 @@ impl Came {
     /// runtime takes more than a microsecond, and making a unit some 20 (Zen 4, `dist`, December 2026). So by the time that a
     /// place has cost what its unit does it gets that, and what comes back seldom never does.
     const OFTEN: u8 = 16;
+
+    /// Notes it, for vCPU `number`.
+    fn keep(self, places: &mut [Option<Came>], number: usize) {
+        let its = (self.pc, self.ctx);
+        let old = places[place_of(self.pc)].replace(self);
+        if let Some(old) = old.filter(|old| (old.pc, old.ctx) != its) {
+            regret::thrown(Bound::Places, Came::name(number, old.pc, old.ctx));
+        }
+    }
+
+    fn name(number: usize, pc: u64, ctx: Ctx) -> u64 {
+        regret::hash(&[number as u64, pc, ctx.0.into()])
+    }
 }
 
 /// Who has the vCPU come for the code of an address.
@@ -416,14 +430,15 @@ impl<'a> Runtime<'a> {
                 // SAFETY: this vCPU asks nobody and waits for nobody in between, so it is not quiet.
                 let (place, row) = unsafe { cache.row_near(&near, word) }?;
                 let (pc, ctx) = (vcpu.cpu.pc, key.ctx);
-                places[place_of(pc)] = Some(Came {
+                let new = Came {
                     pc,
                     ctx,
                     place,
                     flags: row.row.flags,
                     times: times + 1,
                     moves: exits.moves(&row),
-                });
+                };
+                new.keep(places, number);
                 registers::has_flags(&vcpu.cpu, row.row.flags).then_some(Start::Row)
             };
             if let Some(found) = find_first(host) {
@@ -456,7 +471,13 @@ impl<'a> Runtime<'a> {
             let kept = self.kept.map(|kept| {
                 let digest = || {
                     let known = self.cache.digest(&key);
-                    known.unwrap_or_else(|| PageDigest::of(words))
+                    known.unwrap_or_else(|| {
+                        let since = regret::now();
+                        let digest = PageDigest::of(words);
+                        let name = regret::hash(&[key.frame]);
+                        regret::needed(Bound::Digests, name).took(since);
+                        digest
+                    })
                 };
                 (kept, host.part(Part::Find, digest))
             });
@@ -558,6 +579,7 @@ impl<'a> Runtime<'a> {
     /// Whether the vCPU may go on at a known place without a walk.
     fn again(&mut self, cpu: &Cpu, ctx: Ctx) -> bool {
         let Some(came) = came(&mut self.places, cpu.pc, ctx) else {
+            regret::needed(Bound::Places, Came::name(self.number, cpu.pc, ctx)).cost(0);
             return false;
         };
         // SAFETY: it goes there now, or not at all.
@@ -580,14 +602,15 @@ impl<'a> Runtime<'a> {
             return;
         }
         let times = known.map_or(0, |came| came.times);
-        self.places[place_of(pc)] = Some(Came {
+        let new = Came {
             pc,
             ctx,
             place,
             flags: origin.row.flags,
             times,
             moves: moves.clone(),
-        });
+        };
+        new.keep(&mut self.places, self.number);
     }
 
     /// Has all the units of a page at once that this start made for it elsewhere, or before the page's had to go. One by one,

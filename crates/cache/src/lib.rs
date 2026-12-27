@@ -1555,12 +1555,26 @@ impl Cache {
             // Spread, as copies of a program have their words at the same offsets.
             let place = at.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - MET.ilog2());
             let last = core::mem::replace(&mut inner.met[place as usize], at | 1);
-            if last != at | 1 && !at_once {
-                return false;
+            if last != at | 1 {
+                if last != 0 {
+                    regret::thrown(regret::Bound::Met, regret::hash(&[last]));
+                }
+                regret::needed(regret::Bound::Met, regret::hash(&[at | 1])).cost(0);
+                if !at_once {
+                    return false;
+                }
             }
-            if inner.tagged.len() >= inner.most_remembered() {
+            let (now, most) = (inner.tagged.len(), inner.most_remembered());
+            regret::filled(regret::Bound::Tagged, now as u64, most as u64);
+            if now >= most {
+                if regret::ON {
+                    let name = |&frame: &u64| regret::hash(&[frame]);
+                    let gone = inner.tagged.keys().map(name);
+                    gone.for_each(|gone| regret::thrown(regret::Bound::Tagged, gone));
+                }
                 inner.tagged.clear();
             }
+            regret::needed(regret::Bound::Tagged, regret::hash(&[frame])).cost(0);
             let words = inner.tagged.get_or_insert_with(frame, Vec::new);
             if let Err(at) = words.binary_search(&word) {
                 words.insert(at, word);
@@ -3063,7 +3077,15 @@ impl Inner {
     fn remember(&mut self, key: &Key) {
         let digest = self.code_at(key).and_then(Code::digest);
         let used = self.pages.get(key).map_or(0, |page| page.used);
-        if self.made_room.len() >= self.most_remembered() {
+        let (now, most) = (self.made_room.len(), self.most_remembered());
+        regret::filled(regret::Bound::Digests, now as u64, most as u64);
+        if now >= most {
+            if regret::ON {
+                let frames = self.made_room.keys();
+                frames.for_each(|&frame| {
+                    regret::thrown(regret::Bound::Digests, regret::hash(&[frame]))
+                });
+            }
             self.made_room.clear();
         }
         let gone = Gone { digest, used: 0 };

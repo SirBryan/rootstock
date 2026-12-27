@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 el1.workspace = true
+regret.workspace = true
 
 [[bench]]
 name = "all"

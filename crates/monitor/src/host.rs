@@ -19,6 +19,7 @@ use cache::{Asked, Cache, Look, Moment, Origin, UnitId};
 use el1::psci::{self, Call, Switch};
 use el1::{Effect, Place, Trap};
 use mmu::{Access, Failed, Filled, Half, Key, Leaf, Op, Refused, Regime, Registers, Shadow};
+use regret::Bound;
 use runtime::{
     AfterFault, Aside, CodePage, Exception, Fault, Frame, Homes, Host, Left, Memory, Next,
     PAGE_WORDS, Part, Runtime, Stopped, SysReg, Translate, Undone,
@@ -568,7 +569,12 @@ impl Monitor {
             set[..=at].rotate_right(1);
         } else {
             set.rotate_right(1);
-            set[0] = None;
+            if let Some(old) = set[0].take() {
+                regret::thrown(
+                    Bound::Faults,
+                    regret::hash(&[self.here.number as u64, old.rip]),
+                );
+            }
         }
         // SAFETY: the caller's word.
         let still = |known: &Known| unsafe { cache().still(known.unit, known.word) };
@@ -577,6 +583,7 @@ impl Monitor {
         {
             pc
         } else {
+            let since = regret::now();
             // SAFETY: as above.
             let origin = unsafe { cache().origin(rip) }?;
             set[0] = Some(Known {
@@ -589,6 +596,8 @@ impl Monitor {
                 homes: Homes::of(&origin, homes())?,
                 inst: a64::decode(origin.instruction?),
             });
+            let name = regret::hash(&[self.here.number as u64, rip]);
+            regret::needed(Bound::Faults, name).took(since);
             origin.pc
         };
         Some((set[0].as_ref()?, pc))
@@ -604,8 +613,15 @@ impl Monitor {
         // SAFETY: the caller's word.
         let still = |it: &Reached| it.rip == rip && unsafe { cache().still(it.unit, 0) }.is_some();
         if !self.reached[at].as_ref().is_some_and(still) {
+            let since = regret::now();
+            let name = |rip| regret::hash(&[self.here.number as u64, rip]);
             // SAFETY: the same.
-            self.reached[at] = Some(unsafe { Reached::find(rip) }?);
+            let new = unsafe { Reached::find(rip) }?;
+            let old = self.reached[at].replace(new);
+            if let Some(old) = old.filter(|old| old.rip != rip) {
+                regret::thrown(Bound::Reached, name(old.rip));
+            }
+            regret::needed(Bound::Reached, name(rip)).took(since);
         }
         self.reached[at].as_ref()?.site.as_ref()
     }
@@ -657,17 +673,29 @@ impl Monitor {
     /// Remembers where an exception that is about to be taken stops the vCPU, whose state is that at the row's start.
     pub(crate) fn stops_at(&mut self, vcpu: &Vcpu, place: Option<cache::Middle>, homes: Homes) {
         let pc = vcpu.cpu.pc;
-        self.stops[stop_of(pc)] = place.map(|place| Stop {
+        let new = place.map(|place| Stop {
             pc,
             ctx: ctx(vcpu),
             place,
             homes,
         });
+        let old = replace(&mut self.stops[stop_of(pc)], new);
+        if let Some(old) = old.filter(|old| (old.pc, old.ctx) != (pc, ctx(vcpu))) {
+            regret::thrown(Bound::Stops, self.stop_name(old.pc, old.ctx));
+        }
+    }
+
+    fn stop_name(&self, pc: u64, ctx: Ctx) -> u64 {
+        regret::hash(&[self.here.number as u64, pc, ctx.0.into()])
     }
 
     /// Whether an `ERET` to `pc` leads to such a place, and the vCPU can go there as it is.
     pub(crate) fn stopped_at(&self, vcpu: &Vcpu, pc: u64) -> bool {
-        self.stop(vcpu, pc).is_some_and(|stop| {
+        let stop = self.stop(vcpu, pc);
+        if regret::ON && stop.is_none() {
+            regret::needed(Bound::Stops, self.stop_name(pc, ctx(vcpu))).cost(0);
+        }
+        stop.is_some_and(|stop| {
             // SAFETY: the vCPU is between two units, and goes there now or not at all.
             stop.homes.have_flags(&vcpu.cpu)
                 && unsafe { cache().again(self.here.number, &stop.place) }

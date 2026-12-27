@@ -45,6 +45,37 @@ bounds! {
     Profiles "profiles at hand" [],
     /// The same of units of several pages.
     Regions "units of several pages at hand" [],
+    /// A page in a vCPU's x86 tables, whose program's tables went for another program's. The cost is that of the fault that has it
+    /// again, from the walk of ARM's tables on.
+    Spaces "pages of programs beyond those with tables" ["mmu/shadow.rs SETS"],
+    /// The same, and it went as the vCPU had no frames left for tables.
+    Frames "pages for want of frames for tables" [],
+    /// The same, and it went as its program had missed too many `TLBI`s to follow them all.
+    Missed "pages of programs that missed too many TLBIs" ["mmu/shadow.rs RECENT"],
+    /// The walk to a device's page, which another one's took the place of. The cost is that of the next walk there.
+    Devices "walks to pages of devices" ["mmu/shadow.rs DEVICES"],
+    /// 32 MiB with global pages that got no place. From then on a `TLBI` for one program is for all, so what this costs is with the pages.
+    Libraries "places of what programs share" ["mmu/shadow/origins.rs PLACES"],
+    /// What a vCPU knows of an instruction that it leaves the code at, for the runtime. The cost is that of finding it out.
+    Exits "places that vCPUs leave code at" ["runtime/exits.rs SETS", "runtime/exits.rs WAYS"],
+    /// The same, for a fault.
+    Faults "places that fault" ["monitor/host.rs KNOWN"],
+    /// The same, for an access to a device.
+    Reached "places that reach devices" ["monitor/host.rs REACHED"],
+    /// Where an exception stopped a vCPU in the middle of a unit. What it costs isn't known: the way back goes by the runtime.
+    Stops "places that exceptions stopped at" ["monitor/host.rs STOPS"],
+    /// The same, for the runtime. The way back takes a walk and a lookup.
+    Places "places that vCPUs come back to" ["runtime/lib.rs PLACES"],
+    /// Parts of the kernel's half that got no place, so that a `TLBI` of all for one vCPU goes through all of them. What that costs isn't
+    /// known.
+    Parts "parts of the kernel's half" ["mmu/shadow/places.rs MOST"],
+    /// The digest of a page whose units went. All go at once. The cost is that of reading the page again.
+    Digests "digests of pages that made room" ["cache/lib.rs REMEMBERED"],
+    /// The words of a page that need help for a tag in an address, which its units are made without. All go at once. What it costs isn't
+    /// known: they are met once more, each with a unit that goes and is made again.
+    Tagged "pages with words that met tags" [],
+    /// A word that was met once so. The cost isn't known: the runtime helps once more.
+    Met "words that met a tag once" ["cache/lib.rs MET"],
 }
 
 /// Cycles of the CPU's clock, or 0 if nothing is counted.

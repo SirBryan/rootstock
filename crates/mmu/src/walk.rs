@@ -138,7 +138,7 @@ pub(crate) struct Known {
     says: [u64; 4],
     /// The last ones are there more than once if they are fewer.
     entries: [(u64, u64); LEVELS],
-    leaf: Leaf,
+    pub(crate) leaf: Leaf,
     /// Whether it was EL0's, which has no way at all into some halves.
     user: bool,
     /// What it allows: a bit for each [`Known::may`].

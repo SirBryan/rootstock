@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 
 use cache::{Cache, Origin};
+use regret::Bound;
 use state::Plan;
 use unit::FlagsAt;
 
@@ -63,6 +64,11 @@ impl<'a> Exits<'a> {
         }
     }
 
+    /// Of one vCPU's own.
+    fn name(&self, host: u64) -> u64 {
+        regret::hash(&[self.kept.as_ptr().addr() as u64, host])
+    }
+
     fn set(&mut self, host: u64) -> &mut Set {
         &mut self.kept[(host ^ host >> 7 ^ host >> 14) as usize % SETS]
     }
@@ -96,14 +102,17 @@ impl<'a> Exits<'a> {
                 return Some(exit);
             }
         }
+        let since = regret::now();
         // SAFETY: as above.
         let origin = unsafe { cache.origin(host) }?;
-        Some(Box::new(Exit {
+        let exit = Box::new(Exit {
             host,
             moves: self.moves(&origin),
             origin,
             behind: None,
-        }))
+        });
+        regret::needed(Bound::Exits, self.name(host)).took(since);
+        Some(exit)
     }
 
     pub(crate) fn keep(&mut self, exit: Box<Exit>) {
@@ -111,7 +120,10 @@ impl<'a> Exits<'a> {
         if set[0].is_some() {
             set.rotate_right(1);
         }
-        set[0] = Some(exit);
+        let old = set[0].replace(exit);
+        if let Some(old) = old {
+            regret::thrown(Bound::Exits, self.name(old.host));
+        }
     }
 
     /// Where the registers are at the start of a row.
@@ -236,6 +248,9 @@ mod tests {
                 assert_eq!(b.ask(&mut exits, host), b.ask(&mut exits, host));
             }
         }
+        let again = |&&host: &&u64| regret::needed(Bound::Exits, exits.name(host)).is_known();
+        let lost = places.iter().filter(again).count();
+        assert_eq!(lost != 0, regret::ON);
         let host = places[0];
         // SAFETY: no unit is there.
         let none = unsafe { exits.at(&b.cache, host - 64) };

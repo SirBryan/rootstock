@@ -23,6 +23,8 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use regret::Bound;
+
 use super::{Hardware, PIECE_BITS, PIECES, many, ones, watch::Watch};
 
 /// What one ARM table of the last level is for, in pages of 16 KiB.
@@ -203,6 +205,7 @@ impl Origins {
         if *number == 0 {
             if self.count == PLACES {
                 self.is_beyond = true;
+                regret::thrown(Bound::Libraries, regret::hash(&[va]));
                 return;
             }
             self.places[self.count] = Place {
@@ -218,6 +221,7 @@ impl Origins {
                 });
             }
             self.count += 1;
+            regret::filled(Bound::Libraries, self.count as u64, PLACES as u64);
             *number = self.count as u16;
         }
         let at = usize::from(*number) - 1;

@@ -51,6 +51,8 @@ use alloc::boxed::Box;
 use alloc::vec;
 use core::ops::Range;
 
+use regret::Bound;
+
 use crate::regime::Regime;
 use crate::walk::{Beside, Known, LastTable, Noted, Path, TOGETHER, Tables, Walker};
 use crate::{Access, Fault, Leaf};
@@ -454,6 +456,8 @@ pub struct Shadow {
     now: usize,
     /// Free frames, linked.
     free: u64,
+    /// How many are not, if that is counted.
+    taken: u64,
     /// A frame whose upper half is what every root's should be, and the frames below it.
     high_root: usize,
     high_frames: u64,
@@ -561,6 +565,7 @@ impl Shadow {
             sets: many(empty),
             now: 0,
             free: NONE,
+            taken: shape.frames as u64,
             high_root: 0,
             high_frames: NONE,
             high_time: 1,
@@ -601,6 +606,7 @@ impl Shadow {
     fn release<H: Hardware>(&mut self, h: &H, frame: usize) {
         h.store(self.about(frame, LINK), self.free);
         self.free = frame as u64;
+        self.taken -= u64::from(regret::ON);
     }
 
     /// A zeroed frame.
@@ -610,6 +616,8 @@ impl Shadow {
         }
         let frame = self.free as usize;
         self.free = h.load(self.about(frame, LINK));
+        self.taken += u64::from(regret::ON);
+        regret::filled(Bound::Frames, self.taken, self.shape.frames as u64);
         self.clear(h, frame, !0);
         // It may come to stand for other addresses, and so for another page of the same table.
         h.store(self.about(frame, SEEN), 0);
@@ -760,6 +768,48 @@ impl Shadow {
         self.drop_high(h);
     }
 
+    /// Tells that the pages of a set go for want of something, or those of the high half without one.
+    fn regret<H: Hardware>(&self, h: &H, bound: Bound, set: Option<usize>) {
+        if !regret::ON {
+            return;
+        }
+        let (root, part, key) = match set {
+            Some(set) => (self.sets[set].root, LOW, self.sets[set].key),
+            None => (self.high_root, HIGH, None),
+        };
+        if key.is_none() && set.is_some() {
+            return;
+        }
+        let mut last = None;
+        self.view(h)
+            .visit(h, (root, TOP), 1, part, &mut |_, _, at| {
+                let name = self.named(key, at);
+                if last != Some(name) {
+                    last = Some(name);
+                    regret::thrown(bound, name);
+                }
+            });
+    }
+
+    /// The name of the page of 16 KiB at `va`, in the low half of a space.
+    fn named(&self, key: Option<Key>, va: u64) -> u64 {
+        let (asid, table) = key.map_or((0, 0), |key| (key.asid, key.table));
+        regret::hash(&[self.cpu as u64, asid.into(), table, va >> 14])
+    }
+
+    /// The page at `va` is mapped, by a fault at `since`, by [`regret::now`].
+    fn has_again(&self, (va, part): (u64, &Leaf), since: u64) {
+        if !regret::ON {
+            return;
+        }
+        // An entry is for 2 MiB at the most.
+        let va = va & !((1 << part.bits.min(LARGE_BITS)) - 1);
+        let name = self.named(self.sets[self.now].key.filter(|_| !is_high(va)), va);
+        for bound in [Bound::Spaces, Bound::Frames, Bound::Missed] {
+            regret::needed(bound, name).took(since);
+        }
+    }
+
     /// Gives up a set that is not in use.
     fn discard<H: Hardware>(&mut self, h: &H, set: usize) {
         self.empty(h, set);
@@ -776,10 +826,13 @@ impl Shadow {
             .filter(|&n| n != self.now && self.sets[n].key.is_some())
             .min_by_key(|&n| self.sets[n].used);
         if let Some(set) = oldest {
+            self.regret(h, Bound::Frames, Some(set));
             self.discard(h, set);
         } else if self.sets[self.now].frames != NONE {
+            self.regret(h, Bound::Frames, Some(self.now));
             self.drop_low(h);
         } else if self.high_frames != NONE {
+            self.regret(h, Bound::Frames, None);
             self.drop_high(h);
         } else {
             return Err(Failed::Frames);
@@ -830,6 +883,7 @@ impl Shadow {
                     let place = others
                         .min_by_key(|&n| self.sets[n].used)
                         .ok_or(Failed::Frames)?;
+                    self.regret(h, Bound::Spaces, Some(place));
                     self.discard(h, place);
                     place
                 }
@@ -846,6 +900,10 @@ impl Shadow {
             new.followed = self.for_all_count;
             new.looks = self.watch.looks;
             self.holders[usize::from(key.asid) % GROUPS] |= 1 << place;
+            if regret::ON {
+                let used = self.sets.iter().filter(|set| set.key.is_some()).count();
+                regret::filled(Bound::Spaces, used as u64, self.shape.sets as u64);
+            }
             place
         };
         self.now = set;
@@ -855,7 +913,10 @@ impl Shadow {
         }
         let mut keep = !self.sets[set].stale;
         let followed = self.sets[set].followed;
-        if self.for_all_count - followed > RECENT as u64 {
+        let missed = self.for_all_count - followed;
+        regret::filled(Bound::Missed, missed, RECENT as u64);
+        if missed > RECENT as u64 {
+            self.regret(h, Bound::Missed, Some(set));
             self.empty(h, set);
             keep = false;
         } else {
@@ -914,6 +975,8 @@ impl Shadow {
         }
         for number in self.followed..head {
             let Some(op) = self.read_op(h, number, head) else {
+                self.regret(h, Bound::Missed, Some(self.now));
+                self.regret(h, Bound::Missed, None);
                 self.drop_low(h);
                 self.drop_high(h);
                 // The other sets have missed too much too.
@@ -1385,6 +1448,7 @@ impl Shadow {
             self.sets[self.now].key.is_some(),
             "no address space entered"
         );
+        let since = regret::now();
         loop {
             let tables = Noted::new(h);
             let path = &mut self.paths[usize::from(is_high(va))];
@@ -1412,6 +1476,7 @@ impl Shadow {
                         let all = tables.within(table, 1 << part.bits);
                         all.for_each(|entry| self.origins.give(va, table, entry));
                     }
+                    self.has_again((va, &part), since);
                     return Ok(Filled::Mapped);
                 }
                 let len = if beside.iter().any(Option::is_some) {
@@ -1428,7 +1493,13 @@ impl Shadow {
                 return match found? {
                     Found::ByHand(leaf) => {
                         if leaf.allows.device {
-                            self.devices[device_at(va)] = tables.known(regime, va, user, leaf);
+                            let new = tables.known(regime, va, user, leaf);
+                            let old = core::mem::replace(&mut self.devices[device_at(va)], new);
+                            let named = |pa| regret::hash(&[self.cpu as u64, pa]);
+                            if let Some(old) = old.filter(|old| old.leaf.pa != leaf.pa) {
+                                regret::thrown(Bound::Devices, named(old.leaf.pa));
+                            }
+                            regret::needed(Bound::Devices, named(leaf.pa)).took(since);
                         }
                         Ok(Filled::ByHand(leaf))
                     }

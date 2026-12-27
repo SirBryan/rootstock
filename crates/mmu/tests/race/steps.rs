@@ -7,6 +7,7 @@ use crate::x86::{Broken, Machine, On, RESERVED, Random, Rates};
 use mmu::{
     Access, Failed, Fault, Filled, Hardware, Key, Op, Reason, Regime, Registers, Shadow, Shape,
 };
+use regret::Bound;
 
 pub(crate) const PAGE: u64 = 0x4000;
 pub(crate) const NEAR: u64 = 1 << 25;
@@ -193,6 +194,42 @@ fn a_page_of_a_set_that_was_evicted_is_gone_when_the_set_is_made_again() {
         one.set(NEAR, (MEMORY + 2 * PAGE) | OPEN | NOT_GLOBAL);
         one.touch(NEAR);
         assert_eq!(one.reach(NEAR + 5), Some(MEMORY + 2 * PAGE + 5));
+    }
+}
+
+/// What `bound` knows of the page at `va` of a space, as the tables name it. It asks for it, so it is no use asking twice.
+fn went(one: &One<'_>, bound: Bound, space: usize, va: u64) -> bool {
+    let key = one.on.machine.world().guest.spaces[space].key;
+    let name = regret::hash(&[0, key.asid.into(), key.table, va >> 14]);
+    regret::needed(bound, name).is_known()
+}
+
+/// Without the feature `counts` of `regret` nothing is known.
+#[test]
+fn what_goes_with_a_set_is_told_and_that_it_came_again() {
+    // For want of a set, and then of frames, of which each table of the last level takes one, and those above it two.
+    let of_sets = (Bound::Spaces, 40, &[1, 2, 3][..], &[NEAR][..]);
+    let of_frames = (Bound::Frames, 16, &[1, 3][..], &[NEAR, FAR][..]);
+    for (bound, frames, others, touched) in [of_sets, of_frames] {
+        let (machine, shape) = machine(true, frames);
+        let mut one = One::new(&machine, shape);
+        let pages = [NEAR, NEAR + 16 * PAGE];
+        for va in pages {
+            one.set(va, MEMORY | OPEN | NOT_GLOBAL);
+            one.touch(va);
+        }
+        for &space in others {
+            one.enter(space);
+            // The third one has none of these pages.
+            for &va in touched.iter().filter(|_| space != 2) {
+                one.set(va, (MEMORY + PAGE) | OPEN | NOT_GLOBAL);
+                one.touch(va);
+            }
+        }
+        one.enter(0);
+        one.touch(pages[0]);
+        let [first, second] = pages.map(|va| went(&one, bound, 0, va));
+        assert_eq!((first, second), (false, regret::ON), "{bound:?}");
     }
 }
 
@@ -944,6 +981,24 @@ fn a_devices_plain_memory_does_not_bring_what_lies_beside_it() {
 }
 
 #[test]
+fn a_walk_to_a_device_that_made_way_for_another_ones_is_told() {
+    const DEVICE: u64 = 4;
+    let (machine, shape) = machine(false, 40);
+    let mut one = One::new(&machine, shape);
+    let mut all = (0..64)
+        .map(|page| MEMORY + page * PAGE)
+        .filter(|&pa| !is_plain(pa, PAGE));
+    let (first, second) = (all.next().unwrap(), all.next().unwrap());
+    // The two walks have the same place, as they are for the same address.
+    for pa in [first, second] {
+        one.set(NEAR, pa | OPEN | DEVICE);
+        assert!(matches!(one.fill(NEAR), Ok(Filled::ByHand(leaf)) if leaf.pa == pa));
+    }
+    let went = |pa| regret::needed(Bound::Devices, regret::hash(&[0, pa])).is_known();
+    assert_eq!((went(first), went(second)), (regret::ON, false));
+}
+
+#[test]
 fn with_translation_off_memory_is_mapped_at_its_own_address() {
     let (machine, shape) = machine(false, 16);
     let mut one = One::new(&machine, shape);
@@ -1086,6 +1141,8 @@ fn a_set_that_missed_many_tlbis_for_all_spaces_starts_empty() {
         }
         one.enter(0);
         assert_eq!(one.reach(NEAR), None, "after {missed}");
+        let is_many = missed + 1 > 512;
+        assert_eq!(went(&one, Bound::Missed, 0, NEAR), regret::ON && is_many);
         one.shadow.drop_all(&one.on);
     }
 }

@@ -15,6 +15,8 @@
 //! place is for yet, **nothing is known** until the next look, which then goes through all.
 use alloc::vec::Vec;
 
+use regret::Bound;
+
 use super::watch::Watch;
 use super::{HIGH, Hardware, LARGE, SPLIT, Shadow, TOP, What};
 use crate::regime::{Half, Regime};
@@ -101,8 +103,10 @@ impl Places {
         };
         let va = va >> bits(&half) << bits(&half);
         if let Err(at) = self.find(va) {
+            regret::filled(Bound::Parts, self.last.len() as u64 + 1, MOST as u64);
             if self.last.len() == MOST {
                 self.is_full = true;
+                regret::thrown(Bound::Parts, regret::hash(&[va]));
                 return;
             }
             self.last.insert(

@@ -34,8 +34,6 @@ const LOOK: [&str; 11] = [
 const NOT_YET: &[&str] = &[
     // When a translation has taken so long that these many drops came meanwhile, it starts again.
     "cache/moments.rs KEPT",
-    "cache/lib.rs REMEMBERED",
-    "cache/lib.rs MET",
     // What is put off is counted by the cache's own tally.
     "cache/lib.rs PLACES",
     "cache/lib.rs MOST",
@@ -50,25 +48,13 @@ const NOT_YET: &[&str] = &[
     "cache/store/kept.rs OUTDATED",
     "cache/store/kept.rs REFUSED",
     "cache/store/table.rs ROWS",
-    "mmu/shadow.rs DEVICES",
-    "mmu/shadow.rs RECENT",
-    "mmu/shadow.rs SETS",
-    "mmu/shadow/origins.rs PLACES",
-    "mmu/shadow/places.rs MOST",
     "mmu/shadow/watch.rs OPEN",
     "mmu/shadow/watch.rs WANTED",
     // The same for all words of tables under registers that weren't seen for so long.
     "monitor/codes.rs MOST",
-    "monitor/host.rs KNOWN",
-    "monitor/host.rs REACHED",
-    // Without its place a vCPU goes back to a program by a lookup.
-    "monitor/host.rs STOPS",
     "monitor/shares.rs MOST",
     "monitor/spaces.rs MOST",
     "monitor/tables.rs LOG",
-    "runtime/exits.rs SETS",
-    "runtime/exits.rs WAYS",
-    "runtime/lib.rs PLACES",
 ];
 
 /// Constants that something is as long as, but nothing is thrown away for want of more, with the reason.
@@ -117,6 +103,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "cache/x86.rs LEN",
             "cache/x86.rs REGION_FRONT",
             "cache/x86.rs SHUT_LEN",
+            "mmu/shadow.rs LARGE_BITS",
             "mmu/shadow.rs PAGES",
             "mmu/shadow.rs WORDS",
             "mmu/shadow/origins.rs ENTRIES",

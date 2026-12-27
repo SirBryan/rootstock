@@ -115,6 +115,7 @@ name = "mmu"
 version = "0.1.0"
 dependencies = [
  "el1",
+ "regret",
 ]
 
 [[package]]
