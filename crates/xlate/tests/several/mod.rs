@@ -7,7 +7,7 @@ use cache::Cache;
 use run_user::{Code, Thread};
 use runtime::{
     AfterFault, CodePage, Exception, Fault, Frame, Host, Left, Memory, Next, PAGE_WORDS, Runtime,
-    Stopped, SysReg, Undone,
+    Stopped, SysReg, Translate, Undone,
 };
 use state::{Cpu, Features, Plan, Vcpu};
 use unit::SpaceId;
@@ -27,7 +27,7 @@ pub(crate) struct Machine {
     words: Vec<u32>,
     code: Code,
     cache: Cache,
-    plan: Plan,
+    pub(crate) plan: Plan,
 }
 
 /// One vCPU's host.
@@ -61,6 +61,19 @@ impl Machine {
         interrupt_in: Option<u64>,
         check: &dyn Fn(&Cpu),
     ) -> bool {
+        let mut translator = Translator::new(self.plan.clone());
+        self.run_by(&mut translator, number, vcpu, interrupt_in, check)
+    }
+
+    /// The same with this translator.
+    pub(crate) fn run_by(
+        &self,
+        translator: &mut impl Translate,
+        number: usize,
+        vcpu: &mut Vcpu,
+        interrupt_in: Option<u64>,
+        check: &dyn Fn(&Cpu),
+    ) -> bool {
         let mut vm = Vm {
             machine: self,
             thread: Thread::new(self.code, &self.plan).unwrap(),
@@ -68,12 +81,8 @@ impl Machine {
             interrupted: false,
             check,
         };
-        let mut translator = Translator::new(self.plan.clone());
-        let stopped = Runtime::new(&self.cache, &self.code, &self.plan, number).run(
-            vcpu,
-            &mut vm,
-            &mut translator,
-        );
+        let stopped = Runtime::new(&self.cache, &self.code, &self.plan, number)
+            .run(vcpu, &mut vm, translator);
         assert_eq!(stopped, Stopped::Left);
         assert_eq!(vcpu.cpu.pc, self.end(), "it stopped at a word");
         vm.interrupted

@@ -292,6 +292,8 @@ pub(crate) struct Asm {
     halves_writes: u32,
     /// Where [`Asm::begin`] was last called.
     started: u32,
+    /// The general registers that were written since.
+    written: u32,
 }
 
 /// What an [`Asm`] works with, kept from one unit to the next.
@@ -442,6 +444,7 @@ impl Asm {
             unkept: None,
             halves_writes: 0,
             started: 0,
+            written: 0,
         }
     }
 
@@ -459,6 +462,7 @@ impl Asm {
         (self.halves, self.unkept) = (0, None);
         self.scratch = SCRATCH;
         self.started = self.position();
+        self.written = 0;
         Mark {
             code: self.code.len(),
             to_constants: self.to_constants.len(),
@@ -554,7 +558,13 @@ impl Asm {
         self.change();
     }
 
+    /// Whether a general register was written since [`Asm::begin`].
+    pub(crate) fn has_written(&self, register: Gpr) -> bool {
+        self.written >> register.0 & 1 != 0
+    }
+
     fn wrote(&mut self, register: Gpr) {
+        self.written |= 1 << register.0;
         if self.scratch & 1 << register.0 == 0 {
             self.change();
         }
@@ -968,6 +978,8 @@ impl Asm {
     pub(crate) fn wide(&mut self, width: Width, op: Wide, by: impl Into<Rm>) {
         self.plain(width, &[0xf7], op as u8, by.into());
         self.lose_flags();
+        self.wrote(RAX);
+        self.wrote(RDX);
     }
 
     /// Fills `rdx` with the sign of `rax`.
@@ -976,6 +988,7 @@ impl Asm {
             self.byte(0x48);
         }
         self.byte(0x99);
+        self.wrote(RDX);
     }
 
     pub(crate) fn count(&mut self, width: Width, op: Count, to: Gpr, from: impl Into<Rm>) {
@@ -1111,6 +1124,8 @@ impl Asm {
         self.byte(LOCK);
         self.plain(Width::B64, &[ESCAPE, 0xc7], 1, memory.into());
         self.lose_flags();
+        self.wrote(RAX);
+        self.wrote(RDX);
         self.wrote_memory(memory);
     }
 
@@ -1132,6 +1147,8 @@ impl Asm {
     /// `edx:eax` = the time stamp counter.
     pub(crate) fn rdtsc(&mut self) {
         self.bytes(&[ESCAPE, 0x31]);
+        self.wrote(RAX);
+        self.wrote(RDX);
     }
 
     /// EFLAGS.AC in ring 0: whether the kernel may reach the pages of programs.
@@ -1192,6 +1209,11 @@ impl Asm {
     pub(crate) fn jump_if(&mut self, on: Cc) -> Near {
         self.bytes(&[ESCAPE, 0x80 | on as u8, 0, 0, 0, 0]);
         Near(self.code.len())
+    }
+
+    /// A conditional jump that has just been made goes where it didn't, and the other way round.
+    pub(crate) fn turn(&mut self, jump: Near) {
+        self.code[jump.0 - 5] ^= 1;
     }
 
     pub(crate) fn jump(&mut self) -> Near {

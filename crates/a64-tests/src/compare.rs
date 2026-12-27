@@ -227,7 +227,8 @@ pub fn compare_program(machine: &mut impl Disturbed, program: &Case) -> Option<S
     Some(tell(machine, program.clone(), what, in_all_ways))
 }
 
-fn in_all_ways(machine: &mut impl Disturbed, program: &Case) -> Option<String> {
+/// [`compare_program`] for whoever makes the program smaller himself.
+pub fn in_all_ways(machine: &mut impl Disturbed, program: &Case) -> Option<String> {
     let trace = block::trace(machine, program, true)?;
     if trace.outcome == Outcome::Undefined {
         return None;

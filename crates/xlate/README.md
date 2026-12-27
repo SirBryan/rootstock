@@ -23,6 +23,7 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `src/integer.rs`, `src/branch.rs`, `src/memory.rs`, `src/atomics.rs`, `src/system.rs`, `src/fp.rs`, `src/vector.rs`: one
   kind of instruction each.
 - `src/asm.rs`, `src/vop.rs`: x86's encodings.
+- `src/better/`: a second version of a loop that runs often, made at leisure ([docs/interfaces.md](../../docs/interfaces.md), section 7).
 - `src/maker.rs`: `Maker`, all of it with the settings of a machine. [`by-hand`](../by-hand) has it as [`runtime`](../runtime) uses it,
   with the instructions that are done in Rust.
 
@@ -44,6 +45,10 @@ Three rules shape everything here; section 9 of [docs/interfaces.md](../../docs/
 - `tests/atomics.rs` runs several vCPUs on the same memory, and interrupts one at every host instruction.
 - `tests/tags.rs` runs the recorded accesses with a tag in their base register, against the same without, and programs
   that meet tags as they go.
+- `tests/better.rs` runs random loops, some with calls, in their second version against the same ones one instruction at a time, interrupts them
+  at every host instruction and has every access fault. `BETTER=N` runs N of them, `BETTER_FIRST=M` begins with the one of number M * N, and
+  `BETTER_SHOW=1` shows those that go wrong. `cargo test -p xlate --profile dist --test better -- --ignored --nocapture how_long` times the
+  loops of `tests/better/loops.rs` in both versions.
 - `src/asm/tests.rs` has a disassembler read back what the assembler wrote. It needs GNU binutils, on Linux.
 
 All but the last run translated code, so they need an x86-64 host.

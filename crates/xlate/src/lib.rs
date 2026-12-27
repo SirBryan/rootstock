@@ -10,6 +10,7 @@
 //! - `vector`: the same for vector instructions.
 //! - `asm`: the host code's bytes; `vop`: the vector instructions it is given.
 //! - `maker`: all of it with the settings of a machine.
+//! - [`better`]: a second version of a loop that runs often.
 //!
 //! An instruction that no emitter covers becomes a call of [`unit::Stub::Undefined`], which the host
 //! reports with its word: never a guess, and never nothing.
@@ -23,6 +24,7 @@ extern crate alloc;
 )]
 mod asm;
 mod atomics;
+pub mod better;
 mod branch;
 mod emit;
 mod fp;
