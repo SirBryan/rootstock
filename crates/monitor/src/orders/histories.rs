@@ -1953,6 +1953,75 @@ fn a_tlbi_for_an_address_waits_for_who_was_made_to_leave_by_one_for_the_asid() {
     }
 }
 
+/// The same for a page that is global, where both name an ASID that nobody runs.
+#[test]
+fn a_tlbi_for_a_global_page_waits_for_who_was_made_to_leave_by_the_one_before() {
+    let its = Drop::Page {
+        va: PAGE,
+        asid: Some(4),
+        last: true,
+    };
+    let drop = Tlbi(its, EVERYWHERE);
+    let write = Write(last(0) + 8, page(frame(9), GLOBAL));
+    for between in [&[Tell][..], &[Run(0), Tell]] {
+        hold(&History {
+            words: tables(&[&[Some(0)], &[Some(1)], &[None]], GLOBAL),
+            cpus: vec![
+                (A, vec![Run(0), Run(PAGE), Tell, Run(PAGE)]),
+                (B, [&[Await(1), write, Dsb, drop], between].concat()),
+                (C, vec![Await(2), drop, Dsb]),
+            ],
+            units: 32,
+        });
+    }
+}
+
+/// A page that has become global leaves the run of its program, as another program has the page beside it with something else in
+/// its place. Then a `TLBI` names another ASID: it is for that page still.
+#[test]
+fn a_global_page_that_leaves_the_others_goes_with_a_tlbi_that_names_another_asid() {
+    let runs = [Run(0), Run(PAGE)];
+    let its = |asid| Drop::Page {
+        va: PAGE,
+        asid,
+        last: true,
+    };
+    let change = |to, asid| {
+        let write = Write(last(0) + 8, page(frame(to), GLOBAL));
+        [write, Dsb, Tlbi(its(asid), EVERYWHERE), Dsb, Tell]
+    };
+    let mut words = tables(&[&[Some(0)], &[Some(1)], &[None]], false);
+    words.insert(last(1), page(frame(0), false));
+    hold(&History {
+        words,
+        cpus: vec![
+            (
+                A,
+                [
+                    &runs[..],
+                    &[Tell, Await(2)],
+                    &runs,
+                    &[Tell, Await(5)],
+                    &runs,
+                ]
+                .concat(),
+            ),
+            (B, [&[Await(3)], &runs[..], &[Tell], &runs].concat()),
+            (
+                C,
+                [
+                    &[Await(1)],
+                    &change(1, None)[..],
+                    &[Await(4)],
+                    &change(9, Some(4)),
+                ]
+                .concat(),
+            ),
+        ],
+        units: 32,
+    });
+}
+
 /// Nobody has run anything at these addresses, and the first who does so comes as the entry changes and its `TLBI` finds no code
 /// there. The vCPU that says so has the kernel's code for it already, so it waits for no lock that the other one has.
 #[test]
@@ -2028,25 +2097,30 @@ fn code_that_makes_room_while_somebody_looks_for_it_again_is_found_or_made_anew(
 /// that vCPU, so does a `TLBI` for the address, though there is no code left.
 #[test]
 fn a_tlbi_waits_for_who_is_still_in_code_that_made_room() {
-    let needs = (0..16).map(|n| Run(n * 4));
-    hold(&History {
-        words: tables(&[&[None, Some(1)], &[Some(0)], &[None]], false),
-        cpus: vec![
-            (A, vec![Run(PART), Tell, Run(PART), Run(PART)]),
-            (B, [Await(1)].into_iter().chain(needs).collect()),
-            (
-                C,
-                vec![
-                    Await(1),
-                    Write(last(1), page(frame(9), false)),
-                    Dsb,
-                    all_at(PART, EVERYWHERE),
-                    Dsb,
-                ],
-            ),
-        ],
-        units: 8,
-    });
+    // Of another program's ASID, and the code of the other page that it names stays.
+    let both = Drop::Pages {
+        va: 0,
+        count: PART / PAGE + 1,
+        asid: Some(4),
+    };
+    for (global, drop) in [
+        (false, all_at(PART, EVERYWHERE)),
+        (GLOBAL, Tlbi(both, EVERYWHERE)),
+    ] {
+        let mut words = tables(&[&[None, Some(1)], &[Some(0)], &[None]], false);
+        words.insert(last(1), page(frame(PAGES), global));
+        let needs = (0..16).map(|n| Run(n * 4));
+        let write = Write(last(1), page(frame(9), global));
+        hold(&History {
+            words,
+            cpus: vec![
+                (A, vec![Run(PART), Tell, Run(PART), Run(PART)]),
+                (B, [Await(1)].into_iter().chain(needs).collect()),
+                (C, vec![Await(1), write, Dsb, drop, Dsb]),
+            ],
+            units: 8,
+        });
+    }
 
     // The same while the page is on its way out: the `TLBI` waits for no lock, as its vCPU has the kernel's code for it.
     let needs = |n: Range<u64>| n.map(|n| Run(n * 4));
