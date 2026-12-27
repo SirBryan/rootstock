@@ -30,7 +30,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::{Bound, RangeInclusive};
+use core::ops::{Bound, Range, RangeInclusive};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use unit::{Ctx, SpaceId};
@@ -87,9 +87,6 @@ const fn part(va: u64) -> u64 {
     va >> TABLE
 }
 
-/// How many entries [`Vcpu::forgotten`] has at most: it only tells apart why a vCPU asks.
-const FORGOTTEN: usize = 1 << 14;
-
 /// What a run can have pages of: a context, the addresses of one last-level table by their [`part`], or for EL1 a half of all
 /// addresses, and whether its marks are for every program.
 type Whose = (Ctx, u64, bool);
@@ -118,6 +115,12 @@ fn halves(parts: &RangeInclusive<u64>) -> impl Iterator<Item = u64> {
         .map(|(half, _)| half)
 }
 
+/// The tables of the last level all of whose addresses are among these, by their [`part`].
+fn whole_parts(va: &RangeInclusive<u64>) -> Range<u64> {
+    let end = va.end().checked_add(1).map_or(part(u64::MAX) + 1, part);
+    va.start().div_ceil(1 << TABLE)..end
+}
+
 /// What a vCPU has found in a space.
 type Set = (usize, SpaceId);
 
@@ -139,9 +142,10 @@ pub(crate) struct Names {
     pub(crate) runs: Arc<Runs>,
     numbers: Numbers,
     at: BTreeMap<Whose, Vec<u32>>,
-    /// Those that a `TLBI` may be for whatever ASID it names, by their addresses: EL1's, those that EL0 has found by global mappings,
-    /// and a program's own with such a page among them.
-    for_all: BTreeSet<(u64, u32)>,
+    /// A `TLBI` may be for these whatever ASID it names, by their addresses: those that EL0 has found by global mappings.
+    common: BTreeSet<(u64, u32)>,
+    /// And these: EL1's, and a program's own with such a page among them.
+    mixed: BTreeSet<(u64, u32)>,
     /// How many there are.
     count: usize,
     bytes: usize,
@@ -181,7 +185,6 @@ struct Vcpu {
     /// For each space the runs that the vCPU has looked at. What it has forgotten isn't there, so a `TLBI` for spaces that
     /// it has not been in since the last one costs nothing.
     sets: BTreeMap<SpaceId, BTreeMap<u32, Seen>>,
-    forgotten: BTreeSet<(SpaceId, u32)>,
     /// How often it was made to forget something: a walk from before is no word for what it has found since.
     times: u64,
     /// The runs, in order, whose marks it forgot while gates read them, and when, as long as somebody may not have been
@@ -446,7 +449,6 @@ impl Vcpu {
         Vcpu {
             now: SpaceId::GLOBAL,
             sets: BTreeMap::new(),
-            forgotten: BTreeSet::new(),
             times: 0,
             lost: VecDeque::new(),
             marked: 0,
@@ -633,7 +635,6 @@ impl Runs {
             part: run.whose.1,
         };
         run.read = seen.to;
-        vcpu.forgotten.remove(&(space, number));
         let before = vcpu.sets.entry(space).or_default().insert(number, seen);
         if before.is_some_and(|before| before.has) {
             return;
@@ -753,7 +754,8 @@ impl Runs {
             if seen.is_some_and(|seen| seen.has) {
                 return Asking::In;
             }
-            let has_forgotten = vcpu.forgotten.contains(&(space, number));
+            // Unless that was left out of it since, which only counts it as a new one.
+            let has_forgotten = run.held.contains(&(cpu, space));
             let (mut pages, why) = run.unread(seen, has_forgotten, key);
             vcpu.asks[why].0 += 1;
             let (end, times) = (run.end(), vcpu.times);
@@ -971,9 +973,6 @@ impl Runs {
         for cpu in cpus {
             let vcpu = &mut *self.vcpu(cpu);
             vcpu.times += 1;
-            if vcpu.forgotten.len() > FORGOTTEN {
-                vcpu.forgotten.clear();
-            }
             while vcpu.lost.front().is_some_and(|&(at, _)| moments.passed(at)) {
                 vcpu.lost.pop_front();
             }
@@ -984,7 +983,6 @@ impl Runs {
             let Vcpu {
                 now,
                 sets,
-                forgotten,
                 lost,
                 taken,
                 ..
@@ -1013,7 +1011,6 @@ impl Runs {
                             lose(&mut gone);
                         }
                     }
-                    forgotten.insert((space, number));
                     false
                 });
             }
@@ -1062,7 +1059,8 @@ impl Names {
             runs: Arc::new(Runs::new(marks, waits)),
             numbers: Numbers::new(MARKS),
             at: BTreeMap::new(),
-            for_all: BTreeSet::new(),
+            common: BTreeSet::new(),
+            mixed: BTreeSet::new(),
             count: 0,
             bytes: 0,
             split: 0,
@@ -1097,13 +1095,23 @@ impl Names {
             first,
             ..Run::new()
         };
+        drop(run);
         self.at.entry(whose).or_default().push(number);
         self.count += 1;
-        let (ctx, part, is_common) = whose;
-        if is_common || ctx.has(Ctx::EL1) {
-            self.for_all.insert((part, number));
+        if whose.2 || whose.0.has(Ctx::EL1) {
+            self.note_for_all(whose, number);
         }
         Some(number)
+    }
+
+    /// From now on a `TLBI` may be for this run whatever ASID it names.
+    fn note_for_all(&mut self, (_, part, is_common): Whose, number: u32) {
+        let all = if is_common {
+            &mut self.common
+        } else {
+            &mut self.mixed
+        };
+        all.insert((part, number));
     }
 
     /// A page that is awake is gone, or asleep. True if the run is gone as well: its number is to be
@@ -1118,7 +1126,8 @@ impl Names {
             return false;
         }
         self.runs.take(number, &mut run, |_| true);
-        self.for_all.remove(&(run.whose.1, number));
+        self.common.remove(&(run.whose.1, number));
+        self.mixed.remove(&(run.whose.1, number));
         self.count -= 1;
         if let Some(numbers) = self.at.get_mut(&run.whose) {
             numbers.retain(|&other| other != number);
@@ -1301,7 +1310,7 @@ impl Cache {
         if to.pages.all.values().any(|by| by.global)
             && let Some(names) = &mut inner.runs
         {
-            names.for_all.insert((whose.1, new));
+            names.note_for_all(whose, new);
         }
         to.left = run.left;
         for &(cpu, space) in &run.held {
@@ -1401,7 +1410,8 @@ impl Cache {
     /// The same for addresses with many pages of code, most of them other programs' than the `TLBI` is for. A kernel names all of a
     /// program's addresses at once when that ends, and all programs are at much the same ones. So what each vCPU has found in
     /// these spaces is forgotten, for all pages of a run if one of them may be named, and pages are only looked at where any ASID's
-    /// `TLBI` counts.
+    /// `TLBI` counts. Nor there, where it names all addresses of a table: every page of the runs that all programs have in common is
+    /// named then. So those are forgotten as well, and it doesn't matter how many there are: macOS has thousands.
     ///
     /// That is work for many microseconds, so others have the cache's lock meanwhile. Then a page may be found by a mapping that is
     /// larger than those before, some pages may get a run of their own, with the marks of the old one, or a page falls asleep.
@@ -1424,13 +1434,24 @@ impl Cache {
             };
             let parts = part(*wide.start())..=part(*wide.end());
             let halves = halves(&parts).map(|half| half..=half);
-            let its = halves.chain([parts.clone()]);
-            let its = its.flat_map(|at| {
-                names
-                    .for_all
-                    .range((*at.start(), 0)..=(*at.end(), u32::MAX))
-            });
-            let its = its.map(|&(_, number)| number);
+            let mixed = halves.chain([parts.clone()]);
+            let mixed =
+                mixed.flat_map(|at| names.mixed.range((*at.start(), 0)..=(*at.end(), u32::MAX)));
+            let whole = whole_parts(va);
+            let has_whole = !whole.is_empty()
+                && names
+                    .common
+                    .range((whole.start, 0)..(whole.end, 0))
+                    .next()
+                    .is_some();
+            // Those before the whole ones and those behind, or all if there are none.
+            let beside = [
+                (*parts.start(), 0)..(whole.start.min(parts.end() + 1), 0),
+                (whole.end.max(whole.start), 0)..(parts.end() + 1, 0),
+            ];
+            let common = beside.into_iter().filter(|at| at.start < at.end);
+            let common = common.flat_map(|at| names.common.range(at));
+            let its = mixed.chain(common).map(|&(_, number)| number);
             let new: Vec<u32> = its.filter(|number| !done.contains(number)).collect();
             if new.is_empty() && forgotten.as_ref() == Some(&wide) {
                 // A page that fell asleep meanwhile is in no run, and somebody may be on the way into it.
@@ -1441,6 +1462,12 @@ impl Cache {
                 // First, so that a walk from before counts for nothing by the time that this has the cache's lock again.
                 let own = runs.forget(None, spaces.unwrap_or(&programs), &wide, &self.moments);
                 last = last.max(own.unwrap_or(Moment::PAST));
+                if has_whole {
+                    let va = whole.start << TABLE..=(whole.end << TABLE).wrapping_sub(1);
+                    let common = SpaceId::COMMON..=SpaceId::COMMON;
+                    let common = runs.forget(None, &common, &va, &self.moments);
+                    last = last.max(common.unwrap_or(Moment::PAST));
+                }
                 forgotten = Some(wide.clone());
             }
             for &number in &new {
@@ -1560,14 +1587,14 @@ impl Inner {
                 let Some(mut run) = runs.run(number) else {
                     continue;
                 };
-                let part = run.whose.1;
+                let whose = run.whose;
                 if let Some(its) = run.pages.get_mut(&key) {
                     its.bits = its.bits.max(by.bits);
                     its.global |= by.global;
                     if by.global
                         && let Some(names) = &mut self.runs
                     {
-                        names.for_all.insert((part, number));
+                        names.note_for_all(whose, number);
                     }
                 }
             }

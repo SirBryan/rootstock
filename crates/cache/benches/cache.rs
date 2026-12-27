@@ -1,6 +1,6 @@
 //! What the cache costs with as much code in it as a start of macOS translates: `cargo bench -p cache
 //! --profile dist`, some ten seconds. `-- full`: only with a store that stays full, `-- kept`: only the units on
-//! their way to the file.
+//! their way to the file, `-- ranges`: only a program's end.
 //!
 //! 500,000 units of 40 instructions in 10,000 pages: a third of them the kernel's, a third Apple's
 //! shared region, both global, and a third in 100 programs' spaces, which use the same addresses. Each vCPU has to find
@@ -437,6 +437,9 @@ fn main() {
     if std::env::args().any(|arg| arg == "kept") {
         return kept();
     }
+    if std::env::args().any(|arg| arg == "ranges") {
+        return ranges();
+    }
     let (link, [user, kernel, user_tables, kernel_tables]) = areas([128, 80, 16, 16]);
     let level = |code, tables| Level { code, tables };
     COUNT.store(true, Ordering::Relaxed);
@@ -471,6 +474,7 @@ fn main() {
     for spaces in [1, 10, 100] {
         flush_and_return(spaces);
     }
+    ranges();
     full_store();
     kept();
 }
@@ -890,6 +894,101 @@ fn flush_and_return(spaces: usize) {
     }
     print_row(&format!("flush of 44 pages, {spaces} spaces"), &mut flushes);
     print_row("the way back", &mut returns);
+}
+
+/// What macOS does when a program ends: a TLBI of its ASID for all addresses of the libraries that all have in common, and some
+/// tens of them in a row. The numbers are those of a start with five programs opened (2026-12-27): at each it met 4,400 runs
+/// of such pages, 30 for each of ARM's last tables, as programs have different pages there.
+fn ranges() {
+    const TABLES: usize = 147;
+    const RUNS: usize = 30;
+    const PAGES_IN_RUN: usize = 8;
+    /// A table of the last level is for 32 MiB.
+    const IN_TABLE: usize = (32 << 20) / PAGE as usize;
+    const CPUS: usize = 4;
+    const LIBRARIES: u64 = 0x1_8000_0000;
+    let key = |table: usize, run: usize, page: usize| {
+        let at = (table * IN_TABLE + page * RUNS + run) as u64;
+        Key {
+            frame: 0x8_0000_0000 + at * PAGE,
+            va_page: LIBRARIES + at * PAGE,
+            ctx: Ctx(0),
+        }
+    };
+    // Program `n` has the pages of every table's run `n`.
+    let look = |program: usize| {
+        move |pages: &mut [Asked]| {
+            for page in pages {
+                let n = ((page.key.va_page - LIBRARIES) / PAGE) as usize % IN_TABLE;
+                page.found = (n % RUNS == program).then_some(Mapping {
+                    global: true,
+                    ..Mapping::PAGE
+                });
+            }
+        }
+    };
+    let (at, [user, kernel, user_tables, kernel_tables]) = areas([64, 1, 16, 1]);
+    let level = |code, tables| Level { code, tables };
+    let (user, kernel) = (level(user, user_tables), level(kernel, kernel_tables));
+    let b = Bench {
+        cache: Cache::new(user, kernel, CPUS, TABLE_ENTRIES).marking(marks(CPUS)),
+        at: At(at),
+    };
+    let mut template = template();
+    let all = (0..TABLES).flat_map(|table| (0..RUNS).map(move |run| (table, run)));
+    let find = |cpu: usize, (table, run): (usize, usize)| {
+        b.cache.go_to(cpu, SpaceId(run as u32));
+        for page in 0..PAGES_IN_RUN {
+            let key = key(table, run, page);
+            if b.cache
+                .find(cpu, &key, 0, b.cache.now(), look(run))
+                .is_none()
+            {
+                fail("a page is not found");
+            }
+        }
+    };
+    for (table, run) in all.clone() {
+        for page in 0..PAGES_IN_RUN {
+            let key = key(table, run, page);
+            become_unit(&mut template, 0);
+            let Ok(image) = Image::new(&template, &COPY) else {
+                fail("the template is no unit");
+            };
+            if let Err(error) = b.cache.place(key, b.cache.now(), None, &image, &b.at) {
+                fail(&format!("table {table}, run {run}: {error:?}"));
+            }
+        }
+        find(0, (table, run));
+    }
+    let quiet = || (0..CPUS).for_each(|cpu| b.cache.quiet(cpu));
+    let end = |tables: usize| {
+        let range = LIBRARIES..=LIBRARIES + ((tables * IN_TABLE) as u64) * PAGE - 1;
+        let begin = Instant::now();
+        b.cache.unmark(Some(&only(RUNS as u32)), range);
+        let took = begin.elapsed().as_nanos() as f64;
+        quiet();
+        took
+    };
+    println!("{} runs in {} tables", TABLES * RUNS, TABLES);
+    for (what, marked) in [
+        ("nothing found since the last", 0),
+        ("500 runs found by each", 500),
+    ] {
+        for tables in [TABLES, TABLES / 8] {
+            let mut times = Vec::new();
+            for round in 0..41 {
+                for cpu in 0..CPUS {
+                    let first = mix(round * CPUS + cpu) % (TABLES * RUNS);
+                    let its = all.clone().cycle().skip(first).step_by(7).take(marked);
+                    its.for_each(|run| find(cpu, run));
+                }
+                quiet();
+                times.push(end(tables));
+            }
+            print_row(&format!("TLBI of {tables} tables, {what}"), &mut times);
+        }
+    }
 }
 
 fn print_row(name: &str, times: &mut [f64]) {

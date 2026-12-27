@@ -1950,6 +1950,66 @@ std::thread_local! {
 }
 
 #[test]
+fn a_tlbi_for_whole_tables_costs_the_same_however_many_runs_all_programs_have_there() {
+    const TABLE: u64 = 1 << 25;
+    let mut costs = Vec::new();
+    for tables in [100, 1000] {
+        let (b, marks) = marking_in(bench_of(1 << 20));
+        // A run at each table. The first and the last are only named in part, at their one page or beside it.
+        let page = |n: u64| key(1 + n, (1 + n) * TABLE + 8 * PAGE);
+        let walk = |pages: &mut [Asked]| {
+            for page in pages {
+                page.found = Some(Mapping {
+                    global: true,
+                    ..Mapping::PAGE
+                });
+            }
+        };
+        let find = |cpu, n| {
+            let found = b.cache.find(cpu, &page(n), 0, b.cache.now(), walk);
+            assert!(found.is_some());
+        };
+        let unit = image(&piece(0, 0));
+        for n in 0..tables {
+            // Nobody has found it yet.
+            let placed = b.cache.place(page(n), b.cache.now(), None, &unit, &b.at);
+            placed.unwrap();
+            find(0, n);
+        }
+        find(1, tables / 2);
+        let has = |cpu: usize| {
+            let marks = marks[cpu].iter();
+            marks
+                .filter(|mark| mark.load(Ordering::SeqCst) != 0)
+                .count() as u64
+        };
+        assert_eq!([has(0), has(1)], [tables, 1]);
+        (0..3).for_each(|cpu| b.cache.quiet(cpu));
+        let before = LOCKED.get();
+        // It is for an ASID that nobody has.
+        let range = page(0).va_page + PAGE..=page(tables - 1).va_page;
+        let moment = b.cache.unmark(Some(&SpaceId::all_of(9)), range.clone());
+        costs.push(LOCKED.get() - before);
+        assert_eq!([has(0), has(1)], [1, 0]);
+        assert!(!b.cache.passed(moment), "somebody may be there");
+        (0..3).for_each(|cpu| b.cache.quiet(cpu));
+        assert!(b.cache.passed(moment));
+        find(1, tables / 2);
+        assert_eq!([has(0), has(1)], [1, 1]);
+        // Another TLBI has just taken that mark. Whoever does the next one waits for the vCPU as well.
+        let one = page(tables / 2).va_page;
+        let first = b.cache.unmark(None, one..=one);
+        let second = b.cache.unmark(Some(&SpaceId::all_of(9)), range);
+        assert_eq!(has(1), 0);
+        [0, 2].into_iter().for_each(|cpu| b.cache.quiet(cpu));
+        assert!(!b.cache.passed(first) && !b.cache.passed(second));
+        b.cache.quiet(1);
+        assert!(b.cache.passed(second));
+    }
+    assert!(costs[0] == costs[1] && costs[0] < 30, "{costs:?}");
+}
+
+#[test]
 fn a_program_costs_the_same_however_many_have_ended() {
     // All run the same page of code, or each has one of its own at the same address.
     for (programs, own) in [(10_000, false), (1000, true)] {
