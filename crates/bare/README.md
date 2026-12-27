@@ -20,6 +20,7 @@ them. They say whether a machine treats exceptions, system registers, page table
 | `remap` | Pages taken away, closed to stores and changed for others while 3 vCPUs use them |
 | `recode` | Code that gets another page, other bytes or other tables while 3 vCPUs run it, and loops without end that they are to leave then |
 | `regions` | Programs on 4 vCPUs that share tables of global pages, in several sets, while tables come, go and are used again |
+| `hot` | Loops made at random with calls in them, on 2 vCPUs, each run for long enough to get better code than it had at first, while timers interrupt it and pages of its data and code go and come back. Each run has to end as the first one did |
 | `endings` | Short programs of two threads that start and end on 4 vCPUs, with fewer ASIDs than programs, and frames and tables used again at once |
 | `again`, `again-smp` | Accesses that fault, are mended and tried again: interrupts, timers, PSTATE, flags, exclusives, other tables, and other code, that come between |
 | `tables` | Jump tables, pointers of stubs and the word behind a call that change after the code that goes by them has run, at both levels |
@@ -35,7 +36,7 @@ there with a program's number in `x0`. The program writes lines to the serial po
 `BARE_ONLY=NAME cargo xtask vm bare_programs_see` runs one of them. `cargo xtask vm --checks bare_programs_see` has the monitor
 compare what vCPUs may enter with ARM's tables meanwhile: see the monitor's [`checks.rs`](../monitor/src/checks.rs).
 
-`order`, `remap`, `recode`, `regions`, `endings`, `straddle` and `wakes` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
+`order`, `remap`, `recode`, `regions`, `hot`, `endings`, `straddle` and `wakes` look for races between vCPUs, and a short run may miss one. `BARE_EFFORT=10 cargo xtask vm
 bare_programs_see --profile long` has them do ten times as much. `BARE_CPUS=8` gives the first four 8 vCPUs in place of
 4: two sets of 4 run each litmus test side by side, and in the others 7 use what the first one changes, or all 8 share
 the tables.

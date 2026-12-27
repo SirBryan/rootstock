@@ -1,0 +1,3 @@
+programs that ended otherwise than the first time: 0
+times that one went on in code that was taken away: 0
+# 80 programs, run 2132872 times, in 6401 ms, pages of vCPU 0 taken 4049 times, and of code that both ran 2035
