@@ -305,7 +305,8 @@ impl<'a> Emitter<'a> {
     ) -> Emitter<'a> {
         let steps = &region.steps[..];
         let entry = region.entry;
-        let maps = choose(region, entry, &plan.map, &mut buffers.maps);
+        let mut maps = choose(region, entry, &plan.map, &mut buffers.maps);
+        maps.name_in(take(&mut out.maps));
         let now = maps.plan();
         let mut places = take(&mut buffers.places);
         places.resize(steps.len(), None);

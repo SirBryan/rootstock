@@ -140,8 +140,9 @@ pub(crate) struct Maps {
     leans: Vec<(u32, Set)>,
     /// The maps that rows name.
     named: Vec<RegisterMap>,
-    /// Some of them, each at a place that [`Held`] says. One that has lost its place gets another number.
-    ids: [(Held, MapId); IDS],
+    /// [`IDS`] of them, each at a place that [`Held`] says. One that has lost its place gets another number. Not in here, as this is moved
+    /// several times while an emitter is made.
+    ids: Vec<(Held, MapId)>,
 }
 
 /// The number of the plan's homes, and of its state.
@@ -150,6 +151,24 @@ const PLAN: u16 = 0;
 const IDS: usize = 32;
 /// In [`Maps::fixed`]: the only way there is from the step before, which leaves the registers anywhere.
 const FREE: u16 = u16::MAX;
+
+/// The map of no register.
+const NOWHERE: RegisterMap = RegisterMap {
+    x: [Home::Slot; 32],
+    v: [Home::Slot; 32],
+};
+
+/// Puts into a map that has none yet the registers that are held.
+fn put(held: &Held, homes: &[Homes], map: &mut RegisterMap) {
+    let homes = &homes[usize::from(held.part)];
+    for at in members(held.own | held.plan) {
+        let home = match at.checked_sub(32) {
+            None => &mut map.x[at],
+            Some(at) => &mut map.v[at],
+        };
+        *home = Home::Reg(homes.of[at]);
+    }
+}
 
 impl Maps {
     fn new(plan: &RegisterMap, steps: &[Step], buffers: &mut Buffers) -> Maps {
@@ -174,9 +193,10 @@ impl Maps {
             fixed: take(&mut buffers.fixed),
             states: take(&mut buffers.states),
             leans: take(&mut buffers.leans),
-            named: take(&mut buffers.named),
-            ids: [(held, MapId::PLAN); IDS],
+            named: Vec::new(),
+            ids: take(&mut buffers.ids),
         };
+        maps.ids.resize(IDS, (held, MapId::PLAN));
         maps.homes.push(Homes {
             of,
             own: 0,
@@ -357,7 +377,12 @@ impl Maps {
         let id = if held.own == 0 && held.plan == self.plan().plan {
             MapId::PLAN
         } else {
-            self.name(self.map(held))
+            // In its place at once, as it is large.
+            self.named.push(NOWHERE);
+            if let Some(map) = self.named.last_mut() {
+                put(held, &self.homes, map);
+            }
+            MapId(self.named.len() as u16)
         };
         self.ids[place] = (*held, id);
         id
@@ -365,19 +390,14 @@ impl Maps {
 
     /// The same as rows have it.
     pub(crate) fn map(&self, held: &Held) -> RegisterMap {
-        let homes = &self.homes[usize::from(held.part)];
-        let mut map = RegisterMap {
-            x: [Home::Slot; 32],
-            v: [Home::Slot; 32],
-        };
-        for at in members(held.own | held.plan) {
-            let home = match at.checked_sub(32) {
-                None => &mut map.x[at],
-                Some(at) => &mut map.v[at],
-            };
-            *home = Home::Reg(homes.of[at]);
-        }
+        let mut map = NOWHERE;
+        put(held, &self.homes, &mut map);
         map
+    }
+
+    /// The memory for the maps that rows name, which is empty.
+    pub(crate) fn name_in(&mut self, memory: Vec<RegisterMap>) {
+        self.named = memory;
     }
 
     /// The number of a map that rows are to name.
@@ -388,13 +408,13 @@ impl Maps {
 
     /// All but the plan's, as a unit has them.
     pub(crate) fn finish(&mut self, out: &mut Vec<RegisterMap>, buffers: &mut Buffers) {
-        out.extend_from_slice(&self.named);
+        *out = take(&mut self.named);
         buffers.homes = emptied(take(&mut self.homes));
         buffers.part = emptied(take(&mut self.part));
         buffers.fixed = emptied(take(&mut self.fixed));
         buffers.states = emptied(take(&mut self.states));
         buffers.leans = emptied(take(&mut self.leans));
-        buffers.named = emptied(take(&mut self.named));
+        buffers.ids = emptied(take(&mut self.ids));
     }
 }
 
@@ -606,7 +626,7 @@ pub(crate) struct Buffers {
     fixed: Vec<u16>,
     states: Vec<Held>,
     leans: Vec<(u32, Set)>,
-    named: Vec<RegisterMap>,
+    ids: Vec<(Held, MapId)>,
 }
 
 impl Buffers {
