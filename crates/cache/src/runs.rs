@@ -40,7 +40,7 @@ use crate::lock::{Guard, Lock, Waits};
 use crate::marks::{MARKS, Marks, Numbers};
 use crate::moments::{Dropped, Moments};
 use crate::orders::{self, step};
-use crate::parts::PART;
+use crate::parts::{PART, Wider};
 use crate::placed::Chunked;
 use crate::x86::displacement;
 use crate::{
@@ -166,6 +166,8 @@ pub(crate) struct Runs {
     /// one. Who had walked to it before must not take that for its own note: a `TLBI` in between may have been for the mapping, by an
     /// address or an ASID that said nothing of the page then, so that nobody was told.
     noted: AtomicU64,
+    /// Which vCPUs go by a mapping of more than a table.
+    pub(crate) wider: Wider,
     /// How vCPUs wait for one of these locks.
     waits: Waits,
 }
@@ -227,6 +229,8 @@ struct Vcpu {
     /// The runs, in order, whose marks it forgot while gates read them, and when, as long as somebody may not have been
     /// quiet since.
     lost: VecDeque<(Moment, Vec<u32>)>,
+    /// Of `sets`, the records that [rest on a wide mapping](Seen::is_wide), and some that have gone since or no longer do.
+    wide: BTreeSet<(SpaceId, Its)>,
     /// How often it got a mark.
     marked: u64,
     /// As [`Tally::asks`](crate::Tally::asks).
@@ -357,6 +361,8 @@ struct Seen {
     /// What the tables said when all pages were looked at, and the end of the run's log then: if both are as they were, the vCPU
     /// has the mark again without a look at each page. Only the vCPU whose walk it was goes by it.
     known: Option<Before>,
+    /// Some page of it was found by a mapping of more than a table.
+    is_wide: bool,
 }
 
 impl Seen {
@@ -603,6 +609,7 @@ impl Vcpu {
             meant: 0,
             gone: 0,
             lost: VecDeque::new(),
+            wide: BTreeSet::new(),
             marked: 0,
             asks: [(0, 0); 4],
             is_taken: false,
@@ -652,6 +659,7 @@ impl Runs {
         Runs {
             all: Chunked::new(MARKS, || Lock::new(Run::new())),
             vcpus: (0..marks.cpus()).map(|_| Lock::new(Vcpu::new())).collect(),
+            wider: Wider::new(marks.cpus()),
             marks,
             unmarked: AtomicU64::new(0),
             looked: [const { AtomicU64::new(0) }; 2],
@@ -788,14 +796,15 @@ impl Runs {
         any
     }
 
-    /// A set has looked at every page, and they stand. What the tables said of them then, if that is known.
+    /// A set has looked at every page, and they stand. What the tables said of them then, if that is known, and whether some page was found
+    /// by a mapping of [more than a table](Seen::is_wide).
     fn mark(
         &self,
         number: u32,
         run: &mut Run,
         (cpu, vcpu): (usize, &mut Vcpu),
         space: SpaceId,
-        known: Option<Arc<Says>>,
+        (known, is_wide): (Option<Arc<Says>>, bool),
     ) {
         run.read = run.end();
         let seen = Seen {
@@ -806,11 +815,33 @@ impl Runs {
                 meant: vcpu.meant,
                 says,
             }),
+            is_wide,
         };
         let its = (run.whose.1, number);
+        if is_wide {
+            vcpu.wide.insert((space, its));
+        }
         let before = vcpu.sets.entry(space).or_default().insert(its, seen);
         if !before.is_some_and(|before| before.has) {
             self.has_now(number, run, (cpu, vcpu), space);
+        }
+    }
+
+    /// Says of the vCPUs that have found code by a mapping of more than a table whether some of that is left. As long as it is, every
+    /// `TLBI` comes here, whatever it names.
+    fn look_for_wider(&self, moments: &Moments) {
+        for cpu in (0..self.vcpus.len()).filter(|&cpu| self.wider.has(cpu)) {
+            let vcpu = &mut *self.vcpu(cpu);
+            let Vcpu { wide, sets, .. } = vcpu;
+            wide.retain(|(space, its)| {
+                let seen = sets.get(space).and_then(|runs| runs.get(its));
+                seen.is_some_and(|seen| seen.is_wide)
+            });
+            if wide.is_empty() {
+                // It may be on its way with another one, that it noted before its last walk and is not among these yet.
+                vcpu.times += 1;
+                self.wider.leave(cpu, moments);
+            }
         }
     }
 
@@ -1066,6 +1097,14 @@ impl Runs {
             if vcpu.times != times || is_noted {
                 continue;
             }
+            let mut found = pages.iter().flatten().filter_map(|page| page.found);
+            // Those that it has not looked at now are as it found them before.
+            let is_left = || {
+                let looked: BTreeSet<Key> = pages.iter().flatten().map(|page| page.key).collect();
+                run.pages.iter().any(|(key, _)| !looked.contains(&key))
+            };
+            let is_wide = found.any(|by| by.bits > TABLE)
+                || vcpu.seen(space, its).is_some_and(|seen| seen.is_wide) && is_left();
             if run.end() == end {
                 let looked = pages.iter().flatten();
                 // The kernel's runs are of many tables.
@@ -1080,6 +1119,7 @@ impl Runs {
                     }
                     _ => None,
                 };
+                let known = (known, is_wide);
                 self.mark(number, &mut run, (cpu, &mut vcpu), space, known);
                 return Asking::In;
             }
@@ -1088,7 +1128,11 @@ impl Runs {
                 to: Some(end),
                 has: false,
                 known: None,
+                is_wide,
             };
+            if is_wide {
+                vcpu.wide.insert((space, its));
+            }
             vcpu.sets.entry(space).or_default().insert(its, seen);
         }
         Asking::Gone
@@ -1688,9 +1732,11 @@ impl Cache {
         {
             let vcpu = &mut *runs.vcpu(cpu);
             let space = vcpu.space(whose);
-            let has = vcpu.has(space, (whose.1, number));
+            let seen = vcpu.seen(space, (whose.1, number));
+            let has = seen.is_some_and(|seen| seen.has);
             if vcpu.times == times && (has || is_first) {
-                runs.mark(number, &mut run, (cpu, vcpu), space, None);
+                let is_wide = by.bits > TABLE || has && seen.is_some_and(|seen| seen.is_wide);
+                runs.mark(number, &mut run, (cpu, vcpu), space, (None, is_wide));
             }
         }
         // Somebody may be in the run who has not found the page, or in the page since before it slept.
@@ -1770,8 +1816,10 @@ impl Cache {
         for &(cpu, space) in &run.held {
             let vcpu = &mut *runs.vcpu(cpu);
             to.left = to.left.max(vcpu.lost(number));
-            if vcpu.has(space, (whose.1, number)) {
-                runs.mark(new, &mut to, (cpu, vcpu), space, None);
+            let seen = vcpu.seen(space, (whose.1, number));
+            if let Some(seen) = seen.filter(|seen| seen.has) {
+                let is_wide = seen.is_wide;
+                runs.mark(new, &mut to, (cpu, vcpu), space, (None, is_wide));
             }
         }
     }
@@ -1800,9 +1848,10 @@ impl Cache {
         let Some(runs) = &self.runs else {
             return self.drop_mapping(va);
         };
-        if self.parts.have_none(&va) {
+        if self.parts.have_none(&va, (&runs.wider, &self.moments)) {
             return Moment::PAST;
         }
+        runs.look_for_wider(&self.moments);
         let dropped = Dropped::Mapping(va.clone());
         if are_many(&va) {
             // Before the cache's lock, so that one time with it is enough, unless there is more to do.
@@ -1860,8 +1909,10 @@ impl Cache {
                 let is_global = its.iter().any(|&(_, is_global)| is_global);
                 let keys: Vec<Key> = its.into_iter().map(|(key, _)| key).collect();
                 let is_noted = runs.noted.load(Ordering::SeqCst) != noted;
-                let stand =
-                    found.map(|found| !is_noted && found.iter().all(|page| run.has_as(page)));
+                // One that goes by a wide mapping now walks again, which notes that.
+                let is_wide = |page: &Asked| page.found.is_some_and(|by| by.bits > TABLE);
+                let stays = |page: &Asked| run.has_as(page) && !is_wide(page);
+                let stand = found.map(|found| !is_noted && found.iter().all(stays));
                 if let Some(stand) = stand {
                     runs.looked[usize::from(stand)].fetch_add(1, Ordering::Relaxed);
                 }

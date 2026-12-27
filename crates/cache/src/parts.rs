@@ -8,15 +8,18 @@
 //! **They are raised before the walk that lets anybody into the page.** A kernel writes its table, and then the count is read;
 //! the walk comes after the count was raised. So one of the two sees the other: the count is there, or the walk is by the new
 //! table. A larger mapping than a page is for pages that a `TLBI` doesn't name. Whoever finds one, and nobody had noted before
-//! that there is any in these 32 MiB, notes it and walks once more. From then on the count for all of these says it alone. If the
-//! mapping is even larger, every `TLBI` takes the lock.
+//! that there is any in these 32 MiB, notes it and walks once more. From then on the count for all of these says it alone.
+//!
+//! If the mapping is even larger, every `TLBI` takes the lock for as long as some vCPU may go by it. So [each notes](Wider) that for
+//! itself: the firmware before a kernel mostly has blocks of 1 GiB, and nobody goes by them once the kernel has tables of its own.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
+use crate::moments::{Moment, Moments};
 use crate::orders::step;
 use crate::placed::Chunked;
 use crate::{Asked, Look, PAGE, Walks};
@@ -47,7 +50,49 @@ struct Counts {
     pages: Chunked<AtomicU32>,
     /// What `pages` takes.
     bytes: AtomicUsize,
-    has_wider: AtomicBool,
+}
+
+/// For each vCPU, whether it may go to code that it has found by a mapping of more than a part: [`NEVER`], [`STILL`], or until
+/// all were quiet since a moment, as it had forgotten all such code by then.
+pub(crate) struct Wider(Box<[AtomicU64]>);
+
+const NEVER: u64 = 0;
+const STILL: u64 = u64::MAX;
+
+impl Wider {
+    pub(crate) fn new(cpus: usize) -> Wider {
+        Wider((0..cpus).map(|_| AtomicU64::new(NEVER)).collect())
+    }
+
+    pub(crate) fn has(&self, cpu: usize) -> bool {
+        self.0[cpu].load(Ordering::SeqCst) == STILL
+    }
+
+    /// The vCPU goes by none any more, and a walk of its that is under way counts for nothing: the next one finds that it has to note
+    /// this again.
+    pub(crate) fn leave(&self, cpu: usize, moments: &Moments) {
+        let Moment(at) = moments.next();
+        step();
+        self.0[cpu].store(at, Ordering::SeqCst);
+    }
+
+    /// Whether no vCPU goes by such a mapping, or is still in code that it found by one.
+    fn have_none(&self, moments: &Moments) -> bool {
+        self.0.iter().all(|its| {
+            let at = its.load(Ordering::SeqCst);
+            if at == NEVER {
+                return true;
+            }
+            let has_left = at != STILL && moments.passed(Moment(at));
+            if has_left {
+                step();
+                // For the next that asks. Or the vCPU has just noted another one, and walks once more now.
+                let _: Result<_, _> =
+                    its.compare_exchange(at, NEVER, Ordering::SeqCst, Ordering::Relaxed);
+            }
+            has_left
+        })
+    }
 }
 
 impl Default for Parts {
@@ -56,7 +101,6 @@ impl Default for Parts {
             parts: (0..PLACES).map(|_| AtomicU32::new(0)).collect(),
             pages: Chunked::new(PAGES, || AtomicU32::new(0)),
             bytes: AtomicUsize::new(0),
-            has_wider: AtomicBool::new(false),
         }))
     }
 }
@@ -115,16 +159,22 @@ impl Parts {
         self.of(va >> PART)
     }
 
-    /// A vCPU's walk to some pages, by `look`. If it finds the first mapping of more than a page in a part, or of more than that, it is
-    /// done again.
-    pub(crate) fn walk(&self, pages: &mut [Asked], mut look: impl FnMut(&mut [Asked])) {
+    /// A vCPU's walk to some pages, by `look`. If it finds the first mapping of more than a page in a part, or its own first one of
+    /// more than that, it is done again.
+    fn walk(
+        &self,
+        wider: Option<&AtomicU64>,
+        pages: &mut [Asked],
+        mut look: impl FnMut(&mut [Asked]),
+    ) {
         let part = |page: &Asked| page.key.va_page >> PART;
         let each = |one: &Asked, other: &Asked| part(one) == part(other);
         let is_noted = |pages: &[Asked]| self.around(pages).load(Ordering::SeqCst) & LARGER != 0;
         loop {
             step();
             // Before the walk: whoever sees it noted later than a `TLBI` that saw it was not walks by the new tables.
-            let was_wider = self.0.has_wider.load(Ordering::SeqCst);
+            let is_new_to = |its: &&AtomicU64| its.load(Ordering::SeqCst) != STILL;
+            let wider = wider.filter(is_new_to);
             let mut parts = pages.chunk_by(each);
             // Nearly always there is one, and nothing in the list.
             let first = parts.next().is_none_or(is_noted);
@@ -135,9 +185,11 @@ impl Parts {
             for (pages, was_noted) in pages.chunk_by(each).zip(known) {
                 let found = pages.iter().filter_map(|page| page.found);
                 let largest = found.map(|mapping| mapping.bits).max().unwrap_or(0);
-                if largest > PART && !was_wider {
+                if largest > PART
+                    && let Some(its) = wider
+                {
                     step();
-                    self.0.has_wider.store(true, Ordering::SeqCst);
+                    its.store(STILL, Ordering::SeqCst);
                     is_new = true;
                 } else if largest > PAGE.ilog2() && largest <= PART && !was_noted {
                     step();
@@ -152,14 +204,18 @@ impl Parts {
     }
 
     /// Whether a `TLBI` for these addresses has nothing to do with code. The tables were written before.
-    pub(crate) fn have_none(&self, va: &RangeInclusive<u64>) -> bool {
+    pub(crate) fn have_none(
+        &self,
+        va: &RangeInclusive<u64>,
+        (wider, moments): (&Wider, &Moments),
+    ) -> bool {
         let (first, last) = (va.start() >> PART, va.end() >> PART);
         if last.wrapping_sub(first) >= FEW {
             return false;
         }
         fence(Ordering::SeqCst);
         step();
-        if self.0.has_wider.load(Ordering::SeqCst) {
+        if !wider.have_none(moments) {
             return false;
         }
         let counts = (first..=last).map(|part| self.of(part).load(Ordering::SeqCst));
@@ -176,17 +232,37 @@ impl Parts {
 }
 
 /// A vCPU's tables, where each [walk](Parts::walk) sees to it that a `TLBI` knows of what it finds.
-pub(crate) struct Counted<'a>(pub(crate) &'a Parts, pub(crate) &'a mut dyn Walks);
+pub(crate) struct Counted<'a> {
+    parts: &'a Parts,
+    wider: Option<&'a AtomicU64>,
+    walks: &'a mut dyn Walks,
+}
+
+impl<'a> Counted<'a> {
+    /// Those of vCPU `cpu`. Without `wider` no `TLBI` asks for what is noted there.
+    pub(crate) fn new(
+        (parts, wider): (&'a Parts, Option<&'a Wider>),
+        cpu: usize,
+        walks: &'a mut dyn Walks,
+    ) -> Counted<'a> {
+        Counted {
+            parts,
+            wider: wider.map(|wider| &wider.0[cpu]),
+            walks,
+        }
+    }
+}
 
 impl Walks for Counted<'_> {
     fn look(&mut self, pages: &mut [Asked]) {
-        self.0.walk(pages, |pages| self.1.look(pages));
+        let look = |pages: &mut [Asked]| self.walks.look(pages);
+        self.parts.walk(self.wider, pages, look);
     }
 
     fn compare(&mut self, looks: &mut [Look]) {
         // They say something of pages that were looked at before, and what they were found by is noted since then.
         step();
-        self.1.compare(looks);
+        self.walks.compare(looks);
     }
 }
 
@@ -194,7 +270,7 @@ impl Walks for Counted<'_> {
 mod tests {
     extern crate std;
 
-    use core::sync::atomic::AtomicU64;
+    use core::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -212,7 +288,9 @@ mod tests {
 
     fn find_the_other(has_code_beside: bool) {
         const VA: RangeInclusive<u64> = 5 << PART..=5 << PART;
-        let parts = Parts::default();
+        let (parts, wider) = (Parts::default(), Wider::new(2));
+        let moments = Moments::new(2);
+        let has_none = || parts.have_none(&VA, (&wider, &moments));
         if has_code_beside {
             parts.add(VA.start() + PAGE);
         }
@@ -227,13 +305,12 @@ mod tests {
                 for round in 1.. {
                     come.meet(0);
                     // It has the count at hand, and its write takes as long as another CPU has the entry's line.
-                    core::hint::black_box(parts.have_none(&VA));
+                    core::hint::black_box(has_none());
                     come.meet(0);
                     delay(round);
                     // As the guest does, by a store like any other.
                     entries.0[0].store(round, Ordering::Relaxed);
-                    let has_none = parts.have_none(&VA);
-                    had_none.store(has_none, Ordering::Relaxed);
+                    had_none.store(has_none(), Ordering::Relaxed);
                     come.meet(0);
                     if is_last.load(Ordering::Relaxed) {
                         break;

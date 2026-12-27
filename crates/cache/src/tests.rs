@@ -1801,6 +1801,67 @@ fn a_tlbi_for_data_beside_code_takes_no_lock() {
     assert_eq!(b.cache.tally().named, [2, 0]);
 }
 
+/// Tables that lead to every page by such a mapping.
+fn by(mapping: Mapping) -> impl FnMut(&mut [Asked]) {
+    move |pages| pages.iter_mut().for_each(|page| page.found = Some(mapping))
+}
+
+/// Firmware maps all memory by blocks of 1 GiB, and without an MMU there is one mapping of all addresses. Each `TLBI` may be for the code
+/// found there, but only for as long as a vCPU goes by that.
+#[test]
+fn a_tlbi_takes_no_lock_for_a_large_mapping_that_nobody_goes_by_any_more() {
+    let all = |b: &Bench, cpu| {
+        b.cache
+            .forget(cpu, SpaceId::own(0, 0)..=SpaceId::GLOBAL, EVERYWHERE)
+    };
+    let by_itself = |b: &Bench| all(b, Some(1));
+    let by_another = |b: &Bench| all(b, None);
+    // The block's, before it is split into pages.
+    let by_address = |b: &Bench| b.cache.unmark(None, A..=A);
+    let ways: [&dyn Fn(&Bench) -> Moment; 3] = [&by_itself, &by_another, &by_address];
+    for (bits, forget) in [30, 48]
+        .into_iter()
+        .flat_map(|bits| ways.map(|way| (bits, way)))
+    {
+        let (b, _) = marking();
+        let keys = [key(1, A), key(2, A + (1 << 26))];
+        for key in keys {
+            b.place(key, &piece(0, 0)).unwrap();
+        }
+        let find = |bits| {
+            for key in &keys {
+                let look = by(Mapping {
+                    bits,
+                    ..Mapping::PAGE
+                });
+                assert!(b.cache.find(1, key, 0, b.cache.now(), look).is_some());
+            }
+        };
+        // At addresses that never had code.
+        let takes_the_lock = || {
+            let before = b.cache.tally().named[0];
+            b.cache.unmark(None, A + (1 << 29)..=A + (1 << 29));
+            b.cache.tally().named[0] - before
+        };
+        find(PAGE.ilog2());
+        assert_eq!(takes_the_lock(), 0);
+        b.cache
+            .forget(None, SpaceId::own(0, 0)..=SpaceId::GLOBAL, EVERYWHERE);
+        find(bits);
+        assert_eq!([takes_the_lock(), takes_the_lock()], [1, 1], "{bits}");
+        // It is still in the code.
+        forget(&b);
+        assert_eq!(takes_the_lock(), 1, "{bits}");
+        find(PAGE.ilog2());
+        takes_the_lock();
+        (0..3).for_each(|cpu| b.cache.quiet(cpu));
+        takes_the_lock();
+        assert_eq!(takes_the_lock(), 0, "{bits}");
+        find(bits);
+        assert_eq!(takes_the_lock(), 1, "{bits}");
+    }
+}
+
 #[test]
 fn a_tlbi_beside_code_waits_for_who_may_still_be_in_what_was_there() {
     let (b, _) = marking();
@@ -1858,11 +1919,10 @@ fn the_first_mapping_larger_than_a_page_or_a_part_is_walked_to_twice() {
             walks += 1;
             if walks == 1 {
                 assert_eq!(b.cache.unmark(None, data..=data), Moment::PAST);
+                let mut other = Looks(by(wide));
                 b.cache
-                    .parts
-                    .walk(&mut [Asked::new(keys[1])], |other: &mut [Asked]| {
-                        other[0].found = Some(wide)
-                    });
+                    .counted(1, &mut other)
+                    .look(&mut [Asked::new(keys[1])]);
             }
             // What was there before the `TLBI`, and nothing after it.
             pages

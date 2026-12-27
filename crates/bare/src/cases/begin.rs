@@ -8,14 +8,16 @@
 //! program's, that nobody ran for a while, flat over hundreds of places and once more or twice after that. Before each
 //! program a vCPU reads what puts the last one's tables and code out of its nearer caches. One vCPU does so alone, and then all
 //! four at once.
+//!
+//! As on every machine, a firmware has run before all that.
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use crate::cases::common::{RET, write};
 use crate::cases::{Samples, now};
 use crate::cpu::{DONE, Frame, SVC, enter, user};
 use crate::mmu::{
-    Granule, MEMORY, NOT_GLOBAL, READ_ONLY, TABLE, Tables, USER, UXN, VALID, climb, fresh,
-    physical, reach, settle, use_low,
+    Granule, MEMORY, NOT_GLOBAL, READ_ONLY, TABLE, Tables, USER, UXN, VALID, climb, firmware,
+    fresh, physical, reach, settle, use_low,
 };
 
 const CPUS: usize = 4;
@@ -199,6 +201,8 @@ fn put(table: u64, index: u64, entry: u64) {
 }
 
 pub(crate) fn run() -> ! {
+    // Whatever that leaves behind is there for as long as the machine runs.
+    firmware();
     climb(Granule::K16, main)
 }
 

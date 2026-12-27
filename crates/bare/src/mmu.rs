@@ -253,6 +253,23 @@ pub(crate) fn climb(granule: Granule, main: extern "C" fn()) -> ! {
     )
 }
 
+/// Runs some code as a firmware does before it goes to a kernel: found by one block of 1 GiB, with pages of 4 KiB, where it is in
+/// memory. The MMU is off before and behind that. So are the caches meanwhile, or what was written with them were not in memory then.
+pub(crate) fn firmware() {
+    let low = Tables::new(Granule::K4);
+    low.map(RAM, 1, RAM, MEMORY);
+    set!("mair_el1", MAIR);
+    set!("tcr_el1", low.granule.tcr());
+    set!("ttbr0_el1", low.root);
+    set!("ttbr1_el1", fresh(1));
+    maintain!("tlbi vmalle1");
+    let before = read!("sctlr_el1");
+    set!("sctlr_el1", before | 1);
+    settle();
+    set!("sctlr_el1", before);
+    maintain!("tlbi vmalle1");
+}
+
 /// The high address of code or data of this file.
 fn high_address(at: u64) -> u64 {
     HIGH + at - offset()

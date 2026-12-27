@@ -1145,6 +1145,11 @@ impl Cache {
         may
     }
 
+    fn counted<'a>(&'a self, cpu: usize, walks: &'a mut dyn Walks) -> Counted<'a> {
+        let wider = self.runs.as_ref().map(|runs| &runs.wider);
+        Counted::new((&self.parts, wider), cpu, walks)
+    }
+
     fn find_among<T>(
         &self,
         (cpu, key, since): (usize, &Key, Moment),
@@ -1153,7 +1158,7 @@ impl Cache {
     ) -> Option<T> {
         /// So many turns of its own a vCPU takes at most. Then it does it all with the lock, or two might go on for ever.
         const TURNS: usize = 16;
-        let mut walks = Counted(&self.parts, walks);
+        let mut walks = self.counted(cpu, walks);
         let mut tried = Vec::new();
         let mut turns = 0;
         let mut inner = loop {
@@ -2246,7 +2251,7 @@ impl Cache {
     /// that goes to code of EL0, and has just found some.
     pub fn give_back_taken(&self, cpu: usize, walks: &mut dyn Walks) {
         if let Some(runs) = &self.runs {
-            runs.give_back(cpu, &mut Counted(&self.parts, walks));
+            runs.give_back(cpu, &mut self.counted(cpu, walks));
         }
     }
 
