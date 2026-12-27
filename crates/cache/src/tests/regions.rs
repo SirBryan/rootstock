@@ -366,7 +366,8 @@ fn two_rows_of_a_region_may_have_the_same_map_twice() {
     for (row, number) in unit.side.iter_mut().zip(1..) {
         row.map = MapId(number);
     }
-    let again = Image::new(&unit, &vec![7; 8192]).unwrap().unit();
+    let again = Image::new(&unit, &vec![7; 8192]).unwrap();
+    let again = again.unit().unwrap();
     assert_eq!(again.maps, [map(Home::Reg(3))]);
     assert_eq!(again.side.len(), unit.side.len());
 }

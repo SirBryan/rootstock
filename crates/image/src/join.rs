@@ -332,7 +332,7 @@ mod tests {
             let all = joined(&images);
             assert_eq!(all.len(), 1);
             assert!(all[0].is_of(&words) && !all[0].view().has_words());
-            let one = all[0].unit();
+            let one = all[0].unit().unwrap();
             let mut newest = BTreeMap::new();
             for unit in &units {
                 newest.extend(

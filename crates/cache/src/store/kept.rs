@@ -2147,7 +2147,7 @@ mod tests {
         }
 
         fn get(&self, page: PageDigest, ctx: Ctx, word: u32, words: &[u32]) -> Option<Unit> {
-            self.unit(page, ctx, word, words).map(|unit| unit.unit())
+            self.unit(page, ctx, word, words)?.unit()
         }
     }
 
@@ -2279,18 +2279,22 @@ mod tests {
         let parts: Vec<Vec<Image>> = parts.collect();
         assert!(parts.iter().all(|part| part.len() <= 32));
         let all = parts.concat();
-        assert!(all.iter().map(Image::unit).eq(expected.iter().cloned()));
+        assert!(
+            all.iter()
+                .map(Image::unit)
+                .eq(expected.iter().cloned().map(Some))
+        );
         let mut others = kept.all(PAGE, Ctx(0), Some(&all[1]));
         assert!(
             others.some(&words)[..3]
                 .iter()
                 .map(Image::unit)
-                .eq([79, 77, 76].map(single))
+                .eq([79, 77, 76].map(|word| Some(single(word))))
         );
         let fit = kept.all(PAGE, Ctx(0), None).some(&other);
         let fit = fit.iter().map(Image::unit);
         assert!(
-            fit.eq(expected[..32].iter().cloned()),
+            fit.eq(expected[..32].iter().cloned().map(Some)),
             "the others are further on"
         );
         let mut all = kept.all(PAGE, Ctx(0), None);
@@ -2314,7 +2318,7 @@ mod tests {
         assert!(kept.all(PAGE, Ctx(0), None).some(&words).is_empty());
         kept.put(PAGE, Ctx(0), 90, &single(90), &words);
         let all = kept.all(PAGE, Ctx(0), Some(&one)).some(&words);
-        assert!(all.iter().map(Image::unit).eq([single(90)]));
+        assert!(all.iter().map(Image::unit).eq([Some(single(90))]));
     }
 
     /// As it is where a page was written to and its digest is from before.
@@ -2628,7 +2632,7 @@ mod tests {
         let made = |target| Image::new(&full(target), &WORDS).unwrap();
         let there = |kept: &Kept<'_>, page| -> Vec<_> {
             let all = kept.regions(page, Ctx(0));
-            let target = |unit: &Image| unit.unit().exits[0].target;
+            let target = |unit: &Image| unit.unit().unwrap().exits[0].target;
             all.iter()
                 .map(|(pages, unit)| (pages.to_vec(), target(unit)))
                 .collect()
@@ -2708,7 +2712,10 @@ mod tests {
             if run == 1 {
                 kept.add(PAGE, Ctx(0), 7, &made(&[7], 0));
                 let before = kept.units(PAGE, Ctx(0));
-                let entries = before.list.iter().flat_map(|unit| unit.unit().entries);
+                let entries = before
+                    .list
+                    .iter()
+                    .flat_map(|unit| unit.unit().unwrap().entries);
                 let mut words: Vec<u32> = entries.map(|entry| entry.word).collect();
                 words.sort_unstable();
                 assert_eq!(words, [3, 4, 5, 7]);

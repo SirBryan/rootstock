@@ -121,8 +121,7 @@ impl Translate for Joined {
             return false;
         };
         assert!(one.is_of(words));
-        *out = one.unit();
-        true
+        one.unit().map(|unit| *out = unit).is_some()
     }
 
     fn goes_on(&self, word: u32, ctx: Ctx) -> bool {

@@ -80,30 +80,47 @@ const MOST: usize = 1 << 14;
 /// Parts begin at multiples of this, with `int3` in between.
 const GRAIN: u32 = 64;
 
-/// The parts of a unit, as they were made: the word that each was asked for, and where it begins.
-fn parts(all: &Unit) -> Vec<(u32, u32)> {
+/// How often a unit was not made again as there was no memory for it, on all vCPUs.
+static WITHOUT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn went_without() {
+    WITHOUT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn without() -> u64 {
+    WITHOUT.load(Ordering::Relaxed)
+}
+
+/// The parts of a unit, as they were made: the word that each was asked for, and where it begins. `None`: there is no memory for them.
+fn parts(all: &Unit) -> Option<Vec<(u32, u32)>> {
     let begins = |host: u32| {
         let before = &all.code[..host as usize];
         host == 0 || host.is_multiple_of(GRAIN) && before.ends_with(&[0xcc; 2])
     };
     let entries = all.entries.iter().filter(|entry| begins(entry.host));
-    let mut parts: Vec<_> = entries.map(|entry| (entry.word, entry.host)).collect();
+    let mut parts = Vec::new();
+    parts.try_reserve_exact(entries.clone().count()).ok()?;
+    parts.extend(entries.map(|entry| (entry.word, entry.host)));
     parts.sort_unstable_by_key(|&(_, host)| host);
-    parts
+    Some(parts)
 }
 
 /// Makes the parts of a unit again. `now` are the words of its page that somebody has asked for, `tagged` those that have met tags.
+/// `None`: there is no memory for as many.
 pub(crate) fn make(
     all: &Unit,
     (page, ctx): (&[u32], Ctx),
     (now, tagged): (&Words, &[u16]),
     peek: &mut dyn Peek,
-) -> Vec<Came> {
-    let parts = parts(all);
+) -> Option<Vec<Came>> {
+    let parts = parts(all)?;
+    let mut came = Vec::new();
+    // And what may be wrong with the whole.
+    came.try_reserve_exact(parts.len() + 2).ok()?;
     let digest = PageDigest::of(page);
     let mut before = Words::NONE;
     let (mut used, mut entries) = (Words::NONE, BTreeMap::new());
-    let made = parts.iter().map(|&(word, host)| {
+    came.extend(parts.iter().map(|&(word, host)| {
         let mut again = |hints: &Hints<'_>| {
             let mut notes = Notes {
                 peek: &mut *peek,
@@ -172,9 +189,8 @@ pub(crate) fn make(
         }
         before.add(word);
         if is_same { Came::Same } else { came }
-    });
-    let mut made: Vec<Came> = made.collect();
-    if made.iter().all(|came| *came == Came::Same) {
+    }));
+    if came.iter().all(|came| *came == Came::Same) {
         // Of a part that isn't entered where it begins any more, nobody knows, so the unit may have more words, and entries further behind.
         let word = (0..page.len() as u32).find(|&word| used.has(word) && !all.uses(word));
         let is_there = |(&word, &host): (&u32, &u32)| {
@@ -182,10 +198,10 @@ pub(crate) fn make(
             its.any(|entry| entry.word == word && entry.host >= host)
         };
         let entry = entries.iter().find(|&(word, host)| !is_there((word, host)));
-        made.extend(word.map(Came::Word));
-        made.extend(entry.map(|(&word, _)| Came::Entry(word)));
+        came.extend(word.map(Came::Word));
+        came.extend(entry.map(|(&word, _)| Came::Entry(word)));
     }
-    made
+    Some(came)
 }
 
 /// Whether a unit is the part of another that begins at `base`.
@@ -311,6 +327,7 @@ impl<T: Translate> Translate for Twice<'_, T> {
         // A page with a unit at each word has long lists.
         if !store::has_room_to_spare() {
             MADE.lock().clear();
+            went_without();
             return self.0.translate(words, entry, ctx, hints, peek, out);
         }
         let mut notes = Notes {

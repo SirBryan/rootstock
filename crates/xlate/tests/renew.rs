@@ -95,7 +95,7 @@ fn a_page_made_again_has_its_entries_and_what_never_ran_behind_the_rest() {
     let is_right = |kept: &Kept<'_>| {
         let unit = |word| kept.unit(PageDigest::of(&words), Ctx(0), word, &words);
         assert!([0, 4, 5].iter().all(|&word| unit(word).is_some()));
-        let side = unit(0).unwrap().unit().side;
+        let side = unit(0).unwrap().unit().unwrap().side;
         let at = |word| side.iter().position(|row| row.word == word).unwrap();
         assert!(at(4) < at(2), "{side:?}");
         assert_eq!(side.iter().filter(|row| row.word == 5).count(), 1);

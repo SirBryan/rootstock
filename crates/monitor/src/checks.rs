@@ -178,9 +178,9 @@ impl Checks {
             self.told = all;
             let [pages, pairs, spaces, units] = self.compared;
             let (borrowed, wrong) = (self.borrowed, self.wrong);
-            let [again, elsewhere, unknown] = self.again;
+            let ([again, elsewhere, unknown], without) = (self.again, again::without());
             log!(
-                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} of them with others beside and {unknown} by what nobody knows any more: {wrong} wrong"
+                "checks: cpu {cpu} compared {pages} pages, {borrowed} of them of a region that only others have mapped, {pairs} returns, {spaces} spaces and {units} units, and made {again} parts of units again, {elsewhere} of them with others beside and {unknown} by what nobody knows any more: {wrong} wrong; {without} times a vCPU had no memory to make a unit again"
             );
         }
     }

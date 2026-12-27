@@ -983,7 +983,7 @@ mod tests {
         let unpacked = |record: Vec<u8>| {
             let record = Arc::new(record);
             let units = Image::all_of(&record, 0).filter(|unit| unit.is_of(words));
-            units.map(|unit| unit.unit()).collect::<Vec<_>>()
+            units.map(|unit| unit.unit().unwrap()).collect::<Vec<_>>()
         };
         units(file, page, ctx)
             .into_iter()

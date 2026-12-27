@@ -934,6 +934,8 @@ impl Monitor {
     /// Makes a unit again that is there, and compares.
     #[cfg(feature = "checks")]
     fn make_again(&mut self, vcpu: &Vcpu, rip: u64) {
+        use crate::checks::again;
+
         /// Reads by the tables of now.
         struct Reads<'a> {
             host: &'a mut Monitor,
@@ -955,6 +957,7 @@ impl Monitor {
         }
 
         if !store::has_room_to_spare() {
+            again::went_without();
             return;
         }
         let Some((key, image)) = self.checks.next(shared(), rip) else {
@@ -963,9 +966,13 @@ impl Monitor {
         let mut words = vec::Vec::new();
         let words = guest::words(&key, &mut words);
         // A region has a path too, which nobody has kept.
-        if !image.is_of(words) || image.unit().is_region {
+        if !image.is_of(words) || image.is_region() {
             return;
         }
+        let Some(unit) = image.unit() else {
+            again::went_without();
+            return;
+        };
         let (mut known, mut tagged) = (unit::Words::NONE, vec::Vec::new());
         let digest = cache::store::PageDigest::of(words);
         MACHINE.get().kept.known(digest, key.ctx, &mut known);
@@ -978,8 +985,10 @@ impl Monitor {
             va_page: key.va_page,
         };
         let hints = (&known, &tagged[..]);
-        let came = crate::checks::again::make(&image.unit(), (words, key.ctx), hints, &mut reads);
-        self.checks.came(number, &key, &came);
+        match again::make(&unit, (words, key.ctx), hints, &mut reads) {
+            Some(came) => self.checks.came(number, &key, &came),
+            None => again::went_without(),
+        }
     }
 
     /// Gives up all it has mapped if the memory that devices have is elsewhere now. The VMM has sent an interrupt for that, so

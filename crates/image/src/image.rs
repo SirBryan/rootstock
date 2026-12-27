@@ -147,10 +147,16 @@ impl Image {
         self.view().notes().source.is_of(words)
     }
 
-    /// The unit again.
+    /// The unit again. `None`: there is no memory for it.
     #[must_use]
-    pub fn unit(&self) -> Unit {
+    pub fn unit(&self) -> Option<Unit> {
         unpack(&self.view())
+    }
+
+    /// Whether it was made of [several pages](Unit::is_region).
+    #[must_use]
+    pub fn is_region(&self) -> bool {
+        self.view().notes().trail.is_region()
     }
 
     /// Whether it was made from this word of its page, among others.
@@ -597,38 +603,43 @@ fn is_exact(unit: &Unit, words: &[u32], bytes: &[u8]) -> bool {
         && rows.iter().all(word)
 }
 
-/// The unit again.
-pub fn unpack(view: &View<'_>) -> Unit {
+/// The unit again. `None`: there is no memory for it. The rows alone take 24 bytes each, and one unit of a whole page may have more than
+/// 8,192.
+pub fn unpack(view: &View<'_>) -> Option<Unit> {
     let notes = view.notes();
     let (side, maps) = if notes.trail.is_region() {
         notes.trail.all()
     } else {
-        let maps = (0..notes.maps.count()).filter_map(|index| notes.maps.get(index));
+        let count = notes.maps.count();
+        let maps = (0..count).filter_map(|index| notes.maps.get(index));
         (
-            notes.side.rows().collect(),
-            maps.map(|homes| homes.map()).collect(),
+            listed(notes.side.count(), notes.side.rows())?,
+            listed(count, maps.map(|homes| homes.map()))?,
         )
     };
-    Unit {
-        code: view.code.into(),
-        used: notes
-            .source
-            .ranges()
-            .map(|(start, end)| start..end)
-            .collect(),
-        entries: view.entries().collect(),
+    let ranges = notes.source.ranges().map(|(start, end)| start..end);
+    let exits = view.exits().map(|way| Exit {
+        host: way.host,
+        target: i64::from(way.word) * 4,
+    });
+    Some(Unit {
+        code: listed(view.code.len(), view.code.iter().copied())?,
+        used: listed(notes.source.ranges().count(), ranges)?,
+        entries: listed(view.entries().len(), view.entries())?,
         side,
         maps,
-        exits: view
-            .exits()
-            .map(|way| Exit {
-                host: way.host,
-                target: i64::from(way.word) * 4,
-            })
-            .collect(),
-        relocs: view.relocs().flatten().collect(),
+        exits: listed(exits.len(), exits)?,
+        relocs: listed(view.relocs.len(), view.relocs().flatten())?,
         is_region: notes.trail.is_region(),
-    }
+    })
+}
+
+/// These `count` at most, or `None` if there is no memory for as many.
+fn listed<T>(count: usize, items: impl Iterator<Item = T>) -> Option<Vec<T>> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(count).ok()?;
+    list.extend(items.take(count));
+    Some(list)
 }
 
 /// The bytes of a relocation: what it is, where, and a number of 8 bytes.
