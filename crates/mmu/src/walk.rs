@@ -1,4 +1,5 @@
 //! From an ARM virtual address to the page behind it, or to the fault an ARM CPU raises.
+use core::cell::Cell;
 use core::ops::RangeInclusive;
 
 use crate::regime::{Half, Regime};
@@ -13,6 +14,47 @@ pub trait Tables {
 impl<T: Tables + ?Sized> Tables for &T {
     fn read(&self, at: u64) -> Option<u64> {
         (**self).read(at)
+    }
+}
+
+/// Tables that note what one [`walk`] reads of them. The same walk would read just that again, one word after the other, as
+/// long as each is the same: so if all are, it would end the same.
+pub(crate) struct Noted<'a, T> {
+    tables: &'a T,
+    words: Cell<[(u64, Option<u64>); Noted::<()>::LEVELS]>,
+    count: Cell<usize>,
+}
+
+impl<T> Noted<'_, T> {
+    const LEVELS: usize = 4;
+}
+
+impl<'a, T: Tables> Noted<'a, T> {
+    pub(crate) fn new(tables: &'a T) -> Noted<'a, T> {
+        Noted {
+            tables,
+            words: Cell::new([(0, None); Noted::<()>::LEVELS]),
+            count: Cell::new(0),
+        }
+    }
+
+    /// Whether all that was read is still so.
+    pub(crate) fn is_same(&self) -> bool {
+        let words = self.words.get();
+        let mut read = words.iter().take(self.count.get());
+        read.all(|&(at, word)| self.tables.read(at) == word)
+    }
+}
+
+impl<T: Tables> Tables for Noted<'_, T> {
+    fn read(&self, at: u64) -> Option<u64> {
+        let word = self.tables.read(at);
+        let (mut words, count) = (self.words.get(), self.count.get());
+        assert!(count < words.len(), "a walk of more than {count} levels");
+        words[count] = (at, word);
+        self.words.set(words);
+        self.count.set(count + 1);
+        word
     }
 }
 

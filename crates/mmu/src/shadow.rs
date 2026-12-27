@@ -11,8 +11,8 @@
 //!    mapping that another vCPU doesn't find in them is not in use either: the owner is in the
 //!    monitor, its ARM loads and stores are done, and its stores became visible before the removal
 //!    did, as x86 keeps the order of stores.
-//! 2. **A fill walks again after it has written**, with a full barrier between, and takes the entry
-//!    back if the answer changed. A vCPU that removes an ARM mapping writes, then has a full barrier,
+//! 2. **A fill looks again after it has written**, with a full barrier between, at each word that its walk
+//!    has read, and takes the entry back if one has changed. A vCPU that removes an ARM mapping writes, then has a full barrier,
 //!    then looks into the others' tables. So either the fill sees the removal, or the look sees the
 //!    entry.
 //! 3. **A `TLBI` for all vCPUs goes into a log** that each works through by itself: at a request,
@@ -28,8 +28,8 @@
 //!    address, with nothing in the x86 tables to show for it. So it is announced, with a full barrier
 //!    before the walk, and a `dsb` waits for those that had begun.
 //! 6. **No `dsb` waits for a walk that `fill` makes**, so the tables under it may be given up and used
-//!    for something else. What it says of an access, a fault above all, counts when a second walk says
-//!    the same.
+//!    for something else. What it says of an access, a fault above all, counts when a second look
+//!    finds the same words.
 //! 7. **A `TLBI` for this vCPU alone** drops only what ARM's tables no longer say, since an ARM CPU may walk
 //!    them again right behind it. In the set in use that is found out at once, in the others when they are used
 //!    again. One walk is enough for that: an entry that stays was there before it, so if another vCPU takes the
@@ -42,7 +42,7 @@
 //!
 //! `tests/race` runs all of this on a simulated machine.
 use crate::regime::Regime;
-use crate::walk::{Access, Fault, Leaf, Tables, Walker, walk};
+use crate::walk::{Access, Fault, Leaf, Noted, Tables, Walker, walk};
 
 /// The machine around the tables: words of memory that all vCPUs see, and this vCPU's TLB. The
 /// words are read and written at once, and in the order x86 gives ordinary moves.
@@ -1134,12 +1134,17 @@ impl Shadow {
             "no address space entered"
         );
         loop {
-            let found = self.look(h, regime, va, access, user, pan);
+            let tables = Noted::new(h);
+            let allowed = |leaf: Leaf| leaf.check(access, user, pan).map(|()| leaf);
+            let leaf = walk(&tables, regime, va, user).and_then(allowed);
+            let found = leaf
+                .map_err(Failed::from)
+                .and_then(|leaf| self.kind(h, regime, va, leaf));
             if let Ok(Found::Page(leaf)) = found {
                 let part = largest_part(leaf, va);
                 self.map(h, &part)?;
                 h.fence();
-                if self.look(h, regime, va, access, user, pan) == found {
+                if tables.is_same() {
                     return Ok(Filled::Mapped);
                 }
                 self.drop_range(h, self.root_of(va), part.va, 1 << part.bits, true, true);
@@ -1147,7 +1152,7 @@ impl Shadow {
             }
             // Nobody waits for a walk, so a table may have been given up and used for something else
             // under it. Whoever has read what is new in it also finds that nothing leads to it now.
-            if self.look(h, regime, va, access, user, pan) == found {
+            if tables.is_same() {
                 return match found? {
                     Found::ByHand(leaf) => Ok(Filled::ByHand(leaf)),
                     Found::Page(_) => continue,
@@ -1156,18 +1161,14 @@ impl Shadow {
         }
     }
 
-    /// What ARM's tables say of an access in this moment.
-    fn look<H: Hardware>(
+    /// What a page that ARM allows at `va` is for these tables.
+    fn kind<H: Hardware>(
         &self,
         h: &H,
         regime: &Regime,
         va: u64,
-        access: Access,
-        user: bool,
-        pan: bool,
+        leaf: Leaf,
     ) -> Result<Found, Failed> {
-        let leaf = walk(h, regime, va, user)?;
-        leaf.check(access, user, pan)?;
         let closed = self.sets[self.now].closed;
         let kernel_only = closed && regime.on && !is_high(va) && !leaf.allows.user;
         let nothing_there = !regime.on && !h.is_memory(leaf.pa);

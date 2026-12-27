@@ -633,8 +633,8 @@ CPU thread runs an x86 vCPU instead. It owns the KVM (later Hyper-V) calls, the 
    waiter that spins does so for milliseconds. KVM tells the monitor who does not run (steal time). The waiter then sleeps for some microseconds at a time, and so does a vCPU that
    has just answered one that does not run. While all run, a waiter spins.
    **The cache's locks** are held with interrupts off and never while waiting for another vCPU, so whoever waits for one waits a bounded time.
-6. **A page-table fill can lose a race.** Walk, write the x86 entries, full barrier, walk again, and take them back if the answer is another one. Whoever removes an ARM mapping writes, has a
-   full barrier, and then looks into the x86 tables of the others: so the fill sees the removal, or the look sees the entry. An answer that maps nothing, such as a fault, is walked for twice as
+6. **A page-table fill can lose a race.** Walk, write the x86 entries, full barrier, read again what the walk has read, and take them back if a word is another one. Whoever removes an ARM mapping writes, has a
+   full barrier, and then looks into the x86 tables of the others: so the fill sees the removal, or the look sees the entry. An answer that maps nothing, such as a fault, is looked for twice as
    well: no `dsb` waits for a fill's walk, so a table may be given up and used for something else under it.
    **So can a translation**: the code changes after its page was copied, and the `ic` or TLBI finds no unit to drop yet. So `Cache::now` is taken before the walk and the copy, every drop is
    noted, and `place` refuses a unit whose frame or mapping was dropped since. The caller starts again from the walk.
