@@ -68,7 +68,8 @@ fn few() -> usize {
     orders::few(FEW).min(FEW)
 }
 
-/// How many runs are looked at for one that a page can come to.
+/// How many runs are looked at for one that a page can come to, of those that the vCPU has, and of the others. A table has twice as
+/// many pages of 16 KiB as a full run, so most of its runs have room.
 const LOOKED_AT: usize = 8;
 
 /// No mapping has more address bits.
@@ -114,7 +115,7 @@ fn addresses(key: &Key) -> u64 {
 
 /// The halves that have some of these parts, but none that is itself one of them: beside those, where EL1's runs may have pages
 /// there.
-fn halves(parts: &RangeInclusive<u64>) -> impl Iterator<Item = u64> {
+fn halves(parts: &RangeInclusive<u64>) -> impl Iterator<Item = u64> + Clone {
     let has_some = |half: u64| *parts.start() < half + HIGH && half <= *parts.end();
     let has_some = [0, HIGH].map(|half| has_some(half) && !parts.contains(&half));
     let halves = [0, HIGH].into_iter().zip(has_some);
@@ -131,6 +132,9 @@ fn whole_parts(va: &RangeInclusive<u64>) -> Range<u64> {
 
 /// What a vCPU has found in a space.
 type Set = (usize, SpaceId);
+
+/// A run among those: its addresses, by which a `TLBI` names it, and its number.
+type Its = (u64, u32);
 
 /// Every run by its number, which is that of its mark, and what each vCPU has found.
 pub(crate) struct Runs {
@@ -198,9 +202,13 @@ struct Vcpu {
     now: SpaceId,
     /// For each space the runs that the vCPU has looked at. What it has forgotten isn't there, so a `TLBI` for spaces that
     /// it has not been in since the last one costs nothing.
-    sets: BTreeMap<SpaceId, BTreeMap<u32, Seen>>,
+    sets: BTreeMap<SpaceId, BTreeMap<Its, Seen>>,
     /// How often it was made to forget something: a walk from before is no word for what it has found since.
     times: u64,
+    /// How often its registers may have come to say something else of tables: what tables said before is no word for them then.
+    meant: u64,
+    /// How many runs of programs' own have gone since it [forgot](Runs::leave) what may be of such ones.
+    gone: usize,
     /// The runs, in order, whose marks it forgot while gates read them, and when, as long as somebody may not have been
     /// quiet since.
     lost: VecDeque<(Moment, Vec<u32>)>,
@@ -208,8 +216,9 @@ struct Vcpu {
     marked: u64,
     /// As [`Tally::asks`](crate::Tally::asks).
     asks: [(u64, u64); 4],
-    /// Whether a `TLBI` for a range took marks from this vCPU alone since it [looked](Runs::give_back) last.
-    is_taken: bool,
+    /// From the first to the last addresses of the runs whose marks a `TLBI` for a range took from this vCPU alone since it
+    /// [looked](Runs::give_back) last.
+    taken: Option<(u64, u64)>,
     /// As [`Tally::given_back`](crate::Tally::given_back).
     given_back: [u64; 3],
 }
@@ -221,7 +230,7 @@ pub struct Says {
     pub va: u64,
     /// Which table it is, and what those above it take away.
     pub table: u64,
-    /// The place of each page's entry, and what a CPU looks at of it.
+    /// The place of each page's entry, in order, and what a CPU looks at of it.
     pub entries: Vec<(u16, u64)>,
 }
 
@@ -242,7 +251,7 @@ impl Says {
         let first = pages.clone().next()?;
         let table = first.entry?.table;
         let its = |page: &Asked| page.entry.filter(|entry| entry.table == table);
-        let entries = pages.try_fold(
+        let mut entries = pages.try_fold(
             Vec::with_capacity(pages.clone().count()),
             |mut all, page| {
                 let entry = its(page)?;
@@ -250,6 +259,7 @@ impl Says {
                 Some(all)
             },
         )?;
+        entries.sort_unstable();
         Some(Says {
             va: first.key.va_page,
             table,
@@ -262,13 +272,13 @@ impl Says {
         let mut says = self;
         for page in pages {
             let entry = page.entry.filter(|entry| entry.table == says.table)?;
-            let at = says.entries.iter().position(|its| its.0 == entry.at);
-            match at {
-                Some(at) if says.entries[at].1 == entry.says => {}
-                Some(at) => Arc::make_mut(&mut says).entries[at].1 = entry.says,
-                None => Arc::make_mut(&mut says)
-                    .entries
-                    .push((entry.at, entry.says)),
+            match says.entries.binary_search_by_key(&entry.at, |its| its.0) {
+                Ok(at) if says.entries[at].1 == entry.says => {}
+                Ok(at) => Arc::make_mut(&mut says).entries[at].1 = entry.says,
+                Err(at) => {
+                    let new = (entry.at, entry.says);
+                    Arc::make_mut(&mut says).entries.insert(at, new);
+                }
             }
         }
         Some(says)
@@ -319,11 +329,25 @@ struct Seen {
     to: Option<u64>,
     /// It has the mark.
     has: bool,
-    /// The run's addresses.
-    part: u64,
-    /// What the tables said when all pages were looked at, with the end of the run's log then: if both are as they were, the vCPU
+    /// What the tables said when all pages were looked at, and the end of the run's log then: if both are as they were, the vCPU
     /// has the mark again without a look at each page. Only the vCPU whose walk it was goes by it.
-    known: Option<(u64, Arc<Says>)>,
+    known: Option<Before>,
+}
+
+impl Seen {
+    /// Whether it is known what the tables said of the run up to this place of the log, and it [still](Vcpu::meant) counts.
+    fn knows(&self, end: u64, meant: u64) -> bool {
+        let is_so = |known: &Before| known.end == end && known.meant == meant;
+        self.known.as_ref().is_some_and(is_so)
+    }
+}
+
+struct Before {
+    /// The end of the run's log.
+    end: u64,
+    /// As [`Vcpu::meant`].
+    meant: u64,
+    says: Arc<Says>,
 }
 
 /// The vCPU that does a `TLBI`, in the space of the tables that it uses at that moment.
@@ -527,10 +551,12 @@ impl Vcpu {
             now: SpaceId::GLOBAL,
             sets: BTreeMap::new(),
             times: 0,
+            meant: 0,
+            gone: 0,
             lost: VecDeque::new(),
             marked: 0,
             asks: [(0, 0); 4],
-            is_taken: false,
+            taken: None,
             given_back: [0; 3],
         }
     }
@@ -551,12 +577,16 @@ impl Vcpu {
         space.is_always() || self.now == space
     }
 
-    fn seen(&self, space: SpaceId, number: u32) -> Option<&Seen> {
-        self.sets.get(&space)?.get(&number)
+    fn seen(&self, space: SpaceId, its: Its) -> Option<&Seen> {
+        self.sets.get(&space)?.get(&its)
     }
 
-    fn has(&self, space: SpaceId, number: u32) -> bool {
-        self.seen(space, number).is_some_and(|seen| seen.has)
+    fn seen_mut(&mut self, space: SpaceId, its: Its) -> Option<&mut Seen> {
+        self.sets.get_mut(&space)?.get_mut(&its)
+    }
+
+    fn has(&self, space: SpaceId, its: Its) -> bool {
+        self.seen(space, its).is_some_and(|seen| seen.has)
     }
 
     /// When it last forgot the mark of a run that it may have been in.
@@ -610,8 +640,9 @@ impl Runs {
             for cpu in 0..self.vcpus.len() {
                 let vcpu = self.vcpu(cpu);
                 let its = vcpu.sets.iter();
+                let which = (run.whose.1, number);
                 let mut found =
-                    its.filter(|(_, runs)| runs.get(&number).is_some_and(|seen| seen.has));
+                    its.filter(|(_, runs)| runs.get(&which).is_some_and(|seen| seen.has));
                 let is_known = |space: SpaceId| {
                     let of = vcpu.space(run.whose);
                     let is_of = of == space || !of.is_always() && !space.is_always();
@@ -670,7 +701,7 @@ impl Runs {
                 continue;
             }
             let runs = vcpu.sets.get(&space).into_iter().flatten();
-            for (&number, _) in runs.filter(|(_, seen)| seen.has) {
+            for (&(_, number), _) in runs.filter(|(_, seen)| seen.has) {
                 if is_there {
                     self.marks.set(cpu, number);
                 } else {
@@ -683,7 +714,7 @@ impl Runs {
     /// Takes the mark of a run from those sets that `which` names. Whether a vCPU may be in the run by it now. `left` has
     /// those that had forgotten it.
     fn take(&self, number: u32, run: &mut Run, which: impl Fn(Set) -> bool) -> bool {
-        let (end, mut any) = (run.end(), false);
+        let (end, its, mut any) = (run.end(), (run.whose.1, number), false);
         let Run {
             held, left, read, ..
         } = run;
@@ -694,9 +725,7 @@ impl Runs {
             let vcpu = &mut *self.vcpu(cpu);
             *left = (*left).max(vcpu.lost(number));
             let is_in_use = vcpu.is_in_use(space);
-            let seen = vcpu.sets.get_mut(&space);
-            let seen = seen.and_then(|runs| runs.get_mut(&number));
-            if let Some(seen) = seen.filter(|seen| seen.has) {
+            if let Some(seen) = vcpu.seen_mut(space, its).filter(|seen| seen.has) {
                 (seen.has, seen.to) = (false, Some(end));
                 *read = end;
                 if is_in_use {
@@ -722,10 +751,14 @@ impl Runs {
         let seen = Seen {
             to: Some(run.end()),
             has: true,
-            part: run.whose.1,
-            known: known.map(|says| (run.end(), says)),
+            known: known.map(|says| Before {
+                end: run.end(),
+                meant: vcpu.meant,
+                says,
+            }),
         };
-        let before = vcpu.sets.entry(space).or_default().insert(number, seen);
+        let its = (run.whose.1, number);
+        let before = vcpu.sets.entry(space).or_default().insert(its, seen);
         if !before.is_some_and(|before| before.has) {
             self.has_now(number, run, (cpu, vcpu), space);
         }
@@ -801,13 +834,43 @@ impl Runs {
         run.held.is_empty()
     }
 
+    /// Has vCPUs forget what they have seen of a run that is gone. Programs that are away may have seen it as well, and are too many
+    /// to look at each time: so after every [`PIECE`] of such runs all is forgotten that nobody has a mark for, and there are never
+    /// more of these records than that beside those of runs that are there.
+    fn leave(&self, number: u32, whose: Whose) {
+        for vcpu in &self.vcpus {
+            let vcpu = &mut *self.have(vcpu);
+            let space = vcpu.space(whose);
+            if let Some(runs) = vcpu.sets.get_mut(&space) {
+                runs.remove(&(whose.1, number));
+            }
+            if space.is_always() {
+                continue;
+            }
+            vcpu.gone += 1;
+            if vcpu.gone == PIECE {
+                vcpu.gone = 0;
+                for runs in vcpu.sets.values_mut() {
+                    runs.retain(|_, seen| seen.has);
+                }
+            }
+        }
+    }
+
+    /// How many runs a vCPU has a record of, in all spaces.
+    #[cfg(test)]
+    pub(crate) fn records(&self, cpu: usize) -> usize {
+        self.vcpu(cpu).sets.values().map(BTreeMap::len).sum()
+    }
+
     /// Leaves out the sets that have forgotten the mark.
     fn sweep(&self, number: u32, run: &mut Run) {
+        let its = (run.whose.1, number);
         let Run { held, left, .. } = run;
         held.retain(|&(cpu, space)| {
             let vcpu = self.vcpu(cpu);
             *left = (*left).max(vcpu.lost(number));
-            vcpu.has(space, number)
+            vcpu.has(space, its)
         });
         // So each that comes pays for two that are looked at, however many have come and gone.
         run.many = MANY.max(2 * run.held.len());
@@ -852,7 +915,8 @@ impl Runs {
             let mut vcpu = self.vcpu(cpu);
             let space = vcpu.space(run.whose);
             let (is_common, is_kernels) = (run.whose.2, run.whose.0.has(Ctx::EL1));
-            let seen = vcpu.seen(space, number);
+            let its = (run.whose.1, number);
+            let seen = vcpu.seen(space, its);
             if seen.is_some_and(|seen| seen.has) {
                 return Asking::In;
             }
@@ -862,11 +926,8 @@ impl Runs {
             let (mut pages, why) = run.unread(seen, has_forgotten, key);
             // Then these are not all.
             let is_large = why < 2 && run.is_large();
-            // What the tables said of the pages that it need not look at now.
-            let known = seen.and_then(|seen| {
-                let (at, says) = seen.known.as_ref()?;
-                (seen.to == Some(*at)).then(|| Arc::clone(says))
-            });
+            // Up to where it is known what the tables said of the pages that it need not look at now.
+            let known = seen.and_then(|seen| seen.to.filter(|&to| seen.knows(to, vcpu.meant)));
             vcpu.asks[why].0 += 1;
             let (end, times, noted) = (run.end(), vcpu.times, self.noted.load(Ordering::SeqCst));
             run.read = end;
@@ -960,7 +1021,13 @@ impl Runs {
                 // The kernel's runs are of many tables.
                 let known = match (is_kernels, why < 2, known) {
                     (false, true, _) => Says::of(looked).map(Arc::new),
-                    (false, false, Some(known)) => known.with(looked),
+                    // It goes on in the same list, which is as long as the run.
+                    (false, false, Some(to)) => {
+                        let (meant, seen) = (vcpu.meant, vcpu.seen_mut(space, its));
+                        let seen = seen.filter(|seen| seen.knows(to, meant));
+                        let known = seen.and_then(|seen| seen.known.take());
+                        known.and_then(|known| known.says.with(looked))
+                    }
                     _ => None,
                 };
                 self.mark(number, &mut run, (cpu, &mut vcpu), space, known);
@@ -970,10 +1037,9 @@ impl Runs {
             let seen = Seen {
                 to: Some(end),
                 has: false,
-                part: run.whose.1,
                 known: None,
             };
-            vcpu.sets.entry(space).or_default().insert(number, seen);
+            vcpu.sets.entry(space).or_default().insert(its, seen);
         }
         Asking::Gone
     }
@@ -984,64 +1050,65 @@ impl Runs {
     ///
     /// Those that they don't lead to are for the next time, as the kernel goes back and forth.
     pub(crate) fn give_back(&self, cpu: usize, walks: &mut dyn Walks) {
-        let sets = {
+        let ((first, last), sets) = {
             let vcpu = &mut *self.vcpu(cpu);
-            if !core::mem::take(&mut vcpu.is_taken) {
+            let Some(taken) = vcpu.taken.take() else {
                 return;
-            }
+            };
             vcpu.given_back[0] += 1;
             // What a program found for its ASID alone, no other one's walk says anything of.
-            [SpaceId::COMMON, vcpu.now]
+            (taken, [SpaceId::COMMON, vcpu.now])
         };
         let (mut lost, mut looks) = (Vec::with_capacity(TOGETHER), Vec::with_capacity(TOGETHER));
         for space in sets {
-            let mut from = 0;
+            let mut from = Bound::Included((first, 0));
             loop {
                 lost.clear();
                 looks.clear();
                 let times = {
                     let vcpu = self.vcpu(cpu);
                     let runs = vcpu.sets.get(&space).into_iter();
-                    let runs = runs.flat_map(|runs| runs.range(from..));
-                    let all = runs.filter_map(|(&number, seen)| {
-                        let says = &seen.known.as_ref()?.1;
-                        (!seen.has && seen.to.is_none()).then_some((number, says))
+                    let to = Bound::Included((last, u32::MAX));
+                    let runs = runs.flat_map(|runs| runs.range((from, to)));
+                    let all = runs.filter_map(|(&its, seen)| {
+                        let known = seen.known.as_ref()?;
+                        let is_lost = !seen.has && seen.to.is_none() && known.meant == vcpu.meant;
+                        is_lost.then_some((its, &known.says))
                     });
-                    for (number, says) in all.take(TOGETHER) {
-                        lost.push(number);
+                    for (its, says) in all.take(TOGETHER) {
+                        lost.push(its);
                         looks.push(Look::new(says));
                     }
                     vcpu.times
                 };
-                let Some(&last) = lost.last() else {
+                let Some(&behind) = lost.last() else {
                     break;
                 };
                 step();
                 walks.compare(&mut looks);
                 step();
                 let (mut back, mut others) = (0, 0);
-                for (&number, look) in lost.iter().zip(&looks) {
+                for (&its, look) in lost.iter().zip(&looks) {
                     let Some(is_same) = look.is_same else {
                         // It stays for the way back.
                         others += 1;
                         continue;
                     };
-                    let run = self.run(number).filter(|_| is_same);
-                    if run.is_some_and(|run| self.has_as_before((cpu, times), (space, number), run))
-                    {
+                    let run = self.run(its.1).filter(|_| is_same);
+                    if run.is_some_and(|run| self.has_as_before((cpu, times), (space, its), run)) {
                         back += 1;
                     } else if let Some(runs) = self.vcpu(cpu).sets.get_mut(&space)
                         // By now it may be the number of another run, which came off one that the vCPU has.
-                        && runs.get(&number).is_some_and(|seen| !seen.has)
+                        && runs.get(&its).is_some_and(|seen| !seen.has)
                     {
                         // Whoever asks looks at the pages, and the next time they are known.
-                        runs.remove(&number);
+                        runs.remove(&its);
                     }
                 }
                 let vcpu = &mut *self.vcpu(cpu);
                 vcpu.given_back[1] += back;
                 vcpu.given_back[2] += others;
-                from = last + 1;
+                from = Bound::Excluded(behind);
             }
         }
     }
@@ -1052,23 +1119,23 @@ impl Runs {
     /// A page is found by its entry, by the rights that the tables above leave, and by what the registers say of tables. The
     /// first two are compared, and the last is why a vCPU that is made to forget all addresses at once forgets this too.
     fn has_again(&self, cpu: usize, number: u32, walks: &mut dyn Walks) -> bool {
-        let (space, times, says) = {
+        let (space, its, times, says) = {
             let Some(run) = self.run(number) else {
                 return false;
             };
             let vcpu = self.vcpu(cpu);
-            let space = vcpu.space(run.whose);
-            let Some(seen) = vcpu.seen(space, number) else {
+            let (space, its) = (vcpu.space(run.whose), (run.whose.1, number));
+            let Some(seen) = vcpu.seen(space, its) else {
                 return false;
             };
             if seen.has {
                 return true;
             }
-            let known = seen.known.as_ref().filter(|its| its.0 == run.end());
-            let Some((_, says)) = known else {
+            let is_known = seen.knows(run.end(), vcpu.meant);
+            let Some(known) = seen.known.as_ref().filter(|_| is_known) else {
                 return false;
             };
-            (space, vcpu.times, Arc::clone(says))
+            (space, its, vcpu.times, Arc::clone(&known.says))
         };
         let mut look = [Look::new(&says)];
         step();
@@ -1084,7 +1151,7 @@ impl Runs {
             return false;
         };
         self.run(number)
-            .is_some_and(|run| self.has_as_before((cpu, times), (space, number), run))
+            .is_some_and(|run| self.has_as_before((cpu, times), (space, its), run))
     }
 
     /// Gives the vCPU the mark if it lost it, was made to forget nothing since the [time](Vcpu::times) that is given, and the
@@ -1092,9 +1159,10 @@ impl Runs {
     fn has_as_before(
         &self,
         (cpu, times): (usize, u64),
-        (space, number): (SpaceId, u32),
+        (space, its): (SpaceId, Its),
         mut run: Guard<'_, Run>,
     ) -> bool {
+        let number = its.1;
         if run.held.len() >= run.many {
             self.sweep(number, &mut run);
         }
@@ -1105,11 +1173,10 @@ impl Runs {
         if vcpu.times != times || run.pages.all.is_empty() {
             return false;
         }
-        let seen = vcpu.sets.get_mut(&space);
-        let seen = seen.and_then(|runs| runs.get_mut(&number));
+        let meant = vcpu.meant;
         // If the log goes on, it is another end, and with another run of this number, too.
-        let is_as_before = |seen: &&mut Seen| seen.known.as_ref().is_some_and(|its| its.0 == end);
-        let Some(seen) = seen.filter(is_as_before) else {
+        let is_as_before = |seen: &&mut Seen| seen.knows(end, meant);
+        let Some(seen) = vcpu.seen_mut(space, its).filter(is_as_before) else {
             return false;
         };
         (seen.has, seen.to) = (true, Some(end));
@@ -1128,8 +1195,7 @@ impl Runs {
         moments: &Moments,
     ) -> Option<Moment> {
         let parts = part(*va.start())..=part(*va.end());
-        let mut halves = halves(&parts);
-        let halves = [halves.next(), halves.next()];
+        let halves = halves(&parts).map(|half| half..=half);
         let cpus = cpu.map_or(0..self.vcpus.len(), |cpu| cpu..cpu + 1);
         let mut any = false;
         // At another range of a program's addresses that say something else now for this vCPU alone.
@@ -1142,16 +1208,14 @@ impl Runs {
             while vcpu.lost.front().is_some_and(|&(at, _)| moments.passed(at)) {
                 vcpu.lost.pop_front();
             }
-            if may_mean_others {
-                let all = vcpu.sets.values_mut().flat_map(BTreeMap::values_mut);
-                all.for_each(|seen| seen.known = None);
-            }
+            vcpu.meant += u64::from(may_mean_others);
             any |= spaces.contains(&vcpu.now) || spaces.end().is_always();
             let Vcpu {
                 now,
                 sets,
                 lost,
-                is_taken,
+                taken,
+                meant,
                 ..
             } = vcpu;
             // When all their marks are taken. Those of its program and of the kernel are two lists.
@@ -1163,10 +1227,7 @@ impl Runs {
             for (&space, runs) in sets.range_mut(spaces.clone()) {
                 let is_in_use = space.is_always() || *now == space;
                 let may_come_back = may_come_back && space != SpaceId::GLOBAL;
-                runs.retain(|&number, seen| {
-                    if !parts.contains(&seen.part) && !halves.contains(&Some(seen.part)) {
-                        return true;
-                    }
+                let mut forget = |&(part, number): &Its, seen: &mut Seen| {
                     if seen.has && is_in_use {
                         self.marks.take(cpu, number);
                         gone.push(number);
@@ -1175,13 +1236,22 @@ impl Runs {
                             lose(&mut gone);
                         }
                     }
-                    if may_come_back && seen.known.is_some() {
-                        *is_taken |= seen.has;
+                    let is_known = seen.known.as_ref().is_some_and(|its| its.meant == *meant);
+                    if may_come_back && is_known {
+                        if seen.has {
+                            let (first, last) = taken.unwrap_or((part, part));
+                            *taken = Some((first.min(part), last.max(part)));
+                        }
                         (seen.has, seen.to) = (false, None);
-                        return true;
+                        return false;
                     }
-                    false
-                });
+                    true
+                };
+                // Only those that are named are looked at: a kernel says so of a part of what a vCPU has found again and again.
+                for parts in halves.clone().chain([parts.clone()]) {
+                    let named = (*parts.start(), 0)..=(*parts.end(), u32::MAX);
+                    for _ in runs.extract_if(named, &mut forget) {}
+                }
             }
             // Only these are looked at: a kernel may have had thousands of programs.
             for _ in sets.extract_if(spaces.clone(), |_, runs| runs.is_empty()) {}
@@ -1303,6 +1373,7 @@ impl Names {
             return false;
         }
         self.runs.take(number, &mut run, |_| true);
+        self.runs.leave(number, run.whose);
         self.common.remove(&(run.whose.1, number));
         self.mixed.remove(&(run.whose.1, number));
         self.count -= 1;
@@ -1430,7 +1501,7 @@ impl Cache {
         {
             let vcpu = &mut *runs.vcpu(cpu);
             let space = vcpu.space(whose);
-            let has = vcpu.has(space, number);
+            let has = vcpu.has(space, (whose.1, number));
             if vcpu.times == times && (has || is_first) {
                 runs.mark(number, &mut run, (cpu, vcpu), space, None);
             }
@@ -1509,7 +1580,7 @@ impl Cache {
         for &(cpu, space) in &run.held {
             let vcpu = &mut *runs.vcpu(cpu);
             to.left = to.left.max(vcpu.lost(number));
-            if vcpu.has(space, number) {
+            if vcpu.has(space, (whose.1, number)) {
                 runs.mark(new, &mut to, (cpu, vcpu), space, None);
             }
         }
@@ -1842,17 +1913,12 @@ impl Inner {
         let marked: Vec<u32> = {
             let vcpu = runs.vcpu(cpu);
             let space = vcpu.space(whose);
-            let its = vcpu.sets.get(&space);
-            // There may be many runs at these addresses that are other programs', and the vCPU may have many elsewhere.
-            if its.is_none_or(|its| its.len() < numbers.len()) {
-                let its = its.into_iter().flatten();
-                its.filter(|(_, seen)| seen.has && seen.part == whose.1)
-                    .map(|(&number, _)| number)
-                    .collect()
-            } else {
-                let has = |number: &&u32| vcpu.has(space, **number);
-                numbers.iter().filter(has).copied().collect()
-            }
+            let its = vcpu.sets.get(&space).into_iter();
+            let its = its.flat_map(|its| its.range((whose.1, 0)..=(whose.1, u32::MAX)));
+            let its = its.filter(|(_, seen)| seen.has);
+            its.take(LOOKED_AT)
+                .map(|(&(_, number), _)| number)
+                .collect()
         };
         if let Some(own) = marked.into_iter().find(has_room) {
             return Some(own);

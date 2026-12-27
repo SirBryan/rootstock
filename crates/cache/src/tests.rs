@@ -1495,7 +1495,8 @@ fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_
     let mut find = |key: &Key| {
         let there = b.cache.find_by(1, key, 0, b.cache.now(), &mut own);
         b.cache.give_back_taken(1, &mut own);
-        there.is_some()
+        assert!(there.is_some());
+        own.same
     };
     let range = || {
         let range = A..=keys[2].va_page;
@@ -1505,18 +1506,27 @@ fn a_vcpu_whose_registers_say_something_else_of_tables_has_no_run_again_by_what_
         let its = marks[1].iter();
         its.filter(|mark| mark.load(Ordering::SeqCst) != 0).count()
     };
-    // What the tables say is noted when it asks for a page again.
-    for _ in 0..2 {
-        assert!(keys.iter().all(&mut find));
-        range();
-    }
-    assert!(find(&keys[0]));
-    assert_eq!(has(), 3);
+    let all = |find: &mut dyn FnMut(&Key) -> usize| keys.iter().map(find).max();
     // What a write of such a register makes it forget. The program's own pages keep their marks, as they have an ASID.
-    let _: Moment = (b.cache).forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, 0..=u64::MAX);
-    range();
-    assert!(find(&keys[0]));
-    assert_eq!(has(), 1);
+    let write = || {
+        let _: Moment = b
+            .cache
+            .forget(Some(1), SpaceId::COMMON..=SpaceId::COMMON, EVERYWHERE);
+    };
+    // Before a `TLBI` for a range takes the marks, or behind it.
+    let orders: [&[&dyn Fn()]; 2] = [&[&write, &range], &[&range, &write]];
+    for order in orders {
+        // What the tables say is noted when it asks for a page again.
+        for _ in 0..2 {
+            all(&mut find);
+            range();
+        }
+        let before = find(&keys[0]);
+        assert_eq!(has(), 3);
+        order.iter().for_each(|act| act());
+        assert_eq!(find(&keys[0]), before, "no table was compared");
+        assert_eq!(has(), 1);
+    }
 }
 
 #[test]
@@ -2050,6 +2060,27 @@ fn a_program_that_starts_and_ends_at_ever_other_addresses_has_few_copies() {
         }
         let pages = b.cache.tally().pages;
         assert!((many..=many + 2).contains(&pages), "{pages} for {many}");
+    }
+}
+
+#[test]
+fn what_a_vcpu_has_seen_of_runs_that_are_gone_does_not_pile_up() {
+    const TABLE: u64 = 1 << 25;
+    let (b, _) = marking_in(bench_of(1 << 16));
+    let runs = b.cache.runs.clone().unwrap();
+    for n in 1..=5000 {
+        let key = key(n * PAGE, n * TABLE);
+        b.place(key, &piece(0, 0)).unwrap();
+        // One goes to another program and back meanwhile, whose TLBI takes the mark.
+        assert!(b.cache.find(1, &key, 0, b.cache.now(), all).is_some());
+        b.cache.go_to(1, SpaceId(6));
+        b.cache.unmark(None, key.va_page..=key.va_page);
+        b.change(key.frame);
+        (0..3).for_each(|cpu| b.cache.quiet(cpu));
+        if n % 100 == 0 {
+            b.cache.go_to(1, SpaceId(5));
+        }
+        assert!(runs.records(0) <= 1024 && runs.records(1) <= 1024 + 1);
     }
 }
 
