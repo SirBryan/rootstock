@@ -22,7 +22,7 @@
 //! - Stores that others see late or in another order: here each step is seen by all at once. The barriers are up to
 //!   `cache`'s race model, `mmu`'s, and the race programs of `bare`, on real CPUs.
 //! - The machine code of `way`, of stubs and of real units: [`guest`] does their steps in Rust.
-//! - The shadow tables, which only `mmu`'s race model has, pages of 4 KiB, and blocks.
+//! - The shadow tables, which only `mmu`'s race model has, and pages of 4 KiB. Random histories have no blocks.
 //! - What takes more than three vCPUs, or more than two stops at just the right steps that no history sets by hand.
 mod guest;
 mod histories;

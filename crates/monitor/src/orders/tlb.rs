@@ -6,8 +6,17 @@
 //! an older walk can have found, as a walk may be on its way while the `TLBI` is. And until its writer's next `DSB`, a
 //! walk may miss what was written to a table, as may a fetch what was written to code.
 //!
-//! In one thing more is allowed here than an ARM CPU does: what an entry said may still be found by a CPU that never
-//! had it, until some CPU has done a `TLBI` for it. A kernel can't tell: before that `TLBI`, others may have the old one.
+//! In one thing more is allowed here than an ARM CPU does, as the code of a program is every vCPU's, with whatever vCPU's
+//! TLB it was found. A CPU that comes to a program may be given what any CPU's TLB may still have of that program, or of
+//! what is global in a table that the program has too, though it never had it itself. It is as if all had one TLB, which
+//! ARM allows only where a kernel asks for it. But whichever CPU does a `TLBI`, and be it for that one alone, has it done
+//! there: from then on a CPU that comes finds what the tables have now, also if others may go on with the old page.
+//!
+//! One gap is known in that last sentence, until each vCPU runs only what its own walk has found: what is global a CPU
+//! keeps, once it was given it, until a `TLBI` for this CPU. Regions leave it to each vCPU to look at its own tables again.
+//!
+//! No kernel relies on the contrary, as far as we know: it would have changed an entry in use, done no `TLBI` for it that
+//! is for all CPUs, and counted on a CPU that never had it.
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
@@ -19,6 +28,7 @@ pub(crate) const PAGE: u64 = 1 << 14;
 pub(crate) const PART: u64 = 1 << 25;
 
 const VALID: u64 = 3;
+const BLOCK: u64 = 1;
 const NOT_GLOBAL: u64 = 1 << 11;
 
 /// An entry for a page that EL0 may read and run.
@@ -32,11 +42,56 @@ pub(crate) const fn table(at: u64) -> u64 {
     at | VALID
 }
 
+/// An entry of a first table that is for all its pages at once.
+pub(crate) const fn block(frame: u64, global: bool) -> u64 {
+    page(frame, global) & !VALID | BLOCK
+}
+
 const fn leads_to(entry: u64) -> Option<u64> {
     if entry & VALID == VALID {
         Some(entry & 0xffff_ffff_c000)
     } else {
         None
+    }
+}
+
+const fn is_block(entry: u64) -> bool {
+    entry & VALID == BLOCK
+}
+
+/// A page or a block, as a TLB has it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Mapping {
+    /// An ASID, or none if it is global.
+    of: Option<u16>,
+    at: u64,
+    frame: u64,
+    len: u64,
+    /// The table with the entry.
+    table: u64,
+}
+
+impl Mapping {
+    /// What an entry of `table` says, for `len` bytes at `at` and this ASID.
+    fn new(table: u64, entry: u64, asid: u16, (at, len): (u64, u64)) -> Mapping {
+        Mapping {
+            of: (entry & NOT_GLOBAL != 0).then_some(asid),
+            at,
+            frame: entry & 0xffff_ffff_c000,
+            len,
+            table,
+        }
+    }
+
+    /// Its entry in [`Tlb::tables`], for a program with this ASID.
+    fn within(&self, asid: u16) -> (u16, u64, u64) {
+        (asid, self.at / PART, self.table)
+    }
+
+    /// The frame that a program with this ASID finds at an address of the page `at`.
+    fn find(&self, asid: u16, at: u64) -> Option<u64> {
+        let is_its = self.of.is_none_or(|of| of == asid) && at / self.len == self.at / self.len;
+        is_its.then(|| self.frame + at % self.len)
     }
 }
 
@@ -69,14 +124,14 @@ impl Drop {
         }
     }
 
-    /// Whether it takes out the page at `at`, global if it is no ASID's.
-    fn page(self, of: Option<u16>, at: u64) -> bool {
+    /// Whether it takes out this page or, by any address of it, this block.
+    fn mapping(self, Mapping { of, at, len, .. }: &Mapping) -> bool {
         match self {
             Drop::All => true,
             Drop::Code(_) => false,
-            Drop::Asid(asid) => of == Some(asid),
+            Drop::Asid(asid) => *of == Some(asid),
             Drop::Page { va, asid, .. } => {
-                va == at && (of.is_none() || asid.is_none() || asid == of)
+                va / len == at / len && (of.is_none() || asid.is_none() || asid == *of)
             }
         }
     }
@@ -92,8 +147,9 @@ impl Drop {
 struct Tlb {
     /// (ASID, part, table).
     tables: BTreeSet<(u16, u64, u64)>,
-    /// (ASID, or none if it is global, address, frame).
-    pages: BTreeSet<(Option<u16>, u64, u64)>,
+    pages: BTreeSet<Mapping>,
+    /// Global pages of tables that its programs have, which others' TLBs had when it could have asked for them.
+    given: BTreeSet<Mapping>,
     /// What the instruction caches may hold: (frame, how often its code was written).
     codes: BTreeSet<(u64, u16)>,
 }
@@ -102,13 +158,17 @@ impl Tlb {
     /// What is left of it once this is done, whatever was found before.
     fn without(&self, drop: Drop) -> Tlb {
         let tables = self.tables.iter().copied();
-        let pages = self.pages.iter().copied();
+        let left = |pages: &BTreeSet<Mapping>| {
+            let left = pages.iter().filter(|page| !drop.mapping(page));
+            left.copied().collect()
+        };
         let codes = self.codes.iter().copied();
         Tlb {
             tables: tables
                 .filter(|&(of, part, _)| !drop.table(of, part))
                 .collect(),
-            pages: pages.filter(|&(of, at, _)| !drop.page(of, at)).collect(),
+            pages: left(&self.pages),
+            given: left(&self.given),
             codes: codes.filter(|&(frame, _)| !drop.code(frame)).collect(),
         }
     }
@@ -116,24 +176,30 @@ impl Tlb {
     fn keep_what_is_in(&mut self, other: &Tlb) {
         self.tables.retain(|entry| other.tables.contains(entry));
         self.pages.retain(|entry| other.pages.contains(entry));
+        self.given.retain(|entry| other.given.contains(entry));
         self.codes.retain(|entry| other.codes.contains(entry));
     }
 
     /// All walks that a CPU with these tables could do now.
-    fn walk(&mut self, words: &Words, (asid, root): Program, gone: &[u64]) {
+    fn walk(&mut self, words: &Words, (asid, root): Program) {
         for part in 0..PARTS {
-            let tables = words.all(root + part * 8, gone).filter_map(leads_to);
-            self.tables.extend(tables.map(|table| (asid, part, table)));
+            for entry in words.all(root + part * 8) {
+                let table = leads_to(entry).map(|table| (asid, part, table));
+                self.tables.extend(table);
+                if is_block(entry) {
+                    let block = Mapping::new(root, entry, asid, (part * PART, PART));
+                    self.pages.insert(block);
+                }
+            }
         }
         let own = self.tables.range((asid, 0, 0)..=(asid, u64::MAX, u64::MAX));
         for &(_, part, table) in own {
             for n in 0..PAGES {
-                for entry in words.all(table + n * 8, gone) {
-                    let of = (entry & NOT_GLOBAL != 0).then_some(asid);
-                    let at = part * PART + n * PAGE;
-                    let frame = leads_to(entry).map(|frame| (of, at, frame));
-                    self.pages.extend(frame);
-                }
+                let at = part * PART + n * PAGE;
+                let entries = words.all(table + n * 8);
+                let pages = entries.filter(|&entry| leads_to(entry).is_some());
+                self.pages
+                    .extend(pages.map(|entry| Mapping::new(table, entry, asid, (at, PAGE))));
             }
         }
     }
@@ -142,66 +208,34 @@ impl Tlb {
 /// An ASID and the first table of the low half.
 pub(crate) type Program = (u16, u64);
 
+/// Whose TLB it is: a CPU's, or what all CPUs' have of a program, which every `TLBI` is for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Whose {
+    Cpu(usize),
+    All(Program),
+}
+
+type Tlbs = BTreeMap<Whose, Tlb>;
+
 struct Pending {
     by: usize,
-    /// For each CPU that it is for, what its TLB may hold once this is done.
-    then: Vec<Option<Tlb>>,
-    /// The numbers of what it takes from [`Words::before`].
-    gone: Vec<u64>,
-}
-
-/// What an entry said before it was written.
-struct Before {
-    /// Which of all such it is.
-    number: u64,
-    at: u64,
-    entry: u64,
-    /// The CPU that wrote it and has done no `DSB` since.
-    by: Option<usize>,
-    /// In a program's first table: which entry it is.
-    part: Option<u64>,
-    /// For which ASIDs, and through which entry of the first table, a CPU could find it when it was written, if nobody
-    /// has done a `TLBI` for it since.
-    asids: BTreeSet<(u16, u64)>,
-}
-
-impl Before {
-    /// Whether a `TLBI` is for it, at all addresses where it could be found.
-    fn is_for(&self, drop: Drop) -> bool {
-        if let Some(part) = self.part {
-            return self.asids.iter().all(|&(asid, _)| drop.table(asid, part));
-        }
-        let is_global = self.entry & NOT_GLOBAL == 0;
-        let only = |asid| self.asids.iter().all(|&(its, _)| its == asid);
-        let is_there = |va| self.asids.iter().all(|&(_, part)| part == va / PART);
-        match drop {
-            Drop::All => true,
-            Drop::Asid(asid) => !is_global && only(asid),
-            Drop::Page { va, asid, .. } => {
-                va / PAGE % PAGES == self.at / 8 % PAGES
-                    && is_there(va)
-                    && asid.is_none_or(|asid| is_global || only(asid))
-            }
-            Drop::Code(_) => false,
-        }
-    }
+    /// What those TLBs that it is for may hold once this is done.
+    then: Tlbs,
 }
 
 /// The tables in memory.
 struct Words {
     now: BTreeMap<u64, u64>,
-    before: Vec<Before>,
-    /// So many entries were written.
-    written: u64,
+    /// What an entry said before a CPU wrote it, until that one's `DSB`: (CPU, where, what).
+    before: Vec<(usize, u64, u64)>,
 }
 
 impl Words {
-    /// What a walk may read there, but for these of what was there before.
-    fn all(&self, at: u64, gone: &[u64]) -> impl Iterator<Item = u64> {
-        let before = self.before.iter();
-        let before = before.filter(move |old| old.at == at && !gone.contains(&old.number));
+    /// What a walk may read there.
+    fn all(&self, at: u64) -> impl Iterator<Item = u64> {
+        let before = self.before.iter().filter(move |old| old.1 == at);
         let now = self.now.get(&at).copied();
-        now.into_iter().chain(before.map(|old| old.entry))
+        now.into_iter().chain(before.map(|old| old.2))
     }
 }
 
@@ -213,9 +247,7 @@ pub(crate) struct Cpus {
     /// What was there before a CPU wrote to it, until that one's `DSB`: (CPU, frame, how often it was written).
     codes_before: Vec<(usize, u64, u16)>,
     now: Vec<Program>,
-    /// All that ever were.
-    programs: BTreeSet<Program>,
-    tlbs: Vec<Tlb>,
+    tlbs: Tlbs,
     pending: Vec<Pending>,
 }
 
@@ -225,13 +257,13 @@ impl Cpus {
             words: Words {
                 now: words,
                 before: Vec::new(),
-                written: 0,
             },
             codes: BTreeMap::new(),
             codes_before: Vec::new(),
             now: now.to_vec(),
-            programs: now.iter().copied().collect(),
-            tlbs: vec![Tlb::default(); now.len()],
+            tlbs: (0..now.len())
+                .map(|cpu| (Whose::Cpu(cpu), Tlb::default()))
+                .collect(),
             pending: Vec::new(),
         };
         cpus.walk();
@@ -244,25 +276,7 @@ impl Cpus {
 
     pub(crate) fn write(&mut self, by: usize, at: u64, entry: u64) {
         let before = self.words.now.insert(at, entry).unwrap_or(0);
-        self.words.written += 1;
-        let table = at & !(PAGE - 1);
-        let its = self.programs.iter().filter(|program| program.1 == table);
-        let its: BTreeSet<u16> = its.map(|program| program.0).collect();
-        let part = (!its.is_empty()).then_some(at / 8 % PAGES);
-        let found = self.tlbs.iter().flat_map(|tlb| &tlb.tables);
-        let found = found.filter(|&&(asid, of, to)| match part {
-            Some(part) => its.contains(&asid) && of == part && leads_to(before) == Some(to),
-            None => to == table,
-        });
-        let asids = found.map(|&(asid, of, _)| (asid, of)).collect();
-        self.words.before.push(Before {
-            number: self.words.written,
-            at,
-            entry: before,
-            by: Some(by),
-            part,
-            asids,
-        });
+        self.words.before.push((by, at, before));
         self.walk();
     }
 
@@ -284,26 +298,36 @@ impl Cpus {
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut Tlb> {
-        let pending = self
-            .pending
-            .iter_mut()
-            .flat_map(|pending| pending.then.iter_mut().flatten());
-        self.tlbs.iter_mut().chain(pending)
+        let pending = self.pending.iter_mut().map(|pending| &mut pending.then);
+        let each = core::iter::once(&mut self.tlbs).chain(pending);
+        each.flat_map(BTreeMap::values_mut)
     }
 
     pub(crate) fn program(&mut self, cpu: usize, program: Program) {
         self.now[cpu] = program;
-        self.programs.insert(program);
         self.walk();
     }
 
     /// Everything that any CPU could find now.
     fn walk(&mut self) {
-        for (cpu, &now) in self.now.iter().enumerate() {
-            self.tlbs[cpu].walk(&self.words, now, &[]);
-            for pending in &mut self.pending {
-                if let Some(then) = &mut pending.then[cpu] {
-                    then.walk(&self.words, now, &pending.gone);
+        let pending = self.pending.iter_mut().map(|pending| &mut pending.then);
+        for tlbs in core::iter::once(&mut self.tlbs).chain(pending) {
+            for (cpu, &now) in self.now.iter().enumerate() {
+                if let Some(own) = tlbs.get_mut(&Whose::Cpu(cpu)) {
+                    own.walk(&self.words, now);
+                }
+                let all = tlbs.entry(Whose::All(now)).or_default();
+                all.walk(&self.words, now);
+            }
+            let all = tlbs
+                .iter()
+                .filter(|(whose, _)| matches!(whose, Whose::All(_)));
+            let global = all.flat_map(|(_, tlb)| tlb.pages.iter().filter(|page| page.of.is_none()));
+            let global: Vec<Mapping> = global.copied().collect();
+            for (cpu, &(asid, _)) in self.now.iter().enumerate() {
+                if let Some(own) = tlbs.get_mut(&Whose::Cpu(cpu)) {
+                    let has = |page: &Mapping| own.tables.contains(&page.within(asid));
+                    own.given.extend(global.iter().filter(|page| has(page)));
                 }
             }
         }
@@ -311,14 +335,14 @@ impl Cpus {
 
     /// A `TLBI`, for `all` CPUs or this one.
     pub(crate) fn tlbi(&mut self, by: usize, drop: Drop, all: bool) {
-        let tlbs = self.tlbs.iter().enumerate();
-        let then = tlbs
-            .map(|(cpu, tlb)| (all || cpu == by).then(|| tlb.without(drop)))
-            .collect();
-        let gone = self.words.before.iter();
-        let gone = gone.filter(|old| old.by.is_none() && old.is_for(drop));
-        let gone = gone.map(|old| old.number).collect();
-        self.pending.push(Pending { by, then, gone });
+        let is_for = |whose| match whose {
+            Whose::Cpu(cpu) => all || cpu == by,
+            Whose::All(_) => true,
+        };
+        let these = self.tlbs.iter().filter(|(whose, _)| is_for(**whose));
+        let then = these.map(|(&whose, tlb)| (whose, tlb.without(drop)));
+        let then = then.collect();
+        self.pending.push(Pending { by, then });
         if let Drop::Code(frame) = drop {
             let before = self.codes_before.iter().filter(|old| old.1 == frame);
             let mut may: Vec<_> = before.map(|old| (frame, old.2)).collect();
@@ -332,50 +356,42 @@ impl Cpus {
 
     /// A `DSB`: what this CPU wrote is there for all, and its `TLBI`s are done.
     pub(crate) fn done(&mut self, by: usize) {
-        for old in &mut self.words.before {
-            old.by = old.by.filter(|&writer| writer != by);
-        }
+        self.words.before.retain(|old| old.0 != by);
         self.codes_before.retain(|old| old.0 != by);
         for done in self
             .pending
             .extract_if(.., |pending| pending.by == by)
             .collect::<Vec<_>>()
         {
-            for old in &mut self.words.before {
-                if done.gone.contains(&old.number) {
-                    old.asids.clear();
-                }
-            }
-            for (cpu, then) in done.then.iter().enumerate() {
-                let Some(then) = then else { continue };
-                self.tlbs[cpu].keep_what_is_in(then);
-                for pending in &mut self.pending {
-                    if let Some(other) = &mut pending.then[cpu] {
-                        other.keep_what_is_in(then);
+            for (whose, then) in &done.then {
+                let pending = self.pending.iter_mut().map(|pending| &mut pending.then);
+                for tlbs in core::iter::once(&mut self.tlbs).chain(pending) {
+                    if let Some(tlb) = tlbs.get_mut(whose) {
+                        tlb.keep_what_is_in(then);
                     }
                 }
             }
         }
-        let words = &mut self.words;
-        words
-            .before
-            .retain(|old| old.by.is_some() || !old.asids.is_empty());
     }
 
     /// Whether this CPU could run what `frame` holds, or held when it was `code`, at an address of the page `at`.
     pub(crate) fn may_run(&self, cpu: usize, at: u64, (frame, code): (u64, u16)) -> bool {
-        let (tlb, of) = (&self.tlbs[cpu], [None, Some(self.now[cpu].0)]);
         // Of a frame that was never written nothing is noted.
-        let is_code = self.code(frame) == code || tlb.codes.contains(&(frame, code));
-        is_code && of.iter().any(|&of| tlb.pages.contains(&(of, at, frame)))
+        let is_code =
+            self.code(frame) == code || self.tlbs[&Whose::Cpu(cpu)].codes.contains(&(frame, code));
+        is_code && self.frames(cpu, at).contains(&frame)
     }
 
     /// The frames that it could.
     pub(crate) fn frames(&self, cpu: usize, at: u64) -> Vec<u64> {
-        let asid = self.now[cpu].0;
-        let pages = self.tlbs[cpu].pages.iter();
-        let these = pages.filter(|&&(of, va, _)| va == at && of.is_none_or(|of| of == asid));
-        these.map(|&(_, _, frame)| frame).collect()
+        let now = self.now[cpu];
+        let own = &self.tlbs[&Whose::Cpu(cpu)];
+        let all = &self.tlbs[&Whose::All(now)];
+        let has = |page: &&Mapping| all.tables.contains(&page.within(now.0));
+        let given = own.given.iter().filter(has);
+        let found = own.pages.iter().chain(&all.pages).chain(given);
+        let frames: BTreeSet<_> = found.filter_map(|page| page.find(now.0, at)).collect();
+        frames.into_iter().collect()
     }
 }
 
@@ -453,6 +469,104 @@ mod tests {
         cpus.write(0, TABLE, page(OLD, true));
         cpus.done(0);
         assert_eq!(cpus.frames(0, 0), []);
+    }
+
+    /// Two pages behind an entry that goes with a `TLBI` for the first. Who comes gets the second until somebody has done a
+    /// `TLBI` for it, but nothing that the table says later, and nothing that nobody had.
+    #[test]
+    fn who_comes_is_given_what_others_may_have_until_anybodys_tlbi_for_it() {
+        const OTHER: Program = (2, ROOT + PAGE);
+        let at = |va, last| Drop::Page {
+            va,
+            asid: None,
+            last,
+        };
+        let cpus = |here| {
+            let words = [
+                (ROOT, table(TABLE)),
+                (TABLE, page(OLD, false)),
+                (TABLE + 8, page(OLD + PAGE, false)),
+            ];
+            let mut cpus = Cpus::new(words.into(), &[(1, ROOT), OTHER, OTHER]);
+            cpus.write(1, ROOT, 0);
+            cpus.done(1);
+            cpus.tlbi(1, at(0, false), !here);
+            cpus.done(1);
+            cpus.write(1, TABLE + 8, page(NEW, false));
+            cpus.done(1);
+            cpus.program(1, (1, ROOT));
+            cpus
+        };
+        for here in [false, true] {
+            assert_eq!(cpus(here).frames(1, 0), []);
+            assert_eq!(cpus(here).frames(1, PAGE), [OLD + PAGE]);
+            for drop in [Drop::All, Drop::Asid(1), at(PAGE, true)] {
+                for by in 0..3 {
+                    let mut cpus = cpus(here);
+                    cpus.tlbi(by, drop, false);
+                    cpus.done(by);
+                    assert_eq!(cpus.frames(1, PAGE), [], "{drop:?} by {by}");
+                    assert_eq!(cpus.may_run(0, PAGE, (OLD + PAGE, 0)), by != 0);
+                }
+            }
+            let mut cpus = cpus(here);
+            cpus.tlbi(1, at(0, true), true);
+            cpus.done(1);
+            assert_eq!(cpus.frames(1, PAGE), [OLD + PAGE], "for another page");
+        }
+        let words = [(ROOT, table(TABLE)), (TABLE, page(OLD, false))];
+        let mut cpus = Cpus::new(words.into(), &[OTHER, OTHER]);
+        cpus.write(0, ROOT, 0);
+        cpus.done(0);
+        cpus.program(1, (1, ROOT));
+        assert_eq!(cpus.frames(1, 0), [], "nobody had it");
+    }
+
+    #[test]
+    fn who_comes_is_given_what_is_global_if_its_program_has_the_table() {
+        let words = [
+            (ROOT, table(TABLE)),
+            (TABLE, page(OLD, true)),
+            (ROOT + PAGE, table(TABLE)),
+            (ROOT + 2 * PAGE, table(TABLE + PAGE)),
+            (TABLE + PAGE, page(NEW, true)),
+        ];
+        let others = (9, ROOT + 9 * PAGE);
+        let mut cpus = Cpus::new(words.into(), &[(1, ROOT), others, others]);
+        cpus.write(0, TABLE, page(OLD + PAGE, true));
+        cpus.done(0);
+        cpus.program(1, (2, ROOT + PAGE));
+        cpus.program(2, (3, ROOT + 2 * PAGE));
+        assert_eq!(cpus.frames(1, 0), [OLD, OLD + PAGE]);
+        assert_eq!(cpus.frames(2, 0), [NEW]);
+        let (va, asid, last) = (0, Some(7), true);
+        cpus.tlbi(2, Drop::Page { va, asid, last }, false);
+        cpus.done(2);
+        assert_eq!(cpus.frames(0, 0), [OLD, OLD + PAGE]);
+        assert_eq!(cpus.frames(1, 0), [OLD, OLD + PAGE], "given before");
+        cpus.program(2, (2, ROOT + PAGE));
+        assert_eq!(cpus.frames(2, 0), [OLD + PAGE, NEW], "it came later");
+    }
+
+    #[test]
+    fn a_block_goes_with_a_tlbi_for_any_of_its_pages() {
+        let words = [(ROOT, block(OLD, false)), (TABLE, page(NEW, false))];
+        let mut cpus = Cpus::new(words.into(), &[(1, ROOT), (1, ROOT)]);
+        assert_eq!(cpus.frames(0, PAGE), [OLD + PAGE]);
+        cpus.write(0, ROOT, table(TABLE));
+        cpus.done(0);
+        let drop = |va| Drop::Page {
+            va,
+            asid: Some(1),
+            last: true,
+        };
+        cpus.tlbi(0, drop(PART), true);
+        cpus.done(0);
+        assert_eq!(cpus.frames(1, 0), [OLD, NEW]);
+        cpus.tlbi(0, drop(2 * PAGE), true);
+        cpus.done(0);
+        assert_eq!(cpus.frames(1, 0), [NEW]);
+        assert_eq!(cpus.frames(1, PAGE), []);
     }
 
     #[test]

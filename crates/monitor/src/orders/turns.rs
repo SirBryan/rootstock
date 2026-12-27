@@ -7,6 +7,7 @@ use std::vec::Vec;
 
 /// More steps than any history takes, unless everyone waits for each other.
 const MOST: usize = 200_000;
+pub(crate) const EVERYBODY_WAITS: &str = "everybody waits";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Is {
@@ -181,7 +182,7 @@ impl Turns {
         let mut state = self.lock();
         if !state.failed {
             state.steps += 1;
-            assert!(state.steps < MOST, "everybody waits");
+            assert!(state.steps < MOST, "{EVERYBODY_WAITS}");
             let at = state.steps;
             state.is[me] = if waits { Is::Waiting } else { Is::Ready };
             if !waits {
