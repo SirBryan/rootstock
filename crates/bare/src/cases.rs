@@ -6,6 +6,7 @@
 //! often it was done since the line before, for what the CPU has counted from the one to the other; `skip 0` leaves that out, as something was
 //! only got ready. All parts together take a few seconds. What a case does for the first time is
 //! in no sample, as it is translated then.
+mod aged;
 mod all;
 mod apps;
 mod atomics;
@@ -51,6 +52,7 @@ use crate::programs::{EFFORT, RUNNING};
 pub(crate) fn run(number: usize, name: &str) {
     RUNNING.store(number, SeqCst);
     match name {
+        "aged" => aged::run(),
         "all" => all::run(),
         "apps" => apps::run(),
         "atomics" => atomics::run(),
@@ -106,6 +108,7 @@ pub(crate) fn other(number: usize, name: &str) -> ! {
         "slept" => slept::other(),
         "slide" => slide::other(number),
         "fill" => fill::other(number),
+        "aged" => aged::other(number),
         "begin" => begin::other(number),
         "ends" => ends::other(number),
         _ => {

@@ -71,6 +71,13 @@ impl Program {
         self.tables.place(va, 3)
     }
 
+    /// Has it use another one's table of the last level for these 32 MiB, as programs do whose libraries are the same.
+    pub(crate) fn share(&self, va: u64, of: &Program) {
+        // SAFETY: an entry of a table of the case's own, which has that of the last level since a page came into it.
+        let table = unsafe { of.tables.place(va, 2).read_volatile() };
+        self.tables.set(va, 2, table);
+    }
+
     /// Has this vCPU use its tables. What it knows of another program's stays.
     pub(crate) fn go(&self) {
         set!("ttbr0_el1", self.root());
