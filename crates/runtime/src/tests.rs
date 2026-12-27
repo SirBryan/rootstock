@@ -54,6 +54,8 @@ const FLOAT_TRAPPED: u32 = 14;
 const FILL: u32 = 15;
 /// Does nothing. Its host code counts on the vCPU's place of the register, and takes it from there.
 const TAKE: u32 = 16;
+/// As [`BR`], by a pointer that couldn't be read when the unit was made: it asks for one that knows it.
+const STUB: u32 = 17;
 
 /// The instruction after which FPCR is not 0 any more.
 const FPCR_AT: u32 = 18;
@@ -131,7 +133,7 @@ fn expected(program: &[u32], (pc, mut x): Seen) -> Vec<Seen> {
             SVC if operand == 2 => return states,
             SVC | FLOAT_TRAPPED => x[5] += 1,
             MSR if operand == 9 => x[0] += 1,
-            B | BR => pc = operand as usize,
+            B | BR | STUB => pc = operand as usize,
             _ => {}
         }
     }
@@ -140,7 +142,7 @@ fn expected(program: &[u32], (pc, mut x): Seen) -> Vec<Seen> {
 /// Every stub has an address behind the code.
 pub(crate) struct Stubs(pub(crate) u64);
 
-const STUBS: [Stub; 11] = [
+const STUBS: [Stub; 12] = [
     Stub::Lookup,
     Stub::Walk,
     Stub::Link,
@@ -152,6 +154,7 @@ const STUBS: [Stub; 11] = [
     Stub::Tlbi,
     Stub::Undefined,
     Stub::FloatTrapped,
+    Stub::Moved,
 ];
 
 impl Addresses for Stubs {
@@ -193,6 +196,8 @@ const SHUT: u8 = 9;
 /// The vCPU's place of an ARM register from a host register, and the other way.
 const TO_SLOT: u8 = 10;
 const FROM_SLOT: u8 = 11;
+/// A host register gets a number.
+const SET: u8 = 12;
 const ZF: u64 = 1 << 6;
 
 /// Makes units of at most this many instructions.
@@ -346,20 +351,26 @@ impl Translate for Translator {
                     exit(out, operand);
                     open = false;
                 }
-                BR => {
+                BR | STUB => {
                     out.code.extend(MOV_RAX);
                     out.relocs.push(Reloc::GuestPc {
                         at: out.code.len() as u32,
                         add: i64::from(operand) * 4,
                     });
                     out.code.extend([0; 8]);
-                    commit = out.code.len() as u16 - host as u16;
-                    out.code.push(JMP);
-                    out.relocs.push(Reloc::Stub {
-                        at: out.code.len() as u32,
-                        id: Stub::Lookup,
-                    });
-                    out.code.extend([0; 4]);
+                    if op == STUB && !hints.tagged.contains(&(at as u16)) {
+                        out.code.extend([SET, 2, entry as u8 + 1]);
+                        commit = out.code.len() as u16 - host as u16 + 1;
+                        call(out, Stub::Moved);
+                    } else {
+                        commit = out.code.len() as u16 - host as u16;
+                        out.code.push(JMP);
+                        out.relocs.push(Reloc::Stub {
+                            at: out.code.len() as u32,
+                            id: Stub::Lookup,
+                        });
+                        out.code.extend([0; 4]);
+                    }
                     open = false;
                 }
                 _ => {
@@ -465,6 +476,9 @@ struct Machine<'a> {
     /// How often it had the ARM tables walked for that, and how often the page copied.
     walks: u32,
     copies: u32,
+    /// Whether the page is gone for the first walk behind each [`STUB`], as if another vCPU took it away and brought it back.
+    loses: bool,
+    lost: bool,
     /// The address behind the last call.
     called: u64,
     /// Host instructions run, and at how many the interrupt comes.
@@ -586,6 +600,10 @@ impl Machine<'_> {
                     gpr[a] = gpr[b];
                     frame.rip += 3;
                 }
+                SET => {
+                    gpr[a] = b as u64;
+                    frame.rip += 3;
+                }
                 TO_SLOT => {
                     cpu.x[a] = gpr[b];
                     frame.rip += 3;
@@ -631,6 +649,7 @@ impl Machine<'_> {
                         .filter(|&at| at < STUBS.len() as u64)
                     {
                         let stub = STUBS[stub as usize];
+                        self.lost = self.loses && stub == Stub::Moved;
                         // Behind the others the unit goes on.
                         if matches!(stub, Stub::Link | Stub::Lookup | Stub::Walk) {
                             self.leave_unit();
@@ -739,6 +758,9 @@ impl Host for Machine<'_> {
             return Err(Fault(4));
         }
         self.walks += 1;
+        if core::mem::take(&mut self.lost) {
+            return Err(Fault(4));
+        }
         Ok(CodePage {
             words: PAGE_WORDS,
             frame: FRAME,
@@ -1041,6 +1063,8 @@ fn ready<T>(
         lookups: Cell::new(0),
         walks: 0,
         copies: 0,
+        loses: false,
+        lost: false,
         steps: 0,
         called: 0,
         interrupt_at,
@@ -1917,6 +1941,44 @@ fn a_program_runs_as_its_instructions_say_where_each_page_has_to_be_found() {
             marking,
             ..DEVICE
         });
+    }
+}
+
+/// What the runtime does for the translation file's sake is no fetch of the vCPU's: where the page is gone by then, that raises nothing
+/// ([`Machine`] knows no abort), and the unit is made when somebody comes there next.
+#[test]
+fn a_stub_that_can_not_be_made_again_at_once_costs_the_program_nothing() {
+    const PROGRAM: [u32; 7] = [
+        word(ADD, 3, 1),
+        word(B, 2, 0),
+        word(ADD, 5, 2),
+        word(STUB, 5, 0),
+        word(0, 0, 0),
+        word(LOOP, 2, 1),
+        word(SVC, 2, 0),
+    ];
+    let went = |loses, interrupt_at| {
+        let setup = Setup {
+            program: &PROGRAM,
+            limit: 8,
+            device: false,
+            interrupt_at,
+            ..DEVICE
+        };
+        ready(setup, None, |machine, vcpu, runtime, translator| {
+            machine.loses = loses;
+            assert_eq!(runtime.run(vcpu, machine, translator), Stopped::Left);
+            assert_eq!(Some(&seen(&vcpu.cpu)), machine.expected.last());
+            assert!(!machine.lost, "the runtime has walked, and none but it");
+            (translator.made, machine.steps)
+        })
+    };
+    let (made, steps) = went(false, u64::MAX);
+    // The stub's unit twice, and the one before, that behind it and that behind the loop.
+    assert_eq!((made, went(true, u64::MAX).0), (5, 5));
+    for interrupt_at in 0..steps {
+        went(false, interrupt_at);
+        went(true, interrupt_at);
     }
 }
 
