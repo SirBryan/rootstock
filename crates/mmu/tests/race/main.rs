@@ -4,7 +4,7 @@
 //! `x86` is the machine and `arm` the system. Each seed is another run, the same one every time:
 //!
 //! - `RACE_SEEDS=100000 cargo nextest run -p mmu --release race` runs more of them, from the seed
-//!   `RACE_FROM` on.
+//!   `RACE_FROM` on. Without that it is a thousand times `ORDERS_FIRST`, which is another number at each landing.
 //! - `RACE_TRACE=1` prints the end of a failing run.
 #[cfg(test)]
 mod arm;
@@ -704,7 +704,8 @@ mod tests {
 
     #[test]
     fn no_access_goes_where_a_finished_dsb_forbids() {
-        let (from, count) = (setting("RACE_FROM", 0), setting("RACE_SEEDS", 1000));
+        let from = setting("RACE_FROM", 1000 * setting("ORDERS_FIRST", 0));
+        let count = setting("RACE_SEEDS", 1000);
         let (failures, counts, steps) =
             search(from, count, Broken::Nothing, setting("RACE_ALL", 0) != 0);
         println!("{count} runs, {steps} steps, {counts:?}");

@@ -268,6 +268,9 @@ pub(crate) struct Guest {
     slots: Vec<Slot>,
     /// Those that most of what happens is about.
     hot: Vec<usize>,
+    /// The region that all programs reach by one table, each through an entry of its own, if most is about that: then its table is seldom
+    /// written, so that the vCPUs keep what it says, and it is those entries that go, while a `TLBI` names one program's number.
+    libraries: Option<usize>,
     pages: Vec<Page>,
     changes: Vec<Change>,
     pub(crate) questions: Vec<Option<Question>>,
@@ -309,6 +312,7 @@ impl Guest {
             regions: Vec::new(),
             slots: Vec::new(),
             hot: Vec::new(),
+            libraries: None,
             pages: Vec::new(),
             changes: Vec::new(),
             questions: (0..cpus).map(|_| None).collect(),
@@ -413,6 +417,7 @@ impl Guest {
             None,
             &[small(0), small(9)],
         );
+        let libraries = g.regions.len() - 1;
         let all: Vec<usize> = (0..spaces).collect();
         g.region(
             !0 << 47 | 10 << 36 | 1 << 25,
@@ -443,6 +448,10 @@ impl Guest {
         }
         let hot = 1 + random.below(3);
         g.hot = (0..hot).map(|_| random.below(g.slots.len())).collect();
+        if random.one_in(3) {
+            g.hot = g.slots_of(libraries);
+            g.libraries = Some(libraries);
+        }
         g
     }
 
@@ -665,6 +674,14 @@ impl Guest {
         let region = self.slots[slot].region;
         if random.one_in(25) {
             return self.end_space(random);
+        }
+        if self.libraries == Some(region) && self.regions[region].state == State::Pages {
+            let slots = self.slots_of(region);
+            return match slots.iter().find(|n| self.slots[**n].page.is_none()) {
+                Some(empty) => self.plan_slot(random, *empty, false),
+                None if random.one_in(2) => self.plan_region(random, region),
+                None => None,
+            };
         }
         if random.one_in(4) {
             return self.plan_region(random, region);
@@ -895,6 +912,95 @@ impl Guest {
 
     /// The instructions that drop what a change took away: any that the manual lets one use.
     pub(crate) fn invalidations(&self, random: &mut Random, change: usize) -> Vec<Op> {
+        let mut ops = self.some_invalidations(random, change);
+        if self.leads_no_more(change) {
+            ops = ops.iter().flat_map(|op| self.for_each_asid(*op)).collect();
+        }
+        assert!(self.suffice(change, &ops), "a kernel's fault: {ops:x?}");
+        ops
+    }
+
+    /// Whether an entry above the last level led to a table before this change, and does no more.
+    fn leads_no_more(&self, change: usize) -> bool {
+        let change = &self.changes[change];
+        matches!(change.target, Target::Mapping { .. }) && !self.one_mapping(change)
+    }
+
+    /// The ASIDs of all programs that go by a region's links.
+    fn asids_of(&self, region: usize) -> Vec<u16> {
+        let r = &self.regions[region];
+        let mut asids = r.asids.clone();
+        if r.va >> 63 != 0 && r.global {
+            asids.extend(self.own.iter().map(|(space, _)| space.key.asid));
+        }
+        asids.sort_unstable();
+        asids.dedup();
+        asids
+    }
+
+    /// The same `TLBI` for each program that has a way there.
+    fn for_each_asid(&self, op: Op) -> Vec<Op> {
+        let Op::Range {
+            asid: Some(_),
+            va,
+            len,
+        } = op
+        else {
+            return vec![op];
+        };
+        let here = |r: &usize| va <= self.regions[*r].va && self.regions[*r].va - va < len;
+        let regions = (0..self.regions.len()).filter(here);
+        let mut asids: Vec<u16> = regions.flat_map(|r| self.asids_of(r)).collect();
+        asids.sort_unstable();
+        asids.dedup();
+        let one = |asid| Op::Range {
+            asid: Some(asid),
+            va,
+            len,
+        };
+        asids.into_iter().map(one).collect()
+    }
+
+    /// Whether these drop all that a CPU may have of what a change took away, by the manual's rules for a `TLBI` by address and
+    /// ASID: an entry of the final level goes if it is global or the ASID's, **one from a level above only if the ASID is the one that
+    /// walked there**. Until then a CPU may go on by a table that nothing leads to any more.
+    fn suffice(&self, change: usize, ops: &[Op]) -> bool {
+        let (region, va, bits) = match self.changes[change].target {
+            Target::Space(of) => {
+                return ops.iter().any(|op| match *op {
+                    Op::All => true,
+                    Op::Space(asid) => asid == of,
+                    Op::Range { .. } => false,
+                });
+            }
+            Target::Mapping { region, va, bits } => (region, va, bits),
+        };
+        let global = self.regions[region].global;
+        let is_table = self.leads_no_more(change);
+        // One page of a block stands for it, but neither one for a run, each of whose entries a CPU may have for itself, nor one
+        // for a table.
+        let covers = |from: u64, len: u64| {
+            let end = from.saturating_add(len - 1);
+            if is_table || bits == RUN_BITS {
+                from <= va && va + ((1 << bits) - 1) <= end
+            } else {
+                from < va + (1 << bits) && va <= end
+            }
+        };
+        let drops = |op: &Op, of: u16, above: bool| match *op {
+            Op::All => true,
+            Op::Space(asid) => asid == of && (above || !global),
+            Op::Range { asid, va, len } => {
+                covers(va, len) && asid.is_none_or(|asid| asid == of || global && !above)
+            }
+        };
+        self.asids_of(region).into_iter().all(|of| {
+            let goes = |above| ops.iter().any(|op| drops(op, of, above));
+            goes(false) && (!is_table || goes(true))
+        })
+    }
+
+    fn some_invalidations(&self, random: &mut Random, change: usize) -> Vec<Op> {
         let (region, va, bits) = match self.changes[change].target {
             Target::Space(asid) => return vec![Op::Space(asid)],
             Target::Mapping { region, va, bits } => (region, va, bits),
@@ -927,8 +1033,8 @@ impl Guest {
                     len,
                 }]
             }
-            // A page of a block or run stands for all of it.
-            4..=8 if bits != PAGE_BITS && self.one_mapping(&self.changes[change]) => {
+            // A page of a block stands for all of it. Of a run of 128 each has to be named: a CPU may have them one by one.
+            4..=8 if bits == BLOCK_BITS && self.one_mapping(&self.changes[change]) => {
                 let page = random.next() & ((1 << bits) - 1) & !(PAGE - 1);
                 vec![Op::Range {
                     asid,
