@@ -41,7 +41,10 @@ static MEMORY: Once<Memory> = Once::new();
 pub(crate) fn make(cpus: usize) {
     /// 32 MiB, whose last tables map 16 GiB.
     const MOST: u32 = 13;
-    const LOG: usize = 1024;
+    /// 128 KiB. A vCPU that sleeps through more `TLBI`s than this throws all its tables away: macOS does some 15,000 in a busy
+    /// second, and an idle vCPU may sleep for some 100 ms. To work through as many takes about as long as to fill a few hundred
+    /// pages again, so more would gain little.
+    const LOG: usize = 8192;
     /// Large pages of the RAM are told apart by whole ones.
     const LARGE: u64 = 1 << 21;
     /// macOS does some hundred `TLBI`s of all in a second when much is going on.
