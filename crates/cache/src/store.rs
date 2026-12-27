@@ -191,16 +191,42 @@ impl Batch {
 /// The file only grows, and with it the index, by code that nobody runs any more too. Once that has no room in memory, a run
 /// begins the file anew: with a batch that says so, and behind it what this run uses of the old.
 pub struct Store {
-    records: BTreeMap<(PageDigest, Ctx), Vec<Record>>,
+    /// In the order of [`Record::order`]. One list, as a start of macOS to its desktop leaves over 100,000: a tree with a list for
+    /// each page took several times as much.
+    records: Vec<Record>,
+    /// Where the records of a batch at 0 would count from for their sums.
+    place: u64,
     /// It has all that the file has for this identity.
     whole: bool,
 }
 
+/// Where a record is.
 struct Record {
-    range: Range<usize>,
+    page: PageDigest,
     /// What it adds up to at its place.
     sum: [u8; 8],
-    place: u64,
+    /// Of its batch, in [`ALIGN`]s, and the record's in the batch.
+    batch: u32,
+    start: u32,
+    len: u32,
+    ctx: Ctx,
+}
+const _: () = assert!(size_of::<Record>() == 32);
+
+impl Record {
+    fn key(&self) -> (PageDigest, Ctx) {
+        (self.page, self.ctx)
+    }
+
+    /// Those of a page are together, the last in the file behind the others.
+    fn order(&self) -> (PageDigest, Ctx, u32, u32) {
+        (self.page, self.ctx, self.batch, self.start)
+    }
+
+    fn range(&self) -> Range<usize> {
+        let start = self.batch as usize * ALIGN + self.start as usize;
+        start..start + self.len as usize
+    }
 }
 
 impl Store {
@@ -208,23 +234,24 @@ impl Store {
     /// that counts as not in the file.
     #[must_use]
     pub fn open(file: &dyn File, identity: &Identity, most: usize) -> Store {
-        let mut store = Store {
-            records: BTreeMap::new(),
-            whole: true,
-        };
-        let mut left = most;
         let mut wanted = Vec::new();
         put_identity(&mut wanted, identity);
+        let mut store = Store {
+            records: Vec::new(),
+            place: place(&wanted),
+            whole: true,
+        };
+        let most = most / size_of::<Record>();
         let mut at = 0;
         while at < file.size() {
             let len = match Index::read(file, at) {
                 Ok(index) => {
                     if index.identity == *wanted {
                         if index.begins {
-                            (store.whole, left) = (true, most);
+                            store.whole = true;
                             store.records.clear();
                         }
-                        store.whole = store.whole && store.add(at, &index, &mut left);
+                        store.whole = store.whole && store.add(at, &index, most).is_some();
                     }
                     index.len
                 }
@@ -232,39 +259,35 @@ impl Store {
             };
             at = at.saturating_add(len);
         }
+        store.records.sort_unstable_by_key(Record::order);
         store
     }
 
-    /// False: there was no room for all of them.
-    fn add(&mut self, batch: usize, index: &Index, left: &mut usize) -> bool {
-        /// What a page takes in the tree, whose nodes may be half empty, and a record in its list.
-        const PAGE: usize = 128;
-        const RECORD: usize = 64;
-        let mut start = batch + HEADER + size_of_val(&*index.rows);
-        let place = place(&index.identity).wrapping_sub(batch as u64);
+    /// `None`: there was no room for all of them.
+    fn add(&mut self, at: usize, index: &Index, most: usize) -> Option<()> {
+        let batch = u32::try_from(at / ALIGN).ok()?;
+        let mut start = u32::try_from(HEADER + size_of_val(&*index.rows)).ok()?;
         for row in &index.rows {
             let mut read = Reader(row);
             let fields = (read.array(), read.u32(), read.u32(), read.array());
             let (Ok(page), Ok(ctx), Ok(len), Ok(sum)) = fields else {
-                return true;
+                return Some(());
             };
-            let range = start..start + len as usize;
-            start = range.end;
-            let Some(rest) = left.checked_sub(PAGE + RECORD) else {
-                return false;
-            };
-            *left = rest;
-            let records = self
-                .records
-                .entry((PageDigest(u64::from_le_bytes(page)), Ctx(ctx)))
-                .or_default();
-            if records.try_reserve_exact(1).is_err() {
-                return false;
+            if self.records.len() >= most {
+                return None;
             }
-            let place = place.wrapping_add(range.start as u64);
-            records.push(Record { range, sum, place });
+            self.records.try_reserve(1).ok()?;
+            self.records.push(Record {
+                page: PageDigest(u64::from_le_bytes(page)),
+                sum,
+                batch,
+                start,
+                len,
+                ctx: Ctx(ctx),
+            });
+            start = start.checked_add(len)?;
         }
-        true
+        Some(())
     }
 
     /// Whether everything is in it that the file has for this identity.
@@ -279,17 +302,22 @@ impl Store {
         page: PageDigest,
         ctx: Ctx,
     ) -> impl DoubleEndedIterator<Item = Vec<u8>> {
-        let records = self.records.get(&(page, ctx)).into_iter().flatten();
-        records.filter_map(|record| {
+        let key = (page, ctx);
+        let from = self.records.partition_point(|record| record.key() < key);
+        let its = &self.records[from..];
+        let its = &its[..its.partition_point(|record| record.key() == key)];
+        its.iter().filter_map(|record| {
+            let range = record.range();
             // Before there is room made for it: the end may be missing.
-            if record.range.end > file.size() {
+            if range.end > file.size() {
                 return None;
             }
             let mut bytes = Vec::new();
-            bytes.try_reserve_exact(record.range.len()).ok()?;
-            bytes.resize(record.range.len(), 0);
-            let had = file.read(record.range.start, &mut bytes);
-            (had && sum(record.place, &bytes).to_le_bytes() == record.sum).then_some(bytes)
+            bytes.try_reserve_exact(range.len()).ok()?;
+            bytes.resize(range.len(), 0);
+            let had = file.read(range.start, &mut bytes);
+            let place = self.place.wrapping_add(record.start.into());
+            (had && sum(place, &bytes).to_le_bytes() == record.sum).then_some(bytes)
         })
     }
 }
@@ -578,9 +606,9 @@ mod tests {
         // What did not fit does behind it.
         let file = [&old[..], &old, &new, &last].concat();
         let store = |most| Store::open(&Bytes(&file), &IDENTITY, most);
-        assert!(!store(200).is_whole());
-        assert!(store(400).is_whole());
-        assert!(!Store::open(&Bytes(&[&old[..], &old].concat()), &IDENTITY, 200).is_whole());
+        assert!(!store(40).is_whole());
+        assert!(store(64).is_whole());
+        assert!(!Store::open(&Bytes(&[&old[..], &old].concat()), &IDENTITY, 40).is_whole());
     }
 
     /// As a host that crashed while it appended leaves it, and went on at the next multiple.

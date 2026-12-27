@@ -859,7 +859,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::super::tests::{IDENTITY, WORDS, full};
-    use super::super::{ALIGN, Bytes};
+    use super::super::{ALIGN, Bytes, Record};
     use super::*;
     use unit::{EntryPoint, FlagsAt, MapId, Row, Unit};
 
@@ -917,8 +917,10 @@ mod tests {
 
     fn units_of(disk: &Disk) -> usize {
         let store = Store::open(disk, &IDENTITY, usize::MAX);
-        let records = store.records.keys().flat_map(|(page, ctx)| {
-            let records = store.records(disk, *page, *ctx);
+        let mut pages: Vec<_> = store.records.iter().map(Record::key).collect();
+        pages.dedup();
+        let records = pages.into_iter().flat_map(|(page, ctx)| {
+            let records = store.records(disk, page, ctx);
             records.map(|record| Image::all_of(&Arc::new(record)).count())
         });
         records.sum()
@@ -1378,7 +1380,7 @@ mod tests {
         drop(kept);
         let disk = disk.restarted();
         let room = Room {
-            index: 4096,
+            index: 1024,
             ..ROOM
         };
         let kept = Kept::open(&disk, IDENTITY, room);
@@ -1516,7 +1518,7 @@ mod tests {
     #[test]
     fn a_file_whose_index_has_no_room_begins_anew_with_what_is_still_used() {
         let room = Room {
-            index: 4096,
+            index: 1024,
             ..ROOM
         };
         let page = |n| PageDigest(n);
@@ -1580,7 +1582,7 @@ mod tests {
         assert!(kept.save() && kept.save());
         drop(kept);
         let disk = disk.restarted();
-        let kept = Kept::open(&disk, IDENTITY, room(8192, 99 * 192));
+        let kept = Kept::open(&disk, IDENTITY, room(8192, 99 * size_of::<Record>()));
         let mut used = 0;
         for _ in 0..5 {
             used = (0..100).filter(|&n| has(&kept, n)).count();
@@ -1596,7 +1598,7 @@ mod tests {
     #[test]
     fn a_file_begins_anew_though_the_first_batch_finds_no_memory() {
         let room = Room {
-            index: 4096,
+            index: 1024,
             ..ROOM
         };
         let mut disk = Disk::default();
