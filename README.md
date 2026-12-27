@@ -5,7 +5,16 @@ code inside a KVM virtual machine, using the CPU's own page tables, and leaves t
 
 A second goal is to run arm64e code on plain arm64 machines too, whose CPUs lack what Apple's have.
 
-It does not run macOS yet. [docs/plan.md](docs/plan.md) has the stages and what each must reach,
+**It is not released, and there is nothing to install.** What works today, all with the QEMU that has our accelerator, which is not in this repository:
+
+- macOS 26.6.2 starts to its desktop on a Zen 4 with AMD's integrated graphics and on a 13th-generation Core with Intel's. On the Zen 4 it ran for 61 minutes in one piece with
+  Finder, Safari, QuickTime, Notes, Preview, Settings, Calculator, TextEdit and Terminal, and was shut down from inside (26 December 2026).
+- macOS 27.3 starts to its desktop on a Zen 4.
+- arm64 Linux starts and passes its tests on both.
+
+Known limits: under load programs wait noticeably for their turn. Programs for Intel Macs, which need Rosetta, don't run. Debuggers in the guest have no breakpoints. What macOS does when the host sleeps has not been tried. On an Intel CPU with the fault called Meltdown a program in the guest may be able to read macOS's kernel: the monitor's log says so if the CPU doesn't say that it is free of it.
+
+[docs/plan.md](docs/plan.md) has the stages and what each must reach,
 [docs/interfaces.md](docs/interfaces.md) how the parts meet, and [AGENTS.md](AGENTS.md) the rules for
 changing the code. Each crate in [crates/](crates) has a README of its own.
 
