@@ -5,6 +5,7 @@ extern crate alloc;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod exchange;
+mod exits;
 mod host;
 mod registers;
 mod slots;
@@ -20,8 +21,10 @@ use cache::{
     Addresses, Cache, ExitId, Found, Image, Key, Middle, Moment, Origin, PlaceError, Table, WayBack,
 };
 use state::{Cpu, Plan, Ready, Vcpu, host::RETURNS};
-use unit::{Ctx, FlagsAt, Malformed, RegisterMap, SpaceId, Stub, Unit, Words};
+use unit::{Ctx, FlagsAt, Malformed, SpaceId, Stub, Unit, Words};
 
+use exits::{Exit, Exits};
+use registers::Moves;
 use slots::Slots;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -51,7 +54,6 @@ pub enum Stopped {
 pub struct Runtime<'a> {
     cache: &'a Cache,
     addresses: &'a dyn Addresses,
-    plan: &'a Plan,
     kept: Option<&'a Kept<'a>>,
     /// The vCPU's number.
     number: usize,
@@ -73,6 +75,7 @@ pub struct Runtime<'a> {
     /// An interruption came at a place where it could not be taken.
     interrupted: bool,
     float_traps: u64,
+    exits: Exits<'a>,
     slots: Slots,
     /// Where the vCPU has come back to lately in the middle of units, by [`place_of`] the address. Many are places that it comes back to
     /// again and again, as a kernel's copy from a program.
@@ -150,7 +153,6 @@ impl<'a> Runtime<'a> {
         Runtime {
             cache,
             addresses,
-            plan,
             kept: None,
             number,
             frame: Box::new(Frame::RESET),
@@ -163,6 +165,7 @@ impl<'a> Runtime<'a> {
             asks: Asks::Host,
             interrupted: false,
             float_traps: 0,
+            exits: Exits::new(plan),
             slots: Slots::NONE,
             places: Box::new([None; PLACES]),
             tagged: Vec::new(),
@@ -293,9 +296,9 @@ impl<'a> Runtime<'a> {
         }
         let (frame, cpu) = (&mut *self.frame, &mut vcpu.cpu);
         match to {
-            To::Entry(host) => registers::enter(frame, cpu, self.plan, host),
+            To::Entry(host) => registers::enter(frame, cpu, &self.exits.between, host),
             To::Row(row) => {
-                registers::enter_row(frame, cpu, self.plan, &row);
+                registers::enter_row(frame, cpu, &self.exits.moves(&row), &row);
                 if cfg!(debug_assertions) {
                     // The code there may count on places that the code before it fills, and the runtime has filled all.
                     self.slots.note(cpu);
@@ -598,7 +601,7 @@ impl<'a> Runtime<'a> {
             if cfg!(debug_assertions) {
                 let origin = self.origin(self.frame.rip);
                 let (slots, frame) = (&self.slots, &self.frame);
-                slots.spoil(&mut vcpu.cpu, frame, self.plan, origin.as_ref());
+                slots.spoil(&mut vcpu.cpu, frame, self.exits.plan, origin.as_ref());
             }
             // SAFETY: `go` made the frame for an entry of a unit just found, and set the table and `rsp`.
             // After that only what a stub or a fault was to change did, and this vCPU has not been quiet.
@@ -625,7 +628,7 @@ impl<'a> Runtime<'a> {
                             _ if shut => Asks::Gate,
                             _ => Asks::Code,
                         };
-                        self.store(vcpu, None, FlagsAt::Saved);
+                        self.store_between(vcpu);
                         Some(Way::To(pc, None))
                     }
                 }
@@ -642,23 +645,26 @@ impl<'a> Runtime<'a> {
                         self.go_straight(found);
                         None
                     } else {
-                        self.store(vcpu, None, FlagsAt::Saved);
+                        self.store_between(vcpu);
                         Some(Way::To(pc, Some(exit)))
                     }
                 }
                 Left::Stub(stub) => {
                     // The call is in the instruction's row; what follows it may not be.
-                    let Some(origin) = self.origin(rip.wrapping_sub(1)) else {
+                    let Some(at) = self.exit(rip.wrapping_sub(1)) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
-                    self.take(vcpu, &origin);
-                    self.stub(vcpu, host, translator, stub, &origin)
+                    self.take(vcpu, &at.origin, &at.moves);
+                    let way = self.stub(vcpu, host, translator, stub, &at);
+                    self.exits.keep(at);
+                    way
                 }
                 Left::Fault(access) => {
-                    let Some(origin) = self.origin(rip) else {
+                    let Some(at) = self.exit(rip) else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
-                    self.take(vcpu, &origin);
+                    let origin = &at.origin;
+                    self.take(vcpu, origin, &at.moves);
                     // What has none is arithmetic or a branch, which reach no memory of the guest's.
                     let Some(word) = origin.instruction else {
                         return Way::Stop(Stopped::Lost(rip));
@@ -675,16 +681,18 @@ impl<'a> Runtime<'a> {
                         tag = is_tagged(vcpu, reach);
                         without_address(vcpu, host, word, reach)
                     };
-                    match answer {
+                    let way = match answer {
                         AfterFault::Next(Next::Resume) => {
                             self.frame.rip = origin.mended(rip);
                             None
                         }
                         AfterFault::Next(next) => onwards(next),
                         AfterFault::ByHand => by_hand(vcpu, host, translator, 0, word)
-                            .or_else(|| self.met(tag, &origin))
-                            .or_else(|| self.past(vcpu, &origin)),
-                    }
+                            .or_else(|| self.met(tag, origin))
+                            .or_else(|| self.past(vcpu, origin)),
+                    };
+                    self.exits.keep(at);
+                    way
                 }
                 Left::Float => {
                     let Some(origin) = self.origin(rip) else {
@@ -693,7 +701,7 @@ impl<'a> Runtime<'a> {
                     let Some(word) = origin.instruction else {
                         return Way::Stop(Stopped::Lost(rip));
                     };
-                    self.take(vcpu, &origin);
+                    self.take(vcpu, &origin, &self.exits.moves(&origin));
                     self.float_traps += 1;
                     translator.operate(0, &mut vcpu.cpu, word);
                     // Not behind it in the same unit: the code there may count on it that this did not trap,
@@ -705,7 +713,7 @@ impl<'a> Runtime<'a> {
                     // may begin behind something that has, with a `commit` of 0.
                     Some(origin) if rip - origin.start < origin.row.commit.into() => {
                         self.interrupted = false;
-                        self.take(vcpu, &origin);
+                        self.take(vcpu, &origin, &self.exits.moves(&origin));
                         Some(after(host.interrupted(vcpu), origin.pc))
                     }
                     // Inside an instruction, or in the stub of an exit: go on step by step.
@@ -756,6 +764,12 @@ impl<'a> Runtime<'a> {
         unsafe { self.cache.origin(host) }
     }
 
+    /// The same, with where the registers are there, for a place that the vCPU may have left before.
+    fn exit(&mut self, host: u64) -> Option<Box<Exit>> {
+        // SAFETY: as in `origin`.
+        unsafe { self.exits.at(self.cache, host) }
+    }
+
     /// Notes that `origin` was done by hand, for a tag alone if `tag`. If other code is to do it from now on,
     /// the vCPU leaves the unit.
     fn met(&self, tag: bool, origin: &Origin) -> Option<Way> {
@@ -794,7 +808,7 @@ impl<'a> Runtime<'a> {
         let Some(behind) = behind else {
             return Some(Way::To(pc, None));
         };
-        self.load(vcpu, behind.map.as_ref());
+        self.load(vcpu, &self.exits.moves(&behind));
         self.frame.rip = behind.start;
         None
     }
@@ -806,7 +820,7 @@ impl<'a> Runtime<'a> {
         host: &mut impl Host,
         translator: &mut impl Translate,
         stub: Stub,
-        origin: &Origin,
+        Exit { origin, moves, .. }: &Exit,
     ) -> Option<Way> {
         let Some(word) = origin.instruction else {
             return Some(Way::Stop(Stopped::Lost(self.frame.rip)));
@@ -864,17 +878,17 @@ impl<'a> Runtime<'a> {
                     // The rest of the unit is for what was there before.
                     return Some(Way::To(origin.pc.wrapping_add(4), None));
                 }
-                self.load(vcpu, origin.map.as_ref());
+                self.load(vcpu, moves);
                 return None;
             }
             Stub::Tables => {
                 // The host has seen to them as the vCPU left the unit.
-                self.load(vcpu, origin.map.as_ref());
+                self.load(vcpu, moves);
                 return None;
             }
             Stub::Op(number) => {
                 translator.operate(number, &mut vcpu.cpu, word);
-                self.load(vcpu, origin.map.as_ref());
+                self.load(vcpu, moves);
                 return None;
             }
             Stub::Mem(number) => {
@@ -883,7 +897,7 @@ impl<'a> Runtime<'a> {
                 let way =
                     by_hand(vcpu, host, translator, number, word).or_else(|| self.met(tag, origin));
                 if way.is_none() {
-                    self.load(vcpu, origin.map.as_ref());
+                    self.load(vcpu, moves);
                 }
                 return way;
             }
@@ -908,22 +922,19 @@ impl<'a> Runtime<'a> {
     }
 
     /// The ARM CPU's state at the start of the instruction `origin`.
-    fn take(&mut self, vcpu: &mut Vcpu, origin: &Origin) {
-        self.store(vcpu, origin.map.as_ref(), origin.row.flags);
+    fn take(&mut self, vcpu: &mut Vcpu, origin: &Origin, moves: &Moves) {
+        moves.store(&mut vcpu.cpu, &mut self.frame, origin.row.flags);
         vcpu.cpu.pc = origin.pc;
     }
 
-    fn store(&mut self, vcpu: &mut Vcpu, map: Option<&RegisterMap>, flags: FlagsAt) {
-        let map = map.unwrap_or(&self.plan.map);
-        registers::store(&mut vcpu.cpu, &mut self.frame, map, flags);
+    /// The ARM CPU's registers from where units meet.
+    fn store_between(&mut self, vcpu: &mut Vcpu) {
+        let (cpu, frame) = (&mut vcpu.cpu, &mut self.frame);
+        self.exits.between.store(cpu, frame, FlagsAt::Saved);
     }
 
-    fn load(&mut self, vcpu: &mut Vcpu, map: Option<&RegisterMap>) {
-        registers::load(
-            &mut self.frame,
-            &mut vcpu.cpu,
-            map.unwrap_or(&self.plan.map),
-        );
+    fn load(&mut self, vcpu: &mut Vcpu, moves: &Moves) {
+        moves.load(&mut self.frame, &mut vcpu.cpu);
     }
 }
 

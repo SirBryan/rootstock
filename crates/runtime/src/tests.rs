@@ -139,7 +139,7 @@ fn expected(program: &[u32], (pc, mut x): Seen) -> Vec<Seen> {
 }
 
 /// Every stub has an address behind the code.
-struct Stubs(u64);
+pub(crate) struct Stubs(pub(crate) u64);
 
 const STUBS: [Stub; 11] = [
     Stub::Lookup,
@@ -858,7 +858,7 @@ impl Memory for Machine<'_> {
     }
 }
 
-fn area(len: usize) -> Area {
+pub(crate) fn area(len: usize) -> Area {
     #[repr(C, align(64))]
     #[derive(Clone)]
     struct Line([u8; 64]);

@@ -6,36 +6,90 @@ use unit::{FlagsAt, Home, RegisterMap};
 
 use crate::Frame;
 
-/// Every ARM register from the host's, where `map` says it is, and NZCV from where `flags` says.
-pub(crate) fn store(cpu: &mut Cpu, frame: &mut Frame, map: &RegisterMap, flags: FlagsAt) {
-    let smallest = |register: u8| -> u8 {
-        let bytes = frame.v[usize::from(register)].map(u64::to_le_bytes);
-        bytes.as_flattened().iter().copied().fold(u8::MAX, u8::min)
-    };
-    store_general(cpu, &frame.gpr, map);
-    for (at, home) in map.x.iter().enumerate() {
-        if let Home::Smallest(register) = *home {
-            *general(cpu, at) = smallest(register).into();
-        }
-    }
-    for (value, home) in cpu.v.iter_mut().zip(&map.v) {
-        match *home {
-            Home::Reg(register) => *value = frame.v[usize::from(register)],
-            Home::Smallest(register) => *value = [smallest(register).into(), 0],
-            Home::Slot => {}
-        }
-    }
-    store_flags(cpu, flags, frame.eflags);
-    // One that is not masked did not happen to an instruction that was done.
-    cpu.fpsr |= fpsr(frame.mxcsr & frame.mxcsr >> MXCSR_MASKS);
-    frame.mxcsr &= !MXCSR_FLAGS;
+/// A [`RegisterMap`] as what there is to copy, in few instructions: every way out of a unit does it, and most ways back in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Moves {
+    /// An ARM register, by its place in [`RegisterMap::x`] or [`RegisterMap::v`], and the host's that has it. The general
+    /// ones come first, then the vector ones, then what is [`Home::Smallest`], where [`VECTOR`] says of the ARM register
+    /// that it is one.
+    pairs: [(u8, u8); 64],
+    /// Where the vector ones begin, where they end, and where all end.
+    ends: [u8; 3],
 }
 
-fn store_general(cpu: &mut Cpu, gpr: &[u64; 16], map: &RegisterMap) {
-    for (at, home) in map.x.iter().enumerate() {
-        if let Home::Reg(register) = *home {
-            *general(cpu, at) = gpr[usize::from(register)];
+const VECTOR: u8 = 32;
+
+impl Moves {
+    pub(crate) fn of(map: &RegisterMap) -> Moves {
+        let (mut pairs, mut count) = ([(0, 0); 64], 0);
+        let mut put = |arm, host| {
+            pairs[usize::from(count)] = (arm, host);
+            count += 1;
+            count
+        };
+        let mut ends = [0; 3];
+        for (end, homes) in ends.iter_mut().zip([&map.x, &map.v]) {
+            for (arm, home) in (0..).zip(homes) {
+                if let Home::Reg(host) = *home {
+                    *end = put(arm, host);
+                }
+            }
         }
+        ends[1] = ends[1].max(ends[0]);
+        ends[2] = ends[1];
+        for (kind, homes) in [(0, &map.x), (VECTOR, &map.v)] {
+            for (arm, home) in (kind..).zip(homes) {
+                if let Home::Smallest(host) = *home {
+                    ends[2] = put(arm, host);
+                }
+            }
+        }
+        Moves { pairs, ends }
+    }
+
+    /// Those of the general registers, of the vector registers, and what is the smallest byte of one.
+    fn parts(&self) -> [&[(u8, u8)]; 3] {
+        let [general, vector, all] = self.ends.map(usize::from);
+        [
+            &self.pairs[..general],
+            &self.pairs[general..vector],
+            &self.pairs[vector..all],
+        ]
+    }
+
+    /// Every ARM register from the host's, and NZCV from where `flags` says.
+    pub(crate) fn store(&self, cpu: &mut Cpu, frame: &mut Frame, flags: FlagsAt) {
+        let [x, v, smallest] = self.parts();
+        for &(arm, host) in x {
+            *general(cpu, arm.into()) = frame.gpr[usize::from(host)];
+        }
+        for &(arm, host) in v {
+            cpu.v[usize::from(arm)] = frame.v[usize::from(host)];
+        }
+        for &(arm, host) in smallest {
+            let bytes = frame.v[usize::from(host)].map(u64::to_le_bytes);
+            let value = bytes.as_flattened().iter().copied().fold(u8::MAX, u8::min);
+            match arm.checked_sub(VECTOR) {
+                Some(arm) => cpu.v[usize::from(arm)] = [value.into(), 0],
+                None => *general(cpu, arm.into()) = value.into(),
+            }
+        }
+        store_flags(cpu, flags, frame.eflags);
+        // One that is not masked did not happen to an instruction that was done.
+        cpu.fpsr |= fpsr(frame.mxcsr & frame.mxcsr >> MXCSR_MASKS);
+        frame.mxcsr &= !MXCSR_FLAGS;
+    }
+
+    /// The host registers from the ARM CPU's. The others and EFLAGS stay.
+    pub(crate) fn load(&self, frame: &mut Frame, cpu: &mut Cpu) {
+        let [x, v, _] = self.parts();
+        for &(arm, host) in x {
+            frame.gpr[usize::from(host)] = *general(cpu, arm.into());
+        }
+        for &(arm, host) in v {
+            frame.v[usize::from(host)] = cpu.v[usize::from(arm)];
+        }
+        frame.mxcsr = mxcsr(cpu.fpcr);
     }
 }
 
@@ -94,21 +148,6 @@ pub fn give(gpr: &mut [u64; 16], cpu: &mut Cpu, plan: &Plan) {
     }
 }
 
-/// The host registers from the ARM CPU's, where `map` says. The others and EFLAGS stay.
-pub(crate) fn load(frame: &mut Frame, cpu: &mut Cpu, map: &RegisterMap) {
-    for (at, home) in map.x.iter().enumerate() {
-        if let Home::Reg(register) = *home {
-            frame.gpr[usize::from(register)] = *general(cpu, at);
-        }
-    }
-    for (value, home) in cpu.v.iter().zip(&map.v) {
-        if let Home::Reg(register) = *home {
-            frame.v[usize::from(register)] = *value;
-        }
-    }
-    frame.mxcsr = mxcsr(cpu.fpcr);
-}
-
 /// EFLAGS from the ARM CPU's flags, as a row with `flags` expects them. False: that can't be told.
 ///
 /// Where the row has them in memory, EFLAGS stay: the code may have loaded the same flags there and go
@@ -135,16 +174,16 @@ pub(crate) fn has_flags(cpu: &Cpu, flags: FlagsAt) -> bool {
     }
 }
 
-/// The frame a unit is entered with.
-pub(crate) fn enter(frame: &mut Frame, cpu: &mut Cpu, plan: &Plan, host: u64) {
-    load(frame, cpu, &plan.map);
+/// The frame a unit is entered with, by where units meet.
+pub(crate) fn enter(frame: &mut Frame, cpu: &mut Cpu, between: &Moves, host: u64) {
+    between.load(frame, cpu);
     frame.eflags = Frame::RESET.eflags;
     frame.rip = host;
 }
 
-/// The same in the middle of it, for a row that says so and whose flags [`has_flags`] is true of.
-pub(crate) fn enter_row(frame: &mut Frame, cpu: &mut Cpu, plan: &Plan, row: &Origin) {
-    load(frame, cpu, row.map.as_ref().unwrap_or(&plan.map));
+/// The same in the middle of it, by where the registers are there, for a row that says so and whose flags [`has_flags`] is true of.
+pub(crate) fn enter_row(frame: &mut Frame, cpu: &mut Cpu, moves: &Moves, row: &Origin) {
+    moves.load(frame, cpu);
     frame.eflags = Frame::RESET.eflags;
     load_flags(frame, cpu, row.row.flags);
     frame.rip = row.start;
@@ -196,10 +235,126 @@ fn fpsr(mxcsr: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use state::Features;
     use unit::HostFlags;
 
     use super::*;
+
+    fn plans() -> [Plan; 4] {
+        let [few, all] = [Features::default(), Features::AVX512];
+        [
+            Plan::new(few),
+            Plan::new(all),
+            Plan::for_macos(few),
+            Plan::for_macos(all),
+        ]
+    }
+
+    /// Other bits in every register.
+    fn filled(seed: u64) -> (Cpu, Frame) {
+        let (mut cpu, mut frame) = (Cpu::RESET, Frame::RESET);
+        let mut next = Numbers(seed);
+        cpu.x.fill_with(|| next.next());
+        cpu.sp = next.next();
+        cpu.v.fill_with(|| [next.next(), next.next()]);
+        frame.gpr.fill_with(|| next.next());
+        frame.v.fill_with(|| [next.next(), next.next()]);
+        (cpu, frame)
+    }
+
+    /// Different numbers, the same ones for the same start.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mixed = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed ^ mixed >> 27
+        }
+
+        /// A map such as a unit may have in the middle, with each register of the host's in it once at most.
+        fn map(&mut self) -> RegisterMap {
+            let mut homes = |hosts: u8| {
+                let mut free: Vec<u8> = (0..hosts).collect();
+                core::array::from_fn(|_| {
+                    let (kind, which) = (self.next() % 8, self.next() as usize);
+                    match kind {
+                        0 => Home::Smallest(which as u8 % 32),
+                        1..6 if !free.is_empty() => Home::Reg(free.swap_remove(which % free.len())),
+                        _ => Home::Slot,
+                    }
+                })
+            };
+            RegisterMap {
+                x: homes(16),
+                v: homes(32),
+            }
+        }
+    }
+
+    /// What a map means, a register at a time.
+    fn check(map: &RegisterMap, seed: u64) {
+        let smallest = |frame: &Frame, host: u8| -> u64 {
+            let bytes = frame.v[usize::from(host)].map(u64::to_le_bytes);
+            u64::from(*bytes.as_flattened().iter().min().unwrap())
+        };
+        let moves = Moves::of(map);
+        let (mut cpu, mut frame) = filled(seed);
+        let (mut before, held) = (cpu.clone(), frame.clone());
+        moves.store(&mut cpu, &mut frame, FlagsAt::Saved);
+        for (at, home) in map.x.iter().enumerate() {
+            let is = match *home {
+                Home::Reg(host) => held.gpr[usize::from(host)],
+                Home::Smallest(host) => smallest(&held, host),
+                Home::Slot => *general(&mut before, at),
+            };
+            assert_eq!(*general(&mut cpu, at), is, "X{at} from {home:?}");
+        }
+        for (at, home) in map.v.iter().enumerate() {
+            let is = match *home {
+                Home::Reg(host) => held.v[usize::from(host)],
+                Home::Smallest(host) => [smallest(&held, host), 0],
+                Home::Slot => before.v[at],
+            };
+            assert_eq!(cpu.v[at], is, "V{at} from {home:?}");
+        }
+
+        let (mut cpu, mut frame) = filled(seed + 1);
+        let held = frame.clone();
+        moves.load(&mut frame, &mut cpu);
+        for host in 0..16 {
+            let its = map.x.iter().position(|home| *home == Home::Reg(host));
+            let host = usize::from(host);
+            let is = its.map_or(held.gpr[host], |at| *general(&mut cpu, at));
+            assert_eq!(frame.gpr[host], is, "general register {host}");
+        }
+        for host in 0..32 {
+            let its = map.v.iter().position(|home| *home == Home::Reg(host));
+            let host = usize::from(host);
+            let is = its.map_or(held.v[host], |at| cpu.v[at]);
+            assert_eq!(frame.v[host], is, "vector register {host}");
+        }
+    }
+
+    #[test]
+    fn every_register_comes_and_goes_as_the_map_says() {
+        for plan in plans() {
+            check(&plan.map, 1);
+        }
+        for home in [Home::Slot, Home::Smallest(31)] {
+            let map = RegisterMap {
+                x: [home; 32],
+                v: [home; 32],
+            };
+            check(&map, 2);
+        }
+        let mut numbers = Numbers(3);
+        for seed in 0..2000 {
+            check(&numbers.map(), seed);
+        }
+    }
 
     #[test]
     fn what_no_register_holds_is_worked_out() {
@@ -208,13 +363,13 @@ mod tests {
         (map.v[3], frame.v[7]) = (Home::Reg(7), [0x0908_0706_0504_0302, 0xffff_ffff_ffff_ffff]);
         (map.x[2], map.v[1]) = (Home::Smallest(7), Home::Smallest(7));
         let mut cpu = Cpu::RESET;
-        store(&mut cpu, &mut frame, &map, FlagsAt::Saved);
+        Moves::of(&map).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!((cpu.x[2], cpu.v[1]), (2, [2, 0]));
     }
 
     #[test]
     fn what_is_loaded_is_stored_back() {
-        for plan in [Features::default(), Features::AVX512].map(Plan::new) {
+        for plan in plans() {
             let mut cpu = Cpu::RESET;
             (0..).zip(&mut cpu.x).for_each(|(at, x)| *x = 100 + at);
             cpu.sp = 7;
@@ -223,7 +378,7 @@ mod tests {
                 .for_each(|(at, v)| *v = [200 + at, 300 + at]);
             let mut frame = Frame::RESET;
             let before = cpu.clone();
-            enter(&mut frame, &mut cpu, &plan, 0);
+            Moves::of(&plan.map).load(&mut frame, &mut cpu);
             for (at, home) in plan.map.x.iter().enumerate() {
                 if let Home::Reg(_) = home {
                     *general(&mut cpu, at) = 0;
@@ -234,7 +389,7 @@ mod tests {
                     *v = [0; 2];
                 }
             }
-            store(&mut cpu, &mut frame, &plan.map, FlagsAt::Saved);
+            Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
             assert_eq!((cpu.x, cpu.sp, cpu.v), (before.x, before.sp, before.v));
         }
     }
@@ -259,7 +414,7 @@ mod tests {
         let plan = Plan::new(Features::default());
         let mut frame = Frame::RESET;
         frame.mxcsr |= 1 << 2 | 1 << 5;
-        store(&mut cpu, &mut frame, &plan.map, FlagsAt::Saved);
+        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!(cpu.fpsr, 1 << 3 | 1 << 1 | 1 << 4);
         assert_eq!(frame.mxcsr, Frame::RESET.mxcsr);
     }
@@ -279,7 +434,7 @@ mod tests {
         let plan = Plan::new(Features::default());
         let mut frame = Frame::RESET;
         frame.mxcsr = mxcsr(0) | 1 << 0 | 1 << 5;
-        store(&mut cpu, &mut frame, &plan.map, FlagsAt::Saved);
+        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!(cpu.fpsr, 1 << 4);
     }
 
@@ -308,9 +463,9 @@ mod tests {
         let mut cpu = Cpu::RESET;
         let mut frame = Frame::RESET;
         frame.eflags |= 1 << 6;
-        store(&mut cpu, &mut frame, &plan.map, FlagsAt::Saved);
+        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Saved);
         assert_eq!(to_arm(FlagsAt::Saved, cpu.flags, 0), 0);
-        store(&mut cpu, &mut frame, &plan.map, FlagsAt::Borrow);
+        Moves::of(&plan.map).store(&mut cpu, &mut frame, FlagsAt::Borrow);
         assert_eq!(to_arm(FlagsAt::Saved, cpu.flags, 0), 0b0110 << 28);
     }
 
