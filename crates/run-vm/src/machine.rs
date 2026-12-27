@@ -768,7 +768,7 @@ impl<'a> Machine<'a> {
     pub fn new(monitor: Vec<u8>) -> Machine<'a> {
         Machine {
             cpus: 1,
-            own_cpu: false,
+            own_cpu: true,
             heap: 64 * MIB,
             cache: 64 * MIB,
             ram: Span {

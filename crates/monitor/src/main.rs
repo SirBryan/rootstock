@@ -20,17 +20,21 @@
 //! - `idle`: what is done while a vCPU has no work. `hot`: samples of where vCPUs are. `calls`: who calls whom, by these samples.
 //!   `follow`: asks the pages with the most samples which ways their code takes. `walk`: goes along these. `path`: makes one path of that.
 //!   `better`: has a second version of the code made along it, and puts it in place.
+//! - `own`: a vCPU that does nothing else, if the VMM has one for it. `budget`: how much of the time it may.
 //! - `log`: text for the VMM, and the end after a fault of our own. `counts`: where the time goes. `hearing`:
 //!   for how long a vCPU let no interrupt in. `late`: what a halted vCPU saw late. `quiet`: what stands when no vCPU has had work for seconds. `exits`: what leaving the
 //!   virtual machine costs.
 //!
 //! Built for any other target than the bare machine it is an empty program, so that the workspace's checks run anywhere;
 //! `frames`, `slabs`, `sizes`, `joined`, `copies`, `spaces`, `calls`, `said`, `walk` and `path` are tested there.
+//! So is `budget`.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(any(target_os = "none", test))]
 extern crate alloc;
 
+#[cfg(any(target_os = "none", test))]
+mod budget;
 #[cfg(any(target_os = "none", test))]
 #[cfg_attr(test, expect(dead_code, reason = "its users are not in the tests"))]
 mod calls;
@@ -109,6 +113,8 @@ mod noted;
 #[cfg(test)]
 #[cfg(not(target_os = "none"))]
 mod orders;
+#[cfg(target_os = "none")]
+mod own;
 #[cfg(target_os = "none")]
 mod paging;
 #[cfg(target_os = "none")]

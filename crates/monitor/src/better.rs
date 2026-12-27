@@ -161,10 +161,11 @@ pub(crate) fn tell(now: u64, second: u64) {
     }
     let of = |what: &AtomicU64| what.load(Relaxed);
     log::log!(
-        "regions: at {} ms: samples inside {}, in quick code {}; ways {}: made {}, no loop {}, had one {}, split {}, refused {}, changed {}, not placed {}, {} of these later, {} overtaken; the cache took up to {} us; {} ms of idle vCPUs",
+        "regions: at {} ms: samples inside {}, in quick code {}, of these {} lost; ways {}: made {}, no loop {}, had one {}, split {}, refused {}, changed {}, not placed {}, {} of these later, {} overtaken; the cache took up to {} us; {} ms of idle vCPUs",
         now / (second / 1000),
         of(&TOLD.inside),
         of(&TOLD.quick),
+        hot::lost(),
         of(&TOLD.ways),
         of(&TOLD.made),
         of(&TOLD.no_loop),
@@ -343,6 +344,12 @@ pub(crate) fn place_later() -> bool {
         _ => {}
     }
     true
+}
+
+/// When the first of them is due, if there are any. The work's alone.
+pub(crate) fn due() -> Option<u64> {
+    // SAFETY: as said there.
+    unsafe { &*LATER.0.get() }.iter().map(|its| its.at).min()
 }
 
 /// Gives back their memory.

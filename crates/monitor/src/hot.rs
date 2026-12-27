@@ -20,7 +20,7 @@ use unit::{Ctx, Words};
 
 use crate::calls::{Calls, Site};
 use crate::vcpus::{self, El};
-use crate::{better, follow, guest, host, idle, patience, percpu, rest, start, x86};
+use crate::{better, follow, guest, host, idle, own, patience, percpu, rest, start, x86};
 
 /// One sample is for so much of a second: 2.5 ms, as one takes about 2.5 us.
 const PERIOD: u64 = if better::IS_FORCED { 4000 } else { 400 };
@@ -537,6 +537,7 @@ pub(crate) fn write(sample: Sample) {
     mine.written.store(written + 1, Release);
     if waiting(mine) >= ENOUGH && !has_work() {
         HAS_WORK.store(true, Relaxed);
+        own::call();
     }
 }
 
@@ -589,11 +590,20 @@ pub(crate) fn work() {
         return;
     }
     // Not before: whoever is without work goes on with this only as long as there is some. One that has just written enough and
-    // saw that there was some says so with its next sample.
+    // saw that there was some says so with its next sample, some milliseconds later. The monitor's own vCPU sleeps as long.
     HAS_WORK.store(false, Relaxed);
     if ALL.iter().any(|of| waiting(of) >= ENOUGH) {
         HAS_WORK.store(true, Relaxed);
     }
+}
+
+/// Samples that others were written over before they were counted.
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// How many there were, with those that nobody has looked for yet.
+pub(crate) fn lost() -> u64 {
+    let more = ALL.iter().map(|of| waiting(of).saturating_sub(ROOM));
+    LOST.load(Relaxed) + more.sum::<u64>()
 }
 
 /// Counts the samples that wait. Whatever takes long calls it now and then, as there is room for 2.5 s of a vCPU: no page is held here
@@ -605,7 +615,11 @@ pub(crate) fn take() {
         let mut n = of.counted.load(Relaxed);
         loop {
             let written = of.written.load(Acquire);
-            n = n.max(written.saturating_sub(ROOM));
+            let first = written.saturating_sub(ROOM);
+            if first > n {
+                LOST.fetch_add(first - n, Relaxed);
+                n = first;
+            }
             if n >= written {
                 break;
             }
@@ -616,6 +630,8 @@ pub(crate) fn take() {
             // Its vCPU goes on meanwhile, and may be writing the next one over this.
             if of.written.load(Relaxed) < n + ROOM {
                 count(counted, Sample::unpack(sample));
+            } else {
+                LOST.fetch_add(1, Relaxed);
             }
             n += 1;
             of.counted.store(n, Relaxed);

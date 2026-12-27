@@ -39,7 +39,7 @@ use crate::tables::{self, Here};
 use crate::vcpus::{self, El};
 use crate::{
     aes, apart, apic, better, code, codes, counts, guest, heap, hearing, hot, idle, log, noted,
-    patience, percpu, start, store, way, x86,
+    own, patience, percpu, start, store, way, x86,
 };
 
 /// What all vCPUs share.
@@ -89,6 +89,10 @@ const SLEEPS: u8 = 2;
 
 /// The vCPUs may look at their switches.
 static MADE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_made() -> bool {
+    MADE.load(SeqCst)
+}
 
 /// Makes the shared part, and lets the vCPUs go on. The first one calls it once, on the monitor's own tables.
 // By itself, or its frame of 7 KiB would be a part of `start::main`'s, which all that this vCPU ever does runs on.
@@ -257,6 +261,13 @@ fn park(number: u32, how: Parked<'_>) {
         suspend::stopped(number, park, how);
         hearing::stopped(|| x86::call_vmm(abi::Call::Parked));
     }
+}
+
+/// The same for the monitor's own one, which has none.
+pub(crate) fn park_own(park: u32) {
+    // SAFETY: this vCPU's own, before the call, and `make` made room for it.
+    unsafe { vcpus::show(start::boot().cpus, park, None) };
+    x86::call_vmm(abi::Call::Parked);
 }
 
 /// One vCPU's side of [`Host`].
@@ -1726,7 +1737,7 @@ impl Host for Monitor {
             self.make_way();
         }
         self.system.attend(vcpu);
-        if hot::lends() && !el1::due(vcpu) {
+        if !own::is_there() && hot::lends() && !el1::due(vcpu) {
             // As for one that sleeps: nobody has to wait for it. What comes meanwhile is attended to behind it.
             cache().away(self.here.number);
             percpu::me().way.take_noted();

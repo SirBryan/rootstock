@@ -18,7 +18,7 @@ use core::sync::atomic::{
 };
 
 use crate::percpu::me;
-use crate::{apic, log, patience, start, x86};
+use crate::{apic, log, own, patience, start, x86};
 
 /// What a vCPU was in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,8 +303,12 @@ pub(crate) fn say() {
     }
 }
 
-/// Counts one that is over just now. Whether it is worth a line.
+/// Counts one that is over just now. Whether it is worth a line. Nothing of the ARM system runs on the monitor's own vCPU, so nobody
+/// misses what that one lets wait.
 fn note(what: What, took: u64, stolen: u64) -> bool {
+    if own::is_it() {
+        return false;
+    }
     let (sum, own) = (&SUMS[what as usize], own());
     let most = &own.most[what as usize];
     if took > most.took.load(Relaxed) {

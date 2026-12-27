@@ -25,10 +25,12 @@ global_asm!(
     "_start:",
     "jmp 2f",
     ".balign 8, 0xcc",
-    // The rest of `abi::ImageHeader`. The file's maker fills in all but the version.
+    // The rest of `abi::ImageHeader`. The file's maker fills in all but the version and the number of vCPUs that this has work for
+    // beside the ARM machine's.
     ".skip 8, 0",
     ".long {version}",
-    ".skip 12, 0",
+    ".long 1",
+    ".skip 8, 0",
     "2:",
     "cli",
     "cld",
@@ -232,8 +234,11 @@ fn check(b: &Boot) {
             b.version, b.magic
         ));
     }
-    if b.cpus == 0 || b.cpus > abi::MAX_CPUS {
-        log::crash(format_args!("{} vCPUs", b.cpus));
+    if b.cpus == 0 || b.own_cpus > 1 || b.cpus > abi::MAX_CPUS - b.own_cpus {
+        log::crash(format_args!(
+            "{} vCPUs and {} of our own",
+            b.cpus, b.own_cpus
+        ));
     }
     let size = &raw const END as u64 - image();
     if b.image.at != image() || b.image.len < size {
@@ -332,7 +337,7 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
         // SAFETY: as above; the image's parts get the permission the linker meant them to have.
         unsafe { map(bare, l.image + from, image() + from, to - from, flags)? };
     }
-    for cpu in 0..b.cpus {
+    for cpu in 0..b.cpus + b.own_cpus {
         percpu::make(bare, l.percpu + u64::from(cpu) * percpu::STRIDE, cpu)?;
     }
     vcpus::make(bare, l, b.cpus)?;
@@ -377,8 +382,12 @@ unsafe extern "C" fn main(area: u64, number: u64) -> ! {
     unsafe { percpu::load(area) };
     apart::come();
     patience::init();
-    waits::init();
     apic::end_in_memory();
+    if number == u64::from(boot().cpus) {
+        // Nobody waits for it, as it may never come.
+        crate::own::run()
+    }
+    waits::init();
     // SAFETY: nobody uses any before `ONLINE` lets all on.
     unsafe { vcpus::reset(number as u32) };
     ONLINE.fetch_add(1, AcqRel);

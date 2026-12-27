@@ -73,7 +73,8 @@ pub(crate) fn make(root: u64, l: &Layout, cpus: u32) -> Result<(), Error> {
         vcpus: block(cpus * size_of::<Vcpu>() as u64)?,
         returns: block(cpus * 2 * RETURNS_LEN)?,
         marks: block(cpus * MARKS_LEN)?,
-        shown: block(cpus * size_of::<Registers>() as u64)?,
+        // And of the monitor's own one, that says which park it knows.
+        shown: block((cpus + 1) * size_of::<Registers>() as u64)?,
     };
     let (cpu, shown, private) = (
         size_of::<Cpu>() as u64,

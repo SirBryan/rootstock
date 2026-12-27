@@ -21,7 +21,7 @@ use crate::rest::{self, Cpu, Word};
 use crate::start::{boot, physical};
 use crate::waits;
 use crate::x86::{self, rdtsc, wrmsr};
-use crate::{apart, apic, hearing, hot, idle};
+use crate::{apart, apic, hearing, hot, idle, own};
 
 /// Of a waiting loop, how many turns pass between two looks at who does not run.
 const TURNS: u32 = 16;
@@ -239,11 +239,17 @@ fn turn() -> bool {
     is_time
 }
 
-/// Every vCPU but this one, by number.
+/// Every vCPU but this one, by number, the monitor's [own](own) too.
 pub(crate) fn others() -> impl Iterator<Item = (u32, &'static Seen)> {
     let own = me().number;
-    let all = (0..).zip(&ALL).take(boot().cpus as usize);
+    let all = (0..).zip(&ALL).take(own::all() as usize);
     all.filter(move |&(cpu, _)| cpu != own)
+}
+
+/// Those of them that the ARM system has. What the monitor's own does can wait, so where the host has no CPU for it, nobody gives his up;
+/// but for whoever waits for what it holds.
+fn guests() -> impl Iterator<Item = &'static Seen> {
+    (others().filter(|&(cpu, _)| cpu < boot().cpus)).map(|(_, seen)| seen)
 }
 
 /// Whether some vCPU waits for others and does not run.
@@ -306,7 +312,7 @@ pub(crate) fn lacks_a_cpu() -> bool {
     if now < LACKING.load(Relaxed) {
         return true;
     }
-    let lacks = others().any(|(_, seen)| seen.is_put_off());
+    let lacks = guests().any(|seen| seen.is_put_off());
     if lacks {
         // 5 milliseconds: some turns of the host's scheduler.
         LACKING.store(now + boot().tsc_hz / 200, Relaxed);
@@ -329,7 +335,7 @@ pub(crate) fn is_crowded() -> bool {
     if now < next || is_mine().is_err() {
         return CROWDED.load(Relaxed);
     }
-    let all = ALL.iter().take(boot().cpus as usize);
+    let all = ALL.iter().take(own::all() as usize);
     let stolen: u64 = all.map(|seen| seen.kvm.stolen.load(Relaxed)).sum();
     let [since, before] = LAST.each_ref().map(|last| last.load(Relaxed));
     LAST[0].store(now, Relaxed);
@@ -439,8 +445,7 @@ impl Cpu for Own {
     }
 
     fn is_wanted(&self) -> bool {
-        others()
-            .any(|(_, seen)| seen.kvm.preempted.load(Relaxed) != 0 && !seen.asleep.load(Relaxed))
+        guests().any(|seen| seen.kvm.preempted.load(Relaxed) != 0 && !seen.asleep.load(Relaxed))
     }
 
     /// At least about what it takes to end a sleep, and at most as long as KVM would by its defaults; but no more than

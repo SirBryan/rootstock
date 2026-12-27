@@ -269,7 +269,7 @@ pub(crate) fn stacks() {
     tell("the first vCPU's start", used(at, len), len);
     for (name, (from, len)) in NAMES.into_iter().zip(PARTS.into_iter().skip(1)) {
         let areas =
-            (0..start::boot().cpus).map(|cpu| layout::get().percpu + u64::from(cpu) * STRIDE);
+            (0..crate::own::all()).map(|cpu| layout::get().percpu + u64::from(cpu) * STRIDE);
         let most = areas.map(|area| used(area + from, len)).max();
         tell(name, most.unwrap_or(0), len);
     }

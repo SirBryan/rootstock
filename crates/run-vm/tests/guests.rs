@@ -301,6 +301,38 @@ mod tests {
         log.contains("of the translation file: ") && !log.contains("NOT ALL units")
     }
 
+    /// How many records of units a translation file has more than once, by the same bytes for the same page. A region may be written again: it is
+    /// made along the way that is hot now, which may be the one before the last.
+    fn written_twice(path: &Path) -> usize {
+        const NOT: [u8; 3] = [2, 3, 4];
+        let bytes = batches(path);
+        let number = |at: usize| {
+            let four = bytes.get(at..at + 4).map(|four| four.try_into().unwrap());
+            four.map_or(0, u32::from_le_bytes) as usize
+        };
+        let (mut seen, mut twice) = (BTreeSet::new(), 0);
+        let starts = (0..bytes.len()).step_by(4096);
+        for at in starts.filter(|&at| bytes[at..].starts_with(b"rootstk")) {
+            let mut from = at + 80 + 40 * number(at + 64);
+            for row in (at + 80..from).step_by(40) {
+                let to = from + number(row + 20);
+                let (Some(page), Some(ctx), Some(kind), Some(record)) = (
+                    bytes.get(row..row + 8),
+                    bytes.get(row + 16..row + 20),
+                    bytes.get(row + 28),
+                    bytes.get(from..to),
+                ) else {
+                    break;
+                };
+                let is_new = NOT.contains(kind) || seen.insert((page, ctx, *kind, record));
+                twice += usize::from(!is_new);
+                from = to;
+            }
+        }
+        assert!(!seen.is_empty(), "no record was found");
+        twice
+    }
+
     /// Has a translation file with other bytes in place of its first batches.
     fn put(path: &Path, bytes: &[u8]) {
         use std::os::unix::fs::FileExt;
@@ -406,14 +438,18 @@ mod tests {
     fn a_second_start_takes_its_code_from_the_translation_file() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let path = new_path("kept");
-        let start = || kept(&monitor, &path, |_| ());
+        // A vCPU of the monitor's own makes regions here, and those are entered and left at places for which other units are made.
+        let start = || kept(&monitor, &path, |machine| machine.own_cpu = false);
         let first = start();
-        assert!(first.len() > 10_000, "{} bytes", first.len());
+        let mut file = Translated::default();
+        let (once, _) = file.read(&path);
+        assert!(once > 10_000, "{once} bytes");
         // What has been translated again would be added.
         let second = start();
         assert_eq!(second[..first.len()], first);
-        let added = second.len() - first.len();
-        assert!(added < first.len() / 10, "{added} added to {}", first.len());
+        let (added, _) = file.read(&path);
+        assert!(added < once / 10, "{added} added to {once}");
+        assert_eq!(written_twice(&path), 0);
         for part in 1..8 {
             let mut torn = first.clone();
             torn[first.len() * part / 8..].fill(0);
@@ -446,7 +482,14 @@ mod tests {
             other
         };
         let path = new_path("others");
-        let (first, log) = kept_told(&monitor, &path, |_| ());
+        // What this counts is what each start writes as it runs, and a vCPU of the monitor's own would add to that by the clock.
+        let told = |monitor: &[u8], path: &Path, set: fn(&mut Machine<'_>)| {
+            kept_told(monitor, path, |machine| {
+                machine.own_cpu = false;
+                set(machine);
+            })
+        };
+        let (first, log) = told(&monitor, &path, |_| ());
         let first = first.len();
         assert!(log.contains("the translation file: it is empty"), "{log}");
         let (_, sources) = log.split_once("units are made by ").unwrap();
@@ -455,9 +498,9 @@ mod tests {
         let another_text = with(b"MiB of heap left", b"MiB of heap LEFT");
         let another = with(&sources.to_le_bytes(), &(sources ^ 1).to_le_bytes());
         let mut len = first;
-        let mut added = |monitor: &[u8], set: fn(&mut Machine<'_>), told: &str| {
-            let (now, log) = kept_told(monitor, &path, set);
-            assert!(log.contains(told), "{told}: {log}");
+        let mut added = |monitor: &[u8], set: fn(&mut Machine<'_>), says: &str| {
+            let (now, log) = told(monitor, &path, set);
+            assert!(log.contains(says), "{says}: {log}");
             now.len() - std::mem::replace(&mut len, now.len())
         };
         let without_sha = |machine: &mut Machine<'_>| machine.without_sha = true;
@@ -475,7 +518,7 @@ mod tests {
         if has_other_machines() {
             // Its code has another size, so what it would write by itself is the measure.
             let alone = new_path("macos");
-            let whole = kept(&monitor, &alone, of_macos).len();
+            let whole = told(&monitor, &alone, of_macos).0.len();
             std::fs::remove_file(alone).unwrap();
             let settings = "the translator's settings";
             assert!(added(&monitor, of_macos, settings) > whole * 9 / 10);
@@ -500,7 +543,8 @@ mod tests {
     fn a_translation_file_is_the_users_alone_and_stays_as_long_as_it_is() {
         let monitor = flat(&file("ROOTSTOCK_MONITOR")).unwrap();
         let path = new_path("limit");
-        let first = kept(&monitor, &path, |_| ());
+        // A vCPU of the monitor's own writes more, by the clock, and one of its batches may leave no room for another in so small a file.
+        let first = kept(&monitor, &path, |machine| machine.own_cpu = false);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         std::fs::remove_file(&path).unwrap();
@@ -508,6 +552,7 @@ mod tests {
         let len = first.len() as u64 * 5 / 4 / 4096 * 4096;
         for start in 0..4 {
             let there = kept(&monitor, &path, |machine| {
+                machine.own_cpu = false;
                 machine.store_len = len;
                 machine.without_sha = has_other_machines() && start % 2 == 1;
             });
@@ -525,6 +570,7 @@ mod tests {
             let set = |machine: &mut Machine<'_>| {
                 machine.store = Some(path.clone());
                 machine.store_len = 64 << 30;
+                machine.own_cpu = false;
             };
             let programs = file("ROOTSTOCK_BARE");
             assert_eq!(
@@ -554,6 +600,7 @@ mod tests {
         let path = new_path("ways");
         let number = CASES.iter().position(|of| of.name == "sides").unwrap();
         let (mut firsts, mut none, mut starts) = (0, 0, 0);
+        let mut makes_regions = false;
         loop {
             let mut machine = Machine::new(flat(&file("ROOTSTOCK_MONITOR")).unwrap());
             machine.ram = Span {
@@ -572,6 +619,7 @@ mod tests {
                 outcome.console,
                 outcome.log
             );
+            makes_regions |= outcome.log.contains("regions: in all");
             let mut all_new = 0;
             for line in outcome.log.lines() {
                 let Some((_, told)) = line.split_once("more is known of how ") else {
@@ -600,6 +648,8 @@ mod tests {
             none <= firsts / 20,
             "{none} of {firsts} pages have no units"
         );
+        // Each start makes the quick units once more by whose places it entered and left its regions.
+        assert!(makes_regions || written_twice(&path) == 0);
         std::fs::remove_file(path).unwrap();
     }
 

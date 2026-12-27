@@ -249,6 +249,15 @@ fn met(key: &Key) -> [Met; 3] {
     [met, doors, inner]
 }
 
+/// When the first of the pages that are asked has been for long enough, if there are any. The work's alone.
+pub(crate) fn due() -> Option<u64> {
+    if !better::is_on() {
+        return None;
+    }
+    let first = own().asked.values().map(|asked| asked.at).min()?;
+    Some(first + start::boot().tsc_hz / LONG)
+}
+
 /// Goes on with a page that has been asked for long enough, if there is one.
 pub(crate) fn go_on() -> bool {
     let (now, long) = (x86::rdtsc(), start::boot().tsc_hz / LONG);

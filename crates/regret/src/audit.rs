@@ -172,6 +172,7 @@ const OTHERS: &[(&str, &[&str])] = &[
             "mmu/shadow/watch.rs IN_PASS",
             "mmu/shadow/watch.rs MOST",
             "monitor/better.rs TIMES",
+            "monitor/budget.rs SAVED",
             "monitor/codes.rs NAMED",
             "monitor/copies.rs LONG",
             "monitor/copies.rs SHORT",

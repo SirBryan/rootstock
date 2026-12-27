@@ -155,6 +155,33 @@ mod tests {
 
     #[test]
     #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
+    fn a_vcpu_of_the_monitors_own_works_beside_busy_ones_and_crashes_with_a_message() {
+        for cpus in [1, 4] {
+            let outcome = selftest(17, cpus).run().unwrap();
+            if outcome.log.contains("no vCPU for it") {
+                println!("this process has no thread for it beside {cpus}");
+                continue;
+            }
+            ends(&outcome, &End::Crash);
+            let crash = format!("crash on cpu {cpus}: in the middle of the work\n");
+            assert!(outcome.log.ends_with(&crash), "{}", outcome.log);
+            // It let nothing in for long, which is no loss.
+            let has = |text: &str| outcome.log.contains(text);
+            assert!(has("the longest that a vCPU heard nothing"));
+            let line = format!("vCPU {cpus} heard nothing for ");
+            let deaf = has(&line) || has(" times over 20 ms in spare work");
+            assert!(!deaf, "{}", outcome.log);
+            // Without one the machine is what it was.
+            let mut machine = selftest(17, cpus);
+            machine.own_cpu = false;
+            let outcome = machine.run().unwrap();
+            ends(&outcome, &End::Off);
+            assert!(outcome.log.contains("no vCPU for it"), "{}", outcome.log);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs /dev/kvm and the monitor: cargo xtask vm"]
     fn each_ring_reaches_its_own_part_of_a_vcpu_and_no_more() {
         for cpus in [1, 2, 4, 16] {
             ends(&selftest(6, cpus).run().unwrap(), &End::Off);

@@ -6,7 +6,7 @@
 use core::arch::naked_asm;
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{
-    AtomicBool, AtomicU32,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -17,7 +17,7 @@ use unit::{Ctx, Unit};
 use crate::counts::{self, What};
 #[cfg(feature = "selftest")]
 use crate::selftest::beside;
-use crate::{better, hot, noted, patience, percpu, x86};
+use crate::{better, follow, hot, noted, own, patience, percpu, x86};
 
 /// Without self-tests there is none of their work.
 #[cfg(not(feature = "selftest"))]
@@ -176,11 +176,34 @@ mod watch {
     }
 }
 
-/// Whether nobody else has a better use for this CPU.
+/// Whether nobody else has a better use for this CPU. The monitor's [own vCPU](own) shares its memory and its caches with none that makes a
+/// unit, or only by chance.
 fn is_time() -> bool {
     // The tests wait for this work, and are to run in second versions, on a full host as well.
     let is_test = cfg!(any(feature = "selftest", feature = "checks"));
-    HURRIED.load(Relaxed) == 0 && (is_test || !patience::is_crowded())
+    (own::is_there() || HURRIED.load(Relaxed) == 0) && (is_test || !patience::is_crowded())
+}
+
+/// The work was left in the middle of something.
+static MIDDLE: AtomicBool = AtomicBool::new(false);
+/// When there is some again without anybody's doing, or 0: never. Said as it is left with nothing to do, and without what [`noted`] waits
+/// for, which is there before any work is.
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn has_work() -> bool {
+    let next = next_work();
+    MIDDLE.load(Relaxed) || has_new() || next != 0 && x86::rdtsc() >= next
+}
+
+/// 0: at no time.
+pub(crate) fn next_work() -> u64 {
+    let next = NEXT.load(Relaxed);
+    noted::due().map_or(next, |due| if next == 0 { due } else { due.min(next) })
+}
+
+/// The same for whoever is through with all that was there.
+fn has_new() -> bool {
+    hot::has_work() || noted::is_due() || beside::has_work()
 }
 
 /// Does what can wait until an interrupt has come, others need the CPU or nothing is left. Whether the vCPU has something to look at.
@@ -191,8 +214,23 @@ pub(crate) fn go_on() -> bool {
 
 /// The same for so many cycles, if there is any left that long.
 pub(crate) fn go_on_for(cycles: u64) -> bool {
-    let has_work = hot::has_work() || noted::is_due() || beside::has_work();
-    if !has_work || !is_time() {
+    if own::is_there() {
+        #[cfg(feature = "checks")]
+        if IDLE.taken.load(Relaxed) {
+            watch::look();
+        }
+        return false;
+    }
+    does(cycles) && percpu::me().way.is_noted()
+}
+
+/// The same for the monitor's own vCPU, which the others leave all of it to. Whether it could: not while the host has too few CPUs.
+pub(crate) fn go_on_own(cycles: u64) -> bool {
+    does(cycles)
+}
+
+fn does(cycles: u64) -> bool {
+    if !has_work() || !is_time() {
         return false;
     }
     if IDLE.taken.load(Relaxed) || IDLE.taken.swap(true, Acquire) {
@@ -217,11 +255,12 @@ pub(crate) fn go_on_for(cycles: u64) -> bool {
     let took = x86::rdtsc().wrapping_sub(since);
     better::TOLD.idle.fetch_add(took, Relaxed);
     IDLE.taken.store(false, Release);
-    percpu::me().way.is_noted()
+    true
 }
 
 /// The work, on its own stack, for good.
 extern "C" fn work() -> ! {
+    MIDDLE.store(true, Relaxed);
     loop {
         x86::interrupts_on();
         hot::work();
@@ -229,10 +268,14 @@ extern "C" fn work() -> ! {
             noted::go_over();
         }
         beside::work();
-        if hot::has_work() || noted::is_due() || beside::has_work() {
+        if has_new() {
             breathe();
         } else {
+            let next = [follow::due(), better::due()];
+            NEXT.store(next.into_iter().flatten().min().unwrap_or(0), Relaxed);
+            MIDDLE.store(false, Relaxed);
             leave();
+            MIDDLE.store(true, Relaxed);
         }
     }
 }

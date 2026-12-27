@@ -77,6 +77,12 @@ pub(crate) fn is_due() -> bool {
     due != NEVER && x86::rdtsc() >= due
 }
 
+/// When they are, if ever.
+pub(crate) fn due() -> Option<u64> {
+    let due = DUE.load(Relaxed);
+    (due != NEVER).then_some(due)
+}
+
 /// Looks at all pages that have stops, and then others get some. The work's alone.
 pub(crate) fn go_over() {
     // SAFETY: one vCPU at a time does the work, goes on with it only where it was, and calls this nowhere in it.
