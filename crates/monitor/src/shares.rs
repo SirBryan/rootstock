@@ -1,9 +1,11 @@
 //! Who may take how much of the memory. All shares and their reasons are here.
 //!
-//! [`divide`] gives five eighths of all to the heap and three to translated code. A desktop of macOS 26 with a few apps ran 613,000
-//! units with 990 bytes of code each, and 2,040 of what is kept about one, so the heap ran full while over
-//! half of the memory for code was empty. Of that for code the kernel's has a sixth, some three times what
-//! its code took. Up to 64 MiB, half of all is for code, and a quarter of that the kernel's. In EL0's part 32 MiB are for
+//! [`divide`] gives nine sixteenths of all to the heap and seven to translated code, so that both run full at once. A page of a
+//! program's code takes about as much for its code as for what is kept about it: macOS 26 had 61,000 pages after its login
+//! and a few apps, with 12.3 KB of code and 12.6 KB of notes for each. Of the memory for code the kernel's has an eighth, three times what
+//! its code took after ten minutes of use. If that runs full all the same, the kernel's pages go that nobody has used for longest, and
+//! come back from the translation file: a program's go only for programs. Up to 64 MiB, half of all is for code, and a
+//! quarter of that the kernel's. In EL0's part 32 MiB are for
 //! lookup tables and in the kernel's 16, or a quarter if that is less. Each context has one of 1 MiB, and one of EL0's another behind it,
 //! of up to 4 MiB. macOS uses four contexts at EL0 and 16 at EL1.
 //!
@@ -41,14 +43,14 @@ pub(crate) struct Shares {
 /// one ends and the other begins is for the monitor to say.
 pub(crate) fn divide(heap: u64, end: u64) -> u64 {
     let all = end - heap;
-    let code = (all / 8 * 3).max((all / 2).min(64 * MIB));
+    let code = (all / 16 * 7).max((all / 2).min(64 * MIB));
     // It is mapped with large pages.
     (end - code).next_multiple_of(2 * MIB)
 }
 
 /// How much of the memory for translated code is the kernel's.
 pub(crate) fn kernel(code: u64) -> u64 {
-    (code / 6).max((code / 4).min(16 * MIB))
+    (code / 8).max((code / 4).min(16 * MIB))
 }
 
 /// How much of one level's part of that is for its lookup tables.
@@ -90,17 +92,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn three_eighths_of_heap_and_cache_are_for_code() {
-        assert_eq!(divide(7 * MIB, 4096 * MIB), 2564 * MIB);
-        assert_eq!(
-            [
-                kernel(1536 * MIB),
-                lookups(256 * MIB),
-                lookups_of_programs(1280 * MIB)
-            ],
-            [256, 16, 32].map(|mib| mib * MIB)
+    fn notes_and_programs_code_have_as_much_room_as_a_page_needs_of_each() {
+        let start = divide(7 * MIB, 4096 * MIB);
+        assert_eq!(start, 2308 * MIB);
+        let code = 4096 * MIB - start;
+        let part = code - kernel(code);
+        let tables = [lookups(kernel(code)), lookups_of_programs(part)];
+        assert_eq!(tables, [16, 32].map(|mib| mib * MIB));
+        assert_eq!(second_entries(tables[1]), 1 << 18);
+        // With the page tables of eight vCPUs.
+        let notes = Shares::of(start - (7 + 8 * 32) * MIB).notes;
+        let by_code = (part - tables[1]) / 12_300;
+        let by_notes = notes / 12_600;
+        assert!(
+            by_code.abs_diff(by_notes) < by_code / 16,
+            "{by_code} and {by_notes} pages"
         );
-        assert_eq!(second_entries(32 * MIB), 1 << 18);
     }
 
     #[test]
