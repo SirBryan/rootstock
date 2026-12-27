@@ -845,6 +845,80 @@ fn programs_with_one_asid_swap_their_vcpus_while_a_third_asks_at_shut_gates() {
     }
 }
 
+/// One of them ends, and the next gets its ASID and the frame of its first table at once, while the other is still running. The pages of the
+/// old one go with a `TLBI` for their addresses and the tables with none, and only then comes the one for the ASID. The other changes a page of
+/// its own meanwhile, with a `TLBI` that names the ASID of both.
+#[test]
+fn a_program_ends_and_another_begins_under_an_asid_that_a_third_goes_on_with() {
+    const OTHER: Program = (1, root(1));
+    let goes = |to| {
+        [
+            Do::Program((0, root(4))),
+            Tlbi(Drop::Asid(1), All::Here),
+            Dsb,
+            Do::Program(to),
+        ]
+    };
+    let runs = [Run(0), Run(PAGE)];
+    let its = Drop::Pages {
+        va: 0,
+        count: 2,
+        asid: Some(1),
+    };
+    let ends = [
+        Await(1),
+        Write(last(0), 0),
+        Write(last(0) + 8, 0),
+        Dsb,
+        Tlbi(its, EVERYWHERE),
+        Dsb,
+        Write(root(0), 0),
+        Tlbi(Drop::Asid(1), EVERYWHERE),
+        Dsb,
+    ];
+    let change = [
+        Write(last(1) + 8, page(frame(9), false)),
+        Dsb,
+        Tlbi(
+            Drop::Page {
+                va: PAGE,
+                asid: Some(1),
+                last: true,
+            },
+            EVERYWHERE,
+        ),
+        Dsb,
+    ];
+    let entry = |at, n| Write(at, page(frame(n), false));
+    // The next one's table of the last level is the old one's as well, or another.
+    let same = [
+        entry(last(0), 8),
+        entry(last(0) + 8, 10),
+        Write(root(0), table(last(0))),
+        Dsb,
+    ];
+    let new = [Write(root(0), table(last(3))), Dsb];
+    for begins in [&same[..], &new] {
+        for leaves in [&goes(OTHER)[..], &[Do::Program((0, root(4)))]] {
+            // It comes back as the next one, or has it from the vCPU that began it.
+            for back in [&goes(A)[..], &goes(OTHER)] {
+                hold(&History {
+                    words: tables(&[&[Some(0)], &[Some(1)], &[None], &[Some(3)]], false),
+                    cpus: vec![
+                        (
+                            A,
+                            [&runs[..], leaves, &[Tell, Await(2)], back, &runs].concat(),
+                        ),
+                        (OTHER, [&runs[..], &change, &runs, &runs].concat()),
+                        (C, [&ends[..], begins, &[Tell], &goes(A), &runs].concat()),
+                    ],
+                    units: 48,
+                });
+            }
+        }
+    }
+}
+
 /// Small pages become a block, and a block small pages. In between there is nothing, and each small page has its `TLBI`,
 /// or the block one for one of its addresses.
 #[test]
