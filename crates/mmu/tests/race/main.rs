@@ -18,8 +18,8 @@ mod x86;
 #[cfg(test)]
 mod tests {
     use crate::arm::{
-        Counts, Guest, MEMORY_MOVED, Move, Own, PAGES_OF_TABLES, Question, Release, Space, Use,
-        WINDOWS, page_of_tables,
+        Counts, Guest, LIBRARY, MEMORY_MOVED, Move, Own, PAGES_OF_TABLES, Question, Release, Space,
+        Use, WINDOWS, page_of_tables,
     };
     use crate::x86::{Broken, Machine, On, Pending, RESERVED, Random, Rates};
     use mmu::{Access, Failed, Filled, Hardware, Op, Regime, Shadow, Shape, walk};
@@ -35,6 +35,8 @@ mod tests {
         on: On<'a>,
         shadow: Shadow,
         space: usize,
+        /// The last space with libraries.
+        program: usize,
         /// What the CPU's registers say now, and whether that is the space of its own.
         regime: Regime,
         in_own: bool,
@@ -50,11 +52,15 @@ mod tests {
                 on,
                 shadow,
                 space: 0,
+                program: on.cpu % 2,
                 regime,
                 in_own: false,
                 own: [0; 2],
             };
-            v.enter(on.cpu % 2);
+            // Another may have closed one of the two by now.
+            if !v.enter(on.cpu % 2) {
+                assert!(v.enter(1 - on.cpu % 2), "one is always open");
+            }
             v
         }
 
@@ -62,11 +68,31 @@ mod tests {
             self.on.step().random.below(n)
         }
 
-        fn enter(&mut self, space: usize) {
-            let Space { key, regime } = self.on.step().guest.spaces[space];
+        /// Whether the space was open.
+        fn enter(&mut self, space: usize) -> bool {
+            let cpu = self.on.cpu;
+            let there = self.on.step().guest.go_to(cpu, space);
+            let Some(Space { key, regime }) = there else {
+                return false;
+            };
             let done = self.shadow.enter(&self.on, &regime, key);
             assert_eq!(done, Ok(()));
+            self.on.step().guest.arrived(cpu);
             (self.space, self.regime, self.in_own) = (space, regime, false);
+            if space != 2 {
+                let last = std::mem::replace(&mut self.program, space);
+                let differ = self.on.step().guest.have_other_libraries([last, space]);
+                // An ARM CPU may have the old ones until it is told, as they are global. Not here, so this asks for more now and then.
+                if differ && self.below(2) == 0 {
+                    let op = Op::Range {
+                        asid: None,
+                        va: LIBRARY,
+                        len: 1 << 25,
+                    };
+                    self.shadow.invalidate_here(&self.on, &regime, op);
+                }
+            }
+            true
         }
 
         /// Between two ARM instructions.
@@ -469,7 +495,7 @@ mod tests {
                         self.reach_own(&own.regime, page.va, self.own[which]);
                     }
                     if first || apart {
-                        self.enter(before);
+                        assert!(self.enter(before));
                     }
                 }
                 if !first {
@@ -495,7 +521,7 @@ mod tests {
                 if of_program {
                     self.enter_own(&own);
                     self.reach_own(&own.regime, page.va, to);
-                    self.enter(before);
+                    assert!(self.enter(before));
                 } else {
                     self.reach_own(&outside, page.va, to);
                 }
@@ -551,7 +577,7 @@ mod tests {
                 self.own[which] = to;
                 self.reach_own(&regime, va, to);
                 if which == 0 {
-                    self.enter(before);
+                    assert!(self.enter(before));
                 }
                 let mut w = on.step();
                 w.guest.counts.moved += 1;
@@ -586,6 +612,12 @@ mod tests {
             self.on.step().fail("a load never gets done");
         }
 
+        fn enter_any(&mut self) {
+            let spaces = self.on.step().guest.spaces.len();
+            let space = self.below(spaces);
+            self.enter(space);
+        }
+
         fn act(&mut self) {
             self.boundary();
             self.follow_moves();
@@ -596,8 +628,10 @@ mod tests {
             }
             match self.below(40) {
                 0..=2 => {
-                    let spaces = self.on.step().guest.spaces.len();
-                    self.enter(self.below(spaces));
+                    self.enter_any();
+                }
+                24..=26 if self.on.step().guest.turns_over => {
+                    self.enter_any();
                 }
                 3..=14 => self.change_tables(),
                 15 => {
@@ -754,6 +788,12 @@ mod tests {
         assert!(
             failures.is_empty(),
             "how many, and the first: {failures:#?}"
+        );
+        // What never happens is not looked at.
+        assert!(
+            count < 1000 || counts.shapes.iter().all(|&many| many > 0),
+            "{:?}",
+            counts.shapes
         );
     }
 
