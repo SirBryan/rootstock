@@ -818,9 +818,12 @@ impl Cache {
             }
         }
         // Somebody may be in the run who has not found the page, or in the page since before it slept.
-        page.came = run.left.max(page.slept);
-        if !self.moments.passed(page.came) {
-            inner.retired.push_back((page.came, Retired::Came(*key)));
+        let came = run.left.max(page.slept);
+        if let Some(code) = inner.code_at(key) {
+            code.set_came(came);
+        }
+        if !self.moments.passed(came) {
+            inner.retired.push_back((came, Retired::Came(*key)));
         }
         drop(run);
         for slot in slots {

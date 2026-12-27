@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering, 
 use unit::Ctx;
 
 use super::starts::{Entries, Head, Starts};
+use crate::moments::Moment;
 use crate::orders::step;
 use crate::{Key, NONE};
 
@@ -25,6 +26,8 @@ pub(crate) struct Code {
     starts: AtomicPtr<Head>,
     /// Somebody has asked for the page since those that nobody uses were last looked for.
     used: AtomicBool,
+    /// See [`Code::came`].
+    came: AtomicU64,
 }
 
 /// No page has this address.
@@ -46,6 +49,7 @@ impl Code {
             run: AtomicU32::new(Code::ASLEEP),
             starts: AtomicPtr::new(ptr::null_mut()),
             used: AtomicBool::new(false),
+            came: AtomicU64::new(Moment::PAST.0),
         }
     }
 
@@ -108,6 +112,7 @@ impl Code {
         self.set_run(Code::ASLEEP);
         self.starts.store(ptr::null_mut(), Ordering::Release);
         self.used.store(false, Ordering::Relaxed);
+        self.set_came(Moment::PAST);
     }
 
     pub(crate) fn run(&self) -> u32 {
@@ -137,6 +142,16 @@ impl Code {
         let starts = NonNull::new(self.starts.load(Ordering::Acquire));
         // SAFETY: by the caller's word, as whoever publishes others keeps these for so long.
         starts.map_or(Entries::NONE, |starts| unsafe { Starts::read(starts) })
+    }
+
+    /// When the page last came to its run. Before all were quiet since, somebody may be in the run who has not found it. This is
+    /// for whoever has the cache's lock.
+    pub(crate) fn came(&self) -> Moment {
+        Moment(self.came.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_came(&self, moment: Moment) {
+        self.came.store(moment.0, Ordering::Relaxed);
     }
 
     /// Notes that somebody came here. Mostly somebody has, and then the line stays with whoever else reads it.

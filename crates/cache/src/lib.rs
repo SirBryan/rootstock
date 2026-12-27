@@ -570,14 +570,14 @@ struct Page {
     number: Option<u32>,
     /// The address bits of the largest mapping that anybody has found it by since it slept, if they are more than a page's.
     wide: Option<u8>,
-    /// When it last came to its run. Before all were quiet since, somebody may be in the run who has not found it.
-    came: Moment,
 }
 
 /// What changes about a unit, and what is asked for when it does. Without a unit only `next` counts.
 struct Slot {
     /// It can still be found. A dropped unit stays until no vCPU can be in it.
     live: bool,
+    /// Its page, for as long as it is there.
+    page: Number,
     /// Its bytes, with the stubs of its exits.
     len: u32,
     /// Its first exit, or [`NONE`].
@@ -1819,6 +1819,11 @@ impl Inner {
         self.records.code(self.pages.get(key)?.code)
     }
 
+    /// The same for that of a unit, without a search.
+    fn code_of(&self, slot: u32) -> Option<&Code> {
+        self.records.code(self.slots[slot].page)
+    }
+
     fn number(&self, key: &Key) -> Option<u32> {
         self.pages.get(key)?.number
     }
@@ -1918,8 +1923,12 @@ impl Inner {
         if !self.placed.make(slot) {
             return None;
         }
-        let record = self.pages.get(&key).map(|page| page.code);
-        let record = record.or_else(|| Some(self.records.enter(&key)?.0))?;
+        let page = self.pages.get(&key).map(|page| (page.code, page.number));
+        let (is_new, number) = (page.is_none(), page.and_then(|(_, number)| number));
+        let record = match page {
+            Some((record, _)) => record,
+            None => self.records.enter(&key)?.0,
+        };
         let at = room.keep();
         self.gates[level] = gates;
         let mut exits = NONE;
@@ -1943,10 +1952,9 @@ impl Inner {
         };
         self.units += 1;
         self.notes += kept;
-        let is_new = !self.pages.contains_key(&key);
-        let number = self.number(&key);
         let state = Slot {
             live: true,
+            page: record,
             len,
             exits,
             linked_here: NONE,
@@ -1980,7 +1988,6 @@ impl Inner {
                 slept: Moment::PAST,
                 number: None,
                 wide: None,
-                came: Moment::PAST,
             };
             self.ages += 1;
             self.by_age[usize::from(asleep)][level].insert(page.age, key);
@@ -2046,7 +2053,8 @@ impl Inner {
             self.links[GONE] += 1;
             return false;
         };
-        let (target_run, straight) = (target.run(), self.may_go_straight(from, target, moments));
+        let straight = self.may_go_straight((slot, from), (to.unit.slot, target), moments);
+        let target_run = target.run();
         let (from, target) = (from.key, target.key);
         // One context is one level, so both are in one area.
         if !self.slots[slot].live || pc != to.pc || from.ctx != target.ctx {
@@ -2054,7 +2062,9 @@ impl Inner {
             return false;
         }
         // The page that a vCPU leaves may wake in another run than it is in.
-        let sleeps = self.pages.get(&from).is_none_or(|page| page.asleep);
+        let sleeps = self
+            .code_of(slot)
+            .is_none_or(|code| code.run() == Code::ASLEEP);
         if sleeps && target_run.is_some() {
             self.links[ASLEEP] += 1;
             return false;
@@ -2121,14 +2131,19 @@ impl Inner {
 
     /// Whether whoever may be in a unit may enter another without asking. One of its page: yes. One of its run: once nobody
     /// is in the run who has not found that page, nor in the first page who has not found the run.
-    fn may_go_straight(&self, from: &Placed, to: &Placed, moments: &Moments) -> bool {
-        let has_come = |key| {
-            let page = self.pages.get(key);
-            page.is_some_and(|page| moments.passed(page.came))
+    fn may_go_straight(
+        &self,
+        (from_slot, from): (u32, &Placed),
+        (to_slot, to): (u32, &Placed),
+        moments: &Moments,
+    ) -> bool {
+        let has_come = |slot| {
+            let code = self.code_of(slot);
+            code.is_some_and(|code| moments.passed(code.came()))
         };
         to.run().is_none()
             || from.key == to.key
-            || from.run() == to.run() && has_come(&from.key) && has_come(&to.key)
+            || from.run() == to.run() && has_come(from_slot) && has_come(to_slot)
     }
 
     /// Has the links between a page and others of its run go there straight, if they may.
@@ -2152,11 +2167,12 @@ impl Inner {
         }
         for exit in links {
             let slot = self.exits[exit].to;
-            let Some((_, from, pc)) = self.placed.exit(exit).filter(|_| slot != NONE) else {
+            let Some((from_slot, from, pc)) = self.placed.exit(exit).filter(|_| slot != NONE)
+            else {
                 continue;
             };
             let to = self.placed.of(slot);
-            if !self.may_go_straight(from, to, moments) {
+            if !self.may_go_straight((from_slot, from), (slot, to), moments) {
                 continue;
             }
             let at = self.exits[exit].displacement;
