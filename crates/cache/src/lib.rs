@@ -124,8 +124,9 @@ impl Key {
     }
 
     /// The ARM address of a word of the page.
-    fn pc(&self, word: u32) -> u64 {
-        self.va_page.wrapping_add(u64::from(word) * 4)
+    #[must_use]
+    pub const fn pc(&self, word: u32) -> u64 {
+        self.va_page.wrapping_add(word as u64 * 4)
     }
 }
 
@@ -2009,16 +2010,17 @@ impl Cache {
         unsafe { self.left.origin(host) }
     }
 
-    /// The ARM address now of a word that [`Cache::origin`] once named for a host address, which is quicker than to ask that
-    /// again. The unit may have gone to another place with its page. `None`: the address may be another unit's by now.
+    /// The page now of a unit that [`Cache::origin`] once named for a host address: it may have gone to another address with
+    /// all its units. The rest of that answer is as it was, so this is a quicker way to have it again. `None`: the host address
+    /// may be another unit's by now.
     ///
     /// # Safety
     ///
     /// What is asked for in [`Cache::origin`] holds now, for the same address.
     #[must_use]
-    pub unsafe fn still(&self, unit: UnitId, word: u32) -> Option<u64> {
+    pub unsafe fn still(&self, unit: UnitId) -> Option<Key> {
         // SAFETY: as in `origin`.
-        unsafe { self.left.still(unit, word) }
+        unsafe { self.left.still(unit) }
     }
 
     /// The first byte of the unit's code that has this one.

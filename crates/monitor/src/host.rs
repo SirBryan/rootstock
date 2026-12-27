@@ -392,9 +392,11 @@ impl Monitor {
             set[0] = None;
         }
         // SAFETY: the caller's word.
-        let still = |known: &Known| unsafe { cache().still(known.unit, known.word) };
-        let pc = if let Some(pc) = set[0].as_ref().and_then(still) {
-            pc
+        let still = |known: &Known| unsafe { cache().still(known.unit) };
+        let pc = if let Some(known) = &set[0]
+            && let Some(key) = still(known)
+        {
+            key.pc(known.word)
         } else {
             // SAFETY: as above.
             let origin = unsafe { cache().origin(rip) }?;

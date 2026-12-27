@@ -468,19 +468,19 @@ impl Left {
             .origin(slot, unit, &notes, notes.side.locate(inside)?)
     }
 
-    /// The ARM address now of a word that [`Left::origin`] once named. `None`: the unit is another by now, or may be.
+    /// The page now of a unit that [`Left::origin`] once named. `None`: the unit is another by now, or may be.
     ///
     /// # Safety
     ///
     /// As for [`Left::origin`] and that address.
-    pub(crate) unsafe fn still(&self, unit: UnitId, word: u32) -> Option<u64> {
+    pub(crate) unsafe fn still(&self, unit: UnitId) -> Option<Key> {
         let slot = self.0.slot(unit.slot)?;
         if slot.generation.load(Ordering::Relaxed) != unit.generation {
             return None;
         }
         // SAFETY: by its generation it is the unit that has the address, and so the caller's.
         let placed = unsafe { &*slot.unit.get() }.as_ref()?;
-        Some(placed.key.pc(word))
+        Some(placed.key)
     }
 
     /// The first byte of the unit's code.

@@ -261,7 +261,8 @@ impl Bench {
     /// Where an answer of [`Bench::origin`] is right now, if it still is.
     fn still(&self, known: &Origin) -> Option<u64> {
         // SAFETY: as there.
-        unsafe { self.cache.still(known.unit, known.row.word) }
+        let key = unsafe { self.cache.still(known.unit) }?;
+        Some(key.pc(known.row.word))
     }
 
     /// The exit whose stub the unit's jump goes to.
