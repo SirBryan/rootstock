@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use super::guest::{All, Do, History, KERNEL_FRAME, KERNEL_TABLE, run};
-use super::tlb::{Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, block, page, table};
+use super::tlb::{
+    Drop, KERNEL, OFF, PAGE, PAGES, PART, PARTS, Program, block, page, table, unused,
+};
 use super::turns::{Choice, EVERYBODY_WAITS, Ran, every};
 use Do::{
     Await, Back, Bl, Call, Code, Dsb, Loop, Ret, Run, Sleep, Start, Tell, Tlbi, Unkept, Write,
@@ -2880,6 +2882,53 @@ fn an_entry_that_changes_before_a_program_gets_its_table_is_read_again() {
                         ]
                         .concat(),
                     ),
+                    (C, change.to_vec()),
+                ],
+                units: 32,
+            });
+        }
+    }
+}
+
+/// The kernel clears a page's access flag to hear of the next access to it, and sets it again with no `TLBI`. In between nobody gets
+/// to the page's code by a link, a lookup, a shut gate or the return stack, though the entry leads to the same frame as before.
+#[test]
+fn a_page_whose_access_flag_is_clear_is_run_by_nobody() {
+    let runs = [Run(0), Run(PAGE)];
+    for global in [false, GLOBAL] {
+        for asid in [None, Some(1)] {
+            let named = Drop::Page {
+                va: PAGE,
+                asid,
+                last: true,
+            };
+            let entry = page(frame(1), global);
+            let change = [
+                Await(2),
+                Write(last(0) + 8, unused(entry)),
+                Dsb,
+                Tlbi(named, EVERYWHERE),
+                Dsb,
+                Tell,
+                Write(last(0) + 8, entry),
+                Dsb,
+                Tell,
+            ];
+            hold(&History {
+                words: tables(&[&[Some(0)], &[Some(0)], &[None]], global),
+                cpus: vec![
+                    (
+                        A,
+                        [
+                            &runs[..],
+                            &[Bl(PAGE), Tell, Await(3)],
+                            &runs,
+                            &[Ret(PAGE), Await(4)],
+                            &runs,
+                        ]
+                        .concat(),
+                    ),
+                    (A, [&runs[..], &[Tell], &runs, &runs].concat()),
                     (C, change.to_vec()),
                 ],
                 units: 32,

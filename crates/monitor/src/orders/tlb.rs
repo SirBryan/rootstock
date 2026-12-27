@@ -23,12 +23,18 @@ pub(crate) const KERNEL_ROOT: u64 = 0x7200_0000;
 
 const VALID: u64 = 3;
 const BLOCK: u64 = 1;
+const USED: u64 = 1 << 10;
 const NOT_GLOBAL: u64 = 1 << 11;
 
 /// An entry for a page that EL0 may read and run.
 pub(crate) const fn page(frame: u64, global: bool) -> u64 {
     let of = if global { 0 } else { NOT_GLOBAL };
-    frame | 1 << 10 | of | 3 << 6 | VALID
+    frame | USED | of | 3 << 6 | VALID
+}
+
+/// The entry with its access flag clear, as a kernel has it to hear of the next access: that faults, and no TLB keeps it.
+pub(crate) const fn unused(page: u64) -> u64 {
+    page & !USED
 }
 
 /// An entry that leads to a table.
@@ -177,7 +183,7 @@ impl Tlb {
             for entry in words.all(first) {
                 let table = leads_to(entry).map(|table| (asid, part, table));
                 self.tables.extend(table);
-                if is_block(entry) {
+                if is_block(entry) && entry & USED != 0 {
                     let block = Mapping::new(entry, asid, (part * PART, PART));
                     self.pages.insert(block);
                 }
@@ -188,7 +194,8 @@ impl Tlb {
             for n in 0..PAGES {
                 let at = part * PART + n * PAGE;
                 let entries = words.all(table + n * 8);
-                let pages = entries.filter(|&entry| leads_to(entry).is_some());
+                let is_page = |entry: &u64| leads_to(*entry).is_some() && entry & USED != 0;
+                let pages = entries.filter(is_page);
                 self.pages
                     .extend(pages.map(|entry| Mapping::new(entry, asid, (at, PAGE))));
             }
@@ -398,6 +405,19 @@ mod tests {
             assert_eq!(cpus.frames(0, 0), [NEW]);
             assert_eq!(cpus.may_run(1, 0, (OLD, 0)), !all);
         }
+    }
+
+    #[test]
+    fn a_page_goes_with_its_access_flag_once_a_tlbi_is_done() {
+        let mut cpus = cpus(false);
+        cpus.write(0, TABLE, unused(page(OLD, false)));
+        cpus.done(0);
+        assert_eq!(cpus.frames(1, 0), [OLD]);
+        cpus.tlbi(0, Drop::All, true);
+        cpus.done(0);
+        assert_eq!(cpus.frames(1, 0), []);
+        cpus.write(0, TABLE, page(OLD, false));
+        assert_eq!(cpus.frames(1, 0), [OLD], "without a TLBI");
     }
 
     #[test]
